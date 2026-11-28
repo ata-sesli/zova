@@ -1,0 +1,20 @@
+== plain: results/2026-11-28-t8-e57480d/mixed-plain-r16.log
+  checkpoint runs 179, reached the WAL end on every member 141 (79%)
+  member 0: end 141/179, WAL restarted before 140 runs, max frames 587, frames appended per run 117
+  member 1: end 173/179, WAL restarted before 172 runs, max frames 2990, frames appended per run 1001
+  member 2: end 177/179, WAL restarted before 176 runs, max frames 267, frames appended per run 127
+  member 3: end 178/179, WAL restarted before 177 runs, max frames 1929, frames appended per run 974
+  member 4: end 178/179, WAL restarted before 152 runs, max frames 294, frames appended per run 99
+  final third (6 reports): wal_mb 19.1..23.8, rss_mb 109.6..122.8, fds 178.0..178.0; peak wal_mb 23.8
+  short member checkpoints 48, refused 0
+  snapshot reads 0 of 480020 reads, write p50/p99 10617/1895825 us, read p50/p99 266/21758 us
+== cwal: results/2026-11-28-t8-e57480d/mixed-cwal-r16.log
+  checkpoint runs 180, reached the WAL end on every member 80 (44%)
+  member 0: end 80/180, WAL restarted before 79 runs, max frames 2297, frames appended per run 207
+  member 1: end 139/180, WAL restarted before 113 runs, max frames 5216, frames appended per run 1040
+  member 2: end 173/180, WAL restarted before 146 runs, max frames 576, frames appended per run 166
+  member 3: end 178/180, WAL restarted before 144 runs, max frames 3228, frames appended per run 1033
+  member 4: end 180/180, WAL restarted before 129 runs, max frames 1204, frames appended per run 169
+  final third (6 reports): wal_mb 41.9..45.1, rss_mb 110.6..119.0, fds 348.0..348.0; peak wal_mb 45.1
+  short member checkpoints 150, refused 0
+  snapshot reads 142803 of 480020 reads, write p50/p99 11141/2181038 us, read p50/p99 266/22282 us
