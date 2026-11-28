@@ -598,6 +598,45 @@ test "experiment: a WAL reset refused by a reader's read mark returns at once an
     try std.testing.expect(try integrityOk(w));
 }
 
+test "experiment: below the pressure threshold a window with a pending restart admits readers" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    const e = &cwal.experiment;
+    e.pressure_pct = 200;
+    defer e.pressure_pct = 0;
+    e.pressure = .{};
+    defer e.pressure = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    const w = try cwal.Conn.open(paths.slice(), writer);
+    defer w.close();
+
+    // m1's WAL is fully copied and holds far fewer than 200% of 1000
+    // frames: its restart in the next window does not make readers wait.
+    w.autocheckpoint = 1000;
+    try crossCommit(w, 1);
+    for ([_][:0]const u8{ "main", "m1" }) |schema| {
+        const done = try passiveCheckpoint(w, schema);
+        try std.testing.expectEqual(done.log, done.done);
+    }
+    try crossCommit(w, 2);
+    try std.testing.expectEqual(@as(u64, 0), w.stats.restart_windows);
+    try std.testing.expectEqual(@as(u64, 1), e.pressure.admitted);
+
+    // At or above the threshold (a 1-frame size), readers wait again.
+    w.autocheckpoint = 1;
+    for ([_][:0]const u8{ "main", "m1" }) |schema| _ = try passiveCheckpoint(w, schema);
+    try crossCommit(w, 3);
+    try std.testing.expectEqual(@as(u64, 1), w.stats.restart_windows);
+    try std.testing.expectEqual(@as(u64, 1), e.pressure.selective);
+    try std.testing.expectEqual(@as(u64, 1), e.pressure.switches);
+    try std.testing.expectEqual(@as(i64, 3), try count(w, "select count(*) from m1.t"));
+    try std.testing.expect(try integrityOk(w));
+}
+
 test "test hooks are compiled in only when the build asks for them" {
     try std.testing.expectEqual(@import("cwal_options").test_hooks, cwal.hooks);
     if (!cwal.hooks) {

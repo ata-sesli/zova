@@ -647,6 +647,38 @@ pub const experiment = struct {
     /// every transaction that writes it, so its WAL restarts before the
     /// publication window without help.
     pub var reset_main: bool = false;
+    /// `CWAL_PRESSURE_PCT`: when non-zero, a window whose only pending
+    /// restarts are of members holding fewer than this percentage of the
+    /// autocheckpoint size in frames admits readers to snapshots (their
+    /// read marks refuse the restart, so the WAL grows), and asks them to
+    /// wait only above it. 0: always ask (as without test hooks).
+    pub var pressure_pct: u64 = 0;
+
+    pub const Pressure = struct {
+        /// Pending restarts in windows that admitted readers anyway.
+        admitted: u64 = 0,
+        /// Pending restarts at or above the threshold (selective windows).
+        selective: u64 = 0,
+        /// Changes of a member's decision between admitted and selective.
+        switches: u64 = 0,
+        last_selective: [max_members]bool = @splat(false),
+    };
+    pub var pressure: Pressure = .{};
+    /// Reader waits by path, counted across connections for phase splits:
+    /// selective admission (`Stats.admission_waits`) and failed snapshot
+    /// opens (`Stats.snapshot_waits`).
+    pub var admission_waits: u64 = 0;
+    pub var snapshot_waits: u64 = 0;
+
+    /// Whether a pending restart of member `m` should make readers wait.
+    fn restartSelective(conn: *const Conn, m: usize) bool {
+        if (pressure_pct == 0) return true;
+        const selective = @as(u64, walFrames(conn.member_db[m])) * 100 >= pressure_pct * conn.autocheckpoint;
+        if (selective) pressure.selective += 1 else pressure.admitted += 1;
+        if (selective != pressure.last_selective[m]) pressure.switches += 1;
+        pressure.last_selective[m] = selective;
+        return selective;
+    }
 
     pub const Resets = struct {
         attempts: u64 = 0,
@@ -672,6 +704,7 @@ pub const experiment = struct {
         if (sys.getenv("CWAL_ADMISSION")) |v| admission = std.meta.stringToEnum(Admission, std.mem.span(v)) orelse admission;
         if (sys.getenv("CWAL_RESET")) |v| reset = std.meta.stringToEnum(Reset, std.mem.span(v)) orelse reset;
         reset_main = (envU64("CWAL_RESET_MAIN") orelse 0) != 0;
+        pressure_pct = envU64("CWAL_PRESSURE_PCT") orelse 0;
     }
 
     /// Called by ioWrite for a WAL file, before the write.
@@ -2509,7 +2542,10 @@ pub const Conn = struct {
         // wait for such a window to end instead (`beginSnapshotRead`).
         var restart_due = false;
         for (0..conn.nmembers) |m| {
-            if (m != sync_member and conn.write_locked[m] and restartPending(conn.member_db[m])) restart_due = true;
+            if (m != sync_member and conn.write_locked[m] and restartPending(conn.member_db[m])) {
+                if (hooks and !experiment.restartSelective(conn, m)) continue;
+                restart_due = true;
+            }
         }
         @atomicStore(u32, &page.restart_due, @intFromBool(restart_due), .seq_cst);
         if (restart_due) conn.stats.restart_windows += 1;
@@ -2830,6 +2866,7 @@ pub const Conn = struct {
             // read mark would refuse.
             if (@atomicLoad(u32, &page.restart_due, .seq_cst) != 0 and !(hooks and experiment.admission == .off)) {
                 conn.stats.admission_waits += 1;
+                if (hooks) _ = @atomicRmw(u64, &experiment.admission_waits, .Add, 1, .monotonic);
                 try conn.waitWindowEnd(s1);
                 continue;
             }
@@ -2873,6 +2910,7 @@ pub const Conn = struct {
             // keep a read mark at it). Wait for the window to end.
             conn.exec("rollback") catch {};
             conn.stats.snapshot_waits += 1;
+            if (hooks) _ = @atomicRmw(u64, &experiment.snapshot_waits, .Add, 1, .monotonic);
             try conn.waitWindowEnd(s1);
         }
     }

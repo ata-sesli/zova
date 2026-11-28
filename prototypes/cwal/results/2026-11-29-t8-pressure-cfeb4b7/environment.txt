@@ -1,0 +1,10 @@
+cfeb4b74504a57ca0e228e2bc80e74b621b320e4
+uncommitted: hooks-only CWAL_PRESSURE_PCT pressure-aware admission (cwal.experiment.restartSelective in startPublication), cross-connection admission/snapshot wait counters, pressure test; harness phase (warm-up/steady) and pressure lines
+Linux 7.2.15-300.fc45.x86_64 x86_64
+/dev/sda5      btrfs  446G  214G  231G  49% /home
+8
+build: zig build -Doptimize=ReleaseFast -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks (torture: -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-dbg)
+ prototypes/cwal/src/workload.zig | 33 +++++++++++++++++++++++++++++++++
+ src/cwal/cwal.zig                | 40 +++++++++++++++++++++++++++++++++++++++-
+ src/cwal/cwal_tests.zig          | 39 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 111 insertions(+), 1 deletion(-)

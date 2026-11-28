@@ -1,0 +1,23 @@
+# /home/atawirtz/workspace/zova/prototypes/cwal/zig-out-int-hooks/bin/cwal wrun /home/atawirtz/cwal-t8/run-mixed-cwal --mode cwal --scenario mixed --rate 0.0 --readers 16 --read-rate 50.0 --duration-s 45.0 --report-s 15.0 --ckpt-every 0 --autocheckpoint 1000 --ckpt-samples 1
+interval t_s=15 write_ops_s=59.9 write_p50_us=10617 write_p99_us=70255 read_ops_s=799.9 read_p50_us=307 read_p99_us=157286 min_reader_ops_s=49.9 rss_mb=107.2 fds=348 wal_mb=16.3 db_mb=128.2 ckpt_runs=0 ckpt_complete=0 fsyncs=2842
+interval t_s=30 write_ops_s=51.5 write_p50_us=10617 write_p99_us=203424 read_ops_s=800.0 read_p50_us=266 read_p99_us=17564 min_reader_ops_s=49.9 rss_mb=108.9 fds=348 wal_mb=14.1 db_mb=146.5 ckpt_runs=0 ckpt_complete=0 fsyncs=5297
+op mode=cwal scenario=mixed side=write kind=ingest n=1038 p50_us=23331 p95_us=39322 p99_us=74449 max_us=275114 mean_us=26949
+op mode=cwal scenario=mixed side=write kind=update n=787 p50_us=8192 p95_us=24379 p99_us=126878 max_us=497537 mean_us=12115
+op mode=cwal scenario=mixed side=write kind=link n=491 p50_us=9044 p95_us=27001 p99_us=57147 max_us=416567 mean_us=12382
+op mode=cwal scenario=mixed side=write kind=kvput n=266 p50_us=4096 p95_us=11141 p99_us=43516 max_us=149198 mean_us=5877
+op mode=cwal scenario=mixed side=read kind=doc_read n=17918 p50_us=307 p95_us=1524 p99_us=72352 max_us=287832 mean_us=2364
+op mode=cwal scenario=mixed side=read kind=vsearch n=3653 p50_us=7143 p95_us=20709 p99_us=63439 max_us=291967 mean_us=10924
+op mode=cwal scenario=mixed side=read kind=traverse n=14429 p50_us=227 p95_us=811 p99_us=22807 max_us=272096 mean_us=1422
+summary mode=cwal scenario=mixed target_write_ops_s=0.0 write_ops_s=57.21 write_p50_us=10879 write_p95_us=32768 write_p99_us=78643 write_max_us=497537 max_lag_ms=0.0 write_retries=0 target_read_ops_s=800.0 read_ops_s=797.6 read_p50_us=291 read_p95_us=10093 read_p99_us=55050 read_max_us=291967 read_retries=0 read_mb_s=307.5 snapshot_reads=22619 snapshot_waits=117 admission_waits=0 reader_window_wait_ms=907.2 restart_windows=0 auto_checkpoints=128
+resources mode=cwal scenario=mixed wall_s=45.1 cpu_s=49.07 writer_cpu_s=9.54 reader_cpu_s=39.14 ckpt_s=0.00 final_ckpt_ms=240 max_rss_mb=131.9 peak_rss_mb=132.6 peak_fds=348 payload_mb=68.47 wchar_mb=371.4 write_bytes_mb=1002.8 write_amp=5.42 disk_write_amp=14.65 fsyncs=8284 fsyncs_per_write_op=3.21 peak_wal_mb=19.5 db_growth_mb=69.9
+health mode=cwal scenario=mixed readers=16 ckpt_runs=0 ckpt_complete=0 reader_ops_min=2250 reader_ops_max=2250 reader_ops_offered=2250 reader_worst_us=291967 writer_ops=2582 writer_ops_offered=0
+tail mode=cwal scenario=mixed write_p999_us=281018 read_p999_us=216007 mean_wal_mb=12.5
+phase mode=cwal scenario=mixed warm_s=15 warm_reads=12063 warm_read_p99_us=157286 warm_read_p999_us=249561 warm_read_max_us=291967 warm_write_p99_us=70255 warm_write_p999_us=211812 warm_write_max_us=211885 warm_admission_waits=0 warm_snapshot_waits=24 steady_reads=23937 steady_read_p99_us=18088 steady_read_p999_us=31195 steady_read_max_us=68157 steady_write_p99_us=82838 steady_write_p999_us=415236 steady_write_max_us=497537 steady_admission_waits=0 steady_snapshot_waits=93
+pressure mode=cwal pressure_pct=200 admitted=18 selective=0 switches=0
+experiment mode=cwal admission=restart reset=pending reset_main=false reset_attempts=85 reset_done=49 reset_busy_marks=36 reset_busy_copy=0 reset_failed=0 reset_mean_us=1045 reset_max_us=4183 wal_extend_writes=106754 wal_extend_mb=209.6 wal_truncates=54 wal_truncate_ms=99.5
+restarts mode=cwal member=0 attempts=10 refused=5 refused_window_start=0 refused_normal=5 refused_writer=0 refused_unknown=0 attempts_in_window=0 refused_in_window=0 refused_current_window=0 refused_current_only=0
+restarts mode=cwal member=1 attempts=5 refused=0 refused_window_start=0 refused_normal=0 refused_writer=0 refused_unknown=0 attempts_in_window=5 refused_in_window=0 refused_current_window=0 refused_current_only=0
+restarts mode=cwal member=2 attempts=0 refused=0 refused_window_start=0 refused_normal=0 refused_writer=0 refused_unknown=0 attempts_in_window=0 refused_in_window=0 refused_current_window=0 refused_current_only=0
+restarts mode=cwal member=3 attempts=10 refused=6 refused_window_start=5 refused_normal=1 refused_writer=0 refused_unknown=0 attempts_in_window=10 refused_in_window=6 refused_current_window=5 refused_current_only=5
+restarts mode=cwal member=4 attempts=3 refused=2 refused_window_start=2 refused_normal=0 refused_writer=0 refused_unknown=0 attempts_in_window=3 refused_in_window=2 refused_current_window=1 refused_current_only=1
+windows mode=cwal count=2594 mean_us=10914 max_us=465130

@@ -1,0 +1,20 @@
+== ext4-plain mode=plain rate=0 env=CWAL_WARMUP_S=15 start 01:27:36
+   rc=0 end 01:28:26 wcheck ok d
+write_ops_s=0.0 write_ops_s=29.25 read_p99_us=12452 admission_waits=0 peak_wal_mb=19.9 read_p999_us=18612 mean_wal_mb=14.8 read_p99_us=11665 read_p999_us=17039 admission_waits=0 steady_read_p99_us=12976 read_p999_us=19661 steady_admission_waits=0 steady_snapshot_waits=0 reset_attempts=0 reset_done=0 
+== ext4-opt1 mode=cwal rate=0 env=CWAL_RESET=pending,CWAL_WARMUP_S=15 start 01:28:26
+   rc=0 end 01:29:09 wcheck ok d
+write_ops_s=0.0 write_ops_s=30.03 read_p99_us=16646 admission_waits=128 peak_wal_mb=19.5 read_p999_us=42467 mean_wal_mb=13.2 read_p99_us=18612 read_p999_us=44564 admission_waits=64 steady_read_p99_us=16122 read_p999_us=39322 steady_admission_waits=64 steady_snapshot_waits=0 reset_attempts=30 reset_done=17 
+== ext4-p150 mode=cwal rate=0 env=CWAL_RESET=pending,CWAL_PRESSURE_PCT=150,CWAL_WARMUP_S=15 start 01:29:09
+   rc=0 end 01:29:52 wcheck ok d
+write_ops_s=0.0 write_ops_s=27.37 read_p99_us=15860 admission_waits=0 peak_wal_mb=18.7 read_p999_us=61342 mean_wal_mb=12.6 read_p99_us=14811 read_p999_us=24904 admission_waits=0 steady_read_p99_us=16384 read_p999_us=74449 steady_admission_waits=0 steady_snapshot_waits=29 reset_attempts=48 reset_done=20 
+== all done 01:29:52
+== xfs-plain mode=plain rate=0 env=CWAL_WARMUP_S=15 start 01:29:52
+   rc=0 end 01:30:43 wcheck ok d
+write_ops_s=0.0 write_ops_s=30.43 read_p99_us=14811 admission_waits=0 peak_wal_mb=19.9 read_p999_us=22807 mean_wal_mb=15.3 read_p99_us=14549 read_p999_us=22807 admission_waits=0 steady_read_p99_us=14811 read_p999_us=22807 steady_admission_waits=0 steady_snapshot_waits=0 reset_attempts=0 reset_done=0 
+== xfs-opt1 mode=cwal rate=0 env=CWAL_RESET=pending,CWAL_WARMUP_S=15 start 01:30:43
+   rc=0 end 01:31:25 wcheck ok d
+write_ops_s=0.0 write_ops_s=29.86 read_p99_us=17039 admission_waits=126 peak_wal_mb=19.5 read_p999_us=41419 mean_wal_mb=12.2 read_p99_us=15335 read_p999_us=28574 admission_waits=25 steady_read_p99_us=18612 read_p999_us=50856 steady_admission_waits=101 steady_snapshot_waits=0 reset_attempts=28 reset_done=17 
+== xfs-p150 mode=cwal rate=0 env=CWAL_RESET=pending,CWAL_PRESSURE_PCT=150,CWAL_WARMUP_S=15 start 01:31:25
+   rc=0 end 01:32:08 wcheck ok d
+write_ops_s=0.0 write_ops_s=28.69 read_p99_us=15335 admission_waits=0 peak_wal_mb=18.3 read_p999_us=32244 mean_wal_mb=11.5 read_p99_us=15073 read_p999_us=37224 admission_waits=0 steady_read_p99_us=15598 read_p999_us=27525 steady_admission_waits=0 steady_snapshot_waits=16 reset_attempts=38 reset_done=21 
+== all done 01:32:08

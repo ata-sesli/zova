@@ -1138,6 +1138,14 @@ pub fn run(dir: []const u8, cfg: Config) void {
     var wal_sample_sum: u64 = 0;
     var wal_samples: u64 = 0;
     var last_report = shared.start_ns;
+    // Warm-up split (CWAL_WARMUP_S, default 30): latency and waits before
+    // and after it, reported on the `phase` line.
+    const warm_ns: u64 = @intFromFloat((if (std.c.getenv("CWAL_WARMUP_S")) |v| std.fmt.parseFloat(f64, std.mem.span(v)) catch 30 else 30) * 1e9);
+    var warm_taken = false;
+    var warm_w: Hist = .{};
+    var warm_r: Hist = .{};
+    var warm_aw: u64 = 0;
+    var warm_sw: u64 = 0;
     var prev_w: Hist = .{};
     var prev_r: Hist = .{};
     var prev_wops: u64 = 0;
@@ -1154,6 +1162,18 @@ pub fn run(dir: []const u8, cfg: Config) void {
         wal_sample_sum += wal_now;
         wal_samples += 1;
         const now = cwal.monotonicNs();
+        if (!warm_taken and now >= shared.start_ns + warm_ns) {
+            warm_taken = true;
+            warm_w = wjob.all.snapshot();
+            for (rjobs) |*j| {
+                const s = j.all.snapshot();
+                warm_r.merge(&s);
+            }
+            if (comptime experiments) {
+                warm_aw = @atomicLoad(u64, &cwal.experiment.admission_waits, .monotonic);
+                warm_sw = @atomicLoad(u64, &cwal.experiment.snapshot_waits, .monotonic);
+            }
+        }
         if (cfg.report_s > 0 and now >= last_report + @as(u64, @intFromFloat(cfg.report_s * 1e9))) {
             const w = wjob.all.snapshot();
             var r: Hist = .{};
@@ -1262,9 +1282,22 @@ pub fn run(dir: []const u8, cfg: Config) void {
         cfg.readers, wjob.ckpt_runs, wjob.ckpt_complete.load(.monotonic), if (cfg.readers == 0) 0 else rmin, rmax, offered_reads, us(rworst), wops, cfg.rate * cfg.duration_s,
     });
     out("tail mode={s} scenario={s} write_p999_us={d:.0} read_p999_us={d:.0} mean_wal_mb={d:.1}\n", tag ++ .{ us(w.pct(0.999)), us(rall.pct(0.999)), mb(if (wal_samples != 0) wal_sample_sum / wal_samples else 0) });
+    if (warm_taken) {
+        const sw = w.minus(&warm_w);
+        const sr = rall.minus(&warm_r);
+        const aw = if (comptime experiments) cwal.experiment.admission_waits else 0;
+        const snw = if (comptime experiments) cwal.experiment.snapshot_waits else 0;
+        // Steady-state max is the top bucket's value (within about 3%).
+        out("phase mode={s} scenario={s} warm_s={d:.0} warm_reads={d} warm_read_p99_us={d:.0} warm_read_p999_us={d:.0} warm_read_max_us={d:.0} warm_write_p99_us={d:.0} warm_write_p999_us={d:.0} warm_write_max_us={d:.0} warm_admission_waits={d} warm_snapshot_waits={d} steady_reads={d} steady_read_p99_us={d:.0} steady_read_p999_us={d:.0} steady_read_max_us={d:.0} steady_write_p99_us={d:.0} steady_write_p999_us={d:.0} steady_write_max_us={d:.0} steady_admission_waits={d} steady_snapshot_waits={d}\n", tag ++ .{
+            @as(f64, @floatFromInt(warm_ns)) / 1e9, warm_r.n,         us(warm_r.pct(0.99)), us(warm_r.pct(0.999)), us(warm_r.max),   us(warm_w.pct(0.99)), us(warm_w.pct(0.999)), us(warm_w.max), warm_aw,        warm_sw,
+            sr.n,                                   us(sr.pct(0.99)), us(sr.pct(0.999)),    us(sr.pct(1.0)),       us(sw.pct(0.99)), us(sw.pct(0.999)),    us(sw.pct(1.0)),       aw -| warm_aw,  snw -| warm_sw,
+        });
+    }
     if (comptime experiments) {
         const e = cwal.experiment;
         const r = e.resets;
+        const pr = e.pressure;
+        out("pressure mode={s} pressure_pct={d} admitted={d} selective={d} switches={d}\n", .{ @tagName(cfg.mode), e.pressure_pct, pr.admitted, pr.selective, pr.switches });
         out("experiment mode={s} admission={s} reset={s} reset_main={} reset_attempts={d} reset_done={d} reset_busy_marks={d} reset_busy_copy={d} reset_failed={d} reset_mean_us={d:.0} reset_max_us={d:.0} wal_extend_writes={d} wal_extend_mb={d:.1} wal_truncates={d} wal_truncate_ms={d:.1}\n", .{
             @tagName(cfg.mode),                                    @tagName(e.admission), @tagName(e.reset),   e.reset_main,           r.attempts,      r.done,                                           r.busy_marks, r.busy_copy, r.failed,
             if (r.attempts != 0) us(r.ns_sum / r.attempts) else 0, us(r.ns_max),          e.wal_extend_writes, mb(e.wal_extend_bytes), e.wal_truncates, @as(f64, @floatFromInt(e.wal_truncate_ns)) / 1e6,
