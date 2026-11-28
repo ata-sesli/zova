@@ -646,11 +646,24 @@ pub const read_trace = struct {
         refused_normal: u64 = 0,
         refused_writer: u64 = 0,
         refused_unknown: u64 = 0,
+        /// Attempts and refusals while the writer's publication window was
+        /// open (members written after the one whose sync opened it).
+        attempts_in_window: u64 = 0,
+        refused_in_window: u64 = 0,
+        /// In-window refusals with a reader that began its snapshot open in
+        /// that same window among the holders, and those where such readers
+        /// were the only holders.
+        refused_current_window: u64 = 0,
+        refused_current_only: u64 = 0,
     };
     const nreaders = 5;
 
     var lock: std.atomic.Value(u32) = .init(0);
     var holders: [max_members][nreaders]Holders = @splat(@splat(@splat(0)));
+    /// Per read lock, the latest window (odd sequence) in which a
+    /// window-start reader took it, and how many such readers hold it now.
+    var ws_seq: [max_members][nreaders]u64 = @splat(@splat(0));
+    var ws_count: [max_members][nreaders]u32 = @splat(@splat(0));
     var restarts: [max_members]Restarts = @splat(.{});
     pub var window_count: u64 = 0;
     pub var window_ns_sum: u64 = 0;
@@ -698,11 +711,20 @@ pub const read_trace = struct {
             if (flags & c.SQLITE_SHM_LOCK != 0 and rc == c.SQLITE_OK) {
                 const kind = kindOf(conn);
                 holders[m][index][@backingInt(kind)] += 1;
-                conn.trace_read_lock[m] = .{ .index = index, .kind = kind };
+                conn.trace_read_lock[m] = .{ .index = index, .kind = kind, .seq = conn.opening_seq };
+                if (kind == .window_start) {
+                    if (conn.opening_seq > ws_seq[m][index]) {
+                        ws_seq[m][index] = conn.opening_seq;
+                        ws_count[m][index] = 1;
+                    } else if (conn.opening_seq == ws_seq[m][index]) {
+                        ws_count[m][index] += 1;
+                    }
+                }
             } else if (flags & c.SQLITE_SHM_UNLOCK != 0) {
                 if (conn.trace_read_lock[m]) |held| {
                     if (held.index == index) {
                         holders[m][index][@backingInt(held.kind)] -|= 1;
+                        if (held.kind == .window_start and held.seq == ws_seq[m][index]) ws_count[m][index] -|= 1;
                         conn.trace_read_lock[m] = null;
                     }
                 }
@@ -721,6 +743,7 @@ pub const read_trace = struct {
             // the WAL end restarts the WAL only if no reader holds marks 1..4.
             const r = &restarts[m];
             r.attempts += 1;
+            if (conn.window_open) r.attempts_in_window += 1;
             if (rc != c.SQLITE_BUSY) return;
             r.refused += 1;
             var sum: Holders = @splat(0);
@@ -731,6 +754,16 @@ pub const read_trace = struct {
             if (sum[@backingInt(Holder.normal)] != 0) r.refused_normal += 1;
             if (sum[@backingInt(Holder.writer)] != 0) r.refused_writer += 1;
             if (sum[0] + sum[1] + sum[2] == 0) r.refused_unknown += 1;
+            if (conn.window_open) {
+                r.refused_in_window += 1;
+                const seq = @atomicLoad(u64, &conn.snap.?.seq, .seq_cst);
+                var current: u32 = 0;
+                for (1..nreaders) |i| {
+                    if (ws_seq[m][i] == seq) current += ws_count[m][i];
+                }
+                if (current != 0) r.refused_current_window += 1;
+                if (current != 0 and current == sum[0] + sum[1] + sum[2]) r.refused_current_only += 1;
+            }
         }
     }
 
@@ -969,7 +1002,7 @@ fn ioSync(file: [*c]c.sqlite3_file, flags: c_int) callconv(.c) c_int {
             conn.log("wal sync member {d} in_commit={} window_open={} cross={}", .{ f.member, conn.in_commit, conn.window_open, conn.cross });
             if (rc == c.SQLITE_OK and conn.in_commit and conn.cross) fault.probe(if (conn.window_open) "commit-sync-next" else "commit-sync-first");
             // Fail the commit before this member publishes.
-            if (rc == c.SQLITE_OK and !conn.startPublication()) return c.SQLITE_IOERR_FSYNC;
+            if (rc == c.SQLITE_OK and !conn.startPublication(f.member)) return c.SQLITE_IOERR_FSYNC;
         }
     }
     return rc;
@@ -1087,6 +1120,23 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
         }
     }
     return rc;
+}
+
+/// A member's WAL frame count (mxFrame in its wal-index), 0 before SQLite
+/// mapped it.
+fn walFrames(f: ?*File) u32 {
+    const shm: [*]u8 = @ptrCast((f orelse return 0).shm0 orelse return 0);
+    return @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 16))), .seq_cst);
+}
+
+/// Whether a member's WAL is fully checkpointed and not empty, so the
+/// writer's first frame of its next transaction restarts it (if no reader
+/// holds read marks 1..4).
+fn restartPending(f: ?*File) bool {
+    const shm: [*]u8 = @ptrCast((f orelse return false).shm0 orelse return false);
+    const mx_frame = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 16))), .seq_cst);
+    const backfill = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 96))), .seq_cst);
+    return mx_frame != 0 and backfill == mx_frame;
 }
 
 fn ioShmBarrier(file: [*c]c.sqlite3_file) callconv(.c) void {
@@ -1386,7 +1436,10 @@ const SnapPage = extern struct {
     /// the exclusive checkpoint lock on any member; high 32 bits, how many
     /// have started. See `Conn.ckptLockShared`.
     ckpt: u64,
-    reserved: [40]u8,
+    /// The current window may restart a member's WAL: readers wait for it
+    /// to end instead of opening snapshots (`startPublication`).
+    restart_due: u32,
+    reserved: [36]u8,
     hdr: [max_members][48]u8,
 };
 const snap_page_size = 4096;
@@ -1414,6 +1467,10 @@ pub const Options = struct {
     /// (`ProtocolViolation`) instead of creating them: a Zova set creates
     /// them when it enables the protocol.
     require_markers: bool = false,
+    /// Checkpoint a member once its WAL holds this many frames; 0 never
+    /// does. In CWAL mode the writer runs it before a write transaction
+    /// (`autoCheckpoint`); in plain mode it is SQLite's own autocheckpoint.
+    autocheckpoint: u32 = 0,
 };
 
 var registry: [256]?*Conn = @splat(null);
@@ -1459,6 +1516,13 @@ pub const Stats = struct {
     reset_waits: u64 = 0,
     /// WAL bytes past mxFrame that a writer dropped at open.
     discarded_bytes: u64 = 0,
+    /// Reads that found a publication window open that may restart a
+    /// member's WAL, and waited for it to end instead of opening snapshots.
+    admission_waits: u64 = 0,
+    /// Writer: publication windows that asked readers to wait.
+    restart_windows: u64 = 0,
+    /// Writer: checkpoints `autoCheckpoint` ran.
+    auto_checkpoints: u64 = 0,
 };
 
 pub const Conn = struct {
@@ -1495,6 +1559,8 @@ pub const Conn = struct {
     /// The publication window is open: the seqlock is odd.
     window_open: bool = false,
     in_commit: bool = false,
+    /// `Options.autocheckpoint`.
+    autocheckpoint: u32 = 0,
     /// The commit in progress writes two or more members.
     cross: bool = false,
     /// `commit` wrote the markers of the commit in progress.
@@ -1532,7 +1598,7 @@ pub const Conn = struct {
     /// Test hooks only (`read_trace`): the read lock this handle holds on
     /// each member, the read lock that stopped its last checkpoint, and
     /// whether it holds the checkpoint lock.
-    trace_read_lock: [max_members]?struct { index: u8, kind: read_trace.Holder } = @splat(null),
+    trace_read_lock: [max_members]?struct { index: u8, kind: read_trace.Holder, seq: u64 } = @splat(null),
     trace_blocker: [max_members]?read_trace.Blocker = @splat(null),
     trace_ckpt: [max_members]bool = @splat(false),
 
@@ -1549,7 +1615,7 @@ pub const Conn = struct {
             if (names.len != paths.len or !std.mem.eql(u8, names[0], "main")) return error.ProtocolViolation;
         }
         const conn = allocator.create(Conn) catch return error.Io;
-        conn.* = .{ .id = 0, .mode = options.mode, .role = options.role, .nmembers = @intCast(paths.len) };
+        conn.* = .{ .id = 0, .mode = options.mode, .role = options.role, .nmembers = @intCast(paths.len), .autocheckpoint = options.autocheckpoint };
         if (options.schemas) |names| @memcpy(conn.schemas[0..names.len], names);
         for (paths, 0..) |p, i| conn.paths[i] = fullPath(p) catch {
             for (conn.paths[0..i]) |q| allocator.free(q);
@@ -1715,7 +1781,8 @@ pub const Conn = struct {
             try conn.exec(bufPrintZ(&sql_buf, "pragma {s}.synchronous={s}", .{ schema, options.synchronous }) catch return error.Io);
             if (options.cache_pages != 0) try conn.exec(bufPrintZ(&sql_buf, "pragma {s}.cache_size={d}", .{ schema, options.cache_pages }) catch return error.Io);
         }
-        _ = c.sqlite3_wal_autocheckpoint(db, 0);
+        // A CWAL writer checkpoints before a write instead (`autoCheckpoint`).
+        _ = c.sqlite3_wal_autocheckpoint(db, if (options.mode == .plain) @intCast(options.autocheckpoint) else 0);
         if (options.mode == .cwal) {
             // Connection-wide: SQLite's commit and checkpoint syncs on every
             // member become F_FULLFSYNC.
@@ -2339,7 +2406,8 @@ pub const Conn = struct {
     }
 
     /// Returns false if the commit must fail: its window could not open.
-    fn startPublication(conn: *Conn) bool {
+    /// `sync_member` is the member whose WAL sync opens it.
+    fn startPublication(conn: *Conn, sync_member: u8) bool {
         if (conn.mode != .cwal or !conn.in_commit or conn.window_open or fault.mutated("no-gate")) return true;
         // Single-member commits open the window too: otherwise a reader
         // pinning members in order could see a later solo commit on one
@@ -2356,6 +2424,17 @@ pub const Conn = struct {
         }
         conn.log("window open cross={}", .{conn.cross});
         @atomicStore(u32, &page.cross, @intFromBool(conn.cross), .seq_cst);
+        // Members written after the one whose sync opens the window write
+        // their first frames inside it. Each such member whose WAL is fully
+        // checkpointed restarts it then, unless a reader holds a read mark:
+        // a reader opening snapshots in this window would hold one. Readers
+        // wait for such a window to end instead (`beginSnapshotRead`).
+        var restart_due = false;
+        for (0..conn.nmembers) |m| {
+            if (m != sync_member and conn.write_locked[m] and restartPending(conn.member_db[m])) restart_due = true;
+        }
+        @atomicStore(u32, &page.restart_due, @intFromBool(restart_due), .seq_cst);
+        if (restart_due) conn.stats.restart_windows += 1;
         fault.event("gate-acquire");
         _ = @atomicRmw(u64, &page.seq, .Add, 1, .seq_cst);
         conn.window_open = true;
@@ -2478,11 +2557,34 @@ pub const Conn = struct {
         return conn.role == .writer or conn.writerLive();
     }
 
+    /// Call before a write transaction begins: a PASSIVE checkpoint of each
+    /// member whose WAL holds at least `Options.autocheckpoint` frames not
+    /// all copied yet. SQLite's own autocheckpoint, which runs after each
+    /// commit, is off in CWAL mode: right after a commit, readers that
+    /// began in its publication window still hold read marks at the
+    /// pre-window state and stop the checkpoint short. By the next write
+    /// most have finished, so the checkpoint reaches the WAL end and the
+    /// transaction's first frame restarts the WAL. Runs outside any
+    /// transaction and window, as any checkpoint of this writer; a no-op on
+    /// readers, in plain mode, inside a transaction and with no
+    /// autocheckpoint size.
+    pub fn autoCheckpoint(conn: *Conn) void {
+        if (conn.autocheckpoint == 0 or conn.mode != .cwal or conn.role != .writer) return;
+        if (c.sqlite3_get_autocommit(conn.db) == 0) return;
+        for (0..conn.nmembers) |m| {
+            const f = conn.member_db[m];
+            if (walFrames(f) < conn.autocheckpoint or restartPending(f)) continue;
+            conn.stats.auto_checkpoints += 1;
+            _ = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, c.SQLITE_CHECKPOINT_PASSIVE, null, null);
+        }
+    }
+
     /// Run one statement as its own transaction. A statement that writes
     /// several members cannot autocommit (it would carry no markers), so it
     /// runs inside an explicit transaction.
     pub fn autocommit(conn: *Conn, sql: [:0]const u8) Error!void {
         if (conn.mode != .cwal) return conn.exec(sql);
+        conn.autoCheckpoint();
         try conn.exec("begin");
         conn.exec(sql) catch |err| {
             conn.rollbackOpen();
@@ -2603,6 +2705,13 @@ pub const Conn = struct {
                 conn.stats.seq_retries += 1;
                 continue;
             }
+            // This window may restart a member's WAL, which a snapshot's
+            // read mark would refuse.
+            if (@atomicLoad(u32, &page.restart_due, .seq_cst) != 0) {
+                conn.stats.admission_waits += 1;
+                try conn.waitWindowEnd(s1);
+                continue;
+            }
             var hdrs: [max_members][48]u8 = undefined;
             const shared: *volatile [max_members][48]u8 = &page.hdr;
             for (0..conn.nmembers) |m| hdrs[m] = shared[m];
@@ -2643,12 +2752,17 @@ pub const Conn = struct {
             // keep a read mark at it). Wait for the window to end.
             conn.exec("rollback") catch {};
             conn.stats.snapshot_waits += 1;
-            const start = monotonicNs();
-            defer conn.stats.window_wait_ns += monotonicNs() - start;
-            while (@atomicLoad(u64, &page.seq, .seq_cst) == s1) {
-                if (!conn.writerLive()) return error.Broken;
-                _ = sys.usleep(50);
-            }
+            try conn.waitWindowEnd(s1);
+        }
+    }
+
+    /// Wait for the publication window with sequence `s1` to end.
+    fn waitWindowEnd(conn: *Conn, s1: u64) Error!void {
+        const start = monotonicNs();
+        defer conn.stats.window_wait_ns += monotonicNs() - start;
+        while (@atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == s1) {
+            if (!conn.writerLive()) return error.Broken;
+            _ = sys.usleep(50);
         }
     }
 };

@@ -1817,8 +1817,8 @@ def main():
             res = surviving_readers(a.work, tpl, mode, a.survivor_trials)
             agg = Counter()
             for r in res:
-                for k in ("reads", "mixed", "broken", "ckpt_denied", "restart_broken", "snapshot_reads", "seq_retries", "snapshot_waits", "ckpt_races", "ckpt_violations"):
-                    agg[k] += r[k]
+                for k in ("reads", "mixed", "broken", "ckpt_denied", "restart_broken", "snapshot_reads", "seq_retries", "snapshot_waits", "admission_waits", "ckpt_races", "ckpt_violations"):
+                    agg[k] += r.get(k, 0)
             errs = [r for r in res if r["err"]]
             print(f"{mode}: trials={len(res)} crashed={sum(r['crashed'] for r in res)} restarted={sum(r['restarted'] for r in res)} {dict(agg)} check_failures={len(errs)}")
             for r in errs[:3]:
@@ -1906,8 +1906,8 @@ def main():
             for mode in ("plain", "cwal") if n in (3, 8) else ("cwal",):
                 for ckpt in ("all", "passive"):
                     stats, err = n_readers(a.work, n, mode, ckpt)
-                    keys = ("reads", "mixed", "broken", "snapshot_reads", "seq_retries", "snapshot_waits", "ckpt_violations")
-                    print(f"{n} files {mode} ckpt={ckpt}: {dict((k, stats[k]) for k in keys)} check={'ok' if not err else err}")
+                    keys = ("reads", "mixed", "broken", "snapshot_reads", "seq_retries", "snapshot_waits", "admission_waits", "ckpt_violations")
+                    print(f"{n} files {mode} ckpt={ckpt}: {dict((k, stats.get(k, 0)) for k in keys)} check={'ok' if not err else err}")
                     failed |= mode == "cwal" and (stats["mixed"] != 0 or stats["ckpt_violations"] != 0 or bool(err))
 
     if want("nsem"):

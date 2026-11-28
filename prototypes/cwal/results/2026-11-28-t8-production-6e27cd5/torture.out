@@ -1,0 +1,81 @@
+== concurrent snapshots: writer + 2 reader processes x 2 threads
+plain ckpt=all: {'reads': 4124, 'mixed': 702, 'broken': 0, 'reopen': 39, 'ckpt_attempts': 163, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 1889} check=ok
+cwal ckpt=all: {'reads': 4225, 'mixed': 0, 'broken': 0, 'reopen': 40, 'ckpt_attempts': 167, 'ckpt_denied': 167, 'snapshot_reads': 1080, 'seq_retries': 141, 'snapshot_waits': 0, 'admission_waits': 64, 'ckpt_races': 1, 'ckpt_fallbacks': 3, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 2096} check=ok
+plain ckpt=passive: {'reads': 4032, 'mixed': 1023, 'broken': 0, 'reopen': 38, 'ckpt_attempts': 159, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 1982} check=ok
+cwal ckpt=passive: {'reads': 3253, 'mixed': 0, 'broken': 0, 'reopen': 30, 'ckpt_attempts': 128, 'ckpt_denied': 128, 'snapshot_reads': 1037, 'seq_retries': 196, 'snapshot_waits': 0, 'admission_waits': 56, 'ckpt_races': 3, 'ckpt_fallbacks': 5, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 1607} check=ok
+== writer killed while reader processes keep running
+  [plain surviving readers] 1/20 (2s)
+  [plain surviving readers] 4/20 (8s)
+  [plain surviving readers] 8/20 (14s)
+  [plain surviving readers] 12/20 (20s)
+  [plain surviving readers] 16/20 (26s)
+  [plain surviving readers] 20/20 (32s)
+plain: trials=20 crashed=20 restarted=20 {'reads': 338259, 'mixed': 67064, 'broken': 0, 'ckpt_denied': 0, 'restart_broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_violations': 0} check_failures=3
+     sync#54 FAIL pair ids not a prefix main=21/21 store=20/21
+     sync#37 FAIL pair ids not a prefix main=16/16 store=15/16
+     sync#17 FAIL pair ids not a prefix main=11/11 store=10/11
+  [cwal surviving readers] 1/20 (2s)
+  [cwal surviving readers] 5/20 (8s)
+  [cwal surviving readers] 9/20 (14s)
+  [cwal surviving readers] 12/20 (19s)
+  [cwal surviving readers] 16/20 (26s)
+  [cwal surviving readers] 20/20 (32s)
+cwal: trials=20 crashed=20 restarted=20 {'reads': 287168, 'mixed': 0, 'broken': 42, 'ckpt_denied': 11453, 'restart_broken': 0, 'snapshot_reads': 17423, 'seq_retries': 1273, 'snapshot_waits': 2, 'admission_waits': 304, 'ckpt_races': 5, 'ckpt_violations': 0} check_failures=0
+== checkpoint starts during a snapshot open (widened race)
+cwal: {'reads': 698, 'mixed': 0, 'broken': 0, 'reopen': 6, 'ckpt_attempts': 27, 'ckpt_denied': 27, 'snapshot_reads': 122, 'seq_retries': 19, 'snapshot_waits': 0, 'admission_waits': 54, 'ckpt_races': 25, 'ckpt_fallbacks': 13, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 698} check_failures=0
+== N files: live writer + 2 reader processes x 2 threads
+2 files cwal ckpt=all: {'reads': 3943, 'mixed': 0, 'broken': 0, 'snapshot_reads': 1208, 'seq_retries': 198, 'snapshot_waits': 0, 'admission_waits': 52, 'ckpt_violations': 0} check=ok
+2 files cwal ckpt=passive: {'reads': 4140, 'mixed': 0, 'broken': 0, 'snapshot_reads': 972, 'seq_retries': 189, 'snapshot_waits': 0, 'admission_waits': 64, 'ckpt_violations': 0} check=ok
+3 files plain ckpt=all: {'reads': 3319, 'mixed': 1586, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+3 files plain ckpt=passive: {'reads': 3117, 'mixed': 1128, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+3 files cwal ckpt=all: {'reads': 3036, 'mixed': 0, 'broken': 0, 'snapshot_reads': 999, 'seq_retries': 273, 'snapshot_waits': 0, 'admission_waits': 60, 'ckpt_violations': 0} check=ok
+3 files cwal ckpt=passive: {'reads': 2698, 'mixed': 0, 'broken': 0, 'snapshot_reads': 987, 'seq_retries': 331, 'snapshot_waits': 0, 'admission_waits': 100, 'ckpt_violations': 0} check=ok
+4 files cwal ckpt=all: {'reads': 2688, 'mixed': 0, 'broken': 0, 'snapshot_reads': 863, 'seq_retries': 283, 'snapshot_waits': 6, 'admission_waits': 56, 'ckpt_violations': 0} check=ok
+4 files cwal ckpt=passive: {'reads': 2360, 'mixed': 0, 'broken': 0, 'snapshot_reads': 922, 'seq_retries': 272, 'snapshot_waits': 3, 'admission_waits': 84, 'ckpt_violations': 0} check=ok
+8 files plain ckpt=all: {'reads': 1450, 'mixed': 606, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=FAIL torn transactions=1
+8 files plain ckpt=passive: {'reads': 1399, 'mixed': 682, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+8 files cwal ckpt=all: {'reads': 1434, 'mixed': 0, 'broken': 0, 'snapshot_reads': 383, 'seq_retries': 150, 'snapshot_waits': 2, 'admission_waits': 36, 'ckpt_violations': 0} check=ok
+8 files cwal ckpt=passive: {'reads': 968, 'mixed': 0, 'broken': 0, 'snapshot_reads': 318, 'seq_retries': 230, 'snapshot_waits': 4, 'admission_waits': 96, 'ckpt_violations': 0} check=ok
+16 files cwal ckpt=all: {'reads': 765, 'mixed': 0, 'broken': 0, 'snapshot_reads': 88, 'seq_retries': 81, 'snapshot_waits': 12, 'admission_waits': 16, 'ckpt_violations': 0} check=ok
+16 files cwal ckpt=passive: {'reads': 385, 'mixed': 0, 'broken': 0, 'snapshot_reads': 166, 'seq_retries': 166, 'snapshot_waits': 7, 'admission_waits': 40, 'ckpt_violations': 0} check=ok
+== long-lived snapshot (1.5 s) under a saturating writer
+3 files plain ckpt=passive: held_reads=2 held_mixed=0 other_reads=2752 other_mixed=1161 violations=0 commits_per_s=158 longest_stall_ms=40 wal_peak_kb=3794 wal_final_kb=3842 check=ok
+3 files cwal ckpt=passive: held_reads=2 held_mixed=0 other_reads=3210 other_mixed=0 violations=0 commits_per_s=149 longest_stall_ms=36 wal_peak_kb=6055 wal_final_kb=6139 check=ok
+3 files plain ckpt=all: held_reads=2 held_mixed=0 other_reads=6052 other_mixed=63 violations=0 commits_per_s=3 longest_stall_ms=2925 wal_peak_kb=112 wal_final_kb=76 check=FAIL torn transactions=1
+3 files cwal ckpt=all: held_reads=2 held_mixed=0 other_reads=7351 other_mixed=0 violations=0 commits_per_s=3 longest_stall_ms=2961 wal_peak_kb=120 wal_final_kb=92 check=ok
+== injected I/O errors with 2 reader processes x 2 threads
+3 files sync-wal eio at=5: writer_exit=4 failed_commits=5 broken=1 reads=7587 reader_broken=8 mixed=0 violations=0 recovery=none check=ok
+3 files sync-wal eio at=20: writer_exit=0 failed_commits=0 broken=0 reads=4531 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files sync-wal eio at=60: writer_exit=0 failed_commits=1 broken=0 reads=4295 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files write-wal eio at=5: writer_exit=0 failed_commits=1 broken=0 reads=4571 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files write-wal eio at=20: writer_exit=4 failed_commits=5 broken=1 reads=7569 reader_broken=8 mixed=0 violations=0 recovery=none check=ok
+3 files write-wal eio at=60: writer_exit=4 failed_commits=5 broken=1 reads=7561 reader_broken=8 mixed=0 violations=0 recovery=none check=ok
+3 files write-wal full sticky at=5: writer_exit=4 failed_commits=5 broken=0 reads=7921 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files write-wal full sticky at=20: writer_exit=4 failed_commits=5 broken=1 reads=6113 reader_broken=8 mixed=0 violations=0 recovery=none check=ok
+3 files write-wal full sticky at=60: writer_exit=4 failed_commits=5 broken=1 reads=7458 reader_broken=8 mixed=0 violations=0 recovery=none check=ok
+3 files sync-db eio at=5: writer_exit=0 failed_commits=0 broken=0 reads=4523 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files sync-db eio at=20: writer_exit=0 failed_commits=0 broken=0 reads=4623 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files sync-db eio at=60: writer_exit=0 failed_commits=0 broken=0 reads=4443 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files sync-wal eio at=5: writer_exit=0 failed_commits=1 broken=0 reads=2718 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files sync-wal eio at=20: writer_exit=4 failed_commits=5 broken=1 reads=4227 reader_broken=6 mixed=0 violations=0 recovery=none check=ok
+8 files sync-wal eio at=60: writer_exit=4 failed_commits=5 broken=1 reads=2708 reader_broken=8 mixed=0 violations=0 recovery=none check=ok
+8 files write-wal eio at=5: writer_exit=0 failed_commits=1 broken=0 reads=2921 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files write-wal eio at=20: writer_exit=4 failed_commits=5 broken=1 reads=4536 reader_broken=8 mixed=0 violations=0 recovery=none check=ok
+8 files write-wal eio at=60: writer_exit=4 failed_commits=5 broken=1 reads=3479 reader_broken=7 mixed=0 violations=0 recovery=none check=ok
+8 files write-wal full sticky at=5: writer_exit=4 failed_commits=5 broken=0 reads=4380 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files write-wal full sticky at=20: writer_exit=4 failed_commits=5 broken=1 reads=4326 reader_broken=8 mixed=0 violations=0 recovery=none check=ok
+8 files write-wal full sticky at=60: writer_exit=4 failed_commits=5 broken=1 reads=3915 reader_broken=7 mixed=0 violations=0 recovery=none check=ok
+8 files sync-db eio at=5: writer_exit=0 failed_commits=0 broken=0 reads=2650 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files sync-db eio at=20: writer_exit=0 failed_commits=0 broken=0 reads=2701 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files sync-db eio at=60: writer_exit=0 failed_commits=0 broken=0 reads=2828 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+== reader processes killed (at random events and by SIGKILL) while a writer and other readers run
+2 files seed=1: victims=6 killed=6 survivor_reads=5394 min_per_thread=1270 mixed=0 violations=0 commits_during=362 longest_stall_ms=29 ckpt_active_left=0 after_next_writer=0 check=ok
+2 files seed=2: victims=6 killed=6 survivor_reads=4806 min_per_thread=1046 mixed=0 violations=0 commits_during=361 longest_stall_ms=43 ckpt_active_left=0 after_next_writer=0 check=ok
+2 files seed=3: victims=6 killed=6 survivor_reads=5181 min_per_thread=1264 mixed=0 violations=0 commits_during=346 longest_stall_ms=55 ckpt_active_left=0 after_next_writer=0 check=ok
+3 files seed=1: victims=6 killed=6 survivor_reads=4520 min_per_thread=1099 mixed=0 violations=0 commits_during=272 longest_stall_ms=63 ckpt_active_left=1 after_next_writer=0 check=ok
+3 files seed=2: victims=6 killed=6 survivor_reads=7194 min_per_thread=1685 mixed=0 violations=0 commits_during=139 longest_stall_ms=398 ckpt_active_left=0 after_next_writer=0 check=ok
+3 files seed=3: victims=6 killed=6 survivor_reads=5245 min_per_thread=1269 mixed=0 violations=0 commits_during=201 longest_stall_ms=304 ckpt_active_left=0 after_next_writer=0 check=ok
+8 files seed=1: victims=6 killed=6 survivor_reads=2786 min_per_thread=677 mixed=0 violations=0 commits_during=125 longest_stall_ms=104 ckpt_active_left=1 after_next_writer=0 check=ok
+8 files seed=2: victims=6 killed=6 survivor_reads=2837 min_per_thread=640 mixed=0 violations=0 commits_during=128 longest_stall_ms=124 ckpt_active_left=0 after_next_writer=0 check=ok
+8 files seed=3: victims=6 killed=6 survivor_reads=2946 min_per_thread=710 mixed=0 violations=0 commits_during=126 longest_stall_ms=112 ckpt_active_left=0 after_next_writer=0 check=ok
+RESULT PASS

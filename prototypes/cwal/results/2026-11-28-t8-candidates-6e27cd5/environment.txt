@@ -1,0 +1,13 @@
+6e27cd5de2fc5d6ae900823451a67a39e8993a31
+uncommitted: fix C (Conn.retryCheckpoints), hooks-only cwal.experiment switches (CWAL_RETRY, CWAL_RETRY_MIN_FRAMES, CWAL_ADMISSION, CWAL_AUTO_CKPT, CWAL_AUTO_AT) and read_trace retry/in-window restart instrumentation in src/cwal/cwal.zig; workload idle retry and output lines
+Linux 7.2.15-300.fc45.x86_64 x86_64
+/dev/sda5      btrfs  446G  208G  237G  47% /home
+8
+build: zig build -Doptimize=ReleaseFast -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks (torture: Debug, -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-dbg)
+ prototypes/cwal/src/main.zig     |  14 +-
+ prototypes/cwal/src/workload.zig |  55 ++++++--
+ prototypes/cwal/t8_summary.py    |  89 ++++++++++++-
+ src/cwal/cwal.zig                | 274 ++++++++++++++++++++++++++++++++++++++-
+ src/cwal/cwal_tests.zig          |  59 +++++++++
+ src/database/cwal_set.zig        |   8 +-
+ 6 files changed, 479 insertions(+), 20 deletions(-)

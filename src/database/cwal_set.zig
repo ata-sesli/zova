@@ -146,6 +146,8 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         .role = if (options.read_only) .reader else .writer,
         .schemas = members.schemas[0..members.len],
         .require_markers = true,
+        // SQLite's default, as on a plain set.
+        .autocheckpoint = 1000,
     };
     if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
     const conn = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| return mapError(err);
@@ -160,6 +162,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         .set_authorizer = setAuthorizer,
         .savepoint = savepoint,
         .begin_statement_read = beginStatementRead,
+        .begin_statement_write = beginStatementWrite,
         .end_statement_read = endStatementRead,
     };
     var db = connection(conn);
@@ -229,6 +232,14 @@ fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sq
     if (conn.role == .writer) return;
     conn.beginRead(0) catch |err| return stepError(conn, err);
     conn.statement_read = statement;
+}
+
+/// On the writer, before a statement that may start a transaction or write
+/// in autocommit mode (`BEGIN`, a savepoint, an autocommit write): the
+/// automatic checkpoint SQLite would run after commits (`autoCheckpoint`).
+fn beginStatementWrite(context: *anyopaque) void {
+    const conn = connFrom(context);
+    if (conn.role == .writer) conn.autoCheckpoint();
 }
 
 fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) void {

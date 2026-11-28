@@ -9,6 +9,9 @@ fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) std.fmt.BufPrin
 }
 const cwal = @import("cwal");
 const Conn = cwal.Conn;
+
+/// The commit-marker table: the integrated build names it `_zova_cwal_marker`.
+const marker_table = if (@hasDecl(cwal, "marker_table")) cwal.marker_table else "cwal_marker";
 const workload = @import("workload.zig");
 
 const max_path = 1024;
@@ -1076,7 +1079,7 @@ fn cmdNCheck(dir: []const u8, args: Args) void {
         for (0..n) |i| {
             const schema = Conn.schemaName(i);
             var marker: [2]i64 = undefined;
-            queryRow(conn, bufPrintZ(&buf, "select txn, mask from {s}.cwal_marker where k = 0", .{schema}) catch unreachable, &marker);
+            queryRow(conn, bufPrintZ(&buf, "select txn, mask from {s}." ++ marker_table ++ " where k = 0", .{schema}) catch unreachable, &marker);
             var data: [2]i64 = undefined;
             queryRow(conn, bufPrintZ(&buf, "select coalesce(max(txn), 0), coalesce((select mask from {s}.t where txn > 0 order by txn desc limit 1), 0) from {s}.t", .{ schema, schema }) catch unreachable, &data);
             if (marker[0] != data[0] or marker[1] != data[1]) die("{s} marker {d}/{d} data {d}/{d}", .{ schema, marker[0], marker[1], data[0], data[1] });
@@ -1188,6 +1191,9 @@ const ReaderStats = struct {
     snapshot_reads: u64 = 0,
     seq_retries: u64 = 0,
     snapshot_waits: u64 = 0,
+    /// Integrated build: reads that waited out a window that may restart a
+    /// member's WAL.
+    admission_waits: u64 = 0,
     ckpt_races: u64 = 0,
     ckpt_fallbacks: u64 = 0,
     ckpt_violations: u64 = 0,
@@ -1233,6 +1239,7 @@ fn closeReader(job: *ReaderJob, conn: *Conn) void {
     job.stats.snapshot_reads += conn.stats.snapshot_reads;
     job.stats.seq_retries += conn.stats.seq_retries;
     job.stats.snapshot_waits += conn.stats.snapshot_waits;
+    if (@hasField(cwal.Stats, "admission_waits")) job.stats.admission_waits += conn.stats.admission_waits;
     job.stats.ckpt_races += conn.stats.ckpt_races;
     job.stats.ckpt_fallbacks += conn.stats.ckpt_fallbacks;
     job.stats.ckpt_locks += conn.stats.ckpt_locks;
@@ -1317,7 +1324,7 @@ fn cmdReader(dir: []const u8, args: Args) void {
         inline for (comptime std.meta.fieldNames(ReaderStats)) |name| @field(total, name) += @field(jobs[i].stats, name);
         min_reads = @min(min_reads, jobs[i].stats.reads);
     }
-    out("reader reads={d} mixed={d} broken={d} reopen={d} ckpt_attempts={d} ckpt_denied={d} snapshot_reads={d} seq_retries={d} snapshot_waits={d} ckpt_races={d} ckpt_fallbacks={d} ckpt_violations={d} ckpt_locks={d} min_reads={d}\n", .{ total.reads, total.mixed, total.broken, total.reopen, total.ckpt_attempts, total.ckpt_denied, total.snapshot_reads, total.seq_retries, total.snapshot_waits, total.ckpt_races, total.ckpt_fallbacks, total.ckpt_violations, total.ckpt_locks, min_reads });
+    out("reader reads={d} mixed={d} broken={d} reopen={d} ckpt_attempts={d} ckpt_denied={d} snapshot_reads={d} seq_retries={d} snapshot_waits={d} admission_waits={d} ckpt_races={d} ckpt_fallbacks={d} ckpt_violations={d} ckpt_locks={d} min_reads={d}\n", .{ total.reads, total.mixed, total.broken, total.reopen, total.ckpt_attempts, total.ckpt_denied, total.snapshot_reads, total.seq_retries, total.snapshot_waits, total.admission_waits, total.ckpt_races, total.ckpt_fallbacks, total.ckpt_violations, total.ckpt_locks, min_reads });
     c.exit(if (total.mixed != 0 or total.ckpt_violations != 0) 1 else 0);
 }
 
@@ -1450,7 +1457,7 @@ fn cmdWSeed(dir: []const u8, args: Args) void {
 
 /// wrun <dir> --mode plain|journal|cwal --scenario mixed|objects|vectors|graph
 ///   [--rate R] [--readers N] [--read-rate R] [--duration-s S] [--report-s S]
-///   [--ckpt-every N] [--ckpt-samples 1] [--object-kib K] [--big-mib M] [--batch N]
+///   [--ckpt-every N] [--autocheckpoint N] [--ckpt-samples 1] [--object-kib K] [--big-mib M] [--batch N]
 fn cmdWRun(dir: []const u8, args: Args) void {
     workload.run(dir, .{
         .mode = std.meta.stringToEnum(workload.Mode, args.get("--mode") orelse "cwal") orelse die("bad --mode", .{}),
@@ -1461,6 +1468,7 @@ fn cmdWRun(dir: []const u8, args: Args) void {
         .duration_s = float(args, "--duration-s", 10),
         .report_s = float(args, "--report-s", 0),
         .ckpt_every = args.int("--ckpt-every", 100),
+        .autocheckpoint = @intCast(args.int("--autocheckpoint", 0)),
         .object_kib = args.int("--object-kib", 64),
         .big_mib = args.int("--big-mib", 16),
         .batch = args.int("--batch", 32),

@@ -1,0 +1,17 @@
+6e27cd5de2fc5d6ae900823451a67a39e8993a31
+uncommitted: production selective admission (SnapPage.restart_due), cwal.Options.autocheckpoint / Conn.autoCheckpoint, Coordinator.begin_statement_write (src/sqlite.zig, src/database/cwal_set.zig, autocheckpoint 1000); fix C and cwal.experiment removed; harness --autocheckpoint, admission_waits in torture output
+Linux 7.2.15-300.fc45.x86_64 x86_64
+/dev/sda5      btrfs  446G  209G  235G  48% /home
+8
+build: zig build -Doptimize=ReleaseFast -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks (torture: Debug, -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-dbg)
+ prototypes/cwal/src/main.zig     |  14 +++-
+ prototypes/cwal/src/workload.zig |  37 +++++++++--
+ prototypes/cwal/t8_summary.py    |  92 +++++++++++++++++++++++--
+ prototypes/cwal/torture.py       |   8 +--
+ prototypes/cwal/workload.py      |   4 +-
+ src/cwal/cwal.zig                | 140 +++++++++++++++++++++++++++++++++++----
+ src/cwal/cwal_tests.zig          | 123 ++++++++++++++++++++++++++++++++++
+ src/database/cwal_set.zig        |  11 +++
+ src/database_cwal_set_tests.zig  |  20 ++++++
+ src/sqlite.zig                   |   7 +-
+ 10 files changed, 421 insertions(+), 35 deletions(-)

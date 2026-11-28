@@ -14,6 +14,13 @@ const c = @import("c");
 const cwal = @import("cwal");
 const Conn = cwal.Conn;
 
+/// The automatic checkpoint before a write transaction (the integrated
+/// build's `Conn.autoCheckpoint`, with `--autocheckpoint`; the prototype has
+/// none).
+fn autoCheckpoint(conn: *Conn) void {
+    if (@hasDecl(Conn, "autoCheckpoint")) conn.autoCheckpoint();
+}
+
 pub const Mode = enum { plain, journal, cwal };
 pub const Scenario = enum { mixed, objects, vectors, graph };
 
@@ -30,6 +37,8 @@ pub const Config = struct {
     /// WAL modes: a PASSIVE checkpoint of every member after this many
     /// writer ops (inside that op, as SQLite's autocheckpoint would be).
     ckpt_every: u64 = 100,
+    /// Integrated build: `cwal.Options.autocheckpoint` (frames; 0 off).
+    autocheckpoint: u32 = 0,
     /// Print a `ckpt` line per member for every checkpoint run.
     ckpt_samples: bool = false,
     object_kib: u64 = 64,
@@ -575,6 +584,7 @@ const Writer = struct {
         var retries: u64 = 0;
         while (true) : (retries += 1) {
             const saved = .{ w.next_doc, w.next_node, w.next_big, w.payload };
+            autoCheckpoint(w.conn);
             w.conn.exec("begin") catch die("begin", .{});
             const ok = if (w.op(kind)) |_| true else |_| false;
             if (ok) {
@@ -889,6 +899,8 @@ const ReaderJob = struct {
     bytes: u64 = 0,
     cpu_ns: u64 = 0,
     snapshot_reads: u64 = 0,
+    snapshot_waits: u64 = 0,
+    admission_waits: u64 = 0,
     window_wait_ns: u64 = 0,
 };
 
@@ -902,7 +914,9 @@ fn connMode(m: Mode) cwal.Mode {
 fn openSet(shared: *Shared, role: cwal.Role) *Conn {
     var bufs: [files.len][1024]u8 = undefined;
     const l = paths(shared.dir, &bufs);
-    return Conn.open(&l, .{ .mode = connMode(shared.cfg.mode), .role = role }) catch |e| die("open {s}: {s}", .{ @tagName(role), @errorName(e) });
+    var options: cwal.Options = .{ .mode = connMode(shared.cfg.mode), .role = role };
+    if (@hasField(cwal.Options, "autocheckpoint")) options.autocheckpoint = shared.cfg.autocheckpoint;
+    return Conn.open(&l, options) catch |e| die("open {s}: {s}", .{ @tagName(role), @errorName(e) });
 }
 
 fn writerThread(job: *WriterJob) void {
@@ -1000,6 +1014,8 @@ fn readerThread(job: *ReaderJob) void {
     job.bytes = r.bytes;
     job.cpu_ns = threadCpuNs();
     job.snapshot_reads = conn.stats.snapshot_reads;
+    job.snapshot_waits = conn.stats.snapshot_waits;
+    if (@hasField(cwal.Stats, "admission_waits")) job.admission_waits = conn.stats.admission_waits;
     job.window_wait_ns = conn.stats.window_wait_ns;
     r.deinit();
     conn.close();
@@ -1174,6 +1190,8 @@ pub fn run(dir: []const u8, cfg: Config) void {
     const io1 = procIo();
     const syncs = cwal.fault.syncs - syncs0;
     const db1 = dbBytes(dir);
+    const restart_windows = if (@hasField(cwal.Stats, "restart_windows")) conn.stats.restart_windows else 0;
+    const auto_checkpoints = if (@hasField(cwal.Stats, "auto_checkpoints")) conn.stats.auto_checkpoints else 0;
     conn.close();
 
     var ru: c.struct_rusage = undefined;
@@ -1184,6 +1202,8 @@ pub fn run(dir: []const u8, cfg: Config) void {
     var rbytes: u64 = 0;
     var rcpu: u64 = 0;
     var snaps: u64 = 0;
+    var swaits: u64 = 0;
+    var awaits: u64 = 0;
     var wwait: u64 = 0;
     var rmin: u64 = std.math.maxInt(u64);
     var rmax: u64 = 0;
@@ -1198,6 +1218,8 @@ pub fn run(dir: []const u8, cfg: Config) void {
         rbytes += j.bytes;
         rcpu += j.cpu_ns;
         snaps += j.snapshot_reads;
+        swaits += j.snapshot_waits;
+        awaits += j.admission_waits;
         wwait += j.window_wait_ns;
     }
     const tag = .{ @tagName(cfg.mode), @tagName(cfg.scenario) };
@@ -1214,10 +1236,10 @@ pub fn run(dir: []const u8, cfg: Config) void {
     const wops = wjob.ops.load(.monotonic);
     const payload = wjob.payload.load(.monotonic);
     const cpu_total = @as(f64, @floatFromInt(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec)) + @as(f64, @floatFromInt(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec)) / 1e6;
-    out("summary mode={s} scenario={s} target_write_ops_s={d:.1} write_ops_s={d:.2} write_p50_us={d:.0} write_p95_us={d:.0} write_p99_us={d:.0} write_max_us={d:.0} max_lag_ms={d:.1} write_retries={d} target_read_ops_s={d:.1} read_ops_s={d:.1} read_p50_us={d:.0} read_p95_us={d:.0} read_p99_us={d:.0} read_max_us={d:.0} read_retries={d} read_mb_s={d:.1} snapshot_reads={d} reader_window_wait_ms={d:.1}\n", tag ++ .{
-        cfg.rate,                                             @as(f64, @floatFromInt(wops)) / wall, us(w.pct(0.5)),    us(w.pct(0.95)),    us(w.pct(0.99)),    us(w.max),    @as(f64, @floatFromInt(wjob.max_lag_ns)) / 1e6, wjob.retries,
-        cfg.read_rate * @as(f64, @floatFromInt(cfg.readers)), @as(f64, @floatFromInt(rops)) / wall, us(rall.pct(0.5)), us(rall.pct(0.95)), us(rall.pct(0.99)), us(rall.max), rretries,                                       mb(rbytes) / wall,
-        snaps,                                                @as(f64, @floatFromInt(wwait)) / 1e6,
+    out("summary mode={s} scenario={s} target_write_ops_s={d:.1} write_ops_s={d:.2} write_p50_us={d:.0} write_p95_us={d:.0} write_p99_us={d:.0} write_max_us={d:.0} max_lag_ms={d:.1} write_retries={d} target_read_ops_s={d:.1} read_ops_s={d:.1} read_p50_us={d:.0} read_p95_us={d:.0} read_p99_us={d:.0} read_max_us={d:.0} read_retries={d} read_mb_s={d:.1} snapshot_reads={d} snapshot_waits={d} admission_waits={d} reader_window_wait_ms={d:.1} restart_windows={d} auto_checkpoints={d}\n", tag ++ .{
+        cfg.rate,                                             @as(f64, @floatFromInt(wops)) / wall, us(w.pct(0.5)),    us(w.pct(0.95)),                      us(w.pct(0.99)),    us(w.max),        @as(f64, @floatFromInt(wjob.max_lag_ns)) / 1e6, wjob.retries,
+        cfg.read_rate * @as(f64, @floatFromInt(cfg.readers)), @as(f64, @floatFromInt(rops)) / wall, us(rall.pct(0.5)), us(rall.pct(0.95)),                   us(rall.pct(0.99)), us(rall.max),     rretries,                                       mb(rbytes) / wall,
+        snaps,                                                swaits,                               awaits,            @as(f64, @floatFromInt(wwait)) / 1e6, restart_windows,    auto_checkpoints,
     });
     out("resources mode={s} scenario={s} wall_s={d:.1} cpu_s={d:.2} writer_cpu_s={d:.2} reader_cpu_s={d:.2} ckpt_s={d:.2} final_ckpt_ms={d:.0} max_rss_mb={d:.1} peak_rss_mb={d:.1} peak_fds={d} payload_mb={d:.2} wchar_mb={d:.1} write_bytes_mb={d:.1} write_amp={d:.2} disk_write_amp={d:.2} fsyncs={d} fsyncs_per_write_op={d:.2} peak_wal_mb={d:.1} db_growth_mb={d:.1}\n", tag ++ .{
         wall,                                                                                                       cpu_total,                                                                                                              @as(f64, @floatFromInt(wjob.cpu_ns)) / 1e9,               @as(f64, @floatFromInt(rcpu)) / 1e9,
@@ -1236,8 +1258,9 @@ pub fn run(dir: []const u8, cfg: Config) void {
         const t = cwal.read_trace;
         for (0..files.len) |m| {
             const r = t.restartStats(m);
-            out("restarts mode={s} member={d} attempts={d} refused={d} refused_window_start={d} refused_normal={d} refused_writer={d} refused_unknown={d}\n", .{
-                @tagName(cfg.mode), m, r.attempts, r.refused, r.refused_window_start, r.refused_normal, r.refused_writer, r.refused_unknown,
+            out("restarts mode={s} member={d} attempts={d} refused={d} refused_window_start={d} refused_normal={d} refused_writer={d} refused_unknown={d} attempts_in_window={d} refused_in_window={d} refused_current_window={d} refused_current_only={d}\n", .{
+                @tagName(cfg.mode),   m,                   r.attempts,               r.refused,              r.refused_window_start, r.refused_normal, r.refused_writer, r.refused_unknown,
+                r.attempts_in_window, r.refused_in_window, r.refused_current_window, r.refused_current_only,
             });
         }
         out("windows mode={s} count={d} mean_us={d:.0} max_us={d:.0}\n", .{

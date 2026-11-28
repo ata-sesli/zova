@@ -1,0 +1,482 @@
+# /home/atawirtz/workspace/zova/prototypes/cwal/zig-out-int-hooks/bin/cwal wrun /home/atawirtz/cwal-t8/run-mixed-plain --mode plain --scenario mixed --rate 30.0 --readers 16 --read-rate 50.0 --duration-s 300.0 --report-s 30.0 --ckpt-every 100 --ckpt-samples 1
+ckpt t_s=3.32 run=0 member=0 rc=0 log=116 done=116 end=1 seq=0 restarted=0
+ckpt t_s=3.32 run=0 member=1 rc=0 log=891 done=891 end=1 seq=0 restarted=0
+ckpt t_s=3.32 run=0 member=2 rc=0 log=113 done=113 end=1 seq=0 restarted=0
+ckpt t_s=3.32 run=0 member=3 rc=0 log=892 done=892 end=1 seq=0 restarted=0
+ckpt t_s=3.32 run=0 member=4 rc=0 log=86 done=86 end=1 seq=0 restarted=0
+ckpt t_s=6.64 run=1 member=0 rc=0 log=114 done=114 end=1 seq=1 restarted=1
+ckpt t_s=6.64 run=1 member=1 rc=0 log=963 done=963 end=1 seq=1 restarted=1
+ckpt t_s=6.64 run=1 member=2 rc=0 log=133 done=133 end=1 seq=1 restarted=1
+ckpt t_s=6.64 run=1 member=3 rc=0 log=884 done=884 end=1 seq=1 restarted=1
+ckpt t_s=6.64 run=1 member=4 rc=0 log=116 done=116 end=1 seq=1 restarted=1
+ckpt t_s=9.98 run=2 member=0 rc=0 log=116 done=115 end=0 seq=2 restarted=1 blk_index=2 blk_mark=115 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=9.98 run=2 member=1 rc=0 log=1053 done=1053 end=1 seq=2 restarted=1
+ckpt t_s=9.98 run=2 member=2 rc=0 log=132 done=132 end=1 seq=2 restarted=1
+ckpt t_s=9.98 run=2 member=3 rc=0 log=915 done=915 end=1 seq=2 restarted=1
+ckpt t_s=9.98 run=2 member=4 rc=0 log=110 done=110 end=1 seq=2 restarted=1
+ckpt t_s=13.31 run=3 member=0 rc=0 log=232 done=231 end=0 seq=2 restarted=0 blk_index=1 blk_mark=231 blk_normal=3 blk_window=0 blk_writer=0
+ckpt t_s=13.31 run=3 member=1 rc=0 log=1061 done=1061 end=1 seq=3 restarted=1
+ckpt t_s=13.31 run=3 member=2 rc=0 log=154 done=154 end=1 seq=3 restarted=1
+ckpt t_s=13.31 run=3 member=3 rc=0 log=1001 done=1001 end=1 seq=3 restarted=1
+ckpt t_s=13.31 run=3 member=4 rc=0 log=102 done=102 end=1 seq=3 restarted=1
+ckpt t_s=16.66 run=4 member=0 rc=0 log=345 done=345 end=1 seq=2 restarted=0
+ckpt t_s=16.66 run=4 member=1 rc=0 log=852 done=852 end=1 seq=4 restarted=1
+ckpt t_s=16.66 run=4 member=2 rc=0 log=105 done=105 end=1 seq=4 restarted=1
+ckpt t_s=16.66 run=4 member=3 rc=0 log=932 done=932 end=1 seq=4 restarted=1
+ckpt t_s=16.66 run=4 member=4 rc=0 log=97 done=97 end=1 seq=4 restarted=1
+ckpt t_s=19.99 run=5 member=0 rc=0 log=109 done=109 end=1 seq=3 restarted=1
+ckpt t_s=19.99 run=5 member=1 rc=0 log=814 done=814 end=1 seq=5 restarted=1
+ckpt t_s=19.99 run=5 member=2 rc=0 log=99 done=99 end=1 seq=5 restarted=1
+ckpt t_s=19.99 run=5 member=3 rc=0 log=801 done=801 end=1 seq=5 restarted=1
+ckpt t_s=19.99 run=5 member=4 rc=0 log=117 done=117 end=1 seq=5 restarted=1
+ckpt t_s=23.31 run=6 member=0 rc=0 log=118 done=118 end=1 seq=4 restarted=1
+ckpt t_s=23.31 run=6 member=1 rc=0 log=1099 done=1099 end=1 seq=6 restarted=1
+ckpt t_s=23.31 run=6 member=2 rc=0 log=131 done=131 end=1 seq=6 restarted=1
+ckpt t_s=23.31 run=6 member=3 rc=0 log=978 done=978 end=1 seq=6 restarted=1
+ckpt t_s=23.31 run=6 member=4 rc=0 log=104 done=104 end=1 seq=6 restarted=1
+ckpt t_s=26.64 run=7 member=0 rc=0 log=113 done=113 end=1 seq=5 restarted=1
+ckpt t_s=26.64 run=7 member=1 rc=0 log=981 done=981 end=1 seq=7 restarted=1
+ckpt t_s=26.64 run=7 member=2 rc=0 log=118 done=118 end=1 seq=7 restarted=1
+ckpt t_s=26.64 run=7 member=3 rc=0 log=932 done=932 end=1 seq=7 restarted=1
+ckpt t_s=26.64 run=7 member=4 rc=0 log=97 done=97 end=1 seq=7 restarted=1
+ckpt t_s=29.98 run=8 member=0 rc=0 log=119 done=118 end=0 seq=6 restarted=1 blk_index=2 blk_mark=118 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=29.98 run=8 member=1 rc=0 log=1168 done=1168 end=1 seq=8 restarted=1
+interval t_s=30 write_ops_s=30.0 write_p50_us=10617 write_p99_us=314573 read_ops_s=800.0 read_p50_us=340 read_p99_us=136315 min_reader_ops_s=50.0 rss_mb=105.1 fds=178 wal_mb=11.4 db_mb=128.4 ckpt_runs=8 ckpt_complete=6 fsyncs=2875
+ckpt t_s=29.98 run=8 member=2 rc=0 log=150 done=150 end=1 seq=8 restarted=1
+ckpt t_s=29.98 run=8 member=3 rc=0 log=908 done=908 end=1 seq=8 restarted=1
+ckpt t_s=29.98 run=8 member=4 rc=0 log=235 done=235 end=1 seq=7 restarted=0
+ckpt t_s=33.31 run=9 member=0 rc=0 log=239 done=239 end=1 seq=6 restarted=0
+ckpt t_s=33.31 run=9 member=1 rc=0 log=1035 done=1035 end=1 seq=9 restarted=1
+ckpt t_s=33.31 run=9 member=2 rc=0 log=146 done=146 end=1 seq=9 restarted=1
+ckpt t_s=33.31 run=9 member=3 rc=0 log=974 done=974 end=1 seq=9 restarted=1
+ckpt t_s=33.31 run=9 member=4 rc=0 log=90 done=90 end=1 seq=8 restarted=1
+ckpt t_s=36.64 run=10 member=0 rc=0 log=122 done=122 end=1 seq=7 restarted=1
+ckpt t_s=36.64 run=10 member=1 rc=0 log=1088 done=1088 end=1 seq=10 restarted=1
+ckpt t_s=36.64 run=10 member=2 rc=0 log=129 done=129 end=1 seq=10 restarted=1
+ckpt t_s=36.64 run=10 member=3 rc=0 log=971 done=971 end=1 seq=10 restarted=1
+ckpt t_s=36.64 run=10 member=4 rc=0 log=99 done=99 end=1 seq=9 restarted=1
+ckpt t_s=39.97 run=11 member=0 rc=0 log=109 done=108 end=0 seq=8 restarted=1 blk_index=1 blk_mark=108 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=39.97 run=11 member=1 rc=0 log=756 done=756 end=1 seq=11 restarted=1
+ckpt t_s=39.97 run=11 member=2 rc=0 log=93 done=93 end=1 seq=11 restarted=1
+ckpt t_s=39.97 run=11 member=3 rc=0 log=878 done=878 end=1 seq=11 restarted=1
+ckpt t_s=39.97 run=11 member=4 rc=0 log=93 done=93 end=1 seq=10 restarted=1
+ckpt t_s=43.31 run=12 member=0 rc=0 log=219 done=219 end=1 seq=8 restarted=0
+ckpt t_s=43.31 run=12 member=1 rc=0 log=769 done=769 end=1 seq=12 restarted=1
+ckpt t_s=43.31 run=12 member=2 rc=0 log=93 done=93 end=1 seq=12 restarted=1
+ckpt t_s=43.31 run=12 member=3 rc=0 log=792 done=792 end=1 seq=12 restarted=1
+ckpt t_s=43.31 run=12 member=4 rc=0 log=102 done=102 end=1 seq=11 restarted=1
+ckpt t_s=46.65 run=13 member=0 rc=0 log=121 done=121 end=1 seq=9 restarted=1
+ckpt t_s=46.65 run=13 member=1 rc=0 log=1020 done=1020 end=1 seq=13 restarted=1
+ckpt t_s=46.65 run=13 member=2 rc=0 log=128 done=128 end=1 seq=13 restarted=1
+ckpt t_s=46.65 run=13 member=3 rc=0 log=986 done=986 end=1 seq=13 restarted=1
+ckpt t_s=46.65 run=13 member=4 rc=0 log=103 done=103 end=1 seq=12 restarted=1
+ckpt t_s=49.98 run=14 member=0 rc=0 log=115 done=115 end=1 seq=10 restarted=1
+ckpt t_s=49.98 run=14 member=1 rc=0 log=1018 done=1018 end=1 seq=14 restarted=1
+ckpt t_s=49.98 run=14 member=2 rc=0 log=139 done=139 end=1 seq=14 restarted=1
+ckpt t_s=49.98 run=14 member=3 rc=0 log=911 done=911 end=1 seq=14 restarted=1
+ckpt t_s=49.98 run=14 member=4 rc=0 log=104 done=104 end=1 seq=13 restarted=1
+ckpt t_s=53.31 run=15 member=0 rc=0 log=110 done=110 end=1 seq=11 restarted=1
+ckpt t_s=53.31 run=15 member=1 rc=0 log=718 done=718 end=1 seq=15 restarted=1
+ckpt t_s=53.31 run=15 member=2 rc=0 log=104 done=104 end=1 seq=15 restarted=1
+ckpt t_s=53.31 run=15 member=3 rc=0 log=799 done=799 end=1 seq=15 restarted=1
+ckpt t_s=53.31 run=15 member=4 rc=0 log=180 done=180 end=1 seq=13 restarted=0
+ckpt t_s=56.66 run=16 member=0 rc=0 log=127 done=127 end=1 seq=12 restarted=1
+ckpt t_s=56.66 run=16 member=1 rc=0 log=1299 done=1299 end=1 seq=16 restarted=1
+ckpt t_s=56.66 run=16 member=2 rc=0 log=155 done=155 end=1 seq=16 restarted=1
+ckpt t_s=56.66 run=16 member=3 rc=0 log=1179 done=1179 end=1 seq=16 restarted=1
+ckpt t_s=56.66 run=16 member=4 rc=0 log=106 done=106 end=1 seq=14 restarted=1
+ckpt t_s=59.99 run=17 member=0 rc=0 log=118 done=118 end=1 seq=13 restarted=1
+interval t_s=60 write_ops_s=30.0 write_p50_us=9568 write_p99_us=78643 read_ops_s=800.0 read_p50_us=315 read_p99_us=15335 min_reader_ops_s=50.0 rss_mb=106.6 fds=178 wal_mb=12.6 db_mb=151.8 ckpt_runs=17 ckpt_complete=13 fsyncs=5769
+ckpt t_s=59.99 run=17 member=1 rc=0 log=1091 done=1091 end=1 seq=17 restarted=1
+ckpt t_s=59.99 run=17 member=2 rc=0 log=133 done=133 end=1 seq=17 restarted=1
+ckpt t_s=59.99 run=17 member=3 rc=0 log=1001 done=1001 end=1 seq=17 restarted=1
+ckpt t_s=59.99 run=17 member=4 rc=0 log=107 done=107 end=1 seq=15 restarted=1
+ckpt t_s=63.31 run=18 member=0 rc=0 log=126 done=126 end=1 seq=14 restarted=1
+ckpt t_s=63.31 run=18 member=1 rc=0 log=1211 done=1211 end=1 seq=18 restarted=1
+ckpt t_s=63.31 run=18 member=2 rc=0 log=146 done=146 end=1 seq=18 restarted=1
+ckpt t_s=63.31 run=18 member=3 rc=0 log=1101 done=1101 end=1 seq=18 restarted=1
+ckpt t_s=63.31 run=18 member=4 rc=0 log=105 done=105 end=1 seq=16 restarted=1
+ckpt t_s=66.65 run=19 member=0 rc=0 log=111 done=111 end=1 seq=15 restarted=1
+ckpt t_s=66.65 run=19 member=1 rc=0 log=1048 done=1048 end=1 seq=19 restarted=1
+ckpt t_s=66.65 run=19 member=2 rc=0 log=136 done=136 end=1 seq=19 restarted=1
+ckpt t_s=66.65 run=19 member=3 rc=0 log=932 done=932 end=1 seq=19 restarted=1
+ckpt t_s=66.65 run=19 member=4 rc=0 log=97 done=97 end=1 seq=17 restarted=1
+ckpt t_s=69.99 run=20 member=0 rc=0 log=120 done=120 end=1 seq=16 restarted=1
+ckpt t_s=69.99 run=20 member=1 rc=0 log=1166 done=1166 end=1 seq=20 restarted=1
+ckpt t_s=69.99 run=20 member=2 rc=0 log=156 done=156 end=1 seq=20 restarted=1
+ckpt t_s=69.99 run=20 member=3 rc=0 log=1043 done=1043 end=1 seq=20 restarted=1
+ckpt t_s=69.99 run=20 member=4 rc=0 log=103 done=103 end=1 seq=18 restarted=1
+ckpt t_s=73.30 run=21 member=0 rc=0 log=115 done=115 end=1 seq=17 restarted=1
+ckpt t_s=73.30 run=21 member=1 rc=0 log=1021 done=1021 end=1 seq=21 restarted=1
+ckpt t_s=73.30 run=21 member=2 rc=0 log=123 done=123 end=1 seq=21 restarted=1
+ckpt t_s=73.30 run=21 member=3 rc=0 log=947 done=947 end=1 seq=21 restarted=1
+ckpt t_s=73.30 run=21 member=4 rc=0 log=106 done=106 end=1 seq=19 restarted=1
+ckpt t_s=76.65 run=22 member=0 rc=0 log=122 done=122 end=1 seq=18 restarted=1
+ckpt t_s=76.65 run=22 member=1 rc=0 log=1114 done=1114 end=1 seq=22 restarted=1
+ckpt t_s=76.65 run=22 member=2 rc=0 log=135 done=135 end=1 seq=22 restarted=1
+ckpt t_s=76.65 run=22 member=3 rc=0 log=1036 done=1036 end=1 seq=22 restarted=1
+ckpt t_s=76.65 run=22 member=4 rc=0 log=107 done=107 end=1 seq=20 restarted=1
+ckpt t_s=79.98 run=23 member=0 rc=0 log=129 done=128 end=0 seq=19 restarted=1 blk_index=2 blk_mark=128 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=79.98 run=23 member=1 rc=0 log=1250 done=1250 end=1 seq=23 restarted=1
+ckpt t_s=79.98 run=23 member=2 rc=0 log=157 done=157 end=1 seq=23 restarted=1
+ckpt t_s=79.98 run=23 member=3 rc=0 log=1091 done=1091 end=1 seq=23 restarted=1
+ckpt t_s=79.98 run=23 member=4 rc=0 log=113 done=113 end=1 seq=21 restarted=1
+ckpt t_s=83.31 run=24 member=0 rc=0 log=244 done=243 end=0 seq=19 restarted=0 blk_index=1 blk_mark=243 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=83.31 run=24 member=1 rc=0 log=1018 done=1018 end=1 seq=24 restarted=1
+ckpt t_s=83.31 run=24 member=2 rc=0 log=138 done=138 end=1 seq=24 restarted=1
+ckpt t_s=83.31 run=24 member=3 rc=0 log=938 done=938 end=1 seq=24 restarted=1
+ckpt t_s=83.31 run=24 member=4 rc=0 log=96 done=96 end=1 seq=22 restarted=1
+ckpt t_s=87.96 run=25 member=0 rc=0 log=362 done=362 end=1 seq=19 restarted=0
+ckpt t_s=87.96 run=25 member=1 rc=0 log=1077 done=1077 end=1 seq=25 restarted=1
+ckpt t_s=87.96 run=25 member=2 rc=0 log=138 done=138 end=1 seq=25 restarted=1
+ckpt t_s=87.96 run=25 member=3 rc=0 log=1016 done=1016 end=1 seq=25 restarted=1
+ckpt t_s=87.96 run=25 member=4 rc=0 log=198 done=198 end=1 seq=22 restarted=0
+interval t_s=90 write_ops_s=28.4 write_p50_us=18612 write_p99_us=2030043 read_ops_s=799.9 read_p50_us=299 read_p99_us=15860 min_reader_ops_s=50.0 rss_mb=107.7 fds=178 wal_mb=12.7 db_mb=175.3 ckpt_runs=26 ckpt_complete=20 fsyncs=8644
+ckpt t_s=90.70 run=26 member=0 rc=0 log=130 done=130 end=1 seq=20 restarted=1
+ckpt t_s=90.70 run=26 member=1 rc=0 log=1128 done=1128 end=1 seq=26 restarted=1
+ckpt t_s=90.70 run=26 member=2 rc=0 log=154 done=154 end=1 seq=26 restarted=1
+ckpt t_s=90.70 run=26 member=3 rc=0 log=1076 done=1076 end=1 seq=26 restarted=1
+ckpt t_s=90.70 run=26 member=4 rc=0 log=97 done=97 end=1 seq=23 restarted=1
+ckpt t_s=93.32 run=27 member=0 rc=0 log=121 done=121 end=1 seq=21 restarted=1
+ckpt t_s=93.32 run=27 member=1 rc=0 log=1233 done=1233 end=1 seq=27 restarted=1
+ckpt t_s=93.32 run=27 member=2 rc=0 log=173 done=173 end=1 seq=27 restarted=1
+ckpt t_s=93.32 run=27 member=3 rc=0 log=1033 done=1033 end=1 seq=27 restarted=1
+ckpt t_s=93.32 run=27 member=4 rc=0 log=108 done=108 end=1 seq=24 restarted=1
+ckpt t_s=96.64 run=28 member=0 rc=0 log=110 done=110 end=1 seq=22 restarted=1
+ckpt t_s=96.64 run=28 member=1 rc=0 log=955 done=955 end=1 seq=28 restarted=1
+ckpt t_s=96.64 run=28 member=2 rc=0 log=113 done=113 end=1 seq=28 restarted=1
+ckpt t_s=96.64 run=28 member=3 rc=0 log=877 done=877 end=1 seq=28 restarted=1
+ckpt t_s=96.64 run=28 member=4 rc=0 log=102 done=102 end=1 seq=25 restarted=1
+ckpt t_s=99.99 run=29 member=0 rc=0 log=116 done=116 end=1 seq=23 restarted=1
+ckpt t_s=99.99 run=29 member=1 rc=0 log=1060 done=1060 end=1 seq=29 restarted=1
+ckpt t_s=99.99 run=29 member=2 rc=0 log=130 done=130 end=1 seq=29 restarted=1
+ckpt t_s=99.99 run=29 member=3 rc=0 log=945 done=945 end=1 seq=29 restarted=1
+ckpt t_s=99.99 run=29 member=4 rc=0 log=98 done=98 end=1 seq=26 restarted=1
+ckpt t_s=103.32 run=30 member=0 rc=0 log=118 done=118 end=1 seq=24 restarted=1
+ckpt t_s=103.32 run=30 member=1 rc=0 log=925 done=925 end=1 seq=30 restarted=1
+ckpt t_s=103.32 run=30 member=2 rc=0 log=114 done=114 end=1 seq=30 restarted=1
+ckpt t_s=103.32 run=30 member=3 rc=0 log=963 done=963 end=1 seq=30 restarted=1
+ckpt t_s=103.32 run=30 member=4 rc=0 log=88 done=88 end=1 seq=27 restarted=1
+ckpt t_s=106.64 run=31 member=0 rc=0 log=120 done=120 end=1 seq=25 restarted=1
+ckpt t_s=106.64 run=31 member=1 rc=0 log=1093 done=1093 end=1 seq=31 restarted=1
+ckpt t_s=106.64 run=31 member=2 rc=0 log=132 done=132 end=1 seq=31 restarted=1
+ckpt t_s=106.64 run=31 member=3 rc=0 log=1045 done=1045 end=1 seq=31 restarted=1
+ckpt t_s=106.64 run=31 member=4 rc=0 log=96 done=96 end=1 seq=28 restarted=1
+ckpt t_s=109.99 run=32 member=0 rc=0 log=115 done=115 end=1 seq=26 restarted=1
+ckpt t_s=109.99 run=32 member=1 rc=0 log=944 done=944 end=1 seq=32 restarted=1
+ckpt t_s=109.99 run=32 member=2 rc=0 log=120 done=120 end=1 seq=32 restarted=1
+ckpt t_s=109.99 run=32 member=3 rc=0 log=885 done=885 end=1 seq=32 restarted=1
+ckpt t_s=109.99 run=32 member=4 rc=0 log=102 done=102 end=1 seq=29 restarted=1
+ckpt t_s=113.32 run=33 member=0 rc=0 log=116 done=116 end=1 seq=27 restarted=1
+ckpt t_s=113.32 run=33 member=1 rc=0 log=882 done=882 end=1 seq=33 restarted=1
+ckpt t_s=113.32 run=33 member=2 rc=0 log=129 done=129 end=1 seq=33 restarted=1
+ckpt t_s=113.32 run=33 member=3 rc=0 log=842 done=842 end=1 seq=33 restarted=1
+ckpt t_s=113.32 run=33 member=4 rc=0 log=99 done=99 end=1 seq=30 restarted=1
+ckpt t_s=116.64 run=34 member=0 rc=0 log=122 done=122 end=1 seq=28 restarted=1
+ckpt t_s=116.64 run=34 member=1 rc=0 log=1217 done=1217 end=1 seq=34 restarted=1
+ckpt t_s=116.64 run=34 member=2 rc=0 log=151 done=151 end=1 seq=34 restarted=1
+ckpt t_s=116.64 run=34 member=3 rc=0 log=1029 done=1029 end=1 seq=34 restarted=1
+ckpt t_s=116.64 run=34 member=4 rc=0 log=113 done=113 end=1 seq=31 restarted=1
+ckpt t_s=119.97 run=35 member=0 rc=0 log=112 done=112 end=1 seq=29 restarted=1
+ckpt t_s=119.97 run=35 member=1 rc=0 log=869 done=869 end=1 seq=35 restarted=1
+ckpt t_s=119.97 run=35 member=2 rc=0 log=107 done=107 end=1 seq=35 restarted=1
+ckpt t_s=119.97 run=35 member=3 rc=0 log=970 done=970 end=1 seq=35 restarted=1
+ckpt t_s=119.97 run=35 member=4 rc=0 log=92 done=92 end=1 seq=32 restarted=1
+interval t_s=120 write_ops_s=31.6 write_p50_us=12190 write_p99_us=1459618 read_ops_s=800.0 read_p50_us=307 read_p99_us=18088 min_reader_ops_s=50.0 rss_mb=117.2 fds=178 wal_mb=12.8 db_mb=202.6 ckpt_runs=36 ckpt_complete=30 fsyncs=11727
+ckpt t_s=123.32 run=36 member=0 rc=0 log=115 done=115 end=1 seq=30 restarted=1
+ckpt t_s=123.32 run=36 member=1 rc=0 log=987 done=987 end=1 seq=36 restarted=1
+ckpt t_s=123.32 run=36 member=2 rc=0 log=126 done=126 end=1 seq=36 restarted=1
+ckpt t_s=123.32 run=36 member=3 rc=0 log=961 done=961 end=1 seq=36 restarted=1
+ckpt t_s=123.32 run=36 member=4 rc=0 log=183 done=183 end=1 seq=32 restarted=0
+ckpt t_s=126.64 run=37 member=0 rc=0 log=117 done=116 end=0 seq=31 restarted=1 blk_index=2 blk_mark=116 blk_normal=2 blk_window=0 blk_writer=0
+ckpt t_s=126.64 run=37 member=1 rc=0 log=943 done=943 end=1 seq=37 restarted=1
+ckpt t_s=126.64 run=37 member=2 rc=0 log=117 done=117 end=1 seq=37 restarted=1
+ckpt t_s=126.64 run=37 member=3 rc=0 log=1009 done=1009 end=1 seq=37 restarted=1
+ckpt t_s=126.64 run=37 member=4 rc=0 log=90 done=90 end=1 seq=33 restarted=1
+ckpt t_s=129.99 run=38 member=0 rc=0 log=239 done=239 end=1 seq=31 restarted=0
+ckpt t_s=129.99 run=38 member=1 rc=0 log=1042 done=1042 end=1 seq=38 restarted=1
+ckpt t_s=129.99 run=38 member=2 rc=0 log=138 done=138 end=1 seq=38 restarted=1
+ckpt t_s=129.99 run=38 member=3 rc=0 log=1007 done=1007 end=1 seq=38 restarted=1
+ckpt t_s=129.99 run=38 member=4 rc=0 log=93 done=93 end=1 seq=34 restarted=1
+ckpt t_s=133.31 run=39 member=0 rc=0 log=118 done=117 end=0 seq=32 restarted=1 blk_index=2 blk_mark=117 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=133.31 run=39 member=1 rc=0 log=1080 done=1080 end=1 seq=39 restarted=1
+ckpt t_s=133.31 run=39 member=2 rc=0 log=155 done=155 end=1 seq=39 restarted=1
+ckpt t_s=133.31 run=39 member=3 rc=0 log=1028 done=1028 end=1 seq=39 restarted=1
+ckpt t_s=133.31 run=39 member=4 rc=0 log=100 done=100 end=1 seq=35 restarted=1
+ckpt t_s=136.64 run=40 member=0 rc=0 log=225 done=224 end=0 seq=32 restarted=0 blk_index=1 blk_mark=224 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=136.64 run=40 member=1 rc=0 log=910 done=910 end=1 seq=40 restarted=1
+ckpt t_s=136.64 run=40 member=2 rc=0 log=108 done=108 end=1 seq=40 restarted=1
+ckpt t_s=136.64 run=40 member=3 rc=0 log=886 done=886 end=1 seq=40 restarted=1
+ckpt t_s=136.64 run=40 member=4 rc=0 log=195 done=195 end=1 seq=35 restarted=0
+ckpt t_s=139.99 run=41 member=0 rc=0 log=344 done=344 end=1 seq=32 restarted=0
+ckpt t_s=139.99 run=41 member=1 rc=0 log=1030 done=1030 end=1 seq=41 restarted=1
+ckpt t_s=139.99 run=41 member=2 rc=0 log=126 done=126 end=1 seq=41 restarted=1
+ckpt t_s=139.99 run=41 member=3 rc=0 log=908 done=908 end=1 seq=41 restarted=1
+ckpt t_s=139.99 run=41 member=4 rc=0 log=100 done=100 end=1 seq=36 restarted=1
+ckpt t_s=143.31 run=42 member=0 rc=0 log=113 done=112 end=0 seq=33 restarted=1 blk_index=1 blk_mark=112 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=143.31 run=42 member=1 rc=0 log=903 done=903 end=1 seq=42 restarted=1
+ckpt t_s=143.31 run=42 member=2 rc=0 log=111 done=111 end=1 seq=42 restarted=1
+ckpt t_s=143.31 run=42 member=3 rc=0 log=857 done=857 end=1 seq=42 restarted=1
+ckpt t_s=143.31 run=42 member=4 rc=0 log=105 done=105 end=1 seq=37 restarted=1
+ckpt t_s=148.48 run=43 member=0 rc=0 log=232 done=232 end=1 seq=33 restarted=0
+ckpt t_s=148.48 run=43 member=1 rc=0 log=1078 done=1078 end=1 seq=43 restarted=1
+ckpt t_s=148.48 run=43 member=2 rc=0 log=128 done=128 end=1 seq=43 restarted=1
+ckpt t_s=148.48 run=43 member=3 rc=0 log=1146 done=1146 end=1 seq=43 restarted=1
+ckpt t_s=148.48 run=43 member=4 rc=0 log=100 done=100 end=1 seq=38 restarted=1
+ckpt t_s=150.09 run=44 member=0 rc=0 log=111 done=111 end=1 seq=34 restarted=1
+ckpt t_s=150.09 run=44 member=1 rc=0 log=847 done=847 end=1 seq=44 restarted=1
+ckpt t_s=150.09 run=44 member=2 rc=0 log=127 done=127 end=1 seq=44 restarted=1
+ckpt t_s=150.09 run=44 member=3 rc=0 log=917 done=917 end=1 seq=44 restarted=1
+ckpt t_s=150.09 run=44 member=4 rc=0 log=90 done=90 end=1 seq=39 restarted=1
+interval t_s=150 write_ops_s=29.9 write_p50_us=20709 write_p99_us=2449474 read_ops_s=800.0 read_p50_us=291 read_p99_us=19137 min_reader_ops_s=50.0 rss_mb=110.0 fds=178 wal_mb=12.8 db_mb=226.1 ckpt_runs=45 ckpt_complete=35 fsyncs=14611
+ckpt t_s=153.32 run=45 member=0 rc=0 log=125 done=125 end=1 seq=35 restarted=1
+ckpt t_s=153.32 run=45 member=1 rc=0 log=1157 done=1157 end=1 seq=45 restarted=1
+ckpt t_s=153.32 run=45 member=2 rc=0 log=137 done=137 end=1 seq=45 restarted=1
+ckpt t_s=153.32 run=45 member=3 rc=0 log=1071 done=1071 end=1 seq=45 restarted=1
+ckpt t_s=153.32 run=45 member=4 rc=0 log=93 done=93 end=1 seq=40 restarted=1
+ckpt t_s=156.64 run=46 member=0 rc=0 log=117 done=117 end=1 seq=36 restarted=1
+ckpt t_s=156.64 run=46 member=1 rc=0 log=1058 done=1058 end=1 seq=46 restarted=1
+ckpt t_s=156.64 run=46 member=2 rc=0 log=128 done=128 end=1 seq=46 restarted=1
+ckpt t_s=156.64 run=46 member=3 rc=0 log=1012 done=1012 end=1 seq=46 restarted=1
+ckpt t_s=156.64 run=46 member=4 rc=0 log=94 done=94 end=1 seq=41 restarted=1
+ckpt t_s=159.99 run=47 member=0 rc=0 log=114 done=114 end=1 seq=37 restarted=1
+ckpt t_s=159.99 run=47 member=1 rc=0 log=834 done=834 end=1 seq=47 restarted=1
+ckpt t_s=159.99 run=47 member=2 rc=0 log=103 done=103 end=1 seq=47 restarted=1
+ckpt t_s=159.99 run=47 member=3 rc=0 log=870 done=870 end=1 seq=47 restarted=1
+ckpt t_s=159.99 run=47 member=4 rc=0 log=95 done=95 end=1 seq=42 restarted=1
+ckpt t_s=163.32 run=48 member=0 rc=0 log=110 done=110 end=1 seq=38 restarted=1
+ckpt t_s=163.32 run=48 member=1 rc=0 log=941 done=941 end=1 seq=48 restarted=1
+ckpt t_s=163.32 run=48 member=2 rc=0 log=126 done=126 end=1 seq=48 restarted=1
+ckpt t_s=163.32 run=48 member=3 rc=0 log=959 done=959 end=1 seq=48 restarted=1
+ckpt t_s=163.32 run=48 member=4 rc=0 log=94 done=94 end=1 seq=43 restarted=1
+ckpt t_s=166.66 run=49 member=0 rc=0 log=118 done=118 end=1 seq=39 restarted=1
+ckpt t_s=166.66 run=49 member=1 rc=0 log=1027 done=1027 end=1 seq=49 restarted=1
+ckpt t_s=166.66 run=49 member=2 rc=0 log=139 done=139 end=1 seq=49 restarted=1
+ckpt t_s=166.66 run=49 member=3 rc=0 log=966 done=966 end=1 seq=49 restarted=1
+ckpt t_s=166.66 run=49 member=4 rc=0 log=100 done=100 end=1 seq=44 restarted=1
+ckpt t_s=169.97 run=50 member=0 rc=0 log=119 done=119 end=1 seq=40 restarted=1
+ckpt t_s=169.97 run=50 member=1 rc=0 log=1121 done=1121 end=1 seq=50 restarted=1
+ckpt t_s=169.97 run=50 member=2 rc=0 log=155 done=155 end=1 seq=50 restarted=1
+ckpt t_s=169.97 run=50 member=3 rc=0 log=1040 done=1040 end=1 seq=50 restarted=1
+ckpt t_s=169.97 run=50 member=4 rc=0 log=100 done=100 end=1 seq=45 restarted=1
+ckpt t_s=173.31 run=51 member=0 rc=0 log=120 done=119 end=0 seq=41 restarted=1 blk_index=1 blk_mark=119 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=173.31 run=51 member=1 rc=0 log=1174 done=1174 end=1 seq=51 restarted=1
+ckpt t_s=173.31 run=51 member=2 rc=0 log=143 done=143 end=1 seq=51 restarted=1
+ckpt t_s=173.31 run=51 member=3 rc=0 log=1070 done=1070 end=1 seq=51 restarted=1
+ckpt t_s=173.31 run=51 member=4 rc=0 log=109 done=109 end=1 seq=46 restarted=1
+ckpt t_s=176.65 run=52 member=0 rc=0 log=237 done=237 end=1 seq=41 restarted=0
+ckpt t_s=176.65 run=52 member=1 rc=0 log=1023 done=1023 end=1 seq=52 restarted=1
+ckpt t_s=176.65 run=52 member=2 rc=0 log=127 done=127 end=1 seq=52 restarted=1
+ckpt t_s=176.65 run=52 member=3 rc=0 log=957 done=957 end=1 seq=52 restarted=1
+ckpt t_s=176.65 run=52 member=4 rc=0 log=104 done=104 end=1 seq=47 restarted=1
+ckpt t_s=179.97 run=53 member=0 rc=0 log=115 done=115 end=1 seq=42 restarted=1
+ckpt t_s=179.97 run=53 member=1 rc=0 log=955 done=955 end=1 seq=53 restarted=1
+ckpt t_s=179.97 run=53 member=2 rc=0 log=120 done=120 end=1 seq=53 restarted=1
+ckpt t_s=179.97 run=53 member=3 rc=0 log=995 done=995 end=1 seq=53 restarted=1
+ckpt t_s=179.97 run=53 member=4 rc=0 log=104 done=104 end=1 seq=48 restarted=1
+interval t_s=180 write_ops_s=30.2 write_p50_us=17564 write_p99_us=220201 read_ops_s=800.0 read_p50_us=291 read_p99_us=18612 min_reader_ops_s=50.0 rss_mb=108.2 fds=178 wal_mb=12.8 db_mb=250.8 ckpt_runs=54 ckpt_complete=43 fsyncs=17572
+ckpt t_s=183.31 run=54 member=0 rc=0 log=113 done=113 end=1 seq=43 restarted=1
+ckpt t_s=183.31 run=54 member=1 rc=0 log=923 done=923 end=1 seq=54 restarted=1
+ckpt t_s=183.31 run=54 member=2 rc=0 log=119 done=119 end=1 seq=54 restarted=1
+ckpt t_s=183.31 run=54 member=3 rc=0 log=892 done=892 end=1 seq=54 restarted=1
+ckpt t_s=183.31 run=54 member=4 rc=0 log=112 done=112 end=1 seq=49 restarted=1
+ckpt t_s=186.64 run=55 member=0 rc=0 log=121 done=121 end=1 seq=44 restarted=1
+ckpt t_s=186.64 run=55 member=1 rc=0 log=930 done=930 end=1 seq=55 restarted=1
+ckpt t_s=186.64 run=55 member=2 rc=0 log=126 done=126 end=1 seq=55 restarted=1
+ckpt t_s=186.64 run=55 member=3 rc=0 log=898 done=898 end=1 seq=55 restarted=1
+ckpt t_s=186.64 run=55 member=4 rc=0 log=98 done=98 end=1 seq=50 restarted=1
+ckpt t_s=189.97 run=56 member=0 rc=0 log=116 done=116 end=1 seq=45 restarted=1
+ckpt t_s=189.97 run=56 member=1 rc=0 log=827 done=827 end=1 seq=56 restarted=1
+ckpt t_s=189.97 run=56 member=2 rc=0 log=103 done=103 end=1 seq=56 restarted=1
+ckpt t_s=189.97 run=56 member=3 rc=0 log=920 done=920 end=1 seq=56 restarted=1
+ckpt t_s=189.97 run=56 member=4 rc=0 log=80 done=80 end=1 seq=51 restarted=1
+ckpt t_s=193.31 run=57 member=0 rc=0 log=124 done=123 end=0 seq=46 restarted=1 blk_index=2 blk_mark=123 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=193.31 run=57 member=1 rc=0 log=1170 done=1170 end=1 seq=57 restarted=1
+ckpt t_s=193.31 run=57 member=2 rc=0 log=150 done=150 end=1 seq=57 restarted=1
+ckpt t_s=193.31 run=57 member=3 rc=0 log=1064 done=1064 end=1 seq=57 restarted=1
+ckpt t_s=193.31 run=57 member=4 rc=0 log=100 done=100 end=1 seq=52 restarted=1
+ckpt t_s=196.64 run=58 member=0 rc=0 log=242 done=242 end=1 seq=46 restarted=0
+ckpt t_s=196.64 run=58 member=1 rc=0 log=1102 done=1102 end=1 seq=58 restarted=1
+ckpt t_s=196.64 run=58 member=2 rc=0 log=153 done=153 end=1 seq=58 restarted=1
+ckpt t_s=196.64 run=58 member=3 rc=0 log=1095 done=1095 end=1 seq=58 restarted=1
+ckpt t_s=196.64 run=58 member=4 rc=0 log=93 done=93 end=1 seq=53 restarted=1
+ckpt t_s=200.06 run=59 member=0 rc=0 log=122 done=121 end=0 seq=47 restarted=1 blk_index=2 blk_mark=121 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=200.06 run=59 member=1 rc=0 log=1107 done=1107 end=1 seq=59 restarted=1
+ckpt t_s=200.06 run=59 member=2 rc=0 log=138 done=138 end=1 seq=59 restarted=1
+ckpt t_s=200.06 run=59 member=3 rc=0 log=1012 done=1012 end=1 seq=59 restarted=1
+ckpt t_s=200.06 run=59 member=4 rc=0 log=101 done=101 end=1 seq=54 restarted=1
+ckpt t_s=204.39 run=60 member=0 rc=0 log=236 done=235 end=0 seq=47 restarted=0 blk_index=1 blk_mark=235 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=204.39 run=60 member=1 rc=0 log=837 done=837 end=1 seq=60 restarted=1
+ckpt t_s=204.39 run=60 member=2 rc=0 log=103 done=103 end=1 seq=60 restarted=1
+ckpt t_s=204.39 run=60 member=3 rc=0 log=928 done=928 end=1 seq=60 restarted=1
+ckpt t_s=204.39 run=60 member=4 rc=0 log=90 done=90 end=1 seq=55 restarted=1
+ckpt t_s=206.75 run=61 member=0 rc=0 log=346 done=346 end=1 seq=47 restarted=0
+ckpt t_s=206.75 run=61 member=1 rc=0 log=945 done=945 end=1 seq=61 restarted=1
+ckpt t_s=206.75 run=61 member=2 rc=0 log=116 done=116 end=1 seq=61 restarted=1
+ckpt t_s=206.75 run=61 member=3 rc=0 log=971 done=971 end=1 seq=61 restarted=1
+ckpt t_s=206.75 run=61 member=4 rc=0 log=99 done=99 end=1 seq=56 restarted=1
+ckpt t_s=209.99 run=62 member=0 rc=0 log=122 done=122 end=1 seq=48 restarted=1
+ckpt t_s=209.99 run=62 member=1 rc=0 log=1123 done=1123 end=1 seq=62 restarted=1
+ckpt t_s=209.99 run=62 member=2 rc=0 log=141 done=141 end=1 seq=62 restarted=1
+ckpt t_s=209.99 run=62 member=3 rc=0 log=1045 done=1045 end=1 seq=62 restarted=1
+ckpt t_s=209.99 run=62 member=4 rc=0 log=104 done=104 end=1 seq=57 restarted=1
+interval t_s=210 write_ops_s=30.0 write_p50_us=20185 write_p99_us=1761608 read_ops_s=800.0 read_p50_us=291 read_p99_us=21758 min_reader_ops_s=50.0 rss_mb=115.6 fds=178 wal_mb=12.8 db_mb=274.6 ckpt_runs=63 ckpt_complete=49 fsyncs=20487
+ckpt t_s=213.31 run=63 member=0 rc=0 log=117 done=116 end=0 seq=49 restarted=1 blk_index=1 blk_mark=116 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=213.31 run=63 member=1 rc=0 log=906 done=906 end=1 seq=63 restarted=1
+ckpt t_s=213.31 run=63 member=2 rc=0 log=117 done=117 end=1 seq=63 restarted=1
+ckpt t_s=213.31 run=63 member=3 rc=0 log=938 done=938 end=1 seq=63 restarted=1
+ckpt t_s=213.31 run=63 member=4 rc=0 log=102 done=102 end=1 seq=58 restarted=1
+ckpt t_s=216.66 run=64 member=0 rc=0 log=240 done=240 end=1 seq=49 restarted=0
+ckpt t_s=216.66 run=64 member=1 rc=0 log=1024 done=1024 end=1 seq=64 restarted=1
+ckpt t_s=216.66 run=64 member=2 rc=0 log=143 done=143 end=1 seq=64 restarted=1
+ckpt t_s=216.66 run=64 member=3 rc=0 log=1035 done=1035 end=1 seq=64 restarted=1
+ckpt t_s=216.66 run=64 member=4 rc=0 log=99 done=99 end=1 seq=59 restarted=1
+ckpt t_s=219.99 run=65 member=0 rc=0 log=132 done=132 end=1 seq=50 restarted=1
+ckpt t_s=219.99 run=65 member=1 rc=0 log=1130 done=1130 end=1 seq=65 restarted=1
+ckpt t_s=219.99 run=65 member=2 rc=0 log=139 done=139 end=1 seq=65 restarted=1
+ckpt t_s=219.99 run=65 member=3 rc=0 log=1090 done=1090 end=1 seq=65 restarted=1
+ckpt t_s=219.99 run=65 member=4 rc=0 log=99 done=99 end=1 seq=60 restarted=1
+ckpt t_s=223.32 run=66 member=0 rc=0 log=120 done=120 end=1 seq=51 restarted=1
+ckpt t_s=223.32 run=66 member=1 rc=0 log=1104 done=1104 end=1 seq=66 restarted=1
+ckpt t_s=223.32 run=66 member=2 rc=0 log=132 done=132 end=1 seq=66 restarted=1
+ckpt t_s=223.32 run=66 member=3 rc=0 log=952 done=952 end=1 seq=66 restarted=1
+ckpt t_s=223.32 run=66 member=4 rc=0 log=101 done=101 end=1 seq=61 restarted=1
+ckpt t_s=226.64 run=67 member=0 rc=0 log=119 done=119 end=1 seq=52 restarted=1
+ckpt t_s=226.64 run=67 member=1 rc=0 log=1142 done=1142 end=1 seq=67 restarted=1
+ckpt t_s=226.64 run=67 member=2 rc=0 log=140 done=140 end=1 seq=67 restarted=1
+ckpt t_s=226.64 run=67 member=3 rc=0 log=1038 done=1038 end=1 seq=67 restarted=1
+ckpt t_s=226.64 run=67 member=4 rc=0 log=96 done=96 end=1 seq=62 restarted=1
+ckpt t_s=229.99 run=68 member=0 rc=0 log=117 done=117 end=1 seq=53 restarted=1
+ckpt t_s=229.99 run=68 member=1 rc=0 log=979 done=979 end=1 seq=68 restarted=1
+ckpt t_s=229.99 run=68 member=2 rc=0 log=123 done=123 end=1 seq=68 restarted=1
+ckpt t_s=229.99 run=68 member=3 rc=0 log=934 done=934 end=1 seq=68 restarted=1
+ckpt t_s=229.99 run=68 member=4 rc=0 log=90 done=90 end=1 seq=63 restarted=1
+ckpt t_s=233.31 run=69 member=0 rc=0 log=120 done=120 end=1 seq=54 restarted=1
+ckpt t_s=233.31 run=69 member=1 rc=0 log=1043 done=1043 end=1 seq=69 restarted=1
+ckpt t_s=233.31 run=69 member=2 rc=0 log=153 done=153 end=1 seq=69 restarted=1
+ckpt t_s=233.31 run=69 member=3 rc=0 log=1065 done=1065 end=1 seq=69 restarted=1
+ckpt t_s=233.31 run=69 member=4 rc=0 log=92 done=92 end=1 seq=64 restarted=1
+ckpt t_s=236.64 run=70 member=0 rc=0 log=119 done=119 end=1 seq=55 restarted=1
+ckpt t_s=236.64 run=70 member=1 rc=0 log=1163 done=1163 end=1 seq=70 restarted=1
+ckpt t_s=236.64 run=70 member=2 rc=0 log=144 done=144 end=1 seq=70 restarted=1
+ckpt t_s=236.64 run=70 member=3 rc=0 log=1087 done=1087 end=1 seq=70 restarted=1
+ckpt t_s=236.64 run=70 member=4 rc=0 log=111 done=111 end=1 seq=65 restarted=1
+ckpt t_s=239.99 run=71 member=0 rc=0 log=117 done=117 end=1 seq=56 restarted=1
+ckpt t_s=239.99 run=71 member=1 rc=0 log=1032 done=1032 end=1 seq=71 restarted=1
+ckpt t_s=239.99 run=71 member=2 rc=0 log=138 done=138 end=1 seq=71 restarted=1
+ckpt t_s=239.99 run=71 member=3 rc=0 log=1045 done=1045 end=1 seq=71 restarted=1
+ckpt t_s=239.99 run=71 member=4 rc=0 log=95 done=95 end=1 seq=66 restarted=1
+interval t_s=241 write_ops_s=30.0 write_p50_us=17039 write_p99_us=272630 read_ops_s=799.9 read_p50_us=283 read_p99_us=20709 min_reader_ops_s=50.0 rss_mb=123.1 fds=178 wal_mb=12.8 db_mb=299.8 ckpt_runs=72 ckpt_complete=57 fsyncs=23452
+ckpt t_s=243.33 run=72 member=0 rc=0 log=104 done=104 end=1 seq=57 restarted=1
+ckpt t_s=243.33 run=72 member=1 rc=0 log=810 done=810 end=1 seq=72 restarted=1
+ckpt t_s=243.33 run=72 member=2 rc=0 log=103 done=103 end=1 seq=72 restarted=1
+ckpt t_s=243.33 run=72 member=3 rc=0 log=860 done=860 end=1 seq=72 restarted=1
+ckpt t_s=243.33 run=72 member=4 rc=0 log=100 done=100 end=1 seq=67 restarted=1
+ckpt t_s=246.64 run=73 member=0 rc=0 log=107 done=107 end=1 seq=58 restarted=1
+ckpt t_s=246.64 run=73 member=1 rc=0 log=745 done=745 end=1 seq=73 restarted=1
+ckpt t_s=246.64 run=73 member=2 rc=0 log=93 done=93 end=1 seq=73 restarted=1
+ckpt t_s=246.64 run=73 member=3 rc=0 log=848 done=848 end=1 seq=73 restarted=1
+ckpt t_s=246.64 run=73 member=4 rc=0 log=99 done=99 end=1 seq=68 restarted=1
+ckpt t_s=249.97 run=74 member=0 rc=0 log=119 done=119 end=1 seq=59 restarted=1
+ckpt t_s=249.97 run=74 member=1 rc=0 log=1027 done=1027 end=1 seq=74 restarted=1
+ckpt t_s=249.97 run=74 member=2 rc=0 log=143 done=143 end=1 seq=74 restarted=1
+ckpt t_s=249.97 run=74 member=3 rc=0 log=955 done=955 end=1 seq=74 restarted=1
+ckpt t_s=249.97 run=74 member=4 rc=0 log=106 done=106 end=1 seq=69 restarted=1
+ckpt t_s=253.32 run=75 member=0 rc=0 log=111 done=111 end=1 seq=60 restarted=1
+ckpt t_s=253.32 run=75 member=1 rc=0 log=980 done=980 end=1 seq=75 restarted=1
+ckpt t_s=253.32 run=75 member=2 rc=0 log=128 done=128 end=1 seq=75 restarted=1
+ckpt t_s=253.32 run=75 member=3 rc=0 log=955 done=955 end=1 seq=75 restarted=1
+ckpt t_s=253.32 run=75 member=4 rc=0 log=105 done=105 end=1 seq=70 restarted=1
+ckpt t_s=256.64 run=76 member=0 rc=0 log=113 done=113 end=1 seq=61 restarted=1
+ckpt t_s=256.64 run=76 member=1 rc=0 log=1081 done=1081 end=1 seq=76 restarted=1
+ckpt t_s=256.64 run=76 member=2 rc=0 log=131 done=131 end=1 seq=76 restarted=1
+ckpt t_s=256.64 run=76 member=3 rc=0 log=1001 done=1001 end=1 seq=76 restarted=1
+ckpt t_s=256.64 run=76 member=4 rc=0 log=103 done=103 end=1 seq=71 restarted=1
+ckpt t_s=259.99 run=77 member=0 rc=0 log=119 done=119 end=1 seq=62 restarted=1
+ckpt t_s=259.99 run=77 member=1 rc=0 log=1025 done=1025 end=1 seq=77 restarted=1
+ckpt t_s=259.99 run=77 member=2 rc=0 log=127 done=127 end=1 seq=77 restarted=1
+ckpt t_s=259.99 run=77 member=3 rc=0 log=921 done=921 end=1 seq=77 restarted=1
+ckpt t_s=259.99 run=77 member=4 rc=0 log=104 done=104 end=1 seq=72 restarted=1
+ckpt t_s=263.31 run=78 member=0 rc=0 log=118 done=117 end=0 seq=63 restarted=1 blk_index=2 blk_mark=117 blk_normal=1 blk_window=0 blk_writer=0
+ckpt t_s=263.31 run=78 member=1 rc=0 log=951 done=951 end=1 seq=78 restarted=1
+ckpt t_s=263.31 run=78 member=2 rc=0 log=116 done=116 end=1 seq=78 restarted=1
+ckpt t_s=263.31 run=78 member=3 rc=0 log=920 done=920 end=1 seq=78 restarted=1
+ckpt t_s=263.31 run=78 member=4 rc=0 log=90 done=90 end=1 seq=73 restarted=1
+ckpt t_s=268.29 run=79 member=0 rc=0 log=239 done=239 end=1 seq=63 restarted=0
+ckpt t_s=268.29 run=79 member=1 rc=0 log=1136 done=1136 end=1 seq=79 restarted=1
+ckpt t_s=268.29 run=79 member=2 rc=0 log=144 done=144 end=1 seq=79 restarted=1
+ckpt t_s=268.29 run=79 member=3 rc=0 log=1033 done=1033 end=1 seq=79 restarted=1
+ckpt t_s=268.29 run=79 member=4 rc=0 log=99 done=99 end=1 seq=74 restarted=1
+ckpt t_s=270.38 run=80 member=0 rc=0 log=110 done=110 end=1 seq=64 restarted=1
+ckpt t_s=270.38 run=80 member=1 rc=0 log=927 done=927 end=1 seq=80 restarted=1
+ckpt t_s=270.38 run=80 member=2 rc=0 log=123 done=123 end=1 seq=80 restarted=1
+ckpt t_s=270.38 run=80 member=3 rc=0 log=896 done=896 end=1 seq=80 restarted=1
+ckpt t_s=270.38 run=80 member=4 rc=0 log=91 done=91 end=1 seq=75 restarted=1
+interval t_s=271 write_ops_s=29.7 write_p50_us=20185 write_p99_us=2063598 read_ops_s=800.1 read_p50_us=283 read_p99_us=22282 min_reader_ops_s=50.0 rss_mb=114.0 fds=178 wal_mb=12.8 db_mb=322.9 ckpt_runs=81 ckpt_complete=65 fsyncs=26304
+ckpt t_s=273.31 run=81 member=0 rc=0 log=103 done=103 end=1 seq=65 restarted=1
+ckpt t_s=273.31 run=81 member=1 rc=0 log=782 done=782 end=1 seq=81 restarted=1
+ckpt t_s=273.31 run=81 member=2 rc=0 log=90 done=90 end=1 seq=81 restarted=1
+ckpt t_s=273.31 run=81 member=3 rc=0 log=857 done=857 end=1 seq=81 restarted=1
+ckpt t_s=273.31 run=81 member=4 rc=0 log=98 done=98 end=1 seq=76 restarted=1
+ckpt t_s=276.66 run=82 member=0 rc=0 log=121 done=121 end=1 seq=66 restarted=1
+ckpt t_s=276.66 run=82 member=1 rc=0 log=1166 done=1166 end=1 seq=82 restarted=1
+ckpt t_s=276.66 run=82 member=2 rc=0 log=141 done=141 end=1 seq=82 restarted=1
+ckpt t_s=276.66 run=82 member=3 rc=0 log=1108 done=1108 end=1 seq=82 restarted=1
+ckpt t_s=276.66 run=82 member=4 rc=0 log=105 done=105 end=1 seq=77 restarted=1
+ckpt t_s=280.08 run=83 member=0 rc=0 log=126 done=126 end=1 seq=67 restarted=1
+ckpt t_s=280.08 run=83 member=1 rc=0 log=1112 done=1112 end=1 seq=83 restarted=1
+ckpt t_s=280.08 run=83 member=2 rc=0 log=138 done=138 end=1 seq=83 restarted=1
+ckpt t_s=280.08 run=83 member=3 rc=0 log=1093 done=1093 end=1 seq=83 restarted=1
+ckpt t_s=280.08 run=83 member=4 rc=0 log=98 done=98 end=1 seq=78 restarted=1
+ckpt t_s=283.32 run=84 member=0 rc=0 log=108 done=108 end=1 seq=68 restarted=1
+ckpt t_s=283.32 run=84 member=1 rc=0 log=701 done=701 end=1 seq=84 restarted=1
+ckpt t_s=283.32 run=84 member=2 rc=0 log=93 done=93 end=1 seq=84 restarted=1
+ckpt t_s=283.32 run=84 member=3 rc=0 log=890 done=890 end=1 seq=84 restarted=1
+ckpt t_s=283.32 run=84 member=4 rc=0 log=88 done=88 end=1 seq=79 restarted=1
+ckpt t_s=286.64 run=85 member=0 rc=0 log=118 done=118 end=1 seq=69 restarted=1
+ckpt t_s=286.64 run=85 member=1 rc=0 log=1063 done=1063 end=1 seq=85 restarted=1
+ckpt t_s=286.64 run=85 member=2 rc=0 log=148 done=148 end=1 seq=85 restarted=1
+ckpt t_s=286.64 run=85 member=3 rc=0 log=1045 done=1045 end=1 seq=85 restarted=1
+ckpt t_s=286.64 run=85 member=4 rc=0 log=94 done=94 end=1 seq=80 restarted=1
+ckpt t_s=289.99 run=86 member=0 rc=0 log=114 done=114 end=1 seq=70 restarted=1
+ckpt t_s=289.99 run=86 member=1 rc=0 log=1012 done=1012 end=1 seq=86 restarted=1
+ckpt t_s=289.99 run=86 member=2 rc=0 log=123 done=123 end=1 seq=86 restarted=1
+ckpt t_s=289.99 run=86 member=3 rc=0 log=967 done=967 end=1 seq=86 restarted=1
+ckpt t_s=289.99 run=86 member=4 rc=0 log=190 done=190 end=1 seq=80 restarted=0
+ckpt t_s=293.31 run=87 member=0 rc=0 log=117 done=117 end=1 seq=71 restarted=1
+ckpt t_s=293.31 run=87 member=1 rc=0 log=694 done=694 end=1 seq=87 restarted=1
+ckpt t_s=293.31 run=87 member=2 rc=0 log=87 done=87 end=1 seq=87 restarted=1
+ckpt t_s=293.31 run=87 member=3 rc=0 log=920 done=920 end=1 seq=87 restarted=1
+ckpt t_s=293.31 run=87 member=4 rc=0 log=83 done=83 end=1 seq=81 restarted=1
+ckpt t_s=296.64 run=88 member=0 rc=0 log=112 done=112 end=1 seq=72 restarted=1
+ckpt t_s=296.64 run=88 member=1 rc=0 log=860 done=860 end=1 seq=88 restarted=1
+ckpt t_s=296.64 run=88 member=2 rc=0 log=114 done=114 end=1 seq=88 restarted=1
+ckpt t_s=296.64 run=88 member=3 rc=0 log=945 done=945 end=1 seq=88 restarted=1
+ckpt t_s=296.64 run=88 member=4 rc=0 log=102 done=102 end=1 seq=82 restarted=1
+ckpt t_s=299.97 run=89 member=0 rc=0 log=117 done=117 end=1 seq=73 restarted=1
+ckpt t_s=299.97 run=89 member=1 rc=0 log=939 done=939 end=1 seq=89 restarted=1
+ckpt t_s=299.97 run=89 member=2 rc=0 log=129 done=129 end=1 seq=89 restarted=1
+ckpt t_s=299.97 run=89 member=3 rc=0 log=882 done=882 end=1 seq=89 restarted=1
+ckpt t_s=299.97 run=89 member=4 rc=0 log=104 done=104 end=1 seq=83 restarted=1
+op mode=plain scenario=mixed side=write kind=ingest n=3568 p50_us=22807 p95_us=931135 p99_us=2030043 max_us=2582232 mean_us=126513
+op mode=plain scenario=mixed side=write kind=update n=2726 p50_us=7799 p95_us=847249 p99_us=1862271 max_us=2478392 mean_us=104499
+op mode=plain scenario=mixed side=write kind=link n=1799 p50_us=9044 p95_us=1191182 p99_us=2030043 max_us=2557619 mean_us=128138
+op mode=plain scenario=mixed side=write kind=kvput n=908 p50_us=4096 p95_us=1015022 p99_us=1895825 max_us=2184803 mean_us=109602
+op mode=plain scenario=mixed side=read kind=doc_read n=120232 p50_us=315 p95_us=827 p99_us=4030 max_us=311851 mean_us=769
+op mode=plain scenario=mixed side=read kind=vsearch n=24073 p50_us=9306 p95_us=23331 p99_us=31719 max_us=304786 mean_us=11239
+op mode=plain scenario=mixed side=read kind=traverse n=95695 p50_us=236 p95_us=582 p99_us=3375 max_us=284911 mean_us=573
+summary mode=plain scenario=mixed target_write_ops_s=30.0 write_ops_s=29.99 write_p50_us=17564 write_p95_us=1015022 write_p99_us=1929380 write_max_us=2582232 max_lag_ms=2582.2 write_retries=0 target_read_ops_s=800.0 read_ops_s=799.8 read_p50_us=299 read_p95_us=9568 read_p99_us=20709 read_max_us=311851 read_retries=0 read_mb_s=460.7 snapshot_reads=0 snapshot_waits=0 admission_waits=0 reader_window_wait_ms=0.0 ckpt_retries=0
+resources mode=plain scenario=mixed wall_s=300.1 cpu_s=337.66 writer_cpu_s=29.04 reader_cpu_s=307.77 ckpt_s=9.19 final_ckpt_ms=20 max_rss_mb=134.9 peak_rss_mb=135.2 peak_fds=178 payload_mb=235.40 wchar_mb=1215.9 write_bytes_mb=3250.2 write_amp=5.17 disk_write_amp=13.81 fsyncs=29116 fsyncs_per_write_op=3.23 peak_wal_mb=12.8 db_growth_mb=240.2
+health mode=plain scenario=mixed readers=16 ckpt_runs=90 ckpt_complete=74 reader_ops_min=15000 reader_ops_max=15000 reader_ops_offered=15000 reader_worst_us=311851 writer_ops=9001 writer_ops_offered=9000
+restarts mode=plain member=0 attempts=74 refused=0 refused_window_start=0 refused_normal=0 refused_writer=0 refused_unknown=0 attempts_in_window=0 refused_in_window=0 refused_current_window=0 refused_current_only=0
+retries mode=plain member=0 attempts=0 completed=0 failed=0 short_window_start=0 short_normal=0 deferred=0 mean_us=0 max_us=0 total_ms=0.0 restart_attempts_after=0 restarted_after=0
+restarts mode=plain member=1 attempts=89 refused=0 refused_window_start=0 refused_normal=0 refused_writer=0 refused_unknown=0 attempts_in_window=0 refused_in_window=0 refused_current_window=0 refused_current_only=0
+retries mode=plain member=1 attempts=0 completed=0 failed=0 short_window_start=0 short_normal=0 deferred=0 mean_us=0 max_us=0 total_ms=0.0 restart_attempts_after=0 restarted_after=0
+restarts mode=plain member=2 attempts=89 refused=0 refused_window_start=0 refused_normal=0 refused_writer=0 refused_unknown=0 attempts_in_window=0 refused_in_window=0 refused_current_window=0 refused_current_only=0
+retries mode=plain member=2 attempts=0 completed=0 failed=0 short_window_start=0 short_normal=0 deferred=0 mean_us=0 max_us=0 total_ms=0.0 restart_attempts_after=0 restarted_after=0
+restarts mode=plain member=3 attempts=90 refused=0 refused_window_start=0 refused_normal=0 refused_writer=0 refused_unknown=0 attempts_in_window=0 refused_in_window=0 refused_current_window=0 refused_current_only=0
+retries mode=plain member=3 attempts=0 completed=0 failed=0 short_window_start=0 short_normal=0 deferred=0 mean_us=0 max_us=0 total_ms=0.0 restart_attempts_after=0 restarted_after=0
+restarts mode=plain member=4 attempts=89 refused=6 refused_window_start=0 refused_normal=6 refused_writer=0 refused_unknown=0 attempts_in_window=0 refused_in_window=0 refused_current_window=0 refused_current_only=0
+retries mode=plain member=4 attempts=0 completed=0 failed=0 short_window_start=0 short_normal=0 deferred=0 mean_us=0 max_us=0 total_ms=0.0 restart_attempts_after=0 restarted_after=0
+experiment mode=plain retry=begin retry_min_frames=0 admission=snapshot auto_frames=0 auto_at=begin
+windows mode=plain count=0 mean_us=0 max_us=0 sensitive=0 auto_checkpoints=0

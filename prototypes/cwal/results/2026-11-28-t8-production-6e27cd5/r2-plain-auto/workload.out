@@ -1,0 +1,23 @@
+
+== mixed: writer 30.0 ops/s, readers 16 x 50/s, 300 s
+    interval t_s=30 write_ops_s=30.0 write_p50_us=10879 write_p99_us=257950 read_ops_s=800.1 read_p50_us=373 read_p99_us=97518 min_reader_ops_s=50.0 rss_mb=109.5 fds=178 wal_mb=19.7 db_mb=126.3 ckpt_runs=0 ckpt_complete=0 fsyncs=2812
+    interval t_s=60 write_ops_s=30.0 write_p50_us=10617 write_p99_us=126878 read_ops_s=799.9 read_p50_us=373 read_p99_us=17564 min_reader_ops_s=50.0 rss_mb=112.3 fds=178 wal_mb=19.9 db_mb=150.4 ckpt_runs=0 ckpt_complete=0 fsyncs=5645
+    interval t_s=90 write_ops_s=30.0 write_p50_us=11141 write_p99_us=64487 read_ops_s=800.1 read_p50_us=340 read_p99_us=18088 min_reader_ops_s=50.0 rss_mb=115.5 fds=178 wal_mb=20.3 db_mb=176.9 ckpt_runs=0 ckpt_complete=0 fsyncs=8605
+    interval t_s=120 write_ops_s=30.0 write_p50_us=16122 write_p99_us=356516 read_ops_s=800.0 read_p50_us=324 read_p99_us=18088 min_reader_ops_s=50.0 rss_mb=116.1 fds=178 wal_mb=20.3 db_mb=201.0 ckpt_runs=0 ckpt_complete=0 fsyncs=11463
+    interval t_s=150 write_ops_s=30.0 write_p50_us=9830 write_p99_us=70255 read_ops_s=800.0 read_p50_us=307 read_p99_us=19661 min_reader_ops_s=50.0 rss_mb=113.0 fds=178 wal_mb=20.3 db_mb=225.2 ckpt_runs=0 ckpt_complete=0 fsyncs=14309
+    interval t_s=180 write_ops_s=30.0 write_p50_us=22807 write_p99_us=3456106 read_ops_s=799.9 read_p50_us=299 read_p99_us=18088 min_reader_ops_s=50.0 rss_mb=114.5 fds=178 wal_mb=20.3 db_mb=249.8 ckpt_runs=0 ckpt_complete=0 fsyncs=17199
+    interval t_s=210 write_ops_s=30.0 write_p50_us=10355 write_p99_us=524288 read_ops_s=800.1 read_p50_us=283 read_p99_us=17564 min_reader_ops_s=50.0 rss_mb=112.5 fds=178 wal_mb=20.3 db_mb=274.1 ckpt_runs=0 ckpt_complete=0 fsyncs=20068
+    interval t_s=240 write_ops_s=30.0 write_p50_us=20709 write_p99_us=1795162 read_ops_s=800.0 read_p50_us=274 read_p99_us=16646 min_reader_ops_s=50.0 rss_mb=123.3 fds=178 wal_mb=20.4 db_mb=298.4 ckpt_runs=0 ckpt_complete=0 fsyncs=22976
+    interval t_s=271 write_ops_s=30.0 write_p50_us=10617 write_p99_us=482345 read_ops_s=800.0 read_p50_us=283 read_p99_us=20709 min_reader_ops_s=50.0 rss_mb=113.7 fds=178 wal_mb=20.4 db_mb=322.5 ckpt_runs=0 ckpt_complete=0 fsyncs=25794
+    summary mode=plain scenario=mixed target_write_ops_s=30.0 write_ops_s=29.99 write_p50_us=12190 write_p95_us=830472 write_p99_us=2248147 write_max_us=3620498 max_lag_ms=3620.5 write_retries=0 target_read_ops_s=800.0 read_ops_s=799.7 read_p50_us=307 read_p95_us=9830 read_p99_us=19137 read_max_us=278096 read_retries=0 read_mb_s=460.6 snapshot_reads=0 snapshot_waits=0 admission_waits=0 reader_window_wait_ms=0.0 restart_windows=0 auto_checkpoints=0
+    resources mode=plain scenario=mixed wall_s=300.1 cpu_s=349.36 writer_cpu_s=32.30 reader_cpu_s=316.12 ckpt_s=0.00 final_ckpt_ms=201 max_rss_mb=135.5 peak_rss_mb=136.1 peak_fds=179 payload_mb=235.40 wchar_mb=1202.1 write_bytes_mb=3363.2 write_amp=5.11 disk_write_amp=14.29 fsyncs=28546 fsyncs_per_write_op=3.17 peak_wal_mb=20.4 db_growth_mb=240.2
+    health mode=plain scenario=mixed readers=16 ckpt_runs=0 ckpt_complete=0 reader_ops_min=15000 reader_ops_max=15000 reader_ops_offered=15000 reader_worst_us=278096 writer_ops=9001 writer_ops_offered=9000
+    wcheck ok docs=5568 objects=5572 vectors=5568 nodes=5568 edges=20261 pairs=6431
+   plain done in 313 s
+mode       write/s  w_p50us  w_p95us  w_p99us  w_maxus   read/s  r_p50us  r_p99us r_retr  cpu_s rss_mb   wamp  dwamp  fs/op  wal_mb
+plain         30.0    12190   830472  2248147  3620498    799.7      307    19137      0 349.36  136.1   5.11  14.29   3.17    20.4
+per op (p50/p99 us):
+  plain    w:ingest 24379/2449474  w:update 8323/2248147  w:link 9306/2181038  w:kvput 4391/1862271  r:doc_read 324/3244  r:vsearch 9568/30671  r:traverse 244/2589
+trend (first third -> last third):
+  plain    readers=16 rss_mb 112.4->116.5 write_ops_s 30.00->30.00 write_p99_ms 150->934 read_ops_s 800->800 read_p99_ms 44.4->18.3 min_reader_ops_s 50.0 wal_mb max 20.4 ckpt_complete 0/0 reader_ops 15000..15000 of 15000 writer_ops 9001 of 9000
+integrity: plain wcheck ok docs=5568 objects=5572 vectors=5568 nodes=5568 edges=20261 pairs=6431

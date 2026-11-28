@@ -385,6 +385,129 @@ test "plain mode commits across members without the protocol" {
     try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m1.t"));
 }
 
+/// The checkpoint sequence number in a WAL header: SQLite increments it
+/// each time the writer restarts the WAL from its first frame.
+fn walCheckpointSeq(db_path: []const u8) !u32 {
+    var buf: [300]u8 = undefined;
+    const io = std.testing.io;
+    var header: [16]u8 = undefined;
+    const bytes = try std.Io.Dir.cwd().readFile(io, try std.fmt.bufPrint(&buf, "{s}-wal", .{db_path}), &header);
+    if (bytes.len != header.len) return error.ShortWalHeader;
+    return std.mem.readInt(u32, header[12..16], .big);
+}
+
+fn passiveCheckpoint(conn: *cwal.Conn, schema: [:0]const u8) !struct { log: c_int, done: c_int } {
+    var log: c_int = 0;
+    var done: c_int = 0;
+    if (c.sqlite3_wal_checkpoint_v2(conn.db, schema.ptr, c.SQLITE_CHECKPOINT_PASSIVE, &log, &done) != c.SQLITE_OK) return error.Sqlite;
+    return .{ .log = log, .done = done };
+}
+
+/// Frames in a member's WAL, from its size: valid until the WAL first
+/// restarts (a restart rewrites the file from the start without truncating).
+fn walFramesBySize(db_path: []const u8) !u64 {
+    var buf: [300]u8 = undefined;
+    const st = try std.Io.Dir.cwd().statFile(std.testing.io, try std.fmt.bufPrint(&buf, "{s}-wal", .{db_path}), .{});
+    return if (st.size < 32) 0 else (st.size - 32) / (24 + 4096);
+}
+
+test "before a write, the writer checkpoints each member whose WAL reached the autocheckpoint size" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    const main_path = try paths.add(&tmp.sub_path, "main.db");
+    const s1_path = try paths.add(&tmp.sub_path, "s1.db");
+    try createMember(main_path);
+    try createMember(s1_path);
+    var options = writer;
+    options.autocheckpoint = 20;
+    const w = try cwal.Conn.open(paths.slice(), options);
+    defer w.close();
+
+    // Below the threshold, nothing is checkpointed.
+    try crossCommit(w, 1);
+    try std.testing.expect(try walFramesBySize(main_path) < 20);
+    w.autoCheckpoint();
+    try std.testing.expectEqual(@as(u64, 0), w.stats.auto_checkpoints);
+
+    var k: i64 = 2;
+    while (try walFramesBySize(main_path) < 20 or try walFramesBySize(s1_path) < 20) : (k += 1) {
+        if (k > 100) return error.TestUnexpectedResult;
+        try crossCommit(w, k);
+    }
+    // Not inside a transaction: SQLite refuses a checkpoint there.
+    try w.exec("begin");
+    w.autoCheckpoint();
+    try std.testing.expectEqual(@as(u64, 0), w.stats.auto_checkpoints);
+    try w.exec("rollback");
+
+    const seq_main = try walCheckpointSeq(main_path);
+    const seq_s1 = try walCheckpointSeq(s1_path);
+    w.autoCheckpoint();
+    try std.testing.expectEqual(@as(u64, 2), w.stats.auto_checkpoints);
+    // Both WALs are fully copied: the next one is not checkpointed again,
+    // and the next commit restarts each WAL from its first frame.
+    w.autoCheckpoint();
+    try std.testing.expectEqual(@as(u64, 2), w.stats.auto_checkpoints);
+    try crossCommit(w, k);
+    try std.testing.expectEqual(seq_main + 1, try walCheckpointSeq(main_path));
+    try std.testing.expectEqual(seq_s1 + 1, try walCheckpointSeq(s1_path));
+    // The restarted WALs hold one commit's frames, below the threshold.
+    w.autoCheckpoint();
+    try std.testing.expectEqual(@as(u64, 2), w.stats.auto_checkpoints);
+}
+
+test "without an autocheckpoint size the writer never checkpoints on its own" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    const main_path = try paths.add(&tmp.sub_path, "main.db");
+    try createMember(main_path);
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    const w = try cwal.Conn.open(paths.slice(), writer);
+    defer w.close();
+
+    var k: i64 = 1;
+    while (try walFramesBySize(main_path) < 20) : (k += 1) try crossCommit(w, k);
+    w.autoCheckpoint();
+    try std.testing.expectEqual(@as(u64, 0), w.stats.auto_checkpoints);
+}
+
+test "a publication window asks readers to wait only when a later member's WAL restarts in it" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    const w = try cwal.Conn.open(paths.slice(), writer);
+    defer w.close();
+
+    try crossCommit(w, 1);
+    // Every member fully copied: main's sync opens the next window, and m1
+    // writes its first frame inside it, restarting its WAL there.
+    for ([_][:0]const u8{ "main", "m1" }) |schema| {
+        const done = try passiveCheckpoint(w, schema);
+        try std.testing.expectEqual(done.log, done.done);
+    }
+    try crossCommit(w, 2);
+    try std.testing.expectEqual(@as(u64, 1), w.stats.restart_windows);
+
+    // Only main fully copied: main restarts before the window opens.
+    _ = try passiveCheckpoint(w, "main");
+    try crossCommit(w, 3);
+    try std.testing.expectEqual(@as(u64, 1), w.stats.restart_windows);
+
+    // A commit to m1 alone: m1's own sync opens the window, after its
+    // restart.
+    _ = try passiveCheckpoint(w, "m1");
+    try w.autocommit("insert into m1.t values (4, 'x')");
+    try std.testing.expectEqual(@as(u64, 1), w.stats.restart_windows);
+    try std.testing.expect(try integrityOk(w));
+}
+
 test "test hooks are compiled in only when the build asks for them" {
     try std.testing.expectEqual(@import("cwal_options").test_hooks, cwal.hooks);
     if (!cwal.hooks) {

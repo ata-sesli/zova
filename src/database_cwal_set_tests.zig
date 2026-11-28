@@ -647,6 +647,26 @@ test "checkpoint copies frames on the writer and reports busy on a reader" {
     try std.testing.expect(try expectWhole(&reader, 1));
 }
 
+test "autocommit writes on a CWAL writer keep main's WAL near SQLite's autocheckpoint size" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    // Each commit writes a few frames: without automatic checkpoints the
+    // WAL would pass 4000 frames. A restart reuses the file from its start,
+    // so its size is the largest the WAL grew.
+    for (0..1500) |_| try db.exec("insert into t values (randomblob(3000))");
+    var wal_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const wal_path = try std.fmt.bufPrint(&wal_buffer, "{s}-wal", .{paths.main});
+    const wal = try std.Io.Dir.cwd().statFile(std.testing.io, wal_path, .{});
+    try std.testing.expect(wal.size < 1500 * (24 + 4096));
+}
+
 test "reclaimSpace releases free pages on the writer and is read-only on a reader" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});

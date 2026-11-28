@@ -1,0 +1,833 @@
+diff --git a/prototypes/cwal/src/main.zig b/prototypes/cwal/src/main.zig
+index 5e1edf0..9af1369 100644
+--- a/prototypes/cwal/src/main.zig
++++ b/prototypes/cwal/src/main.zig
+@@ -9,6 +9,16 @@ fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) std.fmt.BufPrin
+ }
+ const cwal = @import("cwal");
+ const Conn = cwal.Conn;
++
++/// Retry checkpoints that read marks stopped short, before a write
++/// transaction (the integrated build's `Conn.retryCheckpoints`; the
++/// prototype has none).
++/// The commit-marker table: the integrated build names it `_zova_cwal_marker`.
++const marker_table = if (@hasDecl(cwal, "marker_table")) cwal.marker_table else "cwal_marker";
++
++fn retryCheckpoints(conn: *Conn) void {
++    if (@hasDecl(Conn, "retryCheckpoints")) conn.retryCheckpoints();
++}
+ const workload = @import("workload.zig");
+ 
+ const max_path = 1024;
+@@ -158,6 +168,7 @@ fn cmdWriter(dir: []const u8, args: Args) void {
+     var r: u64 = 0;
+     while (r < rounds) : (r += 1) {
+         if (delay_us != 0) _ = c.usleep(@intCast(delay_us));
++        retryCheckpoints(conn);
+         switch (r % 6) {
+             0 => {
+                 execFmt(conn, "begin; insert into main.pairs values ({d}, randomblob(300))", .{pair}) catch die("explicit pair", .{});
+@@ -471,6 +482,7 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, rounds: u64, rand: std.Ra
+     var r: u64 = 0;
+     while (r < rounds) : (r += 1) {
+         if (delay_us != 0) _ = c.usleep(@intCast(delay_us));
++        retryCheckpoints(conn);
+         if (r % 10 == 9) {
+             const modes = [_]c_int{ c.SQLITE_CHECKPOINT_PASSIVE, c.SQLITE_CHECKPOINT_RESTART, c.SQLITE_CHECKPOINT_TRUNCATE };
+             _ = c.sqlite3_wal_checkpoint_v2(conn.db, null, if (passive_only) modes[0] else modes[(r / 10) % 3], null, null);
+@@ -1076,7 +1088,7 @@ fn cmdNCheck(dir: []const u8, args: Args) void {
+         for (0..n) |i| {
+             const schema = Conn.schemaName(i);
+             var marker: [2]i64 = undefined;
+-            queryRow(conn, bufPrintZ(&buf, "select txn, mask from {s}.cwal_marker where k = 0", .{schema}) catch unreachable, &marker);
++            queryRow(conn, bufPrintZ(&buf, "select txn, mask from {s}." ++ marker_table ++ " where k = 0", .{schema}) catch unreachable, &marker);
+             var data: [2]i64 = undefined;
+             queryRow(conn, bufPrintZ(&buf, "select coalesce(max(txn), 0), coalesce((select mask from {s}.t where txn > 0 order by txn desc limit 1), 0) from {s}.t", .{ schema, schema }) catch unreachable, &data);
+             if (marker[0] != data[0] or marker[1] != data[1]) die("{s} marker {d}/{d} data {d}/{d}", .{ schema, marker[0], marker[1], data[0], data[1] });
+diff --git a/prototypes/cwal/src/workload.zig b/prototypes/cwal/src/workload.zig
+index 3027a21..ffc0506 100644
+--- a/prototypes/cwal/src/workload.zig
++++ b/prototypes/cwal/src/workload.zig
+@@ -14,6 +14,13 @@ const c = @import("c");
+ const cwal = @import("cwal");
+ const Conn = cwal.Conn;
+ 
++/// Retry checkpoints that read marks stopped short, before a write
++/// transaction (the integrated build's `Conn.retryCheckpoints`; the
++/// prototype has none).
++fn retryCheckpoints(conn: *Conn) void {
++    if (@hasDecl(Conn, "retryCheckpoints")) conn.retryCheckpoints();
++}
++
+ pub const Mode = enum { plain, journal, cwal };
+ pub const Scenario = enum { mixed, objects, vectors, graph };
+ 
+@@ -575,6 +582,7 @@ const Writer = struct {
+         var retries: u64 = 0;
+         while (true) : (retries += 1) {
+             const saved = .{ w.next_doc, w.next_node, w.next_big, w.payload };
++            retryCheckpoints(w.conn);
+             w.conn.exec("begin") catch die("begin", .{});
+             const ok = if (w.op(kind)) |_| true else |_| false;
+             if (ok) {
+@@ -889,11 +897,15 @@ const ReaderJob = struct {
+     bytes: u64 = 0,
+     cpu_ns: u64 = 0,
+     snapshot_reads: u64 = 0,
++    snapshot_waits: u64 = 0,
++    admission_waits: u64 = 0,
+     window_wait_ns: u64 = 0,
+ };
+ 
+ /// The integrated module built with test hooks has `read_trace`.
+ const trace_available = @hasDecl(cwal, "read_trace") and cwal.hooks;
++/// ...and the T8 experiment switches (`cwal.experiment`).
++const experiments = @hasDecl(cwal, "experiment") and cwal.hooks;
+ 
+ fn connMode(m: Mode) cwal.Mode {
+     return if (m == .cwal) .cwal else .plain;
+@@ -963,6 +975,16 @@ fn writerThread(job: *WriterJob) void {
+         job.payload.store(w.payload, .monotonic);
+         _ = job.ops.fetchAdd(1, .monotonic);
+         if (period == 0 and end >= job.shared.end_ns) break;
++        if (comptime experiments) {
++            // CWAL_RETRY=idle: retry short checkpoints halfway through the
++            // writer's idle time before its next op.
++            if (cwal.experiment.retry == .idle) {
++                const next = job.shared.start_ns + (i + 1) * period;
++                const now = cwal.monotonicNs();
++                if (period != 0 and next > now) sleepUntil(now + (next - now) / 2);
++                conn.idleCheckpoints();
++            }
++        }
+     }
+     job.cpu_ns = threadCpuNs();
+     w.deinit();
+@@ -1000,6 +1022,8 @@ fn readerThread(job: *ReaderJob) void {
+     job.bytes = r.bytes;
+     job.cpu_ns = threadCpuNs();
+     job.snapshot_reads = conn.stats.snapshot_reads;
++    job.snapshot_waits = conn.stats.snapshot_waits;
++    if (@hasField(cwal.Stats, "admission_waits")) job.admission_waits = conn.stats.admission_waits;
+     job.window_wait_ns = conn.stats.window_wait_ns;
+     r.deinit();
+     conn.close();
+@@ -1174,6 +1198,7 @@ pub fn run(dir: []const u8, cfg: Config) void {
+     const io1 = procIo();
+     const syncs = cwal.fault.syncs - syncs0;
+     const db1 = dbBytes(dir);
++    const ckpt_retries = if (@hasField(cwal.Stats, "ckpt_retries")) conn.stats.ckpt_retries else 0;
+     conn.close();
+ 
+     var ru: c.struct_rusage = undefined;
+@@ -1184,6 +1209,8 @@ pub fn run(dir: []const u8, cfg: Config) void {
+     var rbytes: u64 = 0;
+     var rcpu: u64 = 0;
+     var snaps: u64 = 0;
++    var swaits: u64 = 0;
++    var awaits: u64 = 0;
+     var wwait: u64 = 0;
+     var rmin: u64 = std.math.maxInt(u64);
+     var rmax: u64 = 0;
+@@ -1198,6 +1225,8 @@ pub fn run(dir: []const u8, cfg: Config) void {
+         rbytes += j.bytes;
+         rcpu += j.cpu_ns;
+         snaps += j.snapshot_reads;
++        swaits += j.snapshot_waits;
++        awaits += j.admission_waits;
+         wwait += j.window_wait_ns;
+     }
+     const tag = .{ @tagName(cfg.mode), @tagName(cfg.scenario) };
+@@ -1214,10 +1243,10 @@ pub fn run(dir: []const u8, cfg: Config) void {
+     const wops = wjob.ops.load(.monotonic);
+     const payload = wjob.payload.load(.monotonic);
+     const cpu_total = @as(f64, @floatFromInt(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec)) + @as(f64, @floatFromInt(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec)) / 1e6;
+-    out("summary mode={s} scenario={s} target_write_ops_s={d:.1} write_ops_s={d:.2} write_p50_us={d:.0} write_p95_us={d:.0} write_p99_us={d:.0} write_max_us={d:.0} max_lag_ms={d:.1} write_retries={d} target_read_ops_s={d:.1} read_ops_s={d:.1} read_p50_us={d:.0} read_p95_us={d:.0} read_p99_us={d:.0} read_max_us={d:.0} read_retries={d} read_mb_s={d:.1} snapshot_reads={d} reader_window_wait_ms={d:.1}\n", tag ++ .{
+-        cfg.rate,                                             @as(f64, @floatFromInt(wops)) / wall, us(w.pct(0.5)),    us(w.pct(0.95)),    us(w.pct(0.99)),    us(w.max),    @as(f64, @floatFromInt(wjob.max_lag_ns)) / 1e6, wjob.retries,
+-        cfg.read_rate * @as(f64, @floatFromInt(cfg.readers)), @as(f64, @floatFromInt(rops)) / wall, us(rall.pct(0.5)), us(rall.pct(0.95)), us(rall.pct(0.99)), us(rall.max), rretries,                                       mb(rbytes) / wall,
+-        snaps,                                                @as(f64, @floatFromInt(wwait)) / 1e6,
++    out("summary mode={s} scenario={s} target_write_ops_s={d:.1} write_ops_s={d:.2} write_p50_us={d:.0} write_p95_us={d:.0} write_p99_us={d:.0} write_max_us={d:.0} max_lag_ms={d:.1} write_retries={d} target_read_ops_s={d:.1} read_ops_s={d:.1} read_p50_us={d:.0} read_p95_us={d:.0} read_p99_us={d:.0} read_max_us={d:.0} read_retries={d} read_mb_s={d:.1} snapshot_reads={d} snapshot_waits={d} admission_waits={d} reader_window_wait_ms={d:.1} ckpt_retries={d}\n", tag ++ .{
++        cfg.rate,                                             @as(f64, @floatFromInt(wops)) / wall, us(w.pct(0.5)),    us(w.pct(0.95)),                      us(w.pct(0.99)),    us(w.max),    @as(f64, @floatFromInt(wjob.max_lag_ns)) / 1e6, wjob.retries,
++        cfg.read_rate * @as(f64, @floatFromInt(cfg.readers)), @as(f64, @floatFromInt(rops)) / wall, us(rall.pct(0.5)), us(rall.pct(0.95)),                   us(rall.pct(0.99)), us(rall.max), rretries,                                       mb(rbytes) / wall,
++        snaps,                                                swaits,                               awaits,            @as(f64, @floatFromInt(wwait)) / 1e6, ckpt_retries,
+     });
+     out("resources mode={s} scenario={s} wall_s={d:.1} cpu_s={d:.2} writer_cpu_s={d:.2} reader_cpu_s={d:.2} ckpt_s={d:.2} final_ckpt_ms={d:.0} max_rss_mb={d:.1} peak_rss_mb={d:.1} peak_fds={d} payload_mb={d:.2} wchar_mb={d:.1} write_bytes_mb={d:.1} write_amp={d:.2} disk_write_amp={d:.2} fsyncs={d} fsyncs_per_write_op={d:.2} peak_wal_mb={d:.1} db_growth_mb={d:.1}\n", tag ++ .{
+         wall,                                                                                                       cpu_total,                                                                                                              @as(f64, @floatFromInt(wjob.cpu_ns)) / 1e9,               @as(f64, @floatFromInt(rcpu)) / 1e9,
+@@ -1236,12 +1265,22 @@ pub fn run(dir: []const u8, cfg: Config) void {
+         const t = cwal.read_trace;
+         for (0..files.len) |m| {
+             const r = t.restartStats(m);
+-            out("restarts mode={s} member={d} attempts={d} refused={d} refused_window_start={d} refused_normal={d} refused_writer={d} refused_unknown={d}\n", .{
+-                @tagName(cfg.mode), m, r.attempts, r.refused, r.refused_window_start, r.refused_normal, r.refused_writer, r.refused_unknown,
++            out("restarts mode={s} member={d} attempts={d} refused={d} refused_window_start={d} refused_normal={d} refused_writer={d} refused_unknown={d} attempts_in_window={d} refused_in_window={d} refused_current_window={d} refused_current_only={d}\n", .{
++                @tagName(cfg.mode),   m,                   r.attempts,               r.refused,              r.refused_window_start, r.refused_normal, r.refused_writer, r.refused_unknown,
++                r.attempts_in_window, r.refused_in_window, r.refused_current_window, r.refused_current_only,
++            });
++            const q = t.retryStats(m);
++            out("retries mode={s} member={d} attempts={d} completed={d} failed={d} short_window_start={d} short_normal={d} deferred={d} mean_us={d:.0} max_us={d:.0} total_ms={d:.1} restart_attempts_after={d} restarted_after={d}\n", .{
++                @tagName(cfg.mode),                                    m,            q.attempts,                              q.completed,              q.failed,          q.short_window_start, q.short_normal, q.deferred,
++                if (q.attempts != 0) us(q.ns_sum / q.attempts) else 0, us(q.ns_max), @as(f64, @floatFromInt(q.ns_sum)) / 1e6, q.restart_attempts_after, q.restarted_after,
+             });
+         }
+-        out("windows mode={s} count={d} mean_us={d:.0} max_us={d:.0}\n", .{
+-            @tagName(cfg.mode), t.window_count, if (t.window_count != 0) us(t.window_ns_sum / t.window_count) else 0, us(t.window_ns_max),
++        if (comptime experiments) {
++            const e = cwal.experiment;
++            out("experiment mode={s} retry={s} retry_min_frames={d} admission={s} auto_frames={d} auto_at={s}\n", .{ @tagName(cfg.mode), @tagName(e.retry), e.retry_min_frames, @tagName(e.admission), e.auto_frames, @tagName(e.auto_at) });
++        }
++        out("windows mode={s} count={d} mean_us={d:.0} max_us={d:.0} sensitive={d} auto_checkpoints={d}\n", .{
++            @tagName(cfg.mode), t.window_count, if (t.window_count != 0) us(t.window_ns_sum / t.window_count) else 0, us(t.window_ns_max), t.sensitive_windows, t.auto_checkpoints,
+         });
+     }
+     std.heap.c_allocator.free(rjobs);
+diff --git a/prototypes/cwal/t8_summary.py b/prototypes/cwal/t8_summary.py
+index 51ecf85..f6bedcb 100755
+--- a/prototypes/cwal/t8_summary.py
++++ b/prototypes/cwal/t8_summary.py
+@@ -2,6 +2,7 @@
+ """Summarize workload.py --raw logs for the WAL-growth comparison (T8, T4).
+ 
+   ./t8_summary.py results/<dir>/mixed-plain-r16.log results/<dir>/mixed-cwal-r16.log
++  ./t8_summary.py --table <label>=<log> ...   # one comparison row per run
+ 
+ Per run: checkpoint runs that reached the WAL end on every member, per-member
+ end and restart counts, WAL size, RSS and open descriptors over the final
+@@ -16,8 +17,8 @@ def kv(line):
+     return dict(re.findall(r"(\w+)=(\S+)", line))
+ 
+ 
+-def summarize(path):
+-    ckpts, intervals, restarts, other = [], [], [], {}
++def parse(path):
++    ckpts, intervals, restarts, retries, other = [], [], [], [], {}
+     for line in open(path):
+         if line.startswith("ckpt "):
+             ckpts.append(kv(line))
+@@ -25,8 +26,15 @@ def summarize(path):
+             intervals.append({k: float(v) for k, v in kv(line).items()})
+         elif line.startswith("restarts "):
+             restarts.append(kv(line))
+-        elif line.startswith(("summary ", "resources ", "health ", "windows ")):
++        elif line.startswith("retries "):
++            retries.append(kv(line))
++        elif line.startswith(("summary ", "resources ", "health ", "windows ", "experiment ")):
+             other[line.split()[0]] = kv(line)
++    return ckpts, intervals, restarts, retries, other
++
++
++def summarize(path):
++    ckpts, intervals, restarts, retries, other = parse(path)
+     mode = other.get("health", {}).get("mode", path)
+     runs = {}
+     for c in ckpts:
+@@ -72,14 +80,83 @@ def summarize(path):
+             print(f"  member {r['member']} WAL restarts: attempts {r['attempts']}, refused {r['refused']} "
+                   f"(window-start reader {r['refused_window_start']}, normal reader {r['refused_normal']}, "
+                   f"writer {r['refused_writer']}, none seen {r['refused_unknown']})")
++            if "attempts_in_window" in r:
++                print(f"    inside the publication window: attempts {r['attempts_in_window']}, refused {r['refused_in_window']}, "
++                      f"with a reader that began in that window {r['refused_current_window']}, only such readers {r['refused_current_only']}")
++    for q in retries:
++        if int(q["attempts"]) or int(q["deferred"]):
++            print(f"  member {q['member']} checkpoint retries {q['attempts']}: reached the WAL end {q['completed']}, failed {q['failed']}, "
++                  f"short (window-start reader {q['short_window_start']}, normal only {q['short_normal']}), deferred {q['deferred']}, "
++                  f"mean {q['mean_us']} us, max {q['max_us']} us, total {q['total_ms']} ms; next restart attempt after a completed retry "
++                  f"{q['restart_attempts_after']}, restarted {q['restarted_after']}")
++    if "experiment" in other:
++        e = other["experiment"]
++        print(f"  experiment: retry={e['retry']} retry_min_frames={e['retry_min_frames']} admission={e['admission']} auto_frames={e['auto_frames']} auto_at={e.get('auto_at', '-')}")
+     if "windows" in other:
+         w = other["windows"]
+-        print(f"  publication windows {w['count']}, mean {w['mean_us']} us, max {w['max_us']} us")
++        print(f"  publication windows {w['count']}, mean {w['mean_us']} us, max {w['max_us']} us"
++              + (f", readers told to wait in {w['sensitive']}, auto checkpoints {w['auto_checkpoints']}" if "sensitive" in w else ""))
+     if "summary" in other:
+         s = other["summary"]
+         print(f"  snapshot reads {s.get('snapshot_reads')} of {float(s['read_ops_s']) * float(other['resources']['wall_s']):.0f} reads, "
+               f"write p50/p99 {s['write_p50_us']}/{s['write_p99_us']} us, read p50/p99 {s['read_p50_us']}/{s['read_p99_us']} us")
++        if "snapshot_waits" in s:
++            print(f"  snapshot opens that waited for the window {s['snapshot_waits']} (reader wait {s['reader_window_wait_ms']} ms in all), "
++                  f"checkpoint retries {s['ckpt_retries']}")
++        if "admission_waits" in s:
++            print(f"  reads that waited for the window instead of opening snapshots {s['admission_waits']}")
++        print(f"  write p50/p95/p99/max {s['write_p50_us']}/{s['write_p95_us']}/{s['write_p99_us']}/{s['write_max_us']} us, "
++              f"read p50/p95/p99/max {s['read_p50_us']}/{s['read_p95_us']}/{s['read_p99_us']}/{s['read_max_us']} us")
++
++
++def ms(us):
++    return f"{float(us) / 1000:.1f}"
++
++
++def row(label, path):
++    ckpts, intervals, restarts, retries, other = parse(path)
++    s, h, res = other["summary"], other["health"], other["resources"]
++    k = max(len(intervals) // 3, 1)
++    last = intervals[-k:]
++    wal = f"{min(x['wal_mb'] for x in last):.1f}-{max(x['wal_mb'] for x in last):.1f}" if intervals else "-"
++    runs = {}
++    for c in ckpts:
++        runs.setdefault(int(c["run"]), []).append(c)
++    rs = {m: sum(c["restarted"] == "1" for c in ckpts if int(c["member"]) == m) for m in (0, 1, 3)}
++    att = sum(int(r["attempts"]) for r in restarts)
++    ref = sum(int(r["refused"]) for r in restarts)
++    riw = sum(int(r.get("refused_in_window", 0)) for r in restarts)
++    rcur = sum(int(r.get("refused_current_window", 0)) for r in restarts)
++    q = {f: sum(float(x[f]) for x in retries) for f in ("attempts", "completed", "total_ms", "restart_attempts_after", "restarted_after")} if retries else {}
++    qmax = max((int(x["max_us"]) for x in retries), default=0)
++    w = other.get("windows", {})
++    cells = [
++        label,
++        f"{h['ckpt_complete']}/{h['ckpt_runs']}" if int(h["ckpt_runs"]) else "-",
++        wal, res["peak_wal_mb"],
++        f"{rs[0]}/{rs[1]}/{rs[3]}" if ckpts else "-",
++        f"{att}/{ref}/{riw}/{rcur}" if restarts else "-",
++        f"{q['attempts']:.0f}/{q['completed']:.0f}/{q['total_ms']:.0f}/{ms(qmax)}/{q['restarted_after']:.0f}" if q and q["attempts"] else "-",
++        "/".join(ms(s[f]) for f in ("write_p50_us", "write_p95_us", "write_p99_us", "write_max_us")),
++        "/".join(ms(s[f]) for f in ("read_p50_us", "read_p95_us", "read_p99_us", "read_max_us")),
++        s.get("snapshot_reads", "-"), s.get("snapshot_waits", "-"), s.get("admission_waits", "-"),
++        f"{float(s.get('reader_window_wait_ms', 0)) / 1000:.1f}",
++        w.get("sensitive", "-"), w.get("auto_checkpoints", "-"), res["fsyncs"], res["ckpt_s"],
++    ]
++    return "| " + " | ".join(str(c) for c in cells) + " |"
++
+ 
++HEADER = ["run", "harness ckpt complete", "WAL MB final third", "peak WAL MB", "restarts before runs m0/m1/m3",
++          "restart attempts/refused/in window/current window", "retries n/complete/total ms/max ms/restarted after",
++          "write p50/p95/p99/max ms", "read p50/p95/p99/max ms", "snapshot reads", "snapshot waits", "admission waits",
++          "reader wait s", "sensitive windows", "auto ckpts", "fsyncs", "harness ckpt s"]
+ 
+-for p in sys.argv[1:]:
+-    summarize(p)
++if sys.argv[1:2] == ["--table"]:
++    print("| " + " | ".join(HEADER) + " |")
++    print("|" + " --- |" * len(HEADER))
++    for arg in sys.argv[2:]:
++        label, path = arg.split("=", 1)
++        print(row(label, path))
++else:
++    for p in sys.argv[1:]:
++        summarize(p)
+diff --git a/src/cwal/cwal.zig b/src/cwal/cwal.zig
+index b39b734..24353f3 100644
+--- a/src/cwal/cwal.zig
++++ b/src/cwal/cwal.zig
+@@ -623,6 +623,44 @@ pub const test_delay = struct {
+     }
+ };
+ 
++/// Test builds only (T8 experiments): alternative checkpoint and reader
++/// admission policies, chosen per process from the environment so one
++/// binary runs every candidate. Without test hooks the defaults apply.
++pub const experiment = struct {
++    /// `CWAL_RETRY`: when `retryCheckpoints` runs a short checkpoint again:
++    /// before the writer's next transaction (`begin`), never (`off`), or
++    /// only when the caller asks in idle time (`idle`, `idleCheckpoints`).
++    pub const Retry = enum { begin, off, idle };
++    /// `CWAL_ADMISSION`: what a reader does when it finds a publication
++    /// window open: open snapshots at the pre-window state (`snapshot`),
++    /// always wait for the window to end (`wait`), or wait only when the
++    /// writer may restart a WAL during this window (`restart`).
++    pub const Admission = enum { snapshot, wait, restart };
++    pub var retry: Retry = .begin;
++    /// `CWAL_RETRY_MIN_FRAMES`: retry only a member whose WAL holds at
++    /// least this many frames; a smaller one stays pending.
++    pub var retry_min_frames: u32 = 0;
++    pub var admission: Admission = .snapshot;
++    /// `CWAL_AUTO_CKPT`: an automatic PASSIVE checkpoint of each member
++    /// whose WAL holds at least this many frames. In plain mode, SQLite's
++    /// own autocheckpoint at this size.
++    pub var auto_frames: u32 = 0;
++    /// `CWAL_AUTO_AT`, CWAL mode: run it before the writer's next
++    /// transaction for each member not fully copied (`begin`), or use
++    /// SQLite's own autocheckpoint, which runs after each commit for each
++    /// member the commit wrote (`commit`).
++    pub const AutoAt = enum { begin, commit };
++    pub var auto_at: AutoAt = .begin;
++
++    fn parse() void {
++        if (sys.getenv("CWAL_RETRY")) |v| retry = std.meta.stringToEnum(Retry, std.mem.span(v)) orelse retry;
++        if (sys.getenv("CWAL_ADMISSION")) |v| admission = std.meta.stringToEnum(Admission, std.mem.span(v)) orelse admission;
++        retry_min_frames = @intCast(envU64("CWAL_RETRY_MIN_FRAMES") orelse 0);
++        auto_frames = @intCast(envU64("CWAL_AUTO_CKPT") orelse 0);
++        if (sys.getenv("CWAL_AUTO_AT")) |v| auto_at = std.meta.stringToEnum(AutoAt, std.mem.span(v)) orelse auto_at;
++    }
++};
++
+ /// Test builds only (T8 measurements): who holds each member's WAL read
+ /// locks, which read mark stopped a checkpoint short, why a WAL restart was
+ /// refused, and how long publication windows last. Process-wide and keyed by
+@@ -646,15 +684,57 @@ pub const read_trace = struct {
+         refused_normal: u64 = 0,
+         refused_writer: u64 = 0,
+         refused_unknown: u64 = 0,
++        /// Attempts and refusals while the writer's publication window was
++        /// open (members written after the one whose sync opened it).
++        attempts_in_window: u64 = 0,
++        refused_in_window: u64 = 0,
++        /// In-window refusals with a reader that began its snapshot open in
++        /// that same window among the holders, and those where such readers
++        /// were the only holders.
++        refused_current_window: u64 = 0,
++        refused_current_only: u64 = 0,
++    };
++    /// Checkpoints `retryCheckpoints` ran again, per member.
++    pub const Retries = struct {
++        attempts: u64 = 0,
++        /// Reached the WAL end (done == log).
++        completed: u64 = 0,
++        /// Returned an error (SQLITE_BUSY: the checkpoint lock was taken).
++        failed: u64 = 0,
++        /// Stopped short again, by a read lock held by a window-start
++        /// reader (among others) or by normal readers only.
++        short_window_start: u64 = 0,
++        short_normal: u64 = 0,
++        ns_sum: u64 = 0,
++        ns_max: u64 = 0,
++        /// Retries left pending because the WAL was below
++        /// `CWAL_RETRY_MIN_FRAMES`.
++        deferred: u64 = 0,
++        /// After a completed retry, the next WAL restart attempt on this
++        /// member, and how many of those restarted the WAL.
++        restart_attempts_after: u64 = 0,
++        restarted_after: u64 = 0,
+     };
+     const nreaders = 5;
+ 
+     var lock: std.atomic.Value(u32) = .init(0);
+     var holders: [max_members][nreaders]Holders = @splat(@splat(@splat(0)));
++    /// Per read lock, the latest window (odd sequence) in which a
++    /// window-start reader took it, and how many such readers hold it now.
++    var ws_seq: [max_members][nreaders]u64 = @splat(@splat(0));
++    var ws_count: [max_members][nreaders]u32 = @splat(@splat(0));
+     var restarts: [max_members]Restarts = @splat(.{});
++    var retries: [max_members]Retries = @splat(.{});
++    /// A completed retry awaits the member's next restart attempt.
++    var after_retry: [max_members]bool = @splat(false);
+     pub var window_count: u64 = 0;
+     pub var window_ns_sum: u64 = 0;
+     pub var window_ns_max: u64 = 0;
++    /// Windows during which readers were told to wait
++    /// (`CWAL_ADMISSION=restart`).
++    pub var sensitive_windows: u64 = 0;
++    /// Checkpoints `CWAL_AUTO_CKPT` ran.
++    pub var auto_checkpoints: u64 = 0;
+     var window_start_ns: u64 = 0;
+ 
+     fn acquire() void {
+@@ -685,6 +765,8 @@ pub const read_trace = struct {
+             if (flags & c.SQLITE_SHM_LOCK != 0 and rc == c.SQLITE_OK) {
+                 conn.trace_ckpt[m] = true;
+                 conn.trace_blocker[m] = null;
++                // A later checkpoint supersedes a completed retry.
++                after_retry[m] = false;
+             } else if (flags & c.SQLITE_SHM_UNLOCK != 0) {
+                 conn.trace_ckpt[m] = false;
+             }
+@@ -698,11 +780,20 @@ pub const read_trace = struct {
+             if (flags & c.SQLITE_SHM_LOCK != 0 and rc == c.SQLITE_OK) {
+                 const kind = kindOf(conn);
+                 holders[m][index][@backingInt(kind)] += 1;
+-                conn.trace_read_lock[m] = .{ .index = index, .kind = kind };
++                conn.trace_read_lock[m] = .{ .index = index, .kind = kind, .seq = conn.opening_seq };
++                if (kind == .window_start) {
++                    if (conn.opening_seq > ws_seq[m][index]) {
++                        ws_seq[m][index] = conn.opening_seq;
++                        ws_count[m][index] = 1;
++                    } else if (conn.opening_seq == ws_seq[m][index]) {
++                        ws_count[m][index] += 1;
++                    }
++                }
+             } else if (flags & c.SQLITE_SHM_UNLOCK != 0) {
+                 if (conn.trace_read_lock[m]) |held| {
+                     if (held.index == index) {
+                         holders[m][index][@backingInt(held.kind)] -|= 1;
++                        if (held.kind == .window_start and held.seq == ws_seq[m][index]) ws_count[m][index] -|= 1;
+                         conn.trace_read_lock[m] = null;
+                     }
+                 }
+@@ -721,6 +812,12 @@ pub const read_trace = struct {
+             // the WAL end restarts the WAL only if no reader holds marks 1..4.
+             const r = &restarts[m];
+             r.attempts += 1;
++            if (conn.window_open) r.attempts_in_window += 1;
++            if (after_retry[m]) {
++                after_retry[m] = false;
++                retries[m].restart_attempts_after += 1;
++                if (rc == c.SQLITE_OK) retries[m].restarted_after += 1;
++            }
+             if (rc != c.SQLITE_BUSY) return;
+             r.refused += 1;
+             var sum: Holders = @splat(0);
+@@ -731,9 +828,51 @@ pub const read_trace = struct {
+             if (sum[@backingInt(Holder.normal)] != 0) r.refused_normal += 1;
+             if (sum[@backingInt(Holder.writer)] != 0) r.refused_writer += 1;
+             if (sum[0] + sum[1] + sum[2] == 0) r.refused_unknown += 1;
++            if (conn.window_open) {
++                r.refused_in_window += 1;
++                const seq = @atomicLoad(u64, &conn.snap.?.seq, .seq_cst);
++                var current: u32 = 0;
++                for (1..nreaders) |i| {
++                    if (ws_seq[m][i] == seq) current += ws_count[m][i];
++                }
++                if (current != 0) r.refused_current_window += 1;
++                if (current != 0 and current == sum[0] + sum[1] + sum[2]) r.refused_current_only += 1;
++            }
+         }
+     }
+ 
++    /// After `retryCheckpoints` ran a checkpoint of `member` again.
++    fn retried(conn: *const Conn, member: usize, rc: c_int, log: c_int, done: c_int, ns: u64) void {
++        if (!hooks) return;
++        acquire();
++        defer release();
++        const r = &retries[member];
++        r.attempts += 1;
++        r.ns_sum += ns;
++        r.ns_max = @max(r.ns_max, ns);
++        if (rc != c.SQLITE_OK) {
++            r.failed += 1;
++        } else if (done >= log) {
++            r.completed += 1;
++            after_retry[member] = true;
++        } else if (conn.trace_blocker[member]) |b| {
++            if (b.holders[@backingInt(Holder.window_start)] != 0) r.short_window_start += 1 else r.short_normal += 1;
++        }
++    }
++
++    fn deferred(member: usize) void {
++        if (!hooks) return;
++        acquire();
++        defer release();
++        retries[member].deferred += 1;
++    }
++
++    pub fn retryStats(member: usize) Retries {
++        acquire();
++        defer release();
++        return retries[member];
++    }
++
+     fn windowOpened() void {
+         if (!hooks) return;
+         window_start_ns = monotonicNs();
+@@ -770,6 +909,7 @@ fn registerHooks() void {
+     test_delay.parsePoints();
+     if (sys.getenv("CWAL_PAUSE_AT")) |v| test_delay.pause_at = std.mem.span(v);
+     if (sys.getenv("CWAL_PAUSE_FILE")) |v| test_delay.pause_file = std.mem.span(v);
++    experiment.parse();
+ }
+ 
+ /// Registers the "cwal" VFS (not as the default). Call once per process
+@@ -969,7 +1109,7 @@ fn ioSync(file: [*c]c.sqlite3_file, flags: c_int) callconv(.c) c_int {
+             conn.log("wal sync member {d} in_commit={} window_open={} cross={}", .{ f.member, conn.in_commit, conn.window_open, conn.cross });
+             if (rc == c.SQLITE_OK and conn.in_commit and conn.cross) fault.probe(if (conn.window_open) "commit-sync-next" else "commit-sync-first");
+             // Fail the commit before this member publishes.
+-            if (rc == c.SQLITE_OK and !conn.startPublication()) return c.SQLITE_IOERR_FSYNC;
++            if (rc == c.SQLITE_OK and !conn.startPublication(f.member)) return c.SQLITE_IOERR_FSYNC;
+         }
+     }
+     return rc;
+@@ -1053,6 +1193,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
+             // it releases the lock: the counter includes a live process
+             // exactly while it holds the lock (see resetCheckpointers).
+             test_delay.point("ckpt-pre-dec");
++            cn.ckpt_short[f.member] = backfillShort(f);
+             cn.ckpt_ex[f.member] = false;
+             _ = @atomicRmw(u64, &cn.snap.?.ckpt, .Sub, 1, .seq_cst);
+             test_delay.point("ckpt-post-dec");
+@@ -1089,6 +1230,37 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
+     return rc;
+ }
+ 
++/// Whether a member's WAL holds frames not yet copied into its database
++/// file (nBackfill below mxFrame). Read while holding the checkpoint lock.
++fn backfillShort(f: *File) bool {
++    const shm: [*]u8 = @ptrCast(f.shm0 orelse return false);
++    const mx_frame = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 16))), .seq_cst);
++    const backfill = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 96))), .seq_cst);
++    return backfill < mx_frame;
++}
++
++/// Test hooks only: a member's WAL frame count (mxFrame in its wal-index).
++fn walFrames(f: ?*File) u32 {
++    const shm: [*]u8 = @ptrCast((f orelse return 0).shm0 orelse return 0);
++    return @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 16))), .seq_cst);
++}
++
++/// Test hooks only: whether a member's WAL is fully checkpointed and not
++/// empty, so the writer's first frame of its next transaction restarts it
++/// (if no reader holds read marks 1..4).
++fn restartPending(f: ?*File) bool {
++    const shm: [*]u8 = @ptrCast((f orelse return false).shm0 orelse return false);
++    const mx_frame = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 16))), .seq_cst);
++    const backfill = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 96))), .seq_cst);
++    return mx_frame != 0 and backfill == mx_frame;
++}
++
++/// Test hooks only (`CWAL_ADMISSION=restart`): the current window may
++/// restart a WAL. Kept in the snap page's reserved bytes.
++fn restartWindowFlag(page: *SnapPage) *u32 {
++    return @ptrCast(@alignCast(&page.reserved[0]));
++}
++
+ fn ioShmBarrier(file: [*c]c.sqlite3_file) callconv(.c) void {
+     const f = asFile(file);
+     // SQLite issues barriers around wal-index header writes, so this marks
+@@ -1459,6 +1631,13 @@ pub const Stats = struct {
+     reset_waits: u64 = 0,
+     /// WAL bytes past mxFrame that a writer dropped at open.
+     discarded_bytes: u64 = 0,
++    /// Checkpoints `retryCheckpoints` ran again because read marks had
++    /// stopped the previous one short of the WAL end.
++    ckpt_retries: u64 = 0,
++    /// Test hooks only (`experiment.admission`): reads that found a
++    /// publication window open and waited for it instead of opening
++    /// snapshots.
++    admission_waits: u64 = 0,
+ };
+ 
+ pub const Conn = struct {
+@@ -1525,6 +1704,9 @@ pub const Conn = struct {
+     /// Per member: this handle holds an exclusive lock on the checkpoint
+     /// byte that the counter includes.
+     ckpt_ex: [max_members]bool = @splat(false),
++    /// Per member: this handle's last checkpoint stopped short of the WAL
++    /// end (`retryCheckpoints`).
++    ckpt_short: [max_members]bool = @splat(false),
+     /// The current read uses snapshots, with these mxFrame values.
+     snapshot_open: bool = false,
+     snapshot_mx: [max_members]u32 = @splat(0),
+@@ -1532,7 +1714,7 @@ pub const Conn = struct {
+     /// Test hooks only (`read_trace`): the read lock this handle holds on
+     /// each member, the read lock that stopped its last checkpoint, and
+     /// whether it holds the checkpoint lock.
+-    trace_read_lock: [max_members]?struct { index: u8, kind: read_trace.Holder } = @splat(null),
++    trace_read_lock: [max_members]?struct { index: u8, kind: read_trace.Holder, seq: u64 } = @splat(null),
+     trace_blocker: [max_members]?read_trace.Blocker = @splat(null),
+     trace_ckpt: [max_members]bool = @splat(false),
+ 
+@@ -1716,6 +1898,8 @@ pub const Conn = struct {
+             if (options.cache_pages != 0) try conn.exec(bufPrintZ(&sql_buf, "pragma {s}.cache_size={d}", .{ schema, options.cache_pages }) catch return error.Io);
+         }
+         _ = c.sqlite3_wal_autocheckpoint(db, 0);
++        if (hooks and experiment.auto_frames != 0 and (options.mode == .plain or experiment.auto_at == .commit))
++            _ = c.sqlite3_wal_autocheckpoint(db, @intCast(experiment.auto_frames));
+         if (options.mode == .cwal) {
+             // Connection-wide: SQLite's commit and checkpoint syncs on every
+             // member become F_FULLFSYNC.
+@@ -2339,7 +2523,8 @@ pub const Conn = struct {
+     }
+ 
+     /// Returns false if the commit must fail: its window could not open.
+-    fn startPublication(conn: *Conn) bool {
++    /// `sync_member` is the member whose WAL sync opens it.
++    fn startPublication(conn: *Conn, sync_member: u8) bool {
+         if (conn.mode != .cwal or !conn.in_commit or conn.window_open or fault.mutated("no-gate")) return true;
+         // Single-member commits open the window too: otherwise a reader
+         // pinning members in order could see a later solo commit on one
+@@ -2356,6 +2541,18 @@ pub const Conn = struct {
+         }
+         conn.log("window open cross={}", .{conn.cross});
+         @atomicStore(u32, &page.cross, @intFromBool(conn.cross), .seq_cst);
++        if (hooks and experiment.admission == .restart) {
++            // Written members after the one that opened the window write
++            // their first frames inside it; each such member whose WAL is
++            // fully checkpointed restarts it then, unless a reader holds a
++            // read mark. Ask readers to wait during this window.
++            var sensitive = false;
++            for (0..conn.nmembers) |m| {
++                if (m != sync_member and conn.write_locked[m] and restartPending(conn.member_db[m])) sensitive = true;
++            }
++            @atomicStore(u32, restartWindowFlag(page), @intFromBool(sensitive), .seq_cst);
++            if (sensitive) read_trace.sensitive_windows += 1;
++        }
+         fault.event("gate-acquire");
+         _ = @atomicRmw(u64, &page.seq, .Add, 1, .seq_cst);
+         conn.window_open = true;
+@@ -2478,11 +2675,68 @@ pub const Conn = struct {
+         return conn.role == .writer or conn.writerLive();
+     }
+ 
++    /// Call before a write transaction begins. A WAL restarts only once
++    /// fully checkpointed, so a checkpoint that read marks stopped short
++    /// leaves it growing. On a CWAL set those marks are mostly held by
++    /// readers that began during a publication window: they read at the
++    /// pre-window state, and the checkpoint that follows the window finds
++    /// them still reading. By the next write transaction most have finished,
++    /// so this runs one more PASSIVE checkpoint of each member whose last
++    /// checkpoint stopped short; once it reaches the WAL end, the
++    /// transaction's first frame restarts that WAL. A member is retried
++    /// once per short checkpoint. Runs outside any transaction and window,
++    /// as any checkpoint of this writer; a no-op on readers, in plain mode
++    /// and inside a transaction.
++    pub fn retryCheckpoints(conn: *Conn) void {
++        if (conn.mode != .cwal or conn.role != .writer or c.sqlite3_get_autocommit(conn.db) == 0) return;
++        if (hooks and experiment.auto_frames != 0 and experiment.auto_at == .begin) conn.autoCheckpoints();
++        if (hooks and experiment.retry != .begin) return;
++        conn.runRetries();
++    }
++
++    /// Test hooks only (`CWAL_RETRY=idle`): the retries of
++    /// `retryCheckpoints`, run when the caller has idle time instead of
++    /// before the next transaction.
++    pub fn idleCheckpoints(conn: *Conn) void {
++        if (!hooks or experiment.retry != .idle) return;
++        if (conn.mode != .cwal or conn.role != .writer or c.sqlite3_get_autocommit(conn.db) == 0) return;
++        conn.runRetries();
++    }
++
++    fn runRetries(conn: *Conn) void {
++        for (0..conn.nmembers) |m| {
++            if (!conn.ckpt_short[m]) continue;
++            if (hooks and experiment.retry_min_frames != 0 and walFrames(conn.member_db[m]) < experiment.retry_min_frames) {
++                read_trace.deferred(m);
++                continue;
++            }
++            conn.stats.ckpt_retries += 1;
++            const start = if (hooks) monotonicNs() else 0;
++            var frames: c_int = 0;
++            var copied: c_int = 0;
++            const rc = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, c.SQLITE_CHECKPOINT_PASSIVE, &frames, &copied);
++            conn.ckpt_short[m] = false;
++            if (hooks) read_trace.retried(conn, m, rc, frames, copied, monotonicNs() - start);
++        }
++    }
++
++    /// Test hooks only (`CWAL_AUTO_CKPT`): checkpoint each member whose WAL
++    /// reached the threshold and still holds frames to copy.
++    fn autoCheckpoints(conn: *Conn) void {
++        for (0..conn.nmembers) |m| {
++            const f = conn.member_db[m];
++            if (walFrames(f) < experiment.auto_frames or restartPending(f)) continue;
++            read_trace.auto_checkpoints += 1;
++            _ = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, c.SQLITE_CHECKPOINT_PASSIVE, null, null);
++        }
++    }
++
+     /// Run one statement as its own transaction. A statement that writes
+     /// several members cannot autocommit (it would carry no markers), so it
+     /// runs inside an explicit transaction.
+     pub fn autocommit(conn: *Conn, sql: [:0]const u8) Error!void {
+         if (conn.mode != .cwal) return conn.exec(sql);
++        conn.retryCheckpoints();
+         try conn.exec("begin");
+         conn.exec(sql) catch |err| {
+             conn.rollbackOpen();
+@@ -2603,6 +2857,18 @@ pub const Conn = struct {
+                 conn.stats.seq_retries += 1;
+                 continue;
+             }
++            if (hooks and (experiment.admission == .wait or
++                (experiment.admission == .restart and @atomicLoad(u32, restartWindowFlag(page), .seq_cst) != 0)))
++            {
++                conn.stats.admission_waits += 1;
++                const start = monotonicNs();
++                defer conn.stats.window_wait_ns += monotonicNs() - start;
++                while (@atomicLoad(u64, &page.seq, .seq_cst) == s1) {
++                    if (!conn.writerLive()) return error.Broken;
++                    _ = sys.usleep(50);
++                }
++                continue;
++            }
+             var hdrs: [max_members][48]u8 = undefined;
+             const shared: *volatile [max_members][48]u8 = &page.hdr;
+             for (0..conn.nmembers) |m| hdrs[m] = shared[m];
+diff --git a/src/cwal/cwal_tests.zig b/src/cwal/cwal_tests.zig
+index 5cc4372..2b67f22 100644
+--- a/src/cwal/cwal_tests.zig
++++ b/src/cwal/cwal_tests.zig
+@@ -385,6 +385,65 @@ test "plain mode commits across members without the protocol" {
+     try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m1.t"));
+ }
+ 
++/// The checkpoint sequence number in a WAL header: SQLite increments it
++/// each time the writer restarts the WAL from its first frame.
++fn walCheckpointSeq(db_path: []const u8) !u32 {
++    var buf: [300]u8 = undefined;
++    const io = std.testing.io;
++    var header: [16]u8 = undefined;
++    const bytes = try std.Io.Dir.cwd().readFile(io, try std.fmt.bufPrint(&buf, "{s}-wal", .{db_path}), &header);
++    if (bytes.len != header.len) return error.ShortWalHeader;
++    return std.mem.readInt(u32, header[12..16], .big);
++}
++
++fn passiveCheckpoint(conn: *cwal.Conn, schema: [:0]const u8) !struct { log: c_int, done: c_int } {
++    var log: c_int = 0;
++    var done: c_int = 0;
++    if (c.sqlite3_wal_checkpoint_v2(conn.db, schema.ptr, c.SQLITE_CHECKPOINT_PASSIVE, &log, &done) != c.SQLITE_OK) return error.Sqlite;
++    return .{ .log = log, .done = done };
++}
++
++test "a checkpoint a reader stopped short is retried before the next write" {
++    registerOnce();
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var paths: Paths = .{};
++    const main_path = try paths.add(&tmp.sub_path, "main.db");
++    const s1_path = try paths.add(&tmp.sub_path, "s1.db");
++    try createMember(main_path);
++    try createMember(s1_path);
++    const w = try cwal.Conn.open(paths.slice(), writer);
++    defer w.close();
++    const r = try cwal.Conn.open(paths.slice(), reader);
++    defer r.close();
++
++    try crossCommit(w, 1);
++    // The reader's read marks stop the checkpoint below commit 2.
++    try r.beginRead(0);
++    try crossCommit(w, 2);
++    for ([_][:0]const u8{ "main", "m1" }) |schema| {
++        const short = try passiveCheckpoint(w, schema);
++        try std.testing.expect(short.done < short.log);
++    }
++    try r.exec("commit");
++    const seq_main = try walCheckpointSeq(main_path);
++    const seq_s1 = try walCheckpointSeq(s1_path);
++
++    // Before the next write transaction, the writer checkpoints those
++    // members again. They are now fully checkpointed, so the next commit
++    // restarts each WAL instead of appending to it.
++    w.retryCheckpoints();
++    try std.testing.expectEqual(@as(u64, 2), w.stats.ckpt_retries);
++    try crossCommit(w, 3);
++    try std.testing.expectEqual(seq_main + 1, try walCheckpointSeq(main_path));
++    try std.testing.expectEqual(seq_s1 + 1, try walCheckpointSeq(s1_path));
++    try std.testing.expectEqual(@as(i64, 3), try count(r, "select count(*) from m1.t"));
++
++    // One retry per short checkpoint: nothing is pending now.
++    w.retryCheckpoints();
++    try std.testing.expectEqual(@as(u64, 2), w.stats.ckpt_retries);
++}
++
+ test "test hooks are compiled in only when the build asks for them" {
+     try std.testing.expectEqual(@import("cwal_options").test_hooks, cwal.hooks);
+     if (!cwal.hooks) {
+diff --git a/src/database/cwal_set.zig b/src/database/cwal_set.zig
+index 34e8d1c..cfdc63e 100644
+--- a/src/database/cwal_set.zig
++++ b/src/database/cwal_set.zig
+@@ -194,10 +194,15 @@ fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
+ /// commit would count as cross-file and write markers everywhere. Its
+ /// transactions start deferred and lock only the members they write. A
+ /// reader's transaction reads every member at one point between commits.
++/// The writer first retries checkpoints that readers stopped short
++/// (`retryCheckpoints`).
+ fn begin(context: *anyopaque, immediate: bool) sqlite.Error!void {
+     const conn = connFrom(context);
+     var db = connection(conn);
+-    if (conn.role == .writer) return db.exec("begin");
++    if (conn.role == .writer) {
++        conn.retryCheckpoints();
++        return db.exec("begin");
++    }
+     if (immediate) return error.ReadOnly;
+     // A query still holds the read it started in autocommit mode: that
+     // read becomes the caller's transaction.
+@@ -210,6 +215,7 @@ fn begin(context: *anyopaque, immediate: bool) sqlite.Error!void {
+ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
+     const conn = connFrom(context);
+     var db = connection(conn);
++    if (conn.role == .writer) conn.retryCheckpoints();
+     if (conn.role == .writer or sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {
+         // Inside a query's own read, releasing this savepoint would not end
+         // the transaction, and that query's end would release it early.

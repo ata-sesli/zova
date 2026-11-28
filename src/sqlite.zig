@@ -164,6 +164,9 @@ pub const Coordinator = struct {
     /// Before the first step of a query (`isQuery`) in autocommit mode: the
     /// protocol may open a read transaction that `statement` owns.
     begin_statement_read: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) Error!void,
+    /// Before the first step of any other statement in autocommit mode: it
+    /// may start a transaction, or write and commit on its own.
+    begin_statement_write: *const fn (context: *anyopaque) void,
     /// `statement` finished, was reset or was finalized: end the read
     /// transaction it owns, if any.
     end_statement_read: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) void,
@@ -833,7 +836,9 @@ pub const Statement = struct {
         // mode a read transaction of its own (a CWAL reader: one view of
         // every member, which SQLite's per-file lazy reads cannot promise).
         if (c.sqlite3_stmt_busy(self.handle) == 0 and c.sqlite3_get_autocommit(connection_handle) != 0) {
-            if (coordinatorOf(connection_handle)) |co| if (isQuery(self.handle)) try co.begin_statement_read(co.context, self.handle);
+            if (coordinatorOf(connection_handle)) |co| {
+                if (isQuery(self.handle)) try co.begin_statement_read(co.context, self.handle) else co.begin_statement_write(co.context);
+            }
         }
         const rc = c.sqlite3_step(self.handle);
         if (rc == c.SQLITE_ROW) return .row;
