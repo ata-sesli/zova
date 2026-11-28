@@ -508,6 +508,96 @@ test "a publication window asks readers to wait only when a later member's WAL r
     try std.testing.expect(try integrityOk(w));
 }
 
+fn walSize(db_path: []const u8) !u64 {
+    var buf: [300]u8 = undefined;
+    return (try std.Io.Dir.cwd().statFile(std.testing.io, try std.fmt.bufPrint(&buf, "{s}-wal", .{db_path}), .{})).size;
+}
+
+test "experiment: before a write, a fully copied later member's WAL is truncated and restarts before the window" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    const e = &cwal.experiment;
+    e.reset = .pending;
+    defer e.reset = .off;
+    e.resets = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    const main_path = try paths.add(&tmp.sub_path, "main.db");
+    const s1_path = try paths.add(&tmp.sub_path, "s1.db");
+    try createMember(main_path);
+    try createMember(s1_path);
+    var options = writer;
+    options.autocheckpoint = 1000;
+    const w = try cwal.Conn.open(paths.slice(), options);
+    defer w.close();
+
+    try crossCommit(w, 1);
+    for ([_][:0]const u8{ "main", "m1" }) |schema| {
+        const done = try passiveCheckpoint(w, schema);
+        try std.testing.expectEqual(done.log, done.done);
+    }
+    w.autoCheckpoint();
+    // m1 only: main restarts before the window on its own.
+    try std.testing.expectEqual(@as(u64, 1), e.resets.attempts);
+    try std.testing.expectEqual(@as(u64, 1), e.resets.done);
+    try std.testing.expectEqual(@as(u64, 0), try walSize(s1_path));
+    try std.testing.expect(try walSize(main_path) > 0);
+    // Nothing left to reset.
+    w.autoCheckpoint();
+    try std.testing.expectEqual(@as(u64, 1), e.resets.attempts);
+
+    try crossCommit(w, 2);
+    try std.testing.expectEqual(@as(u64, 0), w.stats.restart_windows);
+    try std.testing.expectEqual(@as(i64, 2), try count(w, "select count(*) from m1.t"));
+    try std.testing.expect(try integrityOk(w));
+}
+
+test "experiment: a WAL reset refused by a reader's read mark returns at once and restores the busy timeout" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    const e = &cwal.experiment;
+    e.reset = .replace;
+    defer e.reset = .off;
+    e.resets = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    const s1_path = try paths.add(&tmp.sub_path, "s1.db");
+    try createMember(s1_path);
+    var options = writer;
+    options.autocheckpoint = 1;
+    options.busy_timeout_ms = 5000;
+    const w = try cwal.Conn.open(paths.slice(), options);
+    defer w.close();
+    const r = try cwal.Conn.open(paths.slice(), reader);
+    defer r.close();
+
+    try crossCommit(w, 1);
+    // The reader holds a read mark at m1's last frame.
+    try r.beginRead(0);
+    const start = cwal.monotonicNs();
+    w.autoCheckpoint();
+    const elapsed_ms = (cwal.monotonicNs() - start) / std.time.ns_per_ms;
+    try std.testing.expect(elapsed_ms < 1000);
+    // The TRUNCATE checkpoint copied every frame (the mark is at the WAL
+    // end) but could not reset the WAL.
+    try std.testing.expectEqual(@as(u64, 1), e.resets.attempts);
+    try std.testing.expectEqual(@as(u64, 1), e.resets.busy_marks);
+    try std.testing.expect(try walSize(s1_path) > 0);
+    try std.testing.expectEqual(@as(i64, 5000), try count(w, "pragma busy_timeout"));
+
+    try r.exec("commit");
+    w.autoCheckpoint();
+    try std.testing.expectEqual(@as(u64, 1), e.resets.done);
+    try std.testing.expectEqual(@as(u64, 0), try walSize(s1_path));
+    try std.testing.expectEqual(@as(i64, 5000), try count(w, "pragma busy_timeout"));
+    try crossCommit(w, 2);
+    try std.testing.expectEqual(@as(u64, 0), w.stats.restart_windows);
+    try std.testing.expect(try integrityOk(w));
+}
+
 test "test hooks are compiled in only when the build asks for them" {
     try std.testing.expectEqual(@import("cwal_options").test_hooks, cwal.hooks);
     if (!cwal.hooks) {

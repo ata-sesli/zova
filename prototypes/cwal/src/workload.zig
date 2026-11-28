@@ -906,6 +906,8 @@ const ReaderJob = struct {
 
 /// The integrated module built with test hooks has `read_trace`.
 const trace_available = @hasDecl(cwal, "read_trace") and cwal.hooks;
+/// ...and the T8 option 1 switches and counters (`cwal.experiment`).
+const experiments = @hasDecl(cwal, "experiment") and cwal.hooks;
 
 fn connMode(m: Mode) cwal.Mode {
     return if (m == .cwal) .cwal else .plain;
@@ -1133,6 +1135,8 @@ pub fn run(dir: []const u8, cfg: Config) void {
     var peak_rss: u64 = 0;
     var peak_fds: u64 = 0;
     var peak_wal: u64 = wal0;
+    var wal_sample_sum: u64 = 0;
+    var wal_samples: u64 = 0;
     var last_report = shared.start_ns;
     var prev_w: Hist = .{};
     var prev_r: Hist = .{};
@@ -1145,7 +1149,10 @@ pub fn run(dir: []const u8, cfg: Config) void {
         _ = c.usleep(100_000);
         peak_rss = @max(peak_rss, rssBytes());
         peak_fds = @max(peak_fds, openFds());
-        peak_wal = @max(peak_wal, walBytes(dir));
+        const wal_now = walBytes(dir);
+        peak_wal = @max(peak_wal, wal_now);
+        wal_sample_sum += wal_now;
+        wal_samples += 1;
         const now = cwal.monotonicNs();
         if (cfg.report_s > 0 and now >= last_report + @as(u64, @intFromFloat(cfg.report_s * 1e9))) {
             const w = wjob.all.snapshot();
@@ -1254,6 +1261,15 @@ pub fn run(dir: []const u8, cfg: Config) void {
     out("health mode={s} scenario={s} readers={d} ckpt_runs={d} ckpt_complete={d} reader_ops_min={d} reader_ops_max={d} reader_ops_offered={d:.0} reader_worst_us={d:.0} writer_ops={d} writer_ops_offered={d:.0}\n", tag ++ .{
         cfg.readers, wjob.ckpt_runs, wjob.ckpt_complete.load(.monotonic), if (cfg.readers == 0) 0 else rmin, rmax, offered_reads, us(rworst), wops, cfg.rate * cfg.duration_s,
     });
+    out("tail mode={s} scenario={s} write_p999_us={d:.0} read_p999_us={d:.0} mean_wal_mb={d:.1}\n", tag ++ .{ us(w.pct(0.999)), us(rall.pct(0.999)), mb(if (wal_samples != 0) wal_sample_sum / wal_samples else 0) });
+    if (comptime experiments) {
+        const e = cwal.experiment;
+        const r = e.resets;
+        out("experiment mode={s} admission={s} reset={s} reset_main={} reset_attempts={d} reset_done={d} reset_busy_marks={d} reset_busy_copy={d} reset_failed={d} reset_mean_us={d:.0} reset_max_us={d:.0} wal_extend_writes={d} wal_extend_mb={d:.1} wal_truncates={d} wal_truncate_ms={d:.1}\n", .{
+            @tagName(cfg.mode),                                    @tagName(e.admission), @tagName(e.reset),   e.reset_main,           r.attempts,      r.done,                                           r.busy_marks, r.busy_copy, r.failed,
+            if (r.attempts != 0) us(r.ns_sum / r.attempts) else 0, us(r.ns_max),          e.wal_extend_writes, mb(e.wal_extend_bytes), e.wal_truncates, @as(f64, @floatFromInt(e.wal_truncate_ns)) / 1e6,
+        });
+    }
     if (comptime trace_available) {
         const t = cwal.read_trace;
         for (0..files.len) |m| {

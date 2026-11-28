@@ -136,6 +136,16 @@ fn installTriggers(conn: *Conn) !void {
         "insert into bulk_s(pid, v) values (new.pid, new.v); end");
 }
 
+/// Torture writers: with `CWAL_TORTURE_AUTOCKPT=N`, an automatic
+/// checkpoint size of N frames, and `Conn.autoCheckpoint` before every
+/// round, as Zova runs it before each write. Returns whether it is on.
+fn tortureAutoCheckpoint(conn: *Conn) bool {
+    if (!@hasDecl(Conn, "autoCheckpoint")) return false;
+    const v = c.getenv("CWAL_TORTURE_AUTOCKPT") orelse return false;
+    conn.autocheckpoint = std.fmt.parseInt(u32, std.mem.span(v), 10) catch return false;
+    return conn.autocheckpoint != 0;
+}
+
 fn openSet(dir: []const u8, options: cwal.Options) cwal.Error!*Conn {
     const p = Paths.init(dir);
     const l = p.list();
@@ -158,9 +168,11 @@ fn cmdWriter(dir: []const u8, args: Args) void {
     // "passive" keeps the writer from waiting for readers in RESTART and
     // TRUNCATE checkpoints, so reader tests overlap many commits.
     const passive_only = std.mem.eql(u8, args.get("--ckpt") orelse "all", "passive");
+    const auto = tortureAutoCheckpoint(conn);
     var r: u64 = 0;
     while (r < rounds) : (r += 1) {
         if (delay_us != 0) _ = c.usleep(@intCast(delay_us));
+        if (auto) conn.autoCheckpoint();
         switch (r % 6) {
             0 => {
                 execFmt(conn, "begin; insert into main.pairs values ({d}, randomblob(300))", .{pair}) catch die("explicit pair", .{});
@@ -205,7 +217,15 @@ fn cmdWriter(dir: []const u8, args: Args) void {
     }
     conn.close();
     cwal.flushPending();
+    printResets();
     out("events={d}\n", .{cwal.fault.count()});
+}
+
+/// Test hooks (`cwal.experiment`): the WAL resets this writer attempted.
+fn printResets() void {
+    if (!@hasDecl(cwal, "experiment")) return;
+    const e = cwal.experiment.resets;
+    out("resets attempts={d} done={d} busy_marks={d} busy_copy={d} failed={d}\n", .{ e.attempts, e.done, e.busy_marks, e.busy_copy, e.failed });
 }
 
 // ---------------------------------------------------------------------------
@@ -458,6 +478,7 @@ fn cmdNWriter(dir: []const u8, args: Args) void {
     const reset_waits = conn.stats.reset_waits;
     conn.close();
     cwal.flushPending();
+    printResets();
     out("events={d} tagged={d} reset_waits={d} fail_seen={d} failures={d}\n", .{ cwal.fault.count(), cwal.fault.taggedCount(), reset_waits, cwal.fault.failSeen(), cwal.fault.failureCount() });
     if (!completed) c.exit(4);
 }
@@ -471,9 +492,11 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, rounds: u64, rand: std.Ra
     var k = first_k;
     const used = files.len;
     var fails: u32 = 0;
+    const auto = tortureAutoCheckpoint(conn);
     var r: u64 = 0;
     while (r < rounds) : (r += 1) {
         if (delay_us != 0) _ = c.usleep(@intCast(delay_us));
+        if (auto) conn.autoCheckpoint();
         if (r % 10 == 9) {
             const modes = [_]c_int{ c.SQLITE_CHECKPOINT_PASSIVE, c.SQLITE_CHECKPOINT_RESTART, c.SQLITE_CHECKPOINT_TRUNCATE };
             _ = c.sqlite3_wal_checkpoint_v2(conn.db, null, if (passive_only) modes[0] else modes[(r / 10) % 3], null, null);

@@ -1,0 +1,32 @@
+== f-plain mode=plain rate=30 env=- start 00:04:49
+   rc=0 end 00:06:55 wcheck ok d
+write_ops_s=30.0 write_ops_s=29.97 read_p99_us=19137 admission_waits=0 peak_wal_mb=20.0 read_p999_us=165675 mean_wal_mb=18.3 reset_attempts=0 reset_done=0 
+== f-noadm mode=cwal rate=30 env=CWAL_ADMISSION=off start 00:06:55
+   rc=0 end 00:09:00 wcheck ok d
+write_ops_s=30.0 write_ops_s=29.98 read_p99_us=72352 admission_waits=0 peak_wal_mb=20.5 read_p999_us=507511 mean_wal_mb=19.1 reset_attempts=0 reset_done=0 
+== f-current mode=cwal rate=30 env=- start 00:09:00
+   rc=0 end 00:11:05 wcheck ok d
+write_ops_s=30.0 write_ops_s=29.98 read_p99_us=19661 admission_waits=1231 peak_wal_mb=20.2 read_p999_us=64487 mean_wal_mb=18.9 reset_attempts=0 reset_done=0 
+== f-reset mode=cwal rate=30 env=CWAL_RESET=pending start 00:11:05
+   rc=0 end 00:13:10 wcheck ok d
+write_ops_s=30.0 write_ops_s=29.98 read_p99_us=80740 admission_waits=316 peak_wal_mb=19.6 read_p999_us=515899 mean_wal_mb=13.0 reset_attempts=127 reset_done=67 
+== f-replace mode=cwal rate=30 env=CWAL_RESET=replace start 00:13:10
+   rc=0 end 00:15:15 wcheck ok d
+write_ops_s=30.0 write_ops_s=29.98 read_p99_us=140509 admission_waits=266 peak_wal_mb=18.9 read_p999_us=645923 mean_wal_mb=12.7 reset_attempts=138 reset_done=69 
+== all done 00:15:15
+== c-plain mode=plain rate=0 env=- start 00:15:15
+   rc=0 end 00:16:21 wcheck ok d
+write_ops_s=0.0 write_ops_s=63.71 read_p99_us=14549 admission_waits=0 peak_wal_mb=20.0 read_p999_us=76546 mean_wal_mb=18.3 reset_attempts=0 reset_done=0 
+== c-noadm mode=cwal rate=0 env=CWAL_ADMISSION=off start 00:16:21
+   rc=0 end 00:17:26 wcheck ok d
+write_ops_s=0.0 write_ops_s=59.06 read_p99_us=21758 admission_waits=0 peak_wal_mb=20.4 read_p999_us=101712 mean_wal_mb=19.0 reset_attempts=0 reset_done=0 
+== c-current mode=cwal rate=0 env=- start 00:17:26
+   rc=0 end 00:18:31 wcheck ok d
+write_ops_s=0.0 write_ops_s=55.83 read_p99_us=880804 admission_waits=1117 peak_wal_mb=20.4 read_p999_us=1358954 mean_wal_mb=18.5 reset_attempts=0 reset_done=0 
+== c-reset mode=cwal rate=0 env=CWAL_RESET=pending start 00:18:31
+   rc=0 end 00:19:36 wcheck ok d
+write_ops_s=0.0 write_ops_s=61.21 read_p99_us=19137 admission_waits=477 peak_wal_mb=19.2 read_p999_us=58196 mean_wal_mb=13.1 reset_attempts=124 reset_done=60 
+== c-replace mode=cwal rate=0 env=CWAL_RESET=replace start 00:19:36
+   rc=0 end 00:20:42 wcheck ok d
+write_ops_s=0.0 write_ops_s=61.31 read_p99_us=18612 admission_waits=367 peak_wal_mb=20.1 read_p999_us=58196 mean_wal_mb=13.4 reset_attempts=177 reset_done=66 
+== all done 00:20:42

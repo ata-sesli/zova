@@ -540,6 +540,9 @@ const File = extern struct {
     /// A WAL opened for creation: SQLite's unix VFS syncs the directory at
     /// its first sync (power-loss model only).
     dir_sync_pending: bool,
+    /// Test hooks only (`experiment`): a WAL file's size as this handle
+    /// last wrote or truncated it, -1 until its first write.
+    wal_end: i64,
 };
 
 var unix_vfs: [*c]c.sqlite3_vfs = null;
@@ -619,6 +622,70 @@ pub const test_delay = struct {
                 sys._exit(5);
             }
             _ = sys.usleep(1000);
+        }
+    }
+};
+
+/// Test builds only (T8 option 1 experiments): reader admission and WAL
+/// reset policies, chosen per process from the environment so one binary
+/// runs every candidate, with process-wide counters. Without test hooks the
+/// defaults apply.
+pub const experiment = struct {
+    /// `CWAL_ADMISSION`: readers wait for a window that may restart a
+    /// member's WAL (`restart`, as without test hooks) or never wait for
+    /// that reason (`off`).
+    pub const Admission = enum { restart, off };
+    /// `CWAL_RESET`, before a write (`Conn.autoCheckpoint`): reset each WAL
+    /// already fully copied with a TRUNCATE checkpoint that waits for no
+    /// reader (`Conn.resetWal`), also right after an automatic PASSIVE
+    /// checkpoint completes (`pending`); run that TRUNCATE checkpoint in
+    /// place of the PASSIVE one (`replace`); or never (`off`).
+    pub const Reset = enum { off, pending, replace };
+    pub var admission: Admission = .restart;
+    pub var reset: Reset = .off;
+    /// `CWAL_RESET_MAIN=1`: reset main's WAL too. Main is written first in
+    /// every transaction that writes it, so its WAL restarts before the
+    /// publication window without help.
+    pub var reset_main: bool = false;
+
+    pub const Resets = struct {
+        attempts: u64 = 0,
+        /// The WAL was reset (SQLITE_OK, no frames left).
+        done: u64 = 0,
+        /// SQLITE_BUSY with every frame copied: a reader held read marks.
+        busy_marks: u64 = 0,
+        /// SQLITE_BUSY before the copy reached the WAL end.
+        busy_copy: u64 = 0,
+        failed: u64 = 0,
+        ns_sum: u64 = 0,
+        ns_max: u64 = 0,
+    };
+    pub var resets: Resets = .{};
+    /// WAL file growth: writes past the file's end and the bytes they
+    /// added, and truncations of WAL files and their time.
+    pub var wal_extend_writes: u64 = 0;
+    pub var wal_extend_bytes: u64 = 0;
+    pub var wal_truncates: u64 = 0;
+    pub var wal_truncate_ns: u64 = 0;
+
+    fn parse() void {
+        if (sys.getenv("CWAL_ADMISSION")) |v| admission = std.meta.stringToEnum(Admission, std.mem.span(v)) orelse admission;
+        if (sys.getenv("CWAL_RESET")) |v| reset = std.meta.stringToEnum(Reset, std.mem.span(v)) orelse reset;
+        reset_main = (envU64("CWAL_RESET_MAIN") orelse 0) != 0;
+    }
+
+    /// Called by ioWrite for a WAL file, before the write.
+    fn walWrite(f: *File, amount: c_int, offset: i64) void {
+        if (!hooks) return;
+        if (f.wal_end < 0) {
+            var size: c.sqlite3_int64 = 0;
+            f.wal_end = if (realMethods(f).xFileSize.?(f.real, &size) == c.SQLITE_OK) size else 0;
+        }
+        const end = offset + amount;
+        if (end > f.wal_end) {
+            _ = @atomicRmw(u64, &wal_extend_writes, .Add, 1, .monotonic);
+            _ = @atomicRmw(u64, &wal_extend_bytes, .Add, @intCast(end - @max(f.wal_end, offset)), .monotonic);
+            f.wal_end = end;
         }
     }
 };
@@ -803,6 +870,7 @@ fn registerHooks() void {
     test_delay.parsePoints();
     if (sys.getenv("CWAL_PAUSE_AT")) |v| test_delay.pause_at = std.mem.span(v);
     if (sys.getenv("CWAL_PAUSE_FILE")) |v| test_delay.pause_file = std.mem.span(v);
+    experiment.parse();
 }
 
 /// Registers the "cwal" VFS (not as the default). Call once per process
@@ -844,6 +912,7 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
     f.conn_id = 0;
     f.shm0 = null;
     f.dir_sync_pending = false;
+    f.wal_end = -1;
     if (name != null and f.kind != .other) {
         if (c.sqlite3_uri_parameter(name, "cwal")) |id| f.conn_id = std.fmt.parseInt(u32, std.mem.span(id), 10) catch 0;
         if (c.sqlite3_uri_parameter(name, "cwm")) |m| f.member = std.fmt.parseInt(u8, std.mem.span(m), 10) catch 0;
@@ -945,6 +1014,7 @@ fn ioWrite(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_int, o
         if (connFor(f)) |conn| {
             if (!conn.observeWalWrite(bytes)) return c.SQLITE_IOERR_WRITE;
         }
+        experiment.walWrite(f, amount, offset);
     }
     if (fault.shouldFail(tag)) {
         // A failed write may have written a prefix of its sectors.
@@ -971,6 +1041,14 @@ fn ioTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_in
     if (fault.powerLoss()) {
         overlay.flush(pathSlice(f));
         overlay.truncating(pathSlice(f), size);
+    }
+    if (hooks and f.kind == .wal) {
+        const start = monotonicNs();
+        const rc = realMethods(f).xTruncate.?(f.real, size);
+        _ = @atomicRmw(u64, &experiment.wal_truncates, .Add, 1, .monotonic);
+        _ = @atomicRmw(u64, &experiment.wal_truncate_ns, .Add, monotonicNs() - start, .monotonic);
+        if (rc == c.SQLITE_OK) f.wal_end = size;
+        return rc;
     }
     return realMethods(f).xTruncate.?(f.real, size);
 }
@@ -2573,9 +2651,52 @@ pub const Conn = struct {
         if (c.sqlite3_get_autocommit(conn.db) == 0) return;
         for (0..conn.nmembers) |m| {
             const f = conn.member_db[m];
-            if (walFrames(f) < conn.autocheckpoint or restartPending(f)) continue;
-            conn.stats.auto_checkpoints += 1;
-            _ = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, c.SQLITE_CHECKPOINT_PASSIVE, null, null);
+            const reset = hooks and experiment.reset != .off and (m != 0 or experiment.reset_main);
+            if (reset and experiment.reset == .replace) {
+                if (walFrames(f) >= conn.autocheckpoint or restartPending(f)) {
+                    if (!restartPending(f)) conn.stats.auto_checkpoints += 1;
+                    conn.resetWal(m);
+                }
+                continue;
+            }
+            if (walFrames(f) >= conn.autocheckpoint and !restartPending(f)) {
+                conn.stats.auto_checkpoints += 1;
+                _ = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, c.SQLITE_CHECKPOINT_PASSIVE, null, null);
+            }
+            if (reset and restartPending(f)) conn.resetWal(m);
+        }
+    }
+
+    /// Test hooks only (`experiment.reset`): a TRUNCATE checkpoint of
+    /// member `m` that waits for no reader. SQLite calls the busy handler
+    /// while it waits for read marks in every mode but PASSIVE, so the
+    /// handler is cleared for the call and the busy timeout restored after
+    /// it. Zova installs a busy handler only with `sqlite3_busy_timeout`,
+    /// whose value `PRAGMA busy_timeout` returns.
+    fn resetWal(conn: *Conn, m: usize) void {
+        if (!hooks) return;
+        const saved = conn.queryU64("pragma busy_timeout") catch return;
+        _ = c.sqlite3_busy_timeout(conn.db, 0);
+        defer _ = c.sqlite3_busy_timeout(conn.db, @intCast(saved));
+        const r = &experiment.resets;
+        r.attempts += 1;
+        fault.event("reset-begin");
+        const start = monotonicNs();
+        var frames: c_int = -1;
+        var copied: c_int = -1;
+        const rc = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, c.SQLITE_CHECKPOINT_TRUNCATE, &frames, &copied);
+        const ns = monotonicNs() - start;
+        fault.event("reset-end");
+        r.ns_sum += ns;
+        r.ns_max = @max(r.ns_max, ns);
+        if (rc == c.SQLITE_OK and frames == 0) {
+            r.done += 1;
+        } else if (rc == c.SQLITE_BUSY and frames >= 0 and copied == frames) {
+            r.busy_marks += 1;
+        } else if (rc == c.SQLITE_BUSY) {
+            r.busy_copy += 1;
+        } else {
+            r.failed += 1;
         }
     }
 
@@ -2707,7 +2828,7 @@ pub const Conn = struct {
             }
             // This window may restart a member's WAL, which a snapshot's
             // read mark would refuse.
-            if (@atomicLoad(u32, &page.restart_due, .seq_cst) != 0) {
+            if (@atomicLoad(u32, &page.restart_due, .seq_cst) != 0 and !(hooks and experiment.admission == .off)) {
                 conn.stats.admission_waits += 1;
                 try conn.waitWindowEnd(s1);
                 continue;

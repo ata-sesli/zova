@@ -1,0 +1,21 @@
+# /home/atawirtz/workspace/zova/prototypes/cwal/zig-out-int-hooks/bin/cwal wrun /home/atawirtz/cwal-t8/run-mixed-cwal --mode cwal --scenario mixed --rate 0.0 --readers 16 --read-rate 50.0 --duration-s 60.0 --report-s 30.0 --ckpt-every 0 --autocheckpoint 1000 --ckpt-samples 1
+interval t_s=30 write_ops_s=57.1 write_p50_us=11141 write_p99_us=63439 read_ops_s=800.0 read_p50_us=389 read_p99_us=1090519 min_reader_ops_s=50.0 rss_mb=115.1 fds=348 wal_mb=20.2 db_mb=148.8 ckpt_runs=0 ckpt_complete=0 fsyncs=5413
+interval t_s=60 write_ops_s=54.5 write_p50_us=11141 write_p99_us=55050 read_ops_s=796.6 read_p50_us=307 read_p99_us=19661 min_reader_ops_s=49.8 rss_mb=97.9 fds=108 wal_mb=20.4 db_mb=193.0 ckpt_runs=0 ckpt_complete=0 fsyncs=10765
+op mode=cwal scenario=mixed side=write kind=ingest n=1353 p50_us=24379 p95_us=36176 p99_us=70255 max_us=539584 mean_us=27513
+op mode=cwal scenario=mixed side=write kind=update n=1028 p50_us=8520 p95_us=16384 p99_us=46662 max_us=2297992 mean_us=13243
+op mode=cwal scenario=mixed side=write kind=link n=637 p50_us=9568 p95_us=14811 p99_us=36176 max_us=267479 mean_us=11126
+op mode=cwal scenario=mixed side=write kind=kvput n=339 p50_us=4260 p95_us=11403 p99_us=29622 max_us=474415 mean_us=6663
+op mode=cwal scenario=mixed side=read kind=doc_read n=24000 p50_us=373 p95_us=12190 p99_us=914358 max_us=1486567 mean_us=24971
+op mode=cwal scenario=mixed side=read kind=vsearch n=4839 p50_us=9306 p95_us=26477 p99_us=645923 max_us=1443662 mean_us=28843
+op mode=cwal scenario=mixed side=read kind=traverse n=19161 p50_us=266 p95_us=10617 p99_us=880804 max_us=1466733 mean_us=22882
+summary mode=cwal scenario=mixed target_write_ops_s=0.0 write_ops_s=55.83 write_p50_us=11141 write_p95_us=32768 write_p99_us=56099 write_max_us=2297992 max_lag_ms=0.0 write_retries=0 target_read_ops_s=800.0 read_ops_s=798.3 read_p50_us=348 read_p95_us=18612 read_p99_us=880804 read_max_us=1486567 read_retries=0 read_mb_s=322.3 snapshot_reads=28344 snapshot_waits=0 admission_waits=1117 reader_window_wait_ms=12331.3 restart_windows=81 auto_checkpoints=159
+resources mode=cwal scenario=mixed wall_s=60.1 cpu_s=76.38 writer_cpu_s=14.14 reader_cpu_s=61.77 ckpt_s=0.00 final_ckpt_ms=195 max_rss_mb=140.9 peak_rss_mb=141.5 peak_fds=348 payload_mb=89.25 wchar_mb=485.5 write_bytes_mb=1310.3 write_amp=5.44 disk_write_amp=14.68 fsyncs=10775 fsyncs_per_write_op=3.21 peak_wal_mb=20.4 db_growth_mb=91.1
+health mode=cwal scenario=mixed readers=16 ckpt_runs=0 ckpt_complete=0 reader_ops_min=3000 reader_ops_max=3000 reader_ops_offered=3000 reader_worst_us=1486567 writer_ops=3357 writer_ops_offered=0
+tail mode=cwal scenario=mixed write_p999_us=490734 read_p999_us=1358954 mean_wal_mb=18.5
+experiment mode=cwal admission=restart reset=off reset_main=false reset_attempts=0 reset_done=0 reset_busy_marks=0 reset_busy_copy=0 reset_failed=0 reset_mean_us=0 reset_max_us=0 wal_extend_writes=10387 wal_extend_mb=20.4 wal_truncates=5 wal_truncate_ms=17.0
+restarts mode=cwal member=0 attempts=11 refused=5 refused_window_start=0 refused_normal=5 refused_writer=0 refused_unknown=0 attempts_in_window=0 refused_in_window=0 refused_current_window=0 refused_current_only=0
+restarts mode=cwal member=1 attempts=37 refused=3 refused_window_start=2 refused_normal=1 refused_writer=0 refused_unknown=0 attempts_in_window=37 refused_in_window=3 refused_current_window=0 refused_current_only=0
+restarts mode=cwal member=2 attempts=5 refused=0 refused_window_start=0 refused_normal=0 refused_writer=0 refused_unknown=0 attempts_in_window=5 refused_in_window=0 refused_current_window=0 refused_current_only=0
+restarts mode=cwal member=3 attempts=35 refused=2 refused_window_start=0 refused_normal=2 refused_writer=0 refused_unknown=0 attempts_in_window=35 refused_in_window=2 refused_current_window=0 refused_current_only=0
+restarts mode=cwal member=4 attempts=7 refused=2 refused_window_start=0 refused_normal=2 refused_writer=0 refused_unknown=0 attempts_in_window=6 refused_in_window=1 refused_current_window=0 refused_current_only=0
+windows mode=cwal count=3369 mean_us=10697 max_us=721171

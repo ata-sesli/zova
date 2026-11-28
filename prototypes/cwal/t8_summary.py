@@ -3,6 +3,7 @@
 
   ./t8_summary.py results/<dir>/mixed-plain-r16.log results/<dir>/mixed-cwal-r16.log
   ./t8_summary.py --table <label>=<log> ...   # one comparison row per run
+  ./t8_summary.py --reset <label>=<log> ...   # option 1 (WAL reset) metrics
 
 Per run: checkpoint runs that reached the WAL end on every member, per-member
 end and restart counts, WAL size, RSS and open descriptors over the final
@@ -28,7 +29,7 @@ def parse(path):
             restarts.append(kv(line))
         elif line.startswith("retries "):
             retries.append(kv(line))
-        elif line.startswith(("summary ", "resources ", "health ", "windows ", "experiment ")):
+        elif line.startswith(("summary ", "resources ", "health ", "windows ", "experiment ", "tail ")):
             other[line.split()[0]] = kv(line)
     return ckpts, intervals, restarts, retries, other
 
@@ -91,7 +92,13 @@ def summarize(path):
                   f"{q['restart_attempts_after']}, restarted {q['restarted_after']}")
     if "experiment" in other:
         e = other["experiment"]
-        print(f"  experiment: retry={e['retry']} retry_min_frames={e['retry_min_frames']} admission={e['admission']} auto_frames={e['auto_frames']} auto_at={e.get('auto_at', '-')}")
+        if "retry" in e:
+            print(f"  experiment: retry={e['retry']} retry_min_frames={e['retry_min_frames']} admission={e['admission']} auto_frames={e['auto_frames']} auto_at={e.get('auto_at', '-')}")
+        else:
+            print(f"  experiment: admission={e['admission']} reset={e['reset']} reset_main={e['reset_main']}; resets {e['reset_attempts']}, "
+                  f"done {e['reset_done']}, refused by read marks {e['reset_busy_marks']}, copy short {e['reset_busy_copy']}, failed {e['reset_failed']}, "
+                  f"mean {e['reset_mean_us']} us, max {e['reset_max_us']} us; WAL extended {e['wal_extend_writes']} times by {e['wal_extend_mb']} MB, "
+                  f"truncated {e['wal_truncates']} times in {e['wal_truncate_ms']} ms")
     if "windows" in other:
         w = other["windows"]
         print(f"  publication windows {w['count']}, mean {w['mean_us']} us, max {w['max_us']} us"
@@ -149,12 +156,43 @@ def row(label, path):
     return "| " + " | ".join(str(c) for c in cells) + " |"
 
 
+def reset_row(label, path):
+    _, _, _, _, other = parse(path)
+    s, res, t = other["summary"], other["resources"], other.get("tail", {})
+    e = other.get("experiment", {})
+    reads = float(s["read_ops_s"]) * float(res["wall_s"])
+    waits = int(s.get("admission_waits", 0)) + int(s.get("snapshot_waits", 0))
+    att, done = int(e.get("reset_attempts", 0)), int(e.get("reset_done", 0))
+    cells = [
+        label, s["write_ops_s"], f"{reads:.0f}", f"{waits} ({100 * waits / max(reads, 1):.2f}%)",
+        "/".join(ms(x) for x in (s["read_p50_us"], s["read_p99_us"], t.get("read_p999_us", 0), s["read_max_us"])),
+        "/".join(ms(x) for x in (s["write_p50_us"], s["write_p99_us"], t.get("write_p999_us", 0), s["write_max_us"])),
+        s.get("restart_windows", "-"),
+        f"{att}/{done} ({100 * done / att:.0f}%)" if att else "-",
+        f"{e['reset_mean_us']}/{e['reset_max_us']}" if att else "-",
+        res["fsyncs"], res["write_bytes_mb"],
+        f"{e.get('wal_extend_mb', '-')}/{e.get('wal_truncates', '-')}",
+        res["peak_wal_mb"], t.get("mean_wal_mb", "-"),
+    ]
+    return "| " + " | ".join(str(c) for c in cells) + " |"
+
+
+RESET_HEADER = ["run", "write ops/s", "reads", "waiting reads", "read p50/p99/p99.9/max ms", "write p50/p99/p99.9/max ms",
+                "restart windows", "resets attempted/done", "reset mean/max us", "fsyncs", "disk writes MB",
+                "WAL extended MB/truncations", "peak WAL MB", "mean WAL MB"]
+
 HEADER = ["run", "harness ckpt complete", "WAL MB final third", "peak WAL MB", "restarts before runs m0/m1/m3",
           "restart attempts/refused/in window/current window", "retries n/complete/total ms/max ms/restarted after",
           "write p50/p95/p99/max ms", "read p50/p95/p99/max ms", "snapshot reads", "snapshot waits", "admission waits",
           "reader wait s", "restart windows", "auto ckpts", "fsyncs", "harness ckpt s"]
 
-if sys.argv[1:2] == ["--table"]:
+if sys.argv[1:2] == ["--reset"]:
+    print("| " + " | ".join(RESET_HEADER) + " |")
+    print("|" + " --- |" * len(RESET_HEADER))
+    for arg in sys.argv[2:]:
+        label, path = arg.split("=", 1)
+        print(reset_row(label, path))
+elif sys.argv[1:2] == ["--table"]:
     print("| " + " | ".join(HEADER) + " |")
     print("|" + " --- |" * len(HEADER))
     for arg in sys.argv[2:]:

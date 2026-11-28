@@ -1,0 +1,12 @@
+4fd84ed82dc59bb28db7f63c29fa3d9cb546d860
+uncommitted: hooks-only cwal.experiment (CWAL_ADMISSION=restart|off, CWAL_RESET=off|pending|replace, CWAL_RESET_MAIN), Conn.resetWal (TRUNCATE checkpoint, busy handler cleared and busy timeout restored), WAL growth/truncate counters, reset-begin/reset-end fault events; harness tail/experiment lines, mean WAL, CWAL_TORTURE_AUTOCKPT
+Linux 7.2.15-300.fc45.x86_64 x86_64
+/dev/sda5      btrfs  446G  211G  233G  48% /home
+8
+build: zig build -Doptimize=ReleaseFast -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks (torture: Debug, -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-dbg)
+ prototypes/cwal/src/main.zig     |  23 +++++++
+ prototypes/cwal/src/workload.zig |  18 +++++-
+ prototypes/cwal/t8_summary.py    |  44 ++++++++++++-
+ src/cwal/cwal.zig                | 129 +++++++++++++++++++++++++++++++++++++--
+ src/cwal/cwal_tests.zig          |  90 +++++++++++++++++++++++++++
+ 5 files changed, 296 insertions(+), 8 deletions(-)
