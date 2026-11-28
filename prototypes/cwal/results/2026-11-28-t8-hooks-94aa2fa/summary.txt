@@ -1,0 +1,34 @@
+== plain: results/2026-11-28-t8-hooks-94aa2fa/mixed-plain-r16.log
+  checkpoint runs 180, reached the WAL end on every member 143 (79%)
+  member 0: end 143/180, WAL restarted before 142 runs, max frames 381, frames appended per run 117
+  member 1: end 179/180, WAL restarted before 178 runs, max frames 2123, frames appended per run 1001
+  member 2: end 180/180, WAL restarted before 179 runs, max frames 179, frames appended per run 127
+  member 3: end 180/180, WAL restarted before 177 runs, max frames 1975, frames appended per run 973
+  member 4: end 180/180, WAL restarted before 152 runs, max frames 294, frames appended per run 99
+  final third (6 reports): wal_mb 13.2..19.5, rss_mb 110.2..121.5, fds 178.0..178.0; peak wal_mb 19.5
+  short member checkpoints 38 (refused 0): stopped by a read mark 38, not by a read mark 0
+    blocking lock held by a window-start reader 0 (0%), only window-start readers 0, a normal reader 38, no holder seen 0
+  member 0 WAL restarts: attempts 143, refused 0 (window-start reader 0, normal reader 0, writer 0, none seen 0)
+  member 1 WAL restarts: attempts 178, refused 0 (window-start reader 0, normal reader 0, writer 0, none seen 0)
+  member 2 WAL restarts: attempts 179, refused 0 (window-start reader 0, normal reader 0, writer 0, none seen 0)
+  member 3 WAL restarts: attempts 179, refused 2 (window-start reader 0, normal reader 2, writer 0, none seen 0)
+  member 4 WAL restarts: attempts 180, refused 27 (window-start reader 0, normal reader 27, writer 0, none seen 0)
+  publication windows 0, mean 0 us, max 0 us
+  snapshot reads 0 of 479960 reads, write p50/p99 9568/1291846 us, read p50/p99 274/20709 us
+== cwal: results/2026-11-28-t8-hooks-94aa2fa/mixed-cwal-r16.log
+  checkpoint runs 180, reached the WAL end on every member 69 (38%)
+  member 0: end 69/180, WAL restarted before 67 runs, max frames 1919, frames appended per run 207
+  member 1: end 133/180, WAL restarted before 115 runs, max frames 4564, frames appended per run 1040
+  member 2: end 171/180, WAL restarted before 142 runs, max frames 596, frames appended per run 166
+  member 3: end 177/180, WAL restarted before 150 runs, max frames 4949, frames appended per run 1033
+  member 4: end 178/180, WAL restarted before 134 runs, max frames 873, frames appended per run 169
+  final third (6 reports): wal_mb 46.9..50.7, rss_mb 113.0..119.1, fds 348.0..348.0; peak wal_mb 50.7
+  short member checkpoints 172 (refused 0): stopped by a read mark 172, not by a read mark 0
+    blocking lock held by a window-start reader 150 (87%), only window-start readers 136, a normal reader 36, no holder seen 0
+  member 0 WAL restarts: attempts 69, refused 2 (window-start reader 2, normal reader 0, writer 0, none seen 0)
+  member 1 WAL restarts: attempts 132, refused 17 (window-start reader 17, normal reader 0, writer 0, none seen 0)
+  member 2 WAL restarts: attempts 170, refused 28 (window-start reader 28, normal reader 0, writer 0, none seen 0)
+  member 3 WAL restarts: attempts 176, refused 26 (window-start reader 25, normal reader 1, writer 0, none seen 0)
+  member 4 WAL restarts: attempts 178, refused 43 (window-start reader 20, normal reader 23, writer 0, none seen 0)
+  publication windows 18013, mean 10261 us, max 812166 us
+  snapshot reads 144732 of 480020 reads, write p50/p99 11141/2030043 us, read p50/p99 266/24379 us

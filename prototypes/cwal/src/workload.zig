@@ -892,6 +892,9 @@ const ReaderJob = struct {
     window_wait_ns: u64 = 0,
 };
 
+/// The integrated module built with test hooks has `read_trace`.
+const trace_available = @hasDecl(cwal, "read_trace") and cwal.hooks;
+
 fn connMode(m: Mode) cwal.Mode {
     return if (m == .cwal) .cwal else .plain;
 }
@@ -933,9 +936,20 @@ fn writerThread(job: *WriterJob) void {
                 const rc = c.sqlite3_wal_checkpoint_v2(conn.db, Conn.schemaName(m).ptr, c.SQLITE_CHECKPOINT_PASSIVE, &log, &done);
                 const reached_end = rc == c.SQLITE_OK and done >= log;
                 if (!reached_end) complete = false;
-                if (cfg.ckpt_samples) out("ckpt t_s={d:.2} run={d} member={d} rc={d} log={d} done={d} end={d} seq={d} restarted={d}\n", .{
-                    t_s, job.ckpt_runs, m, rc, log, done, @intFromBool(reached_end), seq, @intFromBool(job.ckpt_runs != 0 and seq != job.last_seq[m]),
-                });
+                if (cfg.ckpt_samples) {
+                    // Integrated build with test hooks: the read lock that
+                    // stopped a checkpoint short, and who held it (normal
+                    // reader, window-start reader, writer).
+                    var blk: [160]u8 = undefined;
+                    const blocker: []const u8 = if (comptime trace_available) b: {
+                        if (rc != c.SQLITE_OK or reached_end) break :b "";
+                        const bl = cwal.read_trace.lastBlocker(conn, m) orelse break :b " blk=none";
+                        break :b std.fmt.bufPrint(&blk, " blk_index={d} blk_mark={d} blk_normal={d} blk_window={d} blk_writer={d}", .{ bl.index, bl.mark, bl.holders[0], bl.holders[1], bl.holders[2] }) catch "";
+                    } else "";
+                    out("ckpt t_s={d:.2} run={d} member={d} rc={d} log={d} done={d} end={d} seq={d} restarted={d}{s}\n", .{
+                        t_s, job.ckpt_runs, m, rc, log, done, @intFromBool(reached_end), seq, @intFromBool(job.ckpt_runs != 0 and seq != job.last_seq[m]), blocker,
+                    });
+                }
                 job.last_seq[m] = seq;
             }
             job.ckpt_ns += cwal.monotonicNs() - t;
@@ -1218,6 +1232,18 @@ pub fn run(dir: []const u8, cfg: Config) void {
     out("health mode={s} scenario={s} readers={d} ckpt_runs={d} ckpt_complete={d} reader_ops_min={d} reader_ops_max={d} reader_ops_offered={d:.0} reader_worst_us={d:.0} writer_ops={d} writer_ops_offered={d:.0}\n", tag ++ .{
         cfg.readers, wjob.ckpt_runs, wjob.ckpt_complete.load(.monotonic), if (cfg.readers == 0) 0 else rmin, rmax, offered_reads, us(rworst), wops, cfg.rate * cfg.duration_s,
     });
+    if (comptime trace_available) {
+        const t = cwal.read_trace;
+        for (0..files.len) |m| {
+            const r = t.restartStats(m);
+            out("restarts mode={s} member={d} attempts={d} refused={d} refused_window_start={d} refused_normal={d} refused_writer={d} refused_unknown={d}\n", .{
+                @tagName(cfg.mode), m, r.attempts, r.refused, r.refused_window_start, r.refused_normal, r.refused_writer, r.refused_unknown,
+            });
+        }
+        out("windows mode={s} count={d} mean_us={d:.0} max_us={d:.0}\n", .{
+            @tagName(cfg.mode), t.window_count, if (t.window_count != 0) us(t.window_ns_sum / t.window_count) else 0, us(t.window_ns_max),
+        });
+    }
     std.heap.c_allocator.free(rjobs);
 }
 

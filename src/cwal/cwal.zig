@@ -623,6 +623,143 @@ pub const test_delay = struct {
     }
 };
 
+/// Test builds only (T8 measurements): who holds each member's WAL read
+/// locks, which read mark stopped a checkpoint short, why a WAL restart was
+/// refused, and how long publication windows last. Process-wide and keyed by
+/// member number, so it assumes one set per process. Every hook returns at
+/// once without test hooks.
+pub const read_trace = struct {
+    /// Who took a read lock: a reader pinning members normally, a reader
+    /// opening snapshots during a publication window, or the writer.
+    pub const Holder = enum(u2) { normal, window_start, writer };
+    pub const Holders = [3]u32;
+    /// The read lock that stopped a checkpoint: the last read mark the
+    /// checkpointer could not take (SQLite then copies no further than
+    /// that mark's value), with the holders of that lock at that moment.
+    pub const Blocker = struct { index: u8 = 0, mark: u32 = 0, holders: Holders = @splat(0) };
+    pub const Restarts = struct {
+        attempts: u64 = 0,
+        refused: u64 = 0,
+        /// Refusals with a window-start reader, a normal reader or the
+        /// writer among the holders of read locks 1..4.
+        refused_window_start: u64 = 0,
+        refused_normal: u64 = 0,
+        refused_writer: u64 = 0,
+        refused_unknown: u64 = 0,
+    };
+    const nreaders = 5;
+
+    var lock: std.atomic.Value(u32) = .init(0);
+    var holders: [max_members][nreaders]Holders = @splat(@splat(@splat(0)));
+    var restarts: [max_members]Restarts = @splat(.{});
+    pub var window_count: u64 = 0;
+    pub var window_ns_sum: u64 = 0;
+    pub var window_ns_max: u64 = 0;
+    var window_start_ns: u64 = 0;
+
+    fn acquire() void {
+        while (lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+
+    fn release() void {
+        lock.store(0, .release);
+    }
+
+    fn kindOf(conn: *const Conn) Holder {
+        if (conn.role == .writer) return .writer;
+        return if (conn.opening_seq != 0) .window_start else .normal;
+    }
+
+    fn readMark(f: *const File, index: u8) u32 {
+        const shm: [*]u8 = @ptrCast(f.shm0 orelse return 0);
+        return @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 100 + 4 * @as(usize, index)))), .seq_cst);
+    }
+
+    /// Called by ioShmLock after the real lock call.
+    fn observe(conn: *Conn, f: *const File, offset: c_int, n: c_int, flags: c_int, rc: c_int) void {
+        if (!hooks) return;
+        const m = f.member;
+        if (offset == wal_ckpt_lock and n == 1 and flags & c.SQLITE_SHM_EXCLUSIVE != 0) {
+            // A checkpoint holds the checkpoint lock exclusively, in either
+            // mode, while it moves read marks and copies frames.
+            if (flags & c.SQLITE_SHM_LOCK != 0 and rc == c.SQLITE_OK) {
+                conn.trace_ckpt[m] = true;
+                conn.trace_blocker[m] = null;
+            } else if (flags & c.SQLITE_SHM_UNLOCK != 0) {
+                conn.trace_ckpt[m] = false;
+            }
+            return;
+        }
+        if (offset < wal_read_lock0 or offset >= wal_read_lock0 + nreaders) return;
+        const index: u8 = @intCast(offset - wal_read_lock0);
+        acquire();
+        defer release();
+        if (n == 1 and flags & c.SQLITE_SHM_SHARED != 0) {
+            if (flags & c.SQLITE_SHM_LOCK != 0 and rc == c.SQLITE_OK) {
+                const kind = kindOf(conn);
+                holders[m][index][@backingInt(kind)] += 1;
+                conn.trace_read_lock[m] = .{ .index = index, .kind = kind };
+            } else if (flags & c.SQLITE_SHM_UNLOCK != 0) {
+                if (conn.trace_read_lock[m]) |held| {
+                    if (held.index == index) {
+                        holders[m][index][@backingInt(held.kind)] -|= 1;
+                        conn.trace_read_lock[m] = null;
+                    }
+                }
+            }
+            return;
+        }
+        if (flags != c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) return;
+        if (conn.trace_ckpt[m] and n == 1 and index != 0) {
+            // A checkpoint taking read mark `index` to move it forward; when
+            // refused, it copies no further than the mark's value.
+            if (rc == c.SQLITE_BUSY) conn.trace_blocker[m] = .{ .index = index, .mark = readMark(f, index), .holders = holders[m][index] };
+            return;
+        }
+        if (!conn.trace_ckpt[m] and index == 1 and n == nreaders - 1) {
+            // walRestartLog: the first write after a checkpoint that reached
+            // the WAL end restarts the WAL only if no reader holds marks 1..4.
+            const r = &restarts[m];
+            r.attempts += 1;
+            if (rc != c.SQLITE_BUSY) return;
+            r.refused += 1;
+            var sum: Holders = @splat(0);
+            for (holders[m][1..]) |h| {
+                for (&sum, h) |*s, v| s.* += v;
+            }
+            if (sum[@backingInt(Holder.window_start)] != 0) r.refused_window_start += 1;
+            if (sum[@backingInt(Holder.normal)] != 0) r.refused_normal += 1;
+            if (sum[@backingInt(Holder.writer)] != 0) r.refused_writer += 1;
+            if (sum[0] + sum[1] + sum[2] == 0) r.refused_unknown += 1;
+        }
+    }
+
+    fn windowOpened() void {
+        if (!hooks) return;
+        window_start_ns = monotonicNs();
+    }
+
+    fn windowClosed() void {
+        if (!hooks) return;
+        const ns = monotonicNs() - window_start_ns;
+        window_count += 1;
+        window_ns_sum += ns;
+        window_ns_max = @max(window_ns_max, ns);
+    }
+
+    /// The read lock that stopped `conn`'s last checkpoint of `member`, or
+    /// null if no read mark stopped it.
+    pub fn lastBlocker(conn: *const Conn, member: usize) ?Blocker {
+        return conn.trace_blocker[member];
+    }
+
+    pub fn restartStats(member: usize) Restarts {
+        acquire();
+        defer release();
+        return restarts[member];
+    }
+};
+
 /// Test builds only: read the hook settings from the environment.
 fn registerHooks() void {
     fault.init();
@@ -926,6 +1063,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
     }
     const rc = realMethods(f).xShmLock.?(f.real, offset, n, flags);
     if (conn) |cn| {
+        read_trace.observe(cn, f, offset, n, flags, rc);
         if (offset == 1 and n >= 2 and flags & c.SQLITE_SHM_EXCLUSIVE != 0 and flags & c.SQLITE_SHM_LOCK != 0)
             cn.log("wal-index recovery lock member {d} rc={d}", .{ f.member, rc });
         if (cn.mode == .cwal and ckpt_exclusive and flags & c.SQLITE_SHM_LOCK != 0 and rc == c.SQLITE_OK) {
@@ -1391,6 +1529,12 @@ pub const Conn = struct {
     snapshot_open: bool = false,
     snapshot_mx: [max_members]u32 = @splat(0),
     stats: Stats = .{},
+    /// Test hooks only (`read_trace`): the read lock this handle holds on
+    /// each member, the read lock that stopped its last checkpoint, and
+    /// whether it holds the checkpoint lock.
+    trace_read_lock: [max_members]?struct { index: u8, kind: read_trace.Holder } = @splat(null),
+    trace_blocker: [max_members]?read_trace.Blocker = @splat(null),
+    trace_ckpt: [max_members]bool = @splat(false),
 
     const allocator = std.heap.c_allocator;
 
@@ -2163,6 +2307,7 @@ pub const Conn = struct {
         fault.event("gate-release");
         _ = @atomicRmw(u64, &conn.snap.?.seq, .Add, 1, .seq_cst);
         conn.window_open = false;
+        read_trace.windowClosed();
     }
 
     fn commitHook(arg: ?*anyopaque) callconv(.c) c_int {
@@ -2214,6 +2359,7 @@ pub const Conn = struct {
         fault.event("gate-acquire");
         _ = @atomicRmw(u64, &page.seq, .Add, 1, .seq_cst);
         conn.window_open = true;
+        read_trace.windowOpened();
         if (hooks and test_delay.window_delay_us != 0) _ = sys.usleep(test_delay.window_delay_us);
         return true;
     }
