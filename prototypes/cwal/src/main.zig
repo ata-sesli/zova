@@ -7,7 +7,7 @@ const c = @import("c");
 fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) std.fmt.BufPrintError![:0]u8 {
     return std.fmt.bufPrintSentinel(buf, fmt, args, 0);
 }
-const cwal = @import("cwal.zig");
+const cwal = @import("cwal");
 const Conn = cwal.Conn;
 const workload = @import("workload.zig");
 
@@ -1450,7 +1450,7 @@ fn cmdWSeed(dir: []const u8, args: Args) void {
 
 /// wrun <dir> --mode plain|journal|cwal --scenario mixed|objects|vectors|graph
 ///   [--rate R] [--readers N] [--read-rate R] [--duration-s S] [--report-s S]
-///   [--ckpt-every N] [--object-kib K] [--big-mib M] [--batch N]
+///   [--ckpt-every N] [--ckpt-samples 1] [--object-kib K] [--big-mib M] [--batch N]
 fn cmdWRun(dir: []const u8, args: Args) void {
     workload.run(dir, .{
         .mode = std.meta.stringToEnum(workload.Mode, args.get("--mode") orelse "cwal") orelse die("bad --mode", .{}),
@@ -1464,6 +1464,7 @@ fn cmdWRun(dir: []const u8, args: Args) void {
         .object_kib = args.int("--object-kib", 64),
         .big_mib = args.int("--big-mib", 16),
         .batch = args.int("--batch", 32),
+        .ckpt_samples = args.int("--ckpt-samples", 0) != 0,
     });
 }
 

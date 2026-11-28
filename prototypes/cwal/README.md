@@ -295,7 +295,14 @@ python3 torture.py --work /tmp/cwal-torture
 zig build -Doptimize=ReleaseFast
 ./bench.sh /tmp/cwal-bench     # filesystem chosen by the directory
 ./workload.py --dir /tmp/cwal-wl   # realistic workloads, all modes
+# The same commands against Zova's integrated CWAL (src/cwal/cwal.zig):
+zig build -Doptimize=ReleaseFast -Dimpl=integrated -p zig-out-int
+./workload.py --bin zig-out-int/bin/cwal --dir ~/cwal-wl --modes plain,cwal ...
 ```
+
+`-Dimpl=integrated` compiles every command against `src/cwal/cwal.zig`
+instead of this prototype's `src/cwal.zig`; `-Dtest-hooks=true` enables the
+integrated module's fault and delay hooks (the prototype always has them).
 
 `zig-out/bin/cwal` commands: `seed`, `writer`, `reader`, `check`, `recover`,
 `state` (prints the seqlock page), `bench`, `benchrw`, and for sets of 2 to
@@ -308,7 +315,13 @@ line), and the workload commands `wseed` (a five-file Zova-like set,
 mixed|objects|vectors|graph --rate R --readers N --read-rate R --duration-s S
 --report-s S`). `workload.py` seeds once per journal mode, calibrates each
 mode's maximum writer rate, then runs every mode at `--fraction` (0.5) of the
-slowest, or at `--rate`; `--report` prints interval lines for long runs.
+slowest, or at `--rate`; `--report` prints interval lines for long runs
+(RSS, open file descriptors, WAL size, checkpoint runs). `--ckpt-samples`
+(`wrun --ckpt-samples 1`) adds a `ckpt` line per member for every checkpoint
+run: frames in the WAL (`log`), frames checkpointed (`done`), whether it
+reached the WAL end, and whether the WAL restarted since the previous run
+(the WAL header's checkpoint sequence number changed). `--raw DIR` keeps
+each run's full output and `wcheck` result, and `--bin` selects the binary.
 Fault injection is
 controlled by environment: `CWAL_CRASH_AT=n` (SIGKILL at event n),
 `CWAL_CRASH_TAG=t[,t...]` (count only events with these tags), `CWAL_POWERLOSS=1` +

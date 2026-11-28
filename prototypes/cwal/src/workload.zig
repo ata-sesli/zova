@@ -11,7 +11,7 @@
 //! charged to) the ops queued behind it. Readers are open-loop too.
 const std = @import("std");
 const c = @import("c");
-const cwal = @import("cwal.zig");
+const cwal = @import("cwal");
 const Conn = cwal.Conn;
 
 pub const Mode = enum { plain, journal, cwal };
@@ -30,6 +30,8 @@ pub const Config = struct {
     /// WAL modes: a PASSIVE checkpoint of every member after this many
     /// writer ops (inside that op, as SQLite's autocheckpoint would be).
     ckpt_every: u64 = 100,
+    /// Print a `ckpt` line per member for every checkpoint run.
+    ckpt_samples: bool = false,
     object_kib: u64 = 64,
     big_mib: u64 = 16,
     batch: u64 = 32,
@@ -873,6 +875,8 @@ const WriterJob = struct {
     cpu_ns: u64 = 0,
     max_lag_ns: u64 = 0,
     conn: ?*Conn = null,
+    /// Each member's WAL checkpoint sequence number at the last checkpoint run.
+    last_seq: [files.len]u32 = @splat(0),
 };
 
 const ReaderJob = struct {
@@ -916,15 +920,26 @@ fn writerThread(job: *WriterJob) void {
         job.retries += w.transaction(kind);
         if (cfg.mode != .journal and cfg.ckpt_every != 0 and (i + 1) % cfg.ckpt_every == 0) {
             const t = cwal.monotonicNs();
+            const t_s = @as(f64, @floatFromInt(t -| job.shared.start_ns)) / 1e9;
             var complete = true;
             for (0..files.len) |m| {
+                // The WAL header's checkpoint sequence number changes each
+                // time the WAL restarts from frame 0, which a write can do
+                // only after a checkpoint reached the WAL end with no reader
+                // still using its frames.
+                const seq = walCheckpointSeq(job.shared.dir, files[m]);
                 var log: c_int = 0;
                 var done: c_int = 0;
                 const rc = c.sqlite3_wal_checkpoint_v2(conn.db, Conn.schemaName(m).ptr, c.SQLITE_CHECKPOINT_PASSIVE, &log, &done);
-                if (rc != c.SQLITE_OK or done < log) complete = false;
+                const reached_end = rc == c.SQLITE_OK and done >= log;
+                if (!reached_end) complete = false;
+                if (cfg.ckpt_samples) out("ckpt t_s={d:.2} run={d} member={d} rc={d} log={d} done={d} end={d} seq={d} restarted={d}\n", .{
+                    t_s, job.ckpt_runs, m, rc, log, done, @intFromBool(reached_end), seq, @intFromBool(job.ckpt_runs != 0 and seq != job.last_seq[m]),
+                });
+                job.last_seq[m] = seq;
             }
             job.ckpt_ns += cwal.monotonicNs() - t;
-            job.ckpt_runs += 1;
+            _ = @atomicRmw(u64, &job.ckpt_runs, .Add, 1, .monotonic);
             if (complete) _ = job.ckpt_complete.fetchAdd(1, .monotonic);
         }
         const end = cwal.monotonicNs();
@@ -1014,6 +1029,29 @@ fn fileSize(dir: []const u8, name: []const u8, suffix: []const u8) u64 {
     return @intCast(st.st_size);
 }
 
+/// The checkpoint sequence number in a member's WAL header (big-endian, at
+/// byte 12), or 0 when the WAL has no header yet.
+fn walCheckpointSeq(dir: []const u8, name: []const u8) u32 {
+    var zb: [1100]u8 = undefined;
+    const fd = c.open(bufPrintZ(&zb, "{s}/{s}-wal", .{ dir, name }).ptr, c.O_RDONLY);
+    if (fd < 0) return 0;
+    defer _ = c.close(fd);
+    var hdr: [16]u8 = undefined;
+    if (c.pread(fd, &hdr, hdr.len, 0) != hdr.len) return 0;
+    return std.mem.readInt(u32, hdr[12..16], .big);
+}
+
+/// Open file descriptors of this process.
+fn openFds() u64 {
+    const d = c.opendir("/proc/self/fd") orelse return 0;
+    defer _ = c.closedir(d);
+    var n: u64 = 0;
+    while (c.readdir(d)) |e| {
+        if (e.*.d_name[0] != '.') n += 1;
+    }
+    return n -| 1; // the directory stream's own descriptor
+}
+
 fn walBytes(dir: []const u8) u64 {
     var t: u64 = 0;
     for (files) |f| t += fileSize(dir, f, "-wal");
@@ -1063,6 +1101,7 @@ pub fn run(dir: []const u8, cfg: Config) void {
 
     // Monitor: peak RSS and WAL size, and interval reports.
     var peak_rss: u64 = 0;
+    var peak_fds: u64 = 0;
     var peak_wal: u64 = wal0;
     var last_report = shared.start_ns;
     var prev_w: Hist = .{};
@@ -1075,6 +1114,7 @@ pub fn run(dir: []const u8, cfg: Config) void {
     while (cwal.monotonicNs() < shared.end_ns + 50_000_000) {
         _ = c.usleep(100_000);
         peak_rss = @max(peak_rss, rssBytes());
+        peak_fds = @max(peak_fds, openFds());
         peak_wal = @max(peak_wal, walBytes(dir));
         const now = cwal.monotonicNs();
         if (cfg.report_s > 0 and now >= last_report + @as(u64, @intFromFloat(cfg.report_s * 1e9))) {
@@ -1094,11 +1134,11 @@ pub fn run(dir: []const u8, cfg: Config) void {
             const dr = r.minus(&prev_r);
             const secs = @as(f64, @floatFromInt(now - last_report)) / 1e9;
             const wops = wjob.ops.load(.monotonic);
-            out("interval t_s={d:.0} write_ops_s={d:.1} write_p50_us={d:.0} write_p99_us={d:.0} read_ops_s={d:.1} read_p50_us={d:.0} read_p99_us={d:.0} min_reader_ops_s={d:.1} rss_mb={d:.1} wal_mb={d:.1} db_mb={d:.1} ckpt_complete={d} fsyncs={d}\n", .{
-                @as(f64, @floatFromInt(now - shared.start_ns)) / 1e9, @as(f64, @floatFromInt(wops - prev_wops)) / secs, us(dw.pct(0.5)),  us(dw.pct(0.99)),
-                @as(f64, @floatFromInt(rops - prev_rops)) / secs,     us(dr.pct(0.5)),                                  us(dr.pct(0.99)), @as(f64, @floatFromInt(min_reader)) / secs,
-                mb(rssBytes()),                                       mb(walBytes(dir)),                                mb(dbBytes(dir)), wjob.ckpt_complete.load(.monotonic),
-                cwal.fault.syncs - syncs0,
+            out("interval t_s={d:.0} write_ops_s={d:.1} write_p50_us={d:.0} write_p99_us={d:.0} read_ops_s={d:.1} read_p50_us={d:.0} read_p99_us={d:.0} min_reader_ops_s={d:.1} rss_mb={d:.1} fds={d} wal_mb={d:.1} db_mb={d:.1} ckpt_runs={d} ckpt_complete={d} fsyncs={d}\n", .{
+                @as(f64, @floatFromInt(now - shared.start_ns)) / 1e9, @as(f64, @floatFromInt(wops - prev_wops)) / secs, us(dw.pct(0.5)),           us(dw.pct(0.99)),
+                @as(f64, @floatFromInt(rops - prev_rops)) / secs,     us(dr.pct(0.5)),                                  us(dr.pct(0.99)),          @as(f64, @floatFromInt(min_reader)) / secs,
+                mb(rssBytes()),                                       openFds(),                                        mb(walBytes(dir)),         mb(dbBytes(dir)),
+                @atomicLoad(u64, &wjob.ckpt_runs, .monotonic),        wjob.ckpt_complete.load(.monotonic),              cwal.fault.syncs - syncs0,
             });
             prev_w = w;
             prev_r = r;
@@ -1165,12 +1205,12 @@ pub fn run(dir: []const u8, cfg: Config) void {
         cfg.read_rate * @as(f64, @floatFromInt(cfg.readers)), @as(f64, @floatFromInt(rops)) / wall, us(rall.pct(0.5)), us(rall.pct(0.95)), us(rall.pct(0.99)), us(rall.max), rretries,                                       mb(rbytes) / wall,
         snaps,                                                @as(f64, @floatFromInt(wwait)) / 1e6,
     });
-    out("resources mode={s} scenario={s} wall_s={d:.1} cpu_s={d:.2} writer_cpu_s={d:.2} reader_cpu_s={d:.2} ckpt_s={d:.2} final_ckpt_ms={d:.0} max_rss_mb={d:.1} peak_rss_mb={d:.1} payload_mb={d:.2} wchar_mb={d:.1} write_bytes_mb={d:.1} write_amp={d:.2} disk_write_amp={d:.2} fsyncs={d} fsyncs_per_write_op={d:.2} peak_wal_mb={d:.1} db_growth_mb={d:.1}\n", tag ++ .{
-        wall,                                                                                                                   cpu_total,                 @as(f64, @floatFromInt(wjob.cpu_ns)) / 1e9,                                           @as(f64, @floatFromInt(rcpu)) / 1e9,
-        @as(f64, @floatFromInt(wjob.ckpt_ns)) / 1e9,                                                                            final_ckpt_ms,             @as(f64, @floatFromInt(ru.unnamed_0.ru_maxrss)) / 1024.0,                             mb(peak_rss),
-        mb(payload),                                                                                                            mb(io1.wchar - io0.wchar), mb(io1.write_bytes - io0.write_bytes),                                                if (payload != 0) @as(f64, @floatFromInt(io1.wchar - io0.wchar)) / @as(f64, @floatFromInt(payload)) else 0,
-        if (payload != 0) @as(f64, @floatFromInt(io1.write_bytes - io0.write_bytes)) / @as(f64, @floatFromInt(payload)) else 0, syncs,                     if (wops != 0) @as(f64, @floatFromInt(syncs)) / @as(f64, @floatFromInt(wops)) else 0, mb(peak_wal),
-        mb(db1 -| db0),
+    out("resources mode={s} scenario={s} wall_s={d:.1} cpu_s={d:.2} writer_cpu_s={d:.2} reader_cpu_s={d:.2} ckpt_s={d:.2} final_ckpt_ms={d:.0} max_rss_mb={d:.1} peak_rss_mb={d:.1} peak_fds={d} payload_mb={d:.2} wchar_mb={d:.1} write_bytes_mb={d:.1} write_amp={d:.2} disk_write_amp={d:.2} fsyncs={d} fsyncs_per_write_op={d:.2} peak_wal_mb={d:.1} db_growth_mb={d:.1}\n", tag ++ .{
+        wall,                                                                                                       cpu_total,                                                                                                              @as(f64, @floatFromInt(wjob.cpu_ns)) / 1e9,               @as(f64, @floatFromInt(rcpu)) / 1e9,
+        @as(f64, @floatFromInt(wjob.ckpt_ns)) / 1e9,                                                                final_ckpt_ms,                                                                                                          @as(f64, @floatFromInt(ru.unnamed_0.ru_maxrss)) / 1024.0, mb(peak_rss),
+        peak_fds,                                                                                                   mb(payload),                                                                                                            mb(io1.wchar - io0.wchar),                                mb(io1.write_bytes - io0.write_bytes),
+        if (payload != 0) @as(f64, @floatFromInt(io1.wchar - io0.wchar)) / @as(f64, @floatFromInt(payload)) else 0, if (payload != 0) @as(f64, @floatFromInt(io1.write_bytes - io0.write_bytes)) / @as(f64, @floatFromInt(payload)) else 0, syncs,                                                    if (wops != 0) @as(f64, @floatFromInt(syncs)) / @as(f64, @floatFromInt(wops)) else 0,
+        mb(peak_wal),                                                                                               mb(db1 -| db0),
     });
     // Starvation: an open-loop reader that falls behind its schedule shows
     // as fewer operations than offered.

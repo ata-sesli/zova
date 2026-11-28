@@ -11,6 +11,11 @@ of the seeded set.
   ./workload.py --dir ~/cwal-wl --scenarios mixed --duration 60
   ./workload.py --dir ~/cwal-wl --scenarios mixed --readers 2,8,16 --read-rate 50 \
       --duration 600 --report 30 --check     # 10-minute runs, integrity checked
+  # The integrated build (zig build -Dimpl=integrated -p zig-out-int), CWAL
+  # against plain WAL, every run's output and per-checkpoint samples kept:
+  ./workload.py --bin zig-out-int/bin/cwal --dir ~/cwal-wl --modes plain,cwal \
+      --scenarios mixed --rate 30 --readers 16 --read-rate 50 --duration 600 \
+      --report 10 --ckpt-samples --raw results/<date>-<name> --check
 """
 import argparse, os, re, shutil, subprocess, sys, time
 
@@ -26,17 +31,28 @@ def kv(line):
     return dict(re.findall(r"(\w+)=(\S+)", line))
 
 
-def wrun(set_dir, mode, scenario, rate, duration, report=0, extra=(), readers=None, read_rate=None):
+RAW = None  # directory for each run's raw output (--raw)
+
+
+def wrun(set_dir, mode, scenario, rate, duration, report=0, extra=(), readers=None, read_rate=None, raw_name=None):
     readers = readers or READERS[scenario][0]
     read_rate = read_rate or READERS[scenario][1]
     args = [BIN, "wrun", set_dir, "--mode", mode, "--scenario", scenario, "--rate", rate,
             "--readers", readers, "--read-rate", read_rate, "--duration-s", duration, "--report-s", report, *extra]
     p = subprocess.Popen([str(a) for a in args], stdout=subprocess.PIPE, text=True)
     res = {"ops": [], "intervals": []}
+    raw = open(os.path.join(RAW, raw_name + ".log"), "w") if RAW and raw_name else None
+    if raw:
+        raw.write("# " + " ".join(str(a) for a in args) + "\n")
     for line in p.stdout:
+        if raw:
+            raw.write(line)
+            raw.flush()
         if line.startswith("interval"):
             print("   ", line.strip(), flush=True)
             res["intervals"].append({k: float(v) for k, v in kv(line).items()})
+        elif line.startswith("ckpt "):
+            pass  # kept in the raw output only
         elif line.startswith(("summary", "resources", "health")):
             print("   ", line.strip(), flush=True)
             res.update(kv(line))
@@ -44,6 +60,8 @@ def wrun(set_dir, mode, scenario, rate, duration, report=0, extra=(), readers=No
             res["ops"].append(kv(line))
         elif line.startswith("FAIL"):
             print("   ", line.strip(), flush=True)
+    if raw:
+        raw.close()
     if p.wait() != 0:
         sys.exit(f"wrun {mode} {scenario} failed ({p.returncode})")
     return res
@@ -89,7 +107,11 @@ HEAD = (f"{'mode':8} {'write/s':>9} {'w_p50us':>8} {'w_p95us':>8} {'w_p99us':>8}
 
 
 def main():
+    global BIN, RAW
     ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", default=BIN, help="cwal binary (default: this prototype's zig-out)")
+    ap.add_argument("--raw", help="directory for each run's raw output")
+    ap.add_argument("--ckpt-samples", action="store_true", help="a line per member for every checkpoint run")
     ap.add_argument("--dir", required=True)
     ap.add_argument("--scenarios", default=",".join(SCENARIOS))
     ap.add_argument("--modes", default=",".join(MODES))
@@ -104,6 +126,10 @@ def main():
     ap.add_argument("--ckpt-every", type=int, default=100, help="writer ops between PASSIVE checkpoints")
     ap.add_argument("--check", action="store_true", help="run wcheck on every set after its run")
     a = ap.parse_args()
+    BIN = os.path.abspath(a.bin)
+    if a.raw:
+        RAW = os.path.abspath(a.raw)
+        os.makedirs(RAW, exist_ok=True)
     base = os.path.abspath(os.path.expanduser(a.dir))
     modes = a.modes.split(",")
     os.makedirs(base, exist_ok=True)
@@ -115,7 +141,7 @@ def main():
             print(subprocess.run([BIN, "wseed", d, "--journal", journal, *SEED], capture_output=True, text=True, check=True).stdout.strip(), flush=True)
 
     reader_counts = [int(x) for x in a.readers.split(",")] if a.readers else [None]
-    extra = ["--ckpt-every", a.ckpt_every]
+    extra = ["--ckpt-every", a.ckpt_every] + (["--ckpt-samples", 1] if a.ckpt_samples else [])
     for sc in a.scenarios.split(","):
         rate = a.rate
         if rate is None:
@@ -137,10 +163,14 @@ def main():
             for m in modes:
                 d = fresh(base, m, sc)
                 t = time.time()
-                r = wrun(d, m, sc, rate, a.duration, a.report, extra=extra, readers=readers, read_rate=read_rate)
+                r = wrun(d, m, sc, rate, a.duration, a.report, extra=extra, readers=readers, read_rate=read_rate,
+                         raw_name=f"{sc}-{m}-r{readers}")
                 if a.check:
                     ck = subprocess.run([BIN, "wcheck", d, "--mode", m], capture_output=True, text=True)
                     r["check"] = (ck.stdout.strip().splitlines() or ["?"])[-1]
+                    if RAW:
+                        with open(os.path.join(RAW, f"{sc}-{m}-r{readers}.check"), "w") as f:
+                            f.write(ck.stdout)
                     print(f"    {r['check']}", flush=True)
                     if ck.returncode != 0:
                         print(ck.stdout, flush=True)
