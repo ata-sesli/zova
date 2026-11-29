@@ -218,6 +218,79 @@ test "a member listed twice in one set is a protocol violation" {
     try expectOpenError(error.ProtocolViolation, paths.slice(), writer);
 }
 
+fn hardLink(existing: [:0]const u8, alias: [:0]const u8) !void {
+    if (std.c.link(existing.ptr, alias.ptr) != 0) return error.Link;
+}
+
+fn unlinkPath(path: [:0]const u8) !void {
+    if (std.c.unlink(path.ptr) != 0) return error.Unlink;
+}
+
+test "two names for one member in one set are a protocol violation" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    const main_path = try paths.add(&tmp.sub_path, "main.db");
+    try createMember(main_path);
+    try hardLink(main_path, try paths.add(&tmp.sub_path, "main-alias.db"));
+    try expectOpenError(error.ProtocolViolation, paths.slice(), writer);
+    try expectOpenError(error.ProtocolViolation, paths.slice(), reader);
+}
+
+test "a member with a second hard link is refused while the link exists" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    const s1 = try paths.add(&tmp.sub_path, "s1.db");
+    try createMember(s1);
+    var other: Paths = .{};
+    const alias = try other.add(&tmp.sub_path, "alias.db");
+    try hardLink(s1, alias);
+    try expectOpenError(error.MemberOwned, paths.slice(), writer);
+    try expectOpenError(error.MemberOwned, paths.slice(), reader);
+    try unlinkPath(alias);
+    const conn = try cwal.Conn.open(paths.slice(), writer);
+    conn.close();
+}
+
+test "a file in two sets through a hard link is refused while the first set has it open" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a: Paths = .{};
+    try createMember(try a.add(&tmp.sub_path, "a.db"));
+    const shared = try a.add(&tmp.sub_path, "shared.db");
+    try createMember(shared);
+    var b: Paths = .{};
+    try createMember(try b.add(&tmp.sub_path, "b.db"));
+    const alias = try b.add(&tmp.sub_path, "alias.db");
+    // The same set, with its member named through the link.
+    var a_alias: Paths = .{};
+    _ = try a_alias.add(&tmp.sub_path, "a.db");
+    _ = try a_alias.add(&tmp.sub_path, "alias.db");
+
+    const first = try cwal.Conn.open(a.slice(), writer);
+    defer first.close();
+    try crossCommit(first, 1);
+    try hardLink(shared, alias);
+    try expectOpenError(error.MemberOwned, b.slice(), reader);
+    try expectOpenError(error.MemberOwned, b.slice(), writer);
+    try expectOpenError(error.MemberOwned, a_alias.slice(), reader);
+    try expectOpenError(error.MemberOwned, a.slice(), reader);
+    // Nothing reached the WAL of the alias name.
+    var buf: [300]u8 = undefined;
+    const alias_wal = try std.fmt.bufPrintSentinel(&buf, "{s}-wal", .{alias}, 0);
+    try std.testing.expect(std.c.access(alias_wal.ptr, std.c.F_OK) != 0);
+    try unlinkPath(alias);
+    const same = try cwal.Conn.open(a.slice(), reader);
+    defer same.close();
+    try std.testing.expectEqual(@as(i64, 1), try count(same, "select count(*) from m1.t"));
+    try std.testing.expect(try integrityOk(same));
+}
+
 test "recovery rolls back a cross-file commit that reached only one member" {
     registerOnce();
     var tmp = std.testing.tmpDir(.{});

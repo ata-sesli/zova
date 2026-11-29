@@ -1,0 +1,281 @@
+bba78ca8adce3ef5f8c9bcc44d83d8e397baef72c1ffe9ff30dc26607252abda  zig-out-int-dbg/bin/cwal
+== process crash at every writer event
+  [plain crash] 1/1340 (0s)
+  [plain crash] 176/1340 (5s)
+  [plain crash] 279/1340 (10s)
+  [plain crash] 377/1340 (15s)
+  [plain crash] 437/1340 (20s)
+  [plain crash] 513/1340 (25s)
+  [plain crash] 574/1340 (30s)
+  [plain crash] 637/1340 (35s)
+  [plain crash] 693/1340 (40s)
+  [plain crash] 747/1340 (45s)
+  [plain crash] 793/1340 (51s)
+  [plain crash] 824/1340 (56s)
+  [plain crash] 869/1340 (61s)
+  [plain crash] 924/1340 (66s)
+  [plain crash] 969/1340 (71s)
+  [plain crash] 1011/1340 (76s)
+  [plain crash] 1044/1340 (83s)
+  [plain crash] 1074/1340 (88s)
+  [plain crash] 1117/1340 (93s)
+  [plain crash] 1161/1340 (98s)
+  [plain crash] 1197/1340 (103s)
+  [plain crash] 1240/1340 (108s)
+  [plain crash] 1265/1340 (114s)
+  [plain crash] 1281/1340 (119s)
+  [plain crash] 1298/1340 (125s)
+  [plain crash] 1337/1340 (130s)
+  [plain crash] 1340/1340 (130s)
+plain: events=1340 runs=1340 failures=135 recoveries={'none': 1205, '-': 135}
+      135  FAIL torn pairs main=# store=#
+  [cwal crash] 1/1678 (0s)
+  [cwal crash] 132/1678 (5s)
+  [cwal crash] 232/1678 (10s)
+  [cwal crash] 323/1678 (15s)
+  [cwal crash] 401/1678 (20s)
+  [cwal crash] 450/1678 (26s)
+  [cwal crash] 499/1678 (31s)
+  [cwal crash] 561/1678 (36s)
+  [cwal crash] 626/1678 (41s)
+  [cwal crash] 681/1678 (46s)
+  [cwal crash] 736/1678 (51s)
+  [cwal crash] 787/1678 (56s)
+  [cwal crash] 834/1678 (61s)
+  [cwal crash] 868/1678 (66s)
+  [cwal crash] 897/1678 (72s)
+  [cwal crash] 943/1678 (77s)
+  [cwal crash] 987/1678 (82s)
+  [cwal crash] 1035/1678 (87s)
+  [cwal crash] 1078/1678 (92s)
+  [cwal crash] 1091/1678 (97s)
+  [cwal crash] 1135/1678 (102s)
+  [cwal crash] 1173/1678 (107s)
+  [cwal crash] 1210/1678 (112s)
+  [cwal crash] 1250/1678 (117s)
+  [cwal crash] 1266/1678 (123s)
+  [cwal crash] 1304/1678 (128s)
+  [cwal crash] 1340/1678 (133s)
+  [cwal crash] 1375/1678 (138s)
+  [cwal crash] 1410/1678 (143s)
+  [cwal crash] 1431/1678 (150s)
+  [cwal crash] 1469/1678 (155s)
+  [cwal crash] 1501/1678 (160s)
+  [cwal crash] 1523/1678 (165s)
+  [cwal crash] 1559/1678 (171s)
+  [cwal crash] 1578/1678 (176s)
+  [cwal crash] 1609/1678 (181s)
+  [cwal crash] 1643/1678 (186s)
+  [cwal crash] 1675/1678 (191s)
+  [cwal crash] 1678/1678 (192s)
+cwal: events=1678 runs=1678 failures=0 recoveries={'none': 1527, 'rollback': 151}
+== power loss at every writer event, 1 seeds (unsynced writes dropped or torn)
+  [plain crash powerloss] 1/1340 (0s)
+  [plain crash powerloss] 195/1340 (5s)
+  [plain crash powerloss] 291/1340 (10s)
+  [plain crash powerloss] 336/1340 (15s)
+  [plain crash powerloss] 419/1340 (20s)
+  [plain crash powerloss] 502/1340 (25s)
+  [plain crash powerloss] 562/1340 (30s)
+  [plain crash powerloss] 620/1340 (35s)
+  [plain crash powerloss] 683/1340 (40s)
+  [plain crash powerloss] 708/1340 (46s)
+  [plain crash powerloss] 771/1340 (51s)
+  [plain crash powerloss] 826/1340 (56s)
+  [plain crash powerloss] 875/1340 (61s)
+  [plain crash powerloss] 922/1340 (67s)
+  [plain crash powerloss] 970/1340 (72s)
+  [plain crash powerloss] 1014/1340 (77s)
+  [plain crash powerloss] 1030/1340 (82s)
+  [plain crash powerloss] 1076/1340 (87s)
+  [plain crash powerloss] 1118/1340 (92s)
+  [plain crash powerloss] 1158/1340 (97s)
+  [plain crash powerloss] 1198/1340 (103s)
+  [plain crash powerloss] 1214/1340 (108s)
+  [plain crash powerloss] 1254/1340 (113s)
+  [plain crash powerloss] 1294/1340 (118s)
+  [plain crash powerloss] 1330/1340 (123s)
+  [plain crash powerloss] 1340/1340 (124s)
+plain: events=1340 runs=1340 failures=135 recoveries={'none': 1205, '-': 135}
+      135  FAIL torn pairs main=# store=#
+  [cwal crash powerloss] 1/1678 (0s)
+  [cwal crash powerloss] 137/1678 (5s)
+  [cwal crash powerloss] 203/1678 (10s)
+  [cwal crash powerloss] 279/1678 (15s)
+  [cwal crash powerloss] 356/1678 (21s)
+  [cwal crash powerloss] 420/1678 (26s)
+  [cwal crash powerloss] 491/1678 (31s)
+  [cwal crash powerloss] 557/1678 (36s)
+  [cwal crash powerloss] 624/1678 (41s)
+  [cwal crash powerloss] 676/1678 (47s)
+  [cwal crash powerloss] 722/1678 (52s)
+  [cwal crash powerloss] 777/1678 (57s)
+  [cwal crash powerloss] 824/1678 (62s)
+  [cwal crash powerloss] 867/1678 (67s)
+  [cwal crash powerloss] 909/1678 (72s)
+  [cwal crash powerloss] 949/1678 (80s)
+  [cwal crash powerloss] 985/1678 (85s)
+  [cwal crash powerloss] 1026/1678 (90s)
+  [cwal crash powerloss] 1069/1678 (95s)
+  [cwal crash powerloss] 1109/1678 (101s)
+  [cwal crash powerloss] 1154/1678 (106s)
+  [cwal crash powerloss] 1193/1678 (111s)
+  [cwal crash powerloss] 1215/1678 (116s)
+  [cwal crash powerloss] 1249/1678 (121s)
+  [cwal crash powerloss] 1286/1678 (126s)
+  [cwal crash powerloss] 1322/1678 (132s)
+  [cwal crash powerloss] 1358/1678 (137s)
+  [cwal crash powerloss] 1380/1678 (142s)
+  [cwal crash powerloss] 1411/1678 (147s)
+  [cwal crash powerloss] 1442/1678 (152s)
+  [cwal crash powerloss] 1478/1678 (157s)
+  [cwal crash powerloss] 1512/1678 (163s)
+  [cwal crash powerloss] 1527/1678 (168s)
+  [cwal crash powerloss] 1554/1678 (173s)
+  [cwal crash powerloss] 1584/1678 (178s)
+  [cwal crash powerloss] 1609/1678 (183s)
+  [cwal crash powerloss] 1639/1678 (188s)
+  [cwal crash powerloss] 1663/1678 (194s)
+  [cwal crash powerloss] 1678/1678 (197s)
+cwal: events=1678 runs=1678 failures=0 recoveries={'none': 1527, 'rollback': 151}
+== power loss during recovery
+  [recovery crash] 1/4320 (0s)
+  [recovery crash] 75/4320 (5s)
+  [recovery crash] 160/4320 (10s)
+  [recovery crash] 254/4320 (16s)
+  [recovery crash] 383/4320 (21s)
+  [recovery crash] 458/4320 (26s)
+  [recovery crash] 504/4320 (31s)
+  [recovery crash] 546/4320 (36s)
+  [recovery crash] 574/4320 (41s)
+  [recovery crash] 608/4320 (47s)
+  [recovery crash] 638/4320 (52s)
+  [recovery crash] 764/4320 (57s)
+  [recovery crash] 886/4320 (62s)
+  [recovery crash] 994/4320 (67s)
+  [recovery crash] 1037/4320 (72s)
+  [recovery crash] 1102/4320 (77s)
+  [recovery crash] 1158/4320 (82s)
+  [recovery crash] 1211/4320 (87s)
+  [recovery crash] 1267/4320 (92s)
+  [recovery crash] 1338/4320 (97s)
+  [recovery crash] 1464/4320 (102s)
+  [recovery crash] 1531/4320 (108s)
+  [recovery crash] 1568/4320 (113s)
+  [recovery crash] 1613/4320 (118s)
+  [recovery crash] 1652/4320 (123s)
+  [recovery crash] 1696/4320 (128s)
+  [recovery crash] 1731/4320 (133s)
+  [recovery crash] 1751/4320 (138s)
+  [recovery crash] 1769/4320 (143s)
+  [recovery crash] 1796/4320 (149s)
+  [recovery crash] 1829/4320 (154s)
+  [recovery crash] 1862/4320 (159s)
+  [recovery crash] 1893/4320 (165s)
+  [recovery crash] 1932/4320 (170s)
+  [recovery crash] 2042/4320 (175s)
+  [recovery crash] 2167/4320 (180s)
+  [recovery crash] 2207/4320 (185s)
+  [recovery crash] 2236/4320 (190s)
+  [recovery crash] 2263/4320 (196s)
+  [recovery crash] 2306/4320 (201s)
+  [recovery crash] 2338/4320 (206s)
+  [recovery crash] 2389/4320 (211s)
+  [recovery crash] 2423/4320 (216s)
+  [recovery crash] 2507/4320 (221s)
+  [recovery crash] 2606/4320 (226s)
+  [recovery crash] 2756/4320 (231s)
+  [recovery crash] 2873/4320 (236s)
+  [recovery crash] 2986/4320 (241s)
+  [recovery crash] 3030/4320 (246s)
+  [recovery crash] 3055/4320 (252s)
+  [recovery crash] 3074/4320 (257s)
+  [recovery crash] 3103/4320 (262s)
+  [recovery crash] 3140/4320 (267s)
+  [recovery crash] 3166/4320 (272s)
+  [recovery crash] 3192/4320 (277s)
+  [recovery crash] 3222/4320 (283s)
+  [recovery crash] 3250/4320 (289s)
+  [recovery crash] 3270/4320 (294s)
+  [recovery crash] 3301/4320 (299s)
+  [recovery crash] 3335/4320 (304s)
+  [recovery crash] 3366/4320 (309s)
+  [recovery crash] 3400/4320 (314s)
+  [recovery crash] 3434/4320 (319s)
+  [recovery crash] 3498/4320 (324s)
+  [recovery crash] 3614/4320 (330s)
+  [recovery crash] 3673/4320 (335s)
+  [recovery crash] 3764/4320 (340s)
+  [recovery crash] 3861/4320 (345s)
+  [recovery crash] 3982/4320 (350s)
+  [recovery crash] 4102/4320 (355s)
+  [recovery crash] 4165/4320 (360s)
+  [recovery crash] 4217/4320 (365s)
+  [recovery crash] 4275/4320 (370s)
+  [recovery crash] 4320/4320 (375s)
+cwal: torn states=20 runs=4320 failures=0
+== concurrent snapshots: writer + 2 reader processes x 2 threads
+plain ckpt=all: {'reads': 4443, 'mixed': 1049, 'broken': 0, 'reopen': 43, 'ckpt_attempts': 176, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 2194} check=ok
+cwal ckpt=all: {'reads': 3923, 'mixed': 0, 'broken': 0, 'reopen': 36, 'ckpt_attempts': 155, 'ckpt_denied': 155, 'snapshot_reads': 1113, 'seq_retries': 171, 'snapshot_waits': 0, 'admission_waits': 48, 'ckpt_races': 0, 'ckpt_fallbacks': 7, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 1948} check=ok
+plain ckpt=passive: {'reads': 6736, 'mixed': 666, 'broken': 0, 'reopen': 66, 'ckpt_attempts': 268, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 2980} check=ok
+cwal ckpt=passive: {'reads': 3062, 'mixed': 0, 'broken': 0, 'reopen': 28, 'ckpt_attempts': 121, 'ckpt_denied': 121, 'snapshot_reads': 931, 'seq_retries': 188, 'snapshot_waits': 0, 'admission_waits': 65, 'ckpt_races': 1, 'ckpt_fallbacks': 12, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 1511} check=ok
+== N files: live writer + 2 reader processes x 2 threads
+2 files cwal ckpt=all: {'reads': 3934, 'mixed': 0, 'broken': 0, 'snapshot_reads': 1232, 'seq_retries': 211, 'snapshot_waits': 0, 'admission_waits': 52, 'ckpt_violations': 0} check=ok
+2 files cwal ckpt=passive: {'reads': 3522, 'mixed': 0, 'broken': 0, 'snapshot_reads': 1111, 'seq_retries': 237, 'snapshot_waits': 0, 'admission_waits': 80, 'ckpt_violations': 0} check=ok
+3 files plain ckpt=all: {'reads': 3050, 'mixed': 1036, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=FAIL torn transactions=1
+3 files plain ckpt=passive: {'reads': 3059, 'mixed': 1224, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=FAIL torn transactions=1
+3 files cwal ckpt=all: {'reads': 3011, 'mixed': 0, 'broken': 0, 'snapshot_reads': 1036, 'seq_retries': 229, 'snapshot_waits': 0, 'admission_waits': 60, 'ckpt_violations': 0} check=ok
+3 files cwal ckpt=passive: {'reads': 2707, 'mixed': 0, 'broken': 0, 'snapshot_reads': 961, 'seq_retries': 281, 'snapshot_waits': 0, 'admission_waits': 92, 'ckpt_violations': 0} check=ok
+8 files plain ckpt=all: {'reads': 1501, 'mixed': 621, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+8 files plain ckpt=passive: {'reads': 1466, 'mixed': 681, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=FAIL torn transactions=1
+8 files cwal ckpt=all: {'reads': 1450, 'mixed': 0, 'broken': 0, 'snapshot_reads': 382, 'seq_retries': 139, 'snapshot_waits': 2, 'admission_waits': 36, 'ckpt_violations': 0} check=ok
+8 files cwal ckpt=passive: {'reads': 1042, 'mixed': 0, 'broken': 0, 'snapshot_reads': 345, 'seq_retries': 199, 'snapshot_waits': 4, 'admission_waits': 96, 'ckpt_violations': 0} check=ok
+== T2: deterministic delay points (R3, R6, no-late-alone, no-cross-flag; 3 files)
+pass no-cross-flag: new writer after a dead cross window  | seq=7 cross=1 writer2_exit=3 reader_exit=0 mixed=0 check=ok recovery=rollback
+pass no-late-alone: last holder dies during open          | paused=True reader_exit=0 reads=3750 mixed=0 late_alone_path=True check=ok recovery=none
+pass R3: foreign checkpoint + late alone                  | outsider_ckpt=0/6/6 paused=True opener=open-error ProtocolViolation wal_unchanged=True late_alone_path=True backfill_seen=True
+pass R3: same, opener holds another set                   | outsider_ckpt=0/6/6 paused=True opener=open-error ProtocolViolation wal_unchanged=True late_alone_path=True backfill_seen=True
+pass R6: foreign ckpt during recovery, outsider dies      | outsider_ckpt=0/3/3 paused=True opener=open-error ProtocolViolation wal_unchanged=True wal={'main.db': 12392, 's1.db': 32, 's2.db': 0}->{'main.db': 12392, 's1.db': 32, 's2.db': 0} refusal=checkpointed check=FAIL open ProtocolViolation recovery=-
+pass R6: same, outsider stays open                        | outsider_ckpt=0/3/3 paused=True opener=open-error ProtocolViolation wal_unchanged=True wal={'main.db': 12392, 's1.db': 32, 's2.db': 0}->{'main.db': 12392, 's1.db': 32, 's2.db': 0} refusal=locked-out check=FAIL open ProtocolViolation recovery=-
+pass R6: foreign ckpt attempt before truncation           | outsider_ckpt=err/database_is_locked/- paused=True opener=ready wal_unchanged=False wal={'main.db': 12392, 's1.db': 32, 's2.db': 0}->{'main.db': 4152, 's1.db': 32, 's2.db': 0} refusal=- check=ok recovery=none
+== T3/T7: exclusive member ownership (cross-process, same-process, races, hard links, bind mounts)
+pass B (reader) while A held, other process               | open-error MemberOwned
+pass B (writer) while A held, other process               | open-error MemberOwned
+pass A's main with 2 members while A held, other process  | open-error MemberOwned
+pass A again while A held, other process                  | ready ok
+pass A's WAL files unchanged by the refusals              | {'main.db': 0, 's1.db': 0, 's2.db': 0}
+pass A (writer) while B held, other process               | open-error MemberOwned
+pass B while A held, same process                         | open-error MemberOwned
+pass A while B held, same process                         | open-error MemberOwned
+pass A's main with 2 members while A held, same process   | open-error MemberOwned
+pass A twice in one process                               | ready ok
+pass B after A's holder was killed                        | ready ok
+pass A after B closed                                     | ready ok
+pass set listing one file twice (symlink)                 | open-error ProtocolViolation
+pass dp-own-a intact afterwards                           | check ok
+pass dp-own-b intact afterwards                           | check ok
+pass race: A vs B (shared member via symlink)             | overlaps=0 opened_a=789 opened_b=710 refused=1123 errors=0 
+pass race: A vs A's main with 2 members                   | overlaps=0 opened_a=746 opened_b=772 refused=1210 errors=0 
+pass hard link: one file twice in one set                 | open-error ProtocolViolation
+pass hard link: B (reader) with A's member while A held   | open-error MemberOwned
+pass hard link: B (writer) with A's member while A held   | open-error MemberOwned
+pass hard link: A again while A held and the link exists  | open-error MemberOwned
+pass hard link: A's WAL files unchanged, no WAL under the link's name | {'main.db': 0, 's1.db': 0, 's2.db': 0}
+pass hard link: A alone while the link exists             | open-error MemberOwned
+pass hard link: A after the link is removed               | ready ok
+pass hard link: A intact afterwards                       | check ok
+pass bind mount: same inode under both paths              | 
+pass bind mount: one file twice in one set                | open-error ProtocolViolation
+pass bind mount: A through M while A held, other process  | open-error MemberOwned
+pass bind mount: B with A's member through M while A held | open-error MemberOwned
+pass bind mount: A's WAL files unchanged by the refusals  | {'main.db': 0, 's1.db': 0, 's2.db': 0}
+pass bind mount: A through M while A held, same process   | open-error MemberOwned
+pass bind mount: B through M while A held, same process   | open-error MemberOwned
+pass bind mount: A through M alone                        | ready ok
+pass bind mount: B alone after A closed                   | ready ok
+pass bind mount: A intact afterwards                      | check ok
+RESULT PASS
+
+real	19m47.412s
+user	3m24.382s
+sys	4m8.621s

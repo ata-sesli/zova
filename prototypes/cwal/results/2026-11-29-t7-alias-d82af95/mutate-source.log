@@ -1,0 +1,146 @@
+test-cwal
++- run test test-cwal 19 pass, 9 skip, 3 fail (31 total)
+error: 'cwal.cwal_tests.test.two names for one member in one set are a protocol violation' failed:
+       expected error.ProtocolViolation, found error.Sqlite
+       /home/atawirtz/workspace/zova/src/cwal/cwal.zig:2165:13: 0x127e375 in exec (test_cwal_root.zig)
+                   return error.Sqlite;
+                   ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal.zig:1903:21: 0x1280d54 in open (test_cwal_root.zig)
+                           try conn.exec(bufPrintZ(&sql_buf, "create table if not exists {s}." ++ marker_table ++ "(k integer primary key, txn integer not null, mask integer not null)", .{schema}) catch return error.Io);
+                           ^
+       /home/atawirtz/tools/zig-x86_64-linux-0.17.0/lib/std/testing.zig:93:17: 0x12c62aa in expectEqualInner__func_1189 (std.zig)
+                       return error.TestExpectedEqual;
+                       ^
+       /home/atawirtz/tools/zig-x86_64-linux-0.17.0/lib/std/testing.zig:57:5: 0x12c6481 in expectEqual (test_cwal_root.zig)
+           return expectEqualInner(T, expected, actual);
+           ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:83:18: 0x12c6509 in expectOpenError (test_cwal_root.zig)
+           } else |err| try std.testing.expectEqual(expected, err);
+                        ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:237:5: 0x12ccb62 in test.two names for one member in one set are a protocol violation (test_cwal_root.zig)
+           try expectOpenError(error.ProtocolViolation, paths.slice(), writer);
+           ^
+error: 'cwal.cwal_tests.test.a member with a second hard link is refused while the link exists' failed:
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:82:9: 0x12c63c5 in expectOpenError (test_cwal_root.zig)
+               return error.TestUnexpectedOpen;
+               ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:252:5: 0x12cc169 in test.a member with a second hard link is refused while the link exists (test_cwal_root.zig)
+           try expectOpenError(error.MemberOwned, paths.slice(), writer);
+           ^
+error: 'cwal.cwal_tests.test.a file in two sets through a hard link is refused while the first set has it open' failed:
+       expected error.MemberOwned, found error.Sqlite
+       /home/atawirtz/workspace/zova/src/cwal/cwal.zig:2165:13: 0x127e375 in exec (test_cwal_root.zig)
+                   return error.Sqlite;
+                   ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal.zig:2004:13: 0x129cac1 in openSqlite (test_cwal_root.zig)
+                   try conn.exec(sql);
+                   ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal.zig:1870:9: 0x1280336 in open (test_cwal_root.zig)
+               try conn.openSqlite(paths, options);
+               ^
+       /home/atawirtz/tools/zig-x86_64-linux-0.17.0/lib/std/testing.zig:93:17: 0x12c62aa in expectEqualInner__func_1189 (std.zig)
+                       return error.TestExpectedEqual;
+                       ^
+       /home/atawirtz/tools/zig-x86_64-linux-0.17.0/lib/std/testing.zig:57:5: 0x12c6481 in expectEqual (test_cwal_root.zig)
+           return expectEqualInner(T, expected, actual);
+           ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:83:18: 0x12c6509 in expectOpenError (test_cwal_root.zig)
+           } else |err| try std.testing.expectEqual(expected, err);
+                        ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:279:5: 0x12ca15c in test.a file in two sets through a hard link is refused while the first set has it open (test_cwal_root.zig)
+           try expectOpenError(error.MemberOwned, b.slice(), reader);
+           ^
+failed command: ./.zig-cache/o/1f7f37b701bed6832c78934584ba6942/test-cwal --cache-dir=./.zig-cache --seed=0xfba6d245 --listen=-
+
+test-cwal
++- run test test-cwal-hooks 28 pass, 3 fail (31 total)
+sqlite: insert into m1.t values (1, 'dup'): UNIQUE constraint failed: t.k
+sqlite: insert into m1.t values (1, 'dup'): UNIQUE constraint failed: t.k
+error: 'cwal.cwal_tests.test.two names for one member in one set are a protocol violation' failed:
+       sqlite: create table if not exists m1._zova_cwal_marker(k integer primary key, txn integer not null, mask integer not null): disk I/O error
+       expected error.ProtocolViolation, found error.Sqlite
+       /home/atawirtz/workspace/zova/src/cwal/cwal.zig:2165:13: 0x1297ca8 in exec (test_cwal_root.zig)
+                   return error.Sqlite;
+                   ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal.zig:1903:21: 0x1299974 in open (test_cwal_root.zig)
+                           try conn.exec(bufPrintZ(&sql_buf, "create table if not exists {s}." ++ marker_table ++ "(k integer primary key, txn integer not null, mask integer not null)", .{schema}) catch return error.Io);
+                           ^
+       /home/atawirtz/tools/zig-x86_64-linux-0.17.0/lib/std/testing.zig:93:17: 0x13029ca in expectEqualInner__func_1328 (std.zig)
+                       return error.TestExpectedEqual;
+                       ^
+       /home/atawirtz/tools/zig-x86_64-linux-0.17.0/lib/std/testing.zig:57:5: 0x1302ba1 in expectEqual (test_cwal_root.zig)
+           return expectEqualInner(T, expected, actual);
+           ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:83:18: 0x1302c29 in expectOpenError (test_cwal_root.zig)
+           } else |err| try std.testing.expectEqual(expected, err);
+                        ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:237:5: 0x1309282 in test.two names for one member in one set are a protocol violation (test_cwal_root.zig)
+           try expectOpenError(error.ProtocolViolation, paths.slice(), writer);
+           ^
+error: 'cwal.cwal_tests.test.a member with a second hard link is refused while the link exists' failed:
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:82:9: 0x1302ae5 in expectOpenError (test_cwal_root.zig)
+               return error.TestUnexpectedOpen;
+               ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:252:5: 0x1308889 in test.a member with a second hard link is refused while the link exists (test_cwal_root.zig)
+           try expectOpenError(error.MemberOwned, paths.slice(), writer);
+           ^
+error: 'cwal.cwal_tests.test.a file in two sets through a hard link is refused while the first set has it open' failed:
+       sqlite: attach 'file:/home/atawirtz/workspace/zova/.zig-cache/tmp/wERk9oSBjLnzIDIS/alias.db?cwal=2&cwm=1' as m1: disk I/O error
+       expected error.MemberOwned, found error.Sqlite
+       /home/atawirtz/workspace/zova/src/cwal/cwal.zig:2165:13: 0x1297ca8 in exec (test_cwal_root.zig)
+                   return error.Sqlite;
+                   ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal.zig:2004:13: 0x12beb96 in openSqlite (test_cwal_root.zig)
+                   try conn.exec(sql);
+                   ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal.zig:1870:9: 0x1298f56 in open (test_cwal_root.zig)
+               try conn.openSqlite(paths, options);
+               ^
+       /home/atawirtz/tools/zig-x86_64-linux-0.17.0/lib/std/testing.zig:93:17: 0x13029ca in expectEqualInner__func_1328 (std.zig)
+                       return error.TestExpectedEqual;
+                       ^
+       /home/atawirtz/tools/zig-x86_64-linux-0.17.0/lib/std/testing.zig:57:5: 0x1302ba1 in expectEqual (test_cwal_root.zig)
+           return expectEqualInner(T, expected, actual);
+           ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:83:18: 0x1302c29 in expectOpenError (test_cwal_root.zig)
+           } else |err| try std.testing.expectEqual(expected, err);
+                        ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:279:5: 0x130687c in test.a file in two sets through a hard link is refused while the first set has it open (test_cwal_root.zig)
+           try expectOpenError(error.MemberOwned, b.slice(), reader);
+           ^
+failed command: ./.zig-cache/o/2b83cd763e6532194b61a656b2a3cc6b/test-cwal-hooks --cache-dir=./.zig-cache --seed=0xfba6d245 --listen=-
+
+Build Summary: 21/24 steps succeeded (2 failed); 47/62 tests passed (9 skipped, 6 failed)
+test-cwal transitive failure
++- run test test-cwal 19 pass, 9 skip, 3 fail (31 total)
+|  +- compile test test-cwal debug native success 1s MaxRSS:161M
+|     +- WriteFile cached
+|     +- compile lib zova_sqlite debug native cached 26ms MaxRSS:39M
+|     +- compile lib zova_sqlite debug native (reused)
+|     +- options cached
+|     +- translate-c cached 21ms MaxRSS:38M
+|     +- options cached
+|     +- options cached
+|     |  +- compile lib plugin_c_fixture debug native cached 30ms MaxRSS:39M
+|     |  +- compile lib plugin_cpp_fixture debug native cached 25ms MaxRSS:38M
+|     |  +- compile lib plugin_upgrade_fixture debug native cached 25ms MaxRSS:39M
+|     |  +- compile lib plugin_services_c_fixture debug native cached 27ms MaxRSS:39M
+|     |  +- compile lib plugin_services_cpp_fixture debug native cached 32ms MaxRSS:40M
+|     |  +- compile lib plugin_compatibility_c_fixture debug native cached 24ms MaxRSS:38M
+|     |  +- compile lib plugin_compatibility_cpp_fixture debug native cached 24ms MaxRSS:39M
+|     |  +- compile lib plugin_compatibility_upgrade_fixture debug native cached 27ms MaxRSS:40M
+|     |  +- compile lib plugin_recovery_c_fixture debug native cached 28ms MaxRSS:38M
+|     |  +- compile lib plugin_recovery_cpp_fixture debug native cached 28ms MaxRSS:38M
+|     |  +- compile lib plugin_zig_fixture debug native cached 24ms MaxRSS:39M
+|     +- translate-c cached 26ms MaxRSS:40M
++- run test test-cwal-hooks 28 pass, 3 fail (31 total)
+   +- compile test test-cwal-hooks debug native success 1s MaxRSS:164M
+      +- WriteFile (reused)
+      +- compile lib zova_sqlite debug native (reused)
+      +- compile lib zova_sqlite debug native (reused)
+      +- options (reused)
+      +- translate-c (reused)
+      +- options cached
+      +- options (+11 more reused dependencies)
+      +- translate-c (reused)
+

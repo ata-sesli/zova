@@ -1,0 +1,20 @@
+restored
+source path-keyed-ownership: rc=1 tests fail (killed)
+    +- run test test-cwal 19 pass, 9 skip, 3 fail (31 total)
+    error: 'cwal.cwal_tests.test.two names for one member in one set are a protocol violation' failed:
+    error: 'cwal.cwal_tests.test.a member with a second hard link is refused while the link exists' failed:
+    error: 'cwal.cwal_tests.test.a file in two sets through a hard link is refused while the first set has it open' failed:
+    +- run test test-cwal-hooks 28 pass, 3 fail (31 total)
+    error: 'cwal.cwal_tests.test.two names for one member in one set are a protocol violation' failed:
+    error: 'cwal.cwal_tests.test.a member with a second hard link is refused while the link exists' failed:
+    error: 'cwal.cwal_tests.test.a file in two sets through a hard link is refused while the first set has it open' failed:
+    +- run test test-cwal 19 pass, 9 skip, 3 fail (31 total)
+    +- run test test-cwal-hooks 28 pass, 3 fail (31 total)
+CWAL_MUTATE=path-keyed-ownership torture ownership: rc=1 detected
+    FAIL hard link: one file twice in one set                 | ready ok
+    FAIL hard link: B (reader) with A's member while A held   | ready ok
+    FAIL hard link: B (writer) with A's member while A held   | ready ok
+    FAIL hard link: A again while A held and the link exists  | ready ok
+    FAIL hard link: A's WAL files unchanged, no WAL under the link's name | {'main.db': 0, 's1.db': 0, 's2.db': 0}
+    FAIL hard link: A alone while the link exists             | ready ok
+    FAIL bind mount: one file twice in one set                | ready ok

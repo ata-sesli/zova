@@ -20,6 +20,7 @@
 //! wal-index header (walformat.html) while the writer holds the WAL write
 //! lock, and repairs WAL files only when no connection has the set open.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("sqlite_c");
 const sys = @import("cwal_sys");
 /// Fault injection, mutations, delay and pause points, and the debug log.
@@ -97,9 +98,10 @@ pub const fault = struct {
     /// SQLite has mapped them), "heads-process-wide" (a shared open reads
     /// the heads only when no other handle of this process is registered,
     /// the condition before T2), "no-ownership" (no member ownership),
-    /// "no-repair-lock" (recovery does not lock out other connections
-    /// before truncating), "no-root-check" (recovery does not compare the
-    /// marker root page with the torn commit's copy).
+    /// "path-keyed-ownership" (members compared by path and hard links
+    /// accepted, as before T7), "no-repair-lock" (recovery does not lock
+    /// out other connections before truncating), "no-root-check" (recovery
+    /// does not compare the marker root page with the torn commit's copy).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -1424,6 +1426,31 @@ fn fullPath(p: []const u8) Error![:0]u8 {
     return std.heap.c_allocator.dupeSentinel(u8, std.mem.sliceTo(&out, 0), 0) catch error.Io;
 }
 
+/// A file by device and inode, and its number of hard links.
+const FileId = struct {
+    dev: u64,
+    ino: u64,
+    links: u64,
+
+    fn same(a: FileId, b: FileId) bool {
+        return a.dev == b.dev and a.ino == b.ino;
+    }
+};
+
+/// stat(2) of a path, following symlinks; null (errno set) if it fails.
+/// Zig's libc bindings give struct stat only outside Linux, and statx(2)
+/// on Linux.
+fn fileId(path: [*:0]const u8) ?FileId {
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        if (std.c.statx(std.c.AT.FDCWD, path, 0, .{ .NLINK = true, .INO = true }, &stx) != 0) return null;
+        return .{ .dev = @as(u64, stx.dev_major) << 32 | stx.dev_minor, .ino = stx.ino, .links = stx.nlink };
+    }
+    var st: std.c.Stat = undefined;
+    if (std.c.stat(path, &st) != 0) return null;
+    return .{ .dev = @bitCast(@as(i64, st.dev)), .ino = @intCast(st.ino), .links = @intCast(st.nlink) };
+}
+
 /// Header and checkpoint info of a member's wal-index (`-shm`), read raw:
 /// the first connection to open the member truncates it.
 const ShmHead = [136]u8;
@@ -2290,14 +2317,34 @@ pub const Conn = struct {
     /// lock, which needs every owner gone, so while any handle holds the
     /// lock it names that handle's set. flock(2) locks belong to the open
     /// file description, so handles of one process exclude each other like
-    /// handles of different processes. A hard link or bind mount gives one
-    /// file two resolved paths, and is not detected.
+    /// handles of different processes.
+    ///
+    /// Aliases (T7). A bind mount gives a file a second path in the same
+    /// directory inode, so both paths reach one `-cwal-own` and the recorded
+    /// identity refuses the other path; a member reached twice in one set is
+    /// found by device and inode (`fileId`). A hard link gives the file a
+    /// second directory entry whose `-wal`, `-shm` and `-cwal-*` files are
+    /// separate, and only a lock on the member file itself could join them,
+    /// which SQLite's own locks rule out on macOS. So a member with more
+    /// than one link is refused (MemberOwned) while the link exists. A
+    /// member renamed or replaced while a set has it open is not detected.
     fn acquireMembers(conn: *Conn) Error!void {
         if (fault.mutated("no-ownership")) return;
+        const path_keyed = fault.mutated("path-keyed-ownership");
+        var ids: [max_members]?FileId = @splat(null);
         for (0..conn.nmembers) |i| {
+            if (!path_keyed) {
+                // A missing member fails later, when SQLite opens it.
+                ids[i] = fileId(conn.paths[i].ptr);
+                if (ids[i] == null and std.c._errno().* != sys.ENOENT) return error.Io;
+            }
             for (0..i) |j| {
                 if (std.mem.eql(u8, conn.paths[i], conn.paths[j])) return error.ProtocolViolation;
+                if (ids[i] != null and ids[j] != null and ids[i].?.same(ids[j].?)) return error.ProtocolViolation;
             }
+        }
+        for (ids[0..conn.nmembers]) |id| {
+            if (id != null and id.?.links > 1) return error.MemberOwned;
         }
         const id = try conn.identity();
         defer allocator.free(id);

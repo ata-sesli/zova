@@ -1742,7 +1742,112 @@ def ownership_tests(work):
         rows.append((label, ok, f"overlaps={overlaps} opened_a={t['opened_a']} opened_b={t['opened_b']} refused={t['refused']} errors={t['errors']} {' '.join(samples[:2])}"))
     _unlink_links(db)
     _unlink_links(dc)
+    return rows + ownership_hardlinks(work) + ownership_bind(work)
+
+
+def _hardlink_member(d, name, target):
+    """Replace member `name` of set d (and its side files) by a hard link."""
+    for f in os.listdir(d):
+        if f == name or f.startswith(name + "-"):
+            os.unlink(os.path.join(d, f))
+    os.link(target, os.path.join(d, name))
+
+
+def ownership_hardlinks(work):
+    """T7: a hard link gives a member a second name, with its own -wal,
+    -shm and -cwal-* files. Every set that reaches a linked member is
+    refused while the link exists."""
+    rows = []
+
+    def case(name, ok, detail):
+        rows.append(("hard link: " + name, ok, detail))
+
+    dh = dp_set(work, "hl-twice", 2)
+    _hardlink_member(dh, "s1.db", os.path.join(dh, "main.db"))
+    r = own_open(dh, 2)
+    case("one file twice in one set", r == "open-error ProtocolViolation", r)
+    da = dp_set(work, "hl-a", 3)
+    db = dp_set(work, "hl-b", 2)
+    h, line = holder(da, 3)
+    before = wal_sizes(da)
+    _hardlink_member(db, "s1.db", os.path.join(da, "s2.db"))
+    for role in ("reader", "writer"):
+        r = own_open(db, 2, role)
+        case(f"B ({role}) with A's member while A held", line == "ready" and r == "open-error MemberOwned", r)
+    r = own_open(da, 3)
+    case("A again while A held and the link exists", r == "open-error MemberOwned", r)
+    case("A's WAL files unchanged, no WAL under the link's name", wal_sizes(da) == before and not os.path.exists(os.path.join(db, "s1.db-wal")), str(wal_sizes(da)))
+    release(h)
+    r = own_open(da, 3)
+    case("A alone while the link exists", r == "open-error MemberOwned", r)
+    os.unlink(os.path.join(db, "s1.db"))
+    r = own_open(da, 3)
+    case("A after the link is removed", r == "ready ok", r)
+    cerr, _ = ncheck(da, 3, "cwal", [])
+    case("A intact afterwards", cerr is None, cerr or "check ok")
     return rows
+
+
+def ownership_bind(work):
+    """T7: a bind mount of a member directory gives its files a second path.
+    Runs the cases in an unprivileged user and mount namespace (unshare -rm);
+    reports them as skipped, with the reason, where that is not allowed."""
+    probe = subprocess.run(["unshare", "-rm", "true"], capture_output=True, text=True)
+    if probe.returncode != 0:
+        why = (probe.stderr.strip() or f"exit {probe.returncode}")[-120:]
+        return [("bind mount: all cases", None, f"SKIPPED: unshare -rm failed: {why}")]
+    p = subprocess.run(["unshare", "-rm", sys.executable, "-u", os.path.abspath(__file__), "--work", work, "--bind-child"],
+                       capture_output=True, text=True, timeout=600, env=_env())
+    rows = []
+    for line in p.stdout.splitlines():
+        if line.startswith("ROW\t"):
+            _, name, ok, detail = line.split("\t", 3)
+            rows.append(("bind mount: " + name, ok == "1", detail))
+    if p.returncode != 0 or not rows:
+        rows.append(("bind mount: child", False, f"exit {p.returncode}: {p.stderr.strip()[-160:]}"))
+    return rows
+
+
+def ownership_bind_child(work):
+    """Inside the namespace: M is a bind mount of set A's directory."""
+    da = dp_set(work, "bind-a", 3)
+    m = os.path.join(work, "dp-bind-mnt")
+    os.makedirs(m, exist_ok=True)
+    subprocess.run(["mount", "--bind", da, m], check=True)
+    rows = []
+
+    def case(name, ok, detail):
+        rows.append((name, ok, detail))
+
+    # One set naming A's s2 through both paths; B naming it through M.
+    dt = dp_set(work, "bind-twice", 3)
+    _link_member(dt, "s1.db", os.path.join(da, "s2.db"))
+    _link_member(dt, "s2.db", os.path.join(m, "s2.db"))
+    db = dp_set(work, "bind-b", 2)
+    _link_member(db, "s1.db", os.path.join(m, "s2.db"))
+    case("same inode under both paths", os.stat(os.path.join(da, "s2.db")).st_ino == os.stat(os.path.join(m, "s2.db")).st_ino, "")
+    r = own_open(dt, 3)
+    case("one file twice in one set", r == "open-error ProtocolViolation", r)
+    h, line = holder(da, 3)
+    before = wal_sizes(da)
+    r = own_open(m, 3)
+    case("A through M while A held, other process", line == "ready" and r == "open-error MemberOwned", r)
+    r = own_open(db, 2, "writer")
+    case("B with A's member through M while A held", r == "open-error MemberOwned", r)
+    case("A's WAL files unchanged by the refusals", wal_sizes(da) == before, str(wal_sizes(da)))
+    release(h)
+    r = own_open(m, 3, extra=["--hold", da, "--hold-files", 3])
+    case("A through M while A held, same process", r == "open-error MemberOwned", r)
+    r = own_open(db, 2, extra=["--hold", da, "--hold-files", 3])
+    case("B through M while A held, same process", r == "open-error MemberOwned", r)
+    r = own_open(m, 3)
+    case("A through M alone", r == "ready ok", r)
+    r = own_open(db, 2)
+    case("B alone after A closed", r == "ready ok", r)
+    cerr, _ = ncheck(da, 3, "cwal", [])
+    case("A intact afterwards", cerr is None, cerr or "check ok")
+    for name, ok, detail in rows:
+        print(f"ROW\t{name}\t{int(bool(ok))}\t{' '.join(str(detail).split())}", flush=True)
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1757,7 +1862,12 @@ def main():
     ap.add_argument("--io-positions", type=int, default=12, help="failure points per I/O error case")
     ap.add_argument("--allcap", type=int, default=4000, help="max crash points per all-event matrix")
     ap.add_argument("--split-dirs", nargs="*", default=[], help="put N-file set members on these directories too (other filesystems)")
+    ap.add_argument("--bind-child", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.bind_child:
+        # Run by ownership_bind inside `unshare -rm`, on its work directory.
+        ownership_bind_child(a.work)
+        return
     SPLIT_DIRS.extend(os.path.abspath(x) for x in a.split_dirs)
     rmset(a.work, ignore_errors=True)
     os.makedirs(a.work)
@@ -2103,10 +2213,10 @@ def main():
             failed |= not ok
 
     if want("ownership"):
-        print("== T3: exclusive member ownership (cross-process, same-process, races)", flush=True)
+        print("== T3/T7: exclusive member ownership (cross-process, same-process, races, hard links, bind mounts)", flush=True)
         for name, ok, detail in ownership_tests(a.work):
-            print(f"{'pass' if ok else 'FAIL'} {name:52} | {detail}", flush=True)
-            failed |= not ok
+            print(f"{'skip' if ok is None else 'pass' if ok else 'FAIL'} {name:52} | {detail}", flush=True)
+            failed |= ok is False
 
     if want("enforce"):
         print("== protocol enforcement: bypass statements, ordinary SQLite connections, journal modes, lost metadata (3 files)", flush=True)
