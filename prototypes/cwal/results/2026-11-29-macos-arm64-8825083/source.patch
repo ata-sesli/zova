@@ -1,0 +1,49 @@
+diff --git a/prototypes/cwal/src/workload.zig b/prototypes/cwal/src/workload.zig
+index 0e3b2bc..c9e7c01 100644
+--- a/prototypes/cwal/src/workload.zig
++++ b/prototypes/cwal/src/workload.zig
+@@ -859,8 +859,20 @@ pub fn seed(dir: []const u8, cfg: SeedConfig) void {
+ 
+ /// Sleep until monotonic time `ns` (absolute).
+ fn sleepUntil(ns: u64) void {
+-    var ts: [2]c_long = .{ @intCast(ns / 1_000_000_000), @intCast(ns % 1_000_000_000) };
+-    while (c.clock_nanosleep(c.CLOCK_MONOTONIC, 1, @ptrCast(&ts), null) != 0) {}
++    if (@hasDecl(c, "clock_nanosleep")) {
++        var ts: [2]c_long = .{ @intCast(ns / 1_000_000_000), @intCast(ns % 1_000_000_000) };
++        while (c.clock_nanosleep(c.CLOCK_MONOTONIC, 1, @ptrCast(&ts), null) != 0) {}
++    } else {
++        // macOS has no clock_nanosleep: sleep for the remaining time.
++        while (true) {
++            var now: c.struct_timespec = undefined;
++            _ = c.clock_gettime(c.CLOCK_MONOTONIC, &now);
++            const cur = @as(u64, @intCast(now.tv_sec)) * 1_000_000_000 + @as(u64, @intCast(now.tv_nsec));
++            if (cur >= ns) return;
++            var ts: c.struct_timespec = .{ .tv_sec = @intCast((ns - cur) / 1_000_000_000), .tv_nsec = @intCast((ns - cur) % 1_000_000_000) };
++            _ = c.nanosleep(&ts, null);
++        }
++    }
+ }
+ 
+ fn threadCpuNs() u64 {
+@@ -1315,7 +1327,7 @@ pub fn run(dir: []const u8, cfg: Config) void {
+     });
+     out("resources mode={s} scenario={s} wall_s={d:.1} cpu_s={d:.2} writer_cpu_s={d:.2} reader_cpu_s={d:.2} ckpt_s={d:.2} final_ckpt_ms={d:.0} max_rss_mb={d:.1} peak_rss_mb={d:.1} peak_fds={d} payload_mb={d:.2} wchar_mb={d:.1} write_bytes_mb={d:.1} write_amp={d:.2} disk_write_amp={d:.2} fsyncs={d} fsyncs_per_write_op={d:.2} peak_wal_mb={d:.1} db_growth_mb={d:.1}\n", tag ++ .{
+         wall,                                                                                                       cpu_total,                                                                                                              @as(f64, @floatFromInt(wjob.cpu_ns)) / 1e9,               @as(f64, @floatFromInt(rcpu)) / 1e9,
+-        @as(f64, @floatFromInt(wjob.ckpt_ns)) / 1e9,                                                                final_ckpt_ms,                                                                                                          @as(f64, @floatFromInt(ru.unnamed_0.ru_maxrss)) / 1024.0, mb(peak_rss),
++        @as(f64, @floatFromInt(wjob.ckpt_ns)) / 1e9,                                                                final_ckpt_ms,                                                                                                          @as(f64, @floatFromInt(if (@hasField(c.struct_rusage, "ru_maxrss")) ru.ru_maxrss else ru.unnamed_0.ru_maxrss)) / 1024.0, mb(peak_rss),
+         peak_fds,                                                                                                   mb(payload),                                                                                                            mb(io1.wchar - io0.wchar),                                mb(io1.write_bytes - io0.write_bytes),
+         if (payload != 0) @as(f64, @floatFromInt(io1.wchar - io0.wchar)) / @as(f64, @floatFromInt(payload)) else 0, if (payload != 0) @as(f64, @floatFromInt(io1.write_bytes - io0.write_bytes)) / @as(f64, @floatFromInt(payload)) else 0, syncs,                                                    if (wops != 0) @as(f64, @floatFromInt(syncs)) / @as(f64, @floatFromInt(wops)) else 0,
+         mb(peak_wal),                                                                                               mb(db1 -| db0),
+diff --git a/prototypes/cwal/torture.py b/prototypes/cwal/torture.py
+index f30e85b..1721ecd 100644
+--- a/prototypes/cwal/torture.py
++++ b/prototypes/cwal/torture.py
+@@ -1792,6 +1792,8 @@ def ownership_bind(work):
+     """T7: a bind mount of a member directory gives its files a second path.
+     Runs the cases in an unprivileged user and mount namespace (unshare -rm);
+     reports them as skipped, with the reason, where that is not allowed."""
++    if shutil.which("unshare") is None:
++        return [("bind mount: all cases", None, "SKIPPED: unshare not found (Linux only)")]
+     probe = subprocess.run(["unshare", "-rm", "true"], capture_output=True, text=True)
+     if probe.returncode != 0:
+         why = (probe.stderr.strip() or f"exit {probe.returncode}")[-120:]

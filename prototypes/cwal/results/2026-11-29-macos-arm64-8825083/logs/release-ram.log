@@ -1,0 +1,32 @@
+Started erase on disk12
+Unmounting disk
+Erasing
+Mounting disk
+Finished erase on disk12
+/dev/disk13s1 on /Volumes/cwalram (apfs, local, nodev, nosuid, journaled, noowners, mounted by atasesli)
+=== ReleaseSafe start 22:10:15 /Volumes/wipesides/codebase-memory-mcp-cache/cwal-verify2/bin-ReleaseSafe/bin/cwal
+ReleaseSafe ordering.log rc=0 RESULT PASS 86s
+ReleaseSafe ckptrace-run1.log rc=0 RESULT PASS 29s
+    'ckpt_races': 52 'ckpt_violations': 0
+ReleaseSafe ckptrace-run2.log rc=0 RESULT PASS 28s
+    'ckpt_races': 63 'ckpt_violations': 0
+ReleaseSafe ckptrace-run3.log rc=0 RESULT PASS 29s
+    'ckpt_races': 58 'ckpt_violations': 0
+ReleaseSafe ckptrace-run4.log rc=0 RESULT PASS 28s
+    'ckpt_races': 75 'ckpt_violations': 0
+ReleaseSafe ckptrace-mutated-no-ckpt-validate.log rc=1 RESULT FAIL 28s
+    'ckpt_races': 54 'ckpt_violations': 48
+=== ReleaseFast start 22:14:03 /Volumes/wipesides/codebase-memory-mcp-cache/cwal-verify2/bin-ReleaseFast/bin/cwal
+ReleaseFast ordering.log rc=0 RESULT PASS 87s
+ReleaseFast ckptrace-run1.log rc=0 RESULT PASS 27s
+    'ckpt_races': 70 'ckpt_violations': 0
+ReleaseFast ckptrace-run2.log rc=0 RESULT PASS 27s
+    'ckpt_races': 69 'ckpt_violations': 0
+ReleaseFast ckptrace-run3.log rc=0 RESULT PASS 27s
+    'ckpt_races': 67 'ckpt_violations': 0
+ReleaseFast ckptrace-run4.log rc=0 RESULT PASS 28s
+    'ckpt_races': 56 'ckpt_violations': 0
+ReleaseFast ckptrace-mutated-no-ckpt-validate.log rc=1 RESULT FAIL 26s
+    'ckpt_races': 69 'ckpt_violations': 58
+"disk12" ejected.
+RELEASE-DONE
