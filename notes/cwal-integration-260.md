@@ -977,6 +977,40 @@ done (decisions 3, 6 and 9). Package and ABI versions are unchanged
      the member list with `immutable=1` (decision 10). That test is what
      shows the read is harmless.
 
+**Phase 7 status: macOS verification of the integrated build (run
+2026-11-27, recorded 2026-11-29).** A native Apple Silicon run (Apple M1,
+macOS 15.7.8, APFS on an external disk) checked the integrated build at
+`96405a6`. Everything passed:
+- `zig build test` with and without `-Dexperimental-cwal`;
+- `test-cwal` and `test-cwal-hooks` in Debug, ReleaseSafe and ReleaseFast;
+- `test-c-api`;
+- Rust (`cargo nextest`) and Go;
+- CLI inspection and maintenance on a closed CWAL set, and, beside a live
+  writer in another process, as a reader. With the writer live, `reclaim`
+  and `compact` refuse with `Busy`.
+
+One cross-file commit makes 2 `F_FULLFSYNC` calls (one per member WAL) and
+no plain `fsync`. Raw results:
+`prototypes/cwal/results/2026-11-27-macos-arm64-verify-96405a6/` (start with
+`MANIFEST.md`).
+
+- **Open question for the production gate: directory syncs.** SQLite's
+  directory sync after it creates a file (`unixSync` →
+  `full_fsync(dirfd, 0, 0)`) uses plain `fsync` and ignores
+  `PRAGMA fullfsync`. It happens 3 times per enable and twice at an open
+  that creates WAL files. Suspected harmless, not tested: no commit is
+  acknowledged before a later `F_FULLFSYNC` flushes the drive cache.
+  Whether a power cut can lose a new `-wal` directory entry was not tested.
+  No fix now.
+- **Not CWAL issues:** ata-sesli/zova#272 (on macOS the CLI writes
+  redirected output at offset 0 instead of appending) and ata-sesli/zova#273
+  (`salvage` of a main bound to a vector store reports one copied
+  collection with no vectors, on CWAL and plain sets alike). No work here.
+- **Not yet run on macOS:** `ab05be4` (the WAL resets and the writer's
+  guard as the production path) and everything after it, and a torture run
+  of the integrated build (T1). Neither the JavaScript, Python and WASM
+  bindings nor Rust and Go against a `-Dexperimental-cwal` library ran there.
+
 ## 12. Decisions (approved 2026-11-26)
 
 1. **Format.** Storage format 15, with CWAL optional within it (§7).
