@@ -1,5 +1,7 @@
 # macOS verification of integrated CWAL at 96405a6, 2026-11-27
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Purpose: native macOS check of the integrated CWAL work (`src/cwal`,
   `src/database/cwal_set.zig`, phase 5 maintenance and CLI inspection, and the
   Darwin `F_FULLFSYNC` changes `2a70d8c` and `28afbcb`). This run tests the

@@ -1,5 +1,7 @@
 # Post-fix regression and mutation runs, 2026-11-26
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Source: commit `77c5b5a` (tag `cwal-prototype-baseline`). This is the
   prototype after the R1–R3 fixes.
 - Scratch filesystem: tmpfs. The suites ran with 8 jobs. See `HOST.txt`.

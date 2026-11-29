@@ -1,5 +1,7 @@
 # T1: second native ARM64 Linux run of the integrated build, 2026-11-29
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Purpose: rerun the T1 weak-memory sections on native ARM64 Linux after
   everything that landed since the first run (`d82af95`): the T8 WAL resets
   and writer-owned guard, T7 alias-safe ownership, the enable fix, the

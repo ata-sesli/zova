@@ -1,5 +1,7 @@
 # T8 option 2: pressure-aware selective admission
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - **Base commit** `cfeb4b7` (option 1), plus the uncommitted option 2
   experiment (`source.patch`, `git diff` at the time of the runs;
   `environment.txt`). Every switch is hooks-only (`-Dtest-hooks=true`).

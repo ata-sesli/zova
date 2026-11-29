@@ -1,5 +1,7 @@
 # T8: production selective admission and begin-time autocheckpoint
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - **Base commit** `6e27cd5`, plus the uncommitted implementation
   (`source.patch`, `git diff` at the time of the runs; `environment.txt`):
   - selective reader admission, always on (`SnapPage.restart_due`);

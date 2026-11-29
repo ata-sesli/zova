@@ -1,5 +1,7 @@
 # T8 step 5: the step 2 comparison with fix C (deferred checkpoint retry)
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Base commit `6e27cd5` plus fix C, uncommitted at run time: `Conn.retryCheckpoints`
   (`src/cwal/cwal.zig`) runs one more PASSIVE checkpoint of each member whose
   last checkpoint stopped short, before the writer's next transaction. The

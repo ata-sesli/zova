@@ -1,5 +1,7 @@
 # T1 early evidence: native Apple Silicon torture run, 2026-11-27
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Purpose: early native weak-memory evidence for tracked item T1 (the
   checkpoint counter's seqlock relies on store-then-load ordering across two
   `xShmBarrier` calls, which x86-64 gives for free and ARM64 does not), plus

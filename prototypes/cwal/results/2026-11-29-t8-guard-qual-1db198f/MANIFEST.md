@@ -1,5 +1,7 @@
 # T8 option 3 qualification: guard lifetime, torture, cap, long readers, member count
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - **Base commit** `1db198f` (option 3 committed), plus the uncommitted
   changes in `source.patch` (`git diff` at the time of the runs;
   `environment.txt`). Every switch is hooks-only (`-Dtest-hooks=true`), so

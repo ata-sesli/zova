@@ -1,5 +1,7 @@
 # T8 step 2: accelerated WAL-growth comparison on the integrated build
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Commit `e57480d`; binary `zig build -Doptimize=ReleaseFast -Dimpl=integrated -p zig-out-int`
   (Zova's `src/cwal/cwal.zig`, no test hooks). Host and filesystem: `environment.txt`
   (8 CPUs, btrfs on `/home`; scratch sets in `~/cwal-t8`).

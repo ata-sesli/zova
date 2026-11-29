@@ -1,5 +1,7 @@
 # T7: alias-safe member ownership, 2026-11-29
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Purpose: evidence for tracked item T7. Before this change, member ownership
   was keyed by resolved path only. A hard link or a bind mount gives a second
   path to the same file, which was not detected.

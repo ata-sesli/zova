@@ -1,8 +1,0 @@
-running 1 test
-test cwal_commits_a_transaction_across_main_and_a_bound_store ... ok
-
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.25s
-
-        PASS [   0.279s] (1/1) zova::journal cwal_commits_a_transaction_across_main_and_a_bound_store
-────────────
-     Summary [   0.280s] 1 test run: 1 passed, 137 skipped

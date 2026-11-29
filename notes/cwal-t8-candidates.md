@@ -2,8 +2,9 @@
 
 Date: 2026-11-28. Base commit `6e27cd5` plus uncommitted working-tree
 changes (fix C and the experiment switches below). Nothing here is
-committed. Raw results:
-`prototypes/cwal/results/2026-11-28-t8-candidates-6e27cd5/`.
+committed. Results:
+`prototypes/cwal/results/2026-11-28-t8-candidates-6e27cd5/`; raw logs on
+branch `archive/cwal-evidence` at `ded32bb`, same path.
 
 The chosen candidates (selective admission plus the begin-time automatic
 checkpoint) are now implemented as production code, and fix C and the
@@ -216,7 +217,7 @@ without selective admission was still growing at the end (26.6 MB at
 ## Write latency, interleaved repeat
 
 Two rounds, the second in reverse order, of five configurations, 300 s
-each (same workload, 90 harness runs where used). Raw logs in `repeat-300s/`.
+each (same workload, 90 harness runs where used). Raw logs in `repeat-300s/` of that directory on branch `archive/cwal-evidence` at `ded32bb`.
 
 | Run | Write p50 ms, round 1 / 2 | Write p95 ms, round 1 / 2 | Read p99 ms, round 1 / 2 | Read max ms, round 1 / 2 | Peak WAL MB, round 1 / 2 | Reader wait s, round 1 / 2 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -357,7 +358,7 @@ with selective admission.
   then wait in a window where no restart will happen. That costs latency,
   never correctness.
 - **Torture** (Debug hooks build, `readers`, `ckptrace`, `nreaders` 2–16
-  files; raw output in the results directory, `torture-admission-*.out`):
+  files; raw output `torture-admission-*.out` on branch `archive/cwal-evidence` at `ded32bb`):
   - `CWAL_ADMISSION=restart`: RESULT PASS; 0 mixed reads and 0 checkpoint
     violations in every CWAL row.
   - `CWAL_ADMISSION=wait`: 0 mixed, 0 violations, every check ok. The
@@ -381,7 +382,8 @@ with selective admission.
 
 Selective admission and the begin-time automatic checkpoint are now
 production code; fix C and the hooks-only `cwal.experiment` switches are
-removed. Raw results: `prototypes/cwal/results/2026-11-28-t8-production-6e27cd5/`.
+removed. Results: `prototypes/cwal/results/2026-11-28-t8-production-6e27cd5/`;
+raw logs on branch `archive/cwal-evidence` at `ded32bb`, same path.
 
 ### Changes
 

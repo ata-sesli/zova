@@ -1,4 +1,0 @@
-backup: ok
-source: /Volumes/wipesides/codebase-memory-mcp-cache/cwal-verify/cli/cwal/main.zova
-destination: /Volumes/wipesides/codebase-memory-mcp-cache/cwal-verify/out2/held-backup.zova
-verified: true

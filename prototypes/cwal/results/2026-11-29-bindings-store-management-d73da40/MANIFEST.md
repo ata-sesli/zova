@@ -1,5 +1,7 @@
 # Bound-store management in every binding, and CWAL across files, 2026-11-29
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Purpose: verify the bound-store management calls in the Rust, Python,
   JavaScript and Go bindings, and rerun each binding's CWAL tests against a
   `-Dexperimental-cwal` library with the bound store created and bound

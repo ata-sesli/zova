@@ -1,5 +1,7 @@
 # Python and JavaScript against a CWAL library, 2026-11-29
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Purpose: run the Python and JavaScript bindings against a native library
   built with `-Dexperimental-cwal`. Until now they had run only against the
   default library, where their CWAL tests take the "unsupported" branch.

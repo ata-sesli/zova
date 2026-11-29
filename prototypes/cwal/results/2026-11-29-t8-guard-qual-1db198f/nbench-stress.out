@@ -1,9 +1,0 @@
-== n=16 roff start 12:31:41
-   rc=0 write_ops_s=78.0 read_p99_us=12976 peak_fds=920 peak_rss_mb=45.9 acquires=0 members=0 windows=0 acquire_mean_us=0.0 acquire_max_us=0 admission_waits=498 
-== n=16 rguard start 12:32:12
-   rc=0 write_ops_s=43.5 read_p99_us=1098 peak_fds=973 peak_rss_mb=41.9 acquires=945 members=12658 windows=444 acquire_mean_us=307.4 acquire_max_us=9954 admission_waits=0 
-== n=31 roff start 12:32:42
-   rc=0 write_ops_s=74.9 read_p99_us=14025 peak_fds=1700 peak_rss_mb=67.6 acquires=0 members=0 windows=0 acquire_mean_us=0.0 acquire_max_us=0 admission_waits=436 
-== n=31 rguard start 12:33:14
-   rc=0 write_ops_s=47.9 read_p99_us=1753 peak_fds=1798 peak_rss_mb=66.3 acquires=761 members=16374 windows=325 acquire_mean_us=458.8 acquire_max_us=22901 admission_waits=0 
-== all done 12:33:45

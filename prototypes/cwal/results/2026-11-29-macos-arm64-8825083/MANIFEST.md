@@ -1,5 +1,7 @@
 # macOS verification of the CWAL branch at 8825083, 2026-11-29
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Purpose: native Apple Silicon check of `work/cwal-prototype` at `8825083`
   (PR ata-sesli/zova#275): the Zig suites, the T1 torture sections on the
   integrated CWAL build (`-Dimpl=integrated -Dtest-hooks=true`), the Rust and

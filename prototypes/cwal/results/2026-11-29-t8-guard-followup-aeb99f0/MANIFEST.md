@@ -1,5 +1,7 @@
 # T8 option 3 follow-up on aeb99f0: decisions, empty transactions, production path
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - **Base commit** `aeb99f0` (option 3 qualification), plus the changes
   committed with this directory. Two stages:
   1. **Hooks-only decisions:**

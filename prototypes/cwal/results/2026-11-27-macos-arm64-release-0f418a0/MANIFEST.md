@@ -1,5 +1,7 @@
 # T1 evidence: native Apple Silicon torture in release builds, 2026-11-27
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Purpose: close two gaps of `../2026-11-27-macos-arm64-0f418a0` (Debug
   only; 236 checkpoint races). The torture sections run as ReleaseSafe and
   ReleaseFast builds, and `ckptrace` runs 20 times per build mode (Debug,

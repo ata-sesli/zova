@@ -1,5 +1,7 @@
 # R6 partial-checkpoint check: false-positive run, 2026-11-27
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Purpose: check that the recovery-only torn-page check (`tornPageCheckpointed`)
   refuses no valid crash state. The check closes R6's remaining case, a
   checkpointer that died after copying part of a torn commit, before the

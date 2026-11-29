@@ -1,5 +1,7 @@
 # T8 option 3: WAL allocation overhead on ext4 and XFS
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - **Build:** commit `aeb99f0`, unchanged: `zig build -Doptimize=ReleaseFast
   -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks`, built before
   the runs. Every switch is hooks-only, so production builds are unchanged.

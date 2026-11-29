@@ -1,5 +1,7 @@
 # T8: fix candidates against the original CWAL (hooks build)
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - **Base commit** `6e27cd5`, plus uncommitted changes (`source.patch`,
   `environment.txt`):
   - fix C;

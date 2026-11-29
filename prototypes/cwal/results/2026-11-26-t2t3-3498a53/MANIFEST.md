@@ -1,5 +1,7 @@
 # T2/T3 verification runs, 2026-11-26
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Source: commit `3498a53` plus the uncommitted T2/T3 changes to `src/`
   and `torture.py`, saved as `source.patch` (SHA-256
   `71f6ab5e19dad284805c7d00784c255dc64b4f09de9ea39e5d19ab453868e18f`). To

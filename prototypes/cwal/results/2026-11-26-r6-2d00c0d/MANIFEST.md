@@ -1,5 +1,7 @@
 # R6 verification runs, 2026-11-26
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Source: commit `2d00c0d` plus the uncommitted R6 changes to `src/` and
   `torture.py`, saved as `source.patch` (SHA-256
   `5a6aba6387ba209ad31bc2352015e16762504e743d40651be2c0a543d520fd83`). To

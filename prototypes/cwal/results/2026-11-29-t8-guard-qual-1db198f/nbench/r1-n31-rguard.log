@@ -1,2 +1,0 @@
-nbench mode=cwal guard=on files=31 readers=16 read_rate=50 rate=0 span=4 write_ops_s=47.9 write_p50_us=18088 write_p99_us=68157 write_max_us=981797 read_ops_s=800.0 read_p50_us=713 read_p99_us=1753 read_max_us=230194 read_retries=0 fds_start=3 peak_fds=1798 rss_start_mb=3.5 peak_rss_mb=66.3 peak_wal_mb=39.4
-nguard files=31 acquires=761 members=16374 failures=0 capped=0 windows=325 releases=761 opens=1 open_us=22881 acquire_mean_us=458.8 acquire_max_us=22901 release_mean_us=148.0 admission_waits=0 snapshot_waits=4 reset_attempts=0 reset_done=0 reset_busy_marks=0

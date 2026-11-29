@@ -1,9 +1,10 @@
 # CWAL T8 option 2: pressure-aware selective admission
 
 Base `cfeb4b7` (option 1 committed), with the option 2 experiment
-uncommitted when the runs were made. Every switch is hooks-only. Raw results
+uncommitted when the runs were made. Every switch is hooks-only. Results
 are in `prototypes/cwal/results/2026-11-29-t8-pressure-cfeb4b7/`, starting
-with `MANIFEST.md`. All tables are in `summary.md` there.
+with `MANIFEST.md`. All tables are in `summary.md` there. Raw logs are on
+branch `archive/cwal-evidence` at `ded32bb`, same path.
 
 ## Result
 

@@ -1,5 +1,7 @@
 # T1: native ARM64 Linux run of the integrated build, 2026-11-29
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Purpose: native weak-memory evidence for tracked item T1 on Linux. The
   checkpoint counter's seqlock relies on store-then-load ordering across two
   `xShmBarrier` calls. x86-64 gives that for free and ARM64 does not. This is

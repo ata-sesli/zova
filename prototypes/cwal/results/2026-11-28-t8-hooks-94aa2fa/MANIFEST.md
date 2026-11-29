@@ -1,5 +1,7 @@
 # T8 step 3: what stops short checkpoints (test-hook build)
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - Base commit `94aa2fa` plus the `read_trace` instrumentation committed with
   these results (`src/cwal/cwal.zig`, hooks builds only; blocker output in
   `src/workload.zig`). Binary

@@ -1,9 +1,10 @@
 # CWAL T8 option 3: writer-owned protective snapshot read marks
 
 Base `1dde91c` (options 1 and 2 committed), with the option 3 experiment
-uncommitted when the runs were made. Every switch is hooks-only. Raw results
+uncommitted when the runs were made. Every switch is hooks-only. Results
 are in `prototypes/cwal/results/2026-11-29-t8-guard-1dde91c/`, starting
-with `MANIFEST.md`. All tables are in `summary.md` there.
+with `MANIFEST.md`. All tables are in `summary.md` there. Raw logs are on
+branch `archive/cwal-evidence` at `ded32bb`, same path.
 
 ## Result
 

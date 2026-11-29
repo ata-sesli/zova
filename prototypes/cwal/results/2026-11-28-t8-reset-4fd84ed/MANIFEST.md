@@ -1,5 +1,7 @@
 # T8 option 1: non-blocking pre-publication WAL resets
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - **Base commit** `4fd84ed`, plus the uncommitted experiment
   (`source.patch`, `git diff` at the time of the runs; `environment.txt`).
   Every switch is hooks-only (`-Dtest-hooks=true`). Production builds are

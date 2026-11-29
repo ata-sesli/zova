@@ -1,5 +1,7 @@
 # T8 option 3: writer-owned protective snapshot read marks
 
+Raw logs: branch archive/cwal-evidence at ded32bb, same path.
+
 - **Base commit** `1dde91c` (options 1 and 2 committed), plus the
   uncommitted option 3 experiment (`source.patch`, `git diff` at the time of
   the runs; `environment.txt`). Every switch is hooks-only

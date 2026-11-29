@@ -390,7 +390,8 @@ in two sets at once) and O2 (alone recovery never truncates a member that
 another handle has open, counting a handle that is still mapped).
 
 Results (2026-11-26, after the R6 fix, Python 3, 1.8 GB peak, 3 min 49 s;
-`results/2026-11-26-r6-2d00c0d/logs/model.log`):
+`results/2026-11-26-r6-2d00c0d/logs/model.log`, on branch
+`archive/cwal-evidence` at `ded32bb`):
 
 | Run | States | Result |
 |---|---|---|

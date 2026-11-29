@@ -4,8 +4,8 @@ Base `1db198f` (option 3 committed as the leading experimental candidate,
 option 1 as the fallback); the qualification below was committed as
 `aeb99f0`. At `aeb99f0` every switch was hooks-only. The follow-up makes the
 resets and the guard the CWAL writer's production behavior (still behind
-`-Dexperimental-cwal`). Raw results are in `prototypes/cwal/results/2026-11-29-t8-guard-qual-1db198f/`
-(start with `MANIFEST.md`; tables in `summary.md`). The follow-up on
+`-Dexperimental-cwal`). Results are in `prototypes/cwal/results/2026-11-29-t8-guard-qual-1db198f/`
+(start with `MANIFEST.md`; tables in `summary.md`; raw logs on branch `archive/cwal-evidence` at `ded32bb`). The follow-up on
 `aeb99f0` (decisions, empty transactions, ext4/XFS, production path) is in
 [Follow-up after aeb99f0](#follow-up-after-aeb99f0); its ext4/XFS results are
 in `prototypes/cwal/results/2026-11-29-t8-guard-fs-aeb99f0/`.
@@ -90,7 +90,7 @@ other handles' TRUNCATE and RESTART checkpoints of the member were refused.
   takes the guard and exits without closing. TRUNCATE from the parent is
   BUSY before the exit and OK after it.
 
-Mutation check (`mutate.out`): each mutation must make
+Mutation check (`mutate.out`, on branch `archive/cwal-evidence` at `ded32bb`): each mutation must make
 `zig build test-cwal -Dexperimental-cwal` fail.
 
 | Mutation | Result |
@@ -333,9 +333,9 @@ Tests (`src/cwal/cwal_tests.zig`):
 
 Mutations (`prototypes/cwal/results/2026-11-29-t8-guard-followup-aeb99f0/`):
 
-- **15 of 15 fail the tests on the final code** (`mutate.out`): the
+- **15 of 15 fail the tests on the final code** (`mutate.out`, on branch `archive/cwal-evidence` at `ded32bb`): the
   earlier 8, adapted to the production path, plus 7 new.
-- **Stage 1, the hooks-only decisions** (`mutate-hooks-stage.out`): three
+- **Stage 1, the hooks-only decisions** (`mutate-hooks-stage.out`, on the same branch): three
   earlier mutations first survived. They removed the release after a
   TEMP-only commit, after phase two, and on rollback; the statement-end
   release covered the test cases. Committing those cases through raw

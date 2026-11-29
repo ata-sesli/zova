@@ -1,8 +1,8 @@
 # CWAL T8 option 1: non-blocking pre-publication WAL resets
 
-Base `4fd84ed`, experiment uncommitted and hooks-only. Raw results are in
+Base `4fd84ed`, experiment uncommitted and hooks-only. Results are in
 `prototypes/cwal/results/2026-11-28-t8-reset-4fd84ed/`, starting with
-`MANIFEST.md`.
+`MANIFEST.md`. Raw logs are on branch `archive/cwal-evidence` at `ded32bb`, same path.
 
 ## Result
 
