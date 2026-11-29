@@ -1,4 +1,4 @@
-{"generatedBy": "zova C ABI 1.4.0",
+{"generatedBy": "zova C ABI 1.6.0",
  "trgmSql": [
   ["select quote(zova_trgm_similarity('attachment upload failed', 'attachement failed'))", ["0.53333333333333333"]],
   ["select quote(zova_trgm_similarity('', ''))", ["1.0"]],
