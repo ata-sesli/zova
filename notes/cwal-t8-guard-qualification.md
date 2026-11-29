@@ -487,5 +487,5 @@ WAL growth in any mode; CWAL adds its 13% per op on top.
 - **Two release paths have no direct test.** Zova's `endStatementRead` and
   `holdAlone` through `disable` are not exercised at the Zova level. Their
   CWAL-level counterparts are tested.
-- **Mount permission.** `/run/media/root` still has `o+x` from the ext4/XFS
-  runs; restore it with `sudo chmod o-x /run/media/root`.
+- **Mount permission.** `o+x` on `/run/media/root` from the ext4/XFS runs
+  was removed on 2026-11-29.
