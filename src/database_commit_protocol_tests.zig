@@ -84,7 +84,7 @@ test "a marker table without the protocol key is refused in main and in a store"
     try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
 }
 
-test "a marker table with another definition or an unknown protocol value is refused" {
+test "a marker table with another definition is not Zova, and an unknown protocol value is unsupported" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -96,7 +96,7 @@ test "a marker table with another definition or an unknown protocol value is ref
     try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
 
     try execRaw(main_path, "drop table _zova_cwal_marker; update _zova_meta set value = 'cwal-2' where key = 'commit_protocol'");
-    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+    try std.testing.expectError(error.UnsupportedZovaVersion, Database.open(main_path));
 
     try execRaw(main_path, "update _zova_meta set value = 'cwal-1' where key = 'commit_protocol'");
     var reopened = try Database.open(main_path);

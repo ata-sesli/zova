@@ -147,7 +147,10 @@ shared handle, use `SharedDatabase::with_exclusive`,
 Use `Database::open_with_options` with `OpenOptions { read_only: true, .. }`
 or `SharedDatabase::open_with_options` for read-only handles, and
 `set_busy_timeout` when an application wants SQLite to wait briefly on
-cross-handle contention. No nonzero timeout is installed by default.
+cross-handle contention. No nonzero timeout is installed by default. A write
+from a WAL transaction whose view predates another handle's commit fails with
+`Status::BusySnapshot` without waiting: roll back and run the transaction
+again. `docs/concurrency.md` lists, per lock error, whether to wait or retry.
 
 ## Example
 

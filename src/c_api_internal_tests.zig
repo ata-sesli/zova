@@ -3703,6 +3703,32 @@ test "c api maps and names the commit-set statuses" {
     try std.testing.expectEqual(zova_status.MEMBER_OWNED, failDb(handle, error.MemberOwned));
 }
 
+test "c api reports a write from a stale WAL view as BUSY_SNAPSHOT" {
+    try std.testing.expectEqual(@as(c_int, 19), @backingInt(zova_status.BUSY_SNAPSHOT));
+    try std.testing.expectEqualStrings("ZOVA_BUSY_SNAPSHOT", std.mem.span(zova_status_name(19)));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/snapshot.zova", .{tmp.sub_path[0..]}, 0);
+
+    var writer: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &writer, .out_error_message = null }));
+    defer _ = zova_database_close(writer);
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = writer, .sql = "pragma journal_mode=wal; create table t(x integer)" }));
+    var stale: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = db_path, .out_db = &stale, .out_error_message = null }));
+    defer _ = zova_database_close(stale);
+
+    try std.testing.expectEqual(zova_status.OK, zova_database_begin(&.{ .db = stale }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = stale, .sql = "select count(*) from t" }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = writer, .sql = "insert into t values (1)" }));
+    try std.testing.expectEqual(zova_status.BUSY_SNAPSHOT, zova_database_exec(&.{ .db = stale, .sql = "insert into t values (2)" }));
+    // The transaction is still open; rolling back and running again succeeds.
+    try std.testing.expectEqual(zova_status.OK, zova_database_rollback(&.{ .db = stale }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = stale, .sql = "insert into t values (2)" }));
+}
+
 test "c api set commit protocol validates the request and the handle" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

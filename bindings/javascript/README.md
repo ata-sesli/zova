@@ -237,6 +237,10 @@ try {
 ```
 
 The binding preserves Zova's status name, numeric status, and native message.
+A write from a WAL transaction whose view predates another handle's commit
+throws with `code === "ZOVA_BUSY_SNAPSHOT"` without waiting: roll back and run
+the transaction again. `docs/concurrency.md` lists, per lock error, whether to
+wait or retry.
 
 ## Deferred capabilities
 

@@ -18,6 +18,10 @@ pub enum Status {
     SqliteError,
     /// A progress callback cancelled the operation.
     Interrupted,
+    /// A WAL transaction that has read tried to write after another handle
+    /// committed. The transaction stays open but cannot write, and waiting
+    /// does not help: roll it back and run it again.
+    BusySnapshot,
     NotZovaPath,
     NotZovaDatabase,
     UnsupportedZovaVersion,
@@ -81,6 +85,7 @@ impl Status {
             zova_sys::ZOVA_MISUSE => Self::Misuse,
             zova_sys::ZOVA_SQLITE_ERROR => Self::SqliteError,
             zova_sys::ZOVA_INTERRUPTED => Self::Interrupted,
+            zova_sys::ZOVA_BUSY_SNAPSHOT => Self::BusySnapshot,
             zova_sys::ZOVA_NOT_ZOVA_PATH => Self::NotZovaPath,
             zova_sys::ZOVA_NOT_ZOVA_DATABASE => Self::NotZovaDatabase,
             zova_sys::ZOVA_UNSUPPORTED_ZOVA_VERSION => Self::UnsupportedZovaVersion,
@@ -140,6 +145,7 @@ impl Status {
             Self::Misuse => zova_sys::ZOVA_MISUSE,
             Self::SqliteError => zova_sys::ZOVA_SQLITE_ERROR,
             Self::Interrupted => zova_sys::ZOVA_INTERRUPTED,
+            Self::BusySnapshot => zova_sys::ZOVA_BUSY_SNAPSHOT,
             Self::NotZovaPath => zova_sys::ZOVA_NOT_ZOVA_PATH,
             Self::NotZovaDatabase => zova_sys::ZOVA_NOT_ZOVA_DATABASE,
             Self::UnsupportedZovaVersion => zova_sys::ZOVA_UNSUPPORTED_ZOVA_VERSION,

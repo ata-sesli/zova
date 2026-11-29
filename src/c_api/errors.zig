@@ -127,6 +127,7 @@ fn statusFromError(err: anyerror) zova_status {
     return switch (err) {
         error.OutOfMemory, error.NoMemory => .OUT_OF_MEMORY,
         error.Busy => .BUSY,
+        error.BusySnapshot => .BUSY_SNAPSHOT,
         error.Locked => .LOCKED,
         error.Constraint => .CONSTRAINT,
         error.CantOpen => .CANT_OPEN,
@@ -213,6 +214,7 @@ fn statusName(status: c_int) [*:0]const u8 {
         @backingInt(zova_status.MISUSE) => "ZOVA_MISUSE",
         @backingInt(zova_status.SQLITE_ERROR) => "ZOVA_SQLITE_ERROR",
         @backingInt(zova_status.INTERRUPTED) => "ZOVA_INTERRUPTED",
+        @backingInt(zova_status.BUSY_SNAPSHOT) => "ZOVA_BUSY_SNAPSHOT",
         @backingInt(zova_status.NOT_ZOVA_PATH) => "ZOVA_NOT_ZOVA_PATH",
         @backingInt(zova_status.NOT_ZOVA_DATABASE) => "ZOVA_NOT_ZOVA_DATABASE",
         @backingInt(zova_status.UNSUPPORTED_ZOVA_VERSION) => "ZOVA_UNSUPPORTED_ZOVA_VERSION",

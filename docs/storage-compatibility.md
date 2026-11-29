@@ -431,17 +431,22 @@ never exists without the key. Open validation enforces that rule:
 - `commit_protocol` without marker tables is valid; it is an interrupted enable
   or disable.
 
-Any other combination is rejected as not a valid Zova database.
+A `commit_protocol` value other than `cwal-1` names a commit protocol this
+release does not know, such as a later protocol version, and is refused with
+`UnsupportedZovaVersion` (`ZOVA_UNSUPPORTED_ZOVA_VERSION`, `32`). Any other
+combination is rejected as not a valid Zova database.
 
 A plain open of a CWAL set could checkpoint a partly written cross-file commit
 into a member's database file. Zova therefore reads main's `application_id`
 from the raw file header before SQLite opens it, and again through SQLite
 after opening, because a just-committed value can still be only in the WAL.
-This release has no CWAL open path in any build, so open, logical inspection
-and migration refuse a file with the CWAL `application_id` with
-`UnsupportedZovaVersion` (`ZOVA_UNSUPPORTED_ZOVA_VERSION`, `32`), and the
-refused connection does not checkpoint. Releases that predate format 15
-classify a CWAL set as `unsupported_future` and refuse it as well.
+Builds without the experimental CWAL option, which include every published
+package, have no CWAL open path, so open, logical inspection and migration
+refuse a file with the CWAL `application_id` with `UnsupportedZovaVersion`
+(`ZOVA_UNSUPPORTED_ZOVA_VERSION`, `32`), and the refused connection does not
+checkpoint. Builds with `-Dexperimental-cwal` open such a set through the
+protocol. Releases that predate format 15 classify a CWAL set as
+`unsupported_future` and refuse it as well.
 
 The 14 → 15 step changes only `_zova_meta.format_version`. A migrated set
 starts without any CWAL marker.

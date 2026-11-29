@@ -11,10 +11,10 @@
 //! require the key. The key without marker tables is an interrupted transition
 //! and stays valid.
 //!
-//! The CWAL open path is not integrated yet. Until it is, every build refuses
-//! a set whose `application_id` holds the CWAL value with
-//! `UnsupportedZovaVersion`, without letting SQLite checkpoint it, because a
-//! plain open would act as an outsider and could checkpoint a torn commit.
+//! Builds without `-Dexperimental-cwal` refuse a set whose `application_id`
+//! holds the CWAL value with `UnsupportedZovaVersion`, without letting SQLite
+//! checkpoint it, because a plain open would act as an outsider and could
+//! checkpoint a torn commit. CWAL builds open it through the protocol.
 
 const std = @import("std");
 const sqlite = @import("../sqlite.zig");
@@ -116,11 +116,12 @@ fn readApplicationId(db: *sqlite.Database) Error!i64 {
 }
 
 /// Whether main's `_zova_meta` declares the CWAL protocol. Any other value is
-/// not a format-15 file.
+/// a commit protocol this release does not know, such as a later protocol
+/// version, so the file is refused as unsupported rather than as not Zova.
 pub fn mainDeclaresProtocol(db: *sqlite.Database) Error!bool {
     const value = try metadataValueAlloc(std.heap.c_allocator, db, meta_key) orelse return false;
     defer std.heap.c_allocator.free(value);
-    if (!std.mem.eql(u8, value, cwal_value)) return error.NotZovaDatabase;
+    if (!std.mem.eql(u8, value, cwal_value)) return error.UnsupportedZovaVersion;
     return true;
 }
 

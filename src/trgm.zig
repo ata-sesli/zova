@@ -444,6 +444,7 @@ fn salvageOperationalError(err: Error) extension_impl.Error {
         error.SqliteError => error.SqliteError,
         error.InvalidArgument => error.InvalidArgument,
         error.Busy => error.Busy,
+        error.BusySnapshot => error.BusySnapshot,
         error.Locked => error.Locked,
         error.Constraint => error.Constraint,
         error.CantOpen => error.CantOpen,
