@@ -1,0 +1,6 @@
+................sss..................................................s.. [ 85%]
+............                                                             [100%]
+=========================== short test summary info ============================
+SKIPPED [3] tests/test_journal.py:96: the native library was built without -Dexperimental-cwal
+SKIPPED [1] tests/test_plugin_loading.py:15: requires isolated portable plugin fixture
+80 passed, 4 skipped in 2.92s

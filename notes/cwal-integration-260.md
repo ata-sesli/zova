@@ -1016,6 +1016,29 @@ no plain `fsync`. Raw results:
   of the integrated build (T1). Neither the JavaScript, Python and WASM
   bindings nor Rust and Go against a `-Dexperimental-cwal` library ran there.
 
+**Phase 7 status: Python and JavaScript against a CWAL library
+(2026-11-29).** Both bindings build against a `-Dexperimental-cwal` C
+library through `zova-sys`'s existing `ZOVA_LIB_DIR` and `ZOVA_INCLUDE_DIR`
+(binding READMEs, "Local Development" / "Local installation"). Their new
+CWAL tests check enable, a transaction across main and a bound object store
+(committed and rolled back), a reader handle, `Busy` for a second writer,
+`ZOVA_MEMBER_OWNED` and `ZOVA_COMMIT_SET_NEEDS_REPAIR` by name and code, and
+switching back to `none`. The cross-file test needs `ZOVA_TEST_CLI`, because
+no binding can bind a store. Python 83 passed, 1 skipped; JavaScript 95
+passed, 1 skipped; `zig build test -Dexperimental-cwal` passes. Raw results:
+`prototypes/cwal/results/2026-11-29-bindings-cwal-988ea01/`.
+
+- **Bug found and fixed: enable right after the switch to WAL.** On a handle
+  that switched the set to WAL and then enabled CWAL with nothing read or
+  written in between, `setCommitProtocol(.cwal)` failed with `SqliteError`
+  although the enable had finished (the set was CWAL; the handle turned
+  read-only). `enable` runs in exclusive locking mode, and a WAL first opened
+  in that mode keeps its wal-index in heap memory and cannot return to normal
+  locking, so the reopen found main locked. `enable` now reads every member
+  before exclusive mode. Regression test in
+  `src/database_cwal_set_tests.zig`; every earlier test wrote a table between
+  the two calls.
+
 ## 12. Decisions (approved 2026-11-26)
 
 1. **Format.** Storage format 15, with CWAL optional within it (§7).

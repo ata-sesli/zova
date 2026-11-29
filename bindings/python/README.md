@@ -86,6 +86,15 @@ uv run --isolated --with pytest python -m pytest
 The native build uses maturin, Cargo, and the Rust `zova` crate. Users do not
 need to locate a shared C library manually.
 
+To test against a native library built with `-Dexperimental-cwal`, build it
+from the repository root with `zig build c-abi -Dexperimental-cwal
+-Doptimize=ReleaseFast -Denable-dynamic-extensions=false -p <prefix>` and set
+`ZOVA_LIB_DIR=<prefix>/lib` and `ZOVA_INCLUDE_DIR=<prefix>/include` for both
+commands above. Cargo does not notice a rebuilt library at the same path, so
+use a separate `CARGO_TARGET_DIR` for it. The CWAL tests skip on a library
+without CWAL; the cross-file test also needs `ZOVA_TEST_CLI`, the path of a
+`zova` CLI, which creates the bound store.
+
 The Python API is part of the stable 1.x contract described in
 `../../API_STABILITY.md`.
 

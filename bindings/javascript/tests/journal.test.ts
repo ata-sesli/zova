@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { linkSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -19,13 +20,35 @@ afterEach(() => {
   }
 });
 
-function expectCode(run: () => unknown, code: string): void {
+function expectCode(run: () => unknown, code: string): ZovaError {
   try {
     run();
-    throw new Error(`expected ${code}`);
   } catch (error) {
     expect(error).toBeInstanceOf(ZovaError);
     expect((error as ZovaError).code).toBe(code);
+    return error as ZovaError;
+  }
+  throw new Error(`expected ${code}`);
+}
+
+/** Enable CWAL, or return false on a library built without it. */
+function enableCwal(db: Database): boolean {
+  try {
+    db.setCommitProtocol("cwal");
+    return true;
+  } catch (error) {
+    if (error instanceof ZovaError && error.code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") return false;
+    throw error;
+  }
+}
+
+function count(db: Database, sql: string): bigint {
+  const statement = db.prepare(sql);
+  try {
+    statement.step();
+    return statement.columnInteger(0);
+  } finally {
+    statement.close();
   }
 }
 
@@ -123,6 +146,108 @@ describe("journal mode and checkpoint", () => {
       if (outcome === "ok") await db.setCommitProtocol("none");
     } finally {
       await db.close();
+    }
+  });
+
+  test("a CWAL set has one writer and readers, and switches back", () => {
+    const file = path("fresh.zova");
+    const db = Database.create(file);
+    try {
+      db.setJournalMode("wal");
+      // Right after the switch to WAL, with nothing written yet.
+      if (!enableCwal(db)) return;
+      db.exec("create table rows(x); insert into rows values (1)");
+      expectCode(() => Database.open(file), "ZOVA_BUSY");
+      const reader = Database.open(file, { readOnly: true });
+      try {
+        expect(count(reader, "select count(*) from rows")).toBe(1n);
+        expectCode(() => reader.exec("insert into rows values (2)"), "ZOVA_READ_ONLY");
+        // Switching back needs the set to itself.
+        expectCode(() => db.setCommitProtocol("none"), "ZOVA_BUSY");
+      } finally {
+        reader.close();
+      }
+      db.setCommitProtocol("none");
+      db.exec("insert into rows values (2)");
+    } finally {
+      db.close();
+    }
+    // A plain set again: two read-write handles side by side.
+    const first = Database.open(file);
+    const second = Database.open(file);
+    try {
+      second.exec("insert into rows values (3)");
+      expect(count(first, "select count(*) from rows")).toBe(3n);
+    } finally {
+      second.close();
+      first.close();
+    }
+  });
+
+  test("CWAL reports MemberOwned and CommitSetNeedsRepair by name", () => {
+    const file = path("owned.zova");
+    const alias = `${file}.alias`;
+    const db = Database.create(file);
+    try {
+      db.setJournalMode("wal");
+      if (!enableCwal(db)) return;
+    } finally {
+      db.close();
+    }
+    // A member with a second hard link is refused while the link exists.
+    linkSync(file, alias);
+    expect(expectCode(() => Database.open(file), "ZOVA_MEMBER_OWNED").status).toBe(41);
+    unlinkSync(alias);
+    const plain = Database.open(file);
+    plain.setCommitProtocol("none");
+    plain.close();
+
+    // The CWAL flag in the header without CWAL's marker tables. Written from
+    // another process: a CWAL member must not be opened with another SQLite
+    // library in this one.
+    execFileSync(process.execPath, ["-e", [
+      'const { Database } = require("bun:sqlite");',
+      "const db = new Database(process.env.ZOVA_TEST_FILE);",
+      'db.exec("pragma application_id = 1514362673");',
+      'db.exec("pragma wal_checkpoint(truncate)");',
+      "db.close();",
+    ].join(" ")], { env: { ...process.env, ZOVA_TEST_FILE: file } });
+    expect(expectCode(() => Database.open(file), "ZOVA_COMMIT_SET_NEEDS_REPAIR").status).toBe(40);
+    expectCode(() => Database.open(file, { readOnly: true }), "ZOVA_COMMIT_SET_NEEDS_REPAIR");
+  });
+
+  // Bound stores are created with the CLI; the bindings cannot bind one.
+  const cli = process.env.ZOVA_TEST_CLI;
+  (cli ? test : test.skip)("CWAL commits a transaction across main and a bound store", () => {
+    const file = path("main.zova");
+    const store = file.replace(/main\.zova$/, "objects.zova");
+    Database.create(file).close();
+    execFileSync(cli!, ["object-store", "create", store]);
+    execFileSync(cli!, ["object-store", "bind", file, store]);
+    const db = Database.open(file);
+    try {
+      expect(db.setJournalMode("wal").map((member) => member.member)).toEqual(["main", "object_store"]);
+      if (!enableCwal(db)) return;
+      db.exec("create table rows(x)");
+      db.begin();
+      db.exec("insert into rows values (1)");
+      const kept = db.putObject(new TextEncoder().encode("committed with the row"));
+      db.commit();
+      db.begin();
+      db.exec("insert into rows values (2)");
+      const lost = db.putObject(new TextEncoder().encode("rolled back with the row"));
+      db.rollback();
+      const reader = Database.open(file, { readOnly: true });
+      try {
+        expect(count(reader, "select count(*) from rows")).toBe(1n);
+        expect(new TextDecoder().decode(reader.getObject(kept))).toBe("committed with the row");
+        expect(reader.hasObject(lost)).toBe(false);
+      } finally {
+        reader.close();
+      }
+      db.setCommitProtocol("none");
+    } finally {
+      db.close();
     }
   });
 });

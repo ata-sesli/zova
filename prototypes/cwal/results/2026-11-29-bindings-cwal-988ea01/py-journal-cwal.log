@@ -1,0 +1,7 @@
+tests/test_journal.py::test_set_journal_mode_switches_and_reports_the_set PASSED [ 14%]
+tests/test_journal.py::test_checkpoint_reports_wal_frames PASSED         [ 28%]
+tests/test_journal.py::test_in_memory_database_keeps_memory_mode PASSED  [ 42%]
+tests/test_journal.py::test_set_commit_protocol_switches_a_wal_set_or_reports_an_unsupported_library PASSED [ 57%]
+tests/test_journal.py::test_cwal_set_has_one_writer_and_readers_and_switches_back PASSED [ 71%]
+tests/test_journal.py::test_cwal_reports_member_owned_and_needs_repair_by_name PASSED [ 85%]
+tests/test_journal.py::test_cwal_commits_a_transaction_across_main_and_a_bound_store PASSED [100%]

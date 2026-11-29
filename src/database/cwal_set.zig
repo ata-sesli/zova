@@ -472,6 +472,12 @@ pub fn enable(db: *sqlite.Database, schemas: []const [:0]const u8) Error!void {
         if (try stmt.step() != .row or !std.ascii.eqlIgnoreCase(stmt.columnText(0), "wal")) return error.Misuse;
     }
 
+    // Read every member first, so each has its WAL open with a `-shm`
+    // wal-index. A member whose first WAL access comes in exclusive locking
+    // mode, as right after `journal_mode=wal` on this connection, keeps its
+    // wal-index in heap memory and cannot return to normal locking: the open
+    // that follows would find it locked.
+    for (schemas) |schema| try execPrint(db, "select count(*) from {s}.sqlite_schema", .{schema});
     try db.exec("pragma locking_mode=exclusive");
     defer {
         db.exec("pragma locking_mode=normal") catch {};

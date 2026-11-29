@@ -154,6 +154,29 @@ test "enable needs WAL mode on every member" {
     try std.testing.expect(!try commit_protocol.mainDeclaresProtocol(&db.sqlite_db));
 }
 
+test "a set enables CWAL right after the switch to WAL, with nothing written" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    {
+        var db = try Database.create(paths.main);
+        defer db.deinit();
+        _ = try db.setJournalMode(.wal);
+        try db.setCommitProtocol(.cwal);
+        try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try db.setCommitProtocol(.none);
+    }
+    try zova.createVectorStore(paths.store);
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    try db.bindVectorStore(paths.store);
+    _ = try db.setJournalMode(.wal);
+    try db.setCommitProtocol(.cwal);
+    try std.testing.expectEqual(@as(i64, 2), try markerTables(&db));
+}
+
 test "a flagged set without marker tables needs repair" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
