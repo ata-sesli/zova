@@ -274,3 +274,28 @@ fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_write_from_a_stale_wal_view_reports_busy_snapshot() {
+    let path = temp_path("busy-snapshot");
+    {
+        let mut writer = Database::create(&path).unwrap();
+        writer
+            .exec("pragma journal_mode=wal; create table t(x integer)")
+            .unwrap();
+        let mut stale = Database::open(&path).unwrap();
+
+        stale.begin().unwrap();
+        stale.exec("select count(*) from t").unwrap();
+        writer.exec("insert into t values (1)").unwrap();
+        let err = stale.exec("insert into t values (2)").unwrap_err();
+        assert_eq!(err.status(), Some(Status::BusySnapshot));
+        assert_eq!(Status::BusySnapshot.raw(), 19);
+        assert_eq!(Status::BusySnapshot.name(), "ZOVA_BUSY_SNAPSHOT");
+
+        // The transaction stays open; rolling back and running again works.
+        stale.rollback().unwrap();
+        stale.exec("insert into t values (2)").unwrap();
+    }
+    remove_set(&path);
+}

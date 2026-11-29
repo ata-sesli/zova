@@ -38,6 +38,10 @@ pub const Error = error{
     SqliteError,
     InvalidArgument,
     Busy,
+    /// A WAL transaction that has read tried to write after another handle
+    /// committed. SQLite does not wait on this: the transaction stays open but
+    /// cannot write, so roll it back and run it again (`SQLITE_BUSY_SNAPSHOT`).
+    BusySnapshot,
     Locked,
     Constraint,
     CantOpen,
@@ -199,11 +203,15 @@ fn endStatementRead(handle: *c.sqlite3, statement: *c.sqlite3_stmt) void {
 
 /// Map a failed exec or step on `handle`. A commit the connection's commit
 /// protocol refused in its commit hook gets the protocol's error, so exec and
-/// a prepared statement report the same refusal the same way.
+/// a prepared statement report the same refusal the same way. A write from a
+/// stale WAL snapshot is reported apart from an ordinary lock conflict,
+/// because waiting cannot clear it.
 fn connectionError(handle: *c.sqlite3, rc: c_int) Error {
-    if (c.sqlite3_extended_errcode(handle) == c.SQLITE_CONSTRAINT_COMMITHOOK) {
+    const extended = c.sqlite3_extended_errcode(handle);
+    if (extended == c.SQLITE_CONSTRAINT_COMMITHOOK) {
         if (coordinatorOf(handle)) |co| return co.commit_refused(co.context);
     }
+    if (rc == c.SQLITE_BUSY and extended == c.SQLITE_BUSY_SNAPSHOT) return error.BusySnapshot;
     return mapResultCode(rc);
 }
 

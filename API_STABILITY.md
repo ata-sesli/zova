@@ -88,6 +88,10 @@ it.
   savepoint when joining a caller transaction.
 - Migration-required, unsupported-future, unsupported-legacy, and
   no-migration-path are distinct outcomes.
+- A write from a stale WAL read view is `ZOVA_BUSY_SNAPSHOT`, distinct from
+  `ZOVA_BUSY` since 1.6.0. `docs/concurrency.md` states, per lock error,
+  whether the call waits for the busy timeout, whether the transaction stays
+  open, and whether to retry the call or the whole transaction.
 
 ## Ownership and lifetimes
 

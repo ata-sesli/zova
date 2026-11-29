@@ -16,6 +16,16 @@ const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
 const Journal = enum { rollback, wal };
 
+fn now() std.Io.Timestamp {
+    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io());
+}
+
+/// Milliseconds since `start`, to show that a call failed without waiting for
+/// its busy timeout.
+fn elapsedMs(start: std.Io.Timestamp) i64 {
+    return @intCast(@divTrunc(start.durationTo(now()).toNanoseconds(), std.time.ns_per_ms));
+}
+
 /// Paths of one database set inside a test temporary directory.
 const SetPaths = struct {
     main_buffer: [std.fs.max_path_bytes]u8 = undefined,
@@ -169,6 +179,9 @@ test "a second writer fails with Busy at once without a timeout and waits with o
         try first.beginImmediate();
         try first.kvPut("ns", "first", "value");
         try std.testing.expectError(error.Busy, second.beginImmediate());
+        // The refused begin left no transaction open.
+        try second.begin();
+        try second.rollback();
         try std.testing.expectError(error.Busy, second.kvPut("ns", "second", "value"));
 
         // With a busy timeout the second writer waits for the first to
@@ -194,6 +207,100 @@ test "a second writer fails with Busy at once without a timeout and waits with o
         try second.commit();
         try std.testing.expectEqual(@as(u64, 3), try first.kvCount("ns"));
     }
+}
+
+test "a transaction that has read fails its write with Busy at once while another handle writes" {
+    for ([_]Journal{ .rollback, .wal }) |journal| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: SetPaths = .{};
+        var writer = try createSeededSet(&paths, tmp.sub_path[0..], false, journal);
+        defer writer.deinit();
+        var other = try Database.openWithOptions(paths.main, .{ .busy_timeout_ms = 30_000 });
+        defer other.deinit();
+
+        try other.begin();
+        try std.testing.expectEqual(@as(i64, 1), try testingCount(&other, "select count(*) from records"));
+        try writer.beginImmediate();
+        try writer.kvPut("ns", "writer", "value");
+
+        // SQLite does not run the busy handler for a transaction that already
+        // holds a read on the file, because waiting could deadlock with the
+        // writer. The busy timeout is not used.
+        const start = now();
+        try std.testing.expectError(error.Busy, other.kvPut("ns", "other", "value"));
+        try std.testing.expectError(error.Busy, other.exec("insert into records(body) values('other')"));
+        try std.testing.expect(elapsedMs(start) < 10_000);
+
+        // The transaction stays open on its view. Rolling it back lets the
+        // writer commit, and the work runs again.
+        try std.testing.expectEqual(@as(i64, 1), try testingCount(&other, "select count(*) from records"));
+        try other.rollback();
+        try writer.commit();
+        try other.kvPut("ns", "other", "value");
+        try std.testing.expectEqual(@as(u64, 3), try writer.kvCount("ns"));
+    }
+}
+
+test "a WAL write from a stale view fails with BusySnapshot at once and keeps the transaction open" {
+    for ([_]bool{ false, true }) |bound| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: SetPaths = .{};
+        var writer = try createSeededSet(&paths, tmp.sub_path[0..], bound, .wal);
+        defer writer.deinit();
+        var stale = try Database.openWithOptions(paths.main, .{ .busy_timeout_ms = 30_000 });
+        defer stale.deinit();
+
+        // `stale` reads every member, then the writer commits.
+        try writer.beginImmediate();
+        const new_object = try writeNewEntries(&writer);
+        try stale.begin();
+        try expectView(&stale, new_object, false);
+        try writer.commit();
+
+        // Every write from the old view fails at once, through SQL and through
+        // the subsystem calls, with or without bound stores.
+        const start = now();
+        try std.testing.expectError(error.BusySnapshot, stale.kvPut("ns", "stale", "value"));
+        try std.testing.expectError(error.BusySnapshot, stale.exec("insert into records(body) values('stale')"));
+        try std.testing.expectError(error.BusySnapshot, stale.putObject("stale object"));
+        try std.testing.expectError(error.BusySnapshot, stale.putVector("v", "stale", .{ .f32 = &.{ 5, 6 } }));
+        try std.testing.expectError(error.BusySnapshot, stale.putGraphNode(.{ .graph_name = "g", .node_id = "stale", .kind = "n" }));
+        try std.testing.expect(elapsedMs(start) < 10_000);
+
+        // The transaction is still open and keeps its old view. Rolling back
+        // and running the work again sees the commit and succeeds.
+        try expectView(&stale, new_object, false);
+        try stale.rollback();
+        try stale.begin();
+        try expectView(&stale, new_object, true);
+        try stale.kvPut("ns", "stale", "value");
+        try stale.commit();
+        try std.testing.expectEqual(@as(u64, 3), try writer.kvCount("ns"));
+    }
+}
+
+test "rollback-journal mode reports a reader's write against a newer commit as Busy, not BusySnapshot" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: SetPaths = .{};
+    var writer = try createSeededSet(&paths, tmp.sub_path[0..], false, .rollback);
+    defer writer.deinit();
+    var other = try Database.open(paths.main);
+    defer other.deinit();
+
+    // In rollback-journal mode a commit waits for readers, so a transaction
+    // cannot read, see another handle commit, and then write. The writer's
+    // commit is refused while `other` holds its read.
+    try other.begin();
+    try std.testing.expectEqual(@as(i64, 1), try testingCount(&other, "select count(*) from records"));
+    try writer.beginImmediate();
+    try writer.kvPut("ns", "writer", "value");
+    try std.testing.expectError(error.Busy, writer.commit());
+    try std.testing.expectError(error.Busy, other.kvPut("ns", "other", "value"));
+    try other.rollback();
+    try writer.commit();
 }
 
 test "bound-store WAL readers pin each file when they first read it" {

@@ -33,6 +33,7 @@ pub const ZOVA_CORRUPT: zova_status = 15;
 pub const ZOVA_MISUSE: zova_status = 16;
 pub const ZOVA_SQLITE_ERROR: zova_status = 17;
 pub const ZOVA_INTERRUPTED: zova_status = 18;
+pub const ZOVA_BUSY_SNAPSHOT: zova_status = 19;
 pub const ZOVA_NOT_ZOVA_PATH: zova_status = 30;
 pub const ZOVA_NOT_ZOVA_DATABASE: zova_status = 31;
 pub const ZOVA_UNSUPPORTED_ZOVA_VERSION: zova_status = 32;

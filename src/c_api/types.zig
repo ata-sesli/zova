@@ -27,6 +27,7 @@ pub const zova_status = enum(c_int) {
     MISUSE = 16,
     SQLITE_ERROR = 17,
     INTERRUPTED = 18,
+    BUSY_SNAPSHOT = 19,
     NOT_ZOVA_PATH = 30,
     NOT_ZOVA_DATABASE = 31,
     UNSUPPORTED_ZOVA_VERSION = 32,

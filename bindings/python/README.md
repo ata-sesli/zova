@@ -114,7 +114,10 @@ in this release even though the native C ABI serializes its own calls.
 Use `Database.open(path, read_only=True)` for read-only handles, and
 `Database.set_busy_timeout(milliseconds)` when an application wants SQLite to
 wait briefly on cross-handle contention. No nonzero timeout is installed by
-default.
+default. A write from a WAL transaction whose view predates another handle's
+commit raises `ZovaError` with `status_name == "ZOVA_BUSY_SNAPSHOT"` without
+waiting: roll back and run the transaction again. `docs/concurrency.md` lists,
+per lock error, whether to wait or retry.
 
 Use `Database.last_insert_rowid()`, `Database.changes()`,
 `Database.total_changes()`, and `Statement.column_name(index)` for normal

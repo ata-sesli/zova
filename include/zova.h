@@ -107,6 +107,11 @@ typedef enum zova_status {
     ZOVA_MISUSE = 16,
     ZOVA_SQLITE_ERROR = 17,
     ZOVA_INTERRUPTED = 18,
+    /* A WAL transaction that has read tried to write after another handle
+     * committed. The transaction stays open but cannot write, and waiting does
+     * not help: roll it back and run it again. Before 1.6.0 this case was
+     * reported as ZOVA_BUSY. */
+    ZOVA_BUSY_SNAPSHOT = 19,
     ZOVA_NOT_ZOVA_PATH = 30,
     ZOVA_NOT_ZOVA_DATABASE = 31,
     ZOVA_UNSUPPORTED_ZOVA_VERSION = 32,

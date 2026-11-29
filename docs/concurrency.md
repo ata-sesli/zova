@@ -114,6 +114,51 @@ handle that starts an immediate transaction or performs a write fails with a
 busy error at once when it has no busy timeout, and waits for the first writer
 to finish when it has one. Funnel writes through one handle to avoid this.
 
+The wait has one exception: a transaction that has already read a file does
+not wait for that file's write lock. SQLite skips the busy timeout there,
+because the other writer may itself be waiting for this transaction's read to
+end. Start transactions that write with an immediate transaction, so the
+write lock is taken, with waiting, before the first read.
+
+## Lock errors and what to do
+
+Two errors report a conflict with another handle. Which one, and what it
+means, depends on where it occurs:
+
+| Error | Where it occurs | Waits for the busy timeout | Transaction afterwards | What to do |
+| --- | --- | --- | --- | --- |
+| Busy | Starting an immediate transaction, or a write outside a transaction, while another handle holds the write lock | Yes | None was started; the write did nothing | Retry the call, or raise the busy timeout |
+| Busy | A write inside a transaction that has not read that file yet | Yes | Still open, earlier work kept; the failed call left nothing | Retry the write, or roll back |
+| Busy | A write inside a transaction that has already read that file | No | Still open; it can read but not write | Roll back and run the transaction again |
+| Busy | Commit in rollback-journal mode while readers hold the file | Yes | Still open with its writes | Retry the commit when readers finish, or roll back |
+| BusySnapshot | WAL mode: a write inside a transaction that read, after another handle committed | No | Still open on its old view; it can read but not write | Roll back and run the transaction again |
+
+The errors are `error.Busy` and `error.BusySnapshot` in Zig, `ZOVA_BUSY` (10)
+and `ZOVA_BUSY_SNAPSHOT` (19) in C, and the same status in each binding
+(`Status::Busy` and `Status::BusySnapshot` in Rust, `StatusBusy` and
+`StatusBusySnapshot` in Go, the status name in Python and JavaScript).
+
+- **"Run the transaction again"** means repeating its reads as well as its
+  writes, so the decision belongs to the caller; Zova never retries a
+  transaction itself.
+- **A stale view cannot heal by waiting.** Its snapshot predates a commit, and
+  writing from it would overwrite data it has not seen. Before 1.6.0 this case
+  was reported as `ZOVA_BUSY`.
+- **Rollback-journal mode never returns `BusySnapshot`.** There a commit waits
+  for readers, so a transaction cannot read, see a later commit and then
+  write; the same pattern ends as the no-wait busy error above.
+- **An immediate transaction avoids both no-wait cases.** It takes the write
+  lock before reading, and Zova's own write calls already do so when no
+  transaction is open.
+
+On a CWAL set (see below), three more errors can occur:
+
+| Error | What to do |
+| --- | --- |
+| `CommitSetBroken` | Another handle crashed mid-commit. Close every handle on the set, then open it again. |
+| `CommitSetNeedsRepair` | Open refused a set it cannot repair safely. Do not retry; recover the data with `zova salvage` from a CWAL build, or the Zig salvage open. |
+| `MemberOwned` | A member file belongs to another open set. Close that set first. |
+
 ## Bound stores
 
 A bound object, vector or graph store is a separate file attached to the main

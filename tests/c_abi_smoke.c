@@ -3691,10 +3691,11 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    if (strcmp(zova_status_name(ZOVA_COMMIT_SET_BROKEN), "ZOVA_COMMIT_SET_BROKEN") != 0 ||
+    if (strcmp(zova_status_name(ZOVA_BUSY_SNAPSHOT), "ZOVA_BUSY_SNAPSHOT") != 0 ||
+        strcmp(zova_status_name(ZOVA_COMMIT_SET_BROKEN), "ZOVA_COMMIT_SET_BROKEN") != 0 ||
         strcmp(zova_status_name(ZOVA_COMMIT_SET_NEEDS_REPAIR), "ZOVA_COMMIT_SET_NEEDS_REPAIR") != 0 ||
         strcmp(zova_status_name(ZOVA_MEMBER_OWNED), "ZOVA_MEMBER_OWNED") != 0) {
-        fprintf(stderr, "commit-set status names: unexpected\n");
+        fprintf(stderr, "busy-snapshot and commit-set status names: unexpected\n");
         return 1;
     }
     expect_status(zova_database_set_journal_mode(&(zova_database_set_journal_mode_request){

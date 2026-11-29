@@ -235,6 +235,7 @@ fn abi_version_and_status_names_are_available() {
             assert_eq!(size, expected);
         }
         for (status, name) in [
+            (zova_sys::ZOVA_BUSY_SNAPSHOT, "ZOVA_BUSY_SNAPSHOT"),
             (zova_sys::ZOVA_COMMIT_SET_BROKEN, "ZOVA_COMMIT_SET_BROKEN"),
             (
                 zova_sys::ZOVA_COMMIT_SET_NEEDS_REPAIR,

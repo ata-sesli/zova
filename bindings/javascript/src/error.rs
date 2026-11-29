@@ -56,6 +56,7 @@ mod tests {
             zova::Status::InvalidArgument,
             zova::Status::OutOfMemory,
             zova::Status::Busy,
+            zova::Status::BusySnapshot,
             zova::Status::Locked,
             zova::Status::Constraint,
             zova::Status::CantOpen,

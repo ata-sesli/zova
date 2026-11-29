@@ -218,3 +218,24 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 	must(t, err)
 	must(t, second.Close())
 }
+
+func TestWriteFromStaleWALViewReportsBusySnapshot(t *testing.T) {
+	path := tempZovaPath(t, "busy-snapshot")
+	writer, err := Create(path)
+	must(t, err)
+	defer writer.Close()
+	must(t, writer.Exec("pragma journal_mode=wal; create table t(x integer)"))
+	stale, err := Open(path)
+	must(t, err)
+	defer stale.Close()
+
+	must(t, stale.Begin())
+	must(t, stale.Exec("select count(*) from t"))
+	must(t, writer.Exec("insert into t values (1)"))
+	if err := stale.Exec("insert into t values (2)"); !errorStatusIs(err, StatusBusySnapshot) {
+		t.Fatalf("stale write: got %v", err)
+	}
+	// The transaction stays open; rolling back and running again works.
+	must(t, stale.Rollback())
+	must(t, stale.Exec("insert into t values (2)"))
+}
