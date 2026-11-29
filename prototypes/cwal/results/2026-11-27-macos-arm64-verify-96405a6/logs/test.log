@@ -1,0 +1,190 @@
+interrupted output removed; migration may be retried
+migration termination/recovery: after_destination_reservation: ok
+interrupted output removed; migration may be retried
+migration termination/recovery: after_main_copy: ok
+interrupted output removed; migration may be retried
+migration termination/recovery: after_store_publication: ok
+interrupted output removed; migration may be retried
+migration termination/recovery: before_main_publication: ok
+published migration retained
+migration termination/recovery: after_main_publication: ok
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+ownership cleanup completed; existing destinations untouched
+published migration retained
+published migration retained
+published migration retained
+published migration retained
+published migration retained
+published migration retained
+published migration retained
+ownership cleanup completed; existing destinations untouched
+interrupted recovery preserves committed output and completes pending cleanup: ok
+Build Summary: 66/66 steps succeeded; 876/906 tests passed (30 skipped)
+test success
++- run exe sqlite-capabilities success 184ms
+|  +- compile exe sqlite-capabilities debug native success 225ms MaxRSS:59M
+|     +- WriteFile success
+|     +- compile lib zova_sqlite debug native success 2s MaxRSS:274M
+|     +- compile lib zova_sqlite debug native (reused)
++- run exe sqlite-diagnostics success 176ms
+|  +- compile exe sqlite-diagnostics debug native success 232ms MaxRSS:59M
+|     +- WriteFile (reused)
+|     +- compile lib zova_sqlite debug native (reused)
+|     +- compile lib zova_sqlite debug native (reused)
++- test-resolution-scope-100 success
+|  +- run test test-resolution-scope-100 9 pass (9 total) 421ms MaxRSS:13M
+|     +- compile test test-resolution-scope-100 debug native success 5s MaxRSS:370M
+|        +- WriteFile (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- options success
+|        +- options success
+|        |  +- compile lib plugin_c_fixture debug native success 259ms MaxRSS:56M
+|        |  +- compile lib plugin_cpp_fixture debug native success 164ms MaxRSS:56M
+|        |  +- compile lib plugin_upgrade_fixture debug native success 149ms MaxRSS:56M
+|        |  +- compile lib plugin_services_c_fixture debug native success 262ms MaxRSS:59M
+|        |  +- compile lib plugin_services_cpp_fixture debug native success 155ms MaxRSS:59M
+|        |  +- compile lib plugin_compatibility_c_fixture debug native success 150ms MaxRSS:56M
+|        |  +- compile lib plugin_compatibility_cpp_fixture debug native success 259ms MaxRSS:56M
+|        |  +- compile lib plugin_compatibility_upgrade_fixture debug native success 1s MaxRSS:56M
+|        |  +- compile lib plugin_recovery_c_fixture debug native success 159ms MaxRSS:57M
+|        |  +- compile lib plugin_recovery_cpp_fixture debug native success 257ms MaxRSS:57M
+|        |  +- compile lib plugin_zig_fixture debug native success 1s MaxRSS:239M
+|        +- translate-c success 196ms MaxRSS:32M
++- test-core success
+|  +- run test test-core 230 pass, 23 skip (253 total) 25s MaxRSS:67M
+|     +- compile test test-core debug native success 11s MaxRSS:529M
+|        +- WriteFile (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- options (reused)
+|        +- options (+11 more reused dependencies)
+|        +- translate-c (reused)
++- test-objects success
+|  +- run test test-objects 125 pass (125 total) 13s MaxRSS:58M
+|     +- compile test test-objects debug native success 7s MaxRSS:617M
+|        +- WriteFile (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- options (reused)
+|        +- options (+11 more reused dependencies)
+|        +- translate-c (reused)
++- test-vectors success
+|  +- run test test-vectors 69 pass (69 total) 9s MaxRSS:13M
+|     +- compile test test-vectors debug native success 6s MaxRSS:395M
+|        +- WriteFile (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- options (reused)
+|        +- options (+11 more reused dependencies)
+|        +- translate-c (reused)
++- test-graphs success
+|  +- run test test-graphs 57 pass (57 total) 4s MaxRSS:15M
+|     +- compile test test-graphs debug native success 7s MaxRSS:507M
+|        +- WriteFile (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- options (reused)
+|        +- options (+11 more reused dependencies)
+|        +- translate-c (reused)
++- test-kv success
+|  +- run test test-kv 34 pass (34 total) 601ms MaxRSS:10M
+|     +- compile test test-kv debug native success 6s MaxRSS:413M
+|        +- WriteFile (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- options (reused)
+|        +- options (+11 more reused dependencies)
+|        +- translate-c (reused)
++- test-statement-cache success
+|  +- run test test-statement-cache 9 pass (9 total) 623ms MaxRSS:9M
+|     +- compile test test-statement-cache debug native success 5s MaxRSS:385M
+|        +- WriteFile (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- options (reused)
+|        +- options (+11 more reused dependencies)
+|        +- translate-c (reused)
++- test-graph-walk-scratch success
+|  +- run test test-graph-walk-scratch 7 pass (7 total) 394ms MaxRSS:8M
+|     +- compile test test-graph-walk-scratch debug native success 5s MaxRSS:353M
+|        +- WriteFile (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- options (reused)
+|        +- options (+11 more reused dependencies)
+|        +- translate-c (reused)
++- test-extensions success
+|  +- run test test-extensions 42 pass, 3 skip (45 total) 10s MaxRSS:14M
+|  |  +- compile test test-extensions debug native success 7s MaxRSS:396M
+|  |     +- WriteFile (reused)
+|  |     +- compile lib zova_sqlite debug native (reused)
+|  |     +- compile lib zova_sqlite debug native (reused)
+|  |     +- options (reused)
+|  |     +- options (+11 more reused dependencies)
+|  |     +- translate-c (reused)
+|  +- run test plugin-abi 62 pass, 1 skip (63 total) 12s MaxRSS:30M
+|     +- compile test plugin-abi debug native success 7s MaxRSS:446M
+|        +- WriteFile (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- options (reused)
+|        +- options (+11 more reused dependencies)
+|        +- translate-c (reused)
++- test-migration success
+|  +- run test test-migration 69 pass (69 total) 15s MaxRSS:39M
+|  |  +- compile test test-migration debug native success 9s MaxRSS:409M
+|  |     +- WriteFile (reused)
+|  |     +- compile lib zova_sqlite debug native (reused)
+|  |     +- compile lib zova_sqlite debug native (reused)
+|  |     +- options (reused)
+|  |     +- options (+11 more reused dependencies)
+|  |     +- translate-c (reused)
+|  +- run python3 success 7s
+|     +- compile exe migration-crash-driver debug native success 7s MaxRSS:345M
+|        +- WriteFile (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- options (reused)
+|        +- translate-c (reused)
++- test-c-api success
+|  +- run test test-c-api 63 pass, 1 skip (64 total) 4s MaxRSS:33M
+|     +- compile test test-c-api debug native success 15s MaxRSS:609M
+|        +- WriteFile (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- compile lib zova_sqlite debug native (reused)
+|        +- options (reused)
+|        +- options (+11 more reused dependencies)
+|        +- translate-c (reused)
++- test-cli success
+   +- run test 100 pass, 2 skip (102 total) 1m MaxRSS:755M
+      +- compile test debug native success 9s MaxRSS:619M
+      |  +- WriteFile (reused)
+      |  +- compile lib zova_sqlite debug native (reused)
+      |  +- compile lib zova_sqlite debug native (reused)
+      |  +- options (reused)
+      |  +- translate-c (reused)
+      |  +- options success
+      |     +- compile lib zova_dyn_test debug native success 1s MaxRSS:267M
+      |        +- options (reused)
+      |        +- translate-c (reused)
+      +- install success
+         +- install zova success
+            +- compile exe zova debug native success 8s MaxRSS:524M
+               +- WriteFile (reused)
+               +- compile lib zova_sqlite debug native (reused)
+               +- compile lib zova_sqlite debug native (reused)
+               +- options (+1 more reused dependencies)
+               +- options (reused)
+               +- translate-c (reused)
+

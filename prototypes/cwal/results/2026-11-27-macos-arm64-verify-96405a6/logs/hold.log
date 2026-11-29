@@ -1,0 +1,5 @@
+1/2 test_kv_root.test.kv_tests suite...OK
+2/2 kv_tests_verify_tmp.test.VERIFY driver...==DONE hold: writer committed after the inspections, protocol=cwal
+OK
+All 2 tests passed.
+holder exit=0

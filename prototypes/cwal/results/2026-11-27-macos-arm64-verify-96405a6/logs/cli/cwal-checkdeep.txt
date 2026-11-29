@@ -1,0 +1,37 @@
+quick_check: ok
+deep_check: ok
+extensions_checked: 0
+objects_checked: 0
+chunks_checked: 0
+object_logical_bytes: 0
+object_physical_chunk_bytes: 0
+object_referenced_chunk_bytes: 0
+fastcdc_manifest_rows: 0
+fixed_1m_manifest_rows: 0
+fastcdc_chunk_rows: 0
+fixed_1m_chunk_rows: 0
+object_deduplicated_bytes: 0
+object_corruption_issues: 0
+vectors_checked: 20
+loose_chunks: 0
+graphs_checked: 0
+graph_nodes_checked: 0
+graph_edges_checked: 0
+issue_count: 0
+sqlite_issues: 0
+bound_store_issues: 0
+extension_issues: 0
+object_issues: 0
+chunk_issues: 0
+vector_issues: 0
+graph_issues: 0
+error_issues: 0
+commit_protocol: cwal
+cwal_handle: reader
+cwal_writer_present: false
+cwal_window_open: false
+cwal_broken: false
+cwal_torn: false
+cwal_member: main marker_txn=4294967337 marker_mask=3
+cwal_member: vector_store marker_txn=4294967337 marker_mask=3
+status: ok
