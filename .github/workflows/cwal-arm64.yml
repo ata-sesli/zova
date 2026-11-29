@@ -1,0 +1,75 @@
+name: CWAL ARM64
+
+# Manual only (tracked item T1): native ARM64 Linux evidence for CWAL's
+# checkpoint-counter memory ordering, which x86-64 gives for free. It runs
+# the experimental CWAL tests and the torture sections in
+# prototypes/cwal/t1-native.sh, for each selected build mode, and uploads
+# every log. It never runs on push or pull request.
+on:
+  workflow_dispatch:
+    inputs:
+      optimize:
+        description: Build modes to run (one job each)
+        type: choice
+        options: [all, Debug, ReleaseSafe, ReleaseFast]
+        default: all
+      impl:
+        description: CWAL implementation under torture
+        type: choice
+        options: [integrated, prototype]
+        default: integrated
+      ckptrace_runs:
+        description: Unmutated ckptrace runs per build mode
+        type: number
+        default: 4
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cwal-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  torture:
+    name: CWAL ARM64 (${{ matrix.optimize }}, ${{ inputs.impl }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        optimize: ${{ fromJSON(inputs.optimize == 'all' && '["Debug","ReleaseSafe","ReleaseFast"]' || format('["{0}"]', inputs.optimize)) }}
+    env:
+      LOGS: ${{ github.workspace }}/t1-logs
+    defaults:
+      run:
+        # Explicit bash adds -o pipefail, so a failure piped into tee fails.
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Record host
+        run: |
+          mkdir -p "$LOGS"
+          { git rev-parse HEAD; uname -a; nproc; lscpu; python3 --version; zig version; } | tee "$LOGS/host.txt"
+      - name: CWAL tests (Zova, -Dexperimental-cwal)
+        run: zig build test-cwal -Dexperimental-cwal -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee "$LOGS/test-cwal.log"
+      - name: Build the torture binary
+        working-directory: prototypes/cwal
+        run: |
+          hooks=
+          if [ "${{ inputs.impl }}" = integrated ]; then hooks=-Dtest-hooks=true; fi
+          zig build -Doptimize=${{ matrix.optimize }} -Dimpl=${{ inputs.impl }} $hooks -p zig-out-ci
+          sha256sum zig-out-ci/bin/cwal | tee "$LOGS/binary.sha256"
+      - name: Torture sections
+        env:
+          CWAL_BIN: zig-out-ci/bin/cwal
+          CKPTRACE_RUNS: ${{ inputs.ckptrace_runs }}
+        run: prototypes/cwal/t1-native.sh "$LOGS" "$RUNNER_TEMP/cwal-t1-work"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cwal-arm64-${{ matrix.optimize }}-${{ inputs.impl }}
+          path: t1-logs/
