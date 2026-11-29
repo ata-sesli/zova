@@ -687,6 +687,213 @@ test "experiment: the writer's guard snapshot refuses a pending restart, admits 
     try std.testing.expect(try integrityOk(w));
 }
 
+/// Test hooks only: a writer over main and s1 whose s1 WAL is fully copied
+/// (its restart pending) and that has just guarded s1 (`CWAL_GUARD`).
+fn guardedWriter(paths: *Paths, tmp: *std.testing.TmpDir) !*cwal.Conn {
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    return guardWriter(paths);
+}
+
+fn guardWriter(paths: *const Paths) !*cwal.Conn {
+    var options = writer;
+    options.autocheckpoint = 1000;
+    const w = try cwal.Conn.open(paths.slice(), options);
+    errdefer w.close();
+    try crossCommit(w, 1);
+    for ([_][:0]const u8{ "main", "m1" }) |schema| {
+        const done = try passiveCheckpoint(w, schema);
+        try std.testing.expectEqual(done.log, done.done);
+    }
+    w.autoCheckpoint();
+    try std.testing.expect(w.guard_open and w.guarded[1]);
+    return w;
+}
+
+/// A TRUNCATE checkpoint of `path` by a plain connection (no busy wait):
+/// SQLITE_BUSY while any handle holds read marks 1..4 on it.
+fn truncateCheckpoint(path: [:0]const u8) !c_int {
+    var db: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(db);
+    if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK) return error.Sqlite;
+    // A fresh connection learns the database is in WAL mode on its first read.
+    if (c.sqlite3_exec(db, "select count(*) from sqlite_schema", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+    var log: c_int = -1;
+    const rc = c.sqlite3_wal_checkpoint_v2(db, "main", c.SQLITE_CHECKPOINT_TRUNCATE, &log, null);
+    return if (rc == c.SQLITE_OK and log != 0) error.NotTruncated else rc;
+}
+
+const GuardExit = enum {
+    write_commit,
+    write_commit_open_query,
+    read_commit,
+    read_rollback,
+    read_autocommit,
+    read_release,
+    failed_autocommit_write,
+    failed_write_rollback,
+    refused_commit,
+    temp_commit,
+    writer_checkpoint,
+    empty_then_checkpoint,
+};
+
+test "experiment: the writer's guard is released on every transaction exit and error path" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    const e = &cwal.experiment;
+    e.guard = .on;
+    defer e.guard = .off;
+    defer e.guards = .{};
+    for (std.enums.values(GuardExit)) |exit| {
+        errdefer std.debug.print("exit path: {s}\n", .{@tagName(exit)});
+        e.guards = .{};
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: Paths = .{};
+        const w = try guardedWriter(&paths, &tmp);
+        defer w.close();
+        // Later commits must not take a new guard: only the release counts.
+        e.guard = .off;
+        defer e.guard = .on;
+        switch (exit) {
+            .write_commit => try crossCommit(w, 2),
+            .write_commit_open_query => {
+                // A query still stepping keeps the writer's read
+                // transaction open past the commit: only phase two ends
+                // the guard.
+                var stmt: ?*c.sqlite3_stmt = null;
+                try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(w.db, "select k from main.t", -1, &stmt, null));
+                defer _ = c.sqlite3_finalize(stmt);
+                try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+                try crossCommit(w, 2);
+                try std.testing.expect(!w.guard_open);
+            },
+            .read_commit => {
+                try w.exec("begin");
+                _ = try count(w, "select count(*) from m1.t");
+                try std.testing.expect(w.guard_open);
+                try w.exec("commit");
+            },
+            .read_rollback => {
+                try w.exec("begin");
+                _ = try count(w, "select count(*) from m1.t");
+                try w.exec("rollback");
+            },
+            .read_autocommit => _ = try count(w, "select count(*) from m1.t"),
+            .read_release => {
+                try w.exec("savepoint s");
+                _ = try count(w, "select count(*) from main.t");
+                try w.exec("release s");
+            },
+            .failed_autocommit_write => try std.testing.expectError(error.Sqlite, w.exec("insert into m1.t values (1, 'dup')")),
+            .failed_write_rollback => {
+                try w.exec("begin");
+                try w.exec("insert into main.t values (2, 'x')");
+                try std.testing.expectError(error.Sqlite, w.exec("insert into m1.t values (1, 'dup')"));
+                try w.exec("rollback");
+            },
+            .refused_commit => {
+                // A cross-file commit without markers: the commit hook
+                // refuses it and SQLite rolls it back.
+                try w.exec("begin");
+                try w.exec("insert into main.t values (2, 'x')");
+                try w.exec("insert into m1.t values (2, 'x')");
+                try std.testing.expectError(error.Sqlite, w.exec("commit"));
+                w.rollbackOpen();
+                w.violation = false;
+            },
+            .temp_commit => {
+                try w.exec("begin");
+                try w.exec("create temp table scratch(a)");
+                try w.exec("commit");
+            },
+            .writer_checkpoint => _ = try passiveCheckpoint(w, "m1"),
+            .empty_then_checkpoint => {
+                // An empty transaction takes no lock, so nothing marks its
+                // end: the guard waits for the writer's next checkpoint.
+                try w.exec("begin");
+                try w.exec("commit");
+                try std.testing.expect(w.guard_open);
+                _ = try passiveCheckpoint(w, "main");
+            },
+        }
+        try std.testing.expect(!w.guard_open);
+        try std.testing.expect(!w.guarded[1]);
+        try std.testing.expectEqual(@as(u64, 1), e.guards.releases);
+        try std.testing.expect(try integrityOk(w));
+    }
+}
+
+test "experiment: the guard refuses other handles' WAL restarts until it is released" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    const e = &cwal.experiment;
+    e.guard = .on;
+    defer e.guard = .off;
+    defer e.guards = .{};
+    e.guards = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    const w = try guardedWriter(&paths, &tmp);
+    defer w.close();
+    // The guard holds a read mark on s1, so no handle can restart or
+    // truncate its WAL; main is not guarded.
+    try std.testing.expectEqual(c.SQLITE_BUSY, try truncateCheckpoint(paths.buf[1][0..paths.list[1].len :0]));
+    try std.testing.expect(w.guard_open);
+    e.guard = .off;
+    try crossCommit(w, 2);
+    try std.testing.expect(!w.guard_open);
+    try std.testing.expectEqual(c.SQLITE_OK, try truncateCheckpoint(paths.buf[1][0..paths.list[1].len :0]));
+}
+
+test "experiment: a writer's death releases its guard's read marks" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    // Only plain connections touch the set before the fork, and they are
+    // closed: the child inherits no open files or POSIX lock state.
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    var to_parent: [2]c_int = undefined;
+    var to_child: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&to_parent));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&to_child));
+    const pid = std.c.fork();
+    if (pid == 0) {
+        // Child: guard s1, report, then die without closing anything.
+        _ = std.c.close(to_parent[0]);
+        _ = std.c.close(to_child[1]);
+        cwal.experiment.guard = .on;
+        const w = guardWriter(&paths) catch std.c._exit(2);
+        const ok: u8 = if (w.guard_open and w.guarded[1]) 1 else 0;
+        _ = std.c.write(to_parent[1], @ptrCast(&ok), 1);
+        var go: u8 = 0;
+        _ = std.c.read(to_child[0], @ptrCast(&go), 1);
+        std.c._exit(0);
+    }
+    try std.testing.expect(pid > 0);
+    // Only the child writes to the parent and reads from it: a child that
+    // dies early ends the parent's read instead of blocking it.
+    _ = std.c.close(to_parent[1]);
+    _ = std.c.close(to_child[0]);
+    defer _ = std.c.close(to_parent[0]);
+    defer _ = std.c.close(to_child[1]);
+    var ok: u8 = 0;
+    try std.testing.expectEqual(@as(isize, 1), std.c.read(to_parent[0], @ptrCast(&ok), 1));
+    try std.testing.expectEqual(@as(u8, 1), ok);
+    // The live child's guard refuses the truncation; its death ends it.
+    try std.testing.expectEqual(c.SQLITE_BUSY, try truncateCheckpoint(paths.buf[1][0..paths.list[1].len :0]));
+    const go: u8 = 1;
+    _ = std.c.write(to_child[1], @ptrCast(&go), 1);
+    var status: c_int = 0;
+    try std.testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
+    try std.testing.expectEqual(c.SQLITE_OK, try truncateCheckpoint(paths.buf[1][0..paths.list[1].len :0]));
+}
+
 test "test hooks are compiled in only when the build asks for them" {
     try std.testing.expectEqual(@import("cwal_options").test_hooks, cwal.hooks);
     if (!cwal.hooks) {

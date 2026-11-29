@@ -1,0 +1,12 @@
+test-cwal
++- run test test-cwal-hooks 24 pass, 1 fail (25 total)
+error: 'cwal.cwal_tests.test.experiment: the writer's guard is released on every transaction exit and error path' failed:
+       exit path: write_commit_open_query
+       /home/atawirtz/tools/zig-x86_64-linux-0.17.0/lib/std/testing.zig:584:14: 0x12695d9 in expect (std.zig)
+           if (!ok) return error.TestUnexpectedResult;
+                    ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:770:17: 0x12dd5d1 in test.experiment: the writer's guard is released on every transaction exit and error path (test_cwal_root.zig)
+                       try std.testing.expect(!w.guard_open);
+                       ^
+failed command: ./.zig-cache/o/dde8b168b1666784501dd5d9b101d258/test-cwal-hooks --cache-dir=./.zig-cache --seed=0xee6dfa1f --listen=-
+

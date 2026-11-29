@@ -1,0 +1,12 @@
+1db198ffad5b6f6372831a4f4480fe25f8db2b98
+uncommitted: hooks-only guard lifetime fix (release at the writer's end of read transaction via the shm read-lock unlock, at its own checkpoint, after an empty commit, after VACUUM) and lifecycle, restart-prevention and writer-death tests; harness: workload --long-readers/--hold-ms/--gap-ms, nbench command
+Linux 7.2.15-300.fc45.x86_64 x86_64
+/dev/sda5      btrfs 466650112 226992436 238380396  49% /home
+8
+build: zig build -Doptimize=ReleaseFast -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks (torture: -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-dbg)
+ prototypes/cwal/src/main.zig     |  23 +++-
+ prototypes/cwal/src/workload.zig | 266 ++++++++++++++++++++++++++++++++++++++-
+ prototypes/cwal/workload.py      |   5 +-
+ src/cwal/cwal.zig                |  18 +++
+ src/cwal/cwal_tests.zig          | 207 ++++++++++++++++++++++++++++++
+ 5 files changed, 514 insertions(+), 5 deletions(-)

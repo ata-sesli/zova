@@ -1,0 +1,13 @@
+== n=16 bopt1 start 12:34:27
+   rc=0 write_ops_s=77.5 write_p50_us=13763 read_p99_us=3899 peak_wal_mb=11.0 acquires=0 members=0 capped=0 windows=0 acquire_mean_us=0.0 admission_waits=304 reset_attempts=271 reset_done=53 
+== n=16 bg200 start 12:34:58
+   rc=0 write_ops_s=74.9 write_p50_us=13763 read_p99_us=3310 peak_wal_mb=10.9 acquires=200 members=209 capped=0 windows=19 acquire_mean_us=155.8 admission_waits=0 reset_attempts=273 reset_done=64 
+== n=16 bginf start 12:35:29
+   rc=0 write_ops_s=78.8 write_p50_us=13763 read_p99_us=3310 peak_wal_mb=10.9 acquires=202 members=211 capped=0 windows=15 acquire_mean_us=128.4 admission_waits=0 reset_attempts=282 reset_done=71 
+== n=31 bopt1 start 12:36:00
+   rc=0 write_ops_s=67.0 write_p50_us=14549 read_p99_us=4784 peak_wal_mb=19.6 acquires=0 members=0 capped=0 windows=0 acquire_mean_us=0.0 admission_waits=96 reset_attempts=204 reset_done=51 
+== n=31 bg200 start 12:36:31
+   rc=0 write_ops_s=71.0 write_p50_us=14287 read_p99_us=4784 peak_wal_mb=19.5 acquires=168 members=174 capped=0 windows=10 acquire_mean_us=218.6 admission_waits=0 reset_attempts=234 reset_done=60 
+== n=31 bginf start 12:37:03
+   rc=0 write_ops_s=64.6 write_p50_us=14287 read_p99_us=4653 peak_wal_mb=19.6 acquires=142 members=146 capped=0 windows=7 acquire_mean_us=84.0 admission_waits=0 reset_attempts=202 reset_done=56 
+== all done 12:37:34

@@ -32,6 +32,12 @@ pub const Config = struct {
     readers: usize = 2,
     /// Read ops per second per reader; 0 runs back to back.
     read_rate: f64 = 0,
+    /// Extra readers, outside the read statistics, that each hold every
+    /// snapshot open for `hold_ms` (back to back), pinning WAL frames.
+    long_readers: usize = 0,
+    hold_ms: u64 = 1000,
+    /// Pause between a long reader's snapshots.
+    gap_ms: u64 = 0,
     duration_s: f64 = 10,
     report_s: f64 = 0,
     /// WAL modes: a PASSIVE checkpoint of every member after this many
@@ -984,6 +990,39 @@ fn writerThread(job: *WriterJob) void {
     w.deinit();
 }
 
+const LongJob = struct {
+    shared: *Shared,
+    seed: u64,
+    holds: u64 = 0,
+    retries: u64 = 0,
+    held_ns: u64 = 0,
+};
+
+/// A long-lived reader: opens a snapshot, reads once, keeps it open for
+/// `hold_ms` (or until the run ends), ends it, pauses `gap_ms`, and starts
+/// again.
+fn longReaderThread(job: *LongJob) void {
+    const cfg = job.shared.cfg;
+    const conn = openSet(job.shared, .reader);
+    var prng = std.Random.DefaultPrng.init(job.seed);
+    var r = Reader.init(conn, cfg, prng.random());
+    sleepUntil(job.shared.start_ns + prng.random().uintLessThan(u64, cfg.hold_ms * 1_000_000 + 1));
+    while (!job.shared.stop.load(.monotonic) and cwal.monotonicNs() < job.shared.end_ns) {
+        while (true) : (job.retries += 1) {
+            if (r.begin()) |_| break else |_| _ = c.usleep(1000);
+        }
+        const t0 = cwal.monotonicNs();
+        r.op(r.pick()) catch {};
+        sleepUntil(@min(t0 + cfg.hold_ms * 1_000_000, job.shared.end_ns));
+        _ = c.sqlite3_exec(r.conn.db, "rollback", null, null, null);
+        job.held_ns += cwal.monotonicNs() - t0;
+        job.holds += 1;
+        if (cfg.gap_ms != 0) sleepUntil(@min(cwal.monotonicNs() + cfg.gap_ms * 1_000_000, job.shared.end_ns));
+    }
+    r.deinit();
+    conn.close();
+}
+
 fn readerThread(job: *ReaderJob) void {
     const cfg = job.shared.cfg;
     const conn = openSet(job.shared, .reader);
@@ -1117,8 +1156,10 @@ pub fn run(dir: []const u8, cfg: Config) void {
     }
     initPool();
     const rjobs = std.heap.c_allocator.alloc(ReaderJob, cfg.readers) catch die("oom", .{});
-    var threads: [65]std.Thread = undefined;
+    var threads: [81]std.Thread = undefined;
     if (cfg.readers > 64) die("--readers at most 64", .{});
+    if (cfg.long_readers > 16) die("--long-readers at most 16", .{});
+    var ljobs: [16]LongJob = undefined;
     const io0 = procIo();
     const syncs0 = cwal.fault.syncs;
     const wal0 = walBytes(dir);
@@ -1128,6 +1169,10 @@ pub fn run(dir: []const u8, cfg: Config) void {
     for (rjobs, 0..) |*j, i| {
         j.* = .{ .shared = &shared, .seed = 100 + i };
         threads[i] = std.Thread.spawn(.{}, readerThread, .{j}) catch die("spawn", .{});
+    }
+    for (ljobs[0..cfg.long_readers], 0..) |*j, i| {
+        j.* = .{ .shared = &shared, .seed = 1000 + i };
+        threads[cfg.readers + 1 + i] = std.Thread.spawn(.{}, longReaderThread, .{j}) catch die("spawn", .{});
     }
     threads[cfg.readers] = std.Thread.spawn(.{}, writerThread, .{&wjob}) catch die("spawn", .{});
 
@@ -1205,7 +1250,7 @@ pub fn run(dir: []const u8, cfg: Config) void {
         }
     }
     shared.stop.store(true, .monotonic);
-    for (threads[0 .. cfg.readers + 1]) |t| t.join();
+    for (threads[0 .. cfg.readers + 1 + cfg.long_readers]) |t| t.join();
     const wall = @as(f64, @floatFromInt(@max(shared.end_ns, cwal.monotonicNs()) - shared.start_ns)) / 1e9;
     const run_end = cwal.monotonicNs();
 
@@ -1281,6 +1326,17 @@ pub fn run(dir: []const u8, cfg: Config) void {
     out("health mode={s} scenario={s} readers={d} ckpt_runs={d} ckpt_complete={d} reader_ops_min={d} reader_ops_max={d} reader_ops_offered={d:.0} reader_worst_us={d:.0} writer_ops={d} writer_ops_offered={d:.0}\n", tag ++ .{
         cfg.readers, wjob.ckpt_runs, wjob.ckpt_complete.load(.monotonic), if (cfg.readers == 0) 0 else rmin, rmax, offered_reads, us(rworst), wops, cfg.rate * cfg.duration_s,
     });
+    if (cfg.long_readers != 0) {
+        var lh: u64 = 0;
+        var lr: u64 = 0;
+        var lns: u64 = 0;
+        for (ljobs[0..cfg.long_readers]) |*j| {
+            lh += j.holds;
+            lr += j.retries;
+            lns += j.held_ns;
+        }
+        out("long mode={s} long_readers={d} hold_ms={d} gap_ms={d} holds={d} retries={d} held_s={d:.1}\n", .{ @tagName(cfg.mode), cfg.long_readers, cfg.hold_ms, cfg.gap_ms, lh, lr, @as(f64, @floatFromInt(lns)) / 1e9 });
+    }
     out("tail mode={s} scenario={s} write_p999_us={d:.0} read_p999_us={d:.0} mean_wal_mb={d:.1}\n", tag ++ .{ us(w.pct(0.999)), us(rall.pct(0.999)), mb(if (wal_samples != 0) wal_sample_sum / wal_samples else 0) });
     if (warm_taken) {
         const sw = w.minus(&warm_w);
@@ -1421,4 +1477,210 @@ pub fn check(dir: []const u8, mode: Mode) void {
     conn.close();
     if (failures != 0) die("wcheck {d} failures", .{failures});
     out("wcheck ok docs={d} objects={d} vectors={d} nodes={d} edges={d} pairs={d}\n", .{ counts[0], counts[1], counts[2], counts[3], counts[4], counts[5] });
+}
+
+// ---------------------------------------------------------------------------
+// nbench: an N-member set (2..31 files) with one writer and open-loop
+// readers, to measure what the T8 guard costs as the member count grows:
+// acquisition time, file descriptors and RSS. Every member holds one table
+// t(k, v); the writer alternates a transaction over `span` random members
+// with an autocommit insert into one random member.
+// ---------------------------------------------------------------------------
+
+pub const NBenchConfig = struct {
+    mode: Mode = .cwal,
+    files: usize = 16,
+    readers: usize = 8,
+    /// Reads/s per reader; 0 back to back.
+    read_rate: f64 = 50,
+    /// Writer ops/s; 0 closed loop.
+    rate: f64 = 0,
+    span: usize = 4,
+    row_bytes: u32 = 2000,
+    duration_s: f64 = 20,
+    autocheckpoint: u32 = 200,
+};
+
+const NbShared = struct {
+    cfg: NBenchConfig,
+    paths: []const []const u8,
+    start_ns: u64 = 0,
+    end_ns: u64 = 0,
+};
+
+const NbJob = struct {
+    shared: *NbShared,
+    seed: u64,
+    hist: Hist = .{},
+    retries: u64 = 0,
+};
+
+fn nbOpen(sh: *NbShared, role: cwal.Role) *Conn {
+    var options: cwal.Options = .{ .mode = connMode(sh.cfg.mode), .role = role };
+    if (@hasField(cwal.Options, "autocheckpoint")) options.autocheckpoint = sh.cfg.autocheckpoint;
+    return Conn.open(sh.paths, options) catch |e| die("open {s}: {s}", .{ @tagName(role), @errorName(e) });
+}
+
+fn nbWriter(job: *NbJob) void {
+    const sh = job.shared;
+    const cfg = sh.cfg;
+    const conn = nbOpen(sh, .writer);
+    var prng = std.Random.DefaultPrng.init(job.seed);
+    const rand = prng.random();
+    const period: u64 = if (cfg.rate > 0) @intFromFloat(1e9 / cfg.rate) else 0;
+    var buf: [256]u8 = undefined;
+    var i: u64 = 0;
+    sleepUntil(sh.start_ns);
+    while (true) : (i += 1) {
+        const due = sh.start_ns + i * period;
+        if (period != 0) {
+            if (due >= sh.end_ns) break;
+            sleepUntil(due);
+        }
+        const begin = if (period != 0) due else cwal.monotonicNs();
+        if (cfg.mode == .cwal) autoCheckpoint(conn);
+        if (i % 2 == 0) {
+            var idx: [cwal.max_members]usize = undefined;
+            for (0..cfg.files) |m| idx[m] = m;
+            conn.exec("begin") catch die("begin: {s}", .{c.sqlite3_errmsg(conn.db)});
+            for (0..@min(cfg.span, cfg.files)) |k| {
+                std.mem.swap(usize, &idx[k], &idx[k + rand.uintLessThan(usize, cfg.files - k)]);
+                conn.exec(bufPrintZ(&buf, "insert into {s}.t(v) values (randomblob({d}))", .{ Conn.schemaName(idx[k]), cfg.row_bytes })) catch die("insert: {s}", .{c.sqlite3_errmsg(conn.db)});
+            }
+            conn.commit() catch die("commit: {s}", .{c.sqlite3_errmsg(conn.db)});
+        } else {
+            const m = rand.uintLessThan(usize, cfg.files);
+            conn.exec(bufPrintZ(&buf, "insert into {s}.t(v) values (randomblob({d}))", .{ Conn.schemaName(m), cfg.row_bytes })) catch die("insert: {s}", .{c.sqlite3_errmsg(conn.db)});
+        }
+        const end = cwal.monotonicNs();
+        job.hist.add(end - begin);
+        if (period == 0 and end >= sh.end_ns) break;
+    }
+    conn.close();
+}
+
+fn nbReader(job: *NbJob) void {
+    const sh = job.shared;
+    const cfg = sh.cfg;
+    const conn = nbOpen(sh, .reader);
+    var prng = std.Random.DefaultPrng.init(job.seed);
+    const rand = prng.random();
+    const period: u64 = if (cfg.read_rate > 0) @intFromFloat(1e9 / cfg.read_rate) else 0;
+    const offset = if (period != 0) rand.uintLessThan(u64, period) else 0;
+    var buf: [128]u8 = undefined;
+    var i: u64 = 0;
+    sleepUntil(sh.start_ns);
+    while (true) : (i += 1) {
+        const due = sh.start_ns + offset + i * period;
+        if (period != 0) {
+            if (due >= sh.end_ns) break;
+            sleepUntil(due);
+        }
+        const begin = if (period != 0) due else cwal.monotonicNs();
+        while (true) : (job.retries += 1) {
+            if (nbBegin(conn, cfg)) break;
+            _ = c.usleep(1000);
+        }
+        for (0..2) |_| {
+            const m = rand.uintLessThan(usize, cfg.files);
+            var st: ?*c.sqlite3_stmt = null;
+            if (c.sqlite3_prepare_v2(conn.db, bufPrintZ(&buf, "select max(k) from {s}.t", .{Conn.schemaName(m)}).ptr, -1, &st, null) != c.SQLITE_OK) die("prepare: {s}", .{c.sqlite3_errmsg(conn.db)});
+            _ = c.sqlite3_step(st);
+            _ = c.sqlite3_finalize(st);
+        }
+        _ = c.sqlite3_exec(conn.db, "rollback", null, null, null);
+        const end = cwal.monotonicNs();
+        job.hist.add(end - begin);
+        if (period == 0 and end >= sh.end_ns) break;
+    }
+    conn.close();
+}
+
+/// A read transaction on every member, as Reader.begin; false on busy.
+fn nbBegin(conn: *Conn, cfg: NBenchConfig) bool {
+    if (cfg.mode == .cwal) {
+        conn.beginRead(0) catch {
+            if (isBusy(conn)) return false;
+            die("beginRead: {s}", .{c.sqlite3_errmsg(conn.db)});
+        };
+        return true;
+    }
+    if (c.sqlite3_exec(conn.db, "begin", null, null, null) != c.SQLITE_OK) die("begin", .{});
+    for (0..cfg.files) |m| {
+        var buf: [64]u8 = undefined;
+        if (c.sqlite3_exec(conn.db, bufPrintZ(&buf, "select count(*) from {s}.sqlite_schema", .{Conn.schemaName(m)}).ptr, null, null, null) != c.SQLITE_OK) {
+            const busy = isBusy(conn);
+            _ = c.sqlite3_exec(conn.db, "rollback", null, null, null);
+            if (busy) return false;
+            die("read {d}: {s}", .{ m, c.sqlite3_errmsg(conn.db) });
+        }
+    }
+    return true;
+}
+
+pub fn nbench(dir: []const u8, cfg: NBenchConfig) void {
+    if (cfg.files < 2 or cfg.files > cwal.max_members) die("--files must be 2..{d}", .{cwal.max_members});
+    if (cfg.readers > 64) die("--readers at most 64", .{});
+    var bufs: [cwal.max_members][1024]u8 = undefined;
+    var list: [cwal.max_members][]const u8 = undefined;
+    for (0..cfg.files) |m| {
+        list[m] = (if (m == 0) std.fmt.bufPrint(&bufs[m], "{s}/main.db", .{dir}) else std.fmt.bufPrint(&bufs[m], "{s}/s{d}.db", .{ dir, m })) catch die("path", .{});
+        var zb: [1100]u8 = undefined;
+        var db: ?*c.sqlite3 = null;
+        var msg: [*c]u8 = null;
+        if (c.sqlite3_open(bufPrintZ(&zb, "{s}", .{list[m]}).ptr, &db) != c.SQLITE_OK or
+            c.sqlite3_exec(db, "pragma journal_mode=wal; create table if not exists t(k integer primary key, v blob not null)", null, null, &msg) != c.SQLITE_OK) die("seed {s}: {s}", .{ list[m], msg });
+        _ = c.sqlite3_close(db);
+    }
+    var sh: NbShared = .{ .cfg = cfg, .paths = list[0..cfg.files] };
+    const fds0 = openFds();
+    const rss0 = rssBytes();
+    sh.start_ns = cwal.monotonicNs() + 300_000_000;
+    sh.end_ns = sh.start_ns + @as(u64, @intFromFloat(cfg.duration_s * 1e9));
+    var wjob: NbJob = .{ .shared = &sh, .seed = 7 };
+    var rjobs: [64]NbJob = undefined;
+    var threads: [65]std.Thread = undefined;
+    threads[cfg.readers] = std.Thread.spawn(.{}, nbWriter, .{&wjob}) catch die("spawn", .{});
+    for (rjobs[0..cfg.readers], 0..) |*j, i| {
+        j.* = .{ .shared = &sh, .seed = 100 + i };
+        threads[i] = std.Thread.spawn(.{}, nbReader, .{j}) catch die("spawn", .{});
+    }
+    var peak_rss: u64 = 0;
+    var peak_fds: u64 = 0;
+    var peak_wal: u64 = 0;
+    while (cwal.monotonicNs() < sh.end_ns) {
+        _ = c.usleep(20_000);
+        peak_rss = @max(peak_rss, rssBytes());
+        peak_fds = @max(peak_fds, openFds());
+        var wal: u64 = 0;
+        for (list[0..cfg.files]) |p| {
+            var zb: [1100]u8 = undefined;
+            var st: c.struct_stat = undefined;
+            if (c.stat(bufPrintZ(&zb, "{s}-wal", .{p}).ptr, &st) == 0) wal += @intCast(st.st_size);
+        }
+        peak_wal = @max(peak_wal, wal);
+    }
+    for (threads[0 .. cfg.readers + 1]) |t| t.join();
+    var r: Hist = .{};
+    var retries: u64 = 0;
+    for (rjobs[0..cfg.readers]) |*j| {
+        r.merge(&j.hist);
+        retries += j.retries;
+    }
+    const w = &wjob.hist;
+    const secs = cfg.duration_s;
+    const env_guard = if (comptime experiments) @tagName(cwal.experiment.guard) else "-";
+    out("nbench mode={s} guard={s} files={d} readers={d} read_rate={d:.0} rate={d:.0} span={d} write_ops_s={d:.1} write_p50_us={d:.0} write_p99_us={d:.0} write_max_us={d:.0} read_ops_s={d:.1} read_p50_us={d:.0} read_p99_us={d:.0} read_max_us={d:.0} read_retries={d} fds_start={d} peak_fds={d} rss_start_mb={d:.1} peak_rss_mb={d:.1} peak_wal_mb={d:.1}\n", .{
+        @tagName(cfg.mode),                  env_guard,      cfg.files,       cfg.readers, cfg.read_rate, cfg.rate, cfg.span, @as(f64, @floatFromInt(w.n)) / secs, us(w.pct(0.5)), us(w.pct(0.99)), us(w.max),
+        @as(f64, @floatFromInt(r.n)) / secs, us(r.pct(0.5)), us(r.pct(0.99)), us(r.max),   retries,       fds0,     peak_fds, mb(rss0),                            mb(peak_rss),   mb(peak_wal),
+    });
+    if (comptime experiments) {
+        const e = cwal.experiment;
+        const g = e.guards;
+        const rs = e.resets;
+        out("nguard files={d} acquires={d} members={d} failures={d} capped={d} windows={d} releases={d} opens={d} open_us={d:.0} acquire_mean_us={d:.1} acquire_max_us={d:.0} release_mean_us={d:.1} admission_waits={d} snapshot_waits={d} reset_attempts={d} reset_done={d} reset_busy_marks={d}\n", .{
+            cfg.files,                                                                                                 g.acquires,   g.members,                                                                                                     g.failures,        g.capped,         g.windows,   g.releases, g.opens,       us(g.open_ns),
+            if (g.acquires != 0) @as(f64, @floatFromInt(g.ns_sum)) / 1e3 / @as(f64, @floatFromInt(g.acquires)) else 0, us(g.ns_max), if (g.releases != 0) @as(f64, @floatFromInt(g.release_ns)) / 1e3 / @as(f64, @floatFromInt(g.releases)) else 0, e.admission_waits, e.snapshot_waits, rs.attempts, rs.done,    rs.busy_marks,
+        });
+    }
 }

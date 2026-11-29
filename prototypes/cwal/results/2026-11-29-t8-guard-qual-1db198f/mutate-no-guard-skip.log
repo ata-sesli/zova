@@ -1,0 +1,18 @@
+test-cwal
++- run test test-cwal-hooks 24 pass, 1 fail (25 total)
+sqlite: insert into m1.t values (1, 'dup'): UNIQUE constraint failed: t.k
+sqlite: insert into m1.t values (1, 'dup'): UNIQUE constraint failed: t.k
+sqlite: commit: constraint failed
+error: 'cwal.cwal_tests.test.experiment: the writer's guard snapshot refuses a pending restart, admits readers and is released after the commit' failed:
+       expected 0, found 1
+       /home/atawirtz/tools/zig-x86_64-linux-0.17.0/lib/std/testing.zig:93:17: 0x12dc833 in expectEqualInner__func_1251 (std.zig)
+                       return error.TestExpectedEqual;
+                       ^
+       /home/atawirtz/tools/zig-x86_64-linux-0.17.0/lib/std/testing.zig:57:5: 0x12e47de in expectEqual (test_cwal_root.zig)
+           return expectEqualInner(T, expected, actual);
+           ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:673:5: 0x12e48ad in test.experiment: the writer's guard snapshot refuses a pending restart, admits readers and is released after the commit (test_cwal_root.zig)
+           try std.testing.expectEqual(@as(u64, 0), w.stats.restart_windows);
+           ^
+failed command: ./.zig-cache/o/7cbeecf90fe457b5b7ccc15468b9811d/test-cwal-hooks --cache-dir=./.zig-cache --seed=0xbe610a86 --listen=-
+

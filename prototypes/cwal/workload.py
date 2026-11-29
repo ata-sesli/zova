@@ -124,6 +124,9 @@ def main():
     ap.add_argument("--readers", default="", help="comma list of reader counts (default per scenario)")
     ap.add_argument("--read-rate", type=float, help="reads/s per reader (default per scenario)")
     ap.add_argument("--ckpt-every", type=int, default=100, help="writer ops between PASSIVE checkpoints")
+    ap.add_argument("--long-readers", type=int, default=0, help="extra readers holding each snapshot --hold-ms (outside read stats)")
+    ap.add_argument("--hold-ms", type=int, default=1000)
+    ap.add_argument("--gap-ms", type=int, default=0, help="pause between a long reader's snapshots")
     ap.add_argument("--autocheckpoint", type=int, default=0,
                     help="integrated build: automatic checkpoint at this many WAL frames (SQLite's in plain mode)")
     ap.add_argument("--check", action="store_true", help="run wcheck on every set after its run")
@@ -143,7 +146,7 @@ def main():
             print(subprocess.run([BIN, "wseed", d, "--journal", journal, *SEED], capture_output=True, text=True, check=True).stdout.strip(), flush=True)
 
     reader_counts = [int(x) for x in a.readers.split(",")] if a.readers else [None]
-    extra = ["--ckpt-every", a.ckpt_every, "--autocheckpoint", a.autocheckpoint] + (["--ckpt-samples", 1] if a.ckpt_samples else [])
+    extra = ["--ckpt-every", a.ckpt_every, "--autocheckpoint", a.autocheckpoint, "--long-readers", a.long_readers, "--hold-ms", a.hold_ms, "--gap-ms", a.gap_ms] + (["--ckpt-samples", 1] if a.ckpt_samples else [])
     for sc in a.scenarios.split(","):
         rate = a.rate
         if rate is None:

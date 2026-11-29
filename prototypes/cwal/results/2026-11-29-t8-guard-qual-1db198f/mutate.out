@@ -1,0 +1,14 @@
++- run test test-cwal 18 pass, 7 skip (25 total) 5s MaxRSS:13M
+|  +- compile test test-cwal debug native success 1s MaxRSS:158M
++- run test test-cwal-hooks 25 pass (25 total) 7s MaxRSS:13M
+   +- compile test test-cwal-hooks debug native success 1s MaxRSS:165M
+baseline rc=0 9s
+no-unlock-release: rc=1 tests fail (killed) 
+no-restart-filter: rc=1 tests fail (killed) expected 0, found 1
+no-ckpt-release: rc=1 tests fail (killed) 
+no-temp-release: rc=1 tests fail (killed) 
+no-phase-two-release: rc=1 tests fail (killed) 
+no-rollback-release: rc=1 tests fail (killed) 
+no-snapshot: rc=1 tests fail (killed) expected 5, found 0
+no-guard-skip: rc=1 tests fail (killed) expected 0, found 1
+restored

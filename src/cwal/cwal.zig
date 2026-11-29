@@ -1228,6 +1228,9 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
         }
         if (cn.mode == .cwal and offset == wal_ckpt_lock and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) {
             if (!fault.mutated("no-ckpt-gate") and !cn.checkpointAllowed()) return c.SQLITE_BUSY;
+            // Test hooks only: the writer's own checkpoint (outside any
+            // transaction) must not be refused by its guard's read marks.
+            if (hooks and cn.role == .writer) cn.releaseGuard();
         }
         if (ckpt_exclusive and flags & c.SQLITE_SHM_UNLOCK != 0 and cn.ckpt_ex[f.member]) {
             // Retire the checkpointer after everything it wrote but before
@@ -1265,6 +1268,19 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
         if (rc == c.SQLITE_OK and offset == wal_write_lock and n == 1) {
             if (flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) cn.write_locked[f.member] = true;
             if (flags & c.SQLITE_SHM_UNLOCK != 0) cn.write_locked[f.member] = false;
+        }
+        // Test hooks only: every transaction of the writer, read-only or
+        // not, however it ends (commit, rollback, RELEASE, an autocommit
+        // statement, an error), ends its read of each member here, after
+        // phase two of a commit and after its WAL write lock is released.
+        // A WAL restart also drops and retakes the read lock, but only
+        // under the write lock. Releasing the guard any earlier (a read
+        // that SQLite retries as it begins) only falls back to selective
+        // admission.
+        if (hooks and cn.role == .writer and flags == c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED and n == 1 and
+            offset >= wal_read_lock0 and offset < wal_read_lock0 + 5 and !cn.in_commit and !cn.write_locked[f.member])
+        {
+            cn.releaseGuard();
         }
     }
     return rc;
@@ -2553,6 +2569,7 @@ pub const Conn = struct {
         // rollback hook would end this commit.
         if (written == 0) {
             conn.in_commit = false;
+            if (hooks) conn.releaseGuard();
             return 0;
         }
         // A cross-file commit without markers could not be recovered.
@@ -2659,6 +2676,7 @@ pub const Conn = struct {
     /// end one the statement stopped before or during its commit.
     pub fn endVacuum(conn: *Conn) void {
         conn.internal = false;
+        if (hooks) conn.releaseGuard();
         if (!conn.in_commit) return;
         if (conn.window_open) conn.closeWindow();
         conn.in_commit = false;

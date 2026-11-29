@@ -1479,7 +1479,7 @@ fn cmdWSeed(dir: []const u8, args: Args) void {
 }
 
 /// wrun <dir> --mode plain|journal|cwal --scenario mixed|objects|vectors|graph
-///   [--rate R] [--readers N] [--read-rate R] [--duration-s S] [--report-s S]
+///   [--rate R] [--readers N] [--read-rate R] [--long-readers N] [--hold-ms M] [--gap-ms G] [--duration-s S] [--report-s S]
 ///   [--ckpt-every N] [--autocheckpoint N] [--ckpt-samples 1] [--object-kib K] [--big-mib M] [--batch N]
 fn cmdWRun(dir: []const u8, args: Args) void {
     workload.run(dir, .{
@@ -1488,6 +1488,9 @@ fn cmdWRun(dir: []const u8, args: Args) void {
         .rate = float(args, "--rate", 0),
         .readers = args.int("--readers", 2),
         .read_rate = float(args, "--read-rate", 0),
+        .long_readers = args.int("--long-readers", 0),
+        .hold_ms = args.int("--hold-ms", 1000),
+        .gap_ms = args.int("--gap-ms", 0),
         .duration_s = float(args, "--duration-s", 10),
         .report_s = float(args, "--report-s", 0),
         .ckpt_every = args.int("--ckpt-every", 100),
@@ -1496,6 +1499,22 @@ fn cmdWRun(dir: []const u8, args: Args) void {
         .big_mib = args.int("--big-mib", 16),
         .batch = args.int("--batch", 32),
         .ckpt_samples = args.int("--ckpt-samples", 0) != 0,
+    });
+}
+
+/// nbench <dir> --mode plain|cwal [--files N] [--readers N] [--read-rate R]
+///   [--rate R] [--span N] [--row-bytes B] [--duration-s S] [--autocheckpoint N]
+fn cmdNBench(dir: []const u8, args: Args) void {
+    workload.nbench(dir, .{
+        .mode = std.meta.stringToEnum(workload.Mode, args.get("--mode") orelse "cwal") orelse die("bad --mode", .{}),
+        .files = args.int("--files", 16),
+        .readers = args.int("--readers", 8),
+        .read_rate = float(args, "--read-rate", 50),
+        .rate = float(args, "--rate", 0),
+        .span = args.int("--span", 4),
+        .row_bytes = @intCast(args.int("--row-bytes", 2000)),
+        .duration_s = float(args, "--duration-s", 20),
+        .autocheckpoint = @intCast(args.int("--autocheckpoint", 200)),
     });
 }
 
@@ -1513,5 +1532,5 @@ pub fn main(init: std.process.Init.Minimal) void {
     const args: Args = .{ .list = list };
     const cmd = list[1];
     const dir = list[2];
-    if (std.mem.eql(u8, cmd, "seed")) cmdSeed(dir) else if (std.mem.eql(u8, cmd, "writer")) cmdWriter(dir, args) else if (std.mem.eql(u8, cmd, "reader")) cmdReader(dir, args) else if (std.mem.eql(u8, cmd, "check")) cmdCheck(dir, args) else if (std.mem.eql(u8, cmd, "recover")) cmdRecover(dir, args) else if (std.mem.eql(u8, cmd, "state")) cmdState(dir) else if (std.mem.eql(u8, cmd, "bench")) cmdBench(dir, args) else if (std.mem.eql(u8, cmd, "benchrw")) cmdBenchRw(dir, args) else if (std.mem.eql(u8, cmd, "nseed")) cmdNSeed(dir, args) else if (std.mem.eql(u8, cmd, "nwriter")) cmdNWriter(dir, args) else if (std.mem.eql(u8, cmd, "nreader")) cmdReader(dir, args) else if (std.mem.eql(u8, cmd, "ncheck")) cmdNCheck(dir, args) else if (std.mem.eql(u8, cmd, "nsem")) cmdNSem(dir, args) else if (std.mem.eql(u8, cmd, "nwriters")) cmdNWriters(dir, args) else if (std.mem.eql(u8, cmd, "nexec")) cmdNExec(dir, args) else if (std.mem.eql(u8, cmd, "nown")) cmdNOwn(dir, args) else if (std.mem.eql(u8, cmd, "wseed")) cmdWSeed(dir, args) else if (std.mem.eql(u8, cmd, "wrun")) cmdWRun(dir, args) else if (std.mem.eql(u8, cmd, "wcheck")) cmdWCheck(dir, args) else die("unknown command {s}", .{cmd});
+    if (std.mem.eql(u8, cmd, "seed")) cmdSeed(dir) else if (std.mem.eql(u8, cmd, "writer")) cmdWriter(dir, args) else if (std.mem.eql(u8, cmd, "reader")) cmdReader(dir, args) else if (std.mem.eql(u8, cmd, "check")) cmdCheck(dir, args) else if (std.mem.eql(u8, cmd, "recover")) cmdRecover(dir, args) else if (std.mem.eql(u8, cmd, "state")) cmdState(dir) else if (std.mem.eql(u8, cmd, "bench")) cmdBench(dir, args) else if (std.mem.eql(u8, cmd, "benchrw")) cmdBenchRw(dir, args) else if (std.mem.eql(u8, cmd, "nseed")) cmdNSeed(dir, args) else if (std.mem.eql(u8, cmd, "nwriter")) cmdNWriter(dir, args) else if (std.mem.eql(u8, cmd, "nreader")) cmdReader(dir, args) else if (std.mem.eql(u8, cmd, "ncheck")) cmdNCheck(dir, args) else if (std.mem.eql(u8, cmd, "nsem")) cmdNSem(dir, args) else if (std.mem.eql(u8, cmd, "nwriters")) cmdNWriters(dir, args) else if (std.mem.eql(u8, cmd, "nexec")) cmdNExec(dir, args) else if (std.mem.eql(u8, cmd, "nown")) cmdNOwn(dir, args) else if (std.mem.eql(u8, cmd, "wseed")) cmdWSeed(dir, args) else if (std.mem.eql(u8, cmd, "wrun")) cmdWRun(dir, args) else if (std.mem.eql(u8, cmd, "wcheck")) cmdWCheck(dir, args) else if (std.mem.eql(u8, cmd, "nbench")) cmdNBench(dir, args) else die("unknown command {s}", .{cmd});
 }

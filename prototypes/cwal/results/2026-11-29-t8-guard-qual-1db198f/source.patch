@@ -1,0 +1,661 @@
+diff --git a/prototypes/cwal/src/main.zig b/prototypes/cwal/src/main.zig
+index 451f0f2..e2499f9 100644
+--- a/prototypes/cwal/src/main.zig
++++ b/prototypes/cwal/src/main.zig
+@@ -1479,7 +1479,7 @@ fn cmdWSeed(dir: []const u8, args: Args) void {
+ }
+ 
+ /// wrun <dir> --mode plain|journal|cwal --scenario mixed|objects|vectors|graph
+-///   [--rate R] [--readers N] [--read-rate R] [--duration-s S] [--report-s S]
++///   [--rate R] [--readers N] [--read-rate R] [--long-readers N] [--hold-ms M] [--gap-ms G] [--duration-s S] [--report-s S]
+ ///   [--ckpt-every N] [--autocheckpoint N] [--ckpt-samples 1] [--object-kib K] [--big-mib M] [--batch N]
+ fn cmdWRun(dir: []const u8, args: Args) void {
+     workload.run(dir, .{
+@@ -1488,6 +1488,9 @@ fn cmdWRun(dir: []const u8, args: Args) void {
+         .rate = float(args, "--rate", 0),
+         .readers = args.int("--readers", 2),
+         .read_rate = float(args, "--read-rate", 0),
++        .long_readers = args.int("--long-readers", 0),
++        .hold_ms = args.int("--hold-ms", 1000),
++        .gap_ms = args.int("--gap-ms", 0),
+         .duration_s = float(args, "--duration-s", 10),
+         .report_s = float(args, "--report-s", 0),
+         .ckpt_every = args.int("--ckpt-every", 100),
+@@ -1499,6 +1502,22 @@ fn cmdWRun(dir: []const u8, args: Args) void {
+     });
+ }
+ 
++/// nbench <dir> --mode plain|cwal [--files N] [--readers N] [--read-rate R]
++///   [--rate R] [--span N] [--row-bytes B] [--duration-s S] [--autocheckpoint N]
++fn cmdNBench(dir: []const u8, args: Args) void {
++    workload.nbench(dir, .{
++        .mode = std.meta.stringToEnum(workload.Mode, args.get("--mode") orelse "cwal") orelse die("bad --mode", .{}),
++        .files = args.int("--files", 16),
++        .readers = args.int("--readers", 8),
++        .read_rate = float(args, "--read-rate", 50),
++        .rate = float(args, "--rate", 0),
++        .span = args.int("--span", 4),
++        .row_bytes = @intCast(args.int("--row-bytes", 2000)),
++        .duration_s = float(args, "--duration-s", 20),
++        .autocheckpoint = @intCast(args.int("--autocheckpoint", 200)),
++    });
++}
++
+ /// wcheck <dir> --mode plain|journal|cwal: integrity and cross-file checks.
+ fn cmdWCheck(dir: []const u8, args: Args) void {
+     workload.check(dir, std.meta.stringToEnum(workload.Mode, args.get("--mode") orelse "cwal") orelse die("bad --mode", .{}));
+@@ -1513,5 +1532,5 @@ pub fn main(init: std.process.Init.Minimal) void {
+     const args: Args = .{ .list = list };
+     const cmd = list[1];
+     const dir = list[2];
+-    if (std.mem.eql(u8, cmd, "seed")) cmdSeed(dir) else if (std.mem.eql(u8, cmd, "writer")) cmdWriter(dir, args) else if (std.mem.eql(u8, cmd, "reader")) cmdReader(dir, args) else if (std.mem.eql(u8, cmd, "check")) cmdCheck(dir, args) else if (std.mem.eql(u8, cmd, "recover")) cmdRecover(dir, args) else if (std.mem.eql(u8, cmd, "state")) cmdState(dir) else if (std.mem.eql(u8, cmd, "bench")) cmdBench(dir, args) else if (std.mem.eql(u8, cmd, "benchrw")) cmdBenchRw(dir, args) else if (std.mem.eql(u8, cmd, "nseed")) cmdNSeed(dir, args) else if (std.mem.eql(u8, cmd, "nwriter")) cmdNWriter(dir, args) else if (std.mem.eql(u8, cmd, "nreader")) cmdReader(dir, args) else if (std.mem.eql(u8, cmd, "ncheck")) cmdNCheck(dir, args) else if (std.mem.eql(u8, cmd, "nsem")) cmdNSem(dir, args) else if (std.mem.eql(u8, cmd, "nwriters")) cmdNWriters(dir, args) else if (std.mem.eql(u8, cmd, "nexec")) cmdNExec(dir, args) else if (std.mem.eql(u8, cmd, "nown")) cmdNOwn(dir, args) else if (std.mem.eql(u8, cmd, "wseed")) cmdWSeed(dir, args) else if (std.mem.eql(u8, cmd, "wrun")) cmdWRun(dir, args) else if (std.mem.eql(u8, cmd, "wcheck")) cmdWCheck(dir, args) else die("unknown command {s}", .{cmd});
++    if (std.mem.eql(u8, cmd, "seed")) cmdSeed(dir) else if (std.mem.eql(u8, cmd, "writer")) cmdWriter(dir, args) else if (std.mem.eql(u8, cmd, "reader")) cmdReader(dir, args) else if (std.mem.eql(u8, cmd, "check")) cmdCheck(dir, args) else if (std.mem.eql(u8, cmd, "recover")) cmdRecover(dir, args) else if (std.mem.eql(u8, cmd, "state")) cmdState(dir) else if (std.mem.eql(u8, cmd, "bench")) cmdBench(dir, args) else if (std.mem.eql(u8, cmd, "benchrw")) cmdBenchRw(dir, args) else if (std.mem.eql(u8, cmd, "nseed")) cmdNSeed(dir, args) else if (std.mem.eql(u8, cmd, "nwriter")) cmdNWriter(dir, args) else if (std.mem.eql(u8, cmd, "nreader")) cmdReader(dir, args) else if (std.mem.eql(u8, cmd, "ncheck")) cmdNCheck(dir, args) else if (std.mem.eql(u8, cmd, "nsem")) cmdNSem(dir, args) else if (std.mem.eql(u8, cmd, "nwriters")) cmdNWriters(dir, args) else if (std.mem.eql(u8, cmd, "nexec")) cmdNExec(dir, args) else if (std.mem.eql(u8, cmd, "nown")) cmdNOwn(dir, args) else if (std.mem.eql(u8, cmd, "wseed")) cmdWSeed(dir, args) else if (std.mem.eql(u8, cmd, "wrun")) cmdWRun(dir, args) else if (std.mem.eql(u8, cmd, "wcheck")) cmdWCheck(dir, args) else if (std.mem.eql(u8, cmd, "nbench")) cmdNBench(dir, args) else die("unknown command {s}", .{cmd});
+ }
+diff --git a/prototypes/cwal/src/workload.zig b/prototypes/cwal/src/workload.zig
+index 053db3f..5bfbe7a 100644
+--- a/prototypes/cwal/src/workload.zig
++++ b/prototypes/cwal/src/workload.zig
+@@ -32,6 +32,12 @@ pub const Config = struct {
+     readers: usize = 2,
+     /// Read ops per second per reader; 0 runs back to back.
+     read_rate: f64 = 0,
++    /// Extra readers, outside the read statistics, that each hold every
++    /// snapshot open for `hold_ms` (back to back), pinning WAL frames.
++    long_readers: usize = 0,
++    hold_ms: u64 = 1000,
++    /// Pause between a long reader's snapshots.
++    gap_ms: u64 = 0,
+     duration_s: f64 = 10,
+     report_s: f64 = 0,
+     /// WAL modes: a PASSIVE checkpoint of every member after this many
+@@ -984,6 +990,39 @@ fn writerThread(job: *WriterJob) void {
+     w.deinit();
+ }
+ 
++const LongJob = struct {
++    shared: *Shared,
++    seed: u64,
++    holds: u64 = 0,
++    retries: u64 = 0,
++    held_ns: u64 = 0,
++};
++
++/// A long-lived reader: opens a snapshot, reads once, keeps it open for
++/// `hold_ms` (or until the run ends), ends it, pauses `gap_ms`, and starts
++/// again.
++fn longReaderThread(job: *LongJob) void {
++    const cfg = job.shared.cfg;
++    const conn = openSet(job.shared, .reader);
++    var prng = std.Random.DefaultPrng.init(job.seed);
++    var r = Reader.init(conn, cfg, prng.random());
++    sleepUntil(job.shared.start_ns + prng.random().uintLessThan(u64, cfg.hold_ms * 1_000_000 + 1));
++    while (!job.shared.stop.load(.monotonic) and cwal.monotonicNs() < job.shared.end_ns) {
++        while (true) : (job.retries += 1) {
++            if (r.begin()) |_| break else |_| _ = c.usleep(1000);
++        }
++        const t0 = cwal.monotonicNs();
++        r.op(r.pick()) catch {};
++        sleepUntil(@min(t0 + cfg.hold_ms * 1_000_000, job.shared.end_ns));
++        _ = c.sqlite3_exec(r.conn.db, "rollback", null, null, null);
++        job.held_ns += cwal.monotonicNs() - t0;
++        job.holds += 1;
++        if (cfg.gap_ms != 0) sleepUntil(@min(cwal.monotonicNs() + cfg.gap_ms * 1_000_000, job.shared.end_ns));
++    }
++    r.deinit();
++    conn.close();
++}
++
+ fn readerThread(job: *ReaderJob) void {
+     const cfg = job.shared.cfg;
+     const conn = openSet(job.shared, .reader);
+@@ -1117,8 +1156,10 @@ pub fn run(dir: []const u8, cfg: Config) void {
+     }
+     initPool();
+     const rjobs = std.heap.c_allocator.alloc(ReaderJob, cfg.readers) catch die("oom", .{});
+-    var threads: [65]std.Thread = undefined;
++    var threads: [81]std.Thread = undefined;
+     if (cfg.readers > 64) die("--readers at most 64", .{});
++    if (cfg.long_readers > 16) die("--long-readers at most 16", .{});
++    var ljobs: [16]LongJob = undefined;
+     const io0 = procIo();
+     const syncs0 = cwal.fault.syncs;
+     const wal0 = walBytes(dir);
+@@ -1129,6 +1170,10 @@ pub fn run(dir: []const u8, cfg: Config) void {
+         j.* = .{ .shared = &shared, .seed = 100 + i };
+         threads[i] = std.Thread.spawn(.{}, readerThread, .{j}) catch die("spawn", .{});
+     }
++    for (ljobs[0..cfg.long_readers], 0..) |*j, i| {
++        j.* = .{ .shared = &shared, .seed = 1000 + i };
++        threads[cfg.readers + 1 + i] = std.Thread.spawn(.{}, longReaderThread, .{j}) catch die("spawn", .{});
++    }
+     threads[cfg.readers] = std.Thread.spawn(.{}, writerThread, .{&wjob}) catch die("spawn", .{});
+ 
+     // Monitor: peak RSS and WAL size, and interval reports.
+@@ -1205,7 +1250,7 @@ pub fn run(dir: []const u8, cfg: Config) void {
+         }
+     }
+     shared.stop.store(true, .monotonic);
+-    for (threads[0 .. cfg.readers + 1]) |t| t.join();
++    for (threads[0 .. cfg.readers + 1 + cfg.long_readers]) |t| t.join();
+     const wall = @as(f64, @floatFromInt(@max(shared.end_ns, cwal.monotonicNs()) - shared.start_ns)) / 1e9;
+     const run_end = cwal.monotonicNs();
+ 
+@@ -1281,6 +1326,17 @@ pub fn run(dir: []const u8, cfg: Config) void {
+     out("health mode={s} scenario={s} readers={d} ckpt_runs={d} ckpt_complete={d} reader_ops_min={d} reader_ops_max={d} reader_ops_offered={d:.0} reader_worst_us={d:.0} writer_ops={d} writer_ops_offered={d:.0}\n", tag ++ .{
+         cfg.readers, wjob.ckpt_runs, wjob.ckpt_complete.load(.monotonic), if (cfg.readers == 0) 0 else rmin, rmax, offered_reads, us(rworst), wops, cfg.rate * cfg.duration_s,
+     });
++    if (cfg.long_readers != 0) {
++        var lh: u64 = 0;
++        var lr: u64 = 0;
++        var lns: u64 = 0;
++        for (ljobs[0..cfg.long_readers]) |*j| {
++            lh += j.holds;
++            lr += j.retries;
++            lns += j.held_ns;
++        }
++        out("long mode={s} long_readers={d} hold_ms={d} gap_ms={d} holds={d} retries={d} held_s={d:.1}\n", .{ @tagName(cfg.mode), cfg.long_readers, cfg.hold_ms, cfg.gap_ms, lh, lr, @as(f64, @floatFromInt(lns)) / 1e9 });
++    }
+     out("tail mode={s} scenario={s} write_p999_us={d:.0} read_p999_us={d:.0} mean_wal_mb={d:.1}\n", tag ++ .{ us(w.pct(0.999)), us(rall.pct(0.999)), mb(if (wal_samples != 0) wal_sample_sum / wal_samples else 0) });
+     if (warm_taken) {
+         const sw = w.minus(&warm_w);
+@@ -1422,3 +1478,209 @@ pub fn check(dir: []const u8, mode: Mode) void {
+     if (failures != 0) die("wcheck {d} failures", .{failures});
+     out("wcheck ok docs={d} objects={d} vectors={d} nodes={d} edges={d} pairs={d}\n", .{ counts[0], counts[1], counts[2], counts[3], counts[4], counts[5] });
+ }
++
++// ---------------------------------------------------------------------------
++// nbench: an N-member set (2..31 files) with one writer and open-loop
++// readers, to measure what the T8 guard costs as the member count grows:
++// acquisition time, file descriptors and RSS. Every member holds one table
++// t(k, v); the writer alternates a transaction over `span` random members
++// with an autocommit insert into one random member.
++// ---------------------------------------------------------------------------
++
++pub const NBenchConfig = struct {
++    mode: Mode = .cwal,
++    files: usize = 16,
++    readers: usize = 8,
++    /// Reads/s per reader; 0 back to back.
++    read_rate: f64 = 50,
++    /// Writer ops/s; 0 closed loop.
++    rate: f64 = 0,
++    span: usize = 4,
++    row_bytes: u32 = 2000,
++    duration_s: f64 = 20,
++    autocheckpoint: u32 = 200,
++};
++
++const NbShared = struct {
++    cfg: NBenchConfig,
++    paths: []const []const u8,
++    start_ns: u64 = 0,
++    end_ns: u64 = 0,
++};
++
++const NbJob = struct {
++    shared: *NbShared,
++    seed: u64,
++    hist: Hist = .{},
++    retries: u64 = 0,
++};
++
++fn nbOpen(sh: *NbShared, role: cwal.Role) *Conn {
++    var options: cwal.Options = .{ .mode = connMode(sh.cfg.mode), .role = role };
++    if (@hasField(cwal.Options, "autocheckpoint")) options.autocheckpoint = sh.cfg.autocheckpoint;
++    return Conn.open(sh.paths, options) catch |e| die("open {s}: {s}", .{ @tagName(role), @errorName(e) });
++}
++
++fn nbWriter(job: *NbJob) void {
++    const sh = job.shared;
++    const cfg = sh.cfg;
++    const conn = nbOpen(sh, .writer);
++    var prng = std.Random.DefaultPrng.init(job.seed);
++    const rand = prng.random();
++    const period: u64 = if (cfg.rate > 0) @intFromFloat(1e9 / cfg.rate) else 0;
++    var buf: [256]u8 = undefined;
++    var i: u64 = 0;
++    sleepUntil(sh.start_ns);
++    while (true) : (i += 1) {
++        const due = sh.start_ns + i * period;
++        if (period != 0) {
++            if (due >= sh.end_ns) break;
++            sleepUntil(due);
++        }
++        const begin = if (period != 0) due else cwal.monotonicNs();
++        if (cfg.mode == .cwal) autoCheckpoint(conn);
++        if (i % 2 == 0) {
++            var idx: [cwal.max_members]usize = undefined;
++            for (0..cfg.files) |m| idx[m] = m;
++            conn.exec("begin") catch die("begin: {s}", .{c.sqlite3_errmsg(conn.db)});
++            for (0..@min(cfg.span, cfg.files)) |k| {
++                std.mem.swap(usize, &idx[k], &idx[k + rand.uintLessThan(usize, cfg.files - k)]);
++                conn.exec(bufPrintZ(&buf, "insert into {s}.t(v) values (randomblob({d}))", .{ Conn.schemaName(idx[k]), cfg.row_bytes })) catch die("insert: {s}", .{c.sqlite3_errmsg(conn.db)});
++            }
++            conn.commit() catch die("commit: {s}", .{c.sqlite3_errmsg(conn.db)});
++        } else {
++            const m = rand.uintLessThan(usize, cfg.files);
++            conn.exec(bufPrintZ(&buf, "insert into {s}.t(v) values (randomblob({d}))", .{ Conn.schemaName(m), cfg.row_bytes })) catch die("insert: {s}", .{c.sqlite3_errmsg(conn.db)});
++        }
++        const end = cwal.monotonicNs();
++        job.hist.add(end - begin);
++        if (period == 0 and end >= sh.end_ns) break;
++    }
++    conn.close();
++}
++
++fn nbReader(job: *NbJob) void {
++    const sh = job.shared;
++    const cfg = sh.cfg;
++    const conn = nbOpen(sh, .reader);
++    var prng = std.Random.DefaultPrng.init(job.seed);
++    const rand = prng.random();
++    const period: u64 = if (cfg.read_rate > 0) @intFromFloat(1e9 / cfg.read_rate) else 0;
++    const offset = if (period != 0) rand.uintLessThan(u64, period) else 0;
++    var buf: [128]u8 = undefined;
++    var i: u64 = 0;
++    sleepUntil(sh.start_ns);
++    while (true) : (i += 1) {
++        const due = sh.start_ns + offset + i * period;
++        if (period != 0) {
++            if (due >= sh.end_ns) break;
++            sleepUntil(due);
++        }
++        const begin = if (period != 0) due else cwal.monotonicNs();
++        while (true) : (job.retries += 1) {
++            if (nbBegin(conn, cfg)) break;
++            _ = c.usleep(1000);
++        }
++        for (0..2) |_| {
++            const m = rand.uintLessThan(usize, cfg.files);
++            var st: ?*c.sqlite3_stmt = null;
++            if (c.sqlite3_prepare_v2(conn.db, bufPrintZ(&buf, "select max(k) from {s}.t", .{Conn.schemaName(m)}).ptr, -1, &st, null) != c.SQLITE_OK) die("prepare: {s}", .{c.sqlite3_errmsg(conn.db)});
++            _ = c.sqlite3_step(st);
++            _ = c.sqlite3_finalize(st);
++        }
++        _ = c.sqlite3_exec(conn.db, "rollback", null, null, null);
++        const end = cwal.monotonicNs();
++        job.hist.add(end - begin);
++        if (period == 0 and end >= sh.end_ns) break;
++    }
++    conn.close();
++}
++
++/// A read transaction on every member, as Reader.begin; false on busy.
++fn nbBegin(conn: *Conn, cfg: NBenchConfig) bool {
++    if (cfg.mode == .cwal) {
++        conn.beginRead(0) catch {
++            if (isBusy(conn)) return false;
++            die("beginRead: {s}", .{c.sqlite3_errmsg(conn.db)});
++        };
++        return true;
++    }
++    if (c.sqlite3_exec(conn.db, "begin", null, null, null) != c.SQLITE_OK) die("begin", .{});
++    for (0..cfg.files) |m| {
++        var buf: [64]u8 = undefined;
++        if (c.sqlite3_exec(conn.db, bufPrintZ(&buf, "select count(*) from {s}.sqlite_schema", .{Conn.schemaName(m)}).ptr, null, null, null) != c.SQLITE_OK) {
++            const busy = isBusy(conn);
++            _ = c.sqlite3_exec(conn.db, "rollback", null, null, null);
++            if (busy) return false;
++            die("read {d}: {s}", .{ m, c.sqlite3_errmsg(conn.db) });
++        }
++    }
++    return true;
++}
++
++pub fn nbench(dir: []const u8, cfg: NBenchConfig) void {
++    if (cfg.files < 2 or cfg.files > cwal.max_members) die("--files must be 2..{d}", .{cwal.max_members});
++    if (cfg.readers > 64) die("--readers at most 64", .{});
++    var bufs: [cwal.max_members][1024]u8 = undefined;
++    var list: [cwal.max_members][]const u8 = undefined;
++    for (0..cfg.files) |m| {
++        list[m] = (if (m == 0) std.fmt.bufPrint(&bufs[m], "{s}/main.db", .{dir}) else std.fmt.bufPrint(&bufs[m], "{s}/s{d}.db", .{ dir, m })) catch die("path", .{});
++        var zb: [1100]u8 = undefined;
++        var db: ?*c.sqlite3 = null;
++        var msg: [*c]u8 = null;
++        if (c.sqlite3_open(bufPrintZ(&zb, "{s}", .{list[m]}).ptr, &db) != c.SQLITE_OK or
++            c.sqlite3_exec(db, "pragma journal_mode=wal; create table if not exists t(k integer primary key, v blob not null)", null, null, &msg) != c.SQLITE_OK) die("seed {s}: {s}", .{ list[m], msg });
++        _ = c.sqlite3_close(db);
++    }
++    var sh: NbShared = .{ .cfg = cfg, .paths = list[0..cfg.files] };
++    const fds0 = openFds();
++    const rss0 = rssBytes();
++    sh.start_ns = cwal.monotonicNs() + 300_000_000;
++    sh.end_ns = sh.start_ns + @as(u64, @intFromFloat(cfg.duration_s * 1e9));
++    var wjob: NbJob = .{ .shared = &sh, .seed = 7 };
++    var rjobs: [64]NbJob = undefined;
++    var threads: [65]std.Thread = undefined;
++    threads[cfg.readers] = std.Thread.spawn(.{}, nbWriter, .{&wjob}) catch die("spawn", .{});
++    for (rjobs[0..cfg.readers], 0..) |*j, i| {
++        j.* = .{ .shared = &sh, .seed = 100 + i };
++        threads[i] = std.Thread.spawn(.{}, nbReader, .{j}) catch die("spawn", .{});
++    }
++    var peak_rss: u64 = 0;
++    var peak_fds: u64 = 0;
++    var peak_wal: u64 = 0;
++    while (cwal.monotonicNs() < sh.end_ns) {
++        _ = c.usleep(20_000);
++        peak_rss = @max(peak_rss, rssBytes());
++        peak_fds = @max(peak_fds, openFds());
++        var wal: u64 = 0;
++        for (list[0..cfg.files]) |p| {
++            var zb: [1100]u8 = undefined;
++            var st: c.struct_stat = undefined;
++            if (c.stat(bufPrintZ(&zb, "{s}-wal", .{p}).ptr, &st) == 0) wal += @intCast(st.st_size);
++        }
++        peak_wal = @max(peak_wal, wal);
++    }
++    for (threads[0 .. cfg.readers + 1]) |t| t.join();
++    var r: Hist = .{};
++    var retries: u64 = 0;
++    for (rjobs[0..cfg.readers]) |*j| {
++        r.merge(&j.hist);
++        retries += j.retries;
++    }
++    const w = &wjob.hist;
++    const secs = cfg.duration_s;
++    const env_guard = if (comptime experiments) @tagName(cwal.experiment.guard) else "-";
++    out("nbench mode={s} guard={s} files={d} readers={d} read_rate={d:.0} rate={d:.0} span={d} write_ops_s={d:.1} write_p50_us={d:.0} write_p99_us={d:.0} write_max_us={d:.0} read_ops_s={d:.1} read_p50_us={d:.0} read_p99_us={d:.0} read_max_us={d:.0} read_retries={d} fds_start={d} peak_fds={d} rss_start_mb={d:.1} peak_rss_mb={d:.1} peak_wal_mb={d:.1}\n", .{
++        @tagName(cfg.mode), env_guard,             cfg.files,            cfg.readers,       cfg.read_rate,                                  cfg.rate,             cfg.span,             @as(f64, @floatFromInt(w.n)) / secs, us(w.pct(0.5)), us(w.pct(0.99)), us(w.max),
++        @as(f64, @floatFromInt(r.n)) / secs, us(r.pct(0.5)), us(r.pct(0.99)), us(r.max), retries, fds0, peak_fds, mb(rss0), mb(peak_rss), mb(peak_wal),
++    });
++    if (comptime experiments) {
++        const e = cwal.experiment;
++        const g = e.guards;
++        const rs = e.resets;
++        out("nguard files={d} acquires={d} members={d} failures={d} capped={d} windows={d} releases={d} opens={d} open_us={d:.0} acquire_mean_us={d:.1} acquire_max_us={d:.0} release_mean_us={d:.1} admission_waits={d} snapshot_waits={d} reset_attempts={d} reset_done={d} reset_busy_marks={d}\n", .{
++            cfg.files,                                                                                                 g.acquires,   g.members, g.failures,                                                                                                    g.capped,             g.windows,            g.releases, g.opens, us(g.open_ns),
++            if (g.acquires != 0) @as(f64, @floatFromInt(g.ns_sum)) / 1e3 / @as(f64, @floatFromInt(g.acquires)) else 0, us(g.ns_max), if (g.releases != 0) @as(f64, @floatFromInt(g.release_ns)) / 1e3 / @as(f64, @floatFromInt(g.releases)) else 0, e.admission_waits, e.snapshot_waits, rs.attempts, rs.done, rs.busy_marks,
++        });
++    }
++}
+diff --git a/prototypes/cwal/workload.py b/prototypes/cwal/workload.py
+index 306b7d0..20b6387 100755
+--- a/prototypes/cwal/workload.py
++++ b/prototypes/cwal/workload.py
+@@ -124,6 +124,9 @@ def main():
+     ap.add_argument("--readers", default="", help="comma list of reader counts (default per scenario)")
+     ap.add_argument("--read-rate", type=float, help="reads/s per reader (default per scenario)")
+     ap.add_argument("--ckpt-every", type=int, default=100, help="writer ops between PASSIVE checkpoints")
++    ap.add_argument("--long-readers", type=int, default=0, help="extra readers holding each snapshot --hold-ms (outside read stats)")
++    ap.add_argument("--hold-ms", type=int, default=1000)
++    ap.add_argument("--gap-ms", type=int, default=0, help="pause between a long reader's snapshots")
+     ap.add_argument("--autocheckpoint", type=int, default=0,
+                     help="integrated build: automatic checkpoint at this many WAL frames (SQLite's in plain mode)")
+     ap.add_argument("--check", action="store_true", help="run wcheck on every set after its run")
+@@ -143,7 +146,7 @@ def main():
+             print(subprocess.run([BIN, "wseed", d, "--journal", journal, *SEED], capture_output=True, text=True, check=True).stdout.strip(), flush=True)
+ 
+     reader_counts = [int(x) for x in a.readers.split(",")] if a.readers else [None]
+-    extra = ["--ckpt-every", a.ckpt_every, "--autocheckpoint", a.autocheckpoint] + (["--ckpt-samples", 1] if a.ckpt_samples else [])
++    extra = ["--ckpt-every", a.ckpt_every, "--autocheckpoint", a.autocheckpoint, "--long-readers", a.long_readers, "--hold-ms", a.hold_ms, "--gap-ms", a.gap_ms] + (["--ckpt-samples", 1] if a.ckpt_samples else [])
+     for sc in a.scenarios.split(","):
+         rate = a.rate
+         if rate is None:
+diff --git a/src/cwal/cwal.zig b/src/cwal/cwal.zig
+index e47a8c4..9965656 100644
+--- a/src/cwal/cwal.zig
++++ b/src/cwal/cwal.zig
+@@ -1228,6 +1228,9 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
+         }
+         if (cn.mode == .cwal and offset == wal_ckpt_lock and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) {
+             if (!fault.mutated("no-ckpt-gate") and !cn.checkpointAllowed()) return c.SQLITE_BUSY;
++            // Test hooks only: the writer's own checkpoint (outside any
++            // transaction) must not be refused by its guard's read marks.
++            if (hooks and cn.role == .writer) cn.releaseGuard();
+         }
+         if (ckpt_exclusive and flags & c.SQLITE_SHM_UNLOCK != 0 and cn.ckpt_ex[f.member]) {
+             // Retire the checkpointer after everything it wrote but before
+@@ -1266,6 +1269,19 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
+             if (flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) cn.write_locked[f.member] = true;
+             if (flags & c.SQLITE_SHM_UNLOCK != 0) cn.write_locked[f.member] = false;
+         }
++        // Test hooks only: every transaction of the writer, read-only or
++        // not, however it ends (commit, rollback, RELEASE, an autocommit
++        // statement, an error), ends its read of each member here, after
++        // phase two of a commit and after its WAL write lock is released.
++        // A WAL restart also drops and retakes the read lock, but only
++        // under the write lock. Releasing the guard any earlier (a read
++        // that SQLite retries as it begins) only falls back to selective
++        // admission.
++        if (hooks and cn.role == .writer and flags == c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED and n == 1 and
++            offset >= wal_read_lock0 and offset < wal_read_lock0 + 5 and !cn.in_commit and !cn.write_locked[f.member])
++        {
++            cn.releaseGuard();
++        }
+     }
+     return rc;
+ }
+@@ -2553,6 +2569,7 @@ pub const Conn = struct {
+         // rollback hook would end this commit.
+         if (written == 0) {
+             conn.in_commit = false;
++            if (hooks) conn.releaseGuard();
+             return 0;
+         }
+         // A cross-file commit without markers could not be recovered.
+@@ -2659,6 +2676,7 @@ pub const Conn = struct {
+     /// end one the statement stopped before or during its commit.
+     pub fn endVacuum(conn: *Conn) void {
+         conn.internal = false;
++        if (hooks) conn.releaseGuard();
+         if (!conn.in_commit) return;
+         if (conn.window_open) conn.closeWindow();
+         conn.in_commit = false;
+diff --git a/src/cwal/cwal_tests.zig b/src/cwal/cwal_tests.zig
+index 89ade29..5c71213 100644
+--- a/src/cwal/cwal_tests.zig
++++ b/src/cwal/cwal_tests.zig
+@@ -687,6 +687,213 @@ test "experiment: the writer's guard snapshot refuses a pending restart, admits
+     try std.testing.expect(try integrityOk(w));
+ }
+ 
++/// Test hooks only: a writer over main and s1 whose s1 WAL is fully copied
++/// (its restart pending) and that has just guarded s1 (`CWAL_GUARD`).
++fn guardedWriter(paths: *Paths, tmp: *std.testing.TmpDir) !*cwal.Conn {
++    try createMember(try paths.add(&tmp.sub_path, "main.db"));
++    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
++    return guardWriter(paths);
++}
++
++fn guardWriter(paths: *const Paths) !*cwal.Conn {
++    var options = writer;
++    options.autocheckpoint = 1000;
++    const w = try cwal.Conn.open(paths.slice(), options);
++    errdefer w.close();
++    try crossCommit(w, 1);
++    for ([_][:0]const u8{ "main", "m1" }) |schema| {
++        const done = try passiveCheckpoint(w, schema);
++        try std.testing.expectEqual(done.log, done.done);
++    }
++    w.autoCheckpoint();
++    try std.testing.expect(w.guard_open and w.guarded[1]);
++    return w;
++}
++
++/// A TRUNCATE checkpoint of `path` by a plain connection (no busy wait):
++/// SQLITE_BUSY while any handle holds read marks 1..4 on it.
++fn truncateCheckpoint(path: [:0]const u8) !c_int {
++    var db: ?*c.sqlite3 = null;
++    defer _ = c.sqlite3_close(db);
++    if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK) return error.Sqlite;
++    // A fresh connection learns the database is in WAL mode on its first read.
++    if (c.sqlite3_exec(db, "select count(*) from sqlite_schema", null, null, null) != c.SQLITE_OK) return error.Sqlite;
++    var log: c_int = -1;
++    const rc = c.sqlite3_wal_checkpoint_v2(db, "main", c.SQLITE_CHECKPOINT_TRUNCATE, &log, null);
++    return if (rc == c.SQLITE_OK and log != 0) error.NotTruncated else rc;
++}
++
++const GuardExit = enum {
++    write_commit,
++    write_commit_open_query,
++    read_commit,
++    read_rollback,
++    read_autocommit,
++    read_release,
++    failed_autocommit_write,
++    failed_write_rollback,
++    refused_commit,
++    temp_commit,
++    writer_checkpoint,
++    empty_then_checkpoint,
++};
++
++test "experiment: the writer's guard is released on every transaction exit and error path" {
++    if (!cwal.hooks) return error.SkipZigTest;
++    registerOnce();
++    const e = &cwal.experiment;
++    e.guard = .on;
++    defer e.guard = .off;
++    defer e.guards = .{};
++    for (std.enums.values(GuardExit)) |exit| {
++        errdefer std.debug.print("exit path: {s}\n", .{@tagName(exit)});
++        e.guards = .{};
++        var tmp = std.testing.tmpDir(.{});
++        defer tmp.cleanup();
++        var paths: Paths = .{};
++        const w = try guardedWriter(&paths, &tmp);
++        defer w.close();
++        // Later commits must not take a new guard: only the release counts.
++        e.guard = .off;
++        defer e.guard = .on;
++        switch (exit) {
++            .write_commit => try crossCommit(w, 2),
++            .write_commit_open_query => {
++                // A query still stepping keeps the writer's read
++                // transaction open past the commit: only phase two ends
++                // the guard.
++                var stmt: ?*c.sqlite3_stmt = null;
++                try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(w.db, "select k from main.t", -1, &stmt, null));
++                defer _ = c.sqlite3_finalize(stmt);
++                try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
++                try crossCommit(w, 2);
++                try std.testing.expect(!w.guard_open);
++            },
++            .read_commit => {
++                try w.exec("begin");
++                _ = try count(w, "select count(*) from m1.t");
++                try std.testing.expect(w.guard_open);
++                try w.exec("commit");
++            },
++            .read_rollback => {
++                try w.exec("begin");
++                _ = try count(w, "select count(*) from m1.t");
++                try w.exec("rollback");
++            },
++            .read_autocommit => _ = try count(w, "select count(*) from m1.t"),
++            .read_release => {
++                try w.exec("savepoint s");
++                _ = try count(w, "select count(*) from main.t");
++                try w.exec("release s");
++            },
++            .failed_autocommit_write => try std.testing.expectError(error.Sqlite, w.exec("insert into m1.t values (1, 'dup')")),
++            .failed_write_rollback => {
++                try w.exec("begin");
++                try w.exec("insert into main.t values (2, 'x')");
++                try std.testing.expectError(error.Sqlite, w.exec("insert into m1.t values (1, 'dup')"));
++                try w.exec("rollback");
++            },
++            .refused_commit => {
++                // A cross-file commit without markers: the commit hook
++                // refuses it and SQLite rolls it back.
++                try w.exec("begin");
++                try w.exec("insert into main.t values (2, 'x')");
++                try w.exec("insert into m1.t values (2, 'x')");
++                try std.testing.expectError(error.Sqlite, w.exec("commit"));
++                w.rollbackOpen();
++                w.violation = false;
++            },
++            .temp_commit => {
++                try w.exec("begin");
++                try w.exec("create temp table scratch(a)");
++                try w.exec("commit");
++            },
++            .writer_checkpoint => _ = try passiveCheckpoint(w, "m1"),
++            .empty_then_checkpoint => {
++                // An empty transaction takes no lock, so nothing marks its
++                // end: the guard waits for the writer's next checkpoint.
++                try w.exec("begin");
++                try w.exec("commit");
++                try std.testing.expect(w.guard_open);
++                _ = try passiveCheckpoint(w, "main");
++            },
++        }
++        try std.testing.expect(!w.guard_open);
++        try std.testing.expect(!w.guarded[1]);
++        try std.testing.expectEqual(@as(u64, 1), e.guards.releases);
++        try std.testing.expect(try integrityOk(w));
++    }
++}
++
++test "experiment: the guard refuses other handles' WAL restarts until it is released" {
++    if (!cwal.hooks) return error.SkipZigTest;
++    registerOnce();
++    const e = &cwal.experiment;
++    e.guard = .on;
++    defer e.guard = .off;
++    defer e.guards = .{};
++    e.guards = .{};
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var paths: Paths = .{};
++    const w = try guardedWriter(&paths, &tmp);
++    defer w.close();
++    // The guard holds a read mark on s1, so no handle can restart or
++    // truncate its WAL; main is not guarded.
++    try std.testing.expectEqual(c.SQLITE_BUSY, try truncateCheckpoint(paths.buf[1][0..paths.list[1].len :0]));
++    try std.testing.expect(w.guard_open);
++    e.guard = .off;
++    try crossCommit(w, 2);
++    try std.testing.expect(!w.guard_open);
++    try std.testing.expectEqual(c.SQLITE_OK, try truncateCheckpoint(paths.buf[1][0..paths.list[1].len :0]));
++}
++
++test "experiment: a writer's death releases its guard's read marks" {
++    if (!cwal.hooks) return error.SkipZigTest;
++    registerOnce();
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var paths: Paths = .{};
++    // Only plain connections touch the set before the fork, and they are
++    // closed: the child inherits no open files or POSIX lock state.
++    try createMember(try paths.add(&tmp.sub_path, "main.db"));
++    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
++    var to_parent: [2]c_int = undefined;
++    var to_child: [2]c_int = undefined;
++    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&to_parent));
++    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&to_child));
++    const pid = std.c.fork();
++    if (pid == 0) {
++        // Child: guard s1, report, then die without closing anything.
++        _ = std.c.close(to_parent[0]);
++        _ = std.c.close(to_child[1]);
++        cwal.experiment.guard = .on;
++        const w = guardWriter(&paths) catch std.c._exit(2);
++        const ok: u8 = if (w.guard_open and w.guarded[1]) 1 else 0;
++        _ = std.c.write(to_parent[1], @ptrCast(&ok), 1);
++        var go: u8 = 0;
++        _ = std.c.read(to_child[0], @ptrCast(&go), 1);
++        std.c._exit(0);
++    }
++    try std.testing.expect(pid > 0);
++    // Only the child writes to the parent and reads from it: a child that
++    // dies early ends the parent's read instead of blocking it.
++    _ = std.c.close(to_parent[1]);
++    _ = std.c.close(to_child[0]);
++    defer _ = std.c.close(to_parent[0]);
++    defer _ = std.c.close(to_child[1]);
++    var ok: u8 = 0;
++    try std.testing.expectEqual(@as(isize, 1), std.c.read(to_parent[0], @ptrCast(&ok), 1));
++    try std.testing.expectEqual(@as(u8, 1), ok);
++    // The live child's guard refuses the truncation; its death ends it.
++    try std.testing.expectEqual(c.SQLITE_BUSY, try truncateCheckpoint(paths.buf[1][0..paths.list[1].len :0]));
++    const go: u8 = 1;
++    _ = std.c.write(to_child[1], @ptrCast(&go), 1);
++    var status: c_int = 0;
++    try std.testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
++    try std.testing.expectEqual(c.SQLITE_OK, try truncateCheckpoint(paths.buf[1][0..paths.list[1].len :0]));
++}
++
+ test "test hooks are compiled in only when the build asks for them" {
+     try std.testing.expectEqual(@import("cwal_options").test_hooks, cwal.hooks);
+     if (!cwal.hooks) {

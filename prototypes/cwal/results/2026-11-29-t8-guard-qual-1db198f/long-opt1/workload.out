@@ -1,0 +1,17 @@
+
+== mixed: writer 0.0 ops/s, readers 16 x 50/s, 60 s
+    interval t_s=15 write_ops_s=66.1 write_p50_us=9044 write_p99_us=93323 read_ops_s=800.1 read_p50_us=227 read_p99_us=178258 min_reader_ops_s=50.0 rss_mb=115.2 fds=388 wal_mb=100.9 db_mb=123.8 ckpt_runs=0 ckpt_complete=0 fsyncs=3075
+    interval t_s=30 write_ops_s=74.8 write_p50_us=8520 write_p99_us=27001 read_ops_s=799.8 read_p50_us=236 read_p99_us=7537 min_reader_ops_s=49.9 rss_mb=116.2 fds=388 wal_mb=216.9 db_mb=152.7 ckpt_runs=0 ckpt_complete=0 fsyncs=6590
+    interval t_s=45 write_ops_s=70.6 write_p50_us=9044 write_p99_us=41419 read_ops_s=800.0 read_p50_us=240 read_p99_us=8520 min_reader_ops_s=49.9 rss_mb=116.1 fds=388 wal_mb=332.2 db_mb=183.9 ckpt_runs=0 ckpt_complete=0 fsyncs=9988
+    summary mode=cwal scenario=mixed target_write_ops_s=0.0 write_ops_s=71.19 write_p50_us=8782 write_p95_us=24379 write_p99_us=41419 write_max_us=244356 max_lag_ms=0.0 write_retries=0 target_read_ops_s=800.0 read_ops_s=798.2 read_p50_us=236 read_p95_us=6619 read_p99_us=21758 read_max_us=328638 read_retries=0 read_mb_s=345.8 snapshot_reads=32115 snapshot_waits=0 admission_waits=0 reader_window_wait_ms=0.0 restart_windows=0 auto_checkpoints=19505
+    resources mode=cwal scenario=mixed wall_s=60.1 cpu_s=47.67 writer_cpu_s=10.11 reader_cpu_s=37.04 ckpt_s=0.00 final_ckpt_ms=731 max_rss_mb=124.1 peak_rss_mb=122.6 peak_fds=388 payload_mb=113.60 wchar_mb=575.0 write_bytes_mb=1663.4 write_amp=5.06 disk_write_amp=14.64 fsyncs=13415 fsyncs_per_write_op=3.13 peak_wal_mb=443.8 db_growth_mb=115.9
+    health mode=cwal scenario=mixed readers=16 ckpt_runs=0 ckpt_complete=0 reader_ops_min=3000 reader_ops_max=3000 reader_ops_offered=3000 reader_worst_us=328638 writer_ops=4281 writer_ops_offered=0
+    wcheck ok docs=3722 objects=3726 vectors=3722 nodes=3722 edges=12759 pairs=4145
+   cwal done in 67 s
+mode       write/s  w_p50us  w_p95us  w_p99us  w_maxus   read/s  r_p50us  r_p99us r_retr  cpu_s rss_mb   wamp  dwamp  fs/op  wal_mb
+cwal          71.2     8782    24379    41419   244356    798.2      236    21758      0  47.67  122.6   5.06  14.64   3.13   443.8
+per op (p50/p99 us):
+  cwal     w:ingest 21758/80740  w:update 7668/29622  w:link 8192/19137  w:kvput 3768/21758  r:doc_read 256/37224  r:vsearch 6095/22282  r:traverse 182/2589
+trend (first third -> last third):
+  cwal     readers=16 rss_mb 115.2->116.1 write_ops_s 66.10->70.60 write_p99_ms 93->41 read_ops_s 800->800 read_p99_ms 178.3->8.5 min_reader_ops_s 49.9 wal_mb max 332.2 ckpt_complete 0/0 reader_ops 3000..3000 of 3000 writer_ops 4281 of 0
+integrity: cwal wcheck ok docs=3722 objects=3726 vectors=3722 nodes=3722 edges=12759 pairs=4145

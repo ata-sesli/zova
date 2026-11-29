@@ -1,0 +1,13 @@
+== gap-plain mode=plain rate=0 env=CWAL_WARMUP_S=15 extra=--long-readers 1 --hold-ms 3000 --gap-ms 2000 start 12:27:18
+   rc=0 end 12:28:24 wcheck ok d
+write_ops_s=0.0 write_ops_s=66.26 read_p99_us=21758 windows=0 peak_wal_mb=36.4 holds=12 mean_wal_mb=32.8 read_p99_us=31719 steady_read_p99_us=19661 steady_admission_waits=0 steady_snapshot_waits=0 acquires=0 capped=0 windows=0 reset_done=0 wal_truncates=5 
+== gap-opt1 mode=cwal rate=0 env=CWAL_RESET=pending,CWAL_WARMUP_S=15 extra=--long-readers 1 --hold-ms 3000 --gap-ms 2000 start 12:28:24
+   rc=0 end 12:29:29 wcheck ok d
+write_ops_s=0.0 write_ops_s=63.83 read_p99_us=22282 windows=10 peak_wal_mb=35.9 holds=12 mean_wal_mb=18.9 read_p99_us=95420 steady_read_p99_us=13238 steady_admission_waits=115 steady_snapshot_waits=0 acquires=0 capped=0 windows=0 reset_done=44 wal_truncates=49 
+== gap-g200 mode=cwal rate=0 env=CWAL_RESET=pending,CWAL_GUARD=on,CWAL_GUARD_MAX_PCT=200,CWAL_WARMUP_S=15 extra=--long-readers 1 --hold-ms 3000 --gap-ms 2000 start 12:29:29
+   rc=0 end 12:30:35 wcheck ok d
+write_ops_s=0.0 write_ops_s=63.90 read_p99_us=70255 windows=8 peak_wal_mb=36.7 holds=12 mean_wal_mb=18.9 read_p99_us=297796 steady_read_p99_us=13500 steady_admission_waits=96 steady_snapshot_waits=1 acquires=25 capped=11 windows=14 reset_done=43 wal_truncates=48 
+== gap-ginf mode=cwal rate=0 env=CWAL_RESET=pending,CWAL_GUARD=on,CWAL_GUARD_MAX_PCT=1000000,CWAL_WARMUP_S=15 extra=--long-readers 1 --hold-ms 3000 --gap-ms 2000 start 12:30:35
+   rc=0 end 12:31:41 wcheck ok d
+write_ops_s=0.0 write_ops_s=61.67 read_p99_us=19137 windows=0 peak_wal_mb=34.1 holds=12 mean_wal_mb=16.1 read_p99_us=45613 steady_read_p99_us=16384 steady_admission_waits=0 steady_snapshot_waits=0 acquires=47 capped=0 windows=27 reset_done=54 wal_truncates=59 
+== all done 12:31:41
