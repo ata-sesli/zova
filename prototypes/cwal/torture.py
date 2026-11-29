@@ -1792,6 +1792,8 @@ def ownership_bind(work):
     """T7: a bind mount of a member directory gives its files a second path.
     Runs the cases in an unprivileged user and mount namespace (unshare -rm);
     reports them as skipped, with the reason, where that is not allowed."""
+    if shutil.which("unshare") is None:
+        return [("bind mount: all cases", None, "SKIPPED: unshare not found (Linux only)")]
     probe = subprocess.run(["unshare", "-rm", "true"], capture_output=True, text=True)
     if probe.returncode != 0:
         why = (probe.stderr.strip() or f"exit {probe.returncode}")[-120:]
