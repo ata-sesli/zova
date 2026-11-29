@@ -1,0 +1,6 @@
+== concurrent snapshots: writer + 2 reader processes x 2 threads
+plain ckpt=all: {'reads': 1778, 'mixed': 69, 'broken': 0, 'reopen': 16, 'ckpt_attempts': 68, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 883} check=ok
+cwal ckpt=all: {'reads': 2135, 'mixed': 0, 'broken': 0, 'reopen': 20, 'ckpt_attempts': 84, 'ckpt_denied': 84, 'snapshot_reads': 475, 'seq_retries': 189, 'snapshot_waits': 0, 'admission_waits': 38, 'ckpt_races': 0, 'ckpt_fallbacks': 9, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 1063} check=ok
+plain ckpt=passive: {'reads': 935, 'mixed': 114, 'broken': 0, 'reopen': 8, 'ckpt_attempts': 36, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 461} check=ok
+cwal ckpt=passive: {'reads': 1071, 'mixed': 0, 'broken': 0, 'reopen': 8, 'ckpt_attempts': 41, 'ckpt_denied': 41, 'snapshot_reads': 592, 'seq_retries': 262, 'snapshot_waits': 0, 'admission_waits': 12, 'ckpt_races': 0, 'ckpt_fallbacks': 9, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 515} check=ok
+RESULT PASS

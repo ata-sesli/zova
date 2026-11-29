@@ -1,0 +1,40 @@
+test-cwal
++- run test test-cwal-hooks w
+sqlite: insert into m1.t values (1, 'dup'): UNIQUE constraint failed: t.k
+sqlite: insert into m1.t values (1, 'dup'): UNIQUE constraint failed: t.k
+failed command: ./.zig-cache/o/af38edad36cc58aa3d1d7cb13fad42e6/test-cwal-hooks --cache-dir=./.zig-cache --seed=0xf3ed4373 --listen=-
+
+Build Summary: 24/24 steps succeeded; 53/62 tests passed (9 skipped)
+test-cwal success
++- run test test-cwal 22 pass, 9 skip (31 total) 307ms MaxRSS:7M
+|  +- compile test test-cwal fast native success 16s MaxRSS:516M
+|     +- WriteFile success
+|     +- compile lib zova_sqlite fast native success 29s MaxRSS:1G
+|     +- compile lib zova_sqlite fast native (reused)
+|     +- options success
+|     +- translate-c success 51s MaxRSS:37M
+|     +- options success
+|     +- options success
+|     |  +- compile lib plugin_c_fixture fast native success 3s MaxRSS:70M
+|     |  +- compile lib plugin_cpp_fixture fast native success 56ms MaxRSS:71M
+|     |  +- compile lib plugin_upgrade_fixture fast native success 49ms MaxRSS:71M
+|     |  +- compile lib plugin_services_c_fixture fast native success 84ms MaxRSS:74M
+|     |  +- compile lib plugin_services_cpp_fixture fast native success 92ms MaxRSS:76M
+|     |  +- compile lib plugin_compatibility_c_fixture fast native success 3s MaxRSS:255M
+|     |  +- compile lib plugin_compatibility_cpp_fixture fast native success 53ms MaxRSS:71M
+|     |  +- compile lib plugin_compatibility_upgrade_fixture fast native success 3s MaxRSS:71M
+|     |  +- compile lib plugin_recovery_c_fixture fast native success 71ms MaxRSS:73M
+|     |  +- compile lib plugin_recovery_cpp_fixture fast native success 79ms MaxRSS:74M
+|     |  +- compile lib plugin_zig_fixture fast native success 104ms MaxRSS:105M
+|     +- translate-c success 51s MaxRSS:1G
++- run test test-cwal-hooks 31 pass (31 total) 490ms MaxRSS:7M
+   +- compile test test-cwal-hooks fast native success 18s MaxRSS:566M
+      +- WriteFile (reused)
+      +- compile lib zova_sqlite fast native (reused)
+      +- compile lib zova_sqlite fast native (reused)
+      +- options (reused)
+      +- translate-c (reused)
+      +- options success
+      +- options (+11 more reused dependencies)
+      +- translate-c (reused)
+
