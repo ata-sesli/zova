@@ -1,0 +1,18 @@
+1/2 test_kv_root.test.kv_tests suite...OK
+2/2 kv_tests_verify_tmp.test.VERIFY driver...SYNC F_FULLFSYNC main.zova-wal
+SYNC fsync commit
+SYNC F_FULLFSYNC main.zova-wal
+SYNC F_FULLFSYNC main.zova-wal
+SYNC F_FULLFSYNC store.zova-wal
+SYNC fsync commit
+SYNC F_FULLFSYNC store.zova-wal
+==MARK commit-begin
+SYNC F_FULLFSYNC main.zova-wal
+SYNC F_FULLFSYNC store.zova-wal
+==MARK commit-end
+SYNC F_FULLFSYNC main.zova-wal
+SYNC F_FULLFSYNC main.zova
+SYNC F_FULLFSYNC store.zova-wal
+SYNC F_FULLFSYNC store.zova
+OK
+All 2 tests passed.

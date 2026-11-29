@@ -1,0 +1,33 @@
+Zova salvage: /Volumes/wipesides/codebase-memory-mcp-cache/cwal-verify/cli/cwal/main.zova
+status: ok
+dry_run: false
+will_write_destination: true
+destination: /Volumes/wipesides/codebase-memory-mcp-cache/cwal-verify/out2/cwal-salvage.zova
+destination_verified: true
+recoverability: recoverable
+copied_user_tables: 1
+copied_user_schema_objects: 0
+copied_user_rows: 20
+copied_extensions: 0
+copied_extension_private_objects: 0
+copied_objects: 0
+copied_chunks: 0
+copied_loose_chunks: 0
+copied_vector_collections: 1
+copied_vectors: 0
+skipped_user_tables: 0
+skipped_user_schema_objects: 0
+skipped_user_rows: 0
+skipped_extensions: 0
+skipped_extension_private_objects: 0
+skipped_objects: 0
+skipped_chunks: 0
+skipped_loose_chunks: 0
+skipped_vector_collections: 0
+skipped_vectors: 0
+issue_count: 0
+issues_truncated: false
+issues:
+  none
+suggested_actions:
+  run zova check --deep on the destination before replacing any live file

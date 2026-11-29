@@ -1,0 +1,25 @@
+== cli/cwal/main.zova
+application_id=0x5A435731
+marker_tables=1
+tables=_zova_meta,_zova_extensions,_zova_objects,_zova_chunks,_zova_object_chunks,_zova_vector_collections,_zova_vectors,_zova_vector_sources,_zova_vector_changes,_zova_graphs,_zova_graph_nodes,_zova_graph_edge_types,_zova_graph_edges,_zova_kv,_zova_bound_stores,_zova_cwal_marker
+commit_protocol_keys(_zova_meta)=1
+== cli/cwal/store.zova
+application_id=0x00000000
+marker_tables=1
+tables=_zova_meta,_zova_extensions,_zova_objects,_zova_chunks,_zova_object_chunks,_zova_vector_collections,_zova_vectors,_zova_vector_sources,_zova_vector_changes,_zova_graphs,_zova_graph_nodes,_zova_graph_edge_types,_zova_graph_edges,_zova_kv,_zova_cwal_marker
+commit_protocol_keys(_zova_meta)=0
+== cli/out/salvage.zova
+application_id=0x00000000
+marker_tables=0
+tables=_zova_meta,_zova_extensions,_zova_objects,_zova_chunks,_zova_object_chunks,_zova_vector_collections,_zova_vectors,_zova_vector_sources,_zova_vector_changes,_zova_graphs,_zova_graph_nodes,_zova_graph_edge_types,_zova_graph_edges,_zova_kv
+commit_protocol_keys(_zova_meta)=0
+== cli/out/backup.zova
+application_id=0x00000000
+marker_tables=0
+tables=_zova_meta,_zova_extensions,_zova_objects,_zova_chunks,_zova_object_chunks,_zova_vector_collections,_zova_vectors,_zova_vector_sources,_zova_vector_changes,_zova_graphs,_zova_graph_nodes,_zova_graph_edge_types,_zova_graph_edges,_zova_kv,_zova_bound_stores
+commit_protocol_keys(_zova_meta)=0
+== cli/out/compact.zova
+application_id=0x00000000
+marker_tables=0
+tables=_zova_meta,_zova_extensions,_zova_objects,_zova_chunks,_zova_object_chunks,_zova_vector_collections,_zova_vectors,_zova_vector_sources,_zova_vector_changes,_zova_graphs,_zova_graph_nodes,_zova_graph_edge_types,_zova_graph_edges,_zova_kv,_zova_bound_stores
+commit_protocol_keys(_zova_meta)=0

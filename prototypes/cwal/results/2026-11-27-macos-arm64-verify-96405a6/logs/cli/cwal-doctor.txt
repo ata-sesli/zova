@@ -1,0 +1,47 @@
+Zova doctor: /Volumes/wipesides/codebase-memory-mcp-cache/cwal-verify/cli/cwal/main.zova
+status: ok
+quick_check: ok
+schema: ok
+extensions_checked: 0
+objects_checked: 0
+chunks_checked: 0
+object_logical_bytes: 0
+object_physical_chunk_bytes: 0
+object_referenced_chunk_bytes: 0
+fastcdc_manifest_rows: 0
+fixed_1m_manifest_rows: 0
+fastcdc_chunk_rows: 0
+fixed_1m_chunk_rows: 0
+object_deduplicated_bytes: 0
+object_corruption_issues: 0
+vectors_checked: 20
+loose_chunks: 0
+graphs_checked: 0
+graph_nodes_checked: 0
+graph_edges_checked: 0
+user_tables: 1
+private_tables: 16
+issue_count: 0
+sqlite_issues: 0
+bound_store_issues: 0
+extension_issues: 0
+object_issues: 0
+chunk_issues: 0
+vector_issues: 0
+graph_issues: 0
+error_issues: 0
+issues_truncated: false
+journal_modes: main=wal vector_store=wal
+journal_modes_uniform: true
+commit_protocol: cwal
+cwal_handle: reader
+cwal_writer_present: false
+cwal_window_open: false
+cwal_broken: false
+cwal_torn: false
+cwal_member: main marker_txn=4294967337 marker_mask=3
+cwal_member: vector_store marker_txn=4294967337 marker_mask=3
+issues:
+  none
+suggested_actions:
+  no action needed
