@@ -162,23 +162,23 @@ def test_cwal_reports_member_owned_and_needs_repair_by_name(tmp_path):
 
 
 def _bound_object_set(tmp_path):
-    # Bound stores are created with the CLI; the bindings cannot bind one.
-    cli = os.environ.get("ZOVA_TEST_CLI")
-    if not cli:
-        pytest.skip("set ZOVA_TEST_CLI to a zova CLI to create a bound object store")
     main = str(tmp_path / "main.zova")
     store = str(tmp_path / "objects.zova")
-    zova.Database.create(main).close()
-    subprocess.run([cli, "object-store", "create", store], check=True, capture_output=True)
-    subprocess.run([cli, "object-store", "bind", main, store], check=True, capture_output=True)
-    return main
+    zova.create_store("object", store)
+    with zova.Database.create(main) as db:
+        db.bind_store("object", store)
+    return main, store
 
 
 def test_cwal_commits_a_transaction_across_main_and_a_bound_store(tmp_path):
-    path = _bound_object_set(tmp_path)
+    path, store = _bound_object_set(tmp_path)
     with zova.Database.open(path) as db:
         assert [m.member for m in db.set_journal_mode("wal")] == ["main", "object_store"]
         _enable_cwal_or_skip(db)
+        # The set has one writer, and its bindings stay fixed while CWAL is on.
+        _expect_status(lambda: zova.Database.open(path), "ZOVA_BUSY")
+        assert db.bound_store("object").path == store
+        _expect_status(lambda: db.unbind_store("object"), "ZOVA_MISUSE")
         db.exec("create table rows(x)")
         db.begin()
         db.exec("insert into rows values (1)")

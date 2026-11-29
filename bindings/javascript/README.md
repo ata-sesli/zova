@@ -37,8 +37,7 @@ from the repository root with `zig build c-abi -Dexperimental-cwal
 build. Cargo does not notice a rebuilt library at the same path, so build
 with a separate target directory (`bunx napi build --platform --target-dir
 <dir>`, then `bun run normalize:package-names`).
-The CWAL tests skip on a library without CWAL; the cross-file test also needs
-`ZOVA_TEST_CLI`, the path of a `zova` CLI, which creates the bound store.
+The CWAL tests skip on a library without CWAL.
 
 Node and Bun load the same `.node` addon:
 

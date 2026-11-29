@@ -4,7 +4,7 @@ import { linkSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { AsyncDatabase, Database, ZovaError } from "../js/index.js";
+import { AsyncDatabase, createStore, Database, ZovaError } from "../js/index.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -216,18 +216,21 @@ describe("journal mode and checkpoint", () => {
     expectCode(() => Database.open(file, { readOnly: true }), "ZOVA_COMMIT_SET_NEEDS_REPAIR");
   });
 
-  // Bound stores are created with the CLI; the bindings cannot bind one.
-  const cli = process.env.ZOVA_TEST_CLI;
-  (cli ? test : test.skip)("CWAL commits a transaction across main and a bound store", () => {
+  test("CWAL commits a transaction across main and a bound store", () => {
     const file = path("main.zova");
     const store = file.replace(/main\.zova$/, "objects.zova");
-    Database.create(file).close();
-    execFileSync(cli!, ["object-store", "create", store]);
-    execFileSync(cli!, ["object-store", "bind", file, store]);
+    createStore("object", store);
+    const setup = Database.create(file);
+    setup.bindStore("object", store);
+    setup.close();
     const db = Database.open(file);
     try {
       expect(db.setJournalMode("wal").map((member) => member.member)).toEqual(["main", "object_store"]);
       if (!enableCwal(db)) return;
+      // The set has one writer, and its bindings stay fixed while CWAL is on.
+      expectCode(() => Database.open(file), "ZOVA_BUSY");
+      expect(db.boundStore("object")?.path).toBe(store);
+      expectCode(() => db.unbindStore("object"), "ZOVA_MISUSE");
       db.exec("create table rows(x)");
       db.begin();
       db.exec("insert into rows values (1)");

@@ -1,0 +1,32 @@
+== [1/7] zig build test (default)
+rc=0
+real	10m59.710s
+== [2/7] zig build test -Dexperimental-cwal
+rc=0
+real	10m13.106s
+== [3/7] CWAL C library
+rc=0
+== [4/7] Rust on CWAL
+rc=0
+     Summary [   0.797s] 134 tests run: 134 passed, 4 skipped
+== [5/7] Go on CWAL
+rc=0
+--- SKIP: TestNetworKitPageRankSQL (0.00s)
+--- SKIP: TestPortablePluginPackage (0.00s)
+--- SKIP: TestUSearchSQL (0.00s)
+ok  	github.com/ata-sesli/zova/bindings/go	1.325s
+== [6/7] Python on CWAL
+build rc=0
+test rc=0
+SKIPPED [1] tests/test_plugin_loading.py:15: requires isolated portable plugin fixture
+85 passed, 1 skipped in 3.15s
+== [7/7] JavaScript on CWAL
+build rc=0
+test rc=0
+ 97 pass
+ 1 skip
+ 0 fail
+journal rc=0
+ 7 pass
+ 0 fail
+== done

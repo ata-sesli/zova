@@ -1,0 +1,35 @@
+interrupted output removed; migration may be retried
+migration termination/recovery: after_destination_reservation: ok
+interrupted output removed; migration may be retried
+migration termination/recovery: after_main_copy: ok
+interrupted output removed; migration may be retried
+migration termination/recovery: after_store_publication: ok
+interrupted output removed; migration may be retried
+migration termination/recovery: before_main_publication: ok
+published migration retained
+migration termination/recovery: after_main_publication: ok
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+interrupted output removed; migration may be retried
+ownership cleanup completed; existing destinations untouched
+published migration retained
+published migration retained
+published migration retained
+published migration retained
+published migration retained
+published migration retained
+published migration retained
+ownership cleanup completed; existing destinations untouched
+interrupted recovery preserves committed output and completes pending cleanup: ok
+
+real	10m13.106s
+user	9m29.410s
+sys	2m18.643s

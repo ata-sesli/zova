@@ -92,8 +92,7 @@ from the repository root with `zig build c-abi -Dexperimental-cwal
 `ZOVA_LIB_DIR=<prefix>/lib` and `ZOVA_INCLUDE_DIR=<prefix>/include` for both
 commands above. Cargo does not notice a rebuilt library at the same path, so
 use a separate `CARGO_TARGET_DIR` for it. The CWAL tests skip on a library
-without CWAL; the cross-file test also needs `ZOVA_TEST_CLI`, the path of a
-`zova` CLI, which creates the bound store.
+without CWAL.
 
 The Python API is part of the stable 1.x contract described in
 `../../API_STABILITY.md`.

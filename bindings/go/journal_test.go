@@ -1,6 +1,9 @@
 package zova
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestSetJournalModeSwitchesAndReportsTheSet(t *testing.T) {
 	path := tempZovaPath(t, "journal")
@@ -131,4 +134,75 @@ func TestSetCommitProtocolSwitchesAWALSetOrReportsAnUnsupportedLibrary(t *testin
 	must(t, db.Exec("insert into rows values(1)"))
 	must(t, db.SetCommitProtocol(CommitProtocolNone))
 	must(t, db.Exec("insert into rows values(2)"))
+}
+
+func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.zova")
+	store := filepath.Join(dir, "objects.zova")
+	must(t, CreateStore(StoreRoleObject, store))
+	setup, err := Create(path)
+	must(t, err)
+	must(t, setup.BindStore(StoreRoleObject, store))
+	must(t, setup.Close())
+
+	db, err := Open(path)
+	must(t, err)
+	defer db.Close()
+	modes, err := db.SetJournalMode(JournalModeWAL)
+	must(t, err)
+	if len(modes) != 2 || modes[0].Member != ProgressMemberMain || modes[1].Member != ProgressMemberObjectStore {
+		t.Fatalf("set members: got %+v", modes)
+	}
+	err = db.SetCommitProtocol(CommitProtocolCWAL)
+	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
+		t.Skip("the native library was built without -Dexperimental-cwal")
+	}
+	must(t, err)
+	// The set has one writer, and its bindings stay fixed while CWAL is on.
+	if second, err := Open(path); !errorStatusIs(err, StatusBusy) {
+		if second != nil {
+			second.Close()
+		}
+		t.Fatalf("second writer: got %v", err)
+	}
+	info, err := db.BoundStore(StoreRoleObject)
+	must(t, err)
+	if info == nil || info.Path != store {
+		t.Fatalf("bound info under CWAL: got %+v", info)
+	}
+	if err := db.UnbindStore(StoreRoleObject); !errorStatusIs(err, StatusMisuse) {
+		t.Fatalf("unbind under CWAL: got %v", err)
+	}
+
+	must(t, db.Exec("create table rows(x)"))
+	must(t, db.Begin())
+	must(t, db.Exec("insert into rows values (1)"))
+	kept, err := db.PutObject([]byte("committed with the row"))
+	must(t, err)
+	must(t, db.Commit())
+	must(t, db.Begin())
+	must(t, db.Exec("insert into rows values (2)"))
+	lost, err := db.PutObject([]byte("rolled back with the row"))
+	must(t, err)
+	must(t, db.Rollback())
+
+	reader, err := OpenWithOptions(path, OpenOptions{ReadOnly: true})
+	must(t, err)
+	if got := queryInt(t, reader, "select count(*) from rows"); got != 1 {
+		t.Fatalf("reader rows: got %d", got)
+	}
+	if has, err := reader.HasObject(kept); err != nil || !has {
+		t.Fatalf("reader kept object: has=%v err=%v", has, err)
+	}
+	if has, err := reader.HasObject(lost); err != nil || has {
+		t.Fatalf("reader rolled-back object: has=%v err=%v", has, err)
+	}
+	must(t, reader.Close())
+
+	must(t, db.SetCommitProtocol(CommitProtocolNone))
+	// A plain set again: a second read-write handle opens.
+	second, err := Open(path)
+	must(t, err)
+	must(t, second.Close())
 }

@@ -1,0 +1,150 @@
+   Compiling zova-sys-linux-x64 v1.6.0 (/home/atawirtz/workspace/zova/bindings/rust/zova-sys-linux-x64)
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.12
+   Compiling zova-sys-linux-arm64 v1.6.0 (/home/atawirtz/workspace/zova/bindings/rust/zova-sys-linux-arm64)
+   Compiling zova-sys-darwin-arm64 v1.6.0 (/home/atawirtz/workspace/zova/bindings/rust/zova-sys-darwin-arm64)
+   Compiling cc v1.4.5
+   Compiling zova-sys-darwin-x64 v1.6.0 (/home/atawirtz/workspace/zova/bindings/rust/zova-sys-darwin-x64)
+   Compiling zova-sys-windows-x64 v1.6.0 (/home/atawirtz/workspace/zova/bindings/rust/zova-sys-windows-x64)
+   Compiling zova-sys v1.6.0 (/home/atawirtz/workspace/zova/bindings/rust/zova-sys)
+   Compiling zova v1.6.0 (/home/atawirtz/workspace/zova/bindings/rust/zova)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.29s
+────────────
+ Nextest run ID 13ba3042-ee00-42ca-acce-796dedac5315 with nextest profile: default
+    Starting 134 tests across 30 binaries (4 tests skipped)
+        PASS [   0.015s] (  1/134) zova::graph_keyed abi_version_matches_the_version_string
+        PASS [   0.026s] (  2/134) zova::fresh_build owned_fresh_build_outlives_its_database_borrow
+        PASS [   0.027s] (  3/134) zova::fresh_build shared_fresh_build_blocks_other_calls_until_finished
+        PASS [   0.030s] (  4/134) zova::fresh_build failed_or_dropped_fresh_builds_roll_back
+        PASS [   0.031s] (  5/134) zova::fresh_build fresh_build_commits_tables_fts_graph_and_vectors_together
+        PASS [   0.026s] (  6/134) zova::graph_keyed directional_walks_follow_the_requested_direction
+        PASS [   0.028s] (  7/134) zova::graph_keyed keyed_graph_crud_payloads_degrees_and_scan
+        PASS [   0.028s] (  8/134) zova::graph_keyed shared_database_exposes_keyed_graph_and_multi_i8_search
+        PASS [   0.063s] (  9/134) zova::bound_stores split_moves_vectors_into_a_new_store
+        PASS [   0.040s] ( 10/134) zova::graphs graph_batch_mutation_and_degree_use_the_safe_rust_api
+        PASS [   0.050s] ( 11/134) zova::graph_keyed fresh_graph_builds_publish_input_aligned_keys
+        PASS [   0.086s] ( 12/134) zova::bound_stores shared_handles_manage_graph_stores
+        PASS [   0.050s] ( 13/134) zova::graphs graph_lifecycle_node_edge_traversal_and_delete
+        PASS [   0.044s] ( 14/134) zova::graphs graph_targets_cover_records_objects_chunks_vectors_and_concepts
+        PASS [   0.041s] ( 15/134) zova::graphs sql_native_graph_helpers_join_app_rows
+        PASS [   0.034s] ( 16/134) zova::journal checkpoint_reports_wal_frames
+        PASS [   0.048s] ( 17/134) zova::graphs graph_transactions_savepoints_readonly_and_validation
+        PASS [   0.108s] ( 18/134) zova::bound_stores create_bind_unbind_and_report_an_object_store
+        PASS [   0.022s] ( 19/134) zova::journal in_memory_databases_keep_memory_mode
+        PASS [   0.018s] ( 20/134) zova::kv database_kv_conditional_writes_report_whether_they_applied
+        PASS [   0.025s] ( 21/134) zova::kv database_kv_crud_preserves_exact_bytes
+        PASS [   0.023s] ( 22/134) zova::kv database_kv_partitions_by_namespace
+        PASS [   0.025s] ( 23/134) zova::kv database_kv_get_many_preserves_order_and_duplicates
+        PASS [   0.024s] ( 24/134) zova::kv database_kv_put_many_is_atomic_and_delete_many_ignores_missing
+        PASS [   0.037s] ( 25/134) zova::journal set_journal_mode_switches_and_reports_the_set
+        PASS [   0.017s] ( 26/134) zova::kv database_kv_scan_pages_in_key_byte_order
+        PASS [   0.024s] ( 27/134) zova::kv shared_database_guard_kv_joins_transaction
+        PASS [   0.025s] ( 28/134) zova::kv shared_database_kv_crud_and_many
+        PASS [   0.024s] ( 29/134) zova::kv shared_database_kv_scan_and_conditional_writes
+        PASS [   0.071s] ( 30/134) zova::journal set_commit_protocol_switches_a_wal_set_or_reports_an_unsupported_library
+        PASS [   0.039s] ( 31/134) zova::lifecycle bundled_trgm_extension_sql_surface_works_after_reopen
+        PASS [   0.023s] ( 32/134) zova::lifecycle create_memory_is_isolated_and_matches_file_backed_sql
+        PASS [   0.024s] ( 33/134) zova::lifecycle errors_preserve_status_and_reject_bad_strings
+        PASS [   0.106s] ( 34/134) zova::journal cwal_commits_a_transaction_across_main_and_a_bound_store
+        PASS [   0.032s] ( 35/134) zova::lifecycle create_open_exec_and_prepare_records
+        PASS [   0.032s] ( 36/134) zova::lifecycle extension_lifecycle_methods_manage_bundled_trgm
+        PASS [   0.064s] ( 37/134) zova::lifecycle create_memory_backup_and_restore_to_memory_roundtrip
+        PASS [   0.024s] ( 38/134) zova::lifecycle reset_preserves_bindings_and_clear_bindings_removes_them
+        PASS [   0.032s] ( 39/134) zova::lifecycle owned_statement_can_outlive_database_wrapper_and_preserve_statement_api
+        PASS [   0.025s] ( 40/134) zova::lifecycle savepoints_rollback_release_and_validate_names
+        PASS [   0.032s] ( 41/134) zova::lifecycle read_only_open_and_busy_timeout_work
+        PASS [   0.025s] ( 42/134) zova::lifecycle scoped_savepoint_helper_releases_rolls_back_and_returns_values
+        PASS [   0.011s] ( 43/134) zova::linked_plugins bundle_trust_functions_report_native_errors
+        PASS [   0.032s] ( 44/134) zova::lifecycle shared_create_memory_supports_sql_and_backup
+        PASS [   0.023s] ( 45/134) zova::lifecycle statements_round_trip_all_basic_types_and_nulls
+        PASS [   0.103s] ( 46/134) zova::lifecycle backup_compact_and_restore_preserve_records_objects_and_vectors
+        PASS [   0.024s] ( 47/134) zova::linked_plugins create_with_options_sets_the_page_size
+        PASS [   0.034s] ( 48/134) zova::lifecycle shared_extension_lifecycle_methods_lock_and_copy_diagnostics
+        PASS [   0.029s] ( 49/134) zova::lifecycle transactions_commit_rollback_and_vacuum_work
+        PASS [   0.014s] ( 50/134) zova::migration migrate_failure_statuses
+        PASS [   0.024s] ( 51/134) zova::migration migrate_current_format_reports_no_migration_path
+        PASS [   0.054s] ( 52/134) zova::lifecycle shared_database_backup_and_compact_work
+        PASS [   0.012s] ( 53/134) zova::migration migrate_with_unloadable_bundle_fails_without_output
+        PASS [   0.012s] ( 54/134) zova::migration probe_format_rejects_non_zova_paths
+        PASS [   0.026s] ( 55/134) zova::migration probe_format_classifies_formats
+        PASS [   0.022s] ( 56/134) zova::notifications database_notifications_follow_transaction_boundaries
+        PASS [   0.017s] ( 57/134) zova::notifications in_memory_kv_batch_emits_one_aggregate_notification_on_commit
+        PASS [   0.071s] ( 58/134) zova::linked_plugins linked_plugins_open_upgrade_and_migrate_through_safe_handles
+        PASS [   0.059s] ( 59/134) zova::migration migrate_with_no_verify_flag
+        PASS [   0.023s] ( 60/134) zova::notifications notification_validation_errors_do_not_enqueue
+        PASS [   0.024s] ( 61/134) zova::notifications object_metadata_workflow_notifies_after_commit
+        PASS [   0.025s] ( 62/134) zova::notifications shared_database_notifications_work_across_threads
+        PASS [   0.023s] ( 63/134) zova::notifications sql_notify_and_shared_database_notifications_work
+        PASS [   0.023s] ( 64/134) zova::notifications vector_metadata_workflow_notifies_after_commit
+        PASS [   0.012s] ( 65/134) zova::objects object_id_helpers_are_sha256_identities
+        PASS [   0.011s] ( 66/134) zova::objects object_id_types_are_copy_hashable_and_from_arrays
+        PASS [   0.089s] ( 67/134) zova::migration migrate_with_empty_extension_options_matches_plain_migrate
+        PASS [   0.093s] ( 68/134) zova::migration migrate_fixture_forward_and_reopen
+        PASS [   0.022s] ( 69/134) zova::objects object_ids_can_live_in_user_sql_rows
+        PASS [   0.046s] ( 70/134) zova::objects loose_chunks_can_be_assembled_into_objects
+        PASS [   0.028s] ( 71/134) zova::objects object_puts_commit_atomically_with_caller_sql_transactions
+        PASS [   0.026s] ( 72/134) zova::objects option_bearing_object_apis_and_sequential_reader_preserve_dedup_behavior
+        PASS [   0.023s] ( 73/134) zova::objects owned_object_reader_keeps_database_handle_alive
+        PASS [   0.040s] ( 74/134) zova::objects objects_work_after_sqlite_conversion
+        PASS [   0.044s] ( 75/134) zova::objects object_writer_streams_finishes_cancels_and_drops
+        PASS [   0.025s] ( 76/134) zova::objects owned_seekable_reader_keeps_database_handle_alive
+        PASS [   0.151s] ( 77/134) zova::linked_plugins migration_accepts_linked_plugins
+        PASS [   0.013s] ( 78/134) zova::plugin_loading plugin_selection_rejects_nul_paths_before_creating_a_database
+        PASS [   0.046s] ( 79/134) zova::objects owned_object_writer_keeps_database_handle_alive_and_cleans_up
+        PASS [   0.026s] ( 80/134) zova::progress progress_callback_panic_cancels_and_resumes_after_the_call
+        PASS [   0.051s] ( 81/134) zova::objects put_get_range_manifest_chunks_and_delete_round_trip
+        PASS [   0.043s] ( 82/134) zova::progress backup_and_compact_report_progress_and_cancel
+        PASS [   0.030s] ( 83/134) zova::reclaim reclaim_space_releases_free_pages_in_bounded_steps
+        PASS [   0.051s] ( 84/134) zova::progress shared_database_cancels_compact_during_verify
+        PASS [   0.025s] ( 85/134) zova::shared child_handles_keep_native_database_alive_after_clones_drop
+        PASS [   0.035s] ( 86/134) zova::reclaim reclaim_space_reports_none_mode_and_works_on_shared_handles
+        PASS [   0.032s] ( 87/134) zova::shared cloned_shared_database_handles_graphs_from_threads
+        PASS [   0.034s] ( 88/134) zova::shared cloned_shared_database_handles_objects_and_vectors_from_threads
+        PASS [   0.029s] ( 89/134) zova::shared failed_nested_cleanup_retires_the_current_guard
+        PASS [   0.025s] ( 90/134) zova::shared shared_batch_vectors_and_candidate_search_match_database_api
+        PASS [   0.026s] ( 91/134) zova::shared shared_database_savepoints_work_directly_and_inside_guards
+        PASS [   0.022s] ( 92/134) zova::shared shared_errors_copy_diagnostics_before_later_thread_calls
+        PASS [   0.108s] ( 93/134) zova::progress migrate_reports_progress_and_cancel_leaves_source_unchanged
+        PASS [   0.055s] ( 94/134) zova::shared cloned_shared_database_serializes_concurrent_sql_calls
+        PASS [   0.026s] ( 95/134) zova::shared shared_database_traits_are_thread_safe_opt_in_surface
+        PASS [   0.027s] ( 96/134) zova::shared shared_graph_operations_work_inside_transactions_and_savepoints
+        PASS [   0.022s] ( 97/134) zova::shared shared_profile_options_and_reader_preserve_dedup_behavior
+        PASS [   0.038s] ( 98/134) zova::shared shared_object_writer_can_move_to_another_thread
+        PASS [   0.027s] ( 99/134) zova::shared shared_scoped_savepoint_helpers_hold_guard_and_cleanup
+        PASS [   0.033s] (100/134) zova::shared shared_savepoints_roll_back_when_the_closure_panics
+        PASS [   0.025s] (101/134) zova::shared shared_statement_can_move_to_another_thread
+        PASS [   0.014s] (102/134) zova::sql_functions invalid_registrations_are_rejected_and_release_the_closure
+        PASS [   0.027s] (103/134) zova::shared shared_transaction_rolls_back_when_commit_fails
+        PASS [   0.024s] (104/134) zova::shared shared_transactions_hold_the_rust_mutex_for_the_whole_closure
+        PASS [   0.027s] (105/134) zova::shared shared_transactions_roll_back_when_the_closure_panics
+        PASS [   0.014s] (106/134) zova::sql_functions panics_and_invalid_utf8_become_sql_errors
+        PASS [   0.014s] (107/134) zova::sql_functions scalar_functions_receive_arguments_and_return_every_result_type
+        PASS [   0.018s] (108/134) zova::sql_functions shared_database_functions_run_on_other_threads
+        PASS [   0.022s] (109/134) zova::vectors raw_i8_and_f16_vectors_roundtrip_and_search
+        PASS [   0.026s] (110/134) zova::vectors vector_search_variants_preserve_c_abi_semantics
+        PASS [   0.011s] (111/134) zova-sys::abi abi_version_and_status_names_are_available
+        PASS [   0.028s] (112/134) zova::vectors vector_collection_lifecycle_crud_batch_and_delete
+        PASS [   0.060s] (113/134) zova::shared waiting_thread_cannot_use_connection_after_failed_cleanup
+        PASS [   0.011s] (114/134) zova-sys::abi extension_upgrade_entrypoints_reject_null_requests
+        PASS [   0.017s] (115/134) zova-sys::abi directional_walk_and_multi_i8_entrypoints_reject_null_requests
+        PASS [   0.053s] (116/134) zova::vectors vectors_survive_reopen_conversion_and_sql_native_queries
+        PASS [   0.028s] (117/134) zova-sys::abi raw_create_exec_prepare_step_close_smoke
+        PASS [   0.299s] (118/134) zova::objects lz4_object_compression_is_opt_in_and_keeps_ids_and_bytes
+        PASS [   0.040s] (119/134) zova-sys::abi raw_backup_compact_and_restore_smoke
+        PASS [   0.031s] (120/134) zova-sys::abi raw_extension_bundle_ffi_surface_smoke
+        PASS [   0.033s] (121/134) zova-sys::abi raw_extension_lifecycle_smoke
+        PASS [   0.021s] (122/134) zova-sys::abi raw_object_manifest_and_writer_smoke
+        PASS [   0.024s] (123/134) zova-sys::abi raw_savepoint_smoke
+        PASS [   0.020s] (124/134) zova-sys::abi raw_scalar_sql_function_callback_errors_propagate
+        PASS [   0.030s] (125/134) zova-sys::abi raw_graph_crud_and_traversal_smoke
+        PASS [   0.010s] (126/134) zova-sys::build_target maps_all_release_targets_explicitly
+        PASS [   0.010s] (127/134) zova-sys::build_target platform_metadata_is_selected_by_consumer_target
+        PASS [   0.026s] (128/134) zova-sys::abi raw_scalar_sql_function_registration_smoke
+        PASS [   0.009s] (129/134) zova-sys::build_target unsupported_targets_never_fall_back_to_host
+        PASS [   0.009s] (130/134) zova-sys::plugin_layout portable_plugin_layouts_match_the_c_header
+        PASS [   0.011s] (131/134) zova-sys::sqlite_capabilities packaged_sqlite_modules_and_native_carray
+        PASS [   0.026s] (132/134) zova-sys::abi raw_vector_collection_crud_batch_and_search_smoke
+        PASS [   0.198s] (133/134) zova::shared shared_seekable_reader_reads_seeks_across_threads_and_reports_deletion
+        PASS [   0.381s] (134/134) zova::objects seekable_object_reader_implements_read_and_seek
+────────────
+     Summary [   0.797s] 134 tests run: 134 passed, 4 skipped

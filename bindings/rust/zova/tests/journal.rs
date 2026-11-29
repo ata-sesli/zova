@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use zova::{
-    CheckpointMode, CommitProtocol, Database, JournalMode, OpenOptions, ProgressMember,
-    SharedDatabase, Status,
+    create_store, CheckpointMode, CommitProtocol, Database, JournalMode, OpenOptions,
+    ProgressMember, SharedDatabase, Status, Step, StoreRole,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -184,5 +184,82 @@ fn set_commit_protocol_switches_a_wal_set_or_reports_an_unsupported_library() {
         shared.set_commit_protocol(CommitProtocol::Cwal).unwrap();
         shared.set_commit_protocol(CommitProtocol::None).unwrap();
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn count(db: &mut Database, sql: &str) -> i64 {
+    let mut statement = db.prepare(sql).unwrap();
+    assert_eq!(statement.step().unwrap(), Step::Row);
+    statement.column_i64(0).unwrap()
+}
+
+/// Skips on a native library built without `-Dexperimental-cwal`.
+#[test]
+fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
+    let dir = temp_path("cwal-bound-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("main.zova");
+    let store = dir.join("objects.zova");
+    create_store(StoreRole::Object, &store).unwrap();
+    Database::create(&path)
+        .unwrap()
+        .bind_store(StoreRole::Object, &store)
+        .unwrap();
+    let (kept, lost);
+    {
+        let mut db = Database::open(&path).unwrap();
+        let members: Vec<_> = db
+            .set_journal_mode(JournalMode::Wal)
+            .unwrap()
+            .iter()
+            .map(|mode| mode.member)
+            .collect();
+        assert_eq!(members, [ProgressMember::Main, ProgressMember::ObjectStore]);
+        match db.set_commit_protocol(CommitProtocol::Cwal) {
+            Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
+                drop(db);
+                std::fs::remove_dir_all(&dir).unwrap();
+                return;
+            }
+            result => result.unwrap(),
+        }
+        // The set has one writer, and its bindings stay fixed while CWAL is on.
+        let err = Database::open(&path).unwrap_err();
+        assert_eq!(err.status(), Some(Status::Busy));
+        assert_eq!(
+            db.bound_store(StoreRole::Object).unwrap().unwrap().path,
+            store
+        );
+        let err = db.unbind_store(StoreRole::Object).unwrap_err();
+        assert_eq!(err.status(), Some(Status::Misuse));
+
+        db.exec("create table rows(x)").unwrap();
+        db.begin().unwrap();
+        db.exec("insert into rows values (1)").unwrap();
+        kept = db.put_object(b"committed with the row").unwrap();
+        db.commit().unwrap();
+        db.begin().unwrap();
+        db.exec("insert into rows values (2)").unwrap();
+        lost = db.put_object(b"rolled back with the row").unwrap();
+        db.rollback().unwrap();
+        {
+            let mut reader = Database::open_with_options(
+                &path,
+                OpenOptions {
+                    read_only: true,
+                    busy_timeout_ms: 0,
+                },
+            )
+            .unwrap();
+            assert_eq!(count(&mut reader, "select count(*) from rows"), 1);
+            assert_eq!(reader.get_object(kept).unwrap(), b"committed with the row");
+            assert!(!reader.has_object(lost).unwrap());
+        }
+        db.set_commit_protocol(CommitProtocol::None).unwrap();
+    }
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(count(&mut db, "select count(*) from rows"), 1);
+    assert!(db.has_object(kept).unwrap());
+    drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }

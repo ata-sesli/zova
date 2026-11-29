@@ -1039,6 +1039,20 @@ passed, 1 skipped; `zig build test -Dexperimental-cwal` passes. Raw results:
   `src/database_cwal_set_tests.zig`; every earlier test wrote a table between
   the two calls.
 
+**Phase 7 follow-up: store management in the bindings (2026-11-29).** The
+C ABI now has `zova_database_create_store`, `_bind_store`, `_split_store`,
+`_unbind_store` and `_bound_store_info` (one call per operation, the role
+given as a `zova_progress_member` value), and Rust, Python, JavaScript
+(`Database`) and Go wrap them. The cross-file CWAL tests in Python and
+JavaScript now create and bind the object store through these calls and no
+longer need `ZOVA_TEST_CLI`; Rust and Go gained the same test. Each also
+checks that `bound_store` works under CWAL and that `unbind_store` fails
+with `ZOVA_MISUSE` while the protocol is `cwal`. Against a
+`-Dexperimental-cwal` library: Rust 134 passed, Go ok, Python 85 passed,
+JavaScript 97 pass, with no CWAL test skipped; `zig build test` passes with
+and without CWAL. Raw results:
+`prototypes/cwal/results/2026-11-29-bindings-store-management-d73da40/`.
+
 ## 12. Decisions (approved 2026-11-26)
 
 1. **Format.** Storage format 15, with CWAL optional within it (§7).
