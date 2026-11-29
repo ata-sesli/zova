@@ -1742,6 +1742,105 @@ static void run_dynamic_extension_bundle_smoke(
     char var[1024]; \
     snprintf(var, sizeof(var), "%s.%s", db_path, name)
 
+static void run_bound_store_smoke(const char *db_path) {
+    SMOKE_PATH(main_path, "bound-main.zova");
+    SMOKE_PATH(objects_path, "bound-objects.zova");
+    SMOKE_PATH(vectors_path, "bound-vectors.zova");
+    remove(main_path);
+    remove(objects_path);
+    remove(vectors_path);
+
+    zova_message msg = {0};
+    expect_status(zova_database_create_store(&(zova_database_create_store_request){
+                      .path = objects_path,
+                      .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE,
+                      .out_error_message = &msg,
+                  }),
+                  ZOVA_OK,
+                  "create object store");
+    expect_status(zova_database_create_store(&(zova_database_create_store_request){
+                      .path = objects_path,
+                      .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE,
+                      .out_error_message = &msg,
+                  }),
+                  ZOVA_DESTINATION_EXISTS,
+                  "create object store twice");
+    if (msg.len == 0) {
+        fprintf(stderr, "create object store twice: expected a message\n");
+        exit(1);
+    }
+    zova_message_free(&msg);
+
+    zova_database *db = NULL;
+    expect_status(zova_database_create(&(zova_database_open_request){.path = main_path, .out_db = &db, .out_error_message = NULL}),
+                  ZOVA_OK, "create bound main");
+    expect_status(zova_database_bind_store(&(zova_database_bind_store_request){
+                      .db = db,
+                      .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE,
+                      .path = objects_path,
+                  }),
+                  ZOVA_OK,
+                  "bind object store");
+    const char bytes[] = "bound smoke";
+    zova_object_id id = {0};
+    expect_status(zova_object_put(&(zova_object_put_request){.db = db, .data = (const uint8_t *)bytes, .len = sizeof(bytes) - 1, .out_id = &id}),
+                  ZOVA_OK, "put object into the bound store");
+
+    zova_bound_store_info info = {0};
+    expect_status(zova_database_bound_store_info(&(zova_database_bound_store_info_request){
+                      .db = db,
+                      .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE,
+                      .out_info = &info,
+                  }),
+                  ZOVA_OK,
+                  "bound object store info");
+    if (info.path_len != strlen(objects_path) || strcmp(info.path, objects_path) != 0 || info.store_id_len != 64 ||
+        info.bound_set_id_len != 64) {
+        fprintf(stderr, "bound object store info: unexpected info\n");
+        exit(1);
+    }
+    zova_bound_store_info_free(&info);
+    if (info.path != NULL) {
+        fprintf(stderr, "bound object store info free: expected reset\n");
+        exit(1);
+    }
+    expect_status(zova_database_bound_store_info(&(zova_database_bound_store_info_request){
+                      .db = db,
+                      .member = ZOVA_PROGRESS_MEMBER_GRAPH_STORE,
+                      .out_info = &info,
+                  }),
+                  ZOVA_BOUND_STORE_NOT_FOUND,
+                  "graph store info without a binding");
+
+    zova_split_store_result split = {.vectors = 99};
+    expect_status(zova_database_split_store(&(zova_database_split_store_request){
+                      .db = db,
+                      .member = ZOVA_PROGRESS_MEMBER_VECTOR_STORE,
+                      .path = vectors_path,
+                      .out_result = &split,
+                  }),
+                  ZOVA_OK,
+                  "split an empty vector store");
+    if (split.vectors != 0 || split.vector_collections != 0) {
+        fprintf(stderr, "split an empty vector store: unexpected counts\n");
+        exit(1);
+    }
+
+    expect_status(zova_database_unbind_store(&(zova_database_unbind_store_request){.db = db, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE}),
+                  ZOVA_OK, "unbind object store");
+    zova_buffer buffer = {0};
+    expect_status(zova_object_get(&(zova_object_get_request){.db = db, .id = id, .out_buffer = &buffer}),
+                  ZOVA_OBJECT_NOT_FOUND, "object gone with its store");
+    expect_status(zova_database_unbind_store(&(zova_database_unbind_store_request){.db = db, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE}),
+                  ZOVA_BOUND_STORE_NOT_FOUND, "unbind object store twice");
+    expect_status(zova_database_bind_store(&(zova_database_bind_store_request){.db = db, .member = 0, .path = objects_path}),
+                  ZOVA_INVALID_ARGUMENT, "bind an unknown role");
+    expect_status(zova_database_close(db), ZOVA_OK, "close bound main");
+    remove(main_path);
+    remove(objects_path);
+    remove(vectors_path);
+}
+
 static void run_probe_migrate_smoke(const char *db_path) {
     // Null request validation
     expect_status(zova_database_probe_format(NULL), ZOVA_INVALID_ARGUMENT, "probe null request");
@@ -2018,6 +2117,7 @@ int main(int argc, char **argv) {
     const char *db_path = argv[1];
     remove(db_path);
     run_probe_migrate_smoke(db_path);
+    run_bound_store_smoke(db_path);
 
     char backup_path[1024];
     char compact_path[1024];

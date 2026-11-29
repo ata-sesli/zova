@@ -35,6 +35,25 @@ static_assert(ZOVA_COMMIT_SET_BROKEN == 39 && ZOVA_COMMIT_SET_NEEDS_REPAIR == 40
 static_assert(ZOVA_COMMIT_PROTOCOL_NONE == 0 && ZOVA_COMMIT_PROTOCOL_CWAL == 1, "commit protocol values are stable");
 static_assert(sizeof(zova_database_set_commit_protocol_request) == 16, "set commit protocol request is fixed layout");
 static_assert(offsetof(zova_database_set_commit_protocol_request, protocol) == 8, "set commit protocol request layout is stable");
+static_assert(sizeof(zova_database_create_store_request) == 24 && offsetof(zova_database_create_store_request, member) == 8 &&
+                  offsetof(zova_database_create_store_request, out_error_message) == 16,
+              "create store request layout is stable");
+static_assert(sizeof(zova_database_bind_store_request) == 24 && offsetof(zova_database_bind_store_request, member) == 8 &&
+                  offsetof(zova_database_bind_store_request, path) == 16,
+              "bind store request layout is stable");
+static_assert(sizeof(zova_split_store_result) == 64 && offsetof(zova_split_store_result, edges) == 56,
+              "split store result layout is stable");
+static_assert(sizeof(zova_database_split_store_request) == 32 && offsetof(zova_database_split_store_request, path) == 16 &&
+                  offsetof(zova_database_split_store_request, out_result) == 24,
+              "split store request layout is stable");
+static_assert(sizeof(zova_database_unbind_store_request) == 16 && offsetof(zova_database_unbind_store_request, member) == 8,
+              "unbind store request layout is stable");
+static_assert(sizeof(zova_bound_store_info) == 56 && offsetof(zova_bound_store_info, bound_set_id_len) == 40 &&
+                  offsetof(zova_bound_store_info, epoch) == 48,
+              "bound store info layout is stable");
+static_assert(sizeof(zova_database_bound_store_info_request) == 24 &&
+                  offsetof(zova_database_bound_store_info_request, out_info) == 16,
+              "bound store info request layout is stable");
 static_assert(ZOVA_FORMAT_CURRENT == 0, "format compatibility values are stable");
 static_assert(ZOVA_FORMAT_MIGRATABLE == 1, "format compatibility values are stable");
 static_assert(ZOVA_FORMAT_UNSUPPORTED_LEGACY == 2, "format compatibility values are stable");
@@ -109,6 +128,11 @@ int main() {
         zova_database_journal_modes(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_checkpoint(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_set_commit_protocol(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_create_store(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_bind_store(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_split_store(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_unbind_store(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_bound_store_info(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_extension_upgrade(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_extension_rebuild(nullptr) != ZOVA_INVALID_ARGUMENT) return 1;
     zova_database *db = nullptr;

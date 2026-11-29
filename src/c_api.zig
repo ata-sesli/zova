@@ -139,6 +139,13 @@ pub const zova_database_checkpoint_request = internal.zova_database_checkpoint_r
 pub const ZOVA_COMMIT_PROTOCOL_NONE = internal.ZOVA_COMMIT_PROTOCOL_NONE;
 pub const ZOVA_COMMIT_PROTOCOL_CWAL = internal.ZOVA_COMMIT_PROTOCOL_CWAL;
 pub const zova_database_set_commit_protocol_request = internal.zova_database_set_commit_protocol_request;
+pub const zova_database_create_store_request = internal.zova_database_create_store_request;
+pub const zova_database_bind_store_request = internal.zova_database_bind_store_request;
+pub const zova_split_store_result = internal.zova_split_store_result;
+pub const zova_database_split_store_request = internal.zova_database_split_store_request;
+pub const zova_database_unbind_store_request = internal.zova_database_unbind_store_request;
+pub const zova_bound_store_info = internal.zova_bound_store_info;
+pub const zova_database_bound_store_info_request = internal.zova_database_bound_store_info_request;
 pub const zova_database_restore_request = internal.zova_database_restore_request;
 pub const zova_database_exec_request = internal.zova_database_exec_request;
 pub const zova_sql_function_register_request = internal.zova_sql_function_register_request;
@@ -368,6 +375,10 @@ pub fn zova_extension_info_free(info: ?*zova_extension_info) callconv(.c) void {
     return internal.zova_extension_info_free(info);
 }
 
+pub fn zova_bound_store_info_free(info: ?*zova_bound_store_info) callconv(.c) void {
+    return internal.zova_bound_store_info_free(info);
+}
+
 pub fn zova_extension_list_free(list: ?*zova_extension_list) callconv(.c) void {
     return internal.zova_extension_list_free(list);
 }
@@ -552,6 +563,26 @@ pub fn zova_database_checkpoint(request: ?*const zova_database_checkpoint_reques
 
 pub fn zova_database_set_commit_protocol(request: ?*const zova_database_set_commit_protocol_request) callconv(.c) zova_status {
     return internal.zova_database_set_commit_protocol(request);
+}
+
+pub fn zova_database_create_store(request: ?*const zova_database_create_store_request) callconv(.c) zova_status {
+    return internal.zova_database_create_store(request);
+}
+
+pub fn zova_database_bind_store(request: ?*const zova_database_bind_store_request) callconv(.c) zova_status {
+    return internal.zova_database_bind_store(request);
+}
+
+pub fn zova_database_split_store(request: ?*const zova_database_split_store_request) callconv(.c) zova_status {
+    return internal.zova_database_split_store(request);
+}
+
+pub fn zova_database_unbind_store(request: ?*const zova_database_unbind_store_request) callconv(.c) zova_status {
+    return internal.zova_database_unbind_store(request);
+}
+
+pub fn zova_database_bound_store_info(request: ?*const zova_database_bound_store_info_request) callconv(.c) zova_status {
+    return internal.zova_database_bound_store_info(request);
 }
 
 pub fn zova_database_set_busy_timeout(request: ?*const zova_database_busy_timeout_request) callconv(.c) zova_status {
@@ -1303,6 +1334,12 @@ comptime {
             "zova_database_journal_modes",
             "zova_database_checkpoint",
             "zova_database_set_commit_protocol",
+            "zova_database_create_store",
+            "zova_database_bind_store",
+            "zova_database_split_store",
+            "zova_database_unbind_store",
+            "zova_database_bound_store_info",
+            "zova_bound_store_info_free",
             "zova_database_backup_with_progress",
             "zova_database_compact_with_progress",
             "zova_database_restore_to_memory",
