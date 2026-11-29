@@ -518,8 +518,9 @@ test "experiment: before a write, a fully copied later member's WAL is truncated
     registerOnce();
     const e = &cwal.experiment;
     e.reset = .pending;
-    defer e.reset = .off;
+    e.guard = .off;
     e.resets = .{};
+    defer experimentDefaults();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: Paths = .{};
@@ -558,8 +559,9 @@ test "experiment: a WAL reset refused by a reader's read mark returns at once an
     registerOnce();
     const e = &cwal.experiment;
     e.reset = .replace;
-    defer e.reset = .off;
+    e.guard = .off;
     e.resets = .{};
+    defer experimentDefaults();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: Paths = .{};
@@ -595,6 +597,52 @@ test "experiment: a WAL reset refused by a reader's read mark returns at once an
     try std.testing.expectEqual(@as(i64, 5000), try count(w, "pragma busy_timeout"));
     try crossCommit(w, 2);
     try std.testing.expectEqual(@as(u64, 0), w.stats.restart_windows);
+    try std.testing.expect(try integrityOk(w));
+}
+
+test "the writer guards a member whose WAL reset a reader refused, and the window admits readers" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    const s1_path = try paths.add(&tmp.sub_path, "s1.db");
+    try createMember(s1_path);
+    var options = writer;
+    options.autocheckpoint = 1000;
+    const w = try cwal.Conn.open(paths.slice(), options);
+    defer w.close();
+    const r = try cwal.Conn.open(paths.slice(), reader);
+    defer r.close();
+
+    try crossCommit(w, 1);
+    // A reader that begins now holds read marks at each WAL's end (one that
+    // began after a full checkpoint would read with mark 0, which refuses
+    // nothing). The checkpoints still copy every frame.
+    try r.beginRead(0);
+    for ([_][:0]const u8{ "main", "m1" }) |schema| {
+        const done = try passiveCheckpoint(w, schema);
+        try std.testing.expectEqual(done.log, done.done);
+    }
+    // The reader's mark refuses m1's reset, so its restart stays pending
+    // and the writer guards it.
+    w.autoCheckpoint();
+    try std.testing.expect(w.guard_open and w.guarded[1] and !w.guarded[0]);
+    const before = try walSize(s1_path);
+    try crossCommit(w, 2);
+    // m1 appended instead of restarting: no restart window, and the commit
+    // ended the guard.
+    try std.testing.expectEqual(@as(u64, 0), w.stats.restart_windows);
+    try std.testing.expect(!w.guard_open);
+    try std.testing.expect(try walSize(s1_path) > before);
+    try r.exec("commit");
+    // With the reader gone, once m1's WAL is copied again the next write
+    // resets it instead.
+    _ = try passiveCheckpoint(w, "m1");
+    w.autoCheckpoint();
+    try std.testing.expect(!w.guard_open);
+    try std.testing.expectEqual(@as(u64, 0), try walSize(s1_path));
+    try std.testing.expectEqual(@as(i64, 2), try count(w, "select count(*) from m1.t"));
     try std.testing.expect(try integrityOk(w));
 }
 
@@ -637,14 +685,36 @@ test "experiment: below the pressure threshold a window with a pending restart a
     try std.testing.expect(try integrityOk(w));
 }
 
+/// Test hooks only: the guard on, as it is taken only with the resets on
+/// (`experiment.guardActive`), with every reset refused by the
+/// `CWAL_RESET_REFUSE` fault so a fully copied WAL keeps its restart
+/// pending. `experimentDefaults` restores the defaults.
+fn guardOn() void {
+    const e = &cwal.experiment;
+    e.guard = .on;
+    e.reset = .pending;
+    e.reset_refuse = true;
+    e.guards = .{};
+    e.resets = .{};
+}
+
+/// The production behavior: resets and guard on, no cap, no fault.
+fn experimentDefaults() void {
+    const e = &cwal.experiment;
+    e.guard = .on;
+    e.reset = .pending;
+    e.reset_refuse = false;
+    e.guard_max_pct = 0;
+    e.guards = .{};
+    e.resets = .{};
+}
+
 test "experiment: the writer's guard snapshot refuses a pending restart, admits readers and is released after the commit" {
     if (!cwal.hooks) return error.SkipZigTest;
     registerOnce();
     const e = &cwal.experiment;
-    e.guard = .on;
-    defer e.guard = .off;
-    e.guards = .{};
-    defer e.guards = .{};
+    guardOn();
+    defer experimentDefaults();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: Paths = .{};
@@ -662,9 +732,10 @@ test "experiment: the writer's guard snapshot refuses a pending restart, admits 
         try std.testing.expectEqual(done.log, done.done);
     }
     const before = try walSize(s1_path);
-    // No reset (CWAL_RESET off): m1's restart is pending, so the writer
+    // The reset is refused: m1's restart stays pending, so the writer
     // guards it before the write.
     w.autoCheckpoint();
+    try std.testing.expectEqual(@as(u64, 1), e.resets.busy_marks);
     try std.testing.expectEqual(@as(u64, 1), e.guards.acquires);
     try std.testing.expectEqual(@as(u64, 1), e.guards.members);
     try crossCommit(w, 2);
@@ -696,6 +767,15 @@ fn guardedWriter(paths: *Paths, tmp: *std.testing.TmpDir) !*cwal.Conn {
 }
 
 fn guardWriter(paths: *const Paths) !*cwal.Conn {
+    const w = try copiedWriter(paths);
+    errdefer w.close();
+    w.autoCheckpoint();
+    try std.testing.expect(w.guard_open and w.guarded[1]);
+    return w;
+}
+
+/// A writer over `paths` whose WALs are fully copied: every restart pending.
+fn copiedWriter(paths: *const Paths) !*cwal.Conn {
     var options = writer;
     options.autocheckpoint = 1000;
     const w = try cwal.Conn.open(paths.slice(), options);
@@ -705,8 +785,6 @@ fn guardWriter(paths: *const Paths) !*cwal.Conn {
         const done = try passiveCheckpoint(w, schema);
         try std.testing.expectEqual(done.log, done.done);
     }
-    w.autoCheckpoint();
-    try std.testing.expect(w.guard_open and w.guarded[1]);
     return w;
 }
 
@@ -723,6 +801,12 @@ fn truncateCheckpoint(path: [:0]const u8) !c_int {
     return if (rc == c.SQLITE_OK and log != 0) error.NotTruncated else rc;
 }
 
+/// `sqlite3_exec` without `Conn.exec`'s statement-end release, as a caller
+/// stepping SQLite directly: only the guard's other release points apply.
+fn rawExec(conn: *cwal.Conn, sql: [:0]const u8) !void {
+    if (c.sqlite3_exec(conn.db, sql.ptr, null, null, null) != c.SQLITE_OK) return error.Sqlite;
+}
+
 const GuardExit = enum {
     write_commit,
     write_commit_open_query,
@@ -735,16 +819,16 @@ const GuardExit = enum {
     refused_commit,
     temp_commit,
     writer_checkpoint,
-    empty_then_checkpoint,
+    empty_commit,
+    empty_rollback,
 };
 
 test "experiment: the writer's guard is released on every transaction exit and error path" {
     if (!cwal.hooks) return error.SkipZigTest;
     registerOnce();
     const e = &cwal.experiment;
-    e.guard = .on;
-    defer e.guard = .off;
-    defer e.guards = .{};
+    guardOn();
+    defer experimentDefaults();
     for (std.enums.values(GuardExit)) |exit| {
         errdefer std.debug.print("exit path: {s}\n", .{@tagName(exit)});
         e.guards = .{};
@@ -766,7 +850,12 @@ test "experiment: the writer's guard is released on every transaction exit and e
                 try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(w.db, "select k from main.t", -1, &stmt, null));
                 defer _ = c.sqlite3_finalize(stmt);
                 try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
-                try crossCommit(w, 2);
+                try w.exec("begin");
+                try w.exec("insert into main.t values (2, 'x')");
+                try w.exec("insert into m1.t values (2, 'x')");
+                try w.writeMarkers();
+                defer w.endCommit();
+                try rawExec(w, "commit");
                 try std.testing.expect(!w.guard_open);
             },
             .read_commit => {
@@ -799,23 +888,23 @@ test "experiment: the writer's guard is released on every transaction exit and e
                 try w.exec("begin");
                 try w.exec("insert into main.t values (2, 'x')");
                 try w.exec("insert into m1.t values (2, 'x')");
-                try std.testing.expectError(error.Sqlite, w.exec("commit"));
+                try std.testing.expectError(error.Sqlite, rawExec(w, "commit"));
+                try std.testing.expect(!w.guard_open);
                 w.rollbackOpen();
                 w.violation = false;
             },
             .temp_commit => {
                 try w.exec("begin");
                 try w.exec("create temp table scratch(a)");
-                try w.exec("commit");
+                try rawExec(w, "commit");
             },
             .writer_checkpoint => _ = try passiveCheckpoint(w, "m1"),
-            .empty_then_checkpoint => {
-                // An empty transaction takes no lock, so nothing marks its
-                // end: the guard waits for the writer's next checkpoint.
+            .empty_commit, .empty_rollback => {
+                // An empty transaction takes no lock and runs no commit
+                // hook: the statement that ends it releases the guard.
                 try w.exec("begin");
-                try w.exec("commit");
                 try std.testing.expect(w.guard_open);
-                _ = try passiveCheckpoint(w, "main");
+                try w.exec(if (exit == .empty_commit) "commit" else "rollback");
             },
         }
         try std.testing.expect(!w.guard_open);
@@ -829,10 +918,8 @@ test "experiment: the guard refuses other handles' WAL restarts until it is rele
     if (!cwal.hooks) return error.SkipZigTest;
     registerOnce();
     const e = &cwal.experiment;
-    e.guard = .on;
-    defer e.guard = .off;
-    defer e.guards = .{};
-    e.guards = .{};
+    guardOn();
+    defer experimentDefaults();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: Paths = .{};
@@ -846,6 +933,61 @@ test "experiment: the guard refuses other handles' WAL restarts until it is rele
     try crossCommit(w, 2);
     try std.testing.expect(!w.guard_open);
     try std.testing.expectEqual(c.SQLITE_OK, try truncateCheckpoint(paths.buf[1][0..paths.list[1].len :0]));
+}
+
+test "experiment: holding the set alone closes the writer's guard connection" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    guardOn();
+    defer experimentDefaults();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    const w = try guardedWriter(&paths, &tmp);
+    defer w.close();
+    // The guard connection shares `-alive` like any other handle: disabling
+    // CWAL (`holdAlone`) would find the set busy if it stayed open.
+    try std.testing.expect(try w.holdAlone());
+    try std.testing.expect(w.guard == null and !w.guard_open);
+    try w.releaseAlone();
+    // The next write opens it again.
+    w.autoCheckpoint();
+    try std.testing.expect(w.guard_open and w.guarded[1]);
+    try std.testing.expect(try integrityOk(w));
+}
+
+test "experiment: the guard is taken only with the resets on and has no size cap by default" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    const e = &cwal.experiment;
+    guardOn();
+    defer experimentDefaults();
+    try std.testing.expectEqual(@as(u64, 0), e.guard_max_pct);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    const w = try copiedWriter(&paths);
+    defer w.close();
+    // Without the resets, a guarded WAL would only grow: no guard.
+    e.reset = .off;
+    w.autoCheckpoint();
+    try std.testing.expect(!w.guard_open);
+    try std.testing.expectEqual(@as(u64, 0), e.guards.acquires);
+    // With them (refused), the pending restart is guarded, uncapped.
+    e.reset = .pending;
+    w.autoCheckpoint();
+    try std.testing.expect(w.guard_open and w.guarded[1]);
+    try std.testing.expectEqual(@as(u64, 0), e.guards.capped);
+    // The optional cap: a WAL at 100% of the autocheckpoint size or more
+    // is left to selective admission.
+    e.guard_max_pct = 100;
+    w.autocheckpoint = 1;
+    w.autoCheckpoint();
+    try std.testing.expect(!w.guard_open);
+    try std.testing.expectEqual(@as(u64, 1), e.guards.capped);
+    try std.testing.expect(try integrityOk(w));
 }
 
 test "experiment: a writer's death releases its guard's read marks" {
@@ -867,7 +1009,7 @@ test "experiment: a writer's death releases its guard's read marks" {
         // Child: guard s1, report, then die without closing anything.
         _ = std.c.close(to_parent[0]);
         _ = std.c.close(to_child[1]);
-        cwal.experiment.guard = .on;
+        guardOn();
         const w = guardWriter(&paths) catch std.c._exit(2);
         const ok: u8 = if (w.guard_open and w.guarded[1]) 1 else 0;
         _ = std.c.write(to_parent[1], @ptrCast(&ok), 1);

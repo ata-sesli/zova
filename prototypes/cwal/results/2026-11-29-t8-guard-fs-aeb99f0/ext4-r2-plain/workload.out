@@ -1,0 +1,16 @@
+
+== mixed: writer 0.0 ops/s, readers 16 x 50/s, 40 s
+    interval t_s=15 write_ops_s=22.7 write_p50_us=22282 write_p99_us=432013 read_ops_s=800.1 read_p50_us=332 read_p99_us=15598 min_reader_ops_s=50.0 rss_mb=107.7 fds=178 wal_mb=12.8 db_mb=112.7 ckpt_runs=0 ckpt_complete=0 fsyncs=1077
+    interval t_s=30 write_ops_s=30.0 write_p50_us=20709 write_p99_us=203424 read_ops_s=800.0 read_p50_us=340 read_p99_us=17039 min_reader_ops_s=50.0 rss_mb=105.9 fds=178 wal_mb=18.7 db_mb=122.8 ckpt_runs=0 ckpt_complete=0 fsyncs=2463
+    summary mode=plain scenario=mixed target_write_ops_s=0.0 write_ops_s=26.76 write_p50_us=21234 write_p95_us=64487 write_p99_us=314573 write_max_us=664450 max_lag_ms=0.0 write_retries=0 target_read_ops_s=800.0 read_ops_s=797.4 read_p50_us=340 read_p95_us=8192 read_p99_us=17039 read_max_us=44983 read_retries=0 read_mb_s=268.8 snapshot_reads=0 snapshot_waits=0 admission_waits=0 reader_window_wait_ms=0.0 restart_windows=0 auto_checkpoints=0
+    resources mode=plain scenario=mixed wall_s=40.1 cpu_s=39.69 writer_cpu_s=1.63 reader_cpu_s=37.69 ckpt_s=0.00 final_ckpt_ms=742 max_rss_mb=125.1 peak_rss_mb=125.4 peak_fds=178 payload_mb=27.98 wchar_mb=138.0 write_bytes_mb=186.1 write_amp=4.93 disk_write_amp=6.65 fsyncs=3394 fsyncs_per_write_op=3.16 peak_wal_mb=19.9 db_growth_mb=28.5
+    health mode=plain scenario=mixed readers=16 ckpt_runs=0 ckpt_complete=0 reader_ops_min=2000 reader_ops_max=2000 reader_ops_offered=2000 reader_worst_us=44983 writer_ops=1074 writer_ops_offered=0
+    wcheck ok docs=2424 objects=2428 vectors=2424 nodes=2424 edges=7655 pairs=2538
+   plain done in 43 s
+mode       write/s  w_p50us  w_p95us  w_p99us  w_maxus   read/s  r_p50us  r_p99us r_retr  cpu_s rss_mb   wamp  dwamp  fs/op  wal_mb
+plain         26.8    21234    64487   314573   664450    797.4      340    17039      0  39.69  125.4   4.93   6.65   3.16    19.9
+per op (p50/p99 us):
+  plain    w:ingest 49807/364904  w:update 18612/220201  w:link 18612/165675  w:kvput 9044/29098  r:doc_read 356/2982  r:vsearch 7799/27525  r:traverse 266/2720
+trend (first third -> last third):
+  
+integrity: plain wcheck ok docs=2424 objects=2428 vectors=2424 nodes=2424 edges=7655 pairs=2538

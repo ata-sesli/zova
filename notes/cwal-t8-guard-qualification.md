@@ -1,20 +1,24 @@
 # CWAL T8 option 3 qualification
 
 Base `1db198f` (option 3 committed as the leading experimental candidate,
-option 1 as the fallback). The changes in this report are uncommitted, and
-every switch is hooks-only, so production behavior is unchanged. Raw results
-are in `prototypes/cwal/results/2026-11-29-t8-guard-qual-1db198f/` (start
-with `MANIFEST.md`; tables in `summary.md`).
+option 1 as the fallback); the qualification below was committed as
+`aeb99f0`. At `aeb99f0` every switch was hooks-only. The follow-up makes the
+resets and the guard the CWAL writer's production behavior (still behind
+`-Dexperimental-cwal`). Raw results are in `prototypes/cwal/results/2026-11-29-t8-guard-qual-1db198f/`
+(start with `MANIFEST.md`; tables in `summary.md`). The follow-up on
+`aeb99f0` (decisions, empty transactions, ext4/XFS, production path) is in
+[Follow-up after aeb99f0](#follow-up-after-aeb99f0); its ext4/XFS results are
+in `prototypes/cwal/results/2026-11-29-t8-guard-fs-aeb99f0/`.
 
 ## Result
 
 | Qualification item | Status |
 | --- | --- |
-| Guard lifetime for read-only transactions and every exit and error path | Fixed, with one documented gap (empty transactions) |
+| Guard lifetime for read-only transactions and every exit and error path | Fixed; the empty-transaction gap is closed in the follow-up |
 | Deterministic lifecycle and restart-prevention tests, with mutations | Done: 3 new tests, 8 of 8 mutations fail them |
 | Metadata power-loss, `powerloss`, `ioerr`, `recchain` suites | Done, 0 CWAL failures |
-| Size-cap fallback under a sustained workload | Exercised (capped 11 times); the fallback brings back option 1's waits |
-| WAL allocation overhead on ext4 and XFS | **Not run**: loop images not mounted (script ready) |
+| Size-cap fallback under a sustained workload | Exercised (capped 11 times); the fallback brings back option 1's waits. Follow-up: cap off by default, kept as an option |
+| WAL allocation overhead on ext4 and XFS | Done in the follow-up: more extend writes, no measurable cost in throughput or latency |
 | Guard overhead, RSS, fds at 16 and 31 members | Done |
 | Checkpoint progress under long-lived readers and sustained writes | Done; no worse than plain or option 1 |
 
@@ -56,8 +60,8 @@ other handles' TRUNCATE and RESTART checkpoints of the member were refused.
   phase two releases the guard. A read that SQLite retries as it begins can
   release the guard early. Releasing early is safe: the member falls back to
   selective admission.
-- **Remaining gap.** An empty `BEGIN; COMMIT` takes no lock and runs no
-  hook, so the guard stays held until the writer's next checkpoint,
+- **Remaining gap (closed in the follow-up, see "Empty transactions: gap
+  closed").** An empty `BEGIN; COMMIT` takes no lock and runs no hook, so the guard stays held until the writer's next checkpoint,
   autocheckpoint or close. A test documents this. The guard then pins a WAL
   that is already fully copied and has no new frames. In Zova, every write
   path calls `autoCheckpoint` first (`src/database/cwal_set.zig`
@@ -108,7 +112,9 @@ Other test runs:
 ## Torture (debug hooks build, guard on)
 
 Settings: `CWAL_GUARD=on CWAL_TORTURE_AUTOCKPT=8 CWAL_RESET=off`, so every
-autocheckpoint that finds a member fully copied takes the guard.
+autocheckpoint that finds a member fully copied takes the guard. (The guard
+now requires the resets; the follow-up reruns its suites with the resets on
+and refused.)
 
 | Suite | Runs | CWAL failures |
 | --- | --- | --- |
@@ -263,14 +269,223 @@ autocheckpoint, and no WAL is ever truncated.
   sizes and from earlier extend and truncate counts. It was not measured in
   isolation.
 
+## Follow-up after aeb99f0
+
+### Decisions applied (hooks-only)
+
+- **Size cap off by default.** `CWAL_GUARD_MAX_PCT` now defaults to 0, no
+  cap. A non-zero value keeps the earlier behavior as an optional policy.
+  The measured 200% cap brought back option 1's waits without lowering the
+  WAL footprint (see the size-cap table).
+- **The guard depends on the resets.** The writer takes the guard only when
+  `CWAL_RESET` is not `off` (`experiment.guardActive`). `CWAL_GUARD=on` with
+  resets off now behaves as resets off alone. That rules out the 36–44%
+  throughput loss of the stress runs.
+- **Test fault `CWAL_RESET_REFUSE=1`.** Each reset of a pending restart
+  counts as refused by a reader and runs no checkpoint. The unit tests and
+  the guard torture use it to keep a restart pending with the resets on, as
+  a busy reader would.
+
+### Empty transactions: gap closed
+
+An empty `BEGIN; COMMIT` (or `ROLLBACK`) takes no lock and runs no hook. The
+writer now also releases the guard after any statement that leaves it in
+autocommit mode:
+
+- `Conn.exec` (`src/cwal/cwal.zig`), for callers of the CWAL connection;
+- `endStatementRead` (`src/database/cwal_set.zig`), which Zova's
+  `Statement.step` calls after every completed step, for statements run
+  through Zova.
+
+Releasing there is always safe: the commit, including phase two, is complete
+when the statement returns, and a release that comes early only falls back
+to selective admission.
+
+### Tests, mutations and torture
+
+Tests (`src/cwal/cwal_tests.zig`):
+
+- **The exit-path test** has 13 cases: `empty_then_checkpoint` became
+  `empty_commit` and `empty_rollback`. The guard must be released by the
+  statement that ends the empty transaction.
+- **TEMP-only commit, refused commit, and commit with a query still
+  stepping** now commit through raw `sqlite3_exec`. With the statement-end
+  release, a commit through `Conn.exec` releases the guard before the hook
+  under test would. These three cases must exercise the commit hook,
+  rollback hook and phase two on their own, as they do for callers that step
+  SQLite directly.
+- **New tests:**
+  - "the guard is taken only with the resets on and has no size cap by
+    default": no guard with resets off; guarded and uncapped with resets on
+    (refused); capped when `guard_max_pct` is set.
+  - "holding the set alone closes the writer's guard connection" (see
+    Production path).
+  - "the writer guards a member whose WAL reset a reader refused, and the
+    window admits readers". This test has no test hooks and runs in both
+    builds. A real reader holds read marks at the WAL end, so the writer's
+    reset is refused. The writer guards the member, and the next commit
+    appends with no restart window. Once the reader ends, the next write
+    resets the WAL instead. One subtlety: a reader that begins after a full
+    checkpoint reads with read mark 0, which refuses nothing; that is why
+    the guard opens snapshots, which never take mark 0.
+- Every guard test now runs with the resets on and refused
+  (`CWAL_RESET_REFUSE`), as the guard requires.
+
+Mutations (`prototypes/cwal/results/2026-11-29-t8-guard-followup-aeb99f0/`):
+
+- **15 of 15 fail the tests on the final code** (`mutate.out`): the
+  earlier 8, adapted to the production path, plus 7 new.
+- **Stage 1, the hooks-only decisions** (`mutate-hooks-stage.out`): three
+  earlier mutations first survived. They removed the release after a
+  TEMP-only commit, after phase two, and on rollback; the statement-end
+  release covered the test cases. Committing those cases through raw
+  `sqlite3_exec` brought all 12 of that stage back to failing.
+
+| New mutation | Fails |
+| --- | --- |
+| no statement-end release (`Conn.endStatement`) | exit paths, case `empty_commit` |
+| guard taken with resets off | "taken only with the resets on" |
+| cap applied by default | guard snapshot test, exit paths |
+| refusal fault ignored | guard snapshot test, exit paths |
+| `holdAlone` keeps the guard connection | "holding the set alone" |
+| guard enabled only with test hooks | production guard test (`test-cwal`, no hooks) |
+| resets enabled only with test hooks | production guard test (`test-cwal`, no hooks) |
+
+Not covered by a unit test: the call in `endStatementRead`
+(`src/database/cwal_set.zig`). The CWAL test module does not link Zova's
+statement layer, and Zova's set tests have no test hooks. It is the same
+`Conn.endStatement` that the `empty_commit` case tests through `Conn.exec`.
+
+Torture with the guard (debug hooks build, `CWAL_GUARD=on
+CWAL_TORTURE_AUTOCKPT=8 CWAL_RESET=pending CWAL_RESET_REFUSE=1`):
+
+| Suite | Runs | CWAL failures |
+| --- | --- | --- |
+| `guardcrash`: crash at every guard event, 2, 3 and 8 files | 216 | 0 |
+| `guardcrash`: power loss at every guard event, 3 seeds | 648 | 0 |
+| `allevents` crash and power loss, 3 and 8 files | 4,000 | 0 |
+| `recchain`, crash and power loss, 3 and 8 files | 120 | 0 |
+| metadata power loss, 3 and 8 files | 1,239 | 0 |
+| `ioerr`, 2, 3 and 8 files | 918 | 0 |
+
+The `powerloss` matrix and power loss during recovery (22 minutes) were not
+rerun. The torture binary is the stage-1 build. Stage 2 changes nothing on
+these paths under explicit settings: it removes test-hook gating and moves
+counters, and it adds the guard close in `holdAlone`, which only disabling
+CWAL calls.
+
+### WAL allocation on ext4 and XFS
+
+Mixed workload, closed loop 40 s, warm-up 15 s, 16 readers × 50/s, on ext4
+and XFS loop images (on the btrfs disk). Two rounds; the second runs in the
+reverse order (`prototypes/cwal/results/2026-11-29-t8-guard-fs-aeb99f0/`).
+Mean of the two rounds:
+
+| fs | | write ops/s | write p50 / p95 / p99 ms | waiting reads | WAL extend writes per op | WAL truncate time in 40 s | mean WAL MB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | plain | 29.4 | 20.4 / 61.3 / 203.9 | 0 | 8.7 | 11.5 ms | 14.9 |
+| ext4 | option 1 | 29.9 | 20.4 / 57.1 / 114.3 | 0.31% | 38.7 | 29.2 ms | 11.8 |
+| ext4 | guard, no cap | 28.9 | 21.0 / 58.7 / 186.1 | 0 | 49.1 | 38.5 ms | 10.9 |
+| XFS | plain | 32.9 | 18.1 / 54.5 / 140.5 | 0 | 7.6 | 11.1 ms | 15.4 |
+| XFS | option 1 | 34.7 | 18.6 / 53.0 / 111.7 | 0.45% | 34.7 | 24.5 ms | 13.0 |
+| XFS | guard, no cap | 32.8 | 18.4 / 59.2 / 137.9 | 0 | 48.4 | 30.9 ms | 10.9 |
+
+- **Allocation work rises, with no cost visible in time.** Resetting WALs
+  makes each regrow from zero. WAL writes that extend the file rise from
+  about 8 per write op (plain) to 35–39 (option 1) and 48–49 (guard). The
+  guard resets more often, because its windows admit readers instead of
+  restarting in place. Truncation itself costs 25–39 ms in 40 s, under
+  0.1% of the run.
+- **Throughput, p50 and p95 are unchanged.** All are within 5% of plain on
+  both filesystems.
+- **p99 is noise at this sample size.** Each run has about 750 writes, so
+  p99 is the 8th-worst write. In round 1, both CWAL modes had a higher
+  steady p99 than plain. In round 2, plain on ext4 had the highest (203 ms),
+  and option 1 and the guard on XFS had the lowest (74 and 81 ms against
+  plain's 149). No consistent difference remains across the rounds.
+- **The guard keeps the WAL smallest and removes the waits.** Mean WAL is
+  0.71–0.73× plain, and no read waited, against option 1's 0.31–0.45%.
+- No regression, so no optimization was attempted. One environment caveat:
+  the loop images sit on btrfs, so each ext4 or XFS extension also
+  allocates in btrfs.
+
+### Production path
+
+The resets (option 1, `pending`) and the guard (option 3) are now the CWAL
+writer's behavior in every build (`src/cwal/cwal.zig`):
+
+- **Before each write** (`Conn.autoCheckpoint`, which Zova calls before a
+  statement that may write), the writer:
+  1. runs the PASSIVE autocheckpoint as before;
+  2. resets each fully copied WAL other than main's with a non-blocking
+     TRUNCATE checkpoint;
+  3. guards each member whose reset a reader refused.
+
+  A member whose snapshot cannot be opened falls back to selective
+  admission. Without readers, every reset succeeds and the guard connection
+  is never opened.
+- **Release points**, all now active without test hooks:
+  - the writer's read-lock unlock outside phase one;
+  - its own checkpoint;
+  - commit with nothing written;
+  - phase two and rollback;
+  - VACUUM;
+  - the end of a statement that leaves the writer in autocommit mode;
+  - the next autocheckpoint, `holdAlone`, and close.
+- **The cap is `Options.guard_max_pct`** (`u32`, 0 = no cap). Zova does not
+  set it. `CWAL_GUARD_MAX_PCT` overrides it in test-hooks builds.
+- **Test-hooks builds default to the production behavior.** `CWAL_RESET=off`
+  or `CWAL_GUARD=off` turns it off for comparison. With `CWAL_RESET=off`,
+  `CWAL_GUARD=on` takes no guard. The `replace` reset mode, `CWAL_RESET_MAIN`,
+  `CWAL_PRESSURE_PCT`, `CWAL_RESET_REFUSE` and all counters and timings
+  remain hooks-only, so a production build keeps no global counters.
+- **Bug found and fixed: `holdAlone`.** Disabling CWAL requires holding
+  `-alive` exclusively. The writer's idle guard connection holds `-alive`
+  shared on its own descriptor. Once the guard connection had been opened,
+  disable would have returned `Busy`. `holdAlone` now closes the guard
+  connection first; the next write reopens it.
+- **No change to SQLite, the storage format, versions, or the C ABI.** CWAL
+  remains behind `-Dexperimental-cwal`, which the generated C and the
+  bindings do not include.
+
+### Regression gates (final code)
+
+- `zig build test -Dexperimental-cwal`: 75/75 steps; 956 of 968 tests
+  passed, 12 skipped, 0 failed; 12 min 40 s. That includes test-core (254),
+  test-cwal (19 pass, 9 skip), test-cwal-hooks (28), test-c-api, and
+  test-migration.
+- `zig build` (default build, without CWAL): compiles.
+- `zig fmt --check` on the changed Zig files and `git diff --check`: clean.
+- Not run: the Rust, Python, Go, JavaScript and WASM binding suites and
+  `scripts/check-release.sh`. CWAL is not in their builds.
+### Checkpoint starvation: a SQLite limitation, not a CWAL cost
+
+With long readers overlapping without a gap, no mode, plain SQLite
+included, ever checkpoints a WAL to its end: every checkpoint stops at the
+oldest reader's snapshot, so no WAL restarts and the WAL grows without
+bound (384–444 MB in 60 s here). This is SQLite's documented checkpoint
+starvation. CWAL does not cause it, and neither the resets nor the guard
+can relieve it: no restart is ever pending, so neither engages. Two things
+are CWAL-specific and are measured separately:
+
+- **WAL volume per write op.** CWAL writes about 104 KB of WAL per op
+  against plain's 92 KB (about 13% more, the same with or without the
+  guard). That comes from CWAL's commit markers and cross-file commits.
+- **Recovery after a hold.** With a gap between long readers, every CWAL
+  mode reached more WAL generations than plain (60 against 54) and a lower
+  mean WAL size (0.49–0.58× plain).
+
+Applications that keep a snapshot open continuously must expect unbounded
+WAL growth in any mode; CWAL adds its 13% per op on top.
+
 ## Not done
 
-- **WAL allocation overhead on ext4 and XFS.** The loop images were not
-  mounted (`~/cwal-t8/fsimg/mount.sh`, then `chmod o+x /run/media/root`).
-  `fs-bench.sh` is ready: plain, option 1 and the guard, 40 s closed loop
-  per filesystem, about 7 minutes.
-- **Empty transactions.** The guard stays held after `BEGIN; COMMIT` with no
-  reads, until the next checkpoint or write. This is documented and tested,
-  not fixed. Zova's write paths release it.
+- **`powerloss` and power loss during recovery** were not rerun after the
+  follow-up; they passed with the guard at `aeb99f0`.
 - **Single rounds.** The cap, long-reader, stress and busy runs are single
-  rounds.
+  rounds; ext4/XFS has two.
+- **Two release paths have no direct test.** Zova's `endStatementRead` and
+  `holdAlone` through `disable` are not exercised at the Zova level. Their
+  CWAL-level counterparts are tested.
+- **Mount permission.** `/run/media/root` still has `o+x` from the ext4/XFS
+  runs; restore it with `sudo chmod o-x /run/media/root`.

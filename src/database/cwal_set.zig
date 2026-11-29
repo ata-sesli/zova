@@ -244,6 +244,7 @@ fn beginStatementWrite(context: *anyopaque) void {
 
 fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) void {
     const conn = connFrom(context);
+    conn.endStatement();
     if (conn.statement_read != @as(?*anyopaque, statement)) return;
     conn.statement_read = null;
     // The transaction only read: a failed commit loses nothing.

@@ -1,0 +1,13 @@
+test-cwal
++- run test test-cwal-hooks 27 pass, 1 fail (28 total)
+error: 'cwal.cwal_tests.test.experiment: the guard is taken only with the resets on and has no size cap by default' failed:
+       sqlite: insert into m1.t values (1, 'dup'): UNIQUE constraint failed: t.k
+       sqlite: insert into m1.t values (1, 'dup'): UNIQUE constraint failed: t.k
+       /home/atawirtz/tools/zig-x86_64-linux-0.17.0/lib/std/testing.zig:584:14: 0x1269bf9 in expect (std.zig)
+           if (!ok) return error.TestUnexpectedResult;
+                    ^
+       /home/atawirtz/workspace/zova/src/cwal/cwal_tests.zig:976:5: 0x12dbd33 in test.experiment: the guard is taken only with the resets on and has no size cap by default (test_cwal_root.zig)
+           try std.testing.expect(!w.guard_open);
+           ^
+failed command: ./.zig-cache/o/0dbec8cb656080dc153520f98198c1ca/test-cwal-hooks --cache-dir=./.zig-cache --seed=0x4c21723a --listen=-
+

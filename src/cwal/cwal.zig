@@ -638,11 +638,12 @@ pub const experiment = struct {
     /// `CWAL_RESET`, before a write (`Conn.autoCheckpoint`): reset each WAL
     /// already fully copied with a TRUNCATE checkpoint that waits for no
     /// reader (`Conn.resetWal`), also right after an automatic PASSIVE
-    /// checkpoint completes (`pending`); run that TRUNCATE checkpoint in
-    /// place of the PASSIVE one (`replace`); or never (`off`).
+    /// checkpoint completes (`pending`, the default and the only behavior
+    /// without test hooks); run that TRUNCATE checkpoint in place of the
+    /// PASSIVE one (`replace`); or never (`off`).
     pub const Reset = enum { off, pending, replace };
     pub var admission: Admission = .restart;
-    pub var reset: Reset = .off;
+    pub var reset: Reset = .pending;
     /// `CWAL_RESET_MAIN=1`: reset main's WAL too. Main is written first in
     /// every transaction that writes it, so its WAL restarts before the
     /// publication window without help.
@@ -670,18 +671,39 @@ pub const experiment = struct {
     pub var admission_waits: u64 = 0;
     pub var snapshot_waits: u64 = 0;
 
-    /// `CWAL_GUARD=on`: before a write, after any reset, the writer opens
-    /// snapshots at the current state of each member other than main whose
-    /// restart is still pending, on its own reader connection to the set
-    /// (`Conn.acquireGuard`). Their read marks refuse the member's restart,
-    /// so the publication window admits readers to snapshots. Released
-    /// after the commit's phase two, on rollback, before the next write and
-    /// on close. A member whose WAL holds `CWAL_GUARD_MAX_PCT` percent of
-    /// the autocheckpoint size or more is not guarded: selective admission
-    /// applies to it.
+    /// `CWAL_GUARD`: the writer's guard (`Conn.acquireGuard`), `on` by
+    /// default and always without test hooks; `off` leaves every pending
+    /// restart to selective admission. The guard depends on the resets:
+    /// with `CWAL_RESET=off` it is never taken (`guardActive`), since a
+    /// guarded WAL that is never reset only grows. `CWAL_GUARD_MAX_PCT`,
+    /// when non-zero, overrides `Options.guard_max_pct`.
     pub const GuardMode = enum { off, on };
-    pub var guard: GuardMode = .off;
-    pub var guard_max_pct: u64 = 200;
+    pub var guard: GuardMode = .on;
+    pub var guard_max_pct: u64 = 0;
+    /// `CWAL_RESET_REFUSE=1`, a test fault: every reset of a pending
+    /// restart counts as refused by a reader's read mark and runs no
+    /// checkpoint, so the guard can be exercised with the resets on.
+    pub var reset_refuse: bool = false;
+
+    pub fn guardActive() bool {
+        return guard == .on and reset != .off;
+    }
+
+    fn countReset(rc: c_int, frames: c_int, copied: c_int, ns: u64) void {
+        const r = &resets;
+        r.attempts += 1;
+        r.ns_sum += ns;
+        r.ns_max = @max(r.ns_max, ns);
+        if (rc == c.SQLITE_OK and frames == 0) {
+            r.done += 1;
+        } else if (rc == c.SQLITE_BUSY and frames >= 0 and copied == frames) {
+            r.busy_marks += 1;
+        } else if (rc == c.SQLITE_BUSY) {
+            r.busy_copy += 1;
+        } else {
+            r.failed += 1;
+        }
+    }
     pub const Guards = struct {
         /// Writes that guarded at least one member.
         acquires: u64 = 0,
@@ -742,6 +764,7 @@ pub const experiment = struct {
         pressure_pct = envU64("CWAL_PRESSURE_PCT") orelse 0;
         if (sys.getenv("CWAL_GUARD")) |v| guard = std.meta.stringToEnum(GuardMode, std.mem.span(v)) orelse guard;
         guard_max_pct = envU64("CWAL_GUARD_MAX_PCT") orelse guard_max_pct;
+        reset_refuse = (envU64("CWAL_RESET_REFUSE") orelse 0) != 0;
     }
 
     /// Called by ioWrite for a WAL file, before the write.
@@ -1228,9 +1251,9 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
         }
         if (cn.mode == .cwal and offset == wal_ckpt_lock and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) {
             if (!fault.mutated("no-ckpt-gate") and !cn.checkpointAllowed()) return c.SQLITE_BUSY;
-            // Test hooks only: the writer's own checkpoint (outside any
-            // transaction) must not be refused by its guard's read marks.
-            if (hooks and cn.role == .writer) cn.releaseGuard();
+            // The writer's own checkpoint (outside any transaction) must not
+            // be refused by its guard's read marks.
+            if (cn.role == .writer) cn.releaseGuard();
         }
         if (ckpt_exclusive and flags & c.SQLITE_SHM_UNLOCK != 0 and cn.ckpt_ex[f.member]) {
             // Retire the checkpointer after everything it wrote but before
@@ -1269,15 +1292,15 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             if (flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) cn.write_locked[f.member] = true;
             if (flags & c.SQLITE_SHM_UNLOCK != 0) cn.write_locked[f.member] = false;
         }
-        // Test hooks only: every transaction of the writer, read-only or
-        // not, however it ends (commit, rollback, RELEASE, an autocommit
-        // statement, an error), ends its read of each member here, after
+        // Every transaction of the writer, read-only or not, however it
+        // ends (commit, rollback, RELEASE, an autocommit statement, an
+        // error), ends its read of each member here, after
         // phase two of a commit and after its WAL write lock is released.
         // A WAL restart also drops and retakes the read lock, but only
         // under the write lock. Releasing the guard any earlier (a read
         // that SQLite retries as it begins) only falls back to selective
         // admission.
-        if (hooks and cn.role == .writer and flags == c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED and n == 1 and
+        if (cn.role == .writer and flags == c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED and n == 1 and
             offset >= wal_read_lock0 and offset < wal_read_lock0 + 5 and !cn.in_commit and !cn.write_locked[f.member])
         {
             cn.releaseGuard();
@@ -1635,6 +1658,12 @@ pub const Options = struct {
     /// does. In CWAL mode the writer runs it before a write transaction
     /// (`autoCheckpoint`); in plain mode it is SQLite's own autocheckpoint.
     autocheckpoint: u32 = 0,
+    /// Optional cap on the writer's guard (`Conn.acquireGuard`): a member
+    /// whose WAL holds this percentage of `autocheckpoint` frames or more
+    /// is not guarded, so its restart makes readers wait (selective
+    /// admission) and keeps its WAL from growing while resets are refused.
+    /// 0, the default: no cap.
+    guard_max_pct: u32 = 0,
 };
 
 var registry: [256]?*Conn = @splat(null);
@@ -1722,15 +1751,17 @@ pub const Conn = struct {
     txn: u64 = 0,
     /// The publication window is open: the seqlock is odd.
     window_open: bool = false,
-    /// Test hooks (`experiment.guard`): the writer's reader connection
-    /// holding snapshots that refuse pending restarts, whether its read
-    /// transaction is open, and which members it guards.
+    /// The writer's reader connection holding snapshots that refuse pending
+    /// restarts (`acquireGuard`), whether its read transaction is open, and
+    /// which members it guards.
     guard: ?*Conn = null,
     guard_open: bool = false,
     guarded: [max_members]bool = @splat(false),
     in_commit: bool = false,
     /// `Options.autocheckpoint`.
     autocheckpoint: u32 = 0,
+    /// `Options.guard_max_pct`.
+    guard_max_pct: u32 = 0,
     /// The commit in progress writes two or more members.
     cross: bool = false,
     /// `commit` wrote the markers of the commit in progress.
@@ -1785,7 +1816,7 @@ pub const Conn = struct {
             if (names.len != paths.len or !std.mem.eql(u8, names[0], "main")) return error.ProtocolViolation;
         }
         const conn = allocator.create(Conn) catch return error.Io;
-        conn.* = .{ .id = 0, .mode = options.mode, .role = options.role, .nmembers = @intCast(paths.len), .autocheckpoint = options.autocheckpoint };
+        conn.* = .{ .id = 0, .mode = options.mode, .role = options.role, .nmembers = @intCast(paths.len), .autocheckpoint = options.autocheckpoint, .guard_max_pct = options.guard_max_pct };
         if (options.schemas) |names| @memcpy(conn.schemas[0..names.len], names);
         for (paths, 0..) |p, i| conn.paths[i] = fullPath(p) catch {
             for (conn.paths[0..i]) |q| allocator.free(q);
@@ -2007,6 +2038,8 @@ pub const Conn = struct {
     /// old lock first and only gate holders may take `-alive` exclusively.
     pub fn holdAlone(conn: *Conn) Error!bool {
         if (conn.mode != .cwal) return error.ProtocolViolation;
+        // The writer's own guard connection shares `-alive` too.
+        conn.closeGuard();
         if (!lock(conn.gate_fd, sys.LOCK_EX)) return error.Io;
         defer _ = sys.flock(conn.gate_fd, sys.LOCK_UN);
         if (lock(conn.alive_fd, sys.LOCK_EX | sys.LOCK_NB)) return true;
@@ -2032,8 +2065,7 @@ pub const Conn = struct {
     pub fn close(conn: *Conn) void {
         // The writer's guard connection first, while the writer still has
         // the set open (so the guard is never the last connection).
-        if (conn.guard) |g| g.close();
-        conn.guard = null;
+        conn.closeGuard();
         // Unmap the wal-indexes and leave `-alive` under the gate (see
         // openCoordination).
         if (conn.gate_fd >= 0 and !conn.gate_held and !fault.mutated("no-open-gate")) conn.gate_held = lock(conn.gate_fd, sys.LOCK_EX);
@@ -2097,6 +2129,7 @@ pub const Conn = struct {
 
     pub fn exec(conn: *Conn, sql: [:0]const u8) Error!void {
         var message: [*c]u8 = null;
+        defer conn.endStatement();
         if (c.sqlite3_exec(conn.db, sql.ptr, null, null, &message) != c.SQLITE_OK) {
             if (message != null) {
                 if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, message });
@@ -2104,6 +2137,13 @@ pub const Conn = struct {
             }
             return error.Sqlite;
         }
+    }
+
+    /// On the writer, after each statement, release the guard once no
+    /// transaction is open. An empty transaction takes no lock and runs no
+    /// commit hook, so nothing else marks its end.
+    pub fn endStatement(conn: *Conn) void {
+        if (conn.role == .writer and c.sqlite3_get_autocommit(conn.db) != 0) conn.releaseGuard();
     }
 
     fn openLockFile(conn: *Conn, suffix: []const u8) Error!c_int {
@@ -2569,7 +2609,7 @@ pub const Conn = struct {
         // rollback hook would end this commit.
         if (written == 0) {
             conn.in_commit = false;
-            if (hooks) conn.releaseGuard();
+            conn.releaseGuard();
             return 0;
         }
         // A cross-file commit without markers could not be recovered.
@@ -2608,7 +2648,7 @@ pub const Conn = struct {
         var guarded = false;
         for (0..conn.nmembers) |m| {
             if (m != sync_member and conn.write_locked[m] and restartPending(conn.member_db[m])) {
-                if (hooks and conn.guarded[m]) {
+                if (conn.guarded[m]) {
                     guarded = true;
                     continue;
                 }
@@ -2637,12 +2677,12 @@ pub const Conn = struct {
         if (conn.window_open) conn.closeWindow();
         conn.in_commit = false;
         conn.stats.commits += 1;
-        if (hooks) conn.releaseGuard();
+        conn.releaseGuard();
     }
 
     fn rollbackHook(arg: ?*anyopaque) callconv(.c) void {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
-        defer if (hooks) conn.releaseGuard();
+        defer conn.releaseGuard();
         if (!conn.in_commit) return;
         // A commit frame already published on one member cannot be taken
         // back while other handles may read it: mark the set broken before
@@ -2676,7 +2716,7 @@ pub const Conn = struct {
     /// end one the statement stopped before or during its commit.
     pub fn endVacuum(conn: *Conn) void {
         conn.internal = false;
-        if (hooks) conn.releaseGuard();
+        conn.releaseGuard();
         if (!conn.in_commit) return;
         if (conn.window_open) conn.closeWindow();
         conn.in_commit = false;
@@ -2751,19 +2791,28 @@ pub const Conn = struct {
     /// began in its publication window still hold read marks at the
     /// pre-window state and stop the checkpoint short. By the next write
     /// most have finished, so the checkpoint reaches the WAL end and the
-    /// transaction's first frame restarts the WAL. Runs outside any
-    /// transaction and window, as any checkpoint of this writer; a no-op on
-    /// readers, in plain mode, inside a transaction and with no
-    /// autocheckpoint size.
+    /// transaction's first frame restarts the WAL.
+    ///
+    /// Each member other than main whose WAL is then fully copied is reset
+    /// by a TRUNCATE checkpoint that waits for no reader (`resetWal`), so
+    /// its restart does not fall inside the next publication window. Each
+    /// whose reset a reader refused is guarded (`acquireGuard`). Main is
+    /// written first in every transaction that writes it, so its restart
+    /// lands before the window without help.
+    ///
+    /// Runs outside any transaction and window, as any checkpoint of this
+    /// writer; a no-op on readers, in plain mode, inside a transaction and
+    /// with no autocheckpoint size.
     pub fn autoCheckpoint(conn: *Conn) void {
         if (conn.autocheckpoint == 0 or conn.mode != .cwal or conn.role != .writer) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0) return;
-        if (hooks) conn.releaseGuard();
-        defer if (hooks and experiment.guard == .on) conn.acquireGuard();
+        conn.releaseGuard();
+        defer if (!hooks or experiment.guardActive()) conn.acquireGuard();
+        const mode: experiment.Reset = if (hooks) experiment.reset else .pending;
         for (0..conn.nmembers) |m| {
             const f = conn.member_db[m];
-            const reset = hooks and experiment.reset != .off and (m != 0 or experiment.reset_main);
-            if (reset and experiment.reset == .replace) {
+            const reset = mode != .off and (m != 0 or (hooks and experiment.reset_main));
+            if (reset and mode == .replace) {
                 if (walFrames(f) >= conn.autocheckpoint or restartPending(f)) {
                     if (!restartPending(f)) conn.stats.auto_checkpoints += 1;
                     conn.resetWal(m);
@@ -2778,25 +2827,29 @@ pub const Conn = struct {
         }
     }
 
-    /// Test hooks only (`experiment.guard`): open, on the guard connection,
-    /// a snapshot at the current state of each member other than main
-    /// whose WAL is fully copied (its restart pending) and below the size
-    /// cap. Opening a snapshot of a non-empty WAL takes read mark 1..4,
-    /// never mark 0, so the writer's restart (which needs marks 1..4
-    /// exclusively) is refused and it appends instead. Runs on the writer
-    /// outside any transaction and window, after its own checkpoints; the
-    /// snapshot opens take SQLite's real checkpoint lock shared, which no
-    /// other handle's checkpoint can hold meanwhile (`checkpointAllowed`).
+    /// Open, on the guard connection, a snapshot at the current state of
+    /// each member other than main whose WAL is fully copied (its restart
+    /// pending) and below the size cap, if any (`Options.guard_max_pct`).
+    /// Opening a snapshot of a non-empty WAL takes read mark 1..4, never
+    /// mark 0, so the writer's restart (which needs marks 1..4 exclusively)
+    /// is refused and it appends instead, and the publication window admits
+    /// readers to snapshots for that member (`startPublication`). Runs on
+    /// the writer outside any transaction and window, after its own
+    /// checkpoints; the snapshot opens take SQLite's real checkpoint lock
+    /// shared, which no other handle's checkpoint can hold meanwhile
+    /// (`checkpointAllowed`). A member whose snapshot fails to open is left
+    /// to selective admission. Released when the writer's transaction ends
+    /// (`releaseGuard`).
     fn acquireGuard(conn: *Conn) void {
-        if (!hooks) return;
         const g = &experiment.guards;
+        const cap: u64 = if (hooks and experiment.guard_max_pct != 0) experiment.guard_max_pct else conn.guard_max_pct;
         var want: [max_members]bool = @splat(false);
         var any = false;
         for (1..conn.nmembers) |m| {
             const f = conn.member_db[m];
             if (!restartPending(f)) continue;
-            if (@as(u64, walFrames(f)) * 100 >= experiment.guard_max_pct * conn.autocheckpoint) {
-                g.capped += 1;
+            if (cap != 0 and @as(u64, walFrames(f)) * 100 >= cap * conn.autocheckpoint) {
+                if (hooks) g.capped += 1;
                 continue;
             }
             want[m] = true;
@@ -2804,42 +2857,42 @@ pub const Conn = struct {
         }
         if (!any) return;
         fault.event("guard-begin");
-        const start = monotonicNs();
-        defer {
+        const start = if (hooks) monotonicNs() else 0;
+        defer if (hooks) {
             const ns = monotonicNs() - start;
             g.ns_sum += ns;
             g.ns_max = @max(g.ns_max, ns);
-        }
+        };
         if (conn.guard == null) {
             var paths: [max_members][]const u8 = undefined;
             for (0..conn.nmembers) |m| paths[m] = conn.paths[m];
             conn.guard = Conn.open(paths[0..conn.nmembers], .{ .mode = .cwal, .role = .reader, .busy_timeout_ms = 0, .schemas = conn.schemas[0..conn.nmembers] }) catch {
-                g.failures += 1;
+                if (hooks) g.failures += 1;
                 return;
             };
-            g.opens += 1;
-            g.open_ns += monotonicNs() - start;
+            if (hooks) {
+                g.opens += 1;
+                g.open_ns += monotonicNs() - start;
+            }
         }
         const gc = conn.guard.?;
         gc.exec("begin") catch {
-            g.failures += 1;
+            if (hooks) g.failures += 1;
             return;
         };
         conn.guard_open = true;
-        g.acquires += 1;
+        if (hooks) g.acquires += 1;
         for (1..conn.nmembers) |m| {
             if (!want[m]) continue;
             var hdr: [48]u8 = undefined;
-            if (!conn.readHeader(m, &hdr)) {
-                g.failures += 1;
-                continue;
-            }
-            var snapshot: c.sqlite3_snapshot = .{ .hidden = hdr };
-            if (c.sqlite3_snapshot_open(gc.db, gc.schemas[m].ptr, &snapshot) == c.SQLITE_OK) {
-                conn.guarded[m] = true;
-                g.members += 1;
-            } else {
-                g.failures += 1;
+            var snapshot: c.sqlite3_snapshot = undefined;
+            const opened = conn.readHeader(m, &hdr) and blk: {
+                snapshot = .{ .hidden = hdr };
+                break :blk c.sqlite3_snapshot_open(gc.db, gc.schemas[m].ptr, &snapshot) == c.SQLITE_OK;
+            };
+            if (opened) conn.guarded[m] = true;
+            if (hooks) {
+                if (opened) g.members += 1 else g.failures += 1;
             }
         }
         fault.event("guard-acquired");
@@ -2847,48 +2900,47 @@ pub const Conn = struct {
 
     /// End the guard connection's read transaction, if open.
     fn releaseGuard(conn: *Conn) void {
-        if (!hooks or !conn.guard_open) return;
+        if (!conn.guard_open) return;
         fault.event("guard-release");
-        const start = monotonicNs();
+        const start = if (hooks) monotonicNs() else 0;
         conn.guard.?.exec("rollback") catch {};
         conn.guard_open = false;
         conn.guarded = @splat(false);
-        experiment.guards.releases += 1;
-        experiment.guards.release_ns += monotonicNs() - start;
+        if (hooks) {
+            experiment.guards.releases += 1;
+            experiment.guards.release_ns += monotonicNs() - start;
+        }
         fault.event("guard-released");
     }
 
-    /// Test hooks only (`experiment.reset`): a TRUNCATE checkpoint of
-    /// member `m` that waits for no reader. SQLite calls the busy handler
-    /// while it waits for read marks in every mode but PASSIVE, so the
-    /// handler is cleared for the call and the busy timeout restored after
-    /// it. Zova installs a busy handler only with `sqlite3_busy_timeout`,
-    /// whose value `PRAGMA busy_timeout` returns.
+    /// Close the guard connection, if open, so that this writer is the only
+    /// connection of its own on the set.
+    fn closeGuard(conn: *Conn) void {
+        conn.releaseGuard();
+        if (conn.guard) |g| g.close();
+        conn.guard = null;
+    }
+
+    /// A TRUNCATE checkpoint of member `m` that waits for no reader. SQLite
+    /// calls the busy handler while it waits for read marks in every mode
+    /// but PASSIVE, so the handler is cleared for the call and the busy
+    /// timeout restored after it. Zova installs a busy handler only with
+    /// `sqlite3_busy_timeout`, whose value `PRAGMA busy_timeout` returns.
     fn resetWal(conn: *Conn, m: usize) void {
-        if (!hooks) return;
+        if (hooks and experiment.reset_refuse) {
+            experiment.countReset(c.SQLITE_BUSY, 0, 0, 0);
+            return;
+        }
         const saved = conn.queryU64("pragma busy_timeout") catch return;
         _ = c.sqlite3_busy_timeout(conn.db, 0);
         defer _ = c.sqlite3_busy_timeout(conn.db, @intCast(saved));
-        const r = &experiment.resets;
-        r.attempts += 1;
         fault.event("reset-begin");
-        const start = monotonicNs();
+        const start = if (hooks) monotonicNs() else 0;
         var frames: c_int = -1;
         var copied: c_int = -1;
         const rc = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, c.SQLITE_CHECKPOINT_TRUNCATE, &frames, &copied);
-        const ns = monotonicNs() - start;
         fault.event("reset-end");
-        r.ns_sum += ns;
-        r.ns_max = @max(r.ns_max, ns);
-        if (rc == c.SQLITE_OK and frames == 0) {
-            r.done += 1;
-        } else if (rc == c.SQLITE_BUSY and frames >= 0 and copied == frames) {
-            r.busy_marks += 1;
-        } else if (rc == c.SQLITE_BUSY) {
-            r.busy_copy += 1;
-        } else {
-            r.failed += 1;
-        }
+        if (hooks) experiment.countReset(rc, frames, copied, monotonicNs() - start);
     }
 
     /// Run one statement as its own transaction. A statement that writes

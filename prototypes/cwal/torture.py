@@ -2045,8 +2045,10 @@ def main():
 
     if want("guardcrash"):
         # T8 option 3 (CWAL_GUARD=on): crash at every guard acquisition and
-        # release event, uncapped. Needs CWAL_TORTURE_AUTOCKPT and a reset
-        # that cannot succeed first (CWAL_RESET=off), or no guard is taken.
+        # release event. Needs CWAL_TORTURE_AUTOCKPT and resets on but
+        # refused (CWAL_RESET=pending CWAL_RESET_REFUSE=1: the guard is taken
+        # only with the resets on, and a reset that succeeds leaves nothing
+        # to guard), or no guard is taken.
         print(f"== N files: crash and power loss at every guard event ({GUARD_TAGS})", flush=True)
         for n in [x for x in a.files if x in (2, 3, 8)]:
             for seeds, label in (((None,), "crash"), (pl, "powerloss")):
