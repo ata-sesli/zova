@@ -30,6 +30,16 @@ bun run build
 bun run test
 ```
 
+To test against a native library built with `-Dexperimental-cwal`, build it
+from the repository root with `zig build c-abi -Dexperimental-cwal
+-Doptimize=ReleaseFast -Denable-dynamic-extensions=false -p <prefix>` and set
+`ZOVA_LIB_DIR=<prefix>/lib` and `ZOVA_INCLUDE_DIR=<prefix>/include` for the
+build. Cargo does not notice a rebuilt library at the same path, so build
+with a separate target directory (`bunx napi build --platform --target-dir
+<dir>`, then `bun run normalize:package-names`).
+The CWAL tests return early, and pass, on a library without CWAL; set
+`ZOVA_REQUIRE_CWAL=1` to make them fail instead.
+
 Node and Bun load the same `.node` addon:
 
 ```sh
@@ -94,6 +104,15 @@ The synchronous `Database` facade exposes:
   store together or restores them and fails, `journalModes()`, and
   `checkpoint(mode = "passive")`, which returns WAL and checkpointed frame
   counts per member (see `docs/concurrency.md`)
+- bound stores: `createStore(role, path)` creates an empty store file, with
+  `role` one of `"object"`, `"vector"` or `"graph"`; `bindStore`, `splitStore`
+  (which moves existing rows and returns `SplitStoreCounts`), `unbindStore` and
+  `boundStore` (a `BoundStoreInfo`, or `null` when unbound) run on `Database`
+  only, not `AsyncDatabase`
+- experimental `setCommitProtocol("cwal" | "none")`, also on `AsyncDatabase`,
+  which switches the set to or from the cross-file commit protocol (CWAL) and
+  reopens the handle; only native libraries built with `-Dexperimental-cwal`
+  support it (see `docs/concurrency.md`)
 - storage-format probing and explicit copy-forward migration (`probeFormat`,
   `migrateDatabase`, and their async `AsyncDatabase` counterparts), with the
   same optional `ExtensionOptions` as `Database.open` for databases with a

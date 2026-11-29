@@ -12,18 +12,18 @@ traversal, transaction-aware app events, bound object/vector/graph stores,
 diagnostics, salvage, backup, compact copy, restore, and a trusted extension
 host foundation.
 
-Current package version: `1.5.0`.
+Current package version: `1.6.0`.
 
 Zova `1.0.0` established the stable native 1.x contract. The current
-`.zova` file `format_version` is `14`, and the
+`.zova` file `format_version` is `15`, and the
 earliest migratable format is `9`. Open never migrates silently: format-9,
-format-10, format-11, format-12 and format-13 databases are reported as migration-required and left byte-identical,
+format-10, format-11, format-12, format-13 and format-14 databases are reported as migration-required and left byte-identical,
 and downgrades are unsupported. Older databases migrate forward with the
 explicit, copy-forward probe and migration surfaces (`zova format` and
 `zova migrate` on the CLI, `zova_database_probe_format` and
 `zova_database_migrate` on the C ABI, and aligned APIs in the Rust, Python, Go,
 and JavaScript bindings). Migration writes only to a new, separately validated
-format-14 destination and never mutates the source.
+format-15 destination and never mutates the source.
 
 [API stability](API_STABILITY.md) defines the stable 1.x public
 contract. [Storage compatibility](docs/storage-compatibility.md) is the normative 1.x
@@ -38,6 +38,11 @@ shared by native and WASM builds. `carray` takes native pointer bindings through
 SQLite's C interface; enabling it does not add a high-level Zova array API.
 `dbstat` is available for storage diagnostics; it is not a portable guarantee
 for databases opened through an unrelated system SQLite build.
+Native builds also enable SQLite's snapshot interface
+(`SQLITE_ENABLE_SNAPSHOT`), for an experimental commit protocol that is off
+by default; it adds no Zova API and is not enabled in WASM builds. Native
+builds allow 30 attached databases per connection (`SQLITE_MAX_ATTACHED=30`,
+SQLite's default is 10); WASM builds keep the default.
 
 Zova also runs in browsers through `zova-wasm`, with worker-owned memory
 databases and named OPFS persistence. It follows the native `zova-js` API,
@@ -47,11 +52,14 @@ the exceptions.
 Rust packages now select target-specific generated-C companion crates without
 requiring consumer-side Zig or native-source downloads. Python wheels retain
 CPython 3.13 stable-ABI coverage for Python 3.13 and 3.14. Storage
-is format 14 with explicit 13→14 migration, which adds opt-in per-chunk LZ4
-compression for objects; migrated chunks stay uncompressed. Format 13 added a
+is format 15 with explicit 14→15 migration; format 15 reserves the on-disk
+markers of an experimental cross-file commit protocol and changes nothing
+else, and a file that carries them is refused by every build of this release.
+Format 14 added opt-in per-chunk LZ4 compression for objects; migrated chunks
+stay uncompressed. Format 13 added a
 chunk-reference index for fast object deletes; new files use incremental
-auto-vacuum and `zova reclaim` releases free pages in place. Zova 1.4.0 used
-format 13 and Zova 1.3.0 used format 12.
+auto-vacuum and `zova reclaim` releases free pages in place. Zova 1.5.0 used
+format 14, Zova 1.4.0 used format 13 and Zova 1.3.0 used format 12.
 See the
 [browser package guide](bindings/wasm/README.md) for lifecycle and storage limits.
 
@@ -95,7 +103,7 @@ or:
 
 ```toml
 [dependencies]
-zova = "1.5.0"
+zova = "1.6.0"
 ```
 
 Python:
@@ -113,7 +121,7 @@ python -m pip install zova
 Go:
 
 ```sh
-go get github.com/ata-sesli/zova/bindings/go@v1.5.0
+go get github.com/ata-sesli/zova/bindings/go@v1.6.0
 ```
 
 The Go binding uses cgo over Zova's C ABI. Build or provide the C ABI library
@@ -122,7 +130,7 @@ before using it from another project.
 C ABI:
 
 ```sh
-# Download a matching zova-v1.5.0-<platform>-c-abi archive
+# Download a matching zova-v1.6.0-<platform>-c-abi archive
 # from the GitHub Release, or build it locally:
 zig build c-abi
 ```
@@ -130,7 +138,7 @@ zig build c-abi
 CLI:
 
 ```sh
-# Download a matching zova-v1.5.0-<platform>-cli archive
+# Download a matching zova-v1.6.0-<platform>-cli archive
 # from the GitHub Release, or build it locally:
 zig build
 zig-out/bin/zova --help
@@ -145,7 +153,7 @@ Zova vendors SQLite. You do not need a system SQLite installation.
 | JavaScript / TypeScript | `bun add zova-js` / `npm install zova-js` | no | no | no | prebuilt Node-API 8 packages for Node 22/24 and Bun |
 | Rust | `cargo add zova` | no | yes | yes | `zova-sys` compiles the matching generated-C platform package with Clang |
 | Python | `uv add zova` / `pip install zova` | no | no | no | stable-ABI wheels are published for Linux/macOS x86_64/arm64 and Windows x86_64, and tested on CPython 3.13/3.14; PyPI source builds are not supported |
-| Go | `go get github.com/ata-sesli/zova/bindings/go@v1.5.0` | no | no | yes, cgo | 1.5.0 and later carry prebuilt `libzova_c.a` for Linux/macOS x86_64/arm64 and Windows x86_64 (MinGW); 1.4.0 and earlier need a release C ABI archive |
+| Go | `go get github.com/ata-sesli/zova/bindings/go@v1.6.0` | no | no | yes, cgo | 1.5.0 and later carry prebuilt `libzova_c.a` for Linux/macOS x86_64/arm64 and Windows x86_64 (MinGW); 1.4.0 and earlier need a release C ABI archive |
 | C ABI | release archive or `zig build c-abi` | no, if using a release archive | no | no, if using a release archive | static C ABI library and `zova.h` |
 | Zig | package source | yes | no | yes | native API |
 | CLI | release archive or `zig build` | no, if using a release archive | no | no, if using a release archive | source-built or prebuilt command line tool |
@@ -467,6 +475,11 @@ Use the matching `object-store unbind`, `vector-store unbind`, or
 `graph-store unbind` command to remove binding metadata without deleting the
 store file.
 
+The same create, bind, split, unbind and info operations are in the C ABI
+(`zova_database_create_store`, `zova_database_bind_store`,
+`zova_database_split_store`, `zova_database_unbind_store` and
+`zova_database_bound_store_info`) and in every native binding.
+
 `bind` is a safe set-or-replace operation for already-empty or already-bound
 storage: Zova validates the new store file before updating the main database's
 binding metadata. It rejects a first-time bind when the main file already
@@ -554,7 +567,7 @@ Zova supports collection create/info/list/delete, vector CRUD, batch upsert,
 exact search, candidate-filtered search, search-by-id, and inclusive distance
 thresholds.
 
-Search is exact and flat-scan in `1.5.0`. It is good for local datasets,
+Search is exact and flat-scan in `1.6.0`. It is good for local datasets,
 offline ranking, deterministic tests, and SQL-filter-first workflows. It is not
 yet an ANN engine for million-scale low-latency search.
 
@@ -1089,14 +1102,14 @@ Rust users normally use the safe crate:
 
 ```toml
 [dependencies]
-zova = "1.5.0"
+zova = "1.6.0"
 ```
 
 The lower-level raw FFI crate is available as:
 
 ```toml
 [dependencies]
-zova-sys = "1.5.0"
+zova-sys = "1.6.0"
 ```
 
 `zova` exposes `Database` for single-owner code and `SharedDatabase` for an
@@ -1106,8 +1119,9 @@ serialized; open multiple handles for true SQLite concurrency. See
 setup.
 
 Existing Rust object, vector, and graph APIs transparently use a bound store after the
-database is opened. Store create/bind/unbind/split management remains
-native-Zig/CLI-only in v0.25.
+database is opened. `create_store`, `bind_store`, `split_store`, `unbind_store`
+and `bound_store` manage bound stores; before 1.6.0, management was
+native-Zig/CLI-only.
 
 The safe Rust crate wraps every C ABI function, including the opaque-key
 graph, edge-payload, topology-scan and fresh-build session APIs, application
@@ -1145,8 +1159,9 @@ platform and interpreter combinations fail without attempting a native source
 build.
 
 Existing Python object, vector, and graph APIs transparently use a bound store after the
-database is opened. Store create/bind/unbind/split management remains
-native-Zig/CLI-only in v0.25. The Python package wraps every C ABI function,
+database is opened. `create_store`, `bind_store`, `split_store`, `unbind_store`
+and `bound_store` manage bound stores; before 1.6.0, management was
+native-Zig/CLI-only. The Python package wraps every C ABI function,
 including the opaque-key graph, edge-payload, topology-scan and fresh-build
 session APIs, application SQL functions, and linked plugins. See the
 [Python binding README](bindings/python/README.md#low-level-surfaces).
@@ -1156,7 +1171,7 @@ session APIs, application SQL functions, and linked plugins. See the
 Install:
 
 ```sh
-go get github.com/ata-sesli/zova/bindings/go@v1.5.0
+go get github.com/ata-sesli/zova/bindings/go@v1.6.0
 ```
 
 Import:
@@ -1186,8 +1201,9 @@ zig build c-abi
 ```
 
 Existing Go object, vector, and graph APIs transparently use a bound store after the
-database is opened. Store create/bind/unbind/split management remains
-native-Zig/CLI-only in v0.25. The Go package wraps every C ABI function,
+database is opened. `CreateStore`, `BindStore`, `SplitStore`, `UnbindStore`
+and `BoundStore` manage bound stores; before 1.6.0, management was
+native-Zig/CLI-only. The Go package wraps every C ABI function,
 including the opaque-key graph, edge-payload, topology-scan and fresh-build
 session APIs, application SQL functions, and statically linked plugins. See
 the [Go binding README](bindings/go/README.md#low-level-surfaces).
@@ -1304,7 +1320,7 @@ with `zova migrate`:
 
 ```sh
 zova format app.zova
-zova migrate app.zova app-format-14.zova
+zova migrate app.zova app-format-15.zova
 ```
 
 The same workflow is available through `zova_database_probe_format` and
@@ -1333,7 +1349,7 @@ journal and synchronous settings.
 
 ## Current Boundaries
 
-Published Zova `1.5.0` does not include:
+Published Zova `1.6.0` does not include:
 
 - binding-level app-registered extension authoring APIs
 - ANN indexes such as HNSW or IVFFlat
@@ -1429,7 +1445,7 @@ Zova publishes several release artifact types:
 - A GitHub Release source archive.
 - Rust crates on crates.io: `zova-sys` and `zova`.
 - Python stable-ABI wheels on PyPI.
-- A Go module tag: `bindings/go/v1.5.0`. It points at a child of the release
+- A Go module tag: `bindings/go/v1.6.0`. It points at a child of the release
   commit that adds prebuilt `libzova_c.a` files under
   `bindings/go/native/`.
 - JavaScript/TypeScript Node-API packages on npm as `zova-js`, with native
@@ -1463,13 +1479,13 @@ Clang and a platform linker/SDK; only explicit `ZOVA_SOURCE_DIR` builds need Zig
 Maintainer source-package command:
 
 ```sh
-scripts/package-release.sh 1.5.0
+scripts/package-release.sh 1.6.0
 ```
 
 Maintainer local distribution command for crates.io:
 
 ```sh
-scripts/distribute-release.sh 1.5.0
+scripts/distribute-release.sh 1.6.0
 ```
 
 Python is wheel-only and is published through the **Publish Release** workflow,

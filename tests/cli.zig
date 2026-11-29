@@ -201,7 +201,7 @@ test "cli trusted dynamic extension loads only when explicitly requested" {
         \\  "name": "dyn_test",
         \\  "version": "0.1.0",
         \\  "storage_prefix": "_zova_ext_dyn_test_",
-        \\  "zova_abi_min": "1.5.0",
+        \\  "zova_abi_min": "1.6.0",
         \\  "capabilities": "sql,dynamic-test",
         \\  "library": "libdyn_test"
         \\}
@@ -557,7 +557,7 @@ test "cli extension verify rejects broken bundle artifacts" {
         \\  "name": "dyn_test",
         \\  "version": "0.1.0",
         \\  "storage_prefix": "_zova_ext_dyn_test_",
-        \\  "zova_abi_min": "1.5.0",
+        \\  "zova_abi_min": "1.6.0",
         \\  "capabilities": "sql,dynamic-test",
         \\  "library": "libmissing"
         \\}
@@ -572,7 +572,7 @@ test "cli extension verify rejects broken bundle artifacts" {
         \\  "name": "dyn_test",
         \\  "version": "0.1.0",
         \\  "storage_prefix": "_zova_ext_dyn_test_",
-        \\  "zova_abi_min": "1.5.0",
+        \\  "zova_abi_min": "1.6.0",
         \\  "capabilities": "sql,dynamic-test",
         \\  "library": "libdyn_test"
         \\}
@@ -588,7 +588,7 @@ test "cli extension verify rejects broken bundle artifacts" {
         \\  "name": "dyn_test",
         \\  "version": "0.1.0",
         \\  "storage_prefix": "_zova_ext_dyn_test_",
-        \\  "zova_abi_min": "1.5.0",
+        \\  "zova_abi_min": "1.6.0",
         \\  "capabilities": "sql,dynamic-test",
         \\  "library": "libdyn_test",
         \\  "entrypoint": "zova_missing_entry"
@@ -1717,6 +1717,281 @@ test "cli doctor and check report healthy bound object stores" {
     try std.testing.expect((try jsonObjectInt(check_root, "checked", "objects")) > 0);
 }
 
+/// A main file bound to a vector store, with CWAL enabled and one
+/// cross-file commit, closed. `error.SkipZigTest` in builds without CWAL.
+fn createCwalSet(main_path: [:0]const u8, store_path: [:0]const u8) !void {
+    try zova.createVectorStore(store_path);
+    var db = try zova.Database.create(main_path);
+    defer db.deinit();
+    try db.bindVectorStore(store_path);
+    _ = try db.setJournalMode(.wal);
+    try db.exec("create table t(x)");
+    try db.createVectorCollection("docs", .{ .dimensions = 2, .metric = .l2 });
+    db.setCommitProtocol(.cwal) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
+    try db.begin();
+    try db.exec("insert into t values (1)");
+    try db.putVector("docs", "a", .{ .f32 = &.{ 1, 2 } });
+    try db.commit();
+}
+
+/// The `commit_protocol` object of a check or doctor JSON report on a CWAL
+/// set whose two members both carry the last cross-file commit's marker.
+fn expectCwalReport(root: std.json.ObjectMap, writer_present: bool) !void {
+    const value = root.get("commit_protocol") orelse return error.MissingJsonField;
+    const state = value.object;
+    try expectJsonString(state, "mode", "cwal");
+    try expectJsonString(state, "handle", "reader");
+    try expectJsonBool(state, "writer_present", writer_present);
+    try expectJsonBool(state, "window_open", false);
+    try expectJsonBool(state, "broken", false);
+    try expectJsonBool(state, "torn", false);
+    const members = (state.get("members") orelse return error.MissingJsonField).array.items;
+    try std.testing.expectEqual(@as(usize, 2), members.len);
+    try expectJsonString(members[0].object, "schema", "main");
+    try expectJsonString(members[1].object, "schema", "vector_store");
+    const txn = members[0].object.get("marker_txn").?.integer;
+    try std.testing.expect(txn > 0);
+    for (members) |member| {
+        try expectJsonInt(member.object, "marker_txn", txn);
+        try expectJsonInt(member.object, "marker_mask", 0b11);
+    }
+}
+
+test "cli inspects a CWAL set as a reader beside its writer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "cwal-main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "cwal-vectors.zova");
+    var backup_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const backup_path = try testingDbPath(&backup_buffer, tmp.sub_path[0..], "cwal-backup.zova");
+    try createCwalSet(main_path, store_path);
+
+    // The application's handle: the set's only writer.
+    var writer = try zova.Database.open(main_path);
+    var writer_open = true;
+    defer if (writer_open) writer.deinit();
+    try std.testing.expectEqual(zova.Database.CommitProtocol.cwal, writer.commitProtocol());
+
+    var info = try runCli(&.{ "zova", "info", main_path });
+    defer info.deinit();
+    try expectCliCode(&info, 0);
+
+    var check = try runCli(&.{ "zova", "check", main_path });
+    defer check.deinit();
+    try expectCliCode(&check, 0);
+
+    var deep = try runCli(&.{ "zova", "check", "--deep", "--json", main_path });
+    defer deep.deinit();
+    try expectCliCode(&deep, 0);
+    var deep_json = try parseJson(deep.stdout);
+    defer deep_json.deinit();
+    try expectCwalReport(deep_json.value.object, true);
+
+    var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
+    defer doctor.deinit();
+    try expectCliCode(&doctor, 0);
+    var doctor_json = try parseJson(doctor.stdout);
+    defer doctor_json.deinit();
+    try expectCwalReport(doctor_json.value.object, true);
+
+    var doctor_text = try runCli(&.{ "zova", "doctor", main_path });
+    defer doctor_text.deinit();
+    try expectCliCode(&doctor_text, 0);
+    try expectContains(doctor_text.stdout, "commit_protocol: cwal\n");
+    try expectContains(doctor_text.stdout, "cwal_writer_present: true\n");
+    try expectContains(doctor_text.stdout, "cwal_member: main marker_txn=");
+
+    var backup = try runCli(&.{ "zova", "backup", main_path, backup_path });
+    defer backup.deinit();
+    try expectCliCode(&backup, 0);
+
+    // None of them took the writer role from the application.
+    try writer.exec("insert into t values (2)");
+    writer.deinit();
+    writer_open = false;
+
+    var closed = try runCli(&.{ "zova", "doctor", "--json", main_path });
+    defer closed.deinit();
+    try expectCliCode(&closed, 0);
+    var closed_json = try parseJson(closed.stdout);
+    defer closed_json.deinit();
+    try expectCwalReport(closed_json.value.object, false);
+}
+
+test "cli inspects extensions of a CWAL set as a reader beside its writer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "cwal-ext-main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "cwal-ext-vectors.zova");
+
+    // A WAL set with an installed extension the CLI cannot load, so check
+    // and doctor take their extension-inspection fallback.
+    try zova.createVectorStore(store_path);
+    {
+        var db = try zova.Database.create(main_path);
+        defer db.deinit();
+        try db.bindVectorStore(store_path);
+        _ = try db.setJournalMode(.wal);
+        try db.exec("create table t(x)");
+    }
+    {
+        var raw = try zova.sqlite.Database.open(main_path);
+        defer raw.deinit();
+        try raw.exec(
+            \\insert into _zova_extensions
+            \\  (name, version, storage_prefix, zova_abi_min, capabilities, required, installed_at_unix, manifest_json)
+            \\values ('test', '0.1.0', '_zova_ext_test_', '1.6.0', 'sql', 1, 0, '')
+        );
+        try raw.exec("create table _zova_ext_test_meta (key text primary key, value text not null)");
+    }
+
+    // The application's handle, the set's only writer, opened without
+    // running extension hooks.
+    var writer = try zova.Database.openForExtensionUpgradeWithExtensions(main_path, .{}, zova.bundledExtensionRegistry());
+    defer writer.deinit();
+    writer.setCommitProtocol(.cwal) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
+
+    var list = try runCli(&.{ "zova", "extension", "list", "--json", main_path });
+    defer list.deinit();
+    try expectCliCode(&list, 0);
+    var list_json = try parseJson(list.stdout);
+    defer list_json.deinit();
+    try expectJsonArrayLen(list_json.value.object, "extensions", 1);
+
+    var info = try runCli(&.{ "zova", "extension", "info", "--json", main_path, "test" });
+    defer info.deinit();
+    try expectCliCode(&info, 0);
+    var info_json = try parseJson(info.stdout);
+    defer info_json.deinit();
+    const extension_value = info_json.value.object.get("extension") orelse return error.MissingJsonField;
+    try expectJsonString(extension_value.object, "name", "test");
+
+    var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
+    defer doctor.deinit();
+    try expectCliCode(&doctor, 4);
+    var doctor_json = try parseJson(doctor.stderr);
+    defer doctor_json.deinit();
+    try expectJsonObjectHasInt(doctor_json.value.object, "issue_counts", "extension");
+    try expectContains(doctor.stderr, "ExtensionUnavailable");
+
+    var check = try runCli(&.{ "zova", "check", "--json", "--deep", main_path });
+    defer check.deinit();
+    try expectCliCode(&check, 4);
+    var check_json = try parseJson(check.stderr);
+    defer check_json.deinit();
+    try expectJsonObjectHasInt(check_json.value.object, "issue_counts", "extension");
+    try expectContains(check.stderr, "ExtensionUnavailable");
+
+    // None of them took the writer role from the application.
+    try writer.exec("insert into t values (1)");
+}
+
+test "cli check and doctor on a plain set report no commit protocol" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "plain.zova");
+    try createHealthyDatabase(db_path);
+
+    var deep = try runCli(&.{ "zova", "check", "--deep", "--json", db_path });
+    defer deep.deinit();
+    try expectCliCode(&deep, 0);
+    try std.testing.expect(std.mem.indexOf(u8, deep.stdout, "commit_protocol") == null);
+
+    var doctor = try runCli(&.{ "zova", "doctor", db_path });
+    defer doctor.deinit();
+    try expectCliCode(&doctor, 0);
+    try std.testing.expect(std.mem.indexOf(u8, doctor.stdout, "commit_protocol") == null);
+    try std.testing.expect(std.mem.indexOf(u8, doctor.stdout, "cwal_") == null);
+}
+
+test "cli doctor reports a CWAL set with a checkpointed torn commit and leaves it as it is" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "torn-main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "torn-vectors.zova");
+    try createCwalSet(main_path, store_path);
+
+    // The store forgets the last cross-file commit that main records, as a
+    // checkpoint outside the protocol would leave it: CWAL's open recovery
+    // cannot roll that back, and refuses the set.
+    {
+        var store = try zova.sqlite.Database.openWithFlags(store_path, .read_write);
+        defer store.deinit();
+        try store.exec("update _zova_cwal_marker set txn = txn - 1 where k = 0");
+    }
+    const main_before = try fileSha256(main_path);
+    const store_before = try fileSha256(store_path);
+
+    var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
+    defer doctor.deinit();
+    try expectCliCode(&doctor, 3);
+    var doctor_json = try parseJson(doctor.stderr);
+    defer doctor_json.deinit();
+    try expectJsonString(doctor_json.value.object, "error", "CommitSetNeedsRepair");
+    try std.testing.expectEqual(main_before, try fileSha256(main_path));
+    try std.testing.expectEqual(store_before, try fileSha256(store_path));
+}
+
+test "cli salvage reads a CWAL set that refuses to open and names the members at its newest marker" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "refused-main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "refused-vectors.zova");
+    var destination_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const destination_path = try testingDbPath(&destination_buffer, tmp.sub_path[0..], "refused-salvaged.zova");
+    try createCwalSet(main_path, store_path);
+
+    // A checkpointed torn commit, as in the doctor test: the open refuses.
+    {
+        var store = try zova.sqlite.Database.openWithFlags(store_path, .read_write);
+        defer store.deinit();
+        try store.exec("update _zova_cwal_marker set txn = txn - 1 where k = 0");
+    }
+    try std.testing.expectError(error.CommitSetNeedsRepair, zova.Database.open(main_path));
+    const main_before = try fileSha256(main_path);
+    const store_before = try fileSha256(store_path);
+
+    var dry_run = try runCli(&.{ "zova", "salvage", "--dry-run", "--json", main_path });
+    defer dry_run.deinit();
+    try expectCliCode(&dry_run, 4);
+    try expectContains(dry_run.stderr, "cwal_set_needs_repair");
+    try expectContains(dry_run.stderr, "newest commit marker ");
+    try expectContains(dry_run.stderr, ": main; behind: vector_store (");
+
+    var salvage = try runCli(&.{ "zova", "salvage", "--json", main_path, destination_path });
+    defer salvage.deinit();
+    try expectCliCode(&salvage, 0);
+    try expectContains(salvage.stdout, "cwal_set_needs_repair");
+
+    // The source is as it was, and the destination is a plain set with the
+    // rows and vectors each member held.
+    try std.testing.expectEqual(main_before, try fileSha256(main_path));
+    try std.testing.expectEqual(store_before, try fileSha256(store_path));
+    var salvaged = try zova.Database.open(destination_path);
+    defer salvaged.deinit();
+    try std.testing.expectEqual(zova.Database.CommitProtocol.none, salvaged.commitProtocol());
+    var rows = try salvaged.prepare("select count(*) from t");
+    defer rows.deinit();
+    try std.testing.expectEqual(zova.sqlite.Step.row, try rows.step());
+    try std.testing.expectEqual(@as(i64, 1), rows.columnInt64(0));
+    var docs = try salvaged.vectorCollectionInfo(std.testing.allocator, "docs");
+    defer docs.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 1), docs.vector_count);
+
+    var check = try runCli(&.{ "zova", "check", destination_path });
+    defer check.deinit();
+    try expectCliCode(&check, 0);
+}
+
 test "cli doctor and check categorize bound object store marker failures" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2085,7 +2360,7 @@ test "cli info reports bounded database summary" {
     defer result.deinit();
     try std.testing.expectEqual(@as(u8, 0), result.code);
     try expectContains(result.stdout, "Zova database");
-    try expectContains(result.stdout, "format_version: 14");
+    try expectContains(result.stdout, "format_version: 15");
     try expectContains(result.stdout, "objects:");
     try expectContains(result.stdout, "chunks:");
     try expectContains(result.stdout, "loose_chunks:");
@@ -2360,7 +2635,7 @@ test "cli info json reports bounded database summary" {
     try expectJsonInt(root, "cli_json_version", 1);
     try expectJsonString(root, "package_version", cli.package_version);
     try expectJsonString(root, "sqlite_version", zova.sqlite.version());
-    try expectJsonString(root, "format_version", "14");
+    try expectJsonString(root, "format_version", "15");
     try expectJsonObjectHasInt(root, "files", "database_bytes");
     try expectJsonObjectHasInt(root, "sqlite", "page_count");
     try expectJsonObjectHasInt(root, "objects", "count");
@@ -3396,6 +3671,55 @@ test "cli salvage copies healthy database into verified destination" {
     }
 }
 
+test "cli salvage copies data held in bound stores" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buffers: [5][std.fs.max_path_bytes]u8 = undefined;
+    const source_path = try testingDbPath(&path_buffers[0], tmp.sub_path[0..], "salvage-bound-source.zova");
+    const object_store_path = try testingDbPath(&path_buffers[1], tmp.sub_path[0..], "salvage-bound-objects.zova");
+    const vector_store_path = try testingDbPath(&path_buffers[2], tmp.sub_path[0..], "salvage-bound-vectors.zova");
+    const graph_store_path = try testingDbPath(&path_buffers[3], tmp.sub_path[0..], "salvage-bound-graphs.zova");
+    const dest_path = try testingDbPath(&path_buffers[4], tmp.sub_path[0..], "salvage-bound-destination.zova");
+    try zova.createObjectStore(object_store_path);
+    try zova.createVectorStore(vector_store_path);
+    try zova.createGraphStore(graph_store_path);
+    const object_id = blk: {
+        var source = try zova.Database.create(source_path);
+        defer source.deinit();
+        try source.bindObjectStore(object_store_path);
+        try source.bindVectorStore(vector_store_path);
+        try source.bindGraphStore(graph_store_path);
+        const id = try source.putObject("bound object bytes");
+        try source.putObjectChunk(zova.objectChunkId("loose bound chunk"), "loose bound chunk");
+        try source.createVectorCollection("docs", .{ .dimensions = 2, .metric = .l2 });
+        try source.putVector("docs", "a", .{ .f32 = &.{ 1, 2 } });
+        try source.createGraph("app");
+        try source.putGraphNode(.{ .graph_name = "app", .node_id = "doc:a", .kind = "doc", .target_type = .vector, .target_namespace = "docs", .target_ref = "a" });
+        try source.putGraphNode(.{ .graph_name = "app", .node_id = "note:1", .kind = "note", .target_type = .external, .target_ref = "note:1" });
+        try source.putGraphEdge(.{ .graph_name = "app", .from_node_id = "note:1", .edge_type = "about", .to_node_id = "doc:a" });
+        break :blk id;
+    };
+
+    var result = try runCli(&.{ "zova", "salvage", "--json", source_path, dest_path });
+    defer result.deinit();
+    try expectCliCode(&result, 0);
+    var parsed = try parseJson(result.stdout);
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "copied", "objects"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "copied", "vectors"));
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(root, "copied", "graph_nodes"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "copied", "graph_edges"));
+
+    var destination = try zova.Database.open(dest_path);
+    defer destination.deinit();
+    try std.testing.expect(try destination.hasObject(object_id));
+    try std.testing.expect(try destination.hasObjectChunk(zova.objectChunkId("loose bound chunk")));
+    try std.testing.expect(try destination.hasVector("docs", "a"));
+    try std.testing.expect(try destination.hasGraphEdge("app", "note:1", "about", "doc:a"));
+}
+
 test "cli salvage copies valid graph data and skips invalid graph targets" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4429,7 +4753,7 @@ test "cli format reports text and json for all compatibility states" {
     defer tmp.cleanup();
     const io = defaultIo();
 
-    // current (fresh format 14)
+    // current (fresh format 15)
     var current_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const current_path = try testingDbPath(&current_buffer, tmp.sub_path[0..], "format-current.zova");
     try createHealthyDatabase(current_path);
@@ -4442,7 +4766,7 @@ test "cli format reports text and json for all compatibility states" {
     // unsupported_future (15) and unsupported_legacy (8) via synthetic
     var future_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const future_path = try testingDbPath(&future_buffer, tmp.sub_path[0..], "format-future.zova");
-    try createSyntheticFormatDatabase(future_path, "15");
+    try createSyntheticFormatDatabase(future_path, "16");
 
     var legacy_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const legacy_path = try testingDbPath(&legacy_buffer, tmp.sub_path[0..], "format-legacy.zova");
@@ -4459,9 +4783,9 @@ test "cli format reports text and json for all compatibility states" {
         expected_source_format: ?i64,
         expected_action: []const u8,
     }{
-        .{ .path = current_path, .expected_compat = "current", .expected_source_format = 14, .expected_action = "none" },
+        .{ .path = current_path, .expected_compat = "current", .expected_source_format = 15, .expected_action = "none" },
         .{ .path = migratable_path, .expected_compat = "migratable", .expected_source_format = 9, .expected_action = "run 'zova migrate <source> <destination>'" },
-        .{ .path = future_path, .expected_compat = "unsupported_future", .expected_source_format = 15, .expected_action = "upgrade Zova" },
+        .{ .path = future_path, .expected_compat = "unsupported_future", .expected_source_format = 16, .expected_action = "upgrade Zova" },
         .{ .path = legacy_path, .expected_compat = "unsupported_legacy", .expected_source_format = 8, .expected_action = "unsupported" },
         .{ .path = invalid_path, .expected_compat = "invalid", .expected_source_format = null, .expected_action = "unsupported" },
     };
@@ -4484,7 +4808,7 @@ test "cli format reports text and json for all compatibility states" {
             const val = root.get("source_format") orelse return error.MissingJsonField;
             try std.testing.expectEqual(std.json.Value.null, std.meta.activeTag(val));
         }
-        try expectJsonInt(root, "current_format", 14);
+        try expectJsonInt(root, "current_format", 15);
         try expectJsonInt(root, "minimum_migratable_format", 9);
         try expectJsonString(root, "compatibility", case.expected_compat);
         try expectJsonString(root, "recommended_action", case.expected_action);
@@ -4496,7 +4820,7 @@ test "cli format reports text and json for all compatibility states" {
         defer text.deinit();
         try std.testing.expectEqual(@as(u8, 0), text.code);
         try expectContains(text.stdout, "source:");
-        try expectContains(text.stdout, "current_format: 14");
+        try expectContains(text.stdout, "current_format: 15");
         try expectContains(text.stdout, "minimum_migratable_format: 9");
         try expectContains(text.stdout, case.expected_compat);
         try expectContains(text.stdout, case.expected_action);
@@ -4563,7 +4887,7 @@ test "cli migrate migrates format-9 to current preserves source and verifies" {
     try expectJsonString(root, "source_path", source_path);
     try expectJsonString(root, "destination_path", dest_path);
     try expectJsonInt(root, "source_format", 9);
-    try expectJsonInt(root, "destination_format", 14);
+    try expectJsonInt(root, "destination_format", 15);
     try expectJsonBool(root, "verified", true);
     const bound = root.get("bound_stores") orelse return error.MissingJsonField;
     try std.testing.expectEqual(std.json.Value.object, std.meta.activeTag(bound));
@@ -4584,7 +4908,7 @@ test "cli migrate migrates format-9 to current preserves source and verifies" {
     var format_json = try parseJson(format.stdout);
     defer format_json.deinit();
     try expectJsonString(format_json.value.object, "compatibility", "current");
-    try expectJsonInt(format_json.value.object, "source_format", 14);
+    try expectJsonInt(format_json.value.object, "source_format", 15);
 
     var check = try runCli(&.{ "zova", "check", "--json", "--deep", dest_path });
     defer check.deinit();
@@ -4601,7 +4925,7 @@ test "cli migrate migrates format-9 to current preserves source and verifies" {
     try std.testing.expectEqual(@as(u8, 0), text.code);
     try expectContains(text.stdout, "migrate: ok");
     try expectContains(text.stdout, "source_format: 9");
-    try expectContains(text.stdout, "destination_format: 14");
+    try expectContains(text.stdout, "destination_format: 15");
     try expectContains(text.stdout, "verified: true");
     try std.testing.expect(std.mem.indexOf(u8, text.stdout, "_zova_") == null);
 }
@@ -4639,7 +4963,7 @@ test "cli migrate --dry-run plans a bound set and creates nothing" {
     try expectJsonString(root, "status", "ok");
     try expectJsonBool(root, "dry_run", true);
     try expectJsonInt(root, "source_format", 9);
-    try expectJsonInt(root, "destination_format", 14);
+    try expectJsonInt(root, "destination_format", 15);
     try expectJsonString(root, "compatibility", "migratable");
     try expectJsonBool(root, "verify", true);
     try expectJsonString(root, "preflight", "passed");
@@ -4741,7 +5065,7 @@ test "cli migrate --dry-run reports unsupported sources and extension needs" {
         try raw.exec(
             \\insert into _zova_extensions
             \\  (name, version, storage_prefix, zova_abi_min, capabilities, required, installed_at_unix, manifest_json)
-            \\values ('dryrun', '0.1.0', '_zova_ext_dryrun_', '1.5.0', 'sql', 1, 0, '')
+            \\values ('dryrun', '0.1.0', '_zova_ext_dryrun_', '1.6.0', 'sql', 1, 0, '')
         );
         try raw.exec("create table _zova_ext_dryrun_meta (key text primary key, value text not null)");
     }
@@ -4874,7 +5198,7 @@ test "cli migrate handles unsupported formats and no-verify" {
 
     var future_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const future_path = try testingDbPath(&future_buffer, tmp.sub_path[0..], "migrate-future.zova");
-    try createSyntheticFormatDatabase(future_path, "15");
+    try createSyntheticFormatDatabase(future_path, "16");
     var future_dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const future_dest = try testingDbPath(&future_dest_buffer, tmp.sub_path[0..], "migrate-future-dest.zova");
     var future = try runCli(&.{ "zova", "migrate", "--json", future_path, future_dest });
@@ -4895,7 +5219,7 @@ test "cli migrate handles unsupported formats and no-verify" {
     defer noverify_json.deinit();
     try expectJsonBool(noverify_json.value.object, "verified", false);
     try expectJsonInt(noverify_json.value.object, "source_format", 9);
-    try expectJsonInt(noverify_json.value.object, "destination_format", 14);
+    try expectJsonInt(noverify_json.value.object, "destination_format", 15);
     // no-verify destination still passes deep check (separate)
     var check = try runCli(&.{ "zova", "check", "--deep", noverify_dest });
     defer check.deinit();
@@ -5045,7 +5369,7 @@ test "cli migrate reports derived bound stores accurately" {
     defer parsed.deinit();
     const root = parsed.value.object;
     try expectJsonInt(root, "source_format", 9);
-    try expectJsonInt(root, "destination_format", 14);
+    try expectJsonInt(root, "destination_format", 15);
     const bound = root.get("bound_stores") orelse return error.MissingJsonField;
     try std.testing.expectEqual(std.json.Value.object, std.meta.activeTag(bound));
 
@@ -5379,7 +5703,7 @@ fn createUnavailableExtensionFixture(db_path: [:0]const u8) !void {
     try raw.exec(
         \\insert into _zova_extensions
         \\  (name, version, storage_prefix, zova_abi_min, capabilities, required, installed_at_unix, manifest_json)
-        \\values ('test', '0.1.0', '_zova_ext_test_', '1.5.0', 'sql', 1, 0, '')
+        \\values ('test', '0.1.0', '_zova_ext_test_', '1.6.0', 'sql', 1, 0, '')
     );
     try raw.exec("create table _zova_ext_test_meta (key text primary key, value text not null)");
 }
@@ -5649,7 +5973,7 @@ fn markerExtensionSourceFor(extension_name: []const u8, marker_path: []const u8)
         \\    .name = "{s}",
         \\    .version = "0.1.0",
         \\    .storage_prefix = "_zova_ext_{s}_",
-        \\    .zova_abi_min = "1.5.0",
+        \\    .zova_abi_min = "1.6.0",
         \\    .capabilities = "experimental-builder",
         \\    .required = true,
         \\}};
@@ -5741,7 +6065,7 @@ fn simpleArtifactExtensionSource() []const u8 {
     \\    .name = "bridge_artifact",
     \\    .version = "0.1.0",
     \\    .storage_prefix = "_zova_ext_bridge_artifact_",
-    \\    .zova_abi_min = "1.5.0",
+    \\    .zova_abi_min = "1.6.0",
     \\    .capabilities = "artifact-test",
     \\    .required = true,
     \\};
@@ -5779,7 +6103,7 @@ fn failingCheckExtensionSource() []const u8 {
     \\    .name = "smoke_bad_ext",
     \\    .version = "0.1.0",
     \\    .storage_prefix = "_zova_ext_smoke_bad_ext_",
-    \\    .zova_abi_min = "1.5.0",
+    \\    .zova_abi_min = "1.6.0",
     \\    .capabilities = "experimental-builder",
     \\    .required = true,
     \\};

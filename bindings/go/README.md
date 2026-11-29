@@ -60,7 +60,7 @@ flowchart LR
 After the Go module tag is pushed, applications can add the binding with:
 
 ```sh
-go get github.com/ata-sesli/zova/bindings/go@v1.5.0
+go get github.com/ata-sesli/zova/bindings/go@v1.6.0
 ```
 
 Import it as:
@@ -87,10 +87,10 @@ Version 1.4.0 and earlier do not include libraries; point cgo at a release C ABI
 archive as described below.
 
 The current `.zova` format is 14, and Zova does not migrate older
-format databases in place. Format-9, format-10, format-11, format-12 and format-13 databases can be probed and
+format databases in place. Format-9, format-10, format-11, format-12, format-13 and format-14 databases can be probed and
 migrated forward with the package-level `ProbeFormat(path)` and
 `MigrateDatabase(source, destination, options...)` functions: migration is
-explicit, copy-forward, publishes a separately validated format-14 destination,
+explicit, copy-forward, publishes a separately validated format-15 destination,
 and never mutates the source. `MigrateDatabaseWithExtensions(source,
 destination, options, extensions)` takes the same `ExtensionOptions` as
 `OpenWithExtensions` for databases with a non-bundled extension installed.
@@ -185,13 +185,17 @@ and translates them into cgo flags:
 ZOVA_INCLUDE_DIR=/path/to/include ZOVA_LIB_DIR=/path/to/lib sh test.sh
 ```
 
+The CWAL tests skip, or return early, on a library built without
+`-Dexperimental-cwal`. When testing a CWAL library, set `ZOVA_REQUIRE_CWAL=1`
+so that they fail instead.
+
 You need Zig `0.17.0` or newer, cgo enabled, and a working C compiler.
 
 ## Publishing
 
 Go modules are published by Git tags, not by uploading to a central registry.
 Because this module lives in the `bindings/go` subdirectory, the release tag
-must include that subdirectory prefix, such as `bindings/go/v1.5.0`.
+must include that subdirectory prefix, such as `bindings/go/v1.6.0`.
 
 The **Publish Release** workflow creates the tag. It copies the release commit,
 runs `scripts/prepare-go-module.py` to add `native/` with every platform's
@@ -213,7 +217,7 @@ python3 scripts/prepare-go-module.py /tmp/zova-go-module \
 After pushing the tag, ask the public Go module proxy to resolve it:
 
 ```sh
-GOPROXY=proxy.golang.org go list -m github.com/ata-sesli/zova/bindings/go@v1.5.0
+GOPROXY=proxy.golang.org go list -m github.com/ata-sesli/zova/bindings/go@v1.6.0
 ```
 
 The module path is:
@@ -335,6 +339,33 @@ if _, err := db.SetJournalMode(zova.JournalModeWAL); err != nil {
 }
 members, err := db.Checkpoint(zova.CheckpointTruncate)
 ```
+
+Bound stores keep a main database's objects, vectors or graphs in separate
+`.zova` files. `CreateStore(zova.StoreRoleObject, path)` creates an empty
+store; `BindStore`, `SplitStore` (which moves existing rows and returns
+`SplitStoreCounts`), `UnbindStore` and `BoundStore` (nil when unbound) run on
+`DB`. They need a read-write handle outside a transaction; a bound path is
+recorded as given.
+
+```go
+if err := zova.CreateStore(zova.StoreRoleObject, "objects.zova"); err != nil {
+    log.Fatal(err)
+}
+if err := db.BindStore(zova.StoreRoleObject, "objects.zova"); err != nil {
+    log.Fatal(err)
+}
+```
+
+Experimental: `SetCommitProtocol(zova.CommitProtocolCWAL)` switches the set to
+the cross-file commit protocol (CWAL), so a transaction that writes several
+members commits atomically across them, and `CommitProtocolNone` switches back.
+It reopens the handle, and only libraries built with `-Dexperimental-cwal`
+support it; others fail with `ZOVA_UNSUPPORTED_ZOVA_VERSION`. Every member must
+be in WAL mode, and the handle must be the only one on the set, outside a
+transaction, with no open child handles or registered SQL functions; register
+SQL functions after switching. A CWAL set allows one read-write handle and any
+number of read-only ones. Do not open its member files with another SQLite
+library in the same process. See `docs/concurrency.md`.
 
 Diagnostic recovery commands such as `zova doctor`, `zova salvage --dry-run`,
 and `zova salvage <source> <destination>` are CLI-first. In v0.25, CLI salvage

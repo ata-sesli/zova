@@ -36,6 +36,9 @@ pub const zova_status = enum(c_int) {
     UNSUPPORTED_FUTURE_FORMAT = 36,
     UNSUPPORTED_LEGACY_FORMAT = 37,
     NO_MIGRATION_PATH = 38,
+    COMMIT_SET_BROKEN = 39,
+    COMMIT_SET_NEEDS_REPAIR = 40,
+    MEMBER_OWNED = 41,
     OBJECT_NOT_FOUND = 50,
     OBJECT_ALREADY_EXISTS = 51,
     OBJECT_CHUNK_NOT_FOUND = 52,
@@ -788,6 +791,65 @@ pub const zova_database_checkpoint_request = extern struct {
     db: ?*zova_database = null,
     mode: u32 = 0,
     out_result: ?*zova_checkpoint_result = null,
+};
+
+pub const ZOVA_COMMIT_PROTOCOL_NONE: u32 = 0;
+pub const ZOVA_COMMIT_PROTOCOL_CWAL: u32 = 1;
+
+pub const zova_database_set_commit_protocol_request = extern struct {
+    db: ?*zova_database = null,
+    protocol: u32 = 0,
+};
+
+pub const zova_database_create_store_request = extern struct {
+    path: ?[*:0]const u8 = null,
+    member: u32 = 0,
+    out_error_message: ?*zova_message = null,
+};
+
+pub const zova_database_bind_store_request = extern struct {
+    db: ?*zova_database = null,
+    member: u32 = 0,
+    path: ?[*:0]const u8 = null,
+};
+
+pub const zova_split_store_result = extern struct {
+    objects: u64 = 0,
+    chunks: u64 = 0,
+    manifest_rows: u64 = 0,
+    vector_collections: u64 = 0,
+    vectors: u64 = 0,
+    graphs: u64 = 0,
+    nodes: u64 = 0,
+    edges: u64 = 0,
+};
+
+pub const zova_database_split_store_request = extern struct {
+    db: ?*zova_database = null,
+    member: u32 = 0,
+    path: ?[*:0]const u8 = null,
+    out_result: ?*zova_split_store_result = null,
+};
+
+pub const zova_database_unbind_store_request = extern struct {
+    db: ?*zova_database = null,
+    member: u32 = 0,
+};
+
+pub const zova_bound_store_info = extern struct {
+    path: ?[*]u8 = null,
+    path_len: usize = 0,
+    store_id: ?[*]u8 = null,
+    store_id_len: usize = 0,
+    bound_set_id: ?[*]u8 = null,
+    bound_set_id_len: usize = 0,
+    epoch: u64 = 0,
+};
+
+pub const zova_database_bound_store_info_request = extern struct {
+    db: ?*zova_database = null,
+    member: u32 = 0,
+    out_info: ?*zova_bound_store_info = null,
 };
 
 pub const zova_database_restore_request = extern struct {

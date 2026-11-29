@@ -4,7 +4,7 @@ Zova for browsers, in memory or named OPFS storage: SQL, binary KV,
 transactions, prepared statements, objects, exact vectors and graphs. The real Zova
 core and bundled SQLite run inside a dedicated worker as one WebAssembly module.
 
-This package follows the repository release (`1.5.0`, format 14) and the native
+This package follows the repository release (`1.6.0`, format 15) and the native
 `zova-js` API, except where a browser makes that impossible (see
 [Native API parity](#native-api-parity)). From 1.5.0 its API is a stable 1.x
 surface; [API_STABILITY.md](../../API_STABILITY.md#browser-package-zova-wasm)
@@ -14,7 +14,7 @@ data when closed or when their worker/page terminates.
 ## Try a local package
 
 Build and pack using the instructions below, then install the resulting tarball
-with `bun add /absolute/path/zova-wasm-1.5.0.tgz` in your browser application.
+with `bun add /absolute/path/zova-wasm-1.6.0.tgz` in your browser application.
 The package exports browser ESM and TypeScript declarations, with no native
 addon dependency. Serve over HTTP(S), allowing module workers and WebAssembly.
 Worker and WASM URLs resolve relative to the package; keep its files together
@@ -620,6 +620,8 @@ name is missing from the first column.
 | `LinkedPlugin` (`fromAddress`, `address`) and `ExtensionOptions` (`bundlePaths`, `trustStorePath`) | not applicable: browsers cannot load code at run time; link plugins into the module at build time |
 | `verifyExtensionBundle`, `trustExtensionBundle`, `untrustExtensionBundle` | not applicable: there are no `.zovaext` bundles or trust store in a browser |
 | `setJournalMode`, `journalModes`, `checkpoint` | not applicable: the browser runtime keeps every writable database in `DELETE` journal mode, and one connection owns a persistent name, so there is no WAL to select or checkpoint |
+| `setCommitProtocol` | not applicable: the experimental cross-file commit protocol (CWAL) needs WAL mode and POSIX file locks, and the browser build does not compile it |
+| `createStore`, `bindStore`, `splitStore`, `unbindStore`, `boundStore` | not applicable: a named browser database is one file, and bound stores are separate files attached by path |
 
 ## Current boundaries
 
@@ -631,7 +633,7 @@ Each of these follows from running in a browser:
 - SQL functions are worker modules, not page closures, because SQLite calls
   them synchronously inside the worker.
 - One connection per name at a time; no sharing between workers or tabs.
-- A named database is one file. Bound stores, which only the Zig API and CLI
+- A named database is one file. Bound stores, which the native APIs and CLI
   create, cannot come with it, so migrating a database that has them fails
   with `ZOVA_BOUND_STORE_INVALID`.
 - There is no Node/CommonJS build; Node and Bun use native `zova-js`.
@@ -663,7 +665,7 @@ the pool's stored files; the build rejects an unexpected upstream cleanup shape.
 Validate the tarball from the repository root:
 
 ```sh
-bun bindings/wasm/tools/check-package.mjs /absolute/path/zova-wasm-1.5.0.tgz
+bun bindings/wasm/tools/check-package.mjs /absolute/path/zova-wasm-1.6.0.tgz
 bun test bindings/wasm/tests/api.test.ts bindings/wasm/tests/channel.test.mjs
 ```
 
@@ -699,7 +701,7 @@ in the development lockfile. Native bindings remain independently tested.
 Release publication requires a successful Release Artifacts run at the exact
 release commit, including the WASM browser job. WASM publication uses trusted
 publishing with npm's `next` tag for prereleases (such as `1.0.0-rc.3`) and
-`latest` for stable versions (such as `1.5.0`). The dist-tag does not change
+`latest` for stable versions (such as `1.6.0`). The dist-tag does not change
 the API's stability contract. Publication remains independent
 of `zova-js`.
 

@@ -327,6 +327,16 @@ pub const zova_database_journal_modes_request = @import("c_api/types.zig").zova_
 pub const zova_checkpointed_member = @import("c_api/types.zig").zova_checkpointed_member;
 pub const zova_checkpoint_result = @import("c_api/types.zig").zova_checkpoint_result;
 pub const zova_database_checkpoint_request = @import("c_api/types.zig").zova_database_checkpoint_request;
+pub const ZOVA_COMMIT_PROTOCOL_NONE = @import("c_api/types.zig").ZOVA_COMMIT_PROTOCOL_NONE;
+pub const ZOVA_COMMIT_PROTOCOL_CWAL = @import("c_api/types.zig").ZOVA_COMMIT_PROTOCOL_CWAL;
+pub const zova_database_set_commit_protocol_request = @import("c_api/types.zig").zova_database_set_commit_protocol_request;
+pub const zova_database_create_store_request = @import("c_api/types.zig").zova_database_create_store_request;
+pub const zova_database_bind_store_request = @import("c_api/types.zig").zova_database_bind_store_request;
+pub const zova_split_store_result = @import("c_api/types.zig").zova_split_store_result;
+pub const zova_database_split_store_request = @import("c_api/types.zig").zova_database_split_store_request;
+pub const zova_database_unbind_store_request = @import("c_api/types.zig").zova_database_unbind_store_request;
+pub const zova_bound_store_info = @import("c_api/types.zig").zova_bound_store_info;
+pub const zova_database_bound_store_info_request = @import("c_api/types.zig").zova_database_bound_store_info_request;
 
 pub const zova_database_restore_request = @import("c_api/types.zig").zova_database_restore_request;
 
@@ -655,6 +665,8 @@ pub const zova_graph_list_free = @import("c_api/results.zig").zova_graph_list_fr
 
 pub const zova_extension_info_free = @import("c_api/results.zig").zova_extension_info_free;
 
+pub const zova_bound_store_info_free = @import("c_api/results.zig").zova_bound_store_info_free;
+
 pub const zova_extension_list_free = @import("c_api/results.zig").zova_extension_list_free;
 
 pub const zova_graph_node_free = @import("c_api/results.zig").zova_graph_node_free;
@@ -726,6 +738,12 @@ pub const zova_database_reclaim = @import("c_api/database.zig").zova_database_re
 pub const zova_database_set_journal_mode = @import("c_api/database.zig").zova_database_set_journal_mode;
 pub const zova_database_journal_modes = @import("c_api/database.zig").zova_database_journal_modes;
 pub const zova_database_checkpoint = @import("c_api/database.zig").zova_database_checkpoint;
+pub const zova_database_set_commit_protocol = @import("c_api/database.zig").zova_database_set_commit_protocol;
+pub const zova_database_create_store = @import("c_api/database.zig").zova_database_create_store;
+pub const zova_database_bind_store = @import("c_api/database.zig").zova_database_bind_store;
+pub const zova_database_split_store = @import("c_api/database.zig").zova_database_split_store;
+pub const zova_database_unbind_store = @import("c_api/database.zig").zova_database_unbind_store;
+pub const zova_database_bound_store_info = @import("c_api/database.zig").zova_database_bound_store_info;
 
 pub const zova_database_set_busy_timeout = @import("c_api/database.zig").zova_database_set_busy_timeout;
 

@@ -55,6 +55,31 @@ fn extension_upgrade_entrypoints_reject_null_requests() {
             zova_sys::ZOVA_INVALID_ARGUMENT
         );
         assert_eq!(
+            zova_sys::zova_database_set_commit_protocol(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            zova_sys::zova_database_create_store(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            zova_sys::zova_database_bind_store(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            zova_sys::zova_database_split_store(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            zova_sys::zova_database_unbind_store(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            zova_sys::zova_database_bound_store_info(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        zova_sys::zova_bound_store_info_free(ptr::null_mut());
+        assert_eq!(
             zova_sys::zova_database_extension_upgrade(ptr::null()),
             zova_sys::ZOVA_INVALID_ARGUMENT
         );
@@ -117,13 +142,13 @@ fn f32_values(values: &[f32]) -> zova_sys::zova_vector_values {
 fn abi_version_and_status_names_are_available() {
     unsafe {
         assert_eq!(zova_sys::zova_abi_version_major(), 1);
-        assert_eq!(zova_sys::zova_abi_version_minor(), 5);
+        assert_eq!(zova_sys::zova_abi_version_minor(), 6);
         assert_eq!(zova_sys::zova_abi_version_patch(), 0);
         assert_eq!(
             CStr::from_ptr(zova_sys::zova_abi_version_string())
                 .to_str()
                 .unwrap(),
-            "1.5.0"
+            "1.6.0"
         );
         assert_eq!(
             CStr::from_ptr(zova_sys::zova_status_name(zova_sys::ZOVA_OK))
@@ -177,6 +202,53 @@ fn abi_version_and_status_names_are_available() {
             std::mem::size_of::<zova_sys::zova_database_checkpoint_request>(),
             24
         );
+        assert_eq!(zova_sys::ZOVA_COMMIT_PROTOCOL_NONE, 0);
+        assert_eq!(zova_sys::ZOVA_COMMIT_PROTOCOL_CWAL, 1);
+        assert_eq!(
+            std::mem::size_of::<zova_sys::zova_database_set_commit_protocol_request>(),
+            16
+        );
+        for (size, expected) in [
+            (
+                std::mem::size_of::<zova_sys::zova_database_create_store_request>(),
+                24,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_bind_store_request>(),
+                24,
+            ),
+            (std::mem::size_of::<zova_sys::zova_split_store_result>(), 64),
+            (
+                std::mem::size_of::<zova_sys::zova_database_split_store_request>(),
+                32,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_unbind_store_request>(),
+                16,
+            ),
+            (std::mem::size_of::<zova_sys::zova_bound_store_info>(), 56),
+            (
+                std::mem::size_of::<zova_sys::zova_database_bound_store_info_request>(),
+                24,
+            ),
+        ] {
+            assert_eq!(size, expected);
+        }
+        for (status, name) in [
+            (zova_sys::ZOVA_COMMIT_SET_BROKEN, "ZOVA_COMMIT_SET_BROKEN"),
+            (
+                zova_sys::ZOVA_COMMIT_SET_NEEDS_REPAIR,
+                "ZOVA_COMMIT_SET_NEEDS_REPAIR",
+            ),
+            (zova_sys::ZOVA_MEMBER_OWNED, "ZOVA_MEMBER_OWNED"),
+        ] {
+            assert_eq!(
+                CStr::from_ptr(zova_sys::zova_status_name(status))
+                    .to_str()
+                    .unwrap(),
+                name
+            );
+        }
         assert_eq!(
             CStr::from_ptr(zova_sys::zova_status_name(zova_sys::ZOVA_GRAPH_INVALID))
                 .to_str()

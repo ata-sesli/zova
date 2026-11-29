@@ -49,14 +49,14 @@ Use the safe crate for normal Rust applications:
 
 ```toml
 [dependencies]
-zova = "1.5.0"
+zova = "1.6.0"
 ```
 
 Use the raw FFI crate only when you want to call the C ABI directly:
 
 ```toml
 [dependencies]
-zova-sys = "1.5.0"
+zova-sys = "1.6.0"
 ```
 
 Both crates contain native code. The default build path compiles Zova's static C
@@ -70,10 +70,10 @@ Zova 1.0.0 established the stable native 1.x contract described in
 [API_STABILITY.md](../../API_STABILITY.md).
 The current `.zova` `format_version` is `14`.
 Zova does not migrate older format databases in place. Format-9,
-format-10, format-11, format-12 and format-13 databases can be probed and migrated forward with the crate-level
+format-10, format-11, format-12, format-13 and format-14 databases can be probed and migrated forward with the crate-level
 `probe_format(path)` and `migrate_database(source, destination, options)`
 functions: migration is explicit, copy-forward, publishes a separately
-validated format-14 destination, and never mutates the source.
+validated format-15 destination, and never mutates the source.
 `migrate_database_with_extensions(source, destination, options, &extensions)`
 takes the same `ExtensionOptions` as `Database::open_with_extensions` for
 databases with a non-bundled extension installed.
@@ -112,6 +112,10 @@ and Windows MSVC x86_64. Unsupported automatic targets fail explicitly.
 `ZOVA_LIB_DIR` selects a caller-provided native library. `ZOVA_SOURCE_DIR`
 selects an explicit Zig source tree and requires Zig 0.17.0. `ZOVA_INCLUDE_DIR`
 overrides header metadata. See [zova-sys build requirements](zova-sys/README.md#native-build).
+
+The CWAL tests return early, and pass, on a library built without
+`-Dexperimental-cwal`. When testing a CWAL library through `ZOVA_LIB_DIR`, set
+`ZOVA_REQUIRE_CWAL=1` so that they fail instead.
 
 Maintainers generate all five source packages with
 `python3 scripts/generate-rust-platforms.py`. Each package records target and
@@ -366,6 +370,33 @@ for member in db.checkpoint(CheckpointMode::Truncate)? {
     println!("{:?} {} frames", member.member, member.wal_frames);
 }
 ```
+
+Bound stores keep a main database's objects, vectors or graphs in separate
+`.zova` files. `create_store(StoreRole::Object, path)` creates an empty store;
+`bind_store`, `split_store` (which moves existing rows and returns
+`SplitStoreCounts`), `unbind_store` and `bound_store` (`None` when unbound) run
+on `Database` and `SharedDatabase`. They need a read-write handle outside a
+transaction; a bound path is recorded as given.
+
+```rust
+use zova::StoreRole;
+
+zova::create_store(StoreRole::Object, "objects.zova")?;
+db.bind_store(StoreRole::Object, "objects.zova")?;
+let info = db.bound_store(StoreRole::Object)?.expect("bound");
+```
+
+Experimental: `set_commit_protocol(CommitProtocol::Cwal)` switches the set to
+the cross-file commit protocol (CWAL), so a transaction that writes several
+members commits atomically across them, and `CommitProtocol::None` switches
+back. `SharedDatabase` has the same call. It reopens the handle, and only
+libraries built with `-Dexperimental-cwal` support it; others fail with
+`ZOVA_UNSUPPORTED_ZOVA_VERSION`. Every member must be in WAL mode, and the
+handle must be the only one on the set, outside a transaction, with no open
+child handles or registered SQL functions; register SQL functions after
+switching. A CWAL set allows one read-write handle and any number of read-only
+ones. Do not open its member files with another SQLite library in the same
+process. See `docs/concurrency.md`.
 
 Diagnostic recovery commands such as `zova doctor`, `zova salvage --dry-run`,
 and `zova salvage <source> <destination>` are CLI-first. In v0.25, CLI salvage

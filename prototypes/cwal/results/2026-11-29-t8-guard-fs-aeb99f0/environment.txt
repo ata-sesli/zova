@@ -1,0 +1,5 @@
+7.2.15-300.fc45.x86_64
+Filesystem     Type 1K-blocks   Used Available Use% Mounted on
+/dev/loop0     ext4   3021608 215576   2632364   8% /run/media/root/cwalext4
+/dev/loop1     xfs    3080192 306908   2773284  10% /run/media/root/cwalxfs
+aeb99f01505d9e906fb6541acf19e7c51336dbf7

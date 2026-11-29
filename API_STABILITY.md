@@ -2,7 +2,7 @@
 
 This document defines the stable public contract for Zova 1.x. The
 `1.0.0` release establishes the compatibility commitments below, following
-the release-candidate validation period. The current `1.5.0` release extends
+the release-candidate validation period. The current `1.6.0` release extends
 the implementation without weakening those commitments.
 
 The separate `zova-wasm` browser package was experimental from rc.3 through
@@ -51,14 +51,30 @@ idiomatic safe representation.
 | Objects and exact vectors | Yes | Yes | Yes | Yes | Yes | Yes |
 | Public graph CRUD and traversal | Yes | Yes | Yes | Yes | Yes | Yes |
 | Opaque-key topology, payloads, scans, fresh build | Yes | Yes | Yes | Yes | Yes | Yes |
-| Store create/bind/split management | Zig/CLI | Selected operations | No | No | No | No |
+| Store create/bind/split/unbind management | Yes | Yes | Yes | Yes | Yes | Yes |
 | Application-authored callbacks/extensions | Selected surfaces | Selected surfaces | SQL functions, linked plugins | SQL functions, linked plugins | SQL functions, linked plugins | SQL functions, linked plugins |
+| Cross-file commit protocol (CWAL), experimental | Yes | Yes | Yes | Yes | Yes | Yes |
 
 The low-level opaque-key and fresh-build APIs are supported C ABI contracts,
 not private implementation hooks. The safe Rust crate, the Python package,
 the Go package, and the native JavaScript/TypeScript package expose every C
 ABI function. In JavaScript the low-level surfaces are on the synchronous
 `Database`; `AsyncDatabase` remains a queued subset.
+
+Bound-store management (`zova_database_create_store`,
+`zova_database_bind_store`, `zova_database_split_store`,
+`zova_database_unbind_store` and `zova_database_bound_store_info`) is part of
+the stable contract for the object, vector and graph roles, and every native
+binding wraps it. The browser package does not offer it: a named browser
+database is one file.
+
+The cross-file commit protocol (CWAL, `zova_database_set_commit_protocol` and
+the statuses `ZOVA_COMMIT_SET_BROKEN`, `ZOVA_COMMIT_SET_NEEDS_REPAIR` and
+`ZOVA_MEMBER_OWNED`) is experimental and outside the stable 1.x contract. Only
+libraries built with `-Dexperimental-cwal` support it; other builds return
+`ZOVA_UNSUPPORTED_ZOVA_VERSION`. The call's name and the status numbers are
+reserved, but its behavior may change, and the browser package does not offer
+it.
 
 ## Errors and statuses
 
@@ -149,8 +165,8 @@ authoritative for these stricter rules.
 
 The bundled-extension lifecycle, manifest validation, ABI minimum enforcement,
 and extension records are supported. Extension minimum ABI values use numeric
-`major.minor.patch`; the release reports numeric ABI components `1.5.0` and
-the full release identity `1.5.0` separately.
+`major.minor.patch`; the release reports numeric ABI components `1.6.0` and
+the full release identity `1.6.0` separately.
 
 In published 1.0.0/1.1.0, the experimental bundle-producer CLI and
 application-authored callback surfaces are outside the stable authoring contract.

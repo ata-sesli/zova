@@ -112,6 +112,13 @@ pub const DatabaseFormatInfo = @import("database/types.zig").DatabaseFormatInfo;
 /// rejected exactly as `Database.open` rejects them.
 pub const probeDatabaseFormat = @import("database/migration.zig").probeDatabaseFormat;
 
+/// Experimental: the commit protocol a set opens with, from main's raw
+/// header, without SQLite. Sees only checkpointed content, so an enable
+/// that stopped before its checkpoint still probes as `.none`.
+pub fn probeCommitProtocol(path: [:0]const u8) Error!Database.CommitProtocol {
+    return if (try commit_protocol.rawFlagSet(path)) .cwal else .none;
+}
+
 /// Read and classify `_zova_meta.format_version` using the same strict parsing
 /// as `probeDatabaseFormat`, so open and probe cannot disagree.
 const readFormatClassification = @import("database/format.zig").readFormatClassification;
@@ -542,9 +549,11 @@ pub fn restoreBackup(source_path: [:0]const u8, dest_path: [:0]const u8, options
 pub fn openForLogicalInspection(path: [:0]const u8) Error!Database {
     if (!isZovaPath(path)) return error.NotZovaPath;
     try ensureSourcePathExists(path);
+    try commit_protocol.refuseRawFlag(path);
 
     var raw = try sqlite.Database.openWithFlags(path, .read_only);
     errdefer raw.deinit();
+    try commit_protocol.refuseSqliteFlag(&raw);
     try enableForeignKeys(&raw);
     try vector_sql.register(&raw);
     try graph_sql.register(&raw);
@@ -675,6 +684,9 @@ pub fn migrateDatabaseInternal(
     if (!isZovaPath(source_path)) return error.NotZovaPath;
     if (!isZovaPath(destination_path)) return error.NotZovaPath;
     try ensureSourcePathExists(source_path);
+    // A CWAL set has the current format, so like a plain current file it
+    // needs no migration. A build without CWAL cannot open it.
+    if (try commit_protocol.rawFlagSet(source_path)) return if (cwal_set.available) error.NoMigrationPath else error.UnsupportedZovaVersion;
 
     // Fast classification before touching destinations so unsupported sources
     // are rejected without creating anything.
@@ -937,6 +949,23 @@ pub const Database = struct {
     raw_chunk_table: bool = false,
     graph_walk_scratch: graph_walk_scratch.GraphWalkScratch = graph_walk_scratch.GraphWalkScratch.init(),
     extension_registry: ExtensionRegistry = ExtensionRegistry.empty(),
+    /// The CWAL set handle that owns `sqlite_db`, on a handle opened through
+    /// the experimental cross-file commit protocol (database/cwal_set.zig).
+    cwal_conn: ?*cwal_set.Conn = null,
+    /// How this handle was opened, so `setCommitProtocol` can open the set
+    /// again. Null on handles that cannot change the protocol.
+    reopen: ?Reopen = null,
+
+    const Reopen = struct { options: OpenOptions, extension_mode: ExtensionOpenMode };
+
+    /// The commit protocol of a Zova set (main and its bound stores).
+    pub const CommitProtocol = enum {
+        /// Each member commits on its own; a transaction that writes several
+        /// members is not atomic across them after a crash.
+        none,
+        /// Experimental cross-file commit protocol (`-Dexperimental-cwal`).
+        cwal,
+    };
 
     /// Create a new initialized `.zova` database.
     ///
@@ -999,7 +1028,12 @@ pub const Database = struct {
         try extension_impl.registerSqlForInstalled(&raw, registry);
         const notifications = try initNotifications(&raw);
         errdefer deinitNotifications(notifications);
-        return .{ .sqlite_db = raw, .notifications = notifications, .extension_registry = registry };
+        return .{
+            .sqlite_db = raw,
+            .notifications = notifications,
+            .extension_registry = registry,
+            .reopen = if (memory) null else .{ .options = .{}, .extension_mode = .enforce },
+        };
     }
 
     /// Create a new initialized volatile in-memory database.
@@ -1108,13 +1142,63 @@ pub const Database = struct {
         try registry.validate();
         if (!isZovaPath(path)) return error.NotZovaPath;
         try ensurePathExists(path);
+        if (try commit_protocol.rawFlagSet(path)) {
+            if (!cwal_set.available) return error.UnsupportedZovaVersion;
+            if (!load_bound_stores) return error.UnsupportedZovaVersion;
+            return openCwal(path, options, registry, extension_mode);
+        }
+        return openPlain(path, options, load_bound_stores, registry, extension_mode, .detect);
+    }
 
+    /// Experimental: open a CWAL set whose open was refused with
+    /// `CommitSetNeedsRepair`, for salvage only. Every member is opened
+    /// read-only through plain SQLite, outside the protocol: no recovery,
+    /// no checkpoint, extension hooks not run (as
+    /// `openForExtensionInspection`). Each member is read as its file and
+    /// WAL hold it, so the members may disagree about the last cross-file
+    /// commit; read each member's `_zova_cwal_marker` to see which. Do not
+    /// open the set through CWAL in this process while the handle is open.
+    pub fn openRefusedCwalSetForSalvageWithExtensions(path: [:0]const u8, registry: ExtensionRegistry) Error!Database {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        try registry.validate();
+        if (!isZovaPath(path)) return error.NotZovaPath;
+        try ensurePathExists(path);
+        return openPlain(path, .{ .read_only = true }, true, registry, .inspect, .salvage);
+    }
+
+    const PlainOpenMode = enum {
+        /// Refuse a CWAL set, or finish a stopped enable on a writer.
+        detect,
+        /// Read a refused CWAL set's members outside the protocol.
+        salvage,
+    };
+
+    fn openPlain(path: [:0]const u8, options: OpenOptions, load_bound_stores: bool, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, mode: PlainOpenMode) Error!Database {
         const flags: sqlite.OpenFlags = if (options.read_only) .read_only else .read_write;
         var raw = try sqlite.Database.openWithFlags(path, flags);
-        errdefer raw.deinit();
+        var raw_open = true;
+        errdefer if (raw_open) raw.deinit();
+        if (mode == .salvage) {
+            // A read-only connection never checkpoints; this makes sure.
+            _ = sqlite.c.sqlite3_db_config(raw.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        }
+        if (options.busy_timeout_ms != 0) try raw.setBusyTimeout(options.busy_timeout_ms);
+        if (mode == .detect and cwal_set.available and load_bound_stores and try commit_protocol.sqliteFlagSet(&raw)) {
+            // An enable committed the flag but stopped before checkpointing
+            // it. A writer finishes it, then opens the set as CWAL; a reader
+            // must not write, so the set needs a read-write open first.
+            if (options.read_only) {
+                _ = sqlite.c.sqlite3_db_config(raw.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+                return error.CommitSetNeedsRepair;
+            }
+            try cwal_set.finishEnable(&raw);
+            raw_open = false;
+            raw.deinit();
+            return openCwal(path, options, registry, extension_mode);
+        }
+        if (mode == .detect) try commit_protocol.refuseSqliteFlag(&raw);
 
         try enableForeignKeys(&raw);
-        if (options.busy_timeout_ms != 0) try raw.setBusyTimeout(options.busy_timeout_ms);
         try validateZovaSchema(&raw);
         try @import("vector_maintenance.zig").register(&raw);
         const bound_object_store = if (load_bound_stores)
@@ -1132,6 +1216,12 @@ pub const Database = struct {
         else
             null;
         errdefer if (bound_graph_store != null) raw.detachDatabase(bound_graph_store_schema_name) catch {};
+        if (load_bound_stores and !options.read_only and try commit_protocol.mainDeclaresProtocol(&raw)) {
+            // What a stopped enable, or a disable past its commit point, left.
+            var schemas: [4][:0]const u8 = undefined;
+            const members = memberSchemas(&schemas, bound_object_store != null, bound_vector_store != null, bound_graph_store != null);
+            try commit_protocol.removeLeftovers(&raw, members);
+        }
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
         switch (extension_mode) {
@@ -1150,7 +1240,134 @@ pub const Database = struct {
             .bound_vector_store = bound_vector_store,
             .bound_graph_store = bound_graph_store,
             .extension_registry = registry,
+            .reopen = if (load_bound_stores and mode == .detect) .{ .options = options, .extension_mode = extension_mode } else null,
         };
+    }
+
+    /// Open a set whose main file holds the CWAL flag (database/cwal_set.zig).
+    fn openCwal(path: [:0]const u8, options: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode) Error!Database {
+        const conn = try cwal_set.open(path, options);
+        var raw = cwal_set.connection(conn);
+        var conn_open = true;
+        errdefer if (conn_open) cwal_set.close(conn, &raw);
+        if (cwal_set.isWriter(conn) and !try commit_protocol.sqliteFlagSet(&raw)) {
+            // A disable cleared the flag but stopped before checkpointing
+            // it. Finish it while no other handle has the set open, then
+            // open the set as a plain one.
+            if (cwal_set.disable(conn, &raw)) |_| {
+                conn_open = false;
+                cwal_set.close(conn, &raw);
+                return openInternal(path, options, true, registry, extension_mode);
+            } else |err| if (err != error.Busy) return err;
+        }
+
+        try enableForeignKeys(&raw);
+        try validateZovaSchema(&raw);
+        try @import("vector_maintenance.zig").register(&raw);
+        const bound_object_store: ?BoundObjectStore = if (try validateCwalBoundStore(&raw, .object)) .{} else null;
+        const bound_vector_store: ?BoundVectorStore = if (try validateCwalBoundStore(&raw, .vector)) .{} else null;
+        const bound_graph_store: ?BoundGraphStore = if (try validateCwalBoundStore(&raw, .graph)) .{} else null;
+        if (options.read_only) try raw.setQueryOnly(true);
+        try vector_sql.register(&raw);
+        try graph_sql.register(&raw);
+        switch (extension_mode) {
+            .enforce => {
+                try extension_impl.registerSqlForInstalled(&raw, registry);
+                try extension_impl.checkAll(&raw, registry);
+            },
+            .inspect => try extension_impl.validateInstalledRegistry(std.heap.c_allocator, &raw),
+        }
+        const notifications = try initNotifications(&raw);
+        errdefer deinitNotifications(notifications);
+        return .{
+            .sqlite_db = raw,
+            .notifications = notifications,
+            .bound_object_store = bound_object_store,
+            .bound_vector_store = bound_vector_store,
+            .bound_graph_store = bound_graph_store,
+            .extension_registry = registry,
+            .cwal_conn = conn,
+            .reopen = .{ .options = options, .extension_mode = extension_mode },
+        };
+    }
+
+    /// Schema names of a set's members, main first, in member order.
+    fn memberSchemas(buffer: *[4][:0]const u8, object: bool, vector: bool, graph: bool) []const [:0]const u8 {
+        var len: usize = 0;
+        buffer[len] = "main";
+        len += 1;
+        const bound = [_]struct { bool, [:0]const u8 }{
+            .{ object, bound_object_store_schema_name },
+            .{ vector, bound_vector_store_schema_name },
+            .{ graph, bound_graph_store_schema_name },
+        };
+        for (bound) |member| {
+            if (!member[0]) continue;
+            buffer[len] = member[1];
+            len += 1;
+        }
+        return buffer[0..len];
+    }
+
+    /// The commit protocol of the set this handle has open.
+    pub fn commitProtocol(self: *const Database) CommitProtocol {
+        return if (self.cwal_conn != null) .cwal else .none;
+    }
+
+    /// State of a CWAL set as one handle sees it (`cwalState`).
+    pub const CwalState = cwal_set.State;
+
+    /// Experimental (`-Dexperimental-cwal`): the CWAL state of the set this
+    /// handle has open, with every member's marker read at one commit. Null
+    /// on a handle whose set is not in CWAL mode.
+    pub fn cwalState(self: *Database) Error!?CwalState {
+        const conn = self.cwal_conn orelse return null;
+        const read_scope = try self.beginRead();
+        defer self.endRead(read_scope);
+        return try cwal_set.setState(conn);
+    }
+
+    /// Experimental, in `-Dexperimental-cwal` builds only (otherwise
+    /// `UnsupportedZovaVersion`): switch the set this handle has open, main
+    /// and its bound stores, to `protocol`, then open it again through this
+    /// handle. Needs a read-write handle from `create` or `open`, outside a
+    /// transaction (`ObjectTransactionActive`), with none of the caller's
+    /// statements left open (`Misuse`), and no other handle on the set
+    /// (`Busy`). Every member must be in WAL mode (`Misuse`).
+    /// Settings of the old handle other than object compression are not
+    /// kept (notes/cwal-integration-260.md §7).
+    pub fn setCommitProtocol(self: *Database, protocol: CommitProtocol) Error!void {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        if (protocol == self.commitProtocol()) return;
+        const reopen = self.reopen orelse return error.Misuse;
+        if (reopen.options.read_only) return error.ReadOnly;
+        if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return error.ObjectTransactionActive;
+        self.kv_statements.deinit();
+        self.kv_statements = .{};
+        self.idle_statements.deinit();
+        self.idle_statements = .{};
+        if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) != null) return error.Misuse;
+        const main_path = sqlite.c.sqlite3_db_filename(self.sqlite_db.handle, "main") orelse return error.Misuse;
+        const path = try std.heap.c_allocator.dupeSentinel(u8, std.mem.span(main_path), 0);
+        defer std.heap.c_allocator.free(path);
+
+        switch (protocol) {
+            .cwal => {
+                var schemas: [4][:0]const u8 = undefined;
+                const members = memberSchemas(&schemas, self.bound_object_store != null, self.bound_vector_store != null, self.bound_graph_store != null);
+                try cwal_set.enable(&self.sqlite_db, members);
+            },
+            .none => try cwal_set.disable(self.cwal_conn.?, &self.sqlite_db),
+        }
+        var next = openInternal(path, reopen.options, true, self.extension_registry, reopen.extension_mode) catch |err| {
+            // The set changed protocol, so this handle must not write it.
+            self.sqlite_db.setQueryOnly(true) catch {};
+            return err;
+        };
+        next.object_compression = self.object_compression;
+        _ = sqlite.c.sqlite3_db_config(self.sqlite_db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        self.deinit();
+        self.* = next;
     }
 
     /// Close the underlying SQLite connection.
@@ -1160,7 +1377,7 @@ pub const Database = struct {
         self.kv_statements.deinit();
         self.idle_statements.deinit();
         self.graph_walk_scratch.deinit();
-        self.sqlite_db.deinit();
+        if (self.cwal_conn) |conn| cwal_set.close(conn, &self.sqlite_db) else self.sqlite_db.deinit();
         deinitNotifications(self.notifications);
     }
 
@@ -1309,7 +1526,12 @@ pub const Database = struct {
     /// Zova never runs `VACUUM` automatically after object or vector deletes.
     /// This method is a thin SQLite wrapper for applications that deliberately
     /// want SQLite to rebuild the database file and potentially shrink it.
+    /// On a CWAL set it rebuilds main only, as one single-file commit, and
+    /// fails with `ReadOnly` on a reader.
     pub fn vacuum(self: *Database) Error!void {
+        const conn = self.cwal_conn orelse return self.exec("vacuum");
+        try cwal_set.beginVacuum(conn, false);
+        defer cwal_set.endVacuum(conn);
         try self.exec("vacuum");
     }
 
@@ -1718,12 +1940,22 @@ pub const Database = struct {
         errdefer deleteDestinationFile(destination_path);
 
         {
+            // A CWAL set: one read of every member at one commit, held from
+            // the main copy through the store copies.
+            const read_scope = if (self.cwal_conn != null) try self.beginRead() else false;
+            defer self.endRead(read_scope);
+            {
+                var dest = try sqlite.Database.open(destination_path);
+                defer dest.deinit();
+                try backupMainDatabaseReporting(&self.sqlite_db, &dest, options.progress, .main);
+            }
+            try self.inlineBoundStoresIntoDestination(destination_path, options.progress);
+        }
+        if (self.cwal_conn != null) {
             var dest = try sqlite.Database.open(destination_path);
             defer dest.deinit();
-            try backupMainDatabaseReporting(&self.sqlite_db, &dest, options.progress, .main);
+            try clearCommitProtocol(&dest);
         }
-
-        try self.inlineBoundStoresIntoDestination(destination_path, options.progress);
         if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
     }
 
@@ -1736,9 +1968,15 @@ pub const Database = struct {
     fn restoreIntoMemory(self: *Database, registry: ExtensionRegistry) Error!Database {
         var raw = try sqlite.Database.open(":memory:");
         errdefer raw.deinit();
-        try backupMainDatabase(&self.sqlite_db, &raw);
-        try @import("vector_maintenance.zig").register(&raw);
-        try self.inlineBoundStoresIntoDatabase(&raw, null);
+        {
+            // See `backupTo`.
+            const read_scope = if (self.cwal_conn != null) try self.beginRead() else false;
+            defer self.endRead(read_scope);
+            try backupMainDatabase(&self.sqlite_db, &raw);
+            try @import("vector_maintenance.zig").register(&raw);
+            try self.inlineBoundStoresIntoDatabase(&raw, null);
+        }
+        if (self.cwal_conn != null) try clearCommitProtocol(&raw);
         try enableForeignKeys(&raw);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
@@ -1753,7 +1991,10 @@ pub const Database = struct {
     ///
     /// This is the explicit space-reclaiming copy path. The source database is
     /// not replaced, and the destination must not already exist. The copy uses
-    /// `auto_vacuum = incremental`, so `reclaimSpace` works on it.
+    /// `auto_vacuum = incremental`, so `reclaimSpace` works on it. On a CWAL
+    /// set the copy is a plain standalone file; it needs the writer, the one
+    /// handle no other commit can interleave with, and fails with `ReadOnly`
+    /// on a reader.
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
         try ensureDestinationZovaPathAvailable(destination_path);
         errdefer deleteDestinationFile(destination_path);
@@ -1771,10 +2012,19 @@ pub const Database = struct {
         defer vacuum_stmt.deinit();
 
         try vacuum_stmt.bindText(1, destination_path);
-        try vacuum_stmt.expectDone();
+        {
+            if (self.cwal_conn) |conn| try cwal_set.beginVacuum(conn, true);
+            defer if (self.cwal_conn) |conn| cwal_set.endVacuum(conn);
+            try vacuum_stmt.expectDone();
+        }
         try ProgressCallback.emit(options.progress, .{ .phase = .copy, .member = .main, .done = pages, .total = pages });
 
         try self.inlineBoundStoresIntoDestination(destination_path, options.progress);
+        if (self.cwal_conn != null) {
+            var dest = try sqlite.Database.open(destination_path);
+            defer dest.deinit();
+            try clearCommitProtocol(&dest);
+        }
         if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
     }
 
@@ -1822,7 +2072,9 @@ pub const Database = struct {
     /// mode needs the only open handle on each file and fails with `Busy`
     /// otherwise. Fails with `ObjectTransactionActive` inside a transaction,
     /// `ReadOnly` on a read-only handle, and `InvalidArgument` for `wal` on an
-    /// in-memory database. Returns the modes now in effect.
+    /// in-memory database. A CWAL set stays in WAL mode: `wal` changes
+    /// nothing, and another mode fails with `Misuse` (switch the commit
+    /// protocol back first). Returns the modes now in effect.
     pub fn setJournalMode(self: *Database, mode: JournalMode) Error!JournalModeReport {
         if (!mode.selectable()) return error.InvalidArgument;
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return error.ObjectTransactionActive;
@@ -1830,6 +2082,11 @@ pub const Database = struct {
         const members = self.journalMembers(&buffer);
         for (members) |member| {
             if (sqlite.c.sqlite3_db_readonly(self.sqlite_db.handle, member.schema.ptr) == 1) return error.ReadOnly;
+        }
+        if (self.cwal_conn) |conn| {
+            if (!cwal_set.isWriter(conn)) return error.ReadOnly;
+            if (mode != .wal) return error.Misuse;
+            return self.journalModes();
         }
         try journal.writeAll(&self.sqlite_db, members, mode);
         return self.journalModes();
@@ -2754,6 +3011,13 @@ pub const Database = struct {
         }
     }
 
+    /// A copy of a CWAL set holds every store inline, so it is a plain
+    /// standalone file: clear the flag and the markers it copied from main.
+    fn clearCommitProtocol(copy: *sqlite.Database) Error!void {
+        try copy.exec("pragma main.application_id = 0");
+        try commit_protocol.removeLeftovers(copy, &.{"main"});
+    }
+
     fn inlineBoundStoresIntoDestination(self: *Database, destination_path: [:0]const u8, progress: ?ProgressCallback) Error!void {
         if (self.bound_object_store == null and self.bound_vector_store == null and self.bound_graph_store == null) return;
 
@@ -2805,6 +3069,8 @@ pub const Database = struct {
 
     /// Bind, or safely replace, the external store of `kind`.
     fn bindStore(self: *Database, comptime kind: StoreKind, path: [:0]const u8) Error!void {
+        // A CWAL set changes members only while disabled (§7).
+        if (self.cwal_conn != null) return error.Misuse;
         const schema_name = comptime kind.schemaName();
         const bound = &@field(self, boundStoreField(kind));
 
@@ -2852,6 +3118,8 @@ pub const Database = struct {
 
     /// Move the single-file storage of `kind` into a new bound store.
     fn splitStore(self: *Database, comptime kind: StoreKind, store_path: [:0]const u8) Error!StoreStorage(kind).SplitResult {
+        // A CWAL set changes members only while disabled (§7).
+        if (self.cwal_conn != null) return error.Misuse;
         const storage = StoreStorage(kind);
         const schema_name = comptime kind.schemaName();
         const bound = &@field(self, boundStoreField(kind));
@@ -2910,6 +3178,8 @@ pub const Database = struct {
 
     /// Remove the binding of `kind`. Never deletes or mutates the store file.
     fn unbindStore(self: *Database, comptime kind: StoreKind) Error!void {
+        // A CWAL set changes members only while disabled (§7).
+        if (self.cwal_conn != null) return error.Misuse;
         try self.rejectBoundStoreManagementInsideMainTransaction();
         if (!try hasBoundStoreRow(&self.sqlite_db, kind)) return error.BoundStoreNotFound;
 
@@ -3359,6 +3629,9 @@ fn verifyStoredKv(db: *Database, progress: *VerifyProgress) Error!void {
 const mapSqliteResultCode = @import("database/metadata.zig").mapSqliteResultCode;
 
 const validateZovaSchema = @import("database/validation.zig").validateZovaSchema;
+const commit_protocol = @import("database/commit_protocol.zig");
+const cwal_set = @import("database/cwal_set.zig");
+const validateCwalBoundStore = @import("database/bound_stores.zig").validateCwalBoundStore;
 
 const validateExtensionLifecycleCore = @import("database/validation.zig").validateExtensionLifecycleCore;
 
@@ -3402,5 +3675,7 @@ comptime {
         _ = @import("database_concurrency_tests.zig");
         _ = @import("database_journal_tests.zig");
         _ = @import("database_read_consistency_tests.zig");
+        _ = @import("database_commit_protocol_tests.zig");
+        _ = @import("database_cwal_set_tests.zig");
     }
 }

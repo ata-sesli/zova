@@ -1,0 +1,320 @@
+diff --git a/prototypes/cwal/src/workload.zig b/prototypes/cwal/src/workload.zig
+index 4682591..053db3f 100644
+--- a/prototypes/cwal/src/workload.zig
++++ b/prototypes/cwal/src/workload.zig
+@@ -1298,6 +1298,11 @@ pub fn run(dir: []const u8, cfg: Config) void {
+         const r = e.resets;
+         const pr = e.pressure;
+         out("pressure mode={s} pressure_pct={d} admitted={d} selective={d} switches={d}\n", .{ @tagName(cfg.mode), e.pressure_pct, pr.admitted, pr.selective, pr.switches });
++        const g = e.guards;
++        out("guard mode={s} guard={s} guard_max_pct={d} acquires={d} members={d} failures={d} capped={d} windows={d} releases={d} opens={d} open_us={d:.0} acquire_mean_us={d:.1} acquire_max_us={d:.0} release_mean_us={d:.1}\n", .{
++            @tagName(cfg.mode),                                                                                        @tagName(e.guard), e.guard_max_pct,                                                                                               g.acquires, g.members, g.failures, g.capped, g.windows, g.releases, g.opens, us(g.open_ns),
++            if (g.acquires != 0) @as(f64, @floatFromInt(g.ns_sum)) / 1e3 / @as(f64, @floatFromInt(g.acquires)) else 0, us(g.ns_max),      if (g.releases != 0) @as(f64, @floatFromInt(g.release_ns)) / 1e3 / @as(f64, @floatFromInt(g.releases)) else 0,
++        });
+         out("experiment mode={s} admission={s} reset={s} reset_main={} reset_attempts={d} reset_done={d} reset_busy_marks={d} reset_busy_copy={d} reset_failed={d} reset_mean_us={d:.0} reset_max_us={d:.0} wal_extend_writes={d} wal_extend_mb={d:.1} wal_truncates={d} wal_truncate_ms={d:.1}\n", .{
+             @tagName(cfg.mode),                                    @tagName(e.admission), @tagName(e.reset),   e.reset_main,           r.attempts,      r.done,                                           r.busy_marks, r.busy_copy, r.failed,
+             if (r.attempts != 0) us(r.ns_sum / r.attempts) else 0, us(r.ns_max),          e.wal_extend_writes, mb(e.wal_extend_bytes), e.wal_truncates, @as(f64, @floatFromInt(e.wal_truncate_ns)) / 1e6,
+diff --git a/prototypes/cwal/torture.py b/prototypes/cwal/torture.py
+index 65464a2..2faeb17 100644
+--- a/prototypes/cwal/torture.py
++++ b/prototypes/cwal/torture.py
+@@ -386,6 +386,7 @@ NFILES = (2, 3, 4, 8, 16, 32)
+ # wal-index publication (barriers), and the protocol's own steps.
+ NTAGS = "write-wal,sync,shm-barrier,commit-hook,gate-acquire,phase-two"
+ NROUNDS = 20
++GUARD_TAGS = "guard-begin,guard-acquired,guard-release,guard-released"
+ # CWAL_DEBUG=1 makes every process log protocol decisions in the set.
+ DEBUG_ENV = {"CWAL_DEBUG": os.environ.get("CWAL_DEBUG", "0")}
+ 
+@@ -2042,6 +2043,21 @@ def main():
+                     print(f"{n} files {'torn' if torn else 'clean'} {kind} ({name}) read-only: writer_exit={r['writer_rc']} acked={r['acked']} failed_commits={r['failed']} reader_exit={r['reader_rc']} reads={r['stats']['reads']} mixed={r['stats']['mixed']} recovery={r.get('recovery', '-')} check={'ok' if not r['err'] else r['err']} {r['writer_msg']}", flush=True)
+                     failed |= bool(r["err"])
+ 
++    if want("guardcrash"):
++        # T8 option 3 (CWAL_GUARD=on): crash at every guard acquisition and
++        # release event, uncapped. Needs CWAL_TORTURE_AUTOCKPT and a reset
++        # that cannot succeed first (CWAL_RESET=off), or no guard is taken.
++        print(f"== N files: crash and power loss at every guard event ({GUARD_TAGS})", flush=True)
++        for n in [x for x in a.files if x in (2, 3, 8)]:
++            for seeds, label in (((None,), "crash"), (pl, "powerloss")):
++                PL_TOTALS.clear()
++                total, runs, crashed, fails, recoveries, snaps = n_crash_matrix(a.work, n, "cwal", a.jobs, seeds, tags=GUARD_TAGS)
++                drop_snaps(snaps)
++                print(f"{n} files cwal guard {label}: events={total} runs={runs} crashed={crashed} failures={len(fails)} recoveries={dict(recoveries)}{' model=' + str(dict(PL_TOTALS)) if seeds != (None,) else ''}", flush=True)
++                for r, cnt in Counter(reason(e) for _, _, e in fails).most_common(3):
++                    print(f"    {cnt:5d}  {r}")
++                failed |= bool(fails) or not total
++
+     if want("allevents"):
+         print("== N files: crash at every event of any kind (open, checkpoint, WAL create/delete, close), sampled", flush=True)
+         for n in [x for x in a.files if x in (3, 8, 32)]:
+diff --git a/src/cwal/cwal.zig b/src/cwal/cwal.zig
+index 384ad81..e47a8c4 100644
+--- a/src/cwal/cwal.zig
++++ b/src/cwal/cwal.zig
+@@ -670,6 +670,41 @@ pub const experiment = struct {
+     pub var admission_waits: u64 = 0;
+     pub var snapshot_waits: u64 = 0;
+ 
++    /// `CWAL_GUARD=on`: before a write, after any reset, the writer opens
++    /// snapshots at the current state of each member other than main whose
++    /// restart is still pending, on its own reader connection to the set
++    /// (`Conn.acquireGuard`). Their read marks refuse the member's restart,
++    /// so the publication window admits readers to snapshots. Released
++    /// after the commit's phase two, on rollback, before the next write and
++    /// on close. A member whose WAL holds `CWAL_GUARD_MAX_PCT` percent of
++    /// the autocheckpoint size or more is not guarded: selective admission
++    /// applies to it.
++    pub const GuardMode = enum { off, on };
++    pub var guard: GuardMode = .off;
++    pub var guard_max_pct: u64 = 200;
++    pub const Guards = struct {
++        /// Writes that guarded at least one member.
++        acquires: u64 = 0,
++        /// Member snapshots opened, and those that failed (the member then
++        /// gets selective admission).
++        members: u64 = 0,
++        failures: u64 = 0,
++        /// Pending restarts not guarded because of the WAL size cap.
++        capped: u64 = 0,
++        /// Windows in which a guarded member's pending restart admitted
++        /// readers.
++        windows: u64 = 0,
++        releases: u64 = 0,
++        /// Guard connection opens and their time.
++        opens: u64 = 0,
++        open_ns: u64 = 0,
++        /// Acquisition time (begin plus snapshot opens), and release time.
++        ns_sum: u64 = 0,
++        ns_max: u64 = 0,
++        release_ns: u64 = 0,
++    };
++    pub var guards: Guards = .{};
++
+     /// Whether a pending restart of member `m` should make readers wait.
+     fn restartSelective(conn: *const Conn, m: usize) bool {
+         if (pressure_pct == 0) return true;
+@@ -705,6 +740,8 @@ pub const experiment = struct {
+         if (sys.getenv("CWAL_RESET")) |v| reset = std.meta.stringToEnum(Reset, std.mem.span(v)) orelse reset;
+         reset_main = (envU64("CWAL_RESET_MAIN") orelse 0) != 0;
+         pressure_pct = envU64("CWAL_PRESSURE_PCT") orelse 0;
++        if (sys.getenv("CWAL_GUARD")) |v| guard = std.meta.stringToEnum(GuardMode, std.mem.span(v)) orelse guard;
++        guard_max_pct = envU64("CWAL_GUARD_MAX_PCT") orelse guard_max_pct;
+     }
+ 
+     /// Called by ioWrite for a WAL file, before the write.
+@@ -1669,6 +1706,12 @@ pub const Conn = struct {
+     txn: u64 = 0,
+     /// The publication window is open: the seqlock is odd.
+     window_open: bool = false,
++    /// Test hooks (`experiment.guard`): the writer's reader connection
++    /// holding snapshots that refuse pending restarts, whether its read
++    /// transaction is open, and which members it guards.
++    guard: ?*Conn = null,
++    guard_open: bool = false,
++    guarded: [max_members]bool = @splat(false),
+     in_commit: bool = false,
+     /// `Options.autocheckpoint`.
+     autocheckpoint: u32 = 0,
+@@ -1971,6 +2014,10 @@ pub const Conn = struct {
+     }
+ 
+     pub fn close(conn: *Conn) void {
++        // The writer's guard connection first, while the writer still has
++        // the set open (so the guard is never the last connection).
++        if (conn.guard) |g| g.close();
++        conn.guard = null;
+         // Unmap the wal-indexes and leave `-alive` under the gate (see
+         // openCoordination).
+         if (conn.gate_fd >= 0 and !conn.gate_held and !fault.mutated("no-open-gate")) conn.gate_held = lock(conn.gate_fd, sys.LOCK_EX);
+@@ -2541,14 +2588,20 @@ pub const Conn = struct {
+         // a reader opening snapshots in this window would hold one. Readers
+         // wait for such a window to end instead (`beginSnapshotRead`).
+         var restart_due = false;
++        var guarded = false;
+         for (0..conn.nmembers) |m| {
+             if (m != sync_member and conn.write_locked[m] and restartPending(conn.member_db[m])) {
++                if (hooks and conn.guarded[m]) {
++                    guarded = true;
++                    continue;
++                }
+                 if (hooks and !experiment.restartSelective(conn, m)) continue;
+                 restart_due = true;
+             }
+         }
+         @atomicStore(u32, &page.restart_due, @intFromBool(restart_due), .seq_cst);
+         if (restart_due) conn.stats.restart_windows += 1;
++        if (hooks and guarded) experiment.guards.windows += 1;
+         fault.event("gate-acquire");
+         _ = @atomicRmw(u64, &page.seq, .Add, 1, .seq_cst);
+         conn.window_open = true;
+@@ -2567,10 +2620,12 @@ pub const Conn = struct {
+         if (conn.window_open) conn.closeWindow();
+         conn.in_commit = false;
+         conn.stats.commits += 1;
++        if (hooks) conn.releaseGuard();
+     }
+ 
+     fn rollbackHook(arg: ?*anyopaque) callconv(.c) void {
+         const conn: *Conn = @ptrCast(@alignCast(arg.?));
++        defer if (hooks) conn.releaseGuard();
+         if (!conn.in_commit) return;
+         // A commit frame already published on one member cannot be taken
+         // back while other handles may read it: mark the set broken before
+@@ -2685,6 +2740,8 @@ pub const Conn = struct {
+     pub fn autoCheckpoint(conn: *Conn) void {
+         if (conn.autocheckpoint == 0 or conn.mode != .cwal or conn.role != .writer) return;
+         if (c.sqlite3_get_autocommit(conn.db) == 0) return;
++        if (hooks) conn.releaseGuard();
++        defer if (hooks and experiment.guard == .on) conn.acquireGuard();
+         for (0..conn.nmembers) |m| {
+             const f = conn.member_db[m];
+             const reset = hooks and experiment.reset != .off and (m != 0 or experiment.reset_main);
+@@ -2703,6 +2760,86 @@ pub const Conn = struct {
+         }
+     }
+ 
++    /// Test hooks only (`experiment.guard`): open, on the guard connection,
++    /// a snapshot at the current state of each member other than main
++    /// whose WAL is fully copied (its restart pending) and below the size
++    /// cap. Opening a snapshot of a non-empty WAL takes read mark 1..4,
++    /// never mark 0, so the writer's restart (which needs marks 1..4
++    /// exclusively) is refused and it appends instead. Runs on the writer
++    /// outside any transaction and window, after its own checkpoints; the
++    /// snapshot opens take SQLite's real checkpoint lock shared, which no
++    /// other handle's checkpoint can hold meanwhile (`checkpointAllowed`).
++    fn acquireGuard(conn: *Conn) void {
++        if (!hooks) return;
++        const g = &experiment.guards;
++        var want: [max_members]bool = @splat(false);
++        var any = false;
++        for (1..conn.nmembers) |m| {
++            const f = conn.member_db[m];
++            if (!restartPending(f)) continue;
++            if (@as(u64, walFrames(f)) * 100 >= experiment.guard_max_pct * conn.autocheckpoint) {
++                g.capped += 1;
++                continue;
++            }
++            want[m] = true;
++            any = true;
++        }
++        if (!any) return;
++        fault.event("guard-begin");
++        const start = monotonicNs();
++        defer {
++            const ns = monotonicNs() - start;
++            g.ns_sum += ns;
++            g.ns_max = @max(g.ns_max, ns);
++        }
++        if (conn.guard == null) {
++            var paths: [max_members][]const u8 = undefined;
++            for (0..conn.nmembers) |m| paths[m] = conn.paths[m];
++            conn.guard = Conn.open(paths[0..conn.nmembers], .{ .mode = .cwal, .role = .reader, .busy_timeout_ms = 0, .schemas = conn.schemas[0..conn.nmembers] }) catch {
++                g.failures += 1;
++                return;
++            };
++            g.opens += 1;
++            g.open_ns += monotonicNs() - start;
++        }
++        const gc = conn.guard.?;
++        gc.exec("begin") catch {
++            g.failures += 1;
++            return;
++        };
++        conn.guard_open = true;
++        g.acquires += 1;
++        for (1..conn.nmembers) |m| {
++            if (!want[m]) continue;
++            var hdr: [48]u8 = undefined;
++            if (!conn.readHeader(m, &hdr)) {
++                g.failures += 1;
++                continue;
++            }
++            var snapshot: c.sqlite3_snapshot = .{ .hidden = hdr };
++            if (c.sqlite3_snapshot_open(gc.db, gc.schemas[m].ptr, &snapshot) == c.SQLITE_OK) {
++                conn.guarded[m] = true;
++                g.members += 1;
++            } else {
++                g.failures += 1;
++            }
++        }
++        fault.event("guard-acquired");
++    }
++
++    /// End the guard connection's read transaction, if open.
++    fn releaseGuard(conn: *Conn) void {
++        if (!hooks or !conn.guard_open) return;
++        fault.event("guard-release");
++        const start = monotonicNs();
++        conn.guard.?.exec("rollback") catch {};
++        conn.guard_open = false;
++        conn.guarded = @splat(false);
++        experiment.guards.releases += 1;
++        experiment.guards.release_ns += monotonicNs() - start;
++        fault.event("guard-released");
++    }
++
+     /// Test hooks only (`experiment.reset`): a TRUNCATE checkpoint of
+     /// member `m` that waits for no reader. SQLite calls the busy handler
+     /// while it waits for read marks in every mode but PASSIVE, so the
+diff --git a/src/cwal/cwal_tests.zig b/src/cwal/cwal_tests.zig
+index 50452bf..89ade29 100644
+--- a/src/cwal/cwal_tests.zig
++++ b/src/cwal/cwal_tests.zig
+@@ -637,6 +637,56 @@ test "experiment: below the pressure threshold a window with a pending restart a
+     try std.testing.expect(try integrityOk(w));
+ }
+ 
++test "experiment: the writer's guard snapshot refuses a pending restart, admits readers and is released after the commit" {
++    if (!cwal.hooks) return error.SkipZigTest;
++    registerOnce();
++    const e = &cwal.experiment;
++    e.guard = .on;
++    defer e.guard = .off;
++    e.guards = .{};
++    defer e.guards = .{};
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var paths: Paths = .{};
++    try createMember(try paths.add(&tmp.sub_path, "main.db"));
++    const s1_path = try paths.add(&tmp.sub_path, "s1.db");
++    try createMember(s1_path);
++    var options = writer;
++    options.autocheckpoint = 1000;
++    const w = try cwal.Conn.open(paths.slice(), options);
++    defer w.close();
++
++    try crossCommit(w, 1);
++    for ([_][:0]const u8{ "main", "m1" }) |schema| {
++        const done = try passiveCheckpoint(w, schema);
++        try std.testing.expectEqual(done.log, done.done);
++    }
++    const before = try walSize(s1_path);
++    // No reset (CWAL_RESET off): m1's restart is pending, so the writer
++    // guards it before the write.
++    w.autoCheckpoint();
++    try std.testing.expectEqual(@as(u64, 1), e.guards.acquires);
++    try std.testing.expectEqual(@as(u64, 1), e.guards.members);
++    try crossCommit(w, 2);
++    // The window admitted readers, m1 appended instead of restarting, and
++    // the guard was released after phase two.
++    try std.testing.expectEqual(@as(u64, 0), w.stats.restart_windows);
++    try std.testing.expectEqual(@as(u64, 1), e.guards.windows);
++    try std.testing.expectEqual(@as(u64, 1), e.guards.releases);
++    try std.testing.expect(try walSize(s1_path) > before);
++    // Released: a checkpoint copies the appended frames, and without a
++    // guard the next write restarts m1's WAL inside its window again.
++    e.guard = .off;
++    for ([_][:0]const u8{ "main", "m1" }) |schema| {
++        const done = try passiveCheckpoint(w, schema);
++        try std.testing.expectEqual(done.log, done.done);
++    }
++    try crossCommit(w, 3);
++    try std.testing.expectEqual(@as(u64, 1), w.stats.restart_windows);
++    try std.testing.expectEqual(@as(i64, 3), try count(w, "select count(*) from m1.t"));
++    try std.testing.expect(try integrityOk(w));
++}
++
+ test "test hooks are compiled in only when the build asks for them" {
+     try std.testing.expectEqual(@import("cwal_options").test_hooks, cwal.hooks);
+     if (!cwal.hooks) {

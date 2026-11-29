@@ -10,6 +10,7 @@ export const sqliteVersion = native.sqliteVersion();
 
 export {
   convertSqliteToZova,
+  createStore,
   Database,
   migrateDatabase,
   probeFormat,
@@ -93,8 +94,10 @@ export type {
   CreateOptions,
   ExtensionInfo,
   AutoVacuumMode,
+  BoundStoreInfo,
   CheckpointedMember,
   CheckpointModeName,
+  CommitProtocolName,
   JournalModeMember,
   JournalModeName,
   ExtensionOptions,
@@ -106,6 +109,8 @@ export type {
   OpenOptions,
   ReclaimedMember,
   ReclaimOptions,
+  SplitStoreCounts,
+  StoreRole,
 } from "./types.js";
 export type {
   Vector,

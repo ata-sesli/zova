@@ -65,10 +65,10 @@ The release workflow builds Linux/macOS x86_64/arm64 and Windows x86_64
 stable-ABI wheels.
 
 The current `.zova` format is 14, and Zova does not migrate older
-format databases in place. Format-9, format-10, format-11, format-12 and format-13 databases can be probed and
+format databases in place. Format-9, format-10, format-11, format-12, format-13 and format-14 databases can be probed and
 migrated forward with the module-level `probe_format(path)` and
 `migrate_database(source, destination, *, verify=True)` functions: migration is
-explicit, copy-forward, publishes a separately validated format-14 destination,
+explicit, copy-forward, publishes a separately validated format-15 destination,
 and never mutates the source. Like `Database.open`, `migrate_database` accepts
 `extension_bundles` and `trust_store_path` for databases with a non-bundled
 extension installed. It also accepts `plugins` (see
@@ -85,6 +85,14 @@ uv run --isolated --with pytest python -m pytest
 
 The native build uses maturin, Cargo, and the Rust `zova` crate. Users do not
 need to locate a shared C library manually.
+
+To test against a native library built with `-Dexperimental-cwal`, build it
+from the repository root with `zig build c-abi -Dexperimental-cwal
+-Doptimize=ReleaseFast -Denable-dynamic-extensions=false -p <prefix>` and set
+`ZOVA_LIB_DIR=<prefix>/lib` and `ZOVA_INCLUDE_DIR=<prefix>/include` for both
+commands above. Cargo does not notice a rebuilt library at the same path, so
+use a separate `CARGO_TARGET_DIR` for it. The CWAL tests skip on a library
+without CWAL; set `ZOVA_REQUIRE_CWAL=1` to make them fail instead.
 
 The Python API is part of the stable 1.x contract described in
 `../../API_STABILITY.md`.
@@ -188,6 +196,32 @@ with zova.Database.open("app.zova") as db:
     for member in db.checkpoint("truncate"):
         print(member.member, member.wal_frames, member.checkpointed_frames)
 ```
+
+Bound stores keep a main database's objects, vectors or graphs in separate
+`.zova` files. `zova.create_store(role, path)` creates an empty store, with
+`role` one of "object", "vector" or "graph"; `bind_store`, `split_store`
+(which moves existing rows and returns `SplitStoreCounts`), `unbind_store` and
+`bound_store` (a `BoundStoreInfo`, or `None` when unbound) run on `Database`.
+They need a read-write handle outside a transaction; a bound path is recorded
+as given.
+
+```python
+zova.create_store("object", "objects.zova")
+with zova.Database.open("app.zova") as db:
+    db.bind_store("object", "objects.zova")
+    print(db.bound_store("object").path)
+```
+
+Experimental: `set_commit_protocol("cwal")` switches the set to the cross-file
+commit protocol (CWAL), so a transaction that writes several members commits
+atomically across them, and `set_commit_protocol("none")` switches back. It
+reopens the handle, and only libraries built with `-Dexperimental-cwal` support
+it; others fail with `ZOVA_UNSUPPORTED_ZOVA_VERSION`. Every member must be in
+WAL mode, and the handle must be the only one on the set, outside a
+transaction, with no open child handles or registered SQL functions; register
+SQL functions after switching. A CWAL set allows one read-write handle and any
+number of read-only ones. Do not open its member files with Python's `sqlite3`
+or another SQLite library in the same process. See `docs/concurrency.md`.
 
 Diagnostic recovery commands such as `zova doctor`, `zova salvage --dry-run`,
 and `zova salvage <source> <destination>` are CLI-first. In v0.25, CLI salvage

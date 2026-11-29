@@ -8,6 +8,7 @@ const graphTargetTypeToAbi = @import("values.zig").graphTargetTypeToAbi;
 const vectorElementTypeToAbi = @import("values.zig").vectorElementTypeToAbi;
 const vectorMetricToAbi = @import("values.zig").vectorMetricToAbi;
 const zova_buffer = @import("types.zig").zova_buffer;
+const zova_bound_store_info = @import("types.zig").zova_bound_store_info;
 const zova_extension_info = @import("types.zig").zova_extension_info;
 const zova_extension_list = @import("types.zig").zova_extension_list;
 const zova_graph_edge = @import("types.zig").zova_graph_edge;
@@ -181,6 +182,14 @@ pub fn zova_graph_list_free(list: ?*zova_graph_list) callconv(.c) void {
         allocator.free(items[0..out.len]);
     }
     out.* = emptyGraphList();
+}
+
+pub fn zova_bound_store_info_free(info: ?*zova_bound_store_info) callconv(.c) void {
+    const out = info orelse return;
+    if (out.path) |value| allocator.free(value[0 .. out.path_len + 1]);
+    if (out.store_id) |value| allocator.free(value[0 .. out.store_id_len + 1]);
+    if (out.bound_set_id) |value| allocator.free(value[0 .. out.bound_set_id_len + 1]);
+    out.* = .{};
 }
 
 pub fn zova_extension_info_free(info: ?*zova_extension_info) callconv(.c) void {
@@ -564,6 +573,24 @@ pub fn fillGraphList(out: *zova_graph_list, items: []const zova.GraphInfo) error
     for (abi_items) |*item| item.* = emptyGraphInfo();
     for (items, abi_items) |item, *abi_item| try fillGraphInfo(abi_item, item);
     out.* = .{ .items = abi_items.ptr, .len = abi_items.len };
+}
+
+pub fn fillBoundStoreInfo(out: *zova_bound_store_info, path: []const u8, store_id: []const u8, bound_set_id: []const u8, epoch: u64) error{OutOfMemory}!void {
+    out.* = .{};
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    errdefer allocator.free(path_z);
+    const store_id_z = try allocator.dupeSentinel(u8, store_id, 0);
+    errdefer allocator.free(store_id_z);
+    const bound_set_id_z = try allocator.dupeSentinel(u8, bound_set_id, 0);
+    out.* = .{
+        .path = path_z.ptr,
+        .path_len = path_z.len,
+        .store_id = store_id_z.ptr,
+        .store_id_len = store_id_z.len,
+        .bound_set_id = bound_set_id_z.ptr,
+        .bound_set_id_len = bound_set_id_z.len,
+        .epoch = epoch,
+    };
 }
 
 pub fn fillExtensionInfo(out: *zova_extension_info, info: zova.ExtensionInfo) error{OutOfMemory}!void {

@@ -42,6 +42,9 @@ pub const ZOVA_MIGRATION_REQUIRED: zova_status = 35;
 pub const ZOVA_UNSUPPORTED_FUTURE_FORMAT: zova_status = 36;
 pub const ZOVA_UNSUPPORTED_LEGACY_FORMAT: zova_status = 37;
 pub const ZOVA_NO_MIGRATION_PATH: zova_status = 38;
+pub const ZOVA_COMMIT_SET_BROKEN: zova_status = 39;
+pub const ZOVA_COMMIT_SET_NEEDS_REPAIR: zova_status = 40;
+pub const ZOVA_MEMBER_OWNED: zova_status = 41;
 pub const ZOVA_OBJECT_NOT_FOUND: zova_status = 50;
 pub const ZOVA_OBJECT_ALREADY_EXISTS: zova_status = 51;
 pub const ZOVA_OBJECT_CHUNK_NOT_FOUND: zova_status = 52;
@@ -161,6 +164,9 @@ pub const ZOVA_CHECKPOINT_RESTART: u32 = 2;
 pub const ZOVA_CHECKPOINT_TRUNCATE: u32 = 3;
 
 pub const ZOVA_JOURNAL_MAX_MEMBERS: usize = 4;
+
+pub const ZOVA_COMMIT_PROTOCOL_NONE: u32 = 0;
+pub const ZOVA_COMMIT_PROTOCOL_CWAL: u32 = 1;
 
 pub const ZOVA_FORMAT_CURRENT: c_int = 0;
 pub const ZOVA_FORMAT_MIGRATABLE: c_int = 1;
@@ -1007,6 +1013,72 @@ pub struct zova_database_checkpoint_request {
     pub db: *mut zova_database,
     pub mode: u32,
     pub out_result: *mut zova_checkpoint_result,
+}
+
+#[repr(C)]
+pub struct zova_database_set_commit_protocol_request {
+    pub db: *mut zova_database,
+    pub protocol: u32,
+}
+
+#[repr(C)]
+pub struct zova_database_create_store_request {
+    pub path: *const c_char,
+    pub member: u32,
+    pub out_error_message: *mut zova_message,
+}
+
+#[repr(C)]
+pub struct zova_database_bind_store_request {
+    pub db: *mut zova_database,
+    pub member: u32,
+    pub path: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct zova_split_store_result {
+    pub objects: u64,
+    pub chunks: u64,
+    pub manifest_rows: u64,
+    pub vector_collections: u64,
+    pub vectors: u64,
+    pub graphs: u64,
+    pub nodes: u64,
+    pub edges: u64,
+}
+
+#[repr(C)]
+pub struct zova_database_split_store_request {
+    pub db: *mut zova_database,
+    pub member: u32,
+    pub path: *const c_char,
+    pub out_result: *mut zova_split_store_result,
+}
+
+#[repr(C)]
+pub struct zova_database_unbind_store_request {
+    pub db: *mut zova_database,
+    pub member: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct zova_bound_store_info {
+    pub path: *mut c_char,
+    pub path_len: usize,
+    pub store_id: *mut c_char,
+    pub store_id_len: usize,
+    pub bound_set_id: *mut c_char,
+    pub bound_set_id_len: usize,
+    pub epoch: u64,
+}
+
+#[repr(C)]
+pub struct zova_database_bound_store_info_request {
+    pub db: *mut zova_database,
+    pub member: u32,
+    pub out_info: *mut zova_bound_store_info,
 }
 
 #[repr(C)]
@@ -2152,6 +2224,24 @@ extern "C" {
     pub fn zova_database_checkpoint(
         request: *const zova_database_checkpoint_request,
     ) -> zova_status;
+    pub fn zova_database_set_commit_protocol(
+        request: *const zova_database_set_commit_protocol_request,
+    ) -> zova_status;
+    pub fn zova_database_create_store(
+        request: *const zova_database_create_store_request,
+    ) -> zova_status;
+    pub fn zova_database_bind_store(
+        request: *const zova_database_bind_store_request,
+    ) -> zova_status;
+    pub fn zova_database_split_store(
+        request: *const zova_database_split_store_request,
+    ) -> zova_status;
+    pub fn zova_database_unbind_store(
+        request: *const zova_database_unbind_store_request,
+    ) -> zova_status;
+    pub fn zova_database_bound_store_info(
+        request: *const zova_database_bound_store_info_request,
+    ) -> zova_status;
     pub fn zova_database_set_busy_timeout(
         request: *const zova_database_busy_timeout_request,
     ) -> zova_status;
@@ -2360,6 +2450,7 @@ extern "C" {
     pub fn zova_graph_list_free(list: *mut zova_graph_list);
     pub fn zova_extension_info_free(info: *mut zova_extension_info);
     pub fn zova_extension_list_free(list: *mut zova_extension_list);
+    pub fn zova_bound_store_info_free(info: *mut zova_bound_store_info);
     pub fn zova_graph_node_free(node: *mut zova_graph_node);
     pub fn zova_graph_edge_free(edge: *mut zova_graph_edge);
     pub fn zova_graph_neighbor_results_free(results: *mut zova_graph_neighbor_results);

@@ -239,6 +239,56 @@ impl From<zova::CheckpointedMember> for NativeCheckpointedMember {
     }
 }
 
+/// The store bound for one role, from `boundStore`.
+#[napi(object)]
+pub struct NativeBoundStoreInfo {
+    pub path: String,
+    pub store_id: String,
+    pub bound_set_id: String,
+    pub epoch: BigInt,
+}
+
+/// Rows `splitStore` moved into the new store.
+#[napi(object)]
+pub struct NativeSplitStoreCounts {
+    pub objects: BigInt,
+    pub chunks: BigInt,
+    pub manifest_rows: BigInt,
+    pub vector_collections: BigInt,
+    pub vectors: BigInt,
+    pub graphs: BigInt,
+    pub nodes: BigInt,
+    pub edges: BigInt,
+}
+
+impl From<zova::SplitStoreCounts> for NativeSplitStoreCounts {
+    fn from(counts: zova::SplitStoreCounts) -> Self {
+        Self {
+            objects: BigInt::from(counts.objects),
+            chunks: BigInt::from(counts.chunks),
+            manifest_rows: BigInt::from(counts.manifest_rows),
+            vector_collections: BigInt::from(counts.vector_collections),
+            vectors: BigInt::from(counts.vectors),
+            graphs: BigInt::from(counts.graphs),
+            nodes: BigInt::from(counts.nodes),
+            edges: BigInt::from(counts.edges),
+        }
+    }
+}
+
+pub(crate) fn parse_store_role(role: &str) -> Result<zova::StoreRole> {
+    Ok(match role {
+        "object" => zova::StoreRole::Object,
+        "vector" => zova::StoreRole::Vector,
+        "graph" => zova::StoreRole::Graph,
+        _ => {
+            return Err(invalid_argument_error(
+                "store role must be \"object\", \"vector\" or \"graph\"",
+            ))
+        }
+    })
+}
+
 fn progress_member_name(member: zova::ProgressMember) -> &'static str {
     match member {
         zova::ProgressMember::Main => "main",
@@ -260,6 +310,18 @@ pub(crate) fn parse_journal_mode(mode: &str) -> Result<zova::JournalMode> {
         _ => {
             return Err(invalid_argument_error(
                 "journal mode must be \"delete\", \"truncate\", \"persist\" or \"wal\"",
+            ))
+        }
+    })
+}
+
+pub(crate) fn parse_commit_protocol(protocol: &str) -> Result<zova::CommitProtocol> {
+    Ok(match protocol {
+        "none" => zova::CommitProtocol::None,
+        "cwal" => zova::CommitProtocol::Cwal,
+        _ => {
+            return Err(invalid_argument_error(
+                "commit protocol must be \"none\" or \"cwal\"",
             ))
         }
     })
@@ -370,6 +432,12 @@ pub fn untrust_extension_bundle(
 ) -> Result<bool> {
     zova::untrust_extension_bundle(&identifier, trust_store_path.as_deref().map(Path::new))
         .map_err(zova_error)
+}
+
+#[napi]
+#[cfg_attr(test, allow(dead_code))]
+pub fn create_store(role: String, path: String) -> Result<()> {
+    zova::create_store(parse_store_role(&role)?, path).map_err(zova_error)
 }
 
 #[napi]
@@ -730,6 +798,59 @@ impl NativeDatabase {
             .into_iter()
             .map(NativeCheckpointedMember::from)
             .collect())
+    }
+
+    #[napi]
+    pub fn set_commit_protocol(&self, protocol: String) -> Result<()> {
+        let protocol = parse_commit_protocol(&protocol)?;
+        self.state
+            .database()?
+            .set_commit_protocol(protocol)
+            .map_err(zova_error)
+    }
+
+    #[napi]
+    pub fn bind_store(&self, role: String, path: String) -> Result<()> {
+        let role = parse_store_role(&role)?;
+        self.state
+            .database()?
+            .bind_store(role, path)
+            .map_err(zova_error)
+    }
+
+    #[napi]
+    pub fn split_store(&self, role: String, path: String) -> Result<NativeSplitStoreCounts> {
+        let role = parse_store_role(&role)?;
+        self.state
+            .database()?
+            .split_store(role, path)
+            .map(NativeSplitStoreCounts::from)
+            .map_err(zova_error)
+    }
+
+    #[napi]
+    pub fn unbind_store(&self, role: String) -> Result<()> {
+        let role = parse_store_role(&role)?;
+        self.state
+            .database()?
+            .unbind_store(role)
+            .map_err(zova_error)
+    }
+
+    #[napi]
+    pub fn bound_store(&self, role: String) -> Result<Option<NativeBoundStoreInfo>> {
+        let role = parse_store_role(&role)?;
+        let info = self
+            .state
+            .database()?
+            .bound_store(role)
+            .map_err(zova_error)?;
+        Ok(info.map(|info| NativeBoundStoreInfo {
+            path: info.path.to_string_lossy().into_owned(),
+            store_id: info.store_id,
+            bound_set_id: info.bound_set_id,
+            epoch: BigInt::from(info.epoch),
+        }))
     }
 
     #[napi]

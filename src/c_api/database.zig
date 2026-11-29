@@ -43,6 +43,16 @@ const zova_database_reclaim_request = @import("types.zig").zova_database_reclaim
 const zova_database_set_journal_mode_request = @import("types.zig").zova_database_set_journal_mode_request;
 const zova_database_journal_modes_request = @import("types.zig").zova_database_journal_modes_request;
 const zova_database_checkpoint_request = @import("types.zig").zova_database_checkpoint_request;
+const zova_database_set_commit_protocol_request = @import("types.zig").zova_database_set_commit_protocol_request;
+const zova_database_create_store_request = @import("types.zig").zova_database_create_store_request;
+const zova_database_bind_store_request = @import("types.zig").zova_database_bind_store_request;
+const zova_database_split_store_request = @import("types.zig").zova_database_split_store_request;
+const zova_database_unbind_store_request = @import("types.zig").zova_database_unbind_store_request;
+const zova_database_bound_store_info_request = @import("types.zig").zova_database_bound_store_info_request;
+const fillBoundStoreInfo = @import("results.zig").fillBoundStoreInfo;
+const ZOVA_COMMIT_PROTOCOL_NONE = @import("types.zig").ZOVA_COMMIT_PROTOCOL_NONE;
+const ZOVA_COMMIT_PROTOCOL_CWAL = @import("types.zig").ZOVA_COMMIT_PROTOCOL_CWAL;
+const cwal_available = @import("../database/cwal_set.zig").available;
 const zova_journal_mode_report = @import("types.zig").zova_journal_mode_report;
 const ZOVA_AUTO_VACUUM_FULL = @import("types.zig").ZOVA_AUTO_VACUUM_FULL;
 const ZOVA_AUTO_VACUUM_INCREMENTAL = @import("types.zig").ZOVA_AUTO_VACUUM_INCREMENTAL;
@@ -354,6 +364,158 @@ pub fn zova_database_checkpoint(request: ?*const zova_database_checkpoint_reques
         };
     }
     out.member_count = result.count;
+    return okDb(handle);
+}
+
+pub fn zova_database_set_commit_protocol(request: ?*const zova_database_set_commit_protocol_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    defer handle.mutex.unlock();
+    const protocol: zova.Database.CommitProtocol = switch (req.protocol) {
+        ZOVA_COMMIT_PROTOCOL_NONE => .none,
+        ZOVA_COMMIT_PROTOCOL_CWAL => .cwal,
+        else => return failDb(handle, error.InvalidArgument),
+    };
+    // The switch reopens the connection: child handles would point at the
+    // closed one, and SQL functions registered on it would be gone while
+    // this handle still lists them.
+    if (cwal_available and protocol != handle.db.commitProtocol()) {
+        if (handle.live_statements != 0 or handle.live_writers != 0 or handle.live_readers != 0 or handle.live_subscriptions != 0 or handle.fresh_build_active) {
+            var message_buffer: [208]u8 = undefined;
+            const message = std.fmt.bufPrint(
+                &message_buffer,
+                "cannot change the commit protocol with live child handles: {d} statements, {d} object writers, {d} object readers, {d} subscriptions, fresh build active={}",
+                .{ handle.live_statements, handle.live_writers, handle.live_readers, handle.live_subscriptions, handle.fresh_build_active },
+            ) catch "cannot change the commit protocol with live child handles";
+            return failDbStatusString(handle, .MISUSE, message);
+        }
+        if (handle.sql_functions.items.len != 0) {
+            return failDbStatusString(handle, .MISUSE, "cannot change the commit protocol with registered SQL functions; register them after the change");
+        }
+    }
+    handle.db.setCommitProtocol(protocol) catch |err| return failDb(handle, err);
+    return okDb(handle);
+}
+
+/// The bound-store role a zova_progress_member value names, if it names one.
+const StoreRole = enum { object, vector, graph };
+
+fn storeRole(member: u32) ?StoreRole {
+    return switch (member) {
+        ZOVA_PROGRESS_MEMBER_OBJECT_STORE => .object,
+        ZOVA_PROGRESS_MEMBER_VECTOR_STORE => .vector,
+        ZOVA_PROGRESS_MEMBER_GRAPH_STORE => .graph,
+        else => null,
+    };
+}
+
+/// An object writer or reader keeps the schema it reads and writes for its
+/// whole life, so the object store must not change under one.
+fn rejectLiveObjectHandles(handle: *DatabaseHandle, role: StoreRole) ?zova_status {
+    if (role != .object or (handle.live_writers == 0 and handle.live_readers == 0)) return null;
+    var message_buffer: [128]u8 = undefined;
+    const message = std.fmt.bufPrint(
+        &message_buffer,
+        "cannot change the object store with live object handles: {d} writers, {d} readers",
+        .{ handle.live_writers, handle.live_readers },
+    ) catch "cannot change the object store with live object handles";
+    return failDbStatusString(handle, .MISUSE, message);
+}
+
+pub fn zova_database_create_store(request: ?*const zova_database_create_store_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    clearMessage(req.out_error_message);
+    const path = std.mem.span(req.path orelse return failMessage(req.out_error_message, error.InvalidArgument));
+    const role = storeRole(req.member) orelse return failMessage(req.out_error_message, error.InvalidArgument);
+    const result = switch (role) {
+        .object => zova.createObjectStore(path),
+        .vector => zova.createVectorStore(path),
+        .graph => zova.createGraphStore(path),
+    };
+    result catch |err| return failMessage(req.out_error_message, err);
+    return .OK;
+}
+
+pub fn zova_database_bind_store(request: ?*const zova_database_bind_store_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    defer handle.mutex.unlock();
+    const path = std.mem.span(req.path orelse return failDb(handle, error.InvalidArgument));
+    const role = storeRole(req.member) orelse return failDb(handle, error.InvalidArgument);
+    if (rejectLiveObjectHandles(handle, role)) |status| return status;
+    const result = switch (role) {
+        .object => handle.db.bindObjectStore(path),
+        .vector => handle.db.bindVectorStore(path),
+        .graph => handle.db.bindGraphStore(path),
+    };
+    result catch |err| return failDb(handle, err);
+    return okDb(handle);
+}
+
+pub fn zova_database_split_store(request: ?*const zova_database_split_store_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    defer handle.mutex.unlock();
+    if (req.out_result) |out| out.* = .{};
+    const path = std.mem.span(req.path orelse return failDb(handle, error.InvalidArgument));
+    const role = storeRole(req.member) orelse return failDb(handle, error.InvalidArgument);
+    if (rejectLiveObjectHandles(handle, role)) |status| return status;
+    switch (role) {
+        .object => {
+            const moved = (handle.db.splitObjectStore(path) catch |err| return failDb(handle, err)).copied;
+            if (req.out_result) |out| out.* = .{ .objects = moved.objects, .chunks = moved.chunks, .manifest_rows = moved.manifest_rows };
+        },
+        .vector => {
+            const moved = (handle.db.splitVectorStore(path) catch |err| return failDb(handle, err)).copied;
+            if (req.out_result) |out| out.* = .{ .vector_collections = moved.vector_collections, .vectors = moved.vectors };
+        },
+        .graph => {
+            const moved = (handle.db.splitGraphStore(path) catch |err| return failDb(handle, err)).copied;
+            if (req.out_result) |out| out.* = .{ .graphs = moved.graphs, .nodes = moved.nodes, .edges = moved.edges };
+        },
+    }
+    return okDb(handle);
+}
+
+pub fn zova_database_unbind_store(request: ?*const zova_database_unbind_store_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    defer handle.mutex.unlock();
+    const role = storeRole(req.member) orelse return failDb(handle, error.InvalidArgument);
+    if (rejectLiveObjectHandles(handle, role)) |status| return status;
+    const result = switch (role) {
+        .object => handle.db.unbindObjectStore(),
+        .vector => handle.db.unbindVectorStore(),
+        .graph => handle.db.unbindGraphStore(),
+    };
+    result catch |err| return failDb(handle, err);
+    return okDb(handle);
+}
+
+pub fn zova_database_bound_store_info(request: ?*const zova_database_bound_store_info_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    defer handle.mutex.unlock();
+    const out = req.out_info orelse return failDb(handle, error.InvalidArgument);
+    out.* = .{};
+    const role = storeRole(req.member) orelse return failDb(handle, error.InvalidArgument);
+    switch (role) {
+        .object => {
+            var info = (handle.db.boundObjectStore(allocator) catch |err| return failDb(handle, err)) orelse return failDb(handle, error.BoundStoreNotFound);
+            defer info.deinit(allocator);
+            fillBoundStoreInfo(out, info.path, info.store_id, info.bound_set_id, info.object_epoch) catch |err| return failDb(handle, err);
+        },
+        .vector => {
+            var info = (handle.db.boundVectorStore(allocator) catch |err| return failDb(handle, err)) orelse return failDb(handle, error.BoundStoreNotFound);
+            defer info.deinit(allocator);
+            fillBoundStoreInfo(out, info.path, info.store_id, info.bound_set_id, info.vector_epoch) catch |err| return failDb(handle, err);
+        },
+        .graph => {
+            var info = (handle.db.boundGraphStore(allocator) catch |err| return failDb(handle, err)) orelse return failDb(handle, error.BoundStoreNotFound);
+            defer info.deinit(allocator);
+            fillBoundStoreInfo(out, info.path, info.store_id, info.bound_set_id, info.graph_epoch) catch |err| return failDb(handle, err);
+        },
+    }
     return okDb(handle);
 }
 

@@ -1,0 +1,4 @@
+e57480d70912ff529193f356fdc55a86038e85a4
+Linux 7.2.15-300.fc45.x86_64 x86_64
+/dev/sda5      btrfs  446G  204G  241G  46% /home
+build: zig build -Doptimize=ReleaseFast -Dimpl=integrated -p zig-out-int
