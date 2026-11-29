@@ -670,6 +670,41 @@ pub const experiment = struct {
     pub var admission_waits: u64 = 0;
     pub var snapshot_waits: u64 = 0;
 
+    /// `CWAL_GUARD=on`: before a write, after any reset, the writer opens
+    /// snapshots at the current state of each member other than main whose
+    /// restart is still pending, on its own reader connection to the set
+    /// (`Conn.acquireGuard`). Their read marks refuse the member's restart,
+    /// so the publication window admits readers to snapshots. Released
+    /// after the commit's phase two, on rollback, before the next write and
+    /// on close. A member whose WAL holds `CWAL_GUARD_MAX_PCT` percent of
+    /// the autocheckpoint size or more is not guarded: selective admission
+    /// applies to it.
+    pub const GuardMode = enum { off, on };
+    pub var guard: GuardMode = .off;
+    pub var guard_max_pct: u64 = 200;
+    pub const Guards = struct {
+        /// Writes that guarded at least one member.
+        acquires: u64 = 0,
+        /// Member snapshots opened, and those that failed (the member then
+        /// gets selective admission).
+        members: u64 = 0,
+        failures: u64 = 0,
+        /// Pending restarts not guarded because of the WAL size cap.
+        capped: u64 = 0,
+        /// Windows in which a guarded member's pending restart admitted
+        /// readers.
+        windows: u64 = 0,
+        releases: u64 = 0,
+        /// Guard connection opens and their time.
+        opens: u64 = 0,
+        open_ns: u64 = 0,
+        /// Acquisition time (begin plus snapshot opens), and release time.
+        ns_sum: u64 = 0,
+        ns_max: u64 = 0,
+        release_ns: u64 = 0,
+    };
+    pub var guards: Guards = .{};
+
     /// Whether a pending restart of member `m` should make readers wait.
     fn restartSelective(conn: *const Conn, m: usize) bool {
         if (pressure_pct == 0) return true;
@@ -705,6 +740,8 @@ pub const experiment = struct {
         if (sys.getenv("CWAL_RESET")) |v| reset = std.meta.stringToEnum(Reset, std.mem.span(v)) orelse reset;
         reset_main = (envU64("CWAL_RESET_MAIN") orelse 0) != 0;
         pressure_pct = envU64("CWAL_PRESSURE_PCT") orelse 0;
+        if (sys.getenv("CWAL_GUARD")) |v| guard = std.meta.stringToEnum(GuardMode, std.mem.span(v)) orelse guard;
+        guard_max_pct = envU64("CWAL_GUARD_MAX_PCT") orelse guard_max_pct;
     }
 
     /// Called by ioWrite for a WAL file, before the write.
@@ -1669,6 +1706,12 @@ pub const Conn = struct {
     txn: u64 = 0,
     /// The publication window is open: the seqlock is odd.
     window_open: bool = false,
+    /// Test hooks (`experiment.guard`): the writer's reader connection
+    /// holding snapshots that refuse pending restarts, whether its read
+    /// transaction is open, and which members it guards.
+    guard: ?*Conn = null,
+    guard_open: bool = false,
+    guarded: [max_members]bool = @splat(false),
     in_commit: bool = false,
     /// `Options.autocheckpoint`.
     autocheckpoint: u32 = 0,
@@ -1971,6 +2014,10 @@ pub const Conn = struct {
     }
 
     pub fn close(conn: *Conn) void {
+        // The writer's guard connection first, while the writer still has
+        // the set open (so the guard is never the last connection).
+        if (conn.guard) |g| g.close();
+        conn.guard = null;
         // Unmap the wal-indexes and leave `-alive` under the gate (see
         // openCoordination).
         if (conn.gate_fd >= 0 and !conn.gate_held and !fault.mutated("no-open-gate")) conn.gate_held = lock(conn.gate_fd, sys.LOCK_EX);
@@ -2541,14 +2588,20 @@ pub const Conn = struct {
         // a reader opening snapshots in this window would hold one. Readers
         // wait for such a window to end instead (`beginSnapshotRead`).
         var restart_due = false;
+        var guarded = false;
         for (0..conn.nmembers) |m| {
             if (m != sync_member and conn.write_locked[m] and restartPending(conn.member_db[m])) {
+                if (hooks and conn.guarded[m]) {
+                    guarded = true;
+                    continue;
+                }
                 if (hooks and !experiment.restartSelective(conn, m)) continue;
                 restart_due = true;
             }
         }
         @atomicStore(u32, &page.restart_due, @intFromBool(restart_due), .seq_cst);
         if (restart_due) conn.stats.restart_windows += 1;
+        if (hooks and guarded) experiment.guards.windows += 1;
         fault.event("gate-acquire");
         _ = @atomicRmw(u64, &page.seq, .Add, 1, .seq_cst);
         conn.window_open = true;
@@ -2567,10 +2620,12 @@ pub const Conn = struct {
         if (conn.window_open) conn.closeWindow();
         conn.in_commit = false;
         conn.stats.commits += 1;
+        if (hooks) conn.releaseGuard();
     }
 
     fn rollbackHook(arg: ?*anyopaque) callconv(.c) void {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
+        defer if (hooks) conn.releaseGuard();
         if (!conn.in_commit) return;
         // A commit frame already published on one member cannot be taken
         // back while other handles may read it: mark the set broken before
@@ -2685,6 +2740,8 @@ pub const Conn = struct {
     pub fn autoCheckpoint(conn: *Conn) void {
         if (conn.autocheckpoint == 0 or conn.mode != .cwal or conn.role != .writer) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0) return;
+        if (hooks) conn.releaseGuard();
+        defer if (hooks and experiment.guard == .on) conn.acquireGuard();
         for (0..conn.nmembers) |m| {
             const f = conn.member_db[m];
             const reset = hooks and experiment.reset != .off and (m != 0 or experiment.reset_main);
@@ -2701,6 +2758,86 @@ pub const Conn = struct {
             }
             if (reset and restartPending(f)) conn.resetWal(m);
         }
+    }
+
+    /// Test hooks only (`experiment.guard`): open, on the guard connection,
+    /// a snapshot at the current state of each member other than main
+    /// whose WAL is fully copied (its restart pending) and below the size
+    /// cap. Opening a snapshot of a non-empty WAL takes read mark 1..4,
+    /// never mark 0, so the writer's restart (which needs marks 1..4
+    /// exclusively) is refused and it appends instead. Runs on the writer
+    /// outside any transaction and window, after its own checkpoints; the
+    /// snapshot opens take SQLite's real checkpoint lock shared, which no
+    /// other handle's checkpoint can hold meanwhile (`checkpointAllowed`).
+    fn acquireGuard(conn: *Conn) void {
+        if (!hooks) return;
+        const g = &experiment.guards;
+        var want: [max_members]bool = @splat(false);
+        var any = false;
+        for (1..conn.nmembers) |m| {
+            const f = conn.member_db[m];
+            if (!restartPending(f)) continue;
+            if (@as(u64, walFrames(f)) * 100 >= experiment.guard_max_pct * conn.autocheckpoint) {
+                g.capped += 1;
+                continue;
+            }
+            want[m] = true;
+            any = true;
+        }
+        if (!any) return;
+        fault.event("guard-begin");
+        const start = monotonicNs();
+        defer {
+            const ns = monotonicNs() - start;
+            g.ns_sum += ns;
+            g.ns_max = @max(g.ns_max, ns);
+        }
+        if (conn.guard == null) {
+            var paths: [max_members][]const u8 = undefined;
+            for (0..conn.nmembers) |m| paths[m] = conn.paths[m];
+            conn.guard = Conn.open(paths[0..conn.nmembers], .{ .mode = .cwal, .role = .reader, .busy_timeout_ms = 0, .schemas = conn.schemas[0..conn.nmembers] }) catch {
+                g.failures += 1;
+                return;
+            };
+            g.opens += 1;
+            g.open_ns += monotonicNs() - start;
+        }
+        const gc = conn.guard.?;
+        gc.exec("begin") catch {
+            g.failures += 1;
+            return;
+        };
+        conn.guard_open = true;
+        g.acquires += 1;
+        for (1..conn.nmembers) |m| {
+            if (!want[m]) continue;
+            var hdr: [48]u8 = undefined;
+            if (!conn.readHeader(m, &hdr)) {
+                g.failures += 1;
+                continue;
+            }
+            var snapshot: c.sqlite3_snapshot = .{ .hidden = hdr };
+            if (c.sqlite3_snapshot_open(gc.db, gc.schemas[m].ptr, &snapshot) == c.SQLITE_OK) {
+                conn.guarded[m] = true;
+                g.members += 1;
+            } else {
+                g.failures += 1;
+            }
+        }
+        fault.event("guard-acquired");
+    }
+
+    /// End the guard connection's read transaction, if open.
+    fn releaseGuard(conn: *Conn) void {
+        if (!hooks or !conn.guard_open) return;
+        fault.event("guard-release");
+        const start = monotonicNs();
+        conn.guard.?.exec("rollback") catch {};
+        conn.guard_open = false;
+        conn.guarded = @splat(false);
+        experiment.guards.releases += 1;
+        experiment.guards.release_ns += monotonicNs() - start;
+        fault.event("guard-released");
     }
 
     /// Test hooks only (`experiment.reset`): a TRUNCATE checkpoint of

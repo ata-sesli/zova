@@ -386,6 +386,7 @@ NFILES = (2, 3, 4, 8, 16, 32)
 # wal-index publication (barriers), and the protocol's own steps.
 NTAGS = "write-wal,sync,shm-barrier,commit-hook,gate-acquire,phase-two"
 NROUNDS = 20
+GUARD_TAGS = "guard-begin,guard-acquired,guard-release,guard-released"
 # CWAL_DEBUG=1 makes every process log protocol decisions in the set.
 DEBUG_ENV = {"CWAL_DEBUG": os.environ.get("CWAL_DEBUG", "0")}
 
@@ -2041,6 +2042,21 @@ def main():
                         continue
                     print(f"{n} files {'torn' if torn else 'clean'} {kind} ({name}) read-only: writer_exit={r['writer_rc']} acked={r['acked']} failed_commits={r['failed']} reader_exit={r['reader_rc']} reads={r['stats']['reads']} mixed={r['stats']['mixed']} recovery={r.get('recovery', '-')} check={'ok' if not r['err'] else r['err']} {r['writer_msg']}", flush=True)
                     failed |= bool(r["err"])
+
+    if want("guardcrash"):
+        # T8 option 3 (CWAL_GUARD=on): crash at every guard acquisition and
+        # release event, uncapped. Needs CWAL_TORTURE_AUTOCKPT and a reset
+        # that cannot succeed first (CWAL_RESET=off), or no guard is taken.
+        print(f"== N files: crash and power loss at every guard event ({GUARD_TAGS})", flush=True)
+        for n in [x for x in a.files if x in (2, 3, 8)]:
+            for seeds, label in (((None,), "crash"), (pl, "powerloss")):
+                PL_TOTALS.clear()
+                total, runs, crashed, fails, recoveries, snaps = n_crash_matrix(a.work, n, "cwal", a.jobs, seeds, tags=GUARD_TAGS)
+                drop_snaps(snaps)
+                print(f"{n} files cwal guard {label}: events={total} runs={runs} crashed={crashed} failures={len(fails)} recoveries={dict(recoveries)}{' model=' + str(dict(PL_TOTALS)) if seeds != (None,) else ''}", flush=True)
+                for r, cnt in Counter(reason(e) for _, _, e in fails).most_common(3):
+                    print(f"    {cnt:5d}  {r}")
+                failed |= bool(fails) or not total
 
     if want("allevents"):
         print("== N files: crash at every event of any kind (open, checkpoint, WAL create/delete, close), sampled", flush=True)

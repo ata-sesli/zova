@@ -1,0 +1,11 @@
+1dde91c1fa813b114b3595fc98acb5cc7b8bb56b
+uncommitted: hooks-only CWAL_GUARD writer-owned guard connection (cwal.Conn.acquireGuard/releaseGuard, guarded members skipped in startPublication), CWAL_GUARD_MAX_PCT size cap, guard counters, guard test; harness guard line; torture guardcrash suite
+Linux 7.2.15-300.fc45.x86_64 x86_64
+/dev/sda5      btrfs 466650112 225399596 239951604  49% /home
+8
+build: zig build -Doptimize=ReleaseFast -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks (torture: -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-dbg)
+ prototypes/cwal/src/workload.zig |   5 ++
+ prototypes/cwal/torture.py       |  16 +++++
+ src/cwal/cwal.zig                | 137 +++++++++++++++++++++++++++++++++++++++
+ src/cwal/cwal_tests.zig          |  50 ++++++++++++++
+ 4 files changed, 208 insertions(+)

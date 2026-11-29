@@ -1,0 +1,16 @@
+
+== mixed: writer 0.0 ops/s, readers 16 x 50/s, 45 s
+    interval t_s=15 write_ops_s=59.0 write_p50_us=10093 write_p99_us=95420 read_ops_s=799.9 read_p50_us=307 read_p99_us=364904 min_reader_ops_s=49.9 rss_mb=116.2 fds=368 wal_mb=13.9 db_mb=125.6 ckpt_runs=0 ckpt_complete=0 fsyncs=2809
+    interval t_s=30 write_ops_s=56.8 write_p50_us=9568 write_p99_us=108003 read_ops_s=800.0 read_p50_us=291 read_p99_us=12976 min_reader_ops_s=49.9 rss_mb=117.7 fds=368 wal_mb=12.7 db_mb=149.0 ckpt_runs=0 ckpt_complete=0 fsyncs=5541
+    summary mode=cwal scenario=mixed target_write_ops_s=0.0 write_ops_s=57.82 write_p50_us=10093 write_p95_us=32244 write_p99_us=76546 write_max_us=620652 max_lag_ms=0.0 write_retries=0 target_read_ops_s=800.0 read_ops_s=797.8 read_p50_us=291 read_p95_us=9044 read_p99_us=186647 read_max_us=682334 read_retries=0 read_mb_s=307.7 snapshot_reads=22680 snapshot_waits=1 admission_waits=0 reader_window_wait_ms=0.0 restart_windows=0 auto_checkpoints=151
+    resources mode=cwal scenario=mixed wall_s=45.1 cpu_s=44.41 writer_cpu_s=9.09 reader_cpu_s=35.00 ckpt_s=0.00 final_ckpt_ms=178 max_rss_mb=128.5 peak_rss_mb=128.8 peak_fds=368 payload_mb=69.33 wchar_mb=378.4 write_bytes_mb=1020.3 write_amp=5.46 disk_write_amp=14.72 fsyncs=8413 fsyncs_per_write_op=3.22 peak_wal_mb=18.7 db_growth_mb=70.8
+    health mode=cwal scenario=mixed readers=16 ckpt_runs=0 ckpt_complete=0 reader_ops_min=2250 reader_ops_max=2250 reader_ops_offered=2250 reader_worst_us=682334 writer_ops=2609 writer_ops_offered=0
+    wcheck ok docs=3051 objects=3055 vectors=3051 nodes=3051 edges=10105 pairs=3316
+   cwal done in 49 s
+mode       write/s  w_p50us  w_p95us  w_p99us  w_maxus   read/s  r_p50us  r_p99us r_retr  cpu_s rss_mb   wamp  dwamp  fs/op  wal_mb
+cwal          57.8    10093    32244    76546   620652    797.8      291   186647      0  44.41  128.8   5.46  14.72   3.22    18.7
+per op (p50/p99 us):
+  cwal     w:ingest 23855/120586  w:update 8192/63439  w:link 9044/65536  w:kvput 4096/28574  r:doc_read 315/224395  r:vsearch 7012/120586  r:traverse 227/161481
+trend (first third -> last third):
+  
+integrity: cwal wcheck ok docs=3051 objects=3055 vectors=3051 nodes=3051 edges=10105 pairs=3316

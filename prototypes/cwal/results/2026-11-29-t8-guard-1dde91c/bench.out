@@ -1,0 +1,52 @@
+== r1f-plain mode=plain rate=30 env=CWAL_WARMUP_S=30 start 10:16:14
+   rc=0 end 10:17:33 wcheck ok d
+write_ops_s=30.0 write_ops_s=29.94 read_p99_us=16384 admission_waits=0 windows=0 peak_wal_mb=20.1 read_p999_us=82838 mean_wal_mb=17.4 read_p99_us=19137 read_p999_us=126878 admission_waits=0 steady_read_p99_us=15335 read_p999_us=23331 steady_admission_waits=0 steady_snapshot_waits=0 acquires=0 capped=0 windows=0 reset_attempts=0 reset_done=0 
+== r1f-opt1 mode=cwal rate=30 env=CWAL_RESET=pending,CWAL_WARMUP_S=30 start 10:17:33
+   rc=0 end 10:18:52 wcheck ok d
+write_ops_s=30.0 write_ops_s=29.98 read_p99_us=23331 admission_waits=256 windows=18 peak_wal_mb=19.9 read_p999_us=165675 mean_wal_mb=14.1 read_p99_us=55050 read_p999_us=199229 admission_waits=96 steady_read_p99_us=17039 read_p999_us=87032 steady_admission_waits=160 steady_snapshot_waits=0 acquires=0 capped=0 windows=0 reset_attempts=64 reset_done=34 
+== r1f-g200 mode=cwal rate=30 env=CWAL_RESET=pending,CWAL_GUARD=on,CWAL_GUARD_MAX_PCT=200,CWAL_WARMUP_S=30 start 10:18:52
+   rc=0 end 10:20:11 wcheck ok d
+write_ops_s=30.0 write_ops_s=29.97 read_p99_us=32768 admission_waits=0 windows=0 peak_wal_mb=18.1 read_p999_us=266338 mean_wal_mb=11.2 read_p99_us=144703 read_p999_us=314573 admission_waits=0 steady_read_p99_us=15335 read_p999_us=23331 steady_admission_waits=0 steady_snapshot_waits=0 acquires=30 capped=0 windows=17 reset_attempts=82 reset_done=51 
+== r1f-ginf mode=cwal rate=30 env=CWAL_RESET=pending,CWAL_GUARD=on,CWAL_GUARD_MAX_PCT=1000000,CWAL_WARMUP_S=30 start 10:20:11
+   rc=0 end 10:21:29 wcheck ok d
+write_ops_s=30.0 write_ops_s=29.97 read_p99_us=52953 admission_waits=0 windows=0 peak_wal_mb=18.5 read_p999_us=314573 mean_wal_mb=11.2 read_p99_us=207618 read_p999_us=348127 admission_waits=0 steady_read_p99_us=14549 read_p999_us=21758 steady_admission_waits=0 steady_snapshot_waits=0 acquires=38 capped=0 windows=18 reset_attempts=89 reset_done=51 
+== all done 10:21:29
+== r1c-plain mode=plain rate=0 env=CWAL_WARMUP_S=15 start 10:21:29
+   rc=0 end 10:22:19 wcheck ok d
+write_ops_s=0.0 write_ops_s=62.84 read_p99_us=29098 admission_waits=0 windows=0 peak_wal_mb=20.2 read_p999_us=203424 mean_wal_mb=17.9 read_p99_us=136315 read_p999_us=241172 admission_waits=0 steady_read_p99_us=14287 read_p999_us=22807 steady_admission_waits=0 steady_snapshot_waits=0 acquires=0 capped=0 windows=0 reset_attempts=0 reset_done=0 
+== r1c-opt1 mode=cwal rate=0 env=CWAL_RESET=pending,CWAL_WARMUP_S=15 start 10:22:19
+   rc=0 end 10:23:08 wcheck ok d
+write_ops_s=0.0 write_ops_s=59.97 read_p99_us=25428 admission_waits=322 windows=24 peak_wal_mb=19.9 read_p999_us=203424 mean_wal_mb=13.2 read_p99_us=148898 read_p999_us=232784 admission_waits=125 steady_read_p99_us=16384 read_p999_us=22807 steady_admission_waits=197 steady_snapshot_waits=0 acquires=0 capped=0 windows=0 reset_attempts=82 reset_done=44 
+== r1c-g200 mode=cwal rate=0 env=CWAL_RESET=pending,CWAL_GUARD=on,CWAL_GUARD_MAX_PCT=200,CWAL_WARMUP_S=15 start 10:23:08
+   rc=0 end 10:23:59 wcheck ok d
+write_ops_s=0.0 write_ops_s=56.87 read_p99_us=63439 admission_waits=0 windows=0 peak_wal_mb=19.0 read_p999_us=224395 mean_wal_mb=11.2 read_p99_us=136315 read_p999_us=272630 admission_waits=0 steady_read_p99_us=15073 read_p999_us=22807 steady_admission_waits=0 steady_snapshot_waits=0 acquires=54 capped=0 windows=26 reset_attempts=113 reset_done=59 
+== r1c-ginf mode=cwal rate=0 env=CWAL_RESET=pending,CWAL_GUARD=on,CWAL_GUARD_MAX_PCT=1000000,CWAL_WARMUP_S=15 start 10:23:59
+   rc=0 end 10:24:48 wcheck ok d
+write_ops_s=0.0 write_ops_s=58.60 read_p99_us=74449 admission_waits=0 windows=0 peak_wal_mb=19.2 read_p999_us=289407 mean_wal_mb=11.4 read_p99_us=186647 read_p999_us=348127 admission_waits=0 steady_read_p99_us=15860 read_p999_us=23331 steady_admission_waits=0 steady_snapshot_waits=0 acquires=42 capped=0 windows=23 reset_attempts=103 reset_done=61 
+== all done 10:24:48
+== r2f-ginf mode=cwal rate=30 env=CWAL_RESET=pending,CWAL_GUARD=on,CWAL_GUARD_MAX_PCT=1000000,CWAL_WARMUP_S=30 start 10:24:48
+   rc=0 end 10:26:07 wcheck ok d
+write_ops_s=30.0 write_ops_s=29.97 read_p99_us=29098 admission_waits=0 windows=0 peak_wal_mb=18.4 read_p999_us=281018 mean_wal_mb=11.3 read_p99_us=182452 read_p999_us=314573 admission_waits=0 steady_read_p99_us=15860 read_p999_us=22282 steady_admission_waits=0 steady_snapshot_waits=0 acquires=48 capped=0 windows=21 reset_attempts=98 reset_done=50 
+== r2f-g200 mode=cwal rate=30 env=CWAL_RESET=pending,CWAL_GUARD=on,CWAL_GUARD_MAX_PCT=200,CWAL_WARMUP_S=30 start 10:26:07
+   rc=0 end 10:27:25 wcheck ok d
+write_ops_s=30.0 write_ops_s=29.97 read_p99_us=20185 admission_waits=0 windows=0 peak_wal_mb=18.3 read_p999_us=174064 mean_wal_mb=11.3 read_p99_us=82838 read_p999_us=190841 admission_waits=0 steady_read_p99_us=17039 read_p999_us=25952 steady_admission_waits=0 steady_snapshot_waits=0 acquires=41 capped=0 windows=22 reset_attempts=92 reset_done=50 
+== r2f-opt1 mode=cwal rate=30 env=CWAL_RESET=pending,CWAL_WARMUP_S=30 start 10:27:25
+   rc=0 end 10:28:44 wcheck ok d
+write_ops_s=30.0 write_ops_s=29.98 read_p99_us=21234 admission_waits=169 windows=12 peak_wal_mb=18.9 read_p999_us=144703 mean_wal_mb=12.9 read_p99_us=42467 read_p999_us=140509 admission_waits=86 steady_read_p99_us=18088 read_p999_us=153092 steady_admission_waits=83 steady_snapshot_waits=0 acquires=0 capped=0 windows=0 reset_attempts=61 reset_done=40 
+== r2f-plain mode=plain rate=30 env=CWAL_WARMUP_S=30 start 10:28:44
+   rc=0 end 10:30:03 wcheck ok d
+write_ops_s=30.0 write_ops_s=29.98 read_p99_us=18088 admission_waits=0 windows=0 peak_wal_mb=20.0 read_p999_us=105906 mean_wal_mb=17.3 read_p99_us=23855 read_p999_us=140509 admission_waits=0 steady_read_p99_us=16384 read_p999_us=25428 steady_admission_waits=0 steady_snapshot_waits=0 acquires=0 capped=0 windows=0 reset_attempts=0 reset_done=0 
+== all done 10:30:03
+== r2c-ginf mode=cwal rate=0 env=CWAL_RESET=pending,CWAL_GUARD=on,CWAL_GUARD_MAX_PCT=1000000,CWAL_WARMUP_S=15 start 10:30:03
+   rc=0 end 10:30:52 wcheck ok d
+write_ops_s=0.0 write_ops_s=57.82 read_p99_us=186647 admission_waits=0 windows=0 peak_wal_mb=18.7 read_p999_us=465568 mean_wal_mb=11.3 read_p99_us=364904 read_p999_us=524288 admission_waits=0 steady_read_p99_us=13238 read_p999_us=20709 steady_admission_waits=0 steady_snapshot_waits=1 acquires=45 capped=0 windows=27 reset_attempts=105 reset_done=60 
+== r2c-g200 mode=cwal rate=0 env=CWAL_RESET=pending,CWAL_GUARD=on,CWAL_GUARD_MAX_PCT=200,CWAL_WARMUP_S=15 start 10:30:52
+   rc=0 end 10:31:41 wcheck ok d
+write_ops_s=0.0 write_ops_s=59.29 read_p99_us=20709 admission_waits=0 windows=0 peak_wal_mb=18.3 read_p999_us=93323 mean_wal_mb=11.1 read_p99_us=51905 read_p999_us=110100 admission_waits=0 steady_read_p99_us=14287 read_p999_us=23331 steady_admission_waits=0 steady_snapshot_waits=0 acquires=49 capped=0 windows=26 reset_attempts=110 reset_done=61 
+== r2c-opt1 mode=cwal rate=0 env=CWAL_RESET=pending,CWAL_WARMUP_S=15 start 10:31:41
+   rc=0 end 10:32:30 wcheck ok d
+write_ops_s=0.0 write_ops_s=54.11 read_p99_us=26477 admission_waits=279 windows=19 peak_wal_mb=19.6 read_p999_us=93323 mean_wal_mb=12.8 read_p99_us=55050 read_p999_us=120586 admission_waits=77 steady_read_p99_us=19137 read_p999_us=54002 steady_admission_waits=202 steady_snapshot_waits=0 acquires=0 capped=0 windows=0 reset_attempts=92 reset_done=40 
+== r2c-plain mode=plain rate=0 env=CWAL_WARMUP_S=15 start 10:32:30
+   rc=0 end 10:33:19 wcheck ok d
+write_ops_s=0.0 write_ops_s=60.13 read_p99_us=68157 admission_waits=0 windows=0 peak_wal_mb=20.0 read_p999_us=224395 mean_wal_mb=17.7 read_p99_us=157286 read_p999_us=272630 admission_waits=0 steady_read_p99_us=16384 read_p999_us=24379 steady_admission_waits=0 steady_snapshot_waits=0 acquires=0 capped=0 windows=0 reset_attempts=0 reset_done=0 
+== all done 10:33:19

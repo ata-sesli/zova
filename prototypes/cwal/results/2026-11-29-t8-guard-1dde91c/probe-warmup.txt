@@ -1,0 +1,6 @@
+# Warm-up probe: fixed rate 30 ops/s, 20 s, --report 1, CWAL_WARMUP_S=10, order opt1 guard opt1 guard
+# read p99 ms per 1-s interval (first 12 s), then guard counters
+opt11   440 545 19 19 16 15 16 12 16 14 15 29 acquires=0 windows=0
+guard1  356 101 16 16 16 16 13 14 14 17 14 15 acquires=7 windows=1
+opt12   272 28 14 14 15 14 13 12 16 14 16 14 acquires=0 windows=0
+guard2  415 398 12 16 14 11 14 13 12 12 14 13 acquires=4 windows=2

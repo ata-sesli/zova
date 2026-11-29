@@ -1298,6 +1298,11 @@ pub fn run(dir: []const u8, cfg: Config) void {
         const r = e.resets;
         const pr = e.pressure;
         out("pressure mode={s} pressure_pct={d} admitted={d} selective={d} switches={d}\n", .{ @tagName(cfg.mode), e.pressure_pct, pr.admitted, pr.selective, pr.switches });
+        const g = e.guards;
+        out("guard mode={s} guard={s} guard_max_pct={d} acquires={d} members={d} failures={d} capped={d} windows={d} releases={d} opens={d} open_us={d:.0} acquire_mean_us={d:.1} acquire_max_us={d:.0} release_mean_us={d:.1}\n", .{
+            @tagName(cfg.mode),                                                                                        @tagName(e.guard), e.guard_max_pct,                                                                                               g.acquires, g.members, g.failures, g.capped, g.windows, g.releases, g.opens, us(g.open_ns),
+            if (g.acquires != 0) @as(f64, @floatFromInt(g.ns_sum)) / 1e3 / @as(f64, @floatFromInt(g.acquires)) else 0, us(g.ns_max),      if (g.releases != 0) @as(f64, @floatFromInt(g.release_ns)) / 1e3 / @as(f64, @floatFromInt(g.releases)) else 0,
+        });
         out("experiment mode={s} admission={s} reset={s} reset_main={} reset_attempts={d} reset_done={d} reset_busy_marks={d} reset_busy_copy={d} reset_failed={d} reset_mean_us={d:.0} reset_max_us={d:.0} wal_extend_writes={d} wal_extend_mb={d:.1} wal_truncates={d} wal_truncate_ms={d:.1}\n", .{
             @tagName(cfg.mode),                                    @tagName(e.admission), @tagName(e.reset),   e.reset_main,           r.attempts,      r.done,                                           r.busy_marks, r.busy_copy, r.failed,
             if (r.attempts != 0) us(r.ns_sum / r.attempts) else 0, us(r.ns_max),          e.wal_extend_writes, mb(e.wal_extend_bytes), e.wal_truncates, @as(f64, @floatFromInt(e.wal_truncate_ns)) / 1e6,

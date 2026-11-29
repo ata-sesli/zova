@@ -1,0 +1,43 @@
+== concurrent snapshots: writer + 2 reader processes x 2 threads
+plain ckpt=all: {'reads': 4038, 'mixed': 879, 'broken': 0, 'reopen': 38, 'ckpt_attempts': 160, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 1956} check=ok
+cwal ckpt=all: {'reads': 4929, 'mixed': 0, 'broken': 0, 'reopen': 47, 'ckpt_attempts': 195, 'ckpt_denied': 195, 'snapshot_reads': 1641, 'seq_retries': 171, 'snapshot_waits': 2, 'admission_waits': 19, 'ckpt_races': 3, 'ckpt_fallbacks': 16, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 2436} check=ok
+plain ckpt=passive: {'reads': 3897, 'mixed': 943, 'broken': 0, 'reopen': 37, 'ckpt_attempts': 154, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 1878} check=ok
+cwal ckpt=passive: {'reads': 5034, 'mixed': 0, 'broken': 0, 'reopen': 48, 'ckpt_attempts': 199, 'ckpt_denied': 199, 'snapshot_reads': 1580, 'seq_retries': 149, 'snapshot_waits': 4, 'admission_waits': 43, 'ckpt_races': 6, 'ckpt_fallbacks': 32, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 2461} check=ok
+== N files: writer chain killed and restarted while readers keep the set open
+  [restart chains] 1/12 (5s)
+  [restart chains] 4/12 (10s)
+  [restart chains] 7/12 (20s)
+  [restart chains] 9/12 (27s)
+  [restart chains] 11/12 (33s)
+  [restart chains] 12/12 (35s)
+2 files: chains=4 {'crashed': 47, 'open_broken': 0, 'acked': 351, 'reads': 56982, 'mixed': 0, 'broken': 20, 'snapshot_reads': 3634, 'ckpt_violations': 0, 'exit_nonzero': 0} failures=0
+3 files: chains=4 {'crashed': 47, 'open_broken': 0, 'acked': 352, 'reads': 45683, 'mixed': 0, 'broken': 78, 'snapshot_reads': 10563, 'ckpt_violations': 0, 'exit_nonzero': 0} failures=0
+8 files: chains=4 {'crashed': 44, 'open_broken': 2, 'acked': 456, 'reads': 24578, 'mixed': 0, 'broken': 49, 'snapshot_reads': 4137, 'ckpt_violations': 0, 'exit_nonzero': 0} failures=0
+== N files: live writer + 2 reader processes x 2 threads
+2 files cwal ckpt=all: {'reads': 7337, 'mixed': 0, 'broken': 0, 'snapshot_reads': 63, 'seq_retries': 5, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+2 files cwal ckpt=passive: {'reads': 4506, 'mixed': 0, 'broken': 0, 'snapshot_reads': 1298, 'seq_retries': 207, 'snapshot_waits': 2, 'admission_waits': 20, 'ckpt_violations': 0} check=ok
+3 files plain ckpt=all: {'reads': 3066, 'mixed': 1002, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=FAIL torn transactions=1
+3 files plain ckpt=passive: {'reads': 2820, 'mixed': 1049, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+3 files cwal ckpt=all: {'reads': 4931, 'mixed': 0, 'broken': 0, 'snapshot_reads': 213, 'seq_retries': 35, 'snapshot_waits': 3, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+3 files cwal ckpt=passive: {'reads': 3320, 'mixed': 0, 'broken': 0, 'snapshot_reads': 1258, 'seq_retries': 259, 'snapshot_waits': 17, 'admission_waits': 24, 'ckpt_violations': 0} check=ok
+8 files plain ckpt=all: {'reads': 1342, 'mixed': 564, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+8 files plain ckpt=passive: {'reads': 1492, 'mixed': 723, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=FAIL torn transactions=1
+8 files cwal ckpt=all: {'reads': 1873, 'mixed': 0, 'broken': 0, 'snapshot_reads': 103, 'seq_retries': 34, 'snapshot_waits': 2, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+8 files cwal ckpt=passive: {'reads': 1552, 'mixed': 0, 'broken': 0, 'snapshot_reads': 892, 'seq_retries': 246, 'snapshot_waits': 18, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+== checkpoint race with a pause at each checkpoint-counter point
+2 files ckpt-pre-inc: writers=1 reads=4369 ckpt_races=0 fallbacks=0 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+2 files ckpt-locked: writers=1 reads=4057 ckpt_races=86 fallbacks=98 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+2 files ckpt-pre-dec: writers=1 reads=4140 ckpt_races=78 fallbacks=103 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+2 files ckpt-post-dec: writers=1 reads=4160 ckpt_races=76 fallbacks=72 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+2 files open-take: writers=1 reads=2995 ckpt_races=95 fallbacks=286 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+2 files open-release: writers=1 reads=5825 ckpt_races=74 fallbacks=57 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+2 files reset-held: writers=3 reads=4874 ckpt_races=88 fallbacks=113 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+8 files ckpt-pre-inc: writers=1 reads=2237 ckpt_races=40 fallbacks=67 reader_ckpt_locks=8 violations=0 mixed=0 active_after=0 check=ok
+8 files ckpt-locked: writers=1 reads=2002 ckpt_races=39 fallbacks=147 reader_ckpt_locks=8 violations=0 mixed=0 active_after=0 check=ok
+8 files ckpt-pre-dec: writers=1 reads=2165 ckpt_races=33 fallbacks=156 reader_ckpt_locks=8 violations=0 mixed=0 active_after=0 check=ok
+8 files ckpt-post-dec: writers=1 reads=2028 ckpt_races=48 fallbacks=98 reader_ckpt_locks=8 violations=0 mixed=0 active_after=0 check=ok
+8 files open-take: writers=1 reads=1313 ckpt_races=47 fallbacks=305 reader_ckpt_locks=8 violations=0 mixed=0 active_after=0 check=ok
+8 files open-release: writers=1 reads=1564 ckpt_races=98 fallbacks=250 reader_ckpt_locks=8 violations=0 mixed=0 active_after=0 check=ok
+8 files reset-held: writers=4 reads=1706 ckpt_races=94 fallbacks=238 reader_ckpt_locks=8 violations=0 mixed=0 active_after=0 check=ok
+RESULT PASS
+B exit=0

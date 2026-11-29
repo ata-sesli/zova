@@ -637,6 +637,56 @@ test "experiment: below the pressure threshold a window with a pending restart a
     try std.testing.expect(try integrityOk(w));
 }
 
+test "experiment: the writer's guard snapshot refuses a pending restart, admits readers and is released after the commit" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    const e = &cwal.experiment;
+    e.guard = .on;
+    defer e.guard = .off;
+    e.guards = .{};
+    defer e.guards = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    const s1_path = try paths.add(&tmp.sub_path, "s1.db");
+    try createMember(s1_path);
+    var options = writer;
+    options.autocheckpoint = 1000;
+    const w = try cwal.Conn.open(paths.slice(), options);
+    defer w.close();
+
+    try crossCommit(w, 1);
+    for ([_][:0]const u8{ "main", "m1" }) |schema| {
+        const done = try passiveCheckpoint(w, schema);
+        try std.testing.expectEqual(done.log, done.done);
+    }
+    const before = try walSize(s1_path);
+    // No reset (CWAL_RESET off): m1's restart is pending, so the writer
+    // guards it before the write.
+    w.autoCheckpoint();
+    try std.testing.expectEqual(@as(u64, 1), e.guards.acquires);
+    try std.testing.expectEqual(@as(u64, 1), e.guards.members);
+    try crossCommit(w, 2);
+    // The window admitted readers, m1 appended instead of restarting, and
+    // the guard was released after phase two.
+    try std.testing.expectEqual(@as(u64, 0), w.stats.restart_windows);
+    try std.testing.expectEqual(@as(u64, 1), e.guards.windows);
+    try std.testing.expectEqual(@as(u64, 1), e.guards.releases);
+    try std.testing.expect(try walSize(s1_path) > before);
+    // Released: a checkpoint copies the appended frames, and without a
+    // guard the next write restarts m1's WAL inside its window again.
+    e.guard = .off;
+    for ([_][:0]const u8{ "main", "m1" }) |schema| {
+        const done = try passiveCheckpoint(w, schema);
+        try std.testing.expectEqual(done.log, done.done);
+    }
+    try crossCommit(w, 3);
+    try std.testing.expectEqual(@as(u64, 1), w.stats.restart_windows);
+    try std.testing.expectEqual(@as(i64, 3), try count(w, "select count(*) from m1.t"));
+    try std.testing.expect(try integrityOk(w));
+}
+
 test "test hooks are compiled in only when the build asks for them" {
     try std.testing.expectEqual(@import("cwal_options").test_hooks, cwal.hooks);
     if (!cwal.hooks) {
