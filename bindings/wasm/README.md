@@ -621,6 +621,7 @@ name is missing from the first column.
 | `verifyExtensionBundle`, `trustExtensionBundle`, `untrustExtensionBundle` | not applicable: there are no `.zovaext` bundles or trust store in a browser |
 | `setJournalMode`, `journalModes`, `checkpoint` | not applicable: the browser runtime keeps every writable database in `DELETE` journal mode, and one connection owns a persistent name, so there is no WAL to select or checkpoint |
 | `setCommitProtocol` | not applicable: the experimental cross-file commit protocol (CWAL) needs WAL mode and POSIX file locks, and the browser build does not compile it |
+| `createStore`, `bindStore`, `splitStore`, `unbindStore`, `boundStore` | not applicable: a named browser database is one file, and bound stores are separate files attached by path |
 
 ## Current boundaries
 
@@ -632,7 +633,7 @@ Each of these follows from running in a browser:
 - SQL functions are worker modules, not page closures, because SQLite calls
   them synchronously inside the worker.
 - One connection per name at a time; no sharing between workers or tabs.
-- A named database is one file. Bound stores, which only the Zig API and CLI
+- A named database is one file. Bound stores, which the native APIs and CLI
   create, cannot come with it, so migrating a database that has them fails
   with `ZOVA_BOUND_STORE_INVALID`.
 - There is no Node/CommonJS build; Node and Bun use native `zova-js`.

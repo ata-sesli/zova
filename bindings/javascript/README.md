@@ -104,6 +104,11 @@ The synchronous `Database` facade exposes:
   store together or restores them and fails, `journalModes()`, and
   `checkpoint(mode = "passive")`, which returns WAL and checkpointed frame
   counts per member (see `docs/concurrency.md`)
+- bound stores: `createStore(role, path)` creates an empty store file, with
+  `role` one of `"object"`, `"vector"` or `"graph"`; `bindStore`, `splitStore`
+  (which moves existing rows and returns `SplitStoreCounts`), `unbindStore` and
+  `boundStore` (a `BoundStoreInfo`, or `null` when unbound) run on `Database`
+  only, not `AsyncDatabase`
 - experimental `setCommitProtocol("cwal" | "none")`, also on `AsyncDatabase`,
   which switches the set to or from the cross-file commit protocol (CWAL) and
   reopens the handle; only native libraries built with `-Dexperimental-cwal`

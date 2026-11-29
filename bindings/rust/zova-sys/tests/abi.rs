@@ -59,6 +59,27 @@ fn extension_upgrade_entrypoints_reject_null_requests() {
             zova_sys::ZOVA_INVALID_ARGUMENT
         );
         assert_eq!(
+            zova_sys::zova_database_create_store(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            zova_sys::zova_database_bind_store(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            zova_sys::zova_database_split_store(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            zova_sys::zova_database_unbind_store(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            zova_sys::zova_database_bound_store_info(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        zova_sys::zova_bound_store_info_free(ptr::null_mut());
+        assert_eq!(
             zova_sys::zova_database_extension_upgrade(ptr::null()),
             zova_sys::ZOVA_INVALID_ARGUMENT
         );
@@ -187,6 +208,32 @@ fn abi_version_and_status_names_are_available() {
             std::mem::size_of::<zova_sys::zova_database_set_commit_protocol_request>(),
             16
         );
+        for (size, expected) in [
+            (
+                std::mem::size_of::<zova_sys::zova_database_create_store_request>(),
+                24,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_bind_store_request>(),
+                24,
+            ),
+            (std::mem::size_of::<zova_sys::zova_split_store_result>(), 64),
+            (
+                std::mem::size_of::<zova_sys::zova_database_split_store_request>(),
+                32,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_unbind_store_request>(),
+                16,
+            ),
+            (std::mem::size_of::<zova_sys::zova_bound_store_info>(), 56),
+            (
+                std::mem::size_of::<zova_sys::zova_database_bound_store_info_request>(),
+                24,
+            ),
+        ] {
+            assert_eq!(size, expected);
+        }
         for (status, name) in [
             (zova_sys::ZOVA_COMMIT_SET_BROKEN, "ZOVA_COMMIT_SET_BROKEN"),
             (

@@ -1,3 +1,7 @@
+use crate::bound_store::{
+    bind_store_raw, bound_store_raw, split_store_raw, unbind_store_raw, BoundStoreInfo,
+    SplitStoreCounts, StoreRole,
+};
 use crate::database::{
     backup_flags, compact_flags, create_with_options_raw, cstring, empty_message,
     open_with_extensions_raw, open_with_plugins_raw, path_to_cstring, reclaim_request,
@@ -612,6 +616,48 @@ impl SharedDatabase {
         // SAFETY: the request outlives the synchronous call.
         self.inner
             .status_locked(unsafe { zova_sys::zova_database_set_commit_protocol(&request) })
+    }
+
+    /// [`crate::Database::bind_store`] for a shared handle.
+    pub fn bind_store(&self, role: StoreRole, path: impl AsRef<Path>) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        bind_store_raw(
+            self.inner.raw_ptr(),
+            |status| self.inner.status_locked(status),
+            role,
+            path.as_ref(),
+        )
+    }
+
+    /// [`crate::Database::split_store`] for a shared handle.
+    pub fn split_store(&self, role: StoreRole, path: impl AsRef<Path>) -> Result<SplitStoreCounts> {
+        let _guard = self.inner.enter()?;
+        split_store_raw(
+            self.inner.raw_ptr(),
+            |status| self.inner.status_locked(status),
+            role,
+            path.as_ref(),
+        )
+    }
+
+    /// [`crate::Database::unbind_store`] for a shared handle.
+    pub fn unbind_store(&self, role: StoreRole) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        unbind_store_raw(
+            self.inner.raw_ptr(),
+            |status| self.inner.status_locked(status),
+            role,
+        )
+    }
+
+    /// [`crate::Database::bound_store`] for a shared handle.
+    pub fn bound_store(&self, role: StoreRole) -> Result<Option<BoundStoreInfo>> {
+        let _guard = self.inner.enter()?;
+        bound_store_raw(
+            self.inner.raw_ptr(),
+            |status| self.inner.status_locked(status),
+            role,
+        )
     }
 
     /// [`SharedDatabase::backup_to`] that reports [`Progress`]; see

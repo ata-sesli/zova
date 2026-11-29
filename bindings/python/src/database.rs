@@ -410,6 +410,44 @@ impl PyDatabase {
             .map_err(zova_error)
     }
 
+    /// Bind the store file at `path` for `role` ("object", "vector" or
+    /// "graph"), or replace the store already bound for it. The path is
+    /// recorded as given. A first bind raises `ZOVA_BOUND_STORE_EXISTS` while
+    /// this database still holds data of that role; `split_store` moves it
+    /// instead.
+    ///
+    /// Bind, split and unbind need a read-write handle (`ZOVA_READ_ONLY`)
+    /// outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`) on a set whose
+    /// commit protocol is "none" (`ZOVA_MISUSE`). Changing the object store
+    /// also needs no open object writers or readers (`ZOVA_MISUSE`).
+    pub(crate) fn bind_store(&mut self, role: &str, path: &str) -> PyResult<()> {
+        let role = parse_store_role(role)?;
+        self.db_mut()?.bind_store(role, path).map_err(zova_error)
+    }
+
+    /// Create a store file at `path`, move this database's data of `role`
+    /// into it in one transaction, and bind it. Raises
+    /// `ZOVA_BOUND_STORE_EXISTS` when `role` is already bound.
+    pub(crate) fn split_store(&mut self, role: &str, path: &str) -> PyResult<PySplitStoreCounts> {
+        let role = parse_store_role(role)?;
+        let counts = self.db_mut()?.split_store(role, path).map_err(zova_error)?;
+        Ok(PySplitStoreCounts::from(counts))
+    }
+
+    /// Remove the binding of `role` (`ZOVA_BOUND_STORE_NOT_FOUND` when there
+    /// is none). The store file is left as it is.
+    pub(crate) fn unbind_store(&mut self, role: &str) -> PyResult<()> {
+        let role = parse_store_role(role)?;
+        self.db_mut()?.unbind_store(role).map_err(zova_error)
+    }
+
+    /// The store bound for `role`, or `None`.
+    pub(crate) fn bound_store(&mut self, role: &str) -> PyResult<Option<PyBoundStoreInfo>> {
+        let role = parse_store_role(role)?;
+        let info = self.db_mut()?.bound_store(role).map_err(zova_error)?;
+        Ok(info.map(PyBoundStoreInfo::from))
+    }
+
     pub(crate) fn set_busy_timeout(&mut self, milliseconds: u32) -> PyResult<()> {
         self.db_mut()?
             .set_busy_timeout(milliseconds)
@@ -1640,6 +1678,114 @@ pub(crate) fn convert_sqlite_to_zova(source: &str, destination: &str) -> PyResul
 pub(crate) fn restore_backup(source: &str, destination: &str, verify: bool) -> PyResult<()> {
     zova_rust::restore_backup(source, destination, zova_rust::RestoreOptions { verify })
         .map_err(zova_error)
+}
+
+/// Create an empty store file for `role` ("object", "vector" or "graph") at
+/// `path`, which must end in `.zova` and must not exist.
+#[pyfunction]
+pub(crate) fn create_store(role: &str, path: &str) -> PyResult<()> {
+    zova_rust::create_store(parse_store_role(role)?, path).map_err(zova_error)
+}
+
+fn parse_store_role(role: &str) -> PyResult<zova_rust::StoreRole> {
+    match role {
+        "object" => Ok(zova_rust::StoreRole::Object),
+        "vector" => Ok(zova_rust::StoreRole::Vector),
+        "graph" => Ok(zova_rust::StoreRole::Graph),
+        _ => Err(PyValueError::new_err(
+            "store role must be 'object', 'vector' or 'graph'",
+        )),
+    }
+}
+
+/// The store bound for one role, from `Database.bound_store`. `path` is
+/// recorded as given at bind time.
+#[pyclass(name = "BoundStoreInfo", frozen, skip_from_py_object)]
+pub(crate) struct PyBoundStoreInfo {
+    #[pyo3(get)]
+    path: String,
+    #[pyo3(get)]
+    store_id: String,
+    #[pyo3(get)]
+    bound_set_id: String,
+    #[pyo3(get)]
+    epoch: u64,
+}
+
+#[pymethods]
+impl PyBoundStoreInfo {
+    fn __repr__(&self) -> String {
+        format!(
+            "BoundStoreInfo(path='{}', store_id='{}', bound_set_id='{}', epoch={})",
+            self.path, self.store_id, self.bound_set_id, self.epoch
+        )
+    }
+}
+
+impl From<zova_rust::BoundStoreInfo> for PyBoundStoreInfo {
+    fn from(info: zova_rust::BoundStoreInfo) -> Self {
+        Self {
+            path: info.path.to_string_lossy().into_owned(),
+            store_id: info.store_id,
+            bound_set_id: info.bound_set_id,
+            epoch: info.epoch,
+        }
+    }
+}
+
+/// Rows `Database.split_store` moved into the new store. Only the counts of
+/// the split role are set.
+#[pyclass(name = "SplitStoreCounts", frozen, skip_from_py_object)]
+pub(crate) struct PySplitStoreCounts {
+    #[pyo3(get)]
+    objects: u64,
+    #[pyo3(get)]
+    chunks: u64,
+    #[pyo3(get)]
+    manifest_rows: u64,
+    #[pyo3(get)]
+    vector_collections: u64,
+    #[pyo3(get)]
+    vectors: u64,
+    #[pyo3(get)]
+    graphs: u64,
+    #[pyo3(get)]
+    nodes: u64,
+    #[pyo3(get)]
+    edges: u64,
+}
+
+#[pymethods]
+impl PySplitStoreCounts {
+    fn __repr__(&self) -> String {
+        format!(
+            "SplitStoreCounts(objects={}, chunks={}, manifest_rows={}, \
+             vector_collections={}, vectors={}, graphs={}, nodes={}, edges={})",
+            self.objects,
+            self.chunks,
+            self.manifest_rows,
+            self.vector_collections,
+            self.vectors,
+            self.graphs,
+            self.nodes,
+            self.edges
+        )
+    }
+}
+
+impl From<zova_rust::SplitStoreCounts> for PySplitStoreCounts {
+    fn from(counts: zova_rust::SplitStoreCounts) -> Self {
+        Self {
+            objects: counts.objects,
+            chunks: counts.chunks,
+            manifest_rows: counts.manifest_rows,
+            vector_collections: counts.vector_collections,
+            vectors: counts.vectors,
+            graphs: counts.graphs,
+            nodes: counts.nodes,
+            edges: counts.edges,
+        }
+    }
 }
 
 /// What `Database.reclaim_space` did for one member file.

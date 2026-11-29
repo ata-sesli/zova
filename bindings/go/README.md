@@ -336,6 +336,22 @@ if _, err := db.SetJournalMode(zova.JournalModeWAL); err != nil {
 members, err := db.Checkpoint(zova.CheckpointTruncate)
 ```
 
+Bound stores keep a main database's objects, vectors or graphs in separate
+`.zova` files. `CreateStore(zova.StoreRoleObject, path)` creates an empty
+store; `BindStore`, `SplitStore` (which moves existing rows and returns
+`SplitStoreCounts`), `UnbindStore` and `BoundStore` (nil when unbound) run on
+`DB`. They need a read-write handle outside a transaction; a bound path is
+recorded as given.
+
+```go
+if err := zova.CreateStore(zova.StoreRoleObject, "objects.zova"); err != nil {
+    log.Fatal(err)
+}
+if err := db.BindStore(zova.StoreRoleObject, "objects.zova"); err != nil {
+    log.Fatal(err)
+}
+```
+
 Experimental: `SetCommitProtocol(zova.CommitProtocolCWAL)` switches the set to
 the cross-file commit protocol (CWAL), so a transaction that writes several
 members commits atomically across them, and `CommitProtocolNone` switches back.

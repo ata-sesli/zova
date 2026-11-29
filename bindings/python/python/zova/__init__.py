@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from ._native import (
+    BoundStoreInfo,
     CheckpointedMember,
     ClosedHandleError,
     Database,
@@ -40,6 +41,7 @@ from ._native import (
     Progress,
     ReclaimedMember,
     SavepointContext,
+    SplitStoreCounts,
     Subscription,
     Vector,
     VectorCollectionInfo,
@@ -50,6 +52,7 @@ from ._native import (
     abi_version,
     abi_version_string,
     convert_sqlite_to_zova,
+    create_store,
     encode_f32_le,
     migrate_database,
     object_chunk_id,
@@ -186,6 +189,7 @@ def probe_format(path: str) -> FormatInfo:
 
 
 __all__ = [
+    "BoundStoreInfo",
     "CheckpointedMember",
     "ClosedHandleError",
     "ColumnType",
@@ -232,6 +236,7 @@ __all__ = [
     "Progress",
     "ReclaimedMember",
     "SavepointContext",
+    "SplitStoreCounts",
     "Subscription",
     "Step",
     "Vector",
@@ -248,6 +253,7 @@ __all__ = [
     "abi_version",
     "abi_version_string",
     "convert_sqlite_to_zova",
+    "create_store",
     "encode_f32_le",
     "migrate_database",
     "object_chunk_id",

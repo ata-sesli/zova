@@ -114,6 +114,30 @@ export type CheckpointModeName = "passive" | "full" | "restart" | "truncate";
 /** Commit protocol of a database set, for `setCommitProtocol`. */
 export type CommitProtocolName = "none" | "cwal";
 
+/** Role of a bound store. */
+export type StoreRole = "object" | "vector" | "graph";
+
+/** The store bound for one role, from `boundStore`. */
+export interface BoundStoreInfo {
+  /** The path as recorded at bind time. */
+  readonly path: string;
+  readonly storeId: string;
+  readonly boundSetId: string;
+  readonly epoch: bigint;
+}
+
+/** Rows `splitStore` moved into the new store; only the split role's are set. */
+export interface SplitStoreCounts {
+  readonly objects: bigint;
+  readonly chunks: bigint;
+  readonly manifestRows: bigint;
+  readonly vectorCollections: bigint;
+  readonly vectors: bigint;
+  readonly graphs: bigint;
+  readonly nodes: bigint;
+  readonly edges: bigint;
+}
+
 /** Journal mode of one member of a database set. */
 export interface JournalModeMember {
   readonly member: ProgressMember;

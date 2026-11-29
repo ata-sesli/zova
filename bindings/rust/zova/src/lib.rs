@@ -2,7 +2,8 @@
 //!
 //! This Rust binding currently covers database lifecycle, records through
 //! prepared SQL statements, transactions, explicit vacuum, free-page reclaim,
-//! set-wide journal mode and WAL checkpoints, the experimental cross-file
+//! set-wide journal mode and WAL checkpoints, bound-store management, the
+//! experimental cross-file
 //! commit protocol,
 //! backup/compact/restore, objects, chunks, manifests, range reads, assembly, `ObjectWriter`,
 //! vector collections, vector CRUD, exact vector search, and SQL-native vector
@@ -11,6 +12,7 @@
 //! statically linked plugins. Use `SharedDatabase` when one serialized handle
 //! should be shared across Rust threads.
 
+mod bound_store;
 mod database;
 mod error;
 mod extension;
@@ -27,6 +29,7 @@ mod sql_function;
 mod statement;
 mod vector;
 
+pub use bound_store::{create_store, BoundStoreInfo, SplitStoreCounts, StoreRole};
 pub use database::{
     abi_version, abi_version_string, migrate_database, migrate_database_with_extensions,
     migrate_database_with_plugins, migrate_database_with_plugins_and_progress,

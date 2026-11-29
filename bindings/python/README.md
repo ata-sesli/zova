@@ -198,6 +198,21 @@ with zova.Database.open("app.zova") as db:
         print(member.member, member.wal_frames, member.checkpointed_frames)
 ```
 
+Bound stores keep a main database's objects, vectors or graphs in separate
+`.zova` files. `zova.create_store(role, path)` creates an empty store, with
+`role` one of "object", "vector" or "graph"; `bind_store`, `split_store`
+(which moves existing rows and returns `SplitStoreCounts`), `unbind_store` and
+`bound_store` (a `BoundStoreInfo`, or `None` when unbound) run on `Database`.
+They need a read-write handle outside a transaction; a bound path is recorded
+as given.
+
+```python
+zova.create_store("object", "objects.zova")
+with zova.Database.open("app.zova") as db:
+    db.bind_store("object", "objects.zova")
+    print(db.bound_store("object").path)
+```
+
 Experimental: `set_commit_protocol("cwal")` switches the set to the cross-file
 commit protocol (CWAL), so a transaction that writes several members commits
 atomically across them, and `set_commit_protocol("none")` switches back. It

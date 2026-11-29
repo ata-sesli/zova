@@ -12,9 +12,9 @@ mod statement;
 mod vector;
 
 use database::{
-    convert_sqlite_to_zova, migrate_database, probe_format, restore_backup,
-    restore_backup_to_memory, PyCheckpointedMember, PyDatabase, PyFormatInfo, PyJournalModeMember,
-    PyReclaimedMember, PySavepointContext,
+    convert_sqlite_to_zova, create_store, migrate_database, probe_format, restore_backup,
+    restore_backup_to_memory, PyBoundStoreInfo, PyCheckpointedMember, PyDatabase, PyFormatInfo,
+    PyJournalModeMember, PyReclaimedMember, PySavepointContext, PySplitStoreCounts,
 };
 use error::{ClosedHandleError, ZovaError};
 use extension::{
@@ -72,6 +72,8 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyReclaimedMember>()?;
     m.add_class::<PyJournalModeMember>()?;
     m.add_class::<PyCheckpointedMember>()?;
+    m.add_class::<PyBoundStoreInfo>()?;
+    m.add_class::<PySplitStoreCounts>()?;
     m.add_class::<PyGraphInfo>()?;
     m.add_class::<PyGraphNodeInput>()?;
     m.add_class::<PyGraphNode>()?;
@@ -94,6 +96,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFreshBuildResult>()?;
     m.add_class::<PyLinkedPlugin>()?;
     m.add_function(wrap_pyfunction!(convert_sqlite_to_zova, m)?)?;
+    m.add_function(wrap_pyfunction!(create_store, m)?)?;
     m.add_function(wrap_pyfunction!(restore_backup, m)?)?;
     m.add_function(wrap_pyfunction!(restore_backup_to_memory, m)?)?;
     m.add_function(wrap_pyfunction!(probe_format, m)?)?;

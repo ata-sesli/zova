@@ -475,6 +475,11 @@ Use the matching `object-store unbind`, `vector-store unbind`, or
 `graph-store unbind` command to remove binding metadata without deleting the
 store file.
 
+The same create, bind, split, unbind and info operations are in the C ABI
+(`zova_database_create_store`, `zova_database_bind_store`,
+`zova_database_split_store`, `zova_database_unbind_store` and
+`zova_database_bound_store_info`) and in every native binding.
+
 `bind` is a safe set-or-replace operation for already-empty or already-bound
 storage: Zova validates the new store file before updating the main database's
 binding metadata. It rejects a first-time bind when the main file already
@@ -1114,8 +1119,9 @@ serialized; open multiple handles for true SQLite concurrency. See
 setup.
 
 Existing Rust object, vector, and graph APIs transparently use a bound store after the
-database is opened. Store create/bind/unbind/split management remains
-native-Zig/CLI-only in v0.25.
+database is opened. `create_store`, `bind_store`, `split_store`, `unbind_store`
+and `bound_store` manage bound stores; before 1.6.0, management was
+native-Zig/CLI-only.
 
 The safe Rust crate wraps every C ABI function, including the opaque-key
 graph, edge-payload, topology-scan and fresh-build session APIs, application
@@ -1153,8 +1159,9 @@ platform and interpreter combinations fail without attempting a native source
 build.
 
 Existing Python object, vector, and graph APIs transparently use a bound store after the
-database is opened. Store create/bind/unbind/split management remains
-native-Zig/CLI-only in v0.25. The Python package wraps every C ABI function,
+database is opened. `create_store`, `bind_store`, `split_store`, `unbind_store`
+and `bound_store` manage bound stores; before 1.6.0, management was
+native-Zig/CLI-only. The Python package wraps every C ABI function,
 including the opaque-key graph, edge-payload, topology-scan and fresh-build
 session APIs, application SQL functions, and linked plugins. See the
 [Python binding README](bindings/python/README.md#low-level-surfaces).
@@ -1194,8 +1201,9 @@ zig build c-abi
 ```
 
 Existing Go object, vector, and graph APIs transparently use a bound store after the
-database is opened. Store create/bind/unbind/split management remains
-native-Zig/CLI-only in v0.25. The Go package wraps every C ABI function,
+database is opened. `CreateStore`, `BindStore`, `SplitStore`, `UnbindStore`
+and `BoundStore` manage bound stores; before 1.6.0, management was
+native-Zig/CLI-only. The Go package wraps every C ABI function,
 including the opaque-key graph, edge-payload, topology-scan and fresh-build
 session APIs, application SQL functions, and statically linked plugins. See
 the [Go binding README](bindings/go/README.md#low-level-surfaces).

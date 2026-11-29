@@ -367,6 +367,21 @@ for member in db.checkpoint(CheckpointMode::Truncate)? {
 }
 ```
 
+Bound stores keep a main database's objects, vectors or graphs in separate
+`.zova` files. `create_store(StoreRole::Object, path)` creates an empty store;
+`bind_store`, `split_store` (which moves existing rows and returns
+`SplitStoreCounts`), `unbind_store` and `bound_store` (`None` when unbound) run
+on `Database` and `SharedDatabase`. They need a read-write handle outside a
+transaction; a bound path is recorded as given.
+
+```rust
+use zova::StoreRole;
+
+zova::create_store(StoreRole::Object, "objects.zova")?;
+db.bind_store(StoreRole::Object, "objects.zova")?;
+let info = db.bound_store(StoreRole::Object)?.expect("bound");
+```
+
 Experimental: `set_commit_protocol(CommitProtocol::Cwal)` switches the set to
 the cross-file commit protocol (CWAL), so a transaction that writes several
 members commits atomically across them, and `CommitProtocol::None` switches

@@ -247,7 +247,7 @@ pub(crate) fn take_extension_list(
     out
 }
 
-fn string_from_parts(data: *const c_char, len: usize) -> Result<String> {
+pub(crate) fn string_from_parts(data: *const c_char, len: usize) -> Result<String> {
     if data.is_null() {
         return Ok(String::new());
     }

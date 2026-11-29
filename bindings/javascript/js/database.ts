@@ -45,7 +45,8 @@ import {
   checkpointedMember, journalModeMember, nativeExtensionOptions, reclaimedMember,
 } from "./types.js";
 import type {
-  CheckpointedMember, CheckpointModeName, CommitProtocolName, JournalModeMember, JournalModeName,
+  BoundStoreInfo, CheckpointedMember, CheckpointModeName, CommitProtocolName, JournalModeMember,
+  JournalModeName, SplitStoreCounts, StoreRole,
   CreateOptions, ExtensionInfo, ExtensionOptions, FormatInfo, KvEntry, KvScanOptions, KvScanPage, OpenOptions, ReclaimedMember,
   ReclaimOptions,
 } from "./types.js";
@@ -395,6 +396,43 @@ export class Database {
    */
   setCommitProtocol(protocol: CommitProtocolName): void {
     callNative(() => this.#native.setCommitProtocol(protocol));
+  }
+
+  /**
+   * Bind the store file at `path` for `role`, or replace the store already
+   * bound for it. The path is recorded as given. A first bind throws
+   * `ZOVA_BOUND_STORE_EXISTS` while this database still holds data of that
+   * role; `splitStore` moves it instead.
+   *
+   * Bind, split and unbind need a read-write handle (`ZOVA_READ_ONLY`)
+   * outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`) on a set whose
+   * commit protocol is "none" (`ZOVA_MISUSE`). Changing the object store also
+   * needs no open object writers or readers (`ZOVA_MISUSE`).
+   */
+  bindStore(role: StoreRole, path: string): void {
+    callNative(() => this.#native.bindStore(role, path));
+  }
+
+  /**
+   * Create a store file at `path`, move this database's data of `role` into
+   * it in one transaction, and bind it. Throws `ZOVA_BOUND_STORE_EXISTS` when
+   * `role` is already bound.
+   */
+  splitStore(role: StoreRole, path: string): SplitStoreCounts {
+    return callNative(() => this.#native.splitStore(role, path));
+  }
+
+  /**
+   * Remove the binding of `role` (`ZOVA_BOUND_STORE_NOT_FOUND` when there is
+   * none). The store file is left as it is.
+   */
+  unbindStore(role: StoreRole): void {
+    callNative(() => this.#native.unbindStore(role));
+  }
+
+  /** The store bound for `role`, or `null`. */
+  boundStore(role: StoreRole): BoundStoreInfo | null {
+    return callNative(() => this.#native.boundStore(role)) ?? null;
   }
 
   lastInsertRowid(): bigint {
@@ -943,6 +981,14 @@ export class Database {
       ),
     );
   }
+}
+
+/**
+ * Create an empty store file for `role` at `path`, which must end in `.zova`
+ * and must not exist.
+ */
+export function createStore(role: StoreRole, path: string): void {
+  callNative(() => native.createStore(role, path));
 }
 
 export function restoreBackup(
