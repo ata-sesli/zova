@@ -1,0 +1,12 @@
+== N files: live writer + 2 reader processes x 2 threads
+2 files cwal ckpt=all: {'reads': 5919, 'mixed': 0, 'broken': 0, 'snapshot_reads': 2468, 'seq_retries': 1341, 'snapshot_waits': 0, 'admission_waits': 123, 'ckpt_violations': 0} check=ok
+2 files cwal ckpt=passive: {'reads': 4442, 'mixed': 0, 'broken': 0, 'snapshot_reads': 2927, 'seq_retries': 1473, 'snapshot_waits': 1, 'admission_waits': 115, 'ckpt_violations': 0} check=ok
+3 files plain ckpt=all: {'reads': 4348, 'mixed': 357, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+3 files plain ckpt=passive: {'reads': 3111, 'mixed': 541, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+3 files cwal ckpt=all: {'reads': 4334, 'mixed': 0, 'broken': 0, 'snapshot_reads': 1261, 'seq_retries': 1080, 'snapshot_waits': 0, 'admission_waits': 136, 'ckpt_violations': 0} check=ok
+3 files cwal ckpt=passive: {'reads': 2691, 'mixed': 0, 'broken': 0, 'snapshot_reads': 2241, 'seq_retries': 2017, 'snapshot_waits': 16, 'admission_waits': 157, 'ckpt_violations': 0} check=ok
+8 files plain ckpt=all: {'reads': 2220, 'mixed': 209, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+8 files plain ckpt=passive: {'reads': 1524, 'mixed': 704, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+8 files cwal ckpt=all: {'reads': 2215, 'mixed': 0, 'broken': 0, 'snapshot_reads': 161, 'seq_retries': 257, 'snapshot_waits': 16, 'admission_waits': 58, 'ckpt_violations': 0} check=ok
+8 files cwal ckpt=passive: {'reads': 735, 'mixed': 0, 'broken': 0, 'snapshot_reads': 707, 'seq_retries': 1343, 'snapshot_waits': 103, 'admission_waits': 382, 'ckpt_violations': 0} check=ok
+RESULT PASS
