@@ -1,0 +1,167 @@
+# github.com/ata-sesli/zova/bindings/go.test
+ld: warning: ignoring duplicate libraries: '-lzova_c'
+ld: warning: search path '/Volumes/wipesides/codebase-memory-mcp-cache/cwal-verify2/zova/zig-out/lib' not found
+ld: warning: object file (/Volumes/wipesides/codebase-memory-mcp-cache/cwal-verify2/cwal-lib/lib/libzova_c.a[2](compiler_rt.o)) was built for newer 'macOS' version (15.7.8) than being linked (15.0)
+ld: warning: object file (/Volumes/wipesides/codebase-memory-mcp-cache/cwal-verify2/cwal-lib/lib/libzova_c.a[3](sqlite3.o)) was built for newer 'macOS' version (15.7.8) than being linked (15.0)
+ld: warning: object file (/Volumes/wipesides/codebase-memory-mcp-cache/cwal-verify2/cwal-lib/lib/libzova_c.a[4](zova_c_zcu.o)) was built for newer 'macOS' version (15.7.8) than being linked (15.0)
+=== RUN   TestBoundStoreCreateBindUnbindAndInfo
+--- PASS: TestBoundStoreCreateBindUnbindAndInfo (0.10s)
+=== RUN   TestSplitStoreMovesObjects
+--- PASS: TestSplitStoreMovesObjects (0.06s)
+=== RUN   TestExtensionLifecycleManageBundledTrgm
+--- PASS: TestExtensionLifecycleManageBundledTrgm (0.03s)
+=== RUN   TestExtensionLifecycleUseAfterClose
+--- PASS: TestExtensionLifecycleUseAfterClose (0.04s)
+=== RUN   TestFreshBuildCommitsTablesFTSGraphAndVectors
+--- PASS: TestFreshBuildCommitsTablesFTSGraphAndVectors (0.00s)
+=== RUN   TestFailedOrClosedFreshBuildsRollBack
+--- PASS: TestFailedOrClosedFreshBuildsRollBack (0.00s)
+=== RUN   TestGraphBatchMutationsAndDegree
+--- PASS: TestGraphBatchMutationsAndDegree (0.00s)
+=== RUN   TestKeyedGraphCRUDPayloadsDegreesAndScan
+--- PASS: TestKeyedGraphCRUDPayloadsDegreesAndScan (0.00s)
+=== RUN   TestDirectionalWalks
+--- PASS: TestDirectionalWalks (0.00s)
+=== RUN   TestFreshGraphBuildsPublishInputAlignedKeys
+--- PASS: TestFreshGraphBuildsPublishInputAlignedKeys (0.00s)
+=== RUN   TestVectorBatchDeleteAndMultiI8Search
+--- PASS: TestVectorBatchDeleteAndMultiI8Search (0.00s)
+=== RUN   TestGraphLifecycleNodeEdgeTraversalAndTargets
+--- PASS: TestGraphLifecycleNodeEdgeTraversalAndTargets (0.05s)
+=== RUN   TestSQLNativeGraphHelpersJoinAppRows
+--- PASS: TestSQLNativeGraphHelpersJoinAppRows (0.03s)
+=== RUN   TestGraphTransactionsReadOnlyValidationAndVectorMetadata
+--- PASS: TestGraphTransactionsReadOnlyValidationAndVectorMetadata (0.03s)
+=== RUN   TestSetJournalModeSwitchesAndReportsTheSet
+--- PASS: TestSetJournalModeSwitchesAndReportsTheSet (0.03s)
+=== RUN   TestInMemoryDatabaseKeepsMemoryJournalMode
+--- PASS: TestInMemoryDatabaseKeepsMemoryJournalMode (0.00s)
+=== RUN   TestSetCommitProtocolSwitchesAWALSetOrReportsAnUnsupportedLibrary
+--- PASS: TestSetCommitProtocolSwitchesAWALSetOrReportsAnUnsupportedLibrary (0.08s)
+=== RUN   TestCWALCommitsATransactionAcrossMainAndABoundStore
+--- PASS: TestCWALCommitsATransactionAcrossMainAndABoundStore (0.21s)
+=== RUN   TestKvCRUDPreservesExactBytes
+--- PASS: TestKvCRUDPreservesExactBytes (0.03s)
+=== RUN   TestKvGetManyPreservesOrderAndDuplicates
+--- PASS: TestKvGetManyPreservesOrderAndDuplicates (0.02s)
+=== RUN   TestKvPutManyAndDeleteMany
+--- PASS: TestKvPutManyAndDeleteMany (0.02s)
+=== RUN   TestKvPartitionsByNamespace
+--- PASS: TestKvPartitionsByNamespace (0.03s)
+=== RUN   TestKvScanPagesInKeyByteOrder
+--- PASS: TestKvScanPagesInKeyByteOrder (0.03s)
+=== RUN   TestKvConditionalWritesReportWhetherTheyApplied
+--- PASS: TestKvConditionalWritesReportWhetherTheyApplied (0.03s)
+=== RUN   TestCreateWithOptionsSetsThePageSize
+--- PASS: TestCreateWithOptionsSetsThePageSize (0.02s)
+=== RUN   TestLinkedPluginsOpenUpgradeAndRebuild
+--- PASS: TestLinkedPluginsOpenUpgradeAndRebuild (0.03s)
+=== RUN   TestMigrationAcceptsLinkedPlugins
+--- PASS: TestMigrationAcceptsLinkedPlugins (0.05s)
+=== RUN   TestBundleTrustFunctionsReportNativeErrors
+--- PASS: TestBundleTrustFunctionsReportNativeErrors (0.00s)
+=== RUN   TestProbeFormatClassifiesFormats
+--- PASS: TestProbeFormatClassifiesFormats (0.03s)
+=== RUN   TestProbeFormatRejectsNonZovaPaths
+--- PASS: TestProbeFormatRejectsNonZovaPaths (0.00s)
+=== RUN   TestMigrateFixtureForwardAndReopen
+--- PASS: TestMigrateFixtureForwardAndReopen (0.03s)
+=== RUN   TestMigrateNoVerifyFlag
+--- PASS: TestMigrateNoVerifyFlag (0.02s)
+=== RUN   TestMigrateFailureStatuses
+--- PASS: TestMigrateFailureStatuses (0.00s)
+=== RUN   TestMigrateCurrentFormatReportsNoMigrationPath
+--- PASS: TestMigrateCurrentFormatReportsNoMigrationPath (0.03s)
+=== RUN   TestMigrateWithEmptyExtensionOptionsMatchesPlainMigrate
+--- PASS: TestMigrateWithEmptyExtensionOptionsMatchesPlainMigrate (0.02s)
+=== RUN   TestMigrateWithUnloadableBundleFailsWithoutOutput
+--- PASS: TestMigrateWithUnloadableBundleFailsWithoutOutput (0.00s)
+=== RUN   TestNetworKitPageRankSQL
+    networkit_pagerank_test.go:11: requires NetworKit reference fixture
+--- SKIP: TestNetworKitPageRankSQL (0.00s)
+=== RUN   TestNotificationsFollowTransactionsAndSQLNotify
+--- PASS: TestNotificationsFollowTransactionsAndSQLNotify (0.02s)
+=== RUN   TestSubscriptionCloseAndValidation
+--- PASS: TestSubscriptionCloseAndValidation (0.02s)
+=== RUN   TestInMemoryKvBatchEmitsOneAggregateNotification
+--- PASS: TestInMemoryKvBatchEmitsOneAggregateNotification (0.00s)
+=== RUN   TestNotificationObjectMetadataWorkflow
+--- PASS: TestNotificationObjectMetadataWorkflow (0.03s)
+=== RUN   TestNotificationVectorMetadataWorkflow
+--- PASS: TestNotificationVectorMetadataWorkflow (0.03s)
+=== RUN   TestObjectSeekableReaderReadsAndSeeks
+--- PASS: TestObjectSeekableReaderReadsAndSeeks (0.07s)
+=== RUN   TestObjectSeekableReaderServesHTTPRanges
+--- PASS: TestObjectSeekableReaderServesHTTPRanges (0.04s)
+=== RUN   TestDatabaseCloseClosesSeekableReaders
+--- PASS: TestDatabaseCloseClosesSeekableReaders (0.03s)
+=== RUN   TestObjectIDHelpersAreSHA256Identities
+--- PASS: TestObjectIDHelpersAreSHA256Identities (0.00s)
+=== RUN   TestObjectRoundTripRangeAndDelete
+--- PASS: TestObjectRoundTripRangeAndDelete (0.03s)
+=== RUN   TestObjectManifestLooseChunksAndAssembly
+--- PASS: TestObjectManifestLooseChunksAndAssembly (0.06s)
+=== RUN   TestObjectWriterLifecycle
+--- PASS: TestObjectWriterLifecycle (0.03s)
+=== RUN   TestRecordsObjectsAndConvertedDatabases
+--- PASS: TestRecordsObjectsAndConvertedDatabases (0.05s)
+=== RUN   TestProfileAwareObjectOperationsAndReader
+--- PASS: TestProfileAwareObjectOperationsAndReader (0.06s)
+=== RUN   TestObjectCompressionIsOptInAndKeepsIDsAndBytes
+--- PASS: TestObjectCompressionIsOptInAndKeepsIDsAndBytes (0.06s)
+=== RUN   TestPluginSelectionRejectsNulBeforeMutation
+--- PASS: TestPluginSelectionRejectsNulBeforeMutation (0.00s)
+=== RUN   TestPortablePluginPackage
+    plugin_loading_test.go:22: requires isolated portable plugin package fixture
+--- SKIP: TestPortablePluginPackage (0.00s)
+=== RUN   TestBackupAndCompactReportProgressAndCancel
+--- PASS: TestBackupAndCompactReportProgressAndCancel (0.04s)
+=== RUN   TestProgressCallbackPanicCancelsAndPropagates
+--- PASS: TestProgressCallbackPanicCancelsAndPropagates (0.03s)
+=== RUN   TestMigrateReportsProgressAndCancelLeavesSourceUnchanged
+--- PASS: TestMigrateReportsProgressAndCancelLeavesSourceUnchanged (0.03s)
+=== RUN   TestReclaimSpaceReleasesFreePagesInBoundedSteps
+--- PASS: TestReclaimSpaceReleasesFreePagesInBoundedSteps (0.03s)
+=== RUN   TestReclaimSpaceReportsNoneMode
+--- PASS: TestReclaimSpaceReportsNoneMode (0.03s)
+=== RUN   TestSQLFunctionsReceiveArgumentsAndReturnEveryResultType
+--- PASS: TestSQLFunctionsReceiveArgumentsAndReturnEveryResultType (0.00s)
+=== RUN   TestSQLFunctionPanicsBecomeSQLErrors
+--- PASS: TestSQLFunctionPanicsBecomeSQLErrors (0.00s)
+=== RUN   TestInvalidSQLFunctionRegistrationsAreRejected
+--- PASS: TestInvalidSQLFunctionRegistrationsAreRejected (0.00s)
+=== RUN   TestSQLFunctionsRunFromManyGoroutines
+--- PASS: TestSQLFunctionsRunFromManyGoroutines (0.00s)
+=== RUN   TestUSearchSQL
+    usearch_test.go:10: requires USearch reference fixture
+--- SKIP: TestUSearchSQL (0.00s)
+=== RUN   TestVectorCollectionCRUDAndBatch
+--- PASS: TestVectorCollectionCRUDAndBatch (0.03s)
+=== RUN   TestRawI8AndF16VectorsRoundtripAndSearch
+--- PASS: TestRawI8AndF16VectorsRoundtripAndSearch (0.02s)
+=== RUN   TestVectorSearchVariants
+--- PASS: TestVectorSearchVariants (0.03s)
+=== RUN   TestVectorsReopenConversionSQLNativeAndMixedWorkflow
+--- PASS: TestVectorsReopenConversionSQLNativeAndMixedWorkflow (0.05s)
+=== RUN   TestSQLiteCapabilities
+--- PASS: TestSQLiteCapabilities (0.02s)
+=== RUN   TestABIVersionAndStatusNames
+--- PASS: TestABIVersionAndStatusNames (0.00s)
+=== RUN   TestCreateOpenExecAndPreparedStatements
+--- PASS: TestCreateOpenExecAndPreparedStatements (0.02s)
+=== RUN   TestBundledTrgmExtensionSQLSurfaceWorksAfterReopen
+--- PASS: TestBundledTrgmExtensionSQLSurfaceWorksAfterReopen (0.04s)
+=== RUN   TestResetClearBindingsTransactionsVacuumAndMultipleHandles
+--- PASS: TestResetClearBindingsTransactionsVacuumAndMultipleHandles (0.03s)
+=== RUN   TestBackupCompactAndRestore
+--- PASS: TestBackupCompactAndRestore (0.04s)
+=== RUN   TestCreateMemoryAndRestoreBackupToMemory
+--- PASS: TestCreateMemoryAndRestoreBackupToMemory (0.03s)
+=== RUN   TestConversionInteriorNULAndUseAfterClose
+--- PASS: TestConversionInteriorNULAndUseAfterClose (0.04s)
+=== RUN   TestConcurrentOneDBCallsAndCopiedDiagnostics
+--- PASS: TestConcurrentOneDBCallsAndCopiedDiagnostics (0.06s)
+=== RUN   Example
+--- PASS: Example (0.02s)
+PASS
+ok  	github.com/ata-sesli/zova/bindings/go	2.460s

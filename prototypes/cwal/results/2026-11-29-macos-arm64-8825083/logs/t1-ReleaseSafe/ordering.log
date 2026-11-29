@@ -1,0 +1,64 @@
+== concurrent snapshots: writer + 2 reader processes x 2 threads
+plain ckpt=all: {'reads': 1019, 'mixed': 22, 'broken': 0, 'reopen': 8, 'ckpt_attempts': 40, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 507} check=ok
+cwal ckpt=all: {'reads': 1221, 'mixed': 0, 'broken': 0, 'reopen': 12, 'ckpt_attempts': 48, 'ckpt_denied': 48, 'snapshot_reads': 195, 'seq_retries': 104, 'snapshot_waits': 0, 'admission_waits': 40, 'ckpt_races': 0, 'ckpt_fallbacks': 2, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 608} check=ok
+plain ckpt=passive: {'reads': 304, 'mixed': 133, 'broken': 0, 'reopen': 0, 'ckpt_attempts': 12, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 151} check=ok
+cwal ckpt=passive: {'reads': 673, 'mixed': 0, 'broken': 0, 'reopen': 4, 'ckpt_attempts': 24, 'ckpt_denied': 24, 'snapshot_reads': 422, 'seq_retries': 213, 'snapshot_waits': 0, 'admission_waits': 1, 'ckpt_races': 3, 'ckpt_fallbacks': 10, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 334} check=ok
+== writer killed holding a checkpoint lock; the next writer clears the counter
+    crash at ckpt-locked#1: active after crash=1 after next writer=0 snapshot_reads=2552 ckpt_fallbacks=0 check=ok
+    crash at ckpt-locked#2: active after crash=1 after next writer=0 snapshot_reads=3063 ckpt_fallbacks=0 check=ok
+    crash at ckpt-locked#3: active after crash=1 after next writer=0 snapshot_reads=2630 ckpt_fallbacks=0 check=ok
+    crash at ckpt-locked#4: active after crash=1 after next writer=0 snapshot_reads=2297 ckpt_fallbacks=0 check=ok
+    crash at ckpt-locked#5: active after crash=1 after next writer=0 snapshot_reads=2141 ckpt_fallbacks=0 check=ok
+== last reader closes after the writer is killed at each of its first 40 fsyncs
+  [plain close checkpoint] 1/40 (0s)
+  [plain close checkpoint] 14/40 (6s)
+  [plain close checkpoint] 27/40 (11s)
+  [plain close checkpoint] 40/40 (16s)
+plain: runs=40 check_failures=11
+     sync#3 FAIL torn pairs main=1 store=0
+     sync#4 FAIL torn pairs main=1 store=0
+     sync#6 FAIL torn pairs main=2 store=1
+  [cwal close checkpoint] 1/40 (0s)
+  [cwal close checkpoint] 14/40 (6s)
+  [cwal close checkpoint] 27/40 (11s)
+  [cwal close checkpoint] 40/40 (17s)
+cwal: runs=40 check_failures=0
+== N files: live writer + 2 reader processes x 2 threads
+2 files cwal ckpt=all: {'reads': 6881, 'mixed': 0, 'broken': 0, 'snapshot_reads': 2548, 'seq_retries': 1171, 'snapshot_waits': 6, 'admission_waits': 134, 'ckpt_violations': 0} check=ok
+2 files cwal ckpt=passive: {'reads': 5023, 'mixed': 0, 'broken': 0, 'snapshot_reads': 3776, 'seq_retries': 1844, 'snapshot_waits': 7, 'admission_waits': 120, 'ckpt_violations': 0} check=ok
+3 files plain ckpt=all: {'reads': 5574, 'mixed': 117, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+3 files plain ckpt=passive: {'reads': 2161, 'mixed': 1045, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+3 files cwal ckpt=all: {'reads': 4976, 'mixed': 0, 'broken': 0, 'snapshot_reads': 1539, 'seq_retries': 965, 'snapshot_waits': 6, 'admission_waits': 116, 'ckpt_violations': 0} check=ok
+3 files cwal ckpt=passive: {'reads': 3113, 'mixed': 0, 'broken': 0, 'snapshot_reads': 2929, 'seq_retries': 2028, 'snapshot_waits': 25, 'admission_waits': 191, 'ckpt_violations': 0} check=ok
+8 files plain ckpt=all: {'reads': 2201, 'mixed': 76, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+8 files plain ckpt=passive: {'reads': 1046, 'mixed': 674, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+8 files cwal ckpt=all: {'reads': 2105, 'mixed': 0, 'broken': 0, 'snapshot_reads': 326, 'seq_retries': 312, 'snapshot_waits': 11, 'admission_waits': 106, 'ckpt_violations': 0} check=ok
+8 files cwal ckpt=passive: {'reads': 856, 'mixed': 0, 'broken': 0, 'snapshot_reads': 832, 'seq_retries': 1165, 'snapshot_waits': 119, 'admission_waits': 498, 'ckpt_violations': 0} check=ok
+== T3/T7: exclusive member ownership (cross-process, same-process, races, hard links, bind mounts)
+pass B (reader) while A held, other process               | open-error MemberOwned
+pass B (writer) while A held, other process               | open-error MemberOwned
+pass A's main with 2 members while A held, other process  | open-error MemberOwned
+pass A again while A held, other process                  | ready ok
+pass A's WAL files unchanged by the refusals              | {'main.db': 0, 's1.db': 0, 's2.db': 0}
+pass A (writer) while B held, other process               | open-error MemberOwned
+pass B while A held, same process                         | open-error MemberOwned
+pass A while B held, same process                         | open-error MemberOwned
+pass A's main with 2 members while A held, same process   | open-error MemberOwned
+pass A twice in one process                               | ready ok
+pass B after A's holder was killed                        | ready ok
+pass A after B closed                                     | ready ok
+pass set listing one file twice (symlink)                 | open-error ProtocolViolation
+pass dp-own-a intact afterwards                           | check ok
+pass dp-own-b intact afterwards                           | check ok
+pass race: A vs B (shared member via symlink)             | overlaps=0 opened_a=1517 opened_b=1338 refused=2234 errors=0 
+pass race: A vs A's main with 2 members                   | overlaps=0 opened_a=1367 opened_b=1531 refused=2356 errors=0 
+pass hard link: one file twice in one set                 | open-error ProtocolViolation
+pass hard link: B (reader) with A's member while A held   | open-error MemberOwned
+pass hard link: B (writer) with A's member while A held   | open-error MemberOwned
+pass hard link: A again while A held and the link exists  | open-error MemberOwned
+pass hard link: A's WAL files unchanged, no WAL under the link's name | {'main.db': 0, 's1.db': 0, 's2.db': 0}
+pass hard link: A alone while the link exists             | open-error MemberOwned
+pass hard link: A after the link is removed               | ready ok
+pass hard link: A intact afterwards                       | check ok
+skip bind mount: all cases                                | SKIPPED: unshare not found (Linux only)
+RESULT PASS
