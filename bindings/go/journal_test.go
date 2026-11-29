@@ -1,9 +1,19 @@
 package zova
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
+
+// failIfCWALRequired fails a CWAL test that found a library built without
+// CWAL when ZOVA_REQUIRE_CWAL=1, instead of letting it return or skip.
+func failIfCWALRequired(t *testing.T) {
+	t.Helper()
+	if os.Getenv("ZOVA_REQUIRE_CWAL") == "1" {
+		t.Fatal("ZOVA_REQUIRE_CWAL=1, but the native library was built without -Dexperimental-cwal")
+	}
+}
 
 func TestSetJournalModeSwitchesAndReportsTheSet(t *testing.T) {
 	path := tempZovaPath(t, "journal")
@@ -101,6 +111,7 @@ func TestSetCommitProtocolSwitchesAWALSetOrReportsAnUnsupportedLibrary(t *testin
 		if err := db.SetCommitProtocol(CommitProtocolNone); !errorStatusIs(err, StatusUnsupportedZovaVersion) {
 			t.Fatalf("none on an unsupported library: got %v", err)
 		}
+		failIfCWALRequired(t)
 		return
 	}
 	if !errorStatusIs(err, StatusMisuse) {
@@ -156,6 +167,7 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 	}
 	err = db.SetCommitProtocol(CommitProtocolCWAL)
 	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
+		failIfCWALRequired(t)
 		t.Skip("the native library was built without -Dexperimental-cwal")
 	}
 	must(t, err)

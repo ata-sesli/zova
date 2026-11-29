@@ -18,6 +18,15 @@ fn temp_path(name: &str) -> PathBuf {
     path
 }
 
+/// Fails a CWAL test that found a library built without CWAL when
+/// `ZOVA_REQUIRE_CWAL=1`, so that its early return cannot pass unnoticed.
+fn fail_if_cwal_required() {
+    assert!(
+        std::env::var("ZOVA_REQUIRE_CWAL").as_deref() != Ok("1"),
+        "ZOVA_REQUIRE_CWAL=1, but the native library was built without -Dexperimental-cwal"
+    );
+}
+
 fn remove_set(path: &PathBuf) {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = path.clone().into_os_string();
@@ -142,6 +151,7 @@ fn set_commit_protocol_switches_a_wal_set_or_reports_an_unsupported_library() {
                 assert_eq!(err.status(), Some(Status::UnsupportedZovaVersion));
                 drop(db);
                 std::fs::remove_dir_all(&dir).unwrap();
+                fail_if_cwal_required();
                 return;
             }
             // CWAL needs every member in WAL mode.
@@ -219,6 +229,7 @@ fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
             Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
                 drop(db);
                 std::fs::remove_dir_all(&dir).unwrap();
+                fail_if_cwal_required();
                 return;
             }
             result => result.unwrap(),

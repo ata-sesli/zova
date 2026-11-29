@@ -73,6 +73,7 @@ def test_set_commit_protocol_switches_a_wal_set_or_reports_an_unsupported_librar
                 with pytest.raises(zova.ZovaError) as exc:
                     db.set_commit_protocol("none")
                 assert exc.value.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION"
+                _fail_if_cwal_required()
                 return
             # CWAL needs every member in WAL mode.
             assert error.status_name == "ZOVA_MISUSE"
@@ -88,11 +89,19 @@ def test_set_commit_protocol_switches_a_wal_set_or_reports_an_unsupported_librar
         db.set_commit_protocol("none")
 
 
+def _fail_if_cwal_required():
+    """Fail instead of returning or skipping on a library without CWAL when
+    ZOVA_REQUIRE_CWAL=1."""
+    if os.environ.get("ZOVA_REQUIRE_CWAL") == "1":
+        pytest.fail("ZOVA_REQUIRE_CWAL=1, but the native library was built without -Dexperimental-cwal")
+
+
 def _enable_cwal_or_skip(db):
     try:
         db.set_commit_protocol("cwal")
     except zova.ZovaError as error:
         if error.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION":
+            _fail_if_cwal_required()
             pytest.skip("the native library was built without -Dexperimental-cwal")
         raise
 

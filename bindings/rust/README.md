@@ -113,6 +113,10 @@ and Windows MSVC x86_64. Unsupported automatic targets fail explicitly.
 selects an explicit Zig source tree and requires Zig 0.17.0. `ZOVA_INCLUDE_DIR`
 overrides header metadata. See [zova-sys build requirements](zova-sys/README.md#native-build).
 
+The CWAL tests return early, and pass, on a library built without
+`-Dexperimental-cwal`. When testing a CWAL library through `ZOVA_LIB_DIR`, set
+`ZOVA_REQUIRE_CWAL=1` so that they fail instead.
+
 Maintainers generate all five source packages with
 `python3 scripts/generate-rust-platforms.py`. Each package records target and
 version metadata and hashes. CI verifies the same seven-crate artifact set on

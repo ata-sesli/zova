@@ -31,13 +31,24 @@ function expectCode(run: () => unknown, code: string): ZovaError {
   throw new Error(`expected ${code}`);
 }
 
+/**
+ * Return false for a library built without CWAL, or fail when
+ * ZOVA_REQUIRE_CWAL=1, so that a test's early return cannot pass unnoticed.
+ */
+function cwalUnsupported(): false {
+  if (process.env.ZOVA_REQUIRE_CWAL === "1") {
+    throw new Error("ZOVA_REQUIRE_CWAL=1, but the native library was built without -Dexperimental-cwal");
+  }
+  return false;
+}
+
 /** Enable CWAL, or return false on a library built without it. */
 function enableCwal(db: Database): boolean {
   try {
     db.setCommitProtocol("cwal");
     return true;
   } catch (error) {
-    if (error instanceof ZovaError && error.code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") return false;
+    if (error instanceof ZovaError && error.code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") return cwalUnsupported();
     throw error;
   }
 }
@@ -119,6 +130,7 @@ describe("journal mode and checkpoint", () => {
       }
       if (code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") {
         expectCode(() => db.setCommitProtocol("none"), "ZOVA_UNSUPPORTED_ZOVA_VERSION");
+        cwalUnsupported();
         return;
       }
       // CWAL needs every member in WAL mode.
@@ -144,6 +156,7 @@ describe("journal mode and checkpoint", () => {
       );
       expect(["ok", "ZOVA_UNSUPPORTED_ZOVA_VERSION"]).toContain(outcome);
       if (outcome === "ok") await db.setCommitProtocol("none");
+      else cwalUnsupported();
     } finally {
       await db.close();
     }

@@ -185,6 +185,10 @@ and translates them into cgo flags:
 ZOVA_INCLUDE_DIR=/path/to/include ZOVA_LIB_DIR=/path/to/lib sh test.sh
 ```
 
+The CWAL tests skip, or return early, on a library built without
+`-Dexperimental-cwal`. When testing a CWAL library, set `ZOVA_REQUIRE_CWAL=1`
+so that they fail instead.
+
 You need Zig `0.17.0` or newer, cgo enabled, and a working C compiler.
 
 ## Publishing
