@@ -532,6 +532,26 @@ pub fn build(b: *std.Build) void {
     const install_read_scope_benchmark = b.addInstallArtifact(read_scope_benchmark, .{});
     b.step("build-read-scope-259", "Build bounded issue-259 read-scope benchmark").dependOn(&install_read_scope_benchmark.step);
 
+    // Issue #265: multi-handle stress programs and the reader-scaling
+    // benchmark. scripts/stress-multi-handle.sh builds and runs all three.
+    const stress_step = b.step("build-stress-265", "Build the issue-265 multi-handle stress programs and reader-scaling benchmark");
+    inline for (.{
+        .{ "zova-stress-threads", "tests/stress_threads.zig" },
+        .{ "zova-stress-process-driver", "tests/stress_process_driver.zig" },
+        .{ "zova_reader_scaling_265_benchmark", "bench/reader_scaling_265.zig" },
+    }) |program| {
+        const stress_exe = b.addExecutable(.{
+            .name = program[0],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(program[1]),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        stress_exe.root_module.addImport("zova", zova_module);
+        stress_step.dependOn(&b.addInstallArtifact(stress_exe, .{}).step);
+    }
+
     const float_benchmark = b.addExecutable(.{
         .name = "zova_float_search_benchmark",
         .root_module = b.createModule(.{
