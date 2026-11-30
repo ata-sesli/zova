@@ -408,6 +408,20 @@ stays raw. Open validates the exact `_zova_chunks` definition, so a format-14
 file without the column, or a format-13 file with it, is rejected as not a
 valid Zova database.
 
+## Journal mode of a bound set
+
+The storage format records no journal-mode policy. Each member of a bound set
+keeps its own journal mode in its file header, as SQLite stores it, and this
+release does not refuse WAL on a set with bound stores. Without the cross-file
+commit protocol below, such a set keeps SQLite's per-file WAL guarantees only:
+a commit that writes several members is atomic in each file but not across
+them after a crash, and a read transaction can see each member at a different
+commit. Rollback-journal mode keeps a multi-file commit atomic.
+`docs/concurrency.md` ("Bound stores") explains when to choose which.
+`zova doctor` and `zova check --deep` report a WAL bound set without the
+protocol as the `wal_bound_set` warning, which does not change their status or
+exit code.
+
 ## Cross-file commit markers (format 15)
 
 Format 15 reserves the on-disk markers of an experimental cross-file commit

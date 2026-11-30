@@ -32,8 +32,27 @@ pub fn runDiagnostics(allocator: std.mem.Allocator, db: *zova.Database, issue_li
     try validateVectors(allocator, db, &report, &issues);
     try validateGraphs(allocator, db, &report, &issues);
     try validateCommitProtocol(allocator, db, &report, &issues);
+    try checkWalBoundSet(db, &report);
     report.issues = try issues.toOwnedSlice(allocator);
     return report;
+}
+
+/// Detail of the `wal_bound_set` warning.
+pub const wal_bound_set_detail = "a member of this bound set uses WAL without the cross-file commit protocol: a crash during a commit that writes several files can leave them disagreeing, and a read transaction can see each file at a different commit; use rollback-journal mode when transactions must stay consistent across files";
+
+/// Flag a set with a bound store and a member in WAL mode that is not in
+/// CWAL mode. Advisory only: the set is valid, and WAL may be the caller's
+/// informed choice (docs/concurrency.md, "Bound stores").
+fn checkWalBoundSet(db: *zova.Database, report: *DiagnosticReport) !void {
+    if (report.commit_protocol != null) return;
+    const modes = try db.journalModes();
+    if (modes.members().len < 2) return;
+    for (modes.members()) |entry| {
+        if (entry.journal_mode != .wal) continue;
+        report.wal_bound_set = true;
+        report.severity_counts.warning += 1;
+        return;
+    }
 }
 
 /// Report a CWAL set's state, and a torn or broken set as an issue. Nothing

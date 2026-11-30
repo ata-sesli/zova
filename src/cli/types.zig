@@ -513,6 +513,11 @@ pub const DiagnosticReport = struct {
     missing_graph_store: bool = false,
     /// The set's CWAL state, on a set in CWAL mode.
     commit_protocol: ?zova.Database.CwalState = null,
+    /// A warning, not an issue: the set has a bound store, a member in WAL
+    /// mode, and no cross-file commit protocol, so commits that span files
+    /// are not atomic across a crash and a read transaction can see each
+    /// file at a different commit. Counted in `severity_counts.warning`.
+    wal_bound_set: bool = false,
 
     pub fn deinit(self: *DiagnosticReport, allocator: std.mem.Allocator) void {
         for (self.issues) |*issue| issue.deinit(allocator);
