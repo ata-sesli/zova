@@ -162,3 +162,7 @@ the magnitude, not as a bug.
   (`docs/concurrency.md`).
 - Rollback-journal reader starvation (`Busy` despite a timeout, above) is the
   documented tradeoff and is not addressed.
+- The thread-sanitizer CI job that #265 asks for is not part of 1.6; it is
+  deferred to a later release. The existing sanitizer job
+  (`scripts/check-generated-c-sanitizers.sh`) still runs address and
+  undefined-behavior checks only.
