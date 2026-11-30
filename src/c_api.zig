@@ -19,6 +19,7 @@ pub const zova_object_reader = internal.zova_object_reader;
 pub const zova_object_seekable_reader = internal.zova_object_seekable_reader;
 pub const zova_statement = internal.zova_statement;
 pub const zova_subscription = internal.zova_subscription;
+pub const zova_pool = internal.zova_pool;
 pub const zova_status = internal.zova_status;
 pub const zova_step_result = internal.zova_step_result;
 pub const zova_column_type = internal.zova_column_type;
@@ -158,6 +159,11 @@ pub const zova_database_total_changes_request = internal.zova_database_total_cha
 pub const zova_database_notify_request = internal.zova_database_notify_request;
 pub const zova_database_listen_request = internal.zova_database_listen_request;
 pub const zova_subscription_try_receive_request = internal.zova_subscription_try_receive_request;
+pub const zova_pool_open_request = internal.zova_pool_open_request;
+pub const zova_pool_acquire_request = internal.zova_pool_acquire_request;
+pub const zova_pool_release_request = internal.zova_pool_release_request;
+pub const zova_pool_register_function_request = internal.zova_pool_register_function_request;
+pub const zova_pool_set_object_compression_request = internal.zova_pool_set_object_compression_request;
 pub const zova_database_prepare_request = internal.zova_database_prepare_request;
 pub const zova_statement_step_request = internal.zova_statement_step_request;
 pub const zova_statement_bind_null_request = internal.zova_statement_bind_null_request;
@@ -615,6 +621,38 @@ pub fn zova_subscription_try_receive(request: ?*const zova_subscription_try_rece
 
 pub fn zova_subscription_close(subscription: ?*zova_subscription) callconv(.c) zova_status {
     return internal.zova_subscription_close(subscription);
+}
+
+pub fn zova_pool_open(request: ?*const zova_pool_open_request) callconv(.c) zova_status {
+    return internal.zova_pool_open(request);
+}
+
+pub fn zova_pool_close(pool: ?*zova_pool) callconv(.c) zova_status {
+    return internal.zova_pool_close(pool);
+}
+
+pub fn zova_pool_reader_count(pool: ?*zova_pool, out_count: ?*u32) callconv(.c) zova_status {
+    return internal.zova_pool_reader_count(pool, out_count);
+}
+
+pub fn zova_pool_acquire_reader(request: ?*const zova_pool_acquire_request) callconv(.c) zova_status {
+    return internal.zova_pool_acquire_reader(request);
+}
+
+pub fn zova_pool_acquire_writer(request: ?*const zova_pool_acquire_request) callconv(.c) zova_status {
+    return internal.zova_pool_acquire_writer(request);
+}
+
+pub fn zova_pool_release(request: ?*const zova_pool_release_request) callconv(.c) zova_status {
+    return internal.zova_pool_release(request);
+}
+
+pub fn zova_pool_register_function(request: ?*const zova_pool_register_function_request) callconv(.c) zova_status {
+    return internal.zova_pool_register_function(request);
+}
+
+pub fn zova_pool_set_object_compression(request: ?*const zova_pool_set_object_compression_request) callconv(.c) zova_status {
+    return internal.zova_pool_set_object_compression(request);
 }
 
 pub fn zova_database_prepare(request: ?*const zova_database_prepare_request) callconv(.c) zova_status {
