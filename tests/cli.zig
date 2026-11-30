@@ -71,6 +71,45 @@ test "cli version and help are successful" {
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "extension verify [--json] [--smoke] <bundle.zovaext>") != null);
 }
 
+test "cli output redirected to a shared or appended file lands after existing content" {
+    // The shell opens each target once; zova must write at the descriptor's
+    // current offset, not from offset 0. Without O_APPEND (`>` shared with an
+    // earlier command) a positional write overwrites on every platform; with
+    // O_APPEND (`>>`) it overwrites on macOS.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = defaultIo();
+    const exe_path = try absolutePathAlloc(cli.zova_exe_path);
+    defer std.testing.allocator.free(exe_path);
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try absolutePathAlloc(try std.fmt.bufPrint(&dir_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]}));
+    defer std.testing.allocator.free(dir);
+
+    const script =
+        \\{ printf 'first line\n'; "$1" --version; } > shared.txt
+        \\printf 'first line\n' > appended.txt
+        \\"$1" --version >> appended.txt
+        \\{ printf 'first line\n' >&2; "$1" no-such-command; } 2> errors.txt
+        \\exit 0
+    ;
+    var result = try runProcessForTestInCwd(&.{ "sh", "-c", script, "sh", exe_path }, null, null, dir);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(u8, 0), result.code);
+
+    for ([_][]const u8{ "shared.txt", "appended.txt", "errors.txt" }) |name| {
+        const bytes = try tmp.dir.readFileAlloc(io, name, std.testing.allocator, .limited(64 * 1024));
+        defer std.testing.allocator.free(bytes);
+        if (!std.mem.startsWith(u8, bytes, "first line\n") or bytes.len <= "first line\n".len) {
+            std.debug.print("{s} holds:\n{s}\n", .{ name, bytes });
+            return error.TestUnexpectedResult;
+        }
+    }
+    const appended = try tmp.dir.readFileAlloc(io, "appended.txt", std.testing.allocator, .limited(64 * 1024));
+    defer std.testing.allocator.free(appended);
+    try std.testing.expect(std.mem.indexOf(u8, appended, cli.package_version) != null);
+}
+
 test "cli usage errors return exit code 2" {
     var unknown = try runCli(&.{ "zova", "wat" });
     defer unknown.deinit();
