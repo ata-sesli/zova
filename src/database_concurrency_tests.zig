@@ -510,16 +510,28 @@ test "a bound set opens while another handle commits bound-store writes" {
 
         // Open reads main's binding row and each store's epoch. A commit
         // between those reads must not make the set look mismatched.
+        // Opens continue until the writer has committed twice during them, so
+        // the overlap does not depend on how fast an open is.
         const commits_before = writer.commits.load(.acquire);
-        for (0..@as(usize, if (journal == .wal) 100 else 10)) |_| {
-            var reader = try Database.openWithOptions(paths.main, .{ .read_only = true, .busy_timeout_ms = 5000 });
+        const min_opens: usize = if (journal == .wal) 100 else 10;
+        var opens: usize = 0;
+        while (opens < min_opens or writer.commits.load(.acquire) - commits_before < 2) : (opens += 1) {
+            if (writer.finished.load(.acquire)) break;
+            var reader = Database.openWithOptions(paths.main, .{ .read_only = true, .busy_timeout_ms = 5000 }) catch |err| {
+                std.debug.print("{s} set: open {d} failed: {s}\n", .{ @tagName(journal), opens, @errorName(err) });
+                return err;
+            };
             defer reader.deinit();
-            try std.testing.expect(try reader.hasGraphNode("g", "seed"));
+            if (!try reader.hasGraphNode("g", "seed")) {
+                std.debug.print("{s} set: open {d} did not see the seed node\n", .{ @tagName(journal), opens });
+                return error.TestUnexpectedResult;
+            }
         }
-        const commits_after = writer.commits.load(.acquire);
         writer.stop.store(true, .release);
         while (!writer.finished.load(.acquire)) std.Thread.yield() catch {};
-        if (writer.failure) |err| return err;
-        try std.testing.expect(commits_after > commits_before);
+        if (writer.failure) |err| {
+            std.debug.print("{s} set: writer failed after {d} opens: {s}\n", .{ @tagName(journal), opens, @errorName(err) });
+            return err;
+        }
     }
 }

@@ -223,3 +223,75 @@ test "each binding row sets only its own epoch column on bind rebind and mutatio
     defer graph_info.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u64, 0), graph_info.graph_epoch);
 }
+
+/// Main's binding-row epoch and the attached store's epoch for one store kind.
+fn boundEpochs(db: *Database, comptime kind: []const u8) ![2]i64 {
+    var stmt = try db.prepare("select (select " ++ kind ++ "_epoch from _zova_bound_stores where role = '" ++ kind ++ "_store')," ++
+        " (select cast(value as integer) from " ++ kind ++ "_store._zova_meta where key = '" ++ kind ++ "_epoch')");
+    defer stmt.deinit();
+    try std.testing.expectEqual(.row, try stmt.step());
+    return .{ stmt.columnInt64(0), stmt.columnInt64(1) };
+}
+
+/// Overwrite a closed store's epoch, as a crash between the commits of main
+/// and the store can leave it.
+fn setStoreEpoch(path: [:0]const u8, comptime kind: []const u8, epoch: i64) !void {
+    var store = try @import("sqlite.zig").Database.open(path);
+    defer store.deinit();
+    var stmt = try store.prepare("update _zova_meta set value = ? where key = '" ++ kind ++ "_epoch'");
+    defer stmt.deinit();
+    var buffer: [24]u8 = undefined;
+    try stmt.bindText(1, try std.fmt.bufPrint(&buffer, "{d}", .{epoch}));
+    try stmt.expectDone();
+}
+
+test "a plain WAL bound set opens with store epochs apart from main, and one write realigns them" {
+    for ([_]bool{ true, false }) |wal| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "epoch-gap-main.zova");
+        const object_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "epoch-gap-object.zova");
+        const graph_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "epoch-gap-graph.zova");
+        try createObjectStore(object_path);
+        try createGraphStore(graph_path);
+
+        var epochs: struct { object: i64, graph: i64 } = undefined;
+        {
+            var db = try Database.create(main_path);
+            defer db.deinit();
+            try db.bindObjectStore(object_path);
+            try db.bindGraphStore(graph_path);
+            if (wal) _ = try db.setJournalMode(.wal);
+            _ = try db.putObject("before the crash");
+            try db.createGraph("g");
+            for ([_][]const u8{ "a", "b", "c" }) |node| try db.putGraphNode(.{ .graph_name = "g", .node_id = node, .kind = "n" });
+            epochs = .{ .object = (try boundEpochs(&db, "object"))[0], .graph = (try boundEpochs(&db, "graph"))[0] };
+        }
+
+        // The graph store is three bound writes behind main, the object store
+        // one ahead.
+        try setStoreEpoch(graph_path, "graph", epochs.graph - 3);
+        try setStoreEpoch(object_path, "object", epochs.object + 1);
+
+        if (!wal) {
+            // A rollback-journal set commits its files together, so a
+            // mismatch means a wrong or stale file: open refuses it.
+            try std.testing.expectError(error.BoundStoreInvalid, Database.open(main_path));
+            continue;
+        }
+
+        var db = try Database.open(main_path);
+        defer db.deinit();
+        try std.testing.expect(try db.hasObject(@import("object.zig").objectId("before the crash")));
+        try std.testing.expect(try db.hasGraphNode("g", "c"));
+        try std.testing.expectEqual([2]i64{ epochs.graph, epochs.graph - 3 }, try boundEpochs(&db, "graph"));
+        try std.testing.expectEqual([2]i64{ epochs.object, epochs.object + 1 }, try boundEpochs(&db, "object"));
+
+        // The next bound write sets the store's epoch from main's row.
+        try db.putGraphNode(.{ .graph_name = "g", .node_id = "d", .kind = "n" });
+        _ = try db.putObject("after the crash");
+        try std.testing.expectEqual([2]i64{ epochs.graph + 1, epochs.graph + 1 }, try boundEpochs(&db, "graph"));
+        try std.testing.expectEqual([2]i64{ epochs.object + 1, epochs.object + 1 }, try boundEpochs(&db, "object"));
+    }
+}

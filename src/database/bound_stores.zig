@@ -20,6 +20,7 @@ const bound_vector_store_schema_name = @import("types.zig").bound_vector_store_s
 const ensurePathExists = @import("paths.zig").ensurePathExists;
 const isValidStoreId = @import("metadata.zig").isValidStoreId;
 const isZovaPath = @import("paths.zig").isZovaPath;
+const journal = @import("journal.zig");
 const setAttachedMetadataValue = @import("metadata.zig").setAttachedMetadataValue;
 const sqliteI64ToU64 = @import("metadata.zig").sqliteI64ToU64;
 const tableExists = @import("metadata.zig").tableExists;
@@ -90,40 +91,63 @@ pub const BoundStoreRow = struct {
 /// Attach and validate the store configured for `kind`. Returns false when
 /// the main database has no binding of that kind.
 pub fn openConfiguredBoundStore(db: *sqlite.Database, comptime kind: StoreKind, options: OpenOptions) Error!bool {
-    var row = (try loadBoundStoreRow(std.heap.c_allocator, db, kind)) orelse return false;
+    const path = (try attachConfiguredBoundStore(db, kind, options)) orelse return false;
+    defer std.heap.c_allocator.free(path);
+    errdefer db.detachDatabase(kind.schemaName()) catch {};
+    try validateConfiguredBoundStore(db, kind, path);
+    return true;
+}
+
+/// Attach the store configured for `kind` without validating it, and return
+/// the path it was attached from (owned by `std.heap.c_allocator`). Returns
+/// null when the main database has no binding of that kind. Open attaches
+/// every store before validating any, so validation sees the whole set.
+pub fn attachConfiguredBoundStore(db: *sqlite.Database, comptime kind: StoreKind, options: OpenOptions) Error!?[:0]u8 {
+    var row = (try loadBoundStoreRow(std.heap.c_allocator, db, kind)) orelse return null;
     defer row.deinit(std.heap.c_allocator);
 
     const path_z = try std.heap.c_allocator.dupeSentinel(u8, row.path, 0);
-    defer std.heap.c_allocator.free(path_z);
+    errdefer std.heap.c_allocator.free(path_z);
 
     try attachStore(db, kind, path_z, options.read_only);
-    errdefer db.detachDatabase(kind.schemaName()) catch {};
-    try validateAttachedBinding(db, kind, row.path, options.busy_timeout_ms);
-    return true;
+    return path_z;
 }
 
 /// Compare main's binding row with the attached store in one read
 /// transaction, so another handle's commit cannot fall between the two
-/// reads. In WAL mode each file is still read at its own commit, so an epoch
-/// mismatch is retried until `busy_timeout_ms` of sleep has passed, the same
-/// budget SQLite's busy handler counts. With no timeout it is tried once.
-fn validateAttachedBinding(db: *sqlite.Database, comptime kind: StoreKind, attached_path: []const u8, busy_timeout_ms: u32) Error!void {
-    var slept_ms: u64 = 0;
-    while (true) {
-        try db.begin();
-        const epochs_match = blk: {
-            errdefer db.rollback() catch {};
-            var row = (try loadBoundStoreRow(std.heap.c_allocator, db, kind)) orelse return error.BoundStoreInvalid;
-            defer row.deinit(std.heap.c_allocator);
-            if (!std.mem.eql(u8, row.path, attached_path)) return error.BoundStoreInvalid;
-            try validateAttachedIdentity(db, kind, row);
-            break :blk try attachedMetadataU64(db, kind.schemaName(), kind.epochKey()) == row.epoch;
-        };
-        try db.rollback();
-        if (epochs_match) return;
-        if (slept_ms >= busy_timeout_ms) return error.BoundStoreInvalid;
-        slept_ms += @intCast(@max(sqlite.c.sqlite3_sleep(1), 1));
+/// reads. Outside WAL mode that transaction sees every file at one commit,
+/// so an epoch mismatch means a wrong or stale store.
+///
+/// On a plain WAL set (`isPlainWalSet`) the epochs are not compared: each
+/// file commits, and is read, on its own, so a commit or a crash can leave a
+/// store's epoch apart from main's, and the next bound write sets it from
+/// main's again. Such a set's store identity is still checked.
+pub fn validateConfiguredBoundStore(db: *sqlite.Database, comptime kind: StoreKind, attached_path: []const u8) Error!void {
+    const compare_epochs = !try isPlainWalSet(db);
+    try db.begin();
+    errdefer db.rollback() catch {};
+    var row = (try loadBoundStoreRow(std.heap.c_allocator, db, kind)) orelse return error.BoundStoreInvalid;
+    defer row.deinit(std.heap.c_allocator);
+    if (!std.mem.eql(u8, row.path, attached_path)) return error.BoundStoreInvalid;
+    try validateAttachedIdentity(db, kind, row);
+    if (compare_epochs and try attachedMetadataU64(db, kind.schemaName(), kind.epochKey()) != row.epoch) return error.BoundStoreInvalid;
+    try db.rollback();
+}
+
+/// A set outside CWAL mode with a bound store and a member in WAL mode: the
+/// set `zova doctor` reports with the `wal_bound_set` warning. The caller
+/// has attached the bound stores.
+pub fn isPlainWalSet(db: *sqlite.Database) Error!bool {
+    if (db.coordinator() != null) return false;
+    var bound = false;
+    var wal = try journal.read(db, "main") == .wal;
+    inline for (comptime std.meta.tags(StoreKind)) |kind| {
+        if (sqlite.c.sqlite3_db_filename(db.handle, comptime kind.schemaName() ++ "") != null) {
+            bound = true;
+            if (!wal) wal = try journal.read(db, comptime kind.schemaName() ++ "") == .wal;
+        }
     }
+    return bound and wal;
 }
 
 /// Validate the store a CWAL handle attached for `kind` (cwal_set.zig) while
@@ -272,18 +296,6 @@ pub fn incrementBoundEpoch(db: *sqlite.Database, comptime kind: StoreKind) Error
 
 // Per-kind entry points. The public `Bound*StoreInfo` types name their epoch
 // field after the store, so the loaders translate the shared row.
-
-pub fn openConfiguredBoundObjectStore(db: *sqlite.Database, options: OpenOptions) Error!?BoundObjectStore {
-    return if (try openConfiguredBoundStore(db, .object, options)) .{} else null;
-}
-
-pub fn openConfiguredBoundVectorStore(db: *sqlite.Database, options: OpenOptions) Error!?BoundVectorStore {
-    return if (try openConfiguredBoundStore(db, .vector, options)) .{} else null;
-}
-
-pub fn openConfiguredBoundGraphStore(db: *sqlite.Database, options: OpenOptions) Error!?BoundGraphStore {
-    return if (try openConfiguredBoundStore(db, .graph, options)) .{} else null;
-}
 
 pub fn loadBoundObjectStoreInfo(allocator: std.mem.Allocator, db: *sqlite.Database) Error!?BoundObjectStoreInfo {
     const row = (try loadBoundStoreRow(allocator, db, .object)) orelse return null;

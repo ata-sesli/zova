@@ -6488,3 +6488,57 @@ test "cli doctor and check --deep warn about a bound set in WAL without changing
     defer parsed_check.deinit();
     try expectJsonString((try jsonWarnings(parsed_check.value.object))[0].object, "kind", "wal_bound_set");
 }
+
+test "cli doctor reports a store epoch apart from main as a warning in a plain WAL set and an issue otherwise" {
+    for ([_]bool{ true, false }) |wal| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "epoch-gap-main.zova");
+        var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "epoch-gap-graph.zova");
+        {
+            var db = try zova.Database.create(main_path);
+            defer db.deinit();
+            try zova.createGraphStore(store_path);
+            try db.bindGraphStore(store_path);
+            if (wal) _ = try db.setJournalMode(.wal);
+            try db.createGraph("g");
+        }
+        // What a crash between the commits of main and the store can leave.
+        {
+            var store = try zova.sqlite.Database.open(store_path);
+            defer store.deinit();
+            try store.exec("update _zova_meta set value = '0' where key = 'graph_epoch'");
+        }
+
+        var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
+        defer doctor.deinit();
+        if (!wal) {
+            try expectCliCode(&doctor, 4);
+            try expectContains(doctor.stderr, "graph_epoch_mismatch");
+            continue;
+        }
+        try expectCliCode(&doctor, 0);
+        var json = try parseJson(doctor.stdout);
+        defer json.deinit();
+        try expectJsonString(json.value.object, "status", "ok");
+        try expectJsonInt(json.value.object, "issue_count", 0);
+        try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(json.value.object, "severity_counts", "warning"));
+        const warnings = try jsonWarnings(json.value.object);
+        try std.testing.expectEqual(@as(usize, 2), warnings.len);
+        try expectJsonString(warnings[0].object, "kind", "wal_bound_set");
+        try expectJsonString(warnings[1].object, "kind", "graph_epoch_mismatch");
+        try expectJsonString(warnings[1].object, "severity", "warning");
+
+        var text = try runCli(&.{ "zova", "doctor", main_path });
+        defer text.deinit();
+        try expectCliCode(&text, 0);
+        try expectContains(text.stdout, "  kind=graph_epoch_mismatch severity=warning detail=");
+
+        // Check and open agree: the set opens.
+        var db = try zova.Database.open(main_path);
+        db.deinit();
+    }
+}

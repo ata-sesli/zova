@@ -227,7 +227,9 @@ mode. In WAL mode each file is updated atomically on its own, and SQLite
 documents that a crash or power loss during the commit can leave some files
 with the transaction and others without it. A Zova write that touches the main
 database and a bound store in one transaction (for example a SQL row and the
-object it refers to) is such a transaction.
+object it refers to) is such a transaction. After such a crash the set still
+opens, with its files possibly at different commits; Zova neither detects nor
+repairs that.
 
 **2. A read transaction can see files at different points in time in WAL
 mode.** A reader fixes its view of each file when it first reads that file
@@ -257,11 +259,19 @@ code unchanged.
 
 Every handle that opens the main database attaches the bound stores recorded
 in it, so readers need no extra setup. Open checks each store against main's
-binding record in one read transaction. In WAL mode another handle's commit
-can still fall between its reads of the two files (limit 2), so open retries
-until its busy timeout runs out. Set a busy timeout on a handle that opens a
-set while another handle writes; without one, open tries once and can fail
-with `BoundStoreInvalid`.
+binding record in one read transaction: the path, the store's identity, and an
+epoch that every write to the store advances in both files. A store that
+fails the check makes open fail with `BoundStoreInvalid`.
+
+In a plain WAL set (bound stores, a member in WAL mode, and no cross-file
+commit protocol) open does not compare the epochs, because a crash (limit 1)
+or another handle's commit between open's reads of the two files (limit 2)
+can leave them apart. The next write to the store sets its epoch from main's
+again. As a consequence, open does not detect a stale copy of a store in a
+plain WAL set, such as a store file restored from an older backup; the
+identity check still refuses a different store. `zova doctor` and
+`zova check --deep` report a differing epoch in such a set as a
+`<kind>_epoch_mismatch` warning, and as an issue in any other set.
 
 ### Cross-file commit protocol (experimental)
 

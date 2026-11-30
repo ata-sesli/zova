@@ -39,6 +39,7 @@ const writeSuggestedActionsJson = @import("render.zig").writeSuggestedActionsJso
 const writeSuggestedActionsJsonForIssues = @import("render.zig").writeSuggestedActionsJsonForIssues;
 const writeSuggestedActionsText = @import("render.zig").writeSuggestedActionsText;
 const wal_bound_set_detail = @import("diagnostics.zig").wal_bound_set_detail;
+const wal_epoch_mismatch_detail = @import("diagnostics.zig").wal_epoch_mismatch_detail;
 
 pub fn checkCommand(
     ctx: CommandContext,
@@ -674,6 +675,11 @@ fn writeDoctorJson(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
 fn writeWarningsText(writer: *std.Io.Writer, report: DiagnosticReport) !void {
     if (!report.wal_bound_set) return;
     try writer.print("warnings:\n  kind=wal_bound_set severity=warning detail={s}\n", .{wal_bound_set_detail});
+    inline for (.{ "object", "vector", "graph" }) |kind| {
+        if (@field(report.epoch_mismatch_warnings, kind)) {
+            try writer.print("  kind=" ++ kind ++ "_epoch_mismatch severity=warning detail={s}\n", .{wal_epoch_mismatch_detail});
+        }
+    }
 }
 
 fn writeWarningsJson(writer: *std.Io.Writer, report: DiagnosticReport) !void {
@@ -682,6 +688,13 @@ fn writeWarningsJson(writer: *std.Io.Writer, report: DiagnosticReport) !void {
         try writer.writeAll("{\"kind\": \"wal_bound_set\", \"severity\": \"warning\", \"detail\": ");
         try writeJsonString(writer, wal_bound_set_detail);
         try writer.writeByte('}');
+        inline for (.{ "object", "vector", "graph" }) |kind| {
+            if (@field(report.epoch_mismatch_warnings, kind)) {
+                try writer.writeAll(", {\"kind\": \"" ++ kind ++ "_epoch_mismatch\", \"severity\": \"warning\", \"detail\": ");
+                try writeJsonString(writer, wal_epoch_mismatch_detail);
+                try writer.writeByte('}');
+            }
+        }
     }
     try writer.writeByte(']');
 }
