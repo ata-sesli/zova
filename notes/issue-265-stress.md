@@ -58,32 +58,51 @@ Multi-process, 60 s per configuration:
 
 ## Findings
 
-### 1. Opening a bound set while another handle commits fails (confirmed)
+### 1. Opening a bound set while another handle commits fails (fixed)
 
-- **Bug:** `Database.open` of a set with bound stores fails with
-  `BoundStoreInvalid`, or with `Busy` despite a 5000 ms busy timeout, while
-  another process commits bound-store writes. Measured with 100 opens against
-  a writer process committing continuously: bound WAL 67 of 100 failed
-  (`BoundStoreInvalid`); bound rollback journal 100 of 100 failed (73
-  `BoundStoreInvalid`, 27 `Busy`), 92 of them after more than 1 s.
+- **Bug:** `Database.open` of a set with bound stores failed with
+  `BoundStoreInvalid` while another process committed bound-store writes.
+  Measured with 100 opens against a writer process committing continuously:
+  bound WAL 67 of 100 failed; bound rollback journal 73 of 100.
 - **Cause:** every bound-store write increments an epoch in main's
   `_zova_bound_stores` row and in the store's metadata, in the same
-  transaction. Open reads main's row (`loadBoundStoreRow`), attaches the store
-  and reads the store's epoch (`validateAttachedRow`,
+  transaction. Open read main's row (`loadBoundStoreRow`), attached the store
+  and read the store's epoch (`validateAttachedRow`,
   `src/database/bound_stores.zig`) in separate statements with no read
-  transaction around them, so a commit between the two reads makes the epochs
-  differ. The `Busy` cause is not traced.
-- **Impact:** a reader process, a new handle or `Pool.open` on a bound set
-  fails while a writer is active. Single-file databases are not affected.
-- **Fix:** validate the binding row and the store metadata in one read
-  transaction after attaching (ATTACH cannot run inside a transaction), and
-  retry on an epoch mismatch until the busy timeout. Rollback-journal mode is
-  then consistent; plain WAL still pins each file separately, so it needs the
-  retry. Small change in `bound_stores.zig` plus the open path in
-  `src/zova.zig`.
-- **Test coverage:** the multi-process test starts the readers before the
-  writer so it can test kills and reopens. Concurrent open is not covered
-  until the fix lands.
+  transaction around them, so a commit between the two reads made the epochs
+  differ.
+- **Fix:** after attaching (ATTACH cannot run inside a transaction), open
+  re-reads the binding row, checks the store's identity and compares the
+  epochs in one read transaction (`validateAttachedBinding`). That is
+  consistent in rollback-journal mode. In WAL mode each file is still read at
+  its own commit, so an epoch mismatch is retried until the handle's busy
+  timeout of sleep has passed; with no busy timeout open tries once. CWAL
+  open is unchanged.
+- **Test:** `a bound set opens while another handle commits bound-store
+  writes` (`src/database_concurrency_tests.zig`): 100 WAL opens and 10
+  rollback-journal opens while a writer thread commits. It failed 4 of 4 runs
+  with the old validation and passed 6 of 6 with the fix.
+- **After the fix:** the same repro (100 opens against a writer process,
+  ReleaseSafe) had no `BoundStoreInvalid` in bound WAL or bound rollback
+  journal. Bound rollback journal still had 2 `Busy` and 75 opens over 1 s
+  (see below). The multi-process stress rerun with the fix: single rollback
+  63 kills, single WAL 70, bound rollback 55, all ok; bound WAL 20 kills, 13
+  refused opens after a kill (finding 2, unchanged).
+
+#### `Busy` at open (traced; not part of the epoch race)
+
+The repro's other failure, `Busy` despite a 5000 ms busy timeout, comes from
+the first statement of open: `readApplicationId`
+(`src/database/commit_protocol.zig`) called by `refuseSqliteFlag` from
+`openPlain`, failing after 5.09 s. It is reader starvation in rollback-journal
+mode: a writer that commits back to back holds the PENDING or EXCLUSIVE lock
+almost all the time, and SQLite's busy handler only retries at growing
+intervals, up to 100 ms apart, so it rarely lands in the short gap between
+commits. The new test reproduced it in one process (`Busy` from
+`validateZovaSchema` with a 2 ms gap between commits), so the test paces its
+rollback-journal writer at 20 ms. The retry intervals are SQLite's documented
+default busy handler; the gap-landing explanation is inferred, not measured.
+It is the documented rollback-journal tradeoff (finding 3), not a Zova bug.
 
 ### 2. A bound WAL set killed mid-commit can refuse to open (confirmed)
 
@@ -92,13 +111,17 @@ Multi-process, 60 s per configuration:
 - **Cause:** WAL commits each file on its own (limit 1 in
   `docs/concurrency.md`), so main and a store can keep different epochs, and
   open refuses a set whose epochs differ.
+- **Measured gap:** over 25 killed writers, each store's epoch was behind
+  main's (never ahead) by: graph 3 (12 kills), 2 (4), 0 (9); vector 2 (7),
+  1 (2), 0 (16); object 2 (1), 1 (2), 0 (22). 16 of 25 kills left at least one
+  store behind. The gap is larger than one because `incrementBoundEpoch` runs
+  once per bound write call, not once per transaction: a stress generation
+  makes 2 object, 2 vector and 3 graph write calls.
 - **Impact:** limit 1 is worse than the docs say: the set does not merely hold
-  files at different commits, it cannot be opened. No repair path was found
-  in this investigation. Rebinding sets the epoch but needs an open handle.
-- **Fix:** needs a design decision: a repair call that resynchronises epochs,
-  or open accepting an epoch mismatch for WAL sets without the protocol, and
-  a sentence in `docs/concurrency.md` and the `wal_bound_set` warning. CWAL
-  avoids it.
+  files at different commits, it cannot be opened. Rebinding sets the epoch
+  but needs an open handle.
+- **Fix:** needs a design decision. Accepting a gap of exactly one would
+  still refuse most of the measured cases.
 
 ### 3. Rollback-journal readers starve under a continuous writer (observation)
 
