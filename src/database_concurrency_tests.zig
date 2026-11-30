@@ -453,3 +453,73 @@ test "graph reads see edge types another handle recreated under reused keys" {
         }
     };
 }
+
+/// Commits bound-store writes on its own handle, `pause_ms` apart, until stopped.
+/// Every commit advances main's binding epochs and each store's epoch.
+const BoundWriter = struct {
+    db: *Database,
+    pause_ms: i64,
+    stop: std.atomic.Value(bool) = .init(false),
+    commits: std.atomic.Value(u32) = .init(0),
+    finished: std.atomic.Value(bool) = .init(false),
+    /// Read only after `finished` is set.
+    failure: ?anyerror = null,
+
+    fn run(self: *BoundWriter) void {
+        defer self.finished.store(true, .release);
+        var buffer: [32]u8 = undefined;
+        var index: u32 = 0;
+        while (!self.stop.load(.acquire)) : (index += 1) {
+            const key = std.fmt.bufPrint(&buffer, "w{d}", .{index}) catch unreachable;
+            self.commitOne(key) catch |err| {
+                self.failure = err;
+                return;
+            };
+            _ = self.commits.fetchAdd(1, .release);
+            if (self.pause_ms != 0) std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(self.pause_ms), .clock = .awake }, std.Io.Threaded.global_single_threaded.io()) catch {};
+        }
+    }
+
+    fn commitOne(self: *BoundWriter, key: []const u8) !void {
+        try self.db.beginImmediate();
+        errdefer self.db.rollback() catch {};
+        _ = try self.db.putObject(key);
+        try self.db.putVector("v", key, .{ .f32 = &.{ 3, 4 } });
+        try self.db.putGraphNode(.{ .graph_name = "g", .node_id = key, .kind = "n" });
+        try self.db.commit();
+    }
+};
+
+test "a bound set opens while another handle commits bound-store writes" {
+    for ([_]Journal{ .wal, .rollback }) |journal| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: SetPaths = .{};
+        var writer_db = try createSeededSet(&paths, tmp.sub_path[0..], true, journal);
+        defer writer_db.deinit();
+        // The writer waits for the opening handle's short read transactions.
+        try writer_db.exec("pragma busy_timeout=5000");
+
+        // A rollback-journal writer that commits back to back keeps a new reader
+        // from taking its lock (`Busy`); that limit is not tested here.
+        var writer: BoundWriter = .{ .db = &writer_db, .pause_ms = if (journal == .wal) 0 else 20 };
+        const thread = try std.Thread.spawn(.{}, BoundWriter.run, .{&writer});
+        defer thread.join();
+        defer writer.stop.store(true, .release);
+        while (writer.commits.load(.acquire) == 0 and !writer.finished.load(.acquire)) std.Thread.yield() catch {};
+
+        // Open reads main's binding row and each store's epoch. A commit
+        // between those reads must not make the set look mismatched.
+        const commits_before = writer.commits.load(.acquire);
+        for (0..@as(usize, if (journal == .wal) 100 else 10)) |_| {
+            var reader = try Database.openWithOptions(paths.main, .{ .read_only = true, .busy_timeout_ms = 5000 });
+            defer reader.deinit();
+            try std.testing.expect(try reader.hasGraphNode("g", "seed"));
+        }
+        const commits_after = writer.commits.load(.acquire);
+        writer.stop.store(true, .release);
+        while (!writer.finished.load(.acquire)) std.Thread.yield() catch {};
+        if (writer.failure) |err| return err;
+        try std.testing.expect(commits_after > commits_before);
+    }
+}

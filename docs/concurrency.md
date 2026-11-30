@@ -256,7 +256,12 @@ the text output as a `warnings:` block and in the JSON output in the
 code unchanged.
 
 Every handle that opens the main database attaches the bound stores recorded
-in it, so readers need no extra setup.
+in it, so readers need no extra setup. Open checks each store against main's
+binding record in one read transaction. In WAL mode another handle's commit
+can still fall between its reads of the two files (limit 2), so open retries
+until its busy timeout runs out. Set a busy timeout on a handle that opens a
+set while another handle writes; without one, open tries once and can fail
+with `BoundStoreInvalid`.
 
 ### Cross-file commit protocol (experimental)
 

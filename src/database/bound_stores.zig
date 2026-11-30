@@ -98,8 +98,32 @@ pub fn openConfiguredBoundStore(db: *sqlite.Database, comptime kind: StoreKind, 
 
     try attachStore(db, kind, path_z, options.read_only);
     errdefer db.detachDatabase(kind.schemaName()) catch {};
-    try validateAttachedRow(db, kind, row);
+    try validateAttachedBinding(db, kind, row.path, options.busy_timeout_ms);
     return true;
+}
+
+/// Compare main's binding row with the attached store in one read
+/// transaction, so another handle's commit cannot fall between the two
+/// reads. In WAL mode each file is still read at its own commit, so an epoch
+/// mismatch is retried until `busy_timeout_ms` of sleep has passed, the same
+/// budget SQLite's busy handler counts. With no timeout it is tried once.
+fn validateAttachedBinding(db: *sqlite.Database, comptime kind: StoreKind, attached_path: []const u8, busy_timeout_ms: u32) Error!void {
+    var slept_ms: u64 = 0;
+    while (true) {
+        try db.begin();
+        const epochs_match = blk: {
+            errdefer db.rollback() catch {};
+            var row = (try loadBoundStoreRow(std.heap.c_allocator, db, kind)) orelse return error.BoundStoreInvalid;
+            defer row.deinit(std.heap.c_allocator);
+            if (!std.mem.eql(u8, row.path, attached_path)) return error.BoundStoreInvalid;
+            try validateAttachedIdentity(db, kind, row);
+            break :blk try attachedMetadataU64(db, kind.schemaName(), kind.epochKey()) == row.epoch;
+        };
+        try db.rollback();
+        if (epochs_match) return;
+        if (slept_ms >= busy_timeout_ms) return error.BoundStoreInvalid;
+        slept_ms += @intCast(@max(sqlite.c.sqlite3_sleep(1), 1));
+    }
 }
 
 /// Validate the store a CWAL handle attached for `kind` (cwal_set.zig) while
@@ -126,6 +150,13 @@ pub fn validateCwalBoundStore(db: *sqlite.Database, comptime kind: StoreKind) Er
 }
 
 fn validateAttachedRow(db: *sqlite.Database, comptime kind: StoreKind, row: BoundStoreRow) Error!void {
+    try validateAttachedIdentity(db, kind, row);
+    const actual_epoch = try attachedMetadataU64(db, kind.schemaName(), kind.epochKey());
+    if (actual_epoch != row.epoch) return error.BoundStoreInvalid;
+}
+
+/// Check that the attached store is the one the binding row names.
+fn validateAttachedIdentity(db: *sqlite.Database, comptime kind: StoreKind, row: BoundStoreRow) Error!void {
     const actual_store_id = try kind.validateAttachedAlloc(std.heap.c_allocator, db);
     defer std.heap.c_allocator.free(actual_store_id);
     if (!std.mem.eql(u8, actual_store_id, row.store_id)) return error.BoundStoreInvalid;
@@ -133,9 +164,6 @@ fn validateAttachedRow(db: *sqlite.Database, comptime kind: StoreKind, row: Boun
     const actual_bound_set_id = (try attachedMetadataValueAlloc(std.heap.c_allocator, db, kind.schemaName(), "bound_set_id")) orelse return error.BoundStoreInvalid;
     defer std.heap.c_allocator.free(actual_bound_set_id);
     if (!std.mem.eql(u8, actual_bound_set_id, row.bound_set_id)) return error.BoundStoreInvalid;
-
-    const actual_epoch = try attachedMetadataU64(db, kind.schemaName(), kind.epochKey());
-    if (actual_epoch != row.epoch) return error.BoundStoreInvalid;
 }
 
 pub fn attachStore(db: *sqlite.Database, comptime kind: StoreKind, path: []const u8, read_only: bool) Error!void {
