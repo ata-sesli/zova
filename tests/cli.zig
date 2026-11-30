@@ -1820,7 +1820,7 @@ test "cli salvage and vector inspection read a bound vector store" {
     try expectContains(collection.stdout, "\"vec-0\"");
 }
 
-test "cli salvage dry run counts objects held in a bound object store" {
+test "cli salvage dry run and object inspection read a bound object store" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -1833,7 +1833,7 @@ test "cli salvage dry run counts objects held in a bound object store" {
         defer db.deinit();
         try db.bindObjectStore(store_path);
         _ = try db.putObject("first object");
-        _ = try db.putObject("second object");
+        _ = try db.putObject("second object!");
     }
 
     var dry_run = try runCli(&.{ "zova", "salvage", "--dry-run", "--json", main_path });
@@ -1842,6 +1842,54 @@ test "cli salvage dry run counts objects held in a bound object store" {
     var json = try parseJson(dry_run.stdout);
     defer json.deinit();
     try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(json.value.object, "recoverable", "objects"));
+
+    // The ids come from the store file, which holds the object tables.
+    const object_id = try queryText(store_path, "select lower(hex(object_id)) from _zova_objects order by size_bytes desc limit 1");
+    defer std.testing.allocator.free(object_id);
+    const chunk_id = try queryText(store_path, "select lower(hex(chunk_hash)) from _zova_chunks order by hex(chunk_hash) limit 1");
+    defer std.testing.allocator.free(chunk_id);
+
+    var objects = try runCli(&.{ "zova", "objects", "--json", main_path });
+    defer objects.deinit();
+    try expectCliCode(&objects, 0);
+    var objects_json = try parseJson(objects.stdout);
+    defer objects_json.deinit();
+    try expectJsonArrayLen(objects_json.value.object, "objects", 2);
+    try expectContains(objects.stdout, object_id);
+
+    var object = try runCli(&.{ "zova", "object", "--json", main_path, object_id });
+    defer object.deinit();
+    try expectCliCode(&object, 0);
+    var object_json = try parseJson(object.stdout);
+    defer object_json.deinit();
+    try expectJsonString(object_json.value.object, "object_id", object_id);
+    try expectJsonArrayLen(object_json.value.object, "manifest", 1);
+
+    var chunks = try runCli(&.{ "zova", "chunks", "--json", main_path });
+    defer chunks.deinit();
+    try expectCliCode(&chunks, 0);
+    var chunks_json = try parseJson(chunks.stdout);
+    defer chunks_json.deinit();
+    try expectJsonArrayLen(chunks_json.value.object, "chunks", 2);
+    try expectContains(chunks.stdout, chunk_id);
+
+    var chunk = try runCli(&.{ "zova", "chunk", "--json", main_path, chunk_id });
+    defer chunk.deinit();
+    try expectCliCode(&chunk, 0);
+    var chunk_json = try parseJson(chunk.stdout);
+    defer chunk_json.deinit();
+    try expectJsonString(chunk_json.value.object, "chunk_hash", chunk_id);
+    try expectJsonArrayLen(chunk_json.value.object, "references", 1);
+
+    var stats = try runCli(&.{ "zova", "stats", "--json", main_path });
+    defer stats.deinit();
+    try expectCliCode(&stats, 0);
+    var stats_json = try parseJson(stats.stdout);
+    defer stats_json.deinit();
+    try std.testing.expectEqual(@as(i64, 14), try jsonObjectInt(stats_json.value.object, "objects", "size_max"));
+    try std.testing.expectEqual(@as(i64, 12), try jsonObjectInt(stats_json.value.object, "chunks", "size_min"));
+    try expectJsonArrayLen(stats_json.value.object, "top_objects", 2);
+    try expectJsonArrayLen(stats_json.value.object, "top_chunks", 2);
 }
 
 /// A main file bound to a vector store, with CWAL enabled and one

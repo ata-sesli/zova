@@ -583,17 +583,18 @@ fn loadStatsSummary(allocator: std.mem.Allocator, db: *zova.Database, path: [:0]
         cleanup.deinit(allocator);
     }
 
-    const object_sizes = try numericStats(db, "select coalesce(min(size_bytes), 0), coalesce(max(size_bytes), 0), coalesce(avg(size_bytes), 0) from _zova_objects");
-    const object_chunks = try numericStats(db, "select coalesce(min(chunk_count), 0), coalesce(max(chunk_count), 0), coalesce(avg(chunk_count), 0) from _zova_objects");
-    const chunk_sizes = try numericStats(db, "select coalesce(min(size_bytes), 0), coalesce(max(size_bytes), 0), coalesce(avg(size_bytes), 0) from _zova_chunks");
-    const loose_chunk_bytes = try scalarU64(db,
+    const objects = diagnosticObjectSchemaPrefix(db);
+    const object_sizes = try numericStats(allocator, db, "select coalesce(min(size_bytes), 0), coalesce(max(size_bytes), 0), coalesce(avg(size_bytes), 0) from {s}_zova_objects", .{objects});
+    const object_chunks = try numericStats(allocator, db, "select coalesce(min(chunk_count), 0), coalesce(max(chunk_count), 0), coalesce(avg(chunk_count), 0) from {s}_zova_objects", .{objects});
+    const chunk_sizes = try numericStats(allocator, db, "select coalesce(min(size_bytes), 0), coalesce(max(size_bytes), 0), coalesce(avg(size_bytes), 0) from {s}_zova_chunks", .{objects});
+    const loose_chunk_bytes = try storeScalarU64(allocator, db,
         \\select coalesce(sum(c.size_bytes), 0)
-        \\from _zova_chunks c
+        \\from {s}_zova_chunks c
         \\where not exists (
-        \\  select 1 from _zova_object_chunks oc where oc.chunk_hash = c.chunk_hash
+        \\  select 1 from {s}_zova_object_chunks oc where oc.chunk_hash = c.chunk_hash
         \\)
-    );
-    const manifest_bytes = try scalarU64(db, "select coalesce(sum(size_bytes), 0) from _zova_object_chunks");
+    , .{ objects, objects });
+    const manifest_bytes = try storeScalarU64(allocator, db, "select coalesce(sum(size_bytes), 0) from {s}_zova_object_chunks", .{objects});
     const deduped_bytes_saved = if (manifest_bytes > database.chunk_bytes) manifest_bytes - database.chunk_bytes else 0;
 
     const vector_collections = try loadVectorCollectionStats(allocator, db);
@@ -636,12 +637,15 @@ fn loadStatsSummary(allocator: std.mem.Allocator, db: *zova.Database, path: [:0]
 }
 
 fn loadObjectList(allocator: std.mem.Allocator, db: *zova.Database, limit: usize) !ObjectList {
-    var stmt = try db.prepare(
+    const prefix = diagnosticObjectSchemaPrefix(db);
+    const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select object_id, size_bytes, chunk_count, chunker
-        \\from _zova_objects
+        \\from {s}_zova_objects
         \\order by hex(object_id) asc
         \\limit ?
-    );
+    , .{prefix}, 0);
+    defer allocator.free(sql);
+    var stmt = try db.prepare(sql);
     defer stmt.deinit();
     try stmt.bindInt64(1, @intCast(limit));
 
@@ -664,12 +668,15 @@ fn loadObjectList(allocator: std.mem.Allocator, db: *zova.Database, limit: usize
 
     return .{
         .items = try items.toOwnedSlice(allocator),
-        .truncated = try scalarU64(db, "select count(*) from _zova_objects") > limit,
+        .truncated = try storeScalarU64(allocator, db, "select count(*) from {s}_zova_objects", .{prefix}) > limit,
     };
 }
 
 fn loadObjectDetail(allocator: std.mem.Allocator, db: *zova.Database, id: zova.ObjectId, limit: usize) !ObjectDetail {
-    var metadata = try db.prepare("select object_id, size_bytes, chunk_count, chunker from _zova_objects where object_id = ?");
+    const prefix = diagnosticObjectSchemaPrefix(db);
+    const metadata_sql = try std.fmt.allocPrintSentinel(allocator, "select object_id, size_bytes, chunk_count, chunker from {s}_zova_objects where object_id = ?", .{prefix}, 0);
+    defer allocator.free(metadata_sql);
+    var metadata = try db.prepare(metadata_sql);
     defer metadata.deinit();
     try metadata.bindBlob(1, &id);
 
@@ -689,13 +696,15 @@ fn loadObjectDetail(allocator: std.mem.Allocator, db: *zova.Database, id: zova.O
         rows.deinit(allocator);
     }
 
-    var manifest = try db.prepare(
+    const manifest_sql = try std.fmt.allocPrintSentinel(allocator,
         \\select chunk_index, chunk_hash, offset, size_bytes
-        \\from _zova_object_chunks
+        \\from {s}_zova_object_chunks
         \\where object_id = ?
         \\order by chunk_index asc
         \\limit ?
-    );
+    , .{prefix}, 0);
+    defer allocator.free(manifest_sql);
+    var manifest = try db.prepare(manifest_sql);
     defer manifest.deinit();
     try manifest.bindBlob(1, &id);
     try manifest.bindInt64(2, @intCast(limit));
@@ -726,14 +735,17 @@ fn loadObjectDetail(allocator: std.mem.Allocator, db: *zova.Database, id: zova.O
 }
 
 fn loadChunkList(allocator: std.mem.Allocator, db: *zova.Database, limit: usize) !ChunkList {
-    var stmt = try db.prepare(
+    const prefix = diagnosticObjectSchemaPrefix(db);
+    const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select c.chunk_hash, c.size_bytes, count(oc.chunk_hash)
-        \\from _zova_chunks c
-        \\left join _zova_object_chunks oc on oc.chunk_hash = c.chunk_hash
+        \\from {s}_zova_chunks c
+        \\left join {s}_zova_object_chunks oc on oc.chunk_hash = c.chunk_hash
         \\group by c.chunk_hash, c.size_bytes
         \\order by hex(c.chunk_hash) asc
         \\limit ?
-    );
+    , .{ prefix, prefix }, 0);
+    defer allocator.free(sql);
+    var stmt = try db.prepare(sql);
     defer stmt.deinit();
     try stmt.bindInt64(1, @intCast(limit));
 
@@ -756,12 +768,14 @@ fn loadChunkList(allocator: std.mem.Allocator, db: *zova.Database, limit: usize)
 
     return .{
         .items = try items.toOwnedSlice(allocator),
-        .truncated = try scalarU64(db, "select count(*) from _zova_chunks") > limit,
+        .truncated = try storeScalarU64(allocator, db, "select count(*) from {s}_zova_chunks", .{prefix}) > limit,
     };
 }
 
 fn loadChunkDetail(allocator: std.mem.Allocator, db: *zova.Database, id: zova.ObjectChunkId, limit: usize) !ChunkDetail {
-    var metadata = try db.prepare("select chunk_hash, size_bytes from _zova_chunks where chunk_hash = ?");
+    const metadata_sql = try std.fmt.allocPrintSentinel(allocator, "select chunk_hash, size_bytes from {s}_zova_chunks where chunk_hash = ?", .{diagnosticObjectSchemaPrefix(db)}, 0);
+    defer allocator.free(metadata_sql);
+    var metadata = try db.prepare(metadata_sql);
     defer metadata.deinit();
     try metadata.bindBlob(1, &id);
 
@@ -771,7 +785,7 @@ fn loadChunkDetail(allocator: std.mem.Allocator, db: *zova.Database, id: zova.Ob
     const id_hex = try lowerHexAlloc(allocator, metadata.columnBlob(0));
     errdefer allocator.free(id_hex);
     const size_bytes: u64 = std.math.cast(u64, metadata.columnInt64(1)) orelse return error.ObjectCorrupt;
-    const reference_count = try chunkReferenceCount(db, id);
+    const reference_count = try chunkReferenceCount(allocator, db, id);
 
     const references = try loadChunkReferences(allocator, db, id, limit);
     errdefer {
@@ -789,8 +803,10 @@ fn loadChunkDetail(allocator: std.mem.Allocator, db: *zova.Database, id: zova.Ob
     };
 }
 
-fn chunkReferenceCount(db: *zova.Database, id: zova.ObjectChunkId) !u64 {
-    var stmt = try db.prepare("select count(*) from _zova_object_chunks where chunk_hash = ?");
+fn chunkReferenceCount(allocator: std.mem.Allocator, db: *zova.Database, id: zova.ObjectChunkId) !u64 {
+    const sql = try std.fmt.allocPrintSentinel(allocator, "select count(*) from {s}_zova_object_chunks where chunk_hash = ?", .{diagnosticObjectSchemaPrefix(db)}, 0);
+    defer allocator.free(sql);
+    var stmt = try db.prepare(sql);
     defer stmt.deinit();
     try stmt.bindBlob(1, &id);
     return switch (try stmt.step()) {
@@ -800,13 +816,15 @@ fn chunkReferenceCount(db: *zova.Database, id: zova.ObjectChunkId) !u64 {
 }
 
 fn loadChunkReferences(allocator: std.mem.Allocator, db: *zova.Database, id: zova.ObjectChunkId, limit: usize) ![]ChunkReference {
-    var stmt = try db.prepare(
+    const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select object_id, chunk_index, offset, size_bytes
-        \\from _zova_object_chunks
+        \\from {s}_zova_object_chunks
         \\where chunk_hash = ?
         \\order by hex(object_id), chunk_index
         \\limit ?
-    );
+    , .{diagnosticObjectSchemaPrefix(db)}, 0);
+    defer allocator.free(sql);
+    var stmt = try db.prepare(sql);
     defer stmt.deinit();
     try stmt.bindBlob(1, &id);
     try stmt.bindInt64(2, @intCast(limit));
@@ -1043,12 +1061,14 @@ fn loadTableNames(allocator: std.mem.Allocator, db: *zova.Database, sql: [:0]con
 }
 
 fn loadTopObjectStats(allocator: std.mem.Allocator, db: *zova.Database, limit: usize) ![]TopObjectStats {
-    var stmt = try db.prepare(
+    const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select object_id, size_bytes, chunk_count, chunker
-        \\from _zova_objects
+        \\from {s}_zova_objects
         \\order by size_bytes desc, hex(object_id) asc
         \\limit ?
-    );
+    , .{diagnosticObjectSchemaPrefix(db)}, 0);
+    defer allocator.free(sql);
+    var stmt = try db.prepare(sql);
     defer stmt.deinit();
     try stmt.bindInt64(1, @intCast(limit));
 
@@ -1073,14 +1093,17 @@ fn loadTopObjectStats(allocator: std.mem.Allocator, db: *zova.Database, limit: u
 }
 
 fn loadTopChunkStats(allocator: std.mem.Allocator, db: *zova.Database, limit: usize) ![]TopChunkStats {
-    var stmt = try db.prepare(
+    const prefix = diagnosticObjectSchemaPrefix(db);
+    const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select c.chunk_hash, c.size_bytes, count(oc.chunk_hash)
-        \\from _zova_chunks c
-        \\left join _zova_object_chunks oc on oc.chunk_hash = c.chunk_hash
+        \\from {s}_zova_chunks c
+        \\left join {s}_zova_object_chunks oc on oc.chunk_hash = c.chunk_hash
         \\group by c.chunk_hash, c.size_bytes
         \\order by count(oc.chunk_hash) desc, hex(c.chunk_hash) asc
         \\limit ?
-    );
+    , .{ prefix, prefix }, 0);
+    defer allocator.free(sql);
+    var stmt = try db.prepare(sql);
     defer stmt.deinit();
     try stmt.bindInt64(1, @intCast(limit));
 
@@ -1104,7 +1127,11 @@ fn loadTopChunkStats(allocator: std.mem.Allocator, db: *zova.Database, limit: us
     return try items.toOwnedSlice(allocator);
 }
 
-fn numericStats(db: *zova.Database, sql: [:0]const u8) !NumericStats {
+/// Min, max and average from SQL whose `{s}` placeholders take a store
+/// schema prefix.
+fn numericStats(allocator: std.mem.Allocator, db: *zova.Database, comptime fmt: []const u8, args: anytype) !NumericStats {
+    const sql = try std.fmt.allocPrintSentinel(allocator, fmt, args, 0);
+    defer allocator.free(sql);
     var stmt = try db.prepare(sql);
     defer stmt.deinit();
     return switch (try stmt.step()) {
