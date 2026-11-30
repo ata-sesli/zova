@@ -106,9 +106,9 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (std.mem.eql(u8, role, "verify")) {
         var db = zova.Database.open(paths.main) catch |err| {
-            // Every bound-store write also bumps an epoch in main and in the
-            // store, and open refuses a set whose epochs differ. After a kill
-            // in WAL mode that is how files at different commits show up.
+            // Open accepts a plain WAL set whose store epochs differ from
+            // main's after a kill, so this is not expected; it is counted,
+            // not treated as a violation, so a run reports how often.
             if (err == error.BoundStoreInvalid and !config.consistentAcrossFiles()) {
                 std.debug.print("verify: open refused the set (BoundStoreInvalid), files at different commits\n", .{});
                 return 3;

@@ -37,22 +37,32 @@ pub fn runDiagnostics(allocator: std.mem.Allocator, db: *zova.Database, issue_li
     return report;
 }
 
+/// Detail of the `<kind>_epoch_mismatch` warning on a set with
+/// `wal_bound_set`.
+pub const wal_epoch_mismatch_detail = "this store's epoch differs from main's binding record; in a WAL bound set without the cross-file commit protocol a crash can leave a store at a different commit from main, and the set still opens; the next write to the store sets its epoch from main's again";
+
 /// Detail of the `wal_bound_set` warning.
-pub const wal_bound_set_detail = "a member of this bound set uses WAL without the cross-file commit protocol: a crash during a commit that writes several files can leave them disagreeing, and a read transaction can see each file at a different commit; use rollback-journal mode when transactions must stay consistent across files";
+pub const wal_bound_set_detail = "a member of this bound set uses WAL without the cross-file commit protocol: a crash during a commit that writes several files can leave them at different commits, and the set still opens that way; open does not detect a stale copy of a store; a read transaction can see each file at a different commit; use rollback-journal mode when transactions must stay consistent across files";
 
 /// Flag a set with a bound store and a member in WAL mode that is not in
 /// CWAL mode. Advisory only: the set is valid, and WAL may be the caller's
 /// informed choice (docs/concurrency.md, "Bound stores").
 fn checkWalBoundSet(db: *zova.Database, report: *DiagnosticReport) !void {
-    if (report.commit_protocol != null) return;
+    if (!try isPlainWalSet(db)) return;
+    report.wal_bound_set = true;
+    report.severity_counts.warning += 1;
+}
+
+/// A set with a bound store and a member in WAL mode that is not in CWAL
+/// mode. Open does not compare a store's epoch with main's on such a set.
+fn isPlainWalSet(db: *zova.Database) !bool {
+    if (try db.cwalState() != null) return false;
     const modes = try db.journalModes();
-    if (modes.members().len < 2) return;
+    if (modes.members().len < 2) return false;
     for (modes.members()) |entry| {
-        if (entry.journal_mode != .wal) continue;
-        report.wal_bound_set = true;
-        report.severity_counts.warning += 1;
-        return;
+        if (entry.journal_mode == .wal) return true;
     }
+    return false;
 }
 
 /// Report a CWAL set's state, and a torn or broken set as an issue. Nothing
@@ -207,6 +217,9 @@ fn extensionDiagnosticIssueKind(name: []const u8, err: anyerror) []const u8 {
 }
 
 fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
+    // Open accepts an epoch mismatch on a plain WAL set, so check reports it
+    // as a warning there.
+    const plain_wal = try isPlainWalSet(db);
     if (try db.boundObjectStore(allocator)) |info_value| {
         var info = info_value;
         defer info.deinit(allocator);
@@ -224,6 +237,7 @@ fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report:
             "object_epoch_invalid",
             "object_epoch_mismatch",
             info.object_epoch,
+            if (plain_wal) &report.epoch_mismatch_warnings.object else null,
         );
     }
 
@@ -244,6 +258,7 @@ fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report:
             "vector_epoch_invalid",
             "vector_epoch_mismatch",
             info.vector_epoch,
+            if (plain_wal) &report.epoch_mismatch_warnings.vector else null,
         );
     }
 
@@ -264,6 +279,7 @@ fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report:
             "graph_epoch_invalid",
             "graph_epoch_mismatch",
             info.graph_epoch,
+            if (plain_wal) &report.epoch_mismatch_warnings.graph else null,
         );
     }
 }
@@ -282,6 +298,8 @@ fn validateOneBoundStore(
     invalid_epoch_kind: []const u8,
     mismatch_epoch_kind: []const u8,
     expected_epoch: u64,
+    /// Set instead of adding an issue when the epochs differ, on a plain WAL set.
+    epoch_mismatch_warning: ?*bool,
 ) !void {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
@@ -337,6 +355,11 @@ fn validateOneBoundStore(
         return;
     };
     if (epoch != expected_epoch) {
+        if (epoch_mismatch_warning) |warning| {
+            warning.* = true;
+            report.severity_counts.warning += 1;
+            return;
+        }
         try addDiagnosticIssue(allocator, report, issues, .bound_store, mismatch_epoch_kind, "BoundStoreInvalid", null, null, null, null);
     }
 }

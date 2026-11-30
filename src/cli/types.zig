@@ -518,6 +518,17 @@ pub const DiagnosticReport = struct {
     /// are not atomic across a crash and a read transaction can see each
     /// file at a different commit. Counted in `severity_counts.warning`.
     wal_bound_set: bool = false,
+    /// Warnings, not issues: on a set with `wal_bound_set`, a store whose
+    /// epoch differs from main's binding row. A crash there can leave a store
+    /// apart from main, and open accepts it. Each is counted in
+    /// `severity_counts.warning`; elsewhere the mismatch is an issue.
+    epoch_mismatch_warnings: EpochMismatchWarnings = .{},
+
+    pub const EpochMismatchWarnings = struct {
+        object: bool = false,
+        vector: bool = false,
+        graph: bool = false,
+    };
 
     pub fn deinit(self: *DiagnosticReport, allocator: std.mem.Allocator) void {
         for (self.issues) |*issue| issue.deinit(allocator);

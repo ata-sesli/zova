@@ -1208,21 +1208,23 @@ pub const Database = struct {
         try enableForeignKeys(&raw);
         try validateZovaSchema(&raw);
         try @import("vector_maintenance.zig").register(&raw);
-        const bound_object_store = if (load_bound_stores)
-            try openConfiguredBoundObjectStore(&raw, options)
-        else
-            null;
-        errdefer if (bound_object_store != null) raw.detachDatabase(bound_object_store_schema_name) catch {};
-        const bound_vector_store = if (load_bound_stores)
-            try openConfiguredBoundVectorStore(&raw, options)
-        else
-            null;
-        errdefer if (bound_vector_store != null) raw.detachDatabase(bound_vector_store_schema_name) catch {};
-        const bound_graph_store = if (load_bound_stores)
-            try openConfiguredBoundGraphStore(&raw, options)
-        else
-            null;
-        errdefer if (bound_graph_store != null) raw.detachDatabase(bound_graph_store_schema_name) catch {};
+        // Attach every bound store before validating any, so validation
+        // sees each member's journal mode.
+        const object_path = if (load_bound_stores) try attachConfiguredBoundStore(&raw, .object, options) else null;
+        defer if (object_path) |bound_path| std.heap.c_allocator.free(bound_path);
+        errdefer if (object_path != null) raw.detachDatabase(bound_object_store_schema_name) catch {};
+        const vector_path = if (load_bound_stores) try attachConfiguredBoundStore(&raw, .vector, options) else null;
+        defer if (vector_path) |bound_path| std.heap.c_allocator.free(bound_path);
+        errdefer if (vector_path != null) raw.detachDatabase(bound_vector_store_schema_name) catch {};
+        const graph_path = if (load_bound_stores) try attachConfiguredBoundStore(&raw, .graph, options) else null;
+        defer if (graph_path) |bound_path| std.heap.c_allocator.free(bound_path);
+        errdefer if (graph_path != null) raw.detachDatabase(bound_graph_store_schema_name) catch {};
+        if (object_path) |bound_path| try validateConfiguredBoundStore(&raw, .object, bound_path);
+        if (vector_path) |bound_path| try validateConfiguredBoundStore(&raw, .vector, bound_path);
+        if (graph_path) |bound_path| try validateConfiguredBoundStore(&raw, .graph, bound_path);
+        const bound_object_store: ?BoundObjectStore = if (object_path != null) .{} else null;
+        const bound_vector_store: ?BoundVectorStore = if (vector_path != null) .{} else null;
+        const bound_graph_store: ?BoundGraphStore = if (graph_path != null) .{} else null;
         if (load_bound_stores and !options.read_only and try commit_protocol.mainDeclaresProtocol(&raw)) {
             // What a stopped enable, or a disable past its commit point, left.
             var schemas: [4][:0]const u8 = undefined;
@@ -3350,17 +3352,15 @@ const validateBoundStoreTable = @import("database/validation.zig").validateBound
 
 const ensureMainDatabaseRole = @import("database/validation.zig").ensureMainDatabaseRole;
 
-const openConfiguredBoundObjectStore = @import("database/bound_stores.zig").openConfiguredBoundObjectStore;
-
-const openConfiguredBoundVectorStore = @import("database/bound_stores.zig").openConfiguredBoundVectorStore;
-
-const openConfiguredBoundGraphStore = @import("database/bound_stores.zig").openConfiguredBoundGraphStore;
-
 const attachStore = @import("database/bound_stores.zig").attachStore;
 
 const StoreKind = @import("database/bound_stores.zig").StoreKind;
 
 const openConfiguredBoundStore = @import("database/bound_stores.zig").openConfiguredBoundStore;
+
+const validateConfiguredBoundStore = @import("database/bound_stores.zig").validateConfiguredBoundStore;
+
+const attachConfiguredBoundStore = @import("database/bound_stores.zig").attachConfiguredBoundStore;
 
 const prepareSchemaSql = @import("database/metadata.zig").prepareSchemaSql;
 
