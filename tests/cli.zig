@@ -6410,3 +6410,81 @@ test "cli info and doctor report each member's journal mode and flag a mixed set
     const doctor_modes = parsed_doctor.value.object.get("journal_modes") orelse return error.MissingJsonField;
     try std.testing.expect(!(doctor_modes.object.get("uniform") orelse return error.MissingJsonField).bool);
 }
+
+/// The `warnings` array of a doctor or check JSON report.
+fn jsonWarnings(root: std.json.ObjectMap) ![]std.json.Value {
+    const value = root.get("warnings") orelse return error.MissingJsonField;
+    return value.array.items;
+}
+
+test "cli doctor and check --deep warn about a bound set in WAL without changing the status" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "wal-set-main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "wal-set-objects.zova");
+    var single_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const single_path = try testingDbPath(&single_buffer, tmp.sub_path[0..], "wal-single.zova");
+    {
+        var db = try zova.Database.create(main_path);
+        defer db.deinit();
+        try zova.createObjectStore(store_path);
+        try db.bindObjectStore(store_path);
+        _ = try db.putObject("object");
+    }
+    {
+        var db = try zova.Database.create(single_path);
+        defer db.deinit();
+        _ = try db.setJournalMode(.wal);
+    }
+
+    // Rollback-journal set and single-file WAL database: no warning.
+    for ([_][:0]const u8{ main_path, single_path }) |path| {
+        var doctor = try runCli(&.{ "zova", "doctor", "--json", path });
+        defer doctor.deinit();
+        try expectCliCode(&doctor, 0);
+        var json = try parseJson(doctor.stdout);
+        defer json.deinit();
+        try std.testing.expectEqual(@as(usize, 0), (try jsonWarnings(json.value.object)).len);
+        try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(json.value.object, "severity_counts", "warning"));
+    }
+
+    {
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        _ = try db.setJournalMode(.wal);
+    }
+
+    var doctor = try runCli(&.{ "zova", "doctor", main_path });
+    defer doctor.deinit();
+    try expectCliCode(&doctor, 0);
+    try expectContains(doctor.stdout, "status: ok\n");
+    try expectContains(doctor.stdout, "warnings:\n  kind=wal_bound_set severity=warning detail=");
+
+    var doctor_json = try runCli(&.{ "zova", "doctor", "--json", main_path });
+    defer doctor_json.deinit();
+    try expectCliCode(&doctor_json, 0);
+    var parsed_doctor = try parseJson(doctor_json.stdout);
+    defer parsed_doctor.deinit();
+    try expectJsonString(parsed_doctor.value.object, "status", "ok");
+    try expectJsonInt(parsed_doctor.value.object, "issue_count", 0);
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(parsed_doctor.value.object, "severity_counts", "warning"));
+    const warnings = try jsonWarnings(parsed_doctor.value.object);
+    try std.testing.expectEqual(@as(usize, 1), warnings.len);
+    try expectJsonString(warnings[0].object, "kind", "wal_bound_set");
+    try expectJsonString(warnings[0].object, "severity", "warning");
+
+    var check = try runCli(&.{ "zova", "check", "--deep", main_path });
+    defer check.deinit();
+    try expectCliCode(&check, 0);
+    try expectContains(check.stdout, "kind=wal_bound_set");
+
+    var check_json = try runCli(&.{ "zova", "check", "--deep", "--json", main_path });
+    defer check_json.deinit();
+    try expectCliCode(&check_json, 0);
+    var parsed_check = try parseJson(check_json.stdout);
+    defer parsed_check.deinit();
+    try expectJsonString((try jsonWarnings(parsed_check.value.object))[0].object, "kind", "wal_bound_set");
+}

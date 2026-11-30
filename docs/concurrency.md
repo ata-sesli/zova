@@ -248,6 +248,13 @@ Recommendation:
 - **Bound stores, with concurrency more important than cross-file
   consistency:** WAL is usable, with the two limits above.
 
+Zova does not refuse WAL on a set with bound stores. `zova doctor` and
+`zova check --deep` report such a set with a `wal_bound_set` warning unless it
+uses the cross-file commit protocol described below. The warning appears in
+the text output as a `warnings:` block and in the JSON output in the
+`warnings` array and `severity_counts.warning`; it leaves the status and exit
+code unchanged.
+
 Every handle that opens the main database attaches the bound stores recorded
 in it, so readers need no extra setup.
 

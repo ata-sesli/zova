@@ -38,6 +38,7 @@ const writeJsonString = @import("render.zig").writeJsonString;
 const writeSuggestedActionsJson = @import("render.zig").writeSuggestedActionsJson;
 const writeSuggestedActionsJsonForIssues = @import("render.zig").writeSuggestedActionsJsonForIssues;
 const writeSuggestedActionsText = @import("render.zig").writeSuggestedActionsText;
+const wal_bound_set_detail = @import("diagnostics.zig").wal_bound_set_detail;
 
 pub fn checkCommand(
     ctx: CommandContext,
@@ -324,6 +325,7 @@ fn writeCheckText(stdout: *std.Io.Writer, report: ?DiagnosticReport) !void {
             deep_report.severity_counts.errors,
         });
         try writeCommitProtocolText(stdout, deep_report);
+        try writeWarningsText(stdout, deep_report);
     }
     try stdout.print("status: ok\n", .{});
 }
@@ -388,6 +390,7 @@ fn writeCheckJson(stdout: *std.Io.Writer, report: ?DiagnosticReport) !void {
         try stdout.writeAll(",\n  \"issues_truncated\": false,\n  \"issues\": [],\n  \"suggested_actions\": ");
         try writeSuggestedActionsJson(stdout, "", false);
         try writeCommitProtocolJson(stdout, deep_report);
+        try writeWarningsJson(stdout, deep_report);
     }
     try stdout.writeAll("\n}\n");
 }
@@ -545,6 +548,7 @@ fn writeDoctorText(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
     });
     try writeJournalModesText(writer, summary.journal_modes);
     try writeCommitProtocolText(writer, report);
+    try writeWarningsText(writer, report);
 
     try writer.writeAll("issues:\n");
     if (report.issues.len == 0) {
@@ -661,7 +665,25 @@ fn writeDoctorJson(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
     try writer.writeAll(",\n  \"suggested_actions\": ");
     try writeSuggestedActionsJsonForIssues(writer, source_path, has_issues, report.issue_counts);
     try writeCommitProtocolJson(writer, report);
+    try writeWarningsJson(writer, report);
     try writer.writeAll("\n}\n");
+}
+
+/// Advisory warnings of a check or doctor report; they do not change its
+/// status or exit code.
+fn writeWarningsText(writer: *std.Io.Writer, report: DiagnosticReport) !void {
+    if (!report.wal_bound_set) return;
+    try writer.print("warnings:\n  kind=wal_bound_set severity=warning detail={s}\n", .{wal_bound_set_detail});
+}
+
+fn writeWarningsJson(writer: *std.Io.Writer, report: DiagnosticReport) !void {
+    try writer.writeAll(",\n  \"warnings\": [");
+    if (report.wal_bound_set) {
+        try writer.writeAll("{\"kind\": \"wal_bound_set\", \"severity\": \"warning\", \"detail\": ");
+        try writeJsonString(writer, wal_bound_set_detail);
+        try writer.writeByte('}');
+    }
+    try writer.writeByte(']');
 }
 
 /// The CWAL state of a check or doctor report, on a set in CWAL mode.
