@@ -24,6 +24,8 @@ const VectorCollectionStats = @import("types.zig").VectorCollectionStats;
 const boundedCommandErrorFormat = @import("parse.zig").boundedCommandErrorFormat;
 const boundedCommandUsageMessage = @import("parse.zig").boundedCommandUsageMessage;
 const default_list_limit = @import("common.zig").default_list_limit;
+const diagnosticObjectSchemaPrefix = @import("common.zig").diagnosticObjectSchemaPrefix;
+const diagnosticVectorSchemaPrefix = @import("common.zig").diagnosticVectorSchemaPrefix;
 const fileSize = @import("common.zig").fileSize;
 const fileSizeWithSuffix = @import("common.zig").fileSizeWithSuffix;
 const graphCommandErrorFormat = @import("parse.zig").graphCommandErrorFormat;
@@ -490,6 +492,10 @@ pub fn tablesCommand(
 pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, path: [:0]const u8) !DatabaseSummary {
     const format_version = try scalarTextAlloc(allocator, db, "select value from _zova_meta where key = 'format_version'");
     errdefer allocator.free(format_version);
+    // Objects and vectors of a bound store live in its attached schema; the
+    // main file keeps empty private tables of the same names.
+    const objects = diagnosticObjectSchemaPrefix(db);
+    const vectors = diagnosticVectorSchemaPrefix(db);
     return .{
         .format_version = format_version,
         .database_bytes = fileSize(path),
@@ -498,20 +504,20 @@ pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, pat
         .page_count = try scalarU64(db, "pragma page_count"),
         .page_size = try scalarU64(db, "pragma page_size"),
         .freelist_count = try scalarU64(db, "pragma freelist_count"),
-        .object_count = try scalarU64(db, "select count(*) from _zova_objects"),
-        .object_logical_bytes = try scalarU64(db, "select coalesce(sum(size_bytes), 0) from _zova_objects"),
-        .chunk_count = try scalarU64(db, "select count(*) from _zova_chunks"),
-        .manifest_count = try scalarU64(db, "select count(*) from _zova_object_chunks"),
-        .loose_chunk_count = try scalarU64(db,
+        .object_count = try storeScalarU64(allocator, db, "select count(*) from {s}_zova_objects", .{objects}),
+        .object_logical_bytes = try storeScalarU64(allocator, db, "select coalesce(sum(size_bytes), 0) from {s}_zova_objects", .{objects}),
+        .chunk_count = try storeScalarU64(allocator, db, "select count(*) from {s}_zova_chunks", .{objects}),
+        .manifest_count = try storeScalarU64(allocator, db, "select count(*) from {s}_zova_object_chunks", .{objects}),
+        .loose_chunk_count = try storeScalarU64(allocator, db,
             \\select count(*)
-            \\from _zova_chunks c
+            \\from {s}_zova_chunks c
             \\where not exists (
-            \\  select 1 from _zova_object_chunks oc where oc.chunk_hash = c.chunk_hash
+            \\  select 1 from {s}_zova_object_chunks oc where oc.chunk_hash = c.chunk_hash
             \\)
-        ),
-        .chunk_bytes = try scalarU64(db, "select coalesce(sum(size_bytes), 0) from _zova_chunks"),
-        .vector_collection_count = try scalarU64(db, "select count(*) from _zova_vector_collections"),
-        .vector_count = try scalarU64(db, "select count(*) from _zova_vectors"),
+        , .{ objects, objects }),
+        .chunk_bytes = try storeScalarU64(allocator, db, "select coalesce(sum(size_bytes), 0) from {s}_zova_chunks", .{objects}),
+        .vector_collection_count = try storeScalarU64(allocator, db, "select count(*) from {s}_zova_vector_collections", .{vectors}),
+        .vector_count = try storeScalarU64(allocator, db, "select count(*) from {s}_zova_vectors", .{vectors}),
         .kv_entry_count = try scalarU64(db, "select count(*) from _zova_kv"),
         .kv_key_bytes = try scalarU64(db, "select coalesce(sum(length(namespace) + length(key)), 0) from _zova_kv"),
         .kv_value_bytes = try scalarU64(db, "select coalesce(sum(length(value)), 0) from _zova_kv"),
@@ -535,6 +541,13 @@ pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, pat
         ),
         .journal_modes = try db.journalModes(),
     };
+}
+
+/// `scalarU64` over SQL whose `{s}` placeholders take a store schema prefix.
+fn storeScalarU64(allocator: std.mem.Allocator, db: *zova.Database, comptime fmt: []const u8, args: anytype) !u64 {
+    const sql = try std.fmt.allocPrintSentinel(allocator, fmt, args, 0);
+    defer allocator.free(sql);
+    return try scalarU64(db, sql);
 }
 
 pub fn emptyDatabaseSummary(allocator: std.mem.Allocator) !DatabaseSummary {
@@ -820,13 +833,16 @@ fn loadChunkReferences(allocator: std.mem.Allocator, db: *zova.Database, id: zov
 }
 
 fn loadVectorCollectionStats(allocator: std.mem.Allocator, db: *zova.Database) ![]VectorCollectionStats {
-    var stmt = try db.prepare(
+    const prefix = diagnosticVectorSchemaPrefix(db);
+    const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select vc.name, vc.dimensions, vc.metric, count(v.vector_id), coalesce(sum(length(v."values")), 0)
-        \\from _zova_vector_collections vc
-        \\left join _zova_vectors v on v.collection_key = vc.collection_key
+        \\from {s}_zova_vector_collections vc
+        \\left join {s}_zova_vectors v on v.collection_key = vc.collection_key
         \\group by vc.name, vc.dimensions, vc.metric
         \\order by vc.name
-    );
+    , .{ prefix, prefix }, 0);
+    defer allocator.free(sql);
+    var stmt = try db.prepare(sql);
     defer stmt.deinit();
 
     var items: std.ArrayList(VectorCollectionStats) = .empty;
@@ -850,14 +866,17 @@ fn loadVectorCollectionStats(allocator: std.mem.Allocator, db: *zova.Database) !
 }
 
 fn loadVectorCollectionList(allocator: std.mem.Allocator, db: *zova.Database, limit: usize) !VectorCollectionListSummary {
-    var stmt = try db.prepare(
+    const prefix = diagnosticVectorSchemaPrefix(db);
+    const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select vc.name, vc.dimensions, vc.metric, count(v.vector_id), coalesce(sum(length(v."values")), 0)
-        \\from _zova_vector_collections vc
-        \\left join _zova_vectors v on v.collection_key = vc.collection_key
+        \\from {s}_zova_vector_collections vc
+        \\left join {s}_zova_vectors v on v.collection_key = vc.collection_key
         \\group by vc.name, vc.dimensions, vc.metric
         \\order by vc.name
         \\limit ?
-    );
+    , .{ prefix, prefix }, 0);
+    defer allocator.free(sql);
+    var stmt = try db.prepare(sql);
     defer stmt.deinit();
     try stmt.bindInt64(1, @intCast(limit));
 
@@ -880,18 +899,21 @@ fn loadVectorCollectionList(allocator: std.mem.Allocator, db: *zova.Database, li
 
     return .{
         .items = try items.toOwnedSlice(allocator),
-        .truncated = try scalarU64(db, "select count(*) from _zova_vector_collections") > limit,
+        .truncated = try storeScalarU64(allocator, db, "select count(*) from {s}_zova_vector_collections", .{prefix}) > limit,
     };
 }
 
 fn loadVectorCollectionDetail(allocator: std.mem.Allocator, db: *zova.Database, name: []const u8, limit: usize) !VectorCollectionDetail {
-    var stmt = try db.prepare(
+    const prefix = diagnosticVectorSchemaPrefix(db);
+    const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select vc.name, vc.dimensions, vc.metric, count(v.vector_id), coalesce(sum(length(v."values")), 0)
-        \\from _zova_vector_collections vc
-        \\left join _zova_vectors v on v.collection_key = vc.collection_key
+        \\from {s}_zova_vector_collections vc
+        \\left join {s}_zova_vectors v on v.collection_key = vc.collection_key
         \\where vc.name = ?
         \\group by vc.name, vc.dimensions, vc.metric
-    );
+    , .{ prefix, prefix }, 0);
+    defer allocator.free(sql);
+    var stmt = try db.prepare(sql);
     defer stmt.deinit();
     try stmt.bindText(1, name);
 
@@ -922,14 +944,17 @@ fn loadVectorCollectionDetail(allocator: std.mem.Allocator, db: *zova.Database, 
 }
 
 fn loadVectorIds(allocator: std.mem.Allocator, db: *zova.Database, collection_name: []const u8, limit: usize) ![][]u8 {
-    var stmt = try db.prepare(
+    const prefix = diagnosticVectorSchemaPrefix(db);
+    const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select v.vector_id
-        \\from _zova_vectors v
-        \\join _zova_vector_collections c on c.collection_key = v.collection_key
+        \\from {s}_zova_vectors v
+        \\join {s}_zova_vector_collections c on c.collection_key = v.collection_key
         \\where c.name = ?
         \\order by v.vector_id asc
         \\limit ?
-    );
+    , .{ prefix, prefix }, 0);
+    defer allocator.free(sql);
+    var stmt = try db.prepare(sql);
     defer stmt.deinit();
     try stmt.bindText(1, collection_name);
     try stmt.bindInt64(2, @intCast(limit));
