@@ -1,0 +1,247 @@
+//! Public-only C ABI pool behavior tests. No private implementation helpers.
+
+const std = @import("std");
+const internal = @import("c_api_internal.zig");
+const zova = @import("zova.zig");
+
+const zova_database = internal.zova_database;
+const zova_pool = internal.zova_pool;
+const zova_status = internal.zova_status;
+
+/// Create a WAL database with one `records` row.
+fn createWalDatabase(buffer: []u8, sub_path: []const u8) ![:0]u8 {
+    const path = try std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/c-abi-pool.zova", .{sub_path}, 0);
+    var db = try zova.Database.createWithOptions(path, .{ .journal_mode = .wal });
+    defer db.deinit();
+    try db.exec("create table records(id integer primary key, body text not null)");
+    try db.exec("insert into records(body) values('seed')");
+    return path;
+}
+
+fn openPool(path: [:0]const u8, reader_count: u32) !*zova_pool {
+    var pool: ?*zova_pool = null;
+    try std.testing.expectEqual(zova_status.OK, internal.zova_pool_open(&.{
+        .path = path,
+        .flags = 0,
+        .reader_count = reader_count,
+        .busy_timeout_ms = 0,
+        .extension_bundle_paths = null,
+        .extension_bundle_count = 0,
+        .trust_store_path = null,
+        .plugins = null,
+        .plugin_count = 0,
+        .out_pool = &pool,
+        .out_error_message = null,
+    }));
+    return pool.?;
+}
+
+fn acquire(pool: *zova_pool, writer: bool, timeout_ms: u32) !*zova_database {
+    var db: ?*zova_database = null;
+    const request: internal.zova_pool_acquire_request = .{ .pool = pool, .timeout_ms = timeout_ms, .out_db = &db };
+    const status = if (writer) internal.zova_pool_acquire_writer(&request) else internal.zova_pool_acquire_reader(&request);
+    try std.testing.expectEqual(zova_status.OK, status);
+    return db.?;
+}
+
+fn release(pool: *zova_pool, db: *zova_database) zova_status {
+    return internal.zova_pool_release(&.{ .pool = pool, .db = db });
+}
+
+fn count(db: *zova_database) !i64 {
+    var stmt: ?*internal.zova_statement = null;
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_prepare(&.{
+        .db = db,
+        .sql = "select count(*) from records",
+        .out_statement = &stmt,
+    }));
+    defer _ = internal.zova_statement_finalize(stmt);
+    var step: internal.zova_step_result = undefined;
+    try std.testing.expectEqual(zova_status.OK, internal.zova_statement_step(&.{ .statement = stmt, .out_result = &step }));
+    var value: i64 = 0;
+    try std.testing.expectEqual(zova_status.OK, internal.zova_statement_column_int64(&.{ .statement = stmt, .index = 0, .out_value = &value }));
+    return value;
+}
+
+fn exec(db: *zova_database, sql: [*:0]const u8) zova_status {
+    return internal.zova_database_exec(&.{ .db = db, .sql = sql });
+}
+
+test "c abi pool readers read in parallel with an open writer transaction" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const pool = try openPool(path, 4);
+    defer std.testing.expectEqual(zova_status.OK, internal.zova_pool_close(pool)) catch unreachable;
+
+    var readers: u32 = 0;
+    try std.testing.expectEqual(zova_status.OK, internal.zova_pool_reader_count(pool, &readers));
+    try std.testing.expectEqual(@as(u32, 4), readers);
+
+    const writer = try acquire(pool, true, 0);
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_begin(&.{ .db = writer }));
+    try std.testing.expectEqual(zova_status.OK, exec(writer, "insert into records(body) values('uncommitted')"));
+
+    const Worker = struct {
+        pool: *zova_pool,
+        ready: *std.atomic.Value(u32),
+        seen: i64 = -1,
+        status: zova_status = .OK,
+
+        fn run(self: *@This()) void {
+            var db: ?*zova_database = null;
+            self.status = internal.zova_pool_acquire_reader(&.{ .pool = self.pool, .timeout_ms = 1000, .out_db = &db });
+            if (self.status != .OK) return;
+            _ = self.ready.fetchAdd(1, .acq_rel);
+            while (self.ready.load(.acquire) < 4) std.atomic.spinLoopHint();
+            self.seen = count(db.?) catch -2;
+            self.status = release(self.pool, db.?);
+        }
+    };
+    var ready = std.atomic.Value(u32).init(0);
+    var workers: [4]Worker = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (&workers) |*worker| worker.* = .{ .pool = pool, .ready = &ready };
+    for (&threads, &workers) |*thread, *worker| thread.* = try std.Thread.spawn(.{}, Worker.run, .{worker});
+    for (threads) |thread| thread.join();
+    for (workers) |worker| {
+        try std.testing.expectEqual(zova_status.OK, worker.status);
+        try std.testing.expectEqual(@as(i64, 1), worker.seen);
+    }
+
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_commit(&.{ .db = writer }));
+    try std.testing.expectEqual(zova_status.OK, release(pool, writer));
+    const reader = try acquire(pool, false, 0);
+    try std.testing.expectEqual(@as(i64, 2), try count(reader));
+    try std.testing.expectEqual(zova_status.READ_ONLY, exec(reader, "insert into records(body) values('no')"));
+    try std.testing.expectEqual(zova_status.OK, release(pool, reader));
+}
+
+test "c abi pool checkout times out, release checks child handles, and close needs every handle back" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const pool = try openPool(path, 1);
+
+    const reader = try acquire(pool, false, 0);
+    var none: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.BUSY, internal.zova_pool_acquire_reader(&.{ .pool = pool, .timeout_ms = 0, .out_db = &none }));
+    try std.testing.expectEqual(zova_status.BUSY, internal.zova_pool_acquire_reader(&.{ .pool = pool, .timeout_ms = 20, .out_db = &none }));
+    try std.testing.expect(none == null);
+    const writer = try acquire(pool, true, 0);
+    try std.testing.expectEqual(zova_status.BUSY, internal.zova_pool_acquire_writer(&.{ .pool = pool, .timeout_ms = 0, .out_db = &none }));
+
+    // Pool handles are closed by the pool only.
+    try std.testing.expectEqual(zova_status.MISUSE, internal.zova_database_close(reader));
+    try std.testing.expectEqual(zova_status.MISUSE, internal.zova_pool_close(pool));
+    try std.testing.expectEqual(zova_status.MISUSE, internal.zova_pool_set_object_compression(&.{ .pool = pool, .compression = 1 }));
+
+    // A live statement keeps the handle checked out.
+    var stmt: ?*internal.zova_statement = null;
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_prepare(&.{ .db = reader, .sql = "select 1", .out_statement = &stmt }));
+    try std.testing.expectEqual(zova_status.MISUSE, release(pool, reader));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(internal.zova_database_last_error_message(reader)), "1 statements") != null);
+    try std.testing.expectEqual(zova_status.OK, internal.zova_statement_finalize(stmt));
+    try std.testing.expectEqual(zova_status.OK, release(pool, reader));
+    try std.testing.expectEqual(zova_status.MISUSE, release(pool, reader));
+    // A released handle refuses ordinary calls.
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, exec(reader, "select 1"));
+
+    // Release rolls back a transaction left open.
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_begin(&.{ .db = writer }));
+    try std.testing.expectEqual(zova_status.OK, exec(writer, "insert into records(body) values('abandoned')"));
+    try std.testing.expectEqual(zova_status.OK, release(pool, writer));
+    const again = try acquire(pool, true, internal.ZOVA_POOL_WAIT_FOREVER);
+    try std.testing.expectEqual(@as(i64, 1), try count(again));
+    try std.testing.expectEqual(zova_status.OK, release(pool, again));
+
+    try std.testing.expectEqual(zova_status.OK, internal.zova_pool_set_object_compression(&.{ .pool = pool, .compression = 1 }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, internal.zova_pool_set_object_compression(&.{ .pool = pool, .compression = 99 }));
+    try std.testing.expectEqual(zova_status.OK, internal.zova_pool_close(pool));
+}
+
+test "c abi pool refuses in-memory databases and too many readers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+
+    var message: internal.zova_message = .{ .data = null, .len = 0 };
+    defer internal.zova_message_free(&message);
+    var pool: ?*zova_pool = null;
+    var request: internal.zova_pool_open_request = .{
+        .path = ":memory:",
+        .flags = 0,
+        .reader_count = 0,
+        .busy_timeout_ms = 0,
+        .extension_bundle_paths = null,
+        .extension_bundle_count = 0,
+        .trust_store_path = null,
+        .plugins = null,
+        .plugin_count = 0,
+        .out_pool = &pool,
+        .out_error_message = &message,
+    };
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, internal.zova_pool_open(&request));
+    try std.testing.expect(pool == null);
+    request.path = path;
+    request.reader_count = 65;
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, internal.zova_pool_open(&request));
+    request.flags = 1 << 7;
+    request.reader_count = 0;
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, internal.zova_pool_open(&request));
+}
+
+const Counter = struct {
+    calls: std.atomic.Value(u32) = .init(0),
+    destroyed: std.atomic.Value(u32) = .init(0),
+
+    fn call(user_data: ?*anyopaque, _: ?*const internal.zova_sql_function_call, result: ?*internal.zova_sql_result) callconv(.c) void {
+        const self: *Counter = @ptrCast(@alignCast(user_data.?));
+        _ = self.calls.fetchAdd(1, .acq_rel);
+        result.?.* = .{ .result_type = @backingInt(internal.zova_sql_result_type.INTEGER), .int64_value = 42 };
+    }
+
+    fn destroy(user_data: ?*anyopaque) callconv(.c) void {
+        const self: *Counter = @ptrCast(@alignCast(user_data.?));
+        _ = self.destroyed.fetchAdd(1, .acq_rel);
+    }
+};
+
+test "c abi pool registers one SQL function on every handle and destroys it once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const pool = try openPool(path, 2);
+
+    var counter: Counter = .{};
+    var request: internal.zova_pool_register_function_request = .{
+        .pool = pool,
+        .name = "answer",
+        .arity = 0,
+        .flags = 0,
+        .user_data = &counter,
+        .callback = Counter.call,
+        .destroy = Counter.destroy,
+    };
+    try std.testing.expectEqual(zova_status.OK, internal.zova_pool_register_function(&request));
+    // A second registration of the same name and arity is refused everywhere.
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, internal.zova_pool_register_function(&request));
+
+    const writer = try acquire(pool, true, 0);
+    const reader_a = try acquire(pool, false, 0);
+    const reader_b = try acquire(pool, false, 0);
+    try std.testing.expectEqual(zova_status.MISUSE, internal.zova_pool_register_function(&request));
+    for ([_]*zova_database{ writer, reader_a, reader_b }) |db| {
+        try std.testing.expectEqual(zova_status.OK, exec(db, "select answer()"));
+    }
+    try std.testing.expectEqual(@as(u32, 3), counter.calls.load(.acquire));
+    for ([_]*zova_database{ writer, reader_a, reader_b }) |db| try std.testing.expectEqual(zova_status.OK, release(pool, db));
+
+    try std.testing.expectEqual(@as(u32, 0), counter.destroyed.load(.acquire));
+    try std.testing.expectEqual(zova_status.OK, internal.zova_pool_close(pool));
+    try std.testing.expectEqual(@as(u32, 1), counter.destroyed.load(.acquire));
+}

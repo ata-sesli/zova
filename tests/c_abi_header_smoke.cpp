@@ -31,6 +31,17 @@ static_assert(ZOVA_UNSUPPORTED_FUTURE_FORMAT == 36, "future format status values
 static_assert(ZOVA_UNSUPPORTED_LEGACY_FORMAT == 37, "legacy format status values are stable");
 static_assert(ZOVA_NO_MIGRATION_PATH == 38, "no migration path status values are stable");
 static_assert(ZOVA_BUSY_SNAPSHOT == 19, "busy snapshot status value is stable");
+static_assert(ZOVA_POOL_WAIT_FOREVER == UINT32_MAX, "pool wait-forever value is stable");
+static_assert(sizeof(zova_pool_open_request) == 80 && offsetof(zova_pool_open_request, reader_count) == 12 &&
+                  offsetof(zova_pool_open_request, busy_timeout_ms) == 16 && offsetof(zova_pool_open_request, out_pool) == 64,
+              "pool open request layout is stable");
+static_assert(sizeof(zova_pool_acquire_request) == 24 && offsetof(zova_pool_acquire_request, timeout_ms) == 8 &&
+                  offsetof(zova_pool_acquire_request, out_db) == 16,
+              "pool acquire request layout is stable");
+static_assert(sizeof(zova_pool_release_request) == 16, "pool release request layout is stable");
+static_assert(sizeof(zova_pool_register_function_request) == 48 && offsetof(zova_pool_register_function_request, callback) == 32,
+              "pool register function request layout is stable");
+static_assert(sizeof(zova_pool_set_object_compression_request) == 16, "pool compression request layout is stable");
 static_assert(ZOVA_COMMIT_SET_BROKEN == 39 && ZOVA_COMMIT_SET_NEEDS_REPAIR == 40 && ZOVA_MEMBER_OWNED == 41,
               "commit-set status values are stable");
 static_assert(ZOVA_COMMIT_PROTOCOL_NONE == 0 && ZOVA_COMMIT_PROTOCOL_CWAL == 1, "commit protocol values are stable");
@@ -129,6 +140,14 @@ int main() {
         zova_database_journal_modes(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_checkpoint(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_set_commit_protocol(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_pool_open(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_pool_close(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_pool_reader_count(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_pool_acquire_reader(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_pool_acquire_writer(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_pool_release(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_pool_register_function(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_pool_set_object_compression(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_create_store(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_bind_store(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_split_store(nullptr) != ZOVA_INVALID_ARGUMENT ||

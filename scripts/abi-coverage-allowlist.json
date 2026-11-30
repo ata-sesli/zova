@@ -1,7 +1,15 @@
 {
   "go": {
     "zova_object_id_from_bytes": "ObjectIDFor computes the same SHA-256 identity in Go with crypto/sha256, without a cgo call",
-    "zova_object_chunk_id_from_bytes": "ObjectChunkIDFor computes the same SHA-256 identity in Go with crypto/sha256, without a cgo call"
+    "zova_object_chunk_id_from_bytes": "ObjectChunkIDFor computes the same SHA-256 identity in Go with crypto/sha256, without a cgo call",
+    "zova_pool_open": "the binding pool type lands in issue #262",
+    "zova_pool_close": "the binding pool type lands in issue #262",
+    "zova_pool_reader_count": "the binding pool type lands in issue #262",
+    "zova_pool_acquire_reader": "the binding pool type lands in issue #262",
+    "zova_pool_acquire_writer": "the binding pool type lands in issue #262",
+    "zova_pool_release": "the binding pool type lands in issue #262",
+    "zova_pool_register_function": "the binding pool type lands in issue #262",
+    "zova_pool_set_object_compression": "the binding pool type lands in issue #262"
   },
   "wasm": {
     "zova_database_backup": "browsers use zova_database_backup_with_progress, which reports progress and can be cancelled",
@@ -27,6 +35,24 @@
     "zova_database_split_store": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_database_unbind_store": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_database_bound_store_info": "a named browser database is one file, and bound stores are separate files attached by path",
-    "zova_bound_store_info_free": "a named browser database is one file, and bound stores are separate files attached by path"
+    "zova_bound_store_info_free": "a named browser database is one file, and bound stores are separate files attached by path",
+    "zova_pool_open": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
+    "zova_pool_close": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
+    "zova_pool_reader_count": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
+    "zova_pool_acquire_reader": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
+    "zova_pool_acquire_writer": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
+    "zova_pool_release": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
+    "zova_pool_register_function": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
+    "zova_pool_set_object_compression": "a browser database runs on one worker with one connection, so there are no reader handles to pool"
+  },
+  "rust": {
+    "zova_pool_open": "the binding pool type lands in issue #262",
+    "zova_pool_close": "the binding pool type lands in issue #262",
+    "zova_pool_reader_count": "the binding pool type lands in issue #262",
+    "zova_pool_acquire_reader": "the binding pool type lands in issue #262",
+    "zova_pool_acquire_writer": "the binding pool type lands in issue #262",
+    "zova_pool_release": "the binding pool type lands in issue #262",
+    "zova_pool_register_function": "the binding pool type lands in issue #262",
+    "zova_pool_set_object_compression": "the binding pool type lands in issue #262"
   }
 }

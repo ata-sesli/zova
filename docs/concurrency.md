@@ -47,6 +47,47 @@ The busy timeout is available at open and on an open handle:
 | Python | `busy_timeout_ms` | |
 | JavaScript | `busyTimeoutMs` | `setBusyTimeout` |
 
+## Pool: one writer and N readers
+
+A pool opens the recommended setup for you: one read-write writer handle and
+N read-only reader handles on the same file, all from one set of options.
+Callers check a handle out from their own thread, use it as an ordinary
+database handle, and hand it back. The pool starts no threads.
+
+| Surface | Open | Check out | Hand back |
+| --- | --- | --- | --- |
+| Zig | `Pool.open(allocator, path, options)` | `acquireReader(timeout)`, `acquireWriter(timeout)` | `release(db)` |
+| C ABI | `zova_pool_open` | `zova_pool_acquire_reader`, `zova_pool_acquire_writer` | `zova_pool_release` |
+
+- **Options shared by every handle.** The reader count (0 selects 4, at most
+  64, fixed for the life of the pool), the busy timeout (0 selects 5000 ms),
+  the read-only flag (which opens the writer read-only too), and the
+  extension bundles and plugins. Extension code loads once and serves every
+  handle, so plugin code can run on several threads at once. SQL functions
+  and object compression are set on the pool and apply to every handle
+  (`zova_pool_register_function`, `zova_pool_set_object_compression`,
+  `Pool.setObjectCompression`); they need every handle back.
+- **Readers** open read-only and run in parallel with each other and with
+  the writer when the file is in WAL mode. In rollback-journal mode they still
+  work, but readers and the writer's commit wait for each other within the
+  busy timeout, as described below.
+- **The writer** is checked out by one caller at a time. Its `begin` starts an
+  immediate transaction, so write conflicts with other processes surface at
+  `begin`.
+- **Waiting.** A checkout waits up to its timeout for a free handle and then
+  fails with a busy error (`error.Busy`, `ZOVA_BUSY`). A timeout of 0 does not
+  wait; `null` in Zig and `ZOVA_POOL_WAIT_FOREVER` in C wait until a handle is
+  free.
+- **Handing back.** A transaction still open on a released handle is rolled
+  back. In C, statements, object readers and writers, subscriptions and fresh
+  builds created from the handle must be finished first; otherwise release
+  returns `ZOVA_MISUSE` and the handle stays checked out. A released C handle
+  refuses calls with `ZOVA_INVALID_ARGUMENT` until it is checked out again,
+  and `zova_database_close` refuses pool handles: close the pool instead,
+  after every handle is back.
+- **In-memory databases** are refused: an in-memory database belongs to one
+  connection, so its handles would not share data.
+
 ## What readers see
 
 These rules hold for SQL rows, objects, vectors, graphs and key-value entries
@@ -306,6 +347,6 @@ handle and forward from there, or poll the reader.
 
 ## Not provided
 
-- A reader pool. Applications open and manage their own handles.
+- A growable pool, or a pool that runs work on its own threads.
 - Cross-handle or cross-process notifications.
 - Background threads inside Zova.

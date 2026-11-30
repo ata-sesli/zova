@@ -84,6 +84,7 @@ typedef struct zova_object_seekable_reader zova_object_seekable_reader;
 typedef struct zova_statement zova_statement;
 typedef struct zova_subscription zova_subscription;
 typedef struct zova_fresh_build zova_fresh_build;
+typedef struct zova_pool zova_pool;
 
 enum {
     ZOVA_FRESH_VALUE_NULL = 0,
@@ -1266,6 +1267,82 @@ typedef struct zova_subscription_try_receive_request {
     uint8_t *out_has_notification;
 } zova_subscription_try_receive_request;
 
+/*
+ * Pool: one writer handle and N read-only reader handles on one database
+ * file, opened from one set of options. Callers check handles out from their
+ * own threads and hand them back; the pool starts no threads.
+ *
+ * zova_pool_open opens an existing file. reader_count = 0 selects 4 readers,
+ * and at most 64 are allowed; the count is fixed. busy_timeout_ms = 0 selects
+ * 5000 ms for every handle. flags accepts ZOVA_OPEN_READ_ONLY, which opens
+ * the writer read-only too. Extension bundles and plugins load once and serve
+ * every handle; plugin code may then run on several threads at once. An
+ * in-memory database (":memory:") is INVALID_ARGUMENT: it belongs to one
+ * connection. Readers run in parallel with the writer when the file is in
+ * WAL mode; in rollback-journal mode readers and the writer's commit wait for
+ * each other within the busy timeout.
+ *
+ * acquire_reader and acquire_writer return a zova_database that belongs to the
+ * caller until zova_pool_release. Use it with every zova_database_* call
+ * except zova_database_close. A checkout waits up to timeout_ms for a free
+ * handle and then returns BUSY; timeout_ms = 0 does not wait and
+ * ZOVA_POOL_WAIT_FOREVER waits until one is free. zova_database_begin on the
+ * writer starts an immediate transaction.
+ *
+ * zova_pool_release hands a handle back. A transaction still open on it is
+ * rolled back. Statements, object readers and writers, subscriptions and
+ * fresh builds created from the handle must be finished first, or release is
+ * MISUSE and the handle stays checked out. After release the zova_database
+ * pointer must not be used; calls on it return INVALID_ARGUMENT until it is
+ * checked out again.
+ *
+ * zova_pool_register_function and zova_pool_set_object_compression apply to
+ * every handle and need every handle back (MISUSE otherwise). The SQL
+ * function's destroy callback runs once, after the last handle closes.
+ * zova_pool_close is MISUSE while any handle is checked out.
+ */
+#define ZOVA_POOL_WAIT_FOREVER UINT32_MAX
+
+typedef struct zova_pool_open_request {
+    const char *path;
+    uint32_t flags;
+    uint32_t reader_count;
+    uint32_t busy_timeout_ms;
+    const char *const *extension_bundle_paths;
+    size_t extension_bundle_count;
+    const char *trust_store_path;
+    const struct zova_plugin_descriptor_v1 *const *plugins;
+    size_t plugin_count;
+    zova_pool **out_pool;
+    zova_message *out_error_message;
+} zova_pool_open_request;
+
+typedef struct zova_pool_acquire_request {
+    zova_pool *pool;
+    uint32_t timeout_ms;
+    zova_database **out_db;
+} zova_pool_acquire_request;
+
+typedef struct zova_pool_release_request {
+    zova_pool *pool;
+    zova_database *db;
+} zova_pool_release_request;
+
+typedef struct zova_pool_register_function_request {
+    zova_pool *pool;
+    const char *name;
+    int arity;
+    uint32_t flags;
+    void *user_data;
+    zova_sql_scalar_callback callback;
+    zova_sql_destroy_callback destroy;
+} zova_pool_register_function_request;
+
+typedef struct zova_pool_set_object_compression_request {
+    zova_pool *pool;
+    int compression;
+} zova_pool_set_object_compression_request;
+
 typedef struct zova_database_prepare_request {
     zova_database *db;
     const char *sql;
@@ -2343,6 +2420,14 @@ zova_status zova_database_notify(const zova_database_notify_request *request);
 zova_status zova_database_listen(const zova_database_listen_request *request);
 zova_status zova_subscription_try_receive(const zova_subscription_try_receive_request *request);
 zova_status zova_subscription_close(zova_subscription *subscription);
+zova_status zova_pool_open(const zova_pool_open_request *request);
+zova_status zova_pool_close(zova_pool *pool);
+zova_status zova_pool_reader_count(zova_pool *pool, uint32_t *out_count);
+zova_status zova_pool_acquire_reader(const zova_pool_acquire_request *request);
+zova_status zova_pool_acquire_writer(const zova_pool_acquire_request *request);
+zova_status zova_pool_release(const zova_pool_release_request *request);
+zova_status zova_pool_register_function(const zova_pool_register_function_request *request);
+zova_status zova_pool_set_object_compression(const zova_pool_set_object_compression_request *request);
 zova_status zova_database_prepare(const zova_database_prepare_request *request);
 const char *zova_database_last_error_message(zova_database *db);
 zova_status zova_convert_sqlite_to_zova(const zova_convert_sqlite_to_zova_request *request);

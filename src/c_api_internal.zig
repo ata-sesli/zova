@@ -66,6 +66,8 @@ pub const zova_subscription = @import("c_api/types.zig").zova_subscription;
 
 pub const zova_fresh_build = @import("c_api/types.zig").zova_fresh_build;
 
+pub const zova_pool = @import("c_api/types.zig").zova_pool;
+
 pub const FreshBuildCachePolicy = @import("c_api/handles.zig").FreshBuildCachePolicy;
 
 /// Browser bridge only, never part of the C ABI: the SQLite connection behind
@@ -361,6 +363,12 @@ pub const zova_database_notify_request = @import("c_api/types.zig").zova_databas
 pub const zova_database_listen_request = @import("c_api/types.zig").zova_database_listen_request;
 
 pub const zova_subscription_try_receive_request = @import("c_api/types.zig").zova_subscription_try_receive_request;
+pub const zova_pool_open_request = @import("c_api/types.zig").zova_pool_open_request;
+pub const zova_pool_acquire_request = @import("c_api/types.zig").zova_pool_acquire_request;
+pub const zova_pool_release_request = @import("c_api/types.zig").zova_pool_release_request;
+pub const zova_pool_register_function_request = @import("c_api/types.zig").zova_pool_register_function_request;
+pub const zova_pool_set_object_compression_request = @import("c_api/types.zig").zova_pool_set_object_compression_request;
+pub const ZOVA_POOL_WAIT_FOREVER = @import("c_api/types.zig").ZOVA_POOL_WAIT_FOREVER;
 
 pub const zova_database_prepare_request = @import("c_api/types.zig").zova_database_prepare_request;
 
@@ -760,6 +768,14 @@ pub const zova_database_listen = @import("c_api/notifications.zig").zova_databas
 pub const zova_subscription_try_receive = @import("c_api/notifications.zig").zova_subscription_try_receive;
 
 pub const zova_subscription_close = @import("c_api/notifications.zig").zova_subscription_close;
+pub const zova_pool_open = @import("c_api/pool.zig").zova_pool_open;
+pub const zova_pool_close = @import("c_api/pool.zig").zova_pool_close;
+pub const zova_pool_reader_count = @import("c_api/pool.zig").zova_pool_reader_count;
+pub const zova_pool_acquire_reader = @import("c_api/pool.zig").zova_pool_acquire_reader;
+pub const zova_pool_acquire_writer = @import("c_api/pool.zig").zova_pool_acquire_writer;
+pub const zova_pool_release = @import("c_api/pool.zig").zova_pool_release;
+pub const zova_pool_register_function = @import("c_api/pool.zig").zova_pool_register_function;
+pub const zova_pool_set_object_compression = @import("c_api/pool.zig").zova_pool_set_object_compression;
 
 pub const zova_database_prepare = @import("c_api/statements.zig").zova_database_prepare;
 

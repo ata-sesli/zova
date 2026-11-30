@@ -955,6 +955,9 @@ pub const Database = struct {
     /// How this handle was opened, so `setCommitProtocol` can open the set
     /// again. Null on handles that cannot change the protocol.
     reopen: ?Reopen = null,
+    /// Set on a pool's writer (pool.zig): `begin` starts an immediate
+    /// transaction, so a write transaction takes the write lock first.
+    immediate_begin: bool = false,
 
     const Reopen = struct { options: OpenOptions, extension_mode: ExtensionOpenMode };
 
@@ -1365,6 +1368,7 @@ pub const Database = struct {
             return err;
         };
         next.object_compression = self.object_compression;
+        next.immediate_begin = self.immediate_begin;
         _ = sqlite.c.sqlite3_db_config(self.sqlite_db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
         self.deinit();
         self.* = next;
@@ -1443,7 +1447,9 @@ pub const Database = struct {
     }
 
     /// Start a deferred SQLite transaction and notification delivery scope.
+    /// On a pool's writer handle the transaction is immediate.
     pub fn begin(self: *Database) Error!void {
+        if (self.immediate_begin) return self.beginImmediate();
         try self.sqlite_db.begin();
         self.notifications.begin() catch |err| {
             self.sqlite_db.rollback() catch {};
@@ -3673,6 +3679,7 @@ comptime {
         _ = @import("database_bound_stores_tests.zig");
         _ = @import("database_notifications_tests.zig");
         _ = @import("database_concurrency_tests.zig");
+        _ = @import("pool_tests.zig");
         _ = @import("database_journal_tests.zig");
         _ = @import("database_read_consistency_tests.zig");
         _ = @import("database_commit_protocol_tests.zig");

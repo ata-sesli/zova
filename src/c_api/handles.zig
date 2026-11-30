@@ -3,9 +3,11 @@
 const std = @import("std");
 const zova = @import("../zova.zig");
 const sqlite = @import("../sqlite.zig");
+const pool_impl = @import("../pool.zig");
 
 const allocator = @import("values.zig").allocator;
 const zova_database = @import("types.zig").zova_database;
+const zova_pool = @import("types.zig").zova_pool;
 const zova_fresh_build = @import("types.zig").zova_fresh_build;
 const zova_fresh_build_profile = @import("types.zig").zova_fresh_build_profile;
 const zova_object_reader = @import("types.zig").zova_object_reader;
@@ -60,7 +62,39 @@ pub const DatabaseHandle = struct {
     // callers can ask the database handle for the most recent useful message,
     // and the pointer is borrowed until another call on the handle replaces it.
     last_error: ?[:0]u8 = null,
+    /// The pool that owns this handle, or null for a standalone handle. A
+    /// pool handle is closed by `zova_pool_close`, never by
+    /// `zova_database_close`.
+    pool: ?*PoolHandle = null,
+    /// Reader index in the pool, or `pool_writer_slot` for the writer.
+    pool_slot: u32 = 0,
+    /// Set while a pool handle is not checked out; ordinary calls refuse it.
+    pool_idle: bool = false,
 };
+
+pub const pool_writer_slot = std.math.maxInt(u32);
+
+pub const PoolHandle = struct {
+    checkout: pool_impl.Checkout,
+    writer: *DatabaseHandle,
+    readers: []*DatabaseHandle,
+    dynamic_extensions: ?zova.DynamicExtensionSet = null,
+    extension_registry: ?zova.DynamicExtensionOwnedRegistry = null,
+
+    /// The writer first, then every reader.
+    pub fn member(self: *PoolHandle, index: usize) *DatabaseHandle {
+        return if (index == 0) self.writer else self.readers[index - 1];
+    }
+
+    pub fn memberCount(self: *const PoolHandle) usize {
+        return self.readers.len + 1;
+    }
+};
+
+pub fn poolHandle(pool: ?*zova_pool) ?*PoolHandle {
+    const ptr = pool orelse return null;
+    return @ptrCast(@alignCast(ptr));
+}
 
 pub const DeferredFreshIndex = struct {
     name: [:0]u8,
@@ -178,7 +212,7 @@ pub const SubscriptionHandle = struct {
 pub fn lockDatabaseHandle(db: ?*zova_database) ?*DatabaseHandle {
     const handle = databaseHandleRaw(db) orelse return null;
     handle.mutex.lock();
-    if (handle.fresh_build_active) {
+    if (handle.fresh_build_active or handle.pool_idle) {
         handle.mutex.unlock();
         return null;
     }

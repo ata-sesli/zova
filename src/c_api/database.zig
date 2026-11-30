@@ -150,6 +150,10 @@ pub fn zova_database_open_for_extension_upgrade(request: ?*const zova_database_o
 pub fn zova_database_close(db: ?*zova_database) callconv(.c) zova_status {
     const handle = databaseHandleRaw(db) orelse return .INVALID_ARGUMENT;
     handle.mutex.lock();
+    if (handle.pool != null) {
+        defer handle.mutex.unlock();
+        return failDbStatusString(handle, .MISUSE, "the database handle belongs to a pool: release it with zova_pool_release and close the pool with zova_pool_close");
+    }
     if (handle.live_statements != 0 or handle.live_writers != 0 or handle.live_readers != 0 or handle.live_subscriptions != 0 or handle.fresh_build_active) {
         defer handle.mutex.unlock();
         var message_buffer: [192]u8 = undefined;
@@ -791,7 +795,7 @@ pub fn zova_database_migrate_with_progress(request: ?*const zova_database_migrat
     return .OK;
 }
 
-fn pluginSlice(plugins: ?[*]const ?*const zova_plugin_descriptor_v1, count: usize) error{InvalidArgument}![]const ?*const zova_plugin_descriptor_v1 {
+pub fn pluginSlice(plugins: ?[*]const ?*const zova_plugin_descriptor_v1, count: usize) error{InvalidArgument}![]const ?*const zova_plugin_descriptor_v1 {
     if (count == 0) return &.{};
     const items = (plugins orelse return error.InvalidArgument)[0..count];
     for (items) |item| if (item == null) return error.InvalidArgument;

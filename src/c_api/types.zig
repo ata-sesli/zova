@@ -1,5 +1,7 @@
 //! C ABI opaque handles, numeric constants, and extern request/result layouts.
 
+const std = @import("std");
+
 pub const zova_database = opaque {};
 
 pub const zova_object_writer = opaque {};
@@ -13,6 +15,8 @@ pub const zova_statement = opaque {};
 pub const zova_subscription = opaque {};
 
 pub const zova_fresh_build = opaque {};
+
+pub const zova_pool = opaque {};
 
 pub const zova_status = enum(c_int) {
     OK = 0,
@@ -1857,3 +1861,45 @@ pub const zova_graph_walk_direction_profiled_request = extern struct {
 };
 
 // Version helpers describe the C ABI boundary, not the .zova file format.
+
+pub const ZOVA_POOL_WAIT_FOREVER: u32 = std.math.maxInt(u32);
+
+pub const zova_pool_open_request = extern struct {
+    path: ?[*:0]const u8,
+    flags: u32,
+    reader_count: u32,
+    busy_timeout_ms: u32,
+    extension_bundle_paths: ?[*]const ?[*:0]const u8,
+    extension_bundle_count: usize,
+    trust_store_path: ?[*:0]const u8,
+    plugins: ?[*]const ?*const zova_plugin_descriptor_v1,
+    plugin_count: usize,
+    out_pool: ?*?*zova_pool,
+    out_error_message: ?*zova_message,
+};
+
+pub const zova_pool_acquire_request = extern struct {
+    pool: ?*zova_pool,
+    timeout_ms: u32,
+    out_db: ?*?*zova_database,
+};
+
+pub const zova_pool_release_request = extern struct {
+    pool: ?*zova_pool,
+    db: ?*zova_database,
+};
+
+pub const zova_pool_register_function_request = extern struct {
+    pool: ?*zova_pool,
+    name: ?[*:0]const u8,
+    arity: c_int,
+    flags: u32,
+    user_data: ?*anyopaque,
+    callback: zova_sql_scalar_callback,
+    destroy: zova_sql_destroy_callback,
+};
+
+pub const zova_pool_set_object_compression_request = extern struct {
+    pool: ?*zova_pool,
+    compression: c_int,
+};

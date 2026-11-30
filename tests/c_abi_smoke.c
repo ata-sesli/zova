@@ -3740,6 +3740,51 @@ int main(int argc, char **argv) {
 
     expect_status(zova_database_close(db), ZOVA_OK, "close reopened database");
 
+    /* Pool: one writer and readers on the same file, checked out and returned. */
+    {
+        zova_pool *pool = NULL;
+        expect_status(zova_pool_open(&(zova_pool_open_request){
+                          .path = db_path,
+                          .reader_count = 2,
+                          .out_pool = &pool,
+                          .out_error_message = &open_message,
+                      }),
+                      ZOVA_OK,
+                      "open pool");
+        zova_message_free(&open_message);
+        uint32_t readers = 0;
+        expect_status(zova_pool_reader_count(pool, &readers), ZOVA_OK, "pool reader count");
+        if (readers != 2) {
+            fprintf(stderr, "pool reader count: expected 2\n");
+            return 1;
+        }
+        zova_database *pool_writer = NULL;
+        zova_database *pool_reader = NULL;
+        zova_database *none = NULL;
+        expect_status(zova_pool_acquire_writer(&(zova_pool_acquire_request){.pool = pool, .timeout_ms = 0, .out_db = &pool_writer}),
+                      ZOVA_OK, "acquire pool writer");
+        expect_status(zova_pool_acquire_writer(&(zova_pool_acquire_request){.pool = pool, .timeout_ms = 0, .out_db = &none}),
+                      ZOVA_BUSY, "second writer checkout is busy");
+        expect_status(zova_pool_acquire_reader(&(zova_pool_acquire_request){
+                          .pool = pool, .timeout_ms = ZOVA_POOL_WAIT_FOREVER, .out_db = &pool_reader}),
+                      ZOVA_OK, "acquire pool reader");
+        expect_status(zova_database_begin(&(zova_database_simple_request){.db = pool_writer}), ZOVA_OK, "pool writer begin");
+        expect_status(zova_database_exec(&(zova_database_exec_request){.db = pool_writer, .sql = "create table pool_rows(id integer)"}),
+                      ZOVA_OK, "pool writer exec");
+        expect_status(zova_database_commit(&(zova_database_simple_request){.db = pool_writer}), ZOVA_OK, "pool writer commit");
+        expect_status(zova_database_exec(&(zova_database_exec_request){.db = pool_reader, .sql = "insert into pool_rows values (1)"}),
+                      ZOVA_READ_ONLY, "pool reader is read-only");
+        expect_status(zova_database_close(pool_reader), ZOVA_MISUSE, "pool handles are closed by the pool");
+        expect_status(zova_pool_close(pool), ZOVA_MISUSE, "pool close needs every handle back");
+        expect_status(zova_pool_release(&(zova_pool_release_request){.pool = pool, .db = pool_reader}), ZOVA_OK, "release pool reader");
+        expect_status(zova_pool_release(&(zova_pool_release_request){.pool = pool, .db = pool_writer}), ZOVA_OK, "release pool writer");
+        expect_status(zova_pool_set_object_compression(&(zova_pool_set_object_compression_request){.pool = pool, .compression = 1}),
+                      ZOVA_OK, "pool object compression");
+        expect_status(zova_pool_close(pool), ZOVA_OK, "close pool");
+        expect_status(zova_pool_open(&(zova_pool_open_request){.path = ":memory:", .out_pool = &pool, .out_error_message = NULL}),
+                      ZOVA_INVALID_ARGUMENT, "pool refuses in-memory databases");
+    }
+
     /* In-memory mode: create_memory is fully usable and backup can persist it. */
     {
         zova_database *mem = NULL;
