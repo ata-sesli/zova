@@ -239,6 +239,12 @@ on the writer one at a time, in call order. Worker-pool size
   pool once running reads finish.
 - In-memory databases are refused. `readerCount` 0 or unset selects 4 and at
   most 64 are allowed; `busyTimeoutMs` 0 or unset selects 5000.
+- `listen(channel)` returns a `Subscription` that receives notifications
+  committed on any pool handle, such as SQL `zova_notify(...)` run through
+  `exec`. It keeps the native pool open until it is closed.
+- `Database.hasChanged()` reports whether the main database or a bound store
+  committed since the previous call on that handle, through any handle or
+  process; the first call returns `true`.
 
 ## Ownership
 

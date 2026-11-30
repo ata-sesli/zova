@@ -493,6 +493,13 @@ impl PyDatabase {
         self.db_mut()?.total_changes().map_err(zova_error)
     }
 
+    /// Whether any member of this set (main and bound stores) changed since
+    /// the previous call on this handle, through this handle, another handle
+    /// or another process. The first call returns True.
+    pub(crate) fn has_changed(&mut self) -> PyResult<bool> {
+        self.db_mut()?.has_changed().map_err(zova_error)
+    }
+
     /// Select chunk compression for objects written through this handle:
     /// 0 stores chunks uncompressed, 1 stores LZ4 when that is smaller.
     pub(crate) fn set_object_compression(&mut self, compression: i32) -> PyResult<()> {

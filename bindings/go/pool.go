@@ -176,7 +176,8 @@ func (p *Pool) SetObjectCompression(compression ObjectCompression) error {
 }
 
 // Close closes every handle of the pool. It fails with StatusMisuse while any
-// handle is checked out; checkouts waiting on the pool then fail.
+// handle is checked out or any PoolSubscription is open; checkouts waiting on
+// the pool then fail.
 func (p *Pool) Close() error {
 	if p == nil {
 		return closedError("pool")
@@ -186,11 +187,77 @@ func (p *Pool) Close() error {
 	if p.ptr == nil {
 		return closedError("pool")
 	}
-	if err := poolStatus(C.zova_pool_close(p.ptr)); err != nil {
+	if status := C.zova_pool_close(p.ptr); status == C.ZOVA_MISUSE {
+		return newError(StatusMisuse, "every pool handle must be back in the pool and every pool subscription closed")
+	} else if err := poolStatus(status); err != nil {
 		return err
 	}
 	p.ptr = nil
 	close(p.done)
+	return nil
+}
+
+// PoolSubscription receives notifications committed on any handle of a pool.
+// It keeps no handle checked out and is safe to use from several goroutines.
+// Close it before closing the pool. Each subscription queues at most 1024
+// notifications; older ones are dropped and counted in DroppedBefore.
+type PoolSubscription struct {
+	mu  sync.Mutex
+	ptr *C.zova_subscription
+}
+
+// Listen subscribes to notifications committed on any handle of the pool.
+func (p *Pool) Listen(channel string) (*PoolSubscription, error) {
+	cChannel, err := cString("notification channel", channel)
+	if err != nil {
+		return nil, err
+	}
+	defer freeCString(cChannel)
+	outRaw := (**C.zova_subscription)(C.calloc(1, C.size_t(unsafe.Sizeof(uintptr(0)))))
+	defer C.free(unsafe.Pointer(outRaw))
+	err = p.withLive(func() error {
+		request := C.zova_pool_listen_request{pool: p.ptr, channel: cChannel, out_subscription: outRaw}
+		return statusWithMessage(C.zova_pool_listen(&request), "")
+	})
+	if err != nil {
+		return nil, err
+	}
+	if *outRaw == nil {
+		return nil, newError(StatusInvalidArgument, "Zova returned a nil subscription handle")
+	}
+	return &PoolSubscription{ptr: *outRaw}, nil
+}
+
+// TryReceive returns the oldest queued notification, or nil when none is
+// queued.
+func (s *PoolSubscription) TryReceive() (*Notification, error) {
+	if s == nil {
+		return nil, closedError("subscription")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ptr == nil {
+		return nil, closedError("subscription")
+	}
+	return receiveNotification(s.ptr, func(status C.zova_status) error {
+		return statusWithMessage(status, "")
+	})
+}
+
+// Close closes the subscription.
+func (s *PoolSubscription) Close() error {
+	if s == nil {
+		return closedError("subscription")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ptr == nil {
+		return closedError("subscription")
+	}
+	if err := statusWithMessage(C.zova_subscription_close(s.ptr), ""); err != nil {
+		return err
+	}
+	s.ptr = nil
 	return nil
 }
 

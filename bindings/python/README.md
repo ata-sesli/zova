@@ -357,6 +357,14 @@ object, vector, or graph mutations. Each subscription queue holds 1024
 notifications and drops the oldest entries on overflow; the next received
 notification reports how many were dropped before it.
 
+Handles of one `Pool` share notifications: a commit on any pool handle
+delivers to subscriptions on every pool handle and to `Pool.listen(channel)`
+subscriptions, which keep no handle checked out and can be used from any
+thread. To notice commits made by other handles or processes, call
+`Database.has_changed()`: it reports whether the main database or a bound
+store committed since the previous call on that handle, and the first call
+returns `True`.
+
 ## Objects
 
 The Python binding exposes Zova objects as content-addressed byte values while

@@ -66,10 +66,12 @@
  *   helpers for joining returned graph node ids back to application SQL rows.
  * - Zova does not automatically run VACUUM or change SQLite PRAGMAs.
  * - App notifications are same-process, in-memory, local to one database
- *   handle, non-persistent, and delivered only to subscription queues. They
- *   are transaction-aware when callers use Zova transaction/savepoint helpers;
- *   raw SQL transaction scopes that Zova cannot track are rejected for
- *   zova_notify().
+ *   handle (or shared by the handles of one zova_pool), non-persistent, and
+ *   delivered only to subscription queues, each holding at most 1024
+ *   notifications. They are transaction-aware when callers use Zova
+ *   transaction/savepoint helpers; raw SQL transaction scopes that Zova
+ *   cannot track are rejected for zova_notify(). zova_database_has_changed
+ *   detects commits from other handles and processes without notifications.
  */
 
 #ifdef __cplusplus
@@ -1248,6 +1250,19 @@ typedef struct zova_database_total_changes_request {
     int64_t *out_total_changes;
 } zova_database_total_changes_request;
 
+/*
+ * zova_database_has_changed sets *out_changed to 1 when any member of the set
+ * (main and bound stores) changed since the previous call on this handle, and
+ * to 0 otherwise. Commits by this handle, by other handles, and by other
+ * processes all count. The first call on a handle reports 1. Inside a
+ * transaction, commits by others show up after it ends. The call reads SQLite's
+ * data version of each member and touches no table.
+ */
+typedef struct zova_database_has_changed_request {
+    zova_database *db;
+    int *out_changed;
+} zova_database_has_changed_request;
+
 typedef struct zova_database_notify_request {
     zova_database *db;
     const char *channel;
@@ -1299,7 +1314,15 @@ typedef struct zova_subscription_try_receive_request {
  * zova_pool_register_function and zova_pool_set_object_compression apply to
  * every handle and need every handle back (MISUSE otherwise). The SQL
  * function's destroy callback runs once, after the last handle closes.
- * zova_pool_close is MISUSE while any handle is checked out.
+ * zova_pool_close is MISUSE while any handle is checked out or any
+ * zova_pool_listen subscription is open.
+ *
+ * The handles of a pool share one set of notification subscriptions: a
+ * notification committed on any handle reaches subscriptions made with
+ * zova_database_listen on any handle and with zova_pool_listen. A
+ * zova_pool_listen subscription keeps no handle checked out, may be used from
+ * any thread, and is received from and closed with zova_subscription_try_receive
+ * and zova_subscription_close; those calls report errors by status only.
  */
 #define ZOVA_POOL_WAIT_FOREVER UINT32_MAX
 
@@ -1342,6 +1365,12 @@ typedef struct zova_pool_set_object_compression_request {
     zova_pool *pool;
     int compression;
 } zova_pool_set_object_compression_request;
+
+typedef struct zova_pool_listen_request {
+    zova_pool *pool;
+    const char *channel;
+    zova_subscription **out_subscription;
+} zova_pool_listen_request;
 
 typedef struct zova_database_prepare_request {
     zova_database *db;
@@ -2416,6 +2445,7 @@ zova_status zova_database_set_busy_timeout(const zova_database_busy_timeout_requ
 zova_status zova_database_last_insert_rowid(const zova_database_last_insert_rowid_request *request);
 zova_status zova_database_changes(const zova_database_changes_request *request);
 zova_status zova_database_total_changes(const zova_database_total_changes_request *request);
+zova_status zova_database_has_changed(const zova_database_has_changed_request *request);
 zova_status zova_database_notify(const zova_database_notify_request *request);
 zova_status zova_database_listen(const zova_database_listen_request *request);
 zova_status zova_subscription_try_receive(const zova_subscription_try_receive_request *request);
@@ -2428,6 +2458,7 @@ zova_status zova_pool_acquire_writer(const zova_pool_acquire_request *request);
 zova_status zova_pool_release(const zova_pool_release_request *request);
 zova_status zova_pool_register_function(const zova_pool_register_function_request *request);
 zova_status zova_pool_set_object_compression(const zova_pool_set_object_compression_request *request);
+zova_status zova_pool_listen(const zova_pool_listen_request *request);
 zova_status zova_database_prepare(const zova_database_prepare_request *request);
 const char *zova_database_last_error_message(zova_database *db);
 zova_status zova_convert_sqlite_to_zova(const zova_convert_sqlite_to_zova_request *request);

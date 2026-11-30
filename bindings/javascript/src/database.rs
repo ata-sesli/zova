@@ -881,6 +881,11 @@ impl NativeDatabase {
     }
 
     #[napi]
+    pub fn has_changed(&self) -> Result<bool> {
+        self.state.database()?.has_changed().map_err(zova_error)
+    }
+
+    #[napi]
     pub fn kv_get(&self, namespace: Uint8Array, key: Uint8Array) -> Result<Option<Uint8Array>> {
         let database = self.state.database()?;
         let value = database

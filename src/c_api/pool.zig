@@ -7,6 +7,7 @@ const pool_impl = @import("../pool.zig");
 
 const DatabaseHandle = @import("handles.zig").DatabaseHandle;
 const PoolHandle = @import("handles.zig").PoolHandle;
+const SubscriptionHandle = @import("handles.zig").SubscriptionHandle;
 const ZOVA_OPEN_READ_ONLY = @import("types.zig").ZOVA_OPEN_READ_ONLY;
 const ZOVA_POOL_WAIT_FOREVER = @import("types.zig").ZOVA_POOL_WAIT_FOREVER;
 const allocator = @import("values.zig").allocator;
@@ -27,6 +28,7 @@ const trustStoreOptions = @import("extensions.zig").trustStoreOptions;
 const zova_database = @import("types.zig").zova_database;
 const zova_pool = @import("types.zig").zova_pool;
 const zova_pool_acquire_request = @import("types.zig").zova_pool_acquire_request;
+const zova_pool_listen_request = @import("types.zig").zova_pool_listen_request;
 const zova_pool_open_request = @import("types.zig").zova_pool_open_request;
 const zova_pool_register_function_request = @import("types.zig").zova_pool_register_function_request;
 const zova_pool_release_request = @import("types.zig").zova_pool_release_request;
@@ -110,6 +112,7 @@ pub fn zova_pool_open(request: ?*const zova_pool_open_request) callconv(.c) zova
             .pool_slot = if (is_writer) pool_writer_slot else @intCast(opened - 1),
             .pool_idle = true,
         };
+        pool_impl.shareNotifications(&handle.db, &pool.subscriptions);
         if (is_writer) pool.writer = handle else pool.readers[opened - 1] = handle;
     }
     out.* = @ptrCast(pool);
@@ -127,6 +130,7 @@ fn destroyPool(pool: *PoolHandle, opened: usize) void {
         handle.mutex.unlock();
         allocator.destroy(handle);
     }
+    pool.subscriptions.deinit();
     if (pool.extension_registry) |*registry| registry.deinit();
     if (pool.dynamic_extensions) |*dynamic_extensions| dynamic_extensions.deinit();
     allocator.free(pool.readers);
@@ -136,10 +140,31 @@ fn destroyPool(pool: *PoolHandle, opened: usize) void {
 pub fn zova_pool_close(pool_ptr: ?*zova_pool) callconv(.c) zova_status {
     const pool = poolHandle(pool_ptr) orelse return .INVALID_ARGUMENT;
     pool.checkout.lockIdle() catch return .MISUSE;
-    // Every handle is back, and release refused handles with live children,
-    // so nothing else refers to the members. The checkout lock is never
-    // released: the pool is freed below.
+    if (pool.live_subscriptions.load(.acquire) != 0) {
+        pool.checkout.unlockIdle();
+        return .MISUSE;
+    }
+    // Every handle is back, release refused handles with live children, and
+    // no pool subscription is open, so nothing else refers to the members.
+    // The checkout lock is never released: the pool is freed below.
     destroyPool(pool, pool.memberCount());
+    return .OK;
+}
+
+pub fn zova_pool_listen(request: ?*const zova_pool_listen_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const pool = poolHandle(req.pool) orelse return .INVALID_ARGUMENT;
+    const out = req.out_subscription orelse return .INVALID_ARGUMENT;
+    out.* = null;
+    const channel = req.channel orelse return .INVALID_ARGUMENT;
+    var subscription = pool.subscriptions.listen(std.mem.span(channel)) catch |err| return failMessage(null, err);
+    const handle = allocator.create(SubscriptionHandle) catch |err| {
+        subscription.deinit();
+        return failMessage(null, err);
+    };
+    handle.* = .{ .parent = .{ .pool = pool }, .subscription = subscription };
+    _ = pool.live_subscriptions.fetchAdd(1, .acq_rel);
+    out.* = @ptrCast(handle);
     return .OK;
 }
 

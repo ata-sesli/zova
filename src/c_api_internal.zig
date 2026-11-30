@@ -357,6 +357,7 @@ pub const zova_database_last_insert_rowid_request = @import("c_api/types.zig").z
 pub const zova_database_changes_request = @import("c_api/types.zig").zova_database_changes_request;
 
 pub const zova_database_total_changes_request = @import("c_api/types.zig").zova_database_total_changes_request;
+pub const zova_database_has_changed_request = @import("c_api/types.zig").zova_database_has_changed_request;
 
 pub const zova_database_notify_request = @import("c_api/types.zig").zova_database_notify_request;
 
@@ -368,6 +369,7 @@ pub const zova_pool_acquire_request = @import("c_api/types.zig").zova_pool_acqui
 pub const zova_pool_release_request = @import("c_api/types.zig").zova_pool_release_request;
 pub const zova_pool_register_function_request = @import("c_api/types.zig").zova_pool_register_function_request;
 pub const zova_pool_set_object_compression_request = @import("c_api/types.zig").zova_pool_set_object_compression_request;
+pub const zova_pool_listen_request = @import("c_api/types.zig").zova_pool_listen_request;
 pub const ZOVA_POOL_WAIT_FOREVER = @import("c_api/types.zig").ZOVA_POOL_WAIT_FOREVER;
 
 pub const zova_database_prepare_request = @import("c_api/types.zig").zova_database_prepare_request;
@@ -760,6 +762,7 @@ pub const zova_database_last_insert_rowid = @import("c_api/database.zig").zova_d
 pub const zova_database_changes = @import("c_api/database.zig").zova_database_changes;
 
 pub const zova_database_total_changes = @import("c_api/database.zig").zova_database_total_changes;
+pub const zova_database_has_changed = @import("c_api/database.zig").zova_database_has_changed;
 
 pub const zova_database_notify = @import("c_api/notifications.zig").zova_database_notify;
 
@@ -776,6 +779,7 @@ pub const zova_pool_acquire_writer = @import("c_api/pool.zig").zova_pool_acquire
 pub const zova_pool_release = @import("c_api/pool.zig").zova_pool_release;
 pub const zova_pool_register_function = @import("c_api/pool.zig").zova_pool_register_function;
 pub const zova_pool_set_object_compression = @import("c_api/pool.zig").zova_pool_set_object_compression;
+pub const zova_pool_listen = @import("c_api/pool.zig").zova_pool_listen;
 
 pub const zova_database_prepare = @import("c_api/statements.zig").zova_database_prepare;
 

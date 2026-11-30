@@ -156,6 +156,7 @@ pub const zova_database_busy_timeout_request = internal.zova_database_busy_timeo
 pub const zova_database_last_insert_rowid_request = internal.zova_database_last_insert_rowid_request;
 pub const zova_database_changes_request = internal.zova_database_changes_request;
 pub const zova_database_total_changes_request = internal.zova_database_total_changes_request;
+pub const zova_database_has_changed_request = internal.zova_database_has_changed_request;
 pub const zova_database_notify_request = internal.zova_database_notify_request;
 pub const zova_database_listen_request = internal.zova_database_listen_request;
 pub const zova_subscription_try_receive_request = internal.zova_subscription_try_receive_request;
@@ -164,6 +165,7 @@ pub const zova_pool_acquire_request = internal.zova_pool_acquire_request;
 pub const zova_pool_release_request = internal.zova_pool_release_request;
 pub const zova_pool_register_function_request = internal.zova_pool_register_function_request;
 pub const zova_pool_set_object_compression_request = internal.zova_pool_set_object_compression_request;
+pub const zova_pool_listen_request = internal.zova_pool_listen_request;
 pub const zova_database_prepare_request = internal.zova_database_prepare_request;
 pub const zova_statement_step_request = internal.zova_statement_step_request;
 pub const zova_statement_bind_null_request = internal.zova_statement_bind_null_request;
@@ -607,6 +609,10 @@ pub fn zova_database_total_changes(request: ?*const zova_database_total_changes_
     return internal.zova_database_total_changes(request);
 }
 
+pub fn zova_database_has_changed(request: ?*const zova_database_has_changed_request) callconv(.c) zova_status {
+    return internal.zova_database_has_changed(request);
+}
+
 pub fn zova_database_notify(request: ?*const zova_database_notify_request) callconv(.c) zova_status {
     return internal.zova_database_notify(request);
 }
@@ -653,6 +659,10 @@ pub fn zova_pool_register_function(request: ?*const zova_pool_register_function_
 
 pub fn zova_pool_set_object_compression(request: ?*const zova_pool_set_object_compression_request) callconv(.c) zova_status {
     return internal.zova_pool_set_object_compression(request);
+}
+
+pub fn zova_pool_listen(request: ?*const zova_pool_listen_request) callconv(.c) zova_status {
+    return internal.zova_pool_listen(request);
 }
 
 pub fn zova_database_prepare(request: ?*const zova_database_prepare_request) callconv(.c) zova_status {

@@ -3,6 +3,7 @@
 use crate::database::PyDatabase;
 use crate::error::{closed_error, zova_error};
 use crate::extension::{linked_plugins, PyLinkedPlugin};
+use crate::notification::PyPoolSubscription;
 use crate::sql_function;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -125,6 +126,16 @@ impl PyPool {
         let timeout = checkout_timeout(timeout)?;
         let writer = without_gil(py, || pool.writer(timeout)).map_err(zova_error)?;
         Ok(PyDatabase::pooled(writer.into_database()))
+    }
+
+    /// Subscribe to notifications committed on any handle of the pool.
+    /// Every subscription of the pool, on any handle, receives them after
+    /// the publishing transaction commits.
+    pub(crate) fn listen(&self, channel: &str) -> PyResult<PyPoolSubscription> {
+        let subscription = self.pool()?.listen(channel).map_err(zova_error)?;
+        Ok(PyPoolSubscription {
+            inner: Mutex::new(Some(subscription)),
+        })
     }
 
     /// Register a scalar SQL function on every handle, under the rules of

@@ -67,7 +67,7 @@ pub use object::{
     OwnedObjectReader, OwnedObjectWriter,
 };
 pub use object::{ObjectSeekableReader, OwnedObjectSeekableReader};
-pub use pool::{Pool, PoolOptions, PoolReader, PoolWriter};
+pub use pool::{Pool, PoolOptions, PoolReader, PoolSubscription, PoolWriter};
 pub use progress::{Progress, ProgressMember, ProgressPhase};
 pub use shared::SharedObjectSeekableReader;
 pub use shared::{

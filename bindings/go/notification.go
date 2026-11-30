@@ -80,35 +80,41 @@ func (db *DB) Listen(channel string) (*Subscription, error) {
 
 // TryReceive returns the next notification, or nil when the queue is empty.
 func (s *Subscription) TryReceive() (*Notification, error) {
-	var out *C.zova_notification
-	var has *C.uint8_t
+	var note *Notification
 	err := s.withLock(func(db *DB) error {
-		out = (*C.zova_notification)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_notification{}))))
-		if out == nil {
-			return newError(StatusOutOfMemory, "could not allocate notification output")
-		}
-		has = (*C.uint8_t)(C.calloc(1, C.size_t(unsafe.Sizeof(C.uint8_t(0)))))
-		if has == nil {
-			return newError(StatusOutOfMemory, "could not allocate notification flag")
-		}
-		request := C.zova_subscription_try_receive_request{
-			subscription:         s.ptr,
-			out_notification:     out,
-			out_has_notification: has,
-		}
-		return statusFromDB(db, C.zova_subscription_try_receive(&request))
+		var err error
+		note, err = receiveNotification(s.ptr, func(status C.zova_status) error {
+			return statusFromDB(db, status)
+		})
+		return err
 	})
-	if has != nil {
-		defer C.free(unsafe.Pointer(has))
+	return note, err
+}
+
+// receiveNotification takes the oldest queued notification of a native
+// subscription, or returns nil when the queue is empty. The output structs
+// live in C memory so cgo pointer rules hold.
+func receiveNotification(ptr *C.zova_subscription, check func(C.zova_status) error) (*Notification, error) {
+	out := (*C.zova_notification)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_notification{}))))
+	if out == nil {
+		return nil, newError(StatusOutOfMemory, "could not allocate notification output")
 	}
-	if out != nil {
-		defer C.free(unsafe.Pointer(out))
-		defer C.zova_notification_free(out)
+	defer C.free(unsafe.Pointer(out))
+	defer C.zova_notification_free(out)
+	has := (*C.uint8_t)(C.calloc(1, C.size_t(unsafe.Sizeof(C.uint8_t(0)))))
+	if has == nil {
+		return nil, newError(StatusOutOfMemory, "could not allocate notification flag")
 	}
-	if err != nil {
+	defer C.free(unsafe.Pointer(has))
+	request := C.zova_subscription_try_receive_request{
+		subscription:         ptr,
+		out_notification:     out,
+		out_has_notification: has,
+	}
+	if err := check(C.zova_subscription_try_receive(&request)); err != nil {
 		return nil, err
 	}
-	if has == nil || *has == 0 {
+	if *has == 0 {
 		return nil, nil
 	}
 	return notificationFromC(out), nil

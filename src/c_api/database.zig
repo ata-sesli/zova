@@ -86,6 +86,7 @@ const zova_database_restore_request = @import("types.zig").zova_database_restore
 const zova_database_restore_to_memory_request = @import("types.zig").zova_database_restore_to_memory_request;
 const zova_database_savepoint_request = @import("types.zig").zova_database_savepoint_request;
 const zova_database_simple_request = @import("types.zig").zova_database_simple_request;
+const zova_database_has_changed_request = @import("types.zig").zova_database_has_changed_request;
 const zova_database_total_changes_request = @import("types.zig").zova_database_total_changes_request;
 const zova_format_compatibility = @import("types.zig").zova_format_compatibility;
 const zova_status = @import("types.zig").zova_status;
@@ -652,6 +653,15 @@ pub fn zova_database_total_changes(request: ?*const zova_database_total_changes_
     defer handle.mutex.unlock();
     const out = req.out_total_changes orelse return failDb(handle, error.InvalidArgument);
     out.* = handle.db.totalChanges();
+    return okDb(handle);
+}
+
+pub fn zova_database_has_changed(request: ?*const zova_database_has_changed_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    defer handle.mutex.unlock();
+    const out = req.out_changed orelse return failDb(handle, error.InvalidArgument);
+    out.* = @intFromBool(handle.db.hasChanged() catch |err| return failDb(handle, err));
     return okDb(handle);
 }
 

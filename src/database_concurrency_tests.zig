@@ -334,6 +334,45 @@ test "bound-store WAL readers pin each file when they first read it" {
     try expectView(&reader, new_object, true);
 }
 
+test "hasChanged reports commits by this handle, other handles, and every member of a set" {
+    for ([_]Journal{ .wal, .rollback }) |journal| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: SetPaths = .{};
+        var writer = try createSeededSet(&paths, tmp.sub_path[0..], true, journal);
+        defer writer.deinit();
+        var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
+        defer reader.deinit();
+
+        // The first call reports a change; asking again without a commit
+        // does not.
+        try std.testing.expect(try reader.hasChanged());
+        try std.testing.expect(!try reader.hasChanged());
+        try std.testing.expect(try writer.hasChanged());
+        try std.testing.expect(!try writer.hasChanged());
+
+        // A commit to main, by this handle and seen from another handle.
+        try writer.exec("insert into records(body) values('changed')");
+        try std.testing.expect(try writer.hasChanged());
+        try std.testing.expect(!try writer.hasChanged());
+        try std.testing.expect(try reader.hasChanged());
+        try std.testing.expect(!try reader.hasChanged());
+
+        // A commit that writes only a bound store.
+        _ = try writer.putObject("bound store change");
+        try std.testing.expect(try reader.hasChanged());
+        try std.testing.expect(!try reader.hasChanged());
+
+        // A rolled-back transaction changes nothing, and reading does not
+        // count as a change.
+        try writer.begin();
+        try writer.exec("insert into records(body) values('rolled back')");
+        try writer.rollback();
+        _ = try testingCount(&reader, "select count(*) from records");
+        try std.testing.expect(!try reader.hasChanged());
+    }
+}
+
 test "notifications are delivered only on the handle that published them" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -39,6 +39,10 @@ static_assert(sizeof(zova_pool_acquire_request) == 24 && offsetof(zova_pool_acqu
                   offsetof(zova_pool_acquire_request, out_db) == 16,
               "pool acquire request layout is stable");
 static_assert(sizeof(zova_pool_release_request) == 16, "pool release request layout is stable");
+static_assert(sizeof(zova_pool_listen_request) == 24 && offsetof(zova_pool_listen_request, out_subscription) == 16,
+              "pool listen request layout is stable");
+static_assert(sizeof(zova_database_has_changed_request) == 16 && offsetof(zova_database_has_changed_request, out_changed) == 8,
+              "has_changed request layout is stable");
 static_assert(sizeof(zova_pool_register_function_request) == 48 && offsetof(zova_pool_register_function_request, callback) == 32,
               "pool register function request layout is stable");
 static_assert(sizeof(zova_pool_set_object_compression_request) == 16, "pool compression request layout is stable");

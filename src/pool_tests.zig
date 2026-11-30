@@ -224,3 +224,104 @@ test "pool refuses in-memory databases, bad reader counts, and closing while che
     pool.release(writer);
     try pool.deinit();
 }
+
+test "pool handles share notifications, delivered after commit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+
+    const pool = try Pool.open(std.testing.allocator, path, .{ .reader_count = 2 });
+    defer pool.deinit() catch unreachable;
+    // A pool subscription keeps no handle checked out; a reader subscription
+    // lives on a checked-out reader.
+    var pool_sub = try pool.listen("records");
+    defer pool_sub.deinit();
+    const reader = try pool.acquireReader(0);
+    defer pool.release(reader);
+    var reader_sub = try reader.listen("records");
+    defer reader_sub.deinit();
+
+    const writer = try pool.acquireWriter(0);
+    try writer.begin();
+    try writer.exec("insert into records(body) values('announced')");
+    try writer.notify("records", "inserted");
+    try std.testing.expectEqual(@as(?zova.Notification, null), try pool_sub.tryReceive(std.testing.allocator));
+    try std.testing.expectEqual(@as(?zova.Notification, null), try reader_sub.tryReceive(std.testing.allocator));
+    try writer.commit();
+
+    var sequence: u64 = 0;
+    for ([_]*zova.NotificationSubscription{ &pool_sub, &reader_sub }) |sub| {
+        var note = (try sub.tryReceive(std.testing.allocator)).?;
+        defer note.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("inserted", note.payload);
+        if (sequence == 0) sequence = note.sequence;
+        try std.testing.expectEqual(sequence, note.sequence);
+    }
+    try std.testing.expectEqual(@as(i64, 2), try testingCount(reader, "select count(*) from records"));
+
+    // A rolled-back notification reaches nobody, and a notification from SQL
+    // on the writer crosses handles like one from the API.
+    try writer.begin();
+    try writer.notify("records", "rolled back");
+    try writer.rollback();
+    try writer.begin();
+    try writer.exec("select zova_notify('records', 'from sql')");
+    try writer.commit();
+    pool.release(writer);
+    {
+        var note = (try pool_sub.tryReceive(std.testing.allocator)).?;
+        defer note.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("from sql", note.payload);
+    }
+    try std.testing.expectEqual(@as(?zova.Notification, null), try pool_sub.tryReceive(std.testing.allocator));
+}
+
+test "pool notifications publish and receive from several threads at once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+
+    const pool = try Pool.open(std.testing.allocator, path, .{ .reader_count = 3 });
+    defer pool.deinit() catch unreachable;
+    var sub = try pool.listen("ticks");
+    defer sub.deinit();
+
+    // Three reader threads publish outside transactions (delivered at once)
+    // while this thread receives. 600 notifications fit in one queue, so
+    // none is dropped.
+    const per_thread = 200;
+    const Worker = struct {
+        fn run(p: *Pool, failures: *std.atomic.Value(u32)) void {
+            const reader = p.acquireReader(1000) catch {
+                _ = failures.fetchAdd(1, .acq_rel);
+                return;
+            };
+            defer p.release(reader);
+            for (0..per_thread) |_| reader.notify("ticks", "tick") catch {
+                _ = failures.fetchAdd(1, .acq_rel);
+                return;
+            };
+        }
+    };
+    var failures = std.atomic.Value(u32).init(0);
+    var threads: [3]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ pool, &failures });
+
+    var seen = std.AutoHashMap(u64, void).init(std.testing.allocator);
+    defer seen.deinit();
+    while (seen.count() < 3 * per_thread and failures.load(.acquire) == 0) {
+        var note = (try sub.tryReceive(std.testing.allocator)) orelse {
+            std.atomic.spinLoopHint();
+            continue;
+        };
+        defer note.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u64, 0), note.dropped_before);
+        try std.testing.expect(!(try seen.getOrPut(note.sequence)).found_existing);
+    }
+    for (threads) |thread| thread.join();
+    try std.testing.expectEqual(@as(u32, 0), failures.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 3 * per_thread), seen.count());
+    try std.testing.expectEqual(@as(?zova.Notification, null), try sub.tryReceive(std.testing.allocator));
+}

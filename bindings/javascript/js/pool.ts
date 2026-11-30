@@ -2,6 +2,7 @@ import native = require("../index.js");
 
 import { normalizeNativeError, ZovaError } from "./errors.js";
 import type { SqlValue } from "./sql-function.js";
+import { Subscription } from "./subscription.js";
 import type { ExtensionOptions } from "./types.js";
 import { nativeExtensionOptions } from "./types.js";
 
@@ -77,6 +78,22 @@ export class AsyncPool {
 
   putObject(data: Uint8Array): Promise<Uint8Array> {
     return this.#write(() => this.#native.asyncPutObject(data));
+  }
+
+  /**
+   * Subscribe to notifications committed on any handle of the pool. Each one
+   * arrives after the publishing transaction commits. The subscription keeps
+   * the native pool open until it is closed.
+   */
+  listen(channel: string): Subscription {
+    if (this.#closing) {
+      throw this.#closedError();
+    }
+    try {
+      return Subscription.create(this.#native.listen(channel));
+    } catch (error) {
+      throw normalizeNativeError(error);
+    }
   }
 
   /**
