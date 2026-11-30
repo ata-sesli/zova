@@ -2244,7 +2244,13 @@ fn finishObjectMutation(db: *sqlite.Database, scope: ObjectMutationScope) Error!
 
 /// Undo one failed object mutation. Savepoint cleanup is best effort because
 /// the caller's transaction is still open and owns the remaining cleanup.
+///
+/// SQLite may already have rolled the whole transaction back after the
+/// failure (some I/O, disk-full and out-of-memory errors, or RAISE(ROLLBACK)).
+/// Nothing is left to undo then, and a ROLLBACK would fail and replace the
+/// connection's error message with its own.
 fn rollbackObjectMutation(db: *sqlite.Database, scope: ObjectMutationScope) void {
+    if (sqlite.c.sqlite3_get_autocommit(db.handle) != 0) return;
     switch (scope) {
         .transaction => db.rollback() catch {},
         .savepoint => {
