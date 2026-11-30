@@ -29,6 +29,7 @@ target; a caller-provided native library can be selected with `ZOVA_LIB_DIR`.
 - same-process transaction-aware app events with `listen` / `notify`
 - transparent use of v0.20 bound object/vector stores after open
 - `SharedDatabase` for a cloneable, serialized Rust handle
+- `Pool` for one writer and N read-only readers that run in parallel
 
 Store create/bind/unbind/split management is CLI/native-Zig-only in v0.20; this
 crate keeps the existing object and vector APIs source-compatible.

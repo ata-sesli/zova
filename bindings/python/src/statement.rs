@@ -1,16 +1,20 @@
 use crate::error::{closed_error, zova_error};
+use crate::pool::without_gil;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 #[pyclass(name = "Statement", unsendable)]
 pub(crate) struct PyStatement {
     inner: Option<zova_rust::OwnedStatement>,
+    /// Release the GIL while stepping; set for statements of pool handles.
+    release_gil: bool,
 }
 
 impl PyStatement {
-    pub(crate) fn new(statement: zova_rust::OwnedStatement) -> Self {
+    pub(crate) fn new(statement: zova_rust::OwnedStatement, release_gil: bool) -> Self {
         Self {
             inner: Some(statement),
+            release_gil,
         }
     }
 
@@ -63,8 +67,15 @@ impl PyStatement {
             .map_err(zova_error)
     }
 
-    pub(crate) fn step(&mut self) -> PyResult<i32> {
-        let step = self.statement_mut()?.step().map_err(zova_error)?;
+    pub(crate) fn step(&mut self, py: Python<'_>) -> PyResult<i32> {
+        let release_gil = self.release_gil;
+        let statement = self.statement_mut()?;
+        let step = if release_gil {
+            without_gil(py, || statement.step())
+        } else {
+            statement.step()
+        }
+        .map_err(zova_error)?;
         Ok(match step {
             zova_rust::Step::Row => 1,
             zova_rust::Step::Done => 2,

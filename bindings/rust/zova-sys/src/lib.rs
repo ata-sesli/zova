@@ -131,6 +131,7 @@ pub const ZOVA_FRESH_VALUE_FLOAT64: c_int = 2;
 pub const ZOVA_FRESH_VALUE_TEXT: c_int = 3;
 pub const ZOVA_FRESH_VALUE_BLOB: c_int = 4;
 pub const ZOVA_OPEN_READ_ONLY: u32 = 1 << 0;
+pub const ZOVA_POOL_WAIT_FOREVER: u32 = u32::MAX;
 pub const ZOVA_BACKUP_NO_VERIFY: u32 = 1 << 0;
 pub const ZOVA_COMPACT_NO_VERIFY: u32 = 1 << 0;
 pub const ZOVA_RESTORE_NO_VERIFY: u32 = 1 << 0;
@@ -208,6 +209,11 @@ pub struct zova_subscription {
 
 #[repr(C)]
 pub struct zova_fresh_build {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct zova_pool {
     _private: [u8; 0],
 }
 
@@ -1211,6 +1217,51 @@ pub struct zova_subscription_try_receive_request {
     pub subscription: *mut zova_subscription,
     pub out_notification: *mut zova_notification,
     pub out_has_notification: *mut u8,
+}
+
+#[repr(C)]
+pub struct zova_pool_open_request {
+    pub path: *const c_char,
+    pub flags: u32,
+    pub reader_count: u32,
+    pub busy_timeout_ms: u32,
+    pub extension_bundle_paths: *const *const c_char,
+    pub extension_bundle_count: usize,
+    pub trust_store_path: *const c_char,
+    pub plugins: *const *const plugin::zova_plugin_descriptor_v1,
+    pub plugin_count: usize,
+    pub out_pool: *mut *mut zova_pool,
+    pub out_error_message: *mut zova_message,
+}
+
+#[repr(C)]
+pub struct zova_pool_acquire_request {
+    pub pool: *mut zova_pool,
+    pub timeout_ms: u32,
+    pub out_db: *mut *mut zova_database,
+}
+
+#[repr(C)]
+pub struct zova_pool_release_request {
+    pub pool: *mut zova_pool,
+    pub db: *mut zova_database,
+}
+
+#[repr(C)]
+pub struct zova_pool_register_function_request {
+    pub pool: *mut zova_pool,
+    pub name: *const c_char,
+    pub arity: c_int,
+    pub flags: u32,
+    pub user_data: *mut c_void,
+    pub callback: zova_sql_scalar_callback,
+    pub destroy: zova_sql_destroy_callback,
+}
+
+#[repr(C)]
+pub struct zova_pool_set_object_compression_request {
+    pub pool: *mut zova_pool,
+    pub compression: zova_object_compression,
 }
 
 #[repr(C)]
@@ -2259,6 +2310,18 @@ extern "C" {
         request: *const zova_subscription_try_receive_request,
     ) -> zova_status;
     pub fn zova_subscription_close(subscription: *mut zova_subscription) -> zova_status;
+    pub fn zova_pool_open(request: *const zova_pool_open_request) -> zova_status;
+    pub fn zova_pool_close(pool: *mut zova_pool) -> zova_status;
+    pub fn zova_pool_reader_count(pool: *mut zova_pool, out_count: *mut u32) -> zova_status;
+    pub fn zova_pool_acquire_reader(request: *const zova_pool_acquire_request) -> zova_status;
+    pub fn zova_pool_acquire_writer(request: *const zova_pool_acquire_request) -> zova_status;
+    pub fn zova_pool_release(request: *const zova_pool_release_request) -> zova_status;
+    pub fn zova_pool_register_function(
+        request: *const zova_pool_register_function_request,
+    ) -> zova_status;
+    pub fn zova_pool_set_object_compression(
+        request: *const zova_pool_set_object_compression_request,
+    ) -> zova_status;
     pub fn zova_database_prepare(request: *const zova_database_prepare_request) -> zova_status;
     pub fn zova_database_last_error_message(db: *mut zova_database) -> *const c_char;
     pub fn zova_convert_sqlite_to_zova(

@@ -20,6 +20,7 @@ use crate::object::{
     chunk_id_from_py, manifest_chunks_from_py, object_id_from_py, put_options_from_py, PyObjectId,
     PyObjectManifest, PyObjectReader, PyObjectWriter,
 };
+use crate::pool::without_gil;
 use crate::progress::ProgressHandler;
 use crate::sql_function;
 use crate::statement::PyStatement;
@@ -35,6 +36,9 @@ use pyo3::types::{PyAny, PyBytes};
 #[pyclass(name = "Database", unsendable)]
 pub(crate) struct PyDatabase {
     inner: Option<zova_rust::Database>,
+    /// Set on handles checked out of a `Pool`: `exec` and statement steps
+    /// release the GIL so other threads run SQL on other pool handles.
+    release_gil: bool,
 }
 
 fn extension_options(
@@ -48,6 +52,17 @@ fn extension_options(
             .map(Into::into)
             .collect(),
         trust_store_path: trust_store_path.map(Into::into),
+    }
+}
+
+/// Map the native compression code used by the Python wrapper.
+pub(crate) fn object_compression(compression: i32) -> PyResult<zova_rust::ObjectCompression> {
+    match compression {
+        0 => Ok(zova_rust::ObjectCompression::None),
+        1 => Ok(zova_rust::ObjectCompression::Lz4),
+        other => Err(PyValueError::new_err(format!(
+            "unknown object compression: {other}"
+        ))),
     }
 }
 
@@ -80,6 +95,7 @@ impl PyDatabase {
             }
             let options = zova_rust::CreateOptions { page_size };
             return Ok(Self {
+                release_gil: false,
                 inner: Some(
                     zova_rust::Database::create_with_options(path, options).map_err(zova_error)?,
                 ),
@@ -95,6 +111,7 @@ impl PyDatabase {
             None => zova_rust::Database::create_with_extensions(path, &extensions),
         };
         Ok(Self {
+            release_gil: false,
             inner: Some(database.map_err(zova_error)?),
         })
     }
@@ -106,6 +123,7 @@ impl PyDatabase {
     #[staticmethod]
     pub(crate) fn create_memory() -> PyResult<Self> {
         Ok(Self {
+            release_gil: false,
             inner: Some(zova_rust::Database::create_memory().map_err(zova_error)?),
         })
     }
@@ -137,6 +155,7 @@ impl PyDatabase {
             None => zova_rust::Database::open_with_extensions(path, options, &extensions),
         };
         Ok(Self {
+            release_gil: false,
             inner: Some(database.map_err(zova_error)?),
         })
     }
@@ -169,6 +188,7 @@ impl PyDatabase {
             None => zova_rust::Database::open_for_extension_upgrade(path, options, &extensions),
         };
         Ok(Self {
+            release_gil: false,
             inner: Some(database.map_err(zova_error)?),
         })
     }
@@ -177,13 +197,20 @@ impl PyDatabase {
         self.inner.take();
     }
 
-    pub(crate) fn exec(&mut self, sql: &str) -> PyResult<()> {
-        self.db_mut()?.exec(sql).map_err(zova_error)
+    pub(crate) fn exec(&mut self, py: Python<'_>, sql: &str) -> PyResult<()> {
+        let release_gil = self.release_gil;
+        let db = self.db_mut()?;
+        if release_gil {
+            without_gil(py, || db.exec(sql)).map_err(zova_error)
+        } else {
+            db.exec(sql).map_err(zova_error)
+        }
     }
 
     pub(crate) fn prepare(&mut self, sql: &str) -> PyResult<PyStatement> {
+        let release_gil = self.release_gil;
         let statement = self.db_mut()?.prepare_owned(sql).map_err(zova_error)?;
-        Ok(PyStatement::new(statement))
+        Ok(PyStatement::new(statement, release_gil))
     }
 
     pub(crate) fn begin(&mut self) -> PyResult<()> {
@@ -469,15 +496,7 @@ impl PyDatabase {
     /// Select chunk compression for objects written through this handle:
     /// 0 stores chunks uncompressed, 1 stores LZ4 when that is smaller.
     pub(crate) fn set_object_compression(&mut self, compression: i32) -> PyResult<()> {
-        let compression = match compression {
-            0 => zova_rust::ObjectCompression::None,
-            1 => zova_rust::ObjectCompression::Lz4,
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "unknown object compression: {other}"
-                )))
-            }
-        };
+        let compression = object_compression(compression)?;
         self.db_mut()?
             .set_object_compression(compression)
             .map_err(zova_error)
@@ -1629,6 +1648,14 @@ impl PyDatabase {
 }
 
 impl PyDatabase {
+    /// Wrap a handle checked out of a pool.
+    pub(crate) fn pooled(database: zova_rust::Database) -> Self {
+        Self {
+            inner: Some(database),
+            release_gil: true,
+        }
+    }
+
     pub(crate) fn db_mut(&mut self) -> PyResult<&mut zova_rust::Database> {
         self.inner.as_mut().ok_or_else(|| closed_error("database"))
     }
@@ -2044,6 +2071,7 @@ pub(crate) fn restore_backup_to_memory(source: &str, verify: bool) -> PyResult<P
         zova_rust::restore_backup_to_memory(source, zova_rust::RestoreOptions { verify })
             .map_err(zova_error)?;
     Ok(PyDatabase {
+        release_gil: false,
         inner: Some(database),
     })
 }

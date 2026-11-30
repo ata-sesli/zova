@@ -28,6 +28,11 @@ type DB struct {
 	seekableReaders map[*ObjectSeekableReader]struct{}
 	// freshBuilds is created lazily by DB.BeginFreshBuild.
 	freshBuilds map[*FreshBuild]struct{}
+
+	// pool is set for a handle checked out of a Pool: Close hands it back
+	// and returns its token to poolTokens.
+	pool       *Pool
+	poolTokens chan struct{}
 }
 
 // OpenOptions controls optional behavior for opening an existing .zova file.
@@ -365,6 +370,8 @@ func openWithOptions(path string, options OpenOptions) (*DB, error) {
 }
 
 // Close closes the database handle and finalizes any open statements owned by it.
+// For a handle checked out of a Pool, Close hands the handle back to the pool
+// instead, rolling back a transaction still open on it.
 func (db *DB) Close() error {
 	if db == nil {
 		return closedError("database")
@@ -426,7 +433,12 @@ func (db *DB) Close() error {
 		delete(db.subs, sub)
 	}
 
-	status := C.zova_database_close(db.ptr)
+	var status C.zova_status
+	if db.pool != nil {
+		status = db.pool.release(db.ptr, db.poolTokens)
+	} else {
+		status = C.zova_database_close(db.ptr)
+	}
 	db.ptr = nil
 	db.closed = true
 	return statusWithMessage(status, "")

@@ -27,16 +27,17 @@ It covers:
 3. [Build Requirements](#build-requirements)
 4. [Publishing](#publishing)
 5. [Handle Policy](#handle-policy)
-6. [Savepoints](#savepoints)
-7. [Operational Safety](#operational-safety)
-8. [Extensions](#extensions)
-9. [App Events](#app-events)
-10. [Objects](#objects)
-11. [Vectors](#vectors)
-12. [Bound Stores](#bound-stores)
-13. [Graphs](#graphs)
-14. [Low-Level Surfaces](#low-level-surfaces)
-15. [Example](#example)
+6. [Pools](#pools)
+7. [Savepoints](#savepoints)
+8. [Operational Safety](#operational-safety)
+9. [Extensions](#extensions)
+10. [App Events](#app-events)
+11. [Objects](#objects)
+12. [Vectors](#vectors)
+13. [Bound Stores](#bound-stores)
+14. [Graphs](#graphs)
+15. [Low-Level Surfaces](#low-level-surfaces)
+16. [Example](#example)
 
 ## How It Fits
 
@@ -247,6 +248,46 @@ from a WAL transaction whose view predates another handle's commit fails with
 Use `LastInsertRowID`, `Changes`, `TotalChanges`, and `Stmt.ColumnName` for
 normal application SQL record helpers. They do not expose or stabilize Zova's
 private `_zova_*` tables.
+
+## Pools
+
+`OpenPool` opens one writer and a fixed number of read-only readers on one
+database file. A `*Pool` is safe to use from many goroutines.
+
+```go
+pool, err := zova.OpenPool("app.zova", zova.PoolOptions{ReaderCount: 4})
+if err != nil {
+	return err
+}
+defer pool.Close()
+
+writer, err := pool.Writer(ctx) // waits for the writer or for ctx
+if err != nil {
+	return err
+}
+err = writer.Exec("insert into notes(body) values ('draft')")
+writer.Close() // hands the handle back
+
+reader, err := pool.Reader(ctx)
+```
+
+What runs in parallel: each reader and the writer are separate SQLite
+connections, so up to `ReaderCount` reads run at the same time as one write.
+In WAL mode a reader sees the last committed state and does not wait for the
+writer. Writes still run one at a time, on the single writer. A reader
+rejects writes with `StatusReadOnly`.
+
+- `Reader(ctx)` and `Writer(ctx)` wait until a handle is free, the context is
+  done (its error is returned), or the pool closes.
+- The returned `*DB` is an ordinary handle. `Close` hands it back and rolls
+  back any transaction still open on it; calls after that return
+  `StatusMisuse`.
+- `RegisterFunction`, `SetObjectCompression`, and `Close` apply to every
+  handle and return `StatusMisuse` while any handle is checked out. Pool
+  functions run on several handles at once, so they must be safe for
+  concurrent use.
+- In-memory databases are refused. `ReaderCount` 0 selects 4 and at most 64
+  are allowed; `BusyTimeoutMS` 0 selects 5000.
 
 ## Savepoints
 

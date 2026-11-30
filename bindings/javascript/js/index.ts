@@ -17,6 +17,8 @@ export {
   restoreBackup,
 } from "./database.js";
 export { AsyncDatabase } from "./async-database.js";
+export { AsyncPool } from "./pool.js";
+export type { PoolOptions } from "./pool.js";
 export { ZovaError } from "./errors.js";
 export {
   LinkedPlugin,

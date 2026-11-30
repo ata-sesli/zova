@@ -9,6 +9,7 @@ use crate::kv::{
     kv_put_many_raw, kv_put_raw, kv_scan_raw, KvEntry, KvScanOptions, KvScanPage,
 };
 use crate::notification::{listen_raw, notify_raw, Subscription};
+use crate::pool::PoolInner;
 use crate::progress::{Progress, ProgressBridge, ProgressMember};
 use crate::statement::{OwnedStatement, Statement};
 use std::ffi::{c_char, CStr, CString};
@@ -18,6 +19,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub struct Database {
     pub(crate) inner: Rc<DatabaseInner>,
@@ -417,6 +419,43 @@ pub(crate) fn open_with_plugins_raw(
     Ok(db)
 }
 
+/// Open a pool through [`ExtensionCArgs`] and the plugin list, the same
+/// selection the single-handle open helpers use.
+pub(crate) fn open_pool_raw(
+    path: &Path,
+    flags: u32,
+    reader_count: u32,
+    busy_timeout_ms: u32,
+    extensions: &ExtensionOptions,
+    plugins: &[LinkedPlugin],
+) -> Result<*mut zova_sys::zova_pool> {
+    let path = path_to_cstring(path)?;
+    let extension_args = ExtensionCArgs::new(extensions)?;
+    let plugin_ptrs = plugin_pointers(plugins);
+    let mut pool = ptr::null_mut();
+    let mut message = empty_message();
+    let request = zova_sys::zova_pool_open_request {
+        path: path.as_ptr(),
+        flags,
+        reader_count,
+        busy_timeout_ms,
+        extension_bundle_paths: extension_args.bundle_paths(),
+        extension_bundle_count: extension_args.bundle_count(),
+        trust_store_path: extension_args.trust_store_path(),
+        plugins: slice_or_null(&plugin_ptrs),
+        plugin_count: plugin_ptrs.len(),
+        out_pool: &mut pool,
+        out_error_message: &mut message,
+    };
+    // SAFETY: all inputs and outputs stay live throughout the synchronous call;
+    // `LinkedPlugin` descriptors are 'static, so they outlive the pool.
+    let status = unsafe { zova_sys::zova_pool_open(&request) };
+    if status != zova_sys::ZOVA_OK {
+        return Err(Error::from_status(status, take_message(&mut message)));
+    }
+    Ok(pool)
+}
+
 pub(crate) fn create_with_options_raw(
     path: &Path,
     options: CreateOptions,
@@ -456,6 +495,10 @@ fn slice_or_null<T>(values: &[T]) -> *const T {
 
 pub(crate) struct DatabaseInner {
     raw: NonNull<zova_sys::zova_database>,
+    /// Set for a handle checked out of a [`Pool`](crate::Pool): dropping the
+    /// last reference hands it back instead of closing it, and keeps the pool
+    /// open until then.
+    pool: Option<Arc<PoolInner>>,
     _not_send_sync: PhantomData<Rc<()>>,
 }
 
@@ -568,6 +611,20 @@ impl Database {
         )?)
     }
 
+    /// Wrap a handle checked out of `pool`.
+    pub(crate) fn from_pool_handle(
+        raw: NonNull<zova_sys::zova_database>,
+        pool: Arc<PoolInner>,
+    ) -> Self {
+        Self {
+            inner: Rc::new(DatabaseInner {
+                raw,
+                pool: Some(pool),
+                _not_send_sync: PhantomData,
+            }),
+        }
+    }
+
     fn from_raw(db: *mut zova_sys::zova_database) -> Result<Self> {
         let raw = NonNull::new(db)
             .ok_or_else(|| Error::from_status(zova_sys::ZOVA_INVALID_ARGUMENT, None))?;
@@ -575,6 +632,7 @@ impl Database {
             inner: Rc::new(DatabaseInner {
                 raw,
                 _not_send_sync: PhantomData,
+                pool: None,
             }),
         })
     }
@@ -600,6 +658,7 @@ impl Database {
             inner: Rc::new(DatabaseInner {
                 raw,
                 _not_send_sync: PhantomData,
+                pool: None,
             }),
         })
     }
@@ -634,6 +693,7 @@ impl Database {
             inner: Rc::new(DatabaseInner {
                 raw,
                 _not_send_sync: PhantomData,
+                pool: None,
             }),
         })
     }
@@ -1093,6 +1153,7 @@ impl Database {
             inner: Rc::new(DatabaseInner {
                 raw,
                 _not_send_sync: PhantomData,
+                pool: None,
             }),
         })
     }
@@ -1139,8 +1200,13 @@ impl DatabaseInner {
 
 impl Drop for DatabaseInner {
     fn drop(&mut self) {
-        unsafe {
-            let _ = zova_sys::zova_database_close(self.raw.as_ptr());
+        match &self.pool {
+            // Child handles keep this value alive, so none is live here and
+            // the release cannot be refused.
+            Some(pool) => pool.release(self.raw.as_ptr()),
+            None => unsafe {
+                let _ = zova_sys::zova_database_close(self.raw.as_ptr());
+            },
         }
     }
 }
@@ -1223,6 +1289,7 @@ pub fn restore_backup_to_memory(
         inner: Rc::new(DatabaseInner {
             raw,
             _not_send_sync: PhantomData,
+            pool: None,
         }),
     })
 }
