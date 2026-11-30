@@ -908,6 +908,11 @@ pub const zova_database_total_changes_request = extern struct {
     out_total_changes: ?*i64,
 };
 
+pub const zova_database_has_changed_request = extern struct {
+    db: ?*zova_database,
+    out_changed: ?*c_int,
+};
+
 pub const zova_database_notify_request = extern struct {
     db: ?*zova_database,
     channel: ?[*:0]const u8,
@@ -1902,4 +1907,10 @@ pub const zova_pool_register_function_request = extern struct {
 pub const zova_pool_set_object_compression_request = extern struct {
     pool: ?*zova_pool,
     compression: c_int,
+};
+
+pub const zova_pool_listen_request = extern struct {
+    pool: ?*zova_pool,
+    channel: ?[*:0]const u8,
+    out_subscription: ?*?*zova_subscription,
 };

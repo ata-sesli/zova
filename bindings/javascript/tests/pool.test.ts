@@ -106,4 +106,39 @@ describe("AsyncPool", () => {
     await expect(pool.query("SELECT 1")).rejects.toBeInstanceOf(ZovaError);
     await expect(pool.exec("SELECT 1")).rejects.toBeInstanceOf(ZovaError);
   });
+
+  test("pool subscriptions receive notifications committed on the writer", async () => {
+    const pool = AsyncPool.open(walDatabase(), { readerCount: 1 });
+    const subscription = pool.listen("records");
+    expect(() => pool.listen("_zova_reserved")).toThrow(ZovaError);
+
+    expect(subscription.tryReceive()).toBeNull();
+
+    // zova_notify outside a transaction commits at once; raw SQL transaction
+    // scopes are refused for notifications.
+    await pool.exec(
+      "INSERT INTO records(body) VALUES ('announced'); SELECT zova_notify('records', 'inserted')",
+    );
+    const note = await subscription.tryReceiveAsync();
+    expect(note?.payload).toBe("inserted");
+    subscription.close();
+    expect(subscription.closed).toBe(true);
+    await pool.close();
+    expect(() => pool.listen("records")).toThrow(ZovaError);
+  });
+});
+
+describe("Database.hasChanged", () => {
+  test("reports commits from another handle", () => {
+    const path = walDatabase();
+    const db = Database.open(path);
+    const other = Database.open(path);
+    expect(db.hasChanged()).toBe(true);
+    expect(db.hasChanged()).toBe(false);
+    other.exec("INSERT INTO records(body) VALUES ('changed')");
+    expect(db.hasChanged()).toBe(true);
+    expect(db.hasChanged()).toBe(false);
+    other.close();
+    db.close();
+  });
 });

@@ -1198,6 +1198,12 @@ pub struct zova_database_total_changes_request {
 }
 
 #[repr(C)]
+pub struct zova_database_has_changed_request {
+    pub db: *mut zova_database,
+    pub out_changed: *mut c_int,
+}
+
+#[repr(C)]
 pub struct zova_database_notify_request {
     pub db: *mut zova_database,
     pub channel: *const c_char,
@@ -1262,6 +1268,13 @@ pub struct zova_pool_register_function_request {
 pub struct zova_pool_set_object_compression_request {
     pub pool: *mut zova_pool,
     pub compression: zova_object_compression,
+}
+
+#[repr(C)]
+pub struct zova_pool_listen_request {
+    pub pool: *mut zova_pool,
+    pub channel: *const c_char,
+    pub out_subscription: *mut *mut zova_subscription,
 }
 
 #[repr(C)]
@@ -2304,6 +2317,9 @@ extern "C" {
     pub fn zova_database_total_changes(
         request: *const zova_database_total_changes_request,
     ) -> zova_status;
+    pub fn zova_database_has_changed(
+        request: *const zova_database_has_changed_request,
+    ) -> zova_status;
     pub fn zova_database_notify(request: *const zova_database_notify_request) -> zova_status;
     pub fn zova_database_listen(request: *const zova_database_listen_request) -> zova_status;
     pub fn zova_subscription_try_receive(
@@ -2322,6 +2338,7 @@ extern "C" {
     pub fn zova_pool_set_object_compression(
         request: *const zova_pool_set_object_compression_request,
     ) -> zova_status;
+    pub fn zova_pool_listen(request: *const zova_pool_listen_request) -> zova_status;
     pub fn zova_database_prepare(request: *const zova_database_prepare_request) -> zova_status;
     pub fn zova_database_last_error_message(db: *mut zova_database) -> *const c_char;
     pub fn zova_convert_sqlite_to_zova(

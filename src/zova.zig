@@ -958,6 +958,10 @@ pub const Database = struct {
     /// Set on a pool's writer (pool.zig): `begin` starts an immediate
     /// transaction, so a write transaction takes the write lock first.
     immediate_begin: bool = false,
+    /// Data versions `hasChanged` saw last, one per set member in
+    /// `journalModes` order. `change_member_count` 0: never looked.
+    change_versions: [4]u32 = .{ 0, 0, 0, 0 },
+    change_member_count: u8 = 0,
 
     const Reopen = struct { options: OpenOptions, extension_mode: ExtensionOpenMode };
 
@@ -1369,6 +1373,7 @@ pub const Database = struct {
         };
         next.object_compression = self.object_compression;
         next.immediate_begin = self.immediate_begin;
+        next.notifications.shared = self.notifications.shared;
         _ = sqlite.c.sqlite3_db_config(self.sqlite_db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
         self.deinit();
         self.* = next;
@@ -1541,12 +1546,14 @@ pub const Database = struct {
         try self.exec("vacuum");
     }
 
-    /// Subscribe to explicit same-handle app notifications on `channel`.
+    /// Subscribe to explicit app notifications on `channel`: those published
+    /// on this handle, or on any handle of the same pool.
     pub fn listen(self: *Database, channel: []const u8) Error!NotificationSubscription {
         return try self.notifications.listen(channel);
     }
 
-    /// Queue an explicit same-handle app notification.
+    /// Queue an explicit app notification for this handle's subscriptions
+    /// (every handle's, on a pool handle).
     ///
     /// Outside a Zova transaction helper this is immediately receiveable.
     /// Inside `begin`/`beginImmediate` and savepoints, delivery follows commit,
@@ -2124,6 +2131,37 @@ pub const Database = struct {
             result.count += 1;
         }
         return result;
+    }
+
+    /// Report whether any member of this set changed since the previous call
+    /// on this handle: a commit through this handle, another handle, or
+    /// another process. The first call on a handle reports true. Inside a
+    /// transaction, commits by others show up after it ends. Each call costs
+    /// one `pragma data_version` per member and touches no table.
+    pub fn hasChanged(self: *Database) Error!bool {
+        var buffer: [4]journal.Member = undefined;
+        const members = self.journalMembers(&buffer);
+        var versions: [4]u32 = undefined;
+        for (members, 0..) |member, index| versions[index] = try self.dataVersion(member.schema);
+        const changed = self.change_member_count != members.len or
+            !std.mem.eql(u32, self.change_versions[0..members.len], versions[0..members.len]);
+        @memcpy(self.change_versions[0..members.len], versions[0..members.len]);
+        self.change_member_count = @intCast(members.len);
+        return changed;
+    }
+
+    /// The pager's data version of one member. It changes on commits by
+    /// this connection and by others, but the pager notices another
+    /// connection's commit only when a read transaction starts, so the
+    /// pragma runs first to start one.
+    fn dataVersion(self: *Database, schema: [:0]const u8) Error!u32 {
+        var sql_buffer: [64]u8 = undefined;
+        const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma {s}.data_version", .{schema}, 0) catch return error.InvalidArgument;
+        try self.sqlite_db.exec(sql);
+        var data_version: c_uint = 0;
+        const rc = sqlite.c.sqlite3_file_control(self.sqlite_db.handle, schema.ptr, sqlite.c.SQLITE_FCNTL_DATA_VERSION, &data_version);
+        if (rc != sqlite.c.SQLITE_OK) return error.SqliteError;
+        return data_version;
     }
 
     fn journalMembers(self: *const Database, buffer: *[4]journal.Member) []const journal.Member {

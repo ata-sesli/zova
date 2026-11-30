@@ -7,19 +7,41 @@ use napi_derive::napi;
 use crate::database::DatabaseState;
 use crate::error::{misuse_error, zova_error};
 
+/// A database subscription or a pool subscription.
+pub enum AnySubscription {
+    Database(zova::SharedSubscription),
+    Pool(zova::PoolSubscription),
+}
+
+impl AnySubscription {
+    fn try_receive(&mut self) -> zova::Result<Option<zova::Notification>> {
+        match self {
+            Self::Database(subscription) => subscription.try_receive(),
+            Self::Pool(subscription) => subscription.try_receive(),
+        }
+    }
+
+    fn close(&mut self) -> zova::Result<()> {
+        match self {
+            Self::Database(subscription) => subscription.close(),
+            Self::Pool(subscription) => subscription.close(),
+        }
+    }
+}
+
 /// Thread-safe notification subscription handle shared with async tasks.
 ///
-/// `zova::SharedSubscription` is `Send` but not `Clone`; `try_receive` takes
+/// Both subscription kinds are `Send` but not `Clone`; `try_receive` takes
 /// `&mut self`. The internal mutex lets the synchronous `try_receive` and the
 /// worker-thread async receive serialize access to the same subscription, while
 /// the owning `Arc` keeps the native handle alive until both are done.
 #[derive(Clone)]
 pub struct SharedSubscriptionHandle {
-    inner: Arc<Mutex<Option<zova::SharedSubscription>>>,
+    inner: Arc<Mutex<Option<AnySubscription>>>,
 }
 
 impl SharedSubscriptionHandle {
-    fn new(subscription: zova::SharedSubscription) -> Self {
+    fn new(subscription: AnySubscription) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Some(subscription))),
         }
@@ -61,7 +83,9 @@ impl SharedSubscriptionHandle {
 #[napi(js_name = "NativeSubscription")]
 pub struct NativeSubscription {
     subscription: SharedSubscriptionHandle,
-    database: Arc<DatabaseState>,
+    /// The database whose child count this subscription holds; `None` for a
+    /// pool subscription, which keeps its pool alive by itself.
+    database: Option<Arc<DatabaseState>>,
 }
 
 impl NativeSubscription {
@@ -70,8 +94,15 @@ impl NativeSubscription {
         database: Arc<DatabaseState>,
     ) -> Self {
         Self {
-            subscription: SharedSubscriptionHandle::new(subscription),
-            database,
+            subscription: SharedSubscriptionHandle::new(AnySubscription::Database(subscription)),
+            database: Some(database),
+        }
+    }
+
+    pub(crate) fn pool(subscription: zova::PoolSubscription) -> Self {
+        Self {
+            subscription: SharedSubscriptionHandle::new(AnySubscription::Pool(subscription)),
+            database: None,
         }
     }
 
@@ -79,7 +110,9 @@ impl NativeSubscription {
         let was_open = !self.subscription.is_closed();
         self.subscription.close();
         if was_open {
-            self.database.child_closed();
+            if let Some(database) = &self.database {
+                database.child_closed();
+            }
         }
     }
 }

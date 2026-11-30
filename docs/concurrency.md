@@ -290,15 +290,46 @@ unsupported-version error.
   `MemberOwned`.
 - The browser package does not offer CWAL.
 
-## Notifications do not cross handles
+## Notifications and change detection
 
-Notifications are in-memory and belong to the handle that published them. A
-subscription created on a reader handle does not receive notifications
-published on the writer handle, in the same process or in another one.
+Notifications are in memory and never leave the process.
 
-A reader handle still sees the committed data. To react to writes made through
-another handle, deliver the signal in the application: subscribe on the writer
-handle and forward from there, or poll the reader.
+- **Handles of one pool share notifications.** A notification published on
+  any handle of a pool reaches every subscription on every handle of that
+  pool, and every subscription made on the pool itself, after the publishing
+  transaction commits. A rolled-back transaction delivers nothing. Sequence
+  numbers are unique across the pool. A pool subscription keeps no handle
+  checked out and can be used from any thread.
+- **Standalone handles do not.** A notification published on a handle opened
+  on its own reaches only that handle's subscriptions, even when another
+  handle in the same process has the same file open.
+- **Queue limits stay per subscription.** Each subscription queues at most
+  1024 notifications; when it is full the oldest one is dropped and the next
+  received notification counts it in its dropped-before field. A payload is
+  at most 64 KiB.
+- **Change detection works across handles and processes.** `has_changed`
+  reports whether any member of the set (the main database and each bound
+  store) committed since the previous call on the same handle, whether the
+  commit came through this handle, another handle or another process. The
+  first call on a handle reports a change. Inside an open transaction,
+  commits by others show up after it ends. Call it to decide whether to
+  re-read, instead of re-reading on a timer. The state belongs to the handle,
+  so callers that share a pool reader also share its answer.
+
+| Surface | Subscribe on a pool | Detect a change |
+| --- | --- | --- |
+| Zig | `Pool.listen(channel)` | `Database.hasChanged()` |
+| C ABI | `zova_pool_listen` | `zova_database_has_changed` |
+| Rust | `Pool::listen(channel)` | `Database::has_changed()`, `SharedDatabase::has_changed()` |
+| Go | `Pool.Listen(channel)` | `DB.HasChanged()` |
+| Python | `Pool.listen(channel)` | `Database.has_changed()` |
+| JavaScript | `AsyncPool.listen(channel)` | `Database.hasChanged()` |
+
+Close every pool subscription before closing the pool. In C and Zig the pool
+refuses to close while one is open (`zova_pool_close` returns `ZOVA_MISUSE`);
+in Rust, Python and JavaScript an open subscription keeps the native pool
+open until it is closed. The browser package offers neither call: its
+database is written only through its own worker connection.
 
 ## Other per-handle state
 
@@ -357,5 +388,6 @@ handle and forward from there, or poll the reader.
 ## Not provided
 
 - A growable pool, or a pool that runs work on its own threads.
-- Cross-handle or cross-process notifications.
+- Notifications between standalone handles or between processes. Use
+  `has_changed` to see commits from them.
 - Background threads inside Zova.

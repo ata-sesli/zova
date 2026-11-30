@@ -234,3 +234,90 @@ func TestPoolRefusesInMemoryDatabasesAndTooManyReaders(t *testing.T) {
 		t.Fatalf("Reader after Close error = %v, want misuse", err)
 	}
 }
+
+func TestPoolNotificationsReachPoolAndReaderSubscriptionsAfterCommit(t *testing.T) {
+	pool, err := OpenPool(walPoolDatabase(t, "notify"), PoolOptions{ReaderCount: 1})
+	must(t, err)
+	ctx := context.Background()
+	poolSub, err := pool.Listen("records")
+	must(t, err)
+	if _, err := pool.Listen("_zova_reserved"); err == nil {
+		t.Fatal("Listen on a reserved channel succeeded")
+	}
+
+	reader, err := pool.Reader(ctx)
+	must(t, err)
+	readerSub, err := reader.Listen("records")
+	must(t, err)
+
+	writer, err := pool.Writer(ctx)
+	must(t, err)
+	must(t, writer.Begin())
+	must(t, writer.Exec("insert into records(body) values ('announced')"))
+	must(t, writer.Notify("records", "inserted"))
+	if note, err := poolSub.TryReceive(); err != nil || note != nil {
+		t.Fatalf("before commit TryReceive = %v, %v; want nil, nil", note, err)
+	}
+	must(t, writer.Commit())
+	must(t, writer.Close())
+
+	// The pool subscription is received from another goroutine.
+	received := make(chan *Notification, 1)
+	go func() {
+		note, err := poolSub.TryReceive()
+		if err != nil {
+			t.Error(err)
+		}
+		received <- note
+	}()
+	note := <-received
+	if note == nil || note.Payload != "inserted" {
+		t.Fatalf("pool subscription got %+v, want payload inserted", note)
+	}
+	fromReader, err := readerSub.TryReceive()
+	must(t, err)
+	if fromReader == nil || fromReader.Sequence != note.Sequence {
+		t.Fatalf("reader subscription got %+v, want sequence %d", fromReader, note.Sequence)
+	}
+	must(t, readerSub.Close())
+	must(t, reader.Close())
+
+	// An open pool subscription keeps the pool open.
+	if err := pool.Close(); !errorStatusIs(err, StatusMisuse) {
+		t.Fatalf("Close with an open subscription = %v, want misuse", err)
+	}
+	must(t, poolSub.Close())
+	if _, err := poolSub.TryReceive(); !errorStatusIs(err, StatusMisuse) {
+		t.Fatalf("TryReceive after Close = %v, want misuse", err)
+	}
+	must(t, pool.Close())
+}
+
+func TestHasChangedSeesCommitsFromOtherHandles(t *testing.T) {
+	path := walPoolDatabase(t, "changed")
+	pool, err := OpenPool(path, PoolOptions{ReaderCount: 1})
+	must(t, err)
+	defer pool.Close()
+	ctx := context.Background()
+	reader, err := pool.Reader(ctx)
+	must(t, err)
+	defer reader.Close()
+
+	check := func(want bool) {
+		t.Helper()
+		changed, err := reader.HasChanged()
+		must(t, err)
+		if changed != want {
+			t.Fatalf("HasChanged = %v, want %v", changed, want)
+		}
+	}
+	check(true)
+	check(false)
+
+	other, err := Open(path)
+	must(t, err)
+	must(t, other.Exec("insert into records(body) values ('changed')"))
+	must(t, other.Close())
+	check(true)
+	check(false)
+}

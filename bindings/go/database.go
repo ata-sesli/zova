@@ -676,6 +676,20 @@ func (db *DB) TotalChanges() (int64, error) {
 	return int64(*value), err
 }
 
+// HasChanged reports whether any member of this set (main and bound stores)
+// changed since the previous call on this handle: a commit through this
+// handle, another handle, or another process. The first call reports true.
+// Inside a transaction, commits by others show up after it ends.
+func (db *DB) HasChanged() (bool, error) {
+	value := (*C.int)(C.calloc(1, C.size_t(unsafe.Sizeof(C.int(0)))))
+	defer C.free(unsafe.Pointer(value))
+	err := db.withLock(func() error {
+		request := C.zova_database_has_changed_request{db: db.ptr, out_changed: value}
+		return statusFromDB(db, C.zova_database_has_changed(&request))
+	})
+	return *value != 0, err
+}
+
 func (db *DB) simple(function func(*C.zova_database_simple_request) C.zova_status) error {
 	return db.withLock(func() error {
 		request := C.zova_database_simple_request{db: db.ptr}

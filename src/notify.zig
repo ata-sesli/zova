@@ -1,7 +1,12 @@
-//! Same-process, per-handle app notifications for Zova.
+//! Same-process app notifications for Zova.
 //!
 //! Notifications are explicit and in-memory. They are queued on subscriptions
 //! only after the surrounding Zova transaction/savepoint scope commits.
+//!
+//! A `Hub` belongs to one handle and holds that handle's pending scopes. The
+//! subscriptions live in a `Subscriptions` set: a standalone handle's hub owns
+//! its own, and the handles of one pool share the pool's, so a notification
+//! committed on any of them reaches every subscription of the pool.
 
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
@@ -36,18 +41,18 @@ pub const Notification = struct {
 };
 
 pub const NotificationSubscription = struct {
-    hub: *Hub,
+    subscriptions: *Subscriptions,
     id: u64,
     closed: bool = false,
 
     pub fn tryReceive(self: *NotificationSubscription, allocator: std.mem.Allocator) Error!?Notification {
         if (self.closed) return error.InvalidArgument;
-        return try self.hub.tryReceive(allocator, self.id);
+        return try self.subscriptions.tryReceive(allocator, self.id);
     }
 
     pub fn deinit(self: *NotificationSubscription) void {
         if (self.closed) return;
-        self.hub.closeSubscription(self.id);
+        self.subscriptions.closeSubscription(self.id);
         self.closed = true;
     }
 };
@@ -223,23 +228,173 @@ test "commit allocation failure is reported on the next notification" {
     try std.testing.expectEqualStrings("next", note.payload);
 }
 
-pub const Hub = struct {
+/// Subscriptions and the notification sequence of one handle, or of every
+/// handle of one pool. Queue limits (`queue_capacity`) apply per
+/// subscription. The mutex lets the threads holding a pool's handles
+/// publish, receive and close at the same time.
+pub const Subscriptions = struct {
     allocator: std.mem.Allocator,
-    subscriptions: std.ArrayList(SubscriptionState) = .empty,
-    scopes: std.ArrayList(PendingScope) = .empty,
+    mutex: std.Io.Mutex = .init,
+    items: std.ArrayList(SubscriptionState) = .empty,
     next_subscription_id: u64 = 1,
     next_sequence: u64 = 1,
-    sqlite_handle: ?*c.sqlite3 = null,
 
-    pub fn init(allocator: std.mem.Allocator) Hub {
+    pub fn init(allocator: std.mem.Allocator) Subscriptions {
         return .{ .allocator = allocator };
     }
 
-    pub fn deinit(self: *Hub) void {
-        for (self.subscriptions.items) |*subscription| {
+    /// Free every subscription. Callers must not use subscriptions of this
+    /// set afterwards.
+    pub fn deinit(self: *Subscriptions) void {
+        for (self.items.items) |*subscription| {
             subscription.deinit(self.allocator);
         }
-        self.subscriptions.deinit(self.allocator);
+        self.items.deinit(self.allocator);
+        self.* = init(self.allocator);
+    }
+
+    fn io() std.Io {
+        return std.Io.Threaded.global_single_threaded.io();
+    }
+
+    fn lock(self: *Subscriptions) void {
+        self.mutex.lockUncancelable(io());
+    }
+
+    fn unlock(self: *Subscriptions) void {
+        self.mutex.unlock(io());
+    }
+
+    pub fn listen(self: *Subscriptions, channel: []const u8) Error!NotificationSubscription {
+        try validateChannel(channel);
+        const copy = try self.allocator.dupe(u8, channel);
+        errdefer self.allocator.free(copy);
+        self.lock();
+        defer self.unlock();
+        const id = self.next_subscription_id;
+        self.next_subscription_id +%= 1;
+        try self.items.append(self.allocator, .{
+            .id = id,
+            .channel = copy,
+        });
+        return .{ .subscriptions = self, .id = id };
+    }
+
+    pub fn tryReceive(self: *Subscriptions, allocator: std.mem.Allocator, id: u64) Error!?Notification {
+        self.lock();
+        defer self.unlock();
+        const subscription = self.findSubscription(id) orelse return error.InvalidArgument;
+        if (subscription.queue.len == 0) return null;
+        // The caller may use a different allocator. Clone before consuming so
+        // either allocation can fail without losing the notification or owner.
+        const clone = try cloneNotification(allocator, subscription.queue.front().*);
+        var notification = subscription.queue.pop();
+        notification.deinit(self.allocator);
+        return clone;
+    }
+
+    pub fn closeSubscription(self: *Subscriptions, id: u64) void {
+        self.lock();
+        defer self.unlock();
+        const index = self.findSubscriptionIndex(id) orelse return;
+        self.items.items[index].deinit(self.allocator);
+        if (self.items.items.len > index + 1) {
+            std.mem.copyForwards(SubscriptionState, self.items.items[index .. self.items.items.len - 1], self.items.items[index + 1 .. self.items.items.len]);
+        }
+        self.items.items.len -= 1;
+    }
+
+    fn nextSequence(self: *Subscriptions) u64 {
+        self.lock();
+        defer self.unlock();
+        const sequence = self.next_sequence;
+        self.next_sequence +%= 1;
+        return sequence;
+    }
+
+    fn deliver(self: *Subscriptions, notification: Notification) Error!void {
+        self.lock();
+        defer self.unlock();
+        for (self.items.items) |*subscription| {
+            if (!std.mem.eql(u8, subscription.channel, notification.channel)) continue;
+            const clone = try cloneNotification(self.allocator, notification);
+            try self.enqueueNotification(subscription, clone);
+        }
+    }
+
+    fn deliverBestEffort(self: *Subscriptions, notifications: []const Notification) void {
+        self.lock();
+        defer self.unlock();
+        for (notifications) |notification| {
+            for (self.items.items) |*subscription| {
+                if (!std.mem.eql(u8, subscription.channel, notification.channel)) continue;
+                const clone = cloneNotification(self.allocator, notification) catch {
+                    subscription.dropped_pending +|= 1;
+                    continue;
+                };
+                self.enqueueNotification(subscription, clone) catch {
+                    subscription.dropped_pending +|= 1;
+                };
+            }
+        }
+    }
+
+    fn enqueueNotification(self: *Subscriptions, subscription: *SubscriptionState, clone: Notification) Error!void {
+        var queued = clone;
+        errdefer queued.deinit(self.allocator);
+
+        if (subscription.queue.len < queue_capacity) {
+            try subscription.queue.ensureUnusedCapacity(self.allocator);
+        }
+
+        if (subscription.dropped_pending != 0) {
+            queued.dropped_before +|= subscription.dropped_pending;
+            subscription.dropped_pending = 0;
+        }
+
+        if (subscription.queue.len >= queue_capacity) {
+            var dropped = subscription.queue.pop();
+            const dropped_before_next = dropped.dropped_before + 1;
+            dropped.deinit(self.allocator);
+            if (subscription.queue.len > 0) {
+                subscription.queue.front().dropped_before += dropped_before_next;
+            } else {
+                queued.dropped_before += dropped_before_next;
+            }
+        }
+        subscription.queue.appendAssumeCapacity(queued);
+    }
+
+    fn findSubscription(self: *Subscriptions, id: u64) ?*SubscriptionState {
+        for (self.items.items) |*subscription| {
+            if (subscription.id == id) return subscription;
+        }
+        return null;
+    }
+
+    fn findSubscriptionIndex(self: *Subscriptions, id: u64) ?usize {
+        for (self.items.items, 0..) |subscription, index| {
+            if (subscription.id == id) return index;
+        }
+        return null;
+    }
+};
+
+pub const Hub = struct {
+    allocator: std.mem.Allocator,
+    scopes: std.ArrayList(PendingScope) = .empty,
+    sqlite_handle: ?*c.sqlite3 = null,
+    own: Subscriptions,
+    /// Set on the handles of a pool: the pool's subscriptions, used instead
+    /// of `own`. The pool outlives its handles.
+    shared: ?*Subscriptions = null,
+
+    pub fn init(allocator: std.mem.Allocator) Hub {
+        return .{ .allocator = allocator, .own = Subscriptions.init(allocator) };
+    }
+
+    pub fn deinit(self: *Hub) void {
+        self.own.deinit();
         for (self.scopes.items) |*scope| {
             scope.deinit(self.allocator);
         }
@@ -247,17 +402,13 @@ pub const Hub = struct {
         self.* = init(self.allocator);
     }
 
+    /// The subscriptions this handle publishes to and listens on.
+    pub fn subscriptions(self: *Hub) *Subscriptions {
+        return self.shared orelse &self.own;
+    }
+
     pub fn listen(self: *Hub, channel: []const u8) Error!NotificationSubscription {
-        try validateChannel(channel);
-        const id = self.next_subscription_id;
-        self.next_subscription_id +%= 1;
-        const copy = try self.allocator.dupe(u8, channel);
-        errdefer self.allocator.free(copy);
-        try self.subscriptions.append(self.allocator, .{
-            .id = id,
-            .channel = copy,
-        });
-        return .{ .hub = self, .id = id };
+        return self.subscriptions().listen(channel);
     }
 
     pub fn notify(self: *Hub, channel: []const u8, payload: []const u8) Error!void {
@@ -270,7 +421,7 @@ pub const Hub = struct {
         if (self.scopes.items.len > 0) {
             try self.scopes.items[self.scopes.items.len - 1].notifications.append(self.allocator, notification);
         } else {
-            try self.deliver(notification);
+            try self.subscriptions().deliver(notification);
             notification.deinit(self.allocator);
         }
     }
@@ -292,9 +443,7 @@ pub const Hub = struct {
         if (self.scopes.items.len == 0) return;
 
         for (self.scopes.items) |*scope| {
-            for (scope.notifications.items) |notification| {
-                self.deliverBestEffort(notification);
-            }
+            self.subscriptions().deliverBestEffort(scope.notifications.items);
             scope.deinit(self.allocator);
         }
         self.scopes.items.len = 0;
@@ -341,9 +490,7 @@ pub const Hub = struct {
         const index = self.findSavepoint(name) orelse return;
 
         if (index == 0) {
-            for (self.scopes.items[index].notifications.items) |notification| {
-                self.deliverBestEffort(notification);
-            }
+            self.subscriptions().deliverBestEffort(self.scopes.items[index].notifications.items);
         } else {
             moveNotificationsAssumeCapacity(&self.scopes.items[index - 1].notifications, &self.scopes.items[index].notifications);
         }
@@ -354,23 +501,11 @@ pub const Hub = struct {
     }
 
     pub fn tryReceive(self: *Hub, allocator: std.mem.Allocator, id: u64) Error!?Notification {
-        const subscription = self.findSubscription(id) orelse return error.InvalidArgument;
-        if (subscription.queue.len == 0) return null;
-        // The caller may use a different allocator. Clone before consuming so
-        // either allocation can fail without losing the notification or owner.
-        const clone = try cloneNotification(allocator, subscription.queue.front().*);
-        var notification = subscription.queue.pop();
-        notification.deinit(self.allocator);
-        return clone;
+        return self.subscriptions().tryReceive(allocator, id);
     }
 
     pub fn closeSubscription(self: *Hub, id: u64) void {
-        const index = self.findSubscriptionIndex(id) orelse return;
-        self.subscriptions.items[index].deinit(self.allocator);
-        if (self.subscriptions.items.len > index + 1) {
-            std.mem.copyForwards(SubscriptionState, self.subscriptions.items[index .. self.subscriptions.items.len - 1], self.subscriptions.items[index + 1 .. self.subscriptions.items.len]);
-        }
-        self.subscriptions.items.len -= 1;
+        self.subscriptions().closeSubscription(id);
     }
 
     fn makeNotification(self: *Hub, channel: []const u8, payload: []const u8) Error!Notification {
@@ -379,75 +514,12 @@ pub const Hub = struct {
         const payload_copy = try self.allocator.dupe(u8, payload);
         errdefer self.allocator.free(payload_copy);
 
-        const sequence = self.next_sequence;
-        self.next_sequence +%= 1;
         return .{
             .channel = channel_copy,
             .payload = payload_copy,
-            .sequence = sequence,
+            .sequence = self.subscriptions().nextSequence(),
             .dropped_before = 0,
         };
-    }
-
-    fn deliver(self: *Hub, notification: Notification) Error!void {
-        for (self.subscriptions.items) |*subscription| {
-            if (!std.mem.eql(u8, subscription.channel, notification.channel)) continue;
-            const clone = try cloneNotification(self.allocator, notification);
-            try self.enqueueNotification(subscription, clone);
-        }
-    }
-
-    fn deliverBestEffort(self: *Hub, notification: Notification) void {
-        for (self.subscriptions.items) |*subscription| {
-            if (!std.mem.eql(u8, subscription.channel, notification.channel)) continue;
-            const clone = cloneNotification(self.allocator, notification) catch {
-                subscription.dropped_pending +|= 1;
-                continue;
-            };
-            self.enqueueNotification(subscription, clone) catch {
-                subscription.dropped_pending +|= 1;
-            };
-        }
-    }
-
-    fn enqueueNotification(self: *Hub, subscription: *SubscriptionState, clone: Notification) Error!void {
-        var queued = clone;
-        errdefer queued.deinit(self.allocator);
-
-        if (subscription.queue.len < queue_capacity) {
-            try subscription.queue.ensureUnusedCapacity(self.allocator);
-        }
-
-        if (subscription.dropped_pending != 0) {
-            queued.dropped_before +|= subscription.dropped_pending;
-            subscription.dropped_pending = 0;
-        }
-
-        if (subscription.queue.len >= queue_capacity) {
-            var dropped = subscription.queue.pop();
-            const dropped_before_next = dropped.dropped_before + 1;
-            dropped.deinit(self.allocator);
-            if (subscription.queue.len > 0) {
-                subscription.queue.front().dropped_before += dropped_before_next;
-            } else {
-                queued.dropped_before += dropped_before_next;
-            }
-        }
-        subscription.queue.appendAssumeCapacity(queued);
-    }
-
-    fn findSubscription(self: *Hub, id: u64) ?*SubscriptionState {
-        for (self.subscriptions.items) |*subscription| {
-            if (subscription.id == id) return subscription;
-        }
-        return null;
-    }
-
-    fn findSubscriptionIndex(self: *Hub, id: u64) ?usize {
-        for (self.subscriptions.items, 0..) |subscription, index| {
-            if (subscription.id == id) return index;
-        }
-        return null;
     }
 
     fn findSavepoint(self: *Hub, name: []const u8) ?usize {

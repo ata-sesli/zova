@@ -735,6 +735,20 @@ impl SharedDatabase {
         self.inner.total_changes_locked()
     }
 
+    /// Whether any member of this set changed since the previous call on
+    /// this handle; see [`Database::has_changed`](crate::Database::has_changed).
+    pub fn has_changed(&self) -> Result<bool> {
+        let _guard = self.inner.enter()?;
+        let mut changed = 0;
+        let request = zova_sys::zova_database_has_changed_request {
+            db: self.inner.raw_ptr(),
+            out_changed: &mut changed,
+        };
+        self.inner
+            .status_locked(unsafe { zova_sys::zova_database_has_changed(&request) })?;
+        Ok(changed != 0)
+    }
+
     /// Run `f` with exclusive access to the shared connection.
     ///
     /// The Rust mutex is held for the whole closure, so any scope `f` opens is

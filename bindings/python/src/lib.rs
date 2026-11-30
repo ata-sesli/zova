@@ -31,7 +31,7 @@ use graph_keyed::{
     PyGraphFreshEdgeInput, PyGraphFreshNodeInput, PyGraphKeyedEdge, PyGraphKeyedNeighbor,
     PyGraphKeyedNode, PyGraphScanPage, PyGraphWalkDirectionOptions, PyGraphWalkProfile,
 };
-use notification::{PyNotification, PySubscription};
+use notification::{PyNotification, PyPoolSubscription, PySubscription};
 use object::{
     object_chunk_id, object_id, PyObjectChunkId, PyObjectId, PyObjectManifest,
     PyObjectManifestChunk, PyObjectPutOptions, PyObjectReader, PyObjectSeekableReader,
@@ -55,6 +55,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySavepointContext>()?;
     m.add_class::<PyNotification>()?;
     m.add_class::<PySubscription>()?;
+    m.add_class::<PyPoolSubscription>()?;
     m.add_class::<PyStatement>()?;
     m.add_class::<PyObjectId>()?;
     m.add_class::<PyObjectChunkId>()?;

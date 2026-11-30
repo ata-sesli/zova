@@ -128,7 +128,8 @@ Its contract and lifetime are unchanged, and a bound object store still allows
 the writer inside caller transactions.
 
 Notifications are explicit, same-process, in-memory events attached to one open
-database handle. They are delivered only after the owning transaction commits.
+database handle, or shared by every handle of one pool. They are delivered only
+after the owning transaction commits.
 Rollback discards pending events; savepoint rollback discards inner events;
 savepoint release preserves them for the outer transaction. They are not a
 cross-process log, durable queue, replication stream, or automatic change feed.
@@ -136,6 +137,10 @@ cross-process log, durable queue, replication stream, or automatic change feed.
 Raw SQL transaction scopes are rejected for notification publication when Zova
 cannot track their lifetime. Each subscription has the documented bounded queue
 and overflow report behavior.
+
+`zova_database_has_changed` reports whether any member of a database set
+committed since the previous call on the same handle, including commits by other
+handles and other processes. The first call on a handle reports a change.
 
 ## Scoped helper cleanup
 

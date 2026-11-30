@@ -245,3 +245,84 @@ test "c abi pool registers one SQL function on every handle and destroys it once
     try std.testing.expectEqual(zova_status.OK, internal.zova_pool_close(pool));
     try std.testing.expectEqual(@as(u32, 1), counter.destroyed.load(.acquire));
 }
+
+/// Receive one notification and copy its payload into `out`, or return
+/// null when the queue is empty.
+fn receivePayload(subscription: ?*internal.zova_subscription, out: []u8) !?[]const u8 {
+    var note = std.mem.zeroes(internal.zova_notification);
+    defer internal.zova_notification_free(&note);
+    var has: u8 = 0;
+    try std.testing.expectEqual(zova_status.OK, internal.zova_subscription_try_receive(&.{
+        .subscription = subscription,
+        .out_notification = &note,
+        .out_has_notification = &has,
+    }));
+    if (has == 0) return null;
+    const payload = note.payload.?[0..note.payload_len];
+    @memcpy(out[0..payload.len], payload);
+    return out[0..payload.len];
+}
+
+test "c abi pool handles share notifications and pool subscriptions block close" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const pool = try openPool(path, 1);
+
+    var refused: ?*internal.zova_subscription = null;
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, internal.zova_pool_listen(&.{ .pool = pool, .channel = "_zova_reserved", .out_subscription = &refused }));
+    try std.testing.expectEqual(@as(?*internal.zova_subscription, null), refused);
+    var pool_sub: ?*internal.zova_subscription = null;
+    try std.testing.expectEqual(zova_status.OK, internal.zova_pool_listen(&.{ .pool = pool, .channel = "records", .out_subscription = &pool_sub }));
+
+    const reader = try acquire(pool, false, 0);
+    var reader_sub: ?*internal.zova_subscription = null;
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_listen(&.{ .db = reader, .channel = "records", .out_subscription = &reader_sub }));
+
+    const writer = try acquire(pool, true, 0);
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_begin(&.{ .db = writer }));
+    try std.testing.expectEqual(zova_status.OK, exec(writer, "insert into records(body) values('announced')"));
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_notify(&.{ .db = writer, .channel = "records", .payload = "inserted", .payload_len = 8 }));
+    var out: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(?[]const u8, null), try receivePayload(pool_sub, &out));
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_commit(&.{ .db = writer }));
+    try std.testing.expectEqual(zova_status.OK, release(pool, writer));
+
+    try std.testing.expectEqualStrings("inserted", (try receivePayload(pool_sub, &out)).?);
+    try std.testing.expectEqualStrings("inserted", (try receivePayload(reader_sub, &out)).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try receivePayload(pool_sub, &out));
+
+    // A reader subscription keeps its handle checked out; a pool
+    // subscription keeps the pool open.
+    try std.testing.expectEqual(zova_status.MISUSE, release(pool, reader));
+    try std.testing.expectEqual(zova_status.OK, internal.zova_subscription_close(reader_sub));
+    try std.testing.expectEqual(zova_status.OK, release(pool, reader));
+    try std.testing.expectEqual(zova_status.MISUSE, internal.zova_pool_close(pool));
+    try std.testing.expectEqual(zova_status.OK, internal.zova_subscription_close(pool_sub));
+    try std.testing.expectEqual(zova_status.OK, internal.zova_pool_close(pool));
+}
+
+test "c abi has_changed reports commits from another handle" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const pool = try openPool(path, 1);
+    defer std.testing.expectEqual(zova_status.OK, internal.zova_pool_close(pool)) catch unreachable;
+    const reader = try acquire(pool, false, 0);
+    defer std.testing.expectEqual(zova_status.OK, release(pool, reader)) catch unreachable;
+
+    var changed: c_int = -1;
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, internal.zova_database_has_changed(&.{ .db = reader, .out_changed = null }));
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_has_changed(&.{ .db = reader, .out_changed = &changed }));
+    try std.testing.expectEqual(@as(c_int, 1), changed);
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_has_changed(&.{ .db = reader, .out_changed = &changed }));
+    try std.testing.expectEqual(@as(c_int, 0), changed);
+
+    const writer = try acquire(pool, true, 0);
+    try std.testing.expectEqual(zova_status.OK, exec(writer, "insert into records(body) values('changed')"));
+    try std.testing.expectEqual(zova_status.OK, release(pool, writer));
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_has_changed(&.{ .db = reader, .out_changed = &changed }));
+    try std.testing.expectEqual(@as(c_int, 1), changed);
+}

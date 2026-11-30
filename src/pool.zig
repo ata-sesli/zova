@@ -14,6 +14,7 @@
 const std = @import("std");
 const zova = @import("zova.zig");
 const sqlite = @import("sqlite.zig");
+const notify = @import("notify.zig");
 
 const Database = zova.Database;
 const Error = zova.Error;
@@ -179,17 +180,29 @@ pub const Checkout = struct {
     }
 };
 
+/// Point every handle of a pool at the pool's subscriptions, so a
+/// notification committed on one handle reaches subscriptions made through
+/// any of them, or through the pool.
+pub fn shareNotifications(db: *Database, subscriptions: *notify.Subscriptions) void {
+    db.notifications.shared = subscriptions;
+}
+
 /// One writer and N read-only readers on one database set.
 ///
 /// Handles are checked out by caller threads with `acquireReader` and
 /// `acquireWriter` and handed back with `release`. A checked-out handle
 /// belongs to one thread until it is released; the pool itself may be
 /// shared by any number of threads.
+///
+/// The handles share one set of notification subscriptions: a notification
+/// committed on any handle is delivered to subscriptions made with `listen`
+/// on the pool or on any of its handles.
 pub const Pool = struct {
     allocator: std.mem.Allocator,
     checkout: Checkout,
     writer: Database,
     readers: []Database,
+    subscriptions: notify.Subscriptions,
 
     /// Open the pool on an existing database file. Every handle gets the same
     /// options and extension code. In-memory databases are refused with
@@ -218,16 +231,20 @@ pub const Pool = struct {
             .checkout = Checkout.init(reader_count),
             .writer = writer,
             .readers = readers,
+            .subscriptions = notify.Subscriptions.init(std.heap.c_allocator),
         };
+        shareNotifications(&self.writer, &self.subscriptions);
+        for (self.readers) |*reader| shareNotifications(reader, &self.subscriptions);
         return self;
     }
 
     /// Close every handle. Fails with `error.Misuse` while any handle is
-    /// checked out.
+    /// checked out. Subscriptions made with `listen` must be closed first.
     pub fn deinit(self: *Pool) Error!void {
         try self.checkout.lockIdle();
         self.writer.deinit();
         for (self.readers) |*reader| reader.deinit();
+        self.subscriptions.deinit();
         const allocator = self.allocator;
         allocator.free(self.readers);
         allocator.destroy(self);
@@ -235,6 +252,13 @@ pub const Pool = struct {
 
     pub fn readerCount(self: *const Pool) u32 {
         return @intCast(self.readers.len);
+    }
+
+    /// Subscribe to notifications committed on any handle of the pool,
+    /// without checking a handle out. Safe to call from any thread; the
+    /// subscription may be received from and closed on any thread.
+    pub fn listen(self: *Pool, channel: []const u8) Error!zova.NotificationSubscription {
+        return self.subscriptions.listen(channel);
     }
 
     /// Check out a free reader, waiting up to `timeout` milliseconds (null:

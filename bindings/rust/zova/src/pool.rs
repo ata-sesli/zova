@@ -7,8 +7,10 @@
 //! subscriptions) are dropped; a transaction still open then is rolled back.
 //! Guards are not `Send`: a handle stays on the thread that checked it out.
 
+use crate::database::cstring;
 use crate::database::{open_pool_raw, ExtensionOptions, LinkedPlugin};
 use crate::error::{Error, Result};
+use crate::notification::{empty_notification, take_notification, Notification};
 use crate::object::ObjectCompression;
 use crate::sql_function::{
     register_pool_function_raw, SqlFunctionFlags, SqlFunctionResult, SqlValue,
@@ -206,6 +208,29 @@ impl Pool {
         self.status(status)
     }
 
+    /// Subscribe to notifications committed on any handle of the pool,
+    /// without checking a handle out. The pool stays open while the
+    /// subscription lives.
+    pub fn listen(&self, channel: &str) -> Result<PoolSubscription> {
+        let channel = cstring(channel, "notification channel")?;
+        let mut subscription = ptr::null_mut();
+        let request = zova_sys::zova_pool_listen_request {
+            pool: self.raw(),
+            channel: channel.as_ptr(),
+            out_subscription: &mut subscription,
+        };
+        let status = unsafe { zova_sys::zova_pool_listen(&request) };
+        if status != zova_sys::ZOVA_OK {
+            return Err(Error::from_status(status, None));
+        }
+        let raw = NonNull::new(subscription)
+            .ok_or_else(|| Error::from_status(zova_sys::ZOVA_MISUSE, None))?;
+        Ok(PoolSubscription {
+            raw: Some(raw),
+            _pool: self.inner.clone(),
+        })
+    }
+
     fn status(&self, status: i32) -> Result<()> {
         match status {
             zova_sys::ZOVA_OK => Ok(()),
@@ -285,3 +310,64 @@ macro_rules! guard_deref {
 
 guard_deref!(PoolReader);
 guard_deref!(PoolWriter);
+
+/// A subscription to notifications committed on any handle of a [`Pool`].
+///
+/// Unlike a subscription made on a checked-out handle, it keeps no handle
+/// out and may move between threads. Each subscription queues at most 1024
+/// notifications; older ones are dropped and counted in `dropped_before`.
+pub struct PoolSubscription {
+    raw: Option<NonNull<zova_sys::zova_subscription>>,
+    _pool: Arc<PoolInner>,
+}
+
+// SAFETY: the native pool subscription set is locked internally, and the
+// methods take `&mut self`, so one thread uses the handle at a time.
+unsafe impl Send for PoolSubscription {}
+
+impl PoolSubscription {
+    pub fn try_receive(&mut self) -> Result<Option<Notification>> {
+        let raw = self
+            .raw
+            .ok_or_else(|| Error::from_status(zova_sys::ZOVA_MISUSE, None))?;
+        let mut notification = empty_notification();
+        let mut has_notification = 0;
+        let request = zova_sys::zova_subscription_try_receive_request {
+            subscription: raw.as_ptr(),
+            out_notification: &mut notification,
+            out_has_notification: &mut has_notification,
+        };
+        let status = unsafe { zova_sys::zova_subscription_try_receive(&request) };
+        if status != zova_sys::ZOVA_OK {
+            return Err(Error::from_status(status, None));
+        }
+        if has_notification == 0 {
+            return Ok(None);
+        }
+        Ok(Some(take_notification(&mut notification)?))
+    }
+
+    pub fn close(&mut self) -> Result<()> {
+        if let Some(raw) = self.raw.take() {
+            let status = unsafe { zova_sys::zova_subscription_close(raw.as_ptr()) };
+            if status != zova_sys::ZOVA_OK {
+                return Err(Error::from_status(status, None));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PoolSubscription {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+impl fmt::Debug for PoolSubscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PoolSubscription")
+            .field("closed", &self.raw.is_none())
+            .finish()
+    }
+}

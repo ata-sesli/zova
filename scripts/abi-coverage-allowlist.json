@@ -35,6 +35,8 @@
     "zova_pool_acquire_writer": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
     "zova_pool_release": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
     "zova_pool_register_function": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
-    "zova_pool_set_object_compression": "a browser database runs on one worker with one connection, so there are no reader handles to pool"
+    "zova_pool_set_object_compression": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
+    "zova_pool_listen": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
+    "zova_database_has_changed": "a browser database is written only through its own worker connection, which already knows when it commits"
   }
 }

@@ -173,3 +173,38 @@ def test_refusals_and_close(wal_path):
     reader.close()
     with pytest.raises(zova.ClosedHandleError):
         pool.reader()
+
+
+def test_pool_subscriptions_receive_commits_from_any_handle_on_any_thread(wal_path):
+    with zova.Pool.open(wal_path, reader_count=1) as pool:
+        with pool.listen("records") as pool_sub:
+            with pytest.raises(zova.ZovaError):
+                pool.listen("_zova_reserved")
+            with pool.reader() as reader, reader.listen("records") as reader_sub:
+                with pool.writer() as writer:
+                    writer.begin()
+                    writer.exec("insert into records(body) values ('announced')")
+                    writer.notify("records", "inserted")
+                    assert pool_sub.try_receive() is None
+                    writer.commit()
+
+                # The pool subscription is shared with another thread.
+                received = []
+                thread = threading.Thread(target=lambda: received.append(pool_sub.try_receive()))
+                thread.start()
+                thread.join(timeout=5)
+                (note,) = received
+                assert note.payload == "inserted"
+                assert reader_sub.try_receive().sequence == note.sequence
+        with pytest.raises(zova.ClosedHandleError):
+            pool_sub.try_receive()
+
+
+def test_has_changed_sees_commits_from_other_handles(wal_path):
+    with zova.Pool.open(wal_path, reader_count=1) as pool, pool.reader() as reader:
+        assert reader.has_changed() is True
+        assert reader.has_changed() is False
+        with zova.Database.open(wal_path) as other:
+            other.exec("insert into records(body) values ('changed')")
+        assert reader.has_changed() is True
+        assert reader.has_changed() is False

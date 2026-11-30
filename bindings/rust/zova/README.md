@@ -86,3 +86,11 @@ for the authoring ABI and trust/lifetime contract.
 events on one open Zova handle. Notifications are explicit and in-memory; they
 are delivered after commit and discarded on rollback. They are not durable,
 cross-process, replayable, or automatic mutation logs.
+
+Handles of one `Pool` share notifications: a commit on any pool handle
+delivers to subscriptions on every pool handle and to `Pool::listen`
+subscriptions, which are `Send` and keep no handle checked out. To notice
+commits made by other handles or processes, call `Database::has_changed` (or
+`SharedDatabase::has_changed`): it reports whether the main database or a
+bound store committed since the previous call on that handle, and the first
+call returns `true`.

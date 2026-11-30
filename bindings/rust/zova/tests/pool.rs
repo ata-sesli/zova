@@ -270,3 +270,74 @@ fn pool_refuses_in_memory_databases_and_too_many_readers() {
     drop(pool);
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn notifications_committed_on_the_writer_reach_pool_and_reader_subscriptions() {
+    let path = wal_database("notify");
+    let pool = Pool::open(
+        &path,
+        PoolOptions {
+            reader_count: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut pool_sub = pool.listen("records").unwrap();
+    assert!(pool.listen("_zova_reserved").is_err());
+
+    // A pool subscription can wait on another thread.
+    let receiver = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(note) = pool_sub.try_receive().unwrap() {
+                return note;
+            }
+            assert!(Instant::now() < deadline, "no notification arrived");
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    let mut reader = pool.reader(None).unwrap();
+    let mut reader_sub = reader.listen("records").unwrap();
+    {
+        let mut writer = pool.writer(None).unwrap();
+        writer.begin().unwrap();
+        writer
+            .exec("insert into records(body) values ('announced')")
+            .unwrap();
+        writer.notify("records", "inserted").unwrap();
+        assert_eq!(reader_sub.try_receive().unwrap(), None);
+        writer.commit().unwrap();
+    }
+    let note = receiver.join().unwrap();
+    assert_eq!(note.payload, "inserted");
+    assert_eq!(reader_sub.try_receive().unwrap().unwrap(), note);
+    drop(reader_sub);
+    drop(reader);
+}
+
+#[test]
+fn has_changed_sees_commits_from_other_handles() {
+    let path = wal_database("changed");
+    let pool = Pool::open(
+        &path,
+        PoolOptions {
+            reader_count: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut reader = pool.reader(None).unwrap();
+    assert!(reader.has_changed().unwrap());
+    assert!(!reader.has_changed().unwrap());
+    pool.writer(None)
+        .unwrap()
+        .exec("insert into records(body) values ('changed')")
+        .unwrap();
+    assert!(reader.has_changed().unwrap());
+    assert!(!reader.has_changed().unwrap());
+
+    let shared = zova::SharedDatabase::open(&path).unwrap();
+    assert!(shared.has_changed().unwrap());
+    assert!(!shared.has_changed().unwrap());
+}

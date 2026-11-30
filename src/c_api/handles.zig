@@ -4,6 +4,7 @@ const std = @import("std");
 const zova = @import("../zova.zig");
 const sqlite = @import("../sqlite.zig");
 const pool_impl = @import("../pool.zig");
+const notify = @import("../notify.zig");
 
 const allocator = @import("values.zig").allocator;
 const zova_database = @import("types.zig").zova_database;
@@ -80,6 +81,11 @@ pub const PoolHandle = struct {
     readers: []*DatabaseHandle,
     dynamic_extensions: ?zova.DynamicExtensionSet = null,
     extension_registry: ?zova.DynamicExtensionOwnedRegistry = null,
+    /// Subscriptions shared by every member, so notifications cross handles.
+    subscriptions: notify.Subscriptions = notify.Subscriptions.init(allocator),
+    /// Subscriptions made with zova_pool_listen; close refuses while any
+    /// is open.
+    live_subscriptions: std.atomic.Value(usize) = .init(0),
 
     /// The writer first, then every reader.
     pub fn member(self: *PoolHandle, index: usize) *DatabaseHandle {
@@ -198,9 +204,14 @@ pub const StatementHandle = struct {
 };
 
 pub const SubscriptionHandle = struct {
-    // Subscriptions are child handles tied to one database handle. Receive and
-    // close operations serialize through the parent database mutex.
-    db: *DatabaseHandle,
+    // A subscription is a child of one database handle (zova_database_listen)
+    // or of a pool (zova_pool_listen). Receive and close on a database child
+    // serialize through the parent database mutex; a pool child relies on
+    // the pool's subscription lock and has no handle diagnostics.
+    parent: union(enum) {
+        db: *DatabaseHandle,
+        pool: *PoolHandle,
+    },
     subscription: zova.NotificationSubscription,
 };
 

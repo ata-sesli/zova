@@ -13,6 +13,7 @@ use napi_derive::napi;
 
 use crate::database::NativeExtensionOptions;
 use crate::error::{invalid_argument_error, misuse_error, zova_error};
+use crate::subscription::NativeSubscription;
 
 #[napi(object)]
 #[derive(Default)]
@@ -74,6 +75,14 @@ impl NativePool {
     #[napi(getter)]
     pub fn reader_count(&self) -> Result<u32> {
         Ok(self.pool()?.reader_count())
+    }
+
+    /// Subscribe to notifications committed on any handle of the pool. The
+    /// subscription keeps the native pool open until it is closed.
+    #[napi]
+    pub fn listen(&self, channel: String) -> Result<NativeSubscription> {
+        let subscription = self.pool()?.listen(&channel).map_err(zova_error)?;
+        Ok(NativeSubscription::pool(subscription))
     }
 
     /// Drop this object's reference; the native pool closes once every task

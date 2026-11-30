@@ -447,6 +447,15 @@ export class Database {
     return callNative(() => this.#native.totalChanges());
   }
 
+  /**
+   * Whether any member of this set (main and bound stores) changed since the
+   * previous call on this handle: a commit through this handle, another
+   * handle or another process. The first call returns true.
+   */
+  hasChanged(): boolean {
+    return callNative(() => this.#native.hasChanged());
+  }
+
   kvGet(namespace: Uint8Array, key: Uint8Array): Uint8Array | null {
     return callNative(() => this.#native.kvGet(namespace, key));
   }

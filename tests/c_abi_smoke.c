@@ -3768,10 +3768,36 @@ int main(int argc, char **argv) {
         expect_status(zova_pool_acquire_reader(&(zova_pool_acquire_request){
                           .pool = pool, .timeout_ms = ZOVA_POOL_WAIT_FOREVER, .out_db = &pool_reader}),
                       ZOVA_OK, "acquire pool reader");
+        zova_subscription *pool_subscription = NULL;
+        expect_status(zova_pool_listen(&(zova_pool_listen_request){.pool = pool, .channel = "pool", .out_subscription = &pool_subscription}),
+                      ZOVA_OK, "pool listen");
+        int changed = -1;
+        expect_status(zova_database_has_changed(&(zova_database_has_changed_request){.db = pool_reader, .out_changed = &changed}),
+                      ZOVA_OK, "pool reader has_changed");
         expect_status(zova_database_begin(&(zova_database_simple_request){.db = pool_writer}), ZOVA_OK, "pool writer begin");
         expect_status(zova_database_exec(&(zova_database_exec_request){.db = pool_writer, .sql = "create table pool_rows(id integer)"}),
                       ZOVA_OK, "pool writer exec");
+        expect_status(zova_database_notify(&(zova_database_notify_request){
+                          .db = pool_writer, .channel = "pool", .payload = (const uint8_t *)"created", .payload_len = 7}),
+                      ZOVA_OK, "pool writer notify");
         expect_status(zova_database_commit(&(zova_database_simple_request){.db = pool_writer}), ZOVA_OK, "pool writer commit");
+        expect_status(zova_database_has_changed(&(zova_database_has_changed_request){.db = pool_reader, .out_changed = &changed}),
+                      ZOVA_OK, "pool reader has_changed after commit");
+        if (changed != 1) {
+            fprintf(stderr, "pool reader has_changed: expected 1 after the writer commit\n");
+            return 1;
+        }
+        zova_notification pool_note = {0};
+        uint8_t pool_has_note = 0;
+        expect_status(zova_subscription_try_receive(&(zova_subscription_try_receive_request){
+                          .subscription = pool_subscription, .out_notification = &pool_note, .out_has_notification = &pool_has_note}),
+                      ZOVA_OK, "pool subscription receive");
+        if (pool_has_note != 1 || pool_note.payload_len != 7 || memcmp(pool_note.payload, "created", 7) != 0) {
+            fprintf(stderr, "pool subscription: expected the writer's notification\n");
+            return 1;
+        }
+        zova_notification_free(&pool_note);
+        expect_status(zova_subscription_close(pool_subscription), ZOVA_OK, "close pool subscription");
         expect_status(zova_database_exec(&(zova_database_exec_request){.db = pool_reader, .sql = "insert into pool_rows values (1)"}),
                       ZOVA_READ_ONLY, "pool reader is read-only");
         expect_status(zova_database_close(pool_reader), ZOVA_MISUSE, "pool handles are closed by the pool");

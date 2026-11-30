@@ -1128,6 +1128,20 @@ impl Database {
         Ok(total_changes)
     }
 
+    /// Whether any member of this set (main and bound stores) changed since
+    /// the previous call on this handle: a commit through this handle,
+    /// another handle, or another process. The first call reports `true`.
+    /// Inside a transaction, commits by others show up after it ends.
+    pub fn has_changed(&mut self) -> Result<bool> {
+        let mut changed = 0;
+        let request = zova_sys::zova_database_has_changed_request {
+            db: self.raw_ptr(),
+            out_changed: &mut changed,
+        };
+        self.status(unsafe { zova_sys::zova_database_has_changed(&request) })?;
+        Ok(changed != 0)
+    }
+
     fn open_or_create(path: impl AsRef<Path>, create: bool) -> Result<Self> {
         let path = path_to_cstring(path.as_ref())?;
         let mut db = ptr::null_mut();
