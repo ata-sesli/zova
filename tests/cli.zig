@@ -1756,6 +1756,94 @@ test "cli doctor and check report healthy bound object stores" {
     try std.testing.expect((try jsonObjectInt(check_root, "checked", "objects")) > 0);
 }
 
+test "cli salvage and vector inspection read a bound vector store" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "bound-vectors.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "bound-vectors-store.zova");
+    var destination_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const destination_path = try testingDbPath(&destination_buffer, tmp.sub_path[0..], "bound-vectors-salvaged.zova");
+    {
+        try zova.createVectorStore(store_path);
+        var db = try zova.Database.create(main_path);
+        defer db.deinit();
+        try db.bindVectorStore(store_path);
+        _ = try db.setJournalMode(.wal);
+        try db.exec("create table t(x)");
+        try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+        for (0..20) |index| {
+            var id_buffer: [16]u8 = undefined;
+            const id = try std.fmt.bufPrint(&id_buffer, "vec-{d}", .{index});
+            const value: f32 = @floatFromInt(index);
+            try db.begin();
+            try db.exec("insert into t values (1)");
+            try db.putVector("v", id, .{ .f32 = &.{ value, 1 } });
+            try db.commit();
+        }
+    }
+
+    var dry_run = try runCli(&.{ "zova", "salvage", "--dry-run", "--json", main_path });
+    defer dry_run.deinit();
+    try expectCliCode(&dry_run, 0);
+    var dry_json = try parseJson(dry_run.stdout);
+    defer dry_json.deinit();
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(dry_json.value.object, "recoverable", "vector_collections"));
+    try std.testing.expectEqual(@as(i64, 20), try jsonObjectInt(dry_json.value.object, "recoverable", "vectors"));
+
+    var salvage = try runCli(&.{ "zova", "salvage", "--json", main_path, destination_path });
+    defer salvage.deinit();
+    try expectCliCode(&salvage, 0);
+    var json = try parseJson(salvage.stdout);
+    defer json.deinit();
+    const root = json.value.object;
+    try expectJsonString(root, "status", "ok");
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "copied", "vector_collections"));
+    try std.testing.expectEqual(@as(i64, 20), try jsonObjectInt(root, "copied", "vectors"));
+    try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(root, "skipped", "vectors"));
+
+    var destination = try zova.Database.open(destination_path);
+    defer destination.deinit();
+    var vector = try destination.getVector(std.testing.allocator, "v", "vec-7");
+    defer vector.deinit(std.testing.allocator);
+
+    var vectors = try runCli(&.{ "zova", "vectors", "--json", main_path });
+    defer vectors.deinit();
+    try expectCliCode(&vectors, 0);
+    try expectContains(vectors.stdout, "\"v\"");
+    try expectContains(vectors.stdout, "\"vector_count\": 20");
+
+    var collection = try runCli(&.{ "zova", "vector-collection", "--json", main_path, "v" });
+    defer collection.deinit();
+    try expectCliCode(&collection, 0);
+    try expectContains(collection.stdout, "\"vec-0\"");
+}
+
+test "cli salvage dry run counts objects held in a bound object store" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "bound-objects.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "bound-objects-store.zova");
+    {
+        try zova.createObjectStore(store_path);
+        var db = try zova.Database.create(main_path);
+        defer db.deinit();
+        try db.bindObjectStore(store_path);
+        _ = try db.putObject("first object");
+        _ = try db.putObject("second object");
+    }
+
+    var dry_run = try runCli(&.{ "zova", "salvage", "--dry-run", "--json", main_path });
+    defer dry_run.deinit();
+    try expectCliCode(&dry_run, 0);
+    var json = try parseJson(dry_run.stdout);
+    defer json.deinit();
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(json.value.object, "recoverable", "objects"));
+}
+
 /// A main file bound to a vector store, with CWAL enabled and one
 /// cross-file commit, closed. `error.SkipZigTest` in builds without CWAL.
 fn createCwalSet(main_path: [:0]const u8, store_path: [:0]const u8) !void {
