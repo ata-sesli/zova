@@ -211,6 +211,35 @@ order.
 Async transaction callbacks and prepared statement handles are intentionally
 not exposed.
 
+## Parallel reads with AsyncPool
+
+`AsyncPool` opens one writer and a fixed number of read-only readers on one
+database file and runs their work on Node's worker pool.
+
+```ts
+import { AsyncPool } from "zova-js";
+
+const pool = AsyncPool.open("app.zova", { readerCount: 4 });
+await pool.exec("insert into notes(body) values ('draft')");
+const rows = await pool.query("select body from notes where rowid = ?", [1n]);
+await pool.close();
+```
+
+What runs in parallel: `query` and `getObject` run on reader handles, up to
+`readerCount` at a time and alongside the writer. In WAL mode they see the
+last committed state and do not wait for a write. `exec` and `putObject` run
+on the writer one at a time, in call order. Worker-pool size
+(`UV_THREADPOOL_SIZE`, 4 by default) also bounds how much runs at once.
+
+- Each call checks a handle out for that call only. A transaction must fit in
+  one `exec` call; one left open is rolled back when the call returns.
+- `query` returns every row as an array of column values. Integers are
+  `bigint`, floats are `number`, blobs are `Uint8Array`.
+- `close()` rejects new calls, waits for queued writes, and closes the native
+  pool once running reads finish.
+- In-memory databases are refused. `readerCount` 0 or unset selects 4 and at
+  most 64 are allowed; `busyTimeoutMs` 0 or unset selects 5000.
+
 ## Ownership
 
 Every native child has explicit cleanup. Call `Statement.close()`,

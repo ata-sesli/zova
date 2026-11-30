@@ -9,6 +9,7 @@ mod fresh_build;
 mod graph;
 mod graph_keyed;
 mod object;
+mod pool;
 mod progress;
 mod sql_function;
 mod statement;

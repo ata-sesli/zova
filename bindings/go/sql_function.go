@@ -15,6 +15,19 @@ static zova_sql_scalar_callback zova_go_sql_callback(void) {
 static zova_sql_destroy_callback zova_go_sql_destroy(void) {
 	return (zova_sql_destroy_callback)zovaGoSQLDestroy;
 }
+
+// This thread's last result bytes, kept until Zova copies them after the
+// callback returns. The slot is per OS thread, not per function, because
+// pool handles run one function on several threads at once; a callback
+// runs on the C thread that stepped the statement.
+static _Thread_local void *zova_go_sql_result;
+
+// Take ownership of bytes as this thread's result and free the previous one,
+// which Zova copied when its callback returned.
+static void zova_go_sql_keep_result(void *bytes) {
+	free(zova_go_sql_result);
+	zova_go_sql_result = bytes;
+}
 */
 import "C"
 
@@ -52,6 +65,34 @@ type SQLFunctionFlags struct {
 // can be registered once per connection. The function is released when the
 // DB closes.
 func (db *DB) RegisterFunction(name string, arity int, flags SQLFunctionFlags, fn SQLFunction) error {
+	return registerSQLFunction(name, arity, flags, fn, func(request sqlFunctionRequest) error {
+		return db.withLock(func() error {
+			cRequest := C.zova_sql_function_register_request{
+				db:        db.ptr,
+				name:      request.name,
+				arity:     request.arity,
+				flags:     request.flags,
+				user_data: request.userData,
+				callback:  C.zova_go_sql_callback(),
+				destroy:   C.zova_go_sql_destroy(),
+			}
+			return statusFromDB(db, C.zova_database_register_function(&cRequest))
+		})
+	})
+}
+
+// sqlFunctionRequest is the C form of one registration, shared by DB and
+// Pool registration.
+type sqlFunctionRequest struct {
+	name     *C.char
+	arity    C.int
+	flags    C.uint32_t
+	userData unsafe.Pointer
+}
+
+// registerSQLFunction validates the arguments, hands Zova the function state
+// through register, and reclaims the state when Zova did not take it.
+func registerSQLFunction(name string, arity int, flags SQLFunctionFlags, fn SQLFunction, register func(sqlFunctionRequest) error) error {
 	if fn == nil {
 		return newError(StatusInvalidArgument, "SQL function is nil")
 	}
@@ -78,18 +119,7 @@ func (db *DB) RegisterFunction(name string, arity int, flags SQLFunctionFlags, f
 	if flags.Innocuous {
 		cFlags |= C.ZOVA_SQL_FUNCTION_INNOCUOUS
 	}
-	err = db.withLock(func() error {
-		request := C.zova_sql_function_register_request{
-			db:        db.ptr,
-			name:      cName,
-			arity:     C.int(arity),
-			flags:     cFlags,
-			user_data: state.userData,
-			callback:  C.zova_go_sql_callback(),
-			destroy:   C.zova_go_sql_destroy(),
-		}
-		return statusFromDB(db, C.zova_database_register_function(&request))
-	})
+	err = register(sqlFunctionRequest{name: cName, arity: C.int(arity), flags: cFlags, userData: state.userData})
 	if err != nil && !state.released {
 		// Validation failures return before Zova takes ownership.
 		state.release()
@@ -103,28 +133,22 @@ type sqlFunctionState struct {
 	fn       SQLFunction
 	handle   cgo.Handle
 	userData unsafe.Pointer
-	// result holds the bytes of the last result until Zova copies them after
-	// the callback returns.
-	result   unsafe.Pointer
 	released bool
 }
 
 func (s *sqlFunctionState) call(call *C.zova_sql_function_call, out *C.zova_sql_result) {
 	value, err := s.invoke(sqlArgs(call))
-	if s.result != nil {
-		C.free(s.result)
-		s.result = nil
-	}
 	*out = C.zova_sql_result{}
 	if err == nil {
 		err = s.setResult(value, out)
 	}
 	if err != nil {
 		message := err.Error()
-		s.result = C.CBytes([]byte(message))
+		bytes := C.CBytes([]byte(message))
+		C.zova_go_sql_keep_result(bytes)
 		*out = C.zova_sql_result{
 			result_type:       C.ZOVA_SQL_RESULT_ERROR,
-			error_message:     (*C.char)(s.result),
+			error_message:     (*C.char)(bytes),
 			error_message_len: C.size_t(len(message)),
 		}
 	}
@@ -169,8 +193,9 @@ func (s *sqlFunctionState) setBytes(value []byte, out *C.zova_sql_result) {
 	if len(value) == 0 {
 		return
 	}
-	s.result = C.CBytes(value)
-	out.data = s.result
+	bytes := C.CBytes(value)
+	C.zova_go_sql_keep_result(bytes)
+	out.data = bytes
 	out.data_len = C.size_t(len(value))
 }
 
@@ -179,10 +204,6 @@ func (s *sqlFunctionState) release() {
 		return
 	}
 	s.released = true
-	if s.result != nil {
-		C.free(s.result)
-		s.result = nil
-	}
 	C.free(s.userData)
 	s.userData = nil
 	s.handle.Delete()
@@ -209,4 +230,25 @@ func sqlArgs(call *C.zova_sql_function_call) []any {
 		}
 	}
 	return args
+}
+
+// RegisterFunction registers a scalar SQL function on every handle of the
+// pool, under the same rules as DB.RegisterFunction. Handles may call fn at
+// the same time from different goroutines, so it must be safe for
+// concurrent use. It fails with StatusMisuse while any handle is checked out.
+func (p *Pool) RegisterFunction(name string, arity int, flags SQLFunctionFlags, fn SQLFunction) error {
+	return registerSQLFunction(name, arity, flags, fn, func(request sqlFunctionRequest) error {
+		return p.withLive(func() error {
+			cRequest := C.zova_pool_register_function_request{
+				pool:      p.ptr,
+				name:      request.name,
+				arity:     request.arity,
+				flags:     request.flags,
+				user_data: request.userData,
+				callback:  C.zova_go_sql_callback(),
+				destroy:   C.zova_go_sql_destroy(),
+			}
+			return poolStatus(C.zova_pool_register_function(&cRequest))
+		})
+	})
 }

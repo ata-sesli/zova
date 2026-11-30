@@ -17,12 +17,13 @@ It contains:
 2. [Install From crates.io](#install-from-cratesio)
 3. [Local Build](#local-build)
 4. [Handle Policy](#handle-policy)
-5. [Example](#example)
-6. [Savepoints](#savepoints)
-7. [App Events](#app-events)
-8. [Graphs](#graphs)
-9. [Operational Safety](#operational-safety)
-10. [Extensions](#extensions)
+5. [Pools](#pools)
+6. [Example](#example)
+7. [Savepoints](#savepoints)
+8. [App Events](#app-events)
+9. [Graphs](#graphs)
+10. [Operational Safety](#operational-safety)
+11. [Extensions](#extensions)
 
 ## How It Fits
 
@@ -151,6 +152,42 @@ cross-handle contention. No nonzero timeout is installed by default. A write
 from a WAL transaction whose view predates another handle's commit fails with
 `Status::BusySnapshot` without waiting: roll back and run the transaction
 again. `docs/concurrency.md` lists, per lock error, whether to wait or retry.
+
+## Pools
+
+`Pool` opens one writer and a fixed number of read-only readers on one
+database file. It is `Clone + Send + Sync`; share it between threads.
+
+```rust,no_run
+use zova::{Pool, PoolOptions};
+
+let pool = Pool::open("app.zova", PoolOptions { reader_count: 4, ..Default::default() })?;
+let mut writer = pool.writer(None)?;          // waits until the writer is free
+writer.exec("insert into notes(body) values ('draft')")?;
+drop(writer);                                 // hands the handle back
+let reader = pool.reader(Some(std::time::Duration::from_millis(50)))?;
+# Ok::<(), zova::Error>(())
+```
+
+What runs in parallel: each reader and the writer are separate SQLite
+connections, so up to `reader_count` reads run at the same time as one write.
+In WAL mode a reader sees the last committed state and does not wait for the
+writer. Writes still run one at a time, on the single writer. A reader
+rejects writes with `Status::ReadOnly`.
+
+- `reader(timeout)` and `writer(timeout)` return guards that deref to
+  `Database`. `None` waits until a handle is free; a timeout that expires
+  returns `Status::Busy`.
+- Dropping a guard, or the `Database` from `into_database()`, returns the
+  handle and rolls back any transaction still open on it. A handle with a
+  live statement or object reader stays checked out until that child closes.
+- Guards are not `Send`: use a handle on the thread that checked it out.
+- `register_function` and `set_object_compression` apply to every handle and
+  return `Status::Misuse` while any handle is checked out. Pool functions must
+  be `Send + Sync`, since several handles call them at once.
+- The native pool closes when the last `Pool` clone and the last checked-out
+  handle are dropped. In-memory databases are refused. `reader_count` 0
+  selects 4 and at most 64 are allowed; `busy_timeout_ms` 0 selects 5000.
 
 ## Example
 

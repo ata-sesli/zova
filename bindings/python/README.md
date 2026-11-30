@@ -14,16 +14,17 @@ rules.
 2. [Install](#install)
 3. [Local Development](#local-development)
 4. [What It Covers](#what-it-covers)
-5. [Savepoints](#savepoints)
-6. [Operational Safety](#operational-safety)
-7. [Extensions](#extensions)
-8. [App Events](#app-events)
-9. [Objects](#objects)
-10. [Vectors](#vectors)
-11. [Graphs](#graphs)
-12. [Bound Stores](#bound-stores)
-13. [Low-Level Surfaces](#low-level-surfaces)
-14. [SQL-Native Vector Search](#sql-native-vector-search)
+5. [Pools](#pools)
+6. [Savepoints](#savepoints)
+7. [Operational Safety](#operational-safety)
+8. [Extensions](#extensions)
+9. [App Events](#app-events)
+10. [Objects](#objects)
+11. [Vectors](#vectors)
+12. [Graphs](#graphs)
+13. [Bound Stores](#bound-stores)
+14. [Low-Level Surfaces](#low-level-surfaces)
+15. [SQL-Native Vector Search](#sql-native-vector-search)
 
 ## How It Fits
 
@@ -123,6 +124,42 @@ Use `Database.last_insert_rowid()`, `Database.changes()`,
 `Database.total_changes()`, and `Statement.column_name(index)` for normal
 application SQL record helpers. They do not expose or stabilize Zova's private
 `_zova_*` tables.
+
+## Pools
+
+`zova.Pool` opens one writer and a fixed number of read-only readers on one
+database file. The pool object is safe to share between threads.
+
+```python
+import zova
+
+with zova.Pool.open("app.zova", reader_count=4) as pool:
+    with pool.writer() as writer:          # waits until the writer is free
+        writer.exec("insert into notes(body) values ('draft')")
+    with pool.reader(timeout=0.05) as reader:
+        statement = reader.prepare("select count(*) from notes")
+```
+
+What runs in parallel: each reader and the writer are separate SQLite
+connections, so up to `reader_count` reads run at the same time as one write.
+In WAL mode a reader sees the last committed state and does not wait for the
+writer. Writes still run one at a time, on the single writer. On pool
+handles, `Database.exec` and `Statement.step` release the GIL, so other
+Python threads run while SQLite works; other calls keep the GIL. A reader
+raises `ZovaError` with `status_name == "ZOVA_READ_ONLY"` for writes.
+
+- `reader(timeout=None)` and `writer(timeout=None)` return a `Database`;
+  `None` waits until a handle is free and the wait releases the GIL. A
+  timeout in seconds that expires raises `ZovaError` with status `ZOVA_BUSY`.
+- A checked-out `Database` belongs to the thread that checked it out.
+  `close()`, or leaving its `with` block, hands it back and rolls back any
+  transaction still open on it.
+- `register_function` and `set_object_compression` apply to every handle and
+  raise `ZOVA_MISUSE` while any handle is checked out.
+- `Pool.close()` drops the pool; handles still checked out stay usable and
+  the native pool closes when they are returned. In-memory databases are
+  refused. `reader_count` 0 selects 4 and at most 64 are allowed;
+  `busy_timeout_ms` 0 selects 5000.
 
 ## Savepoints
 

@@ -23,6 +23,7 @@ mod journal;
 mod kv;
 mod notification;
 mod object;
+mod pool;
 mod progress;
 mod shared;
 mod sql_function;
@@ -66,6 +67,7 @@ pub use object::{
     OwnedObjectReader, OwnedObjectWriter,
 };
 pub use object::{ObjectSeekableReader, OwnedObjectSeekableReader};
+pub use pool::{Pool, PoolOptions, PoolReader, PoolWriter};
 pub use progress::{Progress, ProgressMember, ProgressPhase};
 pub use shared::SharedObjectSeekableReader;
 pub use shared::{

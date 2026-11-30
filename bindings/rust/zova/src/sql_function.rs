@@ -108,12 +108,7 @@ where
     F: Fn(&[SqlValue<'_>]) -> SqlFunctionResult + 'static,
 {
     let name = cstring(name, "SQL function name")?;
-    let destroyed = Arc::new(AtomicBool::new(false));
-    let state = Box::into_raw(Box::new(FunctionState {
-        function,
-        result: RefCell::new(SqlFunctionResult::Null),
-        destroyed: Arc::clone(&destroyed),
-    }));
+    let (state, destroyed) = new_state(function);
     let request = zova_sys::zova_sql_function_register_request {
         db,
         name: name.as_ptr(),
@@ -124,18 +119,65 @@ where
         destroy: Some(destroy_function::<F>),
     };
     let code = unsafe { zova_sys::zova_database_register_function(&request) };
+    reclaim_unowned(code, state, &destroyed);
+    status(code)
+}
+
+/// Register `function` on every handle of `pool`. Handles run it at the same
+/// time on different threads, and the last one to drop it may be any of
+/// them, hence `Send + Sync`.
+pub(crate) fn register_pool_function_raw<F>(
+    pool: *mut zova_sys::zova_pool,
+    name: &str,
+    arity: i32,
+    flags: SqlFunctionFlags,
+    function: F,
+) -> Result<i32>
+where
+    F: Fn(&[SqlValue<'_>]) -> SqlFunctionResult + Send + Sync + 'static,
+{
+    let name = cstring(name, "SQL function name")?;
+    let (state, destroyed) = new_state(function);
+    let request = zova_sys::zova_pool_register_function_request {
+        pool,
+        name: name.as_ptr(),
+        arity: arity as c_int,
+        flags: flags.to_c(),
+        user_data: state.cast::<c_void>(),
+        callback: Some(call_function::<F>),
+        destroy: Some(destroy_function::<F>),
+    };
+    let code = unsafe { zova_sys::zova_pool_register_function(&request) };
+    reclaim_unowned(code, state, &destroyed);
+    Ok(code)
+}
+
+fn new_state<F>(function: F) -> (*mut FunctionState<F>, Arc<AtomicBool>) {
+    let destroyed = Arc::new(AtomicBool::new(false));
+    let state = Box::into_raw(Box::new(FunctionState {
+        function,
+        destroyed: Arc::clone(&destroyed),
+    }));
+    (state, destroyed)
+}
+
+/// Validation failures return before native code takes ownership of `state`.
+fn reclaim_unowned<F>(code: i32, state: *mut FunctionState<F>, destroyed: &AtomicBool) {
     if code != zova_sys::ZOVA_OK && !destroyed.load(Ordering::Acquire) {
-        // Validation failures return before native code takes ownership.
         drop(unsafe { Box::from_raw(state) });
     }
-    status(code)
 }
 
 struct FunctionState<F> {
     function: F,
-    /// Holds the last result until Zova copies its bytes after the callback.
-    result: RefCell<SqlFunctionResult>,
     destroyed: Arc<AtomicBool>,
+}
+
+thread_local! {
+    /// Holds this thread's last result until Zova copies its bytes after the
+    /// callback returns. It is per thread, not per function, because pool
+    /// handles run one function on several threads at once.
+    static RESULT: RefCell<SqlFunctionResult> = const { RefCell::new(SqlFunctionResult::Null) };
 }
 
 unsafe extern "C" fn call_function<F>(
@@ -160,11 +202,13 @@ unsafe extern "C" fn call_function<F>(
             .unwrap_or_else(|_| SqlFunctionResult::Error("Rust SQL function panicked".to_owned())),
         Err(message) => SqlFunctionResult::Error(message),
     };
-    // A nested call through another connection finished before this point,
-    // so no other borrow of the result slot is live.
-    let mut slot = state.result.borrow_mut();
-    *slot = result;
-    *out_result = sql_result(&slot);
+    // A nested call through another connection finished, and Zova copied its
+    // result, before this point, so no other borrow of the slot is live.
+    RESULT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        *slot = result;
+        *out_result = sql_result(&slot);
+    });
 }
 
 unsafe extern "C" fn destroy_function<F>(user_data: *mut c_void) {

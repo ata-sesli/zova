@@ -58,6 +58,10 @@ database handle, and hand it back. The pool starts no threads.
 | --- | --- | --- | --- |
 | Zig | `Pool.open(allocator, path, options)` | `acquireReader(timeout)`, `acquireWriter(timeout)` | `release(db)` |
 | C ABI | `zova_pool_open` | `zova_pool_acquire_reader`, `zova_pool_acquire_writer` | `zova_pool_release` |
+| Rust | `Pool::open(path, options)` | `reader(timeout)`, `writer(timeout)` | drop the guard |
+| Go | `OpenPool(path, options)` | `Reader(ctx)`, `Writer(ctx)` | `DB.Close()` |
+| Python | `Pool.open(path, ...)` | `reader(timeout=None)`, `writer(timeout=None)` | `Database.close()` or leave the `with` block |
+| JavaScript | `AsyncPool.open(path, options)` | each `query`/`getObject` uses a reader and each `exec`/`putObject` the writer, for that call only | automatic |
 
 - **Options shared by every handle.** The reader count (0 selects 4, at most
   64, fixed for the life of the pool), the busy timeout (0 selects 5000 ms),
@@ -87,6 +91,11 @@ database handle, and hand it back. The pool starts no threads.
   after every handle is back.
 - **In-memory databases** are refused: an in-memory database belongs to one
   connection, so its handles would not share data.
+- **Bindings.** Each binding's README has a Pools section. Rust's `Pool` is
+  `Send + Sync`, Go's `Reader`/`Writer` honor `context.Context`, Python
+  releases the GIL while waiting and in `exec` and `Statement.step` on pool
+  handles, and JavaScript's `AsyncPool` keeps writes in call order and runs
+  reads in parallel. The browser package has no pool.
 
 ## What readers see
 
