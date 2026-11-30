@@ -92,8 +92,12 @@ mkdir -p "$TMP" "$OUT_DIR"
 CLI_PREFIX="$TMP/cli-install"
 CABI_PREFIX="$TMP/c-abi-install"
 
+# Without -Dcpu, Zig builds for the CPU of the machine running the build, so an
+# artifact could use instructions (such as AVX-512) that users' CPUs lack.
+RELEASE_CPU="baseline"
+
 echo "building CLI artifact for $ARTIFACT_ID"
-zig build -Doptimize=ReleaseSafe -p "$CLI_PREFIX"
+zig build -Doptimize=ReleaseSafe -Dcpu="$RELEASE_CPU" -p "$CLI_PREFIX"
 
 CLI_BIN="$CLI_PREFIX/bin/zova"
 CLI_ARCHIVE="$OUT_DIR/zova-v$VERSION-$ARTIFACT_ID-cli.tar.gz"
@@ -114,7 +118,7 @@ write_manifest "$CLI_DIR" "zova-cli" "$VERSION" "$ARTIFACT_ID"
 tar -czf "$CLI_ARCHIVE" -C "$TMP" "$(basename "$CLI_DIR")"
 
 echo "building C ABI artifact for $ARTIFACT_ID"
-zig build c-abi -Doptimize=ReleaseSafe -p "$CABI_PREFIX"
+zig build c-abi -Doptimize=ReleaseSafe -Dcpu="$RELEASE_CPU" -p "$CABI_PREFIX"
 if [ "$(uname -s)" = "Darwin" ]; then
     sh "$ROOT/scripts/repack-darwin-c-abi.sh" "$CABI_PREFIX/lib/libzova_c.a"
 fi
