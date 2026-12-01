@@ -968,6 +968,44 @@ test "object writer cancel preserves pre-existing loose chunks" {
     try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select count(*) from _zova_chunks"));
 }
 
+fn testingCountCommit(context: ?*anyopaque) callconv(.c) c_int {
+    const commits: *usize = @ptrCast(@alignCast(context.?));
+    commits.* += 1;
+    return 0;
+}
+
+test "object writer cancel removes its chunks in one transaction" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "writer-cancel-one-transaction.zova");
+
+    var db = try Database.create(db_path);
+    defer db.deinit();
+
+    // Cross the commit threshold so the writer has stored many chunks.
+    const bytes = try std.testing.allocator.alloc(u8, object_impl.writer_commit_threshold_bytes + fastcdc.max_size * 8);
+    defer std.testing.allocator.free(bytes);
+    for (bytes, 0..) |*byte, index| byte.* = @truncate((index *% 2246822519) >> 9);
+
+    var writer = try db.objectWriter(std.testing.allocator);
+    defer writer.deinit();
+    try writer.write(bytes);
+    const stored = try testingCount(&db, "select count(*) from _zova_chunks");
+    try std.testing.expect(stored > 1);
+
+    // One commit per chunk made cancelling a large write take minutes on
+    // slow storage (#281).
+    var commits: usize = 0;
+    _ = sqlite.c.sqlite3_commit_hook(db.sqlite_db.handle, testingCountCommit, &commits);
+    defer _ = sqlite.c.sqlite3_commit_hook(db.sqlite_db.handle, null, null);
+    try writer.cancel();
+
+    try std.testing.expectEqual(@as(usize, 1), commits);
+    try std.testing.expectEqual(@as(i64, 0), try testingCount(&db, "select count(*) from _zova_chunks"));
+}
+
 test "object writer rejects active transactions and can retry after finish failure" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

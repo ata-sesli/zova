@@ -1150,11 +1150,19 @@ pub const ObjectWriter = struct {
         }
     }
 
+    /// Delete the writer's unreferenced chunks in one object mutation, as
+    /// `deleteObject` does. A transaction per chunk made cleaning up a large
+    /// write take minutes where each commit is slow, such as browser OPFS.
     fn deleteUnreferencedSeenChunks(self: *ObjectWriter) Error!void {
-        var db = self.database();
-        for (self.seen_chunks.items) |hash| {
-            _ = try db.deleteObjectChunk(hash);
-        }
+        if (self.seen_chunks.items.len == 0) return;
+        const scope = try beginObjectMutation(self.sqlite_db);
+        var committed = false;
+        errdefer if (!committed) rollbackObjectMutation(self.sqlite_db, scope);
+
+        try deleteUnreferencedCandidateChunks(self.sqlite_db, self.storage_schema, self.seen_chunks.items);
+
+        try finishObjectMutation(self.sqlite_db, scope);
+        committed = true;
     }
 
     fn ensureExistingObjectIsValid(self: *ObjectWriter, id: ObjectId) Error!void {
