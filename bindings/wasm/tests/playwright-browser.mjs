@@ -217,7 +217,13 @@ try {
   await testMigration(context, base, migrationFormats);
   await testMaintenance(context, base);
   const transfer = await testTransfer(context, base, Number(process.env.ZOVA_WASM_TRANSFER_MIB ?? 128));
-  const objectStreaming = await testObjectStreaming(context, base, Number(process.env.ZOVA_WASM_STREAM_MIB ?? 512));
+  // A new context starts with empty storage. Chromium gives a site in an
+  // incognito context a quota of 5-6.7% of physical memory, drawn at random,
+  // and the databases earlier tests leave in `context` plus this stream could
+  // exceed it (#281).
+  const streamContext = await browser.newContext();
+  const objectStreaming = await testObjectStreaming(streamContext, base, Number(process.env.ZOVA_WASM_STREAM_MIB ?? 512))
+    .finally(() => streamContext.close());
   const examplePage = await context.newPage();
   await examplePage.goto(`${base}/failure`);
   const printed = [];
