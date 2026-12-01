@@ -1,6 +1,7 @@
 const std = @import("std");
 const c_api_internal = @import("c_api_internal.zig");
 const databaseHandleRaw = @import("c_api/handles.zig").databaseHandleRaw;
+const setLastErrorCopy = @import("c_api/errors.zig").setLastErrorCopy;
 const emptyExtensionInfo = @import("c_api/results.zig").emptyExtensionInfo;
 const emptyExtensionList = @import("c_api/results.zig").emptyExtensionList;
 const emptyNotification = @import("c_api/results.zig").emptyNotification;
@@ -123,6 +124,8 @@ const zova_graph_walk_profile = @import("c_api/types.zig").zova_graph_walk_profi
 const zova_graph_walk_results = @import("c_api/types.zig").zova_graph_walk_results;
 const zova_graph_walk_results_free = @import("c_api/results.zig").zova_graph_walk_results_free;
 const zova_graphs_list = @import("c_api/graphs.zig").zova_graphs_list;
+const zova_kv_bytes = @import("c_api/types.zig").zova_kv_bytes;
+const zova_kv_put = @import("c_api/kv.zig").zova_kv_put;
 const zova_message = @import("c_api/types.zig").zova_message;
 const zova_message_free = @import("c_api/results.zig").zova_message_free;
 const ZOVA_MIGRATE_NO_VERIFY = @import("c_api/types.zig").ZOVA_MIGRATE_NO_VERIFY;
@@ -2803,6 +2806,97 @@ test "c abi in-memory kv failure discards state and pending notifications" {
 
     try std.testing.expectEqual(zova_status.OK, zova_subscription_close(subscription));
     try std.testing.expectEqual(zova_status.OK, zova_database_close(db));
+}
+
+fn testingKvPut(db: ?*zova_database, key: []const u8) zova_status {
+    return zova_kv_put(&.{
+        .db = db,
+        .ns = .{ .data = "errors".ptr, .len = "errors".len },
+        .key = .{ .data = key.ptr, .len = key.len },
+        .value = .{ .data = "value".ptr, .len = "value".len },
+    });
+}
+
+fn expectLastError(db: ?*zova_database, expected: []const u8) !void {
+    try std.testing.expectEqualStrings(expected, std.mem.span(zova_database_last_error_message(db)));
+}
+
+test "c abi reports a failed write's sqlite message after its cleanup rolls back" {
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_create_memory(&.{ .out_db = &db, .out_error_message = null }));
+    defer _ = zova_database_close(db);
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{
+        .db = db,
+        .sql = "create trigger kv_abort before insert on _zova_kv when new.key = cast('abort' as blob) begin select raise(abort, 'kv write refused'); end",
+    }));
+
+    // The write's own transaction: the cleanup ROLLBACK succeeds, which
+    // resets SQLite's message to "not an error" (#285).
+    try std.testing.expectEqual(zova_status.CONSTRAINT, testingKvPut(db, "abort"));
+    try expectLastError(db, "kv write refused");
+
+    // Inside a caller transaction the cleanup is ROLLBACK TO a savepoint.
+    try std.testing.expectEqual(zova_status.OK, zova_database_begin_immediate(&.{ .db = db }));
+    try std.testing.expectEqual(zova_status.CONSTRAINT, testingKvPut(db, "abort"));
+    try expectLastError(db, "kv write refused");
+    try std.testing.expectEqual(zova_status.OK, zova_database_rollback(&.{ .db = db }));
+}
+
+test "c abi reports a failed write's sqlite message after sqlite ended the transaction" {
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_create_memory(&.{ .out_db = &db, .out_error_message = null }));
+    defer _ = zova_database_close(db);
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{
+        .db = db,
+        .sql = "create trigger kv_rollback before insert on _zova_kv when new.key = cast('rollback' as blob) begin select raise(rollback, 'kv transaction ended'); end",
+    }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{
+        .db = db,
+        .sql = "create trigger chunk_rollback before insert on _zova_chunks begin select raise(rollback, 'chunk transaction ended'); end",
+    }));
+
+    // SQLite ends the transaction itself, so the cleanup ROLLBACK fails with
+    // "cannot rollback - no transaction is active" (#285).
+    try std.testing.expectEqual(zova_status.CONSTRAINT, testingKvPut(db, "rollback"));
+    try expectLastError(db, "kv transaction ended");
+
+    // Inside a caller transaction the failing cleanup is ROLLBACK TO.
+    try std.testing.expectEqual(zova_status.OK, zova_database_begin_immediate(&.{ .db = db }));
+    try std.testing.expectEqual(zova_status.CONSTRAINT, testingKvPut(db, "rollback"));
+    try expectLastError(db, "kv transaction ended");
+
+    // The object path of the browser failure in #281.
+    var id: zova_object_id = undefined;
+    try std.testing.expectEqual(zova_status.CONSTRAINT, zova_object_put(&.{ .db = db, .data = "object".ptr, .len = "object".len, .out_id = &id }));
+    try expectLastError(db, "chunk transaction ended");
+
+    // A later failure reports its own message, not the saved one.
+    try std.testing.expectEqual(zova_status.SQLITE_ERROR, zova_database_exec(&.{ .db = db, .sql = "select * from missing_table" }));
+    try expectLastError(db, "no such table: missing_table");
+}
+
+test "c abi keeps a truncated last error when copying it cannot allocate" {
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_create_memory(&.{ .out_db = &db, .out_error_message = null }));
+    defer _ = zova_database_close(db);
+    const handle = databaseHandleRaw(db).?;
+
+    setLastErrorCopy(handle, "write failed", null);
+    try expectLastError(db, "write failed");
+
+    // 257 bytes, with a two-byte 'é' across the 256-byte buffer's end: the
+    // truncated message keeps only whole UTF-8 sequences.
+    var long: [257]u8 = undefined;
+    long[0] = 'x';
+    for (0..128) |index| @memcpy(long[1 + index * 2 ..][0..2], "\u{e9}");
+    setLastErrorCopy(handle, &long, null);
+    const kept = std.mem.span(zova_database_last_error_message(db));
+    try std.testing.expectEqual(@as(usize, 255), kept.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
+
+    // A later allocated message replaces the fallback without freeing it.
+    try std.testing.expectEqual(zova_status.SQLITE_ERROR, zova_database_exec(&.{ .db = db, .sql = "select * from missing_table" }));
+    try expectLastError(db, "no such table: missing_table");
 }
 
 test "c abi fresh builder loads predeclared tables fts graph payloads and vectors atomically" {

@@ -10,6 +10,7 @@ const allocator = @import("values.zig").allocator;
 const bytesConst = @import("values.zig").bytesConst;
 const bytesMut = @import("values.zig").bytesMut;
 const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
+const lockDatabaseCall = @import("handles.zig").lockDatabaseCall;
 const emptyBuffer = @import("results.zig").emptyBuffer;
 const emptyManifest = @import("results.zig").emptyManifest;
 const failDb = @import("errors.zig").failDb;
@@ -339,7 +340,7 @@ pub fn zova_object_writer_create_with_options(
 pub fn zova_object_writer_write(request: ?*const zova_object_writer_write_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = writerHandle(req.writer) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const bytes = bytesConst(req.data, req.len) orelse return failDb(handle.db, error.InvalidArgument);
     handle.writer.write(bytes) catch |err| return failDb(handle.db, err);
@@ -349,7 +350,7 @@ pub fn zova_object_writer_write(request: ?*const zova_object_writer_write_reques
 pub fn zova_object_writer_finish(request: ?*const zova_object_writer_finish_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = writerHandle(req.writer) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const out = req.out_id orelse return failDb(handle.db, error.InvalidArgument);
     const id = handle.writer.finish() catch |err| return failDb(handle.db, err);
@@ -360,7 +361,7 @@ pub fn zova_object_writer_finish(request: ?*const zova_object_writer_finish_requ
 pub fn zova_object_writer_cancel(request: ?*const zova_object_writer_cancel_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = writerHandle(req.writer) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     handle.writer.cancel() catch |err| return failDb(handle.db, err);
     return okDb(handle.db);
@@ -369,7 +370,7 @@ pub fn zova_object_writer_cancel(request: ?*const zova_object_writer_cancel_requ
 pub fn zova_object_writer_destroy(writer: ?*zova_object_writer) callconv(.c) zova_status {
     const handle = writerHandle(writer) orelse return .INVALID_ARGUMENT;
     const db_handle = handle.db;
-    db_handle.mutex.lock();
+    lockDatabaseCall(db_handle);
     defer db_handle.mutex.unlock();
     handle.writer.deinit();
     std.debug.assert(db_handle.live_writers > 0);
@@ -404,7 +405,7 @@ pub fn zova_object_reader_read(
 ) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = readerHandle(req.reader) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const out = req.out_read orelse return failDb(handle.db, error.InvalidArgument);
     out.* = 0;
@@ -422,7 +423,7 @@ pub fn zova_object_reader_destroy(
     const raw = slot.* orelse return .OK;
     const handle = readerHandle(raw) orelse return .INVALID_ARGUMENT;
     const db_handle = handle.db;
-    db_handle.mutex.lock();
+    lockDatabaseCall(db_handle);
     defer db_handle.mutex.unlock();
     slot.* = null;
     handle.reader.deinit();
@@ -459,7 +460,7 @@ pub fn zova_object_seekable_reader_read(
 ) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = seekableReaderHandle(req.reader) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const out = req.out_read orelse return failDb(handle.db, error.InvalidArgument);
     out.* = 0;
@@ -473,7 +474,7 @@ pub fn zova_object_seekable_reader_seek(
 ) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = seekableReaderHandle(req.reader) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     handle.reader.seekTo(req.offset);
     return okDb(handle.db);
@@ -487,7 +488,7 @@ pub fn zova_object_seekable_reader_destroy(
     const raw = slot.* orelse return .OK;
     const handle = seekableReaderHandle(raw) orelse return .INVALID_ARGUMENT;
     const db_handle = handle.db;
-    db_handle.mutex.lock();
+    lockDatabaseCall(db_handle);
     defer db_handle.mutex.unlock();
     slot.* = null;
     handle.reader.deinit();

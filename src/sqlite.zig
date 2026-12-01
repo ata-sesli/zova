@@ -183,6 +183,56 @@ fn coordinatorOf(handle: *c.sqlite3) ?*const Coordinator {
     return @ptrCast(@alignCast(value));
 }
 
+/// The first failure SQLite reported on a connection since
+/// `Database.recordFailures`, with its message copied when it happened.
+/// Cleanup that runs after a failure, such as a ROLLBACK, replaces or clears
+/// `sqlite3_errmsg`, so the message cannot be read back afterwards. The C ABI
+/// uses this for its connection diagnostics.
+pub const Failure = struct {
+    err: ?Error = null,
+    len: usize = 0,
+    buffer: [512]u8 = undefined,
+
+    /// The recorded message, if the recorded failure is `err`. A call that
+    /// fails with another error failed for a reason this record does not
+    /// describe, such as a Zova check after a failure it tolerated.
+    pub fn message(self: *const Failure, err: anyerror) ?[]const u8 {
+        const recorded = self.err orelse return null;
+        if (@as(anyerror, recorded) != err) return null;
+        return self.buffer[0..self.len];
+    }
+};
+
+const failure_key = "zova_failure";
+
+fn failureOf(handle: *c.sqlite3) ?*Failure {
+    const value = c.sqlite3_get_clientdata(handle, failure_key) orelse return null;
+    return @ptrCast(@alignCast(value));
+}
+
+/// Record `err`, which SQLite just reported on `handle`, unless a failure is
+/// already recorded: the first failure is the cause, and later ones usually
+/// come from cleanup. Copies into the record's fixed buffer, so recording
+/// never allocates.
+fn recordFailure(handle: *c.sqlite3, err: Error) Error {
+    const failure = failureOf(handle) orelse return err;
+    if (failure.err != null) return err;
+    const text = std.mem.span(c.sqlite3_errmsg(handle));
+    if (text.len == 0 or std.mem.eql(u8, text, "not an error")) return err;
+    var len = @min(text.len, failure.buffer.len);
+    // Do not cut a UTF-8 sequence in half.
+    if (len < text.len) while (len > 0 and (text[len] & 0xc0) == 0x80) : (len -= 1) {};
+    @memcpy(failure.buffer[0..len], text[0..len]);
+    failure.len = len;
+    failure.err = err;
+    return err;
+}
+
+/// A SQLite call on `handle` returned `rc`.
+fn failed(handle: *c.sqlite3, rc: c_int) Error {
+    return recordFailure(handle, mapResultCode(rc));
+}
+
 /// A read-only statement that reads rows: SELECT, WITH or VALUES. Not a
 /// transaction statement or a PRAGMA.
 fn isQuery(statement: *c.sqlite3_stmt) bool {
@@ -209,10 +259,10 @@ fn endStatementRead(handle: *c.sqlite3, statement: *c.sqlite3_stmt) void {
 fn connectionError(handle: *c.sqlite3, rc: c_int) Error {
     const extended = c.sqlite3_extended_errcode(handle);
     if (extended == c.SQLITE_CONSTRAINT_COMMITHOOK) {
-        if (coordinatorOf(handle)) |co| return co.commit_refused(co.context);
+        if (coordinatorOf(handle)) |co| return recordFailure(handle, co.commit_refused(co.context));
     }
-    if (rc == c.SQLITE_BUSY and extended == c.SQLITE_BUSY_SNAPSHOT) return error.BusySnapshot;
-    return mapResultCode(rc);
+    if (rc == c.SQLITE_BUSY and extended == c.SQLITE_BUSY_SNAPSHOT) return recordFailure(handle, error.BusySnapshot);
+    return failed(handle, rc);
 }
 
 pub const Database = struct {
@@ -292,7 +342,7 @@ pub const Database = struct {
             var raw_stmt: ?*c.sqlite3_stmt = null;
             var tail: [*c]const u8 = null;
             const rc = c.sqlite3_prepare_v2(self.handle, rest, -1, &raw_stmt, &tail);
-            if (rc != c.SQLITE_OK) return mapResultCode(rc);
+            if (rc != c.SQLITE_OK) return failed(self.handle, rc);
             rest = tail;
             var stmt: Statement = .{ .db = self, .handle = raw_stmt orelse continue };
             defer stmt.deinit();
@@ -464,7 +514,7 @@ pub const Database = struct {
     pub fn prepare(self: *Database, sql: [:0]const u8) Error!Statement {
         var raw_stmt: ?*c.sqlite3_stmt = null;
         const rc = c.sqlite3_prepare_v2(self.handle, sql.ptr, -1, &raw_stmt, null);
-        if (rc != c.SQLITE_OK) return mapResultCode(rc);
+        if (rc != c.SQLITE_OK) return failed(self.handle, rc);
 
         return .{
             .db = self,
@@ -480,7 +530,7 @@ pub const Database = struct {
         var raw_stmt: ?*c.sqlite3_stmt = null;
         var tail: [*c]const u8 = null;
         const rc = c.sqlite3_prepare_v2(self.handle, sql.ptr, -1, &raw_stmt, &tail);
-        if (rc != c.SQLITE_OK) return mapResultCode(rc);
+        if (rc != c.SQLITE_OK) return failed(self.handle, rc);
         const handle = raw_stmt orelse return error.InvalidArgument;
         errdefer _ = c.sqlite3_finalize(handle);
         // Never prepare rejected trailing SQL: some PRAGMAs have effects even
@@ -545,6 +595,15 @@ pub const Database = struct {
     /// The slice is owned by SQLite and should be treated as borrowed.
     pub fn errorMessage(self: *Database) []const u8 {
         return std.mem.span(c.sqlite3_errmsg(self.handle));
+    }
+
+    /// Record this connection's failures in `failure`, starting empty. The
+    /// connection keeps the pointer, so `failure` must outlive it. Best
+    /// effort: if SQLite cannot store the pointer, failures are not recorded.
+    pub fn recordFailures(self: *Database, failure: *Failure) void {
+        failure.err = null;
+        if (failureOf(self.handle) == failure) return;
+        _ = c.sqlite3_set_clientdata(self.handle, failure_key, failure, null);
     }
 };
 
@@ -871,8 +930,9 @@ pub const Statement = struct {
     /// `clearBindings` when the next execution should start unbound.
     pub fn reset(self: *Statement) Error!void {
         const rc = c.sqlite3_reset(self.handle);
-        endStatementRead(c.sqlite3_db_handle(self.handle).?, self.handle);
-        if (rc != c.SQLITE_OK) return mapResultCode(rc);
+        const connection_handle = c.sqlite3_db_handle(self.handle).?;
+        endStatementRead(connection_handle, self.handle);
+        if (rc != c.SQLITE_OK) return failed(connection_handle, rc);
     }
 
     /// Clear all currently bound SQL parameters on the statement.

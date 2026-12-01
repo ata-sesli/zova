@@ -12,6 +12,7 @@ const FreshBuildCachePolicy = @import("handles.zig").FreshBuildCachePolicy;
 const FreshBuildHandle = @import("handles.zig").FreshBuildHandle;
 const allocator = @import("values.zig").allocator;
 const databaseHandleRaw = @import("handles.zig").databaseHandleRaw;
+const lockDatabaseCall = @import("handles.zig").lockDatabaseCall;
 const failDb = @import("errors.zig").failDb;
 const lockFreshBuildHandle = @import("handles.zig").lockFreshBuildHandle;
 const freshGraphEdgePayloadInputSlices = @import("values.zig").freshGraphEdgePayloadInputSlices;
@@ -243,7 +244,7 @@ pub fn zova_fresh_build_begin(request: ?*const zova_fresh_build_begin_request) c
     const out = req.out_build orelse return .INVALID_ARGUMENT;
     out.* = null;
     const database = databaseHandleRaw(req.db) orelse return .INVALID_ARGUMENT;
-    database.mutex.lock();
+    lockDatabaseCall(database);
     defer database.mutex.unlock();
     if (database.fresh_build_active or database.live_statements != 0 or database.live_writers != 0) return failDb(database, error.InvalidArgument);
     const start = freshBuildTimestamp();
@@ -488,7 +489,7 @@ pub fn zova_fresh_build_destroy(build_ptr: ?*zova_fresh_build) callconv(.c) void
     const ptr = build_ptr orelse return;
     const build: *FreshBuildHandle = @ptrCast(@alignCast(ptr));
     const database = build.database;
-    database.mutex.lock();
+    lockDatabaseCall(database);
     defer database.mutex.unlock();
     freshBuildRollback(build);
     build.deinit();

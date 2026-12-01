@@ -7,6 +7,7 @@ const allocator = @import("values.zig").allocator;
 const bytesConst = @import("values.zig").bytesConst;
 const columnTypeToAbi = @import("values.zig").columnTypeToAbi;
 const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
+const lockDatabaseCall = @import("handles.zig").lockDatabaseCall;
 const failDb = @import("errors.zig").failDb;
 const okDb = @import("errors.zig").okDb;
 const statementHandle = @import("handles.zig").statementHandle;
@@ -54,7 +55,7 @@ pub fn zova_database_prepare(request: ?*const zova_database_prepare_request) cal
 pub fn zova_statement_finalize(statement: ?*zova_statement) callconv(.c) zova_status {
     const handle = statementHandle(statement) orelse return .INVALID_ARGUMENT;
     const db_handle = handle.db;
-    db_handle.mutex.lock();
+    lockDatabaseCall(db_handle);
     defer db_handle.mutex.unlock();
     handle.statement.deinit();
     std.debug.assert(db_handle.live_statements > 0);
@@ -66,7 +67,7 @@ pub fn zova_statement_finalize(statement: ?*zova_statement) callconv(.c) zova_st
 pub fn zova_statement_step(request: ?*const zova_statement_step_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const out = req.out_result orelse return failDb(handle.db, error.InvalidArgument);
     const result = handle.statement.step() catch |err| return failDb(handle.db, err);
@@ -79,7 +80,7 @@ pub fn zova_statement_step(request: ?*const zova_statement_step_request) callcon
 
 pub fn zova_statement_reset(statement: ?*zova_statement) callconv(.c) zova_status {
     const handle = statementHandle(statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     handle.statement.reset() catch |err| return failDb(handle.db, err);
     return okDb(handle.db);
@@ -87,7 +88,7 @@ pub fn zova_statement_reset(statement: ?*zova_statement) callconv(.c) zova_statu
 
 pub fn zova_statement_clear_bindings(statement: ?*zova_statement) callconv(.c) zova_status {
     const handle = statementHandle(statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     handle.statement.clearBindings() catch |err| return failDb(handle.db, err);
     return okDb(handle.db);
@@ -96,7 +97,7 @@ pub fn zova_statement_clear_bindings(statement: ?*zova_statement) callconv(.c) z
 pub fn zova_statement_bind_null(request: ?*const zova_statement_bind_null_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     handle.statement.bindNull(req.index) catch |err| return failDb(handle.db, err);
     return okDb(handle.db);
@@ -105,7 +106,7 @@ pub fn zova_statement_bind_null(request: ?*const zova_statement_bind_null_reques
 pub fn zova_statement_bind_int64(request: ?*const zova_statement_bind_int64_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     handle.statement.bindInt64(req.index, req.value) catch |err| return failDb(handle.db, err);
     return okDb(handle.db);
@@ -114,7 +115,7 @@ pub fn zova_statement_bind_int64(request: ?*const zova_statement_bind_int64_requ
 pub fn zova_statement_bind_double(request: ?*const zova_statement_bind_double_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     handle.statement.bindDouble(req.index, req.value) catch |err| return failDb(handle.db, err);
     return okDb(handle.db);
@@ -123,7 +124,7 @@ pub fn zova_statement_bind_double(request: ?*const zova_statement_bind_double_re
 pub fn zova_statement_bind_text(request: ?*const zova_statement_bind_text_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const bytes = bytesConst(req.data, req.len) orelse return failDb(handle.db, error.InvalidArgument);
     handle.statement.bindText(req.index, bytes) catch |err| return failDb(handle.db, err);
@@ -133,7 +134,7 @@ pub fn zova_statement_bind_text(request: ?*const zova_statement_bind_text_reques
 pub fn zova_statement_bind_blob(request: ?*const zova_statement_bind_blob_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const bytes = bytesConst(req.data, req.len) orelse return failDb(handle.db, error.InvalidArgument);
     handle.statement.bindBlob(req.index, bytes) catch |err| return failDb(handle.db, err);
@@ -143,7 +144,7 @@ pub fn zova_statement_bind_blob(request: ?*const zova_statement_bind_blob_reques
 pub fn zova_statement_parameter_count(request: ?*const zova_statement_parameter_count_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const out = req.out_count orelse return failDb(handle.db, error.InvalidArgument);
     out.* = handle.statement.parameterCount();
@@ -153,7 +154,7 @@ pub fn zova_statement_parameter_count(request: ?*const zova_statement_parameter_
 pub fn zova_statement_parameter_index(request: ?*const zova_statement_parameter_index_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const name = req.name orelse return failDb(handle.db, error.InvalidArgument);
     const out = req.out_index orelse return failDb(handle.db, error.InvalidArgument);
@@ -164,7 +165,7 @@ pub fn zova_statement_parameter_index(request: ?*const zova_statement_parameter_
 pub fn zova_statement_column_count(request: ?*const zova_statement_column_count_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const out = req.out_count orelse return failDb(handle.db, error.InvalidArgument);
     out.* = handle.statement.columnCount();
@@ -174,7 +175,7 @@ pub fn zova_statement_column_count(request: ?*const zova_statement_column_count_
 pub fn zova_statement_column_name(request: ?*const zova_statement_column_name_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const out = req.out_name orelse return failDb(handle.db, error.InvalidArgument);
     zova_text_free(out);
@@ -190,7 +191,7 @@ pub fn zova_statement_column_name(request: ?*const zova_statement_column_name_re
 pub fn zova_statement_column_type(request: ?*const zova_statement_column_type_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const out = req.out_type orelse return failDb(handle.db, error.InvalidArgument);
     out.* = columnTypeToAbi(handle.statement.columnType(req.index));
@@ -200,7 +201,7 @@ pub fn zova_statement_column_type(request: ?*const zova_statement_column_type_re
 pub fn zova_statement_column_int64(request: ?*const zova_statement_column_int64_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const out = req.out_value orelse return failDb(handle.db, error.InvalidArgument);
     out.* = handle.statement.columnInt64(req.index);
@@ -210,7 +211,7 @@ pub fn zova_statement_column_int64(request: ?*const zova_statement_column_int64_
 pub fn zova_statement_column_double(request: ?*const zova_statement_column_double_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const out = req.out_value orelse return failDb(handle.db, error.InvalidArgument);
     out.* = handle.statement.columnDouble(req.index);
@@ -220,7 +221,7 @@ pub fn zova_statement_column_double(request: ?*const zova_statement_column_doubl
 pub fn zova_statement_column_text(request: ?*const zova_statement_column_text_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const out = req.out_text orelse return failDb(handle.db, error.InvalidArgument);
     zova_text_free(out);
@@ -237,7 +238,7 @@ pub fn zova_statement_column_text(request: ?*const zova_statement_column_text_re
 pub fn zova_statement_column_blob(request: ?*const zova_statement_column_blob_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = statementHandle(req.statement) orelse return .INVALID_ARGUMENT;
-    handle.db.mutex.lock();
+    lockDatabaseCall(handle.db);
     defer handle.db.mutex.unlock();
     const out = req.out_buffer orelse return failDb(handle.db, error.InvalidArgument);
     zova_buffer_free(out);

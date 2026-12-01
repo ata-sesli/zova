@@ -6,6 +6,7 @@ const SubscriptionHandle = @import("handles.zig").SubscriptionHandle;
 const allocator = @import("values.zig").allocator;
 const bytesConst = @import("values.zig").bytesConst;
 const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
+const lockDatabaseCall = @import("handles.zig").lockDatabaseCall;
 const failDb = @import("errors.zig").failDb;
 const failMessage = @import("errors.zig").failMessage;
 const fillNotification = @import("results.zig").fillNotification;
@@ -53,7 +54,7 @@ pub fn zova_subscription_try_receive(request: ?*const zova_subscription_try_rece
     const handle = subscriptionHandle(req.subscription) orelse return .INVALID_ARGUMENT;
     switch (handle.parent) {
         .db => |db| {
-            db.mutex.lock();
+            lockDatabaseCall(db);
             defer db.mutex.unlock();
             receive(handle, req) catch |err| return failDb(db, err);
             return okDb(db);
@@ -83,7 +84,7 @@ pub fn zova_subscription_close(subscription: ?*zova_subscription) callconv(.c) z
     const handle = subscriptionHandle(subscription) orelse return .INVALID_ARGUMENT;
     switch (handle.parent) {
         .db => |db_handle| {
-            db_handle.mutex.lock();
+            lockDatabaseCall(db_handle);
             defer db_handle.mutex.unlock();
             handle.subscription.deinit();
             std.debug.assert(db_handle.live_subscriptions > 0);

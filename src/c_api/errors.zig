@@ -84,10 +84,12 @@ pub fn failMessageStatusString(message: ?*zova_message, status: zova_status, tex
     return status;
 }
 
-// Prefer SQLite's detailed connection error when it has one; fall back to the
-// Zig error name for Zova-native failures or argument validation.
+// Prefer the message SQLite gave when the call failed, then SQLite's current
+// connection error; fall back to the Zig error name for Zova-native failures or
+// argument validation.
 
 fn setLastError(handle: *DatabaseHandle, err: anyerror) void {
+    if (handle.sqlite_failure.message(err)) |message| return setLastErrorString(handle, message);
     const sqlite_message = handle.db.errorMessage();
     if (!std.mem.eql(u8, sqlite_message, "not an error") and sqlite_message.len > 0) {
         setLastErrorString(handle, sqlite_message);
@@ -98,12 +100,28 @@ fn setLastError(handle: *DatabaseHandle, err: anyerror) void {
 
 fn setLastErrorString(handle: *DatabaseHandle, message: []const u8) void {
     clearLastError(handle);
-    handle.last_error = allocator.dupeSentinel(u8, message, 0) catch null;
+    setLastErrorCopy(handle, message, allocator.dupeSentinel(u8, message, 0) catch null);
+}
+
+/// Store `copy` of `message`, or, when allocating the copy failed, as much of
+/// `message` as fits in the handle's fallback buffer.
+pub fn setLastErrorCopy(handle: *DatabaseHandle, message: []const u8, copy: ?[:0]u8) void {
+    if (copy) |owned| {
+        handle.last_error = owned;
+        return;
+    }
+    const buffer = &handle.last_error_fallback;
+    var len = @min(message.len, buffer.len);
+    // Do not cut a UTF-8 sequence in half.
+    if (len < message.len) while (len > 0 and (message[len] & 0xc0) == 0x80) : (len -= 1) {};
+    @memcpy(buffer[0..len], message[0..len]);
+    buffer[len] = 0;
+    handle.last_error = buffer[0..len :0];
 }
 
 pub fn clearLastError(handle: *DatabaseHandle) void {
     if (handle.last_error) |message| {
-        allocator.free(message);
+        if (message.ptr != &handle.last_error_fallback) allocator.free(message);
     }
     handle.last_error = null;
 }

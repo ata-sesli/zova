@@ -63,6 +63,12 @@ pub const DatabaseHandle = struct {
     // callers can ask the database handle for the most recent useful message,
     // and the pointer is borrowed until another call on the handle replaces it.
     last_error: ?[:0]u8 = null,
+    /// Holds `last_error`, truncated, when allocating its copy failed, so low
+    /// memory does not leave the message empty.
+    last_error_fallback: [256:0]u8 = undefined,
+    /// The first SQLite failure of the current call, which `last_error`
+    /// reports in place of what cleanup left in `sqlite3_errmsg`.
+    sqlite_failure: sqlite.Failure = .{},
     /// The pool that owns this handle, or null for a standalone handle. A
     /// pool handle is closed by `zova_pool_close`, never by
     /// `zova_database_close`.
@@ -222,12 +228,19 @@ pub const SubscriptionHandle = struct {
 /// exit. Check exclusion under the execution lock, never before acquiring it.
 pub fn lockDatabaseHandle(db: ?*zova_database) ?*DatabaseHandle {
     const handle = databaseHandleRaw(db) orelse return null;
-    handle.mutex.lock();
+    lockDatabaseCall(handle);
     if (handle.fresh_build_active or handle.pool_idle) {
         handle.mutex.unlock();
         return null;
     }
     return handle;
+}
+
+/// Lock `handle` for one C ABI call. The call starts with no recorded SQLite
+/// failure, so its diagnostics describe its own first failure.
+pub fn lockDatabaseCall(handle: *DatabaseHandle) void {
+    handle.mutex.lock();
+    handle.db.sqlite_db.recordFailures(&handle.sqlite_failure);
 }
 
 pub fn databaseHandleRaw(db: ?*zova_database) ?*DatabaseHandle {
@@ -240,7 +253,7 @@ pub fn databaseHandleRaw(db: ?*zova_database) ?*DatabaseHandle {
 pub fn lockFreshBuildHandle(build: ?*zova_fresh_build) ?*FreshBuildHandle {
     const ptr = build orelse return null;
     const handle: *FreshBuildHandle = @ptrCast(@alignCast(ptr));
-    handle.database.mutex.lock();
+    lockDatabaseCall(handle.database);
     if (!handle.active) {
         handle.database.mutex.unlock();
         return null;
