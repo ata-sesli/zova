@@ -90,7 +90,11 @@ pub const fault = struct {
     /// skipped checkpoint lock without checking the counter), "no-ckpt-skip"
     /// (always take the real lock), "no-ckpt-reset" (a writer does not clear
     /// checkpointers left by dead processes), "no-discard-unpublished" (a
-    /// writer keeps frames a dead writer wrote past mxFrame), "no-txn-epoch"
+    /// writer keeps frames a dead writer wrote past mxFrame),
+    /// "no-rollback-discard" (a writer keeps the frames of its own failed
+    /// single-member commit past mxFrame), "no-rollback-broken" (a writer
+    /// whose truncation of those frames failed keeps committing),
+    /// "no-txn-epoch"
     /// (marker numbers continue from the newest published one), "no-open-gate"
     /// (opens and closes do not take the open/close gate), "no-late-alone"
     /// (no `-alive` check after SQLite has mapped the wal-indexes),
@@ -109,7 +113,11 @@ pub const fault = struct {
     /// operation fails; with CWAL_FAIL_STICKY=1 every later one fails too
     /// (a full or dying disk). CWAL_FAIL_KIND=full makes writes fail with
     /// SQLITE_FULL (ENOSPC) instead of SQLITE_IOERR_WRITE (EIO).
+    /// CWAL_FAIL_ALSO (a comma-separated list of tags) fails the first
+    /// operation with each of those tags as well, independently.
     var fail_tag: ?[]const u8 = null;
+    var fail_also: ?[]const u8 = null;
+    var also_done: u64 = 0;
     var fail_at: u64 = 0;
     var fail_sticky: bool = false;
     pub var fail_full: bool = false;
@@ -131,6 +139,7 @@ pub const fault = struct {
         debug = (envU64("CWAL_DEBUG") orelse 0) != 0;
         rng ^= (envU64("CWAL_SEED") orelse 1) *% 0x2545f4914f6cdd1d;
         if (sys.getenv("CWAL_FAIL_TAG")) |tag| fail_tag = std.mem.span(tag);
+        if (sys.getenv("CWAL_FAIL_ALSO")) |tag| fail_also = std.mem.span(tag);
         fail_at = envU64("CWAL_FAIL_AT") orelse 0;
         fail_sticky = (envU64("CWAL_FAIL_STICKY") orelse 0) != 0;
         if (sys.getenv("CWAL_FAIL_KIND")) |kind| fail_full = std.mem.eql(u8, std.mem.span(kind), "full");
@@ -139,9 +148,21 @@ pub const fault = struct {
     /// Whether this operation must fail (see `fail_tag`). Tags: write-wal,
     /// write-db, write-other, sync-wal, sync-db, sync-other, truncate,
     /// read-wal, read-db, open-wal, open-db, recover-truncate, recover-fsync,
-    /// discard-truncate, discard-fsync.
+    /// discard-truncate, discard-fsync, rollback-truncate, rollback-fsync.
     pub fn shouldFail(tag: []const u8) bool {
         if (!hooks) return false;
+        if (fail_also) |also| {
+            var it = std.mem.splitScalar(u8, also, ',');
+            var i: u6 = 0;
+            while (it.next()) |w| : (i += 1) {
+                if (!std.mem.eql(u8, tag, w)) continue;
+                const bit = @as(u64, 1) << i;
+                if (@atomicRmw(u64, &also_done, .Or, bit, .seq_cst) & bit != 0) break;
+                _ = @atomicRmw(u64, &failures, .Add, 1, .seq_cst);
+                if (trace) std.debug.print("fail also {s}\n", .{tag});
+                return true;
+            }
+        }
         const want = fail_tag orelse return false;
         var it = std.mem.splitScalar(u8, want, ',');
         while (it.next()) |w| {
@@ -2567,6 +2588,29 @@ pub const Conn = struct {
     /// which also takes that lock), and readers never read past mxFrame.
     fn discardUnpublished(conn: *Conn) Error!void {
         if (fault.mutated("no-discard-unpublished")) return;
+        try conn.truncateMembers("discard");
+    }
+
+    /// A single-member commit that failed after writing its commit frame
+    /// (its WAL sync failed, or its window could not open) leaves that
+    /// frame past the member's mxFrame, perhaps already on disk. Later
+    /// commits need not write that member, so nothing overwrites it, and
+    /// SQLite's WAL recovery after a crash would accept it behind commits
+    /// that read its absence. Drop it durably before the next commit. If
+    /// that fails, mark the set broken: nothing commits after the failed
+    /// commit until every handle closes.
+    fn discardFailedCommit(conn: *Conn) void {
+        if (fault.mutated("no-rollback-discard")) return;
+        conn.truncateMembers("rollback") catch |err| {
+            conn.log("rollback discard failed: {s}", .{@errorName(err)});
+            if (fault.mutated("no-rollback-broken")) return;
+            @atomicStore(u32, &conn.snap.?.broken, 1, .seq_cst);
+        };
+    }
+
+    /// Truncate every member's WAL to its published end, each under its
+    /// WAL write lock.
+    fn truncateMembers(conn: *Conn, comptime tag: []const u8) Error!void {
         for (0..conn.nmembers) |m| {
             const f = conn.member_db[m] orelse return error.ProtocolViolation;
             const deadline = monotonicNs() + 2_000_000_000;
@@ -2575,11 +2619,11 @@ pub const Conn = struct {
                 _ = sys.usleep(100);
             }
             defer _ = realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
-            try conn.truncateUnpublished(m);
+            try conn.truncateUnpublished(m, tag);
         }
     }
 
-    fn truncateUnpublished(conn: *Conn, m: usize) Error!void {
+    fn truncateUnpublished(conn: *Conn, m: usize, comptime tag: []const u8) Error!void {
         var hdr: [48]u8 = undefined;
         if (!conn.readHeader(m, &hdr)) return error.ProtocolViolation;
         var buf: [1100]u8 = undefined;
@@ -2599,9 +2643,9 @@ pub const Conn = struct {
             keep = wal_header_size + @as(i64, mx) * (wal_frame_header_size + page_size);
         }
         const size = fileSize(fd) orelse return error.Io;
-        conn.log("discard member {d} mx={d} size={d} keep={d}", .{ m, mx, size, keep });
+        conn.log(tag ++ " member {d} mx={d} size={d} keep={d}", .{ m, mx, size, keep });
         if (size <= keep) return;
-        try truncateDurably(fd, wal, keep, "discard");
+        try truncateDurably(fd, wal, keep, tag);
         conn.stats.discarded_bytes += @intCast(size - keep);
     }
 
@@ -2736,6 +2780,8 @@ pub const Conn = struct {
         // the window ends.
         if (conn.cross and conn.any_commit_frame) {
             @atomicStore(u32, &conn.snap.?.broken, 1, .seq_cst);
+        } else if (conn.any_commit_frame) {
+            conn.discardFailedCommit();
         }
         if (conn.window_open) conn.closeWindow();
         conn.in_commit = false;
