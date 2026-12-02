@@ -1,0 +1,22 @@
+occ ne-rule [torn4]                                        states=   321878    16.1s  VIOLATION ATOM: t1 visible on [0] of [0, 1]
+      1 w0 begin t1 r[] w[0, 1]
+      2 w0 t1 snapshot
+      3 w0 t1 R[m0] EX
+      4 w0 t1 R[m1] EX
+      5 w0 t1 commit hook: window opens
+      6 w0 t1 write m0
+      7 w0 t1 sync m0
+      8 w0 t1 publish m0
+      9 w0 t1 write m1
+     10 w0 t1 sync m1
+     11 w0 t1 publish m1
+     12 w0 t1 phase two: window closes
+     13 w0 t1 releases R
+     14 w0 begin t2 r[] w[0, 1]
+     15 w0 t2 snapshot
+     16 w0 t2 R[m0] EX
+     17 w0 t2 R[m1] EX
+     18 w0 t2 commit hook: window opens
+     19 w0 t2 write m0
+     20 kill all
+     21 recover

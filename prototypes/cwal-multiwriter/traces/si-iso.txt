@@ -1,0 +1,13 @@
+si [iso]                                                   states=    76403     2.8s  VIOLATION SER: no serial order explains the reads, frames and observations
+      1 w0 begin t1 r[0] w[1]
+      2 w0 t1 snapshot
+      3 w0 t1 R[m1] EX
+      4 w0 t1 commit hook: window opens
+      5 w0 t1 write m1
+      6 w1 begin t2 r[1] w[0]
+      7 w1 t2 snapshot
+      8 w1 t2 R[m0] EX
+      9 w1 t2 commit hook: window opens
+     10 w1 t2 write m0
+     11 kill all
+     12 recover

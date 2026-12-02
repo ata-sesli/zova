@@ -1,0 +1,14 @@
+occ no-death-fence [iso]                                   states=   118301     4.4s  VIOLATION SER: no serial order explains the reads, frames and observations
+      1 w0 begin t1 r[0] w[1]
+      2 w0 t1 snapshot
+      3 w0 t1 R[m1] EX
+      4 w1 begin t2 r[1] w[0]
+      5 w1 t2 snapshot
+      6 w0 t1 commit hook: window opens
+      7 w0 t1 write m1
+      8 kill w0
+      9 w1 t2 R[m0] EX
+     10 w1 t2 commit hook: window opens
+     11 w1 t2 write m0
+     12 kill all
+     13 recover

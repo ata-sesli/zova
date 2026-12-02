@@ -1,0 +1,27 @@
+declared fence-wset-only [iso]                             states=  1399649    53.9s  VIOLATION SER: no serial order explains the reads, frames and observations
+      1 w0 begin t1 r[1] w[0]
+      2 w0 t1 R[m0] EX
+      3 w0 t1 R[m1] SH
+      4 w0 t1 snapshot
+      5 w0 t1 commit hook: window opens
+      6 w0 t1 write m0
+      7 w0 t1 sync m0 fails, truncation fails: fenced
+      8 w0 begin t2 r[] w[1, 2]
+      9 w0 t2 R[m1] EX
+     10 w0 t2 R[m2] EX
+     11 w0 t2 snapshot
+     12 w0 t2 commit hook: window opens
+     13 w0 t2 write m1
+     14 w0 t2 sync m1
+     15 w0 t2 publish m1
+     16 w0 t2 write m2
+     17 w0 t2 sync m2
+     18 w0 t2 publish m2
+     19 w0 t2 phase two: window closes
+     20 read: begin
+     21 read: copy m0
+     22 read: copy m1
+     23 read: copy m2
+     24 read: done m0=[] m1=[2] m2=[2]
+     25 kill all
+     26 recover

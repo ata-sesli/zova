@@ -1,0 +1,94 @@
+72 runs, 4 at a time
+declared [solo]                                            states=   917131    44.3s  ok
+declared [fault]                                           states=  1521415    67.2s  ok
+declared [torn4]                                           states=  1601917    75.7s  ok
+declared [iso]                                             states=  2548124   104.2s  ok
+occ [fault]                                                states=  1646525    69.9s  ok
+occ [solo]                                                 states=   955171    42.5s  ok
+occ [torn4]                                                states=  1675497    77.0s  ok
+occ [iso]                                                  states=  2775190   118.8s  ok
+occ-nolock [iso]                                           states=  1563303    65.6s  VIOLATION SER: no serial order explains the reads, frames and observations
+occ-nolock [solo]                                          states=   955171    41.6s  ok
+si [iso]                                                   states=    76403     2.8s  VIOLATION SER: no serial order explains the reads, frames and observations
+occ-nolock [fault]                                         states=  1646525    69.8s  ok
+occ-nolock [torn4]                                         states=  1675497    78.5s  ok
+occ early-release [iso]                                    states=    28175     0.9s  VIOLATION LIVE: t1 is alive but its R[m1] was free
+occ early-release [fault]                                  states=    26242     0.9s  VIOLATION LIVE: t1 is alive but its R[m2] was free
+occ early-release [torn4]                                  states=    15170     0.5s  VIOLATION LIVE: t1 is alive but its R[m0] was free
+occ early-release [solo]                                   states=    27213     0.9s  VIOLATION LIVE: t1 is alive but its R[m0] was free
+si [solo]                                                  states=   955171    43.4s  ok
+occ no-solo-window [iso]                                   states=   754181    29.0s  VIOLATION SER: no serial order explains the reads, frames and observations
+si [fault]                                                 states=  1646525    71.0s  ok
+si [torn4]                                                 states=  1675497    77.9s  ok
+occ no-solo-window [solo]                                  states=   396109    15.4s  VIOLATION SER: no serial order explains the reads, frames and observations
+occ no-solo-window [fault]                                 states=  1522109    64.6s  ok
+occ single-newest-recovery [torn4]                         states=    49594     1.9s  VIOLATION ATOM: t1 visible on [0] of [0, 1]
+occ no-solo-window [torn4]                                 states=  1675497    77.7s  ok
+occ single-newest-recovery [fault]                         states=  1646525    71.9s  ok
+occ single-newest-recovery [solo]                          states=   955171    43.4s  ok
+occ ne-rule [iso]                                          states=   934464    38.2s  VIOLATION ATOM: t1 visible on [1] of [1, 2]
+occ ne-rule [torn4]                                        states=   321878    14.4s  VIOLATION ATOM: t1 visible on [0] of [0, 1]
+occ ne-rule [fault]                                        states=   560102    23.5s  VIOLATION ATOM: t1 visible on [0] of [0, 1]
+occ no-death-check [iso]                                   states=   118301     4.4s  VIOLATION SER: no serial order explains the reads, frames and observations
+occ no-death-check [torn4]                                 states=    70295     2.8s  VIOLATION REC: torn commit 1 already checkpointed on m0
+occ no-death-check [fault]                                 states=   165948     6.7s  VIOLATION REC: torn commit 1 already checkpointed on m0
+occ no-death-fence [iso]                                   states=   118301     4.3s  VIOLATION SER: no serial order explains the reads, frames and observations
+occ single-newest-recovery [iso]                           states=  2775190   116.3s  ok
+occ no-death-fence [torn4]                                 states=    70295     2.7s  VIOLATION REC: torn commit 1 already checkpointed on m0
+occ no-death-fence [fault]                                 states=   165948     6.9s  VIOLATION REC: torn commit 1 already checkpointed on m0
+occ no-fence-on-rollback [iso]                             states=   123050     4.7s  VIOLATION REC: torn commit 1 already checkpointed on m1
+occ no-fence-on-rollback [fault]                           states=    83864     3.3s  VIOLATION REC: torn commit 1 already checkpointed on m0
+occ no-fence-on-rollback [torn4]                           states=    34799     1.3s  VIOLATION REC: torn commit 1 already checkpointed on m0
+occ ne-rule [solo]                                         states=   955171    43.6s  ok
+occ no-death-check [solo]                                  states=   964195    44.2s  ok
+occ no-death-fence [solo]                                  states=   964195    43.4s  ok
+occ no-fence-on-rollback [solo]                            states=   955171    44.0s  ok
+occ no-solo-discard [solo]                                 states=   962311    44.8s  ok
+occ no-truncate-on-failure [iso]                           states=   112959     4.1s  VIOLATION SER: no serial order explains the reads, frames and observations
+occ no-solo-discard [fault]                                states=  1653837    71.5s  ok
+occ no-truncate-on-failure [fault]                         states=   159637     6.6s  VIOLATION ATOM: t1 visible on [0] of [0, 1]
+occ no-solo-discard [torn4]                                states=  1675497    78.7s  ok
+occ ckpt-ignores-fence [iso]                               states=    83091     2.9s  VIOLATION REC: torn commit 1 already checkpointed on m1
+occ ckpt-ignores-fence [fault]                             states=    57166     2.0s  VIOLATION REC: torn commit 1 already checkpointed on m0
+occ ckpt-ignores-fence [torn4]                             states=    23562     0.9s  VIOLATION REC: torn commit 1 already checkpointed on m0
+occ no-solo-discard [iso]                                  states=  2792270   119.4s  ok
+occ no-truncate-on-failure [solo]                          states=   960349    44.0s  ok
+occ ckpt-ignores-fence [solo]                              states=  1001743    44.2s  ok
+occ no-truncate-on-failure [torn4]                         states=  1680005    77.4s  ok
+occ no-read-intent [iso]                                   states=  1651137    66.2s  VIOLATION SER: no serial order explains the reads, frames and observations
+occ no-read-intent [solo]                                  states=   955171    42.7s  ok
+occ no-read-intent [fault]                                 states=  1646525    71.2s  ok
+occ no-read-intent [torn4]                                 states=  1675497    78.4s  ok
+occ fence-wset-only [iso]                                  states=  1621620    65.1s  VIOLATION SER: no serial order explains the reads, frames and observations
+occ fence-wset-only [solo]                                 states=   955171    42.6s  ok
+occ fence-wset-only [fault]                                states=  1646525    71.1s  ok
+occ fence-wset-only [torn4]                                states=  1675497    77.3s  ok
+declared no-read-intent [iso]                              states=  1428322    55.1s  VIOLATION SER: no serial order explains the reads, frames and observations
+declared no-read-intent [solo]                             states=   917131    40.8s  ok
+declared no-read-intent [fault]                            states=  1521415    61.7s  ok
+declared no-read-intent [torn4]                            states=  1601917    73.9s  ok
+declared fence-wset-only [iso]                             states=  1399649    52.7s  VIOLATION SER: no serial order explains the reads, frames and observations
+declared fence-wset-only [fault]                           states=  1521415    63.0s  ok
+declared fence-wset-only [solo]                            states=   917131    40.3s  ok
+declared fence-wset-only [torn4]                           states=  1601917    70.6s  ok
+occ [solo3 replay solo-discard.trace]                      states=       25     0.0s  ok
+occ no-solo-discard [solo3 replay solo-discard.trace]      states=       25     0.0s  VIOLATION SER: no serial order explains the reads, frames and observations
+
+PASS declared                           expects no violation caught in -
+PASS declared fence-wset-only           expects a violation  caught in ['iso']
+PASS declared no-read-intent            expects a violation  caught in ['iso']
+PASS occ                                expects no violation caught in -
+PASS occ ckpt-ignores-fence             expects a violation  caught in ['iso', 'fault', 'torn4']
+PASS occ early-release                  expects a violation  caught in ['iso', 'fault', 'torn4', 'solo']
+PASS occ fence-wset-only                expects a violation  caught in ['iso']
+PASS occ ne-rule                        expects a violation  caught in ['iso', 'torn4', 'fault']
+PASS occ no-death-check                 expects a violation  caught in ['iso', 'torn4', 'fault']
+PASS occ no-death-fence                 expects a violation  caught in ['iso', 'torn4', 'fault']
+PASS occ no-fence-on-rollback           expects a violation  caught in ['iso', 'fault', 'torn4']
+PASS occ no-read-intent                 expects a violation  caught in ['iso']
+PASS occ no-solo-discard                expects a violation  caught in ['solo3-replay']
+PASS occ no-solo-window                 expects a violation  caught in ['iso', 'solo']
+PASS occ no-truncate-on-failure         expects a violation  caught in ['iso', 'fault']
+PASS occ single-newest-recovery         expects a violation  caught in ['torn4']
+PASS occ-nolock                         expects a violation  caught in ['iso']
+PASS si                                 expects a violation  caught in ['iso']

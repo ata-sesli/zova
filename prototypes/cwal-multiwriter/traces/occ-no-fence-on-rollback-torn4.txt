@@ -1,0 +1,14 @@
+occ no-fence-on-rollback [torn4]                           states=    34799     1.4s  VIOLATION REC: torn commit 1 already checkpointed on m0
+      1 w0 begin t1 r[] w[0, 1]
+      2 w0 t1 snapshot
+      3 w0 t1 R[m0] EX
+      4 w0 t1 R[m1] EX
+      5 w0 t1 commit hook: window opens
+      6 w0 t1 write m0
+      7 w0 t1 sync m0
+      8 w0 t1 publish m0
+      9 w0 t1 write m1
+     10 w0 t1 sync m1 fails: frames truncated
+     11 w0 checkpoint m0
+     12 kill all
+     13 recover: refused

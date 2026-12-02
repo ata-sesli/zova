@@ -1,0 +1,16 @@
+occ no-death-check [torn4]                                 states=    70295     3.0s  VIOLATION REC: torn commit 1 already checkpointed on m0
+      1 w0 begin t1 r[] w[0, 1]
+      2 w0 t1 snapshot
+      3 w0 t1 R[m0] EX
+      4 w0 t1 R[m1] EX
+      5 w0 t1 commit hook: window opens
+      6 w0 t1 write m0
+      7 w0 t1 sync m0
+      8 w0 t1 publish m0
+      9 w1 begin t2 r[] w[0, 1]
+     10 w1 t2 snapshot
+     11 kill w0
+     12 w1 t2 aborts: m0 changed since the snapshot
+     13 w1 checkpoint m0
+     14 kill all
+     15 recover: refused
