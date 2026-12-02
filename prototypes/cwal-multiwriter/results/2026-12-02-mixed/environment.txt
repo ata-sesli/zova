@@ -1,0 +1,11 @@
+57d3dd36dcf3eb8899d87eb69d58a0b7def52509
+uncommitted at run time: prototypes/cwal-multiwriter/src/, build.zig, build.zig.zon, mwtest.py, model.py, README.md, REPORT.md (to be committed with these results; their prototype base is f239951 on work/cwal-multiwriter-prototype)
+Linux 7.2.15-300.fc45.x86_64 x86_64
+PRETTY_NAME="Fedora Linux 45 (Xfce)"
+8
+correctness runs: tmpfs 5.8G
+0.17.0
+python 3.15.0 sqlite 3.53.4
+bundled sqlite: vendor/sqlite3.53.4 (unmodified; -DSQLITE_ENABLE_SNAPSHOT -DSQLITE_MAX_ATTACHED=31)
+build: (cd prototypes/cwal-multiwriter && zig build -Doptimize=ReleaseSafe -p $OUT); mw sha256 41064bd1cd5578fa305abd9a90d52979c66de65bb06197c3fc942cd29269413d
+layout: max_members=31, max_writers=64; shared page data 3792 bytes, page 7616 of 8192

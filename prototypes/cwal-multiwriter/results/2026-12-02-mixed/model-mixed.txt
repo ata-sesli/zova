@@ -1,0 +1,72 @@
+56 runs, 2 at a time
+mixed [fault]                                              states=  1584992    67.5s  ok
+mixed [iso]                                                states=  2663931   110.6s  ok
+mixed [torn4]                                              states=  1639113    76.6s  ok
+mixed [solo]                                               states=   936475    42.9s  ok
+mixed-r [fault]                                            states=  1584992    66.6s  ok
+mixed-r [iso]                                              states=  2663931   112.5s  ok
+mixed-r [torn4]                                            states=  1639113    75.8s  ok
+mixed declared-no-read-reservation [iso]                   states=     7301     0.3s  VIOLATION LIVE: t1 is alive but its R[m0] was free
+mixed-r [solo]                                             states=   936475    41.5s  ok
+mixed declared-no-read-reservation [fault]                 states=  1584992    68.0s  ok
+mixed declared-no-read-reservation [torn4]                 states=  1639113    75.9s  ok
+mixed occ-no-read-validation [iso]                         states=   310687    12.1s  VIOLATION SER: no serial order explains the reads, frames and observations
+mixed declared-no-read-reservation [solo]                  states=   936475    41.9s  ok
+mixed occ-no-read-validation [fault]                       states=  1584992    67.2s  ok
+mixed occ-no-read-validation [torn4]                       states=  1639113    77.5s  ok
+mixed occ-no-read-validation [solo]                        states=   936475    42.5s  ok
+mixed no-read-intent [iso]                                 states=  1490501    59.3s  VIOLATION SER: no serial order explains the reads, frames and observations
+mixed no-read-intent [fault]                               states=  1584992    67.2s  ok
+mixed no-read-intent [solo]                                states=   936475    42.3s  ok
+mixed early-release [iso]                                  states=    13573     0.4s  VIOLATION LIVE: t2 is alive but its R[m0] was free
+mixed early-release [fault]                                states=    14949     0.5s  VIOLATION LIVE: t2 is alive but its R[m2] was free
+mixed early-release [torn4]                                states=     9020     0.3s  VIOLATION LIVE: t2 is alive but its R[m0] was free
+mixed early-release [solo]                                 states=    15133     0.5s  VIOLATION LIVE: t2 is alive but its R[m0] was free
+mixed no-read-intent [torn4]                               states=  1639113    75.8s  ok
+mixed ne-rule [iso]                                        states=   772308    31.6s  VIOLATION ATOM: t1 visible on [1] of [1, 2]
+mixed ne-rule [fault]                                      states=   507541    21.5s  VIOLATION ATOM: t1 visible on [0] of [0, 1]
+mixed ne-rule [torn4]                                      states=   294700    13.6s  VIOLATION ATOM: t1 visible on [0] of [0, 1]
+mixed no-death-fence [iso]                                 states=   131745     5.0s  VIOLATION SER: no serial order explains the reads, frames and observations
+mixed no-death-fence [fault]                               states=   148049     5.7s  VIOLATION REC: torn commit 1 already checkpointed on m0
+mixed no-death-fence [torn4]                               states=    63142     2.6s  VIOLATION REC: torn commit 1 already checkpointed on m0
+mixed ne-rule [solo]                                       states=   936475    44.3s  ok
+mixed-r declared-no-read-reservation [iso]                 states=     7543     0.2s  VIOLATION LIVE: t2 is alive but its R[m1] was free
+mixed no-death-fence [solo]                                states=   953674    43.7s  ok
+mixed-r declared-no-read-reservation [fault]               states=  1584992    66.1s  ok
+mixed-r declared-no-read-reservation [torn4]               states=  1639113    77.2s  ok
+mixed-r declared-no-read-reservation [solo]                states=   936475    42.9s  ok
+mixed-r occ-no-read-validation [iso]                       states=   316206    11.4s  VIOLATION SER: no serial order explains the reads, frames and observations
+mixed-r occ-no-read-validation [fault]                     states=  1584992    66.9s  ok
+mixed-r occ-no-read-validation [torn4]                     states=  1639113    77.4s  ok
+mixed-r occ-no-read-validation [solo]                      states=   936475    44.2s  ok
+mixed-r no-read-intent [iso]                               states=  1451536    60.6s  VIOLATION SER: no serial order explains the reads, frames and observations
+mixed-r no-read-intent [fault]                             states=  1584992    71.0s  ok
+mixed-r no-read-intent [torn4]                             states=  1639113    80.6s  ok
+mixed-r early-release [iso]                                states=    12917     0.4s  VIOLATION LIVE: t1 is alive but its R[m1] was free
+mixed-r early-release [fault]                              states=    14102     0.5s  VIOLATION LIVE: t1 is alive but its R[m2] was free
+mixed-r early-release [torn4]                              states=     8378     0.3s  VIOLATION LIVE: t1 is alive but its R[m0] was free
+mixed-r early-release [solo]                               states=    14175     0.5s  VIOLATION LIVE: t1 is alive but its R[m0] was free
+mixed-r no-read-intent [solo]                              states=   936475    45.5s  ok
+mixed-r ne-rule [fault]                                    states=   507541    22.9s  VIOLATION ATOM: t1 visible on [0] of [0, 1]
+mixed-r ne-rule [iso]                                      states=   772055    32.5s  VIOLATION ATOM: t1 visible on [1] of [1, 2]
+mixed-r ne-rule [torn4]                                    states=   294700    14.6s  VIOLATION ATOM: t1 visible on [0] of [0, 1]
+mixed-r no-death-fence [iso]                               states=   130840     5.2s  VIOLATION SER: no serial order explains the reads, frames and observations
+mixed-r no-death-fence [fault]                             states=   148003     6.5s  VIOLATION REC: torn commit 1 already checkpointed on m0
+mixed-r no-death-fence [torn4]                             states=    65190     2.8s  VIOLATION REC: torn commit 1 already checkpointed on m0
+mixed-r ne-rule [solo]                                     states=   936475    44.1s  ok
+mixed-r no-death-fence [solo]                              states=   953674    42.2s  ok
+
+PASS mixed                              expects no violation caught in -
+PASS mixed declared-no-read-reservation expects a violation  caught in ['iso']
+PASS mixed early-release                expects a violation  caught in ['iso', 'fault', 'torn4', 'solo']
+PASS mixed ne-rule                      expects a violation  caught in ['iso', 'fault', 'torn4']
+PASS mixed no-death-fence               expects a violation  caught in ['iso', 'fault', 'torn4']
+PASS mixed no-read-intent               expects a violation  caught in ['iso']
+PASS mixed occ-no-read-validation       expects a violation  caught in ['iso']
+PASS mixed-r                            expects no violation caught in -
+PASS mixed-r declared-no-read-reservation expects a violation  caught in ['iso']
+PASS mixed-r early-release              expects a violation  caught in ['iso', 'fault', 'torn4', 'solo']
+PASS mixed-r ne-rule                    expects a violation  caught in ['fault', 'iso', 'torn4']
+PASS mixed-r no-death-fence             expects a violation  caught in ['iso', 'fault', 'torn4']
+PASS mixed-r no-read-intent             expects a violation  caught in ['iso']
+PASS mixed-r occ-no-read-validation     expects a violation  caught in ['iso']

@@ -1,0 +1,3 @@
+PASS X6 occ under declared SH       mixed      -                            want=clean  got=clean  (0.6s)
+      . hold=10ms {'ok_declared': 80, 'ok_occ': 40, 'abort_declared': 0, 'abort_occ': 4496, 'busy': 4494, 'conflict': 2} timeout=False
+directed: all expected

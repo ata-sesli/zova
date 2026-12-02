@@ -23,8 +23,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("c");
 
-pub const max_members = 16;
-pub const max_writers = 16;
+/// 30 stores plus main (D14), and 64 writable handles (D20).
+pub const max_members = 31;
+pub const max_writers = 64;
 const marker_table = "cwal_marker";
 const wal_write_lock = 0;
 const wal_ckpt_lock = 1;
@@ -36,7 +37,11 @@ const lock_page = 0;
 const lock_r0 = 1;
 const lock_slot0 = 64;
 
-pub const schema_names = [_][:0]const u8{ "main", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10", "m11", "m12", "m13", "m14", "m15" };
+pub const schema_names = [_][:0]const u8{ "main", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10", "m11", "m12", "m13", "m14", "m15", "m16", "m17", "m18", "m19", "m20", "m21", "m22", "m23", "m24", "m25", "m26", "m27", "m28", "m29", "m30" };
+
+comptime {
+    std.debug.assert(schema_names.len == max_members);
+}
 
 pub const Error = error{
     /// A reservation or SQLite lock is held by another live handle: retry.
@@ -51,6 +56,10 @@ pub const Error = error{
     Live,
     /// Recovery refused, or the set's files contradict the protocol.
     Protocol,
+    /// A member's wal-index header is invalid while no live handle can be
+    /// updating it: the transaction must end, the wal-index be rebuilt
+    /// outside it (under R[m] EX), and the transaction begin again (N3).
+    Rebuild,
     Io,
     Sqlite,
 };
@@ -823,7 +832,10 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
     const m = f.member;
     const write_ex = offset == wal_write_lock and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE;
     // SQLite's WAL write lock on m needs R[m] EX.
-    if (write_ex and !h.gateWrite(m)) return c.SQLITE_BUSY;
+    // A rebuild refused under R[m] SH (N3) returns a BUSY code other than
+    // SQLITE_BUSY: walIndexReadHdr passes it up at once instead of
+    // retrying for about 10 s and failing with SQLITE_PROTOCOL.
+    if (write_ex and !h.gateWrite(m)) return if (h.refused == .rebuild) c.SQLITE_BUSY_RECOVERY else c.SQLITE_BUSY;
     // A checkpoint (exclusive checkpoint lock) only from `checkpoint(m)`.
     if (offset == wal_ckpt_lock and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) {
         if (h.ckpt_member == null or h.ckpt_member.? != m) return c.SQLITE_BUSY;
@@ -841,6 +853,13 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
 fn ioShmBarrier(file: [*c]c.sqlite3_file) callconv(.c) void {
     const f = asFile(file);
     fault.event("shm-barrier");
+    // In a commit, the only barrier on a member after its frames are
+    // written (and synced) is walIndexWriteHdr's, between the two header
+    // copies. (A WAL restart's header write comes before any frame.)
+    if (connFor(f)) |h| {
+        const m = f.member;
+        if (h.in_commit and h.frame_seen & bit(m) != 0 and h.write_locked & bit(m) != 0) points.hitm("hdr-m", m);
+    }
     realMethods(f).xShmBarrier.?(f.real);
 }
 
@@ -1123,7 +1142,7 @@ fn flockTry(fd: c_int, op: c_int) bool {
 pub const Mode = enum { declared, occ, occ_nolock, si };
 pub const Role = enum { writer, reader };
 
-pub const Refusal = enum { none, busy, conflict, fenced, live, protocol };
+pub const Refusal = enum { none, busy, conflict, fenced, live, protocol, rebuild };
 
 pub const Stats = struct {
     syncs: u64 = 0,
@@ -1137,6 +1156,7 @@ pub const Stats = struct {
     fenced_failed: u64 = 0,
     truncated_failed: u64 = 0,
     gate_refusals: u64 = 0,
+    rebuild_restarts: u64 = 0,
 };
 
 pub const Options = struct {
@@ -1175,8 +1195,13 @@ pub const Handle = struct {
     r_sh: u32 = 0,
     temp_r: u32 = 0,
 
+    // Members whose wal-index must be rebuilt outside a transaction (N3).
+    rebuild: u32 = 0,
+
     // Transaction state.
     in_txn: bool = false,
+    /// The transaction's strategy, chosen at begin (D18).
+    txn_mode: Mode = .declared,
     tid: u64 = 0,
     decl_r: u32 = 0,
     decl_w: u32 = 0,
@@ -1382,6 +1407,7 @@ pub const Handle = struct {
                 .fenced => error.Fenced,
                 .live => error.Live,
                 .protocol => error.Protocol,
+                .rebuild => error.Rebuild,
                 .none => unreachable,
             };
         }
@@ -1484,20 +1510,73 @@ pub const Handle = struct {
 
     // -- wal-index headers ----------------------------------------------------
 
-    /// A member's live wal-index header: both copies equal (SQLite writes
-    /// copy 1, then copy 0).
-    fn liveHeader(h: *Handle, m: usize, out: *[48]u8) Error!void {
+    /// Whether a wal-index header is one SQLite accepts (walIndexTryHdr):
+    /// both copies equal, initialised, and its checksum valid.
+    fn hdrValid(a: *const [48]u8, b: *const [48]u8) bool {
+        if (!std.mem.eql(u8, a, b) or a[12] != 1) return false;
+        var s: [2]u32 = .{ 0, 0 };
+        walChecksum(native_endian == .big, a[0..40], &s);
+        return s[0] == std.mem.readInt(u32, a[40..44], native_endian) and s[1] == std.mem.readInt(u32, a[44..48], native_endian);
+    }
+
+    /// Read both copies (copy 0 first: SQLite writes copy 1, then copy 0).
+    fn readHeader(f: *File, out: *[48]u8) ?bool {
+        const shm: [*]volatile u8 = @ptrCast(f.shm0 orelse return null);
+        var second: [48]u8 = undefined;
+        for (out, 0..) |*b, i| b.* = shm[i];
+        realMethods(f).xShmBarrier.?(f.real);
+        for (&second, 0..) |*b, i| b.* = shm[48 + i];
+        return hdrValid(out, &second);
+    }
+
+    /// Whether member m's live wal-index header is valid now.
+    fn shmHeaderValid(h: *Handle, m: usize) bool {
+        const f = h.member_db[m] orelse return false;
+        var hdr: [48]u8 = undefined;
+        return readHeader(f, &hdr) orelse false;
+    }
+
+    /// A member's live wal-index header. Only a holder of R[m] EX updates
+    /// it, so an invalid header is definitive when the caller holds R[m]
+    /// (`held`) or can take R[m] EX now: its writer died between the two
+    /// copies, or the wal-index is uninitialised. That needs a rebuild
+    /// (error.Rebuild, N3). Otherwise a live writer is publishing: wait.
+    fn liveHeader(h: *Handle, m: usize, out: *[48]u8, held: bool) Error!void {
         const f = h.member_db[m] orelse return error.Protocol;
-        const shm: [*]volatile u8 = @ptrCast(f.shm0 orelse return error.Protocol);
         var tries: u32 = 0;
         while (true) : (tries += 1) {
-            var second: [48]u8 = undefined;
-            for (out, 0..) |*b, i| b.* = shm[i];
-            realMethods(f).xShmBarrier.?(f.real);
-            for (&second, 0..) |*b, i| b.* = shm[48 + i];
-            if (std.mem.eql(u8, out, &second) and out[12] == 1) return;
+            if (readHeader(f, out) orelse return error.Protocol) return;
+            if (held) return h.needRebuild(m);
+            if (tries % 256 == 255 and h.tryR(m, true)) {
+                const valid = readHeader(f, out) orelse false;
+                _ = ofd(h.lock_fd, c.F_OFD_SETLK, c.F_UNLCK, rByte(m));
+                if (!valid) return h.needRebuild(m);
+                return;
+            }
             if (tries > 100_000) return error.Protocol;
             _ = c.usleep(10);
+        }
+    }
+
+    fn needRebuild(h: *Handle, m: usize) Error {
+        debugLog("m{d}: wal-index needs a rebuild", .{m});
+        h.rebuild |= bit(m);
+        return error.Rebuild;
+    }
+
+    /// Rebuild the wal-index of each member in `mask`, outside a
+    /// transaction: a read of the member makes SQLite run its recovery,
+    /// which gateWrite grants under R[m] EX.
+    fn rebuildMembers(h: *Handle, mask: u32) Error!void {
+        for (0..h.nmembers) |m| {
+            if (mask & bit(m) == 0) continue;
+            var buf: [96]u8 = undefined;
+            h.exec(bufPrintZ(&buf, "select count(*) from {s}.sqlite_schema", .{schema_names[m]}) catch return error.Io) catch |err| {
+                debugLog("rebuild m{d} failed: {s}", .{ m, @errorName(err) });
+                return error.Busy;
+            };
+            h.rebuild &= ~bit(m);
+            points.hitm("rebuilt-m", m);
         }
     }
 
@@ -1583,7 +1662,7 @@ pub const Handle = struct {
             }
             if (solo) {
                 var live: [48]u8 = undefined;
-                try h.liveHeader(m, &live);
+                try h.liveHeader(m, &live, true);
                 if (publishedSince(&live, &h.view().hdr[m])) {
                     // Published on its one member: finish it.
                     const d = h.pageBegin();
@@ -1633,7 +1712,7 @@ pub const Handle = struct {
         }
         defer _ = realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
         var hdr: [48]u8 = undefined;
-        try h.liveHeader(m, &hdr);
+        try h.liveHeader(m, &hdr, true);
         var buf: [1100]u8 = undefined;
         const wal = bufPrintZ(&buf, "{s}-wal", .{h.paths[m]}) catch return error.Io;
         const fd = c.open(wal.ptr, c.O_RDWR | c.O_CLOEXEC);
@@ -1659,8 +1738,12 @@ pub const Handle = struct {
     /// SQLite asks for member m's WAL write lock.
     fn gateWrite(h: *Handle, m: u8) bool {
         if (h.r_ex & bit(m) != 0) return true;
-        if (h.role == .writer and h.in_txn) {
-            if (h.mode == .declared) {
+        // With an invalid header, SQLite asks for the lock to rebuild the
+        // wal-index, not to write (a write after an invalid header ends in
+        // SQLITE_BUSY_SNAPSHOT, before any frame).
+        const rebuild = !h.shmHeaderValid(m);
+        if (h.role == .writer and h.in_txn and !rebuild) {
+            if (h.txn_mode == .declared and !fault.mutated("no-footprint-gate")) {
                 // Writing an undeclared member.
                 h.stats.gate_refusals += 1;
                 h.refused = .protocol;
@@ -1668,16 +1751,28 @@ pub const Handle = struct {
             }
             return h.firstWrite(m);
         }
-        // SQLite's own wal-index recovery outside a transaction.
-        if (h.r_sh & bit(m) != 0) return false;
+        // A wal-index rebuild (SQLite's own recovery). A transaction that
+        // holds R[m] SH cannot upgrade it without risking a deadlock: it
+        // ends and rebuilds outside (N3).
+        if (h.r_sh & bit(m) != 0) {
+            if (h.in_txn) {
+                h.refused = .rebuild;
+                h.rebuild |= bit(m);
+            }
+            return false;
+        }
         h.acquireR(m, true, false) catch |err| switch (err) {
             // A fenced member stays readable, and its wal-index may need
             // rebuilding (every process that had its -shm open is gone).
             // The rebuild writes no file; the fence keeps every writer and
             // checkpointer off m, and its windows stay open, so readers
             // still see m as it was before the dead commit.
-            error.Fenced => {
-                if (fault.mutated("no-fenced-rebuild") or !h.tryR(m, true)) return false;
+            // error.Rebuild: the death check itself needs the header; the
+            // dead commit is handled at the next acquisition, after the
+            // rebuild (its window stays open meanwhile).
+            error.Fenced, error.Rebuild => {
+                if (err == error.Fenced and fault.mutated("no-fenced-rebuild")) return false;
+                if (!h.tryR(m, true)) return false;
                 h.r_ex |= bit(m);
             },
             else => return false,
@@ -1694,6 +1789,7 @@ pub const Handle = struct {
                 error.Fenced => .fenced,
                 error.Live => .live,
                 error.Busy => .busy,
+                error.Rebuild => .rebuild,
                 else => .protocol,
             };
             return false;
@@ -1702,7 +1798,7 @@ pub const Handle = struct {
         h.pageLock();
         const cur = h.view();
         const changed = h.cut_win & bit(m) != 0 or cur.win & bit(m) != 0 or cur.ver[m] != h.cut_ver[m] or
-            (h.liveHeader(m, &live) catch return h.refuseWrite(m, .protocol)) == {} and
+            (h.liveHeader(m, &live, true) catch |err| return h.refuseWrite(m, if (err == error.Rebuild) .rebuild else .protocol)) == {} and
                 (hdrMx(&live) != hdrMx(&h.cut[m]) or !hdrSaltsEqual(&live, &h.cut[m]));
         h.pageUnlock();
         if (changed) return h.refuseWrite(m, .conflict);
@@ -1768,7 +1864,7 @@ pub const Handle = struct {
                 if (d.win & bit(m) != 0 and !fault.mutated("no-window-cut")) {
                     h.cut[m] = d.hdr[m];
                     var live: [48]u8 = undefined;
-                    try h.liveHeader(m, &live);
+                    try h.liveHeader(m, &live, (h.r_ex | h.r_sh) & bit(m) != 0);
                     if (!hdrSaltsEqual(&live, &d.hdr[m])) {
                         // The window's commit restarted the WAL (only after a
                         // full checkpoint): the saved state is the database
@@ -1778,7 +1874,7 @@ pub const Handle = struct {
                         debugLog("cut m{d}: synthetic (window mx={d}, live mx={d})", .{ m, hdrMx(&d.hdr[m]), hdrMx(&live) });
                     }
                 } else {
-                    try h.liveHeader(m, &h.cut[m]);
+                    try h.liveHeader(m, &h.cut[m], (h.r_ex | h.r_sh) & bit(m) != 0);
                 }
                 points.hitm("cut-m", m);
             }
@@ -1789,6 +1885,7 @@ pub const Handle = struct {
 
     fn resetTxn(h: *Handle) void {
         h.in_txn = false;
+        h.txn_mode = h.mode;
         h.accessed = 0;
         h.written = 0;
         h.decl_r = 0;
@@ -1803,46 +1900,76 @@ pub const Handle = struct {
         h.refused = .none;
     }
 
-    /// Begin a transaction. A declared writer passes its read and write
-    /// members and takes their reservations in slot order first.
+    /// Begin a transaction with the handle's strategy.
     pub fn begin(h: *Handle, tid: u64, rmask: u32, wmask: u32) Error!void {
+        return h.beginAs(tid, rmask, wmask, h.mode);
+    }
+
+    /// Begin a transaction with strategy `mode`, fixed until it ends (D18:
+    /// chosen per transaction). A declared writer passes its read and write
+    /// members, takes their reservations in slot order, and opens its
+    /// snapshot on each before returning. A member whose wal-index needs a
+    /// rebuild ends the attempt: release everything, rebuild outside a
+    /// transaction, and begin again (N3). No caller statement has run yet.
+    pub fn beginAs(h: *Handle, tid: u64, rmask: u32, wmask: u32, mode: Mode) Error!void {
+        var restarts: u32 = 0;
+        while (true) : (restarts += 1) {
+            h.beginOnce(tid, rmask, wmask, mode) catch |err| {
+                if (err != error.Rebuild or fault.mutated("no-rebuild-restart") or restarts >= 8) return err;
+                h.stats.rebuild_restarts += 1;
+                try h.rebuildMembers(h.rebuild);
+                continue;
+            };
+            return;
+        }
+    }
+
+    fn beginOnce(h: *Handle, tid: u64, rmask: u32, wmask: u32, mode: Mode) Error!void {
         h.resetTxn();
         h.tid = tid;
-        if (h.role == .writer and h.mode == .declared) {
+        h.txn_mode = mode;
+        errdefer {
+            if (c.sqlite3_get_autocommit(h.db) == 0) _ = c.sqlite3_exec(h.db, "rollback", null, null, null);
+            h.releaseAll();
+            h.resetTxn();
+        }
+        const declared = h.role == .writer and mode == .declared;
+        if (declared) {
             h.decl_r = rmask & ~wmask;
             h.decl_w = wmask;
             for (0..h.nmembers) |m| {
                 const want = (rmask | wmask) & bit(m) != 0;
                 if (!want) continue;
-                h.acquireR(m, wmask & bit(m) != 0, true) catch |err| {
-                    h.releaseAll();
-                    return err;
-                };
+                const ex = wmask & bit(m) != 0;
+                if (!ex and fault.mutated("declared-no-read-reservation")) continue;
+                try h.acquireR(m, ex, true);
             }
         }
-        h.takeCut() catch |err| {
-            h.releaseAll();
-            return err;
-        };
+        try h.takeCut();
         points.hit("snap");
-        h.exec("begin") catch |err| {
-            h.releaseAll();
-            return err;
-        };
+        try h.exec("begin");
         h.in_txn = true;
+        if (declared) {
+            for (0..h.nmembers) |m| {
+                if ((rmask | wmask) & bit(m) != 0) try h.touch(m);
+            }
+        }
     }
 
     /// Before the first statement that touches member m: open its snapshot
     /// at the cut. error.Retry: a checkpoint passed the cut (roll back and
-    /// begin again).
+    /// begin again). error.Rebuild: m's wal-index must be rebuilt first
+    /// (roll back; `rollback` rebuilds it).
     pub fn touch(h: *Handle, m: usize) Error!void {
         if (h.accessed & bit(m) != 0) return;
-        if (h.mode == .declared and h.role == .writer and (h.decl_r | h.decl_w) & bit(m) == 0) return error.Protocol;
+        if (h.txn_mode == .declared and h.role == .writer and (h.decl_r | h.decl_w) & bit(m) == 0 and
+            !fault.mutated("no-footprint-gate")) return error.Protocol;
         var snap: c.sqlite3_snapshot = .{ .hidden = h.cut[m] };
         const rc = c.sqlite3_snapshot_open(h.db, schema_names[m].ptr, &snap);
         if (rc != c.SQLITE_OK) {
-            h.stats.snapshot_retries += 1;
             debugLog("snapshot_open m{d} rc={d}", .{ m, rc });
+            if (h.refused == .rebuild) return error.Rebuild;
+            h.stats.snapshot_retries += 1;
             return error.Retry;
         }
         h.accessed |= bit(m);
@@ -1852,6 +1979,7 @@ pub const Handle = struct {
         if (c.sqlite3_get_autocommit(h.db) == 0) _ = c.sqlite3_exec(h.db, "rollback", null, null, null);
         h.releaseAll();
         h.resetTxn();
+        if (h.rebuild != 0 and !fault.mutated("no-rebuild-restart")) h.rebuildMembers(h.rebuild) catch {};
     }
 
     /// Commit. Two or more write members: write the marker (number and
@@ -1897,13 +2025,14 @@ pub const Handle = struct {
         if (h.role != .writer) return @intFromBool(w != 0);
         if (w == 0) return 0;
         points.hit("hook-begin");
-        const ro = switch (h.mode) {
+        const ro = switch (h.txn_mode) {
             .declared => h.decl_r & ~w,
             else => h.accessed & ~w,
         };
         h.pageLock();
         var cur = h.view();
-        if (h.mode == .occ or h.mode == .occ_nolock) {
+        const validate = (h.txn_mode == .occ and !fault.mutated("occ-no-read-validation")) or h.txn_mode == .occ_nolock;
+        if (validate) {
             for (0..h.nmembers) |m| {
                 if (ro & bit(m) == 0) continue;
                 var owned = false;
@@ -1917,7 +2046,7 @@ pub const Handle = struct {
                     return 1;
                 }
             }
-            if (h.mode == .occ) {
+            if (h.txn_mode == .occ) {
                 // Hold R[m] SH on read-only members until the window closes.
                 for (0..h.nmembers) |m| {
                     if (ro & bit(m) == 0) continue;
@@ -1929,7 +2058,7 @@ pub const Handle = struct {
                     h.r_sh |= bit(m);
                 }
             }
-        } else if (h.mode == .si and cur.fence & ro != 0) {
+        } else if (h.txn_mode == .si and cur.fence & ro != 0) {
             h.pageUnlock();
             h.refused = .fenced;
             return 1;
@@ -1949,9 +2078,9 @@ pub const Handle = struct {
         for (0..h.nmembers) |m| {
             if (w & bit(m) == 0 or solo_quiet) continue;
             d.win |= bit(m);
-            h.liveHeader(m, &d.hdr[m]) catch {};
+            h.liveHeader(m, &d.hdr[m], true) catch {};
         }
-        const read_intent = (h.mode == .declared or h.mode == .occ) and !fault.mutated("no-read-intent");
+        const read_intent = (h.txn_mode == .declared or h.txn_mode == .occ) and !fault.mutated("no-read-intent");
         d.commit[h.slot.?] = .{ .active = 1, .wmask = w, .rmask = if (read_intent) ro else 0, .tid = h.tid, .num = h.marker_num };
         h.pageCommit(solo_quiet);
         h.pageUnlock();
@@ -2002,7 +2131,7 @@ pub const Handle = struct {
         for (0..h.nmembers) |m| {
             if (w & bit(m) == 0) continue;
             var live: [48]u8 = undefined;
-            h.liveHeader(m, &live) catch {
+            h.liveHeader(m, &live, true) catch {
                 published = true;
                 continue;
             };

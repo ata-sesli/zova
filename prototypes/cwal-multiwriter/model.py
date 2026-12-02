@@ -41,6 +41,9 @@ Isolation modes:
              SH (try) until the window closes. Failure: abort (retry).
   occ-nolock occ without the SH read reservations.        (expected unsafe)
   si         occ without read validation (snapshot isolation). (expected unsafe)
+  mixed      declared and occ side by side in one set (D18): writer 0 is
+             declared and writer 1 occ; mixed-r swaps them. (A free choice
+             per transaction exceeds the state limit.)
 
 Checks:
   ATOM  a reader or a recovered state sees each transaction on all of its
@@ -60,6 +63,7 @@ Checks:
   ./model.py --mode occ --scenario iso --mutation no-read-intent --trace
   ./model.py --mode occ --scenario solo3 --mutation no-solo-discard \
              --replay solo-discard.trace          # follow one directed trace
+  ./model.py --mode mixed --scenario iso --mutation occ-no-read-validation
 """
 import argparse, collections, functools, itertools, sys, time
 
@@ -79,7 +83,7 @@ SHAPES = (
 
 # Txn record: tid, writer, rset, wset, reads ((m, frames)...), before
 # (frozenset of tids closed when it began), status.
-T = collections.namedtuple("T", "tid w rset wset reads before status")
+T = collections.namedtuple("T", "tid w rset wset reads before status strat", defaults=("",))
 S = collections.namedtuple("S", "wal disk mx ck win hdr ver owner rown fence seq ex sh "
                                 "wr rd hist obs ctr kills crashes reads")
 
@@ -103,6 +107,12 @@ class MW:
     def __init__(self, mode, mut, txns, kills, crashes, power, shapes=SHAPES, reads=2):
         self.mode, self.mut, self.k, self.reads = mode, mut, txns, reads
         self.kills, self.crashes, self.power, self.shapes = kills, crashes, power, shapes
+
+    def strat(self, w):
+        """The concurrency strategy of writer w's transactions."""
+        if self.mode in ("mixed", "mixed-r"):
+            return ("declared", "occ")[(w + (self.mode == "mixed-r")) % 2]
+        return self.mode
 
     def m(self, x):
         return x in self.mut
@@ -238,10 +248,12 @@ class MW:
         if st[0] == "idle":
             if len(s.hist) < self.k:
                 tid = len(s.hist) + 1
+                strat = self.strat(w)
                 for rset, wset in self.shapes:
-                    t = T(tid, w, frozenset(rset), frozenset(wset), (), self.closed(s), "run")
-                    first = "lock" if self.mode == "declared" else "snap"
-                    yield f"w{w} begin t{tid} r{list(rset)} w{list(wset)}", \
+                    t = T(tid, w, frozenset(rset), frozenset(wset), (), self.closed(s), "run", strat)
+                    first = "lock" if strat == "declared" else "snap"
+                    how = f" {strat}" if self.mode.startswith("mixed") else ""
+                    yield f"w{w} begin t{tid}{how} r{list(rset)} w{list(wset)}", \
                         s._replace(hist=s.hist + (t,), wr=setm(s.wr, w, (first, tid, 0, ()))), None
             for m in range(N):
                 if (s.ex[m] is None and not s.sh[m] and s.ck[m] < s.mx[m]) and \
@@ -250,6 +262,7 @@ class MW:
             return
         phase, tid, i, sv = st
         t = self.txn(s, tid)
+        mode = t.strat
         allm = sorted(t.rset | t.wset)
         go = lambda ph, i2=0, sv2=sv, st2=s: st2._replace(wr=setm(st2.wr, w, (ph, tid, i2, sv2)))
         if phase == "lock":                       # declared: slot order
@@ -262,6 +275,8 @@ class MW:
                         yield self.abort(s2, w, tid, why)
                     else:
                         yield f"w{w} t{tid} R[m{m}] EX", go(*nxt, st2=s2), None
+            elif self.m("declared-no-read-reservation"):
+                yield f"w{w} t{tid} skips R[m{m}] SH", go(*nxt), None
             elif s.ex[m] is None:
                 s2, why = self.take_sh(s, w, m)
                 if why:
@@ -272,7 +287,7 @@ class MW:
             reads = tuple((m, tids(s.wal[m][:self.cut(s, m)])) for m in allm)
             s2 = self.seth(s, tid, reads=reads)
             sv2 = tuple(s.ver[m] if not s.win[m] else -1 for m in range(N))
-            nxt = "xw" if self.mode != "declared" else "hook"
+            nxt = "xw" if mode != "declared" else "hook"
             yield f"w{w} t{tid} snapshot", go(nxt, 0, sv2, s2), None
         elif phase == "xw":                       # occ/si: lazy EX on writes
             ws = sorted(t.wset)
@@ -290,17 +305,19 @@ class MW:
                 yield f"w{w} t{tid} R[m{m}] EX", go(*nxt, st2=s2), None
         elif phase == "hook":
             ro = sorted(t.rset - t.wset)
-            if self.mode in ("occ", "occ-nolock"):
+            if mode in ("occ", "occ-nolock"):
                 for m in ro:
+                    if self.m("occ-no-read-validation"):
+                        break
                     if sv[m] != s.ver[m] or s.win[m] or m in s.fence or s.owner[m] is not None:
                         yield self.abort(s, w, tid, f"read m{m} changed")
                         return
-                if self.mode == "occ":
+                if mode == "occ":
                     if any(s.ex[m] is not None for m in ro):
                         yield self.abort(s, w, tid, "read member reserved by a writer")
                         return
                     s = s._replace(sh=tuple(h | {w} if m in ro else h for m, h in enumerate(s.sh)))
-            elif self.mode == "si" and any(m in s.fence for m in ro):
+            elif mode == "si" and any(m in s.fence for m in ro):
                 yield self.abort(s, w, tid, "read member fenced")
                 return
             num = s.ctr + 1 if len(t.wset) >= 2 else 0
@@ -310,7 +327,7 @@ class MW:
                 if len(t.wset) >= 2 or not self.m("no-solo-window"):
                     win, hdr = setm(win, m, 1), setm(hdr, m, s.mx[m])
                 owner = setm(owner, m, (w, tid, ws, al))
-            if self.mode in ("declared", "occ") and not self.m("no-read-intent"):
+            if mode in ("declared", "occ") and not self.m("no-read-intent"):
                 for m in ro:
                     rown = setm(rown, m, rown[m] | {(w, tid, "r", ws, al)})
             bump = 0 if len(t.wset) == 1 and self.m("no-solo-window") else 2
@@ -548,6 +565,13 @@ MUTATIONS = ["early-release", "no-solo-window", "single-newest-recovery", "ne-ru
              "ckpt-ignores-fence", "no-read-intent", "fence-wset-only"]
 
 
+# Mixed strategies (D18). `no-footprint-gate` and `no-rebuild-restart` are
+# not modeled: every model transaction touches only its declared members,
+# and the model has no wal-index.
+MIXED_MUTATIONS = ["declared-no-read-reservation", "occ-no-read-validation", "no-read-intent", "early-release",
+                   "ne-rule", "no-death-fence"]
+
+
 # Scenario: (members, shapes, txns, reads, power). Each is sized to finish in
 # about two minutes; one kill and one crash are always allowed.
 SCENARIOS = {
@@ -575,7 +599,8 @@ def job(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["declared", "occ", "occ-nolock", "si"])
+    ap.add_argument("--mode", choices=["declared", "occ", "occ-nolock", "si", "mixed", "mixed-r"])
+    ap.add_argument("--only-mixed", action="store_true", help="only the mixed-strategy runs (D18)")
     ap.add_argument("--mutation", default="")
     ap.add_argument("--scenario", choices=sorted(SCENARIOS))
     ap.add_argument("--txns", type=int, default=3)
@@ -614,6 +639,10 @@ def main():
     jobs += [(f"occ {mu}", "occ", {mu}, sc, False) for mu in MUTATIONS for sc in EXHAUSTIVE]
     jobs += [(f"declared {mu}", "declared", {mu}, sc, False) for mu in ("no-read-intent", "fence-wset-only")
              for sc in EXHAUSTIVE]
+    mixed = [(m, m, set(), sc, False) for m in ("mixed", "mixed-r") for sc in EXHAUSTIVE]
+    mixed += [(f"{m} {mu}", m, {mu}, sc, False) for m in ("mixed", "mixed-r") for mu in MIXED_MUTATIONS
+              for sc in EXHAUSTIVE]
+    jobs = mixed if a.only_mixed else jobs + mixed
     print(f"{len(jobs)} runs, {a.jobs} at a time", flush=True)
     results = collections.defaultdict(list)
     import multiprocessing
@@ -622,7 +651,7 @@ def main():
             report(f"{label} [{sc}]", r, dt, False)
             results[label].append((sc, r))
     here = __file__.rsplit("/", 1)[0] if "/" in __file__ else "."
-    for sc, path, mu in REPLAYS:
+    for sc, path, mu in ([] if a.only_mixed else REPLAYS):
         N, shapes, txns, reads, power = SCENARIOS[sc]
         labels = [x.strip() for x in open(f"{here}/{path}") if x.strip()]
         for mode, mut in (("occ", set()), ("occ", {mu})):
@@ -636,7 +665,7 @@ def main():
     for label, rs in sorted(results.items()):
         caught = [sc for sc, r in rs if r["violation"] and r["violation"] != "state limit reached"]
         limit = [sc for sc, r in rs if r["violation"] == "state limit reached"]
-        expect_ok = label in ("declared", "occ")
+        expect_ok = label in ("declared", "occ", "mixed", "mixed-r")
         good = (not caught and not limit) if expect_ok else bool(caught)
         bad += not good
         want = "no violation" if expect_ok else "a violation"

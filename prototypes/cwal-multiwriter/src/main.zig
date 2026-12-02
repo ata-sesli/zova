@@ -6,7 +6,11 @@
 //!   mw exec <dir> --members N --role writer|reader --mode M      (stdin script)
 //!   mw work <dir> --members N --role writer|reader --mode M --label L
 //!           [--txns T --keys K --seed S --base B --wmax W --rmax R
-//!            --allow MASK --cross PCT --ckpt PCT --global 1]
+//!            --allow MASK --cross PCT --ckpt PCT --global 1
+//!            --rfix MASK --hold-ms MS]
+//!
+//! --mode mixed (work): each transaction picks declared or occ at random.
+//! exec's `begin TID R W [d|o]` picks the strategy per transaction.
 //!   mw dump <dir> --members N
 //!   mw plain <dir> --members N --txns T --wmask MASK   (no protocol: sync baseline)
 //!   mw plapply <dir> --seed S   (power loss: roll back unsynced writes,
@@ -143,9 +147,14 @@ fn seed(dir: []const u8, members: usize, keys: u64) void {
 // exec: one command per stdin line, one reply line each
 // ---------------------------------------------------------------------------
 
+/// `--mode mixed`: the strategy is chosen per transaction.
+fn isMixed(args: Args) bool {
+    return std.mem.eql(u8, args.get("--mode") orelse "", "mixed");
+}
+
 fn openHandle(args: Args, dir: []const u8) *mw.Handle {
     const role = std.meta.stringToEnum(mw.Role, args.get("--role") orelse "writer") orelse die("bad --role", .{});
-    const mode = std.meta.stringToEnum(mw.Mode, args.get("--mode") orelse "declared") orelse die("bad --mode", .{});
+    const mode = if (isMixed(args)) .declared else std.meta.stringToEnum(mw.Mode, args.get("--mode") orelse "declared") orelse die("bad --mode", .{});
     return mw.Handle.open(.{
         .dir = dir,
         .members = args.int("--members", 2),
@@ -187,8 +196,13 @@ fn execCmd(args: Args, dir: []const u8) void {
             tid = parseWord(&it);
             const r: u32 = @intCast(parseWord(&it));
             const w: u32 = @intCast(parseWord(&it));
+            const mode: mw.Mode = if (it.next()) |word| switch (word[0]) {
+                'd' => .declared,
+                'o' => .occ,
+                else => die("bad strategy {s}", .{word}),
+            } else hh.mode;
             logged = 0;
-            if (hh.begin(tid, r, w)) out("ok\n", .{}) else |err| out("err {s}\n", .{@errorName(err)});
+            if (hh.beginAs(tid, r, w, mode)) out("ok\n", .{}) else |err| out("err {s}\n", .{@errorName(err)});
         } else if (std.mem.eql(u8, cmd, "get")) {
             const m = parseWord(&it);
             const k = parseWord(&it);
@@ -309,6 +323,9 @@ fn work(args: Args, dir: []const u8) void {
     const ckpt = args.int("--ckpt", 5);
     const global = args.int("--global", 0) != 0;
     const quiet = args.int("--quiet", 0) != 0;
+    const mixed = isMixed(args);
+    const rfix: u32 = @intCast(args.int("--rfix", 0));
+    const hold_ms = args.int("--hold-ms", 0);
     const all: u32 = @intCast((@as(u64, 1) << @intCast(members)) - 1);
 
     var path_buf: [1100]u8 = undefined;
@@ -334,6 +351,9 @@ fn work(args: Args, dir: []const u8) void {
     var ok_count: u64 = 0;
     var attempts: u64 = 0;
     var aborts: [8]u64 = @splat(0);
+    // Per strategy (declared, occ): commits and aborts.
+    var ok_by: [2]u64 = @splat(0);
+    var abort_by: [2]u64 = @splat(0);
     var fenced_run: u64 = 0;
     const t0 = mw.monotonicNs();
     const syncs0 = mw.fault.syncs;
@@ -387,17 +407,20 @@ fn work(args: Args, dir: []const u8) void {
             const extra = below(wmax);
             for (0..extra) |_| wmask |= bit(allowed[below(nallowed)]);
         }
-        var rmask: u32 = 0;
+        var rmask: u32 = rfix;
         for (0..below(rmax + 1)) |_| rmask |= bit(below(members));
         rmask &= ~wmask;
+        const strat: mw.Mode = if (mixed) (if (below(2) == 0) .declared else .occ) else h.mode;
+        const si: usize = if (strat == .declared) 0 else 1;
         counter += 1;
         const tid = base + counter;
         const tb = mw.monotonicNs();
-        h.begin(tid, rmask, if (global) all else wmask) catch |err| {
+        h.beginAs(tid, rmask, if (global) all else wmask, strat) catch |err| {
+            abort_by[si] += 1;
             if (handleAbort(h, &log, &aborts, &fenced_run, err)) break;
             continue;
         };
-        log.add("B {d} {d} {x} {x}\n", .{ tid, tb, rmask, wmask });
+        log.add("B {d} {d} {x} {x} {s}\n", .{ tid, tb, rmask, wmask, if (strat == .declared) "d" else "o" });
         var logged: u32 = 0;
         var failed: ?mw.Error = null;
         // Reads first (some before, some after writes, in member order).
@@ -421,28 +444,34 @@ fn work(args: Args, dir: []const u8) void {
         if (failed) |err| {
             h.rollback();
             log.len = 0;
+            abort_by[si] += 1;
             if (handleAbort(h, &log, &aborts, &fenced_run, err)) break;
             continue;
         }
         log.flush();
+        // A declared transaction holds its reservations meanwhile (X6).
+        if (hold_ms != 0 and strat == .declared) _ = c.usleep(@intCast(hold_ms * 1000));
         if (h.commit()) {
             log.add("C {d} {d} ok\n", .{ tid, mw.monotonicNs() });
             log.flush();
             ok_count += 1;
+            ok_by[si] += 1;
             fenced_run = 0;
         } else |err| {
             log.add("C {d} {d} err:{s}\n", .{ tid, mw.monotonicNs(), @errorName(err) });
             log.flush();
+            abort_by[si] += 1;
             if (handleAbort(h, &log, &aborts, &fenced_run, err)) break;
         }
     }
     const elapsed = mw.monotonicNs() - t0;
     if (!quiet or true) {
-        out("stats label={s} ok={d} attempts={d} elapsed_ns={d} syncs={d} cross={d} busy={d} conflict={d} retry={d} fenced={d} io={d} other={d} seqretry={d} snapretry={d} finished_dead={d} discarded_dead={d} fenced_dead={d} fenced_failed={d} truncated_failed={d}\n", .{
+        out("stats label={s} ok={d} attempts={d} elapsed_ns={d} syncs={d} cross={d} busy={d} conflict={d} retry={d} fenced={d} io={d} other={d} seqretry={d} snapretry={d} finished_dead={d} discarded_dead={d} fenced_dead={d} fenced_failed={d} truncated_failed={d} rebuild={d} rebuild_restarts={d} ok_declared={d} ok_occ={d} abort_declared={d} abort_occ={d}\n", .{
             label,                        ok_count,                 attempts,              elapsed,                    mw.fault.syncs - syncs0,
             h.stats.cross_commits,        aborts[0],                aborts[1],             aborts[2],                  aborts[3],
             aborts[4],                    aborts[5],                h.stats.seq_retries,   h.stats.snapshot_retries,   h.stats.finished_dead,
-            h.stats.discarded_dead,       h.stats.fenced_dead,      h.stats.fenced_failed, h.stats.truncated_failed,
+            h.stats.discarded_dead,       h.stats.fenced_dead,      h.stats.fenced_failed, h.stats.truncated_failed,   aborts[6],
+            h.stats.rebuild_restarts,     ok_by[0],                 ok_by[1],              abort_by[0],                abort_by[1],
         });
     }
     h.close();
@@ -455,6 +484,7 @@ fn countAbort(aborts: *[8]u64, err: anyerror) void {
         error.Retry => 2,
         error.Fenced => 3,
         error.Io => 4,
+        error.Rebuild => 6,
         else => 5,
     };
     aborts[i] += 1;

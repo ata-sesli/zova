@@ -1,0 +1,4 @@
+PASS matrix declared   -                        caught 0/10 (221.2s)
+PASS matrix occ        -                        caught 0/10 (275.9s)
+PASS matrix si         -                        caught 10/10 (218.4s)
+PASS matrix occ_nolock -                        caught 4/10 (238.8s)

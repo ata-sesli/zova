@@ -1,0 +1,5 @@
+# Single-strategy runs after the per-writer strategy change; state counts equal results.txt.
+declared [solo]                                            states=   917131    39.2s  ok
+occ [iso]                                                  states=  2775190   109.2s  ok
+occ-nolock [iso]                                           states=  1563303    62.3s  VIOLATION SER: no serial order explains the reads, frames and observations
+si [iso]                                                   states=    76403     2.6s  VIOLATION SER: no serial order explains the reads, frames and observations

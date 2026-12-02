@@ -12,8 +12,10 @@ observed and the recovered final state:
   REC   recovery did not refuse;
   LIVE  no live commit was taken for a dead one.
 
-  python3 -I mwtest.py --bin BIN --work DIR directed   # C1-C10, each mode/mutation
+  python3 -I mwtest.py --bin BIN --work DIR directed   # C1-C10, X1-X6, N3; each mode/mutation
   python3 -I mwtest.py --bin BIN --work DIR stress --mode occ --rounds 20
+  python3 -I mwtest.py --bin BIN --work DIR stress --mode mixed --writers 8 --idle 56   # D18, D20
+  python3 -I mwtest.py --bin BIN --work DIR slots --members 31   # 64 writable handles, the 65th refused
   python3 -I mwtest.py --bin BIN --work DIR matrix     # stress per mode and mutation
   python3 -I mwtest.py --bin BIN --work DIR fsyncs     # fsyncs per commit vs plain SQLite
   python3 -I mwtest.py --bin BIN --work DISKDIR throughput --txns 300   # disjoint writers
@@ -331,28 +333,31 @@ class Proc:
         return self.reply(timeout)
 
     # Logged transaction steps (same format as `mw work`).
-    def begin(self, tid, r=0, w=0):
-        self.tid = tid
-        tb = time.monotonic_ns()
-        res = self.call(f"begin {tid} {r} {w}")
-        self.active = res == "ok"
-        if res == "ok":
-            self.log.write(f"B {tid} {tb} {r:x} {w:x}\n")
-            self.log.flush()
-        return res
+    # strat: None (the handle's mode), "d" (declared) or "o" (occ).
+    def begin(self, tid, r=0, w=0, strat=None):
+        self.begin_async(tid, r, w, strat)
+        return self.begin_done()
 
-    def begin_async(self, tid, r=0, w=0):
+    def begin_async(self, tid, r=0, w=0, strat=None):
         self.tid = tid
         self.pending_tb = time.monotonic_ns()
-        self.pending = (tid, r, w)
-        self.send(f"begin {tid} {r} {w}")
+        self.pending = (tid, r, w, strat)
+        self.send(f"begin {tid} {r} {w}" + (f" {strat}" if strat else ""))
+
+    def begin_waits(self, t=0.3):
+        """Whether a begin_async is still waiting after t seconds."""
+        early = self.reply(t)
+        if early is None:
+            return True
+        self.buf = early + "\n" + self.buf
+        return False
 
     def begin_done(self, timeout=15):
         res = self.reply(timeout)
-        tid, r, w = self.pending
+        tid, r, w, strat = self.pending
         self.active = res == "ok"
         if res == "ok":
-            self.log.write(f"B {tid} {self.pending_tb} {r:x} {w:x}\n")
+            self.log.write(f"B {tid} {self.pending_tb} {r:x} {w:x}" + (f" {strat}" if strat else "") + "\n")
             self.log.flush()
         return res
 
@@ -733,6 +738,326 @@ def c10_fenced_rebuild(mode, mutate):
     return (violations, stats), s.events
 
 
+# ---------------------------------------------------------------------------
+# Cross-strategy scenarios (D18): declared and occ transactions in one set.
+# x = m0, y = m1. Handles run `--mode mixed`; each begin names its strategy.
+# An EXPECT line is a violation only in the unmutated run, so a mutation run
+# is caught by the checker (ATOM/SER/DUR) alone.
+# ---------------------------------------------------------------------------
+
+def expect(v, mutate, ok, what):
+    if not mutate and not ok:
+        v.append(f"EXPECT {what}")
+
+
+def x1(mode, mutate):
+    """O (occ) reads x; D (declared r={y} w={x}) reads y, writes x, commits; O writes y: Conflict."""
+    s = Scenario(f"x1-{mode}-{mutate or 'none'}", 2, mutate)
+    o, d = s.proc("o", mode="mixed"), s.proc("d", mode="mixed")
+    o.begin(1, 1, 2, "o")
+    o.get(0)
+    s.note(f"D begin: {d.begin(2, 2, 1, 'd')}")
+    d.get(1)
+    d.put(0)
+    s.note(f"D commit: {d.commit()}")
+    s.note(f"O put y: {o.put(1)}")
+    res = o.commit()
+    s.note(f"O commit: {res}")
+    v, st = s.finish()
+    expect(v, mutate, res == "err Conflict", f"O commit Conflict, got {res}")
+    return (v, st), s.events
+
+
+def x2a(mode, mutate):
+    """D (declared r={x} w={y}) reads x; O (occ) writes x: Busy. (Mutation: O commits, a reader reads, D commits.)"""
+    s = Scenario(f"x2a-{mode}-{mutate or 'none'}", 2, mutate)
+    d, o, r = s.proc("d", mode="mixed"), s.proc("o", mode="mixed"), s.proc("r", role="reader", mode="mixed")
+    d.begin(1, 1, 2, "d")
+    d.get(0)
+    o.begin(2, 0, 1, "o")
+    res = o.put(0)
+    s.note(f"O put x: {res}")
+    if res == "ok":
+        s.note(f"O commit: {o.commit()}")
+        s.note(f"reader: {r.read()}")
+    d.put(1)
+    dres = d.commit()
+    s.note(f"D commit: {dres}")
+    v, st = s.finish()
+    expect(v, mutate, res == "err Busy", f"O put x Busy, got {res}")
+    expect(v, mutate, dres == "ok", f"D commit ok, got {dres}")
+    return (v, st), s.events
+
+
+def x2b(mode, mutate):
+    """O (occ) writes x; D (declared r={x} w={y}) waits at begin; O commits; D reads O's x, commits."""
+    s = Scenario(f"x2b-{mode}-{mutate or 'none'}", 2, mutate)
+    o, d = s.proc("o", mode="mixed"), s.proc("d", mode="mixed")
+    o.begin(2, 0, 1, "o")
+    o.put(0)
+    d.begin_async(3, 1, 2, "d")
+    waited = d.begin_waits()
+    s.note(f"D waited: {waited}")
+    s.note(f"O commit: {o.commit()}")
+    s.note(f"D begin: {d.begin_done()}")
+    got = d.get(0)
+    s.note(f"D get x: {got}")
+    d.put(1)
+    res = d.commit()
+    s.note(f"D commit: {res}")
+    v, st = s.finish()
+    expect(v, mutate, waited, "D waited for O's R[x]")
+    expect(v, mutate, got == "ok 2" and res == "ok", f"D read t2 and committed, got {got}, {res}")
+    return (v, st), s.events
+
+
+def x3a(mode, mutate):
+    """D (declared w={x}) holds R[x]; O (occ) writes x: Busy; D commits."""
+    s = Scenario(f"x3a-{mode}-{mutate or 'none'}", 2, mutate)
+    d, o = s.proc("d", mode="mixed"), s.proc("o", mode="mixed")
+    d.begin(1, 0, 1, "d")
+    o.begin(2, 0, 1, "o")
+    res = o.put(0)
+    s.note(f"O put x: {res}")
+    d.put(0)
+    dres = d.commit()
+    s.note(f"D commit: {dres}")
+    v, st = s.finish()
+    expect(v, mutate, res == "err Busy" and dres == "ok", f"O Busy and D ok, got {res}, {dres}")
+    return (v, st), s.events
+
+
+def x3b(mode, mutate):
+    """O (occ) writes x first; D (declared w={x}) waits at begin; O commits; D writes x and commits."""
+    s = Scenario(f"x3b-{mode}-{mutate or 'none'}", 2, mutate)
+    o, d = s.proc("o", mode="mixed"), s.proc("d", mode="mixed")
+    o.begin(1, 0, 1, "o")
+    o.put(0)
+    d.begin_async(2, 0, 1, "d")
+    waited = d.begin_waits()
+    ores = o.commit()
+    s.note(f"D waited: {waited}; O commit: {ores}")
+    s.note(f"D begin: {d.begin_done()}")
+    d.put(0)
+    res = d.commit()
+    s.note(f"D commit: {res}")
+    v, st = s.finish()
+    expect(v, mutate, waited and ores == "ok" and res == "ok", f"D waited, both committed, got {waited}, {ores}, {res}")
+    return (v, st), s.events
+
+
+def x3c(mode, mutate):
+    """O (occ) snapshot reads x; D (declared w={x}) writes x and commits; O writes x: Conflict."""
+    s = Scenario(f"x3c-{mode}-{mutate or 'none'}", 2, mutate)
+    o, d = s.proc("o", mode="mixed"), s.proc("d", mode="mixed")
+    o.begin(1, 0, 1, "o")
+    o.get(0)
+    d.begin(2, 0, 1, "d")
+    d.put(0)
+    s.note(f"D commit: {d.commit()}")
+    res = o.put(0)
+    s.note(f"O put x: {res}")
+    o.commit()
+    v, st = s.finish()
+    expect(v, mutate, res == "err Conflict", f"O put x Conflict, got {res}")
+    return (v, st), s.events
+
+
+def x4a(mode, mutate):
+    """O (occ) holds R[x] EX and dies before its commit; the waiting D (declared w={x}) proceeds."""
+    s = Scenario(f"x4a-{mode}-{mutate or 'none'}", 2, mutate)
+    o, d = s.proc("o", mode="mixed"), s.proc("d", mode="mixed")
+    o.begin(1, 0, 1, "o")
+    o.put(0)
+    d.begin_async(2, 0, 1, "d")
+    waited = d.begin_waits()
+    o.kill()
+    b = d.begin_done()
+    d.put(0)
+    res = d.commit()
+    s.note(f"D waited: {waited}; begin: {b}; commit: {res}")
+    v, st = s.finish()
+    expect(v, mutate, waited and res == "ok", f"D waited and committed, got {waited}, {res}")
+    return (v, st), s.events
+
+
+def x4b(mode, mutate):
+    """O (occ) w={x,y} dies at its commit hook (windows open); the waiting D (declared w={x}) gets Fenced."""
+    s = Scenario(f"x4b-{mode}-{mutate or 'none'}", 2, mutate)
+    o = s.proc("o", mode="mixed", env={"MW_PAUSE": "hook"})
+    d = s.proc("d", mode="mixed")
+    o.begin(1, 0, 3, "o")
+    o.put(0)
+    o.put(1)
+    o.commit_async()
+    s.note(f"O at hook: {o.reached('hook')}")
+    d.begin_async(2, 0, 1, "d")
+    waited = d.begin_waits()
+    o.kill()
+    b = d.begin_done()
+    s.note(f"D waited: {waited}; begin: {b}")
+    v, st = s.finish()
+    expect(v, mutate, waited and b == "err Fenced", f"D waited and was Fenced, got {waited}, {b}")
+    return (v, st), s.events
+
+
+def x5(mode, mutate):
+    """D (declared w={y}) reads the undeclared x: refused. (Mutation: O writes x and commits, a reader reads, D commits.)"""
+    s = Scenario(f"x5-{mode}-{mutate or 'none'}", 2, mutate)
+    d, o, r = s.proc("d", mode="mixed"), s.proc("o", mode="mixed"), s.proc("r", role="reader", mode="mixed")
+    d.begin(1, 0, 2, "d")
+    res = d.get(0)
+    s.note(f"D get undeclared x: {res}")
+    o.begin(2, 0, 1, "o")
+    o.put(0)
+    s.note(f"O commit: {o.commit()}")
+    s.note(f"reader: {r.read()}")
+    s.note(f"D put y: {d.put(1)}")
+    s.note(f"D commit: {d.commit()}")
+    v, st = s.finish()
+    expect(v, mutate, res == "err Protocol", f"D get x refused with Protocol, got {res}")
+    return (v, st), s.events
+
+
+def x6(mode, mutate, hold_ms=10):
+    """Two declared workers hold R[x] SH (read x, write y or z, hold_ms each);
+    two occ workers write x. Records occ aborts; passes with progress and no
+    violation."""
+    s = Scenario(f"x6-{mode}-{mutate or 'none'}", 3, mutate)
+    env = dict(os.environ)
+    if mutate:
+        env["MW_MUTATE"] = mutate
+    procs = []
+    for i in range(4):
+        declared = i < 2
+        args = [BIN, "work", s.dir, "--members", "3", "--role", "writer", "--mode", "declared" if declared else "occ",
+                "--label", f"x6w{i}", "--base", str(i + 1), "--seed", str(i + 7), "--txns", "40" if declared else "20",
+                "--keys", "2", "--wmax", "1", "--rmax", "0", "--cross", "0", "--ckpt", "0", "--wait-ms", "10000",
+                "--allow", "6" if declared else "1"] + (["--rfix", "1", "--hold-ms", str(hold_ms)] if declared else [])
+        procs.append(subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True))
+    agg = {}
+    timeout = False
+    for p in procs:
+        try:
+            out, _ = p.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            timeout = True
+            p.kill()
+            out, _ = p.communicate()
+        for line in out.splitlines():
+            if line.startswith("stats "):
+                kv = dict(x.partition("=")[::2] for x in line.split()[1:])
+                for k in ("ok_declared", "ok_occ", "abort_declared", "abort_occ", "busy", "conflict"):
+                    agg[k] = agg.get(k, 0) + int(kv[k])
+    s.note(f"hold={hold_ms}ms {agg} timeout={timeout}")
+    v, st = s.finish()
+    expect(v, mutate, not timeout and agg.get("ok_occ", 0) == 40 and agg.get("ok_declared", 0) == 80,
+           f"every worker finished, got {agg} timeout={timeout}")
+    return (v, st), s.events
+
+
+# ---------------------------------------------------------------------------
+# N3: a member's wal-index needs a rebuild while a declared transaction holds
+# R[m] SH. The expected outcome is the declared transaction committing; under
+# `no-rebuild-restart` it is refused, which is the failure these catch.
+# ---------------------------------------------------------------------------
+
+def shm_header(d, m):
+    with open(os.path.join(d, f"m{m}.db-shm"), "rb") as f:
+        b = f.read(96)
+    return b[:48], b[48:96]
+
+
+def zero_header(d, m):
+    with open(os.path.join(d, f"m{m}.db-shm"), "r+b") as f:
+        f.write(b"\0" * 96)
+
+
+def n3_declared(s, d, tid, strat="d"):
+    """D declared r={m1} w={m0}: begin, read m1, write m0, commit."""
+    b = d.begin(tid, 2, 1, strat)
+    g = d.get(1)
+    d.put(0)
+    c = d.commit()
+    s.note(f"D begin={b} get m1={g} commit={c}")
+    return b == "ok" and (g or "").startswith("ok") and c == "ok"
+
+
+def n3a1(mode, mutate):
+    """Every handle with the members' -shm open is gone; a new handle's
+    declared transaction reads m1 (SQLite rebuilds the wal-index at open)."""
+    s = Scenario(f"n3a1-{mode}-{mutate or 'none'}", 2, mutate)
+    a = s.proc("a", mode="mixed")
+    a.begin(1, 0, 2, "o")
+    a.put(1)
+    s.note(f"A commit: {a.commit()}")
+    a.kill()
+    d = s.proc("d", mode="mixed")
+    ok = n3_declared(s, d, 2)
+    v, st = s.finish()
+    if not ok:
+        v.append("N3 declared transaction refused")
+    return (v, st), s.events
+
+
+def n3a2(mode, mutate):
+    """m1's wal-index header is uninitialised (zeroed) under a live, idle
+    handle: a declared transaction, an occ one and a reader read m1. Stand-in
+    for case (a): an open handle keeps every -shm mapped and SQLite's DMS
+    lock held, so SQLite does not reinitialise a wal-index under it."""
+    s = Scenario(f"n3a2-{mode}-{mutate or 'none'}", 2, mutate)
+    a = s.proc("a", mode="mixed")
+    a.begin(1, 0, 2, "o")
+    a.put(1)
+    s.note(f"A commit: {a.commit()}")
+    a.kill()
+    d = s.proc("d", mode="mixed")
+    r = s.proc("r", role="reader", mode="mixed")
+    zero_header(s.dir, 1)
+    ok = n3_declared(s, d, 2)
+    zero_header(s.dir, 1)
+    b = d.begin(3, 0, 2, "o")
+    g = d.get(1)
+    d.put(1)
+    c = d.commit()
+    s.note(f"O begin={b} get m1={g} commit={c}")
+    zero_header(s.dir, 1)
+    rv = r.read()
+    s.note(f"reader: {rv}")
+    v, st = s.finish()
+    if not ok:
+        v.append("N3 declared transaction refused")
+    if not (b == "ok" and (g or "").startswith("ok") and c == "ok" and (rv or "").startswith("ok")):
+        v.append("N3 occ transaction or reader refused")
+    return (v, st), s.events
+
+
+def n3b(mode, mutate, killed="o"):
+    """A writer (strategy `killed`) dies between the two wal-index header
+    copies of its solo commit on m1; a declared transaction reads m1."""
+    s = Scenario(f"n3b{killed}-{mode}-{mutate or 'none'}", 2, mutate)
+    a = s.proc("a", mode="mixed", env={"MW_KILL": "hdr-m1"})
+    d = s.proc("d", mode="mixed")
+    a.begin(1, 0, 2, killed)
+    a.put(1)
+    s.note(f"A commit: {a.commit(timeout=3)}")
+    a.kill()
+    h0, h1 = shm_header(s.dir, 1)
+    torn = h0 != h1
+    s.note(f"m1 header torn: {torn}")
+    ok = n3_declared(s, d, 2)
+    v, st = s.finish()
+    if not torn:
+        v.append("HARNESS m1's header is not torn")
+    if not ok:
+        v.append("N3 declared transaction refused")
+    return (v, st), s.events
+
+
+def n3b_declared(mode, mutate):
+    return n3b(mode, mutate, killed="d")
+
+
 # (scenario, the defect it targets, which run must fail)
 DIRECTED = [
     ("C1 write skew", c1, [("si", "")]),
@@ -749,15 +1074,30 @@ DIRECTED = [
     ("C8 no solo window", c8, [("occ", "no-solo-window"), ("declared", "no-solo-window")]),
     ("markers", c9_no_markers, [("occ", "no-markers")]),
     ("C10 fenced wal-index rebuild", c10_fenced_rebuild, [("occ", "no-fenced-rebuild"), ("declared", "no-fenced-rebuild")]),
+    # Cross-strategy (D18) and N3: mixed handles only.
+    ("X1 declared writes, occ read", x1, [("mixed", "occ-no-read-validation")], ("mixed",)),
+    ("X2a occ writes, declared read", x2a, [("mixed", "declared-no-read-reservation")], ("mixed",)),
+    ("X2b declared waits for occ", x2b, [], ("mixed",)),
+    ("X3a ww: declared first", x3a, [], ("mixed",)),
+    ("X3b ww: occ first", x3b, [], ("mixed",)),
+    ("X3c ww: declared after snap", x3c, [], ("mixed",)),
+    ("X4a occ holder dies", x4a, [], ("mixed",)),
+    ("X4b occ dies at hook", x4b, [], ("mixed",)),
+    ("X5 undeclared member", x5, [("mixed", "no-footprint-gate")], ("mixed",)),
+    ("X6 occ under declared SH", x6, [], ("mixed",)),
+    ("N3a1 rebuild at open", n3a1, [], ("mixed",)),
+    ("N3a2 uninitialised header", n3a2, [("mixed", "no-rebuild-restart")], ("mixed",)),
+    ("N3b torn header (occ dies)", n3b, [("mixed", "no-rebuild-restart")], ("mixed",)),
+    ("N3b torn header (decl dies)", n3b_declared, [("mixed", "no-rebuild-restart")], ("mixed",)),
 ]
 
 
 def run_directed(only=None, verbose=False):
     bad = 0
-    for title, fn, defects in DIRECTED:
+    for title, fn, defects, *modes in DIRECTED:
         if only and not any(o in title for o in only):
             continue
-        runs = [("declared", "", False), ("occ", "", False)] + [(m, mu, True) for m, mu in defects]
+        runs = [(m, "", False) for m in (modes[0] if modes else ("declared", "occ"))] + [(m, mu, True) for m, mu in defects]
         for mode, mutate, must_fail in runs:
             t0 = time.time()
             try:
@@ -769,7 +1109,7 @@ def run_directed(only=None, verbose=False):
             bad += not ok
             want = "caught" if must_fail else "clean"
             got = "caught" if failed else "clean"
-            print(f"{'PASS' if ok else 'FAIL'} {title:28} {mode:10} {mutate or '-':24} want={want:6} got={got:6} "
+            print(f"{'PASS' if ok else 'FAIL'} {title:30} {mode:10} {mutate or '-':28} want={want:6} got={got:6} "
                   f"({time.time() - t0:.1f}s)", flush=True)
             if verbose or not ok or must_fail:
                 for v in violations[:4]:
@@ -786,11 +1126,51 @@ def run_directed(only=None, verbose=False):
 # ---------------------------------------------------------------------------
 
 FAULTS = ["none", "kill-one", "kill-all", "powerloss", "powerloss-at-point", "sync-fail", "sync-and-truncate-fail", "kill-at-point"]
-POINTS = ["hook", "write-m0", "write-m1", "sync-m0", "sync-m1", "sync-m2", "wunlock-m0", "phase2", "closed", "page", "rex-m1", "rsh-m0"]
+POINTS = ["hook", "write-m0", "write-m1", "sync-m0", "sync-m1", "sync-m2", "wunlock-m0", "phase2", "closed", "page", "rex-m1", "rsh-m0",
+          "hdr-m0", "hdr-m1"]
+
+
+def open_idle(d, members, n, mode, label):
+    """n writer handles that open and then wait (exec, no commands)."""
+    procs, errs = [], []
+    for i in range(n):
+        env = dict(os.environ)
+        env.update({"MW_LABEL": f"{label}i{i}", "MW_PAUSE_DIR": d})
+        p = subprocess.Popen([BIN, "exec", d, "--members", str(members), "--role", "writer", "--mode", mode],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True)
+        first = p.stdout.readline().strip()
+        if not first.startswith("ready"):
+            errs.append(f"idle {i}: {first}")
+        procs.append(p)
+    return procs, errs
+
+
+def close_idle(procs, kill=False):
+    for p in procs:
+        if p.poll() is None:
+            if kill:
+                p.send_signal(signal.SIGKILL)
+            else:
+                try:
+                    p.stdin.write("close\n")
+                    p.stdin.flush()
+                except BrokenPipeError:
+                    pass
+    for p in procs:
+        try:
+            p.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.send_signal(signal.SIGKILL)
+            p.wait()
+        for stream in (p.stdin, p.stdout, p.stderr):
+            try:
+                stream.close()
+            except BrokenPipeError:
+                pass
 
 
 def stress(mode, mutate="", rounds=12, writers=3, readers=1, members=4, txns=60, seed=1, faults=None, verbose=False, tag="",
-           ckpt=8, cross=50):
+           ckpt=8, cross=50, idle=0):
     rnd = random.Random(seed)
     d = os.path.join(WORK, f"stress-{mode}-{mutate or 'none'}-{seed}{tag}")
     shutil.rmtree(d, ignore_errors=True)
@@ -803,6 +1183,10 @@ def stress(mode, mutate="", rounds=12, writers=3, readers=1, members=4, txns=60,
         fault = rnd.choice(faults)
         fault_log.append(fault)
         powerloss = fault in ("powerloss", "powerloss-at-point")
+        # Idle writable handles: open before the round, hold their slots.
+        idle_procs, idle_errs = open_idle(d, members, idle, mode, f"r{rd}") if idle else ([], [])
+        for e in idle_errs:
+            err_text += "REC " + e + "\n"
         procs = []
         for i in range(writers + readers):
             role = "writer" if i < writers else "reader"
@@ -835,7 +1219,7 @@ def stress(mode, mutate="", rounds=12, writers=3, readers=1, members=4, txns=60,
             if fault == "kill-one":
                 procs[rnd.randrange(writers)].send_signal(signal.SIGKILL)
             elif fault == "kill-all":
-                for p in procs:
+                for p in procs + idle_procs:
                     p.send_signal(signal.SIGKILL)
             else:
                 env = dict(os.environ)
@@ -858,6 +1242,9 @@ def stress(mode, mutate="", rounds=12, writers=3, readers=1, members=4, txns=60,
                 p.send_signal(signal.SIGKILL)
                 p.wait()
         os.unlink(os.path.join(d, "done"))
+        # A power loss stops every process; idle handles wait on stdin and
+        # never see the stop request, so they die here, before plapply.
+        close_idle(idle_procs, kill=powerloss)
         for p in procs:
             out, err = p.communicate()
             err_text += err
@@ -868,7 +1255,8 @@ def stress(mode, mutate="", rounds=12, writers=3, readers=1, members=4, txns=60,
                     for kv in line.split()[1:]:
                         k, _, val = kv.partition("=")
                         if k in ("finished_dead", "discarded_dead", "fenced_dead", "fenced_failed", "truncated_failed",
-                                 "conflict", "busy", "retry", "fenced", "io"):
+                                 "conflict", "busy", "retry", "fenced", "io", "rebuild", "rebuild_restarts",
+                                 "ok_declared", "ok_occ", "abort_declared", "abort_occ"):
                             agg[k] = agg.get(k, 0) + int(val)
             if verbose:
                 sys.stdout.write(out)
@@ -900,6 +1288,25 @@ def stress(mode, mutate="", rounds=12, writers=3, readers=1, members=4, txns=60,
         if line.startswith("LIVE") or line.startswith("REC") or line.startswith("panic") or "reached unreachable" in line:
             violations.append(line)
     return violations, stats, fault_log
+
+
+def slots(members):
+    """D20: 64 writable handles open at once; the 65th open is refused
+    (Busy). Then one of them commits, and a reader checks the set."""
+    sc = Scenario(f"slots-{members}", members)
+    procs, errs = open_idle(sc.dir, members, 64, "mixed", "s")
+    extra = subprocess.run([BIN, "exec", sc.dir, "--members", str(members), "--role", "writer", "--mode", "mixed"],
+                           input="close\n", capture_output=True, text=True, timeout=60)
+    first = extra.stdout.splitlines()[0] if extra.stdout else ""
+    close_idle(procs)
+    v, st = sc.finish()
+    v += [f"OPEN {e}" for e in errs]
+    if not first.startswith("open-err Busy"):
+        v.append(f"EXPECT the 65th open refused with Busy, got {first!r}")
+    print(f"{'PASS' if not v else 'FAIL'} slots members={members}: 64 open ({len(errs)} failed), 65th: {first}", flush=True)
+    for x in v[:6]:
+        print(f"      {x}", flush=True)
+    return v
 
 
 def fsyncs(n=50, members=4):
@@ -982,7 +1389,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
     ap.add_argument("--work", required=True)
-    ap.add_argument("what", choices=["directed", "stress", "matrix", "fsyncs", "throughput"])
+    ap.add_argument("what", choices=["directed", "stress", "matrix", "fsyncs", "throughput", "slots"])
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--mode", default="occ")
     ap.add_argument("--mutate", default="")
@@ -992,6 +1399,7 @@ def main():
     ap.add_argument("--writers", type=int, default=3)
     ap.add_argument("--members", type=int, default=4)
     ap.add_argument("--txns", type=int, default=60)
+    ap.add_argument("--idle", type=int, default=0, help="idle writable handles per round (stress)")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--faults", default="", help="comma-separated subset of " + ",".join(FAULTS))
     a = ap.parse_args()
@@ -1002,6 +1410,8 @@ def main():
     if a.what == "fsyncs":
         rows = fsyncs()
         sys.exit(0 if all(abs(r[2] - r[1]) < 1e-9 and abs(r[3] - r[1]) < 1e-9 for r in rows) else 1)
+    if a.what == "slots":
+        sys.exit(1 if slots(a.members) else 0)
     if a.what == "throughput":
         throughput(txns=a.txns)
         sys.exit(0)
@@ -1010,7 +1420,7 @@ def main():
         for s in range(a.seed, a.seed + a.seeds):
             t0 = time.time()
             v, st, fl = stress(a.mode, a.mutate, a.rounds, a.writers, 1, a.members, a.txns, s, verbose=a.verbose,
-                               faults=a.faults.split(",") if a.faults else None)
+                               faults=a.faults.split(",") if a.faults else None, idle=a.idle)
             bad += bool(v)
             print(f"{'FAIL' if v else 'ok  '} stress {a.mode} {a.mutate or '-'} seed={s} {st} faults={','.join(fl)} ({time.time() - t0:.1f}s)", flush=True)
             for x in v[:6]:

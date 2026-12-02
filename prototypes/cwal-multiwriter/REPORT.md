@@ -820,7 +820,7 @@ Status: **fixed in the prototype**. Directed scenario C10.
 
 #### N3. A wal-index rebuild under a shared reservation is refused
 
-Status: **known limitation**, not fixed.
+Status: **fixed in the prototype** (section 10.3).
 
 - Component: prototype protocol.
 - Bug: a transaction holding `R[m]` shared that needs a wal-index rebuild of
@@ -834,7 +834,8 @@ Status: **known limitation**, not fixed.
   open has died. No such failure appeared in the stress runs.
 - Fix: let a reader-only rebuild run under the page lock instead of
   `R[m]`, or retry the transaction after the rebuild. Not designed.
-- Evidence: code reading only.
+- Evidence: code reading only at the time of section 9. Section 10.3
+  reproduces it with the `no-rebuild-restart` mutation and tests the fix.
 
 The page crash-safety item of section 6 is handled. The shared page is
 double-buffered. A holder that dies inside `pageLock` leaves `seq` odd, and
@@ -870,3 +871,201 @@ tests this in the stress matrix.
   used.
 - Busy handling: writers retry `Busy` and `Conflict` after a short random
   sleep. Fairness and starvation were not measured.
+
+## 10. Mixed strategies, wal-index rebuild (N3) and the 2.0 sizes
+
+Issue #312 (MW-1). D18 chooses the strategy for each transaction: declared
+locking when its whole read and write footprint is known at begin, OCC
+otherwise. Section 9 ran each strategy alone: every process, and so every
+writer in a run, used one mode. This section runs both strategies side by
+side in one set. It also fixes N3 (9.4) and raises the prototype to the 2.0
+sizes: 31 members (30 stores plus main) and 64 writable handles (D20).
+
+**Outcome: go for D18's automatic mixed selection.** Every run in 10.4
+passes, and every mutation is caught. This qualifies the protocol in the
+prototype, not Zova: production qualification is #316.
+
+### 10.1 What changed
+
+All in `src/mw.zig`, `src/main.zig`, `mwtest.py` and `model.py`. No Zova
+code, no vendored SQLite and no generated source changed.
+
+- **Strategy per transaction.** `beginAs(tid, r, w, strategy)` fixes the
+  strategy at begin; `begin` uses the handle's default. The hook, the
+  footprint gate and the fence checks read the transaction's strategy
+  instead of the handle's. `work --mode mixed` chooses declared or OCC at
+  random for each transaction and logs it with the transaction.
+- **Sizes.** `max_members` is 31 and `max_writers` 64. The shared page holds
+  two copies of 3,792 bytes of data, 7,616 bytes in all, within its 8,192
+  bytes. Member masks stay 32-bit; writer slots are lock bytes and page
+  entries, not a mask.
+- **N3 fix** (10.3).
+- **Mutations.** Four new ones, each of which must be caught:
+  - `declared-no-read-reservation`: a declared transaction skips `R[m]`
+    shared on the members it only reads;
+  - `occ-no-read-validation`: OCC skips validating its read-only members at
+    the hook, but still takes `R[m]` shared;
+  - `no-footprint-gate`: a declared transaction may write a member outside
+    its declared write set;
+  - `no-rebuild-restart`: begin does not rebuild and restart (N3 as in
+    section 9).
+- **Model.** `--mode mixed` gives writer 0 the declared strategy and writer
+  1 OCC; `mixed-r` swaps them. A free choice for each transaction exceeds
+  the model's state limit of 4 million states. `--only-mixed` runs the
+  mixed jobs.
+
+### 10.2 Why mixing should be safe, and what the tests aim at
+
+Both strategies use the same reservations `R[m]`, version counters, windows
+and markers. Declared takes `R[m]` shared and exclusive in slot order before
+its snapshot, and waits. OCC try-locks exclusive at its first write and
+validates and takes shared at the hook, never waiting while it holds a
+reservation. Each committed transaction holds its whole footprint at one
+point, and its reads equal the state at that point, so conflicting
+transactions are ordered by those points. Only declared transactions wait,
+always in slot order, so there is no deadlock.
+
+The directed cases X1-X6 test the boundaries of that argument:
+
+| Case | Interleaving | Defect run | How the defect was caught |
+|---|---|---|---|
+| X1 | Declared writes `x` while OCC reads `x` | `occ-no-read-validation` | SER cycle t1 → t2 → t1 |
+| X2a | OCC writes `x` while declared reads `x` | `declared-no-read-reservation` | SER cycle through the reader's view |
+| X2b | Declared waits for `R[x]` shared behind OCC's exclusive | | |
+| X3a, X3b | Write-write conflict on `x`, declared first and OCC first | | |
+| X3c | OCC takes `R[x]` after a declared commit that followed OCC's snapshot | | |
+| X4a | Declared waits behind an OCC holder that is killed | | |
+| X4b | OCC is killed at its hook while declared reads its member | | |
+| X5 | Declared touches an undeclared member: refused | `no-footprint-gate` | SER cycle through the reader's view |
+| X6 | OCC writes `x` while two declared workers hold `R[x]` shared for 10 ms each | | |
+
+### 10.3 N3: wal-index rebuild under a shared reservation
+
+Section 9.4 left N3 open: a transaction holding `R[m]` shared that needs a
+wal-index rebuild of `m` failed with `SQLITE_PROTOCOL` after SQLite's
+retries (about 10 s). The fix:
+
+- Only a holder of `R[m]` exclusive updates the wal-index header. So an
+  invalid header is definitive when the transaction holds `R[m]`, or when
+  `R[m]` exclusive can be taken at once. The engine checks the header as
+  SQLite does (both copies equal, initialised, checksum valid).
+- A declared begin opens its snapshot on every footprint member before it
+  returns.
+- When a member needs a rebuild under a held shared reservation, the VFS
+  refuses SQLite's write lock with `SQLITE_BUSY_RECOVERY`. SQLite returns
+  that at once instead of retrying. The transaction fails with `Rebuild`.
+- Begin then releases every reservation, rebuilds the member outside any
+  transaction under `R[m]` exclusive (the N2 path), and starts again, at
+  most 8 times. A rollback of an OCC transaction that hit the refusal also
+  rebuilds before returning, so the caller's retry starts clean.
+
+Tests:
+- **(a), every handle with the `-shm` open died.** A handle that is
+  already open cannot see this case: it maps every member's `-shm` and holds
+  SQLite's DMS lock. It is tested two ways. N3a1: a new handle opens after
+  all others were killed and reads `m` in a declared transaction. N3a2: the
+  wal-index header is zeroed under a live idle handle, and then a declared
+  transaction, an OCC transaction and a reader each read `m`.
+- **(b), a writer killed between the two header copies.** The new kill
+  point `hdr-m{m}` fires in SQLite's `walIndexWriteHdr` barrier, between
+  copy 1 and copy 0. In N3b a writer (OCC in one run, declared in the
+  other) is killed there during a solo commit on `m`. The test checks that
+  the header is torn, then that a declared transaction reads `m`, sees the
+  killed writer's commit, and commits.
+- `no-rebuild-restart` brings the section-9 failure back in N3a2 and N3b
+  (both strategies).
+
+The restart path also ran in the randomized runs: 3 restarts in the mixed
+matrix, in the three seeds that had a kill at `hdr-m0`.
+
+### 10.4 Results
+
+The correctness runs use tmpfs. One pinned `ReleaseSafe` binary ran
+everything (hash in `environment.txt`). Raw output, commands and
+environment: `results/2026-12-02-mixed/`.
+
+| Run | Result | Pass rule |
+|---|---|---|
+| Directed: C1-C10 in declared and OCC, X1-X6, N3 (a) and (b), each with its mutation | 75 of 75 as expected, 27 s | each expected outcome; each mutation caught |
+| Mixed matrix: 3 writers and 1 reader, 4 members, all fault kinds, 10 seeds × 12 rounds × 200 transactions | 0 of 10 seeds with a violation | 0 |
+| Single-strategy matrix on the new layout (`declared`, `occ`, `si`, `occ_nolock`) | `declared`, `occ` 0 of 10; `si` caught 10 of 10, `occ_nolock` 4 of 10 | correct modes clean; unsafe ones caught |
+| Mixed power loss, 8 seeds × 6 rounds | 0 of 8; `no-markers` caught 3 of 8 (ATOM), `ne-rule` 8 of 8 (REC, DUR) | 0; mutations caught |
+| 31 members, mixed, 4 writers, 5 seeds × 6 rounds | 0 of 5 | 0 |
+| 64 writable handles (8 active, 56 idle), 4 members, 5 seeds × 6 rounds | 0 of 5 | 0 |
+| The same with 31 members | 0 of 5 | 0 |
+| `slots`: 64 writable handles, then a 65th | 64 open; the 65th gets `Busy` (4 and 31 members) | refused |
+| Model, mixed and mixed-r, iso, fault, torn4, solo | clean; each of 6 mutations caught | clean; caught |
+| fsyncs per commit, 1, 2, 3 written members | 1.00 / 2.00 / 3.00, equal to plain SQLite | unchanged |
+
+The matrix faults over its 120 rounds: 17 kill-all, 15 kill at a protocol
+point, 13 kill-one, 14 none, 15 power loss, 13 power loss at a protocol
+point, 15 failed sync with a failed truncation, and 18 failed syncs.
+
+**Randomized totals** (all seeds of each run). Commits are those in the
+final state; worker commits are those each worker reported, by strategy.
+Aborts count every failed attempt, which the worker retries.
+
+| Run | Commits (cross-member) | Reader views | Worker commits declared / OCC | Aborts declared / OCC | Killed processes |
+|---|---|---|---|---|---|
+| Mixed matrix | 49,074 (11,135) | 95,648 | 30,403 / 14,043 | 27,837 / 44,318 | 135 |
+| Mixed power loss | 12,777 (3,158) | 32,158 | 6,255 / 2,345 | 0 / 3,924 | 144 |
+| 31 members | 17,790 (5,390) | 6,168 | 9,362 / 7,047 | 6,017 / 8,377 | 38 |
+| 64 handles, 4 members | 28,089 (6,786) | 20,267 | 19,143 / 4,361 | 12,293 / 27,158 | 106 |
+| 64 handles, 31 members | 34,402 (9,948) | 4,041 | 18,657 / 11,400 | 8,894 / 16,238 | 73 |
+
+**Model** (`model-mixed.txt`, 56 runs, 18.6 minutes at 2 jobs). The clean
+mixed runs explore 2,663,931 (iso), 1,584,992 (fault), 1,639,113 (torn4)
+and 936,475 (solo) states in either assignment. The mutations are caught as:
+
+| Mutation | Check that catches it | Scenarios |
+|---|---|---|
+| `occ-no-read-validation` | SER: write skew between the declared and the OCC writer | iso |
+| `declared-no-read-reservation` | LIVE: the declared writer's read-intent entry exists without `R[m]` shared, so another writer takes a live commit for a dead one | iso |
+| `no-read-intent` | SER | iso |
+| `early-release` | LIVE | all four |
+| `ne-rule` | ATOM | iso, fault, torn4 |
+| `no-death-fence` | SER, REC | iso, fault, torn4 |
+
+`no-footprint-gate` and `no-rebuild-restart` have no model counterpart: a
+model transaction touches only its declared members, and the model has no
+wal-index. The real-SQLite runs above catch both. The single-strategy model
+runs reproduce section 3's state counts exactly (`model-regression.txt`).
+
+**Throughput** was not rerun: the strategy choice adds no work on the commit
+path, and fsyncs per commit are unchanged.
+
+### 10.5 Observations for the implementation
+
+These are not failures, but #314 and #315 should account for them.
+
+- **OCC loses to declared under contention.** In the mixed matrix, each
+  strategy ran about half the transactions, but declared committed 30,403
+  and OCC 14,043. In X6, OCC needed 4,496 aborted attempts (4,494 `Busy`) to
+  make 40 commits while two declared workers held `R[x]` shared for 10 ms
+  each. OCC never waits, so a long-running declared reader can starve it.
+  #315's retry policy needs backoff, and possibly a switch to the declared
+  strategy after repeated conflicts when the footprint is known by then.
+- **Fences outlive idle handles.** A fence lasts until recovery, and
+  recovery runs only when the first handle opens the set. With 56 idle
+  handles open, a fence from a dead or failed commit stays in place until
+  every handle has closed. Workers stop after 200 consecutive `Fenced`
+  aborts: 32 such exits in each 64-handle run. #314 needs a way to recover
+  a fenced member while other handles stay open, or must document that a
+  fence holds until all handles close.
+- **N3's restart is bounded.** Begin gives up after 8 rebuild restarts and
+  returns `Rebuild`. No run came close; Zova's mapping of that status
+  belongs to #315's status work.
+
+### 10.6 Limits of this evidence
+
+Section 9.6 applies unchanged: simulated power loss, Linux only (OFD locks,
+`flock`), one host, tmpfs, and no Zova code path. In addition:
+
+- The model fixes one strategy for each writer, in both assignments, and
+  does not let one writer change strategy between transactions. The
+  real-SQLite runs do.
+- The 64-handle runs keep 56 handles idle: open, holding a writer slot, but
+  not running transactions. Activity with more than 8 concurrent writers
+  was not tested.
+- In the model, `declared-no-read-reservation` is caught by the LIVE check,
+  not by an anomaly; the real-SQLite run X2a catches it as an SER cycle.
