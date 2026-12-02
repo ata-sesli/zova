@@ -1,0 +1,26 @@
+occ no-read-intent [iso]                                   states=  1651137    73.0s  VIOLATION SER: no serial order explains the reads, frames and observations
+      1 w0 begin t1 r[1] w[0]
+      2 w0 t1 snapshot
+      3 w0 t1 R[m0] EX
+      4 w0 t1 commit hook: window opens
+      5 w0 t1 write m0
+      6 w0 t1 sync m0
+      7 w0 t1 publish m0
+      8 w1 begin t2 r[] w[1, 2]
+      9 w1 t2 snapshot
+     10 kill w0
+     11 w1 t2 R[m1] EX
+     12 w1 t2 R[m2] EX
+     13 w1 t2 commit hook: window opens
+     14 w1 t2 write m1
+     15 w1 t2 sync m1
+     16 w1 t2 publish m1
+     17 w1 t2 write m2
+     18 w1 t2 sync m2
+     19 w1 t2 publish m2
+     20 w1 t2 phase two: window closes
+     21 read: begin
+     22 read: copy m0
+     23 read: copy m1
+     24 read: copy m2
+     25 read: done m0=[] m1=[2] m2=[2]

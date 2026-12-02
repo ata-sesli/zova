@@ -1,0 +1,26 @@
+occ no-solo-discard [solo3] replay: 25/25 steps, SER: no serial order explains the reads, frames and observations
+      1	w0 begin t1 r[0] w[1]
+      2	w0 t1 snapshot
+      3	w0 t1 R[m1] EX
+      4	w0 t1 commit hook: window opens
+      5	w0 t1 write m1
+      6	kill w0
+      7	w1 begin t2 r[] w[1]
+      8	w1 t2 snapshot
+      9	w1 t2 aborts: m1 changed since the snapshot
+     10	w1 begin t3 r[] w[0]
+     11	w1 t3 snapshot
+     12	w1 t3 R[m0] EX
+     13	w1 t3 commit hook: window opens
+     14	w1 t3 write m0
+     15	w1 t3 sync m0
+     16	w1 t3 publish m0
+     17	w1 t3 phase two: window closes
+     18	w1 t3 releases R
+     19	read: begin
+     20	read: copy m0
+     21	read: copy m1
+     22	read: copy m2
+     23	read: done m0=[3] m1=[] m2=[]
+     24	kill all
+     25	recover

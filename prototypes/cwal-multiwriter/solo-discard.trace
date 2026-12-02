@@ -1,0 +1,25 @@
+w0 begin t1 r[0] w[1]
+w0 t1 snapshot
+w0 t1 R[m1] EX
+w0 t1 commit hook: window opens
+w0 t1 write m1
+kill w0
+w1 begin t2 r[] w[1]
+w1 t2 snapshot
+w1 t2 aborts: m1 changed since the snapshot
+w1 begin t3 r[] w[0]
+w1 t3 snapshot
+w1 t3 R[m0] EX
+w1 t3 commit hook: window opens
+w1 t3 write m0
+w1 t3 sync m0
+w1 t3 publish m0
+w1 t3 phase two: window closes
+w1 t3 releases R
+read: begin
+read: copy m0
+read: copy m1
+read: copy m2
+read: done m0=[3] m1=[] m2=[]
+kill all
+recover

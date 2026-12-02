@@ -1,0 +1,21 @@
+occ no-solo-window [solo]                                  states=   396109    17.1s  VIOLATION SER: no serial order explains the reads, frames and observations
+      1 w0 begin t1 r[] w[0]
+      2 w0 t1 snapshot
+      3 w0 t1 R[m0] EX
+      4 w0 t1 commit hook: window opens
+      5 w0 t1 write m0
+      6 w0 t1 sync m0
+      7 read: begin
+      8 read: copy m0
+      9 w0 t1 publish m0
+     10 w0 t1 phase two: window closes
+     11 w1 begin t2 r[] w[1]
+     12 w1 t2 snapshot
+     13 w1 t2 R[m1] EX
+     14 w1 t2 commit hook: window opens
+     15 w1 t2 write m1
+     16 w1 t2 sync m1
+     17 w1 t2 publish m1
+     18 read: copy m1
+     19 read: copy m2
+     20 read: done m0=[] m1=[2] m2=[]
