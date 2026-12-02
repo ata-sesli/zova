@@ -52,6 +52,7 @@ const (
 	StatusBoundStoreExists         Status = C.ZOVA_BOUND_STORE_EXISTS
 	StatusBoundStoreNotFound       Status = C.ZOVA_BOUND_STORE_NOT_FOUND
 	StatusBoundStoreInvalid        Status = C.ZOVA_BOUND_STORE_INVALID
+	StatusBoundStoreLimit          Status = C.ZOVA_BOUND_STORE_LIMIT
 	StatusVectorCollectionExists   Status = C.ZOVA_VECTOR_COLLECTION_EXISTS
 	StatusVectorCollectionNotFound Status = C.ZOVA_VECTOR_COLLECTION_NOT_FOUND
 	StatusVectorNotFound           Status = C.ZOVA_VECTOR_NOT_FOUND

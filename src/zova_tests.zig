@@ -69,7 +69,7 @@ fn testingExpectScalarText(db: *sqlite.Database, sql: [:0]const u8, expected: []
 
 fn expectBoundObjectEpoch(db: *Database, expected: u64) !void {
     const main_epoch = try testingCount(&db.sqlite_db,
-        \\select object_epoch
+        \\select epoch
         \\from _zova_bound_stores
         \\where role = 'object_store' and name = 'default'
     );
@@ -85,7 +85,7 @@ fn expectBoundObjectEpoch(db: *Database, expected: u64) !void {
 
 fn expectBoundVectorEpoch(db: *Database, expected: u64) !void {
     const main_epoch = try testingCount(&db.sqlite_db,
-        \\select vector_epoch
+        \\select epoch
         \\from _zova_bound_stores
         \\where role = 'vector_store' and name = 'default'
     );
@@ -516,9 +516,9 @@ test "created zova database stores metadata" {
 }
 
 test "current format reserves graph store metadata" {
-    try std.testing.expectEqualStrings("15", format_version);
+    try std.testing.expectEqualStrings("16", format_version);
     try std.testing.expect(std.mem.indexOf(u8, bound_stores_schema_sql, "'graph_store'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bound_stores_schema_sql, "graph_epoch integer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bound_stores_schema_sql, "epoch integer not null") != null);
 
     const result: SplitGraphStoreResult = .{
         .store_path = "graph.zova",
@@ -571,27 +571,27 @@ test "bound graph epochs participate in transactions and skip empty batches" {
     defer db.deinit();
     try db.bindGraphStore(store_path);
     try db.createGraph("deps");
-    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select graph_epoch from _zova_bound_stores where role = 'graph_store'"));
+    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select epoch from _zova_bound_stores where role = 'graph_store'"));
     try db.putGraphNodes(&.{});
-    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select graph_epoch from _zova_bound_stores where role = 'graph_store'"));
+    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select epoch from _zova_bound_stores where role = 'graph_store'"));
 
     try db.begin();
     try db.putGraphNode(.{ .graph_name = "deps", .node_id = "rolled-back", .kind = "file" });
-    try std.testing.expectEqual(@as(i64, 2), try testingCount(&db, "select graph_epoch from _zova_bound_stores where role = 'graph_store'"));
+    try std.testing.expectEqual(@as(i64, 2), try testingCount(&db, "select epoch from _zova_bound_stores where role = 'graph_store'"));
     try std.testing.expectEqual(@as(i64, 2), try testingCount(&db, "select cast(value as integer) from graph_store._zova_meta where key = 'graph_epoch'"));
     try db.rollback();
     try std.testing.expect(!(try db.hasGraphNode("deps", "rolled-back")));
-    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select graph_epoch from _zova_bound_stores where role = 'graph_store'"));
+    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select epoch from _zova_bound_stores where role = 'graph_store'"));
     try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select cast(value as integer) from graph_store._zova_meta where key = 'graph_epoch'"));
 
     try db.savepoint("graph_epoch_rollback");
     try db.putGraphNode(.{ .graph_name = "deps", .node_id = "savepoint-rolled-back", .kind = "file" });
-    try std.testing.expectEqual(@as(i64, 2), try testingCount(&db, "select graph_epoch from _zova_bound_stores where role = 'graph_store'"));
+    try std.testing.expectEqual(@as(i64, 2), try testingCount(&db, "select epoch from _zova_bound_stores where role = 'graph_store'"));
     try std.testing.expectEqual(@as(i64, 2), try testingCount(&db, "select cast(value as integer) from graph_store._zova_meta where key = 'graph_epoch'"));
     try db.rollbackToSavepoint("graph_epoch_rollback");
     try db.releaseSavepoint("graph_epoch_rollback");
     try std.testing.expect(!(try db.hasGraphNode("deps", "savepoint-rolled-back")));
-    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select graph_epoch from _zova_bound_stores where role = 'graph_store'"));
+    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select epoch from _zova_bound_stores where role = 'graph_store'"));
     try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select cast(value as integer) from graph_store._zova_meta where key = 'graph_epoch'"));
 }
 
@@ -740,8 +740,8 @@ test "configured graph store attaches routes graph APIs and reopens" {
 
         var insert = try db.sqlite_db.prepare(
             \\insert into _zova_bound_stores
-            \\  (role, name, path, store_id, bound_set_id, object_epoch, vector_epoch, graph_epoch, created_at_unix)
-            \\values ('graph_store', 'default', ?, ?, ?, null, null, 0, unixepoch())
+            \\  (role, name, slot, path, store_id, bound_set_id, epoch, created_at_unix)
+            \\values ('graph_store', 'default', 1, ?, ?, ?, 0, unixepoch())
         );
         defer insert.deinit();
         try insert.bindText(1, store_path);
@@ -769,7 +769,7 @@ test "configured graph store attaches routes graph APIs and reopens" {
     {
         var raw = try sqlite.Database.open(main_path);
         defer raw.deinit();
-        try raw.exec("update _zova_bound_stores set graph_epoch = 1 where role = 'graph_store' and name = 'default'");
+        try raw.exec("update _zova_bound_stores set epoch = 1 where role = 'graph_store' and name = 'default'");
     }
     try std.testing.expectError(error.BoundStoreInvalid, Database.open(main_path));
 }
@@ -1846,7 +1846,7 @@ test "open rejects future format version" {
         try raw.exec(
             \\create table _zova_meta (key text primary key, value text not null);
             \\insert into _zova_meta (key, value) values ('magic', 'zova');
-            \\insert into _zova_meta (key, value) values ('format_version', '16');
+            \\insert into _zova_meta (key, value) values ('format_version', '17');
         );
     }
 
@@ -1855,7 +1855,8 @@ test "open rejects future format version" {
 
 test "format version classification distinguishes current migratable legacy future and malformed" {
     try std.testing.expectEqual(FormatCompatibility.current, classifyFormatVersion(format_version).?);
-    try std.testing.expectEqual(FormatCompatibility.current, classifyFormatVersion("15").?);
+    try std.testing.expectEqual(FormatCompatibility.current, classifyFormatVersion("16").?);
+    try std.testing.expectEqual(FormatCompatibility.migratable, classifyFormatVersion("15").?);
     try std.testing.expectEqual(FormatCompatibility.migratable, classifyFormatVersion("14").?);
     try std.testing.expectEqual(FormatCompatibility.migratable, classifyFormatVersion("13").?);
     try std.testing.expectEqual(FormatCompatibility.migratable, classifyFormatVersion("12").?);
@@ -1865,7 +1866,7 @@ test "format version classification distinguishes current migratable legacy futu
     try std.testing.expectEqual(FormatCompatibility.unsupported_legacy, classifyFormatVersion("8").?);
     try std.testing.expectEqual(FormatCompatibility.unsupported_legacy, classifyFormatVersion("7").?);
     try std.testing.expectEqual(FormatCompatibility.unsupported_legacy, classifyFormatVersion("2").?);
-    try std.testing.expectEqual(FormatCompatibility.unsupported_future, classifyFormatVersion("16").?);
+    try std.testing.expectEqual(FormatCompatibility.unsupported_future, classifyFormatVersion("17").?);
     try std.testing.expectEqual(FormatCompatibility.unsupported_future, classifyFormatVersion("999").?);
 
     const malformed = [_][]const u8{

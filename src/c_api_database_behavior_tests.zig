@@ -50,6 +50,7 @@ test "c abi status names and versions are stable" {
     try std.testing.expectEqualStrings("ZOVA_OK", std.mem.span(zova_status_name(@backingInt(zova_status.OK))));
     try std.testing.expectEqualStrings("ZOVA_OBJECT_NOT_FOUND", std.mem.span(zova_status_name(@backingInt(zova_status.OBJECT_NOT_FOUND))));
     try std.testing.expectEqualStrings("ZOVA_BOUND_STORE_INVALID", std.mem.span(zova_status_name(@backingInt(zova_status.BOUND_STORE_INVALID))));
+    try std.testing.expectEqualStrings("ZOVA_BOUND_STORE_LIMIT", std.mem.span(zova_status_name(@backingInt(zova_status.BOUND_STORE_LIMIT))));
     try std.testing.expectEqualStrings("ZOVA_VECTOR_INVALID", std.mem.span(zova_status_name(@backingInt(zova_status.VECTOR_INVALID))));
     try std.testing.expectEqualStrings("ZOVA_GRAPH_INVALID", std.mem.span(zova_status_name(@backingInt(zova_status.GRAPH_INVALID))));
     try std.testing.expectEqualStrings("ZOVA_EXTENSION_UNAVAILABLE", std.mem.span(zova_status_name(@backingInt(zova_status.EXTENSION_UNAVAILABLE))));

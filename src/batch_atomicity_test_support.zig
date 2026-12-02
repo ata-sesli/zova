@@ -45,7 +45,8 @@ pub fn check(comptime op: Operation) !void {
             defer db.deinit();
             const vector = op == .vector_put or op == .vector_delete;
             const schema = if (!bound) "main" else if (vector) "vector_store" else "graph_store";
-            const epoch = if (vector) "vector_epoch" else "graph_epoch";
+            // The epoch key in the store's own `_zova_meta`.
+            const meta_epoch_key = if (vector) "vector_epoch" else "graph_epoch";
             if (bound) {
                 if (vector) {
                     try zova.createVectorStore(store);
@@ -70,7 +71,7 @@ pub fn check(comptime op: Operation) !void {
             };
             const count_sql = "select count(*) from " ++ schema ++ "." ++ table;
             const before = try support.testingCount(&db, count_sql);
-            const epoch_sql = "select " ++ epoch ++ " from main._zova_bound_stores where role='" ++ schema ++ "'";
+            const epoch_sql = "select epoch from main._zova_bound_stores where role='" ++ schema ++ "'";
             const before_epoch = if (bound) try support.testingCount(&db, epoch_sql) else 0;
             try db.exec("create table caller_work(value integer); create temp table batch_progress(value integer)");
             const event = switch (op) {
@@ -92,18 +93,18 @@ pub fn check(comptime op: Operation) !void {
             if (op == .vector_put) try std.testing.expectEqual(@as(i64, 3), try support.testingCount(&db, "select count(*) from " ++ schema ++ "." ++ table ++ " where norm_squared=1"));
             if (bound) {
                 try std.testing.expectEqual(before_epoch, try support.testingCount(&db, epoch_sql));
-                try std.testing.expectEqual(before_epoch, try support.testingCount(&db, "select cast(value as integer) from " ++ schema ++ "._zova_meta where key='" ++ epoch ++ "'"));
+                try std.testing.expectEqual(before_epoch, try support.testingCount(&db, "select cast(value as integer) from " ++ schema ++ "._zova_meta where key='" ++ meta_epoch_key ++ "'"));
             }
             try db.exec("drop trigger fail_batch");
             if (bound) {
                 // Fail after the data writes and main epoch update, while
                 // publishing the matching attached-store epoch.
                 try db.exec("create temp trigger fail_epoch before update on " ++ schema ++ "._zova_meta" ++
-                    " when new.key='" ++ epoch ++ "' begin select raise(fail,'epoch fault'); end");
+                    " when new.key='" ++ meta_epoch_key ++ "' begin select raise(fail,'epoch fault'); end");
                 try std.testing.expectError(error.Constraint, run(&db, op));
                 try std.testing.expectEqual(before, try support.testingCount(&db, count_sql));
                 try std.testing.expectEqual(before_epoch, try support.testingCount(&db, epoch_sql));
-                try std.testing.expectEqual(before_epoch, try support.testingCount(&db, "select cast(value as integer) from " ++ schema ++ "._zova_meta where key='" ++ epoch ++ "'"));
+                try std.testing.expectEqual(before_epoch, try support.testingCount(&db, "select cast(value as integer) from " ++ schema ++ "._zova_meta where key='" ++ meta_epoch_key ++ "'"));
                 if (op == .node_put) try std.testing.expectEqual(@as(i64, 3), try support.testingCount(&db, "select count(*) from " ++ schema ++ "." ++ table ++ " where kind='original'"));
                 if (op == .vector_put) try std.testing.expectEqual(@as(i64, 3), try support.testingCount(&db, "select count(*) from " ++ schema ++ "." ++ table ++ " where norm_squared=1"));
                 try db.exec("drop trigger fail_epoch");

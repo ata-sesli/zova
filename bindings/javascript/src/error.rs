@@ -82,6 +82,7 @@ mod tests {
             zova::Status::BoundStoreExists,
             zova::Status::BoundStoreNotFound,
             zova::Status::BoundStoreInvalid,
+            zova::Status::BoundStoreLimit,
             zova::Status::VectorCollectionExists,
             zova::Status::VectorCollectionNotFound,
             zova::Status::VectorNotFound,

@@ -37,6 +37,8 @@ pub const Error = sqlite.Error || error{
     BoundStoreExists,
     BoundStoreNotFound,
     BoundStoreInvalid,
+    /// Every bound-store slot (1-30) is taken.
+    BoundStoreLimit,
     VectorCollectionExists,
     VectorCollectionNotFound,
     VectorNotFound,

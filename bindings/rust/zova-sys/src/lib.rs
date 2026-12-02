@@ -60,6 +60,7 @@ pub const ZOVA_OBJECT_READER_CLOSED: zova_status = 63;
 pub const ZOVA_BOUND_STORE_EXISTS: zova_status = 60;
 pub const ZOVA_BOUND_STORE_NOT_FOUND: zova_status = 61;
 pub const ZOVA_BOUND_STORE_INVALID: zova_status = 62;
+pub const ZOVA_BOUND_STORE_LIMIT: zova_status = 64;
 pub const ZOVA_VECTOR_COLLECTION_EXISTS: zova_status = 70;
 pub const ZOVA_VECTOR_COLLECTION_NOT_FOUND: zova_status = 71;
 pub const ZOVA_VECTOR_NOT_FOUND: zova_status = 72;

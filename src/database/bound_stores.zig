@@ -17,6 +17,7 @@ const bound_graph_store_schema_name = @import("types.zig").bound_graph_store_sch
 const bound_object_store_schema_name = @import("types.zig").bound_object_store_schema_name;
 const bound_stores_table = @import("types.zig").bound_stores_table;
 const bound_vector_store_schema_name = @import("types.zig").bound_vector_store_schema_name;
+const max_bound_store_slot = @import("types.zig").max_bound_store_slot;
 const ensurePathExists = @import("paths.zig").ensurePathExists;
 const isValidStoreId = @import("metadata.zig").isValidStoreId;
 const isZovaPath = @import("paths.zig").isZovaPath;
@@ -44,25 +45,13 @@ pub const StoreKind = enum {
         };
     }
 
-    /// Epoch column in the binding row and metadata key in the attached store.
+    /// Epoch metadata key in the store's own `_zova_meta`.
     pub fn epochKey(comptime self: StoreKind) []const u8 {
         return @tagName(self) ++ "_epoch";
     }
 
     fn rowFilter(comptime self: StoreKind) []const u8 {
         return " where role = '" ++ self.schemaName() ++ "' and name = 'default'";
-    }
-
-    /// `object_epoch = <own>, vector_epoch = <other>, graph_epoch = <other>`
-    /// style value list: `own` for this kind's epoch column, `null` for the rest.
-    fn epochValues(comptime self: StoreKind, comptime assign: bool) []const u8 {
-        comptime var text: []const u8 = "";
-        inline for (std.meta.tags(StoreKind), 0..) |kind, index| {
-            text = text ++ (if (index == 0) "" else ", ") ++
-                (if (assign) kind.epochKey() ++ " = " else "") ++
-                (if (kind == self) "0" else "null");
-        }
-        return text;
     }
 
     pub fn validateAttachedAlloc(comptime self: StoreKind, allocator: std.mem.Allocator, db: *sqlite.Database) Error![]u8 {
@@ -221,8 +210,7 @@ pub fn hasBoundStoreRow(db: *sqlite.Database, comptime kind: StoreKind) Error!bo
 pub fn loadBoundStoreRow(allocator: std.mem.Allocator, db: *sqlite.Database, comptime kind: StoreKind) Error!?BoundStoreRow {
     if (!try tableExists(db, bound_stores_table)) return null;
 
-    var stmt = try db.prepare(comptime "select path, store_id, bound_set_id, " ++ kind.epochKey() ++
-        " from _zova_bound_stores" ++ kind.rowFilter());
+    var stmt = try db.prepare(comptime "select path, store_id, bound_set_id, epoch from _zova_bound_stores" ++ kind.rowFilter());
     defer stmt.deinit();
 
     switch (try stmt.step()) {
@@ -251,20 +239,34 @@ pub fn loadBoundStoreRow(allocator: std.mem.Allocator, db: *sqlite.Database, com
     }
 }
 
+/// The lowest bound-store slot no binding row holds, or `BoundStoreLimit`
+/// when all of 1-30 are taken. A slot is free once its row is deleted, which
+/// unbind does only after the store is detached.
+pub fn lowestFreeSlot(db: *sqlite.Database) Error!u8 {
+    var stmt = try db.prepare(std.fmt.comptimePrint(
+        \\with recursive slots(slot) as (select 1 union all select slot + 1 from slots where slot < {d})
+        \\select min(slot) from slots where slot not in (select slot from _zova_bound_stores)
+    , .{max_bound_store_slot}));
+    defer stmt.deinit();
+    if (try stmt.step() != .row or stmt.columnType(0) == .null) return error.BoundStoreLimit;
+    return @intCast(stmt.columnInt64(0));
+}
+
 pub fn insertBoundStoreRow(db: *sqlite.Database, comptime kind: StoreKind, path: []const u8, store_id: []const u8, bound_set_id: []const u8) Error!void {
-    var stmt = try db.prepare(comptime "insert into _zova_bound_stores (role, name, path, store_id, bound_set_id, object_epoch, vector_epoch, graph_epoch, created_at_unix)" ++
-        " values ('" ++ kind.schemaName() ++ "', 'default', ?, ?, ?, " ++ kind.epochValues(false) ++ ", unixepoch())");
+    const slot = try lowestFreeSlot(db);
+    var stmt = try db.prepare(comptime "insert into _zova_bound_stores (role, name, slot, path, store_id, bound_set_id, epoch, created_at_unix)" ++
+        " values ('" ++ kind.schemaName() ++ "', 'default', ?, ?, ?, ?, 0, unixepoch())");
     defer stmt.deinit();
 
-    try stmt.bindText(1, path);
-    try stmt.bindText(2, store_id);
-    try stmt.bindText(3, bound_set_id);
+    try stmt.bindInt64(1, slot);
+    try stmt.bindText(2, path);
+    try stmt.bindText(3, store_id);
+    try stmt.bindText(4, bound_set_id);
     try stmt.expectDone();
 }
 
 pub fn updateBoundStoreRow(db: *sqlite.Database, comptime kind: StoreKind, path: []const u8, store_id: []const u8, bound_set_id: []const u8) Error!void {
-    var stmt = try db.prepare(comptime "update _zova_bound_stores set path = ?, store_id = ?, bound_set_id = ?, " ++
-        kind.epochValues(true) ++ kind.rowFilter());
+    var stmt = try db.prepare(comptime "update _zova_bound_stores set path = ?, store_id = ?, bound_set_id = ?, epoch = 0" ++ kind.rowFilter());
     defer stmt.deinit();
 
     try stmt.bindText(1, path);
@@ -277,11 +279,11 @@ pub fn updateBoundStoreRow(db: *sqlite.Database, comptime kind: StoreKind, path:
 pub fn incrementBoundEpoch(db: *sqlite.Database, comptime kind: StoreKind) Error!void {
     const key = comptime kind.epochKey();
 
-    var update_main = try db.prepare(comptime "update _zova_bound_stores set " ++ key ++ " = " ++ key ++ " + 1" ++ kind.rowFilter());
+    var update_main = try db.prepare(comptime "update _zova_bound_stores set epoch = epoch + 1" ++ kind.rowFilter());
     defer update_main.deinit();
     try update_main.expectDone();
 
-    var read_epoch = try db.prepare(comptime "select " ++ key ++ " from _zova_bound_stores" ++ kind.rowFilter());
+    var read_epoch = try db.prepare(comptime "select epoch from _zova_bound_stores" ++ kind.rowFilter());
     defer read_epoch.deinit();
     const epoch = switch (try read_epoch.step()) {
         .done => return error.BoundStoreInvalid,
