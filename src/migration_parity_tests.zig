@@ -598,20 +598,32 @@ fn captureBindingsIdentity(allocator: std.mem.Allocator, raw: *sqlite.Database) 
         return out.toOwnedSlice(allocator);
     }
 
-    var stmt = try raw.prepare(
-        "select role, store_id, bound_set_id, coalesce(object_epoch, -1), coalesce(vector_epoch, -1), coalesce(graph_epoch, -1) from _zova_bound_stores order by role",
-    );
+    // Format 16 has one `epoch` column; formats 9-15 one per kind. Either
+    // way each row carries its own store's epoch.
+    const epoch_sql = if (try tableColumnExistsRaw(raw, "_zova_bound_stores", "epoch"))
+        "select role, store_id, bound_set_id, epoch from _zova_bound_stores order by role"
+    else
+        "select role, store_id, bound_set_id, case role when 'object_store' then object_epoch when 'vector_store' then vector_epoch else graph_epoch end from _zova_bound_stores order by role";
+    var stmt = try raw.prepare(epoch_sql);
     defer stmt.deinit();
 
     while (true) {
         const step = try stmt.step();
         if (step == .done) break;
-        try out.print(allocator, "binding role={s} store={s} set={s} epochs=({d},{d},{d})\n", .{
-            stmt.columnText(0),  stmt.columnText(1),  stmt.columnText(2),
-            stmt.columnInt64(3), stmt.columnInt64(4), stmt.columnInt64(5),
+        try out.print(allocator, "binding role={s} store={s} set={s} epoch={d}\n", .{
+            stmt.columnText(0), stmt.columnText(1), stmt.columnText(2), stmt.columnInt64(3),
         });
     }
     return out.toOwnedSlice(allocator);
+}
+
+fn tableColumnExistsRaw(raw: *sqlite.Database, table: []const u8, column: []const u8) !bool {
+    var stmt = try raw.prepare("select count(*) from pragma_table_info(?1) where name = ?2");
+    defer stmt.deinit();
+    try stmt.bindText(1, table);
+    try stmt.bindText(2, column);
+    _ = try stmt.step();
+    return stmt.columnInt64(0) != 0;
 }
 
 fn tableExistsRaw(raw: *sqlite.Database, name: []const u8) !bool {

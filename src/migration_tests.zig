@@ -146,6 +146,7 @@ test "genuine format11 migration preserves vector rows keys and database identit
     try std.testing.expectEqual(@as(u32, 13), try zova.runMigrationStep(&raw));
     try std.testing.expectEqual(@as(u32, 14), try zova.runMigrationStep(&raw));
     try std.testing.expectEqual(@as(u32, 15), try zova.runMigrationStep(&raw));
+    try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
     var opened = try Database.open(path);
     defer opened.deinit();
 }
@@ -197,6 +198,7 @@ test "genuine format12 migration adds the chunk-reference index and keeps auto_v
     try std.testing.expectEqual(@as(i64, 0), try scalarCount(&raw, "pragma auto_vacuum"));
     try std.testing.expectEqual(@as(u32, 14), try zova.runMigrationStep(&raw));
     try std.testing.expectEqual(@as(u32, 15), try zova.runMigrationStep(&raw));
+    try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
     var opened = try Database.open(path);
     defer opened.deinit();
 }
@@ -302,7 +304,7 @@ test "migrateDatabase adds the index to every member of a format-12 bound set" {
         defer raw.deinit();
         try expectChunkIndexRaw(&raw, true);
         try std.testing.expectEqual(@as(i64, 0), try scalarCount(&raw, "pragma auto_vacuum"));
-        try expectScalarTextRaw(&raw, "select value from _zova_meta where key='format_version'", "15");
+        try expectScalarTextRaw(&raw, "select value from _zova_meta where key='format_version'", "16");
     }
     try expectMigratedSetParity(std.testing.allocator, dest_main, true);
 }
@@ -351,6 +353,7 @@ test "genuine format13 migration adds raw chunk encodings without rewriting chun
     try std.testing.expectError(error.Constraint, raw.exec("insert into _zova_chunks (chunk_hash, size_bytes, data, encoding) values (zeroblob(32), 4, x'01', 2)"));
 
     try std.testing.expectEqual(@as(u32, 15), try zova.runMigrationStep(&raw));
+    try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
     var opened = try Database.open(path);
     defer opened.deinit();
     {
@@ -435,7 +438,142 @@ test "genuine format14 migration changes only the format version and adds no CWA
         try std.testing.expectEqual(@as(i64, 0), try scalarCount(&raw, "select count(*) from sqlite_schema where name = '_zova_cwal_marker'"));
         try std.testing.expectEqual(@as(i64, 0), try scalarCount(&raw, "select count(*) from _zova_meta where key = 'commit_protocol'"));
         try std.testing.expectEqual(@as(i64, 0), try scalarCount(&raw, "pragma application_id"));
+        try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
         var db = try Database.open(path);
+        db.deinit();
+    }
+}
+
+test "genuine format15 migration of a single file changes only the format version" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ "format-15.zova", "empty-main-format-15.zova" }, 0..) |name, index| {
+        const path = try copyFixture(&tmp.sub_path, 160 + index, name);
+        defer std.testing.allocator.free(path);
+        var raw = try sqlite.Database.open(path);
+        defer raw.deinit();
+        const schema_digest = "select group_concat(type || name || coalesce(sql, ''), '|') from (select * from sqlite_schema order by name)";
+        const meta_digest = "select group_concat(key || '=' || value, '|') from (select * from _zova_meta where key <> 'format_version' order by key)";
+        const schema_before = try scalarTextAlloc(&raw, schema_digest);
+        defer std.testing.allocator.free(schema_before);
+        const meta_before = try scalarTextAlloc(&raw, meta_digest);
+        defer std.testing.allocator.free(meta_before);
+        try std.testing.expectError(error.MigrationRequired, Database.open(path));
+
+        try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
+        try expectScalarTextRaw(&raw, "select value from _zova_meta where key='format_version'", "16");
+        try expectScalarTextRaw(&raw, schema_digest, schema_before);
+        try expectScalarTextRaw(&raw, meta_digest, meta_before);
+        var db = try Database.open(path);
+        db.deinit();
+    }
+}
+
+test "format15 step rebuilds the binding table with default names, slots in kind order and each row's own epoch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try copyFixture(&tmp.sub_path, 162, "bound-main-format-15.zova");
+    defer std.testing.allocator.free(path);
+    var raw = try sqlite.Database.open(path);
+    defer raw.deinit();
+    const rows = "select group_concat(row, ',') from (select role || '|' || name || '|' || slot || '|' || epoch || '|' || path || '|' || store_id || '|' || bound_set_id || '|' || created_at_unix as row from _zova_bound_stores order by role)";
+    const expected = try scalarTextAlloc(&raw,
+        \\select group_concat(row, ',') from (
+        \\  select role || '|default|' ||
+        \\    case role when 'object_store' then 1 when 'vector_store' then 2 else 3 end || '|' ||
+        \\    case role when 'object_store' then object_epoch when 'vector_store' then vector_epoch else graph_epoch end || '|' ||
+        \\    path || '|' || store_id || '|' || bound_set_id || '|' || created_at_unix as row
+        \\  from _zova_bound_stores order by role
+        \\)
+    );
+    defer std.testing.allocator.free(expected);
+
+    try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
+    try expectScalarTextRaw(&raw, rows, expected);
+    // The retained fixture's stores carry epochs 3, 6 and 9.
+    try expectScalarTextRaw(&raw, "select group_concat(role || '=' || slot || '/' || epoch, ',') from (select * from _zova_bound_stores order by slot)", "object_store=1/3,vector_store=2/6,graph_store=3/9");
+    try std.testing.expectEqual(@as(i64, 0), try scalarCount(&raw, "select count(*) from sqlite_schema where name = '_zova_bound_stores_format15'"));
+    try @import("database/validation.zig").validateBoundStoreTable(&raw);
+}
+
+test "format15 step assigns slots in kind order over the roles present" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try copyFixture(&tmp.sub_path, 163, "bound-main-format-15.zova");
+    defer std.testing.allocator.free(path);
+    var raw = try sqlite.Database.open(path);
+    defer raw.deinit();
+    try raw.exec("delete from _zova_bound_stores where role = 'object_store'");
+    try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
+    try expectScalarTextRaw(&raw, "select group_concat(role || '=' || slot, ',') from (select * from _zova_bound_stores order by slot)", "vector_store=1,graph_store=2");
+}
+
+test "format15 step rolls back when a row lacks its own epoch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try copyFixture(&tmp.sub_path, 164, "bound-main-format-15.zova");
+    defer std.testing.allocator.free(path);
+    var raw = try sqlite.Database.open(path);
+    defer raw.deinit();
+    try raw.exec("update _zova_bound_stores set vector_epoch = null where role = 'vector_store'");
+    const schema_digest = "select group_concat(type || name || coalesce(sql, ''), '|') from (select * from sqlite_schema order by name)";
+    const schema_before = try scalarTextAlloc(&raw, schema_digest);
+    defer std.testing.allocator.free(schema_before);
+    try std.testing.expectError(error.Constraint, zova.runMigrationStep(&raw));
+    try expectScalarTextRaw(&raw, "select value from _zova_meta where key='format_version'", "15");
+    try expectScalarTextRaw(&raw, schema_digest, schema_before);
+}
+
+test "migrateDatabase moves format-14 and format-15 bound sets to format 16 with slots and store epochs" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ "14", "15" }) |format| {
+        var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const set_dir = try std.fmt.bufPrint(&dir_buffer, ".zig-cache/tmp/{s}/migrate-bound-slots-" ++ format, .{tmp.sub_path[0..]});
+        try std.Io.Dir.cwd().createDirPath(io(), set_dir);
+        const prefix = "bound-main-format-" ++ format;
+        inline for (.{ "", ".objects", ".vectors", ".graphs" }) |suffix| {
+            var member_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const member_path = try std.fmt.bufPrintSentinel(&member_buffer, "{s}/" ++ prefix ++ suffix ++ ".zova", .{set_dir}, 0);
+            try copyFixtureInto(member_path, prefix ++ suffix ++ ".zova");
+        }
+        var source_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const source_main = try std.fmt.bufPrintSentinel(&source_buffer, "{s}/" ++ prefix ++ ".zova", .{set_dir}, 0);
+        {
+            var raw = try sqlite.Database.open(source_main);
+            defer raw.deinit();
+            inline for (.{
+                .{ .role = "object_store", .suffix = "objects" },
+                .{ .role = "vector_store", .suffix = "vectors" },
+                .{ .role = "graph_store", .suffix = "graphs" },
+            }) |entry| {
+                var update = try raw.prepare("update _zova_bound_stores set path = ?1 where role = ?2");
+                defer update.deinit();
+                var sibling_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const sibling = try std.fmt.bufPrintSentinel(&sibling_buffer, "{s}/" ++ prefix ++ ".{s}.zova", .{ set_dir, entry.suffix }, 0);
+                try update.bindText(1, sibling);
+                try update.bindText(2, entry.role);
+                _ = try update.step();
+            }
+        }
+
+        var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const dest_main = try std.fmt.bufPrintSentinel(&dest_buffer, "{s}/migrated.zova", .{set_dir}, 0);
+        try zova.migrateDatabase(source_main, dest_main, .{});
+
+        var raw = try sqlite.Database.open(dest_main);
+        defer raw.deinit();
+        try expectScalarTextRaw(&raw, "select value from _zova_meta where key='format_version'", "16");
+        try expectScalarTextRaw(&raw, "select group_concat(role || '|' || name || '|' || slot, ',') from (select * from _zova_bound_stores order by slot)", "object_store|default|1,vector_store|default|2,graph_store|default|3");
+        inline for (.{ .{ "object", "objects" }, .{ "vector", "vectors" }, .{ "graph", "graphs" } }) |entry| {
+            var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const store_path = try std.fmt.bufPrintSentinel(&store_buffer, "{s}/migrated." ++ entry[1] ++ ".zova", .{set_dir}, 0);
+            var store = try sqlite.Database.openWithFlags(store_path, .read_only);
+            defer store.deinit();
+            const store_epoch = try scalarCount(&store, "select cast(value as integer) from _zova_meta where key = '" ++ entry[0] ++ "_epoch'");
+            try std.testing.expectEqual(store_epoch, try scalarCount(&raw, "select epoch from _zova_bound_stores where role = '" ++ entry[0] ++ "_store'"));
+        }
+        var db = try Database.open(dest_main);
         db.deinit();
     }
 }
@@ -516,7 +654,7 @@ test "migrateDatabase migrates every member of a format-13 bound set through for
         defer raw.deinit();
         try expectChunksSchemaRaw(&raw, object_impl.chunks_schema_sql);
         try std.testing.expectEqual(@as(i64, 0), try scalarCount(&raw, "select count(*) from _zova_chunks where encoding <> 0"));
-        try expectScalarTextRaw(&raw, "select value from _zova_meta where key='format_version'", "15");
+        try expectScalarTextRaw(&raw, "select value from _zova_meta where key='format_version'", "16");
     }
     try expectMigratedSetParity(std.testing.allocator, dest_main, true);
 }

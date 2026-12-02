@@ -465,7 +465,7 @@ export declare function objectChunkId(data: Uint8Array): Promise<Uint8Array>;
 /** The zova-wasm package version. */
 export declare const packageVersion = "1.6.0";
 /** The storage format this package creates. */
-export declare const formatVersion = "15";
+export declare const formatVersion = "16";
 /** The bundled SQLite version. */
 export declare const sqliteVersion = "3.53.4";
 /** The C ABI version string of the bundled native code, as native `abiVersion`. */

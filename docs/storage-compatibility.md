@@ -19,7 +19,7 @@ in another.
 | Package version | Zova release identity across every distribution channel | `src/version.zig` `package_version` | `1.6.0` |
 | C ABI version | Compatibility of the exported C ABI and generated C | `src/version.zig` `abi_version_*` | `1.6.0` (`1.6.0` numeric components) |
 | SQLite version | The vendored SQLite amalgamation, and separately SQLite's own file format | `src/version.zig` `sqlite_version` | `3.53.4` |
-| Zova storage format | The layout of a `.zova` database, recorded in `_zova_meta.format_version` | `src/version.zig` `format_version` | `15` |
+| Zova storage format | The layout of a `.zova` database, recorded in `_zova_meta.format_version` | `src/version.zig` `format_version` | `16` |
 
 A SQLite upgrade does not change the Zova storage format and never requires a
 Zova migration. A package or ABI release does not by itself change the storage
@@ -57,7 +57,7 @@ Probing is separate from opening and is always safe: `zova format` and
 `probeDatabaseFormat` open a read-only raw SQLite connection, read only the
 identity metadata required for classification, and never write.
 
-## Migrating formats 9 through 14 to format 15
+## Migrating formats 9 through 15 to format 16
 
 A migration runs offline, writes only to a new destination, and leaves the source
 untouched. Probe first, then migrate.
@@ -66,8 +66,8 @@ untouched. Probe first, then migrate.
 
 ```sh
 zova format app.zova
-zova migrate --dry-run app.zova app-format-15.zova
-zova migrate app.zova app-format-15.zova
+zova migrate --dry-run app.zova app-format-16.zova
+zova migrate app.zova app-format-16.zova
 ```
 
 `zova format` prints the source format, the current format, the earliest
@@ -188,7 +188,7 @@ zova_status status = zova_database_probe_format(&probe);
 
 zova_database_migrate_request migrate = {
     .source_path = "app.zova",
-    .destination_path = "app-format-15.zova",
+    .destination_path = "app-format-16.zova",
     .flags = 0, /* ZOVA_MIGRATE_NO_VERIFY skips destination verification */
     .out_error_message = &message,
 };
@@ -209,7 +209,7 @@ bundle paths and plugin descriptors linked into the host process:
 const char *bundles[] = { "networkit.zovaext" };
 zova_database_migrate_extensions_request migrate = {
     .source_path = "app.zova",
-    .destination_path = "app-format-15.zova",
+    .destination_path = "app-format-16.zova",
     .extension_bundle_paths = bundles,
     .extension_bundle_count = 1,
     .out_error_message = &message,
@@ -224,7 +224,7 @@ use zova::{migrate_database, probe_format, MigrateOptions};
 
 let info = probe_format("app.zova")?;
 assert_eq!(info.compatibility, zova::FormatCompatibility::Migratable);
-migrate_database("app.zova", "app-format-15.zova", MigrateOptions::default())?;
+migrate_database("app.zova", "app-format-16.zova", MigrateOptions::default())?;
 ```
 
 ### Python
@@ -234,7 +234,7 @@ import zova
 
 info = zova.probe_format("app.zova")
 assert info.compatibility is zova.FormatCompatibility.MIGRATABLE
-zova.migrate_database("app.zova", "app-format-15.zova")  # verify=True by default
+zova.migrate_database("app.zova", "app-format-16.zova")  # verify=True by default
 ```
 
 ### Go
@@ -244,7 +244,7 @@ info, err := zova.ProbeFormat("app.zova")
 if info.Compatibility != zova.FormatMigratable {
     return fmt.Errorf("unexpected compatibility: %v", info.Compatibility)
 }
-if err := zova.MigrateDatabase("app.zova", "app-format-15.zova"); err != nil {
+if err := zova.MigrateDatabase("app.zova", "app-format-16.zova"); err != nil {
     return err
 }
 ```
@@ -259,7 +259,7 @@ import { migrateDatabase, probeFormat } from "zova-js";
 
 const info = probeFormat("app.zova");
 if (info.compatibility !== "migratable") throw new Error("cannot migrate");
-migrateDatabase("app.zova", "app-format-15.zova"); // verify defaults to true
+migrateDatabase("app.zova", "app-format-16.zova"); // verify defaults to true
 ```
 
 `asyncProbeFormat` and `asyncMigrateDatabase` are the promise-returning variants.
@@ -465,6 +465,50 @@ protocol. Releases that predate format 15 classify a CWAL set as
 The 14 → 15 step changes only `_zova_meta.format_version`. A migrated set
 starts without any CWAL marker.
 
+## Named bound stores and persistent slots (format 16)
+
+Format 16 lets a database bind several stores of each kind, up to 30 in any
+mix of kinds, and gives every store a persistent cross-file commit (CWAL)
+member slot. It changes only main's `_zova_bound_stores` table:
+
+```sql
+create table _zova_bound_stores (
+  role text not null check (role in ('object_store', 'vector_store', 'graph_store')),
+  name text not null check (length(name) between 1 and 32 and name not glob '*[^a-z0-9_]*' and substr(name, 1, 1) glob '[a-z]'),
+  slot integer not null unique check (slot between 1 and 30),
+  path text not null,
+  store_id text not null check (length(store_id) = 64),
+  bound_set_id text not null check (length(bound_set_id) = 64),
+  epoch integer not null check (epoch >= 0),
+  created_at_unix integer not null,
+  primary key (role, name)
+)
+```
+
+- `name` is the store's name within its kind: 1 to 32 lowercase ASCII
+  letters, digits and `_`, starting with a letter. `default` is the name used
+  when a caller gives none.
+- `slot` is the store's member slot, unique across all kinds. Main is slot 0
+  and has no row. A bind takes the lowest free slot, and a slot becomes free
+  only once an unbind has removed the store's row. The limit is
+  `SQLITE_MAX_ATTACHED = 30`, with which every Zova build compiles SQLite, since
+  main is not attached. A bind when all 30 slots are taken fails with
+  `BoundStoreLimit` (`ZOVA_BOUND_STORE_LIMIT`, `64`) and leaves the store file
+  untouched.
+- `epoch` replaces format 15's three per-kind columns. It mirrors the store's
+  own `<kind>_epoch`, as the per-kind column did; the store keeps its key.
+
+The 15 → 16 step rebuilds the table inside the step's transaction. Each
+format-15 row becomes the `default` store of its role, slots follow the kind
+order over the roles present (objects, vectors, graphs: 1, 2, 3 when all three
+are bound), and `epoch` takes the row's own kind column, which migration
+preflight has already checked against the store. Store files change only in
+their `format_version`. A file without bound stores changes only in
+`_zova_meta.format_version`.
+
+Zova 1.x releases classify format 16 as `unsupported_future` and refuse it
+with `UnsupportedFutureFormat`.
+
 ## What a migration preserves
 
 A migration preserves the logical database. User SQLite schema and rows are
@@ -475,7 +519,8 @@ The intended private differences are the key-value schema introduced by format
 identity/history tables and tracking triggers introduced by format 12, the
 `_zova_object_chunks(chunk_hash)` index introduced by format 13, the
 `_zova_chunks.encoding` column introduced by format 14 (every migrated chunk is
-raw, `encoding = 0`), and the format
+raw, `encoding = 0`), the rebuilt `_zova_bound_stores` table of format 16, and
+the format
 metadata itself, which is updated last inside each atomic adjacent step. Public objects,
 chunks, manifests, and their ordering remain unchanged.
 
@@ -487,8 +532,9 @@ genuine exports of the released Zova 0.26.1 build, regenerated by
 `scripts/export-format-9-fixtures.sh`; they are never hand-edited and never
 produced by editing metadata in a newer database. The format-12 fixtures were
 produced by the CLI built from the unmodified `v1.3.0` tag, the format-13
-fixtures by the CLI built from the unmodified `v1.4.0` tag, and the format-14
-fixtures by the CLI built from the unmodified `v1.5.0` tag.
+fixtures by the CLI built from the unmodified `v1.4.0` tag, the format-14
+fixtures by the CLI built from the unmodified `v1.5.0` tag, and the format-15
+fixtures by the CLI built from the unmodified `v1.6.0` tag.
 
 `zig build check-storage-compat` is a release gate. It runs in
 `scripts/check-release.sh` and in CI, and it verifies that:

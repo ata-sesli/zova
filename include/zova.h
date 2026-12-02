@@ -141,6 +141,8 @@ typedef enum zova_status {
     ZOVA_BOUND_STORE_EXISTS = 60,
     ZOVA_BOUND_STORE_NOT_FOUND = 61,
     ZOVA_BOUND_STORE_INVALID = 62,
+    /* Every bound-store slot is taken: a database binds at most 30 stores. */
+    ZOVA_BOUND_STORE_LIMIT = 64,
     ZOVA_VECTOR_COLLECTION_EXISTS = 70,
     ZOVA_VECTOR_COLLECTION_NOT_FOUND = 71,
     ZOVA_VECTOR_NOT_FOUND = 72,

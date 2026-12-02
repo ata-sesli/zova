@@ -17,6 +17,7 @@ const bound_graph_store_role = @import("types.zig").bound_graph_store_role;
 const bound_object_store_role = @import("types.zig").bound_object_store_role;
 const bound_stores_schema_sql = @import("types.zig").bound_stores_schema_sql;
 const bound_stores_table = @import("types.zig").bound_stores_table;
+const format15_bound_stores_schema_sql = @import("types.zig").format15_bound_stores_schema_sql;
 const bound_vector_store_role = @import("types.zig").bound_vector_store_role;
 const expectAttachedMetadataValue = @import("metadata.zig").expectAttachedMetadataValue;
 const expectMetadataValue = @import("metadata.zig").expectMetadataValue;
@@ -35,7 +36,11 @@ pub fn validateOptionalBoundStoreSchema(db: *sqlite.Database) Error!void {
     if (try tableExists(db, bound_stores_table)) try validateBoundStoreTable(db);
 }
 
-pub fn validateBoundStoreTable(db: *sqlite.Database) Error!void {
+/// `validateOptionalBoundStoreSchema` for a main database at `format`:
+/// formats before 16 have the format-15 table.
+pub fn validateOptionalBoundStoreSchemaExpected(db: *sqlite.Database, format: u32) Error!void {
+    if (!try tableExists(db, bound_stores_table)) return;
+    if (format >= 16) return validateBoundStoreTable(db);
     const columns = [_][]const u8{
         "role",
         "name",
@@ -45,6 +50,20 @@ pub fn validateBoundStoreTable(db: *sqlite.Database) Error!void {
         "object_epoch",
         "vector_epoch",
         "graph_epoch",
+        "created_at_unix",
+    };
+    try validateRequiredTable(db, bound_stores_table, &columns, format15_bound_stores_schema_sql);
+}
+
+pub fn validateBoundStoreTable(db: *sqlite.Database) Error!void {
+    const columns = [_][]const u8{
+        "role",
+        "name",
+        "slot",
+        "path",
+        "store_id",
+        "bound_set_id",
+        "epoch",
         "created_at_unix",
     };
     try validateRequiredTable(db, bound_stores_table, &columns, bound_stores_schema_sql);
@@ -332,7 +351,7 @@ pub fn validateObjectSchemaExpected(db: *sqlite.Database, expected_format: []con
         try validateObjectSchemaSql(db, object_impl.objects_schema_sql, object_impl.format13_chunks_schema_sql, object_impl.object_chunks_schema_sql);
         return validateObjectChunkIndex(db, "main.");
     }
-    if (expected_version == 14 or expected_version == 15) {
+    if (expected_version >= 14 and expected_version <= 16) {
         try validateObjectSchemaSql(db, object_impl.objects_schema_sql, object_impl.chunks_schema_sql, object_impl.object_chunks_schema_sql);
         return validateObjectChunkIndex(db, "main.");
     }

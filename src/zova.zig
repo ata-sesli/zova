@@ -3089,6 +3089,8 @@ pub const Database = struct {
 
         const had_binding = try hasBoundStoreRow(&self.sqlite_db, kind);
         if (!had_binding and try StoreStorage(kind).mainHasRows(&self.sqlite_db)) return error.BoundStoreExists;
+        // A new binding needs a free slot; check before the store is touched.
+        if (!had_binding) _ = try lowestFreeSlot(&self.sqlite_db);
 
         var detached_old = false;
         if (had_binding and bound.* != null) {
@@ -3134,6 +3136,7 @@ pub const Database = struct {
         try ensureBoundStoreTable(&self.sqlite_db);
         if (sqlite.c.sqlite3_db_readonly(self.sqlite_db.handle, "main") == 1) return error.ReadOnly;
         if (try hasBoundStoreRow(&self.sqlite_db, kind)) return error.BoundStoreExists;
+        _ = try lowestFreeSlot(&self.sqlite_db);
 
         const copied_counts = try storage.counts(&self.sqlite_db, .main);
 
@@ -3407,6 +3410,7 @@ const loadBoundVectorStoreInfo = @import("database/bound_stores.zig").loadBoundV
 
 const loadBoundGraphStoreInfo = @import("database/bound_stores.zig").loadBoundGraphStoreInfo;
 
+const lowestFreeSlot = @import("database/bound_stores.zig").lowestFreeSlot;
 const insertBoundStoreRow = @import("database/bound_stores.zig").insertBoundStoreRow;
 
 const updateBoundStoreRow = @import("database/bound_stores.zig").updateBoundStoreRow;

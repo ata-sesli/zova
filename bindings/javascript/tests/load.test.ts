@@ -11,7 +11,7 @@ describe("native binding metadata", () => {
   test("matches the current Zova release contract", () => {
     expect(packageVersion).toBe("1.6.0");
     expect(abiVersion).toBe("1.6.0");
-    expect(formatVersion).toBe("15");
+    expect(formatVersion).toBe("16");
     expect(sqliteVersion).toBe("3.53.4");
   });
 });

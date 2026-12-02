@@ -631,9 +631,9 @@ fn expectAttachedStoreCount(db: *zova.Database, expected: i64) !void {
 fn expectStoreEpochs(db: *zova.Database, object: i64, vector: i64, graph: i64) !void {
     var stmt = try db.prepare(
         \\select
-        \\  max(case when role = 'object_store' then object_epoch end),
-        \\  max(case when role = 'vector_store' then vector_epoch end),
-        \\  max(case when role = 'graph_store' then graph_epoch end)
+        \\  max(case when role = 'object_store' then epoch end),
+        \\  max(case when role = 'vector_store' then epoch end),
+        \\  max(case when role = 'graph_store' then epoch end)
         \\from _zova_bound_stores
     );
     defer stmt.deinit();

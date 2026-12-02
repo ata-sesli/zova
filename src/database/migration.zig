@@ -18,6 +18,7 @@ const ProgressCallback = @import("types.zig").ProgressCallback;
 const ProgressMember = @import("types.zig").ProgressMember;
 const bound_graph_store_role = @import("types.zig").bound_graph_store_role;
 const bound_object_store_role = @import("types.zig").bound_object_store_role;
+const bound_stores_schema_sql = @import("types.zig").bound_stores_schema_sql;
 const bound_stores_table = @import("types.zig").bound_stores_table;
 const bound_vector_store_role = @import("types.zig").bound_vector_store_role;
 const defaultIo = @import("paths.zig").defaultIo;
@@ -36,7 +37,7 @@ const validateGraphStoreDatabaseExpected = @import("validation.zig").validateGra
 const validateKvSchema = @import("validation.zig").validateKvSchema;
 const validateObjectSchemaExpected = @import("validation.zig").validateObjectSchemaExpected;
 const validateObjectStoreDatabaseExpected = @import("validation.zig").validateObjectStoreDatabaseExpected;
-const validateOptionalBoundStoreSchema = @import("validation.zig").validateOptionalBoundStoreSchema;
+const validateOptionalBoundStoreSchemaExpected = @import("validation.zig").validateOptionalBoundStoreSchemaExpected;
 const validateVectorSchema = @import("validation.zig").validateVectorSchema;
 const validateVectorStoreDatabaseExpected = @import("validation.zig").validateVectorStoreDatabaseExpected;
 
@@ -68,7 +69,31 @@ pub const migration_steps = [_]MigrationStep{
     .{ .from_version = 12, .to_version = 13, .apply = migrateFormat12To13 },
     .{ .from_version = 13, .to_version = 14, .apply = migrateFormat13To14 },
     .{ .from_version = 14, .to_version = 15, .apply = migrateFormat14To15 },
+    .{ .from_version = 15, .to_version = 16, .apply = migrateFormat15To16 },
 };
+
+fn migrateFormat15To16(db: *sqlite.Database) Error!void {
+    // Format 16 rebuilds the binding table: named stores, a persistent CWAL
+    // slot per store and one `epoch` column. A format-15 row is always the
+    // `default` store of its role. Slots follow StoreKind order over the
+    // roles present; `epoch` takes the row's own kind column, which format
+    // 15 keeps equal to the store's `<kind>_epoch` (migration preflight
+    // checks it). Store files are not touched.
+    if (!try tableExists(db, bound_stores_table)) return;
+    try db.exec("alter table _zova_bound_stores rename to _zova_bound_stores_format15");
+    try db.exec(bound_stores_schema_sql);
+    try db.exec(
+        \\insert into _zova_bound_stores (role, name, slot, path, store_id, bound_set_id, epoch, created_at_unix)
+        \\select role, 'default', row_number() over (order by kind_order), path, store_id, bound_set_id, epoch, created_at_unix
+        \\from (
+        \\  select *,
+        \\    case role when 'object_store' then 1 when 'vector_store' then 2 when 'graph_store' then 3 end as kind_order,
+        \\    case role when 'object_store' then object_epoch when 'vector_store' then vector_epoch when 'graph_store' then graph_epoch end as epoch
+        \\  from _zova_bound_stores_format15
+        \\);
+        \\drop table _zova_bound_stores_format15;
+    );
+}
 
 fn migrateFormat14To15(db: *sqlite.Database) Error!void {
     // Format 15 only adds the optional CWAL markers
@@ -214,7 +239,7 @@ pub fn validateMigrationSourceSchema(db: *sqlite.Database, expected_format: []co
     try @import("validation.zig").validateVectorSchemaExpected(db, expected_format);
     try validateGraphSchema(db);
     if (expected_version >= 10) try validateKvSchema(db);
-    try validateOptionalBoundStoreSchema(db);
+    try validateOptionalBoundStoreSchemaExpected(db, expected_version);
 }
 
 /// Apply the single registered adjacent migration step for this database's

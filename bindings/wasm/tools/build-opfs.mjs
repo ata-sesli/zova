@@ -67,6 +67,7 @@ run(["zig", "build-lib", "-ofmt=c", "-O", "ReleaseSafe", "-target", "wasm32-emsc
 run([emcc, "-O2", "-I" + zigLib, "-I" + join(root, "include"), "-I" + sqlite,
   "-Wno-incompatible-pointer-types", "-DSQLITE_THREADSAFE=0", "-DSQLITE_ENABLE_FTS5", "-DSQLITE_ENABLE_DBSTAT_VTAB",
   "-DSQLITE_ENABLE_RTREE", "-DSQLITE_ENABLE_GEOPOLY", "-DSQLITE_ENABLE_CARRAY", "-DSQLITE_ENABLE_MATH_FUNCTIONS",
+  "-DSQLITE_MAX_ATTACHED=30",
   "-DSQLITE_DEFAULT_PAGE_SIZE=4096",
   "-DZOVA_WASM_OPFS",
   "-DZOVA_WASM_FORMAT_VERSION=" + formatVersion,

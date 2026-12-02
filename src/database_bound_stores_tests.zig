@@ -89,7 +89,7 @@ test "failed bound object epoch update rolls back the entire caller operation" {
     try db.bindObjectStore(store_path);
     try db.exec("create table caller_work (value text not null)");
     try db.exec(
-        "create temp trigger reject_object_epoch before update of object_epoch " ++
+        "create temp trigger reject_object_epoch before update of epoch " ++
             "on main._zova_bound_stores begin select raise(abort, 'epoch update failed'); end",
     );
 
@@ -179,38 +179,27 @@ test "object store files are not accepted as main databases" {
     try std.testing.expectError(error.BoundStoreInvalid, Database.open(store_path));
 }
 
-test "each binding row sets only its own epoch column on bind rebind and mutation" {
+test "binding rows take the lowest free slot, keep it on rebind and count their own epoch" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
-    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "epoch-columns-main.zova");
-    const object_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "epoch-columns-object.zova");
-    const vector_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "epoch-columns-vector.zova");
-    const graph_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "epoch-columns-graph.zova");
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "slots-main.zova");
+    const object_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "slots-object.zova");
+    const vector_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "slots-vector.zova");
+    const graph_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "slots-graph.zova");
     try createObjectStore(object_path);
     try @import("zova.zig").createVectorStore(vector_path);
     try createGraphStore(graph_path);
 
     var db = try Database.create(main_path);
     defer db.deinit();
-    const expected = [_][]const u8{ "graph_store|null|null|integer", "object_store|integer|null|null", "vector_store|null|integer|null" };
 
     // First pass inserts each row, second pass replaces it through the update path.
     for (0..2) |_| {
         try db.bindObjectStore(object_path);
         try db.bindVectorStore(vector_path);
         try db.bindGraphStore(graph_path);
-
-        var stmt = try db.prepare(
-            \\select role || '|' || typeof(object_epoch) || '|' || typeof(vector_epoch) || '|' || typeof(graph_epoch)
-            \\from _zova_bound_stores order by role
-        );
-        defer stmt.deinit();
-        for (expected) |row| {
-            try std.testing.expectEqual(.row, try stmt.step());
-            try std.testing.expectEqualStrings(row, stmt.columnText(0));
-        }
-        try std.testing.expectEqual(.done, try stmt.step());
+        try expectBindingRows(&db, "graph_store|default|3|0,object_store|default|1|0,vector_store|default|2|0");
     }
 
     _ = try db.putObject("epoch");
@@ -223,11 +212,144 @@ test "each binding row sets only its own epoch column on bind rebind and mutatio
     var graph_info = (try db.boundGraphStore(std.testing.allocator)).?;
     defer graph_info.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u64, 0), graph_info.graph_epoch);
+    try expectBindingRows(&db, "graph_store|default|3|0,object_store|default|1|1,vector_store|default|2|0");
+
+    // Unbind frees a slot once its row is gone; the next bind takes the
+    // lowest free one, whatever its kind held before.
+    try db.unbindVectorStore();
+    try db.unbindObjectStore();
+    try expectBindingRows(&db, "graph_store|default|3|0");
+    try db.bindVectorStore(vector_path);
+    try expectBindingRows(&db, "graph_store|default|3|0,vector_store|default|1|0");
+    try db.bindObjectStore(object_path);
+    try expectBindingRows(&db, "graph_store|default|3|0,object_store|default|2|0,vector_store|default|1|0");
+}
+
+test "a bind with every slot taken returns BoundStoreLimit and leaves the store untouched" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "limit-main.zova");
+    const graph_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "limit-graph.zova");
+    const object_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "limit-object.zova");
+    try createGraphStore(graph_path);
+    try createObjectStore(object_path);
+
+    var db = try Database.create(main_path);
+    defer db.deinit();
+    try db.bindGraphStore(graph_path);
+    // Fill slots 2-30 with rows of other names. Until the named-store API
+    // (#309) exists, rows are the only way to occupy them.
+    try db.exec(
+        \\with recursive n(slot) as (select 2 union all select slot + 1 from n where slot < 30)
+        \\insert into _zova_bound_stores (role, name, slot, path, store_id, bound_set_id, epoch, created_at_unix)
+        \\select 'graph_store', 'store_' || slot, slot, 'unused.zova', printf('%064d', slot), printf('%064d', slot), 0, 0 from n
+    );
+    try std.testing.expectEqual(@as(i64, 30), try scalarInt(&db, "select count(*) from _zova_bound_stores"));
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const before = try std.Io.Dir.cwd().readFileAlloc(io, object_path, std.testing.allocator, .limited(1 << 24));
+    defer std.testing.allocator.free(before);
+    try std.testing.expectError(error.BoundStoreLimit, db.bindObjectStore(object_path));
+    const after = try std.Io.Dir.cwd().readFileAlloc(io, object_path, std.testing.allocator, .limited(1 << 24));
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
+
+    var split_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const split_path = try testingDbPath(&split_buffer, tmp.sub_path[0..], "limit-split.zova");
+    try std.testing.expectError(error.BoundStoreLimit, db.splitObjectStore(split_path));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, split_path, .{}));
+    try std.testing.expect((try db.boundObjectStore(std.testing.allocator)) == null);
+    try std.testing.expectEqual(@as(i64, 30), try scalarInt(&db, "select count(*) from _zova_bound_stores"));
+
+    // Freeing one slot makes room again.
+    try db.exec("delete from _zova_bound_stores where slot = 17");
+    try db.bindObjectStore(object_path);
+    try std.testing.expectEqual(@as(i64, 17), try scalarInt(&db, "select slot from _zova_bound_stores where role = 'object_store'"));
+}
+
+test "the format-16 binding table rejects bad slots, names and epochs" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "checks-main.zova");
+    const graph_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "checks-graph.zova");
+    try createGraphStore(graph_path);
+
+    var db = try Database.create(main_path);
+    defer db.deinit();
+    try db.bindGraphStore(graph_path);
+
+    const insert = "insert into _zova_bound_stores (role, name, slot, path, store_id, bound_set_id, epoch, created_at_unix) values ";
+    const id = "printf('%064d', 7)";
+    const rejected = [_][]const u8{
+        // Duplicate slot: the graph store holds slot 1.
+        "('vector_store', 'default', 1, 'x.zova', " ++ id ++ ", " ++ id ++ ", 0, 0)",
+        // Slots outside 1-30, and a missing slot.
+        "('vector_store', 'default', 0, 'x.zova', " ++ id ++ ", " ++ id ++ ", 0, 0)",
+        "('vector_store', 'default', 31, 'x.zova', " ++ id ++ ", " ++ id ++ ", 0, 0)",
+        "('vector_store', 'default', null, 'x.zova', " ++ id ++ ", " ++ id ++ ", 0, 0)",
+        // Names: uppercase, leading digit, 33 characters, empty, punctuation.
+        "('vector_store', 'Images', 2, 'x.zova', " ++ id ++ ", " ++ id ++ ", 0, 0)",
+        "('vector_store', '1images', 2, 'x.zova', " ++ id ++ ", " ++ id ++ ", 0, 0)",
+        "('vector_store', 'a23456789012345678901234567890123', 2, 'x.zova', " ++ id ++ ", " ++ id ++ ", 0, 0)",
+        "('vector_store', '', 2, 'x.zova', " ++ id ++ ", " ++ id ++ ", 0, 0)",
+        "('vector_store', 'my-images', 2, 'x.zova', " ++ id ++ ", " ++ id ++ ", 0, 0)",
+        // Missing and negative epochs.
+        "('vector_store', 'images', 2, 'x.zova', " ++ id ++ ", " ++ id ++ ", null, 0)",
+        "('vector_store', 'images', 2, 'x.zova', " ++ id ++ ", " ++ id ++ ", -1, 0)",
+    };
+    inline for (rejected) |values| {
+        try std.testing.expectError(error.Constraint, db.exec(insert ++ values));
+    }
+    // The longest valid name, digits and `_` after a leading letter.
+    try db.exec(insert ++ "('vector_store', 'a234567890123456789012345678901_', 2, 'x.zova', " ++ id ++ ", " ++ id ++ ", 0, 0)");
+    try std.testing.expectEqual(@as(i64, 2), try scalarInt(&db, "select count(*) from _zova_bound_stores"));
+}
+
+test "open refuses a binding table without the slot column" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "no-slot-main.zova");
+    const graph_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "no-slot-graph.zova");
+    try createGraphStore(graph_path);
+    {
+        var db = try Database.create(main_path);
+        defer db.deinit();
+        try db.bindGraphStore(graph_path);
+    }
+    {
+        var raw = try @import("sqlite.zig").Database.open(main_path);
+        defer raw.deinit();
+        // `slot` is unique, so SQLite cannot drop it; renaming removes it as well.
+        try raw.exec("alter table _zova_bound_stores rename column slot to member_slot");
+    }
+    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+}
+
+/// The binding rows as `role|name|slot|epoch`, comma-separated, by role.
+fn expectBindingRows(db: *Database, expected: []const u8) !void {
+    var stmt = try db.prepare(
+        \\select coalesce(group_concat(row, ','), '') from (
+        \\  select role || '|' || name || '|' || slot || '|' || epoch as row from _zova_bound_stores order by role, name
+        \\)
+    );
+    defer stmt.deinit();
+    try std.testing.expectEqual(.row, try stmt.step());
+    try std.testing.expectEqualStrings(expected, stmt.columnText(0));
+}
+
+fn scalarInt(db: *Database, sql: [:0]const u8) !i64 {
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    try std.testing.expectEqual(.row, try stmt.step());
+    return stmt.columnInt64(0);
 }
 
 /// Main's binding-row epoch and the attached store's epoch for one store kind.
 fn boundEpochs(db: *Database, comptime kind: []const u8) ![2]i64 {
-    var stmt = try db.prepare("select (select " ++ kind ++ "_epoch from _zova_bound_stores where role = '" ++ kind ++ "_store')," ++
+    var stmt = try db.prepare("select (select epoch from _zova_bound_stores where role = '" ++ kind ++ "_store')," ++
         " (select cast(value as integer) from " ++ kind ++ "_store._zova_meta where key = '" ++ kind ++ "_epoch')");
     defer stmt.deinit();
     try std.testing.expectEqual(.row, try stmt.step());

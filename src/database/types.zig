@@ -98,7 +98,29 @@ pub const bundled_extensions = [_]extension_impl.Extension{
     trgm_impl.extension(),
 };
 
+/// Format-16 binding table. `slot` is the store's CWAL member slot (main is
+/// slot 0 and has no row); `epoch` is plain WAL's mirror of the store's own
+/// `<kind>_epoch`.
 pub const bound_stores_schema_sql =
+    \\create table _zova_bound_stores (
+    \\  role text not null check (role in ('object_store', 'vector_store', 'graph_store')),
+    \\  name text not null check (length(name) between 1 and 32 and name not glob '*[^a-z0-9_]*' and substr(name, 1, 1) glob '[a-z]'),
+    \\  slot integer not null unique check (slot between 1 and 30),
+    \\  path text not null,
+    \\  store_id text not null check (length(store_id) = 64),
+    \\  bound_set_id text not null check (length(bound_set_id) = 64),
+    \\  epoch integer not null check (epoch >= 0),
+    \\  created_at_unix integer not null,
+    \\  primary key (role, name)
+    \\)
+;
+
+/// Highest bound-store slot: `SQLITE_MAX_ATTACHED`, since main is not attached.
+pub const max_bound_store_slot = 30;
+
+/// Format 9-15 binding table: one fixed `default` row per role and one epoch
+/// column per kind. Migration validates sources against it.
+pub const format15_bound_stores_schema_sql =
     \\create table _zova_bound_stores (
     \\  role text not null check (role in ('object_store', 'vector_store', 'graph_store')),
     \\  name text not null check (name = 'default'),
