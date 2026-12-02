@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ata-sesli/zova/bindings/go/internal/testplugin"
+	"github.com/ata-sesli/zova/bindings/go/v2/internal/testplugin"
 )
 
 func linkedPlugins() []LinkedPlugin {

@@ -18,6 +18,7 @@ platform among the --lib entries.
 import argparse
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -67,13 +68,16 @@ def host_target():
 
 def check(module):
     module_path = (module / "go.mod").read_text().split()[1]
+    # A module path ending in /vN (N >= 2) only accepts vN.x.y versions.
+    major = re.search(r"/v([2-9]|[1-9][0-9]+)$", module_path)
+    placeholder = f"v{major.group(1)}.0.0" if major else "v0.0.0"
     env = {k: v for k, v in os.environ.items() if k not in ("CGO_CFLAGS", "CGO_LDFLAGS", "CGO_CPPFLAGS")}
     env["CGO_ENABLED"] = "1"
     with tempfile.TemporaryDirectory(prefix="zova-go-consumer-") as consumer:
         consumer = Path(consumer)
         shutil.copyfile(module / "examples/basic/main.go", consumer / "main.go")
         (consumer / "go.mod").write_text(
-            f"module example.com/zova-consumer\n\ngo 1.22\n\nrequire {module_path} v0.0.0\n\n"
+            f"module example.com/zova-consumer\n\ngo 1.22\n\nrequire {module_path} {placeholder}\n\n"
             f"replace {module_path} => {module.resolve().as_posix()}\n")
         print("+ go run . (consumer module, no CGO_CFLAGS/CGO_LDFLAGS)", flush=True)
         subprocess.run(["go", "run", "."], cwd=consumer, env=env, check=True)

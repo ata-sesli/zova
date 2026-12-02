@@ -121,7 +121,7 @@ python -m pip install zova
 Go:
 
 ```sh
-go get github.com/ata-sesli/zova/bindings/go@v1.6.0
+go get github.com/ata-sesli/zova/bindings/go/v2@v1.6.0
 ```
 
 The Go binding uses cgo over Zova's C ABI. Build or provide the C ABI library
@@ -153,7 +153,7 @@ Zova vendors SQLite. You do not need a system SQLite installation.
 | JavaScript / TypeScript | `bun add zova-js` / `npm install zova-js` | no | no | no | prebuilt Node-API 8 packages for Node 22/24 and Bun |
 | Rust | `cargo add zova` | no | yes | yes | `zova-sys` compiles the matching generated-C platform package with Clang |
 | Python | `uv add zova` / `pip install zova` | no | no | no | stable-ABI wheels are published for Linux/macOS x86_64/arm64 and Windows x86_64, and tested on CPython 3.13/3.14; PyPI source builds are not supported |
-| Go | `go get github.com/ata-sesli/zova/bindings/go@v1.6.0` | no | no | yes, cgo | 1.5.0 and later carry prebuilt `libzova_c.a` for Linux/macOS x86_64/arm64 and Windows x86_64 (MinGW); 1.4.0 and earlier need a release C ABI archive |
+| Go | `go get github.com/ata-sesli/zova/bindings/go/v2@v1.6.0` | no | no | yes, cgo | 1.5.0 and later carry prebuilt `libzova_c.a` for Linux/macOS x86_64/arm64 and Windows x86_64 (MinGW); 1.4.0 and earlier need a release C ABI archive |
 | C ABI | release archive or `zig build c-abi` | no, if using a release archive | no | no, if using a release archive | static C ABI library and `zova.h` |
 | Zig | package source | yes | no | yes | native API |
 | CLI | release archive or `zig build` | no, if using a release archive | no | no, if using a release archive | source-built or prebuilt command line tool |
@@ -248,7 +248,7 @@ with zova.Database.create("app.zova") as db:
 ```go
 package main
 
-import zova "github.com/ata-sesli/zova/bindings/go"
+import zova "github.com/ata-sesli/zova/bindings/go/v2"
 
 func main() {
     db, err := zova.Create("app.zova")
@@ -1171,13 +1171,13 @@ session APIs, application SQL functions, and linked plugins. See the
 Install:
 
 ```sh
-go get github.com/ata-sesli/zova/bindings/go@v1.6.0
+go get github.com/ata-sesli/zova/bindings/go/v2@v1.6.0
 ```
 
 Import:
 
 ```go
-import zova "github.com/ata-sesli/zova/bindings/go"
+import zova "github.com/ata-sesli/zova/bindings/go/v2"
 ```
 
 The Go package uses cgo over `include/zova.h` and links `libzova_c.a`.
@@ -1445,8 +1445,9 @@ Zova publishes several release artifact types:
 - A GitHub Release source archive.
 - Rust crates on crates.io: `zova-sys` and `zova`.
 - Python stable-ABI wheels on PyPI.
-- A Go module tag: `bindings/go/v1.6.0`. It points at a child of the release
-  commit that adds prebuilt `libzova_c.a` files under
+- A Go module tag: `bindings/go/v1.6.0`, for the module path
+  `github.com/ata-sesli/zova/bindings/go/v2`. It points at a child of the
+  release commit that adds prebuilt `libzova_c.a` files under
   `bindings/go/native/`.
 - JavaScript/TypeScript Node-API packages on npm as `zova-js`, with native
   packages for the supported platform matrix.

@@ -62,10 +62,7 @@ if [ -z "$VERSION" ]; then
     echo "could not read source package version from build.zig.zon" >&2
     exit 1
 fi
-PYTHON_DISTRIBUTION_VERSION="$VERSION"
-case "$VERSION" in
-    *-rc.*) PYTHON_DISTRIBUTION_VERSION="${VERSION%%-rc.*}rc${VERSION##*-rc.}" ;;
-esac
+PYTHON_DISTRIBUTION_VERSION="$(sh scripts/python-version.sh "$VERSION")"
 
 if [ -e zig-out ]; then
     echo "source package must not contain compiled Zig artifacts" >&2
