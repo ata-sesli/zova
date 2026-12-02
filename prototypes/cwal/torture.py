@@ -1032,6 +1032,94 @@ def ioerr_readers(work, n, case, at):
     return dict(stats=stats, rc=w.returncode, broken=broken, failed=len(nacks(w.stdout, "fail")), recovery=rec, err=err)
 
 
+# A failed single-member commit followed by a commit that read its absence
+# (P1 in the multi-writer research). Tables a (member ia) and b (member ib)
+# start at 0; t1 sets b = 1 if a = 0, then t2 sets a = 1 if b = 0. Every
+# serial history keeps a + b <= 1. (tags, sticky, also): the failing
+# operations. A rollback-* tag fails the writer's truncation of its failed
+# commit's frames: sticky, with every later matching operation (a dying
+# disk); in `also` (CWAL_FAIL_ALSO), once, so later commits can succeed.
+SOLO_CASES = (("sync-wal", 0, ""), ("write-wal", 0, ""), ("sync-wal", 0, "rollback-truncate"), ("sync-wal", 0, "rollback-fsync"),
+              ("sync-wal,rollback-truncate", 1, ""), ("sync-wal,rollback-fsync", 1, ""))
+SOLO_LAYOUTS = ((2, 0, 1), (2, 1, 0), (3, 2, 1))
+
+
+def _schema(i):
+    return "main" if i == 0 else f"m{i}"
+
+
+def solo_run(work, layout, case, at, end, seed=0):
+    """One failure point; the writer then ends (crash: SIGKILL, the page
+    cache keeps every write; powerloss: the power-loss model with this
+    seed; clean: close). Returns a dict with the writer's results, what
+    recovery left and the oracle's verdict (err)."""
+    n, ia, ib = layout
+    tags, sticky, also = case
+    sa, sb = _schema(ia), _schema(ib)
+    d = os.path.join(work, f"solo-{n}-{ia}{ib}-{tags}-{sticky}-{also}-{at}-{end}-{seed}")
+    rmset(d, ignore_errors=True)
+    copyset(ntemplate(work, n), d)
+    state = f"!value select (select v from {sa}.a) || ',' || (select v from {sb}.b)"
+    setup = [f"create table {sa}.a(id integer primary key, v integer not null)",
+             f"create table {sb}.b(id integer primary key, v integer not null)",
+             f"insert into {sa}.a values (1, 0)", f"insert into {sb}.b values (1, 0)", state]
+    s = run(["nexec", d, "--files", n], input="\n".join(setup) + "\n")
+    res = dict(at=at, end=end, seed=seed)
+    if "value 0,0" not in s.stdout:
+        res["err"] = f"setup: {s.stdout.split()[-2:]}"
+        rmset(d, ignore_errors=True)
+        return res
+    lines = [f"update {sb}.b set v = 1 where id = 1 and v = 0 and (select v from {sa}.a where id = 1) = 0",
+             f"update {sa}.a set v = 1 where id = 1 and v = 0 and (select v from {sb}.b where id = 1) = 0",
+             state] + ([] if end == "clean" else ["!" + end])
+    env = {"CWAL_FAIL_TAG": tags, "CWAL_FAIL_AT": at, "CWAL_FAIL_STICKY": sticky, "CWAL_FAIL_ALSO": also, "CWAL_TRACE": 1}
+    if end == "powerloss":
+        env.update(CWAL_POWERLOSS=1, CWAL_SEED=seed)
+    w = run(["nexec", d, "--files", n], env, input="\n".join(lines) + "\n")
+    out = [x for x in w.stdout.splitlines() if x]
+    res["injected"] = re.findall(r"^fail \d+ (\S+)$", w.stderr, re.M)
+    res["broken"] = snap_state(d).get("broken", 0)
+    r1, r2 = (out[0], out[1]) if len(out) >= 2 and not out[0].startswith("open-error") else ("-", "-")
+    seen = out[2] if len(out) >= 3 else "-"
+    res.update(r1=r1, r2=r2, seen=seen)
+    r = run(["nexec", d, "--files", n], input=state + "\n")
+    m = re.search(r"^value (\d),(\d)$", r.stdout, re.M)
+    rmset(d, ignore_errors=True)
+    if not m:
+        res["err"] = f"recovery open: {(r.stdout + r.stderr).strip()[-80:]}"
+        return res
+    a, b = int(m.group(1)), int(m.group(2))
+    res["after"] = f"{a},{b}"
+    if a + b > 1:
+        res["err"] = f"a=1 b=1: t1 {r1}, t2 {r2}, writer saw {seen}"
+    elif r1 == "ok" and b != 1:
+        res["err"] = "acknowledged t1 lost"
+    elif r1 != "ok" and r2 == "ok" and a != 1:
+        res["err"] = "acknowledged t2 lost"
+    return res
+
+
+SOLO_ENDS = (("crash", 0), ("clean", 0)) + tuple(("powerloss", s) for s in range(1, 17))
+
+
+def solo_matrix(work, jobs, max_at=16):
+    """Every failure point of every case and layout, crashed, power-lost
+    (16 seeds) and clean. A position past the run's last matching operation
+    injects nothing and ends that sweep."""
+    combos = [(lay, case, end) for lay in SOLO_LAYOUTS for case in SOLO_CASES for end in SOLO_ENDS]
+
+    def sweep(combo):
+        lay, case, (end, seed) = combo
+        rs = []
+        for at in range(1, max_at + 1):
+            r = solo_run(work, lay, case, at, end, seed)
+            if not r.get("injected") and "err" not in r:
+                break
+            rs.append(r)
+        return combo, rs
+    return parallel(sweep, combos, jobs, "solo-commit failures")
+
+
 # Metadata operations whose durability the power-loss model tracks: file
 # creation, deletion and truncation, and the syncs that make them durable.
 # The matrix runs 30 rounds so that round 29 is a TRUNCATE checkpoint.
@@ -2125,6 +2213,21 @@ def main():
                 for r, cnt in Counter(reason(e["err"]) for e in errs).most_common(3):
                     print(f"    {cnt:5d}  {r}")
                 failed |= mode == "cwal" and bool(errs)
+
+    if want("solosync"):
+        print("== a failed single-member commit, then a commit that read its absence; crash, power loss (16 seeds) or clean exit (P1)", flush=True)
+        groups = {}
+        for (lay, case, (end, _)), rs in solo_matrix(a.work, a.jobs):
+            groups.setdefault((lay, case, end), []).extend(rs)
+            failed |= not rs
+        for (lay, case, end), rs in groups.items():
+            errs = [r for r in rs if r.get("err")]
+            dep = sum(r.get("r1") != "ok" and r.get("r2") == "ok" for r in rs)
+            back = sum(r.get("r1") != "ok" and r.get("after", "").endswith(",1") for r in rs)
+            print(f"{lay[0]} files a@{lay[1]} b@{lay[2]} {case[0]}{' sticky' if case[1] else ''}{' +' + case[2] if case[2] else ''} {end}: runs={len(rs)} t1_failed_t2_ok={dep} t1_back={back} broken={sum(r.get('broken', 0) > 0 for r in rs)} failures={len(errs)}", flush=True)
+            for e in errs[:3]:
+                print(f"    at={e['at']} seed={e['seed']}: {e['err']}")
+            failed |= bool(errs)
 
     if want("ioerrreaders"):
         print("== injected I/O errors with 2 reader processes x 2 threads", flush=True)

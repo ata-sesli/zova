@@ -1,0 +1,9 @@
+708a9a9e61fb281024cf183de6076e0748ef42ff
+uncommitted: P1 fix (src/cwal/cwal.zig rollbackHook -> discardFailedCommit, truncateMembers, CWAL_FAIL_ALSO, mutations no-rollback-discard/no-rollback-broken), harness !powerloss/!value (prototypes/cwal/src/main.zig), torture section solosync (prototypes/cwal/torture.py); see source.patch
+Linux 7.2.15-300.fc45.x86_64 x86_64
+tmpfs          tmpfs  5.8G  165M  5.7G   3% /tmp
+0.17.0
+python 3.15.0 sqlite 3.53.4
+bundled sqlite: vendor/sqlite3.53.4
+build: (cd prototypes/cwal && zig build -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks)
+8

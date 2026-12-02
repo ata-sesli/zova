@@ -353,8 +353,14 @@ fails); `CWAL_FAIL_STICKY=1` fails every later one too, and
 `SQLITE_IOERR_WRITE` (EIO). Tags: `write-wal`, `write-db`, `sync-wal`,
 `sync-db`, `truncate`, `read-wal`, `read-db`, `open-wal`, `open-db`, and the
 protocol's own `recover-truncate`, `recover-fsync`, `discard-truncate`,
-`discard-fsync`. `CWAL_PL_LOG=path` appends a line per power loss saying what
-the model dropped, tore, revived or undid. `nwriter --tolerate 1` keeps going
+`discard-fsync`, `rollback-truncate`, `rollback-fsync`.
+`CWAL_FAIL_ALSO=t[,t...]` also fails the first operation of each listed
+tag, once, alongside the `CWAL_FAIL_AT` schedule. The `nexec` commands
+`!powerloss` (simulated power loss, then exit) and `!value <sql>` (print
+`value` and the result) serve `repro_solo_sync_failure.py` and the
+`solosync` section: a failed single-member commit must not come back after
+a crash behind later commits on other members. `CWAL_PL_LOG=path` appends
+a line per power loss saying what the model dropped, tore, revived or undid. `nwriter --tolerate 1` keeps going
 after a failed commit (printing `fail k txn`) and stops after 5 failures in a
 row; `ncheck --failed-file` accepts those keys as absent, and `nreader
 --allow-gaps 1` checks atomicity but not the prefix property. `bench.sh` and `torture.py` take
@@ -538,6 +544,8 @@ Mutations. Each test-only defect is caught:
 | `no-ckpt-gate` (`WAL_CKPT_LOCK` not gated) | 2 / 40 sets refused by recovery in the close test |
 | `no-ckpt-validate` (accept a skipped checkpoint lock without checking the counter) | 37 violations in 37 races |
 | `no-ckpt-reset` (a writer does not clear a dead checkpointer) | active count stays 1; every snapshot open takes the real lock (2 fallbacks per snapshot read) |
+| `no-rollback-discard` (a writer keeps the frames of its own failed single-member commit past `mxFrame`) | `solosync`: 22 / 54 groups, all `a=1 b=1` (the failed commit comes back behind a later one), under crash and power loss |
+| `no-rollback-broken` (a writer whose truncation of those frames failed keeps committing) | `solosync`: 11 / 54 groups, when the truncation fails (crash, power loss) or only its fsync fails (power loss) |
 | `no-discard-unpublished` (a writer keeps a dead writer's frames past `mxFrame`) | unpublished-frames test: 3 / 153 torn at 3 files, 7 / 480 at 8 files; 5,808 mixed reads |
 | `no-late-alone` (no second `-alive` test after mapping) | unpublished-frames test: 13 / 153 torn at 3 files, 10,445 mixed reads (0 at 8 files), only when the race lines up; always in the delay-point test: 100 mixed reads, and the R3 opener serves the set |
 | `no-early-heads` (the late-alone path reads the wal-index heads after mapping) | delay-point R3 cases: the opener truncates `main.db-wal` although the torn commit is in `main.db` |
