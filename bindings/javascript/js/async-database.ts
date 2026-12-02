@@ -13,15 +13,12 @@ import type {
   CommitProtocolName,
   ExtensionOptions,
   FormatInfo,
-  JournalModeMember,
-  JournalModeName,
   OpenOptions,
   ReclaimedMember,
   ReclaimOptions,
 } from "./types.js";
 import {
   checkpointedMember,
-  journalModeMember,
   nativeExtensionOptions,
   reclaimedMember,
 } from "./types.js";
@@ -173,23 +170,16 @@ export class AsyncDatabase {
   }
 
   /** `options` works as in `backupTo`. */
-  /** `Database.setJournalMode` on the worker thread pool. */
-  setJournalMode(mode: JournalModeName): Promise<JournalModeMember[]> {
-    return this.#enqueue(async () =>
-      (await this.#native.asyncSetJournalMode(mode)).map(journalModeMember),
-    );
-  }
-
-  /** `Database.journalModes` on the worker thread pool. */
-  journalModes(): Promise<JournalModeMember[]> {
-    return this.#enqueue(async () =>
-      (await this.#native.asyncJournalModes()).map(journalModeMember),
-    );
+  /** `Database.commitProtocol` on the worker thread pool. */
+  commitProtocol(): Promise<CommitProtocolName> {
+    return this.#enqueue(() => this.#native.asyncCommitProtocol());
   }
 
   /** `Database.setCommitProtocol` on the worker thread pool. */
   setCommitProtocol(protocol: CommitProtocolName): Promise<void> {
-    return this.#enqueue(() => this.#native.asyncSetCommitProtocol(protocol));
+    return this.#enqueue(async () => {
+      await this.#native.asyncSetCommitProtocol(protocol);
+    });
   }
 
   /** `Database.checkpoint` on the worker thread pool. */

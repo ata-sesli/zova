@@ -1770,7 +1770,7 @@ test "cli salvage and vector inspection read a bound vector store" {
         var db = try zova.Database.create(main_path);
         defer db.deinit();
         try db.bindVectorStore(store_path);
-        _ = try db.setJournalMode(.wal);
+        try useWal(&db);
         try db.exec("create table t(x)");
         try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
         for (0..20) |index| {
@@ -1899,7 +1899,6 @@ fn createCwalSet(main_path: [:0]const u8, store_path: [:0]const u8) !void {
     var db = try zova.Database.create(main_path);
     defer db.deinit();
     try db.bindVectorStore(store_path);
-    _ = try db.setJournalMode(.wal);
     try db.exec("create table t(x)");
     try db.createVectorCollection("docs", .{ .dimensions = 2, .metric = .l2 });
     db.setCommitProtocol(.cwal) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
@@ -2010,7 +2009,7 @@ test "cli inspects extensions of a CWAL set as a reader beside its writer" {
         var db = try zova.Database.create(main_path);
         defer db.deinit();
         try db.bindVectorStore(store_path);
-        _ = try db.setJournalMode(.wal);
+        try useWal(&db);
         try db.exec("create table t(x)");
     }
     {
@@ -2153,7 +2152,7 @@ test "cli salvage reads a CWAL set that refuses to open and names the members at
     try std.testing.expectEqual(store_before, try fileSha256(store_path));
     var salvaged = try zova.Database.open(destination_path);
     defer salvaged.deinit();
-    try std.testing.expectEqual(zova.Database.CommitProtocol.none, salvaged.commitProtocol());
+    try std.testing.expectEqual(zova.Database.CommitProtocol.plain_wal, salvaged.commitProtocol());
     var rows = try salvaged.prepare("select count(*) from t");
     defer rows.deinit();
     try std.testing.expectEqual(zova.sqlite.Step.row, try rows.step());
@@ -6352,63 +6351,72 @@ fn expectJsonBool(object: std.json.ObjectMap, key: []const u8, expected: bool) !
     try std.testing.expectEqual(expected, value.bool);
 }
 
-test "cli info and doctor report each member's journal mode and flag a mixed set" {
+test "cli info reports the commit protocol and WAL bytes, and no journal fields" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "journal-main.zova");
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "protocol-main.zova");
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "journal-graphs.zova");
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "protocol-graphs.zova");
 
     {
         var db = try zova.Database.create(main_path);
         defer db.deinit();
         try zova.createGraphStore(store_path);
         try db.bindGraphStore(store_path);
-        _ = try db.setJournalMode(.wal);
+        try useWal(&db);
     }
 
     var info = try runCli(&.{ "zova", "info", main_path });
     defer info.deinit();
     try std.testing.expectEqual(@as(u8, 0), info.code);
-    try expectContains(info.stdout, "journal_modes: main=wal graph_store=wal\n");
-    try expectContains(info.stdout, "journal_modes_uniform: true\n");
-
-    // Only the graph store leaves WAL mode: the set's members now differ.
-    {
-        var store = try zova.sqlite.Database.open(store_path);
-        defer store.deinit();
-        try store.exec("pragma journal_mode=delete");
-    }
+    try expectContains(info.stdout, "commit_protocol: plain_wal\n");
+    try expectContains(info.stdout, "wal_bytes: ");
+    try std.testing.expect(std.mem.indexOf(u8, info.stdout, "journal") == null);
 
     var info_json = try runCli(&.{ "zova", "info", "--json", main_path });
     defer info_json.deinit();
     try std.testing.expectEqual(@as(u8, 0), info_json.code);
     var parsed_info = try parseJson(info_json.stdout);
     defer parsed_info.deinit();
-    const info_modes = parsed_info.value.object.get("journal_modes") orelse return error.MissingJsonField;
-    try std.testing.expect(!(info_modes.object.get("uniform") orelse return error.MissingJsonField).bool);
-    const members = (info_modes.object.get("members") orelse return error.MissingJsonField).array.items;
-    try std.testing.expectEqual(@as(usize, 2), members.len);
-    try expectJsonString(members[0].object, "member", "main");
-    try expectJsonString(members[0].object, "journal_mode", "wal");
-    try expectJsonString(members[1].object, "member", "graph_store");
-    try expectJsonString(members[1].object, "journal_mode", "delete");
+    try expectJsonString(parsed_info.value.object, "commit_protocol", "plain_wal");
+    const files = (parsed_info.value.object.get("files") orelse return error.MissingJsonField).object;
+    try std.testing.expect(files.get("wal_bytes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, info_json.stdout, "journal") == null);
 
-    var doctor = try runCli(&.{ "zova", "doctor", main_path });
-    defer doctor.deinit();
-    try std.testing.expectEqual(@as(u8, 0), doctor.code);
-    try expectContains(doctor.stdout, "journal_modes: main=wal graph_store=delete\n");
-    try expectContains(doctor.stdout, "journal_modes_uniform: false\n");
+    var stats = try runCli(&.{ "zova", "stats", "--json", main_path });
+    defer stats.deinit();
+    try std.testing.expectEqual(@as(u8, 0), stats.code);
+    try std.testing.expect(std.mem.indexOf(u8, stats.stdout, "journal") == null);
 
     var doctor_json = try runCli(&.{ "zova", "doctor", "--json", main_path });
     defer doctor_json.deinit();
     try std.testing.expectEqual(@as(u8, 0), doctor_json.code);
-    var parsed_doctor = try parseJson(doctor_json.stdout);
-    defer parsed_doctor.deinit();
-    const doctor_modes = parsed_doctor.value.object.get("journal_modes") orelse return error.MissingJsonField;
-    try std.testing.expect(!(doctor_modes.object.get("uniform") orelse return error.MissingJsonField).bool);
+    try std.testing.expect(std.mem.indexOf(u8, doctor_json.stdout, "journal_mode") == null);
+}
+
+/// Put every member of `db`'s set in WAL mode with SQL pragmas: a plain-WAL
+/// set, before 2.0 creates one itself (#293).
+fn useWal(db: *zova.Database) !void {
+    var names: [4][32]u8 = undefined;
+    var lens: [4]usize = undefined;
+    var count: usize = 0;
+    {
+        var list = try db.prepare("pragma database_list");
+        defer list.deinit();
+        while (try list.step() == .row) {
+            const name = list.columnText(1);
+            if (std.mem.eql(u8, name, "temp")) continue;
+            @memcpy(names[count][0..name.len], name);
+            lens[count] = name.len;
+            count += 1;
+        }
+    }
+    for (names[0..count], lens[0..count]) |*name, len| {
+        var sql_buffer: [80]u8 = undefined;
+        try db.exec(try std.fmt.bufPrintSentinel(&sql_buffer, "pragma \"{s}\".journal_mode=wal", .{name[0..len]}, 0));
+    }
 }
 
 /// The `warnings` array of a doctor or check JSON report.
@@ -6437,7 +6445,7 @@ test "cli doctor and check --deep warn about a bound set in WAL without changing
     {
         var db = try zova.Database.create(single_path);
         defer db.deinit();
-        _ = try db.setJournalMode(.wal);
+        try useWal(&db);
     }
 
     // Rollback-journal set and single-file WAL database: no warning.
@@ -6454,7 +6462,7 @@ test "cli doctor and check --deep warn about a bound set in WAL without changing
     {
         var db = try zova.Database.open(main_path);
         defer db.deinit();
-        _ = try db.setJournalMode(.wal);
+        try useWal(&db);
     }
 
     var doctor = try runCli(&.{ "zova", "doctor", main_path });
@@ -6503,7 +6511,7 @@ test "cli doctor reports a store epoch apart from main as a warning in a plain W
             defer db.deinit();
             try zova.createGraphStore(store_path);
             try db.bindGraphStore(store_path);
-            if (wal) _ = try db.setJournalMode(.wal);
+            if (wal) try useWal(&db);
             try db.createGraph("g");
         }
         // What a crash between the commits of main and the store can leave.

@@ -1,8 +1,4 @@
 use crate::error::{Error, Result};
-use crate::journal::{
-    checkpointed_members, journal_mode_members, CheckpointMode, CheckpointedMember, CommitProtocol,
-    JournalMode, JournalModeMember,
-};
 use crate::kv::{
     kv_clear_namespace_raw, kv_compare_and_delete_raw, kv_compare_and_put_raw, kv_count_raw,
     kv_delete_many_raw, kv_delete_raw, kv_get_many_raw, kv_get_raw, kv_put_if_absent_raw,
@@ -12,6 +8,10 @@ use crate::notification::{listen_raw, notify_raw, Subscription};
 use crate::pool::PoolInner;
 use crate::progress::{Progress, ProgressBridge, ProgressMember};
 use crate::statement::{OwnedStatement, Statement};
+use crate::wal::{
+    checkpointed_members, commit_protocol_from_code, CheckpointMode, CheckpointedMember,
+    CommitProtocol,
+};
 use std::ffi::{c_char, CStr, CString};
 use std::fmt;
 use std::marker::PhantomData;
@@ -810,43 +810,8 @@ impl Database {
         Ok(reclaimed_members(&out))
     }
 
-    /// Switch every member of this database set (the main database and each
-    /// attached bound store) to `mode`, and return the modes now in effect.
-    ///
-    /// Either every member ends in `mode`, or the members already switched
-    /// are restored and the call fails: [`crate::Status::Busy`] when another
-    /// handle keeps a member in WAL mode, [`crate::Status::InvalidArgument`]
-    /// for `Memory`, `Off`, or an in-memory database. Fails with
-    /// [`crate::Status::ObjectTransactionActive`] inside a transaction and
-    /// [`crate::Status::ReadOnly`] on a read-only handle. Only WAL is stored in
-    /// the file; to create a WAL database, call this right after `create`.
-    pub fn set_journal_mode(&mut self, mode: JournalMode) -> Result<Vec<JournalModeMember>> {
-        let mut out = zova_sys::zova_journal_mode_report::default();
-        let request = zova_sys::zova_database_set_journal_mode_request {
-            db: self.raw_ptr(),
-            journal_mode: mode.code(),
-            out_report: &mut out,
-        };
-        // SAFETY: the request and report outlive the synchronous call.
-        self.status(unsafe { zova_sys::zova_database_set_journal_mode(&request) })?;
-        Ok(journal_mode_members(&out))
-    }
-
-    /// Journal mode of each member: the main database, then each attached
-    /// object, vector and graph store.
-    pub fn journal_modes(&mut self) -> Result<Vec<JournalModeMember>> {
-        let mut out = zova_sys::zova_journal_mode_report::default();
-        let request = zova_sys::zova_database_journal_modes_request {
-            db: self.raw_ptr(),
-            out_report: &mut out,
-        };
-        // SAFETY: the request and report outlive the synchronous call.
-        self.status(unsafe { zova_sys::zova_database_journal_modes(&request) })?;
-        Ok(journal_mode_members(&out))
-    }
-
-    /// Run a WAL checkpoint on every member, in [`Database::journal_modes`]
-    /// order. Members not in WAL mode report zero frames; a member another
+    /// Run a WAL checkpoint on every member: the main database first, then
+    /// each attached object, vector and graph store. Members not in WAL mode report zero frames; a member another
     /// handle kept from finishing reports `busy`. Fails with
     /// [`crate::Status::ObjectTransactionActive`] inside a transaction.
     pub fn checkpoint(&mut self, mode: CheckpointMode) -> Result<Vec<CheckpointedMember>> {
@@ -861,15 +826,27 @@ impl Database {
         Ok(checkpointed_members(&out))
     }
 
+    /// Commit protocol of this database set: [`CommitProtocol::Cwal`] when the
+    /// set uses the experimental cross-file commit protocol, otherwise
+    /// [`CommitProtocol::PlainWal`].
+    pub fn commit_protocol(&mut self) -> Result<CommitProtocol> {
+        let mut code = 0;
+        let db = self.raw_ptr();
+        // SAFETY: `code` outlives the synchronous call.
+        self.status(unsafe { zova_sys::zova_database_commit_protocol(db, &mut code) })?;
+        commit_protocol_from_code(code)
+    }
+
     /// Experimental: switch this database set (the main database and each
     /// attached bound store) to `protocol`, then open it again through this
     /// handle. A set already in `protocol` is left as it is.
+    /// [`CommitProtocol::Cwal`] first switches every member to WAL mode;
+    /// [`CommitProtocol::PlainWal`] leaves every member in WAL mode.
     ///
     /// Only native libraries built with `-Dexperimental-cwal` support it;
     /// others fail with [`crate::Status::UnsupportedZovaVersion`]. It needs a
-    /// read-write handle on a file with every member in WAL mode
-    /// ([`crate::Status::Misuse`] otherwise, and for an in-memory database),
-    /// outside a transaction ([`crate::Status::ObjectTransactionActive`]),
+    /// read-write handle on a file ([`crate::Status::Misuse`] for an in-memory
+    /// database), outside a transaction ([`crate::Status::ObjectTransactionActive`]),
     /// with no other handle on the set ([`crate::Status::Busy`]), and with no
     /// live statements, object readers or writers, subscriptions, or
     /// registered SQL functions on this handle ([`crate::Status::Misuse`]):

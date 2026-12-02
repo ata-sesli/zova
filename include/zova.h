@@ -47,7 +47,7 @@
  * Scope:
  * - This ABI exposes database lifecycle, SQL exec, prepared statements,
  *   explicit transactions, explicit vacuum, in-place free-page reclaim,
- *   set-wide journal mode and WAL checkpoints,
+ *   set-wide WAL checkpoints,
  *   bound object, vector and graph stores,
  *   the experimental cross-file commit protocol (CWAL),
  *   conversion, backup, compact copy, restore-to-new-file, in-memory
@@ -965,42 +965,19 @@ typedef struct zova_database_reclaim_request {
 } zova_database_reclaim_request;
 
 /*
- * Journal mode and WAL checkpoints for a whole database set: the main database
- * and each attached bound store. Members are reported in a fixed order: the
- * main database, then each attached object, vector and graph store, with
- * member set to a zova_progress_member value.
- *
- * zova_database_set_journal_mode switches every member to journal_mode, which
- * must be DELETE, TRUNCATE, PERSIST or WAL. Either every member ends in that
- * mode, or the call restores the members it already switched and fails:
- * ZOVA_BUSY when another handle keeps a member in WAL mode, and
- * ZOVA_INVALID_ARGUMENT for an in-memory database, which always uses MEMORY.
- * It fails with ZOVA_OBJECT_TRANSACTION_ACTIVE inside an explicit transaction
- * and ZOVA_READ_ONLY on a read-only handle. Only WAL is stored in the file; to
- * create a database in WAL mode, call it right after zova_database_create.
- * out_report is optional and receives the modes now in effect.
- *
- * zova_database_journal_modes reports each member's mode. out_report is
- * required.
+ * WAL checkpoints for a whole database set: the main database and each
+ * attached bound store. Members are reported in a fixed order: the main
+ * database, then each attached object, vector and graph store, with member
+ * set to a zova_progress_member value.
  *
  * zova_database_checkpoint runs a WAL checkpoint of the given
  * zova_checkpoint_mode on every member (PASSIVE is 0, so a zero-initialized
  * request works). Members not in WAL mode report zero frames. busy is 1 when a
  * member's checkpoint could not finish because another handle held a lock;
  * the call still succeeds. It fails with ZOVA_OBJECT_TRANSACTION_ACTIVE inside
- * an explicit transaction. out_result is required.
- *
- * Every out_report and out_result is reset before any work.
+ * an explicit transaction. out_result is required and is reset before any
+ * work.
  */
-typedef enum zova_journal_mode {
-    ZOVA_JOURNAL_MODE_DELETE = 1,
-    ZOVA_JOURNAL_MODE_TRUNCATE = 2,
-    ZOVA_JOURNAL_MODE_PERSIST = 3,
-    ZOVA_JOURNAL_MODE_MEMORY = 4,
-    ZOVA_JOURNAL_MODE_WAL = 5,
-    ZOVA_JOURNAL_MODE_OFF = 6
-} zova_journal_mode;
-
 typedef enum zova_checkpoint_mode {
     ZOVA_CHECKPOINT_PASSIVE = 0,
     ZOVA_CHECKPOINT_FULL = 1,
@@ -1009,33 +986,11 @@ typedef enum zova_checkpoint_mode {
 } zova_checkpoint_mode;
 
 enum {
-    ZOVA_JOURNAL_MAX_MEMBERS = 4
+    ZOVA_CHECKPOINT_MAX_MEMBERS = 4
 };
-
-typedef struct zova_journal_mode_member {
-    uint32_t member;
-    uint32_t journal_mode;
-} zova_journal_mode_member;
-
-typedef struct zova_journal_mode_report {
-    size_t member_count;
-    zova_journal_mode_member members[ZOVA_JOURNAL_MAX_MEMBERS];
-} zova_journal_mode_report;
-
-typedef struct zova_database_set_journal_mode_request {
-    zova_database *db;
-    uint32_t journal_mode;
-    zova_journal_mode_report *out_report;
-} zova_database_set_journal_mode_request;
-
-typedef struct zova_database_journal_modes_request {
-    zova_database *db;
-    zova_journal_mode_report *out_report;
-} zova_database_journal_modes_request;
 
 typedef struct zova_checkpointed_member {
     uint32_t member;
-    uint32_t journal_mode;
     uint32_t busy;
     uint64_t wal_frames;
     uint64_t checkpointed_frames;
@@ -1043,7 +998,7 @@ typedef struct zova_checkpointed_member {
 
 typedef struct zova_checkpoint_result {
     size_t member_count;
-    zova_checkpointed_member members[ZOVA_JOURNAL_MAX_MEMBERS];
+    zova_checkpointed_member members[ZOVA_CHECKPOINT_MAX_MEMBERS];
 } zova_checkpoint_result;
 
 typedef struct zova_database_checkpoint_request {
@@ -1054,9 +1009,13 @@ typedef struct zova_database_checkpoint_request {
 
 /*
  * Experimental: the commit protocol of a database set (the main database and
- * its bound stores). Only libraries built with -Dexperimental-cwal support
- * it; other builds return ZOVA_UNSUPPORTED_ZOVA_VERSION for either value.
- * A set already in the requested protocol returns ZOVA_OK without any change.
+ * its bound stores): ZOVA_COMMIT_PROTOCOL_CWAL or
+ * ZOVA_COMMIT_PROTOCOL_PLAIN_WAL. The value 0 is not defined, and
+ * zova_database_set_commit_protocol returns ZOVA_MISUSE for 0 or any other
+ * undefined value. Only libraries built with -Dexperimental-cwal can switch
+ * the protocol; other builds return ZOVA_UNSUPPORTED_ZOVA_VERSION for either
+ * value. A set already in the requested protocol returns ZOVA_OK without any
+ * change.
  *
  * With CWAL, a transaction that writes several members commits atomically
  * across them, and one read sees every member at one commit. A CWAL set is
@@ -1069,10 +1028,15 @@ typedef struct zova_database_checkpoint_request {
  * zova_database_set_commit_protocol switches the set this handle has open,
  * then opens it again through the same handle. It needs a read-write handle
  * on a file (ZOVA_READ_ONLY, ZOVA_MISUSE for an in-memory database), outside
- * an explicit transaction (ZOVA_OBJECT_TRANSACTION_ACTIVE), with every member
- * in WAL mode, no other handle on the set (ZOVA_BUSY), and no live child
- * handles or registered SQL functions on this handle (ZOVA_MISUSE): register
- * SQL functions after switching. A busy timeout set after open returns to
+ * an explicit transaction (ZOVA_OBJECT_TRANSACTION_ACTIVE), with no other
+ * handle on the set (ZOVA_BUSY), and no live child handles or registered SQL
+ * functions on this handle (ZOVA_MISUSE): register SQL functions after
+ * switching. The ZOVA_MISUSE message names the precondition that failed.
+ * Switching to CWAL puts every member in WAL mode first; switching to plain
+ * WAL leaves every member in WAL mode.
+ *
+ * zova_database_commit_protocol sets *out to the protocol of the set this
+ * handle has open, in every build. out is required. A busy timeout set after open returns to
  * the value the handle was opened with.
  * A CWAL set that crashed mid-commit while other handles had it open fails
  * with ZOVA_COMMIT_SET_BROKEN (close every handle and reopen), one that
@@ -1080,8 +1044,8 @@ typedef struct zova_database_checkpoint_request {
  * file that another open set owns with ZOVA_MEMBER_OWNED.
  */
 typedef enum zova_commit_protocol {
-    ZOVA_COMMIT_PROTOCOL_NONE = 0,
-    ZOVA_COMMIT_PROTOCOL_CWAL = 1
+    ZOVA_COMMIT_PROTOCOL_CWAL = 1,
+    ZOVA_COMMIT_PROTOCOL_PLAIN_WAL = 2
 } zova_commit_protocol;
 
 typedef struct zova_database_set_commit_protocol_request {
@@ -2432,10 +2396,9 @@ zova_status zova_database_compact(const zova_database_compact_request *request);
 zova_status zova_database_backup_with_progress(const zova_database_backup_progress_request *request);
 zova_status zova_database_compact_with_progress(const zova_database_compact_progress_request *request);
 zova_status zova_database_reclaim(const zova_database_reclaim_request *request);
-zova_status zova_database_set_journal_mode(const zova_database_set_journal_mode_request *request);
-zova_status zova_database_journal_modes(const zova_database_journal_modes_request *request);
 zova_status zova_database_checkpoint(const zova_database_checkpoint_request *request);
 zova_status zova_database_set_commit_protocol(const zova_database_set_commit_protocol_request *request);
+zova_status zova_database_commit_protocol(zova_database *db, zova_commit_protocol *out);
 zova_status zova_database_create_store(const zova_database_create_store_request *request);
 zova_status zova_database_bind_store(const zova_database_bind_store_request *request);
 zova_status zova_database_split_store(const zova_database_split_store_request *request);

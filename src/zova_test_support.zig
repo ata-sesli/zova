@@ -46,6 +46,45 @@ pub fn testingExpectTableCount(db: *sqlite.Database, table_name: []const u8, exp
     try std.testing.expectEqual(expected, count.columnInt64(0));
 }
 
+/// Put every attached member of `db`'s set in WAL mode with SQL pragmas, as
+/// a plain-WAL set before 2.0 creates one itself (#293). Returns the number
+/// of members, which must all report WAL afterwards.
+pub fn testingUseWal(db: anytype) !usize {
+    var names: [4][32]u8 = undefined;
+    var lens: [4]usize = undefined;
+    var count: usize = 0;
+    {
+        var list = try db.prepare("pragma database_list");
+        defer list.deinit();
+        while (try list.step() == .row) {
+            const name = list.columnText(1);
+            if (std.mem.eql(u8, name, "temp")) continue;
+            @memcpy(names[count][0..name.len], name);
+            lens[count] = name.len;
+            count += 1;
+        }
+    }
+    for (names[0..count], lens[0..count]) |*name, len| {
+        var sql_buffer: [80]u8 = undefined;
+        const sql = try std.fmt.bufPrintSentinel(&sql_buffer, "pragma \"{s}\".journal_mode=wal", .{name[0..len]}, 0);
+        var stmt = try db.prepare(sql);
+        defer stmt.deinit();
+        try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
+        try std.testing.expectEqualStrings("wal", stmt.columnText(0));
+    }
+    return count;
+}
+
+/// Whether SQLite reports WAL mode for one attached schema of `db`.
+pub fn testingIsWal(db: anytype, schema: []const u8) !bool {
+    var sql_buffer: [80]u8 = undefined;
+    const sql = try std.fmt.bufPrintSentinel(&sql_buffer, "pragma \"{s}\".journal_mode", .{schema}, 0);
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
+    return std.ascii.eqlIgnoreCase(stmt.columnText(0), "wal");
+}
+
 pub fn testingCount(db: anytype, sql: [:0]const u8) !i64 {
     var count = try db.prepare(sql);
     defer count.deinit();

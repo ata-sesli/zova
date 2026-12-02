@@ -13,7 +13,7 @@ function walDatabase(): string {
   temporaryDirectories.push(directory);
   const path = join(directory, "pool.zova");
   const db = Database.create(path);
-  db.setJournalMode("wal");
+  db.exec("pragma journal_mode=wal");
   db.exec("CREATE TABLE records(id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
   db.exec("CREATE TABLE filler(value INTEGER NOT NULL)");
   db.exec("INSERT INTO records(body) VALUES ('seed')");

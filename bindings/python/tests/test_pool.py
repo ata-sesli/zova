@@ -19,7 +19,7 @@ def scalar(db, sql):
 def wal_path(tmp_path):
     path = str(tmp_path / "pool.zova")
     with zova.Database.create(path) as db:
-        db.set_journal_mode("wal")
+        db.exec("pragma journal_mode=wal")
         db.exec("create table records(id integer primary key, body text not null)")
         db.exec("insert into records(body) values ('seed')")
     return path

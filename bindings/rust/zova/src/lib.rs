@@ -2,7 +2,7 @@
 //!
 //! This Rust binding currently covers database lifecycle, records through
 //! prepared SQL statements, transactions, explicit vacuum, free-page reclaim,
-//! set-wide journal mode and WAL checkpoints, bound-store management, the
+//! set-wide WAL checkpoints, bound-store management, the
 //! experimental cross-file
 //! commit protocol,
 //! backup/compact/restore, objects, chunks, manifests, range reads, assembly, `ObjectWriter`,
@@ -19,7 +19,6 @@ mod extension;
 mod fresh_build;
 mod graph;
 mod graph_keyed;
-mod journal;
 mod kv;
 mod notification;
 mod object;
@@ -29,6 +28,7 @@ mod shared;
 mod sql_function;
 mod statement;
 mod vector;
+mod wal;
 
 pub use bound_store::{create_store, BoundStoreInfo, SplitStoreCounts, StoreRole};
 pub use database::{
@@ -56,9 +56,6 @@ pub use graph_keyed::{
     GraphKeyedNode, GraphScanCursor, GraphScanOptions, GraphScanPage, GraphWalkDirectionOptions,
     GraphWalkProfile,
 };
-pub use journal::{
-    CheckpointMode, CheckpointedMember, CommitProtocol, JournalMode, JournalModeMember,
-};
 pub use kv::{KvEntry, KvScanEntry, KvScanOptions, KvScanPage};
 pub use notification::{Notification, Subscription};
 pub use object::{
@@ -81,3 +78,4 @@ pub use vector::{
     VectorMetric, VectorMultiI8Aggregation, VectorMultiI8SearchMode, VectorMultiI8SearchOptions,
     VectorSearchResult, VectorValues, VectorValuesOwned,
 };
+pub use wal::{CheckpointMode, CheckpointedMember, CommitProtocol};

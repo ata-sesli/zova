@@ -40,8 +40,6 @@ const zova_database_changes_request = @import("types.zig").zova_database_changes
 const zova_database_compact_progress_request = @import("types.zig").zova_database_compact_progress_request;
 const zova_database_compact_request = @import("types.zig").zova_database_compact_request;
 const zova_database_reclaim_request = @import("types.zig").zova_database_reclaim_request;
-const zova_database_set_journal_mode_request = @import("types.zig").zova_database_set_journal_mode_request;
-const zova_database_journal_modes_request = @import("types.zig").zova_database_journal_modes_request;
 const zova_database_checkpoint_request = @import("types.zig").zova_database_checkpoint_request;
 const zova_database_set_commit_protocol_request = @import("types.zig").zova_database_set_commit_protocol_request;
 const zova_database_create_store_request = @import("types.zig").zova_database_create_store_request;
@@ -50,19 +48,12 @@ const zova_database_split_store_request = @import("types.zig").zova_database_spl
 const zova_database_unbind_store_request = @import("types.zig").zova_database_unbind_store_request;
 const zova_database_bound_store_info_request = @import("types.zig").zova_database_bound_store_info_request;
 const fillBoundStoreInfo = @import("results.zig").fillBoundStoreInfo;
-const ZOVA_COMMIT_PROTOCOL_NONE = @import("types.zig").ZOVA_COMMIT_PROTOCOL_NONE;
 const ZOVA_COMMIT_PROTOCOL_CWAL = @import("types.zig").ZOVA_COMMIT_PROTOCOL_CWAL;
+const ZOVA_COMMIT_PROTOCOL_PLAIN_WAL = @import("types.zig").ZOVA_COMMIT_PROTOCOL_PLAIN_WAL;
 const cwal_available = @import("../database/cwal_set.zig").available;
-const zova_journal_mode_report = @import("types.zig").zova_journal_mode_report;
 const ZOVA_AUTO_VACUUM_FULL = @import("types.zig").ZOVA_AUTO_VACUUM_FULL;
 const ZOVA_AUTO_VACUUM_INCREMENTAL = @import("types.zig").ZOVA_AUTO_VACUUM_INCREMENTAL;
 const ZOVA_AUTO_VACUUM_NONE = @import("types.zig").ZOVA_AUTO_VACUUM_NONE;
-const ZOVA_JOURNAL_MODE_DELETE = @import("types.zig").ZOVA_JOURNAL_MODE_DELETE;
-const ZOVA_JOURNAL_MODE_TRUNCATE = @import("types.zig").ZOVA_JOURNAL_MODE_TRUNCATE;
-const ZOVA_JOURNAL_MODE_PERSIST = @import("types.zig").ZOVA_JOURNAL_MODE_PERSIST;
-const ZOVA_JOURNAL_MODE_MEMORY = @import("types.zig").ZOVA_JOURNAL_MODE_MEMORY;
-const ZOVA_JOURNAL_MODE_WAL = @import("types.zig").ZOVA_JOURNAL_MODE_WAL;
-const ZOVA_JOURNAL_MODE_OFF = @import("types.zig").ZOVA_JOURNAL_MODE_OFF;
 const ZOVA_CHECKPOINT_PASSIVE = @import("types.zig").ZOVA_CHECKPOINT_PASSIVE;
 const ZOVA_CHECKPOINT_FULL = @import("types.zig").ZOVA_CHECKPOINT_FULL;
 const ZOVA_CHECKPOINT_RESTART = @import("types.zig").ZOVA_CHECKPOINT_RESTART;
@@ -323,28 +314,6 @@ pub fn zova_database_reclaim(request: ?*const zova_database_reclaim_request) cal
     return okDb(handle);
 }
 
-pub fn zova_database_set_journal_mode(request: ?*const zova_database_set_journal_mode_request) callconv(.c) zova_status {
-    const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
-    defer handle.mutex.unlock();
-    if (req.out_report) |out| out.* = .{};
-    const mode = journalModeFromCode(req.journal_mode) orelse return failDb(handle, error.InvalidArgument);
-    const report = handle.db.setJournalMode(mode) catch |err| return failDb(handle, err);
-    if (req.out_report) |out| writeJournalModeReport(out, report);
-    return okDb(handle);
-}
-
-pub fn zova_database_journal_modes(request: ?*const zova_database_journal_modes_request) callconv(.c) zova_status {
-    const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
-    defer handle.mutex.unlock();
-    const out = req.out_report orelse return failDb(handle, error.InvalidArgument);
-    out.* = .{};
-    const report = handle.db.journalModes() catch |err| return failDb(handle, err);
-    writeJournalModeReport(out, report);
-    return okDb(handle);
-}
-
 pub fn zova_database_checkpoint(request: ?*const zova_database_checkpoint_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
@@ -362,7 +331,6 @@ pub fn zova_database_checkpoint(request: ?*const zova_database_checkpoint_reques
     for (result.members(), out.members[0..result.count]) |member, *entry| {
         entry.* = .{
             .member = progressMemberCode(member.member),
-            .journal_mode = journalModeCode(member.journal_mode),
             .busy = @intFromBool(member.busy),
             .wal_frames = member.wal_frames,
             .checkpointed_frames = member.checkpointed_frames,
@@ -376,10 +344,15 @@ pub fn zova_database_set_commit_protocol(request: ?*const zova_database_set_comm
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
     defer handle.mutex.unlock();
-    const protocol: zova.Database.CommitProtocol = switch (req.protocol) {
-        ZOVA_COMMIT_PROTOCOL_NONE => .none,
-        ZOVA_COMMIT_PROTOCOL_CWAL => .cwal,
-        else => return failDb(handle, error.InvalidArgument),
+    const protocol = commitProtocolFromCode(req.protocol) orelse {
+        // 0 was ZOVA_COMMIT_PROTOCOL_NONE in 1.x; it is not a 2.0 value.
+        var message_buffer: [160]u8 = undefined;
+        const message = std.fmt.bufPrint(
+            &message_buffer,
+            "unknown commit protocol {d}: use ZOVA_COMMIT_PROTOCOL_CWAL or ZOVA_COMMIT_PROTOCOL_PLAIN_WAL",
+            .{req.protocol},
+        ) catch "unknown commit protocol";
+        return failDbStatusString(handle, .MISUSE, message);
     };
     // The switch reopens the connection: child handles would point at the
     // closed one, and SQL functions registered on it would be gone while
@@ -397,9 +370,31 @@ pub fn zova_database_set_commit_protocol(request: ?*const zova_database_set_comm
         if (handle.sql_functions.items.len != 0) {
             return failDbStatusString(handle, .MISUSE, "cannot change the commit protocol with registered SQL functions; register them after the change");
         }
+        if (handle.db.reopen == null) {
+            return failDbStatusString(handle, .MISUSE, "cannot change the commit protocol of an in-memory database or of a handle opened without its bound stores");
+        }
     }
     handle.db.setCommitProtocol(protocol) catch |err| return failDb(handle, err);
     return okDb(handle);
+}
+
+pub fn zova_database_commit_protocol(db: ?*zova_database, out: ?*u32) callconv(.c) zova_status {
+    const handle = lockDatabaseHandle(db) orelse return .INVALID_ARGUMENT;
+    defer handle.mutex.unlock();
+    const out_protocol = out orelse return failDb(handle, error.InvalidArgument);
+    out_protocol.* = switch (handle.db.commitProtocol()) {
+        .cwal => ZOVA_COMMIT_PROTOCOL_CWAL,
+        .plain_wal => ZOVA_COMMIT_PROTOCOL_PLAIN_WAL,
+    };
+    return okDb(handle);
+}
+
+fn commitProtocolFromCode(code: u32) ?zova.Database.CommitProtocol {
+    return switch (code) {
+        ZOVA_COMMIT_PROTOCOL_CWAL => .cwal,
+        ZOVA_COMMIT_PROTOCOL_PLAIN_WAL => .plain_wal,
+        else => null,
+    };
 }
 
 /// The bound-store role a zova_progress_member value names, if it names one.
@@ -524,45 +519,12 @@ pub fn zova_database_bound_store_info(request: ?*const zova_database_bound_store
     return okDb(handle);
 }
 
-fn writeJournalModeReport(out: *zova_journal_mode_report, report: zova.JournalModeReport) void {
-    for (report.members(), out.members[0..report.count]) |member, *entry| {
-        entry.* = .{
-            .member = progressMemberCode(member.member),
-            .journal_mode = journalModeCode(member.journal_mode),
-        };
-    }
-    out.member_count = report.count;
-}
-
 fn progressMemberCode(member: zova.ProgressMember) u32 {
     return switch (member) {
         .main => ZOVA_PROGRESS_MEMBER_MAIN,
         .object_store => ZOVA_PROGRESS_MEMBER_OBJECT_STORE,
         .vector_store => ZOVA_PROGRESS_MEMBER_VECTOR_STORE,
         .graph_store => ZOVA_PROGRESS_MEMBER_GRAPH_STORE,
-    };
-}
-
-fn journalModeCode(mode: zova.JournalMode) u32 {
-    return switch (mode) {
-        .delete => ZOVA_JOURNAL_MODE_DELETE,
-        .truncate => ZOVA_JOURNAL_MODE_TRUNCATE,
-        .persist => ZOVA_JOURNAL_MODE_PERSIST,
-        .memory => ZOVA_JOURNAL_MODE_MEMORY,
-        .wal => ZOVA_JOURNAL_MODE_WAL,
-        .off => ZOVA_JOURNAL_MODE_OFF,
-    };
-}
-
-fn journalModeFromCode(code: u32) ?zova.JournalMode {
-    return switch (code) {
-        ZOVA_JOURNAL_MODE_DELETE => .delete,
-        ZOVA_JOURNAL_MODE_TRUNCATE => .truncate,
-        ZOVA_JOURNAL_MODE_PERSIST => .persist,
-        ZOVA_JOURNAL_MODE_MEMORY => .memory,
-        ZOVA_JOURNAL_MODE_WAL => .wal,
-        ZOVA_JOURNAL_MODE_OFF => .off,
-        else => null,
     };
 }
 

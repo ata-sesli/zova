@@ -80,7 +80,10 @@ pub fn createSet(paths: SetPaths, config: Config) !void {
         try db.bindVectorStore(paths.vectors);
         try db.bindGraphStore(paths.graphs);
     }
-    if (config.journal == .wal) _ = try db.setJournalMode(.wal);
+    if (config.journal == .wal) {
+        try db.exec("pragma main.journal_mode=wal");
+        if (config.bound) try db.exec("pragma object_store.journal_mode=wal; pragma vector_store.journal_mode=wal; pragma graph_store.journal_mode=wal");
+    }
     try db.exec("create table records(gen integer primary key, object_id blob not null)");
     try db.exec("create table head(k integer primary key check (k = 0), gen integer not null)");
     try db.exec("insert into head values (0, 0)");

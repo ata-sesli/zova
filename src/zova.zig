@@ -114,9 +114,9 @@ pub const probeDatabaseFormat = @import("database/migration.zig").probeDatabaseF
 
 /// Experimental: the commit protocol a set opens with, from main's raw
 /// header, without SQLite. Sees only checkpointed content, so an enable
-/// that stopped before its checkpoint still probes as `.none`.
+/// that stopped before its checkpoint still probes as `.plain_wal`.
 pub fn probeCommitProtocol(path: [:0]const u8) Error!Database.CommitProtocol {
-    return if (try commit_protocol.rawFlagSet(path)) .cwal else .none;
+    return if (try commit_protocol.rawFlagSet(path)) .cwal else .plain_wal;
 }
 
 /// Read and classify `_zova_meta.format_version` using the same strict parsing
@@ -463,11 +463,7 @@ pub const ReclaimResult = @import("database/types.zig").ReclaimResult;
 pub const ReclaimedMember = @import("database/types.zig").ReclaimedMember;
 pub const AutoVacuumMode = @import("database/types.zig").AutoVacuumMode;
 
-/// Journal mode and checkpoint types for `Database.setJournalMode`,
-/// `Database.journalModes` and `Database.checkpoint`.
-pub const JournalMode = @import("database/types.zig").JournalMode;
-pub const JournalModeMember = @import("database/types.zig").JournalModeMember;
-pub const JournalModeReport = @import("database/types.zig").JournalModeReport;
+/// Checkpoint types for `Database.checkpoint`.
 pub const CheckpointMode = @import("database/types.zig").CheckpointMode;
 pub const CheckpointedMember = @import("database/types.zig").CheckpointedMember;
 pub const CheckpointResult = @import("database/types.zig").CheckpointResult;
@@ -917,8 +913,7 @@ pub fn salvageInstalledExtensions(
 const validateCreateOptions = @import("database/lifecycle.zig").validateCreateOptions;
 
 const applyCreateOptions = @import("database/lifecycle.zig").applyCreateOptions;
-const applyCreateJournalMode = @import("database/lifecycle.zig").applyCreateJournalMode;
-const journal = @import("database/journal.zig");
+const wal_mode = @import("database/wal.zig");
 const enableIncrementalAutoVacuum = @import("database/lifecycle.zig").enableIncrementalAutoVacuum;
 
 /// Owns one initialized `.zova` database.
@@ -959,7 +954,7 @@ pub const Database = struct {
     /// transaction, so a write transaction takes the write lock first.
     immediate_begin: bool = false,
     /// Data versions `hasChanged` saw last, one per set member in
-    /// `journalModes` order. `change_member_count` 0: never looked.
+    /// `setMembers` order. `change_member_count` 0: never looked.
     change_versions: [4]u32 = .{ 0, 0, 0, 0 },
     change_member_count: u8 = 0,
 
@@ -967,11 +962,12 @@ pub const Database = struct {
 
     /// The commit protocol of a Zova set (main and its bound stores).
     pub const CommitProtocol = enum {
-        /// Each member commits on its own; a transaction that writes several
-        /// members is not atomic across them after a crash.
-        none,
         /// Experimental cross-file commit protocol (`-Dexperimental-cwal`).
         cwal,
+        /// Plain SQLite WAL: each member commits on its own, so a
+        /// transaction that writes several members is not atomic across
+        /// them after a crash.
+        plain_wal,
     };
 
     /// Create a new initialized `.zova` database.
@@ -1029,7 +1025,6 @@ pub const Database = struct {
         try enableIncrementalAutoVacuum(&raw);
         try enableForeignKeys(&raw);
         try initializeZovaSchema(&raw);
-        try applyCreateJournalMode(&raw, options);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
         try extension_impl.registerSqlForInstalled(&raw, registry);
@@ -1209,7 +1204,7 @@ pub const Database = struct {
         try validateZovaSchema(&raw);
         try @import("vector_maintenance.zig").register(&raw);
         // Attach every bound store before validating any, so validation
-        // sees each member's journal mode.
+        // sees whether each member is in WAL mode.
         const object_path = if (load_bound_stores) try attachConfiguredBoundStore(&raw, .object, options) else null;
         defer if (object_path) |bound_path| std.heap.c_allocator.free(bound_path);
         errdefer if (object_path != null) raw.detachDatabase(bound_object_store_schema_name) catch {};
@@ -1320,7 +1315,7 @@ pub const Database = struct {
 
     /// The commit protocol of the set this handle has open.
     pub fn commitProtocol(self: *const Database) CommitProtocol {
-        return if (self.cwal_conn != null) .cwal else .none;
+        return if (self.cwal_conn != null) .cwal else .plain_wal;
     }
 
     /// State of a CWAL set as one handle sees it (`cwalState`).
@@ -1342,7 +1337,8 @@ pub const Database = struct {
     /// handle. Needs a read-write handle from `create` or `open`, outside a
     /// transaction (`ObjectTransactionActive`), with none of the caller's
     /// statements left open (`Misuse`), and no other handle on the set
-    /// (`Busy`). Every member must be in WAL mode (`Misuse`).
+    /// (`Busy`). `.cwal` first switches every member to WAL mode itself;
+    /// `.plain_wal` leaves every member in WAL mode.
     /// Settings of the old handle other than object compression are not
     /// kept (notes/cwal-integration-260.md §7).
     pub fn setCommitProtocol(self: *Database, protocol: CommitProtocol) Error!void {
@@ -1362,11 +1358,13 @@ pub const Database = struct {
 
         switch (protocol) {
             .cwal => {
+                var buffer: [4]wal_mode.Member = undefined;
+                try wal_mode.enableAll(&self.sqlite_db, self.setMembers(&buffer));
                 var schemas: [4][:0]const u8 = undefined;
                 const members = memberSchemas(&schemas, self.bound_object_store != null, self.bound_vector_store != null, self.bound_graph_store != null);
                 try cwal_set.enable(&self.sqlite_db, members);
             },
-            .none => try cwal_set.disable(self.cwal_conn.?, &self.sqlite_db),
+            .plain_wal => try cwal_set.disable(self.cwal_conn.?, &self.sqlite_db),
         }
         var next = openInternal(path, reopen.options, true, self.extension_registry, reopen.extension_mode) catch |err| {
             // The set changed protocol, so this handle must not write it.
@@ -2079,57 +2077,18 @@ pub const Database = struct {
         return result;
     }
 
-    /// Switch the journal mode of every member of this set: the main database
-    /// and each attached bound store. Either every member ends in `mode`, or
-    /// the call restores the members it already switched and fails.
-    ///
-    /// Only `delete`, `truncate`, `persist` and `wal` are accepted. Leaving WAL
-    /// mode needs the only open handle on each file and fails with `Busy`
-    /// otherwise. Fails with `ObjectTransactionActive` inside a transaction,
-    /// `ReadOnly` on a read-only handle, and `InvalidArgument` for `wal` on an
-    /// in-memory database. A CWAL set stays in WAL mode: `wal` changes
-    /// nothing, and another mode fails with `Misuse` (switch the commit
-    /// protocol back first). Returns the modes now in effect.
-    pub fn setJournalMode(self: *Database, mode: JournalMode) Error!JournalModeReport {
-        if (!mode.selectable()) return error.InvalidArgument;
-        if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return error.ObjectTransactionActive;
-        var buffer: [4]journal.Member = undefined;
-        const members = self.journalMembers(&buffer);
-        for (members) |member| {
-            if (sqlite.c.sqlite3_db_readonly(self.sqlite_db.handle, member.schema.ptr) == 1) return error.ReadOnly;
-        }
-        if (self.cwal_conn) |conn| {
-            if (!cwal_set.isWriter(conn)) return error.ReadOnly;
-            if (mode != .wal) return error.Misuse;
-            return self.journalModes();
-        }
-        try journal.writeAll(&self.sqlite_db, members, mode);
-        return self.journalModes();
-    }
-
-    /// Journal mode of every member of this set, in the order the main
-    /// database, then each attached object, vector and graph store.
-    pub fn journalModes(self: *Database) Error!JournalModeReport {
-        var buffer: [4]journal.Member = undefined;
-        var report: JournalModeReport = .{};
-        for (self.journalMembers(&buffer)) |member| {
-            report.entries[report.count] = .{ .member = member.member, .journal_mode = try journal.read(&self.sqlite_db, member.schema) };
-            report.count += 1;
-        }
-        return report;
-    }
-
-    /// Run a WAL checkpoint on every member of this set, in `journalModes`
-    /// order. Members not in WAL mode report zero frames. A member whose
+    /// Run a WAL checkpoint on every member of this set: the main database,
+    /// then each attached object, vector and graph store. Members not in WAL
+    /// mode report zero frames. A member whose
     /// checkpoint could not finish because another handle held a lock reports
     /// `busy` instead of failing the call. Fails with
     /// `ObjectTransactionActive` inside a transaction.
     pub fn checkpoint(self: *Database, mode: CheckpointMode) Error!CheckpointResult {
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return error.ObjectTransactionActive;
-        var buffer: [4]journal.Member = undefined;
+        var buffer: [4]wal_mode.Member = undefined;
         var result: CheckpointResult = .{};
-        for (self.journalMembers(&buffer)) |member| {
-            result.entries[result.count] = try journal.checkpoint(&self.sqlite_db, member, mode);
+        for (self.setMembers(&buffer)) |member| {
+            result.entries[result.count] = try wal_mode.checkpoint(&self.sqlite_db, member, mode);
             result.count += 1;
         }
         return result;
@@ -2141,8 +2100,8 @@ pub const Database = struct {
     /// transaction, commits by others show up after it ends. Each call costs
     /// one `pragma data_version` per member and touches no table.
     pub fn hasChanged(self: *Database) Error!bool {
-        var buffer: [4]journal.Member = undefined;
-        const members = self.journalMembers(&buffer);
+        var buffer: [4]wal_mode.Member = undefined;
+        const members = self.setMembers(&buffer);
         var versions: [4]u32 = undefined;
         for (members, 0..) |member, index| versions[index] = try self.dataVersion(member.schema);
         const changed = self.change_member_count != members.len or
@@ -2166,7 +2125,7 @@ pub const Database = struct {
         return data_version;
     }
 
-    fn journalMembers(self: *const Database, buffer: *[4]journal.Member) []const journal.Member {
+    fn setMembers(self: *const Database, buffer: *[4]wal_mode.Member) []const wal_mode.Member {
         var count: usize = 0;
         buffer[count] = .{ .member = .main, .schema = "main" };
         count += 1;
@@ -3718,7 +3677,7 @@ comptime {
         _ = @import("database_notifications_tests.zig");
         _ = @import("database_concurrency_tests.zig");
         _ = @import("pool_tests.zig");
-        _ = @import("database_journal_tests.zig");
+        _ = @import("database_checkpoint_tests.zig");
         _ = @import("database_read_consistency_tests.zig");
         _ = @import("database_commit_protocol_tests.zig");
         _ = @import("database_cwal_set_tests.zig");

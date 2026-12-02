@@ -372,17 +372,12 @@ if err != nil {
 fmt.Println(members[0].PagesReleased, members[0].FreePagesLeft)
 ```
 
-`SetJournalMode` switches the main file and every attached store together:
-either every member ends in the requested mode, or the members already
-switched are restored and the call fails. `JournalModes` reports each member's
-mode, and `Checkpoint` returns one `CheckpointedMember` per member with its WAL
-and checkpointed frame counts. Only WAL mode is stored in the file; set it
-right after `Create`. See `docs/concurrency.md`.
+`Checkpoint` runs a WAL checkpoint on the main file and every attached store
+and returns one `CheckpointedMember` per member with its WAL and checkpointed
+frame counts; a member not in WAL mode reports zero frames. See
+`docs/concurrency.md`.
 
 ```go
-if _, err := db.SetJournalMode(zova.JournalModeWAL); err != nil {
-    log.Fatal(err)
-}
 members, err := db.Checkpoint(zova.CheckpointTruncate)
 ```
 
@@ -402,12 +397,16 @@ if err := db.BindStore(zova.StoreRoleObject, "objects.zova"); err != nil {
 }
 ```
 
-Experimental: `SetCommitProtocol(zova.CommitProtocolCWAL)` switches the set to
-the cross-file commit protocol (CWAL), so a transaction that writes several
-members commits atomically across them, and `CommitProtocolNone` switches back.
-It reopens the handle, and only libraries built with `-Dexperimental-cwal`
-support it; others fail with `ZOVA_UNSUPPORTED_ZOVA_VERSION`. Every member must
-be in WAL mode, and the handle must be the only one on the set, outside a
+`CommitProtocol()` reports the set's commit protocol: `CommitProtocolCWAL` or
+`CommitProtocolPlainWAL`. Experimental:
+`SetCommitProtocol(zova.CommitProtocolCWAL)` switches every member to WAL mode
+and the set to the cross-file commit protocol (CWAL), so a transaction that
+writes several members commits atomically across them, and
+`CommitProtocolPlainWAL` switches back and leaves every member in WAL mode.
+Switching reopens the handle, and only libraries built with
+`-Dexperimental-cwal` support it; others fail with
+`ZOVA_UNSUPPORTED_ZOVA_VERSION`. The handle must be on a file and the only one
+on the set, outside a
 transaction, with no open child handles or registered SQL functions; register
 SQL functions after switching. A CWAL set allows one read-write handle and any
 number of read-only ones. Do not open its member files with another SQLite

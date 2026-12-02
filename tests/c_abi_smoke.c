@@ -3641,19 +3641,9 @@ int main(int argc, char **argv) {
                   ZOVA_INVALID_ARGUMENT,
                   "reclaim without out_result");
 
-    zova_journal_mode_report journal_report = {.member_count = 99};
-    expect_status(zova_database_set_journal_mode(&(zova_database_set_journal_mode_request){
-                      .db = db,
-                      .journal_mode = ZOVA_JOURNAL_MODE_WAL,
-                      .out_report = &journal_report,
-                  }),
+    expect_status(zova_database_exec(&(zova_database_exec_request){.db = db, .sql = "pragma journal_mode=wal"}),
                   ZOVA_OK,
-                  "switch the set to WAL");
-    if (journal_report.member_count != 1 || journal_report.members[0].member != ZOVA_PROGRESS_MEMBER_MAIN ||
-        journal_report.members[0].journal_mode != ZOVA_JOURNAL_MODE_WAL) {
-        fprintf(stderr, "switch the set to WAL: unexpected report\n");
-        return 1;
-    }
+                  "switch the database to WAL");
     expect_status(zova_database_exec(&(zova_database_exec_request){.db = db, .sql = "create table wal_rows(x); insert into wal_rows values(1)"}),
                   ZOVA_OK,
                   "write in WAL mode");
@@ -3665,20 +3655,31 @@ int main(int argc, char **argv) {
                   }),
                   ZOVA_OK,
                   "truncate checkpoint");
-    if (checkpoint_result.member_count != 1 || checkpoint_result.members[0].journal_mode != ZOVA_JOURNAL_MODE_WAL ||
+    if (checkpoint_result.member_count != 1 || checkpoint_result.members[0].member != ZOVA_PROGRESS_MEMBER_MAIN ||
         checkpoint_result.members[0].busy != 0 || checkpoint_result.members[0].wal_frames != 0) {
         fprintf(stderr, "truncate checkpoint: unexpected result\n");
         return 1;
     }
-    expect_status(zova_database_set_journal_mode(&(zova_database_set_journal_mode_request){
-                      .db = db,
-                      .journal_mode = ZOVA_JOURNAL_MODE_OFF,
-                  }),
-                  ZOVA_INVALID_ARGUMENT,
-                  "reject journal mode OFF");
-    expect_status(zova_database_set_commit_protocol(&(zova_database_set_commit_protocol_request){.db = db, .protocol = 2}),
-                  ZOVA_INVALID_ARGUMENT,
-                  "reject an unknown commit protocol");
+    expect_status(zova_database_set_commit_protocol(&(zova_database_set_commit_protocol_request){.db = db, .protocol = 0}),
+                  ZOVA_MISUSE,
+                  "reject commit protocol 0");
+    expect_status(zova_database_set_commit_protocol(&(zova_database_set_commit_protocol_request){.db = db, .protocol = 3}),
+                  ZOVA_MISUSE,
+                  "reject an undefined commit protocol");
+    if (strstr(zova_database_last_error_message(db), "unknown commit protocol") == NULL) {
+        fprintf(stderr, "reject an undefined commit protocol: unexpected message %s\n", zova_database_last_error_message(db));
+        return 1;
+    }
+    {
+        zova_commit_protocol protocol = 0;
+        expect_status(zova_database_commit_protocol(NULL, &protocol), ZOVA_INVALID_ARGUMENT, "commit protocol without db");
+        expect_status(zova_database_commit_protocol(db, NULL), ZOVA_INVALID_ARGUMENT, "commit protocol without out");
+        expect_status(zova_database_commit_protocol(db, &protocol), ZOVA_OK, "read the commit protocol");
+        if (protocol != ZOVA_COMMIT_PROTOCOL_PLAIN_WAL) {
+            fprintf(stderr, "read the commit protocol: unexpected %u\n", (unsigned)protocol);
+            return 1;
+        }
+    }
     {
         // Builds without -Dexperimental-cwal refuse; CWAL builds refuse this
         // handle because it has a registered SQL function.
@@ -3698,20 +3699,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "busy-snapshot and commit-set status names: unexpected\n");
         return 1;
     }
-    expect_status(zova_database_set_journal_mode(&(zova_database_set_journal_mode_request){
-                      .db = db,
-                      .journal_mode = ZOVA_JOURNAL_MODE_DELETE,
-                  }),
+    expect_status(zova_database_exec(&(zova_database_exec_request){.db = db, .sql = "pragma journal_mode=delete"}),
                   ZOVA_OK,
-                  "switch the set back to DELETE");
-    journal_report.member_count = 99;
-    expect_status(zova_database_journal_modes(&(zova_database_journal_modes_request){.db = db, .out_report = &journal_report}),
-                  ZOVA_OK,
-                  "report journal modes");
-    if (journal_report.member_count != 1 || journal_report.members[0].journal_mode != ZOVA_JOURNAL_MODE_DELETE) {
-        fprintf(stderr, "report journal modes: unexpected report\n");
-        return 1;
-    }
+                  "switch the database back to DELETE");
     expect_status(zova_database_vacuum(&(zova_database_simple_request){.db = db}), ZOVA_OK, "explicit vacuum");
     expect_status(zova_database_close(db), ZOVA_OK, "close database");
     if (!sql_state.destroyed) {

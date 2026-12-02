@@ -9,7 +9,7 @@ import { AsyncDatabase, createStore, Database, ZovaError } from "../js/index.js"
 const temporaryDirectories: string[] = [];
 
 function path(name: string): string {
-  const created = mkdtempSync(join(tmpdir(), "zova-javascript-journal-"));
+  const created = mkdtempSync(join(tmpdir(), "zova-javascript-commit-protocol-"));
   temporaryDirectories.push(created);
   return join(created, name);
 }
@@ -63,25 +63,21 @@ function count(db: Database, sql: string): bigint {
   }
 }
 
-describe("journal mode and checkpoint", () => {
-  test("switch, report and checkpoint the set", () => {
-    const file = path("journal.zova");
-    const db = Database.create(file);
+describe("checkpoint and commit protocol", () => {
+  test("checkpoint reports WAL frames per member", () => {
+    const db = Database.create(path("checkpoint.zova"));
     try {
-      expect(db.journalModes()).toEqual([{ member: "main", journalMode: "delete" }]);
-      expect(db.setJournalMode("wal")).toEqual([{ member: "main", journalMode: "wal" }]);
-      expectCode(() => db.setJournalMode("off"), "ZOVA_INVALID_ARGUMENT");
-      expectCode(() => db.setJournalMode("bogus" as never), "ZOVA_INVALID_ARGUMENT");
+      const [rollback] = db.checkpoint();
+      expect(rollback).toEqual({ member: "main", busy: false, walFrames: 0, checkpointedFrames: 0 });
       expectCode(() => db.checkpoint("bogus" as never), "ZOVA_INVALID_ARGUMENT");
 
+      db.exec("pragma journal_mode=wal");
       db.begin();
-      expectCode(() => db.setJournalMode("delete"), "ZOVA_OBJECT_TRANSACTION_ACTIVE");
       expectCode(() => db.checkpoint(), "ZOVA_OBJECT_TRANSACTION_ACTIVE");
       db.rollback();
 
       db.exec("create table rows(x); insert into rows values(1)");
       const [passive] = db.checkpoint();
-      expect(passive.journalMode).toBe("wal");
       expect(passive.busy).toBe(false);
       expect(passive.walFrames).toBeGreaterThan(0);
       expect(passive.checkpointedFrames).toBe(passive.walFrames);
@@ -89,33 +85,55 @@ describe("journal mode and checkpoint", () => {
     } finally {
       db.close();
     }
+  });
 
-    // WAL is stored in the file.
-    const reopened = Database.open(file);
+  test("a set outside CWAL reports plain WAL", () => {
+    const memory = Database.createMemory();
     try {
-      expect(reopened.journalModes()[0].journalMode).toBe("wal");
-      expect(reopened.setJournalMode("delete")[0].journalMode).toBe("delete");
+      expect(memory.commitProtocol()).toBe("plain_wal");
+      expect("setJournalMode" in memory).toBe(false);
+      expect("journalModes" in memory).toBe(false);
+      expectCode(() => memory.setCommitProtocol("none" as never), "ZOVA_INVALID_ARGUMENT");
+      // An in-memory database cannot change its protocol.
+      let error: ZovaError | undefined;
+      try {
+        memory.setCommitProtocol("cwal");
+      } catch (caught) {
+        error = caught as ZovaError;
+      }
+      expect(error).toBeInstanceOf(ZovaError);
+      expect(["ZOVA_MISUSE", "ZOVA_UNSUPPORTED_ZOVA_VERSION"]).toContain(error!.code);
+      if (error!.code === "ZOVA_MISUSE") expect(error!.message).toContain("in-memory");
     } finally {
-      reopened.close();
+      memory.close();
+    }
+
+    const file = path("plain.zova");
+    const db = Database.create(file);
+    expect(db.commitProtocol()).toBe("plain_wal");
+    db.close();
+    const reader = Database.open(file, { readOnly: true });
+    try {
+      expect(reader.commitProtocol()).toBe("plain_wal");
+    } finally {
+      reader.close();
     }
   });
 
   test("runs on AsyncDatabase", async () => {
     const db = AsyncDatabase.create(path("async.zova"));
     try {
-      expect((await db.setJournalMode("wal"))[0].journalMode).toBe("wal");
-      expect((await db.journalModes())[0].journalMode).toBe("wal");
-      await db.exec("create table rows(x); insert into rows values(1)");
+      expect(await db.commitProtocol()).toBe("plain_wal");
+      await db.exec("pragma journal_mode=wal; create table rows(x); insert into rows values(1)");
       const [member] = await db.checkpoint("passive");
       expect(member.walFrames).toBeGreaterThan(0);
-      await expect(db.setJournalMode("memory")).rejects.toBeInstanceOf(ZovaError);
     } finally {
       await db.close();
     }
   });
 
   // Runs against any native library: one built without -Dexperimental-cwal
-  // refuses both protocols, and a CWAL build switches a WAL set and back.
+  // refuses both protocols, and a CWAL build switches a set and back.
   test("set the commit protocol, or report an unsupported library", () => {
     const file = path("protocol.zova");
     const db = Database.create(file);
@@ -129,17 +147,19 @@ describe("journal mode and checkpoint", () => {
         code = (error as ZovaError).code;
       }
       if (code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") {
-        expectCode(() => db.setCommitProtocol("none"), "ZOVA_UNSUPPORTED_ZOVA_VERSION");
+        expectCode(() => db.setCommitProtocol("plain_wal"), "ZOVA_UNSUPPORTED_ZOVA_VERSION");
         cwalUnsupported();
         return;
       }
-      // CWAL needs every member in WAL mode.
-      expect(code).toBe("ZOVA_MISUSE");
-      db.setJournalMode("wal");
+      // CWAL switches every member to WAL mode itself.
+      expect(code).toBe("");
+      expect(db.commitProtocol()).toBe("cwal");
       db.exec("create table rows(x)");
-      db.setCommitProtocol("cwal");
       expectCode(() => Database.open(file), "ZOVA_BUSY");
-      db.setCommitProtocol("none");
+      db.setCommitProtocol("plain_wal");
+      expect(db.commitProtocol()).toBe("plain_wal");
+      // Switching back keeps every member in WAL mode.
+      expect(count(db, "select count(*) from pragma_journal_mode where journal_mode = 'wal'")).toBe(1n);
     } finally {
       db.close();
     }
@@ -149,14 +169,16 @@ describe("journal mode and checkpoint", () => {
     const db = AsyncDatabase.create(path("async-protocol.zova"));
     try {
       await expect(db.setCommitProtocol("bogus" as never)).rejects.toBeInstanceOf(ZovaError);
-      await db.setJournalMode("wal");
       const outcome = await db.setCommitProtocol("cwal").then(
         () => "ok",
         (error: ZovaError) => error.code,
       );
       expect(["ok", "ZOVA_UNSUPPORTED_ZOVA_VERSION"]).toContain(outcome);
-      if (outcome === "ok") await db.setCommitProtocol("none");
-      else cwalUnsupported();
+      if (outcome === "ok") {
+        expect(await db.commitProtocol()).toBe("cwal");
+        await db.setCommitProtocol("plain_wal");
+        expect(await db.commitProtocol()).toBe("plain_wal");
+      } else cwalUnsupported();
     } finally {
       await db.close();
     }
@@ -166,8 +188,7 @@ describe("journal mode and checkpoint", () => {
     const file = path("fresh.zova");
     const db = Database.create(file);
     try {
-      db.setJournalMode("wal");
-      // Right after the switch to WAL, with nothing written yet.
+      // Right after create, with nothing written yet.
       if (!enableCwal(db)) return;
       db.exec("create table rows(x); insert into rows values (1)");
       expectCode(() => Database.open(file), "ZOVA_BUSY");
@@ -176,11 +197,11 @@ describe("journal mode and checkpoint", () => {
         expect(count(reader, "select count(*) from rows")).toBe(1n);
         expectCode(() => reader.exec("insert into rows values (2)"), "ZOVA_READ_ONLY");
         // Switching back needs the set to itself.
-        expectCode(() => db.setCommitProtocol("none"), "ZOVA_BUSY");
+        expectCode(() => db.setCommitProtocol("plain_wal"), "ZOVA_BUSY");
       } finally {
         reader.close();
       }
-      db.setCommitProtocol("none");
+      db.setCommitProtocol("plain_wal");
       db.exec("insert into rows values (2)");
     } finally {
       db.close();
@@ -202,7 +223,6 @@ describe("journal mode and checkpoint", () => {
     const alias = `${file}.alias`;
     const db = Database.create(file);
     try {
-      db.setJournalMode("wal");
       if (!enableCwal(db)) return;
     } finally {
       db.close();
@@ -212,7 +232,7 @@ describe("journal mode and checkpoint", () => {
     expect(expectCode(() => Database.open(file), "ZOVA_MEMBER_OWNED").status).toBe(41);
     unlinkSync(alias);
     const plain = Database.open(file);
-    plain.setCommitProtocol("none");
+    plain.setCommitProtocol("plain_wal");
     plain.close();
 
     // The CWAL flag in the header without CWAL's marker tables. Written from
@@ -238,7 +258,7 @@ describe("journal mode and checkpoint", () => {
     setup.close();
     const db = Database.open(file);
     try {
-      expect(db.setJournalMode("wal").map((member) => member.member)).toEqual(["main", "object_store"]);
+      expect(db.checkpoint().map((member) => member.member)).toEqual(["main", "object_store"]);
       if (!enableCwal(db)) return;
       // The set has one writer, and its bindings stay fixed while CWAL is on.
       expectCode(() => Database.open(file), "ZOVA_BUSY");
@@ -261,7 +281,7 @@ describe("journal mode and checkpoint", () => {
       } finally {
         reader.close();
       }
-      db.setCommitProtocol("none");
+      db.setCommitProtocol("plain_wal");
     } finally {
       db.close();
     }

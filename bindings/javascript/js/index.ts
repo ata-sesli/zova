@@ -100,8 +100,6 @@ export type {
   CheckpointedMember,
   CheckpointModeName,
   CommitProtocolName,
-  JournalModeMember,
-  JournalModeName,
   ExtensionOptions,
   FormatCompatibilityName,
   FormatInfo,

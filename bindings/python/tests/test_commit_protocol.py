@@ -7,60 +7,45 @@ import pytest
 import zova
 
 
-def test_set_journal_mode_switches_and_reports_the_set(tmp_path):
-    path = str(tmp_path / "journal.zova")
-    with zova.Database.create(path) as db:
-        (member,) = db.journal_modes()
-        assert isinstance(member, zova.JournalModeMember)
-        assert (member.member, member.journal_mode) == ("main", "delete")
-
-        (member,) = db.set_journal_mode("wal")
-        assert member.journal_mode == "wal"
-        assert "journal_mode='wal'" in repr(member)
-
-        with pytest.raises(zova.ZovaError) as exc:
-            db.set_journal_mode("off")
-        assert exc.value.status_name == "ZOVA_INVALID_ARGUMENT"
-        with pytest.raises(ValueError):
-            db.set_journal_mode("bogus")
-
-        db.begin()
-        with pytest.raises(zova.ZovaError) as exc:
-            db.set_journal_mode("delete")
-        assert exc.value.status_name == "ZOVA_OBJECT_TRANSACTION_ACTIVE"
-        db.rollback()
-
-    # WAL is stored in the file.
-    with zova.Database.open(path) as db:
-        assert db.journal_modes()[0].journal_mode == "wal"
-        assert db.set_journal_mode("delete")[0].journal_mode == "delete"
-
-
 def test_checkpoint_reports_wal_frames(tmp_path):
     with zova.Database.create(str(tmp_path / "checkpoint.zova")) as db:
         (member,) = db.checkpoint()
-        assert (member.journal_mode, member.wal_frames, member.busy) == ("delete", 0, False)
+        assert (member.member, member.wal_frames, member.busy) == ("main", 0, False)
 
-        db.set_journal_mode("wal")
+        db.exec("pragma journal_mode=wal")
         db.exec("create table rows(x); insert into rows values(1)")
         (member,) = db.checkpoint("passive")
         assert isinstance(member, zova.CheckpointedMember)
         assert member.wal_frames > 0
         assert member.checkpointed_frames == member.wal_frames
+        assert "journal_mode" not in repr(member)
         assert db.checkpoint("truncate")[0].wal_frames == 0
         with pytest.raises(ValueError):
             db.checkpoint("sometimes")
 
 
-def test_in_memory_database_keeps_memory_mode():
+def test_a_set_outside_cwal_reports_plain_wal(tmp_path):
+    assert not hasattr(zova, "JournalModeMember")
     with zova.Database.create_memory() as db:
-        assert db.journal_modes()[0].journal_mode == "memory"
+        assert db.commit_protocol == "plain_wal"
+        assert not hasattr(db, "set_journal_mode")
+        assert not hasattr(db, "journal_modes")
+        with pytest.raises(ValueError):
+            db.set_commit_protocol("none")
+        # An in-memory database cannot change its protocol.
         with pytest.raises(zova.ZovaError) as exc:
-            db.set_journal_mode("wal")
-        assert exc.value.status_name == "ZOVA_INVALID_ARGUMENT"
+            db.set_commit_protocol("cwal")
+        assert exc.value.status_name in ("ZOVA_MISUSE", "ZOVA_UNSUPPORTED_ZOVA_VERSION")
+        if exc.value.status_name == "ZOVA_MISUSE":
+            assert "in-memory" in str(exc.value)
+    path = str(tmp_path / "plain.zova")
+    with zova.Database.create(path) as db:
+        assert db.commit_protocol == "plain_wal"
+    with zova.Database.open(path, read_only=True) as reader:
+        assert reader.commit_protocol == "plain_wal"
 
 
-def test_set_commit_protocol_switches_a_wal_set_or_reports_an_unsupported_library(tmp_path):
+def test_set_commit_protocol_switches_a_set_or_reports_an_unsupported_library(tmp_path):
     path = str(tmp_path / "protocol.zova")
     with zova.Database.create(path) as db:
         with pytest.raises(ValueError):
@@ -68,25 +53,24 @@ def test_set_commit_protocol_switches_a_wal_set_or_reports_an_unsupported_librar
         try:
             db.set_commit_protocol("cwal")
         except zova.ZovaError as error:
-            if error.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION":
-                # A native library built without -Dexperimental-cwal.
-                with pytest.raises(zova.ZovaError) as exc:
-                    db.set_commit_protocol("none")
-                assert exc.value.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION"
-                _fail_if_cwal_required()
-                return
-            # CWAL needs every member in WAL mode.
-            assert error.status_name == "ZOVA_MISUSE"
-        else:
-            pytest.fail("a rollback-journal set switched to CWAL")
+            assert error.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION"
+            # A native library built without -Dexperimental-cwal.
+            with pytest.raises(zova.ZovaError) as exc:
+                db.set_commit_protocol("plain_wal")
+            assert exc.value.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION"
+            _fail_if_cwal_required()
+            return
 
-        db.set_journal_mode("wal")
+        # CWAL switched every member to WAL mode itself.
+        assert db.commit_protocol == "cwal"
         db.exec("create table rows(x)")
-        db.set_commit_protocol("cwal")
         with pytest.raises(zova.ZovaError) as exc:
             zova.Database.open(path)
         assert exc.value.status_name == "ZOVA_BUSY"
-        db.set_commit_protocol("none")
+        db.set_commit_protocol("plain_wal")
+        assert db.commit_protocol == "plain_wal"
+        # Members stay in WAL mode after switching back.
+        assert _count(db, "select count(*) from pragma_journal_mode where journal_mode = 'wal'") == 1
 
 
 def _fail_if_cwal_required():
@@ -122,8 +106,7 @@ def _expect_status(run, status_name):
 def test_cwal_set_has_one_writer_and_readers_and_switches_back(tmp_path):
     path = str(tmp_path / "fresh.zova")
     with zova.Database.create(path) as db:
-        db.set_journal_mode("wal")
-        # Right after the switch to WAL, with nothing written yet.
+        # Right after create, with nothing written yet.
         _enable_cwal_or_skip(db)
         db.exec("create table rows(x); insert into rows values (1)")
         _expect_status(lambda: zova.Database.open(path), "ZOVA_BUSY")
@@ -131,8 +114,8 @@ def test_cwal_set_has_one_writer_and_readers_and_switches_back(tmp_path):
             assert _count(reader, "select count(*) from rows") == 1
             _expect_status(lambda: reader.exec("insert into rows values (2)"), "ZOVA_READ_ONLY")
             # Switching back needs the set to itself.
-            _expect_status(lambda: db.set_commit_protocol("none"), "ZOVA_BUSY")
-        db.set_commit_protocol("none")
+            _expect_status(lambda: db.set_commit_protocol("plain_wal"), "ZOVA_BUSY")
+        db.set_commit_protocol("plain_wal")
         db.exec("insert into rows values (2)")
     # A plain set again: two read-write handles side by side.
     with zova.Database.open(path) as first, zova.Database.open(path) as second:
@@ -144,7 +127,6 @@ def test_cwal_reports_member_owned_and_needs_repair_by_name(tmp_path):
     path = str(tmp_path / "owned.zova")
     alias = str(tmp_path / "alias.zova")
     with zova.Database.create(path) as db:
-        db.set_journal_mode("wal")
         _enable_cwal_or_skip(db)
     # A member with a second hard link is refused while the link exists.
     os.link(path, alias)
@@ -152,7 +134,7 @@ def test_cwal_reports_member_owned_and_needs_repair_by_name(tmp_path):
     assert error.status == 41
     os.unlink(alias)
     with zova.Database.open(path) as db:
-        db.set_commit_protocol("none")
+        db.set_commit_protocol("plain_wal")
 
     # The CWAL flag in the header without CWAL's marker tables. Written from
     # another process: a CWAL member must not be opened with Python's sqlite3
@@ -182,7 +164,7 @@ def _bound_object_set(tmp_path):
 def test_cwal_commits_a_transaction_across_main_and_a_bound_store(tmp_path):
     path, store = _bound_object_set(tmp_path)
     with zova.Database.open(path) as db:
-        assert [m.member for m in db.set_journal_mode("wal")] == ["main", "object_store"]
+        assert [m.member for m in db.checkpoint()] == ["main", "object_store"]
         _enable_cwal_or_skip(db)
         # The set has one writer, and its bindings stay fixed while CWAL is on.
         _expect_status(lambda: zova.Database.open(path), "ZOVA_BUSY")
@@ -201,7 +183,7 @@ def test_cwal_commits_a_transaction_across_main_and_a_bound_store(tmp_path):
             assert _count(reader, "select count(*) from rows") == 1
             assert reader.get_object(kept) == b"committed with the row"
             assert not reader.has_object(lost)
-        db.set_commit_protocol("none")
+        db.set_commit_protocol("plain_wal")
     with zova.Database.open(path) as db:
         assert _count(db, "select count(*) from rows") == 1
         assert db.has_object(kept)

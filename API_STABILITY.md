@@ -17,9 +17,8 @@ The following capabilities are part of the stable 1.x contract wherever a
 binding exposes them:
 
 - database create, open, read-only open, in-memory create, close, backup,
-  compact, in-place free-page reclaim, set-wide journal mode and WAL
-  checkpoints, restore, SQL execution, prepared statements, transactions, and
-  savepoints;
+  compact, in-place free-page reclaim, set-wide WAL checkpoints, restore, SQL
+  execution, prepared statements, transactions, and savepoints;
 - explicit format probing and copy-forward migration;
 - transactional byte-key/byte-value storage and atomic batches;
 - content-addressed objects, manifests, chunks, range reads, assembly,
@@ -74,7 +73,8 @@ the statuses `ZOVA_COMMIT_SET_BROKEN`, `ZOVA_COMMIT_SET_NEEDS_REPAIR` and
 libraries built with `-Dexperimental-cwal` support it; other builds return
 `ZOVA_UNSUPPORTED_ZOVA_VERSION`. The call's name and the status numbers are
 reserved, but its behavior may change, and the browser package does not offer
-it.
+it. `zova_database_commit_protocol` reports `ZOVA_COMMIT_PROTOCOL_CWAL` or
+`ZOVA_COMMIT_PROTOCOL_PLAIN_WAL` on every native build.
 
 ## Errors and statuses
 

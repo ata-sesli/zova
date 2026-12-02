@@ -92,9 +92,6 @@ pub const ReclaimOptions = zova.ReclaimOptions;
 pub const ReclaimResult = zova.ReclaimResult;
 pub const ReclaimedMember = zova.ReclaimedMember;
 pub const AutoVacuumMode = zova.AutoVacuumMode;
-pub const JournalMode = zova.JournalMode;
-pub const JournalModeMember = zova.JournalModeMember;
-pub const JournalModeReport = zova.JournalModeReport;
 pub const CheckpointMode = zova.CheckpointMode;
 pub const CheckpointedMember = zova.CheckpointedMember;
 pub const CheckpointResult = zova.CheckpointResult;
@@ -172,8 +169,6 @@ test "package exports zova database namespace" {
     try std.testing.expect(@hasDecl(@This(), "ReclaimResult"));
     try std.testing.expect(@hasDecl(@This(), "ReclaimedMember"));
     try std.testing.expect(@hasDecl(@This(), "AutoVacuumMode"));
-    try std.testing.expect(@hasDecl(@This(), "JournalMode"));
-    try std.testing.expect(@hasDecl(@This(), "JournalModeReport"));
     try std.testing.expect(@hasDecl(@This(), "CheckpointMode"));
     try std.testing.expect(@hasDecl(@This(), "CheckpointResult"));
     try std.testing.expect(@hasDecl(@This(), "SplitObjectStoreCounts"));

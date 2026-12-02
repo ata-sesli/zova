@@ -2,8 +2,8 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 use zova::{
-    Database, JournalMode, ObjectCompression, Pool, PoolOptions, SqlFunctionFlags,
-    SqlFunctionResult, SqlValue, Status, Step,
+    Database, ObjectCompression, Pool, PoolOptions, SqlFunctionFlags, SqlFunctionResult, SqlValue,
+    Status, Step,
 };
 
 fn temp_path(name: &str) -> String {
@@ -24,7 +24,7 @@ fn temp_path(name: &str) -> String {
 fn wal_database(name: &str) -> String {
     let path = temp_path(name);
     let mut db = Database::create(&path).unwrap();
-    db.set_journal_mode(JournalMode::Wal).unwrap();
+    db.exec("pragma journal_mode=wal").unwrap();
     db.exec("create table records(id integer primary key, body text not null)")
         .unwrap();
     db.exec("insert into records(body) values ('seed')")

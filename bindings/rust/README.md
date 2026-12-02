@@ -395,17 +395,14 @@ let members = db.reclaim_space(ReclaimOptions::default())?;
 println!("{} pages released", members[0].pages_released);
 ```
 
-`set_journal_mode` switches the main file and every attached store together:
-either every member ends in the requested mode, or the members already
-switched are restored and the call fails. `journal_modes` reports each
-member's mode, and `checkpoint` returns one `CheckpointedMember` per member
-with its WAL and checkpointed frame counts. Only WAL mode is stored in the
-file; set it right after `create`. See `docs/concurrency.md`.
+`checkpoint` runs a WAL checkpoint on the main file and every attached store
+and returns one `CheckpointedMember` per member with its WAL and checkpointed
+frame counts; a member not in WAL mode reports zero frames. See
+`docs/concurrency.md`.
 
 ```rust
-use zova::{CheckpointMode, JournalMode};
+use zova::CheckpointMode;
 
-db.set_journal_mode(JournalMode::Wal)?;
 for member in db.checkpoint(CheckpointMode::Truncate)? {
     println!("{:?} {} frames", member.member, member.wal_frames);
 }
@@ -426,13 +423,16 @@ db.bind_store(StoreRole::Object, "objects.zova")?;
 let info = db.bound_store(StoreRole::Object)?.expect("bound");
 ```
 
-Experimental: `set_commit_protocol(CommitProtocol::Cwal)` switches the set to
-the cross-file commit protocol (CWAL), so a transaction that writes several
-members commits atomically across them, and `CommitProtocol::None` switches
-back. `SharedDatabase` has the same call. It reopens the handle, and only
+`commit_protocol()` reports the set's commit protocol: `CommitProtocol::Cwal`
+or `CommitProtocol::PlainWal`. Experimental:
+`set_commit_protocol(CommitProtocol::Cwal)` switches every member to WAL mode
+and the set to the cross-file commit protocol (CWAL), so a transaction that
+writes several members commits atomically across them, and
+`CommitProtocol::PlainWal` switches back and leaves every member in WAL mode.
+`SharedDatabase` has the same calls. Switching reopens the handle, and only
 libraries built with `-Dexperimental-cwal` support it; others fail with
-`ZOVA_UNSUPPORTED_ZOVA_VERSION`. Every member must be in WAL mode, and the
-handle must be the only one on the set, outside a transaction, with no open
+`ZOVA_UNSUPPORTED_ZOVA_VERSION`. The handle must be on a file and the only one
+on the set, outside a transaction, with no open
 child handles or registered SQL functions; register SQL functions after
 switching. A CWAL set allows one read-write handle and any number of read-only
 ones. Do not open its member files with another SQLite library in the same

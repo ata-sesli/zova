@@ -24,9 +24,7 @@ Use one handle for all writes and one handle per concurrent reader.
    that meets a lock fails at once with a busy error (`error.Busy`,
    `ZOVA_BUSY`). With one, it waits up to that long for the lock to clear.
 4. **Journal mode.** For a database without bound stores, switch it to WAL
-   once, after creating it, with the set-wide journal-mode call (see
-   [Journal mode and checkpoint calls](#journal-mode-and-checkpoint-calls)).
-   In Zig, `CreateOptions.journal_mode = .wal` does it at create.
+   once, after creating it, with `PRAGMA journal_mode=WAL`.
 
    WAL mode is stored in the file. Later opens, from any handle or process,
    use it without setting it again. For a database with bound stores, read
@@ -212,11 +210,11 @@ On a CWAL set (see below), three more errors can occur:
 ## Bound stores
 
 A bound object, vector or graph store is a separate file attached to the main
-database. Each file has its own journal mode. The journal-mode call switches
-the main file and every attached store together: either every member ends in
-the requested mode, or the call restores the members it already switched and
-fails. `zova info` and `zova doctor` list each member's mode and report
-`journal_modes_uniform: false` when they differ.
+database. Each file has its own journal mode: `PRAGMA journal_mode` changes
+the main file only, and `PRAGMA object_store.journal_mode` (or
+`vector_store`, `graph_store`) changes one store. Switching the set to the
+cross-file commit protocol described below puts every member in WAL mode.
+`zova info` reports the set's commit protocol.
 
 With bound stores, WAL mode gives up two guarantees that rollback-journal mode
 keeps. Choose with these in mind.
@@ -282,17 +280,18 @@ across a crash, and one read transaction sees every member at one commit, so
 neither limit above applies. Other builds refuse the call with an
 unsupported-version error.
 
-| Surface | Switch the set |
-| --- | --- |
-| Zig | `Database.setCommitProtocol(.cwal)` / `(.none)` |
-| C | `zova_database_set_commit_protocol` with `ZOVA_COMMIT_PROTOCOL_CWAL` or `ZOVA_COMMIT_PROTOCOL_NONE` |
-| Rust | `set_commit_protocol(CommitProtocol::Cwal)` |
-| Python | `set_commit_protocol("cwal")` |
-| Go | `SetCommitProtocol(CommitProtocolCWAL)` |
-| JavaScript | `setCommitProtocol("cwal")` |
+| Surface | Switch the set | Report the protocol |
+| --- | --- | --- |
+| Zig | `Database.setCommitProtocol(.cwal)` / `(.plain_wal)` | `Database.commitProtocol` |
+| C | `zova_database_set_commit_protocol` with `ZOVA_COMMIT_PROTOCOL_CWAL` or `ZOVA_COMMIT_PROTOCOL_PLAIN_WAL` | `zova_database_commit_protocol` |
+| Rust | `set_commit_protocol(CommitProtocol::Cwal)` / `(CommitProtocol::PlainWal)` | `commit_protocol` |
+| Python | `set_commit_protocol("cwal")` / `("plain_wal")` | `commit_protocol` property |
+| Go | `SetCommitProtocol(CommitProtocolCWAL)` / `(CommitProtocolPlainWAL)` | `CommitProtocol` |
+| JavaScript | `setCommitProtocol("cwal")` / `("plain_wal")` | `commitProtocol` |
 
-- **Switching** reopens the handle that calls it. Every member must already be
-  in WAL mode, and the handle must be read-write, on a file, outside a
+- **Switching** reopens the handle that calls it. Switching to CWAL first
+  puts every member in WAL mode; switching back to plain WAL leaves every
+  member in WAL mode. The handle must be read-write, on a file, outside a
   transaction, the only handle on the set, and without open statements,
   object readers or writers, subscriptions, a fresh build or registered SQL
   functions. Register SQL functions after switching. A busy timeout set after
@@ -380,30 +379,24 @@ database is written only through its own worker connection.
   `truncate` checkpoint with no readers active resets the `-wal` file to zero
   bytes.
 
-## Journal mode and checkpoint calls
+## Checkpoint calls
 
-| Surface | Switch every member | Report each member | Checkpoint every member |
-| --- | --- | --- | --- |
-| Zig | `Database.setJournalMode` | `Database.journalModes` | `Database.checkpoint` |
-| C | `zova_database_set_journal_mode` | `zova_database_journal_modes` | `zova_database_checkpoint` |
-| Rust | `set_journal_mode` | `journal_modes` | `checkpoint` |
-| Python | `set_journal_mode` | `journal_modes` | `checkpoint` |
-| Go | `SetJournalMode` | `JournalModes` | `Checkpoint` |
-| JavaScript | `setJournalMode` | `journalModes` | `checkpoint` |
+| Surface | Checkpoint every member |
+| --- | --- |
+| Zig | `Database.checkpoint` |
+| C | `zova_database_checkpoint` |
+| Rust | `checkpoint` |
+| Python | `checkpoint` |
+| Go | `Checkpoint` |
+| JavaScript | `checkpoint` |
 
 - Members are reported in a fixed order: the main database, then each attached
   object, vector and graph store.
-- Switching accepts `delete`, `truncate`, `persist` and `wal`. It fails inside
-  a transaction (`ObjectTransactionActive`), on a read-only handle
-  (`ReadOnly`), and with a busy error when another open handle keeps a member
-  in WAL mode, since leaving WAL needs the only handle on each file. An
-  in-memory database always uses `memory` and rejects every switch.
-- Only WAL is stored in the file. `delete`, `truncate` and `persist` apply to
-  the handle that set them; later handles open in `delete` mode.
 - Checkpoint modes are `passive` (the default), `full`, `restart` and
   `truncate`. Members not in WAL mode report zero frames. A member whose
   checkpoint another handle kept from finishing reports `busy` instead of
-  failing the call.
+  failing the call. A checkpoint fails inside a transaction
+  (`ObjectTransactionActive`).
 - The browser package keeps every writable database in `delete` mode and does
   not offer these calls.
 
