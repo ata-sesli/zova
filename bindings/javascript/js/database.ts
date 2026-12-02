@@ -42,11 +42,11 @@ import type { SqlFunction, SqlFunctionOptions } from "./sql-function.js";
 import { Statement } from "./statement.js";
 import { Subscription } from "./subscription.js";
 import {
-  checkpointedMember, journalModeMember, nativeExtensionOptions, reclaimedMember,
+  checkpointedMember, nativeExtensionOptions, reclaimedMember,
 } from "./types.js";
 import type {
-  BoundStoreInfo, CheckpointedMember, CheckpointModeName, CommitProtocolName, JournalModeMember,
-  JournalModeName, SplitStoreCounts, StoreRole,
+  BoundStoreInfo, CheckpointedMember, CheckpointModeName, CommitProtocolName, SplitStoreCounts,
+  StoreRole,
   CreateOptions, ExtensionInfo, ExtensionOptions, FormatInfo, KvEntry, KvScanOptions, KvScanPage, OpenOptions, ReclaimedMember,
   ReclaimOptions,
 } from "./types.js";
@@ -346,30 +346,8 @@ export class Database {
   }
 
   /**
-   * Switch every member of this database set (the main database and each
-   * attached bound store) to `mode` and return the modes now in effect.
-   * Either every member ends in `mode`, or the members already switched are
-   * restored and the call throws: `ZOVA_BUSY` when another handle keeps a
-   * member in WAL mode, `ZOVA_INVALID_ARGUMENT` for `"memory"`, `"off"` or an
-   * in-memory database, `ZOVA_OBJECT_TRANSACTION_ACTIVE` inside a transaction,
-   * and `ZOVA_READ_ONLY` on a read-only handle. Only WAL is stored in the
-   * file; to create a WAL database, call this right after `create`.
-   */
-  setJournalMode(mode: JournalModeName): JournalModeMember[] {
-    return callNative(() => this.#native.setJournalMode(mode)).map(journalModeMember);
-  }
-
-  /**
-   * Journal mode of each member: the main database, then each attached
-   * object, vector and graph store.
-   */
-  journalModes(): JournalModeMember[] {
-    return callNative(() => this.#native.journalModes()).map(journalModeMember);
-  }
-
-  /**
-   * Run a WAL checkpoint on every member, in `journalModes` order. Members
-   * not in WAL mode report zero frames. Throws
+   * Run a WAL checkpoint on every member: the main database first, then each
+   * attached object, vector and graph store. Members not in WAL mode report zero frames. Throws
    * `ZOVA_OBJECT_TRANSACTION_ACTIVE` inside a transaction.
    */
   checkpoint(mode: CheckpointModeName = "passive"): CheckpointedMember[] {
@@ -377,13 +355,23 @@ export class Database {
   }
 
   /**
+   * Commit protocol of this database set: `"cwal"` when the set uses the
+   * experimental cross-file commit protocol, otherwise `"plain_wal"`.
+   */
+  commitProtocol(): CommitProtocolName {
+    return callNative(() => this.#native.commitProtocol());
+  }
+
+  /**
    * Experimental: switch this database set (the main database and each
    * attached bound store) to `protocol`, then open it again through this
-   * handle. A set already in `protocol` is left as it is.
+   * handle. A set already in `protocol` is left as it is. `"cwal"` first
+   * switches every member to WAL mode; `"plain_wal"` leaves every member in
+   * WAL mode.
    *
    * Only native libraries built with `-Dexperimental-cwal` support it; others
    * throw `ZOVA_UNSUPPORTED_ZOVA_VERSION`. It needs a read-write handle on a
-   * file with every member in WAL mode, outside a transaction
+   * file (`ZOVA_MISUSE` for an in-memory database), outside a transaction
    * (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), with no other handle on the set
    * (`ZOVA_BUSY`), and with no open statements, object readers or writers,
    * subscriptions, or registered SQL functions on this handle

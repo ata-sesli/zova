@@ -672,7 +672,6 @@ test "extension_plugin operation registration on a CWAL reader" {
         try db.bindGraphStore(graphs);
         try db.createGraph("source");
         try db.installExtension("c_test");
-        _ = try db.setJournalMode(.wal);
     }
     {
         var db = try zova.Database.openWithOptionsAndExtensions(main, .{}, registry);

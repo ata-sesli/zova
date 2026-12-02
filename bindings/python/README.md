@@ -222,17 +222,13 @@ with zova.Database.open("app.zova") as db:
         print(member.member, member.pages_released, member.free_pages_left)
 ```
 
-`set_journal_mode("wal")` switches the main file and every attached store
-together: either every member ends in the requested mode, or the members
-already switched are restored and the call fails. `journal_modes()` returns one
-`zova.JournalModeMember` per member, and `checkpoint(mode="passive")` returns
-one `zova.CheckpointedMember` per member with its WAL and checkpointed frame
-counts. Only WAL mode is stored in the file; set it right after `create`. See
-`docs/concurrency.md`.
+`checkpoint(mode="passive")` runs a WAL checkpoint on the main file and every
+attached store and returns one `zova.CheckpointedMember` per member with its
+WAL and checkpointed frame counts; a member not in WAL mode reports zero
+frames. See `docs/concurrency.md`.
 
 ```python
 with zova.Database.open("app.zova") as db:
-    db.set_journal_mode("wal")
     for member in db.checkpoint("truncate"):
         print(member.member, member.wal_frames, member.checkpointed_frames)
 ```
@@ -252,12 +248,15 @@ with zova.Database.open("app.zova") as db:
     print(db.bound_store("object").path)
 ```
 
-Experimental: `set_commit_protocol("cwal")` switches the set to the cross-file
-commit protocol (CWAL), so a transaction that writes several members commits
-atomically across them, and `set_commit_protocol("none")` switches back. It
-reopens the handle, and only libraries built with `-Dexperimental-cwal` support
-it; others fail with `ZOVA_UNSUPPORTED_ZOVA_VERSION`. Every member must be in
-WAL mode, and the handle must be the only one on the set, outside a
+The `commit_protocol` property reports the set's commit protocol: `"cwal"` or
+`"plain_wal"`. Experimental: `set_commit_protocol("cwal")` switches every
+member to WAL mode and the set to the cross-file commit protocol (CWAL), so a
+transaction that writes several members commits atomically across them, and
+`set_commit_protocol("plain_wal")` switches back and leaves every member in WAL
+mode. Switching reopens the handle, and only libraries built with
+`-Dexperimental-cwal` support it; others fail with
+`ZOVA_UNSUPPORTED_ZOVA_VERSION`. The handle must be on a file and the only one
+on the set, outside a
 transaction, with no open child handles or registered SQL functions; register
 SQL functions after switching. A CWAL set allows one read-write handle and any
 number of read-only ones. Do not open its member files with Python's `sqlite3`

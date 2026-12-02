@@ -67,7 +67,7 @@ func CreateStore(role StoreRole, path string) error {
 //
 // BindStore, SplitStore and UnbindStore need a read-write handle
 // (StatusReadOnly) outside a transaction (StatusObjectTransactionActive) on a
-// set whose commit protocol is CommitProtocolNone (StatusMisuse). Changing the
+// set whose commit protocol is CommitProtocolPlainWAL (StatusMisuse). Changing the
 // object store also needs no open object writers or readers (StatusMisuse).
 func (db *DB) BindStore(role StoreRole, path string) error {
 	cPath, err := cString("store path", path)

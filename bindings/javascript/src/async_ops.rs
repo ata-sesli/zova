@@ -7,10 +7,10 @@ use napi::{Env, Result, Task};
 use napi_derive::napi;
 
 use crate::database::{
-    native_kv_scan_page, parse_checkpoint_mode, parse_commit_protocol, parse_journal_mode,
-    reclaim_options, DatabaseState, ExtensionSelection, NativeCheckpointedMember, NativeDatabase,
-    NativeExtensionOptions, NativeFormatInfo, NativeJournalModeMember, NativeKvEntry,
-    NativeKvScanOptions, NativeKvScanPage, NativeReclaimedMember, OwnedKvScanOptions,
+    native_kv_scan_page, parse_checkpoint_mode, parse_commit_protocol, reclaim_options,
+    DatabaseState, ExtensionSelection, NativeCheckpointedMember, NativeDatabase,
+    NativeExtensionOptions, NativeFormatInfo, NativeKvEntry, NativeKvScanOptions, NativeKvScanPage,
+    NativeReclaimedMember, OwnedKvScanOptions,
 };
 use crate::error::zova_error;
 use crate::graph::{
@@ -123,24 +123,24 @@ impl Task for ExecTask {
 
 pub struct CommitProtocolTask {
     state: Option<DatabaseTaskState>,
-    protocol: zova::CommitProtocol,
+    /// `None` reports the protocol; `Some` switches the set to it first.
+    protocol: Option<zova::CommitProtocol>,
 }
 
 impl Task for CommitProtocolTask {
-    type Output = ();
-    type JsValue = ();
+    type Output = zova::CommitProtocol;
+    type JsValue = String;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        self.state
-            .as_ref()
-            .expect("task state")
-            .database
-            .set_commit_protocol(self.protocol)
-            .map_err(zova_error)
+        let database = &self.state.as_ref().expect("task state").database;
+        if let Some(protocol) = self.protocol {
+            database.set_commit_protocol(protocol).map_err(zova_error)?;
+        }
+        database.commit_protocol().map_err(zova_error)
     }
 
-    fn resolve(&mut self, _: Env, _: Self::Output) -> Result<Self::JsValue> {
-        Ok(())
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output.name().to_owned())
     }
 
     fn finally(mut self, _: Env) -> Result<()> {
@@ -171,38 +171,6 @@ impl Task for ReclaimTask {
         Ok(output
             .into_iter()
             .map(NativeReclaimedMember::from)
-            .collect())
-    }
-
-    fn finally(mut self, _: Env) -> Result<()> {
-        self.state.take().expect("task state").finish();
-        Ok(())
-    }
-}
-
-pub struct JournalModeTask {
-    state: Option<DatabaseTaskState>,
-    /// `None` reports the modes; `Some` switches every member first.
-    mode: Option<zova::JournalMode>,
-}
-
-impl Task for JournalModeTask {
-    type Output = Vec<zova::JournalModeMember>;
-    type JsValue = Vec<NativeJournalModeMember>;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        let database = &self.state.as_ref().expect("task state").database;
-        match self.mode {
-            Some(mode) => database.set_journal_mode(mode),
-            None => database.journal_modes(),
-        }
-        .map_err(zova_error)
-    }
-
-    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output
-            .into_iter()
-            .map(NativeJournalModeMember::from)
             .collect())
     }
 
@@ -943,29 +911,22 @@ impl NativeDatabase {
         }))
     }
 
-    #[napi(ts_return_type = "Promise<Array<NativeJournalModeMember>>")]
-    pub fn async_set_journal_mode(&self, mode: String) -> Result<AsyncTask<JournalModeTask>> {
-        Ok(AsyncTask::new(JournalModeTask {
-            mode: Some(parse_journal_mode(&mode)?),
+    #[napi(ts_return_type = "Promise<\"cwal\" | \"plain_wal\">")]
+    pub fn async_commit_protocol(&self) -> Result<AsyncTask<CommitProtocolTask>> {
+        Ok(AsyncTask::new(CommitProtocolTask {
+            protocol: None,
             state: Some(DatabaseTaskState::new(self)?),
         }))
     }
 
-    #[napi(ts_return_type = "Promise<Array<NativeJournalModeMember>>")]
-    pub fn async_journal_modes(&self) -> Result<AsyncTask<JournalModeTask>> {
-        Ok(AsyncTask::new(JournalModeTask {
-            mode: None,
-            state: Some(DatabaseTaskState::new(self)?),
-        }))
-    }
-
-    #[napi(ts_return_type = "Promise<void>")]
+    /// Resolves to the protocol now in effect.
+    #[napi(ts_return_type = "Promise<\"cwal\" | \"plain_wal\">")]
     pub fn async_set_commit_protocol(
         &self,
         protocol: String,
     ) -> Result<AsyncTask<CommitProtocolTask>> {
         Ok(AsyncTask::new(CommitProtocolTask {
-            protocol: parse_commit_protocol(&protocol)?,
+            protocol: Some(parse_commit_protocol(&protocol)?),
             state: Some(DatabaseTaskState::new(self)?),
         }))
     }

@@ -48,7 +48,8 @@ static_assert(sizeof(zova_pool_register_function_request) == 48 && offsetof(zova
 static_assert(sizeof(zova_pool_set_object_compression_request) == 16, "pool compression request layout is stable");
 static_assert(ZOVA_COMMIT_SET_BROKEN == 39 && ZOVA_COMMIT_SET_NEEDS_REPAIR == 40 && ZOVA_MEMBER_OWNED == 41,
               "commit-set status values are stable");
-static_assert(ZOVA_COMMIT_PROTOCOL_NONE == 0 && ZOVA_COMMIT_PROTOCOL_CWAL == 1, "commit protocol values are stable");
+static_assert(ZOVA_COMMIT_PROTOCOL_CWAL == 1 && ZOVA_COMMIT_PROTOCOL_PLAIN_WAL == 2, "commit protocol values are stable");
+static_assert(sizeof(zova_commit_protocol) == 4, "commit protocol is a 32-bit value");
 static_assert(sizeof(zova_database_set_commit_protocol_request) == 16, "set commit protocol request is fixed layout");
 static_assert(offsetof(zova_database_set_commit_protocol_request, protocol) == 8, "set commit protocol request layout is stable");
 static_assert(sizeof(zova_database_create_store_request) == 24 && offsetof(zova_database_create_store_request, member) == 8 &&
@@ -104,25 +105,14 @@ static_assert(sizeof(zova_reclaim_result) == sizeof(size_t) + 4 * sizeof(zova_re
 static_assert(offsetof(zova_database_reclaim_request, max_pages) == 8, "reclaim request layout is stable");
 static_assert(offsetof(zova_database_reclaim_request, step_pages) == 16, "reclaim request layout is stable");
 static_assert(offsetof(zova_database_reclaim_request, out_result) == 24, "reclaim request layout is stable");
-static_assert(ZOVA_JOURNAL_MODE_DELETE == 1 && ZOVA_JOURNAL_MODE_TRUNCATE == 2 && ZOVA_JOURNAL_MODE_PERSIST == 3 &&
-                  ZOVA_JOURNAL_MODE_MEMORY == 4 && ZOVA_JOURNAL_MODE_WAL == 5 && ZOVA_JOURNAL_MODE_OFF == 6,
-              "journal mode values are stable");
 static_assert(ZOVA_CHECKPOINT_PASSIVE == 0 && ZOVA_CHECKPOINT_FULL == 1 && ZOVA_CHECKPOINT_RESTART == 2 &&
                   ZOVA_CHECKPOINT_TRUNCATE == 3,
               "checkpoint mode values are stable");
-static_assert(ZOVA_JOURNAL_MAX_MEMBERS == 4, "journal member capacity is stable");
-static_assert(sizeof(zova_journal_mode_member) == 8, "journal mode member is fixed layout");
-static_assert(offsetof(zova_journal_mode_member, journal_mode) == 4, "journal mode member layout is stable");
-static_assert(offsetof(zova_journal_mode_report, members) == sizeof(size_t), "journal mode report layout is stable");
-static_assert(sizeof(zova_journal_mode_report) == sizeof(size_t) + 4 * sizeof(zova_journal_mode_member), "journal mode report is fixed layout");
-static_assert(offsetof(zova_database_set_journal_mode_request, journal_mode) == 8, "set journal mode request layout is stable");
-static_assert(offsetof(zova_database_set_journal_mode_request, out_report) == 16, "set journal mode request layout is stable");
-static_assert(offsetof(zova_database_journal_modes_request, out_report) == 8, "journal modes request layout is stable");
-static_assert(sizeof(zova_checkpointed_member) == 32, "checkpointed member is fixed layout");
-static_assert(offsetof(zova_checkpointed_member, journal_mode) == 4, "checkpointed member layout is stable");
-static_assert(offsetof(zova_checkpointed_member, busy) == 8, "checkpointed member layout is stable");
-static_assert(offsetof(zova_checkpointed_member, wal_frames) == 16, "checkpointed member layout is stable");
-static_assert(offsetof(zova_checkpointed_member, checkpointed_frames) == 24, "checkpointed member layout is stable");
+static_assert(ZOVA_CHECKPOINT_MAX_MEMBERS == 4, "checkpoint member capacity is stable");
+static_assert(sizeof(zova_checkpointed_member) == 24, "checkpointed member is fixed layout");
+static_assert(offsetof(zova_checkpointed_member, busy) == 4, "checkpointed member layout is stable");
+static_assert(offsetof(zova_checkpointed_member, wal_frames) == 8, "checkpointed member layout is stable");
+static_assert(offsetof(zova_checkpointed_member, checkpointed_frames) == 16, "checkpointed member layout is stable");
 static_assert(sizeof(zova_checkpoint_result) == sizeof(size_t) + 4 * sizeof(zova_checkpointed_member), "checkpoint result is fixed layout");
 static_assert(offsetof(zova_database_checkpoint_request, mode) == 8, "checkpoint request layout is stable");
 static_assert(offsetof(zova_database_checkpoint_request, out_result) == 16, "checkpoint request layout is stable");
@@ -140,10 +130,9 @@ int main() {
         zova_database_backup_with_progress(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_compact_with_progress(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_reclaim(nullptr) != ZOVA_INVALID_ARGUMENT ||
-        zova_database_set_journal_mode(nullptr) != ZOVA_INVALID_ARGUMENT ||
-        zova_database_journal_modes(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_checkpoint(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_set_commit_protocol(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_commit_protocol(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_pool_open(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_pool_close(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_pool_reader_count(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||

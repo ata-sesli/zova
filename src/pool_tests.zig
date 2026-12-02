@@ -29,8 +29,9 @@ fn sleepMs(ms: i64) void {
 /// Create a WAL database with one `records` row and return its path.
 fn createWalDatabase(buffer: []u8, sub_path: []const u8) ![:0]u8 {
     const path = try testingDbPath(buffer, sub_path, "pool.zova");
-    var db = try Database.createWithOptions(path, .{ .journal_mode = .wal });
+    var db = try Database.create(path);
     defer db.deinit();
+    try db.exec("pragma journal_mode=wal");
     try db.exec("create table records(id integer primary key, body text not null)");
     try db.exec("insert into records(body) values('seed')");
     return path;

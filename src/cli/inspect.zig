@@ -500,7 +500,6 @@ pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, pat
         .format_version = format_version,
         .database_bytes = fileSize(path),
         .wal_bytes = try fileSizeWithSuffix(allocator, path, "-wal"),
-        .journal_bytes = try fileSizeWithSuffix(allocator, path, "-journal"),
         .page_count = try scalarU64(db, "pragma page_count"),
         .page_size = try scalarU64(db, "pragma page_size"),
         .freelist_count = try scalarU64(db, "pragma freelist_count"),
@@ -539,7 +538,7 @@ pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, pat
             \\where type = 'table'
             \\  and substr(name, 1, 6) = '_zova_'
         ),
-        .journal_modes = try db.journalModes(),
+        .commit_protocol = db.commitProtocol(),
     };
 }
 
@@ -555,7 +554,6 @@ pub fn emptyDatabaseSummary(allocator: std.mem.Allocator) !DatabaseSummary {
         .format_version = try allocator.dupe(u8, ""),
         .database_bytes = 0,
         .wal_bytes = 0,
-        .journal_bytes = 0,
         .page_count = 0,
         .page_size = 0,
         .freelist_count = 0,

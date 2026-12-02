@@ -32,7 +32,7 @@ pub fn openDatabase(ctx: CommandContext, path: [:0]const u8) zova.Error!zova.Dat
 /// reader, so the command runs beside the set's writer and never takes the
 /// writer role from the application.
 pub fn openInspectionDatabase(ctx: CommandContext, path: [:0]const u8) zova.Error!zova.Database {
-    const protocol = zova.probeCommitProtocol(path) catch .none;
+    const protocol = zova.probeCommitProtocol(path) catch .plain_wal;
     if (protocol == .cwal) return openDatabaseWithOptions(ctx, path, .{ .read_only = true });
     return openDatabase(ctx, path);
 }

@@ -214,7 +214,6 @@ pub const DatabaseSummary = struct {
     format_version: []u8,
     database_bytes: u64,
     wal_bytes: u64,
-    journal_bytes: u64,
     page_count: u64,
     page_size: u64,
     freelist_count: u64,
@@ -232,8 +231,8 @@ pub const DatabaseSummary = struct {
     kv_allocated_bytes: u64,
     user_table_count: u64,
     private_table_count: u64,
-    /// Journal mode of the main file and of each attached bound store.
-    journal_modes: zova.JournalModeReport = .{},
+    /// Commit protocol of the set: CWAL or plain WAL.
+    commit_protocol: zova.Database.CommitProtocol = .plain_wal,
 
     pub fn deinit(self: *DatabaseSummary, allocator: std.mem.Allocator) void {
         allocator.free(self.format_version);

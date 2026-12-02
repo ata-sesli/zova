@@ -30,8 +30,8 @@
 //!
 //! Maintenance is explicit. The ABI exposes in-place `VACUUM`, but Zova never
 //! runs it automatically. Format-8 handles enable `foreign_keys` so private
-//! graph endpoint constraints and cascades are enforced; journal and
-//! synchronous modes remain caller-controlled.
+//! graph endpoint constraints and cascades are enforced; the synchronous
+//! mode remains caller-controlled.
 //!
 //! Runtime model: one `zova_database` handle is internally serialized by a
 //! per-handle mutex. Calls on that handle are safe from multiple threads but
@@ -311,26 +311,16 @@ pub const ZOVA_RECLAIM_MAX_MEMBERS = @import("c_api/types.zig").ZOVA_RECLAIM_MAX
 pub const zova_reclaimed_member = @import("c_api/types.zig").zova_reclaimed_member;
 pub const zova_reclaim_result = @import("c_api/types.zig").zova_reclaim_result;
 pub const zova_database_reclaim_request = @import("c_api/types.zig").zova_database_reclaim_request;
-pub const ZOVA_JOURNAL_MODE_DELETE = @import("c_api/types.zig").ZOVA_JOURNAL_MODE_DELETE;
-pub const ZOVA_JOURNAL_MODE_TRUNCATE = @import("c_api/types.zig").ZOVA_JOURNAL_MODE_TRUNCATE;
-pub const ZOVA_JOURNAL_MODE_PERSIST = @import("c_api/types.zig").ZOVA_JOURNAL_MODE_PERSIST;
-pub const ZOVA_JOURNAL_MODE_MEMORY = @import("c_api/types.zig").ZOVA_JOURNAL_MODE_MEMORY;
-pub const ZOVA_JOURNAL_MODE_WAL = @import("c_api/types.zig").ZOVA_JOURNAL_MODE_WAL;
-pub const ZOVA_JOURNAL_MODE_OFF = @import("c_api/types.zig").ZOVA_JOURNAL_MODE_OFF;
 pub const ZOVA_CHECKPOINT_PASSIVE = @import("c_api/types.zig").ZOVA_CHECKPOINT_PASSIVE;
 pub const ZOVA_CHECKPOINT_FULL = @import("c_api/types.zig").ZOVA_CHECKPOINT_FULL;
 pub const ZOVA_CHECKPOINT_RESTART = @import("c_api/types.zig").ZOVA_CHECKPOINT_RESTART;
 pub const ZOVA_CHECKPOINT_TRUNCATE = @import("c_api/types.zig").ZOVA_CHECKPOINT_TRUNCATE;
-pub const ZOVA_JOURNAL_MAX_MEMBERS = @import("c_api/types.zig").ZOVA_JOURNAL_MAX_MEMBERS;
-pub const zova_journal_mode_member = @import("c_api/types.zig").zova_journal_mode_member;
-pub const zova_journal_mode_report = @import("c_api/types.zig").zova_journal_mode_report;
-pub const zova_database_set_journal_mode_request = @import("c_api/types.zig").zova_database_set_journal_mode_request;
-pub const zova_database_journal_modes_request = @import("c_api/types.zig").zova_database_journal_modes_request;
+pub const ZOVA_CHECKPOINT_MAX_MEMBERS = @import("c_api/types.zig").ZOVA_CHECKPOINT_MAX_MEMBERS;
 pub const zova_checkpointed_member = @import("c_api/types.zig").zova_checkpointed_member;
 pub const zova_checkpoint_result = @import("c_api/types.zig").zova_checkpoint_result;
 pub const zova_database_checkpoint_request = @import("c_api/types.zig").zova_database_checkpoint_request;
-pub const ZOVA_COMMIT_PROTOCOL_NONE = @import("c_api/types.zig").ZOVA_COMMIT_PROTOCOL_NONE;
 pub const ZOVA_COMMIT_PROTOCOL_CWAL = @import("c_api/types.zig").ZOVA_COMMIT_PROTOCOL_CWAL;
+pub const ZOVA_COMMIT_PROTOCOL_PLAIN_WAL = @import("c_api/types.zig").ZOVA_COMMIT_PROTOCOL_PLAIN_WAL;
 pub const zova_database_set_commit_protocol_request = @import("c_api/types.zig").zova_database_set_commit_protocol_request;
 pub const zova_database_create_store_request = @import("c_api/types.zig").zova_database_create_store_request;
 pub const zova_database_bind_store_request = @import("c_api/types.zig").zova_database_bind_store_request;
@@ -745,10 +735,9 @@ pub const zova_database_backup_with_progress = @import("c_api/database.zig").zov
 pub const zova_database_compact = @import("c_api/database.zig").zova_database_compact;
 pub const zova_database_compact_with_progress = @import("c_api/database.zig").zova_database_compact_with_progress;
 pub const zova_database_reclaim = @import("c_api/database.zig").zova_database_reclaim;
-pub const zova_database_set_journal_mode = @import("c_api/database.zig").zova_database_set_journal_mode;
-pub const zova_database_journal_modes = @import("c_api/database.zig").zova_database_journal_modes;
 pub const zova_database_checkpoint = @import("c_api/database.zig").zova_database_checkpoint;
 pub const zova_database_set_commit_protocol = @import("c_api/database.zig").zova_database_set_commit_protocol;
+pub const zova_database_commit_protocol = @import("c_api/database.zig").zova_database_commit_protocol;
 pub const zova_database_create_store = @import("c_api/database.zig").zova_database_create_store;
 pub const zova_database_bind_store = @import("c_api/database.zig").zova_database_bind_store;
 pub const zova_database_split_store = @import("c_api/database.zig").zova_database_split_store;

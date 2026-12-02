@@ -13,6 +13,7 @@ const createVectorStore = @import("zova.zig").createVectorStore;
 const sqlite = @import("sqlite.zig");
 const std = @import("std");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
 const allocator = std.testing.allocator;
 const Hasher = std.hash.Wyhash;
@@ -42,7 +43,7 @@ fn createWalSet(paths: *SetPaths, sub_path: []const u8, bound: bool) !Database {
         try db.bindVectorStore(vector_path);
         try db.bindGraphStore(graph_path);
     }
-    _ = try db.setJournalMode(.wal);
+    _ = try testingUseWal(&db);
     return db;
 }
 

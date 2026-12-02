@@ -8,6 +8,8 @@ const commit_protocol = @import("database/commit_protocol.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingIsWal = @import("zova_test_support.zig").testingIsWal;
+const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
 const Database = zova.Database;
 
@@ -29,7 +31,7 @@ fn createWalSet(paths: *const Paths) !void {
     var db = try Database.create(paths.main);
     defer db.deinit();
     try db.bindVectorStore(paths.store);
-    _ = try db.setJournalMode(.wal);
+    _ = try testingUseWal(&db);
     try db.exec("create table t(x)");
 }
 
@@ -59,7 +61,7 @@ fn expectPlainAndClean(paths: *const Paths) !void {
     var db = try Database.open(paths.main);
     defer db.deinit();
     try std.testing.expect(!try commit_protocol.rawFlagSet(paths.main));
-    try std.testing.expectEqual(Database.CommitProtocol.none, db.commitProtocol());
+    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, db.commitProtocol());
     try std.testing.expect(!try commit_protocol.mainDeclaresProtocol(&db.sqlite_db));
     try std.testing.expectEqual(@as(i64, 0), try markerTables(&db));
     try std.testing.expect(!try commit_protocol.sqliteFlagSet(&db.sqlite_db));
@@ -99,15 +101,17 @@ test "a set enables CWAL, opens one writer and readers, and disables" {
         try std.testing.expectEqual(Database.CommitProtocol.cwal, reader.commitProtocol());
         try std.testing.expectEqual(@as(i64, 1), try queryCount(&reader, "select count(*) from t"));
         try std.testing.expectError(error.ReadOnly, reader.exec("insert into t values (2)"));
-        try std.testing.expectError(error.ReadOnly, reader.setCommitProtocol(.none));
+        try std.testing.expectError(error.ReadOnly, reader.setCommitProtocol(.plain_wal));
         // A membership change waits for disable.
         try std.testing.expectError(error.Misuse, db.unbindVectorStore());
         // Disable needs the set to itself.
-        try std.testing.expectError(error.Busy, db.setCommitProtocol(.none));
+        try std.testing.expectError(error.Busy, db.setCommitProtocol(.plain_wal));
     }
 
-    try db.setCommitProtocol(.none);
-    try std.testing.expectEqual(Database.CommitProtocol.none, db.commitProtocol());
+    try db.setCommitProtocol(.plain_wal);
+    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, db.commitProtocol());
+    try std.testing.expect(try testingIsWal(&db, "main"));
+    try std.testing.expect(try testingIsWal(&db, "vector_store"));
     try std.testing.expectEqual(@as(i64, 1), try queryCount(&db, "select count(*) from t"));
     try std.testing.expectEqual(@as(i64, 0), try markerTables(&db));
     try std.testing.expect(!try commit_protocol.mainDeclaresProtocol(&db.sqlite_db));
@@ -133,28 +137,42 @@ test "enable is refused while another handle has the set open" {
     try db.exec("begin");
     try std.testing.expectError(error.ObjectTransactionActive, db.setCommitProtocol(.cwal));
     try db.exec("rollback");
-    try std.testing.expectEqual(Database.CommitProtocol.none, db.commitProtocol());
+    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, db.commitProtocol());
     try std.testing.expect(!try commit_protocol.mainDeclaresProtocol(&db.sqlite_db));
     try db.exec("insert into t values (2)");
     try db.setCommitProtocol(.cwal);
     try std.testing.expectEqual(@as(i64, 2), try queryCount(&db, "select count(*) from t"));
 }
 
-test "enable needs WAL mode on every member" {
+test "enable is refused for in-memory and read-only handles and with an open statement" {
     if (!cwal_set.available) return error.SkipZigTest;
+    var memory = try Database.createWithOptions(":memory:", .{});
+    defer memory.deinit();
+    try std.testing.expectError(error.Misuse, memory.setCommitProtocol(.cwal));
+    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, memory.commitProtocol());
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: Paths = .{};
     try paths.init(&tmp);
-    try zova.createVectorStore(paths.store);
-    var db = try Database.create(paths.main);
+    try createWalSet(&paths);
+    var db = try Database.open(paths.main);
     defer db.deinit();
-    try db.bindVectorStore(paths.store);
-    try std.testing.expectError(error.Misuse, db.setCommitProtocol(.cwal));
+    {
+        var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
+        defer reader.deinit();
+        try std.testing.expectError(error.ReadOnly, reader.setCommitProtocol(.cwal));
+    }
+    {
+        var stmt = try db.prepare("select x from t");
+        defer stmt.deinit();
+        try std.testing.expectError(error.Misuse, db.setCommitProtocol(.cwal));
+    }
     try std.testing.expect(!try commit_protocol.mainDeclaresProtocol(&db.sqlite_db));
+    try db.setCommitProtocol(.cwal);
 }
 
-test "a set enables CWAL right after the switch to WAL, with nothing written" {
+test "a set enables CWAL from new files outside WAL mode, with nothing written" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -163,18 +181,20 @@ test "a set enables CWAL right after the switch to WAL, with nothing written" {
     {
         var db = try Database.create(paths.main);
         defer db.deinit();
-        _ = try db.setJournalMode(.wal);
+        try std.testing.expect(!try testingIsWal(&db, "main"));
         try db.setCommitProtocol(.cwal);
         try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
-        try db.setCommitProtocol(.none);
+        try std.testing.expect(try testingIsWal(&db, "main"));
+        try db.setCommitProtocol(.plain_wal);
     }
     try zova.createVectorStore(paths.store);
     var db = try Database.open(paths.main);
     defer db.deinit();
     try db.bindVectorStore(paths.store);
-    _ = try db.setJournalMode(.wal);
+    try std.testing.expect(!try testingIsWal(&db, "vector_store"));
     try db.setCommitProtocol(.cwal);
     try std.testing.expectEqual(@as(i64, 2), try markerTables(&db));
+    try std.testing.expect(try testingIsWal(&db, "vector_store"));
 }
 
 test "a flagged set without marker tables needs repair" {
@@ -256,7 +276,7 @@ test "a disable stopped at each step leaves a state the next open completes or k
             defer db.deinit();
             try db.exec("insert into t values (1)");
             cwal_set.test_stop = step;
-            try std.testing.expectError(error.Interrupt, db.setCommitProtocol(.none));
+            try std.testing.expectError(error.Interrupt, db.setCommitProtocol(.plain_wal));
         }
         switch (step) {
             .disable_checkpoints => try expectCwal(&paths),
@@ -717,7 +737,7 @@ test "reclaimSpace releases free pages on the writer and is read-only on a reade
     try crossCommit(&db, 2);
 }
 
-test "setJournalMode on a CWAL set keeps WAL and refuses other modes" {
+test "a CWAL set accepts .cwal again and keeps every member in WAL mode" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -731,15 +751,12 @@ test "setJournalMode on a CWAL set keeps WAL and refuses other modes" {
     var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
     defer reader.deinit();
 
-    const report = try db.setJournalMode(.wal);
-    try std.testing.expectEqual(@as(usize, 2), report.count);
-    for (report.members()) |member| try std.testing.expectEqual(zova.JournalMode.wal, member.journal_mode);
-    for ([_]zova.JournalMode{ .delete, .truncate, .persist }) |mode| {
-        try std.testing.expectError(error.Misuse, db.setJournalMode(mode));
-        try std.testing.expectError(error.ReadOnly, reader.setJournalMode(mode));
-    }
-    try std.testing.expectError(error.ReadOnly, reader.setJournalMode(.wal));
-    for ((try db.journalModes()).members()) |member| try std.testing.expectEqual(zova.JournalMode.wal, member.journal_mode);
+    try db.setCommitProtocol(.cwal);
+    try reader.setCommitProtocol(.cwal);
+    try std.testing.expectError(error.ReadOnly, reader.setCommitProtocol(.plain_wal));
+    try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+    try std.testing.expect(try testingIsWal(&db, "main"));
+    try std.testing.expect(try testingIsWal(&db, "vector_store"));
     try crossCommit(&db, 1);
     try std.testing.expect(try expectWhole(&reader, 1));
 }
@@ -822,7 +839,7 @@ test "compactTo on the writer writes a standalone plain copy" {
     try std.testing.expect(!try commit_protocol.rawFlagSet(out));
     var copy = try Database.open(out);
     defer copy.deinit();
-    try std.testing.expectEqual(Database.CommitProtocol.none, copy.commitProtocol());
+    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, copy.commitProtocol());
     try std.testing.expect(!try commit_protocol.mainDeclaresProtocol(&copy.sqlite_db));
     try std.testing.expectEqual(@as(i64, 0), try queryCount(&copy, "select count(*) from sqlite_schema where name = '_zova_cwal_marker'"));
     try std.testing.expectEqual(@as(i64, 2), try queryCount(&copy, "select count(*) from t"));
@@ -900,5 +917,5 @@ test "cwalState reports a reader beside the writer, and null on a plain set" {
     defer plain.deinit();
     try std.testing.expect(try plain.cwalState() == null);
     try std.testing.expectEqual(Database.CommitProtocol.cwal, try zova.probeCommitProtocol(paths.main));
-    try std.testing.expectEqual(Database.CommitProtocol.none, try zova.probeCommitProtocol(plain_path));
+    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, try zova.probeCommitProtocol(plain_path));
 }

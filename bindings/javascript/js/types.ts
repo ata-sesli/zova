@@ -105,14 +105,11 @@ export function reclaimedMember(raw: {
   };
 }
 
-/** SQLite journal mode of one member file. */
-export type JournalModeName = "delete" | "truncate" | "persist" | "memory" | "wal" | "off";
-
 /** SQLite WAL checkpoint mode for `checkpoint`. */
 export type CheckpointModeName = "passive" | "full" | "restart" | "truncate";
 
-/** Commit protocol of a database set, for `setCommitProtocol`. */
-export type CommitProtocolName = "none" | "cwal";
+/** Commit protocol of a database set, for `commitProtocol` and `setCommitProtocol`. */
+export type CommitProtocolName = "cwal" | "plain_wal";
 
 /** Role of a bound store. */
 export type StoreRole = "object" | "vector" | "graph";
@@ -138,12 +135,6 @@ export interface SplitStoreCounts {
   readonly edges: bigint;
 }
 
-/** Journal mode of one member of a database set. */
-export interface JournalModeMember {
-  readonly member: ProgressMember;
-  readonly journalMode: JournalModeName;
-}
-
 /**
  * What `checkpoint` did for one member file. `busy` is true when another
  * handle kept the checkpoint from finishing; the frame counts are 0 when the
@@ -151,29 +142,19 @@ export interface JournalModeMember {
  */
 export interface CheckpointedMember {
   readonly member: ProgressMember;
-  readonly journalMode: JournalModeName;
   readonly busy: boolean;
   readonly walFrames: number;
   readonly checkpointedFrames: number;
 }
 
-export function journalModeMember(raw: { member: string; journalMode: string }): JournalModeMember {
-  return {
-    member: raw.member as ProgressMember,
-    journalMode: raw.journalMode as JournalModeName,
-  };
-}
-
 export function checkpointedMember(raw: {
   member: string;
-  journalMode: string;
   busy: boolean;
   walFrames: number;
   checkpointedFrames: number;
 }): CheckpointedMember {
   return {
     member: raw.member as ProgressMember,
-    journalMode: raw.journalMode as JournalModeName,
     busy: raw.busy,
     walFrames: raw.walFrames,
     checkpointedFrames: raw.checkpointedFrames,

@@ -5,6 +5,7 @@ const createGraphStore = @import("zova.zig").createGraphStore;
 const createObjectStore = @import("zova.zig").createObjectStore;
 const std = @import("std");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
 test "bind and unbind graph store preserve external graph data" {
     var tmp = std.testing.tmpDir(.{});
@@ -262,7 +263,7 @@ test "a plain WAL bound set opens with store epochs apart from main, and one wri
             defer db.deinit();
             try db.bindObjectStore(object_path);
             try db.bindGraphStore(graph_path);
-            if (wal) _ = try db.setJournalMode(.wal);
+            if (wal) _ = try testingUseWal(&db);
             _ = try db.putObject("before the crash");
             try db.createGraph("g");
             for ([_][]const u8{ "a", "b", "c" }) |node| try db.putGraphNode(.{ .graph_name = "g", .node_id = node, .kind = "n" });

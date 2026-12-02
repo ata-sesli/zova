@@ -34,10 +34,6 @@ use crate::graph_keyed::{
     GraphKeyedDegreeOptions, GraphKeyedEdge, GraphKeyedNeighbor, GraphKeyedNode, GraphScanOptions,
     GraphScanPage, GraphWalkDirectionOptions, GraphWalkProfile,
 };
-use crate::journal::{
-    checkpointed_members, journal_mode_members, CheckpointMode, CheckpointedMember, CommitProtocol,
-    JournalMode, JournalModeMember,
-};
 use crate::kv::{
     kv_clear_namespace_raw, kv_compare_and_delete_raw, kv_compare_and_put_raw, kv_count_raw,
     kv_delete_many_raw, kv_delete_raw, kv_get_many_raw, kv_get_raw, kv_put_if_absent_raw,
@@ -58,6 +54,10 @@ use crate::vector::{
     search_vectors_multi_i8_raw, take_collection_info, take_collection_list, take_search_results,
     take_vector, vector_inputs, Vector, VectorCollectionInfo, VectorCollectionOptions, VectorInput,
     VectorMultiI8SearchOptions, VectorSearchResult, VectorValues,
+};
+use crate::wal::{
+    checkpointed_members, commit_protocol_from_code, CheckpointMode, CheckpointedMember,
+    CommitProtocol,
 };
 use crate::{
     ExtensionOptions, GraphFreshEdgePayloadInput as FreshEdgeInput,
@@ -562,35 +562,6 @@ impl SharedDatabase {
         Ok(reclaimed_members(&out))
     }
 
-    /// [`crate::Database::set_journal_mode`] for a shared handle.
-    pub fn set_journal_mode(&self, mode: JournalMode) -> Result<Vec<JournalModeMember>> {
-        let _guard = self.inner.enter()?;
-        let mut out = zova_sys::zova_journal_mode_report::default();
-        let request = zova_sys::zova_database_set_journal_mode_request {
-            db: self.inner.raw_ptr(),
-            journal_mode: mode.code(),
-            out_report: &mut out,
-        };
-        // SAFETY: the request and report outlive the synchronous call.
-        self.inner
-            .status_locked(unsafe { zova_sys::zova_database_set_journal_mode(&request) })?;
-        Ok(journal_mode_members(&out))
-    }
-
-    /// [`crate::Database::journal_modes`] for a shared handle.
-    pub fn journal_modes(&self) -> Result<Vec<JournalModeMember>> {
-        let _guard = self.inner.enter()?;
-        let mut out = zova_sys::zova_journal_mode_report::default();
-        let request = zova_sys::zova_database_journal_modes_request {
-            db: self.inner.raw_ptr(),
-            out_report: &mut out,
-        };
-        // SAFETY: the request and report outlive the synchronous call.
-        self.inner
-            .status_locked(unsafe { zova_sys::zova_database_journal_modes(&request) })?;
-        Ok(journal_mode_members(&out))
-    }
-
     /// [`crate::Database::checkpoint`] for a shared handle.
     pub fn checkpoint(&self, mode: CheckpointMode) -> Result<Vec<CheckpointedMember>> {
         let _guard = self.inner.enter()?;
@@ -604,6 +575,17 @@ impl SharedDatabase {
         self.inner
             .status_locked(unsafe { zova_sys::zova_database_checkpoint(&request) })?;
         Ok(checkpointed_members(&out))
+    }
+
+    /// [`crate::Database::commit_protocol`] for a shared handle.
+    pub fn commit_protocol(&self) -> Result<CommitProtocol> {
+        let _guard = self.inner.enter()?;
+        let mut code = 0;
+        // SAFETY: `code` outlives the synchronous call.
+        self.inner.status_locked(unsafe {
+            zova_sys::zova_database_commit_protocol(self.inner.raw_ptr(), &mut code)
+        })?;
+        commit_protocol_from_code(code)
     }
 
     /// [`crate::Database::set_commit_protocol`] for a shared handle.

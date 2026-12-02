@@ -35,7 +35,6 @@ pub fn writeInfoText(stdout: *std.Io.Writer, path: []const u8, summary: Database
         \\format_version: {s}
         \\database_bytes: {d}
         \\wal_bytes: {d}
-        \\journal_bytes: {d}
         \\page_count: {d}
         \\page_size: {d}
         \\freelist_count: {d}
@@ -60,7 +59,6 @@ pub fn writeInfoText(stdout: *std.Io.Writer, path: []const u8, summary: Database
         summary.format_version,
         summary.database_bytes,
         summary.wal_bytes,
-        summary.journal_bytes,
         summary.page_count,
         summary.page_size,
         summary.freelist_count,
@@ -78,26 +76,7 @@ pub fn writeInfoText(stdout: *std.Io.Writer, path: []const u8, summary: Database
         summary.user_table_count,
         summary.private_table_count,
     });
-    try writeJournalModesText(stdout, summary.journal_modes);
-}
-
-/// `journal_modes: main=wal object_store=wal ...` and whether they agree.
-pub fn writeJournalModesText(writer: *std.Io.Writer, report: zova.JournalModeReport) !void {
-    try writer.writeAll("journal_modes:");
-    for (report.members()) |entry| {
-        try writer.print(" {s}={s}", .{ @tagName(entry.member), @tagName(entry.journal_mode) });
-    }
-    try writer.print("\njournal_modes_uniform: {}\n", .{report.uniform()});
-}
-
-/// `{"uniform": true, "members": [{"member": "main", "journal_mode": "wal"}]}`
-pub fn writeJournalModesJson(writer: *std.Io.Writer, report: zova.JournalModeReport) !void {
-    try writer.print("{{\"uniform\": {}, \"members\": [", .{report.uniform()});
-    for (report.members(), 0..) |entry, i| {
-        if (i != 0) try writer.writeAll(", ");
-        try writer.print("{{\"member\": \"{s}\", \"journal_mode\": \"{s}\"}}", .{ @tagName(entry.member), @tagName(entry.journal_mode) });
-    }
-    try writer.writeAll("]}");
+    try stdout.print("commit_protocol: {s}\n", .{@tagName(summary.commit_protocol)});
 }
 
 pub fn writeInfoJson(stdout: *std.Io.Writer, summary: DatabaseSummary) !void {
@@ -111,14 +90,11 @@ pub fn writeInfoJson(stdout: *std.Io.Writer, summary: DatabaseSummary) !void {
     try writeJsonString(stdout, sqlite.version());
     try stdout.writeAll(",\n  \"format_version\": ");
     try writeJsonString(stdout, summary.format_version);
-    try stdout.writeAll(",\n  \"journal_modes\": ");
-    try writeJournalModesJson(stdout, summary.journal_modes);
-    try stdout.writeAll(",\n");
+    try stdout.print(",\n  \"commit_protocol\": \"{s}\",\n", .{@tagName(summary.commit_protocol)});
     try stdout.print(
         \\  "files": {{
         \\    "database_bytes": {d},
-        \\    "wal_bytes": {d},
-        \\    "journal_bytes": {d}
+        \\    "wal_bytes": {d}
         \\  }},
         \\  "sqlite": {{
         \\    "page_count": {d},
@@ -153,7 +129,6 @@ pub fn writeInfoJson(stdout: *std.Io.Writer, summary: DatabaseSummary) !void {
     , .{
         summary.database_bytes,
         summary.wal_bytes,
-        summary.journal_bytes,
         summary.page_count,
         summary.page_size,
         summary.freelist_count,
@@ -181,7 +156,6 @@ pub fn writeStatsText(stdout: *std.Io.Writer, path: []const u8, limit: usize, su
         \\format_version: {s}
         \\database_bytes: {d}
         \\wal_bytes: {d}
-        \\journal_bytes: {d}
         \\page_count: {d}
         \\page_size: {d}
         \\freelist_count: {d}
@@ -215,7 +189,6 @@ pub fn writeStatsText(stdout: *std.Io.Writer, path: []const u8, limit: usize, su
         summary.database.format_version,
         summary.database.database_bytes,
         summary.database.wal_bytes,
-        summary.database.journal_bytes,
         summary.database.page_count,
         summary.database.page_size,
         summary.database.freelist_count,
@@ -301,8 +274,7 @@ pub fn writeStatsJson(stdout: *std.Io.Writer, limit: usize, summary: StatsSummar
     try stdout.print(
         \\  "files": {{
         \\    "database_bytes": {d},
-        \\    "wal_bytes": {d},
-        \\    "journal_bytes": {d}
+        \\    "wal_bytes": {d}
         \\  }},
         \\  "sqlite": {{
         \\    "page_count": {d},
@@ -342,7 +314,6 @@ pub fn writeStatsJson(stdout: *std.Io.Writer, limit: usize, summary: StatsSummar
     , .{
         summary.database.database_bytes,
         summary.database.wal_bytes,
-        summary.database.journal_bytes,
         summary.database.page_count,
         summary.database.page_size,
         summary.database.freelist_count,

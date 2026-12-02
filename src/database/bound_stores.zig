@@ -20,7 +20,7 @@ const bound_vector_store_schema_name = @import("types.zig").bound_vector_store_s
 const ensurePathExists = @import("paths.zig").ensurePathExists;
 const isValidStoreId = @import("metadata.zig").isValidStoreId;
 const isZovaPath = @import("paths.zig").isZovaPath;
-const journal = @import("journal.zig");
+const wal_mode = @import("wal.zig");
 const setAttachedMetadataValue = @import("metadata.zig").setAttachedMetadataValue;
 const sqliteI64ToU64 = @import("metadata.zig").sqliteI64ToU64;
 const tableExists = @import("metadata.zig").tableExists;
@@ -140,11 +140,11 @@ pub fn validateConfiguredBoundStore(db: *sqlite.Database, comptime kind: StoreKi
 pub fn isPlainWalSet(db: *sqlite.Database) Error!bool {
     if (db.coordinator() != null) return false;
     var bound = false;
-    var wal = try journal.read(db, "main") == .wal;
+    var wal = try wal_mode.isWal(db, "main");
     inline for (comptime std.meta.tags(StoreKind)) |kind| {
         if (sqlite.c.sqlite3_db_filename(db.handle, comptime kind.schemaName() ++ "") != null) {
             bound = true;
-            if (!wal) wal = try journal.read(db, comptime kind.schemaName() ++ "") == .wal;
+            if (!wal) wal = try wal_mode.isWal(db, comptime kind.schemaName() ++ "");
         }
     }
     return bound and wal;

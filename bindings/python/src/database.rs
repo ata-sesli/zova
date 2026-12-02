@@ -360,27 +360,6 @@ impl PyDatabase {
         Ok(members.into_iter().map(PyReclaimedMember::from).collect())
     }
 
-    /// Switch every member of this database set (the main database and each
-    /// attached bound store) to `mode` ("delete", "truncate", "persist" or
-    /// "wal") and return the modes now in effect. Either every member ends in
-    /// `mode`, or the members already switched are restored and `ZovaError`
-    /// is raised: `ZOVA_BUSY` when another handle keeps a member in WAL mode,
-    /// `ZOVA_INVALID_ARGUMENT` for "memory", "off" or an in-memory database,
-    /// `ZOVA_OBJECT_TRANSACTION_ACTIVE` inside a transaction, and
-    /// `ZOVA_READ_ONLY` on a read-only handle. Only WAL is stored in the file.
-    pub(crate) fn set_journal_mode(&mut self, mode: &str) -> PyResult<Vec<PyJournalModeMember>> {
-        let mode = parse_journal_mode(mode)?;
-        let members = self.db_mut()?.set_journal_mode(mode).map_err(zova_error)?;
-        Ok(members.into_iter().map(PyJournalModeMember::from).collect())
-    }
-
-    /// Journal mode of each member: the main database, then each attached
-    /// object, vector and graph store.
-    pub(crate) fn journal_modes(&mut self) -> PyResult<Vec<PyJournalModeMember>> {
-        let members = self.db_mut()?.journal_modes().map_err(zova_error)?;
-        Ok(members.into_iter().map(PyJournalModeMember::from).collect())
-    }
-
     /// Run a WAL checkpoint ("passive", "full", "restart" or "truncate") on
     /// every member. Members not in WAL mode report zero frames. Raises
     /// `ZovaError` with `ZOVA_OBJECT_TRANSACTION_ACTIVE` inside a transaction.
@@ -404,15 +383,23 @@ impl PyDatabase {
             .collect())
     }
 
+    /// Commit protocol of this database set: "cwal" when the set uses the
+    /// experimental cross-file commit protocol, otherwise "plain_wal".
+    #[getter]
+    pub(crate) fn commit_protocol(&mut self) -> PyResult<&'static str> {
+        Ok(self.db_mut()?.commit_protocol().map_err(zova_error)?.name())
+    }
+
     /// Experimental: switch this database set (the main database and each
-    /// attached bound store) to `protocol` ("none" or "cwal"), then open it
-    /// again through this handle. A set already in `protocol` is left as it
-    /// is.
+    /// attached bound store) to `protocol` ("cwal" or "plain_wal"), then open
+    /// it again through this handle. A set already in `protocol` is left as
+    /// it is. "cwal" first switches every member to WAL mode; "plain_wal"
+    /// leaves every member in WAL mode.
     ///
     /// Only native libraries built with `-Dexperimental-cwal` support it;
     /// others raise `ZovaError` with `ZOVA_UNSUPPORTED_ZOVA_VERSION`. It needs
-    /// a read-write handle on a file with every member in WAL mode, outside a
-    /// transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), with no other handle on
+    /// a read-write handle on a file (`ZOVA_MISUSE` for an in-memory
+    /// database), outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), with no other handle on
     /// the set (`ZOVA_BUSY`), and with no open statements, object readers or
     /// writers, subscriptions, or registered SQL functions on this handle
     /// (`ZOVA_MISUSE`): register SQL functions after switching.
@@ -424,11 +411,11 @@ impl PyDatabase {
     /// on the file.
     pub(crate) fn set_commit_protocol(&mut self, protocol: &str) -> PyResult<()> {
         let protocol = match protocol {
-            "none" => zova_rust::CommitProtocol::None,
             "cwal" => zova_rust::CommitProtocol::Cwal,
+            "plain_wal" => zova_rust::CommitProtocol::PlainWal,
             _ => {
                 return Err(PyValueError::new_err(
-                    "commit protocol must be 'none' or 'cwal'",
+                    "commit protocol must be 'cwal' or 'plain_wal'",
                 ))
             }
         };
@@ -1884,53 +1871,6 @@ fn progress_member_name(member: zova_rust::ProgressMember) -> &'static str {
     }
 }
 
-fn parse_journal_mode(mode: &str) -> PyResult<zova_rust::JournalMode> {
-    Ok(match mode {
-        "delete" => zova_rust::JournalMode::Delete,
-        "truncate" => zova_rust::JournalMode::Truncate,
-        "persist" => zova_rust::JournalMode::Persist,
-        "memory" => zova_rust::JournalMode::Memory,
-        "wal" => zova_rust::JournalMode::Wal,
-        "off" => zova_rust::JournalMode::Off,
-        _ => {
-            return Err(PyValueError::new_err(
-                "journal mode must be 'delete', 'truncate', 'persist' or 'wal'",
-            ))
-        }
-    })
-}
-
-/// Journal mode of one member of a database set.
-///
-/// `member` is "main", "object_store", "vector_store", or "graph_store";
-/// `journal_mode` is "delete", "truncate", "persist", "memory", "wal" or "off".
-#[pyclass(name = "JournalModeMember", frozen, skip_from_py_object)]
-pub(crate) struct PyJournalModeMember {
-    #[pyo3(get)]
-    member: &'static str,
-    #[pyo3(get)]
-    journal_mode: &'static str,
-}
-
-#[pymethods]
-impl PyJournalModeMember {
-    fn __repr__(&self) -> String {
-        format!(
-            "JournalModeMember(member='{}', journal_mode='{}')",
-            self.member, self.journal_mode
-        )
-    }
-}
-
-impl From<zova_rust::JournalModeMember> for PyJournalModeMember {
-    fn from(member: zova_rust::JournalModeMember) -> Self {
-        Self {
-            member: progress_member_name(member.member),
-            journal_mode: member.journal_mode.name(),
-        }
-    }
-}
-
 /// What `Database.checkpoint` did for one member file. `busy` is true when
 /// another handle kept the checkpoint from finishing; the frame counts are 0
 /// when the member is not in WAL mode.
@@ -1938,8 +1878,6 @@ impl From<zova_rust::JournalModeMember> for PyJournalModeMember {
 pub(crate) struct PyCheckpointedMember {
     #[pyo3(get)]
     member: &'static str,
-    #[pyo3(get)]
-    journal_mode: &'static str,
     #[pyo3(get)]
     busy: bool,
     #[pyo3(get)]
@@ -1952,10 +1890,8 @@ pub(crate) struct PyCheckpointedMember {
 impl PyCheckpointedMember {
     fn __repr__(&self) -> String {
         format!(
-            "CheckpointedMember(member='{}', journal_mode='{}', busy={}, \
-             wal_frames={}, checkpointed_frames={})",
+            "CheckpointedMember(member='{}', busy={}, wal_frames={}, checkpointed_frames={})",
             self.member,
-            self.journal_mode,
             if self.busy { "True" } else { "False" },
             self.wal_frames,
             self.checkpointed_frames
@@ -1967,7 +1903,6 @@ impl From<zova_rust::CheckpointedMember> for PyCheckpointedMember {
     fn from(member: zova_rust::CheckpointedMember) -> Self {
         Self {
             member: progress_member_name(member.member),
-            journal_mode: member.journal_mode.name(),
             busy: member.busy,
             wal_frames: member.wal_frames,
             checkpointed_frames: member.checkpointed_frames,

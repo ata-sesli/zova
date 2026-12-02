@@ -42,7 +42,7 @@ pub fn runDiagnostics(allocator: std.mem.Allocator, db: *zova.Database, issue_li
 pub const wal_epoch_mismatch_detail = "this store's epoch differs from main's binding record; in a WAL bound set without the cross-file commit protocol a crash can leave a store at a different commit from main, and the set still opens; the next write to the store sets its epoch from main's again";
 
 /// Detail of the `wal_bound_set` warning.
-pub const wal_bound_set_detail = "a member of this bound set uses WAL without the cross-file commit protocol: a crash during a commit that writes several files can leave them at different commits, and the set still opens that way; open does not detect a stale copy of a store; a read transaction can see each file at a different commit; use rollback-journal mode when transactions must stay consistent across files";
+pub const wal_bound_set_detail = "a member of this bound set uses WAL without the cross-file commit protocol: a crash during a commit that writes several files can leave them at different commits, and the set still opens that way; open does not detect a stale copy of a store; a read transaction can see each file at a different commit; switch the set to the cross-file commit protocol when transactions must stay consistent across files";
 
 /// Flag a set with a bound store and a member in WAL mode that is not in
 /// CWAL mode. Advisory only: the set is valid, and WAL may be the caller's
@@ -57,12 +57,22 @@ fn checkWalBoundSet(db: *zova.Database, report: *DiagnosticReport) !void {
 /// mode. Open does not compare a store's epoch with main's on such a set.
 fn isPlainWalSet(db: *zova.Database) !bool {
     if (try db.cwalState() != null) return false;
-    const modes = try db.journalModes();
-    if (modes.members().len < 2) return false;
-    for (modes.members()) |entry| {
-        if (entry.journal_mode == .wal) return true;
+    var members: usize = 0;
+    var wal = false;
+    var list = try db.prepare("pragma database_list");
+    defer list.deinit();
+    while (try list.step() == .row) {
+        const schema = list.columnText(1);
+        if (std.mem.eql(u8, schema, "temp")) continue;
+        members += 1;
+        if (wal) continue;
+        var sql_buffer: [96]u8 = undefined;
+        const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma \"{s}\".journal_mode", .{schema}, 0) catch return error.InvalidArgument;
+        var mode = try db.prepare(sql);
+        defer mode.deinit();
+        wal = try mode.step() == .row and std.ascii.eqlIgnoreCase(mode.columnText(0), "wal");
     }
-    return false;
+    return members >= 2 and wal;
 }
 
 /// Report a CWAL set's state, and a torn or broken set as an issue. Nothing

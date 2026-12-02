@@ -43,19 +43,15 @@ fn extension_upgrade_entrypoints_reject_null_requests() {
             zova_sys::ZOVA_INVALID_ARGUMENT
         );
         assert_eq!(
-            zova_sys::zova_database_set_journal_mode(ptr::null()),
-            zova_sys::ZOVA_INVALID_ARGUMENT
-        );
-        assert_eq!(
-            zova_sys::zova_database_journal_modes(ptr::null()),
-            zova_sys::ZOVA_INVALID_ARGUMENT
-        );
-        assert_eq!(
             zova_sys::zova_database_checkpoint(ptr::null()),
             zova_sys::ZOVA_INVALID_ARGUMENT
         );
         assert_eq!(
             zova_sys::zova_database_set_commit_protocol(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            zova_sys::zova_database_commit_protocol(ptr::null_mut(), ptr::null_mut()),
             zova_sys::ZOVA_INVALID_ARGUMENT
         );
         assert_eq!(
@@ -175,35 +171,22 @@ fn abi_version_and_status_names_are_available() {
             std::mem::size_of::<zova_sys::zova_database_reclaim_request>(),
             32
         );
-        assert_eq!(zova_sys::ZOVA_JOURNAL_MODE_WAL, 5);
         assert_eq!(zova_sys::ZOVA_CHECKPOINT_TRUNCATE, 3);
-        assert_eq!(std::mem::size_of::<zova_sys::zova_journal_mode_member>(), 8);
-        assert_eq!(
-            std::mem::size_of::<zova_sys::zova_journal_mode_report>(),
-            std::mem::size_of::<usize>() + 4 * 8
-        );
+        assert_eq!(zova_sys::ZOVA_CHECKPOINT_MAX_MEMBERS, 4);
         assert_eq!(
             std::mem::size_of::<zova_sys::zova_checkpointed_member>(),
-            32
-        );
-        assert_eq!(
-            std::mem::size_of::<zova_sys::zova_checkpoint_result>(),
-            std::mem::size_of::<usize>() + 4 * 32
-        );
-        assert_eq!(
-            std::mem::size_of::<zova_sys::zova_database_set_journal_mode_request>(),
             24
         );
         assert_eq!(
-            std::mem::size_of::<zova_sys::zova_database_journal_modes_request>(),
-            16
+            std::mem::size_of::<zova_sys::zova_checkpoint_result>(),
+            std::mem::size_of::<usize>() + 4 * 24
         );
         assert_eq!(
             std::mem::size_of::<zova_sys::zova_database_checkpoint_request>(),
             24
         );
-        assert_eq!(zova_sys::ZOVA_COMMIT_PROTOCOL_NONE, 0);
         assert_eq!(zova_sys::ZOVA_COMMIT_PROTOCOL_CWAL, 1);
+        assert_eq!(zova_sys::ZOVA_COMMIT_PROTOCOL_PLAIN_WAL, 2);
         assert_eq!(
             std::mem::size_of::<zova_sys::zova_database_set_commit_protocol_request>(),
             16

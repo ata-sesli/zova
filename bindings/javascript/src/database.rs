@@ -201,27 +201,10 @@ impl From<zova::ReclaimedMember> for NativeReclaimedMember {
     }
 }
 
-/// Journal mode of one member of a database set.
-#[napi(object)]
-pub struct NativeJournalModeMember {
-    pub member: String,
-    pub journal_mode: String,
-}
-
-impl From<zova::JournalModeMember> for NativeJournalModeMember {
-    fn from(member: zova::JournalModeMember) -> Self {
-        Self {
-            member: progress_member_name(member.member).to_owned(),
-            journal_mode: member.journal_mode.name().to_owned(),
-        }
-    }
-}
-
 /// What `checkpoint` did for one member file.
 #[napi(object)]
 pub struct NativeCheckpointedMember {
     pub member: String,
-    pub journal_mode: String,
     pub busy: bool,
     pub wal_frames: f64,
     pub checkpointed_frames: f64,
@@ -231,7 +214,6 @@ impl From<zova::CheckpointedMember> for NativeCheckpointedMember {
     fn from(member: zova::CheckpointedMember) -> Self {
         Self {
             member: progress_member_name(member.member).to_owned(),
-            journal_mode: member.journal_mode.name().to_owned(),
             busy: member.busy,
             wal_frames: member.wal_frames as f64,
             checkpointed_frames: member.checkpointed_frames as f64,
@@ -299,29 +281,13 @@ fn progress_member_name(member: zova::ProgressMember) -> &'static str {
     }
 }
 
-pub(crate) fn parse_journal_mode(mode: &str) -> Result<zova::JournalMode> {
-    Ok(match mode {
-        "delete" => zova::JournalMode::Delete,
-        "truncate" => zova::JournalMode::Truncate,
-        "persist" => zova::JournalMode::Persist,
-        "memory" => zova::JournalMode::Memory,
-        "wal" => zova::JournalMode::Wal,
-        "off" => zova::JournalMode::Off,
-        _ => {
-            return Err(invalid_argument_error(
-                "journal mode must be \"delete\", \"truncate\", \"persist\" or \"wal\"",
-            ))
-        }
-    })
-}
-
 pub(crate) fn parse_commit_protocol(protocol: &str) -> Result<zova::CommitProtocol> {
     Ok(match protocol {
-        "none" => zova::CommitProtocol::None,
         "cwal" => zova::CommitProtocol::Cwal,
+        "plain_wal" => zova::CommitProtocol::PlainWal,
         _ => {
             return Err(invalid_argument_error(
-                "commit protocol must be \"none\" or \"cwal\"",
+                "commit protocol must be \"cwal\" or \"plain_wal\"",
             ))
         }
     })
@@ -764,29 +730,6 @@ impl NativeDatabase {
     }
 
     #[napi]
-    pub fn set_journal_mode(&self, mode: String) -> Result<Vec<NativeJournalModeMember>> {
-        let mode = parse_journal_mode(&mode)?;
-        let members = self
-            .state
-            .database()?
-            .set_journal_mode(mode)
-            .map_err(zova_error)?;
-        Ok(members
-            .into_iter()
-            .map(NativeJournalModeMember::from)
-            .collect())
-    }
-
-    #[napi]
-    pub fn journal_modes(&self) -> Result<Vec<NativeJournalModeMember>> {
-        let members = self.state.database()?.journal_modes().map_err(zova_error)?;
-        Ok(members
-            .into_iter()
-            .map(NativeJournalModeMember::from)
-            .collect())
-    }
-
-    #[napi]
     pub fn checkpoint(&self, mode: Option<String>) -> Result<Vec<NativeCheckpointedMember>> {
         let mode = parse_checkpoint_mode(mode.as_deref())?;
         let members = self
@@ -798,6 +741,17 @@ impl NativeDatabase {
             .into_iter()
             .map(NativeCheckpointedMember::from)
             .collect())
+    }
+
+    #[napi(ts_return_type = "\"cwal\" | \"plain_wal\"")]
+    pub fn commit_protocol(&self) -> Result<String> {
+        Ok(self
+            .state
+            .database()?
+            .commit_protocol()
+            .map_err(zova_error)?
+            .name()
+            .to_owned())
     }
 
     #[napi]

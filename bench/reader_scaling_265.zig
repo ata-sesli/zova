@@ -158,13 +158,13 @@ pub fn main(init: std.process.Init) !u8 {
     if (seconds == 0 or trials == 0 or trials > 16 or commits_per_s == 0) return error.InvalidArgument;
     std.debug.print("seconds_per_point={d} trials={d} writer_commits_per_s={d} objects={d} keys={d}\n", .{ seconds, trials, commits_per_s, object_count, key_count });
 
-    for ([_]zova.JournalMode{ .delete, .wal }) |mode| {
+    for ([_]enum { delete, wal }{ .delete, .wal }) |mode| {
         const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}.zova", .{ args[1], @tagName(mode) }, 0);
         var ids: [object_count]zova.ObjectId = undefined;
         {
             var db = try zova.Database.create(path);
             defer db.deinit();
-            _ = try db.setJournalMode(mode);
+            try db.exec(if (mode == .wal) "pragma journal_mode=wal" else "pragma journal_mode=delete");
             try db.begin();
             var bytes: [object_size]u8 = undefined;
             for (&ids, 0..) |*id, i| {
