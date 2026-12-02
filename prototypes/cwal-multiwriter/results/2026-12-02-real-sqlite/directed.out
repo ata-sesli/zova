@@ -1,0 +1,89 @@
+PASS C1 write skew                declared   -                        want=clean  got=clean  (0.0s)
+PASS C1 write skew                occ        -                        want=clean  got=clean  (0.0s)
+PASS C1 write skew                si         -                        want=caught got=caught (0.0s)
+      SER cycle t2 -> t1 -> t2
+PASS C2 read-only anomaly         declared   -                        want=clean  got=clean  (3.0s)
+PASS C2 read-only anomaly         occ        -                        want=clean  got=clean  (0.0s)
+PASS C2 read-only anomaly         occ_nolock -                        want=caught got=caught (0.0s)
+      SER cycle r-view#0 -> t1 -> t2 -> r-view#0
+PASS C3 failed sync               declared   -                        want=clean  got=clean  (0.0s)
+PASS C3 failed sync               occ        -                        want=clean  got=clean  (0.0s)
+PASS C3 failed sync               occ        no-truncate-on-failure   want=caught got=caught (0.0s)
+      SER cycle t1 -> t2 -> t1
+PASS C3 failed sync               declared   no-truncate-on-failure   want=caught got=caught (0.0s)
+      SER cycle t1 -> t2 -> t1
+PASS C3 read set not fenced       declared   -                        want=clean  got=clean  (0.0s)
+PASS C3 read set not fenced       occ        -                        want=clean  got=clean  (0.0s)
+PASS C3 read set not fenced       occ        fence-wset-only          want=caught got=caught (0.0s)
+      SER cycle r-view#0 -> t1 -> t2 -> r-view#0
+PASS C3 read set not fenced       declared   fence-wset-only          want=caught got=caught (0.0s)
+      SER cycle r-view#0 -> t1 -> t2 -> r-view#0
+PASS C3 dead writer read set      declared   -                        want=clean  got=clean  (0.0s)
+PASS C3 dead writer read set      occ        -                        want=clean  got=clean  (0.0s)
+PASS C3 dead writer read set      occ        no-read-intent           want=caught got=caught (0.0s)
+      SER cycle r-view#0 -> t1 -> t2 -> r-view#0
+PASS C3 dead writer read set      declared   no-read-intent           want=caught got=caught (0.0s)
+      SER cycle r-view#0 -> t1 -> t2 -> r-view#0
+PASS C3 dead solo commit          declared   -                        want=clean  got=clean  (0.0s)
+PASS C3 dead solo commit          occ        -                        want=clean  got=clean  (0.0s)
+PASS C3 dead solo commit          occ        no-solo-discard          want=caught got=caught (0.0s)
+      SER cycle r-view#0 -> t1 -> t3 -> r-view#0
+PASS C3 dead solo commit          declared   no-solo-discard          want=caught got=caught (0.0s)
+      SER cycle r-view#0 -> t1 -> t3 -> r-view#0
+PASS C4 two torn commits          declared   -                        want=clean  got=clean  (0.0s)
+PASS C4 two torn commits          occ        -                        want=clean  got=clean  (0.0s)
+PASS C4 two torn commits          occ        single-newest-recovery   want=caught got=caught (0.0s)
+      ATOM t1 on [0] but wrote [0, 1]
+PASS C4 two torn commits          declared   single-newest-recovery   want=caught got=caught (0.0s)
+      ATOM t1 on [0] but wrote [0, 1]
+PASS C5 != recovery rule          declared   -                        want=clean  got=clean  (0.0s)
+PASS C5 != recovery rule          occ        -                        want=clean  got=clean  (0.0s)
+PASS C5 != recovery rule          occ        ne-rule                  want=caught got=caught (0.0s)
+      ATOM t1 on [0] but wrote [0, 1]
+PASS C5 != recovery rule          declared   ne-rule                  want=caught got=caught (0.0s)
+      ATOM t1 on [0] but wrote [0, 1]
+PASS C6 death without fence       declared   -                        want=clean  got=clean  (0.0s)
+PASS C6 death without fence       occ        -                        want=clean  got=clean  (0.0s)
+PASS C6 death without fence       occ        no-death-fence           want=caught got=caught (0.0s)
+      REC open-err Protocol refused n=2: torn commit already checkpointed
+      DUR t1000 acknowledged but lost
+PASS C6 death without fence       occ        no-death-check           want=caught got=caught (0.0s)
+      REC open-err Protocol refused n=2: torn commit already checkpointed
+      DUR t1000 acknowledged but lost
+PASS C6 death without fence       declared   no-death-fence           want=caught got=caught (0.0s)
+      REC open-err Protocol refused n=2: torn commit already checkpointed
+      DUR t1000 acknowledged but lost
+PASS C6 failure without fence     declared   -                        want=clean  got=clean  (0.0s)
+PASS C6 failure without fence     occ        -                        want=clean  got=clean  (0.0s)
+PASS C6 failure without fence     occ        no-fence-on-rollback     want=caught got=caught (0.0s)
+      REC open-err Protocol refused n=2: torn commit already checkpointed
+      DUR t1000 acknowledged but lost
+PASS C6 failure without fence     occ        ckpt-ignores-fence       want=caught got=caught (0.0s)
+      REC open-err Protocol refused n=2: torn commit already checkpointed
+      DUR t1000 acknowledged but lost
+PASS C6 failure without fence     declared   no-fence-on-rollback     want=caught got=caught (0.0s)
+      REC open-err Protocol refused n=2: torn commit already checkpointed
+      DUR t1000 acknowledged but lost
+PASS C7 early release             declared   -                        want=clean  got=clean  (0.5s)
+PASS C7 early release             occ        -                        want=clean  got=clean  (0.1s)
+PASS C7 early release             occ        early-release            want=caught got=caught (0.1s)
+      LIVE: t1 (slot 0) is alive but R[m0] was free
+PASS C7 early release             declared   early-release            want=caught got=caught (0.0s)
+      LIVE: t1 (slot 0) is alive but R[m0] was free
+PASS C8 no solo window            declared   -                        want=clean  got=clean  (0.0s)
+PASS C8 no solo window            occ        -                        want=clean  got=clean  (0.0s)
+PASS C8 no solo window            occ        no-solo-window           want=caught got=caught (0.0s)
+      SER cycle t2 -> r-view#0 -> t1 -> t2
+PASS C8 no solo window            declared   no-solo-window           want=caught got=caught (0.0s)
+      SER cycle t2 -> r-view#0 -> t1 -> t2
+PASS markers                      declared   -                        want=clean  got=clean  (0.0s)
+PASS markers                      occ        -                        want=clean  got=clean  (0.0s)
+PASS markers                      occ        no-markers               want=caught got=caught (0.0s)
+      ATOM t1 on [0] but wrote [0, 1]
+PASS C10 fenced wal-index rebuild declared   -                        want=clean  got=clean  (0.0s)
+PASS C10 fenced wal-index rebuild occ        -                        want=clean  got=clean  (0.0s)
+PASS C10 fenced wal-index rebuild occ        no-fenced-rebuild        want=caught got=caught (10.0s)
+      REC b could not open: open-err Sqlite statement: locking protocol (15) in "attach 'file:$WORK/c10-occ-no-fenced-rebuild/m1.db?cwal=1&cwm=1' as m1"
+PASS C10 fenced wal-index rebuild declared   no-fenced-rebuild        want=caught got=caught (10.0s)
+      REC b could not open: open-err Sqlite statement: locking protocol (15) in "attach 'file:$WORK/c10-declared-no-fenced-rebuild/m1.db?cwal=1&cwm=1' as m1"
+directed: all expected

@@ -1,0 +1,9 @@
+independent=1 rep=1 commits/s=193 stats label=plain ok=300 elapsed_ns=1537163336 syncs=301
+independent=1 rep=2 commits/s=173 stats label=plain ok=300 elapsed_ns=1713086256 syncs=301
+independent=1 rep=3 commits/s=200 stats label=plain ok=300 elapsed_ns=1481686889 syncs=301
+independent=2 rep=1 commits/s=221 stats label=plain ok=300 elapsed_ns=2699906883 syncs=301
+independent=2 rep=2 commits/s=211 stats label=plain ok=300 elapsed_ns=2820127213 syncs=301
+independent=2 rep=3 commits/s=221 stats label=plain ok=300 elapsed_ns=2700828752 syncs=301
+independent=4 rep=1 commits/s=259 stats label=plain ok=300 elapsed_ns=4613139565 syncs=301
+independent=4 rep=2 commits/s=300 stats label=plain ok=300 elapsed_ns=3953832401 syncs=301
+independent=4 rep=3 commits/s=346 stats label=plain ok=300 elapsed_ns=3446514736 syncs=301

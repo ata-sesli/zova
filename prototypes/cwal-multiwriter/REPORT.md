@@ -5,7 +5,9 @@ multi-writer CWAL. This file (`prototypes/cwal-multiwriter/REPORT.md`) is the
 retained copy; `README.md` beside it lists the artifacts, versions and
 commands. Section 8 records two findings outside the research question: P1
 (a shipped CWAL defect, since reproduced and fixed) and P2 (wrong schema
-names in published 2.0 issues, corrected).
+names in published 2.0 issues, corrected). Section 9 runs the same protocol
+on real SQLite: separate processes, real files, kills, I/O failures and
+simulated power loss.
 
 ## Question
 
@@ -41,6 +43,16 @@ Yes, as a protocol, but not for today's Zova writes.
   transaction SQLite still syncs its members one after another, as today. The
   success path adds no fsync. Only failure paths (a failed commit, a dead
   writer's unpublished solo commit) add one, to truncate the WAL durably.
+- **It also holds on real SQLite.** A prototype runs the protocol on
+  unmodified SQLite 3.53.4, with separate processes on real files (section
+  9).
+  - Clean in both correct modes under kills, I/O failures and simulated
+    power loss. Every defect the model found is caught on real files too.
+  - fsyncs per commit equal plain SQLite.
+  - Four disjoint writers commit about 1.85x to 2.1x as fast as one writer
+    at a time. That is what unrelated databases reach on the same disk.
+  - It found two problems the model could not see. Both are fixed in the
+    prototype (N1, N2). One limitation remains (N3).
 
 ## 1. Established facts
 
@@ -284,7 +296,8 @@ Plus the `solo-discard.trace` replay in `solo3`: no violation for `occ`.
 Limits of this evidence:
 - Small bounds: two writers, at most 3 transactions, one kill, one crash,
   three or four members. The writer protocol has no two-writer assumption,
-  but more writers were not checked.
+  but more writers were not checked by the model (the real-SQLite prototype
+  runs three writers and a reader: section 9).
 - `no-solo-discard` is shown by one directed trace, not an exhaustive search.
 - The page lock is modeled as atomic. A writer dying while it holds the page
   lock is not modeled (see section 6).
@@ -431,7 +444,9 @@ does (`startPublication`, `src/cwal/cwal.zig:2672`).
 - **The page lock.** The model treats each page update as atomic. A writer
   dying while it holds the page lock could leave the page half updated
   (`seq` odd). The real design needs a crash-safe page update, for example a
-  version flip, or a rule for the next lock holder. Not modeled.
+  version flip, or a rule for the next lock holder. Not modeled. The
+  real-SQLite prototype double-buffers the page and repairs an odd `seq`
+  (section 9.4).
 - **Writer death detection.** The model uses "I acquired `R[m]` and the page
   still has entries" as the proof of death. That needs `R[m]` held for the
   commit's whole life (C7). It also needs page entries to be cleared before
@@ -439,7 +454,9 @@ does (`startPublication`, `src/cwal/cwal.zig:2672`).
 - **Deadlock.** `declared` takes reservations in slot order. `occ` only tries
   reservations and aborts on conflict. A blocking `occ` would need a
   deadlock rule. Abort-and-retry can starve a writer under contention.
-- **Scale.** Two writers and four members at most, as said in section 4.
+- **Scale.** Two writers and four members at most in the model, as said in
+  section 4. The real-SQLite prototype runs three writers and a reader on
+  four members (section 9).
 
 ## 7. Prerequisites in Zova
 
@@ -544,3 +561,312 @@ Status: **corrected** in #291, #295, #306 and #309 (2026-12-02).
   (workload scenario names) use `objects`/`vectors` as names of other things
   and are correct.
 - Evidence: code reading; issue bodies re-read after the edit.
+
+## 9. Real-SQLite prototype
+
+Sections 2 to 6 check the protocol as a model. This section implements the
+same protocol over real SQLite and real files. It runs it in separate
+processes and checks what they observe under kills, I/O failures and
+simulated power loss.
+
+### 9.1 What was built
+
+All of it is in this directory. None of it is Zova code.
+
+- `src/mw.zig`, the engine. It runs inside each process:
+  - a SQLite VFS shim named `mw`, layered over the default unix VFS;
+  - the reservations, shared page, death check, fences and recovery of
+    section 2;
+  - fault injection, protocol pause and kill points, and the model's
+    mutations.
+- `src/main.zig`, the `mw` driver. It opens a set of members and runs
+  transactions. Scripted mode (`exec`) is used by the directed scenarios and
+  randomized mode (`work`) by stress. Each process logs every transaction's
+  reads, writes and outcome, and every reader view.
+- `mwtest.py`, the harness. It starts the processes, injects faults, and
+  checks the logs and the recovered files. It uses the model's checks: ATOM,
+  DUR, SER (no cycle in the serialization graph with real-time order), REC
+  and LIVE.
+
+SQLite is the bundled 3.53.4 amalgamation, unmodified. It is built with
+`SQLITE_ENABLE_SNAPSHOT` (Zova builds with it too) and
+`SQLITE_MAX_ATTACHED=31` (Zova uses 30).
+
+A member is a plain SQLite file in WAL mode with `synchronous=FULL`. It has
+a `kv` table, a `log` table and a one-row `cwal_marker` table. Every process
+attaches every member to one connection.
+
+**How the protocol maps onto SQLite.** Everything goes through public SQLite
+interfaces:
+
+| Protocol step | Real mechanism |
+|---|---|
+| Lock only the write set (prerequisite 2) | `BEGIN` (deferred). SQLite asks for a member's WAL write lock only when the transaction first writes that member. The VFS intercepts that `xShmLock` call and grants it only under `R[m]` exclusive (`gateWrite`). |
+| `R[m]`, page lock, writer slots | OFD byte locks on `<m0>-mw-lock`. They are released by the kernel when a process dies, which the death check relies on (`F_OFD_GETLK`). |
+| Shared page | `<m0>-mw-page`, `mmap`ed. Updates use a seqlock and a double buffer (see 9.4). |
+| Snapshot at the cut | The reader copies the headers (from `hdr[m]` if the window is open), then `sqlite3_snapshot_open` on each member before its first read. It retries if a checkpoint passed the cut. |
+| Commit hook | `sqlite3_commit_hook`: validate, open windows, record read intent. |
+| Window close after the last member publishes | The first `SQLITE_FCNTL_COMMIT_PHASETWO` on a member's database file. SQLite sends it only after every member's WAL commit has been written and synced. |
+| Failed commit | `sqlite3_rollback_hook` after the hook ran: fence if some member already published, otherwise durably truncate the unpublished frames. |
+| Markers | For two or more written members, the driver takes `n` from the page counter after the transaction's writes, and then sets `cwal_marker` to `(n, write mask)` in each written member before `COMMIT`. |
+| Checkpoint | `PRAGMA <m>.wal_checkpoint(PASSIVE)` by an idle writer under `R[m]` exclusive. The VFS refuses SQLite's checkpoint lock everywhere else, so SQLite's automatic checkpoint never runs. |
+| Recovery | Run under exclusive `-mw-alive` and the gate by the first handle alone. It reads each member's last marker, applies the `<` rule, and durably truncates each torn member's WAL at the start of its last commit. It refuses if those frames were already checkpointed. Then it deletes the `-shm` files. |
+| Single-process exclusivity | The VFS refuses an `EXCLUSIVE` lock on a member's database file. |
+
+**Prerequisites, applied locally.** Section 7 lists four prerequisites. The
+prototype applies them as follows:
+
+1. No per-write epoch on main. Members are independent files, and main
+   (member 0) is written only by transactions that include it.
+2. Only the write set is locked, as in the table above.
+3. The read and write sets come from the caller (`declared`) or from what
+   the transaction touched (`occ`).
+4. Per-member reservations replace the single writer lock, and recovery uses
+   the all-markers rule.
+
+### 9.2 How it is tested
+
+- **Directed scenarios** (`mwtest.py directed`). Each counterexample of
+  section 5 is replayed with real processes. Pause points (`MW_PAUSE`) and
+  kill points (`MW_KILL`) fix the interleaving, and `CWAL_FAIL_*` fails the
+  chosen sync or truncation. Each scenario runs in both correct modes, which
+  must pass, and with its mutation, which must be caught. Two scenarios are
+  new: `markers` (a cross commit torn by a kill needs markers) and C10
+  (below).
+- **Randomized stress** (`stress`, `matrix`). Each round runs 3 writers and
+  1 reader for 200 random transactions on 4 members. Transactions read and
+  write random members, and idle writers checkpoint. Each round has one fault:
+  - none;
+  - kill one process at a random time;
+  - kill all processes;
+  - power loss;
+  - power loss at a protocol point;
+  - a failed sync;
+  - a failed sync and a failed truncation;
+  - a kill at a protocol point.
+
+  The next round reopens the same files, so it starts with recovery.
+- **Power loss** is simulated, not real. Every database and WAL write goes to
+  the file at once. Its pre-image goes first to a per-file undo journal
+  (`<file>-mw-undo`), which every process shares under `flock`. A successful
+  fsync of the file by any process empties that file's journal. After every
+  process of the round has died, `mw plapply` replays each journal in
+  reverse. Each unsynced write is kept, lost, torn to a prefix, or lost
+  sector by sector (512 bytes). An unsynced truncation is undone with
+  probability one half. File creation and deletion count as durable.
+- **fsyncs** (`fsyncs`). Counts real fsyncs per commit for 1, 2 and 3
+  written members, against plain SQLite in the same VFS with the same rows.
+- **Throughput** (`throughput`). Measures disjoint writers on a real disk.
+
+### 9.3 Results
+
+All runs below use the final source. The correctness runs use tmpfs; the
+throughput run uses btrfs on a SATA SSD. Raw output, commands and
+environment: `results/2026-12-02-real-sqlite/`.
+
+**Directed: every scenario passes in both correct modes, and every mutation
+is caught.**
+
+| Scenario | Defect run | How it was caught |
+|---|---|---|
+| C1 write skew | `si` | SER cycle t2 → t1 → t2 |
+| C2 read-only anomaly | `occ_nolock` | SER cycle through the reader's view |
+| C3 failed sync | `no-truncate-on-failure` | SER cycle (the failed commit came back) |
+| C3 read set not fenced | `fence-wset-only` | SER cycle through the reader's view |
+| C3 dead writer's read set | `no-read-intent` | SER cycle through the reader's view |
+| C3 dead solo commit | `no-solo-discard` | SER cycle through the reader's view |
+| C4 two torn commits | `single-newest-recovery` | ATOM: t1 on m0 only |
+| C5 `!=` recovery rule | `ne-rule` | ATOM: t1 on m0 only |
+| C6 death without fence | `no-death-fence`, `no-death-check` | REC: torn commit already checkpointed; DUR |
+| C6 failure without fence | `no-fence-on-rollback`, `ckpt-ignores-fence` | REC: torn commit already checkpointed; DUR |
+| C7 early release | `early-release` | LIVE: a live commit's `R[m]` was free |
+| C8 no solo window | `no-solo-window` | SER cycle through the reader's view |
+| `markers` | `no-markers` | ATOM: t1 on m0 only |
+| C10 fenced wal-index rebuild | `no-fenced-rebuild` | REC: the new process cannot open (`SQLITE_PROTOCOL`) |
+
+55 runs: each scenario clean in `declared` and `occ`, and each defect caught
+in both modes where it applies (`si`, `occ_nolock` and `no-death-check` are
+single runs; `markers` runs its mutation in `occ`). About 25 seconds, 20 of
+them in the two C10 mutation runs, which wait for SQLite to give up.
+
+**Randomized stress:** `matrix --seeds 10 --rounds 12 --txns 200`. Each seed
+has 12 rounds, each with a random fault.
+
+| Mode | Seeds with a violation | Expected | Time |
+|---|---|---|---|
+| `declared` | 0 of 10 | clean | 227 s |
+| `occ` | 0 of 10 | clean | 219 s |
+| `si` | 10 of 10 | caught | 235 s |
+| `occ_nolock` | 7 of 10 | caught | 228 s |
+
+An earlier 6-seed matrix, run before the N2 fix (9.4), failed seed 3 in
+both `declared` and `occ`: a process could not open the set. That was its
+only correct-mode failure.
+
+**Power loss:** `stress --faults powerloss,powerloss-at-point --seeds 8
+--rounds 6 --txns 200`, for each run below. Every round ends in a power cut. 28 of the 48 cuts per configuration come
+at a protocol point (in the hook, between members' syncs, at phase two,
+inside the page lock, and so on), and the rest at a random time.
+
+| Run | Seeds with a violation | Commits in the final state (cross-member) | Unsynced writes lost or torn | Torn commits dropped by recovery |
+|---|---|---|---|---|
+| `declared` | 0 of 8 | 12,700 (3,564) | 49 | 2 |
+| `occ` | 0 of 8 | 14,302 (2,926) | 20 | 2 |
+| `occ`, `no-markers` | 2 of 8 (ATOM) | | | |
+| `occ`, `ne-rule` | 8 of 8 (REC, DUR) | | | |
+
+Few writes are lost, because with `synchronous=FULL` every commit syncs
+its WAL before it returns. Only the in-flight commit and checkpoint writes
+are exposed. Random power loss did not catch `single-newest-recovery` or
+`no-solo-discard`; their directed scenarios (C4, C3) do.
+
+**fsyncs per commit**, from 50 commits each:
+
+| Members written | Plain SQLite | `declared` | `occ` |
+|---|---|---|---|
+| 1 | 1.00 | 1.00 | 1.00 |
+| 2 | 2.00 | 2.00 | 2.00 |
+| 3 | 3.00 | 3.00 | 3.00 |
+
+Plain SQLite is the same driver with no protocol (`mw plain`): one
+connection through the same VFS, `synchronous=FULL`, and the same rows,
+marker rows included. The protocol's reservations, page and hooks add no
+fsync. Members still sync one after another within one commit (F3).
+
+**Throughput.** Each writer commits only to its own member: one row per
+transaction, so every commit waits for one WAL fsync. `global` is the same
+workload with every writer reserving every member, so the whole set has one
+writer at a time.
+
+Each writer runs 300 commits. The table shows the median of 3 runs, in
+total commits per second (the 3 runs in brackets). Every run had 1.00 fsync
+per commit and no busy retries.
+
+| Writers | `global` (one writer at a time) | `declared` | `occ` | Independent databases |
+|---|---|---|---|---|
+| 1 | 195 [192, 195, 199] | 201 [195, 201, 205] | 181 [174, 181, 202] | 193 [173, 193, 200] |
+| 2 | 195 [189, 195, 206] | 230 [230, 230, 251] | 226 [220, 226, 228] | 221 [211, 221, 221] |
+| 4 | 203 [202, 203, 207] | 370 [326, 370, 398] | 377 [357, 377, 393] | 300 [259, 300, 346] |
+
+- `global` stays at one writer's rate, as a set-wide writer lock would.
+- Disjoint writers scale with the number of writers: 1.85x at 4 writers in
+  `declared`, 2.1x in `occ`.
+- "Independent databases" is the ceiling of this disk without the
+  protocol. Each process runs `mw plain --members 1 --txns 300` on its own
+  unrelated one-file database, seeded with `mw seed`;
+  `bench-independent.sh` starts them together, as `throughput` does. MW's disjoint writers match or
+  exceed it, so the protocol does not serialize their fsyncs. The limit is the device and the file system.
+- Variance is high on this SATA SSD, so these runs show the scaling shape,
+  not exact rates. A faster device (NVMe), or a file system that handles
+  parallel fsyncs better, was not tested.
+- Wall time includes process start and open. The working directory was
+  `notes/mw-bench-tmp`, deleted afterwards.
+
+### 9.4 Findings from the prototype
+
+#### N1. The single-writer power-loss model is unsound with several processes
+
+Status: **test model replaced**. It is not a protocol defect.
+
+- Component: CWAL fault injection (`src/cwal/cwal.zig`, copied into the
+  prototype first).
+- Bug: under that power-loss model, correct runs reported lost acknowledged
+  commits, torn cross commits and SQLite integrity errors.
+- Cause: the model keeps each process's unsynced writes in that process's
+  memory and drops them at the crash. That works for one process, not for
+  several:
+  - One process's checkpoint can copy frames another process wrote into the
+    database file.
+  - A checkpoint syncs the database file only when it copies every frame.
+    In `walCheckpoint` (`sqlite3.c:69846`), the database truncate and sync
+    run only when `mxSafeFrame` reaches `mxFrame`. A partial checkpoint
+    writes database pages and advances `nBackfill` with no database sync.
+  - The checkpoint's unsynced database writes then live in the
+    checkpointing process's private overlay, and other processes cannot
+    see them. Dropping that overlay at the crash produces states that real
+    power loss cannot.
+- Impact: test evidence only; no SQLite or protocol behavior changes. Not
+  checked: whether shipped CWAL's own fault tests can run into this. That
+  needs a checkpoint in one process of frames another process wrote, under
+  that power-loss model.
+- Fix: the shared undo journal of 9.2. Writes reach the file, so every
+  process sees them; only unsynced pre-images are kept for the power cut.
+- Evidence: the stress failures went away with the journal. Correct modes
+  are clean (9.3), and `no-markers` and `ne-rule` are still caught under
+  power loss.
+
+#### N2. A fenced member whose `-shm` is gone cannot be opened
+
+Status: **fixed in the prototype**. Directed scenario C10.
+
+- Component: prototype protocol (the section 2 rule "fences last until
+  recovery").
+- Bug: a process that opened while a dead commit's members were fenced got
+  `SQLITE_PROTOCOL` after about 10 seconds, and could not open the set.
+- Cause: when no process has a member's `-shm` open, SQLite rebuilds the
+  wal-index on first access, and the rebuild takes the WAL write lock. The
+  VFS granted that lock only under `R[m]` exclusive, and `R[m]` refuses a
+  fenced member. SQLite retried until it gave up.
+- Impact: the protocol's own fence blocked the recovery it waits for. Every
+  other process had exited, so the new process was the one that should
+  recover.
+- Fix: outside a transaction, take `R[m]` exclusive for the rebuild even
+  when `m` is fenced. The rebuild only reads the WAL and writes `-shm`. The
+  fence still keeps every writer and checkpointer off `m`, and the dead
+  commit's windows stay open.
+- Evidence: matrix seed 3 failed this way in `declared` and `occ` before the
+  fix. C10 reproduces it; with the fix it passes, and the mutation
+  `no-fenced-rebuild` brings the failure back.
+
+#### N3. A wal-index rebuild under a shared reservation is refused
+
+Status: **known limitation**, not fixed.
+
+- Component: prototype protocol.
+- Bug: a transaction holding `R[m]` shared that needs a wal-index rebuild of
+  `m` fails with `SQLITE_PROTOCOL`, after SQLite's retries.
+- Cause: the rebuild needs `R[m]` exclusive, and the transaction itself
+  holds `R[m]` shared. This happens for a `declared` read member, or an
+  `occ` read-only member from the commit hook onward. Upgrading the lock
+  could deadlock with another holder.
+- Impact: one transaction fails, and the caller retries it. It needs a lost
+  wal-index, which happens only when every handle that had `m`'s `-shm`
+  open has died. No such failure appeared in the stress runs.
+- Fix: let a reader-only rebuild run under the page lock instead of
+  `R[m]`, or retry the transaction after the rebuild. Not designed.
+- Evidence: code reading only.
+
+The page crash-safety item of section 6 is handled. The shared page is
+double-buffered. A holder that dies inside `pageLock` leaves `seq` odd, and
+the next holder repairs it from the other buffer. The `page` kill point
+tests this in the stress matrix.
+
+### 9.5 Against the six objectives
+
+| Objective | Evidence on real SQLite |
+|---|---|
+| Unmodified SQLite | The vendored 3.53.4 is unmodified. The engine uses only the VFS, hooks, `sqlite3_snapshot_open`, `SQLITE_FCNTL_COMMIT_PHASETWO` and pragmas. |
+| Cross-file crash atomicity | ATOM is clean under kills, kills at protocol points, failed syncs and power loss. `no-markers`, `single-newest-recovery` and `ne-rule` are caught. |
+| Consistent reader snapshots | Readers are checked in the serialization graph (SER) and for partial views (ATOM). The C2 and C8 defects are caught. |
+| Strict serializability | SER is clean for `declared` and `occ`. `si` (write skew) and `occ_nolock` (read-only anomaly) are caught by both directed and randomized runs. |
+| Concurrent durability for disjoint writers | With 4 disjoint writers, 1.85x (`declared`) to 2.1x (`occ`) the single-writer rate. That matches unrelated databases on the same disk, which sets the limit (9.3). |
+| No extra success-path fsyncs | fsyncs per commit equal plain SQLite for 1, 2 and 3 written members (9.3). Extra fsyncs occur only on failure paths (truncating a failed or dead commit's frames). |
+
+### 9.6 Limits of this evidence
+
+- Power loss is simulated at the level of `write`, `ftruncate` and `fsync`.
+  The model does not cover file system metadata, directory entries, a disk
+  that reorders or lies about flushes, or a real power cut.
+- The checks use what processes logged before they died. A transaction
+  killed before it logged its writes is checked through the final state
+  only.
+- Linux only (OFD locks, `flock`, `mmap`), one host, tmpfs for correctness.
+  Memory-mapped I/O (`mmap_size`) is off, as in SQLite's default.
+- Randomized stress covers what its seeds reach. Two mutations,
+  `single-newest-recovery` and `no-solo-discard`, were caught only by their
+  directed scenarios.
+- No Zova code path is exercised. There are no stores, epochs, objects or
+  vectors, and Zova's batch, statement-cache and transaction APIs are not
+  used.
+- Busy handling: writers retry `Busy` and `Conflict` after a short random
+  sleep. Fairness and starvation were not measured.

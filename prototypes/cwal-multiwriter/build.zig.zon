@@ -1,0 +1,7 @@
+.{
+    .name = .cwal_multiwriter,
+    .version = "0.0.0",
+    .fingerprint = 0x8b3a673f341aac60,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{""},
+}

@@ -1,0 +1,10 @@
+writers=1 global   commits/s median=195 all=[192, 195, 199] syncs/commit=1.00 busy=0
+writers=1 declared commits/s median=201 all=[195, 201, 205] syncs/commit=1.00 busy=0
+writers=1 occ      commits/s median=181 all=[174, 181, 202] syncs/commit=1.00 busy=0
+writers=2 global   commits/s median=195 all=[189, 195, 206] syncs/commit=1.00 busy=0
+writers=2 declared commits/s median=230 all=[230, 230, 251] syncs/commit=1.00 busy=0
+writers=2 occ      commits/s median=226 all=[220, 226, 228] syncs/commit=1.00 busy=0
+writers=4 global   commits/s median=203 all=[202, 203, 207] syncs/commit=1.00 busy=0
+writers=4 declared commits/s median=370 all=[326, 370, 398] syncs/commit=1.00 busy=0
+writers=4 occ      commits/s median=377 all=[357, 377, 393] syncs/commit=1.00 busy=0
+exit=0
