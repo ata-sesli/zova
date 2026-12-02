@@ -8,7 +8,6 @@ const object_impl = @import("../object.zig");
 const sqlite = @import("../sqlite.zig");
 const vector_impl = @import("../vector.zig");
 
-
 const CreateOptions = @import("types.zig").CreateOptions;
 const Error = @import("types.zig").Error;
 const bound_graph_store_role = @import("types.zig").bound_graph_store_role;
