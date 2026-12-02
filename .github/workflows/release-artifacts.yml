@@ -149,10 +149,7 @@ jobs:
           done
       - run: |
           version="${{ inputs.version }}"
-          python_version="$version"
-          case "$version" in
-            *-rc.*) python_version="${version%%-rc.*}rc${version##*-rc.}" ;;
-          esac
+          python_version="$(sh scripts/python-version.sh "$version")"
           wheel="$(find zig-out/python-artifacts -name "zova-${python_version}-cp313-abi3-*.whl" | head -n 1)"
           uv run --isolated --python "${{ steps.python313.outputs.python-path }}" --with pytest --with "$wheel" python - <<'PY'
           import tempfile
@@ -172,10 +169,7 @@ jobs:
         shell: bash
       - run: |
           version="${{ inputs.version }}"
-          python_version="$version"
-          case "$version" in
-            *-rc.*) python_version="${version%%-rc.*}rc${version##*-rc.}" ;;
-          esac
+          python_version="$(sh scripts/python-version.sh "$version")"
           wheel="$(find zig-out/python-artifacts -name "zova-${python_version}-cp313-abi3-*.whl" | head -n 1)"
           uv run --isolated --python "${{ steps.python314.outputs.python-path }}" --with pytest --with "$wheel" python - <<'PY'
           import tempfile

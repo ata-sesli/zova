@@ -146,17 +146,14 @@ if [ -z "$VERSION" ]; then
     usage_error "missing version"
 fi
 
-if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.(0|[1-9][0-9]*))?$'; then
+if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$'; then
     usage_error "invalid version: $VERSION"
 fi
 
 MANIFEST_VERSION="$(manifest_version)"
 RUST_VERSION="$(rust_workspace_version)"
 PYTHON_VERSION="$(python_project_version)"
-PYTHON_DISTRIBUTION_VERSION="$VERSION"
-case "$VERSION" in
-    *-rc.*) PYTHON_DISTRIBUTION_VERSION="${VERSION%%-rc.*}rc${VERSION##*-rc.}" ;;
-esac
+PYTHON_DISTRIBUTION_VERSION="$(sh "$ROOT/scripts/python-version.sh" "$VERSION")"
 
 if [ "$VERSION" != "$MANIFEST_VERSION" ]; then
     die "version argument ($VERSION) does not match build.zig.zon ($MANIFEST_VERSION)"

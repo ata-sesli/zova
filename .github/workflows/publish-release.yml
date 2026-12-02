@@ -58,10 +58,7 @@ jobs:
           rust_version="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' bindings/rust/Cargo.toml | head -n 1)"
           python_manifest_version="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' bindings/python/pyproject.toml | head -n 1)"
           javascript_version="$(node -p "require('./bindings/javascript/package.json').version")"
-          python_version="$version"
-          case "$version" in
-            *-rc.*) python_version="${version%%-rc.*}rc${version##*-rc.}" ;;
-          esac
+          python_version="$(sh scripts/python-version.sh "$version")"
           test "$version" = "$manifest_version"
           test "$version" = "$rust_version"
           test "$python_version" = "$python_manifest_version"
@@ -122,10 +119,7 @@ jobs:
         run: |
           set -eu
           version="${{ inputs.version }}"
-          python_version="$version"
-          case "$version" in
-            *-rc.*) python_version="${version%%-rc.*}rc${version##*-rc.}" ;;
-          esac
+          python_version="$(sh scripts/python-version.sh "$version")"
           mkdir -p zig-out/release-assets zig-out/python-assets
           find zig-out/release-download -type f \( \
             -name '*.tar.gz' -o \
@@ -281,10 +275,7 @@ jobs:
         run: |
           set -eu
           version="${{ inputs.version }}"
-          python_version="$version"
-          case "$version" in
-            *-rc.*) python_version="${version%%-rc.*}rc${version##*-rc.}" ;;
-          esac
+          python_version="$(sh scripts/python-version.sh "$version")"
           set -- zig-out/python-assets/zova-"${python_version}"-cp313-abi3-*.whl
           if [ ! -e "$1" ]; then
             echo "no Python ABI3 wheels found to publish" >&2

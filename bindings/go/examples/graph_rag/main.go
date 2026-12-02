@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/ata-sesli/zova/bindings/go"
+	"github.com/ata-sesli/zova/bindings/go/v2"
 )
 
 func strptr(value string) *string {

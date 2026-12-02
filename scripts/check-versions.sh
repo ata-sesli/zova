@@ -65,12 +65,7 @@ expect_value "package ABI version" "$package_version" "$abi_version_string"
 package_core="${package_version%%-*}"
 expect_value "ABI numeric string" "$abi_major.$abi_minor.$abi_patch" "$package_core"
 
-python_version="$package_version"
-case "$package_version" in
-    *-rc.*)
-        python_version="${package_version%%-rc.*}rc${package_version##*-rc.}"
-        ;;
-esac
+python_version="$(sh "$ROOT/scripts/python-version.sh" "$package_version")" || fail "package_version '$package_version' has no Python form"
 
 manifest_version="$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/build.zig.zon" | head -n 1)"
 manifest_min_zig="$(sed -n 's/^[[:space:]]*\.minimum_zig_version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/build.zig.zon" | head -n 1)"
@@ -99,7 +94,7 @@ expect_contains "$ROOT/.github/release-notes/v${package_version}.md" "Zova ${pac
 expect_contains "$ROOT/examples/zig_bridge/bridge.zig" ".zova_abi_min = \"${package_core}\""
 expect_contains "$ROOT/README.md" "zova = \"${package_version}\""
 expect_contains "$ROOT/README.md" "zova-sys = \"${package_version}\""
-expect_contains "$ROOT/README.md" "bindings/go@v${package_version}"
+expect_contains "$ROOT/README.md" "bindings/go/v2@v${package_version}"
 expect_contains "$ROOT/README.md" "zova-v${package_version}-<platform>-c-abi"
 expect_contains "$ROOT/README.md" "zova-v${package_version}-<platform>-cli"
 expect_contains "$ROOT/README.md" "Zova \`${package_version}\` does not include:"
@@ -122,7 +117,7 @@ expect_contains "$ROOT/bindings/rust/zova-sys/tests/abi.rs" "zova_abi_version_pa
 expect_contains "$ROOT/bindings/rust/zova-sys/tests/abi.rs" "\"${abi_version_string}\""
 
 expect_contains "$ROOT/bindings/go/README.md" "bindings/go/v${package_version}"
-expect_contains "$ROOT/bindings/go/go.mod" "module github.com/ata-sesli/zova/bindings/go"
+expect_contains "$ROOT/bindings/go/go.mod" "module github.com/ata-sesli/zova/bindings/go/v2"
 expect_contains "$ROOT/bindings/go/zova_test.go" "got != \"${abi_version_string}\""
 expect_contains "$ROOT/bindings/go/zova_test.go" "major != ${abi_major} || minor != ${abi_minor} || patch != ${abi_patch}"
 
@@ -176,7 +171,7 @@ expect_contains "$ROOT/.github/workflows/publish-release.yml" "npm install --glo
 expect_contains "$ROOT/.github/workflows/publish-release.yml" 'release_flags="--prerelease --latest=false"'
 expect_contains "$ROOT/.github/workflows/publish-release.yml" 'npm_tag="next"'
 expect_contains "$ROOT/.github/workflows/publish-release.yml" 'npm publish "$tarball" --access public --tag "$npm_tag"'
-expect_contains "$ROOT/.github/workflows/release-artifacts.yml" 'python_version="${version%%-rc.*}rc${version##*-rc.}"'
+expect_contains "$ROOT/.github/workflows/release-artifacts.yml" 'python_version="$(sh scripts/python-version.sh "$version")"'
 expect_contains "$ROOT/.github/workflows/ci.yml" "'[\"3.13\", \"3.14\"]'"
 expect_not_contains "$ROOT/.github/workflows/release-artifacts.yml" 'python-sdist:'
 expect_not_contains "$ROOT/.github/workflows/release-artifacts.yml" 'maturin build --sdist'
@@ -189,7 +184,7 @@ expect_not_contains "$ROOT/scripts/check-release.sh" 'maturin build --sdist'
 expect_not_contains "$ROOT/scripts/distribute-release.sh" 'maturin build --sdist'
 expect_not_contains "$ROOT/scripts/distribute-release.sh" 'release_python_package'
 expect_not_contains "$ROOT/scripts/verify-source-package.sh" 'maturin build --sdist'
-expect_contains "$ROOT/scripts/verify-source-package.sh" 'PYTHON_DISTRIBUTION_VERSION="${VERSION%%-rc.*}rc${VERSION##*-rc.}"'
+expect_contains "$ROOT/scripts/verify-source-package.sh" 'PYTHON_DISTRIBUTION_VERSION="$(sh scripts/python-version.sh "$VERSION")"'
 expect_contains "$ROOT/scripts/verify-source-package.sh" 'zova-$PYTHON_DISTRIBUTION_VERSION-cp313-abi3-*.whl'
 expect_not_contains "$ROOT/.github/workflows/publish-release.yml" "NODE_AUTH_TOKEN"
 

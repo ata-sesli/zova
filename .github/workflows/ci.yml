@@ -144,6 +144,7 @@ jobs:
           version: 0.17.0
       - run: python3 -m unittest scripts/tests/test_ci_changed_areas.py
       - run: python3 -m unittest scripts/tests/test_python_platform_matrix.py
+      - run: python3 -m unittest scripts/tests/test_python_version.py
       - run: python3 -m unittest scripts/tests/test_abi_coverage.py
       - run: python3 scripts/check-abi-coverage.py
       - name: Prepare bundled Python sources for repository version checks

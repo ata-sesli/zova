@@ -21,10 +21,7 @@ if [ -z "$RUST_WORKSPACE_VERSION" ]; then
     echo "could not read version from bindings/rust/Cargo.toml" >&2
     exit 1
 fi
-PYTHON_DISTRIBUTION_VERSION="$MANIFEST_VERSION"
-case "$MANIFEST_VERSION" in
-    *-rc.*) PYTHON_DISTRIBUTION_VERSION="${MANIFEST_VERSION%%-rc.*}rc${MANIFEST_VERSION##*-rc.}" ;;
-esac
+PYTHON_DISTRIBUTION_VERSION="$(sh scripts/python-version.sh "$MANIFEST_VERSION")"
 
 TMP="${TMPDIR:-/tmp}/zova-check-release.$$"
 CARGO_TARGET_REPO="$TMP/cargo-target/repo"

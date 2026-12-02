@@ -61,13 +61,13 @@ flowchart LR
 After the Go module tag is pushed, applications can add the binding with:
 
 ```sh
-go get github.com/ata-sesli/zova/bindings/go@v1.6.0
+go get github.com/ata-sesli/zova/bindings/go/v2@v1.6.0
 ```
 
 Import it as:
 
 ```go
-import zova "github.com/ata-sesli/zova/bindings/go"
+import zova "github.com/ata-sesli/zova/bindings/go/v2"
 ```
 
 The Go package uses cgo. Release versions 1.5.0 and later include `zova.h` and a
@@ -196,7 +196,9 @@ You need Zig `0.17.0` or newer, cgo enabled, and a working C compiler.
 
 Go modules are published by Git tags, not by uploading to a central registry.
 Because this module lives in the `bindings/go` subdirectory, the release tag
-must include that subdirectory prefix, such as `bindings/go/v1.6.0`.
+must include that subdirectory prefix, such as `bindings/go/v1.6.0`. The module
+path ends in `/v2` for major version 2, but the module stays in `bindings/go`,
+so the tag has no `/v2` component.
 
 The **Publish Release** workflow creates the tag. It copies the release commit,
 runs `scripts/prepare-go-module.py` to add `native/` with every platform's
@@ -218,13 +220,13 @@ python3 scripts/prepare-go-module.py /tmp/zova-go-module \
 After pushing the tag, ask the public Go module proxy to resolve it:
 
 ```sh
-GOPROXY=proxy.golang.org go list -m github.com/ata-sesli/zova/bindings/go@v1.6.0
+GOPROXY=proxy.golang.org go list -m github.com/ata-sesli/zova/bindings/go/v2@v1.6.0
 ```
 
 The module path is:
 
 ```text
-github.com/ata-sesli/zova/bindings/go
+github.com/ata-sesli/zova/bindings/go/v2
 ```
 
 ## Handle Policy
@@ -793,7 +795,7 @@ import (
     "fmt"
     "log"
 
-    zova "github.com/ata-sesli/zova/bindings/go"
+    zova "github.com/ata-sesli/zova/bindings/go/v2"
 )
 
 func main() {

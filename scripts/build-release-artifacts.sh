@@ -65,7 +65,7 @@ ARTIFACT_ID="$2"
 OUT_DIR="${3:-$ROOT/zig-out/artifacts}"
 MANIFEST_VERSION="$(manifest_version)"
 
-if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.(0|[1-9][0-9]*))?$'; then
+if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$'; then
     echo "invalid version: $VERSION" >&2
     usage
     exit 2

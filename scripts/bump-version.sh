@@ -5,48 +5,19 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION_ZIG="$ROOT/src/version.zig"
 
 usage() {
-    echo "usage: scripts/bump-version.sh <major.minor.patch[-rc.N]>" >&2
+    echo "usage: scripts/bump-version.sh <major.minor.patch[-alpha.N|-beta.N|-rc.N]>" >&2
     exit 2
 }
 
 [ "$#" -eq 1 ] || usage
 new_version="$1"
+# python-version.sh validates the whole version, including the pre-release.
+python_version="$(sh "$ROOT/scripts/python-version.sh" "$new_version")" || usage
 core_version="${new_version%%-*}"
-prerelease=""
-if [ "$core_version" != "$new_version" ]; then
-    prerelease="${new_version#*-}"
-    case "$prerelease" in
-        rc.[0-9]*) ;;
-        *) usage ;;
-    esac
-fi
-
-case "$core_version" in
-    *[!0-9.]* | .* | *. | *..*) usage ;;
-esac
-
 major="${core_version%%.*}"
 rest="${core_version#*.}"
-[ "$rest" != "$core_version" ] || usage
 minor="${rest%%.*}"
 patch="${rest#*.}"
-[ "$patch" != "$rest" ] || usage
-case "$patch" in
-    *.*) usage ;;
-esac
-
-[ "$major.$minor.$patch" = "$core_version" ] || usage
-[ -n "$major" ] && [ -n "$minor" ] && [ -n "$patch" ] || usage
-
-python_version="$core_version"
-if [ -n "$prerelease" ]; then
-    rc_number="${prerelease#rc.}"
-    case "$rc_number" in
-        0 | [1-9] | [1-9][0-9]*) ;;
-        *) usage ;;
-    esac
-    python_version="${core_version}rc${rc_number}"
-fi
 
 old_version="$(sed -n 's/^[[:space:]]*pub const package_version[[:space:]]*=[[:space:]]*"\([^"]*\)";.*/\1/p' "$VERSION_ZIG" | head -n 1)"
 [ -n "$old_version" ] || {
@@ -154,10 +125,7 @@ do
     replace_literal "$file" "${old_version%%-*}" "$core_version"
 done
 
-old_python_version="$old_version"
-case "$old_version" in
-    *-rc.*) old_python_version="${old_version%%-rc.*}rc${old_version##*-rc.}" ;;
-esac
+old_python_version="$(sh "$ROOT/scripts/python-version.sh" "$old_version")"
 
 for file in \
     "$ROOT/bindings/python/pyproject.toml" \
