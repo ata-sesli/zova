@@ -78,7 +78,7 @@ test("central version bump updates WASM without changing storage format", () => 
   const root = fileURLToPath(new URL("../../../", import.meta.url));
   const fixture = mkdtempSync(join(tmpdir(), "zova-wasm-version-"));
   try {
-    for (const relative of ["scripts/bump-version.sh", "src/version.zig", "bindings/wasm/package.json", "bindings/wasm/bun.lock", "bindings/wasm/README.md"]) {
+    for (const relative of ["scripts/bump-version.sh", "scripts/python-version.sh", "src/version.zig", "bindings/wasm/package.json", "bindings/wasm/bun.lock", "bindings/wasm/README.md"]) {
       mkdirSync(dirname(join(fixture, relative)), { recursive: true });
       cpSync(join(root, relative), join(fixture, relative));
     }
