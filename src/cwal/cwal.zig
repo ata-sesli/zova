@@ -1204,6 +1204,12 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             cn.stats.ckpt_locks += 1;
             test_delay.point("ckpt-locked");
         }
+        // A read of the member: SQLite starts each read on one read mark.
+        if (rc == c.SQLITE_OK and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_SHARED and
+            offset >= wal_read_lock0 and offset < wal_read_lock0 + 5)
+        {
+            cn.read_touched |= slotBit(f.member);
+        }
         if (write_exclusive) {
             if (rc == c.SQLITE_OK) cn.write_locked |= slotBit(f.member) else cn.writeLockFailed(f.member);
         } else if (offset == wal_write_lock and n == 1 and flags & c.SQLITE_SHM_UNLOCK != 0 and rc == c.SQLITE_OK) {
@@ -1880,6 +1886,11 @@ pub const Conn = struct {
     /// Each member's schema name on `db` (`Options.schemas`), owned.
     schemas: [max_members][:0]const u8 = schema_names,
     member_db: [max_members]?*File = @splat(null),
+    /// The footprint the open transaction declared (#313), as slot masks,
+    /// or null when it declared none (`declare`).
+    declared: ?Masks = null,
+    /// The members this handle took a WAL read lock on since `declare`.
+    read_touched: u32 = 0,
     alive_fd: c_int = -1,
     /// Per member, `-cwal-own`, held shared while this handle is open (see
     /// `acquireMembers`).
@@ -3878,6 +3889,23 @@ pub const Conn = struct {
     pub fn endCommit(conn: *Conn) void {
         conn.marker_num = 0;
         conn.marker_mask = 0;
+        conn.declared = null;
+    }
+
+    /// Read and write members as slot masks (`slotBit`).
+    pub const Masks = struct { read: u32 = 0, write: u32 = 0 };
+
+    /// Record the footprint of the transaction that just began (null when it
+    /// declared none) and start counting the members it reads (#313).
+    pub fn declare(conn: *Conn, footprint: ?Masks) void {
+        conn.declared = footprint;
+        conn.read_touched = 0;
+    }
+
+    /// The members the open transaction has read and write-locked so far
+    /// (a write lock for SQLite's wal-index rebuild is no write).
+    pub fn touched(conn: *const Conn) Masks {
+        return .{ .read = conn.read_touched, .write = conn.write_locked & ~conn.temp_r & conn.present };
     }
 
     fn commitHook(arg: ?*anyopaque) callconv(.c) c_int {

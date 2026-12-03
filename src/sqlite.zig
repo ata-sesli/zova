@@ -29,6 +29,7 @@ const std = @import("std");
 /// v0 lifecycle, statement, and transaction paths, but callers can still drop
 /// down to SQLite directly when they need an API Zova does not wrap yet.
 pub const c = @import("sqlite_c");
+pub const Footprint = @import("database/footprint.zig").Footprint;
 
 /// Error set for the small public SQLite wrapper.
 ///
@@ -153,7 +154,9 @@ pub const Authorizer = *const fn (?*anyopaque, c_int, [*c]const u8, [*c]const u8
 pub const Coordinator = struct {
     context: *anyopaque,
     /// Start a transaction; `immediate` asks for the write lock up front.
-    begin: *const fn (context: *anyopaque, immediate: bool) Error!void,
+    /// `footprint` is the complete footprint of a declared transaction
+    /// (database/footprint.zig), or null for an undeclared one.
+    begin: *const fn (context: *anyopaque, immediate: bool, footprint: ?Footprint) Error!void,
     /// Before a statement that may commit.
     prepare_commit: *const fn (context: *anyopaque) Error!void,
     /// After that statement, whether or not it committed.
@@ -418,7 +421,7 @@ pub const Database = struct {
     /// This is a thin wrapper over `begin`; nested transaction behavior,
     /// locking, and failure modes are SQLite's normal semantics.
     pub fn begin(self: *Database) Error!void {
-        if (self.coordinator()) |co| return co.begin(co.context, false);
+        if (self.coordinator()) |co| return co.begin(co.context, false, null);
         try self.exec("begin");
     }
 
@@ -428,8 +431,17 @@ pub const Database = struct {
     /// default for storage code that knows it is about to write. Locking and
     /// busy behavior follow SQLite's normal `begin immediate` semantics.
     pub fn beginImmediate(self: *Database) Error!void {
-        if (self.coordinator()) |co| return co.begin(co.context, true);
+        if (self.coordinator()) |co| return co.begin(co.context, true, null);
         try self.exec("begin immediate");
+    }
+
+    /// Start a Zova-owned transaction declared with its complete footprint
+    /// (database/footprint.zig). It is immediate when the footprint writes
+    /// a member and deferred otherwise; without a commit protocol it is a
+    /// plain `begin immediate` or `begin`.
+    pub fn beginDeclared(self: *Database, footprint: Footprint) Error!void {
+        if (self.coordinator()) |co| return co.begin(co.context, footprint.write != 0, footprint);
+        try self.exec(if (footprint.write != 0) "begin immediate" else "begin");
     }
 
     /// Commit the active transaction using SQLite's normal `commit` semantics.

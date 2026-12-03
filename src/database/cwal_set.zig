@@ -276,17 +276,30 @@ fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
 /// member exclusively before it starts (`beginWriteStatement`, run for the
 /// `BEGIN`), so other writers wait for it, and its reads see no other
 /// writer's commit in progress. It starts deferred and write-locks only the
-/// members it writes: only those carry its commit markers. A reader's
+/// members it writes: only those carry its commit markers. A Zova call's
+/// `footprint` (#313) is recorded for the commit check. A reader's
 /// transaction reads every member at one point between commits.
-fn begin(context: *anyopaque, immediate: bool) sqlite.Error!void {
+fn begin(context: *anyopaque, immediate: bool, footprint: ?sqlite.Footprint) sqlite.Error!void {
     const conn = connFrom(context);
     var db = connection(conn);
     if (immediate and conn.role != .writer) return error.ReadOnly;
     // A query still holds the read it started in autocommit mode: that
     // read becomes the caller's transaction. On a writer, its writes are
     // then checked against that read (optimistic).
-    if (adoptStatementRead(conn)) return;
-    if (conn.role == .writer) return db.exec("begin");
+    const declared: ?Conn.Masks = if (footprint) |f| .{ .read = f.read, .write = f.write } else null;
+    if (adoptStatementRead(conn)) {
+        if (conn.role == .writer) conn.declare(declared);
+        return;
+    }
+    if (conn.role == .writer) {
+        // SQLite loads every unloaded schema at the next prepare, reading
+        // each member, as after a rollback of a schema change. Load them
+        // before a declared transaction, so it reads its footprint only.
+        if (footprint != null) try loadSchemas(&db);
+        try db.exec("begin");
+        conn.declare(declared);
+        return;
+    }
     conn.beginRead(0) catch |err| return stepError(conn, err);
 }
 
@@ -299,7 +312,11 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
         // Inside a query's own read, releasing this savepoint would not end
         // the transaction, and that query's end would release it early.
         if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.Misuse;
-        return db.exec(sql);
+        const starts = conn.role == .writer and sqlite.c.sqlite3_get_autocommit(conn.db) != 0;
+        try db.exec(sql);
+        // A transaction a savepoint starts declares no footprint.
+        if (starts) conn.declare(null);
+        return;
     }
     conn.statement_read = null;
     conn.beginReadAs(0, sql) catch |err| return stepError(conn, err);
@@ -349,6 +366,36 @@ fn prepareCommit(context: *anyopaque) sqlite.Error!void {
     if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.SqliteError;
     if (conn.role != .writer) return;
     conn.writeMarkers() catch |err| return stepError(conn, err);
+    checkFootprint(conn);
+}
+
+/// Load every schema SQLite has not loaded: naming any table does, and the
+/// temp schema is no member. When all are loaded, the prepare reads nothing.
+fn loadSchemas(db: *sqlite.Database) sqlite.Error!void {
+    var statement = try db.prepare("select 1 from temp.sqlite_schema limit 0");
+    statement.deinit();
+}
+
+/// Debug builds panic when a declared transaction commits after reading or
+/// writing a member outside its footprint (#313, database/footprint.zig).
+/// A test that provokes one turns this off and reads `last_declared_commit`.
+pub threadlocal var assert_footprints: bool = builtin.mode == .debug;
+
+/// The footprint of the last declared commit on this thread, and the members
+/// it read and wrote.
+pub threadlocal var last_declared_commit: ?struct { declared: sqlite.Footprint, touched: sqlite.Footprint } = null;
+
+fn checkFootprint(conn: *Conn) void {
+    const declared = conn.declared orelse return;
+    const touched = conn.touched();
+    const footprint: sqlite.Footprint = .{ .read = declared.read, .write = declared.write };
+    last_declared_commit = .{ .declared = footprint, .touched = .{ .read = touched.read, .write = touched.write } };
+    const excess = footprint.excess(touched.read, touched.write);
+    if (assert_footprints and !excess.isEmpty()) {
+        std.debug.panic("a transaction declared to read slots 0x{x} and write 0x{x} also read 0x{x} and wrote 0x{x}", .{
+            footprint.read, footprint.write, excess.read, excess.write,
+        });
+    }
 }
 
 fn endCommit(context: *anyopaque) void {

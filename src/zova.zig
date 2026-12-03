@@ -54,6 +54,7 @@ const notify_impl = @import("notify.zig");
 const object_impl = @import("object.zig");
 
 const sqlite = @import("sqlite.zig");
+const Footprint = sqlite.Footprint;
 
 const statement_cache = @import("statement_cache.zig");
 
@@ -231,7 +232,7 @@ pub const ObjectWriter = struct {
 
         const owns_transaction = !hasActiveTransaction(self.sqlite_db);
         var committed = false;
-        if (owns_transaction) try self.sqlite_db.beginImmediate();
+        if (owns_transaction) try self.sqlite_db.beginDeclared(.member(schema.slot));
         errdefer if (owns_transaction and !committed) self.sqlite_db.rollback() catch {};
 
         const id = try self.inner.finish();
@@ -1287,7 +1288,7 @@ pub const Database = struct {
     /// on a handle whose set is not in CWAL mode.
     pub fn cwalState(self: *Database) Error!?CwalState {
         const conn = self.cwal_conn orelse return null;
-        const read_scope = try self.beginRead();
+        const read_scope = try self.beginRead(null);
         defer self.endRead(read_scope);
         return try cwal_set.setState(conn);
     }
@@ -1767,7 +1768,7 @@ pub const Database = struct {
     fn copySetPages(self: *Database, destination_path: [:0]const u8, copies: *const StoreCopies, progress: ?ProgressCallback) Error!void {
         // A CWAL set: one read of every member at one commit, held from the
         // main copy through the store copies.
-        const read_scope = if (self.cwal_conn != null) try self.beginRead() else false;
+        const read_scope = if (self.cwal_conn != null) try self.beginRead(null) else false;
         defer self.endRead(read_scope);
         {
             var dest = try sqlite.Database.open(destination_path);
@@ -1795,7 +1796,7 @@ pub const Database = struct {
         errdefer raw.deinit();
         {
             // See `backupTo`.
-            const read_scope = if (self.cwal_conn != null) try self.beginRead() else false;
+            const read_scope = if (self.cwal_conn != null) try self.beginRead(null) else false;
             defer self.endRead(read_scope);
             try backupMainDatabase(&self.sqlite_db, &raw);
             try @import("vector_maintenance.zig").register(&raw);
@@ -2112,7 +2113,7 @@ pub const Database = struct {
     /// Free it with `deinit`.
     pub fn namedStoreInfo(self: *Database, allocator: std.mem.Allocator, kind: StoreKind, name: []const u8) Error!?StoreInfo {
         if (!isValidStoreName(name)) return error.InvalidArgument;
-        const read_scope = try self.beginRead();
+        const read_scope = try self.beginRead(null);
         defer self.endRead(read_scope);
         var info = (try loadBoundStoreRow(allocator, &self.sqlite_db, kind, name)) orelse return null;
         errdefer info.deinit(allocator);
@@ -2123,7 +2124,7 @@ pub const Database = struct {
     /// Every bound store, ordered by slot, read at one commit. Free the list
     /// with `deinit`.
     pub fn listStores(self: *Database, allocator: std.mem.Allocator) Error!StoreList {
-        const read_scope = try self.beginRead();
+        const read_scope = try self.beginRead(null);
         defer self.endRead(read_scope);
         var stores = try loadBoundStoreRows(allocator, &self.sqlite_db);
         errdefer stores.deinit(allocator);
@@ -2513,7 +2514,7 @@ pub const Database = struct {
     /// exactly. Missing keys return `found = false`.
     pub fn kvGetMany(self: *Database, allocator: std.mem.Allocator, namespace: []const u8, keys: []const []const u8) Error![]kv_impl.GetResult {
         // One key is one statement, which already reads one committed state.
-        const read_scope = keys.len > 1 and try self.beginRead();
+        const read_scope = keys.len > 1 and try self.beginRead(.readOf(0));
         defer self.endRead(read_scope);
         var kv = self.kvDatabase();
         return kv.getMany(allocator, namespace, keys);
@@ -2598,10 +2599,12 @@ pub const Database = struct {
     /// than one statement, so every statement sees the same committed state
     /// even while other handles commit (#259). Inside a caller transaction, or
     /// while an open statement already holds this connection's snapshot, the
-    /// read joins that view and this returns false.
-    fn beginRead(self: *Database) Error!bool {
+    /// read joins that view and this returns false. A read of one member
+    /// passes its footprint (#313, database/footprint.zig); a read that
+    /// spans members passes null and is not declared.
+    fn beginRead(self: *Database, footprint: ?Footprint) Error!bool {
         if (hasActiveTransaction(&self.sqlite_db)) return false;
-        try self.sqlite_db.begin();
+        if (footprint) |f| try self.sqlite_db.beginDeclared(f) else try self.sqlite_db.begin();
         return true;
     }
 
@@ -2612,12 +2615,14 @@ pub const Database = struct {
         self.sqlite_db.commit() catch self.sqlite_db.rollback() catch {};
     }
 
-    fn beginBatchMutation(self: *Database) Error!BatchMutationScope {
+    /// Begin one Zova-owned mutation: a savepoint inside a caller
+    /// transaction, else a transaction declared with `footprint` (#313).
+    fn beginBatchMutation(self: *Database, footprint: Footprint) Error!BatchMutationScope {
         if (hasActiveTransaction(&self.sqlite_db)) {
             try self.sqlite_db.savepoint(batch_mutation_savepoint);
             return .savepoint;
         }
-        try self.sqlite_db.beginImmediate();
+        try self.sqlite_db.beginDeclared(footprint);
         return .transaction;
     }
 
@@ -3199,17 +3204,10 @@ pub const ObjectStoreView = struct {
         return if (try self.store()) |bound| bound.schema else null;
     }
 
-    fn beginBoundObjectMutation(self: ObjectStoreView) Error!?BatchMutationScope {
-        if (!self.isBound()) return null;
-        return try self.db.beginBatchMutation();
-    }
-
-    fn finishBoundObjectMutation(self: ObjectStoreView, scope: ?BatchMutationScope) Error!void {
-        if (scope) |s| try self.db.finishBatchMutation(s);
-    }
-
-    fn rollbackBoundObjectMutation(self: ObjectStoreView, scope: ?BatchMutationScope) Error!void {
-        if (scope) |s| try self.db.rollbackBatchMutation(s);
+    /// Each object mutation runs as one transaction, or one savepoint in a
+    /// caller transaction, bound or not (#313).
+    fn beginObjectMutation(self: ObjectStoreView) Error!BatchMutationScope {
+        return self.db.beginBatchMutation(.member(self.slot));
     }
     /// Create an incremental object writer for this database connection.
     pub fn objectWriter(self: ObjectStoreView, allocator: std.mem.Allocator) Error!ObjectWriter {
@@ -3235,7 +3233,7 @@ pub const ObjectStoreView = struct {
 
     /// Open a sequential reader over one stored object and pin its snapshot.
     pub fn objectReader(self: ObjectStoreView, id: ObjectId) Error!ObjectReader {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var objects = try self.objectDatabase();
         return .{ .inner = try objects.objectReader(id) };
@@ -3255,49 +3253,41 @@ pub const ObjectStoreView = struct {
     /// referencing the returned id can be written in the same caller
     /// transaction.
     pub fn putObject(self: ObjectStoreView, bytes: []const u8) Error!ObjectId {
-        if (!self.isBound()) {
-            var objects = try self.objectDatabase();
-            return objects.putObject(bytes);
-        }
-
-        const id = objectId(bytes);
-        const existed = try self.hasObject(id);
-        const scope = try self.beginBoundObjectMutation();
+        const scope = try self.beginObjectMutation();
         var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
 
+        // Inside the transaction, so no other handle's put lands between
+        // the check and the write.
+        const existed = self.isBound() and try self.hasObject(objectId(bytes));
         var objects = try self.objectDatabase();
         const result = try objects.putObject(bytes);
         if (!existed) try self.incrementEpoch();
-        try self.finishBoundObjectMutation(scope);
+        try self.db.finishBatchMutation(scope);
         committed = true;
         return result;
     }
 
     /// Store raw bytes using an explicitly selected storage profile.
     pub fn putObjectWithOptions(self: ObjectStoreView, bytes: []const u8, options: ObjectPutOptions) Error!ObjectId {
-        if (!self.isBound()) {
-            var objects = try self.objectDatabase();
-            return objects.putObjectWithOptions(bytes, options);
-        }
-
-        const id = objectId(bytes);
-        const existed = try self.hasObject(id);
-        const scope = try self.beginBoundObjectMutation();
+        const scope = try self.beginObjectMutation();
         var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
 
+        // Inside the transaction, so no other handle's put lands between
+        // the check and the write.
+        const existed = self.isBound() and try self.hasObject(objectId(bytes));
         var objects = try self.objectDatabase();
         const result = try objects.putObjectWithOptions(bytes, options);
         if (!existed) try self.incrementEpoch();
-        try self.finishBoundObjectMutation(scope);
+        try self.db.finishBatchMutation(scope);
         committed = true;
         return result;
     }
 
     /// Load and verify an object by id.
     pub fn getObject(self: ObjectStoreView, allocator: std.mem.Allocator, id: ObjectId) Error!Object {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var objects = try self.objectDatabase();
         return objects.getObject(allocator, id);
@@ -3305,7 +3295,7 @@ pub const ObjectStoreView = struct {
 
     /// Read a byte range from a logical object into a caller-provided buffer.
     pub fn readObjectRange(self: ObjectStoreView, id: ObjectId, offset: u64, buffer: []u8) Error!usize {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var objects = try self.objectDatabase();
         return objects.readObjectRange(id, offset, buffer);
@@ -3313,7 +3303,7 @@ pub const ObjectStoreView = struct {
 
     /// Return the public manifest for one object.
     pub fn objectManifest(self: ObjectStoreView, allocator: std.mem.Allocator, id: ObjectId) Error!ObjectManifest {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var objects = try self.objectDatabase();
         return objects.objectManifest(allocator, id);
@@ -3327,15 +3317,15 @@ pub const ObjectStoreView = struct {
 
     /// Store one verified loose object chunk.
     pub fn putObjectChunk(self: ObjectStoreView, expected_hash: ObjectChunkId, bytes: []const u8) Error!void {
-        const existed = if (self.isBound()) try self.hasObjectChunk(expected_hash) else false;
-        const scope = try self.beginBoundObjectMutation();
+        const scope = try self.beginObjectMutation();
         var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
+        const existed = self.isBound() and try self.hasObjectChunk(expected_hash);
 
         var objects = try self.objectDatabase();
         try objects.putObjectChunk(expected_hash, bytes);
         if (self.isBound() and !existed) try self.incrementEpoch();
-        try self.finishBoundObjectMutation(scope);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
@@ -3346,15 +3336,15 @@ pub const ObjectStoreView = struct {
         bytes: []const u8,
         options: ObjectPutOptions,
     ) Error!void {
-        const existed = if (self.isBound()) try self.hasObjectChunk(expected_hash) else false;
-        const scope = try self.beginBoundObjectMutation();
+        const scope = try self.beginObjectMutation();
         var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
+        const existed = self.isBound() and try self.hasObjectChunk(expected_hash);
 
         var objects = try self.objectDatabase();
         try objects.putObjectChunkWithOptions(expected_hash, bytes, options);
         if (self.isBound() and !existed) try self.incrementEpoch();
-        try self.finishBoundObjectMutation(scope);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
@@ -3365,14 +3355,14 @@ pub const ObjectStoreView = struct {
         size_bytes: u64,
         chunks: []const ObjectChunk,
     ) Error!void {
-        const scope = try self.beginBoundObjectMutation();
+        const scope = try self.beginObjectMutation();
         var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
 
         var objects = try self.objectDatabase();
         try objects.assembleObjectFromChunks(id, size_bytes, chunks);
         if (self.isBound()) try self.incrementEpoch();
-        try self.finishBoundObjectMutation(scope);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
@@ -3384,27 +3374,27 @@ pub const ObjectStoreView = struct {
         chunks: []const ObjectChunk,
         options: ObjectPutOptions,
     ) Error!void {
-        const scope = try self.beginBoundObjectMutation();
+        const scope = try self.beginObjectMutation();
         var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
 
         var objects = try self.objectDatabase();
         try objects.assembleObjectFromChunksWithOptions(id, size_bytes, chunks, options);
         if (self.isBound()) try self.incrementEpoch();
-        try self.finishBoundObjectMutation(scope);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
     /// Delete one unreferenced loose chunk if possible.
     pub fn deleteObjectChunk(self: ObjectStoreView, hash: ObjectChunkId) Error!bool {
-        const scope = try self.beginBoundObjectMutation();
+        const scope = try self.beginObjectMutation();
         var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
 
         var objects = try self.objectDatabase();
         const deleted = try objects.deleteObjectChunk(hash);
         if (self.isBound() and deleted) try self.incrementEpoch();
-        try self.finishBoundObjectMutation(scope);
+        try self.db.finishBatchMutation(scope);
         committed = true;
         return deleted;
     }
@@ -3439,14 +3429,14 @@ pub const ObjectStoreView = struct {
 
     /// Delete one Zova object and garbage-collect its unreferenced chunks.
     pub fn deleteObject(self: ObjectStoreView, id: ObjectId) Error!void {
-        const scope = try self.beginBoundObjectMutation();
+        const scope = try self.beginObjectMutation();
         var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
 
         var objects = try self.objectDatabase();
         try objects.deleteObject(id);
         if (self.isBound()) try self.incrementEpoch();
-        try self.finishBoundObjectMutation(scope);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 };
@@ -3488,18 +3478,11 @@ pub const VectorStoreView = struct {
         };
     }
 
-    fn beginBoundVectorMutation(self: VectorStoreView) Error!?BatchMutationScope {
+    /// Each vector mutation runs as one transaction, or one savepoint in a
+    /// caller transaction, bound or not (#313).
+    fn beginVectorMutation(self: VectorStoreView) Error!BatchMutationScope {
         try @import("extension_operations.zig").requireSourceIdle(&self.db.sqlite_db);
-        if (!self.isBound()) return null;
-        return try self.db.beginBatchMutation();
-    }
-
-    fn finishBoundVectorMutation(self: VectorStoreView, scope: ?BatchMutationScope) Error!void {
-        if (scope) |s| try self.db.finishBatchMutation(s);
-    }
-
-    fn rollbackBoundVectorMutation(self: VectorStoreView, scope: ?BatchMutationScope) Error!void {
-        if (scope) |s| try self.db.rollbackBatchMutation(s);
+        return self.db.beginBatchMutation(.member(self.slot));
     }
     /// Create a native vector collection.
     pub fn createVectorCollection(
@@ -3507,14 +3490,14 @@ pub const VectorStoreView = struct {
         name: []const u8,
         options: VectorCollectionOptions,
     ) Error!void {
-        const scope = try self.beginBoundVectorMutation();
+        const scope = try self.beginVectorMutation();
         var committed = false;
-        errdefer if (!committed) self.rollbackBoundVectorMutation(scope) catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
 
         var vectors = try self.vectorDatabase();
         try vectors.createVectorCollection(name, options);
         if (self.isBound()) try self.incrementEpoch();
-        try self.finishBoundVectorMutation(scope);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
@@ -3550,14 +3533,14 @@ pub const VectorStoreView = struct {
         vector_id: []const u8,
         values: VectorValuesConst,
     ) Error!void {
-        const scope = try self.beginBoundVectorMutation();
+        const scope = try self.beginVectorMutation();
         var committed = false;
-        errdefer if (!committed) self.rollbackBoundVectorMutation(scope) catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
 
         var vectors = try self.vectorDatabase();
         try vectors.putVector(collection_name, vector_id, values);
         if (self.isBound()) try self.incrementEpoch();
-        try self.finishBoundVectorMutation(scope);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
@@ -3567,8 +3550,7 @@ pub const VectorStoreView = struct {
         collection_name: []const u8,
         inputs: []const VectorInput,
     ) Error!void {
-        try @import("extension_operations.zig").requireSourceIdle(&self.db.sqlite_db);
-        const scope = try self.db.beginBatchMutation();
+        const scope = try self.beginVectorMutation();
         var committed = false;
         errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
 
@@ -3586,7 +3568,7 @@ pub const VectorStoreView = struct {
         collection_name: []const u8,
         vector_id: []const u8,
     ) Error!Vector {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var vectors = try self.vectorDatabase();
         return vectors.getVector(allocator, collection_name, vector_id);
@@ -3598,7 +3580,7 @@ pub const VectorStoreView = struct {
         collection_name: []const u8,
         vector_id: []const u8,
     ) Error!bool {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var vectors = try self.vectorDatabase();
         return vectors.hasVector(collection_name, vector_id);
@@ -3610,14 +3592,14 @@ pub const VectorStoreView = struct {
         collection_name: []const u8,
         vector_id: []const u8,
     ) Error!void {
-        const scope = try self.beginBoundVectorMutation();
+        const scope = try self.beginVectorMutation();
         var committed = false;
-        errdefer if (!committed) self.rollbackBoundVectorMutation(scope) catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
 
         var vectors = try self.vectorDatabase();
         try vectors.deleteVector(collection_name, vector_id);
         if (self.isBound()) try self.incrementEpoch();
-        try self.finishBoundVectorMutation(scope);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
@@ -3628,8 +3610,7 @@ pub const VectorStoreView = struct {
         collection_name: []const u8,
         vector_ids: []const []const u8,
     ) Error!void {
-        try @import("extension_operations.zig").requireSourceIdle(&self.db.sqlite_db);
-        const scope = try self.db.beginBatchMutation();
+        const scope = try self.beginVectorMutation();
         var committed = false;
         errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
 
@@ -3642,14 +3623,14 @@ pub const VectorStoreView = struct {
 
     /// Delete a vector collection and all private vector rows in it.
     pub fn deleteVectorCollection(self: VectorStoreView, name: []const u8) Error!void {
-        const scope = try self.beginBoundVectorMutation();
+        const scope = try self.beginVectorMutation();
         var committed = false;
-        errdefer if (!committed) self.rollbackBoundVectorMutation(scope) catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
 
         var vectors = try self.vectorDatabase();
         try vectors.deleteVectorCollection(name);
         if (self.isBound()) try self.incrementEpoch();
-        try self.finishBoundVectorMutation(scope);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
@@ -3661,7 +3642,7 @@ pub const VectorStoreView = struct {
         query: VectorValuesConst,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var vectors = try self.vectorDatabase();
         return vectors.searchVectors(allocator, collection_name, query, limit);
@@ -3675,7 +3656,7 @@ pub const VectorStoreView = struct {
         options: MultiI8CosineSearchOptions,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var vectors = try self.vectorDatabase();
         return vectors.searchMultiI8Cosine(allocator, collection_name, options, limit);
@@ -3690,7 +3671,7 @@ pub const VectorStoreView = struct {
         max_distance: f64,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var vectors = try self.vectorDatabase();
         return vectors.searchVectorsWithin(allocator, collection_name, query, max_distance, limit);
@@ -3705,7 +3686,7 @@ pub const VectorStoreView = struct {
         candidate_ids: []const []const u8,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var vectors = try self.vectorDatabase();
         return vectors.searchVectorsIn(allocator, collection_name, query, candidate_ids, limit);
@@ -3721,7 +3702,7 @@ pub const VectorStoreView = struct {
         max_distance: f64,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var vectors = try self.vectorDatabase();
         return vectors.searchVectorsInWithin(allocator, collection_name, query, candidate_ids, max_distance, limit);
@@ -3735,7 +3716,7 @@ pub const VectorStoreView = struct {
         source_vector_id: []const u8,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var vectors = try self.vectorDatabase();
         return vectors.searchVectorsById(allocator, collection_name, source_vector_id, limit);
@@ -3750,7 +3731,7 @@ pub const VectorStoreView = struct {
         candidate_ids: []const []const u8,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var vectors = try self.vectorDatabase();
         return vectors.searchVectorsByIdIn(allocator, collection_name, source_vector_id, candidate_ids, limit);
@@ -3765,7 +3746,7 @@ pub const VectorStoreView = struct {
         max_distance: f64,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var vectors = try self.vectorDatabase();
         return vectors.searchVectorsByIdWithin(allocator, collection_name, source_vector_id, max_distance, limit);
@@ -3781,7 +3762,7 @@ pub const VectorStoreView = struct {
         max_distance: f64,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var vectors = try self.vectorDatabase();
         return vectors.searchVectorsByIdInWithin(allocator, collection_name, source_vector_id, candidate_ids, max_distance, limit);
@@ -3832,39 +3813,35 @@ pub const GraphStoreView = struct {
         if (bound) |b| b.edge_types.clear() else self.db.main_graph_edge_types.clear();
     }
 
-    fn beginBoundGraphMutation(self: GraphStoreView) Error!bool {
+    /// Each single-row graph mutation runs as one transaction, or one
+    /// savepoint in a caller transaction, bound or not (#313).
+    fn beginGraphMutation(self: GraphStoreView) Error!BatchMutationScope {
         try @import("extension_operations.zig").requireSourceIdle(&self.db.sqlite_db);
-        if (!self.isBound() or hasActiveTransaction(&self.db.sqlite_db)) return false;
-        try self.db.sqlite_db.beginImmediate();
-        return true;
-    }
-
-    fn finishBoundGraphMutation(self: GraphStoreView, owns_transaction: bool) Error!void {
-        if (owns_transaction) try self.db.sqlite_db.commit();
+        return self.db.beginBatchMutation(.member(self.slot));
     }
     /// Create a named graph for application-provided relationship nodes.
     pub fn createGraph(self: GraphStoreView, name: []const u8) Error!void {
         self.invalidateActiveGraphEdgeTypes();
-        const owns_transaction = try self.beginBoundGraphMutation();
+        const scope = try self.beginGraphMutation();
         var committed = false;
-        errdefer if (owns_transaction and !committed) self.db.sqlite_db.rollback() catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
         try graphs.createGraph(name);
         if (self.isBound()) try self.incrementEpoch();
-        try self.finishBoundGraphMutation(owns_transaction);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
     /// Delete a graph and all of its Zova-owned graph nodes and edges.
     pub fn deleteGraph(self: GraphStoreView, name: []const u8) Error!void {
         self.invalidateActiveGraphEdgeTypes();
-        const owns_transaction = try self.beginBoundGraphMutation();
+        const scope = try self.beginGraphMutation();
         var committed = false;
-        errdefer if (owns_transaction and !committed) self.db.sqlite_db.rollback() catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
         try graphs.deleteGraph(name);
         if (self.isBound()) try self.incrementEpoch();
-        try self.finishBoundGraphMutation(owns_transaction);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
@@ -3888,19 +3865,19 @@ pub const GraphStoreView = struct {
 
     /// Create or update a graph node.
     pub fn putGraphNode(self: GraphStoreView, input: GraphNodeInput) Error!void {
-        const owns_transaction = try self.beginBoundGraphMutation();
+        const scope = try self.beginGraphMutation();
         var committed = false;
-        errdefer if (owns_transaction and !committed) self.db.sqlite_db.rollback() catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
         try graphs.putGraphNode(input);
         if (self.isBound()) try self.incrementEpoch();
-        try self.finishBoundGraphMutation(owns_transaction);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
     /// Upsert graph nodes atomically, using a savepoint in a caller transaction.
     pub fn putGraphNodes(self: GraphStoreView, inputs: []const GraphNodeInput) Error!void {
-        const scope = try self.db.beginBatchMutation();
+        const scope = try self.db.beginBatchMutation(.member(self.slot));
         var committed = false;
         errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
@@ -3913,7 +3890,7 @@ pub const GraphStoreView = struct {
     /// Upsert graph nodes atomically and return aligned opaque row keys.
     pub fn putGraphNodesKeyed(self: GraphStoreView, inputs: []const GraphNodeInput, out_keys: []i64) Error!void {
         if (out_keys.len != inputs.len) return error.InvalidArgument;
-        const scope = try self.db.beginBatchMutation();
+        const scope = try self.db.beginBatchMutation(.member(self.slot));
         var finished = false;
         errdefer if (!finished) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
@@ -3950,7 +3927,7 @@ pub const GraphStoreView = struct {
         defer std.heap.c_allocator.free(temporary_node_keys);
         const temporary_edge_keys = try std.heap.c_allocator.alloc(i64, edges.len);
         defer std.heap.c_allocator.free(temporary_edge_keys);
-        const scope = try self.db.beginBatchMutation();
+        const scope = try self.db.beginBatchMutation(.member(self.slot));
         var finished = false;
         errdefer if (!finished) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
@@ -3989,7 +3966,7 @@ pub const GraphStoreView = struct {
         defer std.heap.c_allocator.free(temporary_node_keys);
         const temporary_edge_keys = try std.heap.c_allocator.alloc(i64, edges.len);
         defer std.heap.c_allocator.free(temporary_edge_keys);
-        const scope = try self.db.beginBatchMutation();
+        const scope = try self.db.beginBatchMutation(.member(self.slot));
         var finished = false;
         errdefer if (!finished) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
@@ -4015,19 +3992,19 @@ pub const GraphStoreView = struct {
 
     /// Delete a graph node and its incident graph edges only.
     pub fn deleteGraphNode(self: GraphStoreView, graph_name: []const u8, node_id: []const u8) Error!void {
-        const owns_transaction = try self.beginBoundGraphMutation();
+        const scope = try self.beginGraphMutation();
         var committed = false;
-        errdefer if (owns_transaction and !committed) self.db.sqlite_db.rollback() catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
         try graphs.deleteGraphNode(graph_name, node_id);
         if (self.isBound()) try self.incrementEpoch();
-        try self.finishBoundGraphMutation(owns_transaction);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
     /// Delete graph nodes and incident edges atomically, including in caller transactions.
     pub fn deleteGraphNodes(self: GraphStoreView, graph_name: []const u8, node_ids: []const []const u8) Error!void {
-        const scope = try self.db.beginBatchMutation();
+        const scope = try self.db.beginBatchMutation(.member(self.slot));
         var committed = false;
         errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
@@ -4040,20 +4017,20 @@ pub const GraphStoreView = struct {
     /// Create an explicit directed graph edge.
     pub fn putGraphEdge(self: GraphStoreView, input: GraphEdgeInput) Error!void {
         self.invalidateActiveGraphEdgeTypes();
-        const owns_transaction = try self.beginBoundGraphMutation();
+        const scope = try self.beginGraphMutation();
         var committed = false;
-        errdefer if (owns_transaction and !committed) self.db.sqlite_db.rollback() catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
         try graphs.putGraphEdge(input);
         if (self.isBound()) try self.incrementEpoch();
-        try self.finishBoundGraphMutation(owns_transaction);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
     /// Insert graph edges atomically, using a savepoint in a caller transaction.
     pub fn putGraphEdges(self: GraphStoreView, inputs: []const GraphEdgeInput) Error!void {
         self.invalidateActiveGraphEdgeTypes();
-        const scope = try self.db.beginBatchMutation();
+        const scope = try self.db.beginBatchMutation(.member(self.slot));
         var committed = false;
         errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
@@ -4067,7 +4044,7 @@ pub const GraphStoreView = struct {
     pub fn putGraphEdgesKeyed(self: GraphStoreView, inputs: []const GraphEdgeInput, out_keys: []i64) Error!void {
         self.invalidateActiveGraphEdgeTypes();
         if (out_keys.len != inputs.len) return error.InvalidArgument;
-        const scope = try self.db.beginBatchMutation();
+        const scope = try self.db.beginBatchMutation(.member(self.slot));
         var finished = false;
         errdefer if (!finished) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
@@ -4078,14 +4055,14 @@ pub const GraphStoreView = struct {
     }
 
     pub fn graphEdgePayloadsGetMany(self: GraphStoreView, allocator: std.mem.Allocator, graph_name: []const u8, keys: []const i64) Error!GraphEdgePayloadLookupList {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var graphs = try self.graphDatabase();
         return try graphs.graphEdgePayloadsGetMany(allocator, graph_name, keys);
     }
 
     pub fn replaceGraphEdgePayloads(self: GraphStoreView, graph_name: []const u8, replacements: []const GraphEdgePayloadReplacement) Error!void {
-        const scope = try self.db.beginBatchMutation();
+        const scope = try self.db.beginBatchMutation(.member(self.slot));
         var finished = false;
         errdefer if (!finished) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
@@ -4109,20 +4086,20 @@ pub const GraphStoreView = struct {
 
     /// Delete an explicit graph edge.
     pub fn deleteGraphEdge(self: GraphStoreView, input: GraphEdgeInput) Error!void {
-        const owns_transaction = try self.beginBoundGraphMutation();
+        const scope = try self.beginGraphMutation();
         var committed = false;
-        errdefer if (owns_transaction and !committed) self.db.sqlite_db.rollback() catch {};
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
         try graphs.deleteGraphEdge(input);
         if (self.isBound()) try self.incrementEpoch();
-        try self.finishBoundGraphMutation(owns_transaction);
+        try self.db.finishBatchMutation(scope);
         committed = true;
     }
 
     /// Delete graph edges atomically, using a savepoint in a caller transaction.
     /// Missing endpoints and edges are ignored for replay safety.
     pub fn deleteGraphEdges(self: GraphStoreView, inputs: []const GraphEdgeInput) Error!void {
-        const scope = try self.db.beginBatchMutation();
+        const scope = try self.db.beginBatchMutation(.member(self.slot));
         var committed = false;
         errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
         var graphs = try self.graphDatabase();
@@ -4134,7 +4111,7 @@ pub const GraphStoreView = struct {
 
     /// Return bounded incoming or outgoing graph neighbors.
     pub fn graphNeighbors(self: GraphStoreView, allocator: std.mem.Allocator, options: GraphNeighborsOptions) Error!GraphNeighborList {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var graphs = try self.graphDatabase();
         return try graphs.graphNeighbors(allocator, options);
@@ -4142,21 +4119,21 @@ pub const GraphStoreView = struct {
 
     /// Return bounded incoming or outgoing neighbors with opaque row keys.
     pub fn graphNeighborsKeyed(self: GraphStoreView, allocator: std.mem.Allocator, options: GraphNeighborsOptions) Error!GraphKeyedNeighborList {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var graphs = try self.graphDatabase();
         return try graphs.graphNeighborsKeyed(allocator, options);
     }
 
     pub fn graphNodesGetManyKeyed(self: GraphStoreView, allocator: std.mem.Allocator, graph_name: []const u8, keys: []const i64) Error!GraphKeyedNodeLookupList {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var graphs = try self.graphDatabase();
         return try graphs.graphNodesGetManyKeyed(allocator, graph_name, keys);
     }
 
     pub fn graphEdgesGetManyKeyed(self: GraphStoreView, allocator: std.mem.Allocator, graph_name: []const u8, keys: []const i64) Error!GraphKeyedEdgeLookupList {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var graphs = try self.graphDatabase();
         return try graphs.graphEdgesGetManyKeyed(allocator, graph_name, keys);
@@ -4164,7 +4141,7 @@ pub const GraphStoreView = struct {
 
     /// Count incoming or outgoing graph edges, optionally restricted by type.
     pub fn graphDegree(self: GraphStoreView, options: GraphDegreeOptions) Error!u64 {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var graphs = try self.graphDatabase();
         return try graphs.graphDegree(options);
@@ -4179,7 +4156,7 @@ pub const GraphStoreView = struct {
         edge_type: ?[]const u8,
         out_degrees: []u64,
     ) Error!void {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var graphs = try self.graphDatabase();
         return try graphs.graphDegreeManyKeyed(graph_name, node_keys, direction, edge_type, out_degrees);
@@ -4187,7 +4164,7 @@ pub const GraphStoreView = struct {
 
     /// Return independently bounded opaque-key node and edge topology pages.
     pub fn graphScan(self: GraphStoreView, allocator: std.mem.Allocator, options: GraphScanOptions) Error!GraphScanResult {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var graphs = try self.graphDatabase();
         return try graphs.graphScan(allocator, options);
@@ -4195,7 +4172,7 @@ pub const GraphStoreView = struct {
 
     /// Return a bounded directed walk from one graph node.
     pub fn graphWalk(self: GraphStoreView, allocator: std.mem.Allocator, options: GraphWalkOptions) Error!GraphWalk {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var graphs = try self.graphDatabase();
         return try graphs.graphWalk(allocator, options);
@@ -4203,7 +4180,7 @@ pub const GraphStoreView = struct {
 
     /// Return a bounded incoming or outgoing directed walk from one graph node.
     pub fn graphWalkDirection(self: GraphStoreView, allocator: std.mem.Allocator, options: GraphWalkDirectionOptions) Error!GraphWalk {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var graphs = try self.graphDatabase();
         return try graphs.graphWalkDirection(allocator, options);
@@ -4216,7 +4193,7 @@ pub const GraphStoreView = struct {
         options: GraphWalkDirectionOptions,
         profile: *GraphWalkScanProfile,
     ) Error!GraphWalk {
-        const read_scope = try self.db.beginRead();
+        const read_scope = try self.db.beginRead(.readOf(self.slot));
         defer self.db.endRead(read_scope);
         var graphs = try self.graphDatabase();
         return try graphs.graphWalkDirectionProfiled(allocator, options, profile);
@@ -4734,5 +4711,6 @@ comptime {
         _ = @import("database_read_consistency_tests.zig");
         _ = @import("database_commit_protocol_tests.zig");
         _ = @import("database_cwal_set_tests.zig");
+        _ = @import("database_footprint_tests.zig");
     }
 }
