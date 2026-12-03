@@ -437,12 +437,17 @@ pub const ProgressMember = enum {
     graph_store,
 };
 
-/// One progress event. Events for one phase and member keep `total` fixed,
+/// One progress event. Events for one phase, member and slot keep `total` fixed,
 /// never decrease `done`, and end with `done == total`.
 pub const Progress = struct {
     phase: ProgressPhase,
     /// Null when the phase covers the whole set (`verify`, `publish`).
     member: ?ProgressMember,
+    /// Bound-store slot of `member` (`Database.listStores`), which tells
+    /// apart several stores of one kind; 0 for main and for the whole-set
+    /// phases. Migration events of a store report the slot the migrated set
+    /// gives it.
+    slot: u8 = 0,
     done: u64,
     total: u64,
 };

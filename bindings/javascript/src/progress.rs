@@ -11,6 +11,7 @@ use napi_derive::napi;
 pub struct NativeProgress {
     pub phase: String,
     pub member: Option<String>,
+    pub slot: u32,
     pub done: f64,
     pub total: f64,
 }
@@ -37,6 +38,7 @@ impl From<zova::Progress> for NativeProgress {
         Self {
             phase: phase.to_owned(),
             member,
+            slot: progress.slot,
             done: progress.done as f64,
             total: progress.total as f64,
         }

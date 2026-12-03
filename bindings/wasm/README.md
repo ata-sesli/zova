@@ -623,7 +623,7 @@ name is missing from the first column.
 | `commitProtocol`, `setCommitProtocol` | not applicable: the browser runtime keeps its own internal journal mode and exposes no commit-protocol choice; the experimental cross-file commit protocol (CWAL) needs WAL mode and POSIX file locks, and the browser build does not compile it |
 | `AsyncPool` (`open`, `readerCount`, `query`, `getObject`, `exec`, `putObject`, `listen`) | not applicable: one connection owns a persistent name, so there are no separate reader and writer handles to pool |
 | `hasChanged` | not applicable: a browser database is written only through its own worker connection, which already knows when it commits |
-| `createStore`, `bindStore`, `splitStore`, `unbindStore`, `boundStore`, `listStores`, `store` | not applicable: a named browser database is one file, and bound stores are separate files attached by path |
+| `createStore`, `bindStore`, `splitStore`, `unbindStore`, `boundStore`, `listStores`, `store`, `ObjectStoreView`, `VectorStoreView`, `GraphStoreView`, `kind` | not applicable: a named browser database is one file, and bound stores are separate files attached by path |
 
 ## Current boundaries
 

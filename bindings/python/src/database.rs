@@ -511,19 +511,20 @@ impl PyDatabase {
         Ok(stores.into_iter().map(PyStoreEntry::from).collect())
     }
 
-    /// A `Database` whose calls of `kind` ("objects", "vectors" or "graphs";
-    /// the singular names work too) go to the bound store `name`. It shares
-    /// this database's connection: calls of another kind, and other database
-    /// calls, raise `ZOVA_MISUSE`, except the transaction calls, which act on
-    /// this database. Calls raise `ZOVA_BOUND_STORE_NOT_FOUND` once the store
-    /// is unbound. The view keeps this database open until it is closed.
-    pub(crate) fn store(&mut self, kind: &str, name: &str) -> PyResult<PyDatabase> {
+    /// A view of the bound store `name` of `kind` ("objects", "vectors" or
+    /// "graphs"; the singular names work too): an `ObjectStoreView`,
+    /// `VectorStoreView` or `GraphStoreView` with only that kind's calls. It
+    /// shares this database's connection; its transaction calls act on this
+    /// database. Calls raise `ZOVA_BOUND_STORE_NOT_FOUND` once the store is
+    /// unbound. The view keeps this database open until it is closed.
+    pub(crate) fn store(&mut self, py: Python<'_>, kind: &str, name: &str) -> PyResult<Py<PyAny>> {
         let kind = parse_store_role(kind)?;
         let view = self.db_mut()?.store_view(kind, name).map_err(zova_error)?;
-        Ok(PyDatabase {
+        let view = PyDatabase {
             inner: Some(view.into_database()),
             release_gil: false,
-        })
+        };
+        crate::store_view::store_view(py, kind, view)
     }
 
     pub(crate) fn set_busy_timeout(&mut self, milliseconds: u32) -> PyResult<()> {

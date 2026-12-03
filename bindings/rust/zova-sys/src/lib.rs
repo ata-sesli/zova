@@ -918,6 +918,7 @@ pub struct zova_progress {
     pub member: u32,
     pub done: u64,
     pub total: u64,
+    pub slot: u32,
 }
 
 /// Returns non-zero to cancel the operation.

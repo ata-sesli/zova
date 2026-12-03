@@ -219,8 +219,9 @@ pub fn writeStatsText(stdout: *std.Io.Writer, path: []const u8, limit: usize, su
         try stdout.writeAll("  none\n");
     } else {
         for (summary.vector_collections) |item| {
-            try stdout.print("  {s} dimensions={d} metric={s} vectors={d} stored_bytes={d}\n", .{
-                item.name,
+            try stdout.print("  {s}", .{item.name});
+            if (item.store) |store| try stdout.print(" store={s}", .{store});
+            try stdout.print(" dimensions={d} metric={s} vectors={d} stored_bytes={d}\n", .{
                 item.dimensions,
                 item.metric,
                 item.vector_count,
@@ -950,6 +951,10 @@ fn writeVectorCollectionStatsJson(stdout: *std.Io.Writer, items: []const VectorC
         if (index != 0) try stdout.writeAll(", ");
         try stdout.writeAll("{\"name\": ");
         try writeJsonString(stdout, item.name);
+        if (item.store) |store| {
+            try stdout.writeAll(", \"store\": ");
+            try writeJsonString(stdout, store);
+        }
         try stdout.writeAll(", \"dimensions\": ");
         try stdout.print("{d}", .{item.dimensions});
         try stdout.writeAll(", \"metric\": ");

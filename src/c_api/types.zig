@@ -593,6 +593,7 @@ pub const zova_progress = extern struct {
     member: u32,
     done: u64,
     total: u64,
+    slot: u32,
 };
 
 /// Returns non-zero to cancel the operation.

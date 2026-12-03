@@ -10,6 +10,7 @@ mod pool;
 mod progress;
 mod sql_function;
 mod statement;
+mod store_view;
 mod vector;
 
 use database::{
@@ -51,6 +52,9 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ZovaError", py.get_type::<ZovaError>())?;
     m.add("ClosedHandleError", py.get_type::<ClosedHandleError>())?;
     m.add_class::<PyDatabase>()?;
+    m.add_class::<store_view::PyObjectStoreView>()?;
+    m.add_class::<store_view::PyVectorStoreView>()?;
+    m.add_class::<store_view::PyGraphStoreView>()?;
     m.add_class::<PyPool>()?;
     m.add_class::<PySavepointContext>()?;
     m.add_class::<PyNotification>()?;
