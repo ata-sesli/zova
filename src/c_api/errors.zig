@@ -75,7 +75,7 @@ pub fn okDb(handle: *DatabaseHandle) zova_status {
 }
 
 pub fn failMessage(message: ?*zova_message, err: anyerror) zova_status {
-    setMessage(message, @errorName(err));
+    setMessage(message, fixedMessage(err) orelse @errorName(err));
     return statusFromError(err);
 }
 
@@ -84,12 +84,14 @@ pub fn failMessageStatusString(message: ?*zova_message, status: zova_status, tex
     return status;
 }
 
-// Prefer the message SQLite gave when the call failed, then SQLite's current
-// connection error; fall back to the Zig error name for Zova-native failures or
-// argument validation.
+// Prefer the message SQLite gave when the call failed, then Zova's fixed
+// message for a failure SQLite did not report, then SQLite's current
+// connection error; fall back to the Zig error name for other Zova-native
+// failures or argument validation.
 
 fn setLastError(handle: *DatabaseHandle, err: anyerror) void {
     if (handle.sqlite_failure.message(err)) |message| return setLastErrorString(handle, message);
+    if (fixedMessage(err)) |message| return setLastErrorString(handle, message);
     const sqlite_message = handle.db.errorMessage();
     if (!std.mem.eql(u8, sqlite_message, "not an error") and sqlite_message.len > 0) {
         setLastErrorString(handle, sqlite_message);
@@ -138,6 +140,20 @@ pub fn clearMessage(message: ?*zova_message) void {
     zova_message_free(out);
 }
 
+/// The message for a stable status that Zova, not SQLite, reports, so that it
+/// never reaches the caller with an empty or unrelated SQLite message.
+fn fixedMessage(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.CommitSetBroken => "the CWAL set is broken: a writer rolled back after a member had published; close every handle of the set, then reopen",
+        error.CommitSetNeedsRepair => "the CWAL set needs repair: recovery found a state it cannot resolve; run zova salvage instead of retrying the open",
+        error.MemberOwned => "a CWAL member file belongs to another set, has more than one hard link, or is still held by a reader of the set it was unbound from",
+        error.UnsupportedFilesystem => "the database is on a network filesystem; CWAL needs a local filesystem",
+        error.Conflict => "the transaction conflicted with another CWAL writer and was aborted; roll back and retry the whole transaction",
+        error.BoundStoreLimit => "every bound-store slot is taken: a database binds at most 30 stores; unbind a store first",
+        else => null,
+    };
+}
+
 // This is the only error translation table for the ABI. New public Zova errors
 // should be considered here deliberately instead of leaking as SQLITE_ERROR.
 
@@ -162,6 +178,8 @@ fn statusFromError(err: anyerror) zova_status {
         error.CommitSetBroken => .COMMIT_SET_BROKEN,
         error.CommitSetNeedsRepair => .COMMIT_SET_NEEDS_REPAIR,
         error.MemberOwned => .MEMBER_OWNED,
+        error.UnsupportedFilesystem => .UNSUPPORTED_FILESYSTEM,
+        error.Conflict => .CONFLICT,
         error.DestinationExists => .DESTINATION_EXISTS,
         error.ZovaNameConflict => .ZOVA_NAME_CONFLICT,
         error.ObjectNotFound => .OBJECT_NOT_FOUND,
@@ -246,6 +264,8 @@ fn statusName(status: c_int) [*:0]const u8 {
         @backingInt(zova_status.COMMIT_SET_BROKEN) => "ZOVA_COMMIT_SET_BROKEN",
         @backingInt(zova_status.COMMIT_SET_NEEDS_REPAIR) => "ZOVA_COMMIT_SET_NEEDS_REPAIR",
         @backingInt(zova_status.MEMBER_OWNED) => "ZOVA_MEMBER_OWNED",
+        @backingInt(zova_status.UNSUPPORTED_FILESYSTEM) => "ZOVA_UNSUPPORTED_FILESYSTEM",
+        @backingInt(zova_status.CONFLICT) => "ZOVA_CONFLICT",
         @backingInt(zova_status.OBJECT_NOT_FOUND) => "ZOVA_OBJECT_NOT_FOUND",
         @backingInt(zova_status.OBJECT_ALREADY_EXISTS) => "ZOVA_OBJECT_ALREADY_EXISTS",
         @backingInt(zova_status.OBJECT_CHUNK_NOT_FOUND) => "ZOVA_OBJECT_CHUNK_NOT_FOUND",

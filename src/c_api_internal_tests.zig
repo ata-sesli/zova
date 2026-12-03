@@ -3765,22 +3765,139 @@ test "c api checkpoint covers the set and validates requests" {
     try std.testing.expectEqual(zova_status.OK, zova_database_rollback(&.{ .db = db }));
 }
 
-test "c api maps and names the commit-set statuses" {
+test "c api maps and names the CWAL statuses with a fixed message" {
     try std.testing.expectEqual(@as(c_int, 39), @backingInt(zova_status.COMMIT_SET_BROKEN));
     try std.testing.expectEqual(@as(c_int, 40), @backingInt(zova_status.COMMIT_SET_NEEDS_REPAIR));
     try std.testing.expectEqual(@as(c_int, 41), @backingInt(zova_status.MEMBER_OWNED));
+    try std.testing.expectEqual(@as(c_int, 42), @backingInt(zova_status.UNSUPPORTED_FILESYSTEM));
+    try std.testing.expectEqual(@as(c_int, 43), @backingInt(zova_status.CONFLICT));
     try std.testing.expectEqualStrings("ZOVA_COMMIT_SET_BROKEN", std.mem.span(zova_status_name(39)));
     try std.testing.expectEqualStrings("ZOVA_COMMIT_SET_NEEDS_REPAIR", std.mem.span(zova_status_name(40)));
     try std.testing.expectEqualStrings("ZOVA_MEMBER_OWNED", std.mem.span(zova_status_name(41)));
+    try std.testing.expectEqualStrings("ZOVA_UNSUPPORTED_FILESYSTEM", std.mem.span(zova_status_name(42)));
+    try std.testing.expectEqualStrings("ZOVA_CONFLICT", std.mem.span(zova_status_name(43)));
 
     var db: ?*zova_database = null;
     try std.testing.expectEqual(zova_status.OK, zova_database_create_memory(&.{ .out_db = &db, .out_error_message = null }));
     defer _ = zova_database_close(db);
     const handle = databaseHandleRaw(db).?;
     const failDb = @import("c_api/errors.zig").failDb;
-    try std.testing.expectEqual(zova_status.COMMIT_SET_BROKEN, failDb(handle, error.CommitSetBroken));
-    try std.testing.expectEqual(zova_status.COMMIT_SET_NEEDS_REPAIR, failDb(handle, error.CommitSetNeedsRepair));
-    try std.testing.expectEqual(zova_status.MEMBER_OWNED, failDb(handle, error.MemberOwned));
+    const failMessage = @import("c_api/errors.zig").failMessage;
+    const cases = [_]struct { err: anyerror, status: zova_status, text: []const u8 }{
+        .{ .err = error.CommitSetBroken, .status = .COMMIT_SET_BROKEN, .text = "close every handle" },
+        .{ .err = error.CommitSetNeedsRepair, .status = .COMMIT_SET_NEEDS_REPAIR, .text = "zova salvage" },
+        .{ .err = error.MemberOwned, .status = .MEMBER_OWNED, .text = "hard link" },
+        .{ .err = error.UnsupportedFilesystem, .status = .UNSUPPORTED_FILESYSTEM, .text = "local filesystem" },
+        .{ .err = error.Conflict, .status = .CONFLICT, .text = "retry the whole transaction" },
+        .{ .err = error.BoundStoreLimit, .status = .BOUND_STORE_LIMIT, .text = "30 stores" },
+    };
+    for (cases) |case| {
+        // A failed SQLite call leaves a connection error behind; the fixed
+        // message must win over it.
+        try std.testing.expect(zova_database_exec(&.{ .db = db, .sql = "select * from no_such_table" }) != .OK);
+        try std.testing.expectEqual(case.status, failDb(handle, case.err));
+        const last = std.mem.span(zova_database_last_error_message(db));
+        try std.testing.expect(std.mem.indexOf(u8, last, case.text) != null);
+
+        var message: zova_message = .{ .data = null, .len = 0 };
+        defer zova_message_free(&message);
+        try std.testing.expectEqual(case.status, failMessage(&message, case.err));
+        try std.testing.expect(std.mem.indexOf(u8, message.data.?[0..message.len], case.text) != null);
+    }
+}
+
+fn expectOpenStatus(path: [:0]const u8, status: zova_status, text: []const u8) !void {
+    var db: ?*zova_database = null;
+    var message: zova_message = .{ .data = null, .len = 0 };
+    defer zova_message_free(&message);
+    try std.testing.expectEqual(status, zova_database_open(&.{ .path = path, .out_db = &db, .out_error_message = &message }));
+    try std.testing.expect(db == null);
+    try std.testing.expect(std.mem.indexOf(u8, message.data.?[0..message.len], text) != null);
+}
+
+test "c api reports CWAL member ownership, repair and a broken set with their messages" {
+    // The body reaches into the CWAL connection, which only exists in a CWAL
+    // build.
+    if (comptime @import("database/cwal_set.zig").available) try expectCwalStatuses();
+}
+
+fn expectCwalStatuses() !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/owned.zova", .{tmp.sub_path[0..]}, 0);
+    var alias_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const alias_path = try std.fmt.bufPrintSentinel(&alias_buffer, ".zig-cache/tmp/{s}/alias.zova", .{tmp.sub_path[0..]}, 0);
+
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_commit_protocol(&.{ .db = db, .protocol = c_api_internal.ZOVA_COMMIT_PROTOCOL_CWAL }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "create table rows(x)" }));
+
+    // A writer rolled back after publishing marks the set broken; every
+    // handle then reports it until all have closed.
+    var reader: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_open_with_options(&.{ .path = db_path, .flags = c_api_internal.ZOVA_OPEN_READ_ONLY, .busy_timeout_ms = 0, .out_db = &reader, .out_error_message = null }));
+    const conn = databaseHandleRaw(db).?.db.cwal_conn.?;
+    @atomicStore(u32, &conn.snap.?.broken, 1, .seq_cst);
+    try std.testing.expectEqual(zova_status.COMMIT_SET_BROKEN, zova_database_exec(&.{ .db = reader, .sql = "select count(*) from rows" }));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(reader)), "close every handle") != null);
+    try std.testing.expectEqual(zova_status.OK, zova_database_close(reader));
+    try std.testing.expectEqual(zova_status.OK, zova_database_close(db));
+
+    // A member with a second hard link is refused while the link exists.
+    try std.testing.expectEqual(@as(c_int, 0), std.c.link(db_path.ptr, alias_path.ptr));
+    try expectOpenStatus(db_path, .MEMBER_OWNED, "hard link");
+    try std.testing.expectEqual(@as(c_int, 0), std.c.unlink(alias_path.ptr));
+
+    // The CWAL flag in the header without CWAL's marker tables.
+    try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_commit_protocol(&.{ .db = db, .protocol = c_api_internal.ZOVA_COMMIT_PROTOCOL_PLAIN_WAL }));
+    var checkpoint: c_api_internal.zova_checkpoint_result = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_checkpoint(&.{ .db = db, .mode = @import("c_api/types.zig").ZOVA_CHECKPOINT_TRUNCATE, .out_result = &checkpoint }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_close(db));
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const file = try std.Io.Dir.cwd().openFile(io, db_path, .{ .mode = .read_write });
+        defer file.close(io);
+        var application_id: [4]u8 = undefined;
+        std.mem.writeInt(u32, &application_id, 1514362673, .big);
+        try file.writePositionalAll(io, &application_id, 68);
+    }
+    try expectOpenStatus(db_path, .COMMIT_SET_NEEDS_REPAIR, "zova salvage");
+}
+
+test "c api reports a bind with every slot taken as BOUND_STORE_LIMIT with its message" {
+    const ci = c_api_internal;
+    const object_member = @import("c_api/types.zig").ZOVA_PROGRESS_MEMBER_OBJECT_STORE;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/limit.zova", .{tmp.sub_path[0..]}, 0);
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try std.fmt.bufPrintSentinel(&store_buffer, ".zig-cache/tmp/{s}/objects.zova", .{tmp.sub_path[0..]}, 0);
+
+    var graph_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const graph_path = try std.fmt.bufPrintSentinel(&graph_buffer, ".zig-cache/tmp/{s}/graphs.zova", .{tmp.sub_path[0..]}, 0);
+    try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = object_member, .path = store_path, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = @import("c_api/types.zig").ZOVA_PROGRESS_MEMBER_GRAPH_STORE, .path = graph_path, .out_error_message = null }));
+    {
+        // Until the named-store API (#309) exists, rows are the only way to
+        // take every slot, and the C ABI does not let SQL write them.
+        var setup = try zova.Database.create(db_path);
+        defer setup.deinit();
+        try setup.bindGraphStore(graph_path);
+        try setup.exec(
+            \\with recursive n(slot) as (select 2 union all select slot + 1 from n where slot < 30)
+            \\insert into _zova_bound_stores (role, name, slot, path, store_id, bound_set_id, epoch, created_at_unix)
+            \\select 'graph_store', 'store_' || slot, slot, 'unused.zova', printf('%064d', slot), printf('%064d', slot), 0, 0 from n
+        );
+    }
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    defer _ = zova_database_close(db);
+    try std.testing.expectEqual(zova_status.BOUND_STORE_LIMIT, ci.zova_database_bind_store(&.{ .db = db, .member = object_member, .path = store_path }));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(db)), "30 stores") != null);
 }
 
 test "c api reports a write from a stale WAL view as BUSY_SNAPSHOT" {

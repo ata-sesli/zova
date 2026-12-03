@@ -132,6 +132,7 @@ def test_cwal_reports_member_owned_and_needs_repair_by_name(tmp_path):
     os.link(path, alias)
     error = _expect_status(lambda: zova.Database.open(path), "ZOVA_MEMBER_OWNED")
     assert error.status == 41
+    assert "hard link" in str(error)
     os.unlink(alias)
     with zova.Database.open(path) as db:
         db.set_commit_protocol("plain_wal")
@@ -149,6 +150,7 @@ def test_cwal_reports_member_owned_and_needs_repair_by_name(tmp_path):
     )
     error = _expect_status(lambda: zova.Database.open(path), "ZOVA_COMMIT_SET_NEEDS_REPAIR")
     assert error.status == 40
+    assert "zova salvage" in str(error)
     _expect_status(lambda: zova.Database.open(path, read_only=True), "ZOVA_COMMIT_SET_NEEDS_REPAIR")
 
 

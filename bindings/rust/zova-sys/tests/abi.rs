@@ -225,6 +225,12 @@ fn abi_version_and_status_names_are_available() {
                 "ZOVA_COMMIT_SET_NEEDS_REPAIR",
             ),
             (zova_sys::ZOVA_MEMBER_OWNED, "ZOVA_MEMBER_OWNED"),
+            (
+                zova_sys::ZOVA_UNSUPPORTED_FILESYSTEM,
+                "ZOVA_UNSUPPORTED_FILESYSTEM",
+            ),
+            (zova_sys::ZOVA_CONFLICT, "ZOVA_CONFLICT"),
+            (zova_sys::ZOVA_BOUND_STORE_LIMIT, "ZOVA_BOUND_STORE_LIMIT"),
         ] {
             assert_eq!(
                 CStr::from_ptr(zova_sys::zova_status_name(status))

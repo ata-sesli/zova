@@ -78,6 +78,8 @@ const (
 	StatusCommitSetBroken          Status = C.ZOVA_COMMIT_SET_BROKEN
 	StatusCommitSetNeedsRepair     Status = C.ZOVA_COMMIT_SET_NEEDS_REPAIR
 	StatusMemberOwned              Status = C.ZOVA_MEMBER_OWNED
+	StatusUnsupportedFilesystem    Status = C.ZOVA_UNSUPPORTED_FILESYSTEM
+	StatusConflict                 Status = C.ZOVA_CONFLICT
 )
 
 // Step is the result of advancing a prepared statement.

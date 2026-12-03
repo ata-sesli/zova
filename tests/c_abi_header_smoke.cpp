@@ -46,8 +46,9 @@ static_assert(sizeof(zova_database_has_changed_request) == 16 && offsetof(zova_d
 static_assert(sizeof(zova_pool_register_function_request) == 48 && offsetof(zova_pool_register_function_request, callback) == 32,
               "pool register function request layout is stable");
 static_assert(sizeof(zova_pool_set_object_compression_request) == 16, "pool compression request layout is stable");
-static_assert(ZOVA_COMMIT_SET_BROKEN == 39 && ZOVA_COMMIT_SET_NEEDS_REPAIR == 40 && ZOVA_MEMBER_OWNED == 41,
-              "commit-set status values are stable");
+static_assert(ZOVA_COMMIT_SET_BROKEN == 39 && ZOVA_COMMIT_SET_NEEDS_REPAIR == 40 && ZOVA_MEMBER_OWNED == 41 &&
+                  ZOVA_UNSUPPORTED_FILESYSTEM == 42 && ZOVA_CONFLICT == 43 && ZOVA_BOUND_STORE_LIMIT == 64,
+              "CWAL status values are stable");
 static_assert(ZOVA_COMMIT_PROTOCOL_CWAL == 1 && ZOVA_COMMIT_PROTOCOL_PLAIN_WAL == 2, "commit protocol values are stable");
 static_assert(sizeof(zova_commit_protocol) == 4, "commit protocol is a 32-bit value");
 static_assert(sizeof(zova_database_set_commit_protocol_request) == 16, "set commit protocol request is fixed layout");

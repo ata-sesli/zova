@@ -52,7 +52,7 @@ idiomatic safe representation.
 | Opaque-key topology, payloads, scans, fresh build | Yes | Yes | Yes | Yes | Yes | Yes |
 | Store create/bind/split/unbind management | Yes | Yes | Yes | Yes | Yes | Yes |
 | Application-authored callbacks/extensions | Selected surfaces | Selected surfaces | SQL functions, linked plugins | SQL functions, linked plugins | SQL functions, linked plugins | SQL functions, linked plugins |
-| Cross-file commit protocol (CWAL), experimental | Yes | Yes | Yes | Yes | Yes | Yes |
+| Cross-file commit protocol (CWAL) | Yes | Yes | Yes | Yes | Yes | Yes |
 
 The low-level opaque-key and fresh-build APIs are supported C ABI contracts,
 not private implementation hooks. The safe Rust crate, the Python package,
@@ -68,12 +68,11 @@ binding wraps it. The browser package does not offer it: a named browser
 database is one file.
 
 The cross-file commit protocol (CWAL, `zova_database_set_commit_protocol` and
-the statuses `ZOVA_COMMIT_SET_BROKEN`, `ZOVA_COMMIT_SET_NEEDS_REPAIR` and
-`ZOVA_MEMBER_OWNED`) is experimental and outside the stable 1.x contract. Only
-native libraries for Linux and macOS support it; Windows builds return
-`ZOVA_UNSUPPORTED_ZOVA_VERSION`. The call's name and the status numbers are
-reserved, but its behavior may change, and the browser package does not offer
-it. `zova_database_commit_protocol` reports `ZOVA_COMMIT_PROTOCOL_CWAL` or
+`zova_database_commit_protocol`) is part of the stable contract from 2.0.0,
+together with its statuses (see [Errors and statuses](#errors-and-statuses)).
+Only native libraries for Linux and macOS support it; Windows builds return
+`ZOVA_UNSUPPORTED_ZOVA_VERSION`. The browser package does not offer it.
+`zova_database_commit_protocol` reports `ZOVA_COMMIT_PROTOCOL_CWAL` or
 `ZOVA_COMMIT_PROTOCOL_PLAIN_WAL` on every native build.
 
 ## Errors and statuses
@@ -92,6 +91,32 @@ it. `zova_database_commit_protocol` reports `ZOVA_COMMIT_PROTOCOL_CWAL` or
   `ZOVA_BUSY` since 1.6.0. `docs/concurrency.md` states, per lock error,
   whether the call waits for the busy timeout, whether the transaction stays
   open, and whether to retry the call or the whole transaction.
+- From 2.0.0 each CWAL status has one meaning and one reaction:
+  - `ZOVA_COMMIT_SET_BROKEN` (39): a writer rolled back after a member had
+    published. Every handle of the set gets this status until every handle has
+    closed; the next open recovers. Close all handles, then reopen.
+  - `ZOVA_COMMIT_SET_NEEDS_REPAIR` (40): recovery found a state it cannot
+    resolve alone. Run `zova salvage`; do not retry the open.
+  - `ZOVA_MEMBER_OWNED` (41): the file belongs to another set, has more than
+    one hard link, or (after an unbind) a reader of the old set still holds
+    it. Close the other set's handles, or remove the extra link.
+  - `ZOVA_UNSUPPORTED_FILESYSTEM` (42): the location is a network filesystem.
+    Use a local filesystem.
+  - `ZOVA_CONFLICT` (43): a multi-writer CWAL transaction was aborted because
+    it conflicted with another writer. Later statements return it until the
+    rollback, which succeeds. Retry the whole transaction; Zova never replays
+    caller code. It is distinct from `ZOVA_BUSY` and `ZOVA_BUSY_SNAPSHOT`.
+  - `ZOVA_BUSY` (10) from a CWAL open: the set has no free read-write slot
+    (until multi-writer CWAL, its one read-write handle is open elsewhere), or
+    a protocol switch or repair holds it. Open read-only, or retry after the
+    writer closes.
+  - `ZOVA_MIGRATION_REQUIRED` (35) from open: an older, migratable storage
+    format, such as any 1.x database. Run `zova migrate`.
+  - `ZOVA_BOUND_STORE_LIMIT` (64): the database already has 30 bound stores.
+    Unbind a store first; retrying the same bind does not help.
+
+  Each reaches the caller with a message: SQLite's, recorded when the call
+  failed, or a fixed Zova message when SQLite reported nothing.
 
 ## Ownership and lifetimes
 

@@ -49,7 +49,7 @@
  *   explicit transactions, explicit vacuum, in-place free-page reclaim,
  *   set-wide WAL checkpoints,
  *   bound object, vector and graph stores,
- *   the experimental cross-file commit protocol (CWAL),
+ *   the cross-file commit protocol (CWAL),
  *   conversion, backup, compact copy, restore-to-new-file, in-memory
  *   databases, objects, chunks, manifests, range reads, assembly,
  *   ObjectWriter, native vectors, and native graph relationships.
@@ -96,11 +96,15 @@ enum {
     ZOVA_FRESH_VALUE_BLOB = 4
 };
 
-/* Stable status values for the 1.x ABI surface. */
+/* Stable status values for the 2.x ABI surface. */
 typedef enum zova_status {
     ZOVA_OK = 0,
     ZOVA_INVALID_ARGUMENT = 1,
     ZOVA_OUT_OF_MEMORY = 2,
+    /* From a CWAL open: the set has no free read-write slot (until
+     * multi-writer CWAL, its one read-write handle is open elsewhere), or a
+     * protocol switch or repair holds it. Open read-only, or retry after the
+     * writer closes. */
     ZOVA_BUSY = 10,
     ZOVA_LOCKED = 11,
     ZOVA_CONSTRAINT = 12,
@@ -120,13 +124,30 @@ typedef enum zova_status {
     ZOVA_UNSUPPORTED_ZOVA_VERSION = 32,
     ZOVA_DESTINATION_EXISTS = 33,
     ZOVA_ZOVA_NAME_CONFLICT = 34,
+    /* From open: an older, migratable storage format, such as any 1.x
+     * database. Run zova migrate. */
     ZOVA_MIGRATION_REQUIRED = 35,
     ZOVA_UNSUPPORTED_FUTURE_FORMAT = 36,
     ZOVA_UNSUPPORTED_LEGACY_FORMAT = 37,
     ZOVA_NO_MIGRATION_PATH = 38,
+    /* A writer rolled back after a member of its CWAL set had published.
+     * Every handle of the set gets this status until every handle has closed;
+     * the next open recovers. Close all handles of the set, then reopen. */
     ZOVA_COMMIT_SET_BROKEN = 39,
+    /* CWAL recovery found a state it cannot resolve alone. Run zova salvage;
+     * do not retry the open. */
     ZOVA_COMMIT_SET_NEEDS_REPAIR = 40,
+    /* A CWAL member file belongs to another set, has more than one hard link,
+     * or (after an unbind) a reader of the old set still holds it. Close the
+     * other set's handles, or remove the extra link. */
     ZOVA_MEMBER_OWNED = 41,
+    /* The database is on a network filesystem. Use a local filesystem. */
+    ZOVA_UNSUPPORTED_FILESYSTEM = 42,
+    /* A multi-writer CWAL transaction was aborted because it conflicted with
+     * another writer. Later statements return ZOVA_CONFLICT until rollback,
+     * which succeeds. Retry the whole transaction: Zova never replays it.
+     * Distinct from ZOVA_BUSY and ZOVA_BUSY_SNAPSHOT. */
+    ZOVA_CONFLICT = 43,
     ZOVA_OBJECT_NOT_FOUND = 50,
     ZOVA_OBJECT_ALREADY_EXISTS = 51,
     ZOVA_OBJECT_CHUNK_NOT_FOUND = 52,
@@ -141,7 +162,8 @@ typedef enum zova_status {
     ZOVA_BOUND_STORE_EXISTS = 60,
     ZOVA_BOUND_STORE_NOT_FOUND = 61,
     ZOVA_BOUND_STORE_INVALID = 62,
-    /* Every bound-store slot is taken: a database binds at most 30 stores. */
+    /* Every bound-store slot is taken: a database binds at most 30 stores.
+     * Unbind a store first; retrying the same bind does not help. */
     ZOVA_BOUND_STORE_LIMIT = 64,
     ZOVA_VECTOR_COLLECTION_EXISTS = 70,
     ZOVA_VECTOR_COLLECTION_NOT_FOUND = 71,
@@ -1010,7 +1032,7 @@ typedef struct zova_database_checkpoint_request {
 } zova_database_checkpoint_request;
 
 /*
- * Experimental: the commit protocol of a database set (the main database and
+ * The commit protocol of a database set (the main database and
  * its bound stores): ZOVA_COMMIT_PROTOCOL_CWAL or
  * ZOVA_COMMIT_PROTOCOL_PLAIN_WAL. The value 0 is not defined, and
  * zova_database_set_commit_protocol returns ZOVA_MISUSE for 0 or any other
@@ -1040,10 +1062,9 @@ typedef struct zova_database_checkpoint_request {
  * zova_database_commit_protocol sets *out to the protocol of the set this
  * handle has open, in every build. out is required. A busy timeout set after open returns to
  * the value the handle was opened with.
- * A CWAL set that crashed mid-commit while other handles had it open fails
- * with ZOVA_COMMIT_SET_BROKEN (close every handle and reopen), one that
- * cannot be repaired safely with ZOVA_COMMIT_SET_NEEDS_REPAIR, and a member
- * file that another open set owns with ZOVA_MEMBER_OWNED.
+ * CWAL failures report ZOVA_COMMIT_SET_BROKEN, ZOVA_COMMIT_SET_NEEDS_REPAIR,
+ * ZOVA_MEMBER_OWNED, ZOVA_UNSUPPORTED_FILESYSTEM and ZOVA_CONFLICT; the
+ * zova_status enum documents each one's meaning and the caller's reaction.
  */
 typedef enum zova_commit_protocol {
     ZOVA_COMMIT_PROTOCOL_CWAL = 1,

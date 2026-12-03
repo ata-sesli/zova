@@ -229,7 +229,9 @@ describe("checkpoint and commit protocol", () => {
     }
     // A member with a second hard link is refused while the link exists.
     linkSync(file, alias);
-    expect(expectCode(() => Database.open(file), "ZOVA_MEMBER_OWNED").status).toBe(41);
+    const owned = expectCode(() => Database.open(file), "ZOVA_MEMBER_OWNED");
+    expect(owned.status).toBe(41);
+    expect(owned.message).toContain("hard link");
     unlinkSync(alias);
     const plain = Database.open(file);
     plain.setCommitProtocol("plain_wal");
@@ -245,7 +247,9 @@ describe("checkpoint and commit protocol", () => {
       'db.exec("pragma wal_checkpoint(truncate)");',
       "db.close();",
     ].join(" ")], { env: { ...process.env, ZOVA_TEST_FILE: file } });
-    expect(expectCode(() => Database.open(file), "ZOVA_COMMIT_SET_NEEDS_REPAIR").status).toBe(40);
+    const repair = expectCode(() => Database.open(file), "ZOVA_COMMIT_SET_NEEDS_REPAIR");
+    expect(repair.status).toBe(40);
+    expect(repair.message).toContain("zova salvage");
     expectCode(() => Database.open(file, { readOnly: true }), "ZOVA_COMMIT_SET_NEEDS_REPAIR");
   });
 
