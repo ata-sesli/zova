@@ -108,9 +108,14 @@ fn set_commit_protocol_switches_a_set_or_reports_an_unsupported_library() {
         Status::CommitSetBroken,
         Status::CommitSetNeedsRepair,
         Status::MemberOwned,
+        Status::UnsupportedFilesystem,
+        Status::Conflict,
     ] {
         assert_eq!(Status::from_raw(status.raw()), status);
     }
+    assert_eq!(Status::UnsupportedFilesystem.raw(), 42);
+    assert_eq!(Status::Conflict.raw(), 43);
+    assert_eq!(Status::Conflict.name(), "ZOVA_CONFLICT");
     assert_eq!(Status::CommitSetBroken.name(), "ZOVA_COMMIT_SET_BROKEN");
     assert_eq!(
         Status::CommitSetNeedsRepair.name(),
@@ -187,6 +192,56 @@ fn set_commit_protocol_switches_a_set_or_reports_an_unsupported_library() {
             .unwrap();
         assert_eq!(shared.commit_protocol().unwrap(), CommitProtocol::PlainWal);
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Opens `path` and expects `status` with Zova's message for it.
+#[cfg(unix)]
+fn expect_open_status(path: &std::path::Path, status: Status, text: &str) {
+    let err = Database::open(path).unwrap_err();
+    assert_eq!(err.status(), Some(status));
+    assert!(err.to_string().contains(text), "{err}");
+}
+
+/// Skips on a native library built without CWAL. CWAL is not offered on
+/// Windows.
+#[cfg(unix)]
+#[test]
+fn cwal_reports_member_owned_and_needs_repair_with_messages() {
+    let dir = temp_path("cwal-statuses-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("owned.zova");
+    {
+        let mut db = Database::create(&path).unwrap();
+        match db.set_commit_protocol(CommitProtocol::Cwal) {
+            Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
+                drop(db);
+                std::fs::remove_dir_all(&dir).unwrap();
+                fail_if_cwal_required();
+                return;
+            }
+            result => result.unwrap(),
+        }
+    }
+    // A member with a second hard link is refused while the link exists.
+    let alias = dir.join("alias.zova");
+    std::fs::hard_link(&path, &alias).unwrap();
+    expect_open_status(&path, Status::MemberOwned, "hard link");
+    std::fs::remove_file(&alias).unwrap();
+
+    // The CWAL flag in the header without CWAL's marker tables.
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.set_commit_protocol(CommitProtocol::PlainWal).unwrap();
+        db.checkpoint(CheckpointMode::Truncate).unwrap();
+    }
+    {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(&1_514_362_673u32.to_be_bytes(), 68)
+            .unwrap();
+    }
+    expect_open_status(&path, Status::CommitSetNeedsRepair, "zova salvage");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

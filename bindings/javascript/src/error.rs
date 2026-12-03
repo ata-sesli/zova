@@ -106,6 +106,8 @@ mod tests {
             zova::Status::CommitSetBroken,
             zova::Status::CommitSetNeedsRepair,
             zova::Status::MemberOwned,
+            zova::Status::UnsupportedFilesystem,
+            zova::Status::Conflict,
             zova::Status::Unknown(-91),
         ];
 

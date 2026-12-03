@@ -62,13 +62,23 @@ pub enum Status {
     UnsupportedFutureFormat,
     UnsupportedLegacyFormat,
     NoMigrationPath,
-    /// A CWAL set crashed mid-commit while other handles had it open: close
-    /// every handle on the set and open it again.
+    /// A writer rolled back after a member of its CWAL set had published.
+    /// Every handle of the set gets this status until every handle has
+    /// closed: close them all, then reopen; the next open recovers.
     CommitSetBroken,
-    /// A CWAL set cannot be repaired safely at open.
+    /// CWAL recovery found a state it cannot resolve alone: run
+    /// `zova salvage`. Retrying the open does not help.
     CommitSetNeedsRepair,
-    /// A member file is owned by another open CWAL set.
+    /// A CWAL member file belongs to another set, has more than one hard
+    /// link, or is still held by a reader of the set it was unbound from:
+    /// close the other set's handles, or remove the extra link.
     MemberOwned,
+    /// The database is on a network filesystem: use a local filesystem.
+    UnsupportedFilesystem,
+    /// A multi-writer CWAL transaction was aborted because it conflicted with
+    /// another writer. Roll back and retry the whole transaction; Zova never
+    /// replays it.
+    Conflict,
     Unknown(i32),
 }
 
@@ -130,6 +140,8 @@ impl Status {
             zova_sys::ZOVA_COMMIT_SET_BROKEN => Self::CommitSetBroken,
             zova_sys::ZOVA_COMMIT_SET_NEEDS_REPAIR => Self::CommitSetNeedsRepair,
             zova_sys::ZOVA_MEMBER_OWNED => Self::MemberOwned,
+            zova_sys::ZOVA_UNSUPPORTED_FILESYSTEM => Self::UnsupportedFilesystem,
+            zova_sys::ZOVA_CONFLICT => Self::Conflict,
             other => Self::Unknown(other),
         }
     }
@@ -191,6 +203,8 @@ impl Status {
             Self::CommitSetBroken => zova_sys::ZOVA_COMMIT_SET_BROKEN,
             Self::CommitSetNeedsRepair => zova_sys::ZOVA_COMMIT_SET_NEEDS_REPAIR,
             Self::MemberOwned => zova_sys::ZOVA_MEMBER_OWNED,
+            Self::UnsupportedFilesystem => zova_sys::ZOVA_UNSUPPORTED_FILESYSTEM,
+            Self::Conflict => zova_sys::ZOVA_CONFLICT,
             Self::Unknown(code) => code,
         }
     }

@@ -1,6 +1,7 @@
 package zova
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,9 +96,11 @@ func TestASetOutsideCWALReportsPlainWAL(t *testing.T) {
 
 func TestSetCommitProtocolSwitchesASetOrReportsAnUnsupportedLibrary(t *testing.T) {
 	for status, name := range map[Status]string{
-		StatusCommitSetBroken:      "ZOVA_COMMIT_SET_BROKEN",
-		StatusCommitSetNeedsRepair: "ZOVA_COMMIT_SET_NEEDS_REPAIR",
-		StatusMemberOwned:          "ZOVA_MEMBER_OWNED",
+		StatusCommitSetBroken:       "ZOVA_COMMIT_SET_BROKEN",
+		StatusCommitSetNeedsRepair:  "ZOVA_COMMIT_SET_NEEDS_REPAIR",
+		StatusMemberOwned:           "ZOVA_MEMBER_OWNED",
+		StatusUnsupportedFilesystem: "ZOVA_UNSUPPORTED_FILESYSTEM",
+		StatusConflict:              "ZOVA_CONFLICT",
 	} {
 		if got := StatusName(status); got != name {
 			t.Fatalf("status %d name: got %q, want %q", status, got, name)
@@ -245,4 +248,54 @@ func TestWriteFromStaleWALViewReportsBusySnapshot(t *testing.T) {
 	// The transaction stays open; rolling back and running again works.
 	must(t, stale.Rollback())
 	must(t, stale.Exec("insert into t values (2)"))
+}
+
+// expectOpenStatus opens path and expects status with Zova's message for it.
+func expectOpenStatus(t *testing.T, path string, status Status, text string) {
+	t.Helper()
+	db, err := Open(path)
+	if err == nil {
+		db.Close()
+		t.Fatalf("open %s: got no error, want %s", path, StatusName(status))
+	}
+	var zerr *Error
+	if !errors.As(err, &zerr) || zerr.Status != status || !strings.Contains(zerr.Message, text) {
+		t.Fatalf("open %s: got %v, want %s with %q", path, err, StatusName(status), text)
+	}
+}
+
+func TestCWALReportsMemberOwnedAndNeedsRepairWithMessages(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "owned.zova")
+	db, err := Create(path)
+	must(t, err)
+	err = db.SetCommitProtocol(CommitProtocolCWAL)
+	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
+		db.Close()
+		failIfCWALRequired(t)
+		t.Skip("the native library was built without CWAL")
+	}
+	must(t, err)
+	must(t, db.Close())
+
+	// A member with a second hard link is refused while the link exists.
+	alias := filepath.Join(dir, "alias.zova")
+	must(t, os.Link(path, alias))
+	expectOpenStatus(t, path, StatusMemberOwned, "hard link")
+	must(t, os.Remove(alias))
+
+	// The CWAL flag in the header without CWAL's marker tables.
+	db, err = Open(path)
+	must(t, err)
+	must(t, db.SetCommitProtocol(CommitProtocolPlainWAL))
+	_, err = db.Checkpoint(CheckpointTruncate)
+	must(t, err)
+	must(t, db.Close())
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	must(t, err)
+	applicationID := []byte{0x5a, 0x43, 0x57, 0x31} // 1514362673, big-endian
+	_, err = file.WriteAt(applicationID, 68)
+	must(t, err)
+	must(t, file.Close())
+	expectOpenStatus(t, path, StatusCommitSetNeedsRepair, "zova salvage")
 }

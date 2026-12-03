@@ -59,14 +59,24 @@ pub const Error = sqlite.Error || error{
     ExtensionLoadFailed,
     KvTooLarge,
     KvCorrupt,
-    /// A member of a cross-file commit set (experimental CWAL) is open as a
-    /// member of another set.
+    /// A CWAL member file belongs to another set, has more than one hard
+    /// link, or is still held by a reader of the set it was unbound from.
+    /// Close the other set's handles, or remove the extra link.
     MemberOwned,
-    /// A CWAL set handle crashed inside a cross-file commit while other
-    /// handles had the set open. Close every handle of the set and reopen.
+    /// A writer rolled back after a member of its CWAL set had published.
+    /// Every handle of the set reports this until all of them have closed;
+    /// the next open recovers. Close all handles, then reopen.
     CommitSetBroken,
-    /// A CWAL set cannot be opened or repaired safely, for example because a
-    /// connection outside the protocol checkpointed an interrupted commit.
+    /// CWAL recovery found a state it cannot resolve alone, for example
+    /// because a connection outside the protocol checkpointed an interrupted
+    /// commit. Run `zova salvage`; retrying the open does not help.
     CommitSetNeedsRepair,
+    /// The database is on a network filesystem, where CWAL cannot run. Use a
+    /// local filesystem.
+    UnsupportedFilesystem,
+    /// A multi-writer CWAL transaction was aborted because it conflicted with
+    /// another writer. Roll back and retry the whole transaction; Zova never
+    /// replays it.
+    Conflict,
     OutOfMemory,
 };
