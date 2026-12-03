@@ -571,7 +571,9 @@ try {
     // ABI version.
     const abi = await zova.abiVersion();
     const parts = await zova.abiVersionParts();
-    assert(abi === `${parts.major}.${parts.minor}.${parts.patch}` && Object.isFrozen(parts), `ABI version ${abi}`);
+    // A prerelease keeps its tag in the string only (2.0.0-alpha.1 is 2.0.0).
+    const abiCore = `${parts.major}.${parts.minor}.${parts.patch}`;
+    assert((abi === abiCore || abi.startsWith(`${abiCore}-`)) && Object.isFrozen(parts), `ABI version ${abi}`);
     // The version constants describe the bundled module.
     assert(zova.packageVersion === abi, `package version ${zova.packageVersion} vs ABI ${abi}`);
     db = await Database.createMemory();
