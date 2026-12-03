@@ -292,7 +292,7 @@ int main() {
     zova_database_migrate_request migrate_request = {};
     migrate_request.source_path = "src.zova";
     migrate_request.destination_path = "dst.zova";
-    migrate_request.flags = ZOVA_MIGRATE_NO_VERIFY;
+    migrate_request.flags = ZOVA_MIGRATE_NO_VERIFY | ZOVA_MIGRATE_PLAIN_WAL;
     const auto probe_fn = &zova_database_probe_format;
     const auto migrate_fn = &zova_database_migrate;
     zova_database_open_plugins_request plugins_request = {};
@@ -636,7 +636,7 @@ int main() {
                     simple_request.db == db &&
                     probe_request.path != nullptr &&
                     probe_request.out_info == &format_info &&
-                    migrate_request.flags == ZOVA_MIGRATE_NO_VERIFY &&
+                    migrate_request.flags == (ZOVA_MIGRATE_NO_VERIFY | ZOVA_MIGRATE_PLAIN_WAL) &&
                     format_info.format_version == 0 &&
                     probe_fn != nullptr &&
                     migrate_fn != nullptr &&

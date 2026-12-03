@@ -197,6 +197,10 @@ func MigrateDatabaseWithPluginsAndProgress(source, destination string, options M
 		return err
 	}
 	defer freeCString(cDestination)
+	flags, err := migrateFlags(options)
+	if err != nil {
+		return err
+	}
 	args, err := newExtensionCArgs(extensions)
 	if err != nil {
 		return err
@@ -211,7 +215,7 @@ func MigrateDatabaseWithPluginsAndProgress(source, destination string, options M
 	request := C.zova_database_migrate_progress_request{
 		source_path:            cSource,
 		destination_path:       cDestination,
-		flags:                  migrateFlags(options),
+		flags:                  flags,
 		extension_bundle_paths: args.paths,
 		extension_bundle_count: args.count,
 		trust_store_path:       args.trust,

@@ -290,6 +290,21 @@ fn progress_member_name(member: zova::ProgressMember) -> &'static str {
     }
 }
 
+/// Migration options from the JavaScript arguments; the protocol defaults to
+/// CWAL.
+pub(crate) fn migrate_options(
+    verify: Option<bool>,
+    commit_protocol: Option<String>,
+) -> Result<zova::MigrateOptions> {
+    Ok(zova::MigrateOptions {
+        verify: verify.unwrap_or(true),
+        commit_protocol: match commit_protocol {
+            Some(protocol) => parse_commit_protocol(&protocol)?,
+            None => zova::CommitProtocol::Cwal,
+        },
+    })
+}
+
 pub(crate) fn parse_commit_protocol(protocol: &str) -> Result<zova::CommitProtocol> {
     Ok(match protocol {
         "cwal" => zova::CommitProtocol::Cwal,
@@ -365,14 +380,14 @@ pub fn migrate_database(
     destination: String,
     verify: Option<bool>,
     extensions: Option<NativeExtensionOptions>,
+    commit_protocol: Option<String>,
 ) -> Result<()> {
+    let options = migrate_options(verify, commit_protocol)?;
     let selection = NativeExtensionOptions::selection(extensions)?;
     zova::migrate_database_with_plugins(
         source,
         destination,
-        zova::MigrateOptions {
-            verify: verify.unwrap_or(true),
-        },
+        options,
         &selection.options,
         &selection.plugins,
     )

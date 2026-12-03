@@ -246,6 +246,8 @@ pub const ZOVA_RESTORE_NO_VERIFY = @import("c_api/types.zig").ZOVA_RESTORE_NO_VE
 
 pub const ZOVA_MIGRATE_NO_VERIFY = @import("c_api/types.zig").ZOVA_MIGRATE_NO_VERIFY;
 
+pub const ZOVA_MIGRATE_PLAIN_WAL = @import("c_api/types.zig").ZOVA_MIGRATE_PLAIN_WAL;
+
 pub const ZOVA_PROGRESS_COPY = @import("c_api/types.zig").ZOVA_PROGRESS_COPY;
 
 pub const ZOVA_PROGRESS_MIGRATE = @import("c_api/types.zig").ZOVA_PROGRESS_MIGRATE;

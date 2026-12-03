@@ -584,6 +584,13 @@ pub fn restoreBackupToMemoryWithExtensions(source_path: [:0]const u8, options: R
 /// destination main is published last as the commit marker. Any ordinary
 /// failure removes every file the attempt created. The caller must keep the
 /// source set offline; the source main is locked for the duration of the copy.
+///
+/// The destination is storage format 16 in WAL mode, with the CWAL commit
+/// protocol unless `options.commit_protocol` is `.plain_wal` (builds without
+/// CWAL always write plain WAL). A Zova 1.6.0 cwal-1 set is accepted when
+/// every member's `-wal` is absent or empty; it is read through immutable
+/// connections while the 1.6.0 writer lock is held. `NoMigrationPath` for a
+/// readable source is explained by `migrationRefusal`.
 pub fn migrateDatabase(source_path: [:0]const u8, destination_path: [:0]const u8, options: MigrateOptions) Error!void {
     return migrateDatabaseWithExtensions(source_path, destination_path, options, bundledExtensionRegistry());
 }
@@ -625,6 +632,12 @@ pub const MigrationMemberSizes = @import("database/migration.zig").MigrationMemb
 pub const MigrationPlanExtension = @import("database/migration.zig").MigrationPlanExtension;
 pub const MigrationPreflight = @import("database/migration.zig").MigrationPreflight;
 const planMigrationSet = @import("database/migration.zig").planMigrationSet;
+const migration_impl = @import("database/migration.zig");
+pub const MigrationRefusal = migration_impl.MigrationRefusal;
+/// Why migrating `source_path` returned `NoMigrationPath`: already a Zova 2
+/// database, or a cwal-1 set with unrecovered transactions. Reads the source
+/// again without writing it; null when neither applies now.
+pub const migrationRefusal = migration_impl.migrationRefusal;
 const classifyMigrationSource = @import("database/migration.zig").classifyMigrationSource;
 const requireMigratable = @import("database/migration.zig").requireMigratable;
 const preflightMigrationSet = @import("database/migration.zig").preflightMigrationSet;
@@ -657,13 +670,16 @@ pub fn migrateDatabaseInternal(
     if (!isZovaPath(source_path)) return error.NotZovaPath;
     if (!isZovaPath(destination_path)) return error.NotZovaPath;
     try ensureSourcePathExists(source_path);
-    // A CWAL set has the current format, so like a plain current file it
-    // needs no migration. A build without CWAL cannot open it.
-    if (try commit_protocol.rawFlagSet(source_path)) return if (cwal_set.available) error.NoMigrationPath else error.UnsupportedZovaVersion;
+    // A main carrying the CWAL flag is a cwal-1 set (1.6.0
+    // `-Dexperimental-cwal`), read through immutable connections, or a cwal-2
+    // set, which is already a Zova 2 database. A build without CWAL cannot
+    // read either.
+    const access = try migration_impl.sourceAccess(source_path);
+    if (access == .immutable) try migration_impl.requireCwal1Source(source_path);
 
     // Fast classification before touching destinations so unsupported sources
     // are rejected without creating anything.
-    const early = try classifyMigrationSource(source_path);
+    const early = try classifyMigrationSource(source_path, access);
     try requireMigratable(early.compatibility);
     const source_format_version = early.format_version;
     if (@import("database/paths.zig").wasm_opfs) {
@@ -699,14 +715,37 @@ pub fn migrateDatabaseInternal(
     //
     // Destination reservation happens under the same lock; existing
     // destinations are still rejected before anything is copied.
+    //
+    // Immutable connections take no locks, so a cwal-1 source is held by
+    // the 1.6.0 writer exclusion instead, and checked clean under it: every
+    // member's `-wal` absent or empty (2.0 has no cwal-1 recovery).
     {
-        var lock = try sqlite.Database.open(source_path);
-        defer lock.deinit();
-        try lock.beginImmediate();
-        defer lock.rollback() catch {};
+        var lock: ?sqlite.Database = null;
+        var cwal1_lock: migration_impl.Cwal1WriterLock = .{};
+        defer cwal1_lock.release();
+        switch (access) {
+            .read_only => {
+                lock = try sqlite.Database.open(source_path);
+                lock.?.beginImmediate() catch |err| {
+                    lock.?.deinit();
+                    return err;
+                };
+            },
+            .immutable => {
+                cwal1_lock = try migration_impl.Cwal1WriterLock.acquire(source_path);
+                try migration_impl.requireEmptyWal(source_path);
+            },
+        }
+        defer if (lock) |*held| {
+            held.rollback() catch {};
+            held.deinit();
+        };
 
         // Plan from the locked stable state.
-        try collectMigrationBindings(allocator, source_path, &bindings, &binding_count);
+        try collectMigrationBindings(allocator, source_path, access, &bindings, &binding_count);
+        if (access == .immutable) {
+            for (bindings[0..binding_count]) |binding| try migration_impl.requireEmptyWal(binding.store_path);
+        }
 
         main_final = try allocator.dupeSentinel(u8, destination_path, 0);
         try ensureDestinationZovaPathAvailable(main_final.?);
@@ -723,14 +762,14 @@ pub fn migrateDatabaseInternal(
         // Preflight the whole set under the lock: exact source schema plus
         // every recorded store's identity, role, epoch, schema, and
         // cross-checked IDs.
-        try preflightMigrationSet(source_path, source_format_version, bindings[0..binding_count]);
+        try preflightMigrationSet(source_path, access, source_format_version, bindings[0..binding_count]);
 
         // Stage, copy-forward, and transform every member in the exclusively
         // owned recovery directory. Copy and migration are separate phases
         // with their own fault boundaries.
         main_staging = try publication.?.stage(0);
         {
-            var main_copy_source = try sqlite.Database.openWithFlags(source_path, .read_only);
+            var main_copy_source = try migration_impl.openMigrationSource(source_path, access);
             defer main_copy_source.deinit();
             try copyForwardMember(&main_copy_source, main_staging.?, options.progress, .main, 0);
             if (fault_hook) |hook| try hook(.after_main_copy);
@@ -739,6 +778,7 @@ pub fn migrateDatabaseInternal(
             var staged = try sqlite.Database.open(main_staging.?);
             defer staged.deinit();
             try runMigrationsToCurrentReporting(&staged, options.progress, .main, 0);
+            try migration_impl.setStagedWal(&staged);
             if (fault_hook) |hook| try hook(.after_main_migration);
         }
         for (bindings[0..binding_count], 1..) |*binding, index| {
@@ -750,13 +790,14 @@ pub fn migrateDatabaseInternal(
             // Format 16 gives the migrated stores slots 1, 2, 3 in this order
             // (`migrateFormat15To16`).
             const slot: u8 = @intCast(index);
-            var store_source = try sqlite.Database.openWithFlags(binding.store_path, .read_only);
+            var store_source = try migration_impl.openMigrationSource(binding.store_path, access);
             defer store_source.deinit();
             try copyForwardMember(&store_source, binding.staging_path, options.progress, member, slot);
             if (fault_hook) |hook| try hook(.after_store_copy);
             var staged = try sqlite.Database.open(binding.staging_path);
             defer staged.deinit();
             try runMigrationsToCurrentReporting(&staged, options.progress, member, slot);
+            try migration_impl.setStagedWal(&staged);
             if (fault_hook) |hook| try hook(.after_store_migration);
         }
     }
@@ -769,6 +810,14 @@ pub fn migrateDatabaseInternal(
         if (fault_hook) |hook| try hook(.after_validation);
     }
     try rebindMigrationSet(main_staging.?, bindings[0..binding_count], .final);
+    // CWAL output: enable cwal-2 on the staged set with plain SQLite, which
+    // leaves every WAL truncated and creates no CWAL sidecar or ownership
+    // record; the first open at the final path creates them. Verification
+    // ran above on the plain-WAL set: enabling only adds marker tables, the
+    // `commit_protocol` key and the application_id.
+    if (options.commit_protocol == .cwal and cwal_set.available) {
+        try migration_impl.enableStagedCwal(main_staging.?, bindings[0..binding_count]);
+    }
 
     // The source lock was released when staging completed. Publish stores
     // first and the main database last as the commit marker.
@@ -818,9 +867,9 @@ fn migrateOpfsStaging(
         var binding_count: usize = 0;
         // Free completed bindings even when collection fails partway.
         defer for (bindings[0..binding_count]) |*binding| binding.deinit(allocator);
-        try collectMigrationBindings(allocator, source_path, &bindings, &binding_count);
+        try collectMigrationBindings(allocator, source_path, .read_only, &bindings, &binding_count);
         if (binding_count != 0) return error.BoundStoreInvalid;
-        try preflightMigrationSet(source_path, source_format_version, bindings[0..0]);
+        try preflightMigrationSet(source_path, .read_only, source_format_version, bindings[0..0]);
 
         var copy_source = try sqlite.Database.openWithFlags(source_path, .read_only);
         defer copy_source.deinit();
@@ -946,14 +995,7 @@ pub const Database = struct {
     const Reopen = struct { options: OpenOptions, extension_mode: ExtensionOpenMode };
 
     /// The commit protocol of a Zova set (main and its bound stores).
-    pub const CommitProtocol = enum {
-        /// Experimental cross-file commit protocol (`-Dexperimental-cwal`).
-        cwal,
-        /// Plain SQLite WAL: each member commits on its own, so a
-        /// transaction that writes several members is not atomic across
-        /// them after a crash.
-        plain_wal,
-    };
+    pub const CommitProtocol = @import("database/types.zig").CommitProtocol;
 
     /// Create a new initialized `.zova` database.
     ///

@@ -95,6 +95,8 @@ explicit, copy-forward, publishes a separately validated format-15 destination,
 and never mutates the source. `MigrateDatabaseWithExtensions(source,
 destination, options, extensions)` takes the same `ExtensionOptions` as
 `OpenWithExtensions` for databases with a non-bundled extension installed.
+`MigrateOptions.CommitProtocol` selects the migrated set's commit protocol;
+its zero value means `CommitProtocolCWAL`.
 
 `MigrateDatabaseWithPlugins` and `MigrateDatabaseWithPluginsAndProgress`
 also accept statically linked plugins.

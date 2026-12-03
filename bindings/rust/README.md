@@ -78,6 +78,8 @@ validated format-15 destination, and never mutates the source.
 `migrate_database_with_extensions(source, destination, options, &extensions)`
 takes the same `ExtensionOptions` as `Database::open_with_extensions` for
 databases with a non-bundled extension installed.
+`MigrateOptions::commit_protocol` selects the migrated set's commit protocol;
+it defaults to `CommitProtocol::Cwal`.
 
 `migrate_database_with_plugins` and its progress variant also accept
 statically linked plugins.

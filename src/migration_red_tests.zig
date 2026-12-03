@@ -68,6 +68,17 @@ const format_15_fixtures = [_][]const u8{
     "empty-vector-store-format-15.zova",
 };
 
+/// Zova 1.6.0 sets for the 2.0 migrate (#297), from
+/// scripts/export-format-15-cwal-fixtures.sh. `-wal` entries are part of the
+/// torn set.
+const format_15_cwal_fixtures = [_][]const u8{
+    "format-15-wal.zova",               "bound-wal-format-15.zova",        "bound-wal-format-15.objects.zova",
+    "bound-wal-format-15.vectors.zova", "bound-wal-format-15.graphs.zova", "cwal1-one.zova",
+    "cwal1-clean.zova",                 "cwal1-clean.objects.zova",        "cwal1-clean.vectors.zova",
+    "cwal1-torn.zova",                  "cwal1-torn.zova-wal",             "cwal1-torn.objects.zova",
+    "cwal1-torn.objects.zova-wal",      "cwal1-torn.vectors.zova",         "cwal1-torn.vectors.zova-wal",
+};
+
 const legacy_fixtures = [_][]const u8{
     "empty-format-7.zova",
     "format-8.zova",
@@ -79,7 +90,7 @@ const legacy_fixtures = [_][]const u8{
 
 /// Every retained fixture, and therefore every entry the pinned manifest must
 /// contain.
-const all_declared_fixtures = format_9_main_fixtures ++ format_9_store_fixtures ++ format_10_main_fixtures ++ format_10_store_fixtures ++ format_11_fixtures ++ format_12_fixtures ++ format_13_fixtures ++ format_14_fixtures ++ format_15_fixtures ++ legacy_fixtures;
+const all_declared_fixtures = format_9_main_fixtures ++ format_9_store_fixtures ++ format_10_main_fixtures ++ format_10_store_fixtures ++ format_11_fixtures ++ format_12_fixtures ++ format_13_fixtures ++ format_14_fixtures ++ format_15_fixtures ++ format_15_cwal_fixtures ++ legacy_fixtures;
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();

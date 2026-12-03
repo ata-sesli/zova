@@ -23,7 +23,9 @@ explicit, copy-forward probe and migration surfaces (`zova format` and
 `zova migrate` on the CLI, `zova_database_probe_format` and
 `zova_database_migrate` on the C ABI, and aligned APIs in the Rust, Python, Go,
 and JavaScript bindings). Migration writes only to a new, separately validated
-format-16 destination and never mutates the source.
+format-16 destination and never mutates the source. The destination uses the
+cross-file commit protocol (CWAL) by default, or plain WAL on request
+(`zova migrate --plain-wal`); a clean Zova 1.6.0 CWAL set migrates too.
 
 [API stability](API_STABILITY.md) defines the stable 1.x public
 contract. [Storage compatibility](docs/storage-compatibility.md) is the normative 1.x
