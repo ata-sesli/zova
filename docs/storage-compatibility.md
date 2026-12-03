@@ -83,10 +83,14 @@ progress line on stderr. `--progress` writes the same lines when stderr is not a
 terminal. With `--json --progress`, stderr carries one JSON object per line:
 
 ```json
-{"cli_json_version":1,"event":"progress","command":"migrate","phase":"copy","member":"main","done":1024,"total":4113}
+{"cli_json_version":1,"event":"progress","command":"migrate","phase":"copy","member":"main","slot":0,"done":1024,"total":4113}
 ```
 
 The final result object on stdout is unchanged and has no `event` field.
+`slot` is the bound store's slot, as `Database.listStores` and
+`zova_database_list_stores` report it, which tells apart several stores of one
+kind; it is 0 for `main` and the whole-set phases. Text lines show it as
+`slot N`. A migrated store reports the slot the migrated set gives it.
 Output is throttled to whole-percent changes. Progress is reported by phase:
 
 | Phase | Member | Unit |

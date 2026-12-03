@@ -7,14 +7,17 @@ const sqlite = zova.sqlite;
 const DiagnosticIssue = @import("types.zig").DiagnosticIssue;
 const DiagnosticIssueArea = @import("types.zig").DiagnosticIssueArea;
 const DiagnosticReport = @import("types.zig").DiagnosticReport;
-const diagnosticGraphSchemaPrefix = @import("common.zig").diagnosticGraphSchemaPrefix;
-const diagnosticObjectSchemaPrefix = @import("common.zig").diagnosticObjectSchemaPrefix;
-const diagnosticVectorSchemaPrefix = @import("common.zig").diagnosticVectorSchemaPrefix;
+const StorePlace = @import("common.zig").StorePlace;
+const storePlaces = @import("common.zig").storePlaces;
 const graphTargetTypeFromText = @import("common.zig").graphTargetTypeFromText;
 const lowerHexAlloc = @import("common.zig").lowerHexAlloc;
 const parseHex32 = @import("parse.zig").parseHex32;
 const sqliteMetaValueAlloc = @import("common.zig").sqliteMetaValueAlloc;
 const startsWithZovaPrefix = @import("common.zig").startsWithZovaPrefix;
+
+const ObjectPlace = StorePlace(zova.ObjectStoreView);
+const VectorPlace = StorePlace(zova.VectorStoreView);
+const GraphPlace = StorePlace(zova.GraphStoreView);
 
 pub fn runDiagnostics(allocator: std.mem.Allocator, db: *zova.Database, issue_limit: usize) !DiagnosticReport {
     var issues: std.ArrayList(DiagnosticIssue) = .empty;
@@ -26,11 +29,24 @@ pub fn runDiagnostics(allocator: std.mem.Allocator, db: *zova.Database, issue_li
     var report = DiagnosticReport{ .issue_limit = issue_limit };
     try validateBoundStores(allocator, db, &report, &issues);
     try validateExtensions(allocator, db, &report, &issues);
-    try collectObjectStorageStats(allocator, db, &report);
-    try validateObjects(allocator, db, &report, &issues);
-    try validateLooseChunks(allocator, db, &report, &issues);
-    try validateVectors(allocator, db, &report, &issues);
-    try validateGraphs(allocator, db, &report, &issues);
+
+    // Every bound store of each kind, or main's own tables of a kind with
+    // no store bound.
+    var object_buffer: [zova.max_bound_store_slot]ObjectPlace = undefined;
+    const object_places = try storePlaces(zova.ObjectStoreView, db, &object_buffer);
+    var vector_buffer: [zova.max_bound_store_slot]VectorPlace = undefined;
+    const vector_places = try storePlaces(zova.VectorStoreView, db, &vector_buffer);
+    var graph_buffer: [zova.max_bound_store_slot]GraphPlace = undefined;
+    const graph_places = try storePlaces(zova.GraphStoreView, db, &graph_buffer);
+
+    for (object_places) |*place| try collectObjectStorageStats(allocator, db, place, &report);
+    report.stats.object_deduplicated_bytes = report.stats.object_logical_bytes -| report.stats.object_referenced_chunk_bytes;
+    for (object_places) |*place| {
+        try validateObjects(allocator, db, place, &report, &issues);
+        try validateLooseChunks(allocator, db, place, &report, &issues);
+    }
+    for (vector_places) |*place| try validateVectors(allocator, db, place, &report, &issues);
+    for (graph_places) |*place| try validateGraphs(allocator, db, place, object_places, vector_places, &report, &issues);
     try validateCommitProtocol(allocator, db, &report, &issues);
     try checkWalBoundSet(db, &report);
     report.issues = try issues.toOwnedSlice(allocator);
@@ -82,10 +98,10 @@ fn validateCommitProtocol(allocator: std.mem.Allocator, db: *zova.Database, repo
     const state = try db.cwalState() orelse return;
     report.commit_protocol = state;
     if (state.broken) {
-        try addDiagnosticIssue(allocator, report, issues, .sqlite, "cwal_set_broken", "a handle rolled back a cross-file commit after a member published; close every handle of the set, then reopen it", null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .sqlite, "cwal_set_broken", "a handle rolled back a cross-file commit after a member published; close every handle of the set, then reopen it", null, null, null, null, null);
     }
     if (state.torn) {
-        try addDiagnosticIssue(allocator, report, issues, .sqlite, "cwal_torn_commit", "a member's commit marker names a cross-file commit that another member it lists has not reached", null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .sqlite, "cwal_torn_commit", "a member's commit marker names a cross-file commit that another member it lists has not reached", null, null, null, null, null);
     }
 }
 
@@ -155,7 +171,7 @@ pub fn addRefusedCwalSetIssue(allocator: std.mem.Allocator, db: *zova.Database, 
         for (issues.items) |*issue| issue.deinit(allocator);
         issues.deinit(allocator);
     }
-    try addDiagnosticIssue(allocator, report, &issues, .bound_store, "cwal_set_needs_repair", detail.written(), null, null, null, null);
+    try addDiagnosticIssue(allocator, report, &issues, .bound_store, "cwal_set_needs_repair", detail.written(), null, null, null, null, null);
     report.issues = try issues.toOwnedSlice(allocator);
 }
 
@@ -171,8 +187,9 @@ fn memberMarkerTxn(allocator: std.mem.Allocator, db: *zova.Database, schema: []c
     };
 }
 
-fn collectObjectStorageStats(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport) !void {
-    const prefix = diagnosticObjectSchemaPrefix(db);
+/// Add the object storage sizes of one place to `report.stats`.
+fn collectObjectStorageStats(allocator: std.mem.Allocator, db: *zova.Database, place: *const ObjectPlace, report: *DiagnosticReport) !void {
+    const prefix = place.prefix();
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select
         \\  coalesce((select sum(size_bytes) from {s}_zova_objects), 0),
@@ -194,43 +211,42 @@ fn collectObjectStorageStats(allocator: std.mem.Allocator, db: *zova.Database, r
     defer stmt.deinit();
     if ((try stmt.step()) != .row) return error.CheckFailed;
 
-    report.stats.object_logical_bytes = @intCast(stmt.columnInt64(0));
-    report.stats.object_physical_chunk_bytes = @intCast(stmt.columnInt64(1));
-    report.stats.object_referenced_chunk_bytes = @intCast(stmt.columnInt64(2));
-    report.stats.fastcdc_manifest_rows = @intCast(stmt.columnInt64(3));
-    report.stats.fixed_1m_manifest_rows = @intCast(stmt.columnInt64(4));
-    report.stats.fastcdc_chunk_rows = @intCast(stmt.columnInt64(5));
-    report.stats.fixed_1m_chunk_rows = @intCast(stmt.columnInt64(6));
-    report.stats.object_deduplicated_bytes = report.stats.object_logical_bytes -| report.stats.object_referenced_chunk_bytes;
+    report.stats.object_logical_bytes += @intCast(stmt.columnInt64(0));
+    report.stats.object_physical_chunk_bytes += @intCast(stmt.columnInt64(1));
+    report.stats.object_referenced_chunk_bytes += @intCast(stmt.columnInt64(2));
+    report.stats.fastcdc_manifest_rows += @intCast(stmt.columnInt64(3));
+    report.stats.fixed_1m_manifest_rows += @intCast(stmt.columnInt64(4));
+    report.stats.fastcdc_chunk_rows += @intCast(stmt.columnInt64(5));
+    report.stats.fixed_1m_chunk_rows += @intCast(stmt.columnInt64(6));
 }
 
 fn validateExtensions(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
     var extensions = db.listExtensions(allocator) catch |err| {
-        try addDiagnosticIssue(allocator, report, issues, .extension, "extension_registry_unreadable", @errorName(err), null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .extension, "extension_registry_unreadable", @errorName(err), null, null, null, null, null);
         return;
     };
     defer extensions.deinit(allocator);
 
     report.stats.extensions = extensions.items.len;
     const unknown_storage = db.unknownExtensionStorage(allocator) catch |err| {
-        try addDiagnosticIssue(allocator, report, issues, .extension, "extension_storage_unreadable", @errorName(err), null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .extension, "extension_storage_unreadable", @errorName(err), null, null, null, null, null);
         return;
     };
     if (unknown_storage) |name| {
         defer allocator.free(name);
-        try addDiagnosticIssue(allocator, report, issues, .extension, "unknown_extension_storage", name, null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .extension, "unknown_extension_storage", name, null, null, null, null, null);
     }
     for (extensions.items) |item| {
         db.registerExtensionSqlForDiagnostics(item.name) catch |err| {
             var detail_buffer: [256]u8 = undefined;
             const detail = std.fmt.bufPrint(&detail_buffer, "{s}: {s}", .{ item.name, @errorName(err) }) catch @errorName(err);
-            try addDiagnosticIssue(allocator, report, issues, .extension, extensionDiagnosticIssueKind(item.name, err), detail, null, null, null, null);
+            try addDiagnosticIssue(allocator, report, issues, .extension, extensionDiagnosticIssueKind(item.name, err), detail, null, null, null, null, null);
             continue;
         };
         db.checkExtension(item.name) catch |err| {
             var detail_buffer: [256]u8 = undefined;
             const detail = std.fmt.bufPrint(&detail_buffer, "{s}: {s}", .{ item.name, @errorName(err) }) catch @errorName(err);
-            try addDiagnosticIssue(allocator, report, issues, .extension, extensionDiagnosticIssueKind(item.name, err), detail, null, null, null, null);
+            try addDiagnosticIssue(allocator, report, issues, .extension, extensionDiagnosticIssueKind(item.name, err), detail, null, null, null, null, null);
         };
     }
 }
@@ -262,6 +278,7 @@ fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report:
                 report,
                 issues,
                 store.path,
+                store.name,
                 @tagName(kind) ++ "_store",
                 store.store_id,
                 store.bound_set_id,
@@ -282,6 +299,7 @@ fn validateOneBoundStore(
     report: *DiagnosticReport,
     issues: *std.ArrayList(DiagnosticIssue),
     path: []const u8,
+    store_name: []const u8,
     expected_role: []const u8,
     expected_store_id: []const u8,
     expected_bound_set_id: []const u8,
@@ -301,50 +319,50 @@ fn validateOneBoundStore(
         if (std.mem.eql(u8, expected_role, "object_store")) report.missing_object_store = true;
         if (std.mem.eql(u8, expected_role, "vector_store")) report.missing_vector_store = true;
         if (std.mem.eql(u8, expected_role, "graph_store")) report.missing_graph_store = true;
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, "missing_or_unreadable_store", @errorName(err), null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .bound_store, "missing_or_unreadable_store", @errorName(err), store_name, null, null, null, null);
         return;
     };
     defer store.deinit();
 
-    const magic = (try requiredBoundStoreMetaValueAlloc(allocator, &store, report, issues, "magic", "missing_store_magic", "NotZovaDatabase", "store_magic_unreadable")) orelse return;
+    const magic = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "magic", "missing_store_magic", "NotZovaDatabase", "store_magic_unreadable")) orelse return;
     defer allocator.free(magic);
     if (!std.mem.eql(u8, magic, "zova")) {
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_magic_mismatch", "NotZovaDatabase", null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_magic_mismatch", "NotZovaDatabase", store_name, null, null, null, null);
         return;
     }
 
-    const format_version = (try requiredBoundStoreMetaValueAlloc(allocator, &store, report, issues, "format_version", "missing_store_format_version", "UnsupportedZovaVersion", "store_format_version_unreadable")) orelse return;
+    const format_version = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "format_version", "missing_store_format_version", "UnsupportedZovaVersion", "store_format_version_unreadable")) orelse return;
     defer allocator.free(format_version);
     if (!std.mem.eql(u8, format_version, zova.version.format_version)) {
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_format_version_mismatch", "UnsupportedZovaVersion", null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_format_version_mismatch", "UnsupportedZovaVersion", store_name, null, null, null, null);
         return;
     }
 
-    const role = (try requiredBoundStoreMetaValueAlloc(allocator, &store, report, issues, "store_role", "missing_store_role", "BoundStoreInvalid", "store_role_unreadable")) orelse return;
+    const role = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "store_role", "missing_store_role", "BoundStoreInvalid", "store_role_unreadable")) orelse return;
     defer allocator.free(role);
     if (!std.mem.eql(u8, role, expected_role)) {
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_role_mismatch", "BoundStoreInvalid", null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_role_mismatch", "BoundStoreInvalid", store_name, null, null, null, null);
         return;
     }
 
-    const store_id = (try requiredBoundStoreMetaValueAlloc(allocator, &store, report, issues, "store_id", "missing_store_id", "BoundStoreInvalid", "store_id_unreadable")) orelse return;
+    const store_id = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "store_id", "missing_store_id", "BoundStoreInvalid", "store_id_unreadable")) orelse return;
     defer allocator.free(store_id);
     if (!std.mem.eql(u8, store_id, expected_store_id)) {
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_id_mismatch", "BoundStoreInvalid", null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_id_mismatch", "BoundStoreInvalid", store_name, null, null, null, null);
         return;
     }
 
-    const bound_set_id = (try requiredBoundStoreMetaValueAlloc(allocator, &store, report, issues, "bound_set_id", "missing_bound_set_id", "BoundStoreInvalid", "bound_set_id_unreadable")) orelse return;
+    const bound_set_id = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "bound_set_id", "missing_bound_set_id", "BoundStoreInvalid", "bound_set_id_unreadable")) orelse return;
     defer allocator.free(bound_set_id);
     if (!std.mem.eql(u8, bound_set_id, expected_bound_set_id)) {
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, "bound_set_id_mismatch", "BoundStoreInvalid", null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .bound_store, "bound_set_id_mismatch", "BoundStoreInvalid", store_name, null, null, null, null);
         return;
     }
 
-    const epoch_text = (try requiredBoundStoreMetaValueAlloc(allocator, &store, report, issues, epoch_key, missing_epoch_kind, "BoundStoreInvalid", unreadable_epoch_kind)) orelse return;
+    const epoch_text = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, epoch_key, missing_epoch_kind, "BoundStoreInvalid", unreadable_epoch_kind)) orelse return;
     defer allocator.free(epoch_text);
     const epoch = std.fmt.parseInt(u64, epoch_text, 10) catch {
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, invalid_epoch_kind, "BoundStoreInvalid", null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .bound_store, invalid_epoch_kind, "BoundStoreInvalid", store_name, null, null, null, null);
         return;
     };
     if (epoch != expected_epoch) {
@@ -353,13 +371,14 @@ fn validateOneBoundStore(
             report.severity_counts.warning += 1;
             return;
         }
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, mismatch_epoch_kind, "BoundStoreInvalid", null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .bound_store, mismatch_epoch_kind, "BoundStoreInvalid", store_name, null, null, null, null);
     }
 }
 
 fn requiredBoundStoreMetaValueAlloc(
     allocator: std.mem.Allocator,
     store: *sqlite.Database,
+    store_name: []const u8,
     report: *DiagnosticReport,
     issues: *std.ArrayList(DiagnosticIssue),
     key: []const u8,
@@ -368,12 +387,12 @@ fn requiredBoundStoreMetaValueAlloc(
     unreadable_kind: []const u8,
 ) !?[]u8 {
     const value = sqliteMetaValueAlloc(allocator, store, key) catch |err| {
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, unreadable_kind, @errorName(err), null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .bound_store, unreadable_kind, @errorName(err), store_name, null, null, null, null);
         return null;
     };
     if (value) |actual| return actual;
 
-    try addDiagnosticIssue(allocator, report, issues, .bound_store, missing_kind, missing_detail, null, null, null, null);
+    try addDiagnosticIssue(allocator, report, issues, .bound_store, missing_kind, missing_detail, store_name, null, null, null, null);
     return null;
 }
 
@@ -391,13 +410,15 @@ pub fn diagnosticErrorReport(
     }
 
     var report = DiagnosticReport{ .issue_limit = issue_limit };
-    try addDiagnosticIssue(allocator, &report, &issues, area, kind, detail, null, null, null, null);
+    try addDiagnosticIssue(allocator, &report, &issues, area, kind, detail, null, null, null, null, null);
     report.issues = try issues.toOwnedSlice(allocator);
     return report;
 }
 
-fn validateObjects(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
-    const prefix = diagnosticObjectSchemaPrefix(db);
+fn validateObjects(allocator: std.mem.Allocator, db: *zova.Database, place: *const ObjectPlace, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
+    const prefix = place.prefix();
+    const store = place.name();
+    const view = place.view;
     const sql = try std.fmt.allocPrintSentinel(allocator, "select object_id from {s}_zova_objects order by hex(object_id)", .{prefix}, 0);
     defer allocator.free(sql);
     const chunk_sql = try std.fmt.allocPrintSentinel(
@@ -416,16 +437,16 @@ fn validateObjects(allocator: std.mem.Allocator, db: *zova.Database, report: *Di
     while ((try stmt.step()) == .row) {
         const raw_id = stmt.columnBlob(0);
         if (raw_id.len != @sizeOf(zova.ObjectId)) {
-            try addDiagnosticIssue(allocator, report, issues, .object, "object_id_shape", "ObjectCorrupt", raw_id, null, null, null);
+            try addDiagnosticIssue(allocator, report, issues, .object, "object_id_shape", "ObjectCorrupt", store, raw_id, null, null, null);
             continue;
         }
         var id: zova.ObjectId = undefined;
         @memcpy(&id, raw_id);
         report.stats.objects += 1;
 
-        var manifest = db.objectManifest(allocator, id) catch |err| {
-            try addMissingManifestChunkIssues(allocator, db, report, issues, id);
-            try addDiagnosticIssue(allocator, report, issues, .object, "object_manifest", @errorName(err), id[0..], null, null, null);
+        var manifest = view.objectManifest(allocator, id) catch |err| {
+            try addMissingManifestChunkIssues(allocator, db, place, report, issues, id);
+            try addDiagnosticIssue(allocator, report, issues, .object, "object_manifest", @errorName(err), store, id[0..], null, null, null);
             continue;
         };
         defer manifest.deinit(allocator);
@@ -443,7 +464,7 @@ fn validateObjects(allocator: std.mem.Allocator, db: *zova.Database, report: *Di
                     // bytes and checks them against the chunk hash.
                     const plain = try allocator.alloc(u8, @intCast(stored_size));
                     defer allocator.free(plain);
-                    const read = db.readObjectRange(id, chunk.offset, plain) catch |err| switch (err) {
+                    const read = view.readObjectRange(id, chunk.offset, plain) catch |err| switch (err) {
                         error.ObjectCorrupt => break :blk "ObjectCorrupt",
                         else => return err,
                     };
@@ -454,12 +475,12 @@ fn validateObjects(allocator: std.mem.Allocator, db: *zova.Database, report: *Di
             try chunk_stmt.reset();
             try chunk_stmt.clearBindings();
             if (chunk_error) |detail| {
-                try addDiagnosticIssue(allocator, report, issues, .chunk, "chunk_integrity", detail, id[0..], chunk.hash[0..], null, null);
+                try addDiagnosticIssue(allocator, report, issues, .chunk, "chunk_integrity", detail, store, id[0..], chunk.hash[0..], null, null);
             }
         }
 
-        var object = db.getObject(allocator, id) catch |err| {
-            try addDiagnosticIssue(allocator, report, issues, .object, "object_integrity", @errorName(err), id[0..], null, null, null);
+        var object = view.getObject(allocator, id) catch |err| {
+            try addDiagnosticIssue(allocator, report, issues, .object, "object_integrity", @errorName(err), store, id[0..], null, null, null);
             continue;
         };
         object.deinit(allocator);
@@ -469,11 +490,12 @@ fn validateObjects(allocator: std.mem.Allocator, db: *zova.Database, report: *Di
 fn addMissingManifestChunkIssues(
     allocator: std.mem.Allocator,
     db: *zova.Database,
+    place: *const ObjectPlace,
     report: *DiagnosticReport,
     issues: *std.ArrayList(DiagnosticIssue),
     object_id: zova.ObjectId,
 ) !void {
-    const prefix = diagnosticObjectSchemaPrefix(db);
+    const prefix = place.prefix();
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select oc.chunk_hash
         \\from {s}_zova_object_chunks oc
@@ -492,12 +514,13 @@ fn addMissingManifestChunkIssues(
         const raw_hash = stmt.columnBlob(0);
         const kind: []const u8 = if (raw_hash.len == @sizeOf(zova.ObjectChunkId)) "missing_chunk" else "missing_chunk_id_shape";
         const detail: []const u8 = if (raw_hash.len == @sizeOf(zova.ObjectChunkId)) "ObjectChunkNotFound" else "ObjectCorrupt";
-        try addDiagnosticIssue(allocator, report, issues, .chunk, kind, detail, object_id[0..], raw_hash, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .chunk, kind, detail, place.name(), object_id[0..], raw_hash, null, null);
     }
 }
 
-fn validateLooseChunks(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
-    const prefix = diagnosticObjectSchemaPrefix(db);
+fn validateLooseChunks(allocator: std.mem.Allocator, db: *zova.Database, place: *const ObjectPlace, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
+    const prefix = place.prefix();
+    const store = place.name();
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select c.chunk_hash
         \\from {s}_zova_chunks c
@@ -514,23 +537,23 @@ fn validateLooseChunks(allocator: std.mem.Allocator, db: *zova.Database, report:
     while ((try stmt.step()) == .row) {
         const raw_hash = stmt.columnBlob(0);
         if (raw_hash.len != @sizeOf(zova.ObjectChunkId)) {
-            try addDiagnosticIssue(allocator, report, issues, .chunk, "loose_chunk_id_shape", "ObjectCorrupt", null, raw_hash, null, null);
+            try addDiagnosticIssue(allocator, report, issues, .chunk, "loose_chunk_id_shape", "ObjectCorrupt", store, null, raw_hash, null, null);
             continue;
         }
         var hash: zova.ObjectChunkId = undefined;
         @memcpy(&hash, raw_hash);
         report.stats.loose_chunks += 1;
 
-        var chunk = db.getObjectChunk(allocator, hash) catch |err| {
-            try addDiagnosticIssue(allocator, report, issues, .chunk, "loose_chunk_integrity", @errorName(err), null, hash[0..], null, null);
+        var chunk = place.view.getObjectChunk(allocator, hash) catch |err| {
+            try addDiagnosticIssue(allocator, report, issues, .chunk, "loose_chunk_integrity", @errorName(err), store, null, hash[0..], null, null);
             continue;
         };
         chunk.deinit(allocator);
     }
 }
 
-fn validateVectors(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
-    const prefix = diagnosticVectorSchemaPrefix(db);
+fn validateVectors(allocator: std.mem.Allocator, db: *zova.Database, place: *const VectorPlace, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
+    const prefix = place.prefix();
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select c.name, v.vector_id
         \\from {s}_zova_vectors v
@@ -546,16 +569,27 @@ fn validateVectors(allocator: std.mem.Allocator, db: *zova.Database, report: *Di
         const collection_name = stmt.columnText(0);
         const vector_id = stmt.columnText(1);
         report.stats.vectors += 1;
-        var vector = db.getVector(allocator, collection_name, vector_id) catch |err| {
-            try addDiagnosticIssue(allocator, report, issues, .vector, "vector_integrity", @errorName(err), null, null, collection_name, vector_id);
+        var vector = place.view.getVector(allocator, collection_name, vector_id) catch |err| {
+            try addDiagnosticIssue(allocator, report, issues, .vector, "vector_integrity", @errorName(err), place.name(), null, null, collection_name, vector_id);
             continue;
         };
         vector.deinit(allocator);
     }
 }
 
-fn validateGraphs(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
-    const prefix = diagnosticGraphSchemaPrefix(db);
+/// Graph targets name no store, so an object, chunk or vector target counts
+/// as present when any place of its kind holds it.
+fn validateGraphs(
+    allocator: std.mem.Allocator,
+    db: *zova.Database,
+    place: *const GraphPlace,
+    object_places: []const ObjectPlace,
+    vector_places: []const VectorPlace,
+    report: *DiagnosticReport,
+    issues: *std.ArrayList(DiagnosticIssue),
+) !void {
+    const prefix = place.prefix();
+    const store = place.name();
     const graphs_sql = try std.fmt.allocPrintSentinel(allocator, "select name from {s}_zova_graphs order by name", .{prefix}, 0);
     defer allocator.free(graphs_sql);
     var graphs = try db.prepare(graphs_sql);
@@ -564,7 +598,7 @@ fn validateGraphs(allocator: std.mem.Allocator, db: *zova.Database, report: *Dia
         const graph_name = graphs.columnText(0);
         report.stats.graphs += 1;
         if (!isValidGraphAsciiName(graph_name, 128)) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "graph_name_invalid", @errorName(error.GraphInvalid), graph_name, null, null);
+            try addGraphDiagnosticIssue(allocator, report, issues, "graph_name_invalid", @errorName(error.GraphInvalid), store, graph_name, null, null);
         }
     }
 
@@ -585,27 +619,29 @@ fn validateGraphs(allocator: std.mem.Allocator, db: *zova.Database, report: *Dia
         report.stats.graph_nodes += 1;
 
         if (!isValidGraphAsciiName(graph_name, 128)) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "node_graph_name_invalid", @errorName(error.GraphInvalid), graph_name, node_id, null);
+            try addGraphDiagnosticIssue(allocator, report, issues, "node_graph_name_invalid", @errorName(error.GraphInvalid), store, graph_name, node_id, null);
         }
         if (!isValidGraphNodeId(node_id)) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "node_id_invalid", @errorName(error.GraphInvalid), graph_name, node_id, null);
+            try addGraphDiagnosticIssue(allocator, report, issues, "node_id_invalid", @errorName(error.GraphInvalid), store, graph_name, node_id, null);
         }
         if (!isValidGraphAsciiName(kind, 128)) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "node_kind_invalid", @errorName(error.GraphInvalid), graph_name, node_id, null);
+            try addGraphDiagnosticIssue(allocator, report, issues, "node_kind_invalid", @errorName(error.GraphInvalid), store, graph_name, node_id, null);
         }
         if (!isValidGraphTargetTypeText(target_type)) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "node_target_type_invalid", @errorName(error.GraphInvalid), graph_name, node_id, null);
+            try addGraphDiagnosticIssue(allocator, report, issues, "node_target_type_invalid", @errorName(error.GraphInvalid), store, graph_name, node_id, null);
         }
         if (nodes.columnType(4) != .null and !isValidGraphOptionalText(nodes.columnText(4))) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "node_target_namespace_invalid", @errorName(error.GraphInvalid), graph_name, node_id, null);
+            try addGraphDiagnosticIssue(allocator, report, issues, "node_target_namespace_invalid", @errorName(error.GraphInvalid), store, graph_name, node_id, null);
         }
         if (nodes.columnType(5) != .null and !isValidGraphOptionalText(nodes.columnText(5))) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "node_target_ref_invalid", @errorName(error.GraphInvalid), graph_name, node_id, null);
+            try addGraphDiagnosticIssue(allocator, report, issues, "node_target_ref_invalid", @errorName(error.GraphInvalid), store, graph_name, node_id, null);
         }
         if (graphTargetTypeFromText(target_type)) |target_type_value| {
             try validateGraphTargetReference(
                 allocator,
-                db,
+                store,
+                object_places,
+                vector_places,
                 report,
                 issues,
                 graph_name,
@@ -647,27 +683,27 @@ fn validateGraphs(allocator: std.mem.Allocator, db: *zova.Database, report: *Dia
         report.stats.graph_edges += 1;
 
         if (!isValidGraphAsciiName(graph_name, 128)) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "edge_graph_name_invalid", @errorName(error.GraphInvalid), graph_name, from_node_id, edge_type);
+            try addGraphDiagnosticIssue(allocator, report, issues, "edge_graph_name_invalid", @errorName(error.GraphInvalid), store, graph_name, from_node_id, edge_type);
         }
         if (!isValidGraphNodeId(from_node_id)) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "edge_from_node_invalid", @errorName(error.GraphInvalid), graph_name, from_node_id, edge_type);
+            try addGraphDiagnosticIssue(allocator, report, issues, "edge_from_node_invalid", @errorName(error.GraphInvalid), store, graph_name, from_node_id, edge_type);
         }
         if (!isValidGraphNodeId(to_node_id)) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "edge_to_node_invalid", @errorName(error.GraphInvalid), graph_name, to_node_id, edge_type);
+            try addGraphDiagnosticIssue(allocator, report, issues, "edge_to_node_invalid", @errorName(error.GraphInvalid), store, graph_name, to_node_id, edge_type);
         }
         if (missing_type) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "missing_edge_type", @errorName(error.GraphInvalid), graph_name, from_node_id, null);
+            try addGraphDiagnosticIssue(allocator, report, issues, "missing_edge_type", @errorName(error.GraphInvalid), store, graph_name, from_node_id, null);
         } else if (!isValidGraphAsciiName(edge_type, 128)) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "edge_type_invalid", @errorName(error.GraphInvalid), graph_name, from_node_id, edge_type);
+            try addGraphDiagnosticIssue(allocator, report, issues, "edge_type_invalid", @errorName(error.GraphInvalid), store, graph_name, from_node_id, edge_type);
         }
         if (missing_from) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "missing_edge_from_node", @errorName(error.GraphNodeNotFound), graph_name, from_node_id, edge_type);
+            try addGraphDiagnosticIssue(allocator, report, issues, "missing_edge_from_node", @errorName(error.GraphNodeNotFound), store, graph_name, from_node_id, edge_type);
         }
         if (missing_to) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "missing_edge_to_node", @errorName(error.GraphNodeNotFound), graph_name, to_node_id, edge_type);
+            try addGraphDiagnosticIssue(allocator, report, issues, "missing_edge_to_node", @errorName(error.GraphNodeNotFound), store, graph_name, to_node_id, edge_type);
         }
         if (invalid_payload) {
-            try addGraphDiagnosticIssue(allocator, report, issues, "edge_payload_invalid", @errorName(error.GraphInvalid), graph_name, from_node_id, edge_type);
+            try addGraphDiagnosticIssue(allocator, report, issues, "edge_payload_invalid", @errorName(error.GraphInvalid), store, graph_name, from_node_id, edge_type);
         }
     }
 }
@@ -719,7 +755,9 @@ fn isValidGraphTargetTypeText(text: []const u8) bool {
 
 fn validateGraphTargetReference(
     allocator: std.mem.Allocator,
-    db: *zova.Database,
+    store: ?[]const u8,
+    object_places: []const ObjectPlace,
+    vector_places: []const VectorPlace,
     report: *DiagnosticReport,
     issues: *std.ArrayList(DiagnosticIssue),
     graph_name: []const u8,
@@ -731,45 +769,54 @@ fn validateGraphTargetReference(
     switch (target_type) {
         .object => {
             const ref = target_ref orelse {
-                try addGraphDiagnosticIssue(allocator, report, issues, "node_object_target_missing", @errorName(error.ObjectNotFound), graph_name, node_id, null);
+                try addGraphDiagnosticIssue(allocator, report, issues, "node_object_target_missing", @errorName(error.ObjectNotFound), store, graph_name, node_id, null);
                 return;
             };
             const id = parseHex32(ref) catch {
-                try addGraphDiagnosticIssue(allocator, report, issues, "node_object_target_invalid", @errorName(error.GraphInvalid), graph_name, node_id, null);
+                try addGraphDiagnosticIssue(allocator, report, issues, "node_object_target_invalid", @errorName(error.GraphInvalid), store, graph_name, node_id, null);
                 return;
             };
-            if (!(db.hasObject(id) catch false)) {
-                try addGraphDiagnosticIssue(allocator, report, issues, "node_object_target_missing", @errorName(error.ObjectNotFound), graph_name, node_id, null);
+            if (!anyPlaceHas(object_places, "hasObject", .{id})) {
+                try addGraphDiagnosticIssue(allocator, report, issues, "node_object_target_missing", @errorName(error.ObjectNotFound), store, graph_name, node_id, null);
             }
         },
         .object_chunk => {
             const ref = target_ref orelse {
-                try addGraphDiagnosticIssue(allocator, report, issues, "node_chunk_target_missing", @errorName(error.ObjectChunkNotFound), graph_name, node_id, null);
+                try addGraphDiagnosticIssue(allocator, report, issues, "node_chunk_target_missing", @errorName(error.ObjectChunkNotFound), store, graph_name, node_id, null);
                 return;
             };
             const id = parseHex32(ref) catch {
-                try addGraphDiagnosticIssue(allocator, report, issues, "node_chunk_target_invalid", @errorName(error.GraphInvalid), graph_name, node_id, null);
+                try addGraphDiagnosticIssue(allocator, report, issues, "node_chunk_target_invalid", @errorName(error.GraphInvalid), store, graph_name, node_id, null);
                 return;
             };
-            if (!(db.hasObjectChunk(id) catch false)) {
-                try addGraphDiagnosticIssue(allocator, report, issues, "node_chunk_target_missing", @errorName(error.ObjectChunkNotFound), graph_name, node_id, null);
+            if (!anyPlaceHas(object_places, "hasObjectChunk", .{id})) {
+                try addGraphDiagnosticIssue(allocator, report, issues, "node_chunk_target_missing", @errorName(error.ObjectChunkNotFound), store, graph_name, node_id, null);
             }
         },
         .vector => {
             const collection = target_namespace orelse {
-                try addGraphDiagnosticIssue(allocator, report, issues, "node_vector_target_missing", @errorName(error.VectorNotFound), graph_name, node_id, null);
+                try addGraphDiagnosticIssue(allocator, report, issues, "node_vector_target_missing", @errorName(error.VectorNotFound), store, graph_name, node_id, null);
                 return;
             };
             const vector_id = target_ref orelse {
-                try addGraphDiagnosticIssue(allocator, report, issues, "node_vector_target_missing", @errorName(error.VectorNotFound), graph_name, node_id, null);
+                try addGraphDiagnosticIssue(allocator, report, issues, "node_vector_target_missing", @errorName(error.VectorNotFound), store, graph_name, node_id, null);
                 return;
             };
-            if (!(db.hasVector(collection, vector_id) catch false)) {
-                try addGraphDiagnosticIssue(allocator, report, issues, "node_vector_target_missing", @errorName(error.VectorNotFound), graph_name, node_id, null);
+            if (!anyPlaceHas(vector_places, "hasVector", .{ collection, vector_id })) {
+                try addGraphDiagnosticIssue(allocator, report, issues, "node_vector_target_missing", @errorName(error.VectorNotFound), store, graph_name, node_id, null);
             }
         },
         else => {},
     }
+}
+
+/// Whether the view call `method` with `args` returns true for any place.
+/// A place that cannot answer counts as not holding the target.
+fn anyPlaceHas(places: anytype, comptime method: []const u8, args: anytype) bool {
+    for (places) |place| {
+        if (@call(.auto, @field(@TypeOf(place.view), method), .{place.view} ++ args) catch false) return true;
+    }
+    return false;
 }
 
 fn addDiagnosticIssue(
@@ -779,6 +826,7 @@ fn addDiagnosticIssue(
     area: DiagnosticIssueArea,
     kind: []const u8,
     detail: []const u8,
+    store: ?[]const u8,
     object_id: ?[]const u8,
     chunk_hash: ?[]const u8,
     collection_name: ?[]const u8,
@@ -814,6 +862,7 @@ fn addDiagnosticIssue(
     };
     errdefer issue.deinit(allocator);
 
+    if (store) |value| issue.store = try allocator.dupe(u8, value);
     if (object_id) |bytes| issue.object_id_hex = try lowerHexAlloc(allocator, bytes);
     if (chunk_hash) |bytes| issue.chunk_hash_hex = try lowerHexAlloc(allocator, bytes);
     if (collection_name) |value| issue.collection_name = try allocator.dupe(u8, value);
@@ -828,6 +877,7 @@ fn addGraphDiagnosticIssue(
     issues: *std.ArrayList(DiagnosticIssue),
     kind: []const u8,
     detail: []const u8,
+    store: ?[]const u8,
     graph_name: ?[]const u8,
     node_id: ?[]const u8,
     edge_type: ?[]const u8,
@@ -854,6 +904,7 @@ fn addGraphDiagnosticIssue(
     };
     errdefer issue.deinit(allocator);
 
+    if (store) |value| issue.store = try allocator.dupe(u8, value);
     if (graph_name) |value| issue.graph_name = try allocator.dupe(u8, value);
     if (node_id) |value| issue.node_id = try allocator.dupe(u8, value);
     if (edge_type) |value| issue.edge_type = try allocator.dupe(u8, value);

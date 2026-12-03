@@ -9,13 +9,17 @@ use crate::error::zova_error;
 /// `phase` is "copy" (pages), "migrate" (format steps), "verify" (stored
 /// items), or "publish" (files) and fixes the unit of `done` and `total`.
 /// `member` is "main", "object_store", "vector_store", "graph_store", or
-/// `None` for the whole-set "verify" and "publish" phases.
+/// `None` for the whole-set "verify" and "publish" phases. `slot` is the bound
+/// store's slot (`list_stores`), which tells apart several stores of one
+/// kind, and 0 for "main" and the whole-set phases.
 #[pyclass(name = "Progress", frozen, skip_from_py_object)]
 pub(crate) struct PyProgress {
     #[pyo3(get)]
     phase: &'static str,
     #[pyo3(get)]
     member: Option<&'static str>,
+    #[pyo3(get)]
+    slot: u32,
     #[pyo3(get)]
     done: u64,
     #[pyo3(get)]
@@ -26,9 +30,10 @@ pub(crate) struct PyProgress {
 impl PyProgress {
     fn __repr__(&self) -> String {
         format!(
-            "Progress(phase={:?}, member={}, done={}, total={})",
+            "Progress(phase={:?}, member={}, slot={}, done={}, total={})",
             self.phase,
             self.member.map_or("None".to_owned(), |m| format!("{m:?}")),
+            self.slot,
             self.done,
             self.total
         )
@@ -54,6 +59,7 @@ impl From<zova_rust::Progress> for PyProgress {
         Self {
             phase,
             member,
+            slot: progress.slot,
             done: progress.done,
             total: progress.total,
         }

@@ -440,6 +440,7 @@ fn writeDeepCheckFailureText(stderr: *std.Io.Writer, report: DiagnosticReport) !
             issue.severity,
             issue.detail,
         });
+        if (issue.store) |value| try stderr.print(" store={s}", .{value});
         if (issue.object_id_hex) |value| try stderr.print(" object_id={s}", .{value});
         if (issue.chunk_hash_hex) |value| try stderr.print(" chunk_hash={s}", .{value});
         if (issue.collection_name) |value| try stderr.print(" collection={s}", .{value});
@@ -563,6 +564,7 @@ fn writeDoctorText(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
                 issue.severity,
                 issue.detail,
             });
+            if (issue.store) |value| try writer.print(" store={s}", .{value});
             if (issue.object_id_hex) |value| try writer.print(" object_id={s}", .{value});
             if (issue.chunk_hash_hex) |value| try writer.print(" chunk_hash={s}", .{value});
             if (issue.collection_name) |value| try writer.print(" collection={s}", .{value});

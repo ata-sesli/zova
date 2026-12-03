@@ -30,6 +30,7 @@ func zovaGoProgress(userData unsafe.Pointer, progress *C.zova_progress) (result 
 	state.err = state.fn(Progress{
 		Phase:  ProgressPhase(progress.phase),
 		Member: ProgressMember(progress.member),
+		Slot:   uint32(progress.slot),
 		Done:   uint64(progress.done),
 		Total:  uint64(progress.total),
 	})

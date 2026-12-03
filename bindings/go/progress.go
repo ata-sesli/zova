@@ -46,15 +46,20 @@ const (
 	ProgressMemberGraphStore  ProgressMember = C.ZOVA_PROGRESS_MEMBER_GRAPH_STORE
 )
 
-// Progress is one progress event. Events for one phase and member keep Total
-// fixed, never decrease Done, and end with Done == Total. Zova forwards the
-// first event of each phase and member, whole-percent changes, and the event
-// that completes the group.
+// Progress is one progress event. Events for one phase, member and slot keep
+// Total fixed, never decrease Done, and end with Done == Total. Zova forwards
+// the first event of each phase, member and slot, whole-percent changes, and
+// the event that completes the group.
 type Progress struct {
 	Phase  ProgressPhase
 	Member ProgressMember
-	Done   uint64
-	Total  uint64
+	// Slot is the bound store's slot (DB.ListStores), which tells apart
+	// several stores of one kind; 0 for the main database and for the
+	// whole-set phases. A migrated store reports the slot the migrated set
+	// gives it.
+	Slot  uint32
+	Done  uint64
+	Total uint64
 }
 
 // ProgressFunc receives progress events on the calling goroutine. Returning

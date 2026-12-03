@@ -423,6 +423,45 @@ test "a plain WAL bound set opens with store epochs apart from main, and one wri
     }
 }
 
+test "a store view gives only the calls of its store's kind" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "kind-main.zova");
+    const objects_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "kind-objects.zova");
+    const vectors_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "kind-vectors.zova");
+    const graphs_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "kind-graphs.zova");
+    try createObjectStore(objects_path);
+    try createVectorStore(vectors_path);
+    try createGraphStore(graphs_path);
+
+    var db = try Database.create(main_path);
+    defer db.deinit();
+    try db.bindNamedStore(.object, "docs", objects_path);
+    try db.bindNamedStore(.vector, "images", vectors_path);
+    try db.bindNamedStore(.graph, "social", graphs_path);
+
+    const docs = try db.storeView(.object, "docs");
+    _ = try (try docs.objects()).putObject("doc");
+    try std.testing.expectError(error.Misuse, docs.vectors());
+    try std.testing.expectError(error.Misuse, docs.graphs());
+
+    const images = try db.storeView(.vector, "images");
+    try (try images.vectors()).createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+    try std.testing.expectError(error.Misuse, images.objects());
+    try std.testing.expectError(error.Misuse, images.graphs());
+
+    const social = try db.storeView(.graph, "social");
+    try (try social.graphs()).createGraph("g");
+    try std.testing.expectError(error.Misuse, social.objects());
+    try std.testing.expectError(error.Misuse, social.vectors());
+
+    // A view of one name never reaches a store of another kind with the
+    // same name.
+    try std.testing.expectError(error.BoundStoreNotFound, db.storeView(.vector, "docs"));
+    try std.testing.expectError(error.BoundStoreNotFound, db.storeView(.object, "social"));
+}
+
 test "several stores of each kind are listed and reached through views" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

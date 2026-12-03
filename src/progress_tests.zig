@@ -57,15 +57,18 @@ const Recorder = struct {
     }
 };
 
-const Group = struct { phase: zova.ProgressPhase, member: ?zova.ProgressMember, first: usize, last: usize };
+const Group = struct { phase: zova.ProgressPhase, member: ?zova.ProgressMember, slot: u8 = 0, first: usize, last: usize };
 
-/// Split events into consecutive (phase, member) groups and check each group
-/// keeps `total` fixed, never decreases `done`, and ends with `done == total`.
+/// Split events into consecutive (phase, member, slot) groups and check each
+/// group keeps `total` fixed, never decreases `done`, and ends with
+/// `done == total`.
 fn expectWellFormedGroups(events: []const Progress, groups: []Group) !usize {
     var count: usize = 0;
     for (events, 0..) |event, index| {
-        if (count == 0 or groups[count - 1].phase != event.phase or groups[count - 1].member != event.member) {
-            groups[count] = .{ .phase = event.phase, .member = event.member, .first = index, .last = index };
+        if (count == 0 or groups[count - 1].phase != event.phase or groups[count - 1].member != event.member or
+            groups[count - 1].slot != event.slot)
+        {
+            groups[count] = .{ .phase = event.phase, .member = event.member, .slot = event.slot, .first = index, .last = index };
             count += 1;
         } else {
             const group = &groups[count - 1];
@@ -452,5 +455,53 @@ test "backup and compact report inlined bound stores as copy boundaries" {
         try std.testing.expectEqual(@as(usize, 2), recorder.count(.copy, .object_store));
         try std.testing.expectEqual(@as(u64, 0), recorder.events.items[groups[1].first].done);
         try std.testing.expectEqual(zova.ProgressPhase.verify, groups[2].phase);
+    }
+}
+
+test "backup and compact of a named set report each store with its slot" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [6][std.fs.max_path_bytes]u8 = undefined;
+    const path = try test_support.testingDbPath(&buffers[0], tmp.sub_path[0..], "named.zova");
+    const images_path = try test_support.testingDbPath(&buffers[1], tmp.sub_path[0..], "named.vectors.images.zova");
+    const text_path = try test_support.testingDbPath(&buffers[2], tmp.sub_path[0..], "named.vectors.text.zova");
+    const docs_path = try test_support.testingDbPath(&buffers[3], tmp.sub_path[0..], "named.objects.docs.zova");
+
+    var db = try Database.create(path);
+    defer db.deinit();
+    try zova.createVectorStore(images_path);
+    try zova.createVectorStore(text_path);
+    try zova.createObjectStore(docs_path);
+    // Slots follow bind order: images 1, docs 2, text 3.
+    try db.bindNamedStore(.vector, "images", images_path);
+    try db.bindNamedStore(.object, "docs", docs_path);
+    try db.bindNamedStore(.vector, "text", text_path);
+    _ = try (try (try db.storeView(.object, "docs")).objects()).putObject("named object bytes");
+
+    for ([_]bool{ false, true }) |compact| {
+        const dest = try test_support.testingDbPath(&buffers[4], tmp.sub_path[0..], if (compact) "named-compact.zova" else "named-backup.zova");
+        var recorder = Recorder{};
+        defer recorder.deinit();
+        if (compact) try db.compactTo(dest, .{ .progress = recorder.callback() }) else try db.backupTo(dest, .{ .progress = recorder.callback() });
+
+        // Main, then the stores in member order (objects, then vectors,
+        // each kind by slot), then verify. The two vector stores are
+        // separate groups only through their slots.
+        var groups: [8]Group = undefined;
+        const group_count = try expectWellFormedGroups(recorder.events.items, &groups);
+        try std.testing.expectEqual(@as(usize, 5), group_count);
+        const expected = [_]struct { member: ?zova.ProgressMember, slot: u8 }{
+            .{ .member = .main, .slot = 0 },
+            .{ .member = .object_store, .slot = 2 },
+            .{ .member = .vector_store, .slot = 1 },
+            .{ .member = .vector_store, .slot = 3 },
+            .{ .member = null, .slot = 0 },
+        };
+        for (expected, groups[0..group_count]) |want, group| {
+            try std.testing.expectEqual(want.member, group.member);
+            try std.testing.expectEqual(want.slot, group.slot);
+        }
+        for (groups[0..4]) |group| try std.testing.expectEqual(zova.ProgressPhase.copy, group.phase);
+        try std.testing.expectEqual(zova.ProgressPhase.verify, groups[4].phase);
     }
 }

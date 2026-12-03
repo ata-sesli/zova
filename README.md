@@ -1028,7 +1028,12 @@ zova salvage damaged.zova recovered.zova
 ```
 
 Salvage never mutates the source file and never overwrites the destination. A
-good backup is still preferred when one exists. Since v1.0.0, salvage is
+good backup is still preferred when one exists. `check`, `doctor`, `info`,
+`stats`, and `salvage` cover every bound store, and an issue in a store names it
+(`store=NAME`, or `"store"` in JSON). Like `backup`, salvage writes a set whose
+stores are all named `default` into one file, and any other set as a set: each
+store goes into its own new file, `<stem>.<kind>s.<name>.zova`, bound to the
+salvaged main. None of those files may already exist. Since v1.0.0, salvage is
 graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.

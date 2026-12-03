@@ -168,11 +168,16 @@ pub fn fileSizeWithSuffix(allocator: std.mem.Allocator, path: [:0]const u8, suff
     return fileSize(joined);
 }
 
+/// SQLite `quick_check` of main and of every attached bound store.
 pub fn quickCheck(db: *zova.Database) !void {
     try quickCheckSchema(db, "pragma quick_check");
-    if (hasAttachedSchema(db, "object_store")) try quickCheckSchema(db, "pragma object_store.quick_check");
-    if (hasAttachedSchema(db, "vector_store")) try quickCheckSchema(db, "pragma vector_store.quick_check");
-    if (hasAttachedSchema(db, "graph_store")) try quickCheckSchema(db, "pragma graph_store.quick_check");
+    var list = try db.prepare("select name from pragma_database_list where seq >= 2 order by seq");
+    defer list.deinit();
+    while ((try list.step()) == .row) {
+        var sql_buffer: [128]u8 = undefined;
+        const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma \"{s}\".quick_check", .{list.columnText(0)}, 0) catch return error.CheckFailed;
+        try quickCheckSchema(db, sql);
+    }
 }
 
 fn hasAttachedSchema(db: *zova.Database, comptime schema: []const u8) bool {
@@ -232,6 +237,61 @@ pub fn buildInsertAllSql(allocator: std.mem.Allocator, quoted_name: []const u8, 
     }
 
     return std.fmt.allocPrintSentinel(allocator, "insert into {s} values ({s})", .{ quoted_name, placeholders }, 0);
+}
+
+/// One place that holds data of a kind: a bound store, or main's own
+/// tables while no store of that kind is bound (`Database.kindViews`).
+pub fn StorePlace(comptime View: type) type {
+    return struct {
+        const Self = @This();
+
+        view: View,
+        prefix_buf: [96]u8 = undefined,
+        prefix_len: usize = 0,
+        /// Where the store's name starts in `prefix_buf`, or 0 for a
+        /// `default` store and for main.
+        name_start: usize = 0,
+
+        /// The schema name and a dot, for qualifying private table names.
+        pub fn prefix(self: *const Self) []const u8 {
+            return self.prefix_buf[0..self.prefix_len];
+        }
+
+        /// The bound store's name, or null for main's own tables.
+        pub fn name(self: *const Self) ?[]const u8 {
+            if (self.view.slot == 0) return null;
+            if (self.name_start == 0) return "default";
+            return self.prefix_buf[self.name_start .. self.prefix_len - 1];
+        }
+    };
+}
+
+/// Every place that holds data of `View`'s kind, in slot order, written to
+/// `buffer`.
+pub fn storePlaces(
+    comptime View: type,
+    db: *zova.Database,
+    buffer: *[zova.max_bound_store_slot]StorePlace(View),
+) ![]StorePlace(View) {
+    const kind: zova.StoreKind = switch (View) {
+        zova.ObjectStoreView => .object,
+        zova.VectorStoreView => .vector,
+        zova.GraphStoreView => .graph,
+        else => @compileError("storePlaces takes a store view type"),
+    };
+    var views: [zova.max_bound_store_slot]View = undefined;
+    const found = db.kindViews(View, &views);
+    for (found, buffer[0..found.len]) |view, *place| {
+        const schema = try view.storageSchema();
+        const schema_name = schema.sqliteName();
+        place.* = .{ .view = view };
+        place.prefix_len = (try std.fmt.bufPrint(&place.prefix_buf, "{s}.", .{schema_name})).len;
+        // A store is attached as `<kind>_store` when named `default` and
+        // `<kind>_store_<name>` otherwise.
+        const default_schema = kind.role();
+        if (view.slot != 0 and schema_name.len > default_schema.len) place.name_start = default_schema.len + 1;
+    }
+    return buffer[0..found.len];
 }
 
 pub fn diagnosticObjectSchemaPrefix(db: *zova.Database) []const u8 {

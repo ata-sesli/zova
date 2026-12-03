@@ -10,13 +10,17 @@ export type ProgressMember = "main" | "object_store" | "vector_store" | "graph_s
 
 /**
  * One progress event. `copy` counts SQLite pages, `migrate` format steps,
- * `verify` stored items, and `publish` files. Events for one phase and member
- * keep `total` fixed, never decrease `done`, and end with `done === total`.
- * `member` is `null` for the whole-set `verify` and `publish` phases.
+ * `verify` stored items, and `publish` files. Events for one phase, member and
+ * slot keep `total` fixed, never decrease `done`, and end with
+ * `done === total`. `member` is `null` for the whole-set `verify` and
+ * `publish` phases. `slot` is the bound store's slot (`listStores`), which
+ * tells apart several stores of one kind, and 0 for `main` and the whole-set
+ * phases.
  */
 export interface Progress {
   readonly phase: ProgressPhase;
   readonly member: ProgressMember | null;
+  readonly slot: number;
   readonly done: number;
   readonly total: number;
 }
@@ -80,6 +84,7 @@ export async function withProgress(
         callback({
           phase: event.phase as ProgressPhase,
           member: (event.member ?? null) as ProgressMember | null,
+          slot: event.slot,
           done: event.done,
           total: event.total,
         });

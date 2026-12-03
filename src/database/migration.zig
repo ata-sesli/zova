@@ -290,24 +290,24 @@ pub fn runMigrationStep(db: *sqlite.Database) Error!u32 {
 }
 
 pub fn runMigrationsToCurrent(db: *sqlite.Database) Error!void {
-    return runMigrationsToCurrentReporting(db, null, .main);
+    return runMigrationsToCurrentReporting(db, null, .main, 0);
 }
 
-/// Run every migration step, reporting `migrate` progress for `member` before
-/// the first step and after each committed step.
-pub fn runMigrationsToCurrentReporting(db: *sqlite.Database, progress: ?ProgressCallback, member: ProgressMember) Error!void {
+/// Run every migration step, reporting `migrate` progress for `member` at
+/// `slot` before the first step and after each committed step.
+pub fn runMigrationsToCurrentReporting(db: *sqlite.Database, progress: ?ProgressCallback, member: ProgressMember, slot: u8) Error!void {
     const current = parseFormatVersion(format_version) orelse unreachable;
     const start = try readFormatClassification(db);
     const total: u64 = if (start.format_version < current) current - start.format_version else 0;
     var done: u64 = 0;
-    try ProgressCallback.emit(progress, .{ .phase = .migrate, .member = member, .done = done, .total = total });
+    try ProgressCallback.emit(progress, .{ .phase = .migrate, .member = member, .slot = slot, .done = done, .total = total });
     while (true) {
         const info = try readFormatClassification(db);
         if (info.format_version == current and info.compatibility == .current) return;
         if (info.compatibility != .migratable) return error.NoMigrationPath;
         _ = try runMigrationStep(db);
         done = @min(done + 1, total);
-        try ProgressCallback.emit(progress, .{ .phase = .migrate, .member = member, .done = done, .total = total });
+        try ProgressCallback.emit(progress, .{ .phase = .migrate, .member = member, .slot = slot, .done = done, .total = total });
     }
 }
 
@@ -440,10 +440,11 @@ pub fn copyForwardMember(
     staging_path: [:0]const u8,
     progress: ?ProgressCallback,
     member: ProgressMember,
+    slot: u8,
 ) Error!void {
     var staged = try sqlite.Database.open(staging_path);
     defer staged.deinit();
-    try backupMainDatabaseReporting(source, &staged, progress, member);
+    try backupMainDatabaseReporting(source, &staged, progress, member, slot);
 }
 
 const MigrateRebindTarget = enum { staging, final };

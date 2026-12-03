@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createStore, Database, ZovaError } from "../js/index.js";
+import {
+  createStore, Database, GraphStoreView, ObjectStoreView, VectorStoreView, ZovaError,
+} from "../js/index.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -132,9 +134,13 @@ describe("bound stores", () => {
       expect(images.hasObject(inDefault)).toBe(false);
       expect(images.hasObject(inImages)).toBe(true);
 
+      expect(images).toBeInstanceOf(ObjectStoreView);
+      expect(images.kind).toBe("objects");
       expectCode(() => db.createGraph("g"), "ZOVA_BOUND_STORE_NOT_FOUND");
-      expectCode(() => images.createGraph("g"), "ZOVA_MISUSE");
-      expectCode(() => images.exec("select 1"), "ZOVA_MISUSE");
+      // A view has only its kind's calls.
+      for (const name of ["createGraph", "putVector", "exec", "kvPut", "store"]) {
+        expect(name in images).toBe(false);
+      }
 
       images.begin();
       const rolledBack = images.putObject(encoder.encode("rolled back"));
@@ -142,12 +148,59 @@ describe("bound stores", () => {
       expect(images.hasObject(rolledBack)).toBe(false);
 
       const social = db.store("graphs", "social");
+      expect(social).toBeInstanceOf(GraphStoreView);
       social.createGraph("g");
+      expect("putObject" in social).toBe(false);
       expectCode(() => db.store("graphs", "missing"), "ZOVA_BOUND_STORE_NOT_FOUND");
       images.close();
       db.unbindStore("graph", "social");
       expectCode(() => social.createGraph("h"), "ZOVA_BOUND_STORE_NOT_FOUND");
       social.close();
+    } finally {
+      db.close();
+    }
+  });
+  test("one transaction spans main and two vector stores", () => {
+    const imagesPath = path("vectors-images.zova");
+    const textPath = path("vectors-text.zova");
+    createStore("vector", imagesPath);
+    createStore("vector", textPath);
+    const db = Database.create(path("main.zova"));
+    try {
+      db.bindStore("vector", imagesPath, "images");
+      db.bindStore("vector", textPath, "text");
+      db.exec("create table notes(body text)");
+      const images = db.store("vectors", "images");
+      const text = db.store("vectors", "text");
+      expect(images).toBeInstanceOf(VectorStoreView);
+      const options = { dimensions: 2, elementType: "f32", metric: "l2" } as const;
+      images.createVectorCollection("c", options);
+      text.createVectorCollection("c", options);
+
+      const write = (id: string) => {
+        db.exec(`insert into notes values ('${id}')`);
+        images.putVector("c", id, new Float32Array([1, 2]));
+        text.putVector("c", id, new Float32Array([1, 2]));
+      };
+      const present = (id: string) => {
+        const count = db.prepare(`select count(*) from notes where body = '${id}'`);
+        count.step();
+        const notes = count.columnInteger(0);
+        count.close();
+        return [notes === 1n, images.hasVector("c", id), text.hasVector("c", id)];
+      };
+
+      images.begin();
+      write("kept");
+      text.commit();
+      expect(present("kept")).toEqual([true, true, true]);
+
+      db.begin();
+      write("dropped");
+      images.rollback();
+      expect(present("dropped")).toEqual([false, false, false]);
+      images.close();
+      text.close();
     } finally {
       db.close();
     }

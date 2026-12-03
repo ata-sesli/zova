@@ -27,11 +27,12 @@ mod progress;
 mod shared;
 mod sql_function;
 mod statement;
+mod store_view;
 mod vector;
 mod wal;
 
 pub use bound_store::{
-    create_store, BoundStoreInfo, SplitStoreCounts, StoreEntry, StoreKind, StoreRole, StoreView,
+    create_store, BoundStoreInfo, SplitStoreCounts, StoreEntry, StoreKind, StoreRole,
     DEFAULT_STORE_NAME,
 };
 pub use database::{
@@ -76,6 +77,7 @@ pub use shared::{
 };
 pub use sql_function::{SqlFunctionFlags, SqlFunctionResult, SqlValue};
 pub use statement::{ColumnType, OwnedStatement, Statement, Step};
+pub use store_view::{GraphStoreView, ObjectStoreView, StoreView, VectorStoreView};
 pub use vector::{
     Vector, VectorCollectionInfo, VectorCollectionOptions, VectorElementType, VectorInput,
     VectorMetric, VectorMultiI8Aggregation, VectorMultiI8SearchMode, VectorMultiI8SearchOptions,

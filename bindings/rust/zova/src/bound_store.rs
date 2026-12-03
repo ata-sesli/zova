@@ -11,9 +11,9 @@
 use crate::database::{cstring, empty_message, path_to_cstring, take_message};
 use crate::error::{Error, Result};
 use crate::extension::string_from_parts;
+use crate::store_view::StoreView;
 use crate::Database;
 use std::ffi::CString;
-use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 
@@ -59,43 +59,6 @@ pub struct StoreEntry {
     pub slot: u32,
     /// The path as recorded at bind time.
     pub path: PathBuf,
-}
-
-/// A [`Database`] whose object, vector or graph calls of one kind go to one
-/// bound store, from [`Database::store_view`]. It shares the parent's
-/// connection: calls of another kind, and other database calls, fail with
-/// [`crate::Status::Misuse`], except the transaction calls, which act on the
-/// parent. Calls fail with [`crate::Status::BoundStoreNotFound`] once the
-/// store is unbound. The parent stays open while a view exists.
-pub struct StoreView {
-    db: Database,
-}
-
-impl Deref for StoreView {
-    type Target = Database;
-
-    fn deref(&self) -> &Database {
-        &self.db
-    }
-}
-
-impl DerefMut for StoreView {
-    fn deref_mut(&mut self) -> &mut Database {
-        &mut self.db
-    }
-}
-
-impl StoreView {
-    /// The view as a [`Database`], for wrappers that hold one type for both.
-    pub fn into_database(self) -> Database {
-        self.db
-    }
-}
-
-impl std::fmt::Debug for StoreView {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoreView").finish_non_exhaustive()
-    }
 }
 
 fn store_name(name: &str) -> Result<CString> {
@@ -248,23 +211,24 @@ impl Database {
         list_stores_raw(db, |status| self.status(status))
     }
 
-    /// A view whose calls of `kind` go to the bound store `name`; see
-    /// [`StoreView`]. Fails with [`crate::Status::BoundStoreNotFound`] when
-    /// no such store is bound.
-    pub fn store_view(&mut self, kind: StoreKind, name: &str) -> Result<StoreView> {
+    /// A view of the bound store `name` of `kind`, borrowing this database;
+    /// see [`StoreView`]. Fails with [`crate::Status::BoundStoreNotFound`]
+    /// when no such store is bound.
+    pub fn store_view(&self, kind: StoreKind, name: &str) -> Result<StoreView<'_>> {
         let name = store_name(name)?;
-        let db = self.raw_ptr();
+        let db = self.inner.raw_ptr();
         let mut view = ptr::null_mut();
         // SAFETY: name and view outlive the synchronous call.
         let code = unsafe {
             zova_sys::zova_database_store_view(db, kind.code(), name.as_ptr(), &mut view)
         };
-        self.status(code)?;
+        crate::database::db_status(db, code)?;
         let raw = NonNull::new(view)
             .ok_or_else(|| Error::from_status(zova_sys::ZOVA_INVALID_ARGUMENT, None))?;
-        Ok(StoreView {
-            db: Database::from_store_view(raw, self.inner.clone()),
-        })
+        Ok(StoreView::new(
+            Database::from_store_view(raw, self.inner.clone()),
+            kind,
+        ))
     }
 }
 

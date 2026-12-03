@@ -289,6 +289,8 @@ pub const StatsSummary = struct {
 };
 
 pub const VectorCollectionStats = struct {
+    /// The bound vector store holding the collection, or null for main.
+    store: ?[]u8 = null,
     name: []u8,
     dimensions: u64,
     metric: []u8,
@@ -296,6 +298,7 @@ pub const VectorCollectionStats = struct {
     stored_bytes: u64,
 
     pub fn deinit(self: *VectorCollectionStats, allocator: std.mem.Allocator) void {
+        if (self.store) |value| allocator.free(value);
         allocator.free(self.name);
         allocator.free(self.metric);
     }
@@ -478,6 +481,9 @@ pub const DiagnosticIssue = struct {
     kind: []u8,
     severity: []const u8 = "error",
     detail: []u8,
+    /// The bound store the issue is in, for object, chunk, vector, graph and
+    /// bound-store issues; null for main's own tables and the whole set.
+    store: ?[]u8 = null,
     object_id_hex: ?[]u8 = null,
     chunk_hash_hex: ?[]u8 = null,
     collection_name: ?[]u8 = null,
@@ -489,6 +495,7 @@ pub const DiagnosticIssue = struct {
     pub fn deinit(self: *DiagnosticIssue, allocator: std.mem.Allocator) void {
         allocator.free(self.kind);
         allocator.free(self.detail);
+        if (self.store) |value| allocator.free(value);
         if (self.object_id_hex) |value| allocator.free(value);
         if (self.chunk_hash_hex) |value| allocator.free(value);
         if (self.collection_name) |value| allocator.free(value);

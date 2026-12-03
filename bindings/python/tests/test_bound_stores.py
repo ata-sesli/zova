@@ -102,9 +102,14 @@ def test_named_stores_are_listed_and_reached_through_store_views(tmp_path):
         assert not images.has_object(in_default)
         assert images.has_object(in_images)
 
+        assert isinstance(images, zova.ObjectStoreView)
+        assert images.kind == "objects"
         assert _status(lambda: db.create_graph("g")) == "ZOVA_BOUND_STORE_NOT_FOUND"
-        assert _status(lambda: images.create_graph("g")) == "ZOVA_MISUSE"
-        assert _status(lambda: images.exec("select 1")) == "ZOVA_MISUSE"
+        # A view has only its kind's calls.
+        for name in ("create_graph", "put_vector", "exec", "kv_put", "store"):
+            assert not hasattr(images, name)
+        assert "put_object" in dir(images)
+        assert "create_graph" not in dir(images)
 
         images.begin()
         rolled_back = images.put_object(b"rolled back")
@@ -112,9 +117,54 @@ def test_named_stores_are_listed_and_reached_through_store_views(tmp_path):
         assert not images.has_object(rolled_back)
 
         social = db.store("graphs", "social")
+        assert isinstance(social, zova.GraphStoreView)
         social.create_graph("g")
+        assert not hasattr(social, "put_object")
         assert _status(lambda: db.store("graphs", "missing")) == "ZOVA_BOUND_STORE_NOT_FOUND"
         images.close()
         db.unbind_store("graph", name="social")
         assert _status(lambda: social.create_graph("h")) == "ZOVA_BOUND_STORE_NOT_FOUND"
         social.close()
+
+
+def test_one_transaction_spans_main_and_two_vector_stores(tmp_path):
+    main = str(tmp_path / "main.zova")
+    images_path = str(tmp_path / "vectors-images.zova")
+    text_path = str(tmp_path / "vectors-text.zova")
+    zova.create_store("vector", images_path)
+    zova.create_store("vector", text_path)
+
+    with zova.Database.create(main) as db:
+        db.bind_store("vector", images_path, name="images")
+        db.bind_store("vector", text_path, name="text")
+        db.exec("create table notes(body text)")
+        images = db.store("vectors", "images")
+        text = db.store("vectors", "text")
+        assert isinstance(images, zova.VectorStoreView)
+        assert not hasattr(images, "put_object")
+        options = zova.VectorCollectionOptions(2, zova.VectorMetric.L2, zova.VectorElementType.F32)
+        images.create_vector_collection("c", options)
+        text.create_vector_collection("c", options)
+
+        def write(vector_id):
+            db.exec(f"insert into notes values ('{vector_id}')")
+            images.put_vector("c", vector_id, zova.VectorElementType.F32, [1.0, 2.0])
+            text.put_vector("c", vector_id, zova.VectorElementType.F32, [1.0, 2.0])
+
+        def present(vector_id):
+            with db.prepare(f"select count(*) from notes where body = '{vector_id}'") as count:
+                count.step()
+                notes = count.column_int(0)
+            return (notes == 1, images.has_vector("c", vector_id), text.has_vector("c", vector_id))
+
+        images.begin()
+        write("kept")
+        text.commit()
+        assert present("kept") == (True, True, True)
+
+        db.begin()
+        write("dropped")
+        images.rollback()
+        assert present("dropped") == (False, False, False)
+        images.close()
+        text.close()

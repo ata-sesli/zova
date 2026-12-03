@@ -455,14 +455,14 @@ fn prepareObjectSchemaSql(
 }
 
 pub fn backupMainDatabase(source: *sqlite.Database, dest: *sqlite.Database) Error!void {
-    return backupMainDatabaseReporting(source, dest, null, .main);
+    return backupMainDatabaseReporting(source, dest, null, .main, 0);
 }
 
 /// Pages copied per `sqlite3_backup_step` call.
 pub const backup_step_pages = 1024;
 
 /// Copy the source main database in bounded page batches, reporting
-/// `copy` progress for `member` after each batch.
+/// `copy` progress for `member` at `slot` after each batch.
 ///
 /// When the source connection is in autocommit mode, a read transaction is
 /// held across the steps so the copy is one snapshot and writers on other
@@ -472,8 +472,9 @@ pub fn backupMainDatabaseReporting(
     dest: *sqlite.Database,
     progress: ?ProgressCallback,
     member: ProgressMember,
+    slot: u8,
 ) Error!void {
-    return backupSchemaReporting(source, "main", dest, progress, member);
+    return backupSchemaReporting(source, "main", dest, progress, member, slot);
 }
 
 /// Copy schema `source_schema` of the source connection (main or an
@@ -485,6 +486,7 @@ pub fn backupSchemaReporting(
     dest: *sqlite.Database,
     progress: ?ProgressCallback,
     member: ProgressMember,
+    slot: u8,
 ) Error!void {
     const hold_snapshot = sqlite.c.sqlite3_get_autocommit(source.handle) != 0;
     if (hold_snapshot) {
@@ -511,7 +513,7 @@ pub fn backupSchemaReporting(
         }
         const total: u64 = @intCast(sqlite.c.sqlite3_backup_pagecount(backup));
         const remaining: u64 = @intCast(sqlite.c.sqlite3_backup_remaining(backup));
-        ProgressCallback.emit(progress, .{ .phase = .copy, .member = member, .done = total - remaining, .total = total }) catch |err| {
+        ProgressCallback.emit(progress, .{ .phase = .copy, .member = member, .slot = slot, .done = total - remaining, .total = total }) catch |err| {
             _ = sqlite.c.sqlite3_backup_finish(backup);
             return err;
         };

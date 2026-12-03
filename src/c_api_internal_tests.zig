@@ -3547,7 +3547,7 @@ const ProgressRecorder = struct {
         return n;
     }
 
-    /// Each phase/member group keeps its total, never decreases, and ends at total.
+    /// Each phase/member/slot group keeps its total, never decreases, and ends at total.
     fn expectWellFormed(self: *const ProgressRecorder) !void {
         const events = self.slice();
         try std.testing.expect(events.len > 0);
@@ -3555,7 +3555,8 @@ const ProgressRecorder = struct {
             try std.testing.expect(event.phase <= c_api_internal.ZOVA_PROGRESS_PUBLISH);
             try std.testing.expect(event.member <= c_api_internal.ZOVA_PROGRESS_MEMBER_GRAPH_STORE);
             try std.testing.expect(event.done <= event.total);
-            const next_same_group = index + 1 < events.len and events[index + 1].phase == event.phase and events[index + 1].member == event.member;
+            const next_same_group = index + 1 < events.len and events[index + 1].phase == event.phase and
+                events[index + 1].member == event.member and events[index + 1].slot == event.slot;
             if (next_same_group) {
                 try std.testing.expectEqual(event.total, events[index + 1].total);
                 try std.testing.expect(events[index + 1].done >= event.done);
@@ -3865,6 +3866,190 @@ fn expectCwalStatuses() !void {
         try file.writePositionalAll(io, &application_id, 68);
     }
     try expectOpenStatus(db_path, .COMMIT_SET_NEEDS_REPAIR, "zova salvage");
+}
+
+test "c api store views accept only the calls of their store's kind" {
+    const ci = c_api_internal;
+    const types = @import("c_api/types.zig");
+    const members = [_]u32{ types.ZOVA_PROGRESS_MEMBER_OBJECT_STORE, types.ZOVA_PROGRESS_MEMBER_VECTOR_STORE, types.ZOVA_PROGRESS_MEMBER_GRAPH_STORE };
+    const names = [_][*:0]const u8{ "docs", "images", "social" };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.fmt.bufPrintSentinel(&buffers[0], ".zig-cache/tmp/{s}/kinds.zova", .{tmp.sub_path[0..]}, 0);
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    defer _ = zova_database_close(db);
+
+    var views: [3]?*zova_database = .{ null, null, null };
+    defer for (views) |view| ci.zova_database_store_view_free(view);
+    for (members, names, &views, buffers[1..]) |member, name, *view, *buffer| {
+        const path = try std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/kinds-{s}.zova", .{ tmp.sub_path[0..], std.mem.span(name) }, 0);
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = member, .path = path, .out_error_message = null }));
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_bind_store(&.{ .db = db, .member = member, .path = path, .name = name }));
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_store_view(db, member, name, view));
+    }
+
+    for (views, 0..) |view, index| {
+        const expect = struct {
+            fn status(own: bool) zova_status {
+                return if (own) .OK else .MISUSE;
+            }
+        };
+        var id: zova_object_id = undefined;
+        try std.testing.expectEqual(expect.status(index == 0), zova_object_put(&.{ .db = view, .data = "doc", .len = 3, .out_id = &id }));
+        try std.testing.expectEqual(expect.status(index == 1), zova_vector_collection_create(&.{
+            .db = view,
+            .name = "c",
+            .options = .{ .dimensions = 2, .metric = @backingInt(zova_vector_metric.L2), .element_type = @backingInt(zova_vector_element_type.F32) },
+        }));
+        try std.testing.expectEqual(expect.status(index == 2), zova_graph_create(&.{ .db = view, .name = "g" }));
+        // SQL and KV belong to main, not to any store.
+        try std.testing.expectEqual(zova_status.MISUSE, zova_database_exec(&.{ .db = view, .sql = "select 1" }));
+        try std.testing.expectEqual(zova_status.MISUSE, zova_kv_put(&.{
+            .db = view,
+            .ns = .{ .data = "ns", .len = 2 },
+            .key = .{ .data = "k", .len = 1 },
+            .value = .{ .data = "v", .len = 1 },
+        }));
+    }
+}
+
+test "c api store views reject bad requests, see no rebound store, and join one transaction" {
+    const ci = c_api_internal;
+    const types = @import("c_api/types.zig");
+    const vector_member = types.ZOVA_PROGRESS_MEMBER_VECTOR_STORE;
+    const kv_count = @import("c_api/kv.zig").zova_kv_count;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.fmt.bufPrintSentinel(&buffers[0], ".zig-cache/tmp/{s}/edges.zova", .{tmp.sub_path[0..]}, 0);
+    const images_path = try std.fmt.bufPrintSentinel(&buffers[1], ".zig-cache/tmp/{s}/edges-images.zova", .{tmp.sub_path[0..]}, 0);
+    const text_path = try std.fmt.bufPrintSentinel(&buffers[2], ".zig-cache/tmp/{s}/edges-text.zova", .{tmp.sub_path[0..]}, 0);
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    defer _ = zova_database_close(db);
+    for ([_][*:0]const u8{ images_path, text_path }, [_][*:0]const u8{ "images", "text" }) |path, name| {
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = vector_member, .path = path, .out_error_message = null }));
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_bind_store(&.{ .db = db, .member = vector_member, .path = path, .name = name }));
+    }
+
+    // Bad requests: no output, an unknown member, a bad name, no default
+    // store, and a view of a view.
+    var view: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, ci.zova_database_store_view(db, vector_member, "images", null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, ci.zova_database_store_view(null, vector_member, "images", &view));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, ci.zova_database_store_view(db, 99, "images", &view));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, ci.zova_database_store_view(db, vector_member, "Bad-Name", &view));
+    try std.testing.expectEqual(zova_status.BOUND_STORE_NOT_FOUND, ci.zova_database_store_view(db, vector_member, null, &view));
+    try std.testing.expectEqual(@as(?*zova_database, null), view);
+    var images: ?*zova_database = null;
+    var text: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, ci.zova_database_store_view(db, vector_member, "images", &images));
+    defer ci.zova_database_store_view_free(images);
+    try std.testing.expectEqual(zova_status.OK, ci.zova_database_store_view(db, vector_member, "text", &text));
+    defer ci.zova_database_store_view_free(text);
+    try std.testing.expectEqual(zova_status.MISUSE, ci.zova_database_store_view(images, vector_member, "text", &view));
+    try std.testing.expectEqual(@as(?*zova_database, null), view);
+
+    const options: types.zova_vector_collection_options = .{ .dimensions = 2, .metric = @backingInt(zova_vector_metric.L2), .element_type = @backingInt(zova_vector_element_type.F32) };
+    for ([_]?*zova_database{ images, text }) |store| {
+        try std.testing.expectEqual(zova_status.OK, zova_vector_collection_create(&.{ .db = store, .name = "c", .options = options }));
+    }
+    const Probe = struct {
+        fn write(main: ?*zova_database, stores: [2]?*zova_database, id: [:0]const u8) !void {
+            try std.testing.expectEqual(zova_status.OK, testingKvPut(main, id));
+            for (stores) |store| try std.testing.expectEqual(zova_status.OK, zova_vector_put(&.{ .db = store, .collection_name = "c", .vector_id = id, .values = f32AbiValues(&.{ 1.0, 2.0 }) }));
+        }
+        fn present(stores: [2]?*zova_database, id: [:0]const u8) ![2]bool {
+            var found: [2]bool = undefined;
+            for (stores, &found) |store, *one| {
+                var exists: u8 = 0;
+                try std.testing.expectEqual(zova_status.OK, zova_vector_exists(&.{ .db = store, .collection_name = "c", .vector_id = id, .out_exists = &exists }));
+                one.* = exists != 0;
+            }
+            return found;
+        }
+    };
+    var count: u64 = 0;
+
+    // A transaction begun through one view and committed through the other
+    // covers main and both stores.
+    try std.testing.expectEqual(zova_status.OK, zova_database_begin_immediate(&.{ .db = images }));
+    try Probe.write(db, .{ images, text }, "kept");
+    try std.testing.expectEqual(zova_status.OK, zova_database_commit(&.{ .db = text }));
+    try std.testing.expectEqual([2]bool{ true, true }, try Probe.present(.{ images, text }, "kept"));
+    try std.testing.expectEqual(zova_status.OK, kv_count(&.{ .db = db, .ns = .{ .data = "errors".ptr, .len = "errors".len }, .out_count = &count }));
+    try std.testing.expectEqual(@as(u64, 1), count);
+
+    try std.testing.expectEqual(zova_status.OK, zova_database_begin(&.{ .db = db }));
+    try Probe.write(db, .{ images, text }, "dropped");
+    try std.testing.expectEqual(zova_status.OK, zova_database_rollback(&.{ .db = images }));
+    try std.testing.expectEqual([2]bool{ false, false }, try Probe.present(.{ images, text }, "dropped"));
+    try std.testing.expectEqual(zova_status.OK, kv_count(&.{ .db = db, .ns = .{ .data = "errors".ptr, .len = "errors".len }, .out_count = &count }));
+    try std.testing.expectEqual(@as(u64, 1), count);
+
+    // After unbind the view fails, and binding the store again under the
+    // same name does not revive it.
+    try std.testing.expectEqual(zova_status.OK, ci.zova_database_unbind_store(&.{ .db = db, .member = vector_member, .name = "text" }));
+    var exists: u8 = 0;
+    try std.testing.expectEqual(zova_status.BOUND_STORE_NOT_FOUND, zova_vector_exists(&.{ .db = text, .collection_name = "c", .vector_id = "kept", .out_exists = &exists }));
+    try std.testing.expectEqual(zova_status.OK, ci.zova_database_bind_store(&.{ .db = db, .member = vector_member, .path = text_path, .name = "text" }));
+    try std.testing.expectEqual(zova_status.BOUND_STORE_NOT_FOUND, zova_vector_exists(&.{ .db = text, .collection_name = "c", .vector_id = "kept", .out_exists = &exists }));
+    try std.testing.expectEqual(zova_status.OK, ci.zova_database_store_view(db, vector_member, "text", &view));
+    defer ci.zova_database_store_view_free(view);
+    try std.testing.expectEqual(zova_status.OK, zova_vector_exists(&.{ .db = view, .collection_name = "c", .vector_id = "kept", .out_exists = &exists }));
+    try std.testing.expectEqual(@as(u8, 1), exists);
+}
+
+test "c api backup progress names each store of a kind by its slot" {
+    const ci = c_api_internal;
+    const vector_member = @import("c_api/types.zig").ZOVA_PROGRESS_MEMBER_VECTOR_STORE;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.fmt.bufPrintSentinel(&buffers[0], ".zig-cache/tmp/{s}/slots.zova", .{tmp.sub_path[0..]}, 0);
+    const images_path = try std.fmt.bufPrintSentinel(&buffers[1], ".zig-cache/tmp/{s}/slots.vectors.images.zova", .{tmp.sub_path[0..]}, 0);
+    const text_path = try std.fmt.bufPrintSentinel(&buffers[2], ".zig-cache/tmp/{s}/slots.vectors.text.zova", .{tmp.sub_path[0..]}, 0);
+    const backup_path = try std.fmt.bufPrintSentinel(&buffers[3], ".zig-cache/tmp/{s}/slots-backup.zova", .{tmp.sub_path[0..]}, 0);
+
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    defer _ = zova_database_close(db);
+    for ([_][:0]const u8{ images_path, text_path }, [_][*:0]const u8{ "images", "text" }) |path, name| {
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = vector_member, .path = path, .out_error_message = null }));
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_bind_store(&.{ .db = db, .member = vector_member, .path = path, .name = name }));
+    }
+
+    var recorder: ProgressRecorder = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_backup_with_progress(&.{
+        .db = db,
+        .destination_path = backup_path,
+        .progress = ProgressRecorder.callback,
+        .progress_user_data = &recorder,
+    }));
+    try recorder.expectWellFormed();
+    // Both stores have the same member; their slots tell them apart.
+    var first_slots: [4]u32 = undefined;
+    var first_count: usize = 0;
+    var previous_slot: ?u32 = null;
+    for (recorder.slice()) |event| {
+        if (event.phase != c_api_internal.ZOVA_PROGRESS_COPY) continue;
+        if (event.member == c_api_internal.ZOVA_PROGRESS_MEMBER_MAIN) {
+            try std.testing.expectEqual(@as(u32, 0), event.slot);
+            continue;
+        }
+        try std.testing.expectEqual(vector_member, event.member);
+        if (previous_slot != event.slot) {
+            first_slots[first_count] = event.slot;
+            first_count += 1;
+            previous_slot = event.slot;
+        }
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, first_slots[0..first_count]);
+    for (recorder.slice()) |event| if (event.phase == c_api_internal.ZOVA_PROGRESS_VERIFY) {
+        try std.testing.expectEqual(@as(u32, 0), event.slot);
+    };
 }
 
 test "c api reports a bind with every slot taken as BOUND_STORE_LIMIT with its message" {

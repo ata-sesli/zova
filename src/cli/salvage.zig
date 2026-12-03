@@ -19,10 +19,7 @@ const buildInsertAllSql = @import("common.zig").buildInsertAllSql;
 const cli_json_version = @import("common.zig").cli_json_version;
 const addRefusedCwalSetIssue = @import("diagnostics.zig").addRefusedCwalSetIssue;
 const diagnosticErrorReport = @import("diagnostics.zig").diagnosticErrorReport;
-const diagnosticGraphSchemaPrefix = @import("common.zig").diagnosticGraphSchemaPrefix;
 const diagnosticIssueAreaText = @import("render.zig").diagnosticIssueAreaText;
-const diagnosticObjectSchemaPrefix = @import("common.zig").diagnosticObjectSchemaPrefix;
-const diagnosticVectorSchemaPrefix = @import("common.zig").diagnosticVectorSchemaPrefix;
 const emptyDatabaseSummary = @import("inspect.zig").emptyDatabaseSummary;
 const graphTargetTypeFromText = @import("common.zig").graphTargetTypeFromText;
 const isExtensionHealthError = @import("common.zig").isExtensionHealthError;
@@ -40,11 +37,17 @@ const quoteSqlIdentifierAlloc = @import("common.zig").quoteSqlIdentifierAlloc;
 const runDiagnostics = @import("diagnostics.zig").runDiagnostics;
 const salvageCommandUsageMessage = @import("parse.zig").salvageCommandUsageMessage;
 const scalarU64 = @import("common.zig").scalarU64;
+const StorePlace = @import("common.zig").StorePlace;
+const storePlaces = @import("common.zig").storePlaces;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const writeDiagnosticIssueCountsJson = @import("render.zig").writeDiagnosticIssueCountsJson;
 const writeDiagnosticIssuesJson = @import("render.zig").writeDiagnosticIssuesJson;
 const writeDiagnosticSeverityCountsJson = @import("render.zig").writeDiagnosticSeverityCountsJson;
 const writeJsonString = @import("render.zig").writeJsonString;
+
+const ObjectPlace = StorePlace(zova.ObjectStoreView);
+const VectorPlace = StorePlace(zova.VectorStoreView);
+const GraphPlace = StorePlace(zova.GraphStoreView);
 
 pub fn salvageCommand(
     ctx: CommandContext,
@@ -314,6 +317,7 @@ fn writeSalvageDryRunText(writer: *std.Io.Writer, source_path: []const u8, plan:
                 issue.severity,
                 issue.detail,
             });
+            if (issue.store) |value| try writer.print(" store={s}", .{value});
             if (issue.object_id_hex) |value| try writer.print(" object_id={s}", .{value});
             if (issue.chunk_hash_hex) |value| try writer.print(" chunk_hash={s}", .{value});
             if (issue.collection_name) |value| try writer.print(" collection={s}", .{value});
@@ -437,6 +441,7 @@ fn writeSalvageExecutionText(
                 issue.severity,
                 issue.detail,
             });
+            if (issue.store) |value| try writer.print(" store={s}", .{value});
             if (issue.object_id_hex) |value| try writer.print(" object_id={s}", .{value});
             if (issue.chunk_hash_hex) |value| try writer.print(" chunk_hash={s}", .{value});
             if (issue.collection_name) |value| try writer.print(" collection={s}", .{value});
@@ -629,6 +634,7 @@ fn executeSalvage(
 
     var destination = try zova.Database.createWithExtensions(destination_path, registry);
     defer destination.deinit();
+    try bindDestinationStores(allocator, source, &destination, destination_path);
 
     var result_plan = plan;
     var copied = SalvageCounts{};
@@ -642,10 +648,28 @@ fn executeSalvage(
     result_plan.recoverable.user_tables = copied.user_tables;
     result_plan.recoverable.user_schema_objects = copied.user_schema_objects;
     result_plan.recoverable.user_rows = copied.user_rows;
-    copied.objects = try copyValidObjects(allocator, source, &destination);
-    copied.loose_chunks = try copyValidLooseChunks(allocator, source, &destination);
-    try copyValidVectors(allocator, source, &destination, &copied);
-    try copyValidGraphs(allocator, source, &destination, &copied);
+    var source_objects_buffer: [zova.max_bound_store_slot]ObjectPlace = undefined;
+    const source_objects = try storePlaces(zova.ObjectStoreView, source, &source_objects_buffer);
+    var source_vectors_buffer: [zova.max_bound_store_slot]VectorPlace = undefined;
+    const source_vectors = try storePlaces(zova.VectorStoreView, source, &source_vectors_buffer);
+    var source_graphs_buffer: [zova.max_bound_store_slot]GraphPlace = undefined;
+    const source_graphs = try storePlaces(zova.GraphStoreView, source, &source_graphs_buffer);
+    var destination_objects_buffer: [zova.max_bound_store_slot]ObjectPlace = undefined;
+    const destination_objects = try storePlaces(zova.ObjectStoreView, &destination, &destination_objects_buffer);
+    var destination_vectors_buffer: [zova.max_bound_store_slot]VectorPlace = undefined;
+    const destination_vectors = try storePlaces(zova.VectorStoreView, &destination, &destination_vectors_buffer);
+    for (source_objects) |*place| {
+        const target = try destinationView(zova.ObjectStoreView, &destination, place);
+        copied.objects += try copyValidObjects(allocator, source, place, target);
+        copied.loose_chunks += try copyValidLooseChunks(allocator, source, place, target);
+    }
+    for (source_vectors) |*place| {
+        try copyValidVectors(allocator, source, place, try destinationView(zova.VectorStoreView, &destination, place), &copied);
+    }
+    for (source_graphs) |*place| {
+        const target = try destinationView(zova.GraphStoreView, &destination, place);
+        try copyValidGraphs(allocator, source, place, target, destination_objects, destination_vectors, &copied);
+    }
     const extension_result = try zova.salvageInstalledExtensions(allocator, &source.sqlite_db, &destination.sqlite_db, registry, .copy);
     copied.extensions += extension_result.copied_extensions;
     copied.extension_private_objects += extension_result.copied_private_objects;
@@ -654,13 +678,67 @@ fn executeSalvage(
     result_plan.recoverable.extensions = copied.extensions;
     result_plan.recoverable.extension_private_objects = copied.extension_private_objects;
     refreshSalvageRecoverability(&result_plan);
-    copied.chunks = try scalarU64(&destination, "select count(*) from _zova_chunks");
+    for (destination_objects) |*place| {
+        const sql = try std.fmt.allocPrintSentinel(allocator, "select count(*) from {s}_zova_chunks", .{place.prefix()}, 0);
+        defer allocator.free(sql);
+        copied.chunks += try scalarU64(&destination, sql);
+    }
 
     const destination_verified = try verifySalvageDestination(allocator, &destination);
     return .{
         .plan = result_plan,
         .copied = copied,
         .destination_verified = destination_verified,
+    };
+}
+
+/// Give the destination the source's bound stores, unless every one is
+/// named `default`: then main's own tables take their data, and the
+/// destination is a single file. Otherwise each store goes into a new file
+/// beside the destination, `<stem>.<kind>s.<name>.zova`, bound under the
+/// same name, as `backup` and `compact` copy such a set.
+fn bindDestinationStores(
+    allocator: std.mem.Allocator,
+    source: *zova.Database,
+    destination: *zova.Database,
+    destination_path: [:0]const u8,
+) !void {
+    var stores = try source.listStores(allocator);
+    defer stores.deinit(allocator);
+    for (stores.items) |store| {
+        if (!std.mem.eql(u8, store.name, zova.default_store_name)) break;
+    } else return;
+
+    const stem = destination_path[0 .. destination_path.len - ".zova".len];
+    for (stores.items) |store| {
+        const kind_name = switch (store.kind) {
+            .object => "objects",
+            .vector => "vectors",
+            .graph => "graphs",
+        };
+        const path = try std.fmt.allocPrintSentinel(allocator, "{s}.{s}.{s}.zova", .{ stem, kind_name, store.name }, 0);
+        defer allocator.free(path);
+        switch (store.kind) {
+            .object => try zova.createObjectStore(path),
+            .vector => try zova.createVectorStore(path),
+            .graph => try zova.createGraphStore(path),
+        }
+        try destination.bindNamedStore(store.kind, store.name, path);
+    }
+}
+
+/// The destination view that takes the data of the source `place`: the
+/// store of the same name, or main's own tables when the destination has no
+/// store of that kind (`bindDestinationStores`).
+fn destinationView(comptime View: type, destination: *zova.Database, place: *const StorePlace(View)) !View {
+    var views: [zova.max_bound_store_slot]View = undefined;
+    const first = destination.kindViews(View, &views)[0];
+    if (first.slot == 0) return first;
+    return switch (View) {
+        zova.ObjectStoreView => (try destination.storeView(.object, place.name().?)).objects(),
+        zova.VectorStoreView => (try destination.storeView(.vector, place.name().?)).vectors(),
+        zova.GraphStoreView => (try destination.storeView(.graph, place.name().?)).graphs(),
+        else => @compileError("destinationView takes a store view type"),
     };
 }
 
@@ -850,10 +928,10 @@ fn copyUserTableRows(
     return result;
 }
 
-fn copyValidObjects(allocator: std.mem.Allocator, source: *zova.Database, destination: *zova.Database) !u64 {
+fn copyValidObjects(allocator: std.mem.Allocator, source: *zova.Database, place: *const ObjectPlace, destination: zova.ObjectStoreView) !u64 {
     // The private tables of a bound store are in its attached schema; the
-    // reads below go through the routed API.
-    const sql = try std.fmt.allocPrintSentinel(allocator, "select object_id from {s}_zova_objects order by hex(object_id)", .{diagnosticObjectSchemaPrefix(source)}, 0);
+    // reads below go through the store's view.
+    const sql = try std.fmt.allocPrintSentinel(allocator, "select object_id from {s}_zova_objects order by hex(object_id)", .{place.prefix()}, 0);
     defer allocator.free(sql);
     var objects = try source.prepare(sql);
     defer objects.deinit();
@@ -865,7 +943,7 @@ fn copyValidObjects(allocator: std.mem.Allocator, source: *zova.Database, destin
 
         var id: zova.ObjectId = undefined;
         @memcpy(&id, raw_id);
-        var object = source.getObject(allocator, id) catch continue;
+        var object = place.view.getObject(allocator, id) catch continue;
 
         const copied_id = destination.putObject(object.bytes) catch {
             object.deinit(allocator);
@@ -877,8 +955,8 @@ fn copyValidObjects(allocator: std.mem.Allocator, source: *zova.Database, destin
     return copied;
 }
 
-fn copyValidLooseChunks(allocator: std.mem.Allocator, source: *zova.Database, destination: *zova.Database) !u64 {
-    const prefix = diagnosticObjectSchemaPrefix(source);
+fn copyValidLooseChunks(allocator: std.mem.Allocator, source: *zova.Database, place: *const ObjectPlace, destination: zova.ObjectStoreView) !u64 {
+    const prefix = place.prefix();
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select c.chunk_hash
         \\from {s}_zova_chunks c
@@ -898,7 +976,7 @@ fn copyValidLooseChunks(allocator: std.mem.Allocator, source: *zova.Database, de
 
         var hash: zova.ObjectChunkId = undefined;
         @memcpy(&hash, raw_hash);
-        var chunk = source.getObjectChunk(allocator, hash) catch continue;
+        var chunk = place.view.getObjectChunk(allocator, hash) catch continue;
 
         destination.putObjectChunk(hash, chunk.bytes) catch {
             chunk.deinit(allocator);
@@ -913,12 +991,13 @@ fn copyValidLooseChunks(allocator: std.mem.Allocator, source: *zova.Database, de
 fn copyValidVectors(
     allocator: std.mem.Allocator,
     source: *zova.Database,
-    destination: *zova.Database,
+    place: *const VectorPlace,
+    destination: zova.VectorStoreView,
     copied: *SalvageCounts,
 ) !void {
-    var collections = try source.listVectorCollections(allocator);
+    var collections = try place.view.listVectorCollections(allocator);
     defer collections.deinit(allocator);
-    const prefix = diagnosticVectorSchemaPrefix(source);
+    const prefix = place.prefix();
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select v.vector_id
         \\from {s}_zova_vectors v
@@ -943,7 +1022,7 @@ fn copyValidVectors(
         while ((try vectors.step()) == .row) {
             const vector_id = try allocator.dupe(u8, vectors.columnText(0));
 
-            var vector = source.getVector(allocator, collection.name, vector_id) catch {
+            var vector = place.view.getVector(allocator, collection.name, vector_id) catch {
                 allocator.free(vector_id);
                 continue;
             };
@@ -963,10 +1042,13 @@ fn copyValidVectors(
 fn copyValidGraphs(
     allocator: std.mem.Allocator,
     source: *zova.Database,
-    destination: *zova.Database,
+    place: *const GraphPlace,
+    destination: zova.GraphStoreView,
+    destination_objects: []const ObjectPlace,
+    destination_vectors: []const VectorPlace,
     copied: *SalvageCounts,
 ) !void {
-    const prefix = diagnosticGraphSchemaPrefix(source);
+    const prefix = place.prefix();
     const graphs_sql = try std.fmt.allocPrintSentinel(allocator, "select name from {s}_zova_graphs order by created_order, name", .{prefix}, 0);
     defer allocator.free(graphs_sql);
     var graphs = try source.prepare(graphs_sql);
@@ -1004,7 +1086,7 @@ fn copyValidGraphs(
         if (target_ref) |value| {
             if (!isValidGraphOptionalText(value)) continue;
         }
-        if (!graphTargetReferenceAvailable(destination, target_type, target_namespace, target_ref)) continue;
+        if (!graphTargetReferenceAvailable(destination_objects, destination_vectors, target_type, target_namespace, target_ref)) continue;
         destination.putGraphNode(.{
             .graph_name = graph_name,
             .node_id = node_id,
@@ -1047,30 +1129,36 @@ fn copyValidGraphs(
     }
 }
 
+/// Graph targets name no store, so a target is available when any
+/// destination place of its kind holds it.
 fn graphTargetReferenceAvailable(
-    db: *zova.Database,
+    objects: []const ObjectPlace,
+    vectors: []const VectorPlace,
     target_type: zova.GraphTargetType,
     target_namespace: ?[]const u8,
     target_ref: ?[]const u8,
 ) bool {
-    return switch (target_type) {
+    switch (target_type) {
         .object => {
             const ref = target_ref orelse return false;
             const id = parseHex32(ref) catch return false;
-            return db.hasObject(id) catch false;
+            for (objects) |place| if (place.view.hasObject(id) catch false) return true;
+            return false;
         },
         .object_chunk => {
             const ref = target_ref orelse return false;
             const id = parseHex32(ref) catch return false;
-            return db.hasObjectChunk(id) catch false;
+            for (objects) |place| if (place.view.hasObjectChunk(id) catch false) return true;
+            return false;
         },
         .vector => {
             const collection = target_namespace orelse return false;
             const vector_id = target_ref orelse return false;
-            return db.hasVector(collection, vector_id) catch false;
+            for (vectors) |place| if (place.view.hasVector(collection, vector_id) catch false) return true;
+            return false;
         },
-        else => true,
-    };
+        else => return true,
+    }
 }
 
 fn verifySalvageDestination(allocator: std.mem.Allocator, destination: *zova.Database) !bool {
