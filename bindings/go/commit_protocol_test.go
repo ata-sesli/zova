@@ -219,7 +219,7 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 
 	must(t, db.SetCommitProtocol(CommitProtocolPlainWAL))
 	// A plain set again: a second read-write handle opens.
-	second, err := Open(path)
+	second, err = Open(path)
 	must(t, err)
 	must(t, second.Close())
 }

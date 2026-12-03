@@ -64,9 +64,8 @@ def test_set_commit_protocol_switches_a_set_or_reports_an_unsupported_library(tm
         # CWAL switched every member to WAL mode itself.
         assert db.commit_protocol == "cwal"
         db.exec("create table rows(x)")
-        with pytest.raises(zova.ZovaError) as exc:
-            zova.Database.open(path)
-        assert exc.value.status_name == "ZOVA_BUSY"
+        # A CWAL set admits several writers.
+        zova.Database.open(path).close()
         db.set_commit_protocol("plain_wal")
         assert db.commit_protocol == "plain_wal"
         # Members stay in WAL mode after switching back.

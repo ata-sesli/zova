@@ -1741,7 +1741,6 @@ fn readHeaderCopies(f: *File, out: *[48]u8) ?bool {
     return hdrValid(out, &second);
 }
 
-
 fn lowestSlot(mask: u32) usize {
     return @ctz(mask);
 }
