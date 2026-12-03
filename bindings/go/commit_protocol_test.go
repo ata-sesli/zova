@@ -12,7 +12,7 @@ import (
 func failIfCWALRequired(t *testing.T) {
 	t.Helper()
 	if os.Getenv("ZOVA_REQUIRE_CWAL") == "1" {
-		t.Fatal("ZOVA_REQUIRE_CWAL=1, but the native library was built without -Dexperimental-cwal")
+		t.Fatal("ZOVA_REQUIRE_CWAL=1, but the native library was built without CWAL")
 	}
 }
 
@@ -110,7 +110,7 @@ func TestSetCommitProtocolSwitchesASetOrReportsAnUnsupportedLibrary(t *testing.T
 	defer db.Close()
 	err = db.SetCommitProtocol(CommitProtocolCWAL)
 	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
-		// A library built without -Dexperimental-cwal refuses either protocol.
+		// A library built without CWAL refuses either protocol.
 		if err := db.SetCommitProtocol(CommitProtocolPlainWAL); !errorStatusIs(err, StatusUnsupportedZovaVersion) {
 			t.Fatalf("plain WAL on an unsupported library: got %v", err)
 		}
@@ -175,7 +175,7 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 	err = db.SetCommitProtocol(CommitProtocolCWAL)
 	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
 		failIfCWALRequired(t)
-		t.Skip("the native library was built without -Dexperimental-cwal")
+		t.Skip("the native library was built without CWAL")
 	}
 	must(t, err)
 	// The set has one writer, and its bindings stay fixed while CWAL is on.

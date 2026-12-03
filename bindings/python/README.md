@@ -87,13 +87,8 @@ uv run --isolated --with pytest python -m pytest
 The native build uses maturin, Cargo, and the Rust `zova` crate. Users do not
 need to locate a shared C library manually.
 
-To test against a native library built with `-Dexperimental-cwal`, build it
-from the repository root with `zig build c-abi -Dexperimental-cwal
--Doptimize=ReleaseFast -Denable-dynamic-extensions=false -p <prefix>` and set
-`ZOVA_LIB_DIR=<prefix>/lib` and `ZOVA_INCLUDE_DIR=<prefix>/include` for both
-commands above. Cargo does not notice a rebuilt library at the same path, so
-use a separate `CARGO_TARGET_DIR` for it. The CWAL tests skip on a library
-without CWAL; set `ZOVA_REQUIRE_CWAL=1` to make them fail instead.
+The CWAL tests skip on a library without CWAL (Windows); CI sets
+`ZOVA_REQUIRE_CWAL=1` on Linux and macOS to make them fail instead.
 
 The Python API is part of the stable 1.x contract described in
 `../../API_STABILITY.md`.
@@ -253,8 +248,8 @@ The `commit_protocol` property reports the set's commit protocol: `"cwal"` or
 member to WAL mode and the set to the cross-file commit protocol (CWAL), so a
 transaction that writes several members commits atomically across them, and
 `set_commit_protocol("plain_wal")` switches back and leaves every member in WAL
-mode. Switching reopens the handle, and only libraries built with
-`-Dexperimental-cwal` support it; others fail with
+mode. Switching reopens the handle, and only libraries for Linux and macOS
+support it; others (Windows) fail with
 `ZOVA_UNSUPPORTED_ZOVA_VERSION`. The handle must be on a file and the only one
 on the set, outside a
 transaction, with no open child handles or registered SQL functions; register

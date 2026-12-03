@@ -843,8 +843,8 @@ impl Database {
     /// [`CommitProtocol::Cwal`] first switches every member to WAL mode;
     /// [`CommitProtocol::PlainWal`] leaves every member in WAL mode.
     ///
-    /// Only native libraries built with `-Dexperimental-cwal` support it;
-    /// others fail with [`crate::Status::UnsupportedZovaVersion`]. It needs a
+    /// Only native libraries for Linux and macOS support it; others
+    /// (Windows) fail with [`crate::Status::UnsupportedZovaVersion`]. It needs a
     /// read-write handle on a file ([`crate::Status::Misuse`] for an in-memory
     /// database), outside a transaction ([`crate::Status::ObjectTransactionActive`]),
     /// with no other handle on the set ([`crate::Status::Busy`]), and with no

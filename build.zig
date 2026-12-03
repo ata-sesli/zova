@@ -15,7 +15,7 @@ const sqlite_production_c_flags = &.{
     "-DSQLITE_ENABLE_GEOPOLY",
     "-DSQLITE_ENABLE_CARRAY",
     "-DSQLITE_ENABLE_MATH_FUNCTIONS",
-    // sqlite3_snapshot_* for the experimental cross-file commit protocol.
+    // sqlite3_snapshot_* for the cross-file commit protocol (CWAL).
     // Adds API only; set on every native build so generated C does not fork.
     "-DSQLITE_ENABLE_SNAPSHOT",
     // Up to 30 attached stores, so a set can hold 31 files. 30 is the largest
@@ -51,12 +51,12 @@ pub fn build(b: *std.Build) void {
 
     const zova_build_options = b.addOptions();
     zova_build_options.addOption(bool, "enable_dynamic_extensions", enable_dynamic_extensions);
-    const experimental_cwal = b.option(bool, "experimental-cwal", "Enable the experimental cross-file commit protocol (CWAL)") orelse false;
-    zova_build_options.addOption(bool, "experimental_cwal", experimental_cwal);
-    // Experimental CWAL (POSIX only): with the option on, every module that
-    // compiles the Zova sources also gets CWAL's POSIX bindings and its
-    // production options (no test hooks); see addZovaBuildOptions.
-    if (experimental_cwal) {
+    // CWAL is compiled into every build for a qualified target: every module
+    // that compiles the Zova sources gets CWAL's POSIX bindings and its
+    // production options (no test hooks); see addZovaBuildOptions. Windows
+    // builds without CWAL until #304; src/database/cwal_set.zig rejects every
+    // other target at compile time.
+    if (cwalQualified(target.result)) {
         const cwal_options = b.addOptions();
         cwal_options.addOption(bool, "test_hooks", false);
         cwal_modules = .{
@@ -907,22 +907,21 @@ pub fn build(b: *std.Build) void {
         c_api_test_step,
     }) |suite_step| test_step.dependOn(suite_step);
 
-    // Experimental CWAL tests run once without and once with the test hooks
-    // compiled in.
+    // CWAL tests run once without and once with the test hooks compiled in.
+    // A target without CWAL (Windows) has nothing to run.
+    const cwal_test_step = b.step("test-cwal", "Run CWAL tests");
     if (cwal_modules) |cwal| {
-        const cwal_sys = cwal.sys;
-        const cwal_test_step = b.step("test-cwal", "Run experimental CWAL tests (with -Dexperimental-cwal)");
         for ([_]bool{ false, true }) |test_hooks| {
             const cwal_options = b.addOptions();
             cwal_options.addOption(bool, "test_hooks", test_hooks);
             const module = createZigTestModule(b, "src/test_cwal_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
-            module.addImport("cwal_sys", cwal_sys);
+            module.addImport("cwal_sys", cwal.sys);
             module.addOptions("cwal_options", cwal_options);
             const cwal_tests = b.addTest(.{ .name = if (test_hooks) "test-cwal-hooks" else "test-cwal", .root_module = module });
             cwal_test_step.dependOn(&b.addRunArtifact(cwal_tests).step);
         }
-        test_step.dependOn(cwal_test_step);
     }
+    test_step.dependOn(cwal_test_step);
 
     const e2e_module = b.createModule(.{
         .root_source_file = b.path("tests/e2e.zig"),
@@ -1122,12 +1121,24 @@ fn addZigTestSuite(
     return suite_step;
 }
 
-/// CWAL's POSIX bindings and production options, set when the build has
-/// `-Dexperimental-cwal`.
+/// CWAL's POSIX bindings and production options, set when the target is
+/// qualified for CWAL.
 const CwalModules = struct { sys: *std.Build.Module, options: *std.Build.Step.Options };
 var cwal_modules: ?CwalModules = null;
 
-/// Zova's build options, plus CWAL's imports in experimental builds, for a
+/// The targets CWAL is qualified on. Keep in step with `qualified` in
+/// src/database/cwal_set.zig and with scripts/update-generated-c.sh.
+fn cwalQualified(target: std.Target) bool {
+    return switch (target.os.tag) {
+        .linux, .macos => switch (target.cpu.arch) {
+            .x86_64, .aarch64 => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// Zova's build options, plus CWAL's imports on a qualified target, for a
 /// module that compiles the Zova sources.
 fn addZovaBuildOptions(module: *std.Build.Module, zova_build_options: *std.Build.Step.Options) void {
     module.addOptions("zova_build_options", zova_build_options);

@@ -114,9 +114,8 @@ and Windows MSVC x86_64. Unsupported automatic targets fail explicitly.
 selects an explicit Zig source tree and requires Zig 0.17.0. `ZOVA_INCLUDE_DIR`
 overrides header metadata. See [zova-sys build requirements](zova-sys/README.md#native-build).
 
-The CWAL tests return early, and pass, on a library built without
-`-Dexperimental-cwal`. When testing a CWAL library through `ZOVA_LIB_DIR`, set
-`ZOVA_REQUIRE_CWAL=1` so that they fail instead.
+The CWAL tests return early, and pass, on a library without CWAL (Windows).
+CI sets `ZOVA_REQUIRE_CWAL=1` on Linux and macOS so that they fail instead.
 
 Maintainers generate all five source packages with
 `python3 scripts/generate-rust-platforms.py`. Each package records target and
@@ -430,7 +429,7 @@ and the set to the cross-file commit protocol (CWAL), so a transaction that
 writes several members commits atomically across them, and
 `CommitProtocol::PlainWal` switches back and leaves every member in WAL mode.
 `SharedDatabase` has the same calls. Switching reopens the handle, and only
-libraries built with `-Dexperimental-cwal` support it; others fail with
+libraries for Linux and macOS support it; others (Windows) fail with
 `ZOVA_UNSUPPORTED_ZOVA_VERSION`. The handle must be on a file and the only one
 on the set, outside a transaction, with no open
 child handles or registered SQL functions; register SQL functions after

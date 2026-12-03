@@ -34,7 +34,7 @@ impl CheckpointMode {
 #[non_exhaustive]
 pub enum CommitProtocol {
     /// Experimental cross-file commit protocol (CWAL). Needs a native library
-    /// built with `-Dexperimental-cwal`.
+    /// for Linux or macOS.
     Cwal,
     /// Each member commits on its own SQLite WAL; a transaction that writes
     /// several members is not atomic across them after a crash.

@@ -37,7 +37,7 @@ function expectCode(run: () => unknown, code: string): ZovaError {
  */
 function cwalUnsupported(): false {
   if (process.env.ZOVA_REQUIRE_CWAL === "1") {
-    throw new Error("ZOVA_REQUIRE_CWAL=1, but the native library was built without -Dexperimental-cwal");
+    throw new Error("ZOVA_REQUIRE_CWAL=1, but the native library was built without CWAL");
   }
   return false;
 }
@@ -132,7 +132,7 @@ describe("checkpoint and commit protocol", () => {
     }
   });
 
-  // Runs against any native library: one built without -Dexperimental-cwal
+  // Runs against any native library: one built without CWAL
   // refuses both protocols, and a CWAL build switches a set and back.
   test("set the commit protocol, or report an unsupported library", () => {
     const file = path("protocol.zova");

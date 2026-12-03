@@ -2,7 +2,7 @@ name: CWAL ARM64
 
 # Manual only (tracked item T1): native ARM64 Linux evidence for CWAL's
 # checkpoint-counter memory ordering, which x86-64 gives for free. It runs
-# the experimental CWAL tests and the torture sections in
+# the CWAL tests and the torture sections in
 # prototypes/cwal/t1-native.sh, for each selected build mode, and uploads
 # every log. It never runs on push or pull request.
 on:
@@ -54,8 +54,8 @@ jobs:
         run: |
           mkdir -p "$LOGS"
           { git rev-parse HEAD; uname -a; nproc; lscpu; python3 --version; zig version; } | tee "$LOGS/host.txt"
-      - name: CWAL tests (Zova, -Dexperimental-cwal)
-        run: zig build test-cwal -Dexperimental-cwal -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee "$LOGS/test-cwal.log"
+      - name: CWAL tests (Zova)
+        run: zig build test-cwal -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee "$LOGS/test-cwal.log"
       - name: Build the torture binary
         working-directory: prototypes/cwal
         run: |
