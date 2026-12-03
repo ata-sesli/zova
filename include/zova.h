@@ -101,10 +101,9 @@ typedef enum zova_status {
     ZOVA_OK = 0,
     ZOVA_INVALID_ARGUMENT = 1,
     ZOVA_OUT_OF_MEMORY = 2,
-    /* From a CWAL open: the set has no free read-write slot (until
-     * multi-writer CWAL, its one read-write handle is open elsewhere), or a
-     * protocol switch or repair holds it. Open read-only, or retry after the
-     * writer closes. */
+    /* From a CWAL open: the set has no free read-write slot (64 read-write
+     * handles are open), or a protocol switch or repair holds it. Open
+     * read-only, or retry after a writer closes. */
     ZOVA_BUSY = 10,
     ZOVA_LOCKED = 11,
     ZOVA_CONSTRAINT = 12,

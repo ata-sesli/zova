@@ -110,9 +110,8 @@ Only native libraries for Linux and macOS support it; Windows builds return
     rollback, which succeeds. Retry the whole transaction; Zova never replays
     caller code. It is distinct from `ZOVA_BUSY` and `ZOVA_BUSY_SNAPSHOT`.
   - `ZOVA_BUSY` (10) from a CWAL open: the set has no free read-write slot
-    (until multi-writer CWAL, its one read-write handle is open elsewhere), or
-    a protocol switch or repair holds it. Open read-only, or retry after the
-    writer closes.
+    (64 read-write handles are open), or a protocol switch or repair holds
+    it. Open read-only, or retry after a writer closes.
   - `ZOVA_MIGRATION_REQUIRED` (35) from open: an older, migratable storage
     format, such as any 1.x database. Run `zova migrate`.
   - `ZOVA_BOUND_STORE_LIMIT` (64): the database already has 30 bound stores.
