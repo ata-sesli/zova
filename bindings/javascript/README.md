@@ -110,7 +110,8 @@ The synchronous `Database` facade exposes:
 - storage-format probing and explicit copy-forward migration (`probeFormat`,
   `migrateDatabase`, and their async `AsyncDatabase` counterparts), with the
   same optional `ExtensionOptions` as `Database.open` for databases with a
-  non-bundled extension installed
+  non-bundled extension installed, and a trailing `commitProtocol` argument:
+  `"cwal"` (the default) or `"plain_wal"` for the migrated set
 - objects, manifests, chunks, range reads, assembly, `ObjectWriter`, and
   `ObjectSeekableReader` for seekable, chunk-verified reads such as HTTP range
   serving (`read`/`seek` and `readAsync`/`seekAsync`)

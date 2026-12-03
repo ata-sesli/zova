@@ -49,6 +49,11 @@ const migration_sets = [_]MigrationSet{
     .{ .format = 15, .members = &.{"empty-main-format-15.zova"} },
     .{ .format = 15, .members = &.{"format-15.zova"} },
     .{ .format = 15, .members = &.{ "bound-main-format-15.zova", "bound-main-format-15.objects.zova", "bound-main-format-15.vectors.zova", "bound-main-format-15.graphs.zova" } },
+    // Zova 1.6.0 sets in WAL mode, plain and cwal-1 (#297).
+    .{ .format = 15, .members = &.{"format-15-wal.zova"} },
+    .{ .format = 15, .members = &.{ "bound-wal-format-15.zova", "bound-wal-format-15.objects.zova", "bound-wal-format-15.vectors.zova", "bound-wal-format-15.graphs.zova" } },
+    .{ .format = 15, .members = &.{"cwal1-one.zova"} },
+    .{ .format = 15, .members = &.{ "cwal1-clean.zova", "cwal1-clean.objects.zova", "cwal1-clean.vectors.zova" } },
     .{ .format = 11, .members = &.{"empty-main-format-11.zova"} },
     .{ .format = 11, .members = &.{"format-11.zova"} },
     .{ .format = 11, .members = &.{ "bound-main-format-11.zova", "bound-main-format-11.objects.zova", "bound-main-format-11.vectors.zova", "bound-main-format-11.graphs.zova" } },
@@ -75,6 +80,19 @@ const migration_sets = [_]MigrationSet{
         },
     },
 };
+
+/// Retained sets that migration must refuse, leaving them byte-identical: a
+/// cwal-1 set with a torn cross commit in its WALs (#297).
+const refused_sets = [_]MigrationSet{
+    .{ .format = 15, .members = &.{ "cwal1-torn.zova", "cwal1-torn.zova-wal", "cwal1-torn.objects.zova", "cwal1-torn.objects.zova-wal", "cwal1-torn.vectors.zova", "cwal1-torn.vectors.zova-wal" } },
+};
+
+fn hasMember(set: MigrationSet, suffix: []const u8) bool {
+    for (set.members[1..]) |name| {
+        if (std.mem.endsWith(u8, name, suffix) and std.mem.endsWith(u8, name[0 .. name.len - suffix.len], ".")) return true;
+    }
+    return false;
+}
 
 const store_suffixes = [_][2][]const u8{
     .{ "object_store", "objects" },
@@ -275,6 +293,8 @@ pub fn main(init: std.process.Init) !void {
 
     var entries: std.ArrayListUnmanaged(ManifestEntry) = .empty;
     try readManifest(allocator, &entries);
+    cwd().deleteTree(io(), scratch_root) catch {};
+    try cwd().createDirPath(io(), scratch_root ++ "/probe");
 
     check.heading("retained fixtures ({d} pinned)", .{entries.items.len});
 
@@ -292,7 +312,13 @@ pub fn main(init: std.process.Init) !void {
         const actual_hex = hexDigest(actual);
         check.record(std.mem.eql(u8, &actual_hex, entry.expected_hex), "{s}: hash {s}", .{ entry.name, actual_hex[0..12] });
 
-        const info = zova.probeDatabaseFormat(path) catch |err| {
+        // A `-wal` file belongs to the set beside it and is not a database.
+        if (std.mem.endsWith(u8, entry.name, "-wal")) continue;
+        // Probe a copy of the database file alone: a read-only connection to
+        // a WAL-mode fixture would create `-shm` and `-wal` files beside it.
+        const probe_path = try pathJoin(allocator, "{s}/probe/{s}", .{ scratch_root, entry.name });
+        try copyFixtureInto(allocator, entry.name, probe_path);
+        const info = zova.probeDatabaseFormat(probe_path) catch |err| {
             check.fail("{s}: probe failed ({s})", .{ entry.name, @errorName(err) });
             continue;
         };
@@ -313,7 +339,7 @@ pub fn main(init: std.process.Init) !void {
         // Only a main database can be migrated and reopened on its own, so
         // coverage counts mains: a store fixture alone proves nothing about
         // the migration path for its format.
-        if (info.compatibility == .migratable and !try hasStoreRole(path)) {
+        if (info.compatibility == .migratable and !try hasStoreRole(probe_path)) {
             try probed_main_formats.append(allocator, info.format_version);
             try migratable_mains.append(allocator, entry.name);
         }
@@ -341,7 +367,7 @@ pub fn main(init: std.process.Init) !void {
     // Every migratable main database must be covered by the migration matrix,
     // so retaining a new format without migration evidence fails the release.
     try covered_mains.appendNTimes(allocator, false, migratable_mains.items.len);
-    for (migration_sets) |set| {
+    for (migration_sets ++ refused_sets) |set| {
         for (migratable_mains.items, 0..) |name, index| {
             if (std.mem.eql(u8, name, set.members[0])) covered_mains.items[index] = true;
         }
@@ -435,7 +461,8 @@ pub fn main(init: std.process.Init) !void {
         // Bound-store destinations are published before the main database.
         if (set.members.len > 1) {
             const stem = destination[0 .. destination.len - ".zova".len];
-            inline for (store_suffixes) |entry| {
+            for (store_suffixes) |entry| {
+                if (!hasMember(set, try pathJoin(allocator, "{s}.zova", .{entry[1]}))) continue;
                 const sibling = try pathJoin(allocator, "{s}.{s}.zova", .{ stem, entry[1] });
                 check.record(fileExists(sibling), "{s}: bound {s} store published", .{ set.members[0], entry[1] });
             }
@@ -453,7 +480,9 @@ pub fn main(init: std.process.Init) !void {
             var vectors = try migrated.boundVectorStore(allocator);
             var graphs = try migrated.boundGraphStore(allocator);
             check.record(
-                objects != null and vectors != null and graphs != null,
+                (objects != null) == hasMember(set, "objects.zova") and
+                    (vectors != null) == hasMember(set, "vectors.zova") and
+                    (graphs != null) == hasMember(set, "graphs.zova"),
                 "{s}: bound stores resolve after migration",
                 .{set.members[0]},
             );
@@ -465,6 +494,29 @@ pub fn main(init: std.process.Init) !void {
         const source_size = try fileSize(main_path);
         const destination_size = try fileSize(destination);
         check.note("source {d} bytes, destination {d} bytes, {d:.2} ms, verify on", .{ source_size, destination_size, elapsed });
+    }
+
+    check.heading("refused sets", .{});
+    for (refused_sets, 0..) |set, set_index| {
+        const dir = try pathJoin(allocator, "{s}/refused-{d}", .{ scratch_root, set_index });
+        try cwd().createDirPath(io(), dir);
+        var source_hashes = try allocator.alloc([32]u8, set.members.len);
+        for (set.members, 0..) |name, index| {
+            const staged = try pathJoin(allocator, "{s}/{s}", .{ dir, name });
+            try copyFixtureInto(allocator, name, staged);
+            source_hashes[index] = try fileSha256(allocator, staged);
+        }
+        const main_path = try pathJoin(allocator, "{s}/{s}", .{ dir, set.members[0] });
+        const destination = try pathJoin(allocator, "{s}/migrated.zova", .{dir});
+        const result = zova.migrateDatabase(main_path, destination, .{});
+        check.record(result == error.NoMigrationPath, "{s}: migration refused", .{set.members[0]});
+        check.record(zova.migrationRefusal(main_path) == .unrecovered_cwal, "{s}: refusal names unrecovered CWAL transactions", .{set.members[0]});
+        check.record(!fileExists(destination), "{s}: no destination written", .{set.members[0]});
+        for (set.members, 0..) |name, index| {
+            const staged = try pathJoin(allocator, "{s}/{s}", .{ dir, name });
+            const after = try fileSha256(allocator, staged);
+            check.record(std.mem.eql(u8, &source_hashes[index], &after), "{s}: source unchanged after refusal", .{name});
+        }
     }
 
     cwd().deleteTree(io(), scratch_root) catch {};

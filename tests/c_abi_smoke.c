@@ -2187,6 +2187,19 @@ static void run_probe_migrate_smoke(const char *db_path) {
         expect_status(zova_database_migrate(&(zova_database_migrate_request){.source_path = corrupt_src, .destination_path = corrupt_dst2, .flags = ZOVA_MIGRATE_NO_VERIFY, .out_error_message = &cmsg2}), ZOVA_OK, "migrate corrupt no-verify");
         zova_message_free(&cmsg2);
         if (access(corrupt_dst2, F_OK) != 0) { fprintf(stderr, "migrate corrupt no-verify: dest should exist\n"); exit(1); }
+        // ZOVA_MIGRATE_PLAIN_WAL writes a plain-WAL destination
+        SMOKE_PATH(plain_dst, "migrate-plain-dst.zova");
+        remove(plain_dst);
+        zova_message plain_msg = {0};
+        expect_status(zova_database_migrate(&(zova_database_migrate_request){.source_path = corrupt_src, .destination_path = plain_dst, .flags = ZOVA_MIGRATE_NO_VERIFY | ZOVA_MIGRATE_PLAIN_WAL, .out_error_message = &plain_msg}), ZOVA_OK, "migrate plain wal");
+        zova_message_free(&plain_msg);
+        zova_database *plain_db = NULL;
+        expect_status(zova_database_open(&(zova_database_open_request){.path = plain_dst, .out_db = &plain_db}), ZOVA_OK, "open plain wal migrate");
+        zova_commit_protocol plain_protocol = 0;
+        expect_status(zova_database_commit_protocol(plain_db, &plain_protocol), ZOVA_OK, "plain wal migrate protocol");
+        if (plain_protocol != ZOVA_COMMIT_PROTOCOL_PLAIN_WAL) { fprintf(stderr, "migrate plain wal: wrong protocol %u\n", (unsigned)plain_protocol); exit(1); }
+        zova_database_close(plain_db);
+        remove(plain_dst);
         // cleanup
         remove(src); remove(dst); remove(corrupt_src); remove(corrupt_dst); remove(corrupt_dst2); remove(busy_dst);
         // ensure no _zova_ leakage in messages (already checked via not exposing private names)

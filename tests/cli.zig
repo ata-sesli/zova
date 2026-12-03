@@ -42,7 +42,7 @@ test "cli version and help are successful" {
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "vector-collection [--json] [--limit <n>] <file.zova> <name>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "tables [--json] [--limit <n>] <file.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "format [--json] <database.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "migrate [--json] [--no-verify] [--dry-run] [--progress] <source.zova> <destination.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "migrate [--json] [--no-verify] [--dry-run] [--progress] [--plain-wal] <source.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "check [--deep] <file.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "backup [--json] [--no-verify] [--progress] <source.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "compact [--json] [--no-verify] [--progress] <source.zova> <destination.zova>") != null);
@@ -5422,6 +5422,12 @@ test "cli migrate migrates format-9 to current preserves source and verifies" {
     try expectJsonInt(root, "source_format", 9);
     try expectJsonInt(root, "destination_format", 16);
     try expectJsonBool(root, "verified", true);
+    {
+        // CWAL where the build supports it, plain WAL otherwise.
+        var migrated = try zova.Database.open(dest_path);
+        defer migrated.deinit();
+        try expectJsonString(root, "commit_protocol", @tagName(migrated.commitProtocol()));
+    }
     const bound = root.get("bound_stores") orelse return error.MissingJsonField;
     try std.testing.expectEqual(std.json.Value.object, std.meta.activeTag(bound));
     // single file fixture has no bound stores
@@ -5656,6 +5662,7 @@ test "cli migrate argument and destination errors are bounded" {
         .{ .args = &.{ "zova", "migrate", "--json", "--json", source_path, dest_path }, .expect_json = true, .expected_code = 2 },
         .{ .args = &.{ "zova", "migrate", "--no-verify", "--no-verify", source_path, dest_path }, .expect_json = false, .expected_code = 2 },
         .{ .args = &.{ "zova", "migrate", "--wat", source_path, dest_path }, .expect_json = false, .expected_code = 2 },
+        .{ .args = &.{ "zova", "migrate", "--plain-wal", "--plain-wal", source_path, dest_path }, .expect_json = false, .expected_code = 2 },
         .{ .args = &.{ "zova", "migrate", source_path, source_path }, .expect_json = false, .expected_code = 2 },
         .{ .args = &.{ "zova", "migrate", source_path, dest_path, "extra" }, .expect_json = false, .expected_code = 2 },
     };
@@ -5694,6 +5701,58 @@ test "cli migrate argument and destination errors are bounded" {
     var missing_parent = try runCli(&.{ "zova", "migrate", source_path, missing_parent_path });
     defer missing_parent.deinit();
     try std.testing.expectEqual(@as(u8, 3), missing_parent.code);
+}
+
+test "cli migrate --plain-wal writes a plain-WAL destination" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var source_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const source_path = try testingDbPath(&source_buffer, tmp.sub_path[0..], "plain-source.zova");
+    try copyFixtureFile("tests/fixtures/format-15.zova", source_path);
+    var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dest_path = try testingDbPath(&dest_buffer, tmp.sub_path[0..], "plain-dest.zova");
+
+    var json = try runCli(&.{ "zova", "migrate", "--json", "--plain-wal", source_path, dest_path });
+    defer json.deinit();
+    try std.testing.expectEqual(@as(u8, 0), json.code);
+    var parsed = try parseJson(json.stdout);
+    defer parsed.deinit();
+    try expectJsonString(parsed.value.object, "commit_protocol", "plain_wal");
+
+    var db = try zova.Database.open(dest_path);
+    defer db.deinit();
+    try std.testing.expectEqual(zova.Database.CommitProtocol.plain_wal, db.commitProtocol());
+
+    var dest2_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dest2_path = try testingDbPath(&dest2_buffer, tmp.sub_path[0..], "plain-dest2.zova");
+    var text = try runCli(&.{ "zova", "migrate", "--plain-wal", source_path, dest2_path });
+    defer text.deinit();
+    try std.testing.expectEqual(@as(u8, 0), text.code);
+    try expectContains(text.stdout, "commit_protocol: plain_wal");
+}
+
+test "cli migrate explains why it refuses a Zova 2 source" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var source_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const source_path = try testingDbPath(&source_buffer, tmp.sub_path[0..], "zova2-source.zova");
+    try createHealthyDatabase(source_path);
+    var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dest_path = try testingDbPath(&dest_buffer, tmp.sub_path[0..], "zova2-dest.zova");
+
+    var json = try runCli(&.{ "zova", "migrate", "--json", source_path, dest_path });
+    defer json.deinit();
+    try std.testing.expectEqual(@as(u8, 3), json.code);
+    var parsed = try parseJson(json.stderr);
+    defer parsed.deinit();
+    try expectJsonString(parsed.value.object, "error", "NoMigrationPath");
+    try expectJsonString(parsed.value.object, "message", zova.MigrationRefusal.zova2.message());
+
+    var text = try runCli(&.{ "zova", "migrate", source_path, dest_path });
+    defer text.deinit();
+    try std.testing.expectEqual(@as(u8, 3), text.code);
+    try expectContains(text.stderr, "NoMigrationPath: already a Zova 2 database");
+    try expectPathMissing(dest_path);
 }
 
 test "cli migrate handles unsupported formats and no-verify" {

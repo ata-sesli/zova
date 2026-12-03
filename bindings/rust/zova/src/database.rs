@@ -130,11 +130,18 @@ impl Default for RestoreOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MigrateOptions {
     pub verify: bool,
+    /// Commit protocol of the migrated set. The default,
+    /// [`CommitProtocol::Cwal`], needs a native library for Linux or macOS;
+    /// elsewhere the destination is written in plain WAL.
+    pub commit_protocol: CommitProtocol,
 }
 
 impl Default for MigrateOptions {
     fn default() -> Self {
-        Self { verify: true }
+        Self {
+            verify: true,
+            commit_protocol: CommitProtocol::Cwal,
+        }
     }
 }
 
@@ -1377,7 +1384,7 @@ pub fn migrate_database(
     let request = zova_sys::zova_database_migrate_request {
         source_path: source.as_ptr(),
         destination_path: destination.as_ptr(),
-        flags: migrate_flags(options.verify),
+        flags: migrate_flags(options),
         out_error_message: &mut message,
     };
     let status = unsafe { zova_sys::zova_database_migrate(&request) };
@@ -1420,7 +1427,7 @@ pub fn migrate_database_with_plugins(
     let request = zova_sys::zova_database_migrate_extensions_request {
         source_path: source.as_ptr(),
         destination_path: destination.as_ptr(),
-        flags: migrate_flags(options.verify),
+        flags: migrate_flags(options),
         extension_bundle_paths: extension_args.bundle_paths(),
         extension_bundle_count: extension_args.bundle_count(),
         trust_store_path: extension_args.trust_store_path(),
@@ -1480,7 +1487,7 @@ pub fn migrate_database_with_plugins_and_progress(
     let request = zova_sys::zova_database_migrate_progress_request {
         source_path: source.as_ptr(),
         destination_path: destination.as_ptr(),
-        flags: migrate_flags(options.verify),
+        flags: migrate_flags(options),
         extension_bundle_paths: extension_args.bundle_paths(),
         extension_bundle_count: extension_args.bundle_count(),
         trust_store_path: extension_args.trust_store_path(),
@@ -1509,12 +1516,15 @@ pub(crate) fn restore_flags(verify: bool) -> u32 {
     }
 }
 
-pub(crate) fn migrate_flags(verify: bool) -> u32 {
-    if verify {
-        0
-    } else {
-        zova_sys::ZOVA_MIGRATE_NO_VERIFY
+pub(crate) fn migrate_flags(options: MigrateOptions) -> u32 {
+    let mut flags = 0;
+    if !options.verify {
+        flags |= zova_sys::ZOVA_MIGRATE_NO_VERIFY;
     }
+    if options.commit_protocol == CommitProtocol::PlainWal {
+        flags |= zova_sys::ZOVA_MIGRATE_PLAIN_WAL;
+    }
+    flags
 }
 
 pub(crate) fn empty_message() -> zova_sys::zova_message {

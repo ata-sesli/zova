@@ -73,7 +73,8 @@ explicit, copy-forward, publishes a separately validated format-15 destination,
 and never mutates the source. Like `Database.open`, `migrate_database` accepts
 `extension_bundles` and `trust_store_path` for databases with a non-bundled
 extension installed. It also accepts `plugins` (see
-[Low-Level Surfaces](#low-level-surfaces)).
+[Low-Level Surfaces](#low-level-surfaces)), and `commit_protocol`: `"cwal"`
+(the default) or `"plain_wal"` for the migrated set.
 
 ## Local Development
 

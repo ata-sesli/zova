@@ -1,4 +1,5 @@
 import hashlib
+import os
 from pathlib import Path
 
 import pytest
@@ -125,6 +126,7 @@ def test_migrate_current_format_reports_no_migration_path(tmp_path):
     with pytest.raises(zova.ZovaError) as exc:
         zova.migrate_database(str(current), str(destination))
     assert exc.value.status_name == "ZOVA_NO_MIGRATION_PATH"
+    assert "already a Zova 2 database" in str(exc.value)
     assert not destination.exists()
 
 
@@ -158,3 +160,24 @@ def test_migrate_with_unloadable_bundle_fails_without_output(tmp_path):
     assert not destination.exists()
     assert not trust_store.exists()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["migrate-source.zova"]
+
+
+def test_migrate_selects_the_destination_commit_protocol(tmp_path):
+    source = copy_fixture(tmp_path)
+
+    plain = tmp_path / "plain.zova"
+    zova.migrate_database(str(source), str(plain), commit_protocol="plain_wal")
+    with zova.Database.open(str(plain)) as db:
+        assert db.commit_protocol == "plain_wal"
+
+    default = tmp_path / "default.zova"
+    zova.migrate_database(str(source), str(default))
+    with zova.Database.open(str(default)) as db:
+        # CWAL, or plain WAL from a native library built without CWAL.
+        assert db.commit_protocol in ("cwal", "plain_wal")
+        if os.environ.get("ZOVA_REQUIRE_CWAL") == "1":
+            assert db.commit_protocol == "cwal"
+
+    with pytest.raises(ValueError):
+        zova.migrate_database(str(source), str(tmp_path / "bogus.zova"), commit_protocol="bogus")
+    assert not (tmp_path / "bogus.zova").exists()

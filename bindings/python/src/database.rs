@@ -410,15 +410,7 @@ impl PyDatabase {
     /// process: closing that connection releases this process's POSIX locks
     /// on the file.
     pub(crate) fn set_commit_protocol(&mut self, protocol: &str) -> PyResult<()> {
-        let protocol = match protocol {
-            "cwal" => zova_rust::CommitProtocol::Cwal,
-            "plain_wal" => zova_rust::CommitProtocol::PlainWal,
-            _ => {
-                return Err(PyValueError::new_err(
-                    "commit protocol must be 'cwal' or 'plain_wal'",
-                ))
-            }
-        };
+        let protocol = parse_commit_protocol(protocol)?;
         self.db_mut()?
             .set_commit_protocol(protocol)
             .map_err(zova_error)
@@ -2047,12 +2039,24 @@ pub(crate) fn probe_format(path: &str) -> PyResult<PyFormatInfo> {
     })
 }
 
+fn parse_commit_protocol(protocol: &str) -> PyResult<zova_rust::CommitProtocol> {
+    match protocol {
+        "cwal" => Ok(zova_rust::CommitProtocol::Cwal),
+        "plain_wal" => Ok(zova_rust::CommitProtocol::PlainWal),
+        _ => Err(PyValueError::new_err(
+            "commit protocol must be 'cwal' or 'plain_wal'",
+        )),
+    }
+}
+
 /// Migrate a `.zova` file forward to this release's storage format.
 ///
 /// Migration is explicit, copy-forward, and source-preserving: the source file
 /// is never mutated, the destination must not already exist, and any failure
 /// removes attempted output. When `verify` is true (the default), the migrated
-/// destination is verified after the copy. A database with a non-bundled
+/// destination is verified after the copy. `commit_protocol` is "cwal" (the
+/// default; plain WAL where the native library has no CWAL) or "plain_wal".
+/// A database with a non-bundled
 /// extension installed needs that extension's trusted bundle in
 /// `extension_bundles` or its `LinkedPlugin` in `plugins`, exactly as
 /// `Database.open` does.
@@ -2061,7 +2065,8 @@ pub(crate) fn probe_format(path: &str) -> PyResult<PyFormatInfo> {
 /// An exception it raises cancels the migration, which leaves the source
 /// unchanged and creates no destination, and propagates.
 #[pyfunction]
-#[pyo3(signature = (source, destination, *, verify = true, extension_bundles = None, trust_store_path = None, progress = None, plugins = None))]
+#[pyo3(signature = (source, destination, *, verify = true, extension_bundles = None, trust_store_path = None, progress = None, plugins = None, commit_protocol = "cwal"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn migrate_database(
     source: &str,
     destination: &str,
@@ -2070,9 +2075,13 @@ pub(crate) fn migrate_database(
     trust_store_path: Option<String>,
     progress: Option<Py<PyAny>>,
     plugins: Option<Vec<PyRef<'_, PyLinkedPlugin>>>,
+    commit_protocol: &str,
 ) -> PyResult<()> {
     let extensions = extension_options(extension_bundles, trust_store_path);
-    let options = zova_rust::MigrateOptions { verify };
+    let options = zova_rust::MigrateOptions {
+        verify,
+        commit_protocol: parse_commit_protocol(commit_protocol)?,
+    };
     let plugins = plugins.map(|plugins| linked_plugins(Some(plugins)));
     match (progress, plugins) {
         (None, None) => {

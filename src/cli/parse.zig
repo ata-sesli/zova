@@ -143,6 +143,7 @@ pub const MigrateCommandArgs = struct {
     verify: bool,
     dry_run: bool = false,
     progress: bool = false,
+    plain_wal: bool = false,
     source_path: []const u8,
     destination_path: []const u8,
 };
@@ -159,6 +160,7 @@ const MigrateCommandParseError = error{
     DuplicateNoVerify,
     DuplicateDryRun,
     DuplicateProgress,
+    DuplicatePlainWal,
     UnknownFlag,
     MissingSource,
     MissingDestination,
@@ -255,12 +257,16 @@ pub fn parseMigrateCommandArgs(args: []const []const u8) MigrateCommandParseErro
     var saw_no_verify = false;
     var dry_run = false;
     var progress = false;
+    var plain_wal = false;
     var source_path: ?[]const u8 = null;
     var destination_path: ?[]const u8 = null;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--json")) {
             if (format == .json) return error.DuplicateJson;
             format = .json;
+        } else if (std.mem.eql(u8, arg, "--plain-wal")) {
+            if (plain_wal) return error.DuplicatePlainWal;
+            plain_wal = true;
         } else if (std.mem.eql(u8, arg, "--no-verify")) {
             if (saw_no_verify) return error.DuplicateNoVerify;
             saw_no_verify = true;
@@ -288,6 +294,7 @@ pub fn parseMigrateCommandArgs(args: []const []const u8) MigrateCommandParseErro
         .verify = verify,
         .dry_run = dry_run,
         .progress = progress,
+        .plain_wal = plain_wal,
         .source_path = source,
         .destination_path = destination,
     };
@@ -299,10 +306,11 @@ pub fn migrateUsageMessage(err: MigrateCommandParseError) []const u8 {
         error.DuplicateNoVerify => "duplicate --no-verify",
         error.DuplicateDryRun => "duplicate --dry-run",
         error.DuplicateProgress => "duplicate --progress",
+        error.DuplicatePlainWal => "duplicate --plain-wal",
         error.UnknownFlag => "unknown flag",
         error.MissingSource => "migrate requires <source.zova>",
         error.MissingDestination => "migrate requires <destination.zova>",
-        error.ExtraArgs => "migrate accepts only [--json] [--no-verify] [--dry-run] [--progress] <source.zova> <destination.zova>",
+        error.ExtraArgs => "migrate accepts only [--json] [--no-verify] [--dry-run] [--progress] [--plain-wal] <source.zova> <destination.zova>",
     };
 }
 

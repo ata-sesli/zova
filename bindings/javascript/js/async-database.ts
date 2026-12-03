@@ -102,7 +102,8 @@ export class AsyncDatabase {
   /**
    * Migrate a `.zova` file forward on a worker thread. `options` reports
    * progress and accepts an `AbortSignal`; a cancelled migration leaves the
-   * source unchanged and creates no destination.
+   * source unchanged and creates no destination. `commitProtocol` is as for
+   * `migrateDatabase`.
    */
   static migrateDatabase(
     source: string,
@@ -110,6 +111,7 @@ export class AsyncDatabase {
     verify = true,
     extensions?: ExtensionOptions,
     options?: ProgressOptions,
+    commitProtocol: CommitProtocolName = "cwal",
   ): Promise<void> {
     return withProgress(options, (progress, cancel) =>
       native.asyncMigrateDatabase(
@@ -119,6 +121,7 @@ export class AsyncDatabase {
         nativeExtensionOptions(extensions),
         progress,
         cancel,
+        commitProtocol,
       ),
     ).catch((error: unknown) => {
       throw normalizeNativeError(error);

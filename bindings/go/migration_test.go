@@ -3,6 +3,7 @@ package zova
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -183,8 +184,12 @@ func TestMigrateCurrentFormatReportsNoMigrationPath(t *testing.T) {
 	}
 
 	destination := tempZovaPath(t, "migrate-current-destination")
-	if err := MigrateDatabase(current, destination); !errorStatusIs(err, StatusNoMigrationPath) {
+	err = MigrateDatabase(current, destination)
+	if !errorStatusIs(err, StatusNoMigrationPath) {
 		t.Fatalf("MigrateDatabase(current) = %v, want StatusNoMigrationPath", err)
+	}
+	if !strings.Contains(err.Error(), "already a Zova 2 database") {
+		t.Fatalf("MigrateDatabase(current) message = %q, want the Zova 2 refusal", err)
 	}
 	if _, err := os.Stat(destination); !os.IsNotExist(err) {
 		t.Fatalf("current-format migration published output")
@@ -234,5 +239,52 @@ func TestMigrateWithUnloadableBundleFailsWithoutOutput(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("failed migration left %d entries", len(entries))
+	}
+}
+
+// Migration writes a CWAL set by default and a plain-WAL set on request.
+func TestMigrateSelectsTheDestinationCommitProtocol(t *testing.T) {
+	source := copyMigrationFixture(t, "format-9.zova")
+	cases := []struct {
+		name    string
+		options MigrateOptions
+		want    CommitProtocol
+	}{
+		{"default", MigrateOptions{}, CommitProtocolCWAL},
+		{"cwal", MigrateOptions{CommitProtocol: CommitProtocolCWAL}, CommitProtocolCWAL},
+		{"plain", MigrateOptions{CommitProtocol: CommitProtocolPlainWAL}, CommitProtocolPlainWAL},
+	}
+	for _, tc := range cases {
+		destination := tempZovaPath(t, "migrate-protocol-"+tc.name)
+		if err := MigrateDatabase(source, destination, tc.options); err != nil {
+			t.Fatalf("MigrateDatabase(%s) = %v", tc.name, err)
+		}
+		db, err := Open(destination)
+		if err != nil {
+			t.Fatalf("Open(%s) = %v", tc.name, err)
+		}
+		protocol, err := db.CommitProtocol()
+		if closeErr := db.Close(); closeErr != nil {
+			t.Fatalf("Close = %v", closeErr)
+		}
+		if err != nil {
+			t.Fatalf("CommitProtocol(%s) = %v", tc.name, err)
+		}
+		if protocol != tc.want {
+			if tc.want == CommitProtocolCWAL && protocol == CommitProtocolPlainWAL {
+				// A native library built without CWAL writes plain WAL.
+				failIfCWALRequired(t)
+				continue
+			}
+			t.Fatalf("CommitProtocol(%s) = %v, want %v", tc.name, protocol, tc.want)
+		}
+	}
+
+	destination := tempZovaPath(t, "migrate-protocol-undefined")
+	if err := MigrateDatabase(source, destination, MigrateOptions{CommitProtocol: 3}); !errorStatusIs(err, StatusInvalidArgument) {
+		t.Fatalf("MigrateDatabase(undefined protocol) = %v, want StatusInvalidArgument", err)
+	}
+	if _, err := os.Stat(destination); !os.IsNotExist(err) {
+		t.Fatalf("undefined-protocol migration published output")
 	}
 }

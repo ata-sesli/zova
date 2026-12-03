@@ -4464,3 +4464,80 @@ test "c api manages bound stores for each role" {
         try std.testing.expectEqual(zova_status.OK, ci.zova_database_unbind_store(&.{ .db = db, .member = graph_member }));
     }
 }
+
+test "c api migrate writes CWAL by default, plain WAL on request, and explains refusals" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwal_available = @import("database/cwal_set.zig").available;
+
+    const Copy = struct {
+        fn file(sub: []const u8, fixture: []const u8, name: []const u8) !void {
+            const io2 = std.Io.Threaded.global_single_threaded.io();
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io2, fixture, std.testing.allocator, .limited(64 * 1024 * 1024));
+            defer std.testing.allocator.free(bytes);
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const dest = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/{s}", .{ sub, name });
+            try std.Io.Dir.cwd().writeFile(io2, .{ .sub_path = dest, .data = bytes });
+        }
+    };
+    try Copy.file(tmp.sub_path[0..], "tests/fixtures/format-15.zova", "f15.zova");
+
+    var src_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const src = try std.fmt.bufPrintSentinel(&src_buf, ".zig-cache/tmp/{s}/f15.zova", .{tmp.sub_path[0..]}, 0);
+    const cases = [_]struct { name: []const u8, flags: u32, expected: u32 }{
+        .{ .name = "default.zova", .flags = 0, .expected = if (cwal_available) c_api_internal.ZOVA_COMMIT_PROTOCOL_CWAL else c_api_internal.ZOVA_COMMIT_PROTOCOL_PLAIN_WAL },
+        .{ .name = "plain.zova", .flags = c_api_internal.ZOVA_MIGRATE_PLAIN_WAL, .expected = c_api_internal.ZOVA_COMMIT_PROTOCOL_PLAIN_WAL },
+    };
+    for (cases) |case| {
+        var dst_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dst = try std.fmt.bufPrintSentinel(&dst_buf, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path[0..], case.name }, 0);
+        var msg = zova_message{ .data = null, .len = 0 };
+        defer zova_message_free(&msg);
+        try std.testing.expectEqual(zova_status.OK, zova_database_migrate(&.{ .source_path = src, .destination_path = dst, .flags = case.flags, .out_error_message = &msg }));
+        var db: ?*zova_database = null;
+        try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = dst, .out_db = &db, .out_error_message = null }));
+        defer _ = zova_database_close(db);
+        var protocol: u32 = 0;
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_commit_protocol(db, &protocol));
+        try std.testing.expectEqual(case.expected, protocol);
+    }
+
+    // An undefined flag bit is rejected before any work.
+    {
+        var dst_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dst = try std.fmt.bufPrintSentinel(&dst_buf, ".zig-cache/tmp/{s}/bad-flag.zova", .{tmp.sub_path[0..]}, 0);
+        var msg = zova_message{ .data = null, .len = 0 };
+        defer zova_message_free(&msg);
+        try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, zova_database_migrate(&.{ .source_path = src, .destination_path = dst, .flags = 1 << 2, .out_error_message = &msg }));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, dst, .{}));
+    }
+
+    // A Zova 2 source is refused with a message that names the alternative.
+    {
+        var dst_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dst = try std.fmt.bufPrintSentinel(&dst_buf, ".zig-cache/tmp/{s}/again.zova", .{tmp.sub_path[0..]}, 0);
+        var plain_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const plain = try std.fmt.bufPrintSentinel(&plain_buf, ".zig-cache/tmp/{s}/plain.zova", .{tmp.sub_path[0..]}, 0);
+        var msg = zova_message{ .data = null, .len = 0 };
+        defer zova_message_free(&msg);
+        try std.testing.expectEqual(zova_status.NO_MIGRATION_PATH, zova_database_migrate(&.{ .source_path = plain, .destination_path = dst, .flags = 0, .out_error_message = &msg }));
+        try std.testing.expect(std.mem.indexOf(u8, msg.data.?[0..msg.len], "already a Zova 2 database") != null);
+    }
+
+    // A torn cwal-1 set is refused with the recovery instructions.
+    if (cwal_available) {
+        inline for (.{ "cwal1-torn.zova", "cwal1-torn.zova-wal", "cwal1-torn.objects.zova", "cwal1-torn.objects.zova-wal", "cwal1-torn.vectors.zova", "cwal1-torn.vectors.zova-wal" }) |member| {
+            try Copy.file(tmp.sub_path[0..], "tests/fixtures/" ++ member, member);
+        }
+        var torn_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const torn = try std.fmt.bufPrintSentinel(&torn_buf, ".zig-cache/tmp/{s}/cwal1-torn.zova", .{tmp.sub_path[0..]}, 0);
+        var dst_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dst = try std.fmt.bufPrintSentinel(&dst_buf, ".zig-cache/tmp/{s}/torn-out.zova", .{tmp.sub_path[0..]}, 0);
+        var msg = zova_message{ .data = null, .len = 0 };
+        defer zova_message_free(&msg);
+        try std.testing.expectEqual(zova_status.NO_MIGRATION_PATH, zova_database_migrate(&.{ .source_path = torn, .destination_path = dst, .flags = c_api_internal.ZOVA_MIGRATE_PLAIN_WAL, .out_error_message = &msg }));
+        try std.testing.expect(std.mem.indexOf(u8, msg.data.?[0..msg.len], "unrecovered transactions") != null);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, dst, .{}));
+    }
+}
