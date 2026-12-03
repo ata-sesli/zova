@@ -908,6 +908,9 @@ pub const Database = struct {
     notifications: *notify_impl.Hub,
     /// Attached bound stores, indexed by slot - 1.
     stores: [max_bound_store_slot]?*BoundStore = @splat(null),
+    /// Next `BoundStore.generation`. Views name their handle, so a counter
+    /// per handle is enough to tell a store from one bound later at its slot.
+    next_store_generation: u64 = 1,
     /// Set by the C ABI for one call made through a store view: calls of
     /// the view's kind that name no store go to the view's store, and calls
     /// of another kind fail with `Misuse`. Zig callers use `storeView`.
@@ -2865,9 +2868,10 @@ pub const Database = struct {
             .kind = kind,
             .name_len = @intCast(name.len),
             .schema = kind.schema(name, slot),
-            .generation = next_store_generation.fetchAdd(1, .monotonic),
+            .generation = self.next_store_generation,
         };
         @memcpy(store.name_buf[0..name.len], name);
+        self.next_store_generation += 1;
         self.stores[slot - 1] = store;
     }
 
@@ -2982,8 +2986,6 @@ const BoundStore = struct {
         return self.name_buf[0..self.name_len];
     }
 };
-
-var next_store_generation = std.atomic.Value(u64).init(1);
 
 /// Compact the standalone copy at `path` in place, with the incremental
 /// `auto_vacuum` every file Zova creates or compacts uses.

@@ -3877,21 +3877,17 @@ test "c api reports a bind with every slot taken as BOUND_STORE_LIMIT with its m
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try std.fmt.bufPrintSentinel(&store_buffer, ".zig-cache/tmp/{s}/objects.zova", .{tmp.sub_path[0..]}, 0);
 
-    var graph_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const graph_path = try std.fmt.bufPrintSentinel(&graph_buffer, ".zig-cache/tmp/{s}/graphs.zova", .{tmp.sub_path[0..]}, 0);
     try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = object_member, .path = store_path, .out_error_message = null }));
-    try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = @import("c_api/types.zig").ZOVA_PROGRESS_MEMBER_GRAPH_STORE, .path = graph_path, .out_error_message = null }));
     {
-        // Until the named-store API (#309) exists, rows are the only way to
-        // take every slot, and the C ABI does not let SQL write them.
         var setup = try zova.Database.create(db_path);
         defer setup.deinit();
-        try setup.bindGraphStore(graph_path);
-        try setup.exec(
-            \\with recursive n(slot) as (select 2 union all select slot + 1 from n where slot < 30)
-            \\insert into _zova_bound_stores (role, name, slot, path, store_id, bound_set_id, epoch, created_at_unix)
-            \\select 'graph_store', 'store_' || slot, slot, 'unused.zova', printf('%064d', slot), printf('%064d', slot), 0, 0 from n
-        );
+        for (0..30) |i| {
+            var graph_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const graph_path = try std.fmt.bufPrintSentinel(&graph_buffer, ".zig-cache/tmp/{s}/graphs-{d}.zova", .{ tmp.sub_path[0..], i }, 0);
+            try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = @import("c_api/types.zig").ZOVA_PROGRESS_MEMBER_GRAPH_STORE, .path = graph_path, .out_error_message = null }));
+            var name_buffer: [16]u8 = undefined;
+            try setup.bindNamedStore(.graph, try std.fmt.bufPrint(&name_buffer, "g{d}", .{i}), graph_path);
+        }
     }
     var db: ?*zova_database = null;
     try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
