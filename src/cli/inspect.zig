@@ -24,8 +24,10 @@ const VectorCollectionStats = @import("types.zig").VectorCollectionStats;
 const boundedCommandErrorFormat = @import("parse.zig").boundedCommandErrorFormat;
 const boundedCommandUsageMessage = @import("parse.zig").boundedCommandUsageMessage;
 const default_list_limit = @import("common.zig").default_list_limit;
+const StorePlace = @import("common.zig").StorePlace;
 const diagnosticObjectSchemaPrefix = @import("common.zig").diagnosticObjectSchemaPrefix;
 const diagnosticVectorSchemaPrefix = @import("common.zig").diagnosticVectorSchemaPrefix;
+const storePlaces = @import("common.zig").storePlaces;
 const fileSize = @import("common.zig").fileSize;
 const fileSizeWithSuffix = @import("common.zig").fileSizeWithSuffix;
 const graphCommandErrorFormat = @import("parse.zig").graphCommandErrorFormat;
@@ -492,31 +494,21 @@ pub fn tablesCommand(
 pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, path: [:0]const u8) !DatabaseSummary {
     const format_version = try scalarTextAlloc(allocator, db, "select value from _zova_meta where key = 'format_version'");
     errdefer allocator.free(format_version);
-    // Objects and vectors of a bound store live in its attached schema; the
-    // main file keeps empty private tables of the same names.
-    const objects = diagnosticObjectSchemaPrefix(db);
-    const vectors = diagnosticVectorSchemaPrefix(db);
-    return .{
+    var summary: DatabaseSummary = .{
         .format_version = format_version,
         .database_bytes = fileSize(path),
         .wal_bytes = try fileSizeWithSuffix(allocator, path, "-wal"),
         .page_count = try scalarU64(db, "pragma page_count"),
         .page_size = try scalarU64(db, "pragma page_size"),
         .freelist_count = try scalarU64(db, "pragma freelist_count"),
-        .object_count = try storeScalarU64(allocator, db, "select count(*) from {s}_zova_objects", .{objects}),
-        .object_logical_bytes = try storeScalarU64(allocator, db, "select coalesce(sum(size_bytes), 0) from {s}_zova_objects", .{objects}),
-        .chunk_count = try storeScalarU64(allocator, db, "select count(*) from {s}_zova_chunks", .{objects}),
-        .manifest_count = try storeScalarU64(allocator, db, "select count(*) from {s}_zova_object_chunks", .{objects}),
-        .loose_chunk_count = try storeScalarU64(allocator, db,
-            \\select count(*)
-            \\from {s}_zova_chunks c
-            \\where not exists (
-            \\  select 1 from {s}_zova_object_chunks oc where oc.chunk_hash = c.chunk_hash
-            \\)
-        , .{ objects, objects }),
-        .chunk_bytes = try storeScalarU64(allocator, db, "select coalesce(sum(size_bytes), 0) from {s}_zova_chunks", .{objects}),
-        .vector_collection_count = try storeScalarU64(allocator, db, "select count(*) from {s}_zova_vector_collections", .{vectors}),
-        .vector_count = try storeScalarU64(allocator, db, "select count(*) from {s}_zova_vectors", .{vectors}),
+        .object_count = 0,
+        .object_logical_bytes = 0,
+        .chunk_count = 0,
+        .manifest_count = 0,
+        .loose_chunk_count = 0,
+        .chunk_bytes = 0,
+        .vector_collection_count = 0,
+        .vector_count = 0,
         .kv_entry_count = try scalarU64(db, "select count(*) from _zova_kv"),
         .kv_key_bytes = try scalarU64(db, "select coalesce(sum(length(namespace) + length(key)), 0) from _zova_kv"),
         .kv_value_bytes = try scalarU64(db, "select coalesce(sum(length(value)), 0) from _zova_kv"),
@@ -540,6 +532,32 @@ pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, pat
         ),
         .commit_protocol = db.commitProtocol(),
     };
+
+    // Objects and vectors of each bound store live in its attached schema;
+    // main keeps them only while no store of their kind is bound.
+    var object_buffer: [zova.max_bound_store_slot]StorePlace(zova.ObjectStoreView) = undefined;
+    for (try storePlaces(zova.ObjectStoreView, db, &object_buffer)) |*place| {
+        const objects = place.prefix();
+        summary.object_count += try storeScalarU64(allocator, db, "select count(*) from {s}_zova_objects", .{objects});
+        summary.object_logical_bytes += try storeScalarU64(allocator, db, "select coalesce(sum(size_bytes), 0) from {s}_zova_objects", .{objects});
+        summary.chunk_count += try storeScalarU64(allocator, db, "select count(*) from {s}_zova_chunks", .{objects});
+        summary.manifest_count += try storeScalarU64(allocator, db, "select count(*) from {s}_zova_object_chunks", .{objects});
+        summary.loose_chunk_count += try storeScalarU64(allocator, db,
+            \\select count(*)
+            \\from {s}_zova_chunks c
+            \\where not exists (
+            \\  select 1 from {s}_zova_object_chunks oc where oc.chunk_hash = c.chunk_hash
+            \\)
+        , .{ objects, objects });
+        summary.chunk_bytes += try storeScalarU64(allocator, db, "select coalesce(sum(size_bytes), 0) from {s}_zova_chunks", .{objects});
+    }
+    var vector_buffer: [zova.max_bound_store_slot]StorePlace(zova.VectorStoreView) = undefined;
+    for (try storePlaces(zova.VectorStoreView, db, &vector_buffer)) |*place| {
+        const vectors = place.prefix();
+        summary.vector_collection_count += try storeScalarU64(allocator, db, "select count(*) from {s}_zova_vector_collections", .{vectors});
+        summary.vector_count += try storeScalarU64(allocator, db, "select count(*) from {s}_zova_vectors", .{vectors});
+    }
+    return summary;
 }
 
 /// `scalarU64` over SQL whose `{s}` placeholders take a store schema prefix.
@@ -547,6 +565,20 @@ fn storeScalarU64(allocator: std.mem.Allocator, db: *zova.Database, comptime fmt
     const sql = try std.fmt.allocPrintSentinel(allocator, fmt, args, 0);
     defer allocator.free(sql);
     return try scalarU64(db, sql);
+}
+
+/// `select` run once per place, each with its `{s}` placeholders replaced by
+/// the place's schema prefix, joined with `union all`.
+fn unionOverPlacesAlloc(allocator: std.mem.Allocator, places: anytype, select: []const u8) ![]u8 {
+    var sql: std.Io.Writer.Allocating = .init(allocator);
+    defer sql.deinit();
+    for (places, 0..) |*place, index| {
+        if (index != 0) try sql.writer.writeAll(" union all ");
+        const part = try std.mem.replaceOwned(u8, allocator, select, "{s}", place.prefix());
+        defer allocator.free(part);
+        try sql.writer.writeAll(part);
+    }
+    return try sql.toOwnedSlice();
 }
 
 pub fn emptyDatabaseSummary(allocator: std.mem.Allocator) !DatabaseSummary {
@@ -581,18 +613,28 @@ fn loadStatsSummary(allocator: std.mem.Allocator, db: *zova.Database, path: [:0]
         cleanup.deinit(allocator);
     }
 
-    const objects = diagnosticObjectSchemaPrefix(db);
-    const object_sizes = try numericStats(allocator, db, "select coalesce(min(size_bytes), 0), coalesce(max(size_bytes), 0), coalesce(avg(size_bytes), 0) from {s}_zova_objects", .{objects});
-    const object_chunks = try numericStats(allocator, db, "select coalesce(min(chunk_count), 0), coalesce(max(chunk_count), 0), coalesce(avg(chunk_count), 0) from {s}_zova_objects", .{objects});
-    const chunk_sizes = try numericStats(allocator, db, "select coalesce(min(size_bytes), 0), coalesce(max(size_bytes), 0), coalesce(avg(size_bytes), 0) from {s}_zova_chunks", .{objects});
-    const loose_chunk_bytes = try storeScalarU64(allocator, db,
-        \\select coalesce(sum(c.size_bytes), 0)
-        \\from {s}_zova_chunks c
-        \\where not exists (
-        \\  select 1 from {s}_zova_object_chunks oc where oc.chunk_hash = c.chunk_hash
-        \\)
-    , .{ objects, objects });
-    const manifest_bytes = try storeScalarU64(allocator, db, "select coalesce(sum(size_bytes), 0) from {s}_zova_object_chunks", .{objects});
+    var object_buffer: [zova.max_bound_store_slot]StorePlace(zova.ObjectStoreView) = undefined;
+    const object_places = try storePlaces(zova.ObjectStoreView, db, &object_buffer);
+    const object_rows = try unionOverPlacesAlloc(allocator, object_places, "select size_bytes, chunk_count from {s}_zova_objects");
+    defer allocator.free(object_rows);
+    const chunk_rows = try unionOverPlacesAlloc(allocator, object_places, "select size_bytes from {s}_zova_chunks");
+    defer allocator.free(chunk_rows);
+    const object_sizes = try numericStats(allocator, db, "select coalesce(min(size_bytes), 0), coalesce(max(size_bytes), 0), coalesce(avg(size_bytes), 0) from ({s})", .{object_rows});
+    const object_chunks = try numericStats(allocator, db, "select coalesce(min(chunk_count), 0), coalesce(max(chunk_count), 0), coalesce(avg(chunk_count), 0) from ({s})", .{object_rows});
+    const chunk_sizes = try numericStats(allocator, db, "select coalesce(min(size_bytes), 0), coalesce(max(size_bytes), 0), coalesce(avg(size_bytes), 0) from ({s})", .{chunk_rows});
+    var loose_chunk_bytes: u64 = 0;
+    var manifest_bytes: u64 = 0;
+    for (object_places) |*place| {
+        const objects = place.prefix();
+        loose_chunk_bytes += try storeScalarU64(allocator, db,
+            \\select coalesce(sum(c.size_bytes), 0)
+            \\from {s}_zova_chunks c
+            \\where not exists (
+            \\  select 1 from {s}_zova_object_chunks oc where oc.chunk_hash = c.chunk_hash
+            \\)
+        , .{ objects, objects });
+        manifest_bytes += try storeScalarU64(allocator, db, "select coalesce(sum(size_bytes), 0) from {s}_zova_object_chunks", .{objects});
+    }
     const deduped_bytes_saved = if (manifest_bytes > database.chunk_bytes) manifest_bytes - database.chunk_bytes else 0;
 
     const vector_collections = try loadVectorCollectionStats(allocator, db);
@@ -601,13 +643,13 @@ fn loadStatsSummary(allocator: std.mem.Allocator, db: *zova.Database, path: [:0]
         allocator.free(vector_collections);
     }
 
-    const top_objects = try loadTopObjectStats(allocator, db, limit);
+    const top_objects = try loadTopObjectStats(allocator, db, object_places, limit);
     errdefer {
         for (top_objects) |*item| item.deinit(allocator);
         allocator.free(top_objects);
     }
 
-    const top_chunks = try loadTopChunkStats(allocator, db, limit);
+    const top_chunks = try loadTopChunkStats(allocator, db, object_places, limit);
     errdefer {
         for (top_chunks) |*item| item.deinit(allocator);
         allocator.free(top_chunks);
@@ -848,34 +890,42 @@ fn loadChunkReferences(allocator: std.mem.Allocator, db: *zova.Database, id: zov
     return try items.toOwnedSlice(allocator);
 }
 
+/// Collections of every vector store in slot order, each by name.
 fn loadVectorCollectionStats(allocator: std.mem.Allocator, db: *zova.Database) ![]VectorCollectionStats {
-    const prefix = diagnosticVectorSchemaPrefix(db);
-    const sql = try std.fmt.allocPrintSentinel(allocator,
-        \\select vc.name, vc.dimensions, vc.metric, count(v.vector_id), coalesce(sum(length(v."values")), 0)
-        \\from {s}_zova_vector_collections vc
-        \\left join {s}_zova_vectors v on v.collection_key = vc.collection_key
-        \\group by vc.name, vc.dimensions, vc.metric
-        \\order by vc.name
-    , .{ prefix, prefix }, 0);
-    defer allocator.free(sql);
-    var stmt = try db.prepare(sql);
-    defer stmt.deinit();
-
     var items: std.ArrayList(VectorCollectionStats) = .empty;
     errdefer {
         for (items.items) |*item| item.deinit(allocator);
         items.deinit(allocator);
     }
 
-    while ((try stmt.step()) == .row) {
-        const dimensions = std.math.cast(u64, stmt.columnInt64(1)) orelse return error.VectorCorrupt;
-        try items.append(allocator, .{
-            .name = try allocator.dupe(u8, stmt.columnText(0)),
-            .dimensions = dimensions,
-            .metric = try allocator.dupe(u8, stmt.columnText(2)),
-            .vector_count = @intCast(stmt.columnInt64(3)),
-            .stored_bytes = @intCast(stmt.columnInt64(4)),
-        });
+    var vector_buffer: [zova.max_bound_store_slot]StorePlace(zova.VectorStoreView) = undefined;
+    for (try storePlaces(zova.VectorStoreView, db, &vector_buffer)) |*place| {
+        const prefix = place.prefix();
+        const sql = try std.fmt.allocPrintSentinel(allocator,
+            \\select vc.name, vc.dimensions, vc.metric, count(v.vector_id), coalesce(sum(length(v."values")), 0)
+            \\from {s}_zova_vector_collections vc
+            \\left join {s}_zova_vectors v on v.collection_key = vc.collection_key
+            \\group by vc.name, vc.dimensions, vc.metric
+            \\order by vc.name
+        , .{ prefix, prefix }, 0);
+        defer allocator.free(sql);
+        var stmt = try db.prepare(sql);
+        defer stmt.deinit();
+
+        while ((try stmt.step()) == .row) {
+            const dimensions = std.math.cast(u64, stmt.columnInt64(1)) orelse return error.VectorCorrupt;
+            var item: VectorCollectionStats = .{
+                .name = try allocator.dupe(u8, stmt.columnText(0)),
+                .dimensions = dimensions,
+                .metric = &.{},
+                .vector_count = @intCast(stmt.columnInt64(3)),
+                .stored_bytes = @intCast(stmt.columnInt64(4)),
+            };
+            errdefer item.deinit(allocator);
+            item.metric = try allocator.dupe(u8, stmt.columnText(2));
+            if (place.name()) |store| item.store = try allocator.dupe(u8, store);
+            try items.append(allocator, item);
+        }
     }
 
     return try items.toOwnedSlice(allocator);
@@ -1058,13 +1108,15 @@ fn loadTableNames(allocator: std.mem.Allocator, db: *zova.Database, sql: [:0]con
     return try names.toOwnedSlice(allocator);
 }
 
-fn loadTopObjectStats(allocator: std.mem.Allocator, db: *zova.Database, limit: usize) ![]TopObjectStats {
+fn loadTopObjectStats(allocator: std.mem.Allocator, db: *zova.Database, places: []const StorePlace(zova.ObjectStoreView), limit: usize) ![]TopObjectStats {
+    const rows = try unionOverPlacesAlloc(allocator, places, "select object_id, size_bytes, chunk_count, chunker from {s}_zova_objects");
+    defer allocator.free(rows);
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select object_id, size_bytes, chunk_count, chunker
-        \\from {s}_zova_objects
+        \\from ({s})
         \\order by size_bytes desc, hex(object_id) asc
         \\limit ?
-    , .{diagnosticObjectSchemaPrefix(db)}, 0);
+    , .{rows}, 0);
     defer allocator.free(sql);
     var stmt = try db.prepare(sql);
     defer stmt.deinit();
@@ -1090,16 +1142,21 @@ fn loadTopObjectStats(allocator: std.mem.Allocator, db: *zova.Database, limit: u
     return try items.toOwnedSlice(allocator);
 }
 
-fn loadTopChunkStats(allocator: std.mem.Allocator, db: *zova.Database, limit: usize) ![]TopChunkStats {
-    const prefix = diagnosticObjectSchemaPrefix(db);
-    const sql = try std.fmt.allocPrintSentinel(allocator,
-        \\select c.chunk_hash, c.size_bytes, count(oc.chunk_hash)
+fn loadTopChunkStats(allocator: std.mem.Allocator, db: *zova.Database, places: []const StorePlace(zova.ObjectStoreView), limit: usize) ![]TopChunkStats {
+    // A chunk's references are counted within its own store.
+    const rows = try unionOverPlacesAlloc(allocator, places,
+        \\select c.chunk_hash as chunk_hash, c.size_bytes as size_bytes, count(oc.chunk_hash) as reference_count
         \\from {s}_zova_chunks c
         \\left join {s}_zova_object_chunks oc on oc.chunk_hash = c.chunk_hash
         \\group by c.chunk_hash, c.size_bytes
-        \\order by count(oc.chunk_hash) desc, hex(c.chunk_hash) asc
+    );
+    defer allocator.free(rows);
+    const sql = try std.fmt.allocPrintSentinel(allocator,
+        \\select chunk_hash, size_bytes, reference_count
+        \\from ({s})
+        \\order by reference_count desc, hex(chunk_hash) asc
         \\limit ?
-    , .{ prefix, prefix }, 0);
+    , .{rows}, 0);
     defer allocator.free(sql);
     var stmt = try db.prepare(sql);
     defer stmt.deinit();

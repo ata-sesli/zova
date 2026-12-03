@@ -570,7 +570,7 @@ const interrupted_message = "operation cancelled by progress callback";
 /// Adapts a C progress callback to `zova.ProgressCallback`.
 ///
 /// The core reports verify once per item, so the bridge forwards only the
-/// first event of each phase and member, whole-percent changes, and the event
+/// first event of each phase, member and slot, whole-percent changes, and the event
 /// that completes the group. A non-zero return cancels with `error.Interrupt`
 /// and records that the caller asked for it, which keeps cancellation distinct
 /// from an `error.Interrupt` raised by SQLite itself.
@@ -580,6 +580,7 @@ const ProgressBridge = struct {
     cancelled: bool = false,
     last_phase: ?zova.ProgressPhase = null,
     last_member: ?zova.ProgressMember = null,
+    last_slot: u8 = 0,
     last_percent: u64 = 0,
 
     fn zovaCallback(self: *ProgressBridge) ?zova.ProgressCallback {
@@ -590,10 +591,12 @@ const ProgressBridge = struct {
     fn report(context: ?*anyopaque, progress: zova.Progress) zova.Error!void {
         const self: *ProgressBridge = @ptrCast(@alignCast(context.?));
         const percent = if (progress.total == 0) 100 else progress.done * 100 / progress.total;
-        const same_group = self.last_phase == progress.phase and self.last_member == progress.member;
+        const same_group = self.last_phase == progress.phase and self.last_member == progress.member and
+            self.last_slot == progress.slot;
         if (same_group and percent == self.last_percent and progress.done != progress.total) return;
         self.last_phase = progress.phase;
         self.last_member = progress.member;
+        self.last_slot = progress.slot;
         self.last_percent = percent;
 
         const event: zova_progress = .{
@@ -611,6 +614,7 @@ const ProgressBridge = struct {
             } else ZOVA_PROGRESS_MEMBER_NONE,
             .done = progress.done,
             .total = progress.total,
+            .slot = progress.slot,
         };
         if (self.callback.?(self.user_data, &event) != 0) {
             self.cancelled = true;

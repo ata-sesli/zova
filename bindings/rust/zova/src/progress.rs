@@ -33,17 +33,22 @@ pub enum ProgressMember {
     GraphStore,
 }
 
-/// One progress event. Events for one phase and member keep `total` fixed,
-/// never decrease `done`, and end with `done == total`. `member` is `None`
-/// for [`ProgressPhase::Verify`] and [`ProgressPhase::Publish`], which cover
-/// the whole set.
+/// One progress event. Events for one phase, member and slot keep `total`
+/// fixed, never decrease `done`, and end with `done == total`. `member` is
+/// `None` for [`ProgressPhase::Verify`] and [`ProgressPhase::Publish`], which
+/// cover the whole set.
 ///
-/// Zova forwards the first event of each phase and member, whole-percent
-/// changes, and the event that completes the group.
+/// Zova forwards the first event of each phase, member and slot,
+/// whole-percent changes, and the event that completes the group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
     pub phase: ProgressPhase,
     pub member: Option<ProgressMember>,
+    /// The bound store's slot ([`crate::Database::list_stores`]), which tells
+    /// apart several stores of one kind; 0 for the main database and for the
+    /// whole-set phases. A migrated store reports the slot the migrated set
+    /// gives it.
+    pub slot: u32,
     pub done: u64,
     pub total: u64,
 }
@@ -68,6 +73,7 @@ impl Progress {
         Some(Self {
             phase,
             member,
+            slot: raw.slot,
             done: raw.done,
             total: raw.total,
         })

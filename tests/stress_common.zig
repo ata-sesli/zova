@@ -7,10 +7,15 @@
 //! commit g are therefore (g-window, g] in every subsystem.
 //!
 //! A reader checks one read transaction against that model. On a single
-//! file, and on a bound set in rollback-journal mode, every subsystem must
-//! agree with the head read from the main file. On a bound set in WAL mode
-//! each file is checked on its own, because a WAL read transaction pins each
-//! file when it first reads it (docs/concurrency.md, "Bound stores").
+//! file, and on a bound set in rollback-journal mode or under the cross-file
+//! commit protocol (CWAL), every subsystem must agree with the head read from
+//! the main file. On a bound set in plain WAL mode each file is checked on its
+//! own, because a WAL read transaction pins each file when it first reads it
+//! (docs/concurrency.md, "Bound stores").
+//!
+//! Under CWAL the writer also commits, after each generation g, a write to
+//! the vector store alone (issue #310): vector "last" of collection "s" holds
+//! g. A reader at head h therefore sees "last" at h - 1 or h.
 
 const std = @import("std");
 const zova = @import("zova");
@@ -18,7 +23,7 @@ const zova = @import("zova");
 pub const window: u64 = 32;
 pub const notification_channel = "gen";
 
-pub const Journal = enum { delete, wal };
+pub const Journal = enum { delete, wal, cwal };
 
 pub const Config = struct {
     bound: bool,
@@ -31,20 +36,25 @@ pub const Config = struct {
         .{ .bound = true, .journal = .wal },
     };
 
+    /// A bound CWAL set. Not in `all`: a CWAL set has one read-write handle,
+    /// so only the multi-process driver runs it, with read-only readers.
+    pub const bound_cwal = Config{ .bound = true, .journal = .cwal };
+
     /// Whether one read transaction sees every member at one commit.
     pub fn consistentAcrossFiles(self: Config) bool {
-        return !self.bound or self.journal == .delete;
+        return !self.bound or self.journal != .wal;
     }
 
     pub fn name(self: Config) []const u8 {
         return switch (self.journal) {
             .delete => if (self.bound) "bound-rollback" else "single-rollback",
             .wal => if (self.bound) "bound-wal" else "single-wal",
+            .cwal => "bound-cwal",
         };
     }
 
     pub fn parse(text: []const u8) ?Config {
-        for (all) |config| {
+        for (all ++ [_]Config{bound_cwal}) |config| {
             if (std.mem.eql(u8, config.name(), text)) return config;
         }
         return null;
@@ -84,11 +94,20 @@ pub fn createSet(paths: SetPaths, config: Config) !void {
         try db.exec("pragma main.journal_mode=wal");
         if (config.bound) try db.exec("pragma object_store.journal_mode=wal; pragma vector_store.journal_mode=wal; pragma graph_store.journal_mode=wal");
     }
+    if (config.journal == .cwal) try db.setCommitProtocol(.cwal);
     try db.exec("create table records(gen integer primary key, object_id blob not null)");
     try db.exec("create table head(k integer primary key check (k = 0), gen integer not null)");
     try db.exec("insert into head values (0, 0)");
     try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
     try db.createGraph("g");
+    if (config.journal == .cwal) try db.createVectorCollection("s", .{ .dimensions = 2, .metric = .l2 });
+}
+
+/// Under CWAL, the write to the vector store alone that follows the commit of
+/// generation `gen`.
+pub fn writeStoreOnly(db: *zova.Database, gen: u64) !void {
+    const values = vectorValues(gen);
+    try db.putVector("s", "last", .{ .f32 = &values });
 }
 
 /// Object bytes of generation `gen`: a label and 64 to 40,000 seeded bytes, so
@@ -287,6 +306,16 @@ pub fn checkView(
             if (try db.hasVector("v", before)) return violation.set("head {d}: deleted vector of gen {d} still visible", .{ head, oldest - 1 });
             if (try db.hasGraphNode("g", before)) return violation.set("head {d}: deleted node of gen {d} still visible", .{ head, oldest - 1 });
         }
+    }
+    if (config.journal == .cwal) {
+        // The store-only write after generation g holds g: at head h it is
+        // h - 1 (not yet written after h) or h, and absent only before gen 1's.
+        if (try db.hasVector("s", "last")) {
+            var last = try db.getVector(allocator, "s", "last");
+            defer last.deinit(allocator);
+            const at: u64 = @intFromFloat(last.values.f32[0]);
+            if (at > head or at + 1 < head) return violation.set("head {d}: store-only write holds gen {d}", .{ head, at });
+        } else if (head > 1) return violation.set("head {d}: store-only write missing", .{head});
     }
     return head;
 }

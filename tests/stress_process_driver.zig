@@ -12,6 +12,10 @@
 //! Exit status: 0 ok, 1 invariant violated, 3 (verify only) the files of a
 //! bound WAL set ended at different commits, the documented limit of WAL
 //! without the cross-file commit protocol.
+//!
+//! A CWAL set has one read-write handle, so its readers open read-only, and
+//! after the writer is killed mid-commit they fail with `CommitSetBroken`
+//! until every handle closes; they count that and go on until stopped.
 
 const std = @import("std");
 const zova = @import("zova");
@@ -55,12 +59,23 @@ pub fn main(init: std.process.Init) !u8 {
         defer db.deinit();
         var gen = try common.readHead(&db) + 1;
         std.debug.print("writer: start at gen {d}\n", .{gen});
+        // A kill can fall between a generation's commit and its store-only
+        // write; redo that write first, so the model holds at gen.
+        if (config.journal == .cwal and gen > 1) try common.writeStoreOnly(&db, gen - 1);
         while (true) {
             writeOne(&db, seed, gen, payload_buffer) catch |err| {
                 db.rollback() catch {};
                 if (isLockError(err)) continue;
                 return err;
             };
+            // The model needs this write before generation gen + 1.
+            while (config.journal == .cwal) {
+                common.writeStoreOnly(&db, gen) catch |err| {
+                    if (isLockError(err)) continue;
+                    return err;
+                };
+                break;
+            }
             if (gen % 100 == 0) std.debug.print("writer: committed gen {d}\n", .{gen});
             gen += 1;
         }
@@ -69,8 +84,9 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, role, "reader")) {
         if (args.len != 6) return error.InvalidArgument;
         // A read-write handle: after the writer is killed in rollback-journal
-        // mode, the next reader must roll the hot journal back.
-        var db = try zova.Database.openWithOptions(paths.main, .{ .busy_timeout_ms = 5000 });
+        // mode, the next reader must roll the hot journal back. A CWAL set
+        // allows one read-write handle, the writer's.
+        var db = try zova.Database.openWithOptions(paths.main, .{ .read_only = config.journal == .cwal, .busy_timeout_ms = 5000 });
         defer db.deinit();
         // Tell the runner this handle is open; it starts the writer after
         // every reader is ready.
@@ -79,6 +95,7 @@ pub fn main(init: std.process.Init) !u8 {
         var prng = std.Random.DefaultPrng.init(seed +% @as(u64, @truncate(@as(u96, @bitCast(std.Io.Clock.awake.now(io()).toNanoseconds())))));
         var reads: u64 = 0;
         var busy: u64 = 0;
+        var broken: u64 = 0;
         var last_head: u64 = 0;
         while (!exists(args[5])) {
             const head = readOne(&db, config, seed, prng.random(), payload_buffer, &violation) catch |err| {
@@ -91,6 +108,10 @@ pub fn main(init: std.process.Init) !u8 {
                     busy += 1;
                     continue;
                 }
+                if (err == error.CommitSetBroken and config.journal == .cwal) {
+                    broken += 1;
+                    continue;
+                }
                 return err;
             };
             if (head < last_head) {
@@ -100,7 +121,7 @@ pub fn main(init: std.process.Init) !u8 {
             last_head = head;
             reads += 1;
         }
-        std.debug.print("reader: {d} reads, {d} busy, last head {d}\n", .{ reads, busy, last_head });
+        std.debug.print("reader: {d} reads, {d} busy, {d} broken, last head {d}\n", .{ reads, busy, broken, last_head });
         return 0;
     }
 

@@ -40,6 +40,8 @@ import {
 import { sqlFunctionTrampoline } from "./sql-function.js";
 import type { SqlFunction, SqlFunctionOptions } from "./sql-function.js";
 import { Statement } from "./statement.js";
+import { GraphStoreView, ObjectStoreView, VectorStoreView } from "./store-view.js";
+import type { StoreView } from "./store-view.js";
 import { Subscription } from "./subscription.js";
 import {
   checkpointedMember, nativeExtensionOptions, reclaimedMember,
@@ -438,15 +440,29 @@ export class Database {
   }
 
   /**
-   * A `Database` whose calls of `kind` go to the bound store `name`. It
-   * shares this database's connection: calls of another kind, and other
-   * database calls, throw `ZOVA_MISUSE`, except the transaction calls, which
-   * act on this database. Calls throw `ZOVA_BOUND_STORE_NOT_FOUND` once the
-   * store is unbound. The view keeps this database's connection open until
-   * the view is closed too.
+   * A view of the bound store `name` of `kind`: an `ObjectStoreView`,
+   * `VectorStoreView` or `GraphStoreView` with only that kind's calls. It
+   * shares this database's connection; its transaction calls act on this
+   * database. Calls throw `ZOVA_BOUND_STORE_NOT_FOUND` once the store is
+   * unbound. The view keeps this database's connection open until the view
+   * is closed too.
    */
-  store(kind: StoreKind, name: string): Database {
-    return new Database(callNative(() => this.#native.store(kind, name)));
+  store(kind: "objects" | "object", name: string): ObjectStoreView;
+  store(kind: "vectors" | "vector", name: string): VectorStoreView;
+  store(kind: "graphs" | "graph", name: string): GraphStoreView;
+  store(kind: StoreKind, name: string): StoreView;
+  store(kind: StoreKind, name: string): StoreView {
+    const view = new Database(callNative(() => this.#native.store(kind, name)));
+    switch (kind) {
+      case "objects":
+      case "object":
+        return new ObjectStoreView(view);
+      case "vectors":
+      case "vector":
+        return new VectorStoreView(view);
+      default:
+        return new GraphStoreView(view);
+    }
   }
 
   lastInsertRowid(): bigint {

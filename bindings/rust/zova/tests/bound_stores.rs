@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use zova::{
-    create_store, Database, OpenOptions, SharedDatabase, SplitStoreCounts, Status, StoreEntry,
-    StoreKind, StoreRole, VectorCollectionOptions, VectorElementType, VectorMetric, VectorValues,
+    create_store, Database, OpenOptions, SharedDatabase, SplitStoreCounts, Status, Step,
+    StoreEntry, StoreKind, StoreRole, VectorCollectionOptions, VectorElementType, VectorMetric,
+    VectorValues,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -213,40 +214,149 @@ fn named_stores_are_listed_and_reached_through_views() {
     assert_eq!(info.path, objects_a);
 
     let mut images = db.store_view(StoreKind::Object, "images").unwrap();
-    let in_images = images.put_object(b"image bytes").unwrap();
+    assert_eq!(images.kind(), StoreKind::Object);
+    let in_images = images
+        .objects()
+        .unwrap()
+        .put_object(b"image bytes")
+        .unwrap();
+    assert!(images.objects().unwrap().has_object(in_images).unwrap());
+    drop(images);
     let in_default = db.put_object(b"default bytes").unwrap();
     assert!(!db.has_object(in_images).unwrap());
-    assert!(!images.has_object(in_default).unwrap());
-    assert!(images.has_object(in_images).unwrap());
+    let mut images = db.store_view(StoreKind::Object, "images").unwrap();
+    assert!(!images.objects().unwrap().has_object(in_default).unwrap());
 
-    // The graph kind has no default store, and a view rejects other kinds.
+    // A view gives only its store's kind of calls.
+    let err = images.graphs().unwrap_err();
+    assert_eq!(err.status(), Some(Status::Misuse));
+    let err = images.vectors().unwrap_err();
+    assert_eq!(err.status(), Some(Status::Misuse));
+
+    // Transaction calls on a view act on the database.
+    images.begin().unwrap();
+    let rolled_back = images
+        .objects()
+        .unwrap()
+        .put_object(b"rolled back")
+        .unwrap();
+    images.rollback().unwrap();
+    assert!(!images.objects().unwrap().has_object(rolled_back).unwrap());
+    drop(images);
+
+    // The graph kind has no default store.
     let err = db.create_graph("g").unwrap_err();
     assert_eq!(err.status(), Some(Status::BoundStoreNotFound));
-    let err = images.create_graph("g").unwrap_err();
-    assert_eq!(err.status(), Some(Status::Misuse));
-    let err = images.exec("select 1").unwrap_err();
-    assert_eq!(err.status(), Some(Status::Misuse));
-
-    // Transaction calls on a view act on the parent.
-    images.begin().unwrap();
-    let rolled_back = images.put_object(b"rolled back").unwrap();
-    db.rollback().unwrap();
-    assert!(!images.has_object(rolled_back).unwrap());
-
-    let mut social = db.store_view(StoreKind::Graph, "social").unwrap();
-    social.create_graph("g").unwrap();
     let err = db.store_view(StoreKind::Graph, "missing").unwrap_err();
     assert_eq!(err.status(), Some(Status::BoundStoreNotFound));
+    let mut social = db.store_view(StoreKind::Graph, "social").unwrap();
+    social.graphs().unwrap().create_graph("g").unwrap();
+    let err = social.objects().unwrap_err();
+    assert_eq!(err.status(), Some(Status::Misuse));
+    drop(social);
 
-    drop(images);
+    db.unbind_named_store(StoreRole::Graph, "social").unwrap();
+    let err = db.store_view(StoreKind::Graph, "social").unwrap_err();
+    assert_eq!(err.status(), Some(Status::BoundStoreNotFound));
+    drop(db);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_view_fails_after_its_store_is_unbound() {
+    let dir = temp_dir("unbound-view");
+    let graphs = dir.join("graphs.zova");
+    create_store(StoreRole::Graph, &graphs).unwrap();
+    // A borrowed view keeps its database from unbinding; a shared view does not.
+    let db = SharedDatabase::create(dir.join("main.zova")).unwrap();
+    db.bind_named_store(StoreRole::Graph, "social", &graphs)
+        .unwrap();
+    let social = db.store_view(StoreKind::Graph, "social").unwrap();
+    social.create_graph("g").unwrap();
     db.unbind_named_store(StoreRole::Graph, "social").unwrap();
     let err = social.create_graph("h").unwrap_err();
     assert_eq!(err.status(), Some(Status::BoundStoreNotFound));
-    // A view keeps its parent open.
     drop(db);
+    // The view keeps the shared handle open.
     let err = social.create_graph("h").unwrap_err();
     assert_eq!(err.status(), Some(Status::BoundStoreNotFound));
     drop(social);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn one_transaction_spans_main_and_two_vector_stores() {
+    let dir = temp_dir("view-transaction");
+    let images = dir.join("vectors-images.zova");
+    let text = dir.join("vectors-text.zova");
+    create_store(StoreRole::Vector, &images).unwrap();
+    create_store(StoreRole::Vector, &text).unwrap();
+    let mut db = Database::create(dir.join("main.zova")).unwrap();
+    db.bind_named_store(StoreRole::Vector, "images", &images)
+        .unwrap();
+    db.bind_named_store(StoreRole::Vector, "text", &text)
+        .unwrap();
+    db.exec("create table notes(body text)").unwrap();
+    let options = VectorCollectionOptions {
+        dimensions: 2,
+        element_type: VectorElementType::F32,
+        metric: VectorMetric::L2,
+    };
+    {
+        let mut images = db.store_view(StoreKind::Vector, "images").unwrap();
+        let mut text = db.store_view(StoreKind::Vector, "text").unwrap();
+        images
+            .vectors()
+            .unwrap()
+            .create_vector_collection("c", options)
+            .unwrap();
+        text.vectors()
+            .unwrap()
+            .create_vector_collection("c", options)
+            .unwrap();
+    }
+
+    let write = |db: &mut Database, id: &str| {
+        db.exec(&format!("insert into notes values ('{id}')"))
+            .unwrap();
+        let mut images = db.store_view(StoreKind::Vector, "images").unwrap();
+        let mut text = db.store_view(StoreKind::Vector, "text").unwrap();
+        let values = VectorValues::F32(&[1.0, 2.0]);
+        images
+            .vectors()
+            .unwrap()
+            .put_vector("c", id, values)
+            .unwrap();
+        text.vectors().unwrap().put_vector("c", id, values).unwrap();
+    };
+    let present = |db: &mut Database, id: &str| {
+        let mut count = db
+            .prepare(&format!("select count(*) from notes where body = '{id}'"))
+            .unwrap();
+        assert_eq!(count.step().unwrap(), Step::Row);
+        let notes = count.column_i64(0).unwrap();
+        drop(count);
+        let mut images = db.store_view(StoreKind::Vector, "images").unwrap();
+        let mut text = db.store_view(StoreKind::Vector, "text").unwrap();
+        let in_images = images.vectors().unwrap().has_vector("c", id).unwrap();
+        let in_text = text.vectors().unwrap().has_vector("c", id).unwrap();
+        (notes == 1, in_images, in_text)
+    };
+
+    db.begin().unwrap();
+    write(&mut db, "kept");
+    db.commit().unwrap();
+    assert_eq!(present(&mut db, "kept"), (true, true, true));
+
+    db.begin().unwrap();
+    write(&mut db, "dropped");
+    db.rollback().unwrap();
+    assert_eq!(present(&mut db, "dropped"), (false, false, false));
+    drop(db);
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

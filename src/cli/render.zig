@@ -374,6 +374,10 @@ pub fn writeDiagnosticIssuesJson(writer: *std.Io.Writer, issues: []const Diagnos
         try writeJsonString(writer, issue.severity);
         try writer.writeAll(", \"detail\": ");
         try writeJsonString(writer, issue.detail);
+        if (issue.store) |value| {
+            try writer.writeAll(", \"store\": ");
+            try writeJsonString(writer, value);
+        }
         if (issue.object_id_hex) |value| {
             try writer.writeAll(", \"object_id\": ");
             try writeJsonString(writer, value);

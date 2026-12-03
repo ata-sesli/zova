@@ -5,7 +5,7 @@
 //! --progress` writes one JSON object per line with `"event": "progress"`,
 //! which the final result object on stdout never carries.
 //!
-//! Output is throttled to whole-percent changes per phase and member, and a
+//! Output is throttled to whole-percent changes per phase, member and slot, and a
 //! failed stderr write never cancels the operation.
 
 const std = @import("std");
@@ -29,6 +29,7 @@ pub const Reporter = struct {
     mode: Mode,
     last_phase: ?zova.ProgressPhase = null,
     last_member: ?zova.ProgressMember = null,
+    last_slot: u8 = 0,
     last_percent: u64 = 0,
     /// A terminal line is open and needs a newline before other output.
     line_open: bool = false,
@@ -54,10 +55,12 @@ pub const Reporter = struct {
     fn report(context: ?*anyopaque, progress: zova.Progress) zova.Error!void {
         const self: *Reporter = @ptrCast(@alignCast(context.?));
         const percent = if (progress.total == 0) 100 else progress.done * 100 / progress.total;
-        const same_group = self.last_phase == progress.phase and self.last_member == progress.member;
+        const same_group = self.last_phase == progress.phase and self.last_member == progress.member and
+            self.last_slot == progress.slot;
         if (same_group and percent == self.last_percent and progress.done != progress.total) return;
         self.last_phase = progress.phase;
         self.last_member = progress.member;
+        self.last_slot = progress.slot;
         self.last_percent = percent;
         self.write(progress, percent) catch {};
     }
@@ -73,12 +76,13 @@ pub const Reporter = struct {
                     @tagName(progress.phase),
                 });
                 if (progress.member) |member| try w.print("\"{s}\"", .{@tagName(member)}) else try w.writeAll("null");
-                try w.print(",\"done\":{d},\"total\":{d}}}\n", .{ progress.done, progress.total });
+                try w.print(",\"slot\":{d},\"done\":{d},\"total\":{d}}}\n", .{ progress.slot, progress.done, progress.total });
             },
             .terminal, .lines => {
                 if (self.mode == .terminal) try w.writeAll("\r\x1b[K");
                 try w.print("{s}: {s}", .{ self.command, @tagName(progress.phase) });
                 if (progress.member) |member| try w.print(" {s}", .{@tagName(member)});
+                if (progress.slot != 0) try w.print(" slot {d}", .{progress.slot});
                 try w.print(" {d}% ({d}/{d} {s})", .{ percent, progress.done, progress.total, unit(progress.phase) });
                 const group_done = progress.done == progress.total;
                 if (self.mode == .lines or group_done) {

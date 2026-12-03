@@ -739,9 +739,12 @@ typedef struct zova_database_migrate_extensions_request {
  * source member, MIGRATE counts format steps, VERIFY counts stored objects,
  * chunks, vectors and KV entries together, and PUBLISH counts member files.
  * member is ZOVA_PROGRESS_MEMBER_NONE for VERIFY and PUBLISH, which cover the
- * whole set. Events for one phase and member keep total fixed, never decrease
+ * whole set. slot is the bound store's slot (zova_database_list_stores), which
+ * tells apart several stores of one kind, and 0 for the main database and for
+ * VERIFY and PUBLISH; a migrated store reports the slot the migrated set gives
+ * it. Events for one phase, member and slot keep total fixed, never decrease
  * done, and end with done == total. Calls are throttled to whole-percent
- * changes, plus the first and last event of each phase and member.
+ * changes, plus the first and last event of each phase, member and slot.
  *
  * The callback runs synchronously on the calling thread and must not call
  * Zova functions on the same database handle. The progress pointer is
@@ -772,6 +775,7 @@ typedef struct zova_progress {
     uint32_t member;
     uint64_t done;
     uint64_t total;
+    uint32_t slot;
 } zova_progress;
 
 typedef int32_t (*zova_progress_fn)(void *user_data, const zova_progress *progress);

@@ -334,10 +334,13 @@ test "Zova's commit points write markers in every member a transaction writes" {
     {
         var db = try Database.open(paths.main);
         defer db.deinit();
-        // An internal immediate transaction: the collection and main's
-        // bound-store epoch.
+        // A store write, epoch included, commits the store alone (#310), so
+        // it writes no marker.
+        const before = try marker(&db, "main");
         try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
-        var txn = try expectNewMarker(&db, 0);
+        try std.testing.expectEqual(before, try marker(&db, "main"));
+        try std.testing.expectEqual(before, try marker(&db, "vector_store"));
+        var txn = before[0];
 
         // A caller transaction, committed.
         try db.begin();
@@ -1115,4 +1118,102 @@ test "a cwal-1 set needs migration and is left exactly as it was" {
     var after = try DirImage.take(&tmp);
     defer after.deinit();
     try before.expectEqual(&after);
+}
+
+/// Records whether any statement prepared while it is installed reads or
+/// writes a table of main.
+const MainAccess = struct {
+    touched: bool = false,
+
+    fn authorize(user: ?*anyopaque, action: c_int, _: [*c]const u8, _: [*c]const u8, database: [*c]const u8, _: [*c]const u8) callconv(.c) c_int {
+        const self: *MainAccess = @ptrCast(@alignCast(user.?));
+        switch (action) {
+            sqlite.c.SQLITE_READ, sqlite.c.SQLITE_INSERT, sqlite.c.SQLITE_UPDATE, sqlite.c.SQLITE_DELETE => {
+                if (database != null and std.mem.eql(u8, std.mem.span(database), "main")) self.touched = true;
+            },
+            else => {},
+        }
+        return sqlite.c.SQLITE_OK;
+    }
+};
+
+fn mainBindingEpoch(db: *Database) !i64 {
+    return try queryCount(db, "select epoch from main._zova_bound_stores where role = 'vector_store'");
+}
+
+fn storeEpoch(db: *Database) !u64 {
+    var stores = try db.listStores(std.testing.allocator);
+    defer stores.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), stores.items.len);
+    return stores.items[0].epoch;
+}
+
+test "a bound-store write under CWAL advances the store's own epoch and neither reads nor writes main" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+    {
+        var db = try Database.open(paths.main);
+        defer db.deinit();
+        try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        const main_epoch = try mainBindingEpoch(&db);
+        const main_marker = try marker(&db, "main");
+        const before = try storeEpoch(&db);
+
+        // A new handle prepares every statement while the authorizer runs.
+        var access: MainAccess = .{};
+        try db.sqlite_db.setAuthorizer(MainAccess.authorize, &access);
+        try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+        try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
+        try db.putVectors("v", &.{ .{ .id = "b", .values = .{ .f32 = &.{ 3, 4 } } }, .{ .id = "c", .values = .{ .f32 = &.{ 5, 6 } } } });
+        try db.putVectors("v", &.{});
+        try db.deleteVectors("v", &.{});
+        // In a caller transaction each call still advances the epoch once,
+        // and a rollback takes the advance back with the write.
+        try db.begin();
+        try db.putVector("v", "d", .{ .f32 = &.{ 7, 8 } });
+        try db.rollback();
+        try db.begin();
+        try db.deleteVectors("v", &.{ "a", "b" });
+        try db.commit();
+        try db.sqlite_db.setAuthorizer(null, null);
+        try std.testing.expect(!access.touched);
+
+        try std.testing.expectEqual(before + 4, try storeEpoch(&db));
+        try std.testing.expectEqual(main_epoch, try mainBindingEpoch(&db));
+        try std.testing.expectEqual(main_marker, try marker(&db, "main"));
+    }
+    // The epochs of main's row and the store differ, and the set opens.
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    try std.testing.expect(try mainBindingEpoch(&db) != @as(i64, @intCast(try storeEpoch(&db))));
+    try std.testing.expect(try db.hasVector("v", "c"));
+}
+
+test "switching a CWAL set to plain WAL writes each store's epoch into main" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+    try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
+    const cwal_epoch = try storeEpoch(&db);
+    try std.testing.expect(try mainBindingEpoch(&db) < @as(i64, @intCast(cwal_epoch)));
+
+    try db.setCommitProtocol(.plain_wal);
+    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, db.commitProtocol());
+    try std.testing.expectEqual(@as(i64, @intCast(cwal_epoch)), try mainBindingEpoch(&db));
+    try std.testing.expectEqual(cwal_epoch, try storeEpoch(&db));
+    // A plain write advances main's row and mirrors it: the epoch goes on
+    // from the store's, never back to main's older value.
+    try db.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
+    try std.testing.expectEqual(cwal_epoch + 1, try storeEpoch(&db));
+    try std.testing.expectEqual(@as(i64, @intCast(cwal_epoch + 1)), try mainBindingEpoch(&db));
 }

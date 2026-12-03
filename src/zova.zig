@@ -732,13 +732,13 @@ pub fn migrateDatabaseInternal(
         {
             var main_copy_source = try sqlite.Database.openWithFlags(source_path, .read_only);
             defer main_copy_source.deinit();
-            try copyForwardMember(&main_copy_source, main_staging.?, options.progress, .main);
+            try copyForwardMember(&main_copy_source, main_staging.?, options.progress, .main, 0);
             if (fault_hook) |hook| try hook(.after_main_copy);
         }
         {
             var staged = try sqlite.Database.open(main_staging.?);
             defer staged.deinit();
-            try runMigrationsToCurrentReporting(&staged, options.progress, .main);
+            try runMigrationsToCurrentReporting(&staged, options.progress, .main, 0);
             if (fault_hook) |hook| try hook(.after_main_migration);
         }
         for (bindings[0..binding_count], 1..) |*binding, index| {
@@ -747,13 +747,16 @@ pub fn migrateDatabaseInternal(
             binding.staging_path = staged_path;
             binding.staged = true;
             const member = std.meta.stringToEnum(ProgressMember, binding.role) orelse return error.BoundStoreInvalid;
+            // Format 16 gives the migrated stores slots 1, 2, 3 in this order
+            // (`migrateFormat15To16`).
+            const slot: u8 = @intCast(index);
             var store_source = try sqlite.Database.openWithFlags(binding.store_path, .read_only);
             defer store_source.deinit();
-            try copyForwardMember(&store_source, binding.staging_path, options.progress, member);
+            try copyForwardMember(&store_source, binding.staging_path, options.progress, member, slot);
             if (fault_hook) |hook| try hook(.after_store_copy);
             var staged = try sqlite.Database.open(binding.staging_path);
             defer staged.deinit();
-            try runMigrationsToCurrentReporting(&staged, options.progress, member);
+            try runMigrationsToCurrentReporting(&staged, options.progress, member, slot);
             if (fault_hook) |hook| try hook(.after_store_migration);
         }
     }
@@ -821,12 +824,12 @@ fn migrateOpfsStaging(
 
         var copy_source = try sqlite.Database.openWithFlags(source_path, .read_only);
         defer copy_source.deinit();
-        try copyForwardMember(&copy_source, destination_path, options.progress, .main);
+        try copyForwardMember(&copy_source, destination_path, options.progress, .main, 0);
     }
     {
         var staged = try sqlite.Database.open(destination_path);
         defer staged.deinit();
-        try runMigrationsToCurrentReporting(&staged, options.progress, .main);
+        try runMigrationsToCurrentReporting(&staged, options.progress, .main, 0);
     }
     if (options.verify) try verifyOperationalCopyReporting(destination_path, registry, options.progress);
 }
@@ -1769,14 +1772,14 @@ pub const Database = struct {
         {
             var dest = try sqlite.Database.open(destination_path);
             defer dest.deinit();
-            try backupMainDatabaseReporting(&self.sqlite_db, &dest, progress, .main);
+            try backupMainDatabaseReporting(&self.sqlite_db, &dest, progress, .main, 0);
         }
         if (copies.count == 0) return self.inlineBoundStoresIntoDestination(destination_path, progress);
         var buffer: [max_set_members]wal_mode.Member = undefined;
         for (self.setMembers(&buffer)[1..], copies.paths[0..copies.count]) |member, path| {
             var dest = try sqlite.Database.open(path);
             defer dest.deinit();
-            try backupSchemaReporting(&self.sqlite_db, member.schema, &dest, progress, member.member);
+            try backupSchemaReporting(&self.sqlite_db, member.schema, &dest, progress, member.member, member.slot);
         }
     }
 
@@ -2111,7 +2114,10 @@ pub const Database = struct {
         if (!isValidStoreName(name)) return error.InvalidArgument;
         const read_scope = try self.beginRead();
         defer self.endRead(read_scope);
-        return try loadBoundStoreRow(allocator, &self.sqlite_db, kind, name);
+        var info = (try loadBoundStoreRow(allocator, &self.sqlite_db, kind, name)) orelse return null;
+        errdefer info.deinit(allocator);
+        try self.readStoreEpoch(&info);
+        return info;
     }
 
     /// Every bound store, ordered by slot, read at one commit. Free the list
@@ -2119,7 +2125,21 @@ pub const Database = struct {
     pub fn listStores(self: *Database, allocator: std.mem.Allocator) Error!StoreList {
         const read_scope = try self.beginRead();
         defer self.endRead(read_scope);
-        return try loadBoundStoreRows(allocator, &self.sqlite_db);
+        var stores = try loadBoundStoreRows(allocator, &self.sqlite_db);
+        errdefer stores.deinit(allocator);
+        for (stores.items) |*info| try self.readStoreEpoch(info);
+        return stores;
+    }
+
+    /// Set `info.epoch`, read from main's binding row, to the store's own
+    /// counter: the public epoch in both protocols. Under CWAL main's column
+    /// is not kept; under plain WAL it mirrors the store's (#310). A handle
+    /// that opened main without its stores (the CLI's repair paths, always
+    /// plain) keeps main's value.
+    fn readStoreEpoch(self: *Database, info: *StoreInfo) Error!void {
+        if (self.findBoundStore(info.kind, info.name) == null) return;
+        const schema = info.schema();
+        info.epoch = try attachedMetadataU64(&self.sqlite_db, schema.sqliteName(), info.kind.epochKey());
     }
 
     /// A view that routes the calls of `kind` to the bound store `name`.
@@ -2661,7 +2681,7 @@ pub const Database = struct {
         for (self.setMembers(&buffer)[1..]) |member| {
             const store = self.stores[member.slot - 1].?;
             const pages = try schemaPageCount(&self.sqlite_db, member.schema);
-            try ProgressCallback.emit(progress, .{ .phase = .copy, .member = member.member, .done = 0, .total = pages });
+            try ProgressCallback.emit(progress, .{ .phase = .copy, .member = member.member, .slot = member.slot, .done = 0, .total = pages });
             switch (store.kind) {
                 .object => {
                     try clearMainObjectStorage(destination);
@@ -2677,7 +2697,7 @@ pub const Database = struct {
                 },
             }
             try deleteBoundStoreRows(destination, store.kind);
-            try ProgressCallback.emit(progress, .{ .phase = .copy, .member = member.member, .done = pages, .total = pages });
+            try ProgressCallback.emit(progress, .{ .phase = .copy, .member = member.member, .slot = member.slot, .done = pages, .total = pages });
         }
     }
 
@@ -2952,9 +2972,17 @@ pub const Database = struct {
         return self.defaultView(GraphStoreView, .graph);
     }
 
-    /// A view of every place that holds data of `kind`: each bound store of
-    /// `kind` in slot order, or main's own tables while none is bound.
-    fn kindViews(self: *Database, comptime View: type, kind: StoreKind, buffer: *[max_bound_store_slot]View) []View {
+    /// A view of every place that holds data of `View`'s kind: each bound
+    /// store of that kind in slot order, or main's own tables while none is
+    /// bound. `View` is `ObjectStoreView`, `VectorStoreView` or
+    /// `GraphStoreView`; the views are written to `buffer`.
+    pub fn kindViews(self: *Database, comptime View: type, buffer: *[max_bound_store_slot]View) []View {
+        const kind: StoreKind = switch (View) {
+            ObjectStoreView => .object,
+            VectorStoreView => .vector,
+            GraphStoreView => .graph,
+            else => @compileError("kindViews takes a store view type"),
+        };
         var count: usize = 0;
         for (self.stores) |entry| {
             const store = entry orelse continue;
@@ -4483,12 +4511,12 @@ fn verifyCurrentDatabase(db: *Database, progress: ?ProgressCallback) Error!void 
 fn countVerifyItems(db: *Database) Error!u64 {
     var total = try countRows(&db.sqlite_db, "select count(*) from _zova_kv", .{});
     var objects: [max_bound_store_slot]ObjectStoreView = undefined;
-    for (db.kindViews(ObjectStoreView, .object, &objects)) |view| {
+    for (db.kindViews(ObjectStoreView, &objects)) |view| {
         const prefix = (try view.storageSchema()).prefix();
         total += try countRows(&db.sqlite_db, "select (select count(*) from {s}_zova_objects) + (select count(*) from {s}_zova_chunks)", .{ prefix, prefix });
     }
     var vectors: [max_bound_store_slot]VectorStoreView = undefined;
-    for (db.kindViews(VectorStoreView, .vector, &vectors)) |view| {
+    for (db.kindViews(VectorStoreView, &vectors)) |view| {
         const prefix = (try view.storageSchema()).prefix();
         total += try countRows(&db.sqlite_db, "select count(*) from {s}_zova_vectors v join {s}_zova_vector_collections c on c.collection_key = v.collection_key", .{ prefix, prefix });
     }
@@ -4520,7 +4548,7 @@ const expectQuickCheckOk = @import("database/backup.zig").expectQuickCheckOk;
 /// every chunk's size and SHA-256, and the whole-object SHA-256 against the id.
 fn verifyStoredObjects(db: *Database, progress: *VerifyProgress) Error!void {
     var views: [max_bound_store_slot]ObjectStoreView = undefined;
-    for (db.kindViews(ObjectStoreView, .object, &views)) |view| try verifyStoredObjectsIn(view, progress);
+    for (db.kindViews(ObjectStoreView, &views)) |view| try verifyStoredObjectsIn(view, progress);
 }
 
 fn verifyStoredObjectsIn(view: ObjectStoreView, progress: *VerifyProgress) Error!void {
@@ -4558,7 +4586,7 @@ fn verifyStoredObjectsIn(view: ObjectStoreView, progress: *VerifyProgress) Error
 /// be fixed-1m streaming chunks and get the same checks against that limit.
 fn verifyStoredChunks(db: *Database, progress: *VerifyProgress) Error!void {
     var views: [max_bound_store_slot]ObjectStoreView = undefined;
-    for (db.kindViews(ObjectStoreView, .object, &views)) |view| try verifyStoredChunksIn(view, progress);
+    for (db.kindViews(ObjectStoreView, &views)) |view| try verifyStoredChunksIn(view, progress);
 }
 
 fn verifyStoredChunksIn(view: ObjectStoreView, progress: *VerifyProgress) Error!void {
@@ -4608,7 +4636,7 @@ const fixed_max_chunk_size = @import("object_fixed_chunks.zig").max_size;
 
 fn verifyStoredVectors(db: *Database, progress: *VerifyProgress) Error!void {
     var views: [max_bound_store_slot]VectorStoreView = undefined;
-    for (db.kindViews(VectorStoreView, .vector, &views)) |view| try verifyStoredVectorsIn(view, progress);
+    for (db.kindViews(VectorStoreView, &views)) |view| try verifyStoredVectorsIn(view, progress);
 }
 
 fn verifyStoredVectorsIn(view: VectorStoreView, progress: *VerifyProgress) Error!void {

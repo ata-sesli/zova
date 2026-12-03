@@ -288,14 +288,91 @@ func (db *DB) ListStores() ([]StoreEntry, error) {
 	return stores, nil
 }
 
-// StoreView returns a DB whose calls of kind go to the bound store name
-// (StatusBoundStoreNotFound when there is none). The view shares this
-// handle's connection: calls of another kind, and other database calls, fail
-// with StatusMisuse, except Begin, Commit, Rollback and the other transaction
-// calls, which act on this handle. Calls fail with StatusBoundStoreNotFound
-// once the store is unbound. Close the view when done; closing this handle
-// closes its views.
-func (db *DB) StoreView(kind StoreKind, name string) (*DB, error) {
+// StoreView is one bound store of a database, from DB.StoreView. Objects,
+// Vectors or Graphs, whichever matches the store's kind, gives that kind's
+// calls; the others fail with StatusMisuse. The view shares its database's
+// connection, and its transaction calls act on that database, so one
+// transaction can span main and several stores. Calls fail with
+// StatusBoundStoreNotFound once the store is unbound. Close the view when
+// done; closing the database closes its views.
+type StoreView struct {
+	db   *DB
+	kind StoreKind
+}
+
+// ObjectStoreView has the object calls of one object store, from
+// StoreView.Objects.
+type ObjectStoreView struct{ db *DB }
+
+// VectorStoreView has the vector calls of one vector store, from
+// StoreView.Vectors.
+type VectorStoreView struct{ db *DB }
+
+// GraphStoreView has the graph calls of one graph store, from
+// StoreView.Graphs.
+type GraphStoreView struct{ db *DB }
+
+// StoreView returns a view of the bound store name of kind
+// (StatusBoundStoreNotFound when there is none); see StoreView.
+func (db *DB) StoreView(kind StoreKind, name string) (*StoreView, error) {
+	view, err := db.storeView(kind, name)
+	if err != nil {
+		return nil, err
+	}
+	return &StoreView{db: view, kind: kind}, nil
+}
+
+// Kind returns the kind of the view's store.
+func (v *StoreView) Kind() StoreKind { return v.kind }
+
+// Objects returns the object calls of an object store.
+func (v *StoreView) Objects() (*ObjectStoreView, error) {
+	if err := v.expect(StoreRoleObject); err != nil {
+		return nil, err
+	}
+	return &ObjectStoreView{db: v.db}, nil
+}
+
+// Vectors returns the vector calls of a vector store.
+func (v *StoreView) Vectors() (*VectorStoreView, error) {
+	if err := v.expect(StoreRoleVector); err != nil {
+		return nil, err
+	}
+	return &VectorStoreView{db: v.db}, nil
+}
+
+// Graphs returns the graph calls of a graph store.
+func (v *StoreView) Graphs() (*GraphStoreView, error) {
+	if err := v.expect(StoreRoleGraph); err != nil {
+		return nil, err
+	}
+	return &GraphStoreView{db: v.db}, nil
+}
+
+// Begin calls DB.Begin on the view's database.
+func (v *StoreView) Begin() error { return v.db.Begin() }
+
+// BeginImmediate calls DB.BeginImmediate on the view's database.
+func (v *StoreView) BeginImmediate() error { return v.db.BeginImmediate() }
+
+// Commit calls DB.Commit on the view's database.
+func (v *StoreView) Commit() error { return v.db.Commit() }
+
+// Rollback calls DB.Rollback on the view's database.
+func (v *StoreView) Rollback() error { return v.db.Rollback() }
+
+// Close releases the view. The database stays open.
+func (v *StoreView) Close() error { return v.db.Close() }
+
+func (v *StoreView) expect(kind StoreKind) error {
+	if v.kind == kind {
+		return nil
+	}
+	return statusWithMessage(C.ZOVA_MISUSE, "the view is of another store kind")
+}
+
+// storeView opens the C view handle as a DB that StoreView wraps.
+func (db *DB) storeView(kind StoreKind, name string) (*DB, error) {
 	cName, err := cString("store name", name)
 	if err != nil {
 		return nil, err

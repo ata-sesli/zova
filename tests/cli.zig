@@ -1967,6 +1967,52 @@ fn expectCwalReport(root: std.json.ObjectMap, writer_present: bool) !void {
     }
 }
 
+test "cli doctor compares no epochs on a CWAL set, and finds main's mirrors matching after a switch to plain WAL" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "cwal-epoch-main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "cwal-epoch-vectors.zova");
+    try createCwalSet(main_path, store_path);
+    {
+        // Under CWAL the store keeps the epoch; main's row is not kept (#310).
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try db.putVector("docs", "b", .{ .f32 = &.{ 3, 4 } });
+        var stores = try db.listStores(std.testing.allocator);
+        defer stores.deinit(std.testing.allocator);
+        var row = try db.prepare("select epoch from main._zova_bound_stores");
+        defer row.deinit();
+        try std.testing.expect(try row.step() == .row);
+        try std.testing.expect(@as(u64, @intCast(row.columnInt64(0))) < stores.items[0].epoch);
+    }
+    {
+        var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
+        defer doctor.deinit();
+        try expectCliCode(&doctor, 0);
+        var json = try parseJson(doctor.stdout);
+        defer json.deinit();
+        try expectJsonString(json.value.object, "status", "ok");
+        try expectJsonInt(json.value.object, "issue_count", 0);
+        try std.testing.expectEqual(@as(usize, 0), (try jsonWarnings(json.value.object)).len);
+    }
+    {
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try db.setCommitProtocol(.plain_wal);
+    }
+    var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
+    defer doctor.deinit();
+    try expectCliCode(&doctor, 0);
+    var json = try parseJson(doctor.stdout);
+    defer json.deinit();
+    try expectJsonInt(json.value.object, "issue_count", 0);
+    const warnings = try jsonWarnings(json.value.object);
+    try std.testing.expectEqual(@as(usize, 1), warnings.len);
+    try expectJsonString(warnings[0].object, "kind", "wal_bound_set");
+}
+
 test "cli inspects a CWAL set as a reader beside its writer" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3981,6 +4027,232 @@ test "cli salvage copies data held in bound stores" {
     try std.testing.expect(try destination.hasGraphEdge("app", "note:1", "about", "doc:a"));
 }
 
+/// Files of a set whose stores all have names other than `default`.
+const NamedStoreSet = struct {
+    buffers: [6][std.fs.max_path_bytes]u8 = undefined,
+    source: [:0]u8 = undefined,
+    /// Object stores `docs` and `media`, vector stores `images` and
+    /// `text`, graph store `kg`.
+    stores: [5][:0]u8 = undefined,
+    media_object: zova.ObjectId = undefined,
+
+    const kinds = [_]zova.StoreKind{ .object, .object, .vector, .vector, .graph };
+    const names = [_][]const u8{ "docs", "media", "images", "text", "kg" };
+
+    /// One object in each object store and a loose chunk in `media`, one
+    /// vector in each vector store, and in `kg` two nodes, pointing at the
+    /// `media` object and the `text` vector, joined by an edge.
+    fn create(self: *NamedStoreSet, dir: []const u8, stem: []const u8) !void {
+        var name_buffer: [64]u8 = undefined;
+        self.source = try testingDbPath(&self.buffers[0], dir, try std.fmt.bufPrint(&name_buffer, "{s}.zova", .{stem}));
+        for (kinds, names, &self.stores, 1..) |kind, name, *path, index| {
+            path.* = try testingDbPath(&self.buffers[index], dir, try std.fmt.bufPrint(&name_buffer, "{s}-{s}.zova", .{ stem, name }));
+            switch (kind) {
+                .object => try zova.createObjectStore(path.*),
+                .vector => try zova.createVectorStore(path.*),
+                .graph => try zova.createGraphStore(path.*),
+            }
+        }
+        var db = try zova.Database.create(self.source);
+        defer db.deinit();
+        for (kinds, names, self.stores) |kind, name, path| try db.bindNamedStore(kind, name, path);
+
+        const docs = try (try db.storeView(.object, "docs")).objects();
+        const media = try (try db.storeView(.object, "media")).objects();
+        _ = try docs.putObject("docs object bytes");
+        self.media_object = try media.putObject("media object bytes");
+        try media.putObjectChunk(zova.objectChunkId("media loose chunk"), "media loose chunk");
+
+        const images = try (try db.storeView(.vector, "images")).vectors();
+        const text = try (try db.storeView(.vector, "text")).vectors();
+        try images.createVectorCollection("pics", .{ .dimensions = 2, .metric = .l2 });
+        try images.putVector("pics", "p1", .{ .f32 = &.{ 1, 2 } });
+        try text.createVectorCollection("words", .{ .dimensions = 2, .metric = .l2 });
+        try text.putVector("words", "w1", .{ .f32 = &.{ 3, 4 } });
+
+        const kg = try (try db.storeView(.graph, "kg")).graphs();
+        try kg.createGraph("app");
+        const media_hex = std.fmt.bytesToHex(self.media_object, .lower);
+        try kg.putGraphNode(.{ .graph_name = "app", .node_id = "media:1", .kind = "media", .target_type = .object, .target_ref = &media_hex });
+        try kg.putGraphNode(.{ .graph_name = "app", .node_id = "word:1", .kind = "word", .target_type = .vector, .target_namespace = "words", .target_ref = "w1" });
+        try kg.putGraphEdge(.{ .graph_name = "app", .from_node_id = "word:1", .edge_type = "about", .to_node_id = "media:1" });
+    }
+};
+
+test "cli check and doctor cover thirty bound stores" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [31][std.fs.max_path_bytes]u8 = undefined;
+    var name_buffers: [30][8]u8 = undefined;
+    var file_buffer: [32]u8 = undefined;
+    const kinds = [_]zova.StoreKind{ .object, .vector, .graph };
+    const source = try testingDbPath(&buffers[0], tmp.sub_path[0..], "thirty.zova");
+    {
+        var db = try zova.Database.create(source);
+        defer db.deinit();
+        // Ten stores of each kind, each holding one object, vector or graph.
+        for (0..30) |i| {
+            const name = try std.fmt.bufPrint(&name_buffers[i], "s{d}", .{i});
+            const path = try testingDbPath(&buffers[i + 1], tmp.sub_path[0..], try std.fmt.bufPrint(&file_buffer, "thirty-{s}.zova", .{name}));
+            switch (kinds[i % 3]) {
+                .object => try zova.createObjectStore(path),
+                .vector => try zova.createVectorStore(path),
+                .graph => try zova.createGraphStore(path),
+            }
+            try db.bindNamedStore(kinds[i % 3], name, path);
+            const view = try db.storeView(kinds[i % 3], name);
+            switch (kinds[i % 3]) {
+                .object => _ = try (try view.objects()).putObject(name),
+                .vector => {
+                    const vectors = try view.vectors();
+                    try vectors.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+                    try vectors.putVector("c", name, .{ .f32 = &.{ 1, 2 } });
+                },
+                .graph => try (try view.graphs()).createGraph(name),
+            }
+        }
+    }
+
+    var check = try runCli(&.{ "zova", "check", "--json", "--deep", source });
+    defer check.deinit();
+    try expectCliCode(&check, 0);
+    var check_json = try parseJson(check.stdout);
+    defer check_json.deinit();
+    try std.testing.expectEqual(@as(i64, 10), try jsonObjectInt(check_json.value.object, "checked", "objects"));
+    try std.testing.expectEqual(@as(i64, 10), try jsonObjectInt(check_json.value.object, "checked", "vectors"));
+    try std.testing.expectEqual(@as(i64, 10), try jsonObjectInt(check_json.value.object, "checked", "graphs"));
+
+    var doctor = try runCli(&.{ "zova", "doctor", "--json", source });
+    defer doctor.deinit();
+    try expectCliCode(&doctor, 0);
+}
+
+test "cli check, doctor, info, stats and salvage cover every named store" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: NamedStoreSet = .{};
+    try set.create(tmp.sub_path[0..], "named-diag");
+
+    var check = try runCli(&.{ "zova", "check", "--json", "--deep", set.source });
+    defer check.deinit();
+    try expectCliCode(&check, 0);
+    var check_json = try parseJson(check.stdout);
+    defer check_json.deinit();
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(check_json.value.object, "checked", "objects"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(check_json.value.object, "checked", "loose_chunks"));
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(check_json.value.object, "checked", "vectors"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(check_json.value.object, "checked", "graphs"));
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(check_json.value.object, "checked", "graph_nodes"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(check_json.value.object, "checked", "graph_edges"));
+
+    var doctor = try runCli(&.{ "zova", "doctor", "--json", set.source });
+    defer doctor.deinit();
+    try expectCliCode(&doctor, 0);
+
+    var info = try runCli(&.{ "zova", "info", "--json", set.source });
+    defer info.deinit();
+    try expectCliCode(&info, 0);
+    var info_json = try parseJson(info.stdout);
+    defer info_json.deinit();
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(info_json.value.object, "objects", "count"));
+    try std.testing.expectEqual(@as(i64, 3), try jsonObjectInt(info_json.value.object, "chunks", "count"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(info_json.value.object, "chunks", "loose_count"));
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(info_json.value.object, "vectors", "collections"));
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(info_json.value.object, "vectors", "rows"));
+
+    var stats = try runCli(&.{ "zova", "stats", "--json", set.source });
+    defer stats.deinit();
+    try expectCliCode(&stats, 0);
+    var stats_json = try parseJson(stats.stdout);
+    defer stats_json.deinit();
+    const collections = stats_json.value.object.get("vector_collections").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), collections.len);
+    try expectJsonString(collections[0].object, "store", "images");
+    try expectJsonString(collections[0].object, "name", "pics");
+    try expectJsonString(collections[1].object, "store", "text");
+    try expectJsonString(collections[1].object, "name", "words");
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(stats_json.value.object, "objects", "count"));
+
+    var destination_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const destination_path = try testingDbPath(&destination_buffer, tmp.sub_path[0..], "named-diag-salvaged.zova");
+    var salvage = try runCli(&.{ "zova", "salvage", "--json", set.source, destination_path });
+    defer salvage.deinit();
+    try expectCliCode(&salvage, 0);
+    var salvage_json = try parseJson(salvage.stdout);
+    defer salvage_json.deinit();
+    const root = salvage_json.value.object;
+    try expectJsonBool(root, "destination_verified", true);
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(root, "copied", "objects"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "copied", "loose_chunks"));
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(root, "copied", "vectors"));
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(root, "copied", "graph_nodes"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "copied", "graph_edges"));
+
+    // Each store is salvaged into its own file, bound under its name.
+    const stem = destination_path[0 .. destination_path.len - ".zova".len];
+    for ([_][]const u8{ "objects.docs", "objects.media", "vectors.images", "vectors.text", "graphs.kg" }) |suffix| {
+        var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const store_path = try std.fmt.bufPrintSentinel(&store_buffer, "{s}.{s}.zova", .{ stem, suffix }, 0);
+        try std.testing.expect(std.c.access(store_path.ptr, 0) == 0);
+    }
+    var destination = try zova.Database.open(destination_path);
+    defer destination.deinit();
+    const media = try (try destination.storeView(.object, "media")).objects();
+    try std.testing.expect(try media.hasObject(set.media_object));
+    try std.testing.expect(try media.hasObjectChunk(zova.objectChunkId("media loose chunk")));
+    try std.testing.expect(!try (try (try destination.storeView(.object, "docs")).objects()).hasObject(set.media_object));
+    try std.testing.expect(try (try (try destination.storeView(.vector, "images")).vectors()).hasVector("pics", "p1"));
+    try std.testing.expect(try (try (try destination.storeView(.vector, "text")).vectors()).hasVector("words", "w1"));
+    try std.testing.expect(try (try (try destination.storeView(.graph, "kg")).graphs()).hasGraphEdge("app", "word:1", "about", "media:1"));
+}
+
+test "cli check, doctor and salvage find damage in a named store and name it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: NamedStoreSet = .{};
+    try set.create(tmp.sub_path[0..], "named-damage");
+    {
+        var media = try zova.sqlite.Database.open(set.stores[1]);
+        defer media.deinit();
+        try media.exec("delete from _zova_chunks");
+    }
+
+    var check = try runCli(&.{ "zova", "check", "--json", "--deep", set.source });
+    defer check.deinit();
+    try expectCliCode(&check, 4);
+    var check_json = try parseJson(check.stderr);
+    defer check_json.deinit();
+    var media_issues: usize = 0;
+    for (check_json.value.object.get("issues").?.array.items) |issue| {
+        const store = issue.object.get("store") orelse continue;
+        if (std.mem.eql(u8, store.string, "media")) media_issues += 1;
+        try std.testing.expect(!std.mem.eql(u8, store.string, "docs"));
+    }
+    try std.testing.expect(media_issues != 0);
+
+    var doctor = try runCli(&.{ "zova", "doctor", set.source });
+    defer doctor.deinit();
+    try std.testing.expect(doctor.code != 0);
+    try expectContains(doctor.stderr, "store=media");
+
+    var destination_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const destination_path = try testingDbPath(&destination_buffer, tmp.sub_path[0..], "named-damage-salvaged.zova");
+    var salvage = try runCli(&.{ "zova", "salvage", "--json", set.source, destination_path });
+    defer salvage.deinit();
+    try expectCliCode(&salvage, 0);
+    var salvage_json = try parseJson(salvage.stdout);
+    defer salvage_json.deinit();
+    const root = salvage_json.value.object;
+    try expectJsonBool(root, "destination_verified", true);
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "copied", "objects"));
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(root, "copied", "vectors"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "copied", "graph_nodes"));
+
+    var destination = try zova.Database.open(destination_path);
+    defer destination.deinit();
+    try std.testing.expect(!try (try (try destination.storeView(.object, "media")).objects()).hasObject(set.media_object));
+}
+
 test "cli salvage copies valid graph data and skips invalid graph targets" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5509,6 +5781,8 @@ fn expectProgressEvents(stderr: []const u8, command: []const u8, phases: []const
         const total = object.get("total").?.integer;
         try std.testing.expect(done <= total);
         try std.testing.expect(object.get("member") != null);
+        const slot = object.get("slot").?.integer;
+        if (object.get("member").? != .string or std.mem.eql(u8, object.get("member").?.string, "main")) try std.testing.expectEqual(@as(i64, 0), slot);
         for (phases, 0..) |want, index| {
             if (std.mem.eql(u8, want, phase)) seen[index] = true;
         }

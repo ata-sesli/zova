@@ -271,8 +271,8 @@ pub fn validateCwalBoundStore(db: *sqlite.Database, row: *const BoundStoreRow) E
     if (!std.mem.eql(u8, std.mem.span(resolved), attached_path)) return error.BoundStoreInvalid;
 
     try validateAttachedIdentity(db, row, schema.sqliteName());
-    const actual_epoch = try attachedMetadataU64(db, schema.sqliteName(), row.kind.epochKey());
-    if (actual_epoch != row.epoch) return error.BoundStoreInvalid;
+    // Epochs are not compared: under CWAL the store's counter is the epoch
+    // and main's binding-row column is not kept (#310).
 }
 
 /// Check that the attached store is the one the binding row names.
@@ -384,9 +384,22 @@ pub fn updateBoundStoreRow(db: *sqlite.Database, kind: StoreKind, name: []const 
     try stmt.expectDone();
 }
 
-/// Advance the epoch in the binding row of the store attached as `schema`
-/// and mirror it into the attached store.
+/// Advance by one the epoch of the store attached as `schema`.
+///
+/// Under CWAL (a connection with a commit protocol) the counter is the
+/// store's own `_zova_meta.<kind>_epoch`: main is neither read nor written,
+/// so a store write commits that store alone (#310). On a plain set, main's
+/// binding row holds the epoch and the store mirrors it, as in 1.6.
 pub fn incrementBoundEpoch(db: *sqlite.Database, kind: StoreKind, schema: *const Schema) Error!void {
+    if (db.coordinator() != null) {
+        const epoch = try attachedMetadataU64(db, schema.sqliteName(), kind.epochKey());
+        // Main's binding row keeps the epoch as an integer for plain WAL.
+        if (epoch >= std.math.maxInt(i64)) return error.BoundStoreInvalid;
+        var epoch_buffer: [32]u8 = undefined;
+        const epoch_text = std.fmt.bufPrint(&epoch_buffer, "{d}", .{epoch + 1}) catch return error.BoundStoreInvalid;
+        return setAttachedMetadataValue(db, schema.sqliteName(), kind.epochKey(), epoch_text);
+    }
+
     var update_main = try db.prepare("update main._zova_bound_stores set epoch = epoch + 1 where slot = ?1 returning epoch");
     defer update_main.deinit();
     try update_main.bindInt64(1, schema.slot);
@@ -400,6 +413,24 @@ pub fn incrementBoundEpoch(db: *sqlite.Database, kind: StoreKind, schema: *const
     var epoch_buffer: [32]u8 = undefined;
     const epoch_text = std.fmt.bufPrint(&epoch_buffer, "{d}", .{epoch}) catch return error.BoundStoreInvalid;
     try setAttachedMetadataValue(db, schema.sqliteName(), kind.epochKey(), epoch_text);
+}
+
+/// Write each bound store's own epoch into its binding row in main, so a
+/// set leaving CWAL starts plain WAL with main's mirrors equal to the
+/// stores' counters (#310). Every store must be attached.
+pub fn mirrorStoreEpochs(db: *sqlite.Database) Error!void {
+    var rows = try loadBoundStoreRows(std.heap.c_allocator, db);
+    defer rows.deinit(std.heap.c_allocator);
+    for (rows.items) |*row| {
+        const schema = row.schema();
+        const epoch = try attachedMetadataU64(db, schema.sqliteName(), row.kind.epochKey());
+        if (epoch > std.math.maxInt(i64)) return error.BoundStoreInvalid;
+        var stmt = try db.prepare("update main._zova_bound_stores set epoch = ?1 where slot = ?2");
+        defer stmt.deinit();
+        try stmt.bindInt64(1, @intCast(epoch));
+        try stmt.bindInt64(2, row.slot);
+        try stmt.expectDone();
+    }
 }
 
 // Per-kind entry points. The public `Bound*StoreInfo` types name their epoch

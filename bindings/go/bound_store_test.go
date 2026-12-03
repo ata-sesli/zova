@@ -146,7 +146,12 @@ func TestNamedStoresListAndViews(t *testing.T) {
 		t.Fatalf("named store info: got %+v", info)
 	}
 
-	images, err := db.StoreView(StoreRoleObject, "images")
+	imagesView, err := db.StoreView(StoreRoleObject, "images")
+	must(t, err)
+	if imagesView.Kind() != StoreRoleObject {
+		t.Fatalf("view kind: %v", imagesView.Kind())
+	}
+	images, err := imagesView.Objects()
 	must(t, err)
 	inImages, err := images.PutObject([]byte("image bytes"))
 	must(t, err)
@@ -162,19 +167,19 @@ func TestNamedStoresListAndViews(t *testing.T) {
 		t.Fatalf("images object: %v %v", has, err)
 	}
 
-	// The graph kind has no default store, and a view rejects other kinds.
+	// The graph kind has no default store, and a view gives only its kind.
 	if err := db.CreateGraph("g"); !errorStatusIs(err, StatusBoundStoreNotFound) {
 		t.Fatalf("graph call with no default graph store: got %v", err)
 	}
-	if err := images.CreateGraph("g"); !errorStatusIs(err, StatusMisuse) {
-		t.Fatalf("graph call through an object view: got %v", err)
+	if _, err := imagesView.Graphs(); !errorStatusIs(err, StatusMisuse) {
+		t.Fatalf("graph calls of an object view: got %v", err)
 	}
-	if err := images.Exec("select 1"); !errorStatusIs(err, StatusMisuse) {
-		t.Fatalf("SQL through a view: got %v", err)
+	if _, err := imagesView.Vectors(); !errorStatusIs(err, StatusMisuse) {
+		t.Fatalf("vector calls of an object view: got %v", err)
 	}
 
 	// Transaction calls on a view act on the parent.
-	must(t, images.Begin())
+	must(t, imagesView.Begin())
 	rolledBack, err := images.PutObject([]byte("rolled back"))
 	must(t, err)
 	must(t, db.Rollback())
@@ -182,15 +187,20 @@ func TestNamedStoresListAndViews(t *testing.T) {
 		t.Fatalf("object written in a rolled-back transaction: %v %v", has, err)
 	}
 
-	social, err := db.StoreView(StoreRoleGraph, "social")
+	socialView, err := db.StoreView(StoreRoleGraph, "social")
+	must(t, err)
+	social, err := socialView.Graphs()
 	must(t, err)
 	must(t, social.CreateGraph("g"))
+	if _, err := socialView.Objects(); !errorStatusIs(err, StatusMisuse) {
+		t.Fatalf("object calls of a graph view: got %v", err)
+	}
 	if _, err := db.StoreView(StoreRoleGraph, "missing"); !errorStatusIs(err, StatusBoundStoreNotFound) {
 		t.Fatalf("view of a missing store: got %v", err)
 	}
 
-	must(t, images.Close())
-	if err := images.Close(); err == nil {
+	must(t, imagesView.Close())
+	if err := imagesView.Close(); err == nil {
 		t.Fatal("second view close succeeded")
 	}
 	must(t, db.UnbindNamedStore(StoreRoleGraph, "social"))
@@ -201,5 +211,65 @@ func TestNamedStoresListAndViews(t *testing.T) {
 	must(t, db.Close())
 	if err := social.CreateGraph("h"); err == nil {
 		t.Fatal("view call after parent close succeeded")
+	}
+}
+
+func TestOneTransactionSpansMainAndTwoVectorStores(t *testing.T) {
+	dir := t.TempDir()
+	imagesPath := filepath.Join(dir, "vectors-images.zova")
+	textPath := filepath.Join(dir, "vectors-text.zova")
+	must(t, CreateStore(StoreRoleVector, imagesPath))
+	must(t, CreateStore(StoreRoleVector, textPath))
+	db, err := Create(filepath.Join(dir, "main.zova"))
+	must(t, err)
+	defer db.Close()
+	must(t, db.BindNamedStore(StoreRoleVector, "images", imagesPath))
+	must(t, db.BindNamedStore(StoreRoleVector, "text", textPath))
+	must(t, db.Exec("create table notes(body text)"))
+
+	vectors := func(name string) *VectorStoreView {
+		view, err := db.StoreView(StoreRoleVector, name)
+		must(t, err)
+		vectors, err := view.Vectors()
+		must(t, err)
+		return vectors
+	}
+	images, text := vectors("images"), vectors("text")
+	options := VectorCollectionOptions{Dimensions: 2, ElementType: VectorElementTypeF32, Metric: VectorMetricL2}
+	must(t, images.CreateVectorCollection("c", options))
+	must(t, text.CreateVectorCollection("c", options))
+
+	write := func(id string) {
+		must(t, db.Exec("insert into notes values ('"+id+"')"))
+		must(t, images.PutVector("c", id, VectorValues{ElementType: VectorElementTypeF32, F32: []float32{1, 2}}))
+		must(t, text.PutVector("c", id, VectorValues{ElementType: VectorElementTypeF32, F32: []float32{1, 2}}))
+	}
+	present := func(id string) [3]bool {
+		stmt, err := db.Prepare("select count(*) from notes where body = '" + id + "'")
+		must(t, err)
+		defer stmt.Close()
+		if _, err := stmt.Step(); err != nil {
+			t.Fatal(err)
+		}
+		notes, err := stmt.ColumnInt64(0)
+		must(t, err)
+		inImages, err := images.HasVector("c", id)
+		must(t, err)
+		inText, err := text.HasVector("c", id)
+		must(t, err)
+		return [3]bool{notes == 1, inImages, inText}
+	}
+
+	must(t, db.Begin())
+	write("kept")
+	must(t, db.Commit())
+	if got := present("kept"); got != [3]bool{true, true, true} {
+		t.Fatalf("committed writes: %v", got)
+	}
+	must(t, db.Begin())
+	write("dropped")
+	must(t, db.Rollback())
+	if got := present("dropped"); got != [3]bool{false, false, false} {
+		t.Fatalf("rolled-back writes: %v", got)
 	}
 }

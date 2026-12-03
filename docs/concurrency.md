@@ -257,9 +257,11 @@ code unchanged.
 
 Every handle that opens the main database attaches the bound stores recorded
 in it, so readers need no extra setup. Open checks each store against main's
-binding record in one read transaction: the path, the store's identity, and an
-epoch that every write to the store advances in both files. A store that
-fails the check makes open fail with `BoundStoreInvalid`.
+binding record in one read transaction: the path, the store's identity, and,
+outside the cross-file commit protocol, an epoch that every write to the store
+advances in both files. A store that fails the check makes open fail with
+`BoundStoreInvalid`. A store's public `epoch` (`listStores`,
+`zova_database_bound_store_info`) is always the store's own counter.
 
 In a plain WAL set (bound stores, a member in WAL mode, and no cross-file
 commit protocol) open does not compare the epochs, because a crash (limit 1)
@@ -269,7 +271,15 @@ again. As a consequence, open does not detect a stale copy of a store in a
 plain WAL set, such as a store file restored from an older backup; the
 identity check still refuses a different store. `zova doctor` and
 `zova check --deep` report a differing epoch in such a set as a
-`<kind>_epoch_mismatch` warning, and as an issue in any other set.
+`<kind>_epoch_mismatch` warning, and as an issue in a set that is neither
+plain WAL nor CWAL.
+
+On a CWAL set, a write to a store advances the epoch in the store only and
+neither reads nor writes main, so it commits that store alone. Open, `zova
+doctor` and `zova check --deep` compare no epochs there; the path and identity
+checks are unchanged. Switching the set to plain WAL first writes each store's
+epoch into main's binding record. Replacing or restoring one file of a set
+outside Zova's APIs is unsupported, and on a CWAL set nothing detects it.
 
 ### Cross-file commit protocol (experimental)
 
