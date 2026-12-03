@@ -77,7 +77,7 @@ fn expectCwal(paths: *const Paths) !void {
     try std.testing.expectEqual(@as(i64, 2), try markerTables(&db));
 }
 
-test "a set enables CWAL, opens one writer and readers, and disables" {
+test "a set enables CWAL, opens writers and readers, and disables" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -93,8 +93,14 @@ test "a set enables CWAL, opens one writer and readers, and disables" {
     try std.testing.expectEqual(@as(i64, 2), try markerTables(&db));
     try db.exec("insert into t values (1)");
 
-    // One writer per set; readers share it.
-    try std.testing.expectError(error.Busy, Database.open(paths.main));
+    // Writers and readers share the set.
+    {
+        var second = try Database.open(paths.main);
+        defer second.deinit();
+        try second.exec("insert into t values (2)");
+        try std.testing.expectEqual(@as(i64, 2), try queryCount(&db, "select count(*) from t"));
+        try second.exec("delete from t where rowid = 2");
+    }
     {
         var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
         defer reader.deinit();
@@ -793,7 +799,7 @@ test "vacuum on the writer rebuilds main as one single-file commit" {
         const commits = conn.stats.commits;
         try db.vacuum();
         try std.testing.expectEqual(commits + 1, conn.stats.commits);
-        try std.testing.expect(!conn.in_commit and !conn.window_open);
+        try std.testing.expect(!conn.in_commit and !conn.windowOpen());
         try std.testing.expectEqual(@as(i64, 0), try queryCount(&db, "pragma main.freelist_count"));
         for (1..5) |i| try std.testing.expect(try expectWhole(&reader, @intCast(i)));
         // VACUUM may move the marker table: later cross-file commits and

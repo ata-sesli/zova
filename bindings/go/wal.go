@@ -132,13 +132,15 @@ func (db *DB) CommitProtocol() (CommitProtocol, error) {
 //
 // With CWAL, a transaction that writes several members commits atomically
 // across them, and one read sees every member at one commit. Open detects a
-// CWAL set, so opening it needs no option. It has one writer: a second
-// read-write open fails with StatusBusy, and read-only opens are unlimited.
+// CWAL set, so opening it needs no option. It admits 64 read-write handles at
+// once (the next read-write open fails with StatusBusy), and read-only opens
+// are unlimited.
 // Do not open a member file with another SQLite library in the same process:
 // closing that connection releases this process's POSIX locks on the file,
-// including CWAL's. A CWAL set that crashed mid-commit while other handles had
-// it open fails with StatusCommitSetBroken (close every handle and reopen),
-// one that cannot be repaired safely with StatusCommitSetNeedsRepair, and a
+// including CWAL's. A call that needs a member fenced by a failed cross-file
+// commit, when recovery could not clear the fence, fails with
+// StatusCommitSetBroken (roll back and retry; the next transaction recovers
+// it), a set that cannot be repaired safely with StatusCommitSetNeedsRepair, and a
 // member file that another open set owns with StatusMemberOwned.
 func (db *DB) SetCommitProtocol(protocol CommitProtocol) error {
 	return db.withLock(func() error {

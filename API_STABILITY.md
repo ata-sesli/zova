@@ -92,9 +92,12 @@ Only native libraries for Linux and macOS support it; Windows builds return
   whether the call waits for the busy timeout, whether the transaction stays
   open, and whether to retry the call or the whole transaction.
 - From 2.0.0 each CWAL status has one meaning and one reaction:
-  - `ZOVA_COMMIT_SET_BROKEN` (39): a writer rolled back after a member had
-    published. Every handle of the set gets this status until every handle has
-    closed; the next open recovers. Close all handles, then reopen.
+  - `ZOVA_COMMIT_SET_BROKEN` (39): a member the call needs is fenced by a
+    cross-file commit that failed or died after part of it had published, and
+    recovery could not clear the fence for this call. Roll back and retry the
+    transaction; the next transaction that needs the member recovers it while
+    other handles stay open. If the status persists, close every handle of the
+    set, then reopen.
   - `ZOVA_COMMIT_SET_NEEDS_REPAIR` (40): recovery found a state it cannot
     resolve alone. Run `zova salvage`; do not retry the open.
   - `ZOVA_MEMBER_OWNED` (41): the file belongs to another set, has more than

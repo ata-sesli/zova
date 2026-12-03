@@ -377,8 +377,8 @@ export class Database {
    * subscriptions, or registered SQL functions on this handle
    * (`ZOVA_MISUSE`): register SQL functions after switching.
    *
-   * A CWAL set has one writer: a second read-write open throws `ZOVA_BUSY`,
-   * and read-only opens are unlimited. Do not open its member files with
+   * A CWAL set admits 64 read-write handles at once (the next read-write open
+   * throws `ZOVA_BUSY`), and read-only opens are unlimited. Do not open its member files with
    * another SQLite library in this process: closing that connection releases
    * this process's POSIX locks on the file.
    */

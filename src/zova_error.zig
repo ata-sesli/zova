@@ -63,9 +63,11 @@ pub const Error = sqlite.Error || error{
     /// link, or is still held by a reader of the set it was unbound from.
     /// Close the other set's handles, or remove the extra link.
     MemberOwned,
-    /// A writer rolled back after a member of its CWAL set had published.
-    /// Every handle of the set reports this until all of them have closed;
-    /// the next open recovers. Close all handles, then reopen.
+    /// A CWAL member the call needs is fenced: a cross-file commit failed or
+    /// died after part of it had published, and recovery could not clear the
+    /// fence for this call. Roll back and retry the transaction; the next
+    /// transaction that needs the member recovers it while other handles stay
+    /// open. If this persists, close every handle of the set, then reopen.
     CommitSetBroken,
     /// CWAL recovery found a state it cannot resolve alone, for example
     /// because a connection outside the protocol checkpointed an interrupted

@@ -250,11 +250,15 @@ pub fn zova_fresh_build_begin(request: ?*const zova_fresh_build_begin_request) c
     const start = freshBuildTimestamp();
     const foreign_keys_enforced = freshBuildForeignKeysEnabled(database) catch |err| return failDb(database, err);
     if (!foreign_keys_enforced) return failDb(database, error.InvalidArgument);
-    var empty = database.db.prepare(
-        "select (select count(*) from _zova_objects)+(select count(*) from _zova_chunks)+(select count(*) from _zova_object_chunks)+(select count(*) from _zova_vectors)+(select count(*) from _zova_graphs)+(select count(*) from _zova_graph_nodes)+(select count(*) from _zova_graph_edges)",
-    ) catch |err| return failDb(database, err);
-    defer empty.deinit();
-    if ((empty.step() catch |err| return failDb(database, err)) != .row or empty.columnInt64(0) != 0) return failDb(database, error.InvalidArgument);
+    {
+        // Finished before the transaction check below: under CWAL, a query
+        // in autocommit mode holds a read transaction until it ends.
+        var empty = database.db.prepare(
+            "select (select count(*) from _zova_objects)+(select count(*) from _zova_chunks)+(select count(*) from _zova_object_chunks)+(select count(*) from _zova_vectors)+(select count(*) from _zova_graphs)+(select count(*) from _zova_graph_nodes)+(select count(*) from _zova_graph_edges)",
+        ) catch |err| return failDb(database, err);
+        defer empty.deinit();
+        if ((empty.step() catch |err| return failDb(database, err)) != .row or empty.columnInt64(0) != 0) return failDb(database, error.InvalidArgument);
+    }
     const owns_transaction = sqlite.c.sqlite3_get_autocommit(database.db.sqlite_db.handle) != 0;
     if (owns_transaction) database.db.beginImmediate() catch |err| return failDb(database, err) else database.db.savepoint("fresh_build_session") catch |err| return failDb(database, err);
     const baseline_foreign_key_check_start = freshBuildTimestamp();

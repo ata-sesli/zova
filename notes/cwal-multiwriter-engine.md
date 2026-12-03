@@ -178,7 +178,13 @@ next write after a full backfill.
   write lock (VFS gate). Declared transactions take `R` on their footprint in
   slot order at begin; OCC transactions take `R[s]` EX at the first write
   and validate the member against the cut (`cut_win`, `win`, `ver`, live
-  header).
+  header). A declared footprint of one kind (all EX or all SH) over
+  consecutive slots, such as a Zova writer's whole set, is first tried as
+  one non-blocking range request, which takes all of it or none and so
+  cannot deadlock. If the request is refused, the engine takes the members
+  one at a time in slot order, waiting as usual. Release unlocks a run of
+  consecutive slots with one request. A per-byte request costs about 1.6 µs
+  on Linux tmpfs, which is 99 µs per transaction for 31 members.
 - **Markers:** a commit with two or more write members takes
   `n = ctr.fetchAdd(1) + 1` in `prepareCommit` and writes `(n, wmask)` into
   each write member's marker row. The writer epoch (main marker row 1) is
@@ -219,6 +225,20 @@ selects between them. Until then, `cwal_set` begins every writable
 transaction declared on all members, read and write. That serialises
 writers on one set, so no Zova caller sees `Conflict`, and 64 writable
 handles can be open at once.
+
+**OCC read set (deviation from the prototype).** The prototype opened a
+member's snapshot lazily at its first access and validated only the members
+a transaction touched. The engine opens every member's snapshot at begin,
+because SQLite starts a member's read transaction on its own at first
+access and the engine cannot place it at the cut from inside the VFS. An
+OCC commit therefore validates and takes `R[s]` SH on every member it did
+not write (`present & ~wmask`). This is conservative, never unsafe: two
+OCC writers with disjoint write sets refuse each other (`Busy` or
+`Conflict`) while either holds its `R` EX, where the prototype let both
+commit. Tracking the touched members needs either an explicit access
+declaration in the API or SQLite-level snapshot placement; #315 decides
+whether the strategy needs it. The directed scenario C4 (two torn commits)
+is therefore exercised with declared writers only.
 
 ### Recovery when alone
 

@@ -163,8 +163,8 @@ fn set_commit_protocol_switches_a_set_or_reports_an_unsupported_library() {
         db.rollback().unwrap();
 
         db.set_commit_protocol(CommitProtocol::Cwal).unwrap();
-        let err = Database::open(&path).unwrap_err();
-        assert_eq!(err.status(), Some(Status::Busy));
+        // A CWAL set admits several writers.
+        drop(Database::open(&path).unwrap());
         {
             let reader = Database::open_with_options(
                 &path,
@@ -282,9 +282,8 @@ fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
             }
             result => result.unwrap(),
         }
-        // The set has one writer, and its bindings stay fixed while CWAL is on.
-        let err = Database::open(&path).unwrap_err();
-        assert_eq!(err.status(), Some(Status::Busy));
+        // The set admits several writers, and its bindings stay fixed while CWAL is on.
+        drop(Database::open(&path).unwrap());
         assert_eq!(
             db.bound_store(StoreRole::Object).unwrap().unwrap().path,
             store

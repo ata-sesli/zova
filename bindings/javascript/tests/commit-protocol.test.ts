@@ -155,7 +155,8 @@ describe("checkpoint and commit protocol", () => {
       expect(code).toBe("");
       expect(db.commitProtocol()).toBe("cwal");
       db.exec("create table rows(x)");
-      expectCode(() => Database.open(file), "ZOVA_BUSY");
+      // A CWAL set admits several writers.
+      Database.open(file).close();
       db.setCommitProtocol("plain_wal");
       expect(db.commitProtocol()).toBe("plain_wal");
       // Switching back keeps every member in WAL mode.
@@ -184,14 +185,14 @@ describe("checkpoint and commit protocol", () => {
     }
   });
 
-  test("a CWAL set has one writer and readers, and switches back", () => {
+  test("a CWAL set has writers and readers, and switches back", () => {
     const file = path("fresh.zova");
     const db = Database.create(file);
     try {
       // Right after create, with nothing written yet.
       if (!enableCwal(db)) return;
       db.exec("create table rows(x); insert into rows values (1)");
-      expectCode(() => Database.open(file), "ZOVA_BUSY");
+      Database.open(file).close();
       const reader = Database.open(file, { readOnly: true });
       try {
         expect(count(reader, "select count(*) from rows")).toBe(1n);
@@ -264,8 +265,8 @@ describe("checkpoint and commit protocol", () => {
     try {
       expect(db.checkpoint().map((member) => member.member)).toEqual(["main", "object_store"]);
       if (!enableCwal(db)) return;
-      // The set has one writer, and its bindings stay fixed while CWAL is on.
-      expectCode(() => Database.open(file), "ZOVA_BUSY");
+      // The set admits several writers, and its bindings stay fixed while CWAL is on.
+      Database.open(file).close();
       expect(db.boundStore("object")?.path).toBe(store);
       expectCode(() => db.unbindStore("object"), "ZOVA_MISUSE");
       db.exec("create table rows(x)");

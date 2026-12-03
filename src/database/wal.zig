@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const sqlite = @import("../sqlite.zig");
+const cwal_set = @import("cwal_set.zig");
 
 const CheckpointMode = @import("types.zig").CheckpointMode;
 const CheckpointedMember = @import("types.zig").CheckpointedMember;
@@ -37,14 +38,17 @@ pub fn enableAll(db: *sqlite.Database, members: []const Member) Error!void {
 }
 
 /// Checkpoint one member. A member not in WAL mode reports zero frames.
-pub fn checkpoint(db: *sqlite.Database, member: Member, mode: CheckpointMode) Error!CheckpointedMember {
+/// `cwal_writer` is the CWAL engine connection of a writer handle: the
+/// checkpoint then runs through the engine (`cwal_set.checkpoint`).
+pub fn checkpoint(db: *sqlite.Database, member: Member, mode: CheckpointMode, cwal_writer: ?*cwal_set.Conn) Error!CheckpointedMember {
     const wal = try isWal(db, member.schema);
-    const result = try db.walCheckpoint(member.schema, switch (mode) {
+    const sqlite_mode: sqlite.Database.WalCheckpointMode = switch (mode) {
         .passive => .passive,
         .full => .full,
         .restart => .restart,
         .truncate => .truncate,
-    });
+    };
+    const result = if (cwal_writer) |conn| try cwal_set.checkpoint(conn, member.slot, sqlite_mode) else try db.walCheckpoint(member.schema, sqlite_mode);
     return .{
         .member = member.member,
         .slot = member.slot,
