@@ -21,6 +21,7 @@ const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const version = @import("version.zig");
 const zova = @import("zova.zig");
+const cwal_set = @import("database/cwal_set.zig");
 
 const fixture_dir = "tests/fixtures";
 const manifest_name = "fixtures.sha256";
@@ -31,6 +32,9 @@ const scratch_root = ".zig-cache/tmp/check-storage-compat";
 const MigrationSet = struct {
     format: u32,
     members: []const []const u8,
+    /// A Zova 1.6.0 cwal-1 set. A build without CWAL (Windows) cannot read
+    /// it, so migration must fail with `UnsupportedZovaVersion` instead.
+    cwal1: bool = false,
 };
 
 /// Migratable main databases retained for the release check. Bound stores are
@@ -52,8 +56,8 @@ const migration_sets = [_]MigrationSet{
     // Zova 1.6.0 sets in WAL mode, plain and cwal-1 (#297).
     .{ .format = 15, .members = &.{"format-15-wal.zova"} },
     .{ .format = 15, .members = &.{ "bound-wal-format-15.zova", "bound-wal-format-15.objects.zova", "bound-wal-format-15.vectors.zova", "bound-wal-format-15.graphs.zova" } },
-    .{ .format = 15, .members = &.{"cwal1-one.zova"} },
-    .{ .format = 15, .members = &.{ "cwal1-clean.zova", "cwal1-clean.objects.zova", "cwal1-clean.vectors.zova" } },
+    .{ .format = 15, .members = &.{"cwal1-one.zova"}, .cwal1 = true },
+    .{ .format = 15, .members = &.{ "cwal1-clean.zova", "cwal1-clean.objects.zova", "cwal1-clean.vectors.zova" }, .cwal1 = true },
     .{ .format = 11, .members = &.{"empty-main-format-11.zova"} },
     .{ .format = 11, .members = &.{"format-11.zova"} },
     .{ .format = 11, .members = &.{ "bound-main-format-11.zova", "bound-main-format-11.objects.zova", "bound-main-format-11.vectors.zova", "bound-main-format-11.graphs.zova" } },
@@ -84,7 +88,7 @@ const migration_sets = [_]MigrationSet{
 /// Retained sets that migration must refuse, leaving them byte-identical: a
 /// cwal-1 set with a torn cross commit in its WALs (#297).
 const refused_sets = [_]MigrationSet{
-    .{ .format = 15, .members = &.{ "cwal1-torn.zova", "cwal1-torn.zova-wal", "cwal1-torn.objects.zova", "cwal1-torn.objects.zova-wal", "cwal1-torn.vectors.zova", "cwal1-torn.vectors.zova-wal" } },
+    .{ .format = 15, .members = &.{ "cwal1-torn.zova", "cwal1-torn.zova-wal", "cwal1-torn.objects.zova", "cwal1-torn.objects.zova-wal", "cwal1-torn.vectors.zova", "cwal1-torn.vectors.zova-wal" }, .cwal1 = true },
 };
 
 fn hasMember(set: MigrationSet, suffix: []const u8) bool {
@@ -205,6 +209,28 @@ fn expectStepChain(check: *Check, from: u32, to: u32) void {
             "migration step {d} -> {d} registered",
             .{ step, step + 1 },
         );
+    }
+}
+
+/// A build without CWAL cannot read a cwal-1 set: migration must fail with
+/// `UnsupportedZovaVersion`, write nothing and leave the set byte-identical.
+fn expectUnsupportedCwal1(
+    allocator: std.mem.Allocator,
+    check: *Check,
+    set: MigrationSet,
+    dir: []const u8,
+    main_path: [:0]const u8,
+    destination: [:0]const u8,
+    source_hashes: []const [32]u8,
+) !void {
+    const result = zova.migrateDatabase(main_path, destination, .{});
+    check.record(result == error.UnsupportedZovaVersion, "{s}: cwal-1 set unsupported without CWAL", .{set.members[0]});
+    check.record(zova.migrationRefusal(main_path) == null, "{s}: no refusal reason without CWAL", .{set.members[0]});
+    check.record(!fileExists(destination), "{s}: no destination written", .{set.members[0]});
+    for (set.members, 0..) |name, index| {
+        const staged = try pathJoin(allocator, "{s}/{s}", .{ dir, name });
+        const after = try fileSha256(allocator, staged);
+        check.record(std.mem.eql(u8, &source_hashes[index], &after), "{s}: source unchanged", .{name});
     }
 }
 
@@ -430,6 +456,10 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const destination = try pathJoin(allocator, "{s}/migrated-{d}-{s}", .{ dir, set_index, set.members[0] });
+        if (set.cwal1 and !cwal_set.available) {
+            try expectUnsupportedCwal1(allocator, &check, set, dir, main_path, destination, source_hashes);
+            continue;
+        }
         const started = now();
         zova.migrateDatabase(main_path, destination, .{}) catch |err| {
             check.fail("{s}: migration failed ({s})", .{ set.members[0], @errorName(err) });
@@ -508,6 +538,10 @@ pub fn main(init: std.process.Init) !void {
         }
         const main_path = try pathJoin(allocator, "{s}/{s}", .{ dir, set.members[0] });
         const destination = try pathJoin(allocator, "{s}/migrated.zova", .{dir});
+        if (set.cwal1 and !cwal_set.available) {
+            try expectUnsupportedCwal1(allocator, &check, set, dir, main_path, destination, source_hashes);
+            continue;
+        }
         const result = zova.migrateDatabase(main_path, destination, .{});
         check.record(result == error.NoMigrationPath, "{s}: migration refused", .{set.members[0]});
         check.record(zova.migrationRefusal(main_path) == .unrecovered_cwal, "{s}: refusal names unrecovered CWAL transactions", .{set.members[0]});
