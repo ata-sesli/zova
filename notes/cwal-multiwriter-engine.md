@@ -1,0 +1,336 @@
+# Multi-writer CWAL engine (#314)
+
+Status: design for review, written before the port. It ports the protocol of
+`prototypes/cwal-multiwriter/` (research commit `6a745e1`, REPORT.md sections
+9 and 10) into `src/cwal/cwal.zig` and `src/database/cwal_set.zig`. cwal-2
+(#291, `notes/cwal-2-design.md`) stays the protocol value: there is no
+cwal-3 and no second engine. With one writer, this engine is the
+single-writer engine.
+
+Decisions D17-D20 (#307) and the prototype's protocol are not revisited
+here. This note fixes only what the prototype left open: the files, the
+page, the lock mapping per platform, and online fence recovery.
+
+## Sidecars
+
+Next to main, after this change:
+
+| File | Lock | Purpose |
+| --- | --- | --- |
+| `-cwal-gate` | flock EX | open/close gate (unchanged) |
+| `-cwal-alive` | flock SH while open, EX to run recovery alone | (unchanged) |
+| `-cwal-snap` | none (mmap) | the shared page, layout 3 (below) |
+| `-cwal-lock` | OFD byte locks | page lock, reservations, writer slots (new) |
+
+Per member, `-cwal-own` and `-cwal-mgate` stay as #291 defines them.
+
+`-cwal-writer` (the single-writer flock) and `-cwal-live` (the writer's
+liveness for readers) are removed:
+
+- writer presence and liveness are the writer-slot locks in `-cwal-lock`;
+- readers need no writer liveness. A dead writer's window stays open with
+  its saved header, so readers keep reading the state before that commit
+  until a writer's death check finishes, discards or fences it.
+
+Old builds create the removed files; a 2.0 build ignores them if present.
+Alphas may change the sidecar list (#291), so no cleanup is needed.
+
+### `-cwal-lock` byte map
+
+One-byte OFD locks:
+
+| Byte | Lock | Mode |
+| --- | --- | --- |
+| 0 | page lock | EX, held only for a page update |
+| 1 + s, s = 0..30 | `R[s]`, the reservation on slot s | SH or EX |
+| 64 + w, w = 0..63 | writer slot w | EX for the life of a writable handle |
+
+Slots are #291's persistent slots, so `R[s]` follows a store for its time in
+the set. A writable open claims the first free writer slot whose page entry
+is inactive (an active entry is a dead writer's commit, left for a death
+check). The 65th writable open returns `Busy` with the message
+`CWAL allows at most 64 writable handles per set`.
+
+## Shared page (`-cwal-snap`, 16384 bytes, layout 3)
+
+The multi-writer page merges into `-cwal-snap`. The old page has 2544 free
+bytes; two copies of the per-slot state need about 9.6 KB, so the file grows
+to 16384 bytes and `snap_layout` becomes 3. An opener that is not alone and
+finds another layout returns `ProtocolViolation`, as in #291. Layout 2's
+`cross`, `broken` and `restart_due` have no meaning in this protocol and are
+dropped.
+
+Fixed header (not double-buffered):
+
+| Offset | Field | Meaning |
+| --- | --- | --- |
+| 0 | `seq: u64` | seqlock: odd while a page update is in progress |
+| 8 | `cur: u64` | which `data` copy is current (bit 0) |
+| 16 | `ctr: u64` | commit-marker numbers, taken with fetch-add |
+| 24 | `ckpt: u64` | checkpointer counter (`ckptLockShared`, unchanged) |
+| 32 | `generation: u64` | membership changes (#295, unchanged) |
+| 40 | `present: u32` | the set's slot mask (unchanged) |
+| 44 | `layout: u32` | 3 |
+| 48 | reserved | |
+| 64 | `data: [2]Data` | |
+
+`Data` (one copy):
+
+| Field | Size | Meaning |
+| --- | --- | --- |
+| `win: u32` | 4 | slots with an open publication window |
+| `fence: u32` | 4 | slots in a fenced commit's footprint |
+| `ver: [31]u64` | 248 | per slot, bumped when a commit on it ends |
+| `hdr: [31][48]u8` | 1488 | per slot, the wal-index header saved when its window opened |
+| `commit: [64]Entry` | 2048 | per writer slot, its commit in flight |
+| `fenced: [31]Entry` | 992 | fenced commits, indexed by their lowest write slot |
+
+`Entry` is `{active, wmask, rmask: u32, _pad: u32, tid, num: u64}` (32 bytes):
+the write mask, the read intent (read-only members whose `R` the owner holds
+until its windows close) and the marker number (0 for a single-member
+commit).
+
+Fenced write sets are disjoint: a fenced slot admits no writer and no
+reservation until it is recovered. So at most 31 fenced commits exist and
+the lowest write slot identifies each one.
+
+Page protocol (prototype `pageLock`/`pageBegin`/`pageCommit`/`readPage`):
+
+- An update takes the page lock, makes `seq` odd, copies the current `data`
+  into the other copy, edits it, flips `cur`, and makes `seq` even.
+- A holder that dies mid-update leaves `seq` odd and `cur` naming the old,
+  complete copy. The next page-lock holder only makes `seq` even again.
+- Readers copy the current `data` without the lock and retry while `seq` is
+  odd or changed. A reader that sees `seq` stay odd tries the page lock
+  every 1000 spins and repairs `seq` if the lock is free.
+- Offsets are asserted at compile time.
+
+An opener that is alone (recovery) resets `data` to zeros, sets
+`ctr = max(ctr, newest marker on any member)`, `present`, `generation = 0`
+and `layout = 3`.
+
+## Lock mapping per platform
+
+The protocol needs five lock properties (#314):
+
+- (a) a lock belongs to the open file description, not the process;
+- (b) shared and exclusive modes;
+- (c) a non-blocking try;
+- (d) a way to tell that a holder is gone without disturbing a live holder;
+- (e) release when the holder dies, and on close.
+
+| Platform | Mapping | Status |
+| --- | --- | --- |
+| Linux | OFD byte locks: `F_OFD_SETLK`, `F_OFD_SETLKW`, `F_OFD_GETLK` for (d) | qualified by `src/cwal/lock_tests.zig` |
+| macOS | the same OFD calls; the SDK headers define them (`F_OFD_SETLK` = 90, `F_OFD_GETLK` = 92) | **not established** until macOS CI runs `lock_tests.zig` |
+| Windows | `LockFileEx` per handle | #304 |
+
+Notes:
+
+- (a) is the reason classic POSIX `fcntl` locks cannot be used: they belong
+  to the process, so two handles in one process would share a reservation,
+  and closing any descriptor of the file would drop every lock.
+- `flock` is not assumed to be equivalent to OFD locks. If macOS CI shows
+  OFD locks missing or different, the fallback is `flock` on one file per
+  lock byte (`-cwal-lock-<n>`), with a try-lock for (d). It is adopted only
+  after `lock_tests.zig` passes against it, and the directed scenarios rerun
+  on it.
+- The lock-property tests are in the `test-cwal` suite, so `zig build test`
+  runs them on every CI platform where CWAL is qualified (Linux and macOS,
+  x86_64 and aarch64).
+
+## Engine
+
+The engine follows the prototype; only the integration points are listed.
+
+### Windows
+
+- A window opens in the commit hook: under the page lock the hook saves
+  each write member's live wal-index header in `hdr[s]`, sets `win`, and
+  writes its `commit[w]` entry with the write mask, read intent and marker
+  number.
+- It closes at the first `SQLITE_FCNTL_COMMIT_PHASETWO`: `ver[s]++` and
+  `win` cleared for each write member, the entry cleared.
+- `startPublication` (window at the first commit sync) and the
+  `restart_due`/admission machinery are removed.
+
+### Readers
+
+A read takes a cut: under one unchanged `seq`, each member's saved header if
+its window is open, its live header otherwise.
+
+- If the window's commit restarted the member's WAL (salts differ), the cut
+  is synthetic: `mxFrame = 0` with the live salts, which is the database
+  file alone.
+- With no window open on any member, the read pins normally and rechecks
+  `seq`; otherwise it opens a snapshot at the cut on each member. The
+  `ckptLockShared` optimisation stays.
+
+Readers never wait for a window. The T8 guard and WAL resets (T8 options 1
+and 3) existed only to keep restart windows from making readers wait.
+Synthetic cuts remove that wait, so they are removed with their tests.
+WAL size is then plain SQLite's: PASSIVE checkpoints, and a restart at the
+next write after a full backfill.
+
+### Writers
+
+- **Reservations:** `R[s]` EX on each write member before SQLite's WAL
+  write lock (VFS gate). Declared transactions take `R` on their footprint in
+  slot order at begin; OCC transactions take `R[s]` EX at the first write
+  and validate the member against the cut (`cut_win`, `win`, `ver`, live
+  header).
+- **Markers:** a commit with two or more write members takes
+  `n = ctr.fetchAdd(1) + 1` in `prepareCommit` and writes `(n, wmask)` into
+  each write member's marker row. The writer epoch (main marker row 1) is
+  no longer used.
+- **Death check** after every `R` acquisition, under the page lock: an
+  active entry that names the member belongs to a writer that no longer
+  holds `R`.
+  - A live slot owner is a protocol violation (`ProtocolViolation`).
+  - A dead single-member commit is finished if it published (`ver++`), or
+    discarded with a durable truncation; a failed truncation fences it.
+  - A dead multi-member commit is fenced: its entry moves to `fenced[]`,
+    its footprint's bits are set in `fence`, and its windows stay open.
+- **Rollback hook:** fence if any write member published; otherwise
+  durably truncate each write member's unpublished frames (P1's
+  `discardFailedCommit`, generalised), and fence if that fails.
+- **VFS gates:**
+  - SQLite's WAL write lock only under `R[s]` EX;
+  - SQLite's exclusive checkpoint lock only for an idle handle that holds
+    `R[s]` EX for a checkpoint;
+  - no `EXCLUSIVE` lock on a member's database file;
+  - a commit frame written outside a commit is refused.
+- **N2:** outside a transaction, a fenced member's wal-index rebuild is
+  allowed under a temporary `R[s]` EX. The rebuild writes no file and the
+  fence keeps writers and checkpointers off the member.
+- **N3:** a transaction that holds `R[s]` SH and finds the member's
+  wal-index needing a rebuild is refused with `SQLITE_BUSY_RECOVERY`; the
+  engine rebuilds outside the transaction and restarts the begin, at most 8
+  times.
+- **Checkpoints:** an idle handle, writer or reader, runs a PASSIVE
+  checkpoint of a member under a non-blocking `R[s]` EX, skipping a fenced
+  member. `autoCheckpoint` keeps its frame threshold.
+
+### Strategies
+
+The engine provides two transaction strategies as primitives
+(`Conn.beginDeclared(read_mask, write_mask)` and `Conn.beginOcc()`). #315
+selects between them. Until then, `cwal_set` begins every writable
+transaction declared on all members, read and write. That serialises
+writers on one set, so no Zova caller sees `Conflict`, and 64 writable
+handles can be open at once.
+
+### Recovery when alone
+
+All markers, newest first, with the `<` rule: commit `n` is torn if a member
+of its mask has a newest marker below `n`. A torn commit is dropped from the
+members whose newest commit it is. The existing refusal stands if a torn
+commit's frames were checkpointed. The opener then unlinks each member's
+`-shm` and resets the page.
+
+## Online fence recovery
+
+A fence must not outlive the commit that caused it while other handles stay
+open (#314 section 4).
+
+### State
+
+A fenced commit is fully described by the page:
+
+- `fenced[lowest write slot]` holds its write mask, read intent and marker
+  number;
+- for each write slot, `win` is still set and `hdr[s]` is the header saved
+  when its window opened.
+
+Neither is cleared until recovery finishes, so a crash at any step leaves
+the record in place.
+
+### Trigger
+
+Recovery runs in the handle that needs a fenced member:
+
+- a declared begin that gets `Fenced` from `acquireR`;
+- an OCC write or a commit refused with `Fenced` (on the rollback, as N3
+  rebuilds do);
+- a checkpoint that finds the member fenced.
+
+The handle drops every reservation it holds, recovers, and restarts the
+begin. The restart counts toward the limit of 8. No caller action, reopen or
+close of other handles is needed.
+
+### Steps
+
+1. Take `R[s]` EX on every member of the footprint (write mask and read
+   intent) in slot order, waiting up to the busy timeout. On timeout the
+   begin fails with `Busy`; the record stays for the next attempt.
+2. Under the page lock, re-read the record. If it is gone, another handle
+   finished it: release and restart.
+3. Decide, with the all-markers rule applied to this commit:
+   - **complete** if every write member's live wal-index header is past its
+     saved header (`publishedSince`). SQLite publishes a member only after
+     syncing its WAL (synchronous FULL), so every member then holds marker
+     `n` durably, and open-time recovery would keep the commit;
+   - **torn** otherwise. Some member lacks the commit, so open-time
+     recovery would drop it from the others.
+4. Complete: in one page update, clear the write members' `win`, bump their
+   `ver`, clear the footprint's `fence` bits and the record.
+5. Torn: for each write member, under SQLite's WAL write lock:
+   - refuse (`ProtocolViolation`) if the wal-index's backfill is past the
+     saved header's mxFrame (the commit's frames were checkpointed): the
+     existing refusal stands;
+   - durably truncate the WAL to the saved header's end (or to 0 if the
+     commit restarted the WAL);
+   - if the live header differs from the saved one, write the saved header
+     (or the synthetic one: live salts, mxFrame 0, the saved `nPage`, new
+     checksum) into both wal-index header copies, copy 1 first, with a
+     barrier between, as `walIndexWriteHdr` does.
+
+   Then, in one page update, clear `win`, the footprint's `fence` bits and
+   the record. `ver` is unchanged: the members are as they were before the
+   commit.
+6. Release the reservations.
+
+### Why it is safe
+
+- **Readers.** While the window is open every reader reads at the saved
+  header, so no reader has seen the fenced commit on any member. A torn
+  drop truncates only frames past the saved header, so existing snapshots
+  stay valid. A complete finish only makes the commit visible to new
+  reads. Writers whose cut predates the finish conflict on `ver` or get
+  `BusySnapshot`.
+- **Atomicity.** Readers see the commit on all members or on none: the
+  windows close in one page update, after every member is either published
+  (complete) or rolled back (torn).
+- **Crash during recovery.** Every step is idempotent: truncating to the
+  saved end, writing the saved header, and deciding again. Truncation can
+  only turn "complete" into "torn", never the reverse, and only step 5
+  truncates. A recovering handle that dies releases its `R` locks with its
+  file description, and the next handle that needs the member runs the
+  steps again from the record.
+- **Crash or power loss before the record is cleared.** Open-time recovery
+  uses the markers on disk. Each torn-drop truncation removes marker `n`
+  from a member, so a partial drop is still torn under the `<` rule and the
+  rest is dropped. A complete decision truncates nothing, and every member
+  holds marker `n`, so open-time recovery keeps it.
+- **SQLite's wal-index.** Lowering mxFrame is the same as SQLite's own
+  rollback of a header: `walIndexAppend` clears stale hash entries past
+  mxFrame before reusing them, and readers look only up to their mxFrame.
+- **Checkpoints.** A fenced member is never checkpointed, so its backfill
+  cannot pass the saved header; the step-5 check catches any violation of
+  that.
+
+### Bound
+
+Step 1 is bounded by the busy timeout. Steps 2-6 do no waiting except
+SQLite's WAL write lock, which no other handle can hold without `R[s]` EX.
+
+## Tests
+
+- `src/cwal/lock_tests.zig`: properties (a)-(e) with real processes.
+- The prototype's directed scenarios C1-C10, N2 and N3 as Zig tests with
+  forked processes, each run with its mutation, which the test must catch.
+- Fence recovery with up to 64 writable handles open, and a variant that
+  kills the recovering handle mid-recovery.
+- The existing torture suite (`prototypes/cwal/torture.sh`) against the
+  integrated build.
+- The single-writer performance gate against the #303 baseline.

@@ -93,6 +93,70 @@ const wal_read_lock0 = 3;
 const wal_header_size = 32;
 const wal_frame_header_size = 24;
 
+/// One-byte open-file-description (OFD) locks, the lock primitive of the
+/// multi-writer protocol (`-cwal-lock`, notes/cwal-multiwriter-engine.md).
+/// A lock belongs to the open file description, not the process: two
+/// handles in one process that open the file separately exclude each other,
+/// closing another descriptor of the file releases nothing, and the kernel
+/// releases a lock when its last descriptor closes, including at process
+/// death. `src/cwal/lock_tests.zig` checks these properties on each platform.
+pub const ofd = struct {
+    // F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW: Linux <bits/fcntl-linux.h>
+    // (glibc defines them only with _GNU_SOURCE), Darwin <sys/fcntl.h>.
+    const cmd: struct { getlk: c_int, setlk: c_int, setlkw: c_int } = switch (builtin.os.tag) {
+        .linux => .{ .getlk = 36, .setlk = 37, .setlkw = 38 },
+        else => .{ .getlk = 92, .setlk = 90, .setlkw = 91 },
+    };
+
+    pub const Access = enum { shared, exclusive };
+
+    fn request(fd: c_int, command: c_int, l_type: c_int, byte: i64) bool {
+        var fl = std.mem.zeroes(sys.struct_flock);
+        fl.l_type = @intCast(l_type);
+        fl.l_whence = sys.SEEK_SET;
+        fl.l_start = @intCast(byte);
+        fl.l_len = 1;
+        while (true) {
+            if (sys.fcntl(fd, command, &fl) == 0) return true;
+            if (std.c._errno().* != sys.EINTR) return false;
+        }
+    }
+
+    fn lockType(kind: Access) c_int {
+        return if (kind == .exclusive) sys.F_WRLCK else sys.F_RDLCK;
+    }
+
+    /// Take `byte` without waiting (or convert this description's lock on
+    /// it). False if another description holds a conflicting lock.
+    pub fn tryLock(fd: c_int, byte: i64, kind: Access) bool {
+        return request(fd, cmd.setlk, lockType(kind), byte);
+    }
+
+    /// Take `byte`, waiting for conflicting holders.
+    pub fn lockWait(fd: c_int, byte: i64, kind: Access) bool {
+        return request(fd, cmd.setlkw, lockType(kind), byte);
+    }
+
+    pub fn unlock(fd: c_int, byte: i64) void {
+        _ = request(fd, cmd.setlk, sys.F_UNLCK, byte);
+    }
+
+    /// Whether another open file description holds any lock on `byte`. It
+    /// only queries, so a live holder keeps its lock; this description's own
+    /// lock does not count. A failed query counts as held.
+    pub fn heldElsewhere(fd: c_int, byte: i64) bool {
+        var fl = std.mem.zeroes(sys.struct_flock);
+        fl.l_type = @intCast(sys.F_WRLCK);
+        fl.l_whence = sys.SEEK_SET;
+        fl.l_start = @intCast(byte);
+        fl.l_len = 1;
+        while (true) {
+            if (sys.fcntl(fd, cmd.getlk, &fl) == 0) return fl.l_type != sys.F_UNLCK;
+            if (std.c._errno().* != sys.EINTR) return true;
+        }
+    }
+};
+
 fn envU64(name: [*:0]const u8) ?u64 {
     const value = sys.getenv(name);
     if (value == null) return null;
