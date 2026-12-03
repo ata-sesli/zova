@@ -488,12 +488,14 @@ fn validateBatchKeys(keys: []const []const u8) Error!void {
     }
 }
 
+/// Begin one KV batch, declared to read and write main only (#313,
+/// database/footprint.zig).
 fn beginMutation(self: *Database) Error!KvMutationScope {
     if (hasActiveTransaction(self.sqlite_db)) {
         try self.sqlite_db.savepoint(kv_batch_savepoint);
         return .savepoint;
     }
-    try self.sqlite_db.beginImmediate();
+    try self.sqlite_db.beginDeclared(.main);
     return .transaction;
 }
 
