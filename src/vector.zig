@@ -172,17 +172,7 @@ pub const MultiI8CosineSearchOptions = struct {
     prefilter_limit: usize = 0,
 };
 
-pub const StorageSchema = enum {
-    main,
-    vector_store,
-
-    pub fn prefix(self: StorageSchema) []const u8 {
-        return switch (self) {
-            .main => "main.",
-            .vector_store => "vector_store.",
-        };
-    }
-};
+pub const StorageSchema = @import("store_schema.zig").Schema;
 
 const CollectionMetadata = struct {
     collection_key: i64,
@@ -332,7 +322,7 @@ pub const Database = struct {
     statement_cache: ?*statement_cache.Cache = null,
 
     fn acquire(self: *Database, comptime tag: statement_cache.Tag, comptime sql: []const u8) Error!statement_cache.Lease {
-        return statement_cache.acquire(self.statement_cache, self.sqlite_db, tag, self.storage_schema != .main, sql, self.storage_schema.prefix());
+        return statement_cache.acquire(self.statement_cache, self.sqlite_db, tag, self.storage_schema.slot, sql, self.storage_schema.prefix());
     }
 
     fn prepareSchema(self: *Database, comptime sql_format: []const u8, args: anytype) Error!sqlite.Statement {

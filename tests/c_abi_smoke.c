@@ -194,12 +194,14 @@ static void write_dyn_test_manifest(const char *manifest_path, const char *versi
         "  \"name\": \"dyn_test\",\n"
         "  \"version\": \"%s\",\n"
         "  \"storage_prefix\": \"_zova_ext_dyn_test_\",\n"
-        "  \"zova_abi_min\": \"%s\",\n"
+        "  \"zova_abi_min\": \"%u.%u.%u\",\n"
         "  \"capabilities\": \"sql,dynamic-test\",\n"
         "  \"library\": \"libdyn_test\"\n"
         "}\n",
         version,
-        zova_abi_version_string()
+        (unsigned)zova_abi_version_major(),
+        (unsigned)zova_abi_version_minor(),
+        (unsigned)zova_abi_version_patch()
     );
     if (written < 0 || (size_t)written >= sizeof(manifest)) {
         fprintf(stderr, "%s: manifest too long\n", label);
@@ -1841,6 +1843,103 @@ static void run_bound_store_smoke(const char *db_path) {
     remove(vectors_path);
 }
 
+static void run_named_store_smoke(const char *db_path) {
+    SMOKE_PATH(main_path, "named-main.zova");
+    SMOKE_PATH(default_path, "named-objects.zova");
+    SMOKE_PATH(images_path, "named-objects-images.zova");
+    remove(main_path);
+    remove(default_path);
+    remove(images_path);
+    expect_status(zova_database_create_store(&(zova_database_create_store_request){
+                      .path = default_path, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE}),
+                  ZOVA_OK, "create default object store");
+    expect_status(zova_database_create_store(&(zova_database_create_store_request){
+                      .path = images_path, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE}),
+                  ZOVA_OK, "create images object store");
+
+    zova_database *db = NULL;
+    expect_status(zova_database_create(&(zova_database_open_request){.path = main_path, .out_db = &db}),
+                  ZOVA_OK, "create named main");
+    expect_status(zova_database_bind_store(&(zova_database_bind_store_request){
+                      .db = db, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE, .path = images_path, .name = "Bad-Name"}),
+                  ZOVA_INVALID_ARGUMENT, "bind with an invalid name");
+    expect_status(zova_database_bind_store(&(zova_database_bind_store_request){
+                      .db = db, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE, .path = images_path, .name = "images"}),
+                  ZOVA_OK, "bind images store");
+    expect_status(zova_database_bind_store(&(zova_database_bind_store_request){
+                      .db = db, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE, .path = default_path}),
+                  ZOVA_OK, "bind default store");
+    expect_status(zova_database_bind_store(&(zova_database_bind_store_request){
+                      .db = db, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE, .path = default_path, .name = "images"}),
+                  ZOVA_BOUND_STORE_EXISTS, "bind an existing name");
+
+    zova_store_list list = {0};
+    expect_status(zova_database_list_stores(&(zova_database_list_stores_request){.db = db, .out_list = &list}),
+                  ZOVA_OK, "list stores");
+    if (list.len != 2 || list.items[0].slot != 1 || strcmp(list.items[0].name, "images") != 0 ||
+        list.items[0].member != ZOVA_PROGRESS_MEMBER_OBJECT_STORE || strcmp(list.items[0].path, images_path) != 0 ||
+        list.items[1].slot != 2 || strcmp(list.items[1].name, "default") != 0) {
+        fprintf(stderr, "list stores: unexpected entries\n");
+        exit(1);
+    }
+    zova_store_list_free(&list);
+    if (list.items != NULL || list.len != 0) {
+        fprintf(stderr, "list stores free: expected reset\n");
+        exit(1);
+    }
+
+    zova_bound_store_info info = {0};
+    expect_status(zova_database_bound_store_info(&(zova_database_bound_store_info_request){
+                      .db = db, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE, .out_info = &info, .name = "images"}),
+                  ZOVA_OK, "named store info");
+    if (strcmp(info.path, images_path) != 0) {
+        fprintf(stderr, "named store info: unexpected path\n");
+        exit(1);
+    }
+    zova_bound_store_info_free(&info);
+
+    zova_database *view = NULL;
+    expect_status(zova_database_store_view(db, ZOVA_PROGRESS_MEMBER_OBJECT_STORE, "missing", &view),
+                  ZOVA_BOUND_STORE_NOT_FOUND, "view of a missing store");
+    expect_status(zova_database_store_view(db, ZOVA_PROGRESS_MEMBER_OBJECT_STORE, "images", &view),
+                  ZOVA_OK, "open images view");
+    const char bytes[] = "named smoke";
+    zova_object_id id = {0};
+    expect_status(zova_object_put(&(zova_object_put_request){.db = view, .data = (const uint8_t *)bytes, .len = sizeof(bytes) - 1, .out_id = &id}),
+                  ZOVA_OK, "put through the view");
+    uint8_t exists = 1;
+    expect_status(zova_object_exists(&(zova_object_exists_request){.db = db, .id = id, .out_exists = &exists}),
+                  ZOVA_OK, "exists in the default store");
+    if (exists) {
+        fprintf(stderr, "object written through the view reached the default store\n");
+        exit(1);
+    }
+    expect_status(zova_graph_create(&(zova_graph_create_request){.db = view, .name = "g"}),
+                  ZOVA_MISUSE, "graph call through an object view");
+    expect_status(zova_database_exec(&(zova_database_exec_request){.db = view, .sql = "select 1"}),
+                  ZOVA_MISUSE, "SQL through a view");
+    expect_status(zova_database_begin(&(zova_database_simple_request){.db = view}), ZOVA_OK, "begin through the view");
+    expect_status(zova_database_rollback(&(zova_database_simple_request){.db = db}), ZOVA_OK, "rollback on the parent");
+
+    expect_status(zova_database_unbind_store(&(zova_database_unbind_store_request){
+                      .db = db, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE, .name = "images"}),
+                  ZOVA_OK, "unbind images");
+    expect_status(zova_object_exists(&(zova_object_exists_request){.db = view, .id = id, .out_exists = &exists}),
+                  ZOVA_BOUND_STORE_NOT_FOUND, "view call after unbind");
+    zova_database *closed_view = NULL;
+    expect_status(zova_database_store_view(db, ZOVA_PROGRESS_MEMBER_OBJECT_STORE, "default", &closed_view),
+                  ZOVA_OK, "open default view");
+    zova_database_store_view_free(view);
+    expect_status(zova_database_close(db), ZOVA_OK, "close named main");
+    expect_status(zova_object_exists(&(zova_object_exists_request){.db = closed_view, .id = id, .out_exists = &exists}),
+                  ZOVA_BOUND_STORE_NOT_FOUND, "view call after parent close");
+    zova_database_store_view_free(closed_view);
+    zova_database_store_view_free(NULL);
+    remove(main_path);
+    remove(default_path);
+    remove(images_path);
+}
+
 static void run_probe_migrate_smoke(const char *db_path) {
     // Null request validation
     expect_status(zova_database_probe_format(NULL), ZOVA_INVALID_ARGUMENT, "probe null request");
@@ -2118,6 +2217,7 @@ int main(int argc, char **argv) {
     remove(db_path);
     run_probe_migrate_smoke(db_path);
     run_bound_store_smoke(db_path);
+    run_named_store_smoke(db_path);
 
     char backup_path[1024];
     char compact_path[1024];

@@ -3,6 +3,7 @@
 const Database = @import("zova.zig").Database;
 const createGraphStore = @import("zova.zig").createGraphStore;
 const createObjectStore = @import("zova.zig").createObjectStore;
+const createVectorStore = @import("zova.zig").createVectorStore;
 const std = @import("std");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
@@ -106,7 +107,7 @@ test "failed bound object epoch update rolls back the entire caller operation" {
     try db.rollback();
 }
 
-test "failed replacement bind preserves the current attached object store" {
+test "a bind of an already bound store returns BoundStoreExists and keeps the bound store" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -126,7 +127,11 @@ test "failed replacement bind preserves the current attached object store" {
     try db.bindObjectStore(old_store_path);
 
     const id = try db.putObject("old store remains attached");
-    try std.testing.expectError(error.NotZovaDatabase, db.bindObjectStore(missing_store_path));
+    try std.testing.expectError(error.BoundStoreExists, db.bindObjectStore(missing_store_path));
+    try std.testing.expectError(error.BoundStoreExists, db.bindNamedStore(.object, "default", old_store_path));
+    // The same file cannot be bound under a second name either.
+    try std.testing.expectError(error.BoundStoreExists, db.bindNamedStore(.object, "other", old_store_path));
+    try std.testing.expectError(error.InvalidArgument, db.bindNamedStore(.object, "Other", old_store_path));
 
     var object = try db.getObject(std.testing.allocator, id);
     defer object.deinit(std.testing.allocator);
@@ -179,7 +184,7 @@ test "object store files are not accepted as main databases" {
     try std.testing.expectError(error.BoundStoreInvalid, Database.open(store_path));
 }
 
-test "binding rows take the lowest free slot, keep it on rebind and count their own epoch" {
+test "binding rows take the lowest free slot and count their own epoch" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
@@ -194,13 +199,13 @@ test "binding rows take the lowest free slot, keep it on rebind and count their 
     var db = try Database.create(main_path);
     defer db.deinit();
 
-    // First pass inserts each row, second pass replaces it through the update path.
-    for (0..2) |_| {
-        try db.bindObjectStore(object_path);
-        try db.bindVectorStore(vector_path);
-        try db.bindGraphStore(graph_path);
-        try expectBindingRows(&db, "graph_store|default|3|0,object_store|default|1|0,vector_store|default|2|0");
-    }
+    try db.bindObjectStore(object_path);
+    try db.bindVectorStore(vector_path);
+    try db.bindGraphStore(graph_path);
+    try expectBindingRows(&db, "graph_store|default|3|0,object_store|default|1|0,vector_store|default|2|0");
+    // A second bind of a bound store changes nothing.
+    try std.testing.expectError(error.BoundStoreExists, db.bindObjectStore(object_path));
+    try expectBindingRows(&db, "graph_store|default|3|0,object_store|default|1|0,vector_store|default|2|0");
 
     _ = try db.putObject("epoch");
     var object_info = (try db.boundObjectStore(std.testing.allocator)).?;
@@ -238,8 +243,7 @@ test "a bind with every slot taken returns BoundStoreLimit and leaves the store 
     var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindGraphStore(graph_path);
-    // Fill slots 2-30 with rows of other names. Until the named-store API
-    // (#309) exists, rows are the only way to occupy them.
+    // Fill slots 2-30 with rows of other names, without store files.
     try db.exec(
         \\with recursive n(slot) as (select 2 union all select slot + 1 from n where slot < 30)
         \\insert into _zova_bound_stores (role, name, slot, path, store_id, bound_set_id, epoch, created_at_unix)
@@ -417,4 +421,327 @@ test "a plain WAL bound set opens with store epochs apart from main, and one wri
         try std.testing.expectEqual([2]i64{ epochs.graph + 1, epochs.graph + 1 }, try boundEpochs(&db, "graph"));
         try std.testing.expectEqual([2]i64{ epochs.object + 1, epochs.object + 1 }, try boundEpochs(&db, "object"));
     }
+}
+
+test "several stores of each kind are listed and reached through views" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [7][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "named-main.zova");
+    const vector_default = try testingDbPath(&buffers[1], tmp.sub_path[0..], "named-vectors.zova");
+    const vector_images = try testingDbPath(&buffers[2], tmp.sub_path[0..], "named-vectors-images.zova");
+    const vector_text = try testingDbPath(&buffers[3], tmp.sub_path[0..], "named-vectors-text.zova");
+    const object_images = try testingDbPath(&buffers[4], tmp.sub_path[0..], "named-objects-images.zova");
+    const object_docs = try testingDbPath(&buffers[5], tmp.sub_path[0..], "named-objects-docs.zova");
+    const graph_social = try testingDbPath(&buffers[6], tmp.sub_path[0..], "named-graphs-social.zova");
+    for ([_][:0]const u8{ vector_default, vector_images, vector_text }) |path| try createVectorStore(path);
+    try createObjectStore(object_images);
+    try createObjectStore(object_docs);
+    try createGraphStore(graph_social);
+
+    var db = try Database.create(main_path);
+    defer db.deinit();
+    try db.bindNamedStore(.vector, "images", vector_images);
+    try db.bindVectorStore(vector_default);
+    try db.bindNamedStore(.vector, "text", vector_text);
+    try db.bindNamedStore(.object, "images", object_images);
+    try db.bindNamedStore(.object, "docs", object_docs);
+    try db.bindNamedStore(.graph, "social", graph_social);
+    try std.testing.expectError(error.BoundStoreExists, db.bindNamedStore(.vector, "text", vector_text));
+    try std.testing.expectError(error.InvalidArgument, db.bindNamedStore(.vector, "", vector_text));
+    try std.testing.expectError(error.InvalidArgument, db.bindNamedStore(.vector, "a23456789012345678901234567890123", vector_text));
+    try expectBindingRows(&db, "graph_store|social|6|0,object_store|docs|5|0,object_store|images|4|0,vector_store|default|2|0,vector_store|images|1|0,vector_store|text|3|0");
+
+    {
+        var stores = try db.listStores(std.testing.allocator);
+        defer stores.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 6), stores.items.len);
+        for (stores.items, 1..) |store, slot| try std.testing.expectEqual(@as(u8, @intCast(slot)), store.slot);
+        try std.testing.expectEqualStrings("images", stores.items[0].name);
+        try std.testing.expectEqual(.vector, stores.items[0].kind);
+        try std.testing.expectEqualStrings(vector_images, stores.items[0].path);
+    }
+    {
+        var info = (try db.namedStoreInfo(std.testing.allocator, .object, "docs")).?;
+        defer info.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(object_docs, info.path);
+        try std.testing.expect((try db.namedStoreInfo(std.testing.allocator, .object, "missing")) == null);
+    }
+
+    // Vectors written through each view land only in that store.
+    const images = try (try db.storeView(.vector, "images")).vectors();
+    const text = try (try db.storeView(.vector, "text")).vectors();
+    try images.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+    try text.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+    try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+    try images.putVector("c", "image", .{ .f32 = &.{ 1.0, 0.0 } });
+    try text.putVector("c", "text", .{ .f32 = &.{ 0.0, 1.0 } });
+    try db.putVector("c", "default", .{ .f32 = &.{ 1.0, 1.0 } });
+    try std.testing.expect(try images.hasVector("c", "image"));
+    try std.testing.expect(!try images.hasVector("c", "text"));
+    try std.testing.expect(!try text.hasVector("c", "image"));
+    try std.testing.expect(!try db.hasVector("c", "image"));
+    try std.testing.expect(try db.hasVector("c", "default"));
+    try std.testing.expectEqual(@as(i64, 1), try scalarInt(&db, "select count(*) from vector_store_images._zova_vectors"));
+    try std.testing.expectEqual(@as(i64, 1), try scalarInt(&db, "select count(*) from vector_store_text._zova_vectors"));
+    try std.testing.expectEqual(@as(i64, 1), try scalarInt(&db, "select count(*) from vector_store._zova_vectors"));
+    try std.testing.expectEqual(@as(i64, 0), try scalarInt(&db, "select count(*) from main._zova_vectors"));
+
+    const docs = try (try db.storeView(.object, "docs")).objects();
+    const doc_id = try docs.putObject("a document");
+    try std.testing.expect(try docs.hasObject(doc_id));
+    try std.testing.expect(!try (try (try db.storeView(.object, "images")).objects()).hasObject(doc_id));
+
+    // Object and graph kinds have no default store: unnamed calls have
+    // nowhere to go. A view of one kind rejects the others.
+    try std.testing.expectError(error.BoundStoreNotFound, db.putObject("nowhere"));
+    try std.testing.expectError(error.BoundStoreNotFound, db.createGraph("g"));
+    try std.testing.expectError(error.Misuse, (try db.storeView(.vector, "images")).graphs());
+    try std.testing.expectError(error.BoundStoreNotFound, db.storeView(.graph, "missing"));
+    try std.testing.expectError(error.InvalidArgument, db.storeView(.graph, "Bad"));
+    const social_view = try db.storeView(.graph, "social");
+    try (try social_view.graphs()).createGraph("g");
+
+    // A view outlives nothing: after unbind its calls fail, and a later store
+    // bound at the same slot is not reached through it.
+    try db.unbindNamedStore(.graph, "social");
+    try std.testing.expect(!social_view.isValid());
+    try std.testing.expectError(error.BoundStoreNotFound, (try social_view.graphs()).hasGraph("g"));
+    try db.bindNamedStore(.graph, "social", graph_social);
+    try std.testing.expectError(error.BoundStoreNotFound, (try social_view.graphs()).hasGraph("g"));
+    try std.testing.expect(try (try (try db.storeView(.graph, "social")).graphs()).hasGraph("g"));
+
+    try db.unbindNamedStore(.vector, "text");
+    try std.testing.expectError(error.BoundStoreNotFound, text.hasVector("c", "text"));
+    try std.testing.expectError(error.BoundStoreNotFound, db.unbindNamedStore(.vector, "text"));
+    try std.testing.expect(try images.hasVector("c", "image"));
+}
+
+test "a transaction across two vector stores and main commits and rolls back atomically" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "named-tx-main.zova");
+    const default_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "named-tx-default.zova");
+    const images_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "named-tx-images.zova");
+    try createVectorStore(default_path);
+    try createVectorStore(images_path);
+
+    var db = try Database.create(main_path);
+    defer db.deinit();
+    try db.exec("create table notes (body text not null)");
+    try db.bindVectorStore(default_path);
+    try db.bindNamedStore(.vector, "images", images_path);
+    const images = try (try db.storeView(.vector, "images")).vectors();
+    try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+    try images.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+
+    try db.begin();
+    try db.putVector("c", "rolled", .{ .f32 = &.{ 1.0, 0.0 } });
+    try images.putVector("c", "rolled", .{ .f32 = &.{ 1.0, 0.0 } });
+    try db.exec("insert into notes (body) values ('rolled')");
+    try db.rollback();
+    try std.testing.expect(!try db.hasVector("c", "rolled"));
+    try std.testing.expect(!try images.hasVector("c", "rolled"));
+    try std.testing.expectEqual(@as(i64, 0), try scalarInt(&db, "select count(*) from notes"));
+
+    try db.begin();
+    try db.putVector("c", "kept", .{ .f32 = &.{ 1.0, 0.0 } });
+    try images.putVector("c", "kept", .{ .f32 = &.{ 1.0, 0.0 } });
+    try db.exec("insert into notes (body) values ('kept')");
+    try db.commit();
+    try std.testing.expect(try db.hasVector("c", "kept"));
+    try std.testing.expect(try images.hasVector("c", "kept"));
+    try std.testing.expectEqual(@as(i64, 1), try scalarInt(&db, "select count(*) from notes"));
+}
+
+test "thirty stores open, take a cross-store transaction, and refuse a thirty-first" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "thirty-main.zova");
+    const kinds = [_]@import("zova.zig").StoreKind{ .object, .vector, .graph };
+    var names: [30][8]u8 = undefined;
+    var name_slices: [30][]const u8 = undefined;
+    var path_buffers: [31][std.fs.max_path_bytes]u8 = undefined;
+    var paths: [31][:0]const u8 = undefined;
+    for (0..31) |i| {
+        var file_buffer: [32]u8 = undefined;
+        const file = try std.fmt.bufPrint(&file_buffer, "thirty-{d}.zova", .{i});
+        paths[i] = try testingDbPath(&path_buffers[i], tmp.sub_path[0..], file);
+        switch (kinds[i % 3]) {
+            .object => try createObjectStore(paths[i]),
+            .vector => try createVectorStore(paths[i]),
+            .graph => try createGraphStore(paths[i]),
+        }
+        if (i < 30) name_slices[i] = try std.fmt.bufPrint(&names[i], "s{d}", .{i});
+    }
+    {
+        var db = try Database.create(main_path);
+        defer db.deinit();
+        for (0..30) |i| try db.bindNamedStore(kinds[i % 3], name_slices[i], paths[i]);
+        try std.testing.expectError(error.BoundStoreLimit, db.bindNamedStore(.object, "extra", paths[30]));
+    }
+
+    var db = try Database.open(main_path);
+    defer db.deinit();
+    var stores = try db.listStores(std.testing.allocator);
+    defer stores.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 30), stores.items.len);
+    try std.testing.expectEqual(@as(i64, 31), try scalarInt(&db, "select count(*) from pragma_database_list where name <> 'temp'"));
+
+    try db.begin();
+    for (0..30) |i| {
+        const view = try db.storeView(kinds[i % 3], name_slices[i]);
+        switch (kinds[i % 3]) {
+            .object => _ = try (try view.objects()).putObject(name_slices[i]),
+            .vector => try (try view.vectors()).createVectorCollection(name_slices[i], .{ .dimensions = 2, .metric = .l2 }),
+            .graph => try (try view.graphs()).createGraph(name_slices[i]),
+        }
+    }
+    try db.rollback();
+    try std.testing.expect(!try (try (try db.storeView(.graph, "s2")).graphs()).hasGraph("s2"));
+
+    try db.begin();
+    for (0..30) |i| {
+        const view = try db.storeView(kinds[i % 3], name_slices[i]);
+        switch (kinds[i % 3]) {
+            .object => _ = try (try view.objects()).putObject(name_slices[i]),
+            .vector => try (try view.vectors()).createVectorCollection(name_slices[i], .{ .dimensions = 2, .metric = .l2 }),
+            .graph => try (try view.graphs()).createGraph(name_slices[i]),
+        }
+    }
+    try db.commit();
+    try std.testing.expect(try (try (try db.storeView(.graph, "s29")).graphs()).hasGraph("s29"));
+    try std.testing.expect(try (try (try db.storeView(.vector, "s28")).vectors()).hasVectorCollection("s28"));
+
+    // Putting the same bytes again returns the stored object's id.
+    const s0_object = try (try (try db.storeView(.object, "s0")).objects()).putObject("s0");
+
+    // Backup, compact and restore copy every store into its own file beside
+    // the copy, bound to the copied main; in-memory restore cannot.
+    var copy_buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const backup_path = try testingDbPath(&copy_buffers[0], tmp.sub_path[0..], "thirty-backup.zova");
+    const compact_path = try testingDbPath(&copy_buffers[1], tmp.sub_path[0..], "thirty-compact.zova");
+    const restored_path = try testingDbPath(&copy_buffers[2], tmp.sub_path[0..], "thirty-restored.zova");
+    try db.backupTo(backup_path, .{ .verify = true });
+    try db.compactTo(compact_path, .{ .verify = true });
+    try @import("zova.zig").restoreBackup(backup_path, restored_path, .{ .verify = true });
+    try std.testing.expectError(error.Misuse, @import("zova.zig").restoreBackupToMemory(backup_path, .{}));
+    try std.testing.expectError(error.DestinationExists, db.backupTo(compact_path, .{}));
+
+    for ([_][:0]const u8{ backup_path, compact_path, restored_path }) |copy_path| {
+        var copy = try Database.open(copy_path);
+        defer copy.deinit();
+        var copy_stores = try copy.listStores(std.testing.allocator);
+        defer copy_stores.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 30), copy_stores.items.len);
+        const stem = copy_path[0 .. copy_path.len - ".zova".len];
+        for (copy_stores.items) |entry| {
+            const kind_name = switch (entry.kind) {
+                .object => "objects",
+                .vector => "vectors",
+                .graph => "graphs",
+            };
+            var expected_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const expected = try std.fmt.bufPrint(&expected_buffer, "{s}.{s}.{s}.zova", .{ stem, kind_name, entry.name });
+            try std.testing.expectEqualStrings(expected, entry.path);
+        }
+        try std.testing.expect(try (try (try copy.storeView(.graph, "s29")).graphs()).hasGraph("s29"));
+        try std.testing.expect(try (try (try copy.storeView(.vector, "s28")).vectors()).hasVectorCollection("s28"));
+        try std.testing.expect(try (try (try copy.storeView(.object, "s0")).objects()).hasObject(s0_object));
+    }
+}
+
+test "a set of default stores is still backed up into one file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "inline-main.zova");
+    const vector_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "inline-vectors.zova");
+    const backup_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "inline-backup.zova");
+    try createVectorStore(vector_path);
+
+    var db = try Database.create(main_path);
+    defer db.deinit();
+    try db.bindVectorStore(vector_path);
+    try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+    try db.backupTo(backup_path, .{ .verify = true });
+
+    var copy = try Database.open(backup_path);
+    defer copy.deinit();
+    var stores = try copy.listStores(std.testing.allocator);
+    defer stores.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), stores.items.len);
+    try std.testing.expect(try copy.hasVectorCollection("c"));
+}
+
+test "SQL helpers read a named vector store and a named graph store" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "named-sql-main.zova");
+    const vector_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "named-sql-vectors.zova");
+    const graph_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "named-sql-graphs.zova");
+    try createVectorStore(vector_path);
+    try createGraphStore(graph_path);
+
+    var db = try Database.create(main_path);
+    defer db.deinit();
+    try db.bindNamedStore(.vector, "images", vector_path);
+    try db.bindNamedStore(.graph, "social", graph_path);
+    const images = try (try db.storeView(.vector, "images")).vectors();
+    try images.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+    try images.putVector("c", "near", .{ .f32 = &.{ 1.0, 0.0 } });
+    try images.putVector("c", "far", .{ .f32 = &.{ 5.0, 0.0 } });
+    const social = try (try db.storeView(.graph, "social")).graphs();
+    try social.createGraph("g");
+    try social.putGraphNodes(&.{ .{ .graph_name = "g", .node_id = "a", .kind = "person" }, .{ .graph_name = "g", .node_id = "b", .kind = "person" } });
+    try social.putGraphEdge(.{ .graph_name = "g", .from_node_id = "a", .edge_type = "knows", .to_node_id = "b" });
+
+    const query = [_]f32{ 1.0, 0.0 };
+    {
+        var stmt = try db.prepare(
+            \\select vector_id from zova_vector_search
+            \\where collection = 'c' and query_vector = ?1 and top_k = 1 and store = 'images'
+        );
+        defer stmt.deinit();
+        try stmt.bindBlob(1, std.mem.sliceAsBytes(&query));
+        try std.testing.expectEqual(.row, try stmt.step());
+        try std.testing.expectEqualStrings("near", stmt.columnText(0));
+        try std.testing.expectEqual(.done, try stmt.step());
+    }
+    {
+        // Without a store name the helper follows the unnamed route: the
+        // vector kind has stores but no default one.
+        var stmt = try db.prepare(
+            \\select vector_id from zova_vector_search
+            \\where collection = 'c' and query_vector = ?1 and top_k = 1
+        );
+        defer stmt.deinit();
+        try stmt.bindBlob(1, std.mem.sliceAsBytes(&query));
+        try std.testing.expectError(error.SqliteError, stmt.step());
+    }
+    {
+        var stmt = try db.prepare(
+            \\select node_id from zova_graph_neighbors
+            \\where graph_name = 'g' and source_node_id = 'a' and direction = 'outgoing'
+            \\  and "limit" = 10 and store = 'social'
+        );
+        defer stmt.deinit();
+        try std.testing.expectEqual(.row, try stmt.step());
+        try std.testing.expectEqualStrings("b", stmt.columnText(0));
+        try std.testing.expectEqual(.done, try stmt.step());
+    }
+    {
+        var stmt = try db.prepare(
+            \\select node_id from zova_graph_neighbors
+            \\where graph_name = 'g' and source_node_id = 'a' and direction = 'outgoing'
+            \\  and "limit" = 10 and store = 'missing'
+        );
+        defer stmt.deinit();
+        try std.testing.expectError(error.SqliteError, stmt.step());
+    }
+    // Plain SQL reads a named store under its schema name.
+    try std.testing.expectEqual(@as(i64, 2), try scalarInt(&db, "select count(*) from vector_store_images._zova_vectors"));
 }

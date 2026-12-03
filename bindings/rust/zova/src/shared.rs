@@ -1,6 +1,7 @@
 use crate::bound_store::{
-    bind_store_raw, bound_store_raw, split_store_raw, unbind_store_raw, BoundStoreInfo,
-    SplitStoreCounts, StoreRole,
+    bind_named_store_raw, bind_store_raw, bound_named_store_raw, bound_store_raw, list_stores_raw,
+    split_named_store_raw, split_store_raw, unbind_named_store_raw, unbind_store_raw,
+    BoundStoreInfo, SplitStoreCounts, StoreEntry, StoreKind, StoreRole,
 };
 use crate::database::{
     backup_flags, compact_flags, create_with_options_raw, cstring, empty_message,
@@ -154,6 +155,9 @@ pub(crate) struct SharedDatabaseInner {
     /// panic cleanup. The native transaction state is then unknown, so the
     /// handle is never used for further work.
     cleanup_failed: AtomicBool,
+    /// Set for a store view ([`SharedDatabase::store_view`]): `raw` is the
+    /// view, and the parent's lock and cleanup state guard it.
+    parent: Option<Arc<SharedDatabaseInner>>,
 }
 
 /// Unwind-safe cleanup for one caller-owned transaction or savepoint scope.
@@ -640,6 +644,102 @@ impl SharedDatabase {
             |status| self.inner.status_locked(status),
             role,
         )
+    }
+
+    /// [`crate::Database::bind_named_store`] for a shared handle.
+    pub fn bind_named_store(
+        &self,
+        role: StoreRole,
+        name: &str,
+        path: impl AsRef<Path>,
+    ) -> Result<()> {
+        let name = cstring(name, "store name")?;
+        let _guard = self.inner.enter()?;
+        bind_named_store_raw(
+            self.inner.raw_ptr(),
+            |status| self.inner.status_locked(status),
+            role,
+            Some(&name),
+            path.as_ref(),
+        )
+    }
+
+    /// [`crate::Database::split_named_store`] for a shared handle.
+    pub fn split_named_store(
+        &self,
+        role: StoreRole,
+        name: &str,
+        path: impl AsRef<Path>,
+    ) -> Result<SplitStoreCounts> {
+        let name = cstring(name, "store name")?;
+        let _guard = self.inner.enter()?;
+        split_named_store_raw(
+            self.inner.raw_ptr(),
+            |status| self.inner.status_locked(status),
+            role,
+            Some(&name),
+            path.as_ref(),
+        )
+    }
+
+    /// [`crate::Database::unbind_named_store`] for a shared handle.
+    pub fn unbind_named_store(&self, role: StoreRole, name: &str) -> Result<()> {
+        let name = cstring(name, "store name")?;
+        let _guard = self.inner.enter()?;
+        unbind_named_store_raw(
+            self.inner.raw_ptr(),
+            |status| self.inner.status_locked(status),
+            role,
+            Some(&name),
+        )
+    }
+
+    /// [`crate::Database::named_store`] for a shared handle.
+    pub fn named_store(&self, role: StoreRole, name: &str) -> Result<Option<BoundStoreInfo>> {
+        let name = cstring(name, "store name")?;
+        let _guard = self.inner.enter()?;
+        bound_named_store_raw(
+            self.inner.raw_ptr(),
+            |status| self.inner.status_locked(status),
+            role,
+            Some(&name),
+        )
+    }
+
+    /// [`crate::Database::list_stores`] for a shared handle.
+    pub fn list_stores(&self) -> Result<Vec<StoreEntry>> {
+        let _guard = self.inner.enter()?;
+        list_stores_raw(self.inner.raw_ptr(), |status| {
+            self.inner.status_locked(status)
+        })
+    }
+
+    /// A shared handle whose calls of `kind` go to the bound store `name`;
+    /// see [`crate::StoreView`]. It shares this handle's connection and lock
+    /// and keeps it open.
+    pub fn store_view(&self, kind: StoreKind, name: &str) -> Result<SharedDatabase> {
+        let name = cstring(name, "store name")?;
+        let _guard = self.inner.enter()?;
+        let mut view = ptr::null_mut();
+        // SAFETY: name and view outlive the synchronous call.
+        self.inner.status_locked(unsafe {
+            zova_sys::zova_database_store_view(
+                self.inner.raw_ptr(),
+                kind.code(),
+                name.as_ptr(),
+                &mut view,
+            )
+        })?;
+        let raw = NonNull::new(view)
+            .ok_or_else(|| Error::from_status(zova_sys::ZOVA_INVALID_ARGUMENT, None))?;
+        Ok(SharedDatabase {
+            inner: Arc::new(SharedDatabaseInner {
+                raw,
+                mutex: Mutex::new(()),
+                cleanup_failed: AtomicBool::new(false),
+                parent: Some(self.inner.root_arc(&self.inner)),
+            }),
+        })
     }
 
     /// [`SharedDatabase::backup_to`] that reports [`Progress`]; see
@@ -2125,6 +2225,7 @@ impl SharedDatabase {
                 raw,
                 mutex: Mutex::new(()),
                 cleanup_failed: AtomicBool::new(false),
+                parent: None,
             }),
         })
     }
@@ -3219,8 +3320,19 @@ impl SharedDatabaseInner {
         self.raw.as_ptr()
     }
 
+    /// The `Arc` of [`Self::root`], given `this`, the `Arc` of self.
+    fn root_arc(&self, this: &Arc<SharedDatabaseInner>) -> Arc<SharedDatabaseInner> {
+        self.parent.clone().unwrap_or_else(|| this.clone())
+    }
+
+    /// The handle that owns the connection: the parent of a view, else self.
+    fn root(&self) -> &SharedDatabaseInner {
+        self.parent.as_deref().unwrap_or(self)
+    }
+
     fn lock(&self) -> MutexGuard<'_, ()> {
-        self.mutex
+        self.root()
+            .mutex
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -3230,7 +3342,7 @@ impl SharedDatabaseInner {
     /// A failed unwind cleanup leaves the native transaction state unverified,
     /// so the handle is retired instead of being silently reused.
     fn ensure_usable(&self) -> Result<()> {
-        if self.cleanup_failed.load(Ordering::Acquire) {
+        if self.root().cleanup_failed.load(Ordering::Acquire) {
             return Err(Error::from_status(
                 zova_sys::ZOVA_MISUSE,
                 Some(
@@ -3253,7 +3365,7 @@ impl SharedDatabaseInner {
     /// Record an unwind cleanup failure. This runs while the connection lock is
     /// still held and must not itself fail.
     fn record_cleanup_failure(&self) {
-        self.cleanup_failed.store(true, Ordering::Release);
+        self.root().cleanup_failed.store(true, Ordering::Release);
     }
 
     fn simple_locked(
@@ -3340,7 +3452,11 @@ impl Drop for SharedDatabaseInner {
     fn drop(&mut self) {
         let _guard = self.lock();
         unsafe {
-            let _ = zova_sys::zova_database_close(self.raw.as_ptr());
+            if self.parent.is_some() {
+                zova_sys::zova_database_store_view_free(self.raw.as_ptr());
+            } else {
+                let _ = zova_sys::zova_database_close(self.raw.as_ptr());
+            }
         }
     }
 }

@@ -56,22 +56,33 @@ static_assert(offsetof(zova_database_set_commit_protocol_request, protocol) == 8
 static_assert(sizeof(zova_database_create_store_request) == 24 && offsetof(zova_database_create_store_request, member) == 8 &&
                   offsetof(zova_database_create_store_request, out_error_message) == 16,
               "create store request layout is stable");
-static_assert(sizeof(zova_database_bind_store_request) == 24 && offsetof(zova_database_bind_store_request, member) == 8 &&
-                  offsetof(zova_database_bind_store_request, path) == 16,
+static_assert(sizeof(zova_database_bind_store_request) == 32 && offsetof(zova_database_bind_store_request, member) == 8 &&
+                  offsetof(zova_database_bind_store_request, path) == 16 &&
+                  offsetof(zova_database_bind_store_request, name) == 24,
               "bind store request layout is stable");
 static_assert(sizeof(zova_split_store_result) == 64 && offsetof(zova_split_store_result, edges) == 56,
               "split store result layout is stable");
-static_assert(sizeof(zova_database_split_store_request) == 32 && offsetof(zova_database_split_store_request, path) == 16 &&
-                  offsetof(zova_database_split_store_request, out_result) == 24,
+static_assert(sizeof(zova_database_split_store_request) == 40 && offsetof(zova_database_split_store_request, path) == 16 &&
+                  offsetof(zova_database_split_store_request, out_result) == 24 &&
+                  offsetof(zova_database_split_store_request, name) == 32,
               "split store request layout is stable");
-static_assert(sizeof(zova_database_unbind_store_request) == 16 && offsetof(zova_database_unbind_store_request, member) == 8,
+static_assert(sizeof(zova_database_unbind_store_request) == 24 && offsetof(zova_database_unbind_store_request, member) == 8 &&
+                  offsetof(zova_database_unbind_store_request, name) == 16,
               "unbind store request layout is stable");
 static_assert(sizeof(zova_bound_store_info) == 56 && offsetof(zova_bound_store_info, bound_set_id_len) == 40 &&
                   offsetof(zova_bound_store_info, epoch) == 48,
               "bound store info layout is stable");
-static_assert(sizeof(zova_database_bound_store_info_request) == 24 &&
-                  offsetof(zova_database_bound_store_info_request, out_info) == 16,
+static_assert(sizeof(zova_database_bound_store_info_request) == 32 &&
+                  offsetof(zova_database_bound_store_info_request, out_info) == 16 &&
+                  offsetof(zova_database_bound_store_info_request, name) == 24,
               "bound store info request layout is stable");
+static_assert(sizeof(zova_store_info) == 40 && offsetof(zova_store_info, slot) == 4 && offsetof(zova_store_info, name) == 8 &&
+                  offsetof(zova_store_info, name_len) == 16 && offsetof(zova_store_info, path) == 24 &&
+                  offsetof(zova_store_info, path_len) == 32,
+              "store info layout is stable");
+static_assert(sizeof(zova_store_list) == 16 && offsetof(zova_store_list, len) == 8, "store list layout is stable");
+static_assert(sizeof(zova_database_list_stores_request) == 16 && offsetof(zova_database_list_stores_request, out_list) == 8,
+              "list stores request layout is stable");
 static_assert(ZOVA_FORMAT_CURRENT == 0, "format compatibility values are stable");
 static_assert(ZOVA_FORMAT_MIGRATABLE == 1, "format compatibility values are stable");
 static_assert(ZOVA_FORMAT_UNSUPPORTED_LEGACY == 2, "format compatibility values are stable");
@@ -94,27 +105,29 @@ static_assert(offsetof(zova_database_migrate_request, out_error_message) == 24, 
 static_assert(ZOVA_AUTO_VACUUM_NONE == 0, "auto-vacuum values are stable");
 static_assert(ZOVA_AUTO_VACUUM_FULL == 1, "auto-vacuum values are stable");
 static_assert(ZOVA_AUTO_VACUUM_INCREMENTAL == 2, "auto-vacuum values are stable");
-static_assert(ZOVA_RECLAIM_MAX_MEMBERS == 4, "reclaim member capacity is stable");
+static_assert(ZOVA_RECLAIM_MAX_MEMBERS == 31, "reclaim member capacity is main plus 30 stores");
 static_assert(sizeof(zova_reclaimed_member) == 32, "reclaimed member is fixed layout");
 static_assert(offsetof(zova_reclaimed_member, member) == 0, "reclaimed member layout is stable");
 static_assert(offsetof(zova_reclaimed_member, auto_vacuum) == 4, "reclaimed member layout is stable");
 static_assert(offsetof(zova_reclaimed_member, page_size) == 8, "reclaimed member layout is stable");
+static_assert(offsetof(zova_reclaimed_member, slot) == 12, "reclaimed member layout is stable");
 static_assert(offsetof(zova_reclaimed_member, pages_released) == 16, "reclaimed member layout is stable");
 static_assert(offsetof(zova_reclaimed_member, free_pages_left) == 24, "reclaimed member layout is stable");
 static_assert(offsetof(zova_reclaim_result, members) == sizeof(size_t), "reclaim result layout is stable");
-static_assert(sizeof(zova_reclaim_result) == sizeof(size_t) + 4 * sizeof(zova_reclaimed_member), "reclaim result is fixed layout");
+static_assert(sizeof(zova_reclaim_result) == sizeof(size_t) + 31 * sizeof(zova_reclaimed_member), "reclaim result is fixed layout");
 static_assert(offsetof(zova_database_reclaim_request, max_pages) == 8, "reclaim request layout is stable");
 static_assert(offsetof(zova_database_reclaim_request, step_pages) == 16, "reclaim request layout is stable");
 static_assert(offsetof(zova_database_reclaim_request, out_result) == 24, "reclaim request layout is stable");
 static_assert(ZOVA_CHECKPOINT_PASSIVE == 0 && ZOVA_CHECKPOINT_FULL == 1 && ZOVA_CHECKPOINT_RESTART == 2 &&
                   ZOVA_CHECKPOINT_TRUNCATE == 3,
               "checkpoint mode values are stable");
-static_assert(ZOVA_CHECKPOINT_MAX_MEMBERS == 4, "checkpoint member capacity is stable");
-static_assert(sizeof(zova_checkpointed_member) == 24, "checkpointed member is fixed layout");
+static_assert(ZOVA_CHECKPOINT_MAX_MEMBERS == 31, "checkpoint member capacity is main plus 30 stores");
+static_assert(sizeof(zova_checkpointed_member) == 32, "checkpointed member is fixed layout");
 static_assert(offsetof(zova_checkpointed_member, busy) == 4, "checkpointed member layout is stable");
 static_assert(offsetof(zova_checkpointed_member, wal_frames) == 8, "checkpointed member layout is stable");
 static_assert(offsetof(zova_checkpointed_member, checkpointed_frames) == 16, "checkpointed member layout is stable");
-static_assert(sizeof(zova_checkpoint_result) == sizeof(size_t) + 4 * sizeof(zova_checkpointed_member), "checkpoint result is fixed layout");
+static_assert(offsetof(zova_checkpointed_member, slot) == 24, "checkpointed member layout is stable");
+static_assert(sizeof(zova_checkpoint_result) == sizeof(size_t) + 31 * sizeof(zova_checkpointed_member), "checkpoint result is fixed layout");
 static_assert(offsetof(zova_database_checkpoint_request, mode) == 8, "checkpoint request layout is stable");
 static_assert(offsetof(zova_database_checkpoint_request, out_result) == 16, "checkpoint request layout is stable");
 static_assert(ZOVA_OBJECT_PROFILE_DEDUPLICATION == 0, "object profile values are stable");

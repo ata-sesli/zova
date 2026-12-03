@@ -30,7 +30,10 @@ mod statement;
 mod vector;
 mod wal;
 
-pub use bound_store::{create_store, BoundStoreInfo, SplitStoreCounts, StoreRole};
+pub use bound_store::{
+    create_store, BoundStoreInfo, SplitStoreCounts, StoreEntry, StoreKind, StoreRole, StoreView,
+    DEFAULT_STORE_NAME,
+};
 pub use database::{
     abi_version, abi_version_string, migrate_database, migrate_database_with_extensions,
     migrate_database_with_plugins, migrate_database_with_plugins_and_progress,

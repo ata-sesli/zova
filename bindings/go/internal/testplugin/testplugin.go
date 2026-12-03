@@ -14,7 +14,7 @@ static const zova_plugin_descriptor_v1 linked_test = {
 	"linked_test",
 	"1.0.0",
 	"_zova_ext_linked_test_",
-	"1.0.0",
+	"2.0.0",
 	NULL,
 	NULL,
 	NULL,

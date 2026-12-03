@@ -789,24 +789,7 @@ pub const ObjectSeekableReader = struct {
     }
 };
 
-pub const StorageSchema = enum {
-    main,
-    object_store,
-
-    pub fn prefix(self: StorageSchema) []const u8 {
-        return switch (self) {
-            .main => "main.",
-            .object_store => "object_store.",
-        };
-    }
-
-    fn sqliteName(self: StorageSchema) [:0]const u8 {
-        return switch (self) {
-            .main => "main",
-            .object_store => "object_store",
-        };
-    }
-};
+pub const StorageSchema = @import("store_schema.zig").Schema;
 
 /// Buffered chunk bytes at which `ObjectWriter` commits its pending chunks.
 /// Test builds use a small threshold so tests can cross it cheaply. A browser
@@ -1254,7 +1237,7 @@ pub const Database = struct {
     /// Cached counterpart of `prepareChunkRead`. Adapted statements bypass
     /// the cache so they never share a tag with the format-14 text.
     fn acquireChunkRead(self: *Database, comptime tag: statement_cache.Tag, comptime sql: []const u8) Error!statement_cache.Lease {
-        if (self.raw_chunk_table) return statement_cache.acquire(null, self.sqlite_db, tag, self.storage_schema != .main, rawChunkTableSql(sql), self.storage_schema.prefix());
+        if (self.raw_chunk_table) return statement_cache.acquire(null, self.sqlite_db, tag, self.storage_schema.slot, rawChunkTableSql(sql), self.storage_schema.prefix());
         return self.acquire(tag, sql);
     }
 
@@ -1265,7 +1248,7 @@ pub const Database = struct {
             self.statement_cache,
             self.sqlite_db,
             tag,
-            self.storage_schema != .main,
+            self.storage_schema.slot,
             sql,
             self.storage_schema.prefix(),
         );
@@ -2305,7 +2288,7 @@ fn objectRowExists(
     storage_schema: StorageSchema,
     id: ObjectId,
 ) Error!bool {
-    var lease = try statement_cache.acquire(cache, db, .object_exists, storage_schema != .main, "select /* zova_trace:object_exists */ 1 from {s}_zova_objects where object_id = ? limit 1", storage_schema.prefix());
+    var lease = try statement_cache.acquire(cache, db, .object_exists, storage_schema.slot, "select /* zova_trace:object_exists */ 1 from {s}_zova_objects where object_id = ? limit 1", storage_schema.prefix());
     defer lease.release();
     const stmt = &lease.statement;
 
@@ -2470,7 +2453,7 @@ fn loadObjectMetadata(
     storage_schema: StorageSchema,
     id: ObjectId,
 ) Error!ObjectMetadata {
-    var lease = try statement_cache.acquire(cache, db, .object_metadata, storage_schema != .main,
+    var lease = try statement_cache.acquire(cache, db, .object_metadata, storage_schema.slot,
         \\select /* zova_trace:object_metadata */ size_bytes, chunk_count, chunker
         \\from {s}_zova_objects
         \\where object_id = ?

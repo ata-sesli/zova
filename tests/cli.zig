@@ -240,7 +240,7 @@ test "cli trusted dynamic extension loads only when explicitly requested" {
         \\  "name": "dyn_test",
         \\  "version": "0.1.0",
         \\  "storage_prefix": "_zova_ext_dyn_test_",
-        \\  "zova_abi_min": "1.6.0",
+        \\  "zova_abi_min": "2.0.0",
         \\  "capabilities": "sql,dynamic-test",
         \\  "library": "libdyn_test"
         \\}
@@ -596,7 +596,7 @@ test "cli extension verify rejects broken bundle artifacts" {
         \\  "name": "dyn_test",
         \\  "version": "0.1.0",
         \\  "storage_prefix": "_zova_ext_dyn_test_",
-        \\  "zova_abi_min": "1.6.0",
+        \\  "zova_abi_min": "2.0.0",
         \\  "capabilities": "sql,dynamic-test",
         \\  "library": "libmissing"
         \\}
@@ -611,7 +611,7 @@ test "cli extension verify rejects broken bundle artifacts" {
         \\  "name": "dyn_test",
         \\  "version": "0.1.0",
         \\  "storage_prefix": "_zova_ext_dyn_test_",
-        \\  "zova_abi_min": "1.6.0",
+        \\  "zova_abi_min": "2.0.0",
         \\  "capabilities": "sql,dynamic-test",
         \\  "library": "libdyn_test"
         \\}
@@ -627,7 +627,7 @@ test "cli extension verify rejects broken bundle artifacts" {
         \\  "name": "dyn_test",
         \\  "version": "0.1.0",
         \\  "storage_prefix": "_zova_ext_dyn_test_",
-        \\  "zova_abi_min": "1.6.0",
+        \\  "zova_abi_min": "2.0.0",
         \\  "capabilities": "sql,dynamic-test",
         \\  "library": "libdyn_test",
         \\  "entrypoint": "zova_missing_entry"
@@ -1085,6 +1085,15 @@ test "cli object-store commands create bind inspect replace and unbind" {
     try expectJsonBool(info_json.value.object, "bound", true);
     try expectJsonString(info_json.value.object, "path", store_one_path);
 
+    var object_rebind_exists = try runCli(&.{ "zova", "object-store", "bind", "--json", main_path, store_two_path });
+    defer object_rebind_exists.deinit();
+    try std.testing.expect(object_rebind_exists.code != 0);
+    try expectContains(object_rebind_exists.stderr, "BoundStoreExists");
+    try std.testing.expect(std.mem.indexOf(u8, object_rebind_exists.stderr, "split required") == null);
+    var object_rebind_unbind = try runCli(&.{ "zova", "object-store", "unbind", "--json", main_path });
+    defer object_rebind_unbind.deinit();
+    try std.testing.expectEqual(@as(u8, 0), object_rebind_unbind.code);
+
     var replace_bind = try runCli(&.{ "zova", "object-store", "bind", "--json", main_path, store_two_path });
     defer replace_bind.deinit();
     try std.testing.expectEqual(@as(u8, 0), replace_bind.code);
@@ -1119,7 +1128,7 @@ test "cli object-store commands create bind inspect replace and unbind" {
     try expectContains(unbound_info.stdout, "bound: false");
 }
 
-test "cli object-store bind replaces when the previous store is missing" {
+test "cli object-store unbind and bind replace a missing store" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -1142,6 +1151,15 @@ test "cli object-store bind replaces when the previous store is missing" {
     const io = std.Io.Threaded.global_single_threaded.io();
     try tmp.dir.deleteFile(io, "object-store-bind-old.zova");
     try zova.createObjectStore(new_store_path);
+
+    var missing_rebind_exists = try runCli(&.{ "zova", "object-store", "bind", "--json", main_path, new_store_path });
+    defer missing_rebind_exists.deinit();
+    try std.testing.expect(missing_rebind_exists.code != 0);
+    try expectContains(missing_rebind_exists.stderr, "BoundStoreExists");
+    try std.testing.expect(std.mem.indexOf(u8, missing_rebind_exists.stderr, "split required") == null);
+    var missing_rebind_unbind = try runCli(&.{ "zova", "object-store", "unbind", "--json", main_path });
+    defer missing_rebind_unbind.deinit();
+    try std.testing.expectEqual(@as(u8, 0), missing_rebind_unbind.code);
 
     var bind = try runCli(&.{ "zova", "object-store", "bind", "--json", main_path, new_store_path });
     defer bind.deinit();
@@ -1226,6 +1244,15 @@ test "cli vector-store commands create bind inspect replace and unbind" {
     try expectJsonString(info_json.value.object, "command", "vector-store-info");
     try expectJsonBool(info_json.value.object, "bound", true);
     try expectJsonString(info_json.value.object, "path", store_one_path);
+
+    var vector_rebind_exists = try runCli(&.{ "zova", "vector-store", "bind", "--json", main_path, store_two_path });
+    defer vector_rebind_exists.deinit();
+    try std.testing.expect(vector_rebind_exists.code != 0);
+    try expectContains(vector_rebind_exists.stderr, "BoundStoreExists");
+    try std.testing.expect(std.mem.indexOf(u8, vector_rebind_exists.stderr, "split required") == null);
+    var vector_rebind_unbind = try runCli(&.{ "zova", "vector-store", "unbind", "--json", main_path });
+    defer vector_rebind_unbind.deinit();
+    try std.testing.expectEqual(@as(u8, 0), vector_rebind_unbind.code);
 
     var replace_bind = try runCli(&.{ "zova", "vector-store", "bind", "--json", main_path, store_two_path });
     defer replace_bind.deinit();
@@ -1484,6 +1511,15 @@ test "cli graph-store commands create bind inspect repair and unbind" {
     const io = std.Io.Threaded.global_single_threaded.io();
     try tmp.dir.deleteFile(io, "graph-store-one.zova");
     try zova.createGraphStore(store_two_path);
+
+    var graph_rebind_exists = try runCli(&.{ "zova", "graph-store", "bind", "--json", main_path, store_two_path });
+    defer graph_rebind_exists.deinit();
+    try std.testing.expect(graph_rebind_exists.code != 0);
+    try expectContains(graph_rebind_exists.stderr, "BoundStoreExists");
+    try std.testing.expect(std.mem.indexOf(u8, graph_rebind_exists.stderr, "split required") == null);
+    var graph_rebind_unbind = try runCli(&.{ "zova", "graph-store", "unbind", "--json", main_path });
+    defer graph_rebind_unbind.deinit();
+    try std.testing.expectEqual(@as(u8, 0), graph_rebind_unbind.code);
 
     var repair = try runCli(&.{ "zova", "graph-store", "bind", "--json", main_path, store_two_path });
     defer repair.deinit();
@@ -2018,7 +2054,7 @@ test "cli inspects extensions of a CWAL set as a reader beside its writer" {
         try raw.exec(
             \\insert into _zova_extensions
             \\  (name, version, storage_prefix, zova_abi_min, capabilities, required, installed_at_unix, manifest_json)
-            \\values ('test', '0.1.0', '_zova_ext_test_', '1.6.0', 'sql', 1, 0, '')
+            \\values ('test', '0.1.0', '_zova_ext_test_', '2.0.0-alpha.1', 'sql', 1, 0, '')
         );
         try raw.exec("create table _zova_ext_test_meta (key text primary key, value text not null)");
     }
@@ -2210,6 +2246,7 @@ test "cli doctor and check categorize bound object store marker failures" {
         var db = try zova.Database.openForObjectStoreManagement(main_path, .{});
         defer db.deinit();
         try zova.createObjectStore(store_path);
+        try db.unbindObjectStore();
         try db.bindObjectStore(store_path);
         _ = try db.putObject("bound epoch object");
     }
@@ -2636,6 +2673,56 @@ test "cli backup compact and restore create usable copies" {
     var restored_deep = try runCli(&.{ "zova", "check", "--deep", restored_path });
     defer restored_deep.deinit();
     try std.testing.expectEqual(@as(u8, 0), restored_deep.code);
+}
+
+test "cli backup compact and restore copy named stores into their own files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var buffers: [6][std.fs.max_path_bytes]u8 = undefined;
+    const source_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "named-ops-source.zova");
+    const images_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "named-ops-images.zova");
+    const text_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "named-ops-text.zova");
+    const backup_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "named-ops-backup.zova");
+    const compact_path = try testingDbPath(&buffers[4], tmp.sub_path[0..], "named-ops-compact.zova");
+    const restored_path = try testingDbPath(&buffers[5], tmp.sub_path[0..], "named-ops-restored.zova");
+    try zova.createVectorStore(images_path);
+    try zova.createVectorStore(text_path);
+    {
+        var db = try zova.Database.create(source_path);
+        defer db.deinit();
+        try db.bindNamedStore(.vector, "images", images_path);
+        try db.bindNamedStore(.vector, "text", text_path);
+        try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("i", .{ .dimensions = 2, .metric = .l2 });
+        try (try (try db.storeView(.vector, "text")).vectors()).createVectorCollection("t", .{ .dimensions = 2, .metric = .l2 });
+    }
+
+    var backup = try runCli(&.{ "zova", "backup", source_path, backup_path });
+    defer backup.deinit();
+    try std.testing.expectEqual(@as(u8, 0), backup.code);
+    var compact = try runCli(&.{ "zova", "compact", source_path, compact_path });
+    defer compact.deinit();
+    try std.testing.expectEqual(@as(u8, 0), compact.code);
+    var restore = try runCli(&.{ "zova", "restore", backup_path, restored_path });
+    defer restore.deinit();
+    try std.testing.expectEqual(@as(u8, 0), restore.code);
+
+    for ([_][:0]const u8{ backup_path, compact_path, restored_path }) |copy_path| {
+        const stem = copy_path[0 .. copy_path.len - ".zova".len];
+        for ([_][]const u8{ "images", "text" }) |name| {
+            var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const store_path = try std.fmt.bufPrintSentinel(&store_buffer, "{s}.vectors.{s}.zova", .{ stem, name }, 0);
+            try std.testing.expect(std.c.access(store_path.ptr, 0) == 0);
+        }
+        var deep = try runCli(&.{ "zova", "check", "--deep", copy_path });
+        defer deep.deinit();
+        try std.testing.expectEqual(@as(u8, 0), deep.code);
+
+        var copy = try zova.Database.open(copy_path);
+        defer copy.deinit();
+        try std.testing.expect(try (try (try copy.storeView(.vector, "images")).vectors()).hasVectorCollection("i"));
+        try std.testing.expect(try (try (try copy.storeView(.vector, "text")).vectors()).hasVectorCollection("t"));
+    }
 }
 
 fn createDatabaseWithFreedPages(path: [:0]const u8, mib: usize) !void {
@@ -5239,7 +5326,7 @@ test "cli migrate --dry-run reports unsupported sources and extension needs" {
         try raw.exec(
             \\insert into _zova_extensions
             \\  (name, version, storage_prefix, zova_abi_min, capabilities, required, installed_at_unix, manifest_json)
-            \\values ('dryrun', '0.1.0', '_zova_ext_dryrun_', '1.6.0', 'sql', 1, 0, '')
+            \\values ('dryrun', '0.1.0', '_zova_ext_dryrun_', '2.0.0-alpha.1', 'sql', 1, 0, '')
         );
         try raw.exec("create table _zova_ext_dryrun_meta (key text primary key, value text not null)");
     }
@@ -5877,7 +5964,7 @@ fn createUnavailableExtensionFixture(db_path: [:0]const u8) !void {
     try raw.exec(
         \\insert into _zova_extensions
         \\  (name, version, storage_prefix, zova_abi_min, capabilities, required, installed_at_unix, manifest_json)
-        \\values ('test', '0.1.0', '_zova_ext_test_', '1.6.0', 'sql', 1, 0, '')
+        \\values ('test', '0.1.0', '_zova_ext_test_', '2.0.0-alpha.1', 'sql', 1, 0, '')
     );
     try raw.exec("create table _zova_ext_test_meta (key text primary key, value text not null)");
 }
@@ -6147,7 +6234,7 @@ fn markerExtensionSourceFor(extension_name: []const u8, marker_path: []const u8)
         \\    .name = "{s}",
         \\    .version = "0.1.0",
         \\    .storage_prefix = "_zova_ext_{s}_",
-        \\    .zova_abi_min = "1.6.0",
+        \\    .zova_abi_min = "2.0.0",
         \\    .capabilities = "experimental-builder",
         \\    .required = true,
         \\}};
@@ -6239,7 +6326,7 @@ fn simpleArtifactExtensionSource() []const u8 {
     \\    .name = "bridge_artifact",
     \\    .version = "0.1.0",
     \\    .storage_prefix = "_zova_ext_bridge_artifact_",
-    \\    .zova_abi_min = "1.6.0",
+    \\    .zova_abi_min = "2.0.0",
     \\    .capabilities = "artifact-test",
     \\    .required = true,
     \\};
@@ -6277,7 +6364,7 @@ fn failingCheckExtensionSource() []const u8 {
     \\    .name = "smoke_bad_ext",
     \\    .version = "0.1.0",
     \\    .storage_prefix = "_zova_ext_smoke_bad_ext_",
-    \\    .zova_abi_min = "1.6.0",
+    \\    .zova_abi_min = "2.0.0",
     \\    .capabilities = "experimental-builder",
     \\    .required = true,
     \\};

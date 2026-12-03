@@ -6,7 +6,11 @@ const manifest = zova.ExtensionManifest{
     .name = "dyn_test",
     .version = "0.1.0",
     .storage_prefix = "_zova_ext_dyn_test_",
-    .zova_abi_min = zova.version.abi_version_string,
+    .zova_abi_min = std.fmt.comptimePrint("{d}.{d}.{d}", .{
+        zova.version.abi_version_major,
+        zova.version.abi_version_minor,
+        zova.version.abi_version_patch,
+    }),
     .capabilities = "sql,dynamic-test",
     .required = true,
     .manifest_json = "{\"extension\":\"dyn_test\",\"version\":\"0.1.0\"}",

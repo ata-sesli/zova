@@ -20,7 +20,7 @@ import {
 // `zova_plugin_descriptor_v1` from include/zova_plugin.h on a 64-bit target:
 // u32 struct_size, u32 abi_version, u64 flags, five string pointers, four
 // hook pointers. Module-level so the memory outlives every database.
-const strings = ["linked_test", "1.0.0", "_zova_ext_linked_test_", "1.0.0"].map(
+const strings = ["linked_test", "1.0.0", "_zova_ext_linked_test_", "2.0.0"].map(
   (text) => new TextEncoder().encode(`${text}\0`),
 );
 const descriptor = new Uint8Array(88);
@@ -62,7 +62,9 @@ function zovaCode(operation: () => unknown): string {
 describe("linked plugins and extension maintenance", () => {
   test("ABI version parts match the string", () => {
     const { major, minor, patch } = abiVersionParts;
-    expect(`${major}.${minor}.${patch}`).toBe(abiVersion);
+    // A prerelease string such as "2.0.0-alpha.1" carries the numeric ABI
+    // before its "-" suffix.
+    expect(`${major}.${minor}.${patch}`).toBe(abiVersion.split("-")[0]);
   });
 
   test("creates with a page size and validates plugin addresses", () => {

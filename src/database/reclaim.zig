@@ -31,28 +31,29 @@ pub const Budget = struct {
 /// A member that is not in incremental mode releases nothing.
 pub fn reclaimSchema(
     db: *sqlite.Database,
-    comptime schema: []const u8,
+    schema: []const u8,
     member: ProgressMember,
+    slot: u8,
     step_pages: u32,
     budget: *Budget,
 ) Error!ReclaimedMember {
-    const mode: AutoVacuumMode = switch (try pragmaU64(db, "pragma " ++ schema ++ ".auto_vacuum")) {
+    const mode: AutoVacuumMode = switch (try pragmaU64(db, schema, "auto_vacuum")) {
         0 => .none,
         1 => .full,
         2 => .incremental,
         else => return error.Corrupt,
     };
-    const page_size = std.math.cast(u32, try pragmaU64(db, "pragma " ++ schema ++ ".page_size")) orelse return error.Corrupt;
+    const page_size = std.math.cast(u32, try pragmaU64(db, schema, "page_size")) orelse return error.Corrupt;
 
     var released: u64 = 0;
     if (mode == .incremental) {
         while (true) {
-            const free = try pragmaU64(db, "pragma " ++ schema ++ ".freelist_count");
+            const free = try pragmaU64(db, schema, "freelist_count");
             const pages = budget.take(@min(free, step_pages));
             if (pages == 0) break;
 
             var sql_buffer: [96]u8 = undefined;
-            const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma " ++ schema ++ ".incremental_vacuum({d})", .{pages}, 0) catch unreachable;
+            const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma {s}.incremental_vacuum({d})", .{ schema, pages }, 0) catch unreachable;
             try db.beginImmediate();
             var committed = false;
             errdefer if (!committed) db.rollback() catch {};
@@ -60,7 +61,7 @@ pub fn reclaimSchema(
             try db.commit();
             committed = true;
 
-            const left = try pragmaU64(db, "pragma " ++ schema ++ ".freelist_count");
+            const left = try pragmaU64(db, schema, "freelist_count");
             // Guard against a step that frees nothing, so the loop always ends.
             if (left >= free) break;
             released += free - left;
@@ -70,14 +71,17 @@ pub fn reclaimSchema(
 
     return .{
         .member = member,
+        .slot = slot,
         .auto_vacuum = mode,
         .page_size = page_size,
         .pages_released = released,
-        .free_pages_left = try pragmaU64(db, "pragma " ++ schema ++ ".freelist_count"),
+        .free_pages_left = try pragmaU64(db, schema, "freelist_count"),
     };
 }
 
-fn pragmaU64(db: *sqlite.Database, sql: [:0]const u8) Error!u64 {
+fn pragmaU64(db: *sqlite.Database, schema: []const u8, comptime pragma: []const u8) Error!u64 {
+    var sql_buffer: [96]u8 = undefined;
+    const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma {s}." ++ pragma, .{schema}, 0) catch return error.InvalidArgument;
     var stmt = try db.prepare(sql);
     defer stmt.deinit();
     if ((try stmt.step()) != .row) return error.Corrupt;

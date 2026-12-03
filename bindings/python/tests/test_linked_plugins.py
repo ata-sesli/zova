@@ -36,7 +36,7 @@ _DESCRIPTOR = PluginDescriptor(
     b"linked_test",
     b"1.0.0",
     b"_zova_ext_linked_test_",
-    b"1.0.0",
+    b"2.0.0",
     None,
 )
 
@@ -47,7 +47,9 @@ def linked():
 
 def test_abi_version_matches_its_string():
     major, minor, patch = zova.abi_version()
-    assert zova.abi_version_string() == f"{major}.{minor}.{patch}"
+    # A prerelease string such as "2.0.0-alpha.1" carries the numeric ABI
+    # before its "-" suffix.
+    assert zova.abi_version_string().split("-")[0] == f"{major}.{minor}.{patch}"
 
 
 def test_create_with_page_size(tmp_path):

@@ -848,6 +848,57 @@ test "compactTo on the writer writes a standalone plain copy" {
     try std.testing.expect(!try copy.hasVector("v", "3"));
 }
 
+test "backupTo and compactTo copy a CWAL set with named stores as a plain set" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [6][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "named-main.zova");
+    const images_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "named-images.zova");
+    const text_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "named-text.zova");
+    const backup_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "named-backup.zova");
+    const compact_path = try testingDbPath(&buffers[4], tmp.sub_path[0..], "named-compact.zova");
+    const reader_path = try testingDbPath(&buffers[5], tmp.sub_path[0..], "named-reader.zova");
+    try zova.createVectorStore(images_path);
+    try zova.createVectorStore(text_path);
+    {
+        var db = try Database.create(main_path);
+        defer db.deinit();
+        try db.bindNamedStore(.vector, "images", images_path);
+        try db.bindNamedStore(.vector, "text", text_path);
+        _ = try testingUseWal(&db);
+        try db.setCommitProtocol(.cwal);
+    }
+    {
+        var db = try Database.open(main_path);
+        defer db.deinit();
+        try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try db.begin();
+        try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("i", .{ .dimensions = 2, .metric = .l2 });
+        try (try (try db.storeView(.vector, "text")).vectors()).createVectorCollection("t", .{ .dimensions = 2, .metric = .l2 });
+        try db.commit();
+
+        var reader = try Database.openWithOptions(main_path, .{ .read_only = true });
+        defer reader.deinit();
+        try std.testing.expectError(error.ReadOnly, reader.compactTo(reader_path, .{}));
+        try std.testing.expect(std.c.access(reader_path.ptr, 0) != 0);
+        try reader.backupTo(backup_path, .{ .verify = true });
+        try db.compactTo(compact_path, .{ .verify = true });
+    }
+    for ([_][:0]const u8{ backup_path, compact_path }) |copy_path| {
+        try std.testing.expect(!try commit_protocol.rawFlagSet(copy_path));
+        var copy = try Database.open(copy_path);
+        defer copy.deinit();
+        try std.testing.expectEqual(Database.CommitProtocol.plain_wal, copy.commitProtocol());
+        try std.testing.expect(!try commit_protocol.mainDeclaresProtocol(&copy.sqlite_db));
+        try std.testing.expectEqual(@as(i64, 0), try queryCount(&copy, "select count(*) from main.sqlite_schema where name = '_zova_cwal_marker'") +
+            try queryCount(&copy, "select count(*) from vector_store_images.sqlite_schema where name = '_zova_cwal_marker'") +
+            try queryCount(&copy, "select count(*) from vector_store_text.sqlite_schema where name = '_zova_cwal_marker'"));
+        try std.testing.expect(try (try (try copy.storeView(.vector, "images")).vectors()).hasVectorCollection("i"));
+        try std.testing.expect(try (try (try copy.storeView(.vector, "text")).vectors()).hasVectorCollection("t"));
+    }
+}
+
 test "migrating a CWAL set finds no migration path" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});

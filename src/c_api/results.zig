@@ -22,6 +22,8 @@ const zova_graph_keyed_neighbor_results = @import("types.zig").zova_graph_keyed_
 const zova_graph_keyed_node_result = @import("types.zig").zova_graph_keyed_node_result;
 const zova_graph_keyed_node_results = @import("types.zig").zova_graph_keyed_node_results;
 const zova_graph_list = @import("types.zig").zova_graph_list;
+const zova_store_info = @import("types.zig").zova_store_info;
+const zova_store_list = @import("types.zig").zova_store_list;
 const zova_graph_neighbor_result = @import("types.zig").zova_graph_neighbor_result;
 const zova_graph_neighbor_results = @import("types.zig").zova_graph_neighbor_results;
 const zova_graph_node = @import("types.zig").zova_graph_node;
@@ -182,6 +184,44 @@ pub fn zova_graph_list_free(list: ?*zova_graph_list) callconv(.c) void {
         allocator.free(items[0..out.len]);
     }
     out.* = emptyGraphList();
+}
+
+pub fn zova_store_list_free(list: ?*zova_store_list) callconv(.c) void {
+    const out = list orelse return;
+    if (out.items) |items| {
+        for (items[0..out.len]) |*item| freeStoreInfo(item);
+        allocator.free(items[0..out.len]);
+    }
+    out.* = .{};
+}
+
+fn freeStoreInfo(info: *zova_store_info) void {
+    if (info.name) |value| allocator.free(value[0 .. info.name_len + 1]);
+    if (info.path) |value| allocator.free(value[0 .. info.path_len + 1]);
+}
+
+/// Fill `out` with one entry per store; `member` maps a store kind to its
+/// zova_progress_member value.
+pub fn fillStoreList(out: *zova_store_list, stores: []const zova.StoreInfo, member: *const fn (zova.StoreKind) u32) error{OutOfMemory}!void {
+    out.* = .{};
+    if (stores.len == 0) return;
+    const items = try allocator.alloc(zova_store_info, stores.len);
+    for (items) |*item| item.* = .{};
+    errdefer {
+        for (items) |*item| freeStoreInfo(item);
+        allocator.free(items);
+    }
+    for (stores, items) |store, *item| {
+        item.member = member(store.kind);
+        item.slot = store.slot;
+        const name = try allocator.dupeSentinel(u8, store.name, 0);
+        item.name = name.ptr;
+        item.name_len = name.len;
+        const path = try allocator.dupeSentinel(u8, store.path, 0);
+        item.path = path.ptr;
+        item.path_len = path.len;
+    }
+    out.* = .{ .items = items.ptr, .len = items.len };
 }
 
 pub fn zova_bound_store_info_free(info: ?*zova_bound_store_info) callconv(.c) void {

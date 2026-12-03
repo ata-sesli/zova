@@ -20,7 +20,7 @@ static LINKED_DESCRIPTOR: StaticDescriptor = StaticDescriptor(zova_plugin_descri
     name: c"linked_test".as_ptr(),
     version: c"1.0.0".as_ptr(),
     storage_prefix: c"_zova_ext_linked_test_".as_ptr(),
-    zova_abi_min: c"1.0.0".as_ptr(),
+    zova_abi_min: c"2.0.0".as_ptr(),
     capabilities: ptr::null(),
     install: None,
     check: None,

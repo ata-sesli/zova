@@ -16,8 +16,8 @@ in another.
 
 | Version | Meaning | Declared in | Current |
 | --- | --- | --- | --- |
-| Package version | Zova release identity across every distribution channel | `src/version.zig` `package_version` | `1.6.0` |
-| C ABI version | Compatibility of the exported C ABI and generated C | `src/version.zig` `abi_version_*` | `1.6.0` (`1.6.0` numeric components) |
+| Package version | Zova release identity across every distribution channel | `src/version.zig` `package_version` | `2.0.0-alpha.1` |
+| C ABI version | Compatibility of the exported C ABI and generated C | `src/version.zig` `abi_version_*` | `2.0.0-alpha.1` (`2.0.0-alpha.1` numeric components) |
 | SQLite version | The vendored SQLite amalgamation, and separately SQLite's own file format | `src/version.zig` `sqlite_version` | `3.53.4` |
 | Zova storage format | The layout of a `.zova` database, recorded in `_zova_meta.format_version` | `src/version.zig` `format_version` | `16` |
 
@@ -98,7 +98,10 @@ Output is throttled to whole-percent changes. Progress is reported by phase:
 
 Migration and backup copy each member in batches of 1024 pages. `compact` runs
 `VACUUM INTO` as a single statement, so its main copy reports only its start
-and end; so do the bound stores that backup and compact inline. Verification
+and end; so do the bound stores that backup and compact inline. A set with a
+store not named `default` is copied as a set, one file per store: `compact`
+then copies each member in batches like backup and compacts each copy
+afterwards. Verification
 counts every item the same, so one large object advances it by one.
 
 In Zig, set `progress` on `MigrateOptions`, `BackupOptions` or `CompactOptions`
@@ -550,7 +553,7 @@ produced by editing metadata in a newer database. The format-12 fixtures were
 produced by the CLI built from the unmodified `v1.3.0` tag, the format-13
 fixtures by the CLI built from the unmodified `v1.4.0` tag, the format-14
 fixtures by the CLI built from the unmodified `v1.5.0` tag, and the format-15
-fixtures by the CLI built from the unmodified `v1.6.0` tag.
+fixtures by the CLI built from the unmodified `v2.0.0-alpha.1` tag.
 
 `zig build check-storage-compat` is a release gate. It runs in
 `scripts/check-release.sh` and in CI, and it verifies that:

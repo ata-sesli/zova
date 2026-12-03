@@ -110,6 +110,8 @@ export type {
   ReclaimedMember,
   ReclaimOptions,
   SplitStoreCounts,
+  StoreEntry,
+  StoreKind,
   StoreRole,
 } from "./types.js";
 export type {

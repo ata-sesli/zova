@@ -28,8 +28,8 @@ pub const Error = zova_error.Error;
 /// Largest number of idle statements retained by one cache.
 pub const capacity = 6;
 
-/// The cached statement sites. Each tag maps to exactly one SQL template in one
-/// schema, so a tag plus the bound-store flag identifies cached SQL.
+/// The cached statement sites. Each tag maps to exactly one SQL template, so a
+/// tag plus the schema's bound-store slot (0 for main) identifies cached SQL.
 pub const Tag = enum(u8) {
     object_metadata,
     object_range_fastcdc,
@@ -54,8 +54,7 @@ pub const Tag = enum(u8) {
 
 const Key = packed struct(u16) {
     tag: Tag,
-    bound: bool,
-    _padding: u7 = 0,
+    slot: u8,
 };
 
 const Entry = struct {
@@ -91,12 +90,12 @@ pub const Cache = struct {
 
     /// Number of live cached statements matching `tag`, for cache-identity
     /// tests. A checked-out statement is not retained.
-    pub fn countFor(self: *const Cache, tag: Tag, bound: bool) usize {
-        const wanted = key(tag, bound);
+    pub fn countFor(self: *const Cache, tag: Tag, slot: u8) usize {
+        const wanted = key(tag, slot);
         var count: usize = 0;
-        for (self.entries) |slot| {
-            if (slot) |entry| {
-                if (entry.key.tag == wanted.tag and entry.key.bound == wanted.bound) count += 1;
+        for (self.entries) |cached| {
+            if (cached) |entry| {
+                if (entry.key.tag == wanted.tag and entry.key.slot == wanted.slot) count += 1;
             }
         }
         return count;
@@ -105,7 +104,7 @@ pub const Cache = struct {
     fn take(self: *Cache, wanted: Key) ?*sqlite.c.sqlite3_stmt {
         for (&self.entries) |*slot| {
             if (slot.*) |entry| {
-                if (entry.key.tag == wanted.tag and entry.key.bound == wanted.bound) {
+                if (entry.key.tag == wanted.tag and entry.key.slot == wanted.slot) {
                     // Check out before entering SQLite, so a nested call never
                     // resets or rebinds an in-flight statement.
                     slot.* = null;
@@ -124,7 +123,7 @@ pub const Cache = struct {
                 continue;
             }
             const entry = slot.*.?;
-            if (entry.key.tag == wanted.tag and entry.key.bound == wanted.bound) {
+            if (entry.key.tag == wanted.tag and entry.key.slot == wanted.slot) {
                 // A nested call retained an identical statement while this
                 // lease was checked out; keep one and finalize the other.
                 _ = sqlite.c.sqlite3_finalize(handle);
@@ -168,22 +167,22 @@ pub const Lease = struct {
     }
 };
 
-pub fn key(tag: Tag, bound: bool) Key {
-    return .{ .tag = tag, .bound = bound };
+pub fn key(tag: Tag, slot: u8) Key {
+    return .{ .tag = tag, .slot = slot };
 }
 
 /// Check out the cached statement for `tag`, preparing `template` when no idle
 /// statement is available. `template` uses `{s}` for every schema prefix, and
-/// `bound` keeps main and bound-store SQL in distinct cache entries.
+/// `slot` (0 for main) keeps each schema's SQL in distinct cache entries.
 pub fn acquire(
     cache: ?*Cache,
     db: *sqlite.Database,
     tag: Tag,
-    bound: bool,
+    slot: u8,
     comptime template: []const u8,
     prefix: []const u8,
 ) Error!Lease {
-    const wanted = key(tag, bound);
+    const wanted = key(tag, slot);
     if (cache) |target| {
         if (target.take(wanted)) |handle| {
             target.reuses += 1;

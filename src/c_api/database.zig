@@ -4,6 +4,7 @@ const std = @import("std");
 const zova = @import("../zova.zig");
 
 const DatabaseHandle = @import("handles.zig").DatabaseHandle;
+const databaseAbi = @import("handles.zig").databaseAbi;
 const ZOVA_BACKUP_NO_VERIFY = @import("types.zig").ZOVA_BACKUP_NO_VERIFY;
 const ZOVA_COMPACT_NO_VERIFY = @import("types.zig").ZOVA_COMPACT_NO_VERIFY;
 const ZOVA_MIGRATE_NO_VERIFY = @import("types.zig").ZOVA_MIGRATE_NO_VERIFY;
@@ -23,6 +24,8 @@ const bundlePathSlices = @import("extensions.zig").bundlePathSlices;
 const clearLastError = @import("errors.zig").clearLastError;
 const clearMessage = @import("errors.zig").clearMessage;
 const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
+const lockParentHandle = @import("handles.zig").lockParentHandle;
+const lockFailure = @import("handles.zig").lockFailure;
 const databaseHandleRaw = @import("handles.zig").databaseHandleRaw;
 const deinitSqlFunctionRegistrations = @import("sql_functions.zig").deinitSqlFunctionRegistrations;
 const failDb = @import("errors.zig").failDb;
@@ -48,6 +51,11 @@ const zova_database_split_store_request = @import("types.zig").zova_database_spl
 const zova_database_unbind_store_request = @import("types.zig").zova_database_unbind_store_request;
 const zova_database_bound_store_info_request = @import("types.zig").zova_database_bound_store_info_request;
 const fillBoundStoreInfo = @import("results.zig").fillBoundStoreInfo;
+const fillStoreList = @import("results.zig").fillStoreList;
+const zova_database_list_stores_request = @import("types.zig").zova_database_list_stores_request;
+const StoreViewHandle = @import("handles.zig").StoreViewHandle;
+const storeViewAbi = @import("handles.zig").storeViewAbi;
+const storeViewHandle = @import("handles.zig").storeViewHandle;
 const ZOVA_COMMIT_PROTOCOL_CWAL = @import("types.zig").ZOVA_COMMIT_PROTOCOL_CWAL;
 const ZOVA_COMMIT_PROTOCOL_PLAIN_WAL = @import("types.zig").ZOVA_COMMIT_PROTOCOL_PLAIN_WAL;
 const cwal_available = @import("../database/cwal_set.zig").available;
@@ -99,7 +107,7 @@ pub fn zova_database_create_memory(request: ?*const zova_database_create_memory_
         return failMessage(req.out_error_message, err);
     };
     handle.* = .{ .db = db };
-    out.* = @ptrCast(handle);
+    out.* = databaseAbi(handle);
     return .OK;
 }
 
@@ -157,6 +165,8 @@ pub fn zova_database_close(db: ?*zova_database) callconv(.c) zova_status {
         return failDbStatusString(handle, .MISUSE, message);
     }
     clearLastError(handle);
+    for (handle.views.items) |view| view.parent = null;
+    handle.views.deinit(allocator);
     handle.db.deinit();
     if (handle.extension_registry) |*registry| registry.deinit();
     if (handle.dynamic_extensions) |*dynamic_extensions| dynamic_extensions.deinit();
@@ -168,7 +178,7 @@ pub fn zova_database_close(db: ?*zova_database) callconv(.c) zova_status {
 
 pub fn zova_database_exec(request: ?*const zova_database_exec_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const sql = req.sql orelse return failDb(handle, error.InvalidArgument);
     handle.db.exec(std.mem.span(sql)) catch |err| return failDb(handle, err);
@@ -177,7 +187,7 @@ pub fn zova_database_exec(request: ?*const zova_database_exec_request) callconv(
 
 pub fn zova_database_begin(request: ?*const zova_database_simple_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockParentHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     handle.db.begin() catch |err| return failDb(handle, err);
     return okDb(handle);
@@ -185,7 +195,7 @@ pub fn zova_database_begin(request: ?*const zova_database_simple_request) callco
 
 pub fn zova_database_begin_immediate(request: ?*const zova_database_simple_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockParentHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     handle.db.beginImmediate() catch |err| return failDb(handle, err);
     return okDb(handle);
@@ -193,7 +203,7 @@ pub fn zova_database_begin_immediate(request: ?*const zova_database_simple_reque
 
 pub fn zova_database_commit(request: ?*const zova_database_simple_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockParentHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     handle.db.commit() catch |err| return failDb(handle, err);
     return okDb(handle);
@@ -201,7 +211,7 @@ pub fn zova_database_commit(request: ?*const zova_database_simple_request) callc
 
 pub fn zova_database_rollback(request: ?*const zova_database_simple_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockParentHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     handle.db.rollback() catch |err| return failDb(handle, err);
     return okDb(handle);
@@ -221,7 +231,7 @@ pub fn zova_database_release_savepoint(request: ?*const zova_database_savepoint_
 
 pub fn zova_database_vacuum(request: ?*const zova_database_simple_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     handle.db.vacuum() catch |err| return failDb(handle, err);
     return okDb(handle);
@@ -238,7 +248,7 @@ pub fn zova_database_backup(request: ?*const zova_database_backup_request) callc
 
 pub fn zova_database_backup_with_progress(request: ?*const zova_database_backup_progress_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const destination_path = req.destination_path orelse return failDb(handle, error.InvalidArgument);
     if ((req.flags & ~ZOVA_BACKUP_NO_VERIFY) != 0) return failDb(handle, error.InvalidArgument);
@@ -265,7 +275,7 @@ pub fn zova_database_compact(request: ?*const zova_database_compact_request) cal
 
 pub fn zova_database_compact_with_progress(request: ?*const zova_database_compact_progress_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const destination_path = req.destination_path orelse return failDb(handle, error.InvalidArgument);
     if ((req.flags & ~ZOVA_COMPACT_NO_VERIFY) != 0) return failDb(handle, error.InvalidArgument);
@@ -283,7 +293,7 @@ pub fn zova_database_compact_with_progress(request: ?*const zova_database_compac
 
 pub fn zova_database_reclaim(request: ?*const zova_database_reclaim_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const out = req.out_result orelse return failDb(handle, error.InvalidArgument);
     out.* = .{};
@@ -306,6 +316,7 @@ pub fn zova_database_reclaim(request: ?*const zova_database_reclaim_request) cal
                 .incremental => ZOVA_AUTO_VACUUM_INCREMENTAL,
             },
             .page_size = member.page_size,
+            .slot = member.slot,
             .pages_released = member.pages_released,
             .free_pages_left = member.free_pages_left,
         };
@@ -316,7 +327,7 @@ pub fn zova_database_reclaim(request: ?*const zova_database_reclaim_request) cal
 
 pub fn zova_database_checkpoint(request: ?*const zova_database_checkpoint_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const out = req.out_result orelse return failDb(handle, error.InvalidArgument);
     out.* = .{};
@@ -334,6 +345,7 @@ pub fn zova_database_checkpoint(request: ?*const zova_database_checkpoint_reques
             .busy = @intFromBool(member.busy),
             .wal_frames = member.wal_frames,
             .checkpointed_frames = member.checkpointed_frames,
+            .slot = member.slot,
         };
     }
     out.member_count = result.count;
@@ -342,7 +354,7 @@ pub fn zova_database_checkpoint(request: ?*const zova_database_checkpoint_reques
 
 pub fn zova_database_set_commit_protocol(request: ?*const zova_database_set_commit_protocol_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const protocol = commitProtocolFromCode(req.protocol) orelse {
         // 0 was ZOVA_COMMIT_PROTOCOL_NONE in 1.x; it is not a 2.0 value.
@@ -379,7 +391,7 @@ pub fn zova_database_set_commit_protocol(request: ?*const zova_database_set_comm
 }
 
 pub fn zova_database_commit_protocol(db: ?*zova_database, out: ?*u32) callconv(.c) zova_status {
-    const handle = lockDatabaseHandle(db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(db) orelse return lockFailure(db);
     defer handle.mutex.unlock();
     const out_protocol = out orelse return failDb(handle, error.InvalidArgument);
     out_protocol.* = switch (handle.db.commitProtocol()) {
@@ -397,10 +409,8 @@ fn commitProtocolFromCode(code: u32) ?zova.Database.CommitProtocol {
     };
 }
 
-/// The bound-store role a zova_progress_member value names, if it names one.
-const StoreRole = enum { object, vector, graph };
-
-fn storeRole(member: u32) ?StoreRole {
+/// The bound-store kind a zova_progress_member value names, if it names one.
+fn storeRole(member: u32) ?zova.StoreKind {
     return switch (member) {
         ZOVA_PROGRESS_MEMBER_OBJECT_STORE => .object,
         ZOVA_PROGRESS_MEMBER_VECTOR_STORE => .vector,
@@ -409,9 +419,22 @@ fn storeRole(member: u32) ?StoreRole {
     };
 }
 
+fn storeMemberCode(kind: zova.StoreKind) u32 {
+    return switch (kind) {
+        .object => ZOVA_PROGRESS_MEMBER_OBJECT_STORE,
+        .vector => ZOVA_PROGRESS_MEMBER_VECTOR_STORE,
+        .graph => ZOVA_PROGRESS_MEMBER_GRAPH_STORE,
+    };
+}
+
+/// A request's store name: NULL names the `default` store.
+fn storeName(name: ?[*:0]const u8) []const u8 {
+    return if (name) |value| std.mem.span(value) else zova.default_store_name;
+}
+
 /// An object writer or reader keeps the schema it reads and writes for its
-/// whole life, so the object store must not change under one.
-fn rejectLiveObjectHandles(handle: *DatabaseHandle, role: StoreRole) ?zova_status {
+/// whole life, so the object stores must not change under one.
+fn rejectLiveObjectHandles(handle: *DatabaseHandle, role: zova.StoreKind) ?zova_status {
     if (role != .object or (handle.live_writers == 0 and handle.live_readers == 0)) return null;
     var message_buffer: [128]u8 = undefined;
     const message = std.fmt.bufPrint(
@@ -438,85 +461,98 @@ pub fn zova_database_create_store(request: ?*const zova_database_create_store_re
 
 pub fn zova_database_bind_store(request: ?*const zova_database_bind_store_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const path = std.mem.span(req.path orelse return failDb(handle, error.InvalidArgument));
     const role = storeRole(req.member) orelse return failDb(handle, error.InvalidArgument);
     if (rejectLiveObjectHandles(handle, role)) |status| return status;
-    const result = switch (role) {
-        .object => handle.db.bindObjectStore(path),
-        .vector => handle.db.bindVectorStore(path),
-        .graph => handle.db.bindGraphStore(path),
-    };
-    result catch |err| return failDb(handle, err);
+    handle.db.bindNamedStore(role, storeName(req.name), path) catch |err| return failDb(handle, err);
     return okDb(handle);
 }
 
 pub fn zova_database_split_store(request: ?*const zova_database_split_store_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     if (req.out_result) |out| out.* = .{};
     const path = std.mem.span(req.path orelse return failDb(handle, error.InvalidArgument));
     const role = storeRole(req.member) orelse return failDb(handle, error.InvalidArgument);
     if (rejectLiveObjectHandles(handle, role)) |status| return status;
-    switch (role) {
-        .object => {
-            const moved = (handle.db.splitObjectStore(path) catch |err| return failDb(handle, err)).copied;
-            if (req.out_result) |out| out.* = .{ .objects = moved.objects, .chunks = moved.chunks, .manifest_rows = moved.manifest_rows };
-        },
-        .vector => {
-            const moved = (handle.db.splitVectorStore(path) catch |err| return failDb(handle, err)).copied;
-            if (req.out_result) |out| out.* = .{ .vector_collections = moved.vector_collections, .vectors = moved.vectors };
-        },
-        .graph => {
-            const moved = (handle.db.splitGraphStore(path) catch |err| return failDb(handle, err)).copied;
-            if (req.out_result) |out| out.* = .{ .graphs = moved.graphs, .nodes = moved.nodes, .edges = moved.edges };
-        },
-    }
+    const result = handle.db.splitNamedStore(role, storeName(req.name), path) catch |err| return failDb(handle, err);
+    if (req.out_result) |out| out.* = switch (result) {
+        .object => |split| .{ .objects = split.copied.objects, .chunks = split.copied.chunks, .manifest_rows = split.copied.manifest_rows },
+        .vector => |split| .{ .vector_collections = split.copied.vector_collections, .vectors = split.copied.vectors },
+        .graph => |split| .{ .graphs = split.copied.graphs, .nodes = split.copied.nodes, .edges = split.copied.edges },
+    };
     return okDb(handle);
 }
 
 pub fn zova_database_unbind_store(request: ?*const zova_database_unbind_store_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const role = storeRole(req.member) orelse return failDb(handle, error.InvalidArgument);
     if (rejectLiveObjectHandles(handle, role)) |status| return status;
-    const result = switch (role) {
-        .object => handle.db.unbindObjectStore(),
-        .vector => handle.db.unbindVectorStore(),
-        .graph => handle.db.unbindGraphStore(),
-    };
-    result catch |err| return failDb(handle, err);
+    handle.db.unbindNamedStore(role, storeName(req.name)) catch |err| return failDb(handle, err);
     return okDb(handle);
 }
 
 pub fn zova_database_bound_store_info(request: ?*const zova_database_bound_store_info_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const out = req.out_info orelse return failDb(handle, error.InvalidArgument);
     out.* = .{};
     const role = storeRole(req.member) orelse return failDb(handle, error.InvalidArgument);
-    switch (role) {
-        .object => {
-            var info = (handle.db.boundObjectStore(allocator) catch |err| return failDb(handle, err)) orelse return failDb(handle, error.BoundStoreNotFound);
-            defer info.deinit(allocator);
-            fillBoundStoreInfo(out, info.path, info.store_id, info.bound_set_id, info.object_epoch) catch |err| return failDb(handle, err);
-        },
-        .vector => {
-            var info = (handle.db.boundVectorStore(allocator) catch |err| return failDb(handle, err)) orelse return failDb(handle, error.BoundStoreNotFound);
-            defer info.deinit(allocator);
-            fillBoundStoreInfo(out, info.path, info.store_id, info.bound_set_id, info.vector_epoch) catch |err| return failDb(handle, err);
-        },
-        .graph => {
-            var info = (handle.db.boundGraphStore(allocator) catch |err| return failDb(handle, err)) orelse return failDb(handle, error.BoundStoreNotFound);
-            defer info.deinit(allocator);
-            fillBoundStoreInfo(out, info.path, info.store_id, info.bound_set_id, info.graph_epoch) catch |err| return failDb(handle, err);
-        },
-    }
+    var info = (handle.db.namedStoreInfo(allocator, role, storeName(req.name)) catch |err| return failDb(handle, err)) orelse
+        return failDb(handle, error.BoundStoreNotFound);
+    defer info.deinit(allocator);
+    fillBoundStoreInfo(out, info.path, info.store_id, info.bound_set_id, info.epoch) catch |err| return failDb(handle, err);
     return okDb(handle);
+}
+
+pub fn zova_database_list_stores(request: ?*const zova_database_list_stores_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
+    defer handle.mutex.unlock();
+    const out = req.out_list orelse return failDb(handle, error.InvalidArgument);
+    out.* = .{};
+    var stores = handle.db.listStores(allocator) catch |err| return failDb(handle, err);
+    defer stores.deinit(allocator);
+    fillStoreList(out, stores.items, storeMemberCode) catch |err| return failDb(handle, err);
+    return okDb(handle);
+}
+
+pub fn zova_database_store_view(db: ?*zova_database, member: u32, name: ?[*:0]const u8, out_view: ?*?*zova_database) callconv(.c) zova_status {
+    const out = out_view orelse return .INVALID_ARGUMENT;
+    out.* = null;
+    const handle = lockDatabaseHandle(db) orelse return lockFailure(db);
+    defer handle.mutex.unlock();
+    const role = storeRole(member) orelse return failDb(handle, error.InvalidArgument);
+    const view = handle.db.storeView(role, storeName(name)) catch |err| return failDb(handle, err);
+    const view_handle = allocator.create(StoreViewHandle) catch |err| return failDb(handle, err);
+    view_handle.* = .{ .parent = handle, .view = view };
+    handle.views.append(allocator, view_handle) catch |err| {
+        allocator.destroy(view_handle);
+        return failDb(handle, err);
+    };
+    out.* = storeViewAbi(view_handle);
+    return okDb(handle);
+}
+
+pub fn zova_database_store_view_free(view: ?*zova_database) callconv(.c) void {
+    const view_handle = storeViewHandle(view) orelse return;
+    if (view_handle.parent) |parent| {
+        parent.mutex.lock();
+        defer parent.mutex.unlock();
+        for (parent.views.items, 0..) |item, index| {
+            if (item != view_handle) continue;
+            _ = parent.views.swapRemove(index);
+            break;
+        }
+    }
+    view_handle.abi_tag = @fromBackingInt(@intCast(0));
+    allocator.destroy(view_handle);
 }
 
 fn progressMemberCode(member: zova.ProgressMember) u32 {
@@ -584,7 +620,7 @@ const ProgressBridge = struct {
 
 pub fn zova_database_set_busy_timeout(request: ?*const zova_database_busy_timeout_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     if (req.milliseconds > std.math.maxInt(c_int)) return failDb(handle, error.InvalidArgument);
     handle.db.setBusyTimeout(req.milliseconds) catch |err| return failDb(handle, err);
@@ -593,7 +629,7 @@ pub fn zova_database_set_busy_timeout(request: ?*const zova_database_busy_timeou
 
 pub fn zova_database_last_insert_rowid(request: ?*const zova_database_last_insert_rowid_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const out = req.out_rowid orelse return failDb(handle, error.InvalidArgument);
     out.* = handle.db.lastInsertRowid();
@@ -602,7 +638,7 @@ pub fn zova_database_last_insert_rowid(request: ?*const zova_database_last_inser
 
 pub fn zova_database_changes(request: ?*const zova_database_changes_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const out = req.out_changes orelse return failDb(handle, error.InvalidArgument);
     out.* = handle.db.changes();
@@ -611,7 +647,7 @@ pub fn zova_database_changes(request: ?*const zova_database_changes_request) cal
 
 pub fn zova_database_total_changes(request: ?*const zova_database_total_changes_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const out = req.out_total_changes orelse return failDb(handle, error.InvalidArgument);
     out.* = handle.db.totalChanges();
@@ -620,7 +656,7 @@ pub fn zova_database_total_changes(request: ?*const zova_database_total_changes_
 
 pub fn zova_database_has_changed(request: ?*const zova_database_has_changed_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const out = req.out_changed orelse return failDb(handle, error.InvalidArgument);
     out.* = @intFromBool(handle.db.hasChanged() catch |err| return failDb(handle, err));
@@ -635,7 +671,7 @@ const SavepointOperation = enum {
 
 fn databaseSavepoint(request: ?*const zova_database_savepoint_request, operation: SavepointOperation) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockParentHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const name = req.name orelse return failDb(handle, error.InvalidArgument);
     const result = switch (operation) {
@@ -791,7 +827,7 @@ pub fn zova_database_restore_to_memory(request: ?*const zova_database_restore_to
         return failMessage(req.out_error_message, err);
     };
     handle.* = .{ .db = db };
-    out.* = @ptrCast(handle);
+    out.* = databaseAbi(handle);
     return .OK;
 }
 
@@ -817,7 +853,7 @@ fn openDatabase(request: ?*const zova_database_open_request, mode: OpenMode) zov
         return failMessage(req.out_error_message, err);
     };
     handle.* = .{ .db = db };
-    out.* = @ptrCast(handle);
+    out.* = databaseAbi(handle);
     return .OK;
 }
 
@@ -837,7 +873,7 @@ fn createDatabaseWithOptions(request: ?*const zova_database_create_options_reque
         return failMessage(req.out_error_message, err);
     };
     handle.* = .{ .db = db };
-    out.* = @ptrCast(handle);
+    out.* = databaseAbi(handle);
     return .OK;
 }
 
@@ -860,7 +896,7 @@ fn openDatabaseWithOptions(request: ?*const zova_database_open_options_request) 
         return failMessage(req.out_error_message, err);
     };
     handle.* = .{ .db = db };
-    out.* = @ptrCast(handle);
+    out.* = databaseAbi(handle);
     return .OK;
 }
 
@@ -953,6 +989,6 @@ fn openDatabaseWithPlugins(req: *const zova_database_open_plugins_request, mode:
         .dynamic_extensions = dynamic_extensions,
         .extension_registry = owned_registry,
     };
-    out.* = @ptrCast(handle);
+    out.* = databaseAbi(handle);
     return .OK;
 }

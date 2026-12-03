@@ -9,7 +9,21 @@ import "C"
 import "unsafe"
 
 // StoreRole names the data a bound store holds for a main database.
+//
+// A main database can bind up to 30 stores, several of each role. Each store
+// has a name, unique within its role, matching [a-z][a-z0-9_]{0,31}; the
+// methods without a name use the store named DefaultStoreName. While no store
+// of a role is bound, that role's data lives in the main database; once one is,
+// the calls of that role on the DB go to its default store
+// (StatusBoundStoreNotFound when it has none), and StoreView reaches the
+// others.
 type StoreRole uint32
+
+// StoreKind is the kind of a bound store; the same type as StoreRole.
+type StoreKind = StoreRole
+
+// DefaultStoreName names the store that calls naming no store use.
+const DefaultStoreName = "default"
 
 const (
 	StoreRoleObject StoreRole = C.ZOVA_PROGRESS_MEMBER_OBJECT_STORE
@@ -25,6 +39,16 @@ type BoundStoreInfo struct {
 	StoreID    string
 	BoundSetID string
 	Epoch      uint64
+}
+
+// StoreEntry describes one bound store, from ListStores.
+type StoreEntry struct {
+	Role StoreRole
+	Name string
+	// Slot is the store's slot, from 1 to 30.
+	Slot uint32
+	// Path is recorded as given at bind time.
+	Path string
 }
 
 // SplitStoreCounts reports the rows SplitStore moved into the new store. Only
@@ -60,16 +84,32 @@ func CreateStore(role StoreRole, path string) error {
 	return statusWithMessage(status, takeMessage(message))
 }
 
-// BindStore binds the store file at path for role, or replaces the store
-// already bound for it. The path is recorded as given. A first bind fails with
-// StatusBoundStoreExists while the main database still holds data of that
-// role; SplitStore moves it instead.
+// BindStore binds the store file at path as the default store of role. The
+// path is recorded as given. It fails with StatusBoundStoreExists when that
+// store, or that file, is already bound, and, for the first store of a role,
+// while the main database still holds data of that role (SplitStore moves it
+// instead); and with StatusBoundStoreLimit when 30 stores are bound.
 //
 // BindStore, SplitStore and UnbindStore need a read-write handle
 // (StatusReadOnly) outside a transaction (StatusObjectTransactionActive) on a
-// set whose commit protocol is CommitProtocolPlainWAL (StatusMisuse). Changing the
+// set whose commit protocol is CommitProtocolPlainWAL (StatusMisuse). Changing an
 // object store also needs no open object writers or readers (StatusMisuse).
 func (db *DB) BindStore(role StoreRole, path string) error {
+	return db.bindStore(role, nil, path)
+}
+
+// BindNamedStore is BindStore for the store name of role. An invalid name
+// fails with StatusInvalidArgument.
+func (db *DB) BindNamedStore(role StoreRole, name, path string) error {
+	cName, err := cString("store name", name)
+	if err != nil {
+		return err
+	}
+	defer freeCString(cName)
+	return db.bindStore(role, cName, path)
+}
+
+func (db *DB) bindStore(role StoreRole, name *C.char, path string) error {
 	cPath, err := cString("store path", path)
 	if err != nil {
 		return err
@@ -81,15 +121,30 @@ func (db *DB) BindStore(role StoreRole, path string) error {
 			db:     db.ptr,
 			member: C.uint32_t(role),
 			path:   cPath,
+			name:   name,
 		}
 		return statusFromDB(db, C.zova_database_bind_store(&request))
 	})
 }
 
 // SplitStore creates a store file at path, moves the main database's data of
-// role into it in one transaction, and binds it. It fails with
-// StatusBoundStoreExists when role is already bound.
+// role into it in one transaction, and binds it as the default store of role.
+// It fails with StatusBoundStoreExists when role already has a store.
 func (db *DB) SplitStore(role StoreRole, path string) (SplitStoreCounts, error) {
+	return db.splitStore(role, nil, path)
+}
+
+// SplitNamedStore is SplitStore into a store named name.
+func (db *DB) SplitNamedStore(role StoreRole, name, path string) (SplitStoreCounts, error) {
+	cName, err := cString("store name", name)
+	if err != nil {
+		return SplitStoreCounts{}, err
+	}
+	defer freeCString(cName)
+	return db.splitStore(role, cName, path)
+}
+
+func (db *DB) splitStore(role StoreRole, name *C.char, path string) (SplitStoreCounts, error) {
 	cPath, err := cString("store path", path)
 	if err != nil {
 		return SplitStoreCounts{}, err
@@ -105,6 +160,7 @@ func (db *DB) SplitStore(role StoreRole, path string) (SplitStoreCounts, error) 
 			member:     C.uint32_t(role),
 			path:       cPath,
 			out_result: result,
+			name:       name,
 		}
 		return statusFromDB(db, C.zova_database_split_store(&request))
 	})
@@ -123,20 +179,50 @@ func (db *DB) SplitStore(role StoreRole, path string) (SplitStoreCounts, error) 
 	}, nil
 }
 
-// UnbindStore removes the binding of role (StatusBoundStoreNotFound when there
-// is none). The store file is left as it is.
+// UnbindStore removes the binding of the default store of role
+// (StatusBoundStoreNotFound when there is none). The store file is left as it
+// is.
 func (db *DB) UnbindStore(role StoreRole) error {
+	return db.unbindStore(role, nil)
+}
+
+// UnbindNamedStore is UnbindStore for the store name of role.
+func (db *DB) UnbindNamedStore(role StoreRole, name string) error {
+	cName, err := cString("store name", name)
+	if err != nil {
+		return err
+	}
+	defer freeCString(cName)
+	return db.unbindStore(role, cName)
+}
+
+func (db *DB) unbindStore(role StoreRole, name *C.char) error {
 	return db.withLock(func() error {
 		request := C.zova_database_unbind_store_request{
 			db:     db.ptr,
 			member: C.uint32_t(role),
+			name:   name,
 		}
 		return statusFromDB(db, C.zova_database_unbind_store(&request))
 	})
 }
 
-// BoundStore reports the store bound for role, or nil when there is none.
+// BoundStore reports the default store of role, or nil when there is none.
 func (db *DB) BoundStore(role StoreRole) (*BoundStoreInfo, error) {
+	return db.boundStore(role, nil)
+}
+
+// NamedStore reports the store name of role, or nil when there is none.
+func (db *DB) NamedStore(role StoreRole, name string) (*BoundStoreInfo, error) {
+	cName, err := cString("store name", name)
+	if err != nil {
+		return nil, err
+	}
+	defer freeCString(cName)
+	return db.boundStore(role, cName)
+}
+
+func (db *DB) boundStore(role StoreRole, name *C.char) (*BoundStoreInfo, error) {
 	info := (*C.zova_bound_store_info)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_bound_store_info{}))))
 	defer func() {
 		C.zova_bound_store_info_free(info)
@@ -148,6 +234,7 @@ func (db *DB) BoundStore(role StoreRole) (*BoundStoreInfo, error) {
 			db:       db.ptr,
 			member:   C.uint32_t(role),
 			out_info: info,
+			name:     name,
 		}
 		status := C.zova_database_bound_store_info(&request)
 		if status == C.ZOVA_BOUND_STORE_NOT_FOUND {
@@ -165,4 +252,87 @@ func (db *DB) BoundStore(role StoreRole) (*BoundStoreInfo, error) {
 		BoundSetID: cStringN(info.bound_set_id, info.bound_set_id_len),
 		Epoch:      uint64(info.epoch),
 	}, nil
+}
+
+// ListStores reports every bound store, ordered by slot, read from one
+// snapshot.
+func (db *DB) ListStores() ([]StoreEntry, error) {
+	list := (*C.zova_store_list)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_store_list{}))))
+	defer func() {
+		C.zova_store_list_free(list)
+		C.free(unsafe.Pointer(list))
+	}()
+	err := db.withLock(func() error {
+		request := C.zova_database_list_stores_request{
+			db:       db.ptr,
+			out_list: list,
+		}
+		return statusFromDB(db, C.zova_database_list_stores(&request))
+	})
+	if err != nil {
+		return nil, err
+	}
+	if list.len == 0 {
+		return []StoreEntry{}, nil
+	}
+	items := unsafe.Slice(list.items, int(list.len))
+	stores := make([]StoreEntry, len(items))
+	for i := range items {
+		stores[i] = StoreEntry{
+			Role: StoreRole(items[i].member),
+			Name: cStringN(items[i].name, items[i].name_len),
+			Slot: uint32(items[i].slot),
+			Path: cStringN(items[i].path, items[i].path_len),
+		}
+	}
+	return stores, nil
+}
+
+// StoreView returns a DB whose calls of kind go to the bound store name
+// (StatusBoundStoreNotFound when there is none). The view shares this
+// handle's connection: calls of another kind, and other database calls, fail
+// with StatusMisuse, except Begin, Commit, Rollback and the other transaction
+// calls, which act on this handle. Calls fail with StatusBoundStoreNotFound
+// once the store is unbound. Close the view when done; closing this handle
+// closes its views.
+func (db *DB) StoreView(kind StoreKind, name string) (*DB, error) {
+	cName, err := cString("store name", name)
+	if err != nil {
+		return nil, err
+	}
+	defer freeCString(cName)
+
+	if db == nil {
+		return nil, closedError("database")
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed || db.ptr == nil {
+		return nil, closedError("database")
+	}
+	if db.parent != nil {
+		return nil, statusWithMessage(C.ZOVA_MISUSE, "a store view has no store views")
+	}
+	out := (**C.zova_database)(C.malloc(C.size_t(unsafe.Sizeof(uintptr(0)))))
+	if out == nil {
+		return nil, statusWithMessage(C.ZOVA_OUT_OF_MEMORY, "")
+	}
+	defer C.free(unsafe.Pointer(out))
+	*out = nil
+	if err := statusFromDB(db, C.zova_database_store_view(db.ptr, C.uint32_t(kind), cName, out)); err != nil {
+		return nil, err
+	}
+	view := &DB{
+		ptr:        *out,
+		parent:     db,
+		statements: make(map[*Stmt]struct{}),
+		writers:    make(map[*ObjectWriter]struct{}),
+		readers:    make(map[*ObjectReader]struct{}),
+		subs:       make(map[*Subscription]struct{}),
+	}
+	if db.views == nil {
+		db.views = make(map[*DB]struct{})
+	}
+	db.views[view] = struct{}{}
+	return view, nil
 }

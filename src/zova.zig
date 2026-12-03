@@ -168,27 +168,9 @@ const runMigrationsToCurrentReporting = @import("database/migration.zig").runMig
 
 const validateForeignKeys = @import("database/migration.zig").validateForeignKeys;
 
-const bound_object_store_role = @import("database/types.zig").bound_object_store_role;
-
-const bound_vector_store_role = @import("database/types.zig").bound_vector_store_role;
-
-const bound_graph_store_role = @import("database/types.zig").bound_graph_store_role;
-
 const batch_mutation_savepoint = @import("database/types.zig").batch_mutation_savepoint;
 
 const BatchMutationScope = @import("database/types.zig").BatchMutationScope;
-
-const bound_object_store_name = @import("database/types.zig").bound_object_store_name;
-
-const bound_vector_store_name = @import("database/types.zig").bound_vector_store_name;
-
-const bound_graph_store_name = @import("database/types.zig").bound_graph_store_name;
-
-const bound_object_store_schema_name = @import("database/types.zig").bound_object_store_schema_name;
-
-const bound_vector_store_schema_name = @import("database/types.zig").bound_vector_store_schema_name;
-
-const bound_graph_store_schema_name = @import("database/types.zig").bound_graph_store_schema_name;
 
 const bundled_extensions = @import("database/types.zig").bundled_extensions;
 
@@ -237,14 +219,15 @@ pub const ObjectSeekableReader = object_impl.ObjectSeekableReader;
 pub const ObjectWriter = struct {
     inner: object_impl.ObjectWriter,
     sqlite_db: *sqlite.Database,
-    bound: bool,
+    /// The bound object store the writer writes, or null for main.
+    bound: ?object_impl.StorageSchema,
 
     pub fn write(self: *ObjectWriter, bytes: []const u8) Error!void {
         return self.inner.write(bytes);
     }
 
     pub fn finish(self: *ObjectWriter) Error!ObjectId {
-        if (!self.bound) return self.inner.finish();
+        const schema = self.bound orelse return self.inner.finish();
 
         const owns_transaction = !hasActiveTransaction(self.sqlite_db);
         var committed = false;
@@ -252,7 +235,7 @@ pub const ObjectWriter = struct {
         errdefer if (owns_transaction and !committed) self.sqlite_db.rollback() catch {};
 
         const id = try self.inner.finish();
-        try incrementBoundEpoch(self.sqlite_db, .object);
+        try incrementBoundEpoch(self.sqlite_db, .object, &schema);
 
         if (owns_transaction) try self.sqlite_db.commit();
         committed = true;
@@ -419,8 +402,6 @@ pub const extension_dynamic = @import("database/types.zig").extension_dynamic;
 /// main database has explicitly been bound to one external object store.
 pub const BoundObjectStoreInfo = @import("database/types.zig").BoundObjectStoreInfo;
 
-const BoundObjectStore = @import("database/types.zig").BoundObjectStore;
-
 pub const SplitObjectStoreCounts = @import("database/types.zig").SplitObjectStoreCounts;
 
 pub const SplitObjectStoreResult = @import("database/types.zig").SplitObjectStoreResult;
@@ -431,16 +412,12 @@ pub const SplitObjectStoreResult = @import("database/types.zig").SplitObjectStor
 /// main database has explicitly been bound to one external vector store.
 pub const BoundVectorStoreInfo = @import("database/types.zig").BoundVectorStoreInfo;
 
-const BoundVectorStore = @import("database/types.zig").BoundVectorStore;
-
 pub const SplitVectorStoreCounts = @import("database/types.zig").SplitVectorStoreCounts;
 
 pub const SplitVectorStoreResult = @import("database/types.zig").SplitVectorStoreResult;
 
 /// Information about the optional graph store bound to a main `.zova` file.
 pub const BoundGraphStoreInfo = @import("database/types.zig").BoundGraphStoreInfo;
-
-const BoundGraphStore = @import("database/types.zig").BoundGraphStore;
 
 pub const SplitGraphStoreCounts = @import("database/types.zig").SplitGraphStoreCounts;
 
@@ -929,11 +906,13 @@ const enableIncrementalAutoVacuum = @import("database/lifecycle.zig").enableIncr
 pub const Database = struct {
     sqlite_db: sqlite.Database,
     notifications: *notify_impl.Hub,
-    bound_object_store: ?BoundObjectStore = null,
-    bound_vector_store: ?BoundVectorStore = null,
-    bound_graph_store: ?BoundGraphStore = null,
+    /// Attached bound stores, indexed by slot - 1.
+    stores: [max_bound_store_slot]?*BoundStore = @splat(null),
+    /// Set by the C ABI for one call made through a store view: calls of
+    /// the view's kind that name no store go to the view's store, and calls
+    /// of another kind fail with `Misuse`. Zig callers use `storeView`.
+    call_route: ?StoreView = null,
     main_graph_edge_types: graph_impl.GraphEdgeTypeCache = .{},
-    bound_graph_edge_types: graph_impl.GraphEdgeTypeCache = .{},
     kv_statements: kv_impl.StatementCache = .{},
     idle_statements: statement_cache.Cache = .{},
     /// Compression for object chunks written through this handle. Not
@@ -955,7 +934,7 @@ pub const Database = struct {
     immediate_begin: bool = false,
     /// Data versions `hasChanged` saw last, one per set member in
     /// `setMembers` order. `change_member_count` 0: never looked.
-    change_versions: [4]u32 = .{ 0, 0, 0, 0 },
+    change_versions: [max_set_members]u32 = @splat(0),
     change_member_count: u8 = 0,
 
     const Reopen = struct { options: OpenOptions, extension_mode: ExtensionOpenMode };
@@ -1205,26 +1184,18 @@ pub const Database = struct {
         try @import("vector_maintenance.zig").register(&raw);
         // Attach every bound store before validating any, so validation
         // sees whether each member is in WAL mode.
-        const object_path = if (load_bound_stores) try attachConfiguredBoundStore(&raw, .object, options) else null;
-        defer if (object_path) |bound_path| std.heap.c_allocator.free(bound_path);
-        errdefer if (object_path != null) raw.detachDatabase(bound_object_store_schema_name) catch {};
-        const vector_path = if (load_bound_stores) try attachConfiguredBoundStore(&raw, .vector, options) else null;
-        defer if (vector_path) |bound_path| std.heap.c_allocator.free(bound_path);
-        errdefer if (vector_path != null) raw.detachDatabase(bound_vector_store_schema_name) catch {};
-        const graph_path = if (load_bound_stores) try attachConfiguredBoundStore(&raw, .graph, options) else null;
-        defer if (graph_path) |bound_path| std.heap.c_allocator.free(bound_path);
-        errdefer if (graph_path != null) raw.detachDatabase(bound_graph_store_schema_name) catch {};
-        if (object_path) |bound_path| try validateConfiguredBoundStore(&raw, .object, bound_path);
-        if (vector_path) |bound_path| try validateConfiguredBoundStore(&raw, .vector, bound_path);
-        if (graph_path) |bound_path| try validateConfiguredBoundStore(&raw, .graph, bound_path);
-        const bound_object_store: ?BoundObjectStore = if (object_path != null) .{} else null;
-        const bound_vector_store: ?BoundVectorStore = if (vector_path != null) .{} else null;
-        const bound_graph_store: ?BoundGraphStore = if (graph_path != null) .{} else null;
+        var rows: BoundStoreRows = if (load_bound_stores) try attachConfiguredBoundStores(std.heap.c_allocator, &raw, options) else .{};
+        defer rows.deinit(std.heap.c_allocator);
+        errdefer for (rows.items) |*row| {
+            const schema = row.schema();
+            raw.detachDatabase(schema.sqliteName()) catch {};
+        };
+        const plain_wal_set = try isPlainWalSet(&raw, rows.items);
+        for (rows.items) |*row| try validateConfiguredBoundStore(&raw, row, plain_wal_set);
         if (load_bound_stores and !options.read_only and try commit_protocol.mainDeclaresProtocol(&raw)) {
             // What a stopped enable, or a disable past its commit point, left.
-            var schemas: [4][:0]const u8 = undefined;
-            const members = memberSchemas(&schemas, bound_object_store != null, bound_vector_store != null, bound_graph_store != null);
-            try commit_protocol.removeLeftovers(&raw, members);
+            var schemas: SetSchemas = .{};
+            try commit_protocol.removeLeftovers(&raw, schemas.fromRows(rows.items));
         }
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
@@ -1237,15 +1208,15 @@ pub const Database = struct {
         }
         const notifications = try initNotifications(&raw);
         errdefer deinitNotifications(notifications);
-        return .{
+        var db: Database = .{
             .sqlite_db = raw,
             .notifications = notifications,
-            .bound_object_store = bound_object_store,
-            .bound_vector_store = bound_vector_store,
-            .bound_graph_store = bound_graph_store,
             .extension_registry = registry,
             .reopen = if (load_bound_stores and mode == .detect) .{ .options = options, .extension_mode = extension_mode } else null,
         };
+        errdefer db.removeBoundStores();
+        for (rows.items) |*row| try db.addBoundStore(row.kind, row.name, row.slot);
+        return db;
     }
 
     /// Open a set whose main file holds the CWAL flag (database/cwal_set.zig).
@@ -1268,9 +1239,11 @@ pub const Database = struct {
         try enableForeignKeys(&raw);
         try validateZovaSchema(&raw);
         try @import("vector_maintenance.zig").register(&raw);
-        const bound_object_store: ?BoundObjectStore = if (try validateCwalBoundStore(&raw, .object)) .{} else null;
-        const bound_vector_store: ?BoundVectorStore = if (try validateCwalBoundStore(&raw, .vector)) .{} else null;
-        const bound_graph_store: ?BoundGraphStore = if (try validateCwalBoundStore(&raw, .graph)) .{} else null;
+        // The binding rows must name exactly the stores the set attached.
+        var rows = try loadBoundStoreRows(std.heap.c_allocator, &raw);
+        defer rows.deinit(std.heap.c_allocator);
+        if (try attachedSchemaCount(&raw) != rows.items.len) return error.BoundStoreInvalid;
+        for (rows.items) |*row| try validateCwalBoundStore(&raw, row);
         if (options.read_only) try raw.setQueryOnly(true);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
@@ -1283,34 +1256,16 @@ pub const Database = struct {
         }
         const notifications = try initNotifications(&raw);
         errdefer deinitNotifications(notifications);
-        return .{
+        var db: Database = .{
             .sqlite_db = raw,
             .notifications = notifications,
-            .bound_object_store = bound_object_store,
-            .bound_vector_store = bound_vector_store,
-            .bound_graph_store = bound_graph_store,
             .extension_registry = registry,
             .cwal_conn = conn,
             .reopen = .{ .options = options, .extension_mode = extension_mode },
         };
-    }
-
-    /// Schema names of a set's members, main first, in member order.
-    fn memberSchemas(buffer: *[4][:0]const u8, object: bool, vector: bool, graph: bool) []const [:0]const u8 {
-        var len: usize = 0;
-        buffer[len] = "main";
-        len += 1;
-        const bound = [_]struct { bool, [:0]const u8 }{
-            .{ object, bound_object_store_schema_name },
-            .{ vector, bound_vector_store_schema_name },
-            .{ graph, bound_graph_store_schema_name },
-        };
-        for (bound) |member| {
-            if (!member[0]) continue;
-            buffer[len] = member[1];
-            len += 1;
-        }
-        return buffer[0..len];
+        errdefer db.removeBoundStores();
+        for (rows.items) |*row| try db.addBoundStore(row.kind, row.name, row.slot);
+        return db;
     }
 
     /// The commit protocol of the set this handle has open.
@@ -1358,11 +1313,12 @@ pub const Database = struct {
 
         switch (protocol) {
             .cwal => {
-                var buffer: [4]wal_mode.Member = undefined;
-                try wal_mode.enableAll(&self.sqlite_db, self.setMembers(&buffer));
-                var schemas: [4][:0]const u8 = undefined;
-                const members = memberSchemas(&schemas, self.bound_object_store != null, self.bound_vector_store != null, self.bound_graph_store != null);
-                try cwal_set.enable(&self.sqlite_db, members);
+                var buffer: [max_set_members]wal_mode.Member = undefined;
+                const members = self.setMembers(&buffer);
+                try wal_mode.enableAll(&self.sqlite_db, members);
+                var schemas: [max_set_members][:0]const u8 = undefined;
+                for (members, 0..) |member, index| schemas[index] = member.schema;
+                try cwal_set.enable(&self.sqlite_db, schemas[0..members.len]);
             },
             .plain_wal => try cwal_set.disable(self.cwal_conn.?, &self.sqlite_db),
         }
@@ -1382,7 +1338,7 @@ pub const Database = struct {
     /// Close the underlying SQLite connection.
     pub fn deinit(self: *Database) void {
         self.main_graph_edge_types.deinit();
-        self.bound_graph_edge_types.deinit();
+        self.removeBoundStores();
         self.kv_statements.deinit();
         self.idle_statements.deinit();
         self.graph_walk_scratch.deinit();
@@ -1564,83 +1520,42 @@ pub const Database = struct {
 
     /// Create a named graph for application-provided relationship nodes.
     pub fn createGraph(self: *Database, name: []const u8) Error!void {
-        self.invalidateActiveGraphEdgeTypes();
-        const owns_transaction = try self.beginBoundGraphMutation();
-        var committed = false;
-        errdefer if (owns_transaction and !committed) self.sqlite_db.rollback() catch {};
-        var graphs = self.graphDatabase();
-        try graphs.createGraph(name);
-        if (self.bound_graph_store != null) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBoundGraphMutation(owns_transaction);
-        committed = true;
+        return (try self.defaultGraphs()).createGraph(name);
     }
 
     /// Delete a graph and all of its Zova-owned graph nodes and edges.
     pub fn deleteGraph(self: *Database, name: []const u8) Error!void {
-        self.invalidateActiveGraphEdgeTypes();
-        const owns_transaction = try self.beginBoundGraphMutation();
-        var committed = false;
-        errdefer if (owns_transaction and !committed) self.sqlite_db.rollback() catch {};
-        var graphs = self.graphDatabase();
-        try graphs.deleteGraph(name);
-        if (self.bound_graph_store != null) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBoundGraphMutation(owns_transaction);
-        committed = true;
+        return (try self.defaultGraphs()).deleteGraph(name);
     }
 
     /// Return whether a graph exists.
     pub fn hasGraph(self: *Database, name: []const u8) Error!bool {
-        var graphs = self.graphDatabase();
-        return try graphs.hasGraph(name);
+        return (try self.defaultGraphs()).hasGraph(name);
     }
 
     /// Return owned metadata for one graph.
     pub fn graphInfo(self: *Database, allocator: std.mem.Allocator, name: []const u8) Error!GraphInfo {
-        var graphs = self.graphDatabase();
-        return try graphs.graphInfo(allocator, name);
+        return (try self.defaultGraphs()).graphInfo(allocator, name);
     }
 
     /// List graphs sorted by ascending name.
     pub fn listGraphs(self: *Database, allocator: std.mem.Allocator) Error!GraphList {
-        var graphs = self.graphDatabase();
-        return try graphs.listGraphs(allocator);
+        return (try self.defaultGraphs()).listGraphs(allocator);
     }
 
     /// Create or update a graph node.
     pub fn putGraphNode(self: *Database, input: GraphNodeInput) Error!void {
-        const owns_transaction = try self.beginBoundGraphMutation();
-        var committed = false;
-        errdefer if (owns_transaction and !committed) self.sqlite_db.rollback() catch {};
-        var graphs = self.graphDatabase();
-        try graphs.putGraphNode(input);
-        if (self.bound_graph_store != null) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBoundGraphMutation(owns_transaction);
-        committed = true;
+        return (try self.defaultGraphs()).putGraphNode(input);
     }
 
     /// Upsert graph nodes atomically, using a savepoint in a caller transaction.
     pub fn putGraphNodes(self: *Database, inputs: []const GraphNodeInput) Error!void {
-        const scope = try self.beginBatchMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBatchMutation(scope) catch {};
-        var graphs = self.graphDatabase();
-        try graphs.putGraphNodes(inputs);
-        if (self.bound_graph_store != null and inputs.len != 0) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBatchMutation(scope);
-        committed = true;
+        return (try self.defaultGraphs()).putGraphNodes(inputs);
     }
 
     /// Upsert graph nodes atomically and return aligned opaque row keys.
     pub fn putGraphNodesKeyed(self: *Database, inputs: []const GraphNodeInput, out_keys: []i64) Error!void {
-        if (out_keys.len != inputs.len) return error.InvalidArgument;
-        const scope = try self.beginBatchMutation();
-        var finished = false;
-        errdefer if (!finished) self.rollbackBatchMutation(scope) catch {};
-        var graphs = self.graphDatabase();
-        try graphs.putGraphNodesKeyed(inputs, out_keys);
-        if (self.bound_graph_store != null and inputs.len != 0) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBatchMutation(scope);
-        finished = true;
+        return (try self.defaultGraphs()).putGraphNodesKeyed(inputs, out_keys);
     }
 
     /// Build one graph atomically in an otherwise empty native graph store.
@@ -1652,7 +1567,7 @@ pub const Database = struct {
         out_node_keys: []i64,
         out_edge_keys: []i64,
     ) Error!void {
-        return self.buildFreshGraphKeyedProfiled(graph_name, nodes, edges, out_node_keys, out_edge_keys, null);
+        return (try self.defaultGraphs()).buildFreshGraphKeyed(graph_name, nodes, edges, out_node_keys, out_edge_keys);
     }
 
     pub fn buildFreshGraphKeyedProfiled(
@@ -1664,22 +1579,7 @@ pub const Database = struct {
         out_edge_keys: []i64,
         profile: ?*FreshGraphBuildProfile,
     ) Error!void {
-        self.invalidateActiveGraphEdgeTypes();
-        if (out_node_keys.len != nodes.len or out_edge_keys.len != edges.len) return error.InvalidArgument;
-        const temporary_node_keys = try std.heap.c_allocator.alloc(i64, nodes.len);
-        defer std.heap.c_allocator.free(temporary_node_keys);
-        const temporary_edge_keys = try std.heap.c_allocator.alloc(i64, edges.len);
-        defer std.heap.c_allocator.free(temporary_edge_keys);
-        const scope = try self.beginBatchMutation();
-        var finished = false;
-        errdefer if (!finished) self.rollbackBatchMutation(scope) catch {};
-        var graphs = self.graphDatabase();
-        try graphs.buildFreshGraphKeyedProfiled(graph_name, nodes, edges, temporary_node_keys, temporary_edge_keys, profile);
-        if (self.bound_graph_store != null) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBatchMutation(scope);
-        finished = true;
-        @memcpy(out_node_keys, temporary_node_keys);
-        @memcpy(out_edge_keys, temporary_edge_keys);
+        return (try self.defaultGraphs()).buildFreshGraphKeyedProfiled(graph_name, nodes, edges, out_node_keys, out_edge_keys, profile);
     }
 
     /// Build trusted, final-order graph input atomically without normalization.
@@ -1691,7 +1591,7 @@ pub const Database = struct {
         out_node_keys: []i64,
         out_edge_keys: []i64,
     ) Error!void {
-        return self.buildFreshGraphPreparedKeyedProfiled(graph_name, nodes, edges, out_node_keys, out_edge_keys, null);
+        return (try self.defaultGraphs()).buildFreshGraphPreparedKeyed(graph_name, nodes, edges, out_node_keys, out_edge_keys);
     }
 
     pub fn buildFreshGraphPreparedKeyedProfiled(
@@ -1703,191 +1603,94 @@ pub const Database = struct {
         out_edge_keys: []i64,
         profile: ?*FreshGraphBuildProfile,
     ) Error!void {
-        self.invalidateActiveGraphEdgeTypes();
-        if (out_node_keys.len != nodes.len or out_edge_keys.len != edges.len) return error.InvalidArgument;
-        const temporary_node_keys = try std.heap.c_allocator.alloc(i64, nodes.len);
-        defer std.heap.c_allocator.free(temporary_node_keys);
-        const temporary_edge_keys = try std.heap.c_allocator.alloc(i64, edges.len);
-        defer std.heap.c_allocator.free(temporary_edge_keys);
-        const scope = try self.beginBatchMutation();
-        var finished = false;
-        errdefer if (!finished) self.rollbackBatchMutation(scope) catch {};
-        var graphs = self.graphDatabase();
-        try graphs.buildFreshGraphPreparedKeyedProfiled(graph_name, nodes, edges, temporary_node_keys, temporary_edge_keys, profile);
-        if (self.bound_graph_store != null) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBatchMutation(scope);
-        finished = true;
-        @memcpy(out_node_keys, temporary_node_keys);
-        @memcpy(out_edge_keys, temporary_edge_keys);
+        return (try self.defaultGraphs()).buildFreshGraphPreparedKeyedProfiled(graph_name, nodes, edges, out_node_keys, out_edge_keys, profile);
     }
 
     /// Return an owned graph node.
     pub fn getGraphNode(self: *Database, allocator: std.mem.Allocator, graph_name: []const u8, node_id: []const u8) Error!GraphNode {
-        var graphs = self.graphDatabase();
-        return try graphs.getGraphNode(allocator, graph_name, node_id);
+        return (try self.defaultGraphs()).getGraphNode(allocator, graph_name, node_id);
     }
 
     /// Return whether a graph node exists.
     pub fn hasGraphNode(self: *Database, graph_name: []const u8, node_id: []const u8) Error!bool {
-        var graphs = self.graphDatabase();
-        return try graphs.hasGraphNode(graph_name, node_id);
+        return (try self.defaultGraphs()).hasGraphNode(graph_name, node_id);
     }
 
     /// Delete a graph node and its incident graph edges only.
     pub fn deleteGraphNode(self: *Database, graph_name: []const u8, node_id: []const u8) Error!void {
-        const owns_transaction = try self.beginBoundGraphMutation();
-        var committed = false;
-        errdefer if (owns_transaction and !committed) self.sqlite_db.rollback() catch {};
-        var graphs = self.graphDatabase();
-        try graphs.deleteGraphNode(graph_name, node_id);
-        if (self.bound_graph_store != null) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBoundGraphMutation(owns_transaction);
-        committed = true;
+        return (try self.defaultGraphs()).deleteGraphNode(graph_name, node_id);
     }
 
     /// Delete graph nodes and incident edges atomically, including in caller transactions.
     pub fn deleteGraphNodes(self: *Database, graph_name: []const u8, node_ids: []const []const u8) Error!void {
-        const scope = try self.beginBatchMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBatchMutation(scope) catch {};
-        var graphs = self.graphDatabase();
-        try graphs.deleteGraphNodes(graph_name, node_ids);
-        if (self.bound_graph_store != null and node_ids.len != 0) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBatchMutation(scope);
-        committed = true;
+        return (try self.defaultGraphs()).deleteGraphNodes(graph_name, node_ids);
     }
 
     /// Create an explicit directed graph edge.
     pub fn putGraphEdge(self: *Database, input: GraphEdgeInput) Error!void {
-        self.invalidateActiveGraphEdgeTypes();
-        const owns_transaction = try self.beginBoundGraphMutation();
-        var committed = false;
-        errdefer if (owns_transaction and !committed) self.sqlite_db.rollback() catch {};
-        var graphs = self.graphDatabase();
-        try graphs.putGraphEdge(input);
-        if (self.bound_graph_store != null) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBoundGraphMutation(owns_transaction);
-        committed = true;
+        return (try self.defaultGraphs()).putGraphEdge(input);
     }
 
     /// Insert graph edges atomically, using a savepoint in a caller transaction.
     pub fn putGraphEdges(self: *Database, inputs: []const GraphEdgeInput) Error!void {
-        self.invalidateActiveGraphEdgeTypes();
-        const scope = try self.beginBatchMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBatchMutation(scope) catch {};
-        var graphs = self.graphDatabase();
-        try graphs.putGraphEdges(inputs);
-        if (self.bound_graph_store != null and inputs.len != 0) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBatchMutation(scope);
-        committed = true;
+        return (try self.defaultGraphs()).putGraphEdges(inputs);
     }
 
     /// Insert graph edges atomically and return aligned opaque row keys.
     pub fn putGraphEdgesKeyed(self: *Database, inputs: []const GraphEdgeInput, out_keys: []i64) Error!void {
-        self.invalidateActiveGraphEdgeTypes();
-        if (out_keys.len != inputs.len) return error.InvalidArgument;
-        const scope = try self.beginBatchMutation();
-        var finished = false;
-        errdefer if (!finished) self.rollbackBatchMutation(scope) catch {};
-        var graphs = self.graphDatabase();
-        try graphs.putGraphEdgesKeyed(inputs, out_keys);
-        if (self.bound_graph_store != null and inputs.len != 0) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBatchMutation(scope);
-        finished = true;
+        return (try self.defaultGraphs()).putGraphEdgesKeyed(inputs, out_keys);
     }
 
     pub fn graphEdgePayloadsGetMany(self: *Database, allocator: std.mem.Allocator, graph_name: []const u8, keys: []const i64) Error!GraphEdgePayloadLookupList {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var graphs = self.graphDatabase();
-        return try graphs.graphEdgePayloadsGetMany(allocator, graph_name, keys);
+        return (try self.defaultGraphs()).graphEdgePayloadsGetMany(allocator, graph_name, keys);
     }
 
     pub fn replaceGraphEdgePayloads(self: *Database, graph_name: []const u8, replacements: []const GraphEdgePayloadReplacement) Error!void {
-        const scope = try self.beginBatchMutation();
-        var finished = false;
-        errdefer if (!finished) self.rollbackBatchMutation(scope) catch {};
-        var graphs = self.graphDatabase();
-        try graphs.replaceGraphEdgePayloads(graph_name, replacements);
-        if (self.bound_graph_store != null and replacements.len != 0) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBatchMutation(scope);
-        finished = true;
+        return (try self.defaultGraphs()).replaceGraphEdgePayloads(graph_name, replacements);
     }
 
     /// Return whether an explicit graph edge exists.
     pub fn hasGraphEdge(self: *Database, graph_name: []const u8, from_node_id: []const u8, edge_type: []const u8, to_node_id: []const u8) Error!bool {
-        var graphs = self.graphDatabase();
-        return try graphs.hasGraphEdge(graph_name, from_node_id, edge_type, to_node_id);
+        return (try self.defaultGraphs()).hasGraphEdge(graph_name, from_node_id, edge_type, to_node_id);
     }
 
     /// Return an owned explicit graph edge.
     pub fn getGraphEdge(self: *Database, allocator: std.mem.Allocator, graph_name: []const u8, from_node_id: []const u8, edge_type: []const u8, to_node_id: []const u8) Error!GraphEdge {
-        var graphs = self.graphDatabase();
-        return try graphs.getGraphEdge(allocator, graph_name, from_node_id, edge_type, to_node_id);
+        return (try self.defaultGraphs()).getGraphEdge(allocator, graph_name, from_node_id, edge_type, to_node_id);
     }
 
     /// Delete an explicit graph edge.
     pub fn deleteGraphEdge(self: *Database, input: GraphEdgeInput) Error!void {
-        const owns_transaction = try self.beginBoundGraphMutation();
-        var committed = false;
-        errdefer if (owns_transaction and !committed) self.sqlite_db.rollback() catch {};
-        var graphs = self.graphDatabase();
-        try graphs.deleteGraphEdge(input);
-        if (self.bound_graph_store != null) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBoundGraphMutation(owns_transaction);
-        committed = true;
+        return (try self.defaultGraphs()).deleteGraphEdge(input);
     }
 
     /// Delete graph edges atomically, using a savepoint in a caller transaction.
     /// Missing endpoints and edges are ignored for replay safety.
     pub fn deleteGraphEdges(self: *Database, inputs: []const GraphEdgeInput) Error!void {
-        const scope = try self.beginBatchMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBatchMutation(scope) catch {};
-        var graphs = self.graphDatabase();
-        try graphs.deleteGraphEdges(inputs);
-        if (self.bound_graph_store != null and inputs.len != 0) try incrementBoundEpoch(&self.sqlite_db, .graph);
-        try self.finishBatchMutation(scope);
-        committed = true;
+        return (try self.defaultGraphs()).deleteGraphEdges(inputs);
     }
 
     /// Return bounded incoming or outgoing graph neighbors.
     pub fn graphNeighbors(self: *Database, allocator: std.mem.Allocator, options: GraphNeighborsOptions) Error!GraphNeighborList {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var graphs = self.graphDatabase();
-        return try graphs.graphNeighbors(allocator, options);
+        return (try self.defaultGraphs()).graphNeighbors(allocator, options);
     }
 
     /// Return bounded incoming or outgoing neighbors with opaque row keys.
     pub fn graphNeighborsKeyed(self: *Database, allocator: std.mem.Allocator, options: GraphNeighborsOptions) Error!GraphKeyedNeighborList {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var graphs = self.graphDatabase();
-        return try graphs.graphNeighborsKeyed(allocator, options);
+        return (try self.defaultGraphs()).graphNeighborsKeyed(allocator, options);
     }
 
     pub fn graphNodesGetManyKeyed(self: *Database, allocator: std.mem.Allocator, graph_name: []const u8, keys: []const i64) Error!GraphKeyedNodeLookupList {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var graphs = self.graphDatabase();
-        return try graphs.graphNodesGetManyKeyed(allocator, graph_name, keys);
+        return (try self.defaultGraphs()).graphNodesGetManyKeyed(allocator, graph_name, keys);
     }
 
     pub fn graphEdgesGetManyKeyed(self: *Database, allocator: std.mem.Allocator, graph_name: []const u8, keys: []const i64) Error!GraphKeyedEdgeLookupList {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var graphs = self.graphDatabase();
-        return try graphs.graphEdgesGetManyKeyed(allocator, graph_name, keys);
+        return (try self.defaultGraphs()).graphEdgesGetManyKeyed(allocator, graph_name, keys);
     }
 
     /// Count incoming or outgoing graph edges, optionally restricted by type.
     pub fn graphDegree(self: *Database, options: GraphDegreeOptions) Error!u64 {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var graphs = self.graphDatabase();
-        return try graphs.graphDegree(options);
+        return (try self.defaultGraphs()).graphDegree(options);
     }
 
     /// Count degrees for opaque node keys while preserving caller order.
@@ -1899,34 +1702,22 @@ pub const Database = struct {
         edge_type: ?[]const u8,
         out_degrees: []u64,
     ) Error!void {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var graphs = self.graphDatabase();
-        return try graphs.graphDegreeManyKeyed(graph_name, node_keys, direction, edge_type, out_degrees);
+        return (try self.defaultGraphs()).graphDegreeManyKeyed(graph_name, node_keys, direction, edge_type, out_degrees);
     }
 
     /// Return independently bounded opaque-key node and edge topology pages.
     pub fn graphScan(self: *Database, allocator: std.mem.Allocator, options: GraphScanOptions) Error!GraphScanResult {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var graphs = self.graphDatabase();
-        return try graphs.graphScan(allocator, options);
+        return (try self.defaultGraphs()).graphScan(allocator, options);
     }
 
     /// Return a bounded directed walk from one graph node.
     pub fn graphWalk(self: *Database, allocator: std.mem.Allocator, options: GraphWalkOptions) Error!GraphWalk {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var graphs = self.graphDatabase();
-        return try graphs.graphWalk(allocator, options);
+        return (try self.defaultGraphs()).graphWalk(allocator, options);
     }
 
     /// Return a bounded incoming or outgoing directed walk from one graph node.
     pub fn graphWalkDirection(self: *Database, allocator: std.mem.Allocator, options: GraphWalkDirectionOptions) Error!GraphWalk {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var graphs = self.graphDatabase();
-        return try graphs.graphWalkDirection(allocator, options);
+        return (try self.defaultGraphs()).graphWalkDirection(allocator, options);
     }
 
     /// Run an incoming or outgoing graph walk with diagnostic stage metrics.
@@ -1936,10 +1727,7 @@ pub const Database = struct {
         options: GraphWalkDirectionOptions,
         profile: *GraphWalkScanProfile,
     ) Error!GraphWalk {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var graphs = self.graphDatabase();
-        return try graphs.graphWalkDirectionProfiled(allocator, options, profile);
+        return (try self.defaultGraphs()).graphWalkDirectionProfiled(allocator, options, profile);
     }
 
     /// Copy this database to a new `.zova` destination with SQLite's online
@@ -1948,28 +1736,45 @@ pub const Database = struct {
     /// The destination must not already exist. When verification is enabled,
     /// Zova opens the copy, runs SQLite `quick_check`, and validates object,
     /// chunk, vector, and graph rows through the public read paths.
+    ///
+    /// A set whose bound stores are all named `default` is copied into one
+    /// self-contained file: each store's rows go into main's tables of its
+    /// kind. Any other set is copied as a set: each bound store into its own
+    /// new file beside the destination, `<stem>.<kind>s.<name>.zova` (for
+    /// example `copy.vectors.images.zova`), bound to the copied main. None of
+    /// those files may exist either.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
         try reserveDestinationZovaFile(destination_path);
         errdefer deleteDestinationFile(destination_path);
+        var copies = try StoreCopies.reserve(self, destination_path);
+        defer copies.deinit();
+        errdefer copies.remove();
 
+        try self.copySetPages(destination_path, &copies, options.progress);
+        try self.finishCopy(destination_path, &copies);
+        if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
+    }
+
+    /// Copy main into `destination_path` page by page, then each store:
+    /// inline into the copied main when `copies` is empty, else into its
+    /// file of `copies`.
+    fn copySetPages(self: *Database, destination_path: [:0]const u8, copies: *const StoreCopies, progress: ?ProgressCallback) Error!void {
+        // A CWAL set: one read of every member at one commit, held from the
+        // main copy through the store copies.
+        const read_scope = if (self.cwal_conn != null) try self.beginRead() else false;
+        defer self.endRead(read_scope);
         {
-            // A CWAL set: one read of every member at one commit, held from
-            // the main copy through the store copies.
-            const read_scope = if (self.cwal_conn != null) try self.beginRead() else false;
-            defer self.endRead(read_scope);
-            {
-                var dest = try sqlite.Database.open(destination_path);
-                defer dest.deinit();
-                try backupMainDatabaseReporting(&self.sqlite_db, &dest, options.progress, .main);
-            }
-            try self.inlineBoundStoresIntoDestination(destination_path, options.progress);
-        }
-        if (self.cwal_conn != null) {
             var dest = try sqlite.Database.open(destination_path);
             defer dest.deinit();
-            try clearCommitProtocol(&dest);
+            try backupMainDatabaseReporting(&self.sqlite_db, &dest, progress, .main);
         }
-        if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
+        if (copies.count == 0) return self.inlineBoundStoresIntoDestination(destination_path, progress);
+        var buffer: [max_set_members]wal_mode.Member = undefined;
+        for (self.setMembers(&buffer)[1..], copies.paths[0..copies.count]) |member, path| {
+            var dest = try sqlite.Database.open(path);
+            defer dest.deinit();
+            try backupSchemaReporting(&self.sqlite_db, member.schema, &dest, progress, member.member);
+        }
     }
 
     /// Copy this database's main schema and data into a new in-memory database
@@ -1977,7 +1782,8 @@ pub const Database = struct {
     ///
     /// The returned database is isolated, volatile, and initialized with the
     /// same connection-local SQL vector/graph helpers and notification wiring
-    /// as an opened database.
+    /// as an opened database. Its stores are held inline, so a set with a
+    /// store not named `default` fails with `Misuse` (`backupTo`).
     fn restoreIntoMemory(self: *Database, registry: ExtensionRegistry) Error!Database {
         var raw = try sqlite.Database.open(":memory:");
         errdefer raw.deinit();
@@ -2008,9 +1814,29 @@ pub const Database = struct {
     /// set the copy is a plain standalone file; it needs the writer, the one
     /// handle no other commit can interleave with, and fails with `ReadOnly`
     /// on a reader.
+    ///
+    /// Stores are copied as `backupTo` copies them: inline when every bound
+    /// store is named `default`, else each into its own compacted file
+    /// beside the destination.
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
         try ensureDestinationZovaPathAvailable(destination_path);
         errdefer deleteDestinationFile(destination_path);
+        var copies = try StoreCopies.reserve(self, destination_path);
+        defer copies.deinit();
+        errdefer copies.remove();
+
+        if (copies.count != 0) {
+            // `VACUUM INTO` attaches its target, and a set can use every
+            // attach slot: copy each member page by page, as `backupTo`
+            // does, then vacuum each copy on its own connection.
+            if (self.cwal_conn) |conn| if (!cwal_set.isWriter(conn)) return error.ReadOnly;
+            try self.copySetPages(destination_path, &copies, options.progress);
+            try vacuumCopy(destination_path);
+            for (copies.paths[0..copies.count]) |path| try vacuumCopy(path);
+            try self.finishCopy(destination_path, &copies);
+            if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
+            return;
+        }
 
         // `VACUUM INTO` cannot report pages as it copies: report its start and end.
         const pages = try schemaPageCount(&self.sqlite_db, "main");
@@ -2033,11 +1859,7 @@ pub const Database = struct {
         try ProgressCallback.emit(options.progress, .{ .phase = .copy, .member = .main, .done = pages, .total = pages });
 
         try self.inlineBoundStoresIntoDestination(destination_path, options.progress);
-        if (self.cwal_conn != null) {
-            var dest = try sqlite.Database.open(destination_path);
-            defer dest.deinit();
-            try clearCommitProtocol(&dest);
-        }
+        try self.finishCopy(destination_path, &copies);
         if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
     }
 
@@ -2060,18 +1882,9 @@ pub const Database = struct {
         const reclaim = @import("database/reclaim.zig");
         var budget = reclaim.Budget.init(options.max_pages);
         var result: ReclaimResult = .{};
-        result.entries[result.count] = try reclaim.reclaimSchema(&self.sqlite_db, "main", .main, options.step_pages, &budget);
-        result.count += 1;
-        if (self.bound_object_store != null) {
-            result.entries[result.count] = try reclaim.reclaimSchema(&self.sqlite_db, bound_object_store_schema_name, .object_store, options.step_pages, &budget);
-            result.count += 1;
-        }
-        if (self.bound_vector_store != null) {
-            result.entries[result.count] = try reclaim.reclaimSchema(&self.sqlite_db, bound_vector_store_schema_name, .vector_store, options.step_pages, &budget);
-            result.count += 1;
-        }
-        if (self.bound_graph_store != null) {
-            result.entries[result.count] = try reclaim.reclaimSchema(&self.sqlite_db, bound_graph_store_schema_name, .graph_store, options.step_pages, &budget);
+        var buffer: [max_set_members]wal_mode.Member = undefined;
+        for (self.setMembers(&buffer)) |member| {
+            result.entries[result.count] = try reclaim.reclaimSchema(&self.sqlite_db, member.schema, member.member, member.slot, options.step_pages, &budget);
             result.count += 1;
         }
         return result;
@@ -2085,7 +1898,7 @@ pub const Database = struct {
     /// `ObjectTransactionActive` inside a transaction.
     pub fn checkpoint(self: *Database, mode: CheckpointMode) Error!CheckpointResult {
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return error.ObjectTransactionActive;
-        var buffer: [4]wal_mode.Member = undefined;
+        var buffer: [max_set_members]wal_mode.Member = undefined;
         var result: CheckpointResult = .{};
         for (self.setMembers(&buffer)) |member| {
             result.entries[result.count] = try wal_mode.checkpoint(&self.sqlite_db, member, mode);
@@ -2100,9 +1913,9 @@ pub const Database = struct {
     /// transaction, commits by others show up after it ends. Each call costs
     /// one `pragma data_version` per member and touches no table.
     pub fn hasChanged(self: *Database) Error!bool {
-        var buffer: [4]wal_mode.Member = undefined;
+        var buffer: [max_set_members]wal_mode.Member = undefined;
         const members = self.setMembers(&buffer);
-        var versions: [4]u32 = undefined;
+        var versions: [max_set_members]u32 = undefined;
         for (members, 0..) |member, index| versions[index] = try self.dataVersion(member.schema);
         const changed = self.change_member_count != members.len or
             !std.mem.eql(u32, self.change_versions[0..members.len], versions[0..members.len]);
@@ -2116,7 +1929,7 @@ pub const Database = struct {
     /// connection's commit only when a read transaction starts, so the
     /// pragma runs first to start one.
     fn dataVersion(self: *Database, schema: [:0]const u8) Error!u32 {
-        var sql_buffer: [64]u8 = undefined;
+        var sql_buffer: [128]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma {s}.data_version", .{schema}, 0) catch return error.InvalidArgument;
         try self.sqlite_db.exec(sql);
         var data_version: c_uint = 0;
@@ -2125,21 +1938,21 @@ pub const Database = struct {
         return data_version;
     }
 
-    fn setMembers(self: *const Database, buffer: *[4]wal_mode.Member) []const wal_mode.Member {
+    /// The set's members in member order: main, then the object stores, the
+    /// vector stores and the graph stores, each kind in slot order. The CWAL
+    /// engine indexes members by slot (`cwal_set.readMembers`), not by this
+    /// order.
+    fn setMembers(self: *const Database, buffer: *[max_set_members]wal_mode.Member) []const wal_mode.Member {
         var count: usize = 0;
         buffer[count] = .{ .member = .main, .schema = "main" };
         count += 1;
-        if (self.bound_object_store != null) {
-            buffer[count] = .{ .member = .object_store, .schema = bound_object_store_schema_name };
-            count += 1;
-        }
-        if (self.bound_vector_store != null) {
-            buffer[count] = .{ .member = .vector_store, .schema = bound_vector_store_schema_name };
-            count += 1;
-        }
-        if (self.bound_graph_store != null) {
-            buffer[count] = .{ .member = .graph_store, .schema = bound_graph_store_schema_name };
-            count += 1;
+        for (std.meta.tags(StoreKind)) |kind| {
+            for (self.stores) |entry| {
+                const store = entry orelse continue;
+                if (store.kind != kind) continue;
+                buffer[count] = .{ .member = progressMember(kind), .slot = store.schema.slot, .schema = store.schema.sqliteName() };
+                count += 1;
+            }
         }
         return buffer[0..count];
     }
@@ -2171,85 +1984,147 @@ pub const Database = struct {
         return self.sqlite_db.errorMessage();
     }
 
+    /// Bind the graph store `default` (`bindNamedStore`).
     pub fn bindGraphStore(self: *Database, path: [:0]const u8) Error!void {
-        self.bound_graph_edge_types.clear();
-        return self.bindStore(.graph, path);
+        return self.bindNamedStore(.graph, default_store_name, path);
     }
 
-    /// Move existing single-file graph storage into a new bound graph store.
+    /// Move existing single-file graph storage into a new bound graph store
+    /// named `default` (`splitNamedStore`).
     pub fn splitGraphStore(self: *Database, store_path: [:0]const u8) Error!SplitGraphStoreResult {
-        self.main_graph_edge_types.clear();
-        self.bound_graph_edge_types.clear();
-        return self.splitStore(.graph, store_path);
+        return self.splitStore(.graph, default_store_name, store_path);
     }
 
+    /// Return information about the graph store `default`, if bound.
     pub fn boundGraphStore(self: *Database, allocator: std.mem.Allocator) Error!?BoundGraphStoreInfo {
-        return try loadBoundGraphStoreInfo(allocator, &self.sqlite_db);
+        return try loadBoundGraphStoreInfo(allocator, &self.sqlite_db, default_store_name);
     }
 
+    /// Remove the binding of the graph store `default` (`unbindNamedStore`).
     pub fn unbindGraphStore(self: *Database) Error!void {
-        self.bound_graph_edge_types.clear();
-        return self.unbindStore(.graph);
+        return self.unbindNamedStore(.graph, default_store_name);
     }
 
-    /// Set this main database's optional external object-store binding.
-    ///
-    /// Single-file object storage remains the default until this method is
-    /// called. If a binding already exists, this safely replaces it after the
-    /// new store has been attached and validated.
+    /// Bind the object store `default` (`bindNamedStore`).
     pub fn bindObjectStore(self: *Database, path: [:0]const u8) Error!void {
-        return self.bindStore(.object, path);
+        return self.bindNamedStore(.object, default_store_name, path);
     }
 
-    /// Move existing single-file object storage into a new bound object store.
+    /// Move existing single-file object storage into a new bound object store
+    /// named `default`.
     ///
     /// User SQL tables remain in the main database. The destination must not
     /// already exist, and the main database must not already have an object
     /// store binding.
     pub fn splitObjectStore(self: *Database, store_path: [:0]const u8) Error!SplitObjectStoreResult {
-        return self.splitStore(.object, store_path);
+        return self.splitStore(.object, default_store_name, store_path);
     }
 
-    /// Return information about the optional bound object store, if present.
+    /// Return information about the object store `default`, if bound.
     pub fn boundObjectStore(self: *Database, allocator: std.mem.Allocator) Error!?BoundObjectStoreInfo {
-        return try loadBoundObjectStoreInfo(allocator, &self.sqlite_db);
+        return try loadBoundObjectStoreInfo(allocator, &self.sqlite_db, default_store_name);
     }
 
-    /// Remove the optional object-store binding from this main database.
+    /// Remove the binding of the object store `default`.
     ///
     /// This never deletes or mutates the object store file itself.
     pub fn unbindObjectStore(self: *Database) Error!void {
-        return self.unbindStore(.object);
+        return self.unbindNamedStore(.object, default_store_name);
     }
 
-    /// Set this main database's optional external vector-store binding.
-    ///
-    /// Single-file vector storage remains the default until this method is
-    /// called. If a binding already exists, this safely replaces it after the
-    /// new store has been attached and validated.
+    /// Bind the vector store `default` (`bindNamedStore`).
     pub fn bindVectorStore(self: *Database, path: [:0]const u8) Error!void {
-        return self.bindStore(.vector, path);
+        return self.bindNamedStore(.vector, default_store_name, path);
     }
 
-    /// Move existing single-file vector storage into a new bound vector store.
+    /// Move existing single-file vector storage into a new bound vector store
+    /// named `default`.
     ///
     /// User SQL tables remain in the main database. The destination must not
     /// already exist, and the main database must not already have a vector
     /// store binding.
     pub fn splitVectorStore(self: *Database, store_path: [:0]const u8) Error!SplitVectorStoreResult {
-        return self.splitStore(.vector, store_path);
+        return self.splitStore(.vector, default_store_name, store_path);
     }
 
-    /// Return information about the optional bound vector store, if present.
+    /// Return information about the vector store `default`, if bound.
     pub fn boundVectorStore(self: *Database, allocator: std.mem.Allocator) Error!?BoundVectorStoreInfo {
-        return try loadBoundVectorStoreInfo(allocator, &self.sqlite_db);
+        return try loadBoundVectorStoreInfo(allocator, &self.sqlite_db, default_store_name);
     }
 
-    /// Remove the optional vector-store binding from this main database.
+    /// Remove the binding of the vector store `default`.
     ///
     /// This never deletes or mutates the vector store file itself.
     pub fn unbindVectorStore(self: *Database) Error!void {
-        return self.unbindStore(.vector);
+        return self.unbindNamedStore(.vector, default_store_name);
+    }
+
+    /// Bind the existing store file at `path` as the store `name` of `kind`,
+    /// at the lowest free slot. Up to 30 stores of any kinds can be bound.
+    ///
+    /// Once a store of a kind is bound, calls of that kind that name no
+    /// store go to its `default` store, so main's own tables of that kind
+    /// must be empty: binding the first store of a kind while main holds
+    /// data of that kind fails with `BoundStoreExists` (`splitNamedStore`
+    /// moves it instead). Fails with `InvalidArgument` for a name outside
+    /// `[a-z][a-z0-9_]{0,31}`, `BoundStoreExists` when `(kind, name)` is
+    /// bound or the file is already bound to this database, and
+    /// `BoundStoreLimit` when every slot is taken. The store is attached as
+    /// schema `<kind>_store` for `default` and `<kind>_store_<name>`
+    /// otherwise.
+    pub fn bindNamedStore(self: *Database, kind: StoreKind, name: []const u8, path: [:0]const u8) Error!void {
+        return switch (kind) {
+            inline else => |k| self.bindStore(k, name, path),
+        };
+    }
+
+    /// Move main's own data of `kind` into a new store file at `path`, bound
+    /// as `name`. No store of `kind` may be bound yet (`BoundStoreExists`).
+    pub fn splitNamedStore(self: *Database, kind: StoreKind, name: []const u8, path: [:0]const u8) Error!SplitStoreResult {
+        return switch (kind) {
+            .object => .{ .object = try self.splitStore(.object, name, path) },
+            .vector => .{ .vector = try self.splitStore(.vector, name, path) },
+            .graph => .{ .graph = try self.splitStore(.graph, name, path) },
+        };
+    }
+
+    /// Remove the binding of the store `name` of `kind`
+    /// (`BoundStoreNotFound` when there is none). The store file is neither
+    /// deleted nor changed. Views of the store fail afterwards with
+    /// `BoundStoreNotFound`.
+    pub fn unbindNamedStore(self: *Database, kind: StoreKind, name: []const u8) Error!void {
+        if (!isValidStoreName(name)) return error.InvalidArgument;
+        return switch (kind) {
+            inline else => |k| self.unbindStore(k, name),
+        };
+    }
+
+    /// The binding of the store `name` of `kind`, or null when there is none.
+    /// Free it with `deinit`.
+    pub fn namedStoreInfo(self: *Database, allocator: std.mem.Allocator, kind: StoreKind, name: []const u8) Error!?StoreInfo {
+        if (!isValidStoreName(name)) return error.InvalidArgument;
+        const read_scope = try self.beginRead();
+        defer self.endRead(read_scope);
+        return try loadBoundStoreRow(allocator, &self.sqlite_db, kind, name);
+    }
+
+    /// Every bound store, ordered by slot, read at one commit. Free the list
+    /// with `deinit`.
+    pub fn listStores(self: *Database, allocator: std.mem.Allocator) Error!StoreList {
+        const read_scope = try self.beginRead();
+        defer self.endRead(read_scope);
+        return try loadBoundStoreRows(allocator, &self.sqlite_db);
+    }
+
+    /// A view that routes the calls of `kind` to the bound store `name`.
+    /// Fails with `InvalidArgument` for an invalid name and
+    /// `BoundStoreNotFound` when no such store is bound. The view borrows
+    /// this database and shares its connection and transactions; once the
+    /// store is unbound, its calls fail with `BoundStoreNotFound`.
+    pub fn storeView(self: *Database, kind: StoreKind, name: []const u8) Error!StoreView {
+        if (!isValidStoreName(name)) return error.InvalidArgument;
+        const store = self.findBoundStore(kind, name) orelse return error.BoundStoreNotFound;
+        return .{ .db = self, .kind = kind, .slot = store.schema.slot, .generation = store.generation };
     }
 
     /// Select the compression for object chunks this handle writes from now
@@ -2268,64 +2143,18 @@ pub const Database = struct {
         return self.object_compression;
     }
 
-    /// Create an incremental object writer for this database connection.
-    pub fn objectWriter(self: *Database, allocator: std.mem.Allocator) Error!ObjectWriter {
-        var objects = self.objectDatabase();
-        return .{
-            .inner = try objects.objectWriter(allocator),
-            .sqlite_db = &self.sqlite_db,
-            .bound = self.bound_object_store != null,
-        };
-    }
-
-    /// Create an object writer using an explicitly selected storage profile.
-    /// The streaming profile is accepted by this facade once the selected
-    /// object store supports the fixed-1MiB representation.
-    pub fn objectWriterWithOptions(self: *Database, allocator: std.mem.Allocator, options: ObjectPutOptions) Error!ObjectWriter {
-        var objects = self.objectDatabase();
-        return .{
-            .inner = try objects.objectWriterWithOptions(allocator, options),
-            .sqlite_db = &self.sqlite_db,
-            .bound = self.bound_object_store != null,
-        };
-    }
-
-    /// Open a sequential reader over one stored object and pin its snapshot.
-    pub fn objectReader(self: *Database, id: ObjectId) Error!ObjectReader {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var objects = self.objectDatabase();
-        return .{ .inner = try objects.objectReader(id) };
-    }
-
-    /// Open a seekable, verified reader over one stored object. It pins no
-    /// snapshot between calls and must not outlive this database.
-    pub fn objectSeekableReader(self: *Database, allocator: std.mem.Allocator, id: ObjectId) Error!ObjectSeekableReader {
-        var objects = self.objectDatabase();
-        return objects.objectSeekableReader(allocator, id);
-    }
-
     /// Create a native vector collection.
     pub fn createVectorCollection(
         self: *Database,
         name: []const u8,
         options: VectorCollectionOptions,
     ) Error!void {
-        const scope = try self.beginBoundVectorMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBoundVectorMutation(scope) catch {};
-
-        var vectors = self.vectorDatabase();
-        try vectors.createVectorCollection(name, options);
-        if (self.bound_vector_store != null) try incrementBoundEpoch(&self.sqlite_db, .vector);
-        try self.finishBoundVectorMutation(scope);
-        committed = true;
+        return (try self.defaultVectors()).createVectorCollection(name, options);
     }
 
     /// Return whether a valid vector collection exists.
     pub fn hasVectorCollection(self: *Database, name: []const u8) Error!bool {
-        var vectors = self.vectorDatabase();
-        return vectors.hasVectorCollection(name);
+        return (try self.defaultVectors()).hasVectorCollection(name);
     }
 
     /// Return owned metadata for one existing vector collection.
@@ -2334,8 +2163,7 @@ pub const Database = struct {
         allocator: std.mem.Allocator,
         name: []const u8,
     ) Error!VectorCollectionInfo {
-        var vectors = self.vectorDatabase();
-        return vectors.vectorCollectionInfo(allocator, name);
+        return (try self.defaultVectors()).vectorCollectionInfo(allocator, name);
     }
 
     /// List all vector collections sorted by ascending name.
@@ -2343,8 +2171,7 @@ pub const Database = struct {
         self: *Database,
         allocator: std.mem.Allocator,
     ) Error!VectorCollectionList {
-        var vectors = self.vectorDatabase();
-        return vectors.listVectorCollections(allocator);
+        return (try self.defaultVectors()).listVectorCollections(allocator);
     }
 
     /// Store or replace one vector row in a collection.
@@ -2354,15 +2181,7 @@ pub const Database = struct {
         vector_id: []const u8,
         values: VectorValuesConst,
     ) Error!void {
-        const scope = try self.beginBoundVectorMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBoundVectorMutation(scope) catch {};
-
-        var vectors = self.vectorDatabase();
-        try vectors.putVector(collection_name, vector_id, values);
-        if (self.bound_vector_store != null) try incrementBoundEpoch(&self.sqlite_db, .vector);
-        try self.finishBoundVectorMutation(scope);
-        committed = true;
+        return (try self.defaultVectors()).putVector(collection_name, vector_id, values);
     }
 
     /// Store or replace vector rows atomically, including in caller transactions.
@@ -2371,16 +2190,7 @@ pub const Database = struct {
         collection_name: []const u8,
         inputs: []const VectorInput,
     ) Error!void {
-        try @import("extension_operations.zig").requireSourceIdle(&self.sqlite_db);
-        const scope = try self.beginBatchMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBatchMutation(scope) catch {};
-
-        var vectors = self.vectorDatabase();
-        try vectors.putVectors(collection_name, inputs);
-        if (self.bound_vector_store != null and inputs.len != 0) try incrementBoundEpoch(&self.sqlite_db, .vector);
-        try self.finishBatchMutation(scope);
-        committed = true;
+        return (try self.defaultVectors()).putVectors(collection_name, inputs);
     }
 
     /// Load one vector row into owned memory.
@@ -2390,10 +2200,7 @@ pub const Database = struct {
         collection_name: []const u8,
         vector_id: []const u8,
     ) Error!Vector {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var vectors = self.vectorDatabase();
-        return vectors.getVector(allocator, collection_name, vector_id);
+        return (try self.defaultVectors()).getVector(allocator, collection_name, vector_id);
     }
 
     /// Return whether a vector id exists in an existing collection.
@@ -2402,10 +2209,7 @@ pub const Database = struct {
         collection_name: []const u8,
         vector_id: []const u8,
     ) Error!bool {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var vectors = self.vectorDatabase();
-        return vectors.hasVector(collection_name, vector_id);
+        return (try self.defaultVectors()).hasVector(collection_name, vector_id);
     }
 
     /// Delete one vector row from an existing collection.
@@ -2414,15 +2218,7 @@ pub const Database = struct {
         collection_name: []const u8,
         vector_id: []const u8,
     ) Error!void {
-        const scope = try self.beginBoundVectorMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBoundVectorMutation(scope) catch {};
-
-        var vectors = self.vectorDatabase();
-        try vectors.deleteVector(collection_name, vector_id);
-        if (self.bound_vector_store != null) try incrementBoundEpoch(&self.sqlite_db, .vector);
-        try self.finishBoundVectorMutation(scope);
-        committed = true;
+        return (try self.defaultVectors()).deleteVector(collection_name, vector_id);
     }
 
     /// Delete vector rows atomically, including in caller transactions.
@@ -2432,29 +2228,12 @@ pub const Database = struct {
         collection_name: []const u8,
         vector_ids: []const []const u8,
     ) Error!void {
-        try @import("extension_operations.zig").requireSourceIdle(&self.sqlite_db);
-        const scope = try self.beginBatchMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBatchMutation(scope) catch {};
-
-        var vectors = self.vectorDatabase();
-        try vectors.deleteVectors(collection_name, vector_ids);
-        if (self.bound_vector_store != null and vector_ids.len != 0) try incrementBoundEpoch(&self.sqlite_db, .vector);
-        try self.finishBatchMutation(scope);
-        committed = true;
+        return (try self.defaultVectors()).deleteVectors(collection_name, vector_ids);
     }
 
     /// Delete a vector collection and all private vector rows in it.
     pub fn deleteVectorCollection(self: *Database, name: []const u8) Error!void {
-        const scope = try self.beginBoundVectorMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBoundVectorMutation(scope) catch {};
-
-        var vectors = self.vectorDatabase();
-        try vectors.deleteVectorCollection(name);
-        if (self.bound_vector_store != null) try incrementBoundEpoch(&self.sqlite_db, .vector);
-        try self.finishBoundVectorMutation(scope);
-        committed = true;
+        return (try self.defaultVectors()).deleteVectorCollection(name);
     }
 
     /// Search one vector collection with an exact flat scan.
@@ -2465,10 +2244,7 @@ pub const Database = struct {
         query: VectorValuesConst,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var vectors = self.vectorDatabase();
-        return vectors.searchVectors(allocator, collection_name, query, limit);
+        return (try self.defaultVectors()).searchVectors(allocator, collection_name, query, limit);
     }
 
     /// Search a raw-i8 cosine collection against multiple queries.
@@ -2479,10 +2255,7 @@ pub const Database = struct {
         options: MultiI8CosineSearchOptions,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var vectors = self.vectorDatabase();
-        return vectors.searchMultiI8Cosine(allocator, collection_name, options, limit);
+        return (try self.defaultVectors()).searchMultiI8Cosine(allocator, collection_name, options, limit);
     }
 
     /// Search one vector collection with an exact flat scan and distance cap.
@@ -2494,10 +2267,7 @@ pub const Database = struct {
         max_distance: f64,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var vectors = self.vectorDatabase();
-        return vectors.searchVectorsWithin(allocator, collection_name, query, max_distance, limit);
+        return (try self.defaultVectors()).searchVectorsWithin(allocator, collection_name, query, max_distance, limit);
     }
 
     /// Search one vector collection over a caller-supplied candidate id set.
@@ -2509,10 +2279,7 @@ pub const Database = struct {
         candidate_ids: []const []const u8,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var vectors = self.vectorDatabase();
-        return vectors.searchVectorsIn(allocator, collection_name, query, candidate_ids, limit);
+        return (try self.defaultVectors()).searchVectorsIn(allocator, collection_name, query, candidate_ids, limit);
     }
 
     /// Search one vector collection over candidates with an inclusive distance cap.
@@ -2525,10 +2292,7 @@ pub const Database = struct {
         max_distance: f64,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var vectors = self.vectorDatabase();
-        return vectors.searchVectorsInWithin(allocator, collection_name, query, candidate_ids, max_distance, limit);
+        return (try self.defaultVectors()).searchVectorsInWithin(allocator, collection_name, query, candidate_ids, max_distance, limit);
     }
 
     /// Search one vector collection using an existing vector as the query.
@@ -2539,10 +2303,7 @@ pub const Database = struct {
         source_vector_id: []const u8,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var vectors = self.vectorDatabase();
-        return vectors.searchVectorsById(allocator, collection_name, source_vector_id, limit);
+        return (try self.defaultVectors()).searchVectorsById(allocator, collection_name, source_vector_id, limit);
     }
 
     /// Search candidates using an existing vector as the query.
@@ -2554,10 +2315,7 @@ pub const Database = struct {
         candidate_ids: []const []const u8,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var vectors = self.vectorDatabase();
-        return vectors.searchVectorsByIdIn(allocator, collection_name, source_vector_id, candidate_ids, limit);
+        return (try self.defaultVectors()).searchVectorsByIdIn(allocator, collection_name, source_vector_id, candidate_ids, limit);
     }
 
     /// Search by existing vector id with an inclusive distance cap.
@@ -2569,10 +2327,7 @@ pub const Database = struct {
         max_distance: f64,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var vectors = self.vectorDatabase();
-        return vectors.searchVectorsByIdWithin(allocator, collection_name, source_vector_id, max_distance, limit);
+        return (try self.defaultVectors()).searchVectorsByIdWithin(allocator, collection_name, source_vector_id, max_distance, limit);
     }
 
     /// Search candidates by existing vector id with an inclusive distance cap.
@@ -2585,10 +2340,30 @@ pub const Database = struct {
         max_distance: f64,
         limit: usize,
     ) Error!VectorSearchResults {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var vectors = self.vectorDatabase();
-        return vectors.searchVectorsByIdInWithin(allocator, collection_name, source_vector_id, candidate_ids, max_distance, limit);
+        return (try self.defaultVectors()).searchVectorsByIdInWithin(allocator, collection_name, source_vector_id, candidate_ids, max_distance, limit);
+    }
+
+    /// Create an incremental object writer for this database connection.
+    pub fn objectWriter(self: *Database, allocator: std.mem.Allocator) Error!ObjectWriter {
+        return (try self.defaultObjects()).objectWriter(allocator);
+    }
+
+    /// Create an object writer using an explicitly selected storage profile.
+    /// The streaming profile is accepted by this facade once the selected
+    /// object store supports the fixed-1MiB representation.
+    pub fn objectWriterWithOptions(self: *Database, allocator: std.mem.Allocator, options: ObjectPutOptions) Error!ObjectWriter {
+        return (try self.defaultObjects()).objectWriterWithOptions(allocator, options);
+    }
+
+    /// Open a sequential reader over one stored object and pin its snapshot.
+    pub fn objectReader(self: *Database, id: ObjectId) Error!ObjectReader {
+        return (try self.defaultObjects()).objectReader(id);
+    }
+
+    /// Open a seekable, verified reader over one stored object. It pins no
+    /// snapshot between calls and must not outlive this database.
+    pub fn objectSeekableReader(self: *Database, allocator: std.mem.Allocator, id: ObjectId) Error!ObjectSeekableReader {
+        return (try self.defaultObjects()).objectSeekableReader(allocator, id);
     }
 
     /// Store raw bytes as a content-addressed Zova object.
@@ -2598,88 +2373,37 @@ pub const Database = struct {
     /// referencing the returned id can be written in the same caller
     /// transaction.
     pub fn putObject(self: *Database, bytes: []const u8) Error!ObjectId {
-        if (self.bound_object_store == null) {
-            var objects = self.objectDatabase();
-            return objects.putObject(bytes);
-        }
-
-        const id = objectId(bytes);
-        const existed = try self.hasObject(id);
-        const scope = try self.beginBoundObjectMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
-
-        var objects = self.objectDatabase();
-        const result = try objects.putObject(bytes);
-        if (!existed) try incrementBoundEpoch(&self.sqlite_db, .object);
-        try self.finishBoundObjectMutation(scope);
-        committed = true;
-        return result;
+        return (try self.defaultObjects()).putObject(bytes);
     }
 
     /// Store raw bytes using an explicitly selected storage profile.
     pub fn putObjectWithOptions(self: *Database, bytes: []const u8, options: ObjectPutOptions) Error!ObjectId {
-        if (self.bound_object_store == null) {
-            var objects = self.objectDatabase();
-            return objects.putObjectWithOptions(bytes, options);
-        }
-
-        const id = objectId(bytes);
-        const existed = try self.hasObject(id);
-        const scope = try self.beginBoundObjectMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
-
-        var objects = self.objectDatabase();
-        const result = try objects.putObjectWithOptions(bytes, options);
-        if (!existed) try incrementBoundEpoch(&self.sqlite_db, .object);
-        try self.finishBoundObjectMutation(scope);
-        committed = true;
-        return result;
+        return (try self.defaultObjects()).putObjectWithOptions(bytes, options);
     }
 
     /// Load and verify an object by id.
     pub fn getObject(self: *Database, allocator: std.mem.Allocator, id: ObjectId) Error!Object {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var objects = self.objectDatabase();
-        return objects.getObject(allocator, id);
+        return (try self.defaultObjects()).getObject(allocator, id);
     }
 
     /// Read a byte range from a logical object into a caller-provided buffer.
     pub fn readObjectRange(self: *Database, id: ObjectId, offset: u64, buffer: []u8) Error!usize {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var objects = self.objectDatabase();
-        return objects.readObjectRange(id, offset, buffer);
+        return (try self.defaultObjects()).readObjectRange(id, offset, buffer);
     }
 
     /// Return the public manifest for one object.
     pub fn objectManifest(self: *Database, allocator: std.mem.Allocator, id: ObjectId) Error!ObjectManifest {
-        const read_scope = try self.beginRead();
-        defer self.endRead(read_scope);
-        var objects = self.objectDatabase();
-        return objects.objectManifest(allocator, id);
+        return (try self.defaultObjects()).objectManifest(allocator, id);
     }
 
     /// Return whether a stored chunk hash exists.
     pub fn hasObjectChunk(self: *Database, hash: ObjectChunkId) Error!bool {
-        var objects = self.objectDatabase();
-        return objects.hasObjectChunk(hash);
+        return (try self.defaultObjects()).hasObjectChunk(hash);
     }
 
     /// Store one verified loose object chunk.
     pub fn putObjectChunk(self: *Database, expected_hash: ObjectChunkId, bytes: []const u8) Error!void {
-        const existed = if (self.bound_object_store != null) try self.hasObjectChunk(expected_hash) else false;
-        const scope = try self.beginBoundObjectMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
-
-        var objects = self.objectDatabase();
-        try objects.putObjectChunk(expected_hash, bytes);
-        if (self.bound_object_store != null and !existed) try incrementBoundEpoch(&self.sqlite_db, .object);
-        try self.finishBoundObjectMutation(scope);
-        committed = true;
+        return (try self.defaultObjects()).putObjectChunk(expected_hash, bytes);
     }
 
     /// Store one verified loose chunk using an explicitly selected profile.
@@ -2689,16 +2413,7 @@ pub const Database = struct {
         bytes: []const u8,
         options: ObjectPutOptions,
     ) Error!void {
-        const existed = if (self.bound_object_store != null) try self.hasObjectChunk(expected_hash) else false;
-        const scope = try self.beginBoundObjectMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
-
-        var objects = self.objectDatabase();
-        try objects.putObjectChunkWithOptions(expected_hash, bytes, options);
-        if (self.bound_object_store != null and !existed) try incrementBoundEpoch(&self.sqlite_db, .object);
-        try self.finishBoundObjectMutation(scope);
-        committed = true;
+        return (try self.defaultObjects()).putObjectChunkWithOptions(expected_hash, bytes, options);
     }
 
     /// Assemble a complete object from already-verified chunks.
@@ -2708,15 +2423,7 @@ pub const Database = struct {
         size_bytes: u64,
         chunks: []const ObjectChunk,
     ) Error!void {
-        const scope = try self.beginBoundObjectMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
-
-        var objects = self.objectDatabase();
-        try objects.assembleObjectFromChunks(id, size_bytes, chunks);
-        if (self.bound_object_store != null) try incrementBoundEpoch(&self.sqlite_db, .object);
-        try self.finishBoundObjectMutation(scope);
-        committed = true;
+        return (try self.defaultObjects()).assembleObjectFromChunks(id, size_bytes, chunks);
     }
 
     /// Assemble an object using an explicitly selected storage profile.
@@ -2727,29 +2434,12 @@ pub const Database = struct {
         chunks: []const ObjectChunk,
         options: ObjectPutOptions,
     ) Error!void {
-        const scope = try self.beginBoundObjectMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
-
-        var objects = self.objectDatabase();
-        try objects.assembleObjectFromChunksWithOptions(id, size_bytes, chunks, options);
-        if (self.bound_object_store != null) try incrementBoundEpoch(&self.sqlite_db, .object);
-        try self.finishBoundObjectMutation(scope);
-        committed = true;
+        return (try self.defaultObjects()).assembleObjectFromChunksWithOptions(id, size_bytes, chunks, options);
     }
 
     /// Delete one unreferenced loose chunk if possible.
     pub fn deleteObjectChunk(self: *Database, hash: ObjectChunkId) Error!bool {
-        const scope = try self.beginBoundObjectMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
-
-        var objects = self.objectDatabase();
-        const deleted = try objects.deleteObjectChunk(hash);
-        if (self.bound_object_store != null and deleted) try incrementBoundEpoch(&self.sqlite_db, .object);
-        try self.finishBoundObjectMutation(scope);
-        committed = true;
-        return deleted;
+        return (try self.defaultObjects()).deleteObjectChunk(hash);
     }
 
     /// Load and verify one chunk by hash.
@@ -2758,39 +2448,27 @@ pub const Database = struct {
         allocator: std.mem.Allocator,
         hash: ObjectChunkId,
     ) Error!ObjectChunkData {
-        var objects = self.objectDatabase();
-        return objects.getObjectChunk(allocator, hash);
+        return (try self.defaultObjects()).getObjectChunk(allocator, hash);
     }
 
     /// Return whether an object id exists without loading object bytes.
     pub fn hasObject(self: *Database, id: ObjectId) Error!bool {
-        var objects = self.objectDatabase();
-        return objects.hasObject(id);
+        return (try self.defaultObjects()).hasObject(id);
     }
 
     /// Return the original full object byte length.
     pub fn objectSize(self: *Database, id: ObjectId) Error!u64 {
-        var objects = self.objectDatabase();
-        return objects.objectSize(id);
+        return (try self.defaultObjects()).objectSize(id);
     }
 
     /// Return the number of FastCDC chunks in the object manifest.
     pub fn objectChunkCount(self: *Database, id: ObjectId) Error!u64 {
-        var objects = self.objectDatabase();
-        return objects.objectChunkCount(id);
+        return (try self.defaultObjects()).objectChunkCount(id);
     }
 
     /// Delete one Zova object and garbage-collect its unreferenced chunks.
     pub fn deleteObject(self: *Database, id: ObjectId) Error!void {
-        const scope = try self.beginBoundObjectMutation();
-        var committed = false;
-        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
-
-        var objects = self.objectDatabase();
-        try objects.deleteObject(id);
-        if (self.bound_object_store != null) try incrementBoundEpoch(&self.sqlite_db, .object);
-        try self.finishBoundObjectMutation(scope);
-        committed = true;
+        return (try self.defaultObjects()).deleteObject(id);
     }
 
     /// Load one transactional key-value entry.
@@ -2890,56 +2568,6 @@ pub const Database = struct {
         return .{ .sqlite_db = &self.sqlite_db, .statement_cache = &self.kv_statements };
     }
 
-    fn beginBoundObjectMutation(self: *Database) Error!?BatchMutationScope {
-        if (self.bound_object_store == null) return null;
-        return try self.beginBatchMutation();
-    }
-
-    fn finishBoundObjectMutation(self: *Database, scope: ?BatchMutationScope) Error!void {
-        if (scope) |s| try self.finishBatchMutation(s);
-    }
-
-    fn rollbackBoundObjectMutation(self: *Database, scope: ?BatchMutationScope) Error!void {
-        if (scope) |s| try self.rollbackBatchMutation(s);
-    }
-
-    fn objectDatabase(self: *Database) object_impl.Database {
-        const bound = self.bound_object_store != null;
-        return .{
-            .sqlite_db = &self.sqlite_db,
-            .storage_schema = if (bound) .object_store else .main,
-            // Synchronous object mutations always join an active caller
-            // transaction through an internal savepoint. The streaming writer
-            // keeps its main-store rejection and is allowed inside caller
-            // transactions only for an attached bound object store.
-            .allow_active_transactions = bound,
-            .statement_cache = &self.idle_statements,
-            .compression = self.object_compression,
-            .raw_chunk_table = self.raw_chunk_table,
-        };
-    }
-
-    fn beginBoundVectorMutation(self: *Database) Error!?BatchMutationScope {
-        try @import("extension_operations.zig").requireSourceIdle(&self.sqlite_db);
-        if (self.bound_vector_store == null) return null;
-        return try self.beginBatchMutation();
-    }
-
-    fn finishBoundVectorMutation(self: *Database, scope: ?BatchMutationScope) Error!void {
-        if (scope) |s| try self.finishBatchMutation(s);
-    }
-
-    fn rollbackBoundVectorMutation(self: *Database, scope: ?BatchMutationScope) Error!void {
-        if (scope) |s| try self.rollbackBatchMutation(s);
-    }
-
-    fn beginBoundGraphMutation(self: *Database) Error!bool {
-        try @import("extension_operations.zig").requireSourceIdle(&self.sqlite_db);
-        if (self.bound_graph_store == null or hasActiveTransaction(&self.sqlite_db)) return false;
-        try self.sqlite_db.beginImmediate();
-        return true;
-    }
-
     /// Start an internal read transaction for a public read that issues more
     /// than one statement, so every statement sees the same committed state
     /// even while other handles commit (#259). Inside a caller transaction, or
@@ -2984,32 +2612,6 @@ pub const Database = struct {
         }
     }
 
-    fn finishBoundGraphMutation(self: *Database, owns_transaction: bool) Error!void {
-        if (owns_transaction) try self.sqlite_db.commit();
-    }
-
-    fn vectorDatabase(self: *Database) vector_impl.Database {
-        return .{
-            .sqlite_db = &self.sqlite_db,
-            .storage_schema = if (self.bound_vector_store != null) .vector_store else .main,
-            .statement_cache = &self.idle_statements,
-        };
-    }
-
-    fn graphDatabase(self: *Database) graph_impl.Database {
-        return .{
-            .sqlite_db = &self.sqlite_db,
-            .storage_schema = if (self.bound_graph_store != null) .graph_store else .main,
-            .edge_type_cache = if (self.bound_graph_store != null) &self.bound_graph_edge_types else &self.main_graph_edge_types,
-            .statement_cache = &self.idle_statements,
-            .walk_scratch = &self.graph_walk_scratch,
-        };
-    }
-
-    fn invalidateActiveGraphEdgeTypes(self: *Database) void {
-        if (self.bound_graph_store != null) self.bound_graph_edge_types.clear() else self.main_graph_edge_types.clear();
-    }
-
     fn rejectBoundStoreManagementInsideMainTransaction(self: *Database) Error!void {
         if (hasActiveTransaction(&self.sqlite_db)) {
             return error.ObjectTransactionActive;
@@ -3024,7 +2626,7 @@ pub const Database = struct {
     }
 
     fn inlineBoundStoresIntoDestination(self: *Database, destination_path: [:0]const u8, progress: ?ProgressCallback) Error!void {
-        if (self.bound_object_store == null and self.bound_vector_store == null and self.bound_graph_store == null) return;
+        if (!self.hasBoundStores()) return;
 
         var destination = try sqlite.Database.open(destination_path);
         defer destination.deinit();
@@ -3038,135 +2640,177 @@ pub const Database = struct {
     /// it makes the destination self-contained regardless of the source's
     /// bound object, vector, or graph store configuration.
     ///
+    /// Main has one set of tables per kind and no store names, so only a set
+    /// whose stores are all named `default` is copied this way; any other
+    /// fails with `Misuse`.
+    ///
     /// Each store is copied with SQL, so `copy` progress for its member
     /// reports only the start and end, in the store's pages.
     fn inlineBoundStoresIntoDatabase(self: *Database, destination: *sqlite.Database, progress: ?ProgressCallback) Error!void {
-        if (self.bound_object_store == null and self.bound_vector_store == null and self.bound_graph_store == null) return;
+        if (!self.hasBoundStores()) return;
+        if (!self.copiesInline()) return error.Misuse;
         try @import("vector_maintenance.zig").register(destination);
 
-        if (self.bound_object_store != null) {
-            const pages = try schemaPageCount(&self.sqlite_db, bound_object_store_schema_name);
-            try ProgressCallback.emit(progress, .{ .phase = .copy, .member = .object_store, .done = 0, .total = pages });
-            try clearMainObjectStorage(destination);
-            try copyObjectStorage(&self.sqlite_db, .object_store, destination, .main);
-            try deleteBoundStoreRows(destination, .object);
-            try ProgressCallback.emit(progress, .{ .phase = .copy, .member = .object_store, .done = pages, .total = pages });
-        }
-
-        if (self.bound_vector_store != null) {
-            const pages = try schemaPageCount(&self.sqlite_db, bound_vector_store_schema_name);
-            try ProgressCallback.emit(progress, .{ .phase = .copy, .member = .vector_store, .done = 0, .total = pages });
-            try clearMainVectorStorage(destination);
-            try copyVectorStorage(&self.sqlite_db, .vector_store, destination, .main);
-            try deleteBoundStoreRows(destination, .vector);
-            try ProgressCallback.emit(progress, .{ .phase = .copy, .member = .vector_store, .done = pages, .total = pages });
-        }
-
-        if (self.bound_graph_store != null) {
-            const pages = try schemaPageCount(&self.sqlite_db, bound_graph_store_schema_name);
-            try ProgressCallback.emit(progress, .{ .phase = .copy, .member = .graph_store, .done = 0, .total = pages });
-            try clearMainGraphStorage(destination);
-            try copyGraphStorage(&self.sqlite_db, .graph_store, destination, .main);
-            try deleteBoundStoreRows(destination, .graph);
-            try ProgressCallback.emit(progress, .{ .phase = .copy, .member = .graph_store, .done = pages, .total = pages });
+        var buffer: [max_set_members]wal_mode.Member = undefined;
+        for (self.setMembers(&buffer)[1..]) |member| {
+            const store = self.stores[member.slot - 1].?;
+            const pages = try schemaPageCount(&self.sqlite_db, member.schema);
+            try ProgressCallback.emit(progress, .{ .phase = .copy, .member = member.member, .done = 0, .total = pages });
+            switch (store.kind) {
+                .object => {
+                    try clearMainObjectStorage(destination);
+                    try copyObjectStorage(&self.sqlite_db, store.schema, destination, .main);
+                },
+                .vector => {
+                    try clearMainVectorStorage(destination);
+                    try copyVectorStorage(&self.sqlite_db, store.schema, destination, .main);
+                },
+                .graph => {
+                    try clearMainGraphStorage(destination);
+                    try copyGraphStorage(&self.sqlite_db, store.schema, destination, .main);
+                },
+            }
+            try deleteBoundStoreRows(destination, store.kind);
+            try ProgressCallback.emit(progress, .{ .phase = .copy, .member = member.member, .done = pages, .total = pages });
         }
     }
 
-    /// Bind, or safely replace, the external store of `kind`.
-    fn bindStore(self: *Database, comptime kind: StoreKind, path: [:0]const u8) Error!void {
-        // A CWAL set changes members only while disabled (§7).
-        if (self.cwal_conn != null) return error.Misuse;
-        const schema_name = comptime kind.schemaName();
-        const bound = &@field(self, boundStoreField(kind));
+    /// Whether a copy of this set holds its stores inline in main: every
+    /// bound store is named `default`, so each kind has at most one, and
+    /// main's tables of that kind can take its rows.
+    fn copiesInline(self: *const Database) bool {
+        for (self.stores) |entry| {
+            const store = entry orelse continue;
+            if (!std.mem.eql(u8, store.name(), default_store_name)) return false;
+        }
+        return true;
+    }
 
+    /// Finish a copy of this set at `destination_path`: bind the copied main
+    /// to the store files of `copies`, and make a CWAL set's copy a plain
+    /// set by clearing the protocol from each member.
+    fn finishCopy(self: *Database, destination_path: [:0]const u8, copies: *const StoreCopies) Error!void {
+        var buffer: [max_set_members]wal_mode.Member = undefined;
+        if (copies.count != 0) {
+            var dest = try sqlite.Database.open(destination_path);
+            defer dest.deinit();
+            for (self.setMembers(&buffer)[1..], copies.paths[0..copies.count]) |member, path| {
+                const store = self.stores[member.slot - 1].?;
+                var update = try dest.prepare("update main._zova_bound_stores set path = ?1 where role = ?2 and name = ?3");
+                defer update.deinit();
+                try update.bindText(1, path);
+                try update.bindText(2, store.kind.role());
+                try update.bindText(3, store.name());
+                try update.expectDone();
+                if (self.cwal_conn != null) {
+                    var store_copy = try sqlite.Database.open(path);
+                    defer store_copy.deinit();
+                    try commit_protocol.removeLeftovers(&store_copy, &.{"main"});
+                }
+            }
+        }
+        if (self.cwal_conn != null) {
+            var dest = try sqlite.Database.open(destination_path);
+            defer dest.deinit();
+            try clearCommitProtocol(&dest);
+        }
+    }
+
+    /// Start a store-management call: no CWAL set (it changes members only
+    /// while disabled, §7), no transaction, a read-write main database.
+    fn beginStoreManagement(self: *Database) Error!void {
+        if (self.cwal_conn != null) return error.Misuse;
         try self.rejectBoundStoreManagementInsideMainTransaction();
         try ensureMainDatabaseRole(&self.sqlite_db);
         try ensureBoundStoreTable(&self.sqlite_db);
         if (sqlite.c.sqlite3_db_readonly(self.sqlite_db.handle, "main") == 1) return error.ReadOnly;
+    }
+
+    /// Fail with `BoundStoreExists` when the attached store `store_id` is
+    /// already bound to this database under another name.
+    fn rejectBoundStoreId(self: *Database, store_id: []const u8) Error!void {
+        var rows = try loadBoundStoreRows(std.heap.c_allocator, &self.sqlite_db);
+        defer rows.deinit(std.heap.c_allocator);
+        for (rows.items) |row| {
+            if (std.mem.eql(u8, row.store_id, store_id)) return error.BoundStoreExists;
+        }
+    }
+
+    /// Bind the existing store file `path` as the store `name` of `kind`.
+    fn bindStore(self: *Database, comptime kind: StoreKind, name: []const u8, path: [:0]const u8) Error!void {
+        if (!isValidStoreName(name)) return error.InvalidArgument;
+        try self.beginStoreManagement();
 
         const stored_path = try std.heap.c_allocator.dupeSentinel(u8, path, 0);
         defer std.heap.c_allocator.free(stored_path);
 
-        const had_binding = try hasBoundStoreRow(&self.sqlite_db, kind);
-        if (!had_binding and try StoreStorage(kind).mainHasRows(&self.sqlite_db)) return error.BoundStoreExists;
+        if (try hasBoundStoreRow(&self.sqlite_db, kind, name)) return error.BoundStoreExists;
+        if (!try hasBoundStoreOfKind(&self.sqlite_db, kind) and try StoreStorage(kind).mainHasRows(&self.sqlite_db)) return error.BoundStoreExists;
         // A new binding needs a free slot; check before the store is touched.
-        if (!had_binding) _ = try lowestFreeSlot(&self.sqlite_db);
+        const slot = try lowestFreeSlot(&self.sqlite_db);
+        const schema = kind.schema(name, slot);
 
-        var detached_old = false;
-        if (had_binding and bound.* != null) {
-            try self.sqlite_db.detachDatabase(schema_name);
-            bound.* = null;
-            detached_old = true;
-        }
-        errdefer if (detached_old) self.restoreConfiguredBoundStore(kind) catch {};
-
-        // Attaching or replacing a bound store changes the schemas cached
-        // SQL refers to, so dispose the cache first.
+        // Attaching a bound store changes the schemas cached SQL refers to,
+        // so dispose the cache first.
         self.idle_statements.deinit();
-        try attachStore(&self.sqlite_db, kind, stored_path, false);
-        errdefer self.sqlite_db.detachDatabase(schema_name) catch {};
+        try attachStore(&self.sqlite_db, schema.sqliteName(), stored_path, false);
+        errdefer self.sqlite_db.detachDatabase(schema.sqliteName()) catch {};
 
-        const store_id = try kind.validateAttachedAlloc(std.heap.c_allocator, &self.sqlite_db);
+        const store_id = try kind.validateAttachedAlloc(std.heap.c_allocator, &self.sqlite_db, schema.sqliteName());
         defer std.heap.c_allocator.free(store_id);
+        try self.rejectBoundStoreId(store_id);
 
         var bound_set_id: [64]u8 = undefined;
         randomHex64(&bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema_name, "bound_set_id", &bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema_name, comptime kind.epochKey(), "0");
+        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), "bound_set_id", &bound_set_id);
+        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), comptime kind.epochKey(), "0");
 
-        if (had_binding) {
-            try updateBoundStoreRow(&self.sqlite_db, kind, stored_path, store_id, &bound_set_id);
-        } else {
-            try insertBoundStoreRow(&self.sqlite_db, kind, stored_path, store_id, &bound_set_id);
-        }
-
-        bound.* = .{};
+        const inserted_slot = try insertBoundStoreRow(&self.sqlite_db, kind, name, stored_path, store_id, &bound_set_id);
+        errdefer deleteBoundStoreRow(&self.sqlite_db, kind, name) catch {};
+        if (inserted_slot != slot) return error.BoundStoreInvalid;
+        try self.addBoundStore(kind, name, slot);
     }
 
-    /// Move the single-file storage of `kind` into a new bound store.
-    fn splitStore(self: *Database, comptime kind: StoreKind, store_path: [:0]const u8) Error!StoreStorage(kind).SplitResult {
-        // A CWAL set changes members only while disabled (§7).
-        if (self.cwal_conn != null) return error.Misuse;
+    /// Move the single-file storage of `kind` into a new bound store `name`.
+    fn splitStore(self: *Database, comptime kind: StoreKind, name: []const u8, store_path: [:0]const u8) Error!StoreStorage(kind).SplitResult {
+        if (!isValidStoreName(name)) return error.InvalidArgument;
+        try self.beginStoreManagement();
         const storage = StoreStorage(kind);
-        const schema_name = comptime kind.schemaName();
-        const bound = &@field(self, boundStoreField(kind));
-
-        try self.rejectBoundStoreManagementInsideMainTransaction();
-        try ensureMainDatabaseRole(&self.sqlite_db);
-        try ensureBoundStoreTable(&self.sqlite_db);
-        if (sqlite.c.sqlite3_db_readonly(self.sqlite_db.handle, "main") == 1) return error.ReadOnly;
-        if (try hasBoundStoreRow(&self.sqlite_db, kind)) return error.BoundStoreExists;
-        _ = try lowestFreeSlot(&self.sqlite_db);
+        if (try hasBoundStoreOfKind(&self.sqlite_db, kind)) return error.BoundStoreExists;
+        const slot = try lowestFreeSlot(&self.sqlite_db);
+        const schema = kind.schema(name, slot);
 
         const copied_counts = try storage.counts(&self.sqlite_db, .main);
 
         try storage.create(store_path);
         errdefer deleteDestinationFile(store_path);
 
-        // Attaching or replacing a bound store changes the schemas cached
-        // SQL refers to, so dispose the cache first.
+        // Attaching a bound store changes the schemas cached SQL refers to,
+        // so dispose the cache first.
         self.idle_statements.deinit();
-        try attachStore(&self.sqlite_db, kind, store_path, false);
-        errdefer self.sqlite_db.detachDatabase(schema_name) catch {};
+        try attachStore(&self.sqlite_db, schema.sqliteName(), store_path, false);
+        errdefer self.sqlite_db.detachDatabase(schema.sqliteName()) catch {};
 
         try self.sqlite_db.beginImmediate();
         var committed = false;
         errdefer if (!committed) self.sqlite_db.rollback() catch {};
 
-        const store_id_alloc = try kind.validateAttachedAlloc(std.heap.c_allocator, &self.sqlite_db);
+        const store_id_alloc = try kind.validateAttachedAlloc(std.heap.c_allocator, &self.sqlite_db, schema.sqliteName());
         defer std.heap.c_allocator.free(store_id_alloc);
         const store_id = try copyStoreId(store_id_alloc);
 
         var bound_set_id: [64]u8 = undefined;
         randomHex64(&bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema_name, "bound_set_id", &bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema_name, comptime kind.epochKey(), "0");
-        try insertBoundStoreRow(&self.sqlite_db, kind, store_path, store_id_alloc, &bound_set_id);
+        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), "bound_set_id", &bound_set_id);
+        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), comptime kind.epochKey(), "0");
+        const inserted_slot = try insertBoundStoreRow(&self.sqlite_db, kind, name, store_path, store_id_alloc, &bound_set_id);
+        if (inserted_slot != slot) return error.BoundStoreInvalid;
 
-        bound.* = .{};
-        errdefer bound.* = null;
+        try self.addBoundStore(kind, name, slot);
+        errdefer self.removeBoundStore(slot);
+        if (kind == .graph) self.main_graph_edge_types.clear();
 
-        try storage.copyMainToStore(&self.sqlite_db);
+        try storage.copyMainToStore(&self.sqlite_db, schema);
         try storage.clearMain(&self.sqlite_db);
         try storage.expectMainCleared(&self.sqlite_db);
 
@@ -3184,43 +2828,1367 @@ pub const Database = struct {
         };
     }
 
-    /// Remove the binding of `kind`. Never deletes or mutates the store file.
-    fn unbindStore(self: *Database, comptime kind: StoreKind) Error!void {
+    /// Remove the binding of the store `name` of `kind`. Never deletes or
+    /// mutates the store file.
+    fn unbindStore(self: *Database, comptime kind: StoreKind, name: []const u8) Error!void {
         // A CWAL set changes members only while disabled (§7).
         if (self.cwal_conn != null) return error.Misuse;
         try self.rejectBoundStoreManagementInsideMainTransaction();
-        if (!try hasBoundStoreRow(&self.sqlite_db, kind)) return error.BoundStoreNotFound;
+        var row = (try loadBoundStoreRow(std.heap.c_allocator, &self.sqlite_db, kind, name)) orelse return error.BoundStoreNotFound;
+        defer row.deinit(std.heap.c_allocator);
 
-        const had_attached_store = @field(self, boundStoreField(kind)) != null;
-        try self.detachBoundStore(kind);
-        var deleted = false;
-        errdefer if (had_attached_store and !deleted) self.restoreConfiguredBoundStore(kind) catch {};
+        const attached = self.stores[row.slot - 1] != null;
+        if (attached) {
+            // Cached SQL may refer to the attached schema being removed.
+            self.idle_statements.deinit();
+            const schema = row.schema();
+            try self.sqlite_db.detachDatabase(schema.sqliteName());
+            self.removeBoundStore(row.slot);
+        }
+        errdefer if (attached) self.restoreBoundStore(&row) catch {};
 
-        try deleteBoundStoreRows(&self.sqlite_db, kind);
-        deleted = true;
+        try deleteBoundStoreRow(&self.sqlite_db, kind, name);
     }
 
-    fn detachBoundStore(self: *Database, comptime kind: StoreKind) Error!void {
-        const bound = &@field(self, boundStoreField(kind));
-        if (bound.* == null) return;
-        // Cached SQL may refer to the attached schema being removed.
+    /// Attach a store again after an unbind failed past its detach.
+    fn restoreBoundStore(self: *Database, row: *const BoundStoreRow) Error!void {
+        const schema = row.schema();
         self.idle_statements.deinit();
-        try self.sqlite_db.detachDatabase(comptime kind.schemaName());
-        bound.* = null;
+        try attachStore(&self.sqlite_db, schema.sqliteName(), row.path, false);
+        try self.addBoundStore(row.kind, row.name, row.slot);
     }
 
-    fn restoreConfiguredBoundStore(self: *Database, comptime kind: StoreKind) Error!void {
-        const bound = &@field(self, boundStoreField(kind));
-        if (bound.* != null) return;
-        self.idle_statements.deinit();
-        bound.* = if (try openConfiguredBoundStore(&self.sqlite_db, kind, .{})) .{} else null;
+    fn addBoundStore(self: *Database, kind: StoreKind, name: []const u8, slot: u8) Error!void {
+        std.debug.assert(slot >= 1 and slot <= max_bound_store_slot and self.stores[slot - 1] == null);
+        const store = try std.heap.c_allocator.create(BoundStore);
+        store.* = .{
+            .kind = kind,
+            .name_len = @intCast(name.len),
+            .schema = kind.schema(name, slot),
+            .generation = next_store_generation.fetchAdd(1, .monotonic),
+        };
+        @memcpy(store.name_buf[0..name.len], name);
+        self.stores[slot - 1] = store;
+    }
+
+    fn removeBoundStore(self: *Database, slot: u8) void {
+        const store = self.stores[slot - 1] orelse return;
+        store.edge_types.deinit();
+        std.heap.c_allocator.destroy(store);
+        self.stores[slot - 1] = null;
+    }
+
+    fn removeBoundStores(self: *Database) void {
+        for (1..max_bound_store_slot + 1) |slot| self.removeBoundStore(@intCast(slot));
+    }
+
+    fn findBoundStore(self: *Database, kind: StoreKind, name: []const u8) ?*BoundStore {
+        for (self.stores) |entry| {
+            const store = entry orelse continue;
+            if (store.kind == kind and std.mem.eql(u8, store.name(), name)) return store;
+        }
+        return null;
+    }
+
+    fn boundStoreCount(self: *const Database, kind: StoreKind) usize {
+        var count: usize = 0;
+        for (self.stores) |entry| {
+            if (entry) |store| {
+                if (store.kind == kind) count += 1;
+            }
+        }
+        return count;
+    }
+
+    fn hasBoundStores(self: *const Database) bool {
+        for (self.stores) |entry| if (entry != null) return true;
+        return false;
+    }
+
+    /// The attached store of `kind` a view at `slot` was made for; null for
+    /// a view of main's own tables. `BoundStoreNotFound` once that store is
+    /// unbound, or for a view of main once a store of `kind` is bound.
+    fn resolveStore(self: *Database, kind: StoreKind, slot: u8, generation: u64) Error!?*BoundStore {
+        if (slot == 0) {
+            if (self.boundStoreCount(kind) != 0) return error.BoundStoreNotFound;
+            return null;
+        }
+        const store = self.stores[slot - 1] orelse return error.BoundStoreNotFound;
+        if (store.kind != kind or store.generation != generation) return error.BoundStoreNotFound;
+        return store;
+    }
+
+    /// Where a call of `kind` that names no store goes: main's own tables
+    /// while no store of `kind` is bound, else the `default` store of `kind`
+    /// (`BoundStoreNotFound` when there is none).
+    fn defaultView(self: *Database, comptime View: type, kind: StoreKind) Error!View {
+        if (self.call_route) |route| {
+            if (route.kind != kind) return error.Misuse;
+            return .{ .db = self, .slot = route.slot, .generation = route.generation };
+        }
+        if (self.findBoundStore(kind, default_store_name)) |store| {
+            return .{ .db = self, .slot = store.schema.slot, .generation = store.generation };
+        }
+        if (self.boundStoreCount(kind) != 0) return error.BoundStoreNotFound;
+        return .{ .db = self, .slot = 0, .generation = 0 };
+    }
+
+    fn defaultObjects(self: *Database) Error!ObjectStoreView {
+        return self.defaultView(ObjectStoreView, .object);
+    }
+
+    fn defaultVectors(self: *Database) Error!VectorStoreView {
+        return self.defaultView(VectorStoreView, .vector);
+    }
+
+    fn defaultGraphs(self: *Database) Error!GraphStoreView {
+        return self.defaultView(GraphStoreView, .graph);
+    }
+
+    /// A view of every place that holds data of `kind`: each bound store of
+    /// `kind` in slot order, or main's own tables while none is bound.
+    fn kindViews(self: *Database, comptime View: type, kind: StoreKind, buffer: *[max_bound_store_slot]View) []View {
+        var count: usize = 0;
+        for (self.stores) |entry| {
+            const store = entry orelse continue;
+            if (store.kind != kind) continue;
+            buffer[count] = .{ .db = self, .slot = store.schema.slot, .generation = store.generation };
+            count += 1;
+        }
+        if (count == 0) {
+            buffer[0] = .{ .db = self, .slot = 0, .generation = 0 };
+            count = 1;
+        }
+        return buffer[0..count];
     }
 };
 
-/// Name of the `Database` field that records whether a bound store of `kind` is attached.
-fn boundStoreField(comptime kind: StoreKind) []const u8 {
-    return "bound_" ++ @tagName(kind) ++ "_store";
+/// Most members of a set: main and one per bound-store slot.
+const max_set_members = 1 + max_bound_store_slot;
+
+/// One attached bound store of a `Database`. Heap-allocated: `Database`
+/// moves by value, and graph facades keep a pointer to `edge_types`.
+const BoundStore = struct {
+    kind: StoreKind,
+    name_len: u8,
+    name_buf: [max_store_name_len]u8 = undefined,
+    schema: object_impl.StorageSchema,
+    /// Unique per process, so a view never reaches a later store at the
+    /// same slot.
+    generation: u64,
+    edge_types: graph_impl.GraphEdgeTypeCache = .{},
+
+    fn name(self: *const BoundStore) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+var next_store_generation = std.atomic.Value(u64).init(1);
+
+/// Compact the standalone copy at `path` in place, with the incremental
+/// `auto_vacuum` every file Zova creates or compacts uses.
+fn vacuumCopy(path: [:0]const u8) Error!void {
+    var copy = try sqlite.Database.open(path);
+    defer copy.deinit();
+    try copy.exec("pragma main.auto_vacuum = incremental");
+    try copy.exec("vacuum");
 }
+
+/// The store files of a copy of a set that does not hold its stores inline
+/// (`Database.copiesInline`): one new file beside the copied main per bound
+/// store, `<stem>.<kind>s.<name>.zova`, in `setMembers` order.
+const StoreCopies = struct {
+    paths: [max_bound_store_slot][:0]u8 = undefined,
+    count: usize = 0,
+
+    /// Reserve every store file of a copy of `db` at `destination_path`, or
+    /// none when the copy holds its stores inline. Fails with
+    /// `DestinationExists` when one exists, after removing those reserved.
+    fn reserve(db: *const Database, destination_path: [:0]const u8) Error!StoreCopies {
+        var copies: StoreCopies = .{};
+        if (db.copiesInline()) return copies;
+        errdefer copies.remove();
+        const stem = destination_path[0 .. destination_path.len - ".zova".len];
+        var buffer: [max_set_members]wal_mode.Member = undefined;
+        for (db.setMembers(&buffer)[1..]) |member| {
+            const store = db.stores[member.slot - 1].?;
+            const kind_name = switch (store.kind) {
+                .object => "objects",
+                .vector => "vectors",
+                .graph => "graphs",
+            };
+            const path = std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}.{s}.{s}.zova", .{ stem, kind_name, store.name() }, 0) catch return error.OutOfMemory;
+            reserveDestinationZovaFile(path) catch |err| {
+                std.heap.c_allocator.free(path);
+                return err;
+            };
+            copies.paths[copies.count] = path;
+            copies.count += 1;
+        }
+        return copies;
+    }
+
+    /// Delete the reserved files, then free their paths.
+    fn remove(self: *StoreCopies) void {
+        for (self.paths[0..self.count]) |path| deleteDestinationFile(path);
+        self.deinit();
+    }
+
+    fn deinit(self: *StoreCopies) void {
+        for (self.paths[0..self.count]) |path| std.heap.c_allocator.free(path);
+        self.count = 0;
+    }
+};
+
+/// A `Database` view of one bound store (`Database.storeView`). It holds the
+/// database and the store's slot; `objects`, `vectors` and `graphs` return
+/// the calls of the store's kind, and fail with `Misuse` for another kind.
+/// Every call fails with `BoundStoreNotFound` once the store is unbound.
+pub const StoreView = struct {
+    db: *Database,
+    kind: StoreKind,
+    slot: u8,
+    generation: u64,
+
+    pub fn objects(self: StoreView) Error!ObjectStoreView {
+        if (self.kind != .object) return error.Misuse;
+        return .{ .db = self.db, .slot = self.slot, .generation = self.generation };
+    }
+
+    pub fn vectors(self: StoreView) Error!VectorStoreView {
+        if (self.kind != .vector) return error.Misuse;
+        return .{ .db = self.db, .slot = self.slot, .generation = self.generation };
+    }
+
+    pub fn graphs(self: StoreView) Error!GraphStoreView {
+        if (self.kind != .graph) return error.Misuse;
+        return .{ .db = self.db, .slot = self.slot, .generation = self.generation };
+    }
+
+    /// Whether the store is still bound.
+    pub fn isValid(self: StoreView) bool {
+        _ = self.db.resolveStore(self.kind, self.slot, self.generation) catch return false;
+        return true;
+    }
+};
+
+/// What `Database.splitNamedStore` moved, by store kind.
+pub const SplitStoreResult = union(StoreKind) {
+    object: SplitObjectStoreResult,
+    vector: SplitVectorStoreResult,
+    graph: SplitGraphStoreResult,
+};
+
+/// Schema names of a set's members in member order, built from main's
+/// binding rows before a `Database` exists.
+const SetSchemas = struct {
+    schemas: [max_bound_store_slot]object_impl.StorageSchema = undefined,
+    names: [max_set_members][:0]const u8 = undefined,
+
+    fn fromRows(self: *SetSchemas, rows: []const BoundStoreRow) []const [:0]const u8 {
+        var count: usize = 0;
+        self.names[count] = "main";
+        count += 1;
+        for (std.meta.tags(StoreKind)) |kind| {
+            for (rows) |*row| {
+                if (row.kind != kind) continue;
+                self.schemas[count - 1] = row.schema();
+                self.names[count] = self.schemas[count - 1].sqliteName();
+                count += 1;
+            }
+        }
+        return self.names[0..count];
+    }
+};
+
+fn progressMember(kind: StoreKind) ProgressMember {
+    return switch (kind) {
+        .object => .object_store,
+        .vector => .vector_store,
+        .graph => .graph_store,
+    };
+}
+
+/// Schemas attached to `db` besides `main` and `temp`.
+fn attachedSchemaCount(db: *sqlite.Database) Error!usize {
+    var stmt = try db.prepare("select count(*) from pragma_database_list where seq >= 2");
+    defer stmt.deinit();
+    if (try stmt.step() != .row) return error.SqliteError;
+    return @intCast(stmt.columnInt64(0));
+}
+
+/// Object calls routed to one object store (`Database.storeView`), or to
+/// main's own object tables when no object store is bound.
+pub const ObjectStoreView = struct {
+    db: *Database,
+    /// Bound-store slot, or 0 for main's own tables.
+    slot: u8,
+    /// `BoundStore.generation` of the store the view was made for, so a
+    /// view never reaches a store bound later at the same slot.
+    generation: u64,
+
+    fn store(self: ObjectStoreView) Error!?*BoundStore {
+        return self.db.resolveStore(.object, self.slot, self.generation);
+    }
+
+    fn isBound(self: ObjectStoreView) bool {
+        return self.slot != 0;
+    }
+
+    /// The schema this view reads and writes.
+    pub fn storageSchema(self: ObjectStoreView) Error!object_impl.StorageSchema {
+        return if (try self.store()) |bound| bound.schema else .main;
+    }
+
+    fn incrementEpoch(self: ObjectStoreView) Error!void {
+        const bound = (try self.store()) orelse return;
+        try incrementBoundEpoch(&self.db.sqlite_db, .object, &bound.schema);
+    }
+
+    fn objectDatabase(self: ObjectStoreView) Error!object_impl.Database {
+        const bound = try self.store();
+        return .{
+            .sqlite_db = &self.db.sqlite_db,
+            .storage_schema = if (bound) |b| b.schema else .main,
+            // Synchronous object mutations always join an active caller
+            // transaction through an internal savepoint. The streaming writer
+            // keeps its main-store rejection and is allowed inside caller
+            // transactions only for an attached bound object store.
+            .allow_active_transactions = bound != null,
+            .statement_cache = &self.db.idle_statements,
+            .compression = self.db.object_compression,
+            .raw_chunk_table = self.db.raw_chunk_table,
+        };
+    }
+
+    /// The schema whose epoch an object writer advances when it finishes.
+    fn epochSchema(self: ObjectStoreView) Error!?object_impl.StorageSchema {
+        return if (try self.store()) |bound| bound.schema else null;
+    }
+
+    fn beginBoundObjectMutation(self: ObjectStoreView) Error!?BatchMutationScope {
+        if (!self.isBound()) return null;
+        return try self.db.beginBatchMutation();
+    }
+
+    fn finishBoundObjectMutation(self: ObjectStoreView, scope: ?BatchMutationScope) Error!void {
+        if (scope) |s| try self.db.finishBatchMutation(s);
+    }
+
+    fn rollbackBoundObjectMutation(self: ObjectStoreView, scope: ?BatchMutationScope) Error!void {
+        if (scope) |s| try self.db.rollbackBatchMutation(s);
+    }
+    /// Create an incremental object writer for this database connection.
+    pub fn objectWriter(self: ObjectStoreView, allocator: std.mem.Allocator) Error!ObjectWriter {
+        var objects = try self.objectDatabase();
+        return .{
+            .inner = try objects.objectWriter(allocator),
+            .sqlite_db = &self.db.sqlite_db,
+            .bound = try self.epochSchema(),
+        };
+    }
+
+    /// Create an object writer using an explicitly selected storage profile.
+    /// The streaming profile is accepted by this facade once the selected
+    /// object store supports the fixed-1MiB representation.
+    pub fn objectWriterWithOptions(self: ObjectStoreView, allocator: std.mem.Allocator, options: ObjectPutOptions) Error!ObjectWriter {
+        var objects = try self.objectDatabase();
+        return .{
+            .inner = try objects.objectWriterWithOptions(allocator, options),
+            .sqlite_db = &self.db.sqlite_db,
+            .bound = try self.epochSchema(),
+        };
+    }
+
+    /// Open a sequential reader over one stored object and pin its snapshot.
+    pub fn objectReader(self: ObjectStoreView, id: ObjectId) Error!ObjectReader {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var objects = try self.objectDatabase();
+        return .{ .inner = try objects.objectReader(id) };
+    }
+
+    /// Open a seekable, verified reader over one stored object. It pins no
+    /// snapshot between calls and must not outlive this database.
+    pub fn objectSeekableReader(self: ObjectStoreView, allocator: std.mem.Allocator, id: ObjectId) Error!ObjectSeekableReader {
+        var objects = try self.objectDatabase();
+        return objects.objectSeekableReader(allocator, id);
+    }
+
+    /// Store raw bytes as a content-addressed Zova object.
+    ///
+    /// The put is operation-atomic and joins an active caller transaction
+    /// through an internal savepoint without committing it, so a SQL row
+    /// referencing the returned id can be written in the same caller
+    /// transaction.
+    pub fn putObject(self: ObjectStoreView, bytes: []const u8) Error!ObjectId {
+        if (!self.isBound()) {
+            var objects = try self.objectDatabase();
+            return objects.putObject(bytes);
+        }
+
+        const id = objectId(bytes);
+        const existed = try self.hasObject(id);
+        const scope = try self.beginBoundObjectMutation();
+        var committed = false;
+        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+
+        var objects = try self.objectDatabase();
+        const result = try objects.putObject(bytes);
+        if (!existed) try self.incrementEpoch();
+        try self.finishBoundObjectMutation(scope);
+        committed = true;
+        return result;
+    }
+
+    /// Store raw bytes using an explicitly selected storage profile.
+    pub fn putObjectWithOptions(self: ObjectStoreView, bytes: []const u8, options: ObjectPutOptions) Error!ObjectId {
+        if (!self.isBound()) {
+            var objects = try self.objectDatabase();
+            return objects.putObjectWithOptions(bytes, options);
+        }
+
+        const id = objectId(bytes);
+        const existed = try self.hasObject(id);
+        const scope = try self.beginBoundObjectMutation();
+        var committed = false;
+        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+
+        var objects = try self.objectDatabase();
+        const result = try objects.putObjectWithOptions(bytes, options);
+        if (!existed) try self.incrementEpoch();
+        try self.finishBoundObjectMutation(scope);
+        committed = true;
+        return result;
+    }
+
+    /// Load and verify an object by id.
+    pub fn getObject(self: ObjectStoreView, allocator: std.mem.Allocator, id: ObjectId) Error!Object {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var objects = try self.objectDatabase();
+        return objects.getObject(allocator, id);
+    }
+
+    /// Read a byte range from a logical object into a caller-provided buffer.
+    pub fn readObjectRange(self: ObjectStoreView, id: ObjectId, offset: u64, buffer: []u8) Error!usize {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var objects = try self.objectDatabase();
+        return objects.readObjectRange(id, offset, buffer);
+    }
+
+    /// Return the public manifest for one object.
+    pub fn objectManifest(self: ObjectStoreView, allocator: std.mem.Allocator, id: ObjectId) Error!ObjectManifest {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var objects = try self.objectDatabase();
+        return objects.objectManifest(allocator, id);
+    }
+
+    /// Return whether a stored chunk hash exists.
+    pub fn hasObjectChunk(self: ObjectStoreView, hash: ObjectChunkId) Error!bool {
+        var objects = try self.objectDatabase();
+        return objects.hasObjectChunk(hash);
+    }
+
+    /// Store one verified loose object chunk.
+    pub fn putObjectChunk(self: ObjectStoreView, expected_hash: ObjectChunkId, bytes: []const u8) Error!void {
+        const existed = if (self.isBound()) try self.hasObjectChunk(expected_hash) else false;
+        const scope = try self.beginBoundObjectMutation();
+        var committed = false;
+        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+
+        var objects = try self.objectDatabase();
+        try objects.putObjectChunk(expected_hash, bytes);
+        if (self.isBound() and !existed) try self.incrementEpoch();
+        try self.finishBoundObjectMutation(scope);
+        committed = true;
+    }
+
+    /// Store one verified loose chunk using an explicitly selected profile.
+    pub fn putObjectChunkWithOptions(
+        self: ObjectStoreView,
+        expected_hash: ObjectChunkId,
+        bytes: []const u8,
+        options: ObjectPutOptions,
+    ) Error!void {
+        const existed = if (self.isBound()) try self.hasObjectChunk(expected_hash) else false;
+        const scope = try self.beginBoundObjectMutation();
+        var committed = false;
+        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+
+        var objects = try self.objectDatabase();
+        try objects.putObjectChunkWithOptions(expected_hash, bytes, options);
+        if (self.isBound() and !existed) try self.incrementEpoch();
+        try self.finishBoundObjectMutation(scope);
+        committed = true;
+    }
+
+    /// Assemble a complete object from already-verified chunks.
+    pub fn assembleObjectFromChunks(
+        self: ObjectStoreView,
+        id: ObjectId,
+        size_bytes: u64,
+        chunks: []const ObjectChunk,
+    ) Error!void {
+        const scope = try self.beginBoundObjectMutation();
+        var committed = false;
+        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+
+        var objects = try self.objectDatabase();
+        try objects.assembleObjectFromChunks(id, size_bytes, chunks);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.finishBoundObjectMutation(scope);
+        committed = true;
+    }
+
+    /// Assemble an object using an explicitly selected storage profile.
+    pub fn assembleObjectFromChunksWithOptions(
+        self: ObjectStoreView,
+        id: ObjectId,
+        size_bytes: u64,
+        chunks: []const ObjectChunk,
+        options: ObjectPutOptions,
+    ) Error!void {
+        const scope = try self.beginBoundObjectMutation();
+        var committed = false;
+        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+
+        var objects = try self.objectDatabase();
+        try objects.assembleObjectFromChunksWithOptions(id, size_bytes, chunks, options);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.finishBoundObjectMutation(scope);
+        committed = true;
+    }
+
+    /// Delete one unreferenced loose chunk if possible.
+    pub fn deleteObjectChunk(self: ObjectStoreView, hash: ObjectChunkId) Error!bool {
+        const scope = try self.beginBoundObjectMutation();
+        var committed = false;
+        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+
+        var objects = try self.objectDatabase();
+        const deleted = try objects.deleteObjectChunk(hash);
+        if (self.isBound() and deleted) try self.incrementEpoch();
+        try self.finishBoundObjectMutation(scope);
+        committed = true;
+        return deleted;
+    }
+
+    /// Load and verify one chunk by hash.
+    pub fn getObjectChunk(
+        self: ObjectStoreView,
+        allocator: std.mem.Allocator,
+        hash: ObjectChunkId,
+    ) Error!ObjectChunkData {
+        var objects = try self.objectDatabase();
+        return objects.getObjectChunk(allocator, hash);
+    }
+
+    /// Return whether an object id exists without loading object bytes.
+    pub fn hasObject(self: ObjectStoreView, id: ObjectId) Error!bool {
+        var objects = try self.objectDatabase();
+        return objects.hasObject(id);
+    }
+
+    /// Return the original full object byte length.
+    pub fn objectSize(self: ObjectStoreView, id: ObjectId) Error!u64 {
+        var objects = try self.objectDatabase();
+        return objects.objectSize(id);
+    }
+
+    /// Return the number of FastCDC chunks in the object manifest.
+    pub fn objectChunkCount(self: ObjectStoreView, id: ObjectId) Error!u64 {
+        var objects = try self.objectDatabase();
+        return objects.objectChunkCount(id);
+    }
+
+    /// Delete one Zova object and garbage-collect its unreferenced chunks.
+    pub fn deleteObject(self: ObjectStoreView, id: ObjectId) Error!void {
+        const scope = try self.beginBoundObjectMutation();
+        var committed = false;
+        errdefer if (!committed) self.rollbackBoundObjectMutation(scope) catch {};
+
+        var objects = try self.objectDatabase();
+        try objects.deleteObject(id);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.finishBoundObjectMutation(scope);
+        committed = true;
+    }
+};
+
+/// Vector calls routed to one vector store (`Database.storeView`), or to
+/// main's own vector tables when no vector store is bound.
+pub const VectorStoreView = struct {
+    db: *Database,
+    /// Bound-store slot, or 0 for main's own tables.
+    slot: u8,
+    /// `BoundStore.generation` of the store the view was made for, so a
+    /// view never reaches a store bound later at the same slot.
+    generation: u64,
+
+    fn store(self: VectorStoreView) Error!?*BoundStore {
+        return self.db.resolveStore(.vector, self.slot, self.generation);
+    }
+
+    fn isBound(self: VectorStoreView) bool {
+        return self.slot != 0;
+    }
+
+    /// The schema this view reads and writes.
+    pub fn storageSchema(self: VectorStoreView) Error!object_impl.StorageSchema {
+        return if (try self.store()) |bound| bound.schema else .main;
+    }
+
+    fn incrementEpoch(self: VectorStoreView) Error!void {
+        const bound = (try self.store()) orelse return;
+        try incrementBoundEpoch(&self.db.sqlite_db, .vector, &bound.schema);
+    }
+
+    fn vectorDatabase(self: VectorStoreView) Error!vector_impl.Database {
+        const bound = try self.store();
+        return .{
+            .sqlite_db = &self.db.sqlite_db,
+            .storage_schema = if (bound) |b| b.schema else .main,
+            .statement_cache = &self.db.idle_statements,
+        };
+    }
+
+    fn beginBoundVectorMutation(self: VectorStoreView) Error!?BatchMutationScope {
+        try @import("extension_operations.zig").requireSourceIdle(&self.db.sqlite_db);
+        if (!self.isBound()) return null;
+        return try self.db.beginBatchMutation();
+    }
+
+    fn finishBoundVectorMutation(self: VectorStoreView, scope: ?BatchMutationScope) Error!void {
+        if (scope) |s| try self.db.finishBatchMutation(s);
+    }
+
+    fn rollbackBoundVectorMutation(self: VectorStoreView, scope: ?BatchMutationScope) Error!void {
+        if (scope) |s| try self.db.rollbackBatchMutation(s);
+    }
+    /// Create a native vector collection.
+    pub fn createVectorCollection(
+        self: VectorStoreView,
+        name: []const u8,
+        options: VectorCollectionOptions,
+    ) Error!void {
+        const scope = try self.beginBoundVectorMutation();
+        var committed = false;
+        errdefer if (!committed) self.rollbackBoundVectorMutation(scope) catch {};
+
+        var vectors = try self.vectorDatabase();
+        try vectors.createVectorCollection(name, options);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.finishBoundVectorMutation(scope);
+        committed = true;
+    }
+
+    /// Return whether a valid vector collection exists.
+    pub fn hasVectorCollection(self: VectorStoreView, name: []const u8) Error!bool {
+        var vectors = try self.vectorDatabase();
+        return vectors.hasVectorCollection(name);
+    }
+
+    /// Return owned metadata for one existing vector collection.
+    pub fn vectorCollectionInfo(
+        self: VectorStoreView,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+    ) Error!VectorCollectionInfo {
+        var vectors = try self.vectorDatabase();
+        return vectors.vectorCollectionInfo(allocator, name);
+    }
+
+    /// List all vector collections sorted by ascending name.
+    pub fn listVectorCollections(
+        self: VectorStoreView,
+        allocator: std.mem.Allocator,
+    ) Error!VectorCollectionList {
+        var vectors = try self.vectorDatabase();
+        return vectors.listVectorCollections(allocator);
+    }
+
+    /// Store or replace one vector row in a collection.
+    pub fn putVector(
+        self: VectorStoreView,
+        collection_name: []const u8,
+        vector_id: []const u8,
+        values: VectorValuesConst,
+    ) Error!void {
+        const scope = try self.beginBoundVectorMutation();
+        var committed = false;
+        errdefer if (!committed) self.rollbackBoundVectorMutation(scope) catch {};
+
+        var vectors = try self.vectorDatabase();
+        try vectors.putVector(collection_name, vector_id, values);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.finishBoundVectorMutation(scope);
+        committed = true;
+    }
+
+    /// Store or replace vector rows atomically, including in caller transactions.
+    pub fn putVectors(
+        self: VectorStoreView,
+        collection_name: []const u8,
+        inputs: []const VectorInput,
+    ) Error!void {
+        try @import("extension_operations.zig").requireSourceIdle(&self.db.sqlite_db);
+        const scope = try self.db.beginBatchMutation();
+        var committed = false;
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
+
+        var vectors = try self.vectorDatabase();
+        try vectors.putVectors(collection_name, inputs);
+        if (self.isBound() and inputs.len != 0) try self.incrementEpoch();
+        try self.db.finishBatchMutation(scope);
+        committed = true;
+    }
+
+    /// Load one vector row into owned memory.
+    pub fn getVector(
+        self: VectorStoreView,
+        allocator: std.mem.Allocator,
+        collection_name: []const u8,
+        vector_id: []const u8,
+    ) Error!Vector {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var vectors = try self.vectorDatabase();
+        return vectors.getVector(allocator, collection_name, vector_id);
+    }
+
+    /// Return whether a vector id exists in an existing collection.
+    pub fn hasVector(
+        self: VectorStoreView,
+        collection_name: []const u8,
+        vector_id: []const u8,
+    ) Error!bool {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var vectors = try self.vectorDatabase();
+        return vectors.hasVector(collection_name, vector_id);
+    }
+
+    /// Delete one vector row from an existing collection.
+    pub fn deleteVector(
+        self: VectorStoreView,
+        collection_name: []const u8,
+        vector_id: []const u8,
+    ) Error!void {
+        const scope = try self.beginBoundVectorMutation();
+        var committed = false;
+        errdefer if (!committed) self.rollbackBoundVectorMutation(scope) catch {};
+
+        var vectors = try self.vectorDatabase();
+        try vectors.deleteVector(collection_name, vector_id);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.finishBoundVectorMutation(scope);
+        committed = true;
+    }
+
+    /// Delete vector rows atomically, including in caller transactions.
+    /// Missing and duplicate ids are ignored.
+    pub fn deleteVectors(
+        self: VectorStoreView,
+        collection_name: []const u8,
+        vector_ids: []const []const u8,
+    ) Error!void {
+        try @import("extension_operations.zig").requireSourceIdle(&self.db.sqlite_db);
+        const scope = try self.db.beginBatchMutation();
+        var committed = false;
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
+
+        var vectors = try self.vectorDatabase();
+        try vectors.deleteVectors(collection_name, vector_ids);
+        if (self.isBound() and vector_ids.len != 0) try self.incrementEpoch();
+        try self.db.finishBatchMutation(scope);
+        committed = true;
+    }
+
+    /// Delete a vector collection and all private vector rows in it.
+    pub fn deleteVectorCollection(self: VectorStoreView, name: []const u8) Error!void {
+        const scope = try self.beginBoundVectorMutation();
+        var committed = false;
+        errdefer if (!committed) self.rollbackBoundVectorMutation(scope) catch {};
+
+        var vectors = try self.vectorDatabase();
+        try vectors.deleteVectorCollection(name);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.finishBoundVectorMutation(scope);
+        committed = true;
+    }
+
+    /// Search one vector collection with an exact flat scan.
+    pub fn searchVectors(
+        self: VectorStoreView,
+        allocator: std.mem.Allocator,
+        collection_name: []const u8,
+        query: VectorValuesConst,
+        limit: usize,
+    ) Error!VectorSearchResults {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var vectors = try self.vectorDatabase();
+        return vectors.searchVectors(allocator, collection_name, query, limit);
+    }
+
+    /// Search a raw-i8 cosine collection against multiple queries.
+    pub fn searchMultiI8Cosine(
+        self: VectorStoreView,
+        allocator: std.mem.Allocator,
+        collection_name: []const u8,
+        options: MultiI8CosineSearchOptions,
+        limit: usize,
+    ) Error!VectorSearchResults {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var vectors = try self.vectorDatabase();
+        return vectors.searchMultiI8Cosine(allocator, collection_name, options, limit);
+    }
+
+    /// Search one vector collection with an exact flat scan and distance cap.
+    pub fn searchVectorsWithin(
+        self: VectorStoreView,
+        allocator: std.mem.Allocator,
+        collection_name: []const u8,
+        query: VectorValuesConst,
+        max_distance: f64,
+        limit: usize,
+    ) Error!VectorSearchResults {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var vectors = try self.vectorDatabase();
+        return vectors.searchVectorsWithin(allocator, collection_name, query, max_distance, limit);
+    }
+
+    /// Search one vector collection over a caller-supplied candidate id set.
+    pub fn searchVectorsIn(
+        self: VectorStoreView,
+        allocator: std.mem.Allocator,
+        collection_name: []const u8,
+        query: VectorValuesConst,
+        candidate_ids: []const []const u8,
+        limit: usize,
+    ) Error!VectorSearchResults {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var vectors = try self.vectorDatabase();
+        return vectors.searchVectorsIn(allocator, collection_name, query, candidate_ids, limit);
+    }
+
+    /// Search one vector collection over candidates with an inclusive distance cap.
+    pub fn searchVectorsInWithin(
+        self: VectorStoreView,
+        allocator: std.mem.Allocator,
+        collection_name: []const u8,
+        query: VectorValuesConst,
+        candidate_ids: []const []const u8,
+        max_distance: f64,
+        limit: usize,
+    ) Error!VectorSearchResults {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var vectors = try self.vectorDatabase();
+        return vectors.searchVectorsInWithin(allocator, collection_name, query, candidate_ids, max_distance, limit);
+    }
+
+    /// Search one vector collection using an existing vector as the query.
+    pub fn searchVectorsById(
+        self: VectorStoreView,
+        allocator: std.mem.Allocator,
+        collection_name: []const u8,
+        source_vector_id: []const u8,
+        limit: usize,
+    ) Error!VectorSearchResults {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var vectors = try self.vectorDatabase();
+        return vectors.searchVectorsById(allocator, collection_name, source_vector_id, limit);
+    }
+
+    /// Search candidates using an existing vector as the query.
+    pub fn searchVectorsByIdIn(
+        self: VectorStoreView,
+        allocator: std.mem.Allocator,
+        collection_name: []const u8,
+        source_vector_id: []const u8,
+        candidate_ids: []const []const u8,
+        limit: usize,
+    ) Error!VectorSearchResults {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var vectors = try self.vectorDatabase();
+        return vectors.searchVectorsByIdIn(allocator, collection_name, source_vector_id, candidate_ids, limit);
+    }
+
+    /// Search by existing vector id with an inclusive distance cap.
+    pub fn searchVectorsByIdWithin(
+        self: VectorStoreView,
+        allocator: std.mem.Allocator,
+        collection_name: []const u8,
+        source_vector_id: []const u8,
+        max_distance: f64,
+        limit: usize,
+    ) Error!VectorSearchResults {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var vectors = try self.vectorDatabase();
+        return vectors.searchVectorsByIdWithin(allocator, collection_name, source_vector_id, max_distance, limit);
+    }
+
+    /// Search candidates by existing vector id with an inclusive distance cap.
+    pub fn searchVectorsByIdInWithin(
+        self: VectorStoreView,
+        allocator: std.mem.Allocator,
+        collection_name: []const u8,
+        source_vector_id: []const u8,
+        candidate_ids: []const []const u8,
+        max_distance: f64,
+        limit: usize,
+    ) Error!VectorSearchResults {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var vectors = try self.vectorDatabase();
+        return vectors.searchVectorsByIdInWithin(allocator, collection_name, source_vector_id, candidate_ids, max_distance, limit);
+    }
+};
+
+/// Graph calls routed to one graph store (`Database.storeView`), or to
+/// main's own graph tables when no graph store is bound.
+pub const GraphStoreView = struct {
+    db: *Database,
+    /// Bound-store slot, or 0 for main's own tables.
+    slot: u8,
+    /// `BoundStore.generation` of the store the view was made for, so a
+    /// view never reaches a store bound later at the same slot.
+    generation: u64,
+
+    fn store(self: GraphStoreView) Error!?*BoundStore {
+        return self.db.resolveStore(.graph, self.slot, self.generation);
+    }
+
+    fn isBound(self: GraphStoreView) bool {
+        return self.slot != 0;
+    }
+
+    /// The schema this view reads and writes.
+    pub fn storageSchema(self: GraphStoreView) Error!object_impl.StorageSchema {
+        return if (try self.store()) |bound| bound.schema else .main;
+    }
+
+    fn incrementEpoch(self: GraphStoreView) Error!void {
+        const bound = (try self.store()) orelse return;
+        try incrementBoundEpoch(&self.db.sqlite_db, .graph, &bound.schema);
+    }
+
+    fn graphDatabase(self: GraphStoreView) Error!graph_impl.Database {
+        const bound = try self.store();
+        return .{
+            .sqlite_db = &self.db.sqlite_db,
+            .storage_schema = if (bound) |b| b.schema else .main,
+            .edge_type_cache = if (bound) |b| &b.edge_types else &self.db.main_graph_edge_types,
+            .statement_cache = &self.db.idle_statements,
+            .walk_scratch = &self.db.graph_walk_scratch,
+        };
+    }
+
+    fn invalidateActiveGraphEdgeTypes(self: GraphStoreView) void {
+        const bound = self.store() catch return;
+        if (bound) |b| b.edge_types.clear() else self.db.main_graph_edge_types.clear();
+    }
+
+    fn beginBoundGraphMutation(self: GraphStoreView) Error!bool {
+        try @import("extension_operations.zig").requireSourceIdle(&self.db.sqlite_db);
+        if (!self.isBound() or hasActiveTransaction(&self.db.sqlite_db)) return false;
+        try self.db.sqlite_db.beginImmediate();
+        return true;
+    }
+
+    fn finishBoundGraphMutation(self: GraphStoreView, owns_transaction: bool) Error!void {
+        if (owns_transaction) try self.db.sqlite_db.commit();
+    }
+    /// Create a named graph for application-provided relationship nodes.
+    pub fn createGraph(self: GraphStoreView, name: []const u8) Error!void {
+        self.invalidateActiveGraphEdgeTypes();
+        const owns_transaction = try self.beginBoundGraphMutation();
+        var committed = false;
+        errdefer if (owns_transaction and !committed) self.db.sqlite_db.rollback() catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.createGraph(name);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.finishBoundGraphMutation(owns_transaction);
+        committed = true;
+    }
+
+    /// Delete a graph and all of its Zova-owned graph nodes and edges.
+    pub fn deleteGraph(self: GraphStoreView, name: []const u8) Error!void {
+        self.invalidateActiveGraphEdgeTypes();
+        const owns_transaction = try self.beginBoundGraphMutation();
+        var committed = false;
+        errdefer if (owns_transaction and !committed) self.db.sqlite_db.rollback() catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.deleteGraph(name);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.finishBoundGraphMutation(owns_transaction);
+        committed = true;
+    }
+
+    /// Return whether a graph exists.
+    pub fn hasGraph(self: GraphStoreView, name: []const u8) Error!bool {
+        var graphs = try self.graphDatabase();
+        return try graphs.hasGraph(name);
+    }
+
+    /// Return owned metadata for one graph.
+    pub fn graphInfo(self: GraphStoreView, allocator: std.mem.Allocator, name: []const u8) Error!GraphInfo {
+        var graphs = try self.graphDatabase();
+        return try graphs.graphInfo(allocator, name);
+    }
+
+    /// List graphs sorted by ascending name.
+    pub fn listGraphs(self: GraphStoreView, allocator: std.mem.Allocator) Error!GraphList {
+        var graphs = try self.graphDatabase();
+        return try graphs.listGraphs(allocator);
+    }
+
+    /// Create or update a graph node.
+    pub fn putGraphNode(self: GraphStoreView, input: GraphNodeInput) Error!void {
+        const owns_transaction = try self.beginBoundGraphMutation();
+        var committed = false;
+        errdefer if (owns_transaction and !committed) self.db.sqlite_db.rollback() catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.putGraphNode(input);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.finishBoundGraphMutation(owns_transaction);
+        committed = true;
+    }
+
+    /// Upsert graph nodes atomically, using a savepoint in a caller transaction.
+    pub fn putGraphNodes(self: GraphStoreView, inputs: []const GraphNodeInput) Error!void {
+        const scope = try self.db.beginBatchMutation();
+        var committed = false;
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.putGraphNodes(inputs);
+        if (self.isBound() and inputs.len != 0) try self.incrementEpoch();
+        try self.db.finishBatchMutation(scope);
+        committed = true;
+    }
+
+    /// Upsert graph nodes atomically and return aligned opaque row keys.
+    pub fn putGraphNodesKeyed(self: GraphStoreView, inputs: []const GraphNodeInput, out_keys: []i64) Error!void {
+        if (out_keys.len != inputs.len) return error.InvalidArgument;
+        const scope = try self.db.beginBatchMutation();
+        var finished = false;
+        errdefer if (!finished) self.db.rollbackBatchMutation(scope) catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.putGraphNodesKeyed(inputs, out_keys);
+        if (self.isBound() and inputs.len != 0) try self.incrementEpoch();
+        try self.db.finishBatchMutation(scope);
+        finished = true;
+    }
+
+    /// Build one graph atomically in an otherwise empty native graph store.
+    pub fn buildFreshGraphKeyed(
+        self: GraphStoreView,
+        graph_name: []const u8,
+        nodes: []const FreshGraphNodeInput,
+        edges: []const FreshGraphEdgeInput,
+        out_node_keys: []i64,
+        out_edge_keys: []i64,
+    ) Error!void {
+        return self.buildFreshGraphKeyedProfiled(graph_name, nodes, edges, out_node_keys, out_edge_keys, null);
+    }
+
+    pub fn buildFreshGraphKeyedProfiled(
+        self: GraphStoreView,
+        graph_name: []const u8,
+        nodes: []const FreshGraphNodeInput,
+        edges: []const FreshGraphEdgeInput,
+        out_node_keys: []i64,
+        out_edge_keys: []i64,
+        profile: ?*FreshGraphBuildProfile,
+    ) Error!void {
+        self.invalidateActiveGraphEdgeTypes();
+        if (out_node_keys.len != nodes.len or out_edge_keys.len != edges.len) return error.InvalidArgument;
+        const temporary_node_keys = try std.heap.c_allocator.alloc(i64, nodes.len);
+        defer std.heap.c_allocator.free(temporary_node_keys);
+        const temporary_edge_keys = try std.heap.c_allocator.alloc(i64, edges.len);
+        defer std.heap.c_allocator.free(temporary_edge_keys);
+        const scope = try self.db.beginBatchMutation();
+        var finished = false;
+        errdefer if (!finished) self.db.rollbackBatchMutation(scope) catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.buildFreshGraphKeyedProfiled(graph_name, nodes, edges, temporary_node_keys, temporary_edge_keys, profile);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.db.finishBatchMutation(scope);
+        finished = true;
+        @memcpy(out_node_keys, temporary_node_keys);
+        @memcpy(out_edge_keys, temporary_edge_keys);
+    }
+
+    /// Build trusted, final-order graph input atomically without normalization.
+    pub fn buildFreshGraphPreparedKeyed(
+        self: GraphStoreView,
+        graph_name: []const u8,
+        nodes: []const FreshGraphNodeInput,
+        edges: []const FreshGraphEdgeInput,
+        out_node_keys: []i64,
+        out_edge_keys: []i64,
+    ) Error!void {
+        return self.buildFreshGraphPreparedKeyedProfiled(graph_name, nodes, edges, out_node_keys, out_edge_keys, null);
+    }
+
+    pub fn buildFreshGraphPreparedKeyedProfiled(
+        self: GraphStoreView,
+        graph_name: []const u8,
+        nodes: []const FreshGraphNodeInput,
+        edges: []const FreshGraphEdgeInput,
+        out_node_keys: []i64,
+        out_edge_keys: []i64,
+        profile: ?*FreshGraphBuildProfile,
+    ) Error!void {
+        self.invalidateActiveGraphEdgeTypes();
+        if (out_node_keys.len != nodes.len or out_edge_keys.len != edges.len) return error.InvalidArgument;
+        const temporary_node_keys = try std.heap.c_allocator.alloc(i64, nodes.len);
+        defer std.heap.c_allocator.free(temporary_node_keys);
+        const temporary_edge_keys = try std.heap.c_allocator.alloc(i64, edges.len);
+        defer std.heap.c_allocator.free(temporary_edge_keys);
+        const scope = try self.db.beginBatchMutation();
+        var finished = false;
+        errdefer if (!finished) self.db.rollbackBatchMutation(scope) catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.buildFreshGraphPreparedKeyedProfiled(graph_name, nodes, edges, temporary_node_keys, temporary_edge_keys, profile);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.db.finishBatchMutation(scope);
+        finished = true;
+        @memcpy(out_node_keys, temporary_node_keys);
+        @memcpy(out_edge_keys, temporary_edge_keys);
+    }
+
+    /// Return an owned graph node.
+    pub fn getGraphNode(self: GraphStoreView, allocator: std.mem.Allocator, graph_name: []const u8, node_id: []const u8) Error!GraphNode {
+        var graphs = try self.graphDatabase();
+        return try graphs.getGraphNode(allocator, graph_name, node_id);
+    }
+
+    /// Return whether a graph node exists.
+    pub fn hasGraphNode(self: GraphStoreView, graph_name: []const u8, node_id: []const u8) Error!bool {
+        var graphs = try self.graphDatabase();
+        return try graphs.hasGraphNode(graph_name, node_id);
+    }
+
+    /// Delete a graph node and its incident graph edges only.
+    pub fn deleteGraphNode(self: GraphStoreView, graph_name: []const u8, node_id: []const u8) Error!void {
+        const owns_transaction = try self.beginBoundGraphMutation();
+        var committed = false;
+        errdefer if (owns_transaction and !committed) self.db.sqlite_db.rollback() catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.deleteGraphNode(graph_name, node_id);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.finishBoundGraphMutation(owns_transaction);
+        committed = true;
+    }
+
+    /// Delete graph nodes and incident edges atomically, including in caller transactions.
+    pub fn deleteGraphNodes(self: GraphStoreView, graph_name: []const u8, node_ids: []const []const u8) Error!void {
+        const scope = try self.db.beginBatchMutation();
+        var committed = false;
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.deleteGraphNodes(graph_name, node_ids);
+        if (self.isBound() and node_ids.len != 0) try self.incrementEpoch();
+        try self.db.finishBatchMutation(scope);
+        committed = true;
+    }
+
+    /// Create an explicit directed graph edge.
+    pub fn putGraphEdge(self: GraphStoreView, input: GraphEdgeInput) Error!void {
+        self.invalidateActiveGraphEdgeTypes();
+        const owns_transaction = try self.beginBoundGraphMutation();
+        var committed = false;
+        errdefer if (owns_transaction and !committed) self.db.sqlite_db.rollback() catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.putGraphEdge(input);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.finishBoundGraphMutation(owns_transaction);
+        committed = true;
+    }
+
+    /// Insert graph edges atomically, using a savepoint in a caller transaction.
+    pub fn putGraphEdges(self: GraphStoreView, inputs: []const GraphEdgeInput) Error!void {
+        self.invalidateActiveGraphEdgeTypes();
+        const scope = try self.db.beginBatchMutation();
+        var committed = false;
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.putGraphEdges(inputs);
+        if (self.isBound() and inputs.len != 0) try self.incrementEpoch();
+        try self.db.finishBatchMutation(scope);
+        committed = true;
+    }
+
+    /// Insert graph edges atomically and return aligned opaque row keys.
+    pub fn putGraphEdgesKeyed(self: GraphStoreView, inputs: []const GraphEdgeInput, out_keys: []i64) Error!void {
+        self.invalidateActiveGraphEdgeTypes();
+        if (out_keys.len != inputs.len) return error.InvalidArgument;
+        const scope = try self.db.beginBatchMutation();
+        var finished = false;
+        errdefer if (!finished) self.db.rollbackBatchMutation(scope) catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.putGraphEdgesKeyed(inputs, out_keys);
+        if (self.isBound() and inputs.len != 0) try self.incrementEpoch();
+        try self.db.finishBatchMutation(scope);
+        finished = true;
+    }
+
+    pub fn graphEdgePayloadsGetMany(self: GraphStoreView, allocator: std.mem.Allocator, graph_name: []const u8, keys: []const i64) Error!GraphEdgePayloadLookupList {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var graphs = try self.graphDatabase();
+        return try graphs.graphEdgePayloadsGetMany(allocator, graph_name, keys);
+    }
+
+    pub fn replaceGraphEdgePayloads(self: GraphStoreView, graph_name: []const u8, replacements: []const GraphEdgePayloadReplacement) Error!void {
+        const scope = try self.db.beginBatchMutation();
+        var finished = false;
+        errdefer if (!finished) self.db.rollbackBatchMutation(scope) catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.replaceGraphEdgePayloads(graph_name, replacements);
+        if (self.isBound() and replacements.len != 0) try self.incrementEpoch();
+        try self.db.finishBatchMutation(scope);
+        finished = true;
+    }
+
+    /// Return whether an explicit graph edge exists.
+    pub fn hasGraphEdge(self: GraphStoreView, graph_name: []const u8, from_node_id: []const u8, edge_type: []const u8, to_node_id: []const u8) Error!bool {
+        var graphs = try self.graphDatabase();
+        return try graphs.hasGraphEdge(graph_name, from_node_id, edge_type, to_node_id);
+    }
+
+    /// Return an owned explicit graph edge.
+    pub fn getGraphEdge(self: GraphStoreView, allocator: std.mem.Allocator, graph_name: []const u8, from_node_id: []const u8, edge_type: []const u8, to_node_id: []const u8) Error!GraphEdge {
+        var graphs = try self.graphDatabase();
+        return try graphs.getGraphEdge(allocator, graph_name, from_node_id, edge_type, to_node_id);
+    }
+
+    /// Delete an explicit graph edge.
+    pub fn deleteGraphEdge(self: GraphStoreView, input: GraphEdgeInput) Error!void {
+        const owns_transaction = try self.beginBoundGraphMutation();
+        var committed = false;
+        errdefer if (owns_transaction and !committed) self.db.sqlite_db.rollback() catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.deleteGraphEdge(input);
+        if (self.isBound()) try self.incrementEpoch();
+        try self.finishBoundGraphMutation(owns_transaction);
+        committed = true;
+    }
+
+    /// Delete graph edges atomically, using a savepoint in a caller transaction.
+    /// Missing endpoints and edges are ignored for replay safety.
+    pub fn deleteGraphEdges(self: GraphStoreView, inputs: []const GraphEdgeInput) Error!void {
+        const scope = try self.db.beginBatchMutation();
+        var committed = false;
+        errdefer if (!committed) self.db.rollbackBatchMutation(scope) catch {};
+        var graphs = try self.graphDatabase();
+        try graphs.deleteGraphEdges(inputs);
+        if (self.isBound() and inputs.len != 0) try self.incrementEpoch();
+        try self.db.finishBatchMutation(scope);
+        committed = true;
+    }
+
+    /// Return bounded incoming or outgoing graph neighbors.
+    pub fn graphNeighbors(self: GraphStoreView, allocator: std.mem.Allocator, options: GraphNeighborsOptions) Error!GraphNeighborList {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var graphs = try self.graphDatabase();
+        return try graphs.graphNeighbors(allocator, options);
+    }
+
+    /// Return bounded incoming or outgoing neighbors with opaque row keys.
+    pub fn graphNeighborsKeyed(self: GraphStoreView, allocator: std.mem.Allocator, options: GraphNeighborsOptions) Error!GraphKeyedNeighborList {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var graphs = try self.graphDatabase();
+        return try graphs.graphNeighborsKeyed(allocator, options);
+    }
+
+    pub fn graphNodesGetManyKeyed(self: GraphStoreView, allocator: std.mem.Allocator, graph_name: []const u8, keys: []const i64) Error!GraphKeyedNodeLookupList {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var graphs = try self.graphDatabase();
+        return try graphs.graphNodesGetManyKeyed(allocator, graph_name, keys);
+    }
+
+    pub fn graphEdgesGetManyKeyed(self: GraphStoreView, allocator: std.mem.Allocator, graph_name: []const u8, keys: []const i64) Error!GraphKeyedEdgeLookupList {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var graphs = try self.graphDatabase();
+        return try graphs.graphEdgesGetManyKeyed(allocator, graph_name, keys);
+    }
+
+    /// Count incoming or outgoing graph edges, optionally restricted by type.
+    pub fn graphDegree(self: GraphStoreView, options: GraphDegreeOptions) Error!u64 {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var graphs = try self.graphDatabase();
+        return try graphs.graphDegree(options);
+    }
+
+    /// Count degrees for opaque node keys while preserving caller order.
+    pub fn graphDegreeManyKeyed(
+        self: GraphStoreView,
+        graph_name: []const u8,
+        node_keys: []const i64,
+        direction: GraphNeighborDirection,
+        edge_type: ?[]const u8,
+        out_degrees: []u64,
+    ) Error!void {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var graphs = try self.graphDatabase();
+        return try graphs.graphDegreeManyKeyed(graph_name, node_keys, direction, edge_type, out_degrees);
+    }
+
+    /// Return independently bounded opaque-key node and edge topology pages.
+    pub fn graphScan(self: GraphStoreView, allocator: std.mem.Allocator, options: GraphScanOptions) Error!GraphScanResult {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var graphs = try self.graphDatabase();
+        return try graphs.graphScan(allocator, options);
+    }
+
+    /// Return a bounded directed walk from one graph node.
+    pub fn graphWalk(self: GraphStoreView, allocator: std.mem.Allocator, options: GraphWalkOptions) Error!GraphWalk {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var graphs = try self.graphDatabase();
+        return try graphs.graphWalk(allocator, options);
+    }
+
+    /// Return a bounded incoming or outgoing directed walk from one graph node.
+    pub fn graphWalkDirection(self: GraphStoreView, allocator: std.mem.Allocator, options: GraphWalkDirectionOptions) Error!GraphWalk {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var graphs = try self.graphDatabase();
+        return try graphs.graphWalkDirection(allocator, options);
+    }
+
+    /// Run an incoming or outgoing graph walk with diagnostic stage metrics.
+    pub fn graphWalkDirectionProfiled(
+        self: GraphStoreView,
+        allocator: std.mem.Allocator,
+        options: GraphWalkDirectionOptions,
+        profile: *GraphWalkScanProfile,
+    ) Error!GraphWalk {
+        const read_scope = try self.db.beginRead();
+        defer self.db.endRead(read_scope);
+        var graphs = try self.graphDatabase();
+        return try graphs.graphWalkDirectionProfiled(allocator, options, profile);
+    }
+};
 
 /// The storage operations that differ per bound-store kind.
 fn StoreStorage(comptime kind: StoreKind) type {
@@ -3231,8 +4199,8 @@ fn StoreStorage(comptime kind: StoreKind) type {
             const counts = objectStorageCounts;
             const mainHasRows = mainObjectStorageHasRows;
             const clearMain = clearMainObjectStorage;
-            fn copyMainToStore(db: *sqlite.Database) Error!void {
-                try copyObjectStorage(db, .main, db, .object_store);
+            fn copyMainToStore(db: *sqlite.Database, schema: object_impl.StorageSchema) Error!void {
+                try copyObjectStorage(db, .main, db, schema);
             }
             fn expectMainCleared(_: *sqlite.Database) Error!void {}
         },
@@ -3242,8 +4210,8 @@ fn StoreStorage(comptime kind: StoreKind) type {
             const counts = vectorStorageCounts;
             const mainHasRows = mainVectorStorageHasRows;
             const clearMain = clearMainVectorStorage;
-            fn copyMainToStore(db: *sqlite.Database) Error!void {
-                try copyVectorStorage(db, .main, db, .vector_store);
+            fn copyMainToStore(db: *sqlite.Database, schema: object_impl.StorageSchema) Error!void {
+                try copyVectorStorage(db, .main, db, schema);
             }
             fn expectMainCleared(_: *sqlite.Database) Error!void {}
         },
@@ -3253,8 +4221,8 @@ fn StoreStorage(comptime kind: StoreKind) type {
             const counts = graphStorageCounts;
             const mainHasRows = mainGraphStorageHasRows;
             const clearMain = clearMainGraphStorage;
-            fn copyMainToStore(db: *sqlite.Database) Error!void {
-                try copyGraphStorage(db, .main, db, .graph_store);
+            fn copyMainToStore(db: *sqlite.Database, schema: object_impl.StorageSchema) Error!void {
+                try copyGraphStorage(db, .main, db, schema);
             }
             fn expectMainCleared(db: *sqlite.Database) Error!void {
                 const remaining = try graphStorageCounts(db, .main);
@@ -3316,13 +4284,36 @@ const ensureMainDatabaseRole = @import("database/validation.zig").ensureMainData
 
 const attachStore = @import("database/bound_stores.zig").attachStore;
 
-const StoreKind = @import("database/bound_stores.zig").StoreKind;
+/// Kind of a bound store: object, vector or graph.
+pub const StoreKind = @import("database/bound_stores.zig").StoreKind;
 
-const openConfiguredBoundStore = @import("database/bound_stores.zig").openConfiguredBoundStore;
+/// One bound store: its kind, name, slot, path, identity and epoch.
+pub const StoreInfo = @import("database/bound_stores.zig").BoundStoreRow;
+
+/// Every bound store of a database, ordered by slot (`Database.listStores`).
+pub const StoreList = @import("database/bound_stores.zig").BoundStoreRows;
+
+/// The name of the store a call that names none means.
+pub const default_store_name = @import("database/bound_stores.zig").default_store_name;
+
+/// Whether `name` is a valid store name: `[a-z][a-z0-9_]{0,31}`.
+pub const isValidStoreName = @import("database/bound_stores.zig").isValidStoreName;
+
+/// Most bound stores of one database, of all kinds together.
+pub const max_bound_store_slot = @import("database/types.zig").max_bound_store_slot;
+
+const max_store_name_len = @import("database/bound_stores.zig").max_store_name_len;
+const BoundStoreRow = @import("database/bound_stores.zig").BoundStoreRow;
+const BoundStoreRows = @import("database/bound_stores.zig").BoundStoreRows;
+const loadBoundStoreRow = @import("database/bound_stores.zig").loadBoundStoreRow;
+const loadBoundStoreRows = @import("database/bound_stores.zig").loadBoundStoreRows;
+const hasBoundStoreOfKind = @import("database/bound_stores.zig").hasBoundStoreOfKind;
+const deleteBoundStoreRow = @import("database/bound_stores.zig").deleteBoundStoreRow;
+const isPlainWalSet = @import("database/bound_stores.zig").isPlainWalSet;
 
 const validateConfiguredBoundStore = @import("database/bound_stores.zig").validateConfiguredBoundStore;
 
-const attachConfiguredBoundStore = @import("database/bound_stores.zig").attachConfiguredBoundStore;
+const attachConfiguredBoundStores = @import("database/bound_stores.zig").attachConfiguredBoundStores;
 
 const prepareSchemaSql = @import("database/metadata.zig").prepareSchemaSql;
 
@@ -3413,8 +4404,6 @@ const loadBoundGraphStoreInfo = @import("database/bound_stores.zig").loadBoundGr
 const lowestFreeSlot = @import("database/bound_stores.zig").lowestFreeSlot;
 const insertBoundStoreRow = @import("database/bound_stores.zig").insertBoundStoreRow;
 
-const updateBoundStoreRow = @import("database/bound_stores.zig").updateBoundStoreRow;
-
 const incrementBoundEpoch = @import("database/bound_stores.zig").incrementBoundEpoch;
 
 const objectStoreIdAlloc = @import("database/metadata.zig").objectStoreIdAlloc;
@@ -3439,10 +4428,11 @@ const isReservedZovaName = @import("database/bound_stores.zig").isReservedZovaNa
 
 const backupMainDatabase = @import("database/backup.zig").backupMainDatabase;
 const backupMainDatabaseReporting = @import("database/backup.zig").backupMainDatabaseReporting;
+const backupSchemaReporting = @import("database/backup.zig").backupSchemaReporting;
 
 /// Page count of one attached schema (`main` or a bound-store schema name).
-fn schemaPageCount(db: *sqlite.Database, comptime schema_name: []const u8) Error!u64 {
-    var stmt = try db.prepare("pragma " ++ schema_name ++ ".page_count");
+fn schemaPageCount(db: *sqlite.Database, schema_name: []const u8) Error!u64 {
+    var stmt = try prepareSchemaSql(db, "pragma {s}.page_count", .{schema_name});
     defer stmt.deinit();
     if ((try stmt.step()) != .row) return error.Corrupt;
     return try sqliteI64ToU64(stmt.columnInt64(0));
@@ -3486,14 +4476,22 @@ fn verifyCurrentDatabase(db: *Database, progress: ?ProgressCallback) Error!void 
 }
 
 fn countVerifyItems(db: *Database) Error!u64 {
-    const object_prefix = if (db.bound_object_store != null) "object_store." else "";
-    const vector_prefix = if (db.bound_vector_store != null) "vector_store." else "";
-    var stmt = try prepareSchemaSql(&db.sqlite_db,
-        \\select (select count(*) from {s}_zova_objects)
-        \\  + (select count(*) from {s}_zova_chunks)
-        \\  + (select count(*) from {s}_zova_vectors v join {s}_zova_vector_collections c on c.collection_key = v.collection_key)
-        \\  + (select count(*) from _zova_kv)
-    , .{ object_prefix, object_prefix, vector_prefix, vector_prefix });
+    var total = try countRows(&db.sqlite_db, "select count(*) from _zova_kv", .{});
+    var objects: [max_bound_store_slot]ObjectStoreView = undefined;
+    for (db.kindViews(ObjectStoreView, .object, &objects)) |view| {
+        const prefix = (try view.storageSchema()).prefix();
+        total += try countRows(&db.sqlite_db, "select (select count(*) from {s}_zova_objects) + (select count(*) from {s}_zova_chunks)", .{ prefix, prefix });
+    }
+    var vectors: [max_bound_store_slot]VectorStoreView = undefined;
+    for (db.kindViews(VectorStoreView, .vector, &vectors)) |view| {
+        const prefix = (try view.storageSchema()).prefix();
+        total += try countRows(&db.sqlite_db, "select count(*) from {s}_zova_vectors v join {s}_zova_vector_collections c on c.collection_key = v.collection_key", .{ prefix, prefix });
+    }
+    return total;
+}
+
+fn countRows(db: *sqlite.Database, comptime sql: []const u8, args: anytype) Error!u64 {
+    var stmt = try prepareSchemaSql(db, sql, args);
     defer stmt.deinit();
     if ((try stmt.step()) != .row) return error.Corrupt;
     return try sqliteI64ToU64(stmt.columnInt64(0));
@@ -3501,9 +4499,8 @@ fn countVerifyItems(db: *Database) Error!u64 {
 
 fn verifyQuickCheck(db: *Database) Error!void {
     try verifyQuickCheckMain(&db.sqlite_db);
-    if (db.bound_object_store != null) try verifyQuickCheckAttached(&db.sqlite_db, bound_object_store_schema_name);
-    if (db.bound_vector_store != null) try verifyQuickCheckAttached(&db.sqlite_db, bound_vector_store_schema_name);
-    if (db.bound_graph_store != null) try verifyQuickCheckAttached(&db.sqlite_db, bound_graph_store_schema_name);
+    var buffer: [max_set_members]wal_mode.Member = undefined;
+    for (db.setMembers(&buffer)[1..]) |member| try verifyQuickCheckAttached(&db.sqlite_db, member.schema);
 }
 
 const verifyQuickCheckMain = @import("database/backup.zig").verifyQuickCheckMain;
@@ -3517,7 +4514,14 @@ const expectQuickCheckOk = @import("database/backup.zig").expectQuickCheckOk;
 /// buffer whatever the object size. The reader checks the manifest shape,
 /// every chunk's size and SHA-256, and the whole-object SHA-256 against the id.
 fn verifyStoredObjects(db: *Database, progress: *VerifyProgress) Error!void {
-    const prefix = if (db.bound_object_store != null) "object_store." else "";
+    var views: [max_bound_store_slot]ObjectStoreView = undefined;
+    for (db.kindViews(ObjectStoreView, .object, &views)) |view| try verifyStoredObjectsIn(view, progress);
+}
+
+fn verifyStoredObjectsIn(view: ObjectStoreView, progress: *VerifyProgress) Error!void {
+    const db = view.db;
+    const schema = try view.storageSchema();
+    const prefix = schema.prefix();
     var objects = try prepareSchemaSql(&db.sqlite_db, "select object_id from {s}_zova_objects order by object_id", .{prefix});
     defer objects.deinit();
 
@@ -3529,7 +4533,7 @@ fn verifyStoredObjects(db: *Database, progress: *VerifyProgress) Error!void {
         var id: ObjectId = undefined;
         @memcpy(id[0..], blob);
 
-        var reader = try db.objectReader(id);
+        var reader = try view.objectReader(id);
         defer reader.deinit();
         while (true) {
             // A failed read closes the reader and returns its real error, so
@@ -3548,9 +4552,15 @@ fn verifyStoredObjects(db: *Database, progress: *VerifyProgress) Error!void {
 /// Chunks within the FastCDC limit use `getObjectChunk`; larger chunks can only
 /// be fixed-1m streaming chunks and get the same checks against that limit.
 fn verifyStoredChunks(db: *Database, progress: *VerifyProgress) Error!void {
-    const allocator = verify_allocator;
+    var views: [max_bound_store_slot]ObjectStoreView = undefined;
+    for (db.kindViews(ObjectStoreView, .object, &views)) |view| try verifyStoredChunksIn(view, progress);
+}
 
-    const prefix = if (db.bound_object_store != null) "object_store." else "";
+fn verifyStoredChunksIn(view: ObjectStoreView, progress: *VerifyProgress) Error!void {
+    const allocator = verify_allocator;
+    const db = view.db;
+    const schema = try view.storageSchema();
+    const prefix = schema.prefix();
     var chunks = try prepareSchemaSql(&db.sqlite_db, "select chunk_hash, size_bytes from {s}_zova_chunks order by chunk_hash", .{prefix});
     defer chunks.deinit();
 
@@ -3565,7 +4575,7 @@ fn verifyStoredChunks(db: *Database, progress: *VerifyProgress) Error!void {
         if (size > @as(i64, @intCast(fastcdc_max_chunk_size))) {
             try verifyFixedChunk(db, prefix, hash);
         } else {
-            var chunk = try db.getObjectChunk(allocator, hash);
+            var chunk = try view.getObjectChunk(allocator, hash);
             chunk.deinit(allocator);
         }
         try progress.item();
@@ -3592,9 +4602,15 @@ const fastcdc_max_chunk_size = @import("object_fastcdc.zig").max_size;
 const fixed_max_chunk_size = @import("object_fixed_chunks.zig").max_size;
 
 fn verifyStoredVectors(db: *Database, progress: *VerifyProgress) Error!void {
-    const allocator = verify_allocator;
+    var views: [max_bound_store_slot]VectorStoreView = undefined;
+    for (db.kindViews(VectorStoreView, .vector, &views)) |view| try verifyStoredVectorsIn(view, progress);
+}
 
-    const prefix = if (db.bound_vector_store != null) "vector_store." else "";
+fn verifyStoredVectorsIn(view: VectorStoreView, progress: *VerifyProgress) Error!void {
+    const allocator = verify_allocator;
+    const db = view.db;
+    const schema = try view.storageSchema();
+    const prefix = schema.prefix();
     var vectors = try prepareSchemaSql(&db.sqlite_db,
         \\select c.name, v.vector_id
         \\from {s}_zova_vectors v
@@ -3610,7 +4626,7 @@ fn verifyStoredVectors(db: *Database, progress: *VerifyProgress) Error!void {
         const vector_id = try allocator.dupe(u8, vectors.columnText(1));
         defer allocator.free(vector_id);
 
-        var vector = try db.getVector(allocator, collection_name, vector_id);
+        var vector = try view.getVector(allocator, collection_name, vector_id);
         vector.deinit(allocator);
         try progress.item();
     }

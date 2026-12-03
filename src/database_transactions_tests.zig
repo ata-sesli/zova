@@ -32,7 +32,7 @@ test "memory rollback and savepoints match file backed behavior" {
     try std.testing.expectEqual(@as(i64, 2), try testingCount(&db, "select count(*) from notes"));
 }
 
-test "failed graph replacement restores old attachment and savepoints reject management" {
+test "a second graph bind keeps the bound store and savepoints reject management" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -50,7 +50,8 @@ test "failed graph replacement restores old attachment and savepoints reject man
     defer db.deinit();
     try db.bindGraphStore(store_path);
     try db.createGraph("deps");
-    try std.testing.expectError(error.NotZovaDatabase, db.bindGraphStore(invalid_path));
+    try std.testing.expectError(error.BoundStoreExists, db.bindGraphStore(invalid_path));
+    try std.testing.expectError(error.NotZovaDatabase, db.bindNamedStore(.graph, "other", invalid_path));
     try std.testing.expect(try db.hasGraph("deps"));
 
     try db.savepoint("management_guard");

@@ -329,6 +329,9 @@ pub const zova_database_split_store_request = @import("c_api/types.zig").zova_da
 pub const zova_database_unbind_store_request = @import("c_api/types.zig").zova_database_unbind_store_request;
 pub const zova_bound_store_info = @import("c_api/types.zig").zova_bound_store_info;
 pub const zova_database_bound_store_info_request = @import("c_api/types.zig").zova_database_bound_store_info_request;
+pub const zova_store_info = @import("c_api/types.zig").zova_store_info;
+pub const zova_store_list = @import("c_api/types.zig").zova_store_list;
+pub const zova_database_list_stores_request = @import("c_api/types.zig").zova_database_list_stores_request;
 
 pub const zova_database_restore_request = @import("c_api/types.zig").zova_database_restore_request;
 
@@ -666,6 +669,7 @@ pub const zova_graph_list_free = @import("c_api/results.zig").zova_graph_list_fr
 pub const zova_extension_info_free = @import("c_api/results.zig").zova_extension_info_free;
 
 pub const zova_bound_store_info_free = @import("c_api/results.zig").zova_bound_store_info_free;
+pub const zova_store_list_free = @import("c_api/results.zig").zova_store_list_free;
 
 pub const zova_extension_list_free = @import("c_api/results.zig").zova_extension_list_free;
 
@@ -743,6 +747,9 @@ pub const zova_database_bind_store = @import("c_api/database.zig").zova_database
 pub const zova_database_split_store = @import("c_api/database.zig").zova_database_split_store;
 pub const zova_database_unbind_store = @import("c_api/database.zig").zova_database_unbind_store;
 pub const zova_database_bound_store_info = @import("c_api/database.zig").zova_database_bound_store_info;
+pub const zova_database_list_stores = @import("c_api/database.zig").zova_database_list_stores;
+pub const zova_database_store_view = @import("c_api/database.zig").zova_database_store_view;
+pub const zova_database_store_view_free = @import("c_api/database.zig").zova_database_store_view_free;
 
 pub const zova_database_set_busy_timeout = @import("c_api/database.zig").zova_database_set_busy_timeout;
 

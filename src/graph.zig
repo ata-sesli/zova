@@ -21,24 +21,7 @@ const fresh_graph_batch_rows: usize = 256;
 // cost more than scanning the graph once.
 const keyed_put_point_lookup_limit: usize = 256;
 
-pub const StorageSchema = enum {
-    main,
-    graph_store,
-
-    pub fn prefix(self: StorageSchema) []const u8 {
-        return switch (self) {
-            .main => "main.",
-            .graph_store => "graph_store.",
-        };
-    }
-
-    fn sqliteName(self: StorageSchema) [:0]const u8 {
-        return switch (self) {
-            .main => "main",
-            .graph_store => "graph_store",
-        };
-    }
-};
+pub const StorageSchema = @import("store_schema.zig").Schema;
 
 const ResolvedGraphEndpoints = struct {
     graph_key: i64 = 0,
@@ -717,7 +700,7 @@ pub const Database = struct {
             self.statement_cache,
             self.sqlite_db,
             tag,
-            self.storage_schema != .main,
+            self.storage_schema.slot,
             sql,
             self.storage_schema.prefix(),
         );

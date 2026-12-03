@@ -889,17 +889,17 @@ fn ensureManifestMatchesInstalled(registry: Registry, manifest: Manifest, instal
 fn abiMinimumMatchesInstalled(current: []const u8, installed: []const u8) bool {
     if (std.mem.eql(u8, current, installed)) return true;
 
-    // Format-9/10/11 databases can retain extension metadata written by the
-    // pre-1.0 host. The trusted registry supplies the code that is actually
-    // loaded and declares its current 1.0.0 compatibility; accepting the old
-    // stored minimum preserves those databases without accepting 0.x code as
-    // compatible with the 1.x runtime.
+    // A database keeps the extension metadata an earlier major host wrote:
+    // format-9/10/11 databases a pre-1.0 minimum, 1.x databases a 1.x one.
+    // The trusted registry supplies the code that is actually loaded and
+    // declares the current major's `X.0.0` compatibility; accepting an older
+    // major's stored minimum preserves those databases without accepting
+    // older-major code as compatible with this runtime.
     const current_version = parseAbiVersion(current) catch return false;
     const installed_version = parseAbiVersion(installed) catch return false;
-    return current_version.major == 1 and
-        current_version.minor == 0 and
+    return current_version.minor == 0 and
         current_version.patch == 0 and
-        installed_version.major == 0;
+        installed_version.major < current_version.major;
 }
 
 fn hasReservedZovaPrefix(name: []const u8) bool {

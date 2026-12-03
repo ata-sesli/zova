@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /*
- * Zova C ABI, v1.6.0.
+ * Zova C ABI, v2.0.0-alpha.1.
  *
  * This header exposes a C-compatible API over Zova's Zig
  * implementation. The ABI is intentionally conservative: opaque handles,
@@ -116,7 +116,7 @@ typedef enum zova_status {
     ZOVA_INTERRUPTED = 18,
     /* A WAL transaction that has read tried to write after another handle
      * committed. The transaction stays open but cannot write, and waiting does
-     * not help: roll it back and run it again. Before 1.6.0 this case was
+     * not help: roll it back and run it again. Before 2.0.0-alpha.1 this case was
      * reported as ZOVA_BUSY. */
     ZOVA_BUSY_SNAPSHOT = 19,
     ZOVA_NOT_ZOVA_PATH = 30,
@@ -912,6 +912,13 @@ typedef struct zova_convert_sqlite_to_zova_request {
  * Operational copy requests never overwrite destination files. By default Zova
  * opens and verifies the destination after the copy. Use *_NO_VERIFY flags only
  * when the caller will verify separately.
+ *
+ * A database whose bound stores are all named "default" is copied into one
+ * self-contained file. Any other set is copied as a set: each bound store into
+ * a new file beside the destination, "<stem>.<kind>s.<name>.zova", bound to
+ * the copied main; none of those files may exist (ZOVA_DESTINATION_EXISTS).
+ * In-memory restore holds stores inline and fails with ZOVA_MISUSE for such a
+ * set.
  */
 typedef struct zova_database_backup_request {
     zova_database *db;
@@ -951,8 +958,9 @@ typedef struct zova_database_compact_progress_request {
  * each (0 selects 1024), so other writers can run between steps. max_pages
  * bounds the pages released by the whole call across members; 0 releases
  * every free page. Members are reported in a fixed order: the main database,
- * then each attached object, vector and graph store, with member set to a
- * zova_progress_member value. A member whose auto_vacuum is
+ * then the attached object stores, vector stores and graph stores, each kind
+ * by slot, with member set to a zova_progress_member value and slot to the
+ * store's slot (0 for the main database). A member whose auto_vacuum is
  * ZOVA_AUTO_VACUUM_NONE releases nothing; zova_database_compact writes a copy
  * without its free pages. The call fails with ZOVA_OBJECT_TRANSACTION_ACTIVE
  * inside an explicit transaction; open object readers are allowed.
@@ -965,13 +973,14 @@ typedef enum zova_auto_vacuum_mode {
 } zova_auto_vacuum_mode;
 
 enum {
-    ZOVA_RECLAIM_MAX_MEMBERS = 4
+    ZOVA_RECLAIM_MAX_MEMBERS = 31
 };
 
 typedef struct zova_reclaimed_member {
     uint32_t member;
     uint32_t auto_vacuum;
     uint32_t page_size;
+    uint32_t slot;
     uint64_t pages_released;
     uint64_t free_pages_left;
 } zova_reclaimed_member;
@@ -991,8 +1000,9 @@ typedef struct zova_database_reclaim_request {
 /*
  * WAL checkpoints for a whole database set: the main database and each
  * attached bound store. Members are reported in a fixed order: the main
- * database, then each attached object, vector and graph store, with member
- * set to a zova_progress_member value.
+ * database, then the attached object stores, vector stores and graph stores,
+ * each kind by slot, with member set to a zova_progress_member value and slot
+ * to the store's slot (0 for the main database).
  *
  * zova_database_checkpoint runs a WAL checkpoint of the given
  * zova_checkpoint_mode on every member (PASSIVE is 0, so a zero-initialized
@@ -1010,7 +1020,7 @@ typedef enum zova_checkpoint_mode {
 } zova_checkpoint_mode;
 
 enum {
-    ZOVA_CHECKPOINT_MAX_MEMBERS = 4
+    ZOVA_CHECKPOINT_MAX_MEMBERS = 31
 };
 
 typedef struct zova_checkpointed_member {
@@ -1018,6 +1028,7 @@ typedef struct zova_checkpointed_member {
     uint32_t busy;
     uint64_t wal_frames;
     uint64_t checkpointed_frames;
+    uint32_t slot;
 } zova_checkpointed_member;
 
 typedef struct zova_checkpoint_result {
@@ -1078,43 +1089,72 @@ typedef struct zova_database_set_commit_protocol_request {
 
 /*
  * Bound stores: a main database can keep its objects, its vectors and its
- * graphs each in a separate store file. member names the role with a
- * zova_progress_member value: ZOVA_PROGRESS_MEMBER_OBJECT_STORE,
+ * graphs in separate store files, several of each kind. member names the kind
+ * with a zova_progress_member value: ZOVA_PROGRESS_MEMBER_OBJECT_STORE,
  * ZOVA_PROGRESS_MEMBER_VECTOR_STORE or ZOVA_PROGRESS_MEMBER_GRAPH_STORE; any
- * other value is ZOVA_INVALID_ARGUMENT. Store paths must end in .zova
- * (ZOVA_NOT_ZOVA_PATH). A bound path is recorded as given and opened as given
- * by every later open of the main database, so a relative path resolves
- * against the opening process's current directory.
+ * other value is ZOVA_INVALID_ARGUMENT. Each store has a name, unique within
+ * its kind, that matches [a-z][a-z0-9_]{0,31} (else ZOVA_INVALID_ARGUMENT); a
+ * NULL name field names the store "default". A set holds at most 30 bound
+ * stores (ZOVA_BOUND_STORE_LIMIT for one more), each with a slot from 1 to
+ * 30. Store paths must end in .zova (ZOVA_NOT_ZOVA_PATH). A bound path is recorded as given
+ * and opened as given by every later open of the main database, so a
+ * relative path resolves against the opening process's current directory.
  *
- * zova_database_create_store creates an empty store file of member's role at
+ * Routing: while no store of a kind is bound, that kind's data lives in the
+ * main database. Once a kind has a bound store, calls of that kind on the
+ * main handle go to its "default" store, and fail with
+ * ZOVA_BOUND_STORE_NOT_FOUND when it has none. Calls reach any other store
+ * through a store view (zova_database_store_view).
+ *
+ * zova_database_create_store creates an empty store file of member's kind at
  * a path that must not exist (ZOVA_DESTINATION_EXISTS). It takes no handle
  * and reports failures in out_error_message, which is optional.
  *
- * zova_database_bind_store binds the store file at path for member, or
- * replaces the store already bound for member after validating the new one.
- * A first bind fails with ZOVA_BOUND_STORE_EXISTS while the main database
- * still holds data of that role; zova_database_split_store moves it instead.
+ * zova_database_bind_store binds the store file at path as the store name of
+ * member's kind. It fails with ZOVA_BOUND_STORE_EXISTS when a store of that
+ * kind and name is already bound, when the file is already bound, and, for
+ * the first store of a kind, while the main database still holds data of
+ * that kind; zova_database_split_store moves it instead.
  *
  * zova_database_split_store creates a store file at path, moves the main
- * database's data of member's role into it in one transaction, binds it and
- * verifies the set. It fails with ZOVA_BOUND_STORE_EXISTS when member is
- * already bound. out_result is optional and receives the moved row counts;
- * only the counts of member's role are set.
+ * database's data of member's kind into it in one transaction, binds it as
+ * the store name and verifies the set. It fails with ZOVA_BOUND_STORE_EXISTS
+ * when member's kind already has a bound store. out_result is optional and
+ * receives the moved row counts; only the counts of member's kind are set.
  *
- * zova_database_unbind_store removes the binding of member
- * (ZOVA_BOUND_STORE_NOT_FOUND when there is none). The store file is neither
- * deleted nor changed.
+ * zova_database_unbind_store removes the binding of the store name of
+ * member's kind (ZOVA_BOUND_STORE_NOT_FOUND when there is none). The store
+ * file is neither deleted nor changed.
  *
  * Bind, split and unbind need a read-write main database handle
  * (ZOVA_READ_ONLY) outside an explicit transaction
  * (ZOVA_OBJECT_TRANSACTION_ACTIVE) whose commit protocol is NONE
  * (ZOVA_MISUSE). Changing
- * the object store also needs no live object writers or readers on the
+ * an object store also needs no live object writers or readers on the
  * handle (ZOVA_MISUSE).
  *
- * zova_database_bound_store_info reports the binding of member, or returns
- * ZOVA_BOUND_STORE_NOT_FOUND when there is none. out_info is required and is
- * reset before any work; free it with zova_bound_store_info_free.
+ * zova_database_bound_store_info reports the binding of the store name of
+ * member's kind, or returns ZOVA_BOUND_STORE_NOT_FOUND when there is none.
+ * out_info is required and is reset before any work; free it with
+ * zova_bound_store_info_free.
+ *
+ * zova_database_list_stores lists every bound store (member, slot, name and
+ * path), ordered by slot, from one read snapshot. out_list is required and is
+ * reset before any work; free it with zova_store_list_free.
+ *
+ * zova_database_store_view sets *out_view to a zova_database that routes the
+ * calls of member's kind to the bound store name (NULL for "default"). The
+ * view shares db's connection, lock and last error message. Object, vector
+ * or graph calls of member's kind work through it; calls of another kind and
+ * other database calls fail with ZOVA_MISUSE, except
+ * zova_database_last_error_message and the transaction calls
+ * (zova_database_begin, zova_database_begin_immediate, zova_database_commit,
+ * zova_database_rollback and the savepoint calls), which act on db. A call
+ * through a view fails with ZOVA_BOUND_STORE_NOT_FOUND once its store is
+ * unbound or db is closed; closing db does not free its views. Free a view
+ * with zova_database_store_view_free, never with zova_database_close; the
+ * caller must not free a view while another thread calls through it or
+ * closes db.
  */
 typedef struct zova_database_create_store_request {
     const char *path;
@@ -1126,6 +1166,7 @@ typedef struct zova_database_bind_store_request {
     zova_database *db;
     uint32_t member;
     const char *path;
+    const char *name;
 } zova_database_bind_store_request;
 
 typedef struct zova_split_store_result {
@@ -1144,11 +1185,13 @@ typedef struct zova_database_split_store_request {
     uint32_t member;
     const char *path;
     zova_split_store_result *out_result;
+    const char *name;
 } zova_database_split_store_request;
 
 typedef struct zova_database_unbind_store_request {
     zova_database *db;
     uint32_t member;
+    const char *name;
 } zova_database_unbind_store_request;
 
 /* Owned bound-store info. Free with zova_bound_store_info_free. */
@@ -1166,7 +1209,29 @@ typedef struct zova_database_bound_store_info_request {
     zova_database *db;
     uint32_t member;
     zova_bound_store_info *out_info;
+    const char *name;
 } zova_database_bound_store_info_request;
+
+/* One bound store. Owned by a zova_store_list. */
+typedef struct zova_store_info {
+    uint32_t member;
+    uint32_t slot;
+    char *name;
+    size_t name_len;
+    char *path;
+    size_t path_len;
+} zova_store_info;
+
+/* Owned bound-store list. Free with zova_store_list_free. */
+typedef struct zova_store_list {
+    zova_store_info *items;
+    size_t len;
+} zova_store_list;
+
+typedef struct zova_database_list_stores_request {
+    zova_database *db;
+    zova_store_list *out_list;
+} zova_database_list_stores_request;
 
 typedef struct zova_database_restore_request {
     const char *source_path;
@@ -2372,6 +2437,7 @@ void zova_graph_list_free(zova_graph_list *list);
 void zova_extension_info_free(zova_extension_info *info);
 void zova_extension_list_free(zova_extension_list *list);
 void zova_bound_store_info_free(zova_bound_store_info *info);
+void zova_store_list_free(zova_store_list *list);
 void zova_graph_node_free(zova_graph_node *node);
 void zova_graph_edge_free(zova_graph_edge *edge);
 void zova_graph_neighbor_results_free(zova_graph_neighbor_results *results);
@@ -2427,6 +2493,9 @@ zova_status zova_database_bind_store(const zova_database_bind_store_request *req
 zova_status zova_database_split_store(const zova_database_split_store_request *request);
 zova_status zova_database_unbind_store(const zova_database_unbind_store_request *request);
 zova_status zova_database_bound_store_info(const zova_database_bound_store_info_request *request);
+zova_status zova_database_list_stores(const zova_database_list_stores_request *request);
+zova_status zova_database_store_view(zova_database *db, uint32_t member, const char *name, zova_database **out_view);
+void zova_database_store_view_free(zova_database *view);
 zova_status zova_database_set_busy_timeout(const zova_database_busy_timeout_request *request);
 zova_status zova_database_last_insert_rowid(const zova_database_last_insert_rowid_request *request);
 zova_status zova_database_changes(const zova_database_changes_request *request);

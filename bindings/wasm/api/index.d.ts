@@ -463,7 +463,7 @@ export declare function objectId(data: Uint8Array): Promise<Uint8Array>;
 /** The hash a chunk with these bytes is stored under. */
 export declare function objectChunkId(data: Uint8Array): Promise<Uint8Array>;
 /** The zova-wasm package version. */
-export declare const packageVersion = "1.6.0";
+export declare const packageVersion = "2.0.0-alpha.1";
 /** The storage format this package creates. */
 export declare const formatVersion = "16";
 /** The bundled SQLite version. */

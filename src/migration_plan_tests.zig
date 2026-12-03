@@ -248,7 +248,7 @@ fn checkPlanTest(db: *sqlite.Database, _: ext.Manifest) ext.Error!void {
 fn noopPlanTest(_: *sqlite.Database, _: ext.Manifest) ext.Error!void {}
 
 const plan_test_extensions = [_]ext.Extension{.{
-    .manifest = .{ .name = "plan_test", .version = "1.0.0", .storage_prefix = "_zova_ext_plan_test_", .zova_abi_min = "1.0.0" },
+    .manifest = .{ .name = "plan_test", .version = "1.0.0", .storage_prefix = "_zova_ext_plan_test_", .zova_abi_min = "2.0.0" },
     .install = installPlanTest,
     .check = checkPlanTest,
     .drop = noopPlanTest,

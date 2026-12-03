@@ -1741,7 +1741,7 @@ test "extension_plugin trusted C upgrade through application ABI preserves rows"
             const bytes = try std.Io.Dir.cwd().readFileAlloc(io, source, allocator, .limited(16 * 1024 * 1024));
             defer allocator.free(bytes);
             try dir.writeFile(io, .{ .sub_path = library_name, .data = bytes });
-            const manifest = try std.fmt.allocPrint(allocator, "{{\"name\":\"c_test\",\"version\":\"{s}\",\"storage_prefix\":\"_zova_ext_c_test_\",\"zova_abi_min\":\"1.0.0\",\"capabilities\":\"\",\"library\":\"{s}\",\"entrypoint\":\"zova_plugin_entry_v1\"}}", .{ if (i == 0) "1.0.0" else target_bundle.code, library_name });
+            const manifest = try std.fmt.allocPrint(allocator, "{{\"name\":\"c_test\",\"version\":\"{s}\",\"storage_prefix\":\"_zova_ext_c_test_\",\"zova_abi_min\":\"2.0.0\",\"capabilities\":\"\",\"library\":\"{s}\",\"entrypoint\":\"zova_plugin_entry_v1\"}}", .{ if (i == 0) "1.0.0" else target_bundle.code, library_name });
             defer allocator.free(manifest);
             try dir.writeFile(io, .{ .sub_path = "extension.json", .data = manifest });
             paths[i] = try std.fmt.allocPrintSentinel(allocator, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, directory }, 0);
@@ -1830,7 +1830,7 @@ test "extension_plugin C and C++ bundles load and dispatch through copied regist
         defer allocator.free(library_sub_path);
         try tmp.dir.writeFile(io, .{ .sub_path = library_sub_path, .data = bytes });
         const compatible = std.mem.eql(u8, path, options.plugin_compatibility_c_fixture) or std.mem.eql(u8, path, options.plugin_compatibility_cpp_fixture);
-        const manifest = try std.fmt.allocPrint(allocator, "{{\"name\":\"c_test\",\"version\":\"{s}\",\"storage_prefix\":\"_zova_ext_c_test_\",\"zova_abi_min\":\"1.0.0\",\"capabilities\":\"\",\"library\":\"{s}\",\"entrypoint\":\"zova_plugin_entry_v1\"}}\n", .{ if (compatible) "3.1.0" else "1.0.0", library_name });
+        const manifest = try std.fmt.allocPrint(allocator, "{{\"name\":\"c_test\",\"version\":\"{s}\",\"storage_prefix\":\"_zova_ext_c_test_\",\"zova_abi_min\":\"2.0.0\",\"capabilities\":\"\",\"library\":\"{s}\",\"entrypoint\":\"zova_plugin_entry_v1\"}}\n", .{ if (compatible) "3.1.0" else "1.0.0", library_name });
         defer allocator.free(manifest);
         try tmp.dir.writeFile(io, .{ .sub_path = "test.zovaext/extension.json", .data = manifest });
         const bundle_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/test.zovaext", .{tmp.sub_path});
@@ -1876,7 +1876,7 @@ test "extension_plugin C and C++ bundles load and dispatch through copied regist
 }
 
 fn descriptor() plugin.Descriptor {
-    return .{ .struct_size = @sizeOf(plugin.Descriptor), .abi_version = 1, .name = "c_test", .version = "1", .storage_prefix = "_zova_ext_c_test_", .zova_abi_min = "1.0.0" };
+    return .{ .struct_size = @sizeOf(plugin.Descriptor), .abi_version = 1, .name = "c_test", .version = "1", .storage_prefix = "_zova_ext_c_test_", .zova_abi_min = "2.0.0" };
 }
 
 test "extension_plugin rejects incompatible descriptors before hooks" {
@@ -2057,7 +2057,7 @@ test "extension_plugin same-version rebuild callback generation follows caller r
 }
 
 fn allocationRecovery(allocator: std.mem.Allocator) !void {
-    const item = extension.Extension{ .manifest = .{ .name = "c_test", .version = "1.0.0", .storage_prefix = "_zova_ext_c_test_", .zova_abi_min = "1.0.0" }, .install = extensionNoop, .check = extensionNoop, .drop = extensionNoop };
+    const item = extension.Extension{ .manifest = .{ .name = "c_test", .version = "1.0.0", .storage_prefix = "_zova_ext_c_test_", .zova_abi_min = "2.0.0" }, .install = extensionNoop, .check = extensionNoop, .drop = extensionNoop };
     const registry: extension.Registry = .{ .extensions = &.{item}, .recoveries = &.{.{ .name = "c_test", .rebuild = recoveryRebuild, .salvage = recoverySalvage }} };
     var source = try @import("zova.zig").Database.createMemoryWithExtensions(registry);
     defer source.deinit();

@@ -725,12 +725,13 @@ pub const ZOVA_AUTO_VACUUM_NONE: u32 = 0;
 pub const ZOVA_AUTO_VACUUM_FULL: u32 = 1;
 pub const ZOVA_AUTO_VACUUM_INCREMENTAL: u32 = 2;
 
-pub const ZOVA_RECLAIM_MAX_MEMBERS = 4;
+pub const ZOVA_RECLAIM_MAX_MEMBERS = 31;
 
 pub const zova_reclaimed_member = extern struct {
     member: u32 = 0,
     auto_vacuum: u32 = 0,
     page_size: u32 = 0,
+    slot: u32 = 0,
     pages_released: u64 = 0,
     free_pages_left: u64 = 0,
 };
@@ -752,13 +753,14 @@ pub const ZOVA_CHECKPOINT_FULL: u32 = 1;
 pub const ZOVA_CHECKPOINT_RESTART: u32 = 2;
 pub const ZOVA_CHECKPOINT_TRUNCATE: u32 = 3;
 
-pub const ZOVA_CHECKPOINT_MAX_MEMBERS = 4;
+pub const ZOVA_CHECKPOINT_MAX_MEMBERS = 31;
 
 pub const zova_checkpointed_member = extern struct {
     member: u32 = 0,
     busy: u32 = 0,
     wal_frames: u64 = 0,
     checkpointed_frames: u64 = 0,
+    slot: u32 = 0,
 };
 
 pub const zova_checkpoint_result = extern struct {
@@ -790,6 +792,7 @@ pub const zova_database_bind_store_request = extern struct {
     db: ?*zova_database = null,
     member: u32 = 0,
     path: ?[*:0]const u8 = null,
+    name: ?[*:0]const u8 = null,
 };
 
 pub const zova_split_store_result = extern struct {
@@ -808,11 +811,13 @@ pub const zova_database_split_store_request = extern struct {
     member: u32 = 0,
     path: ?[*:0]const u8 = null,
     out_result: ?*zova_split_store_result = null,
+    name: ?[*:0]const u8 = null,
 };
 
 pub const zova_database_unbind_store_request = extern struct {
     db: ?*zova_database = null,
     member: u32 = 0,
+    name: ?[*:0]const u8 = null,
 };
 
 pub const zova_bound_store_info = extern struct {
@@ -829,6 +834,26 @@ pub const zova_database_bound_store_info_request = extern struct {
     db: ?*zova_database = null,
     member: u32 = 0,
     out_info: ?*zova_bound_store_info = null,
+    name: ?[*:0]const u8 = null,
+};
+
+pub const zova_store_info = extern struct {
+    member: u32 = 0,
+    slot: u32 = 0,
+    name: ?[*]u8 = null,
+    name_len: usize = 0,
+    path: ?[*]u8 = null,
+    path_len: usize = 0,
+};
+
+pub const zova_store_list = extern struct {
+    items: ?[*]zova_store_info = null,
+    len: usize = 0,
+};
+
+pub const zova_database_list_stores_request = extern struct {
+    db: ?*zova_database = null,
+    out_list: ?*zova_store_list = null,
 };
 
 pub const zova_database_restore_request = extern struct {

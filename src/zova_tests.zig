@@ -729,7 +729,7 @@ test "configured graph store attaches routes graph APIs and reopens" {
         defer db.deinit();
 
         try ensureBoundStoreTable(&db.sqlite_db);
-        try attachStore(&db.sqlite_db, .graph, store_path, false);
+        try attachStore(&db.sqlite_db, bound_graph_store_schema_name, store_path, false);
         defer db.sqlite_db.detachDatabase(bound_graph_store_schema_name) catch {};
 
         const store_id = try validateAttachedGraphStoreAlloc(std.testing.allocator, &db.sqlite_db, bound_graph_store_schema_name);
@@ -991,13 +991,13 @@ test "extension manifests validate names prefixes and duplicate registry prefixe
         .name = "compatible_abi",
         .version = "0.1.0",
         .storage_prefix = "_zova_ext_compatible_abi_",
-        .zova_abi_min = "1.0.0",
+        .zova_abi_min = "2.0.0",
     });
     try extension_impl.validateManifest(.{
         .name = "current_abi",
         .version = "0.1.0",
         .storage_prefix = "_zova_ext_current_abi_",
-        .zova_abi_min = "1.0.0",
+        .zova_abi_min = "2.0.0",
     });
     try std.testing.expectError(error.ExtensionInvalid, extension_impl.validateManifest(.{
         .name = "malformed_abi",
@@ -1026,38 +1026,44 @@ test "extension manifests validate names prefixes and duplicate registry prefixe
         .name = "different_major_abi",
         .version = "0.1.0",
         .storage_prefix = "_zova_ext_different_major_abi_",
-        .zova_abi_min = "2.0.0",
+        .zova_abi_min = "1.0.0",
+    }));
+    try std.testing.expectError(error.ExtensionIncompatible, extension_impl.validateManifest(.{
+        .name = "newer_major_abi",
+        .version = "0.1.0",
+        .storage_prefix = "_zova_ext_newer_major_abi_",
+        .zova_abi_min = "3.0.0",
     }));
 
     try std.testing.expectError(error.ExtensionInvalid, extension_impl.validateManifest(.{
         .name = "",
         .version = "0.1.0",
         .storage_prefix = "_zova_ext__",
-        .zova_abi_min = "1.0.0",
+        .zova_abi_min = "2.0.0",
     }));
     try std.testing.expectError(error.ExtensionInvalid, extension_impl.validateManifest(.{
         .name = "_zova_hidden",
         .version = "0.1.0",
         .storage_prefix = "_zova_ext__zova_hidden_",
-        .zova_abi_min = "1.0.0",
+        .zova_abi_min = "2.0.0",
     }));
     try std.testing.expectError(error.ExtensionInvalid, extension_impl.validateManifest(.{
         .name = "bad name",
         .version = "0.1.0",
         .storage_prefix = "_zova_ext_bad name_",
-        .zova_abi_min = "1.0.0",
+        .zova_abi_min = "2.0.0",
     }));
     try std.testing.expectError(error.ExtensionInvalid, extension_impl.validateManifest(.{
         .name = "test",
         .version = "0.1.0",
         .storage_prefix = "_zova_objects",
-        .zova_abi_min = "1.0.0",
+        .zova_abi_min = "2.0.0",
     }));
     try std.testing.expectError(error.ExtensionInvalid, extension_impl.validateManifest(.{
         .name = "optional",
         .version = "0.1.0",
         .storage_prefix = "_zova_ext_optional_",
-        .zova_abi_min = "1.0.0",
+        .zova_abi_min = "2.0.0",
         .required = false,
     }));
 
@@ -1067,7 +1073,7 @@ test "extension manifests validate names prefixes and duplicate registry prefixe
             .name = "test",
             .version = "0.1.0",
             .storage_prefix = "_zova_ext_test_two_",
-            .zova_abi_min = "1.0.0",
+            .zova_abi_min = "2.0.0",
         },
         .install = testExtensionInstall,
         .check = testExtensionCheck,
@@ -1080,7 +1086,7 @@ test "extension manifests validate names prefixes and duplicate registry prefixe
             .name = "other",
             .version = "0.1.0",
             .storage_prefix = "_zova_ext_test_",
-            .zova_abi_min = "1.0.0",
+            .zova_abi_min = "2.0.0",
         },
         .install = testExtensionInstall,
         .check = testExtensionCheck,
@@ -1098,7 +1104,7 @@ test "extension registry rejects bundled trgm collisions before create or open" 
             .name = "trgm",
             .version = "0.1.0",
             .storage_prefix = "_zova_ext_trgm_",
-            .zova_abi_min = "1.0.0",
+            .zova_abi_min = "2.0.0",
         },
         .install = testExtensionInstall,
         .check = testExtensionCheck,
@@ -1289,7 +1295,7 @@ fn testExtension() Extension {
             .name = "test",
             .version = "0.1.0",
             .storage_prefix = "_zova_ext_test_",
-            .zova_abi_min = "1.0.0",
+            .zova_abi_min = "2.0.0",
             .capabilities = "sql",
         },
         .install = testExtensionInstall,
@@ -1305,7 +1311,7 @@ fn salvageExtension() Extension {
             .name = "salvage",
             .version = "0.1.0",
             .storage_prefix = "_zova_ext_salvage_",
-            .zova_abi_min = "1.0.0",
+            .zova_abi_min = "2.0.0",
         },
         .install = salvageExtensionInstall,
         .check = salvageExtensionCheck,
@@ -1320,7 +1326,7 @@ fn badSalvageExtension() Extension {
             .name = "bad_salvage",
             .version = "0.1.0",
             .storage_prefix = "_zova_ext_bad_salvage_",
-            .zova_abi_min = "1.0.0",
+            .zova_abi_min = "2.0.0",
         },
         .install = badSalvageExtensionInstall,
         .check = badSalvageExtensionCheck,
@@ -1335,7 +1341,7 @@ fn failingExtension() Extension {
             .name = "failing",
             .version = "0.1.0",
             .storage_prefix = "_zova_ext_failing_",
-            .zova_abi_min = "1.0.0",
+            .zova_abi_min = "2.0.0",
         },
         .install = failingExtensionInstall,
         .check = testExtensionCheck,
@@ -1349,7 +1355,7 @@ fn registerFailingExtension() Extension {
             .name = "register_fail",
             .version = "0.1.0",
             .storage_prefix = "_zova_ext_register_fail_",
-            .zova_abi_min = "1.0.0",
+            .zova_abi_min = "2.0.0",
         },
         .install = registerFailingExtensionInstall,
         .check = registerFailingExtensionCheck,
@@ -1364,7 +1370,7 @@ fn reopenRegisterFailExtension() Extension {
             .name = "reopen_fail",
             .version = "0.1.0",
             .storage_prefix = "_zova_ext_reopen_fail_",
-            .zova_abi_min = "1.0.0",
+            .zova_abi_min = "2.0.0",
         },
         .install = reopenRegisterFailExtensionInstall,
         .check = reopenRegisterFailExtensionCheck,
@@ -1379,7 +1385,7 @@ fn secondSqlExtension() Extension {
             .name = "test_two",
             .version = "0.1.0",
             .storage_prefix = "_zova_ext_test_two_",
-            .zova_abi_min = "1.0.0",
+            .zova_abi_min = "2.0.0",
             .capabilities = "sql",
         },
         .install = secondSqlExtensionInstall,
@@ -1395,7 +1401,7 @@ fn escapingExtension() Extension {
             .name = "escape",
             .version = "0.1.0",
             .storage_prefix = "_zova_ext_escape_",
-            .zova_abi_min = "1.0.0",
+            .zova_abi_min = "2.0.0",
         },
         .install = escapingExtensionInstall,
         .check = escapingExtensionCheck,
@@ -1409,7 +1415,7 @@ fn leakyDropExtension() Extension {
             .name = "leaky",
             .version = "0.1.0",
             .storage_prefix = "_zova_ext_leaky_",
-            .zova_abi_min = "1.0.0",
+            .zova_abi_min = "2.0.0",
         },
         .install = leakyDropExtensionInstall,
         .check = leakyDropExtensionCheck,
@@ -1423,7 +1429,7 @@ fn crossNamespaceExtension() Extension {
             .name = "cross",
             .version = "0.1.0",
             .storage_prefix = "_zova_ext_cross_",
-            .zova_abi_min = "1.0.0",
+            .zova_abi_min = "2.0.0",
         },
         .install = crossNamespaceExtensionInstall,
         .check = crossNamespaceExtensionCheck,
