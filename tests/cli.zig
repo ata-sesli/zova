@@ -1975,7 +1975,7 @@ test "cli inspects a CWAL set as a reader beside its writer" {
     try expectCliCode(&doctor_text, 0);
     try expectContains(doctor_text.stdout, "commit_protocol: cwal\n");
     try expectContains(doctor_text.stdout, "cwal_writer_present: true\n");
-    try expectContains(doctor_text.stdout, "cwal_member: main marker_txn=");
+    try expectContains(doctor_text.stdout, "cwal_member: main slot=0 marker_txn=");
 
     var backup = try runCli(&.{ "zova", "backup", main_path, backup_path });
     defer backup.deinit();

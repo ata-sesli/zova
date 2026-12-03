@@ -1,0 +1,8 @@
+d065d1ff8a621edfb0fcf12ff2d5ca59209d94c6
+uncommitted: #291 (src/cwal/cwal.zig slots/identity/SnapPage, src/database/cwal_set.zig, src/database/commit_protocol.zig cwal-2); see source.patch
+Linux 7.2.15-300.fc45.x86_64 x86_64
+tmpfs          tmpfs  5.8G  3.7G  2.1G  64% /tmp
+0.17.0
+python 3.15.0 sqlite 3.53.4
+build: (cd prototypes/cwal && zig build -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks)
+8

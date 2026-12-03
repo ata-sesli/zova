@@ -35,9 +35,9 @@ fn createBoundSet(main_path: [:0]const u8, store_path: [:0]const u8) !void {
 }
 
 const marker_sql = commit_protocol.marker_schema_sql ++ "; insert into _zova_cwal_marker values (0, 0, 0)";
-const declare_sql = "insert into _zova_meta (key, value) values ('commit_protocol', 'cwal-1')";
+const declare_sql = "insert into _zova_meta (key, value) values ('commit_protocol', 'cwal-2')";
 
-test "format 15 opens a set that declares the protocol and has every marker table" {
+test "a set opens that declares the protocol and has every marker table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -84,7 +84,7 @@ test "a marker table without the protocol key is refused in main and in a store"
     try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
 }
 
-test "a marker table with another definition is not Zova, and an unknown protocol value is unsupported" {
+test "a marker table with another definition is not Zova, cwal-1 needs migration, and an unknown protocol value is unsupported" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -95,10 +95,13 @@ test "a marker table with another definition is not Zova, and an unknown protoco
     try execRaw(main_path, declare_sql ++ "; create table _zova_cwal_marker(k integer primary key, txn integer not null)");
     try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
 
-    try execRaw(main_path, "drop table _zova_cwal_marker; update _zova_meta set value = 'cwal-2' where key = 'commit_protocol'");
+    try execRaw(main_path, "drop table _zova_cwal_marker; update _zova_meta set value = 'cwal-3' where key = 'commit_protocol'");
     try std.testing.expectError(error.UnsupportedZovaVersion, Database.open(main_path));
 
     try execRaw(main_path, "update _zova_meta set value = 'cwal-1' where key = 'commit_protocol'");
+    try std.testing.expectError(error.MigrationRequired, Database.open(main_path));
+
+    try execRaw(main_path, "update _zova_meta set value = 'cwal-2' where key = 'commit_protocol'");
     var reopened = try Database.open(main_path);
     reopened.deinit();
 }

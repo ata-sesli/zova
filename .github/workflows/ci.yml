@@ -87,6 +87,16 @@ jobs:
       - run: zig build bench-notifications-c
       - run: zig build cli-test
       - run: zig build test -Doptimize=ReleaseSafe
+      # CWAL is qualified only on Linux and macOS (x86_64, aarch64); a build
+      # for any other target except Windows must fail to compile.
+      - name: Reject a target outside the CWAL allowlist
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          if zig build c-abi -Dtarget=x86_64-freebsd -p "$RUNNER_TEMP/freebsd" >"$RUNNER_TEMP/freebsd.log" 2>&1; then
+            echo "x86_64-freebsd compiled, but CWAL is not qualified on it" >&2
+            exit 1
+          fi
+          grep -F "CWAL is not qualified on x86_64-freebsd" "$RUNNER_TEMP/freebsd.log"
 
   windows-extensions:
     name: Windows dynamic extensions
@@ -193,6 +203,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    env:
+      # Every runner here builds CWAL; its tests must not skip.
+      ZOVA_REQUIRE_CWAL: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -222,6 +235,9 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "macos-15-intel", "windows-latest"]') }}
+    env:
+      # CWAL tests must not skip where CWAL is built (not Windows until #304).
+      ZOVA_REQUIRE_CWAL: ${{ matrix.os != 'windows-latest' && '1' || '0' }}
     defaults:
       run:
         shell: bash
@@ -271,6 +287,9 @@ jobs:
         include:
           - os: ubuntu-latest
             python-version: "3.13"
+    env:
+      # CWAL tests must not skip where CWAL is built (not Windows until #304).
+      ZOVA_REQUIRE_CWAL: ${{ matrix.os != 'windows-latest' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -308,6 +327,9 @@ jobs:
         include:
           - node-version: "22"
             target: linux-x86_64
+    env:
+      # CWAL tests must not skip where CWAL is built (not Windows until #304).
+      ZOVA_REQUIRE_CWAL: ${{ matrix.target != 'windows-x86_64' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2

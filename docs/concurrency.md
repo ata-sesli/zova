@@ -273,11 +273,11 @@ identity check still refuses a different store. `zova doctor` and
 
 ### Cross-file commit protocol (experimental)
 
-Libraries built with `-Dexperimental-cwal` offer a third choice for a WAL set
+Native libraries for Linux and macOS offer a third choice for a WAL set
 with bound stores: the cross-file commit protocol (CWAL). On a CWAL set, a
 transaction that writes several members commits atomically across them, even
 across a crash, and one read transaction sees every member at one commit, so
-neither limit above applies. Other builds refuse the call with an
+neither limit above applies. Windows builds refuse the call with an
 unsupported-version error.
 
 | Surface | Switch the set | Report the protocol |

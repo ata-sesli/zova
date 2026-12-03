@@ -396,8 +396,8 @@ impl PyDatabase {
     /// it is. "cwal" first switches every member to WAL mode; "plain_wal"
     /// leaves every member in WAL mode.
     ///
-    /// Only native libraries built with `-Dexperimental-cwal` support it;
-    /// others raise `ZovaError` with `ZOVA_UNSUPPORTED_ZOVA_VERSION`. It needs
+    /// Only native libraries for Linux and macOS support it; others
+    /// (Windows) raise `ZovaError` with `ZOVA_UNSUPPORTED_ZOVA_VERSION`. It needs
     /// a read-write handle on a file (`ZOVA_MISUSE` for an in-memory
     /// database), outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), with no other handle on
     /// the set (`ZOVA_BUSY`), and with no open statements, object readers or

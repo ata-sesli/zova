@@ -3681,7 +3681,7 @@ int main(int argc, char **argv) {
         }
     }
     {
-        // Builds without -Dexperimental-cwal refuse; CWAL builds refuse this
+        // Builds without CWAL refuse; CWAL builds refuse this
         // handle because it has a registered SQL function.
         zova_status cwal_status = zova_database_set_commit_protocol(&(zova_database_set_commit_protocol_request){
             .db = db,

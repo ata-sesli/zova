@@ -70,7 +70,7 @@ database is one file.
 The cross-file commit protocol (CWAL, `zova_database_set_commit_protocol` and
 `zova_database_commit_protocol`) is part of the stable contract from 2.0.0,
 together with its statuses (see [Errors and statuses](#errors-and-statuses)).
-Only libraries built with `-Dexperimental-cwal` support it; other builds return
+Only native libraries for Linux and macOS support it; Windows builds return
 `ZOVA_UNSUPPORTED_ZOVA_VERSION`. The browser package does not offer it.
 `zova_database_commit_protocol` reports `ZOVA_COMMIT_PROTOCOL_CWAL` or
 `ZOVA_COMMIT_PROTOCOL_PLAIN_WAL` on every native build.

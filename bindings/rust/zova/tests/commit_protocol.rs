@@ -23,7 +23,7 @@ fn temp_path(name: &str) -> PathBuf {
 fn fail_if_cwal_required() {
     assert!(
         std::env::var("ZOVA_REQUIRE_CWAL").as_deref() != Ok("1"),
-        "ZOVA_REQUIRE_CWAL=1, but the native library was built without -Dexperimental-cwal"
+        "ZOVA_REQUIRE_CWAL=1, but the native library was built without CWAL"
     );
 }
 
@@ -96,7 +96,7 @@ fn a_set_outside_cwal_reports_plain_wal() {
     remove_set(&path);
 }
 
-/// Runs against any native library: one built without `-Dexperimental-cwal`
+/// Runs against any native library: one built without CWAL
 /// refuses both protocols, and a CWAL build switches a set and back.
 #[test]
 fn set_commit_protocol_switches_a_set_or_reports_an_unsupported_library() {
@@ -251,7 +251,7 @@ fn count(db: &mut Database, sql: &str) -> i64 {
     statement.column_i64(0).unwrap()
 }
 
-/// Skips on a native library built without `-Dexperimental-cwal`.
+/// Skips on a native library built without CWAL.
 #[test]
 fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
     let dir = temp_path("cwal-bound-dir");

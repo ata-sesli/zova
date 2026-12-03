@@ -330,6 +330,196 @@ test "recovery rolls back a cross-file commit that reached only one member" {
     try std.testing.expectEqual(@as(i64, 2), try count(conn, "select count(*) from m1.t"));
 }
 
+/// Members in slots 0, 3, 17 and 30 (cwal-2): the schema names follow the
+/// slots (`m3`, `m17`, `m30`).
+const gap_slots = [_]u8{ 0, 3, 17, 30 };
+const gap_schemas = [_][:0]const u8{ "main", "m3", "m17", "m30" };
+const gap_writer: cwal.Options = .{ .mode = .cwal, .role = .writer, .slots = &gap_slots };
+const gap_reader: cwal.Options = .{ .mode = .cwal, .role = .reader, .slots = &gap_slots };
+
+fn gapCommit(conn: *cwal.Conn, k: i64) !void {
+    var buf: [160]u8 = undefined;
+    try conn.exec("begin");
+    errdefer conn.rollbackOpen();
+    for (gap_schemas) |schema| try conn.exec(try std.fmt.bufPrintSentinel(&buf, "insert into {s}.t values ({d}, 'x')", .{ schema, k }, 0));
+    try conn.commit();
+}
+
+fn snapWord(main_path: []const u8, comptime T: type, offset: u64) !T {
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return error.Open;
+    defer _ = std.c.close(fd);
+    var bytes: [@sizeOf(T)]u8 = undefined;
+    if (std.c.pread(fd, &bytes, bytes.len, @intCast(offset)) != bytes.len) return error.Read;
+    return std.mem.readInt(T, &bytes, @import("builtin").cpu.arch.endian());
+}
+
+fn writeSnapLayout(main_path: []const u8, layout: u32) !void {
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR });
+    if (fd < 0) return error.Open;
+    defer _ = std.c.close(fd);
+    var bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bytes, layout, @import("builtin").cpu.arch.endian());
+    if (std.c.pwrite(fd, &bytes, bytes.len, 40) != bytes.len) return error.Write;
+}
+
+test "slots with gaps index the markers, and the shared page records them" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s3.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s17.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s30.db"));
+
+    const conn = try cwal.Conn.open(paths.slice(), gap_writer);
+    try std.testing.expectEqual(@as(u32, 4), conn.memberCount());
+    try gapCommit(conn, 1);
+    const mask: i64 = 1 | 1 << 3 | 1 << 17 | 1 << 30;
+    try std.testing.expectEqual(mask, try count(conn, "select mask from main._zova_cwal_marker where k = 0"));
+    try std.testing.expectEqual(mask, try count(conn, "select mask from m17._zova_cwal_marker where k = 0"));
+    try std.testing.expectEqual(mask, try count(conn, "select mask from m30._zova_cwal_marker where k = 0"));
+    // A commit of two members carries only their slots.
+    try conn.exec("begin");
+    try conn.exec("insert into m3.t values (2, 'x')");
+    try conn.exec("insert into m30.t values (2, 'x')");
+    try conn.commit();
+    try std.testing.expectEqual(@as(i64, 1 << 3 | 1 << 30), try count(conn, "select mask from m30._zova_cwal_marker where k = 0"));
+    try std.testing.expectEqual(mask, try count(conn, "select mask from main._zova_cwal_marker where k = 0"));
+
+    // The opener that found the set closed recorded the slots, generation 0
+    // and layout 2 (offsets 28, 32 and 40).
+    try std.testing.expectEqual(@as(u32, @intCast(mask)), try snapWord(paths.list[0], u32, 28));
+    try std.testing.expectEqual(@as(u64, 0), try snapWord(paths.list[0], u64, 32));
+    try std.testing.expectEqual(cwal.snap_layout, try snapWord(paths.list[0], u32, 40));
+
+    // A reader in the same slots sees one commit across them.
+    const r = try cwal.Conn.open(paths.slice(), gap_reader);
+    try r.beginRead(0);
+    try std.testing.expectEqual(@as(i64, 2), try count(r, "select count(*) from m30.t"));
+    try std.testing.expectEqual(@as(i64, 1), try count(r, "select count(*) from m17.t"));
+    try r.exec("commit");
+    r.close();
+    conn.close();
+}
+
+test "recovery rolls back a torn commit in every present slot of a set with gaps" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    var image: Paths = .{};
+    const names = [_][]const u8{ "main.db", "s3.db", "s17.db", "s30.db" };
+    const image_names = [_][]const u8{ "image-main.db", "image-s3.db", "image-s17.db", "image-s30.db" };
+    for (names, image_names) |name, image_name| {
+        try createMember(try paths.add(&tmp.sub_path, name));
+        _ = try image.add(&tmp.sub_path, image_name);
+    }
+    // The crash image: slots 0 and 17 after transactions 1 and 2, slots 3
+    // and 30 after 1 only.
+    var buf: [2][300]u8 = undefined;
+    {
+        const conn = try cwal.Conn.open(paths.slice(), gap_writer);
+        defer conn.close();
+        try gapCommit(conn, 1);
+        for ([_]usize{ 1, 3 }) |i| {
+            try copyFile(paths.list[i], image.list[i]);
+            try copyFile(try std.fmt.bufPrint(&buf[0], "{s}-wal", .{paths.list[i]}), try std.fmt.bufPrint(&buf[1], "{s}-wal", .{image.list[i]}));
+        }
+        try gapCommit(conn, 2);
+        for ([_]usize{ 0, 2 }) |i| {
+            try copyFile(paths.list[i], image.list[i]);
+            try copyFile(try std.fmt.bufPrint(&buf[0], "{s}-wal", .{paths.list[i]}), try std.fmt.bufPrint(&buf[1], "{s}-wal", .{image.list[i]}));
+        }
+    }
+
+    cwal.last_recovery = "none";
+    const conn = try cwal.Conn.open(image.slice(), gap_writer);
+    defer conn.close();
+    try std.testing.expectEqualStrings("rollback", cwal.last_recovery);
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from main.t"));
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m3.t"));
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m17.t"));
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m30.t"));
+    try std.testing.expect(try integrityOk(conn));
+    try gapCommit(conn, 3);
+    try std.testing.expectEqual(@as(i64, 2), try count(conn, "select count(*) from m17.t"));
+}
+
+test "handles of one main with different member lists join one set" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var two: Paths = .{};
+    try createMember(try two.add(&tmp.sub_path, "main.db"));
+    try createMember(try two.add(&tmp.sub_path, "s1.db"));
+    var one: Paths = .{};
+    _ = try one.add(&tmp.sub_path, "main.db");
+    var three: Paths = .{};
+    _ = try three.add(&tmp.sub_path, "main.db");
+    _ = try three.add(&tmp.sub_path, "s1.db");
+    try createMember(try three.add(&tmp.sub_path, "s2.db"));
+
+    const w = try cwal.Conn.open(two.slice(), writer);
+    defer w.close();
+    try crossCommit(w, 1);
+    // The set's identity is main's: a member list without s1, or with
+    // another store, is the same set.
+    const a = try cwal.Conn.open(one.slice(), reader);
+    defer a.close();
+    try std.testing.expectEqual(@as(i64, 1), try count(a, "select count(*) from main.t"));
+    const b = try cwal.Conn.open(three.slice(), reader);
+    defer b.close();
+    try std.testing.expectEqual(@as(i64, 1), try count(b, "select count(*) from m1.t"));
+    // s2 now belongs to this set: another main cannot take it.
+    var other: Paths = .{};
+    try createMember(try other.add(&tmp.sub_path, "other.db"));
+    _ = try other.add(&tmp.sub_path, "s2.db");
+    try expectOpenError(error.MemberOwned, other.slice(), reader);
+}
+
+test "an opener that finds another shared-page layout refuses the set" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+
+    const w = try cwal.Conn.open(paths.slice(), writer);
+    try writeSnapLayout(paths.list[0], 1);
+    try expectOpenError(error.ProtocolViolation, paths.slice(), reader);
+    try writeSnapLayout(paths.list[0], cwal.snap_layout);
+    const r = try cwal.Conn.open(paths.slice(), reader);
+    r.close();
+    // An opener that finds the set closed initialises the page again.
+    try writeSnapLayout(paths.list[0], 1);
+    w.close();
+    const again = try cwal.Conn.open(paths.slice(), reader);
+    again.close();
+    try std.testing.expectEqual(cwal.snap_layout, try snapWord(paths.list[0], u32, 40));
+}
+
+test "slots must start with main at 0, be distinct and below max_members" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    const cases = [_][]const u8{ &.{ 1, 0 }, &.{ 0, 0 }, &.{ 0, cwal.max_members }, &.{0} };
+    for (cases) |slots| {
+        var options = writer;
+        options.slots = slots;
+        try expectOpenError(error.ProtocolViolation, paths.slice(), options);
+    }
+}
+
 /// Copies the newest WAL frame for `page` in `wal_path` into the database
 /// file, as a checkpointer does page by page. Nothing else changes: the
 /// marker page stays, and the -shm and nBackfill are untouched.
