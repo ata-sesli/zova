@@ -508,6 +508,23 @@ their `format_version`. A file without bound stores changes only in
 Zova 1.x releases classify format 16 as `unsupported_future` and refuse it
 with `UnsupportedFutureFormat`.
 
+### Commit protocol `cwal-2`
+
+A format-16 set that enables CWAL records `commit_protocol = 'cwal-2'`. It
+keeps format 15's marker table definition and `application_id` (`0x5A435731`),
+so builds without a CWAL open path still refuse the file before SQLite opens
+it. What changes is the meaning of a marker row's `mask`: bit `s` is the
+member in slot `s` (main is bit 0, each store the `slot` of its
+`_zova_bound_stores` row), not the member's position in a list of bound kinds.
+Open validation accepts `commit_protocol` absent or exactly `cwal-2`.
+
+- A `cwal-1` set, made by a Zova 1.6.0 build with `-Dexperimental-cwal`, is
+  refused with `MigrationRequired` (`ZOVA_MIGRATION_REQUIRED`, `35`) before
+  any of its files is written.
+- Zova 1.6.0 builds read `cwal-2` as an unknown protocol and refuse it with
+  `UnsupportedZovaVersion`. A 1.6.0 experimental CWAL build is not supported
+  against a 2.0 set.
+
 ## What a migration preserves
 
 A migration preserves the logical database. User SQLite schema and rows are

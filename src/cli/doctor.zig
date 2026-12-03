@@ -707,7 +707,7 @@ fn writeCommitProtocolText(writer: *std.Io.Writer, report: DiagnosticReport) !vo
         \\
     , .{ if (state.writer) "writer" else "reader", state.writer_present, state.window_open, state.broken, state.torn });
     for (state.memberSlice()) |member| {
-        try writer.print("cwal_member: {s} marker_txn={d} marker_mask={d}\n", .{ member.schema, member.marker_txn, member.marker_mask });
+        try writer.print("cwal_member: {s} slot={d} marker_txn={d} marker_mask={d}\n", .{ member.schema, member.slot, member.marker_txn, member.marker_mask });
     }
 }
 
@@ -728,7 +728,7 @@ fn writeCommitProtocolJson(writer: *std.Io.Writer, report: DiagnosticReport) !vo
         if (index != 0) try writer.writeByte(',');
         try writer.writeAll("\n      {\"schema\": ");
         try writeJsonString(writer, member.schema);
-        try writer.print(", \"marker_txn\": {d}, \"marker_mask\": {d}}}", .{ member.marker_txn, member.marker_mask });
+        try writer.print(", \"slot\": {d}, \"marker_txn\": {d}, \"marker_mask\": {d}}}", .{ member.slot, member.marker_txn, member.marker_mask });
     }
     try writer.writeAll("\n    ]\n  }");
 }

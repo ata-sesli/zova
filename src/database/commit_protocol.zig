@@ -2,8 +2,15 @@
 //!
 //! A set in CWAL mode carries three durable markers (notes/cwal-integration-260.md §7):
 //! the `_zova_cwal_marker` table in every member, `_zova_meta` key
-//! `commit_protocol = 'cwal-1'` in main, and SQLite's `application_id` header
+//! `commit_protocol = 'cwal-2'` in main, and SQLite's `application_id` header
 //! field in main, which is readable before SQLite opens the file.
+//!
+//! cwal-2 (format 16, notes/cwal-2-design.md) indexes members by persistent
+//! slot: main is slot 0, each bound store the `slot` of its
+//! `_zova_bound_stores` row, and marker masks use slot bits. cwal-1 (1.6.0
+//! `-Dexperimental-cwal` builds, format 15) used dense member positions and
+//! is refused with `MigrationRequired`. Both keep the same `application_id`,
+//! so stable 1.x builds refuse either before SQLite opens the file.
 //!
 //! Enabling sets `commit_protocol` before it creates any marker table, and
 //! disabling drops every marker table before it clears the key. So a marker
@@ -30,8 +37,10 @@ pub const first_format_version: u32 = 15;
 
 /// `_zova_meta` key in main that names the commit protocol.
 pub const meta_key = "commit_protocol";
-/// The only protocol value format 15 defines.
-pub const cwal_value = "cwal-1";
+/// The protocol value this release writes and opens.
+pub const cwal_value = "cwal-2";
+/// The value of 1.6.0 `-Dexperimental-cwal` builds: dense member positions.
+pub const cwal1_value = "cwal-1";
 
 pub const marker_table = "_zova_cwal_marker";
 /// Row 0 holds `(txn, mask)` in every member; row 1 holds main's writer epoch.
@@ -121,8 +130,16 @@ fn readApplicationId(db: *sqlite.Database) Error!i64 {
 pub fn mainDeclaresProtocol(db: *sqlite.Database) Error!bool {
     const value = try metadataValueAlloc(std.heap.c_allocator, db, meta_key) orelse return false;
     defer std.heap.c_allocator.free(value);
-    if (!std.mem.eql(u8, value, cwal_value)) return error.UnsupportedZovaVersion;
+    try requireCurrent(value);
     return true;
+}
+
+/// Accept only `cwal_value`: a cwal-1 set needs migration (#297), any other
+/// value is a protocol this release does not know.
+pub fn requireCurrent(value: []const u8) Error!void {
+    if (std.mem.eql(u8, value, cwal_value)) return;
+    if (std.mem.eql(u8, value, cwal1_value)) return error.MigrationRequired;
+    return error.UnsupportedZovaVersion;
 }
 
 /// Validate main's protocol key and the marker table of member `schema_name`
