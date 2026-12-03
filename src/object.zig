@@ -1011,7 +1011,7 @@ pub const ObjectWriter = struct {
 
     fn chunkBatchInsert(self: *ObjectWriter, batch: *ChunkBatch) Error!*sqlite.Statement {
         if (batch.insert) |*stmt| return stmt;
-        if (batch.scope == null) batch.scope = try beginObjectMutation(self.sqlite_db);
+        if (batch.scope == null) batch.scope = try beginObjectMutation(self.sqlite_db, self.storage_schema);
         batch.insert = try prepareSchemaSql(self.sqlite_db,
             \\insert into {s}_zova_chunks (chunk_hash, size_bytes, data, encoding)
             \\values (?, ?, ?, ?)
@@ -1138,7 +1138,7 @@ pub const ObjectWriter = struct {
     /// write take minutes where each commit is slow, such as browser OPFS.
     fn deleteUnreferencedSeenChunks(self: *ObjectWriter) Error!void {
         if (self.seen_chunks.items.len == 0) return;
-        const scope = try beginObjectMutation(self.sqlite_db);
+        const scope = try beginObjectMutation(self.sqlite_db, self.storage_schema);
         var committed = false;
         errdefer if (!committed) rollbackObjectMutation(self.sqlite_db, scope);
 
@@ -1351,7 +1351,7 @@ pub const Database = struct {
         const id = objectId(bytes);
         const size_bytes = try usizeToSqliteI64(bytes.len);
 
-        const scope = try beginObjectMutation(self.sqlite_db);
+        const scope = try beginObjectMutation(self.sqlite_db, self.storage_schema);
         var committed = false;
         errdefer if (!committed) rollbackObjectMutation(self.sqlite_db, scope);
 
@@ -1902,7 +1902,7 @@ pub const Database = struct {
         chunks: []const ObjectChunk,
         policy: ChunkingPolicy,
     ) Error!void {
-        const scope = try beginObjectMutation(self.sqlite_db);
+        const scope = try beginObjectMutation(self.sqlite_db, self.storage_schema);
         var committed = false;
         errdefer if (!committed) rollbackObjectMutation(self.sqlite_db, scope);
 
@@ -1961,7 +1961,7 @@ pub const Database = struct {
         chunks: []const ObjectChunk,
         policy: ChunkingPolicy,
     ) Error!void {
-        const scope = try beginObjectMutation(self.sqlite_db);
+        const scope = try beginObjectMutation(self.sqlite_db, self.storage_schema);
         var committed = false;
         errdefer if (!committed) rollbackObjectMutation(self.sqlite_db, scope);
 
@@ -2176,7 +2176,7 @@ pub const Database = struct {
     /// already-deleted ids return `error.ObjectNotFound`. User SQL rows that
     /// store this object id are not inspected or modified.
     pub fn deleteObject(self: *Database, id: ObjectId) Error!void {
-        const scope = try beginObjectMutation(self.sqlite_db);
+        const scope = try beginObjectMutation(self.sqlite_db, self.storage_schema);
         var committed = false;
         errdefer if (!committed) rollbackObjectMutation(self.sqlite_db, scope);
 
@@ -2216,13 +2216,15 @@ fn rejectActiveTransaction(db: *sqlite.Database, allow_active_transactions: bool
 /// a failure undoes only this operation's chunks, manifests, and metadata while
 /// the caller's earlier work survives. The caller transaction itself is never
 /// committed or rolled back here.
-fn beginObjectMutation(db: *sqlite.Database) Error!ObjectMutationScope {
+/// Begin one object mutation of `schema`, declared to read and write that
+/// member only (#313, database/footprint.zig).
+fn beginObjectMutation(db: *sqlite.Database, schema: StorageSchema) Error!ObjectMutationScope {
     if (hasActiveTransaction(db)) {
         try db.savepoint(object_mutation_savepoint);
         return .savepoint;
     }
 
-    try db.beginImmediate();
+    try db.beginDeclared(.member(schema.slot));
     return .transaction;
 }
 

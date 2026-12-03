@@ -263,6 +263,12 @@ advances in both files. A store that fails the check makes open fail with
 `BoundStoreInvalid`. A store's public `epoch` (`listStores`,
 `zova_database_bound_store_info`) is always the store's own counter.
 
+An object writer on a bound object store advances the store's epoch once,
+when `finish` stores the object, even when that object already existed. The
+chunks it commits while it streams, and the chunks that `cancel` (or
+`deinit` of an unfinished writer) removes again, leave the epoch unchanged:
+they belong to an object that is not stored yet.
+
 In a plain WAL set (bound stores, a member in WAL mode, and no cross-file
 commit protocol) open does not compare the epochs, because a crash (limit 1)
 or another handle's commit between open's reads of the two files (limit 2)

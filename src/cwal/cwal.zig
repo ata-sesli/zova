@@ -1347,6 +1347,12 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             if (flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) cn.write_locked[f.member] = true;
             if (flags & c.SQLITE_SHM_UNLOCK != 0) cn.write_locked[f.member] = false;
         }
+        // A read of the member: SQLite starts each read on one read mark.
+        if (rc == c.SQLITE_OK and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_SHARED and
+            offset >= wal_read_lock0 and offset < wal_read_lock0 + 5)
+        {
+            cn.read_touched |= slotBit(f.member);
+        }
         // Every transaction of the writer, read-only or not, however it
         // ends (commit, rollback, RELEASE, an autocommit statement, an
         // error), ends its read of each member here, after
@@ -1891,6 +1897,11 @@ pub const Conn = struct {
     schemas: [max_members][:0]const u8 = schema_names,
     member_db: [max_members]?*File = @splat(null),
     write_locked: [max_members]bool = @splat(false),
+    /// The footprint the open transaction declared (#313), as slot masks,
+    /// or null when it declared none (`declare`).
+    declared: ?Masks = null,
+    /// The members this handle took a WAL read lock on since `declare`.
+    read_touched: u32 = 0,
     alive_fd: c_int = -1,
     /// Per member, `-cwal-own`, held shared while this handle is open (see
     /// `acquireMembers`).
@@ -3039,6 +3050,26 @@ pub const Conn = struct {
     /// also when the statement after `writeMarkers` did not commit.
     pub fn endCommit(conn: *Conn) void {
         conn.marker_pending = false;
+        conn.declared = null;
+    }
+
+    /// Read and write members as slot masks (`slotBit`).
+    pub const Masks = struct { read: u32 = 0, write: u32 = 0 };
+
+    /// Record the footprint of the transaction that just began (null when it
+    /// declared none) and start counting the members it reads (#313).
+    pub fn declare(conn: *Conn, footprint: ?Masks) void {
+        conn.declared = footprint;
+        conn.read_touched = 0;
+    }
+
+    /// The members the open transaction has read and write-locked so far.
+    pub fn touched(conn: *const Conn) Masks {
+        var write: u32 = 0;
+        for (0..max_members) |m| {
+            if (conn.has(m) and conn.write_locked[m]) write |= slotBit(m);
+        }
+        return .{ .read = conn.read_touched, .write = write };
     }
 
     /// A handle crashed inside a cross-file commit while this one had the
