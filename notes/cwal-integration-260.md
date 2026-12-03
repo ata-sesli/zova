@@ -419,7 +419,13 @@ optional within 15. The bump lands with the open-path phase, not before.
   that has no earlier WAL frame with the database file
   (`tornPageCheckpointed`), which catches a checkpointer that died partway
   through the copy. A torn page rewritten with unchanged content compares
-  equal and refuses the open, a safe false positive. An outsider holding
+  equal and refuses the open, a safe false positive. (Superseded by #327:
+  Zova's object-store workload rewrites pages unchanged often enough that
+  1 writer crash in 4 to 16 left the set needing salvage. A match now
+  counts only if no lower page's database copy differs from its newest
+  WAL frame, since a checkpoint copies pages in ascending order; the cost
+  is that an outside checkpoint cut short by power loss can go
+  undetected.) An outsider holding
   the member open also makes the open fail with `ProtocolViolation` after
   a 1 s busy wait. Reads under the lock go through the lock connection's
   file handle, because closing any other descriptor of the file drops the
