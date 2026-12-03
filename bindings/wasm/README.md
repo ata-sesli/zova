@@ -4,7 +4,7 @@ Zova for browsers, in memory or named OPFS storage: SQL, binary KV,
 transactions, prepared statements, objects, exact vectors and graphs. The real Zova
 core and bundled SQLite run inside a dedicated worker as one WebAssembly module.
 
-This package follows the repository release (`1.6.0`, format 15) and the native
+This package follows the repository release (`2.0.0-alpha.1`, format 15) and the native
 `zova-js` API, except where a browser makes that impossible (see
 [Native API parity](#native-api-parity)). From 1.5.0 its API is a stable 1.x
 surface; [API_STABILITY.md](../../API_STABILITY.md#browser-package-zova-wasm)
@@ -14,7 +14,7 @@ data when closed or when their worker/page terminates.
 ## Try a local package
 
 Build and pack using the instructions below, then install the resulting tarball
-with `bun add /absolute/path/zova-wasm-1.6.0.tgz` in your browser application.
+with `bun add /absolute/path/zova-wasm-2.0.0-alpha.1.tgz` in your browser application.
 The package exports browser ESM and TypeScript declarations, with no native
 addon dependency. Serve over HTTP(S), allowing module workers and WebAssembly.
 Worker and WASM URLs resolve relative to the package; keep its files together
@@ -623,7 +623,7 @@ name is missing from the first column.
 | `commitProtocol`, `setCommitProtocol` | not applicable: the browser runtime keeps its own internal journal mode and exposes no commit-protocol choice; the experimental cross-file commit protocol (CWAL) needs WAL mode and POSIX file locks, and the browser build does not compile it |
 | `AsyncPool` (`open`, `readerCount`, `query`, `getObject`, `exec`, `putObject`, `listen`) | not applicable: one connection owns a persistent name, so there are no separate reader and writer handles to pool |
 | `hasChanged` | not applicable: a browser database is written only through its own worker connection, which already knows when it commits |
-| `createStore`, `bindStore`, `splitStore`, `unbindStore`, `boundStore` | not applicable: a named browser database is one file, and bound stores are separate files attached by path |
+| `createStore`, `bindStore`, `splitStore`, `unbindStore`, `boundStore`, `listStores`, `store` | not applicable: a named browser database is one file, and bound stores are separate files attached by path |
 
 ## Current boundaries
 
@@ -667,7 +667,7 @@ the pool's stored files; the build rejects an unexpected upstream cleanup shape.
 Validate the tarball from the repository root:
 
 ```sh
-bun bindings/wasm/tools/check-package.mjs /absolute/path/zova-wasm-1.6.0.tgz
+bun bindings/wasm/tools/check-package.mjs /absolute/path/zova-wasm-2.0.0-alpha.1.tgz
 bun test bindings/wasm/tests/api.test.ts bindings/wasm/tests/channel.test.mjs
 ```
 

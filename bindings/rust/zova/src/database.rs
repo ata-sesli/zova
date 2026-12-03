@@ -226,6 +226,8 @@ impl AutoVacuum {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReclaimedMember {
     pub member: ProgressMember,
+    /// The bound store's slot, or 0 for the main database.
+    pub slot: u32,
     pub auto_vacuum: AutoVacuum,
     pub page_size: u32,
     /// Free pages released back to the filesystem by this call.
@@ -268,6 +270,7 @@ pub(crate) fn reclaimed_members(raw: &zova_sys::zova_reclaim_result) -> Vec<Recl
             };
             Some(ReclaimedMember {
                 member,
+                slot: entry.slot,
                 auto_vacuum,
                 page_size: entry.page_size,
                 pages_released: entry.pages_released,
@@ -499,6 +502,9 @@ pub(crate) struct DatabaseInner {
     /// last reference hands it back instead of closing it, and keeps the pool
     /// open until then.
     pool: Option<Arc<PoolInner>>,
+    /// Set for a store view ([`Database::store_view`]): the parent handle,
+    /// kept open until the view is freed.
+    parent: Option<Rc<DatabaseInner>>,
     _not_send_sync: PhantomData<Rc<()>>,
 }
 
@@ -620,6 +626,22 @@ impl Database {
             inner: Rc::new(DatabaseInner {
                 raw,
                 pool: Some(pool),
+                parent: None,
+                _not_send_sync: PhantomData,
+            }),
+        }
+    }
+
+    /// Wrap a store view of `parent`.
+    pub(crate) fn from_store_view(
+        raw: NonNull<zova_sys::zova_database>,
+        parent: Rc<DatabaseInner>,
+    ) -> Self {
+        Self {
+            inner: Rc::new(DatabaseInner {
+                raw,
+                pool: None,
+                parent: Some(parent),
                 _not_send_sync: PhantomData,
             }),
         }
@@ -633,6 +655,7 @@ impl Database {
                 raw,
                 _not_send_sync: PhantomData,
                 pool: None,
+                parent: None,
             }),
         })
     }
@@ -659,6 +682,7 @@ impl Database {
                 raw,
                 _not_send_sync: PhantomData,
                 pool: None,
+                parent: None,
             }),
         })
     }
@@ -694,6 +718,7 @@ impl Database {
                 raw,
                 _not_send_sync: PhantomData,
                 pool: None,
+                parent: None,
             }),
         })
     }
@@ -1145,6 +1170,7 @@ impl Database {
                 raw,
                 _not_send_sync: PhantomData,
                 pool: None,
+                parent: None,
             }),
         })
     }
@@ -1191,6 +1217,12 @@ impl DatabaseInner {
 
 impl Drop for DatabaseInner {
     fn drop(&mut self) {
+        if self.parent.is_some() {
+            // SAFETY: a view is freed once; its parent stays open until the
+            // `parent` reference drops after this.
+            unsafe { zova_sys::zova_database_store_view_free(self.raw.as_ptr()) };
+            return;
+        }
         match &self.pool {
             // Child handles keep this value alive, so none is live here and
             // the release cannot be refused.
@@ -1281,6 +1313,7 @@ pub fn restore_backup_to_memory(
             raw,
             _not_send_sync: PhantomData,
             pool: None,
+            parent: None,
         }),
     })
 }

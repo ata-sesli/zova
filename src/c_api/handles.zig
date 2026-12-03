@@ -19,6 +19,7 @@ const zova_sql_function_call = @import("types.zig").zova_sql_function_call;
 const zova_sql_result = @import("types.zig").zova_sql_result;
 const zova_statement = @import("types.zig").zova_statement;
 const zova_subscription = @import("types.zig").zova_subscription;
+const zova_status = @import("types.zig").zova_status;
 
 // This mode is private to the single-worker Emscripten build. Native callers
 // always retain per-handle serialization.
@@ -44,8 +45,22 @@ const AbiMutex = if (@import("builtin").os.tag == .emscripten) struct {
 // These opaque declarations match `include/zova.h`. The real state lives in
 // DatabaseHandle and WriterHandle below so C callers cannot depend on layout.
 
+/// What a `zova_database` pointer points at: the `abi_tag` field of a
+/// database handle or of a store view. Callers only ever see the address of
+/// the tag, so the handles' own layout stays private.
+pub const AbiTag = enum(u32) {
+    database = 0x7a6f_7664,
+    store_view = 0x7a6f_7673,
+    _,
+};
+
 pub const DatabaseHandle = struct {
+    abi_tag: AbiTag = .database,
     db: zova.Database,
+    /// Live store views of this handle. Close detaches them, so a later call
+    /// through one fails with `ZOVA_BOUND_STORE_NOT_FOUND` instead of
+    /// reaching freed memory.
+    views: std.ArrayList(*StoreViewHandle) = .empty,
     dynamic_extensions: ?zova.DynamicExtensionSet = null,
     extension_registry: ?zova.DynamicExtensionOwnedRegistry = null,
     // One C ABI database handle is internally serialized. This mutex protects
@@ -78,6 +93,36 @@ pub const DatabaseHandle = struct {
     /// Set while a pool handle is not checked out; ordinary calls refuse it.
     pool_idle: bool = false,
 };
+
+/// The C pointer for `handle`.
+pub fn databaseAbi(handle: *DatabaseHandle) *zova_database {
+    return @ptrCast(&handle.abi_tag);
+}
+
+/// A `zova_database` that routes the calls of one store kind to one bound
+/// store of its parent handle (zova_database_store_view). It shares the
+/// parent's connection, mutex and diagnostics.
+pub const StoreViewHandle = struct {
+    abi_tag: AbiTag = .store_view,
+    /// Null once the parent handle is closed.
+    parent: ?*DatabaseHandle,
+    view: zova.StoreView,
+};
+
+pub fn storeViewAbi(view: *StoreViewHandle) *zova_database {
+    return @ptrCast(&view.abi_tag);
+}
+
+fn abiTag(db: *zova_database) *AbiTag {
+    return @ptrCast(@alignCast(db));
+}
+
+pub fn storeViewHandle(db: ?*zova_database) ?*StoreViewHandle {
+    const ptr = db orelse return null;
+    const tag = abiTag(ptr);
+    if (tag.* != .store_view) return null;
+    return @alignCast(@fieldParentPtr("abi_tag", tag));
+}
 
 pub const pool_writer_slot = std.math.maxInt(u32);
 
@@ -226,8 +271,39 @@ pub const SubscriptionHandle = struct {
 
 /// Return a locked ordinary-operation handle. The caller must unlock on every
 /// exit. Check exclusion under the execution lock, never before acquiring it.
+/// A store view is not accepted; `lockFailure` gives the status to return.
 pub fn lockDatabaseHandle(db: ?*zova_database) ?*DatabaseHandle {
     const handle = databaseHandleRaw(db) orelse return null;
+    return lockOrdinary(handle);
+}
+
+/// `lockDatabaseHandle` for a call of `kind`: a store view of `kind` locks
+/// its parent and routes the call to the view's store.
+pub fn lockKindHandle(db: ?*zova_database, kind: zova.StoreKind) ?*DatabaseHandle {
+    const view = storeViewHandle(db) orelse return lockDatabaseHandle(db);
+    if (view.view.kind != kind) return null;
+    const handle = lockOrdinary(view.parent orelse return null) orelse return null;
+    handle.db.call_route = view.view;
+    return handle;
+}
+
+/// `lockDatabaseHandle` for a call that acts on the whole handle, such as a
+/// transaction call: a store view locks its parent.
+pub fn lockParentHandle(db: ?*zova_database) ?*DatabaseHandle {
+    const view = storeViewHandle(db) orelse return lockDatabaseHandle(db);
+    return lockOrdinary(view.parent orelse return null);
+}
+
+/// The status of a call whose lock function returned null: on a store view,
+/// `BOUND_STORE_NOT_FOUND` once its parent is closed and `MISUSE` for a call
+/// the view does not accept; `INVALID_ARGUMENT` otherwise.
+pub fn lockFailure(db: ?*zova_database) zova_status {
+    const view = storeViewHandle(db) orelse return .INVALID_ARGUMENT;
+    if (view.parent == null) return .BOUND_STORE_NOT_FOUND;
+    return .MISUSE;
+}
+
+fn lockOrdinary(handle: *DatabaseHandle) ?*DatabaseHandle {
     lockDatabaseCall(handle);
     if (handle.fresh_build_active or handle.pool_idle) {
         handle.mutex.unlock();
@@ -237,15 +313,19 @@ pub fn lockDatabaseHandle(db: ?*zova_database) ?*DatabaseHandle {
 }
 
 /// Lock `handle` for one C ABI call. The call starts with no recorded SQLite
-/// failure, so its diagnostics describe its own first failure.
+/// failure, so its diagnostics describe its own first failure, and with no
+/// store-view route.
 pub fn lockDatabaseCall(handle: *DatabaseHandle) void {
     handle.mutex.lock();
     handle.db.sqlite_db.recordFailures(&handle.sqlite_failure);
+    handle.db.call_route = null;
 }
 
 pub fn databaseHandleRaw(db: ?*zova_database) ?*DatabaseHandle {
     const ptr = db orelse return null;
-    return @ptrCast(@alignCast(ptr));
+    const tag = abiTag(ptr);
+    if (tag.* != .database) return null;
+    return @alignCast(@fieldParentPtr("abi_tag", tag));
 }
 
 /// Return an active session with its parent mutex held; caller must unlock.

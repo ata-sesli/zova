@@ -7,6 +7,7 @@ const allocator = @import("values.zig").allocator;
 const bytesConst = @import("values.zig").bytesConst;
 const columnTypeToAbi = @import("values.zig").columnTypeToAbi;
 const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
+const lockFailure = @import("handles.zig").lockFailure;
 const lockDatabaseCall = @import("handles.zig").lockDatabaseCall;
 const failDb = @import("errors.zig").failDb;
 const okDb = @import("errors.zig").okDb;
@@ -34,7 +35,7 @@ const zova_text_free = @import("results.zig").zova_text_free;
 
 pub fn zova_database_prepare(request: ?*const zova_database_prepare_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const sql = req.sql orelse return failDb(handle, error.InvalidArgument);
     const out = req.out_statement orelse return failDb(handle, error.InvalidArgument);

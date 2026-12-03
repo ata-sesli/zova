@@ -28,7 +28,7 @@ fn rejectCore(_: *sqlite.Database) anyerror!void {
     return error.ExtensionInvalid;
 }
 fn old() ext.Extension {
-    return .{ .manifest = .{ .name = "upgrade", .version = "1.0.0", .storage_prefix = "_zova_ext_upgrade_", .zova_abi_min = "1.0.0" }, .install = install, .check = noop, .drop = noop };
+    return .{ .manifest = .{ .name = "upgrade", .version = "1.0.0", .storage_prefix = "_zova_ext_upgrade_", .zova_abi_min = "2.0.0" }, .install = install, .check = noop, .drop = noop };
 }
 fn target() ext.Extension {
     var value = old();

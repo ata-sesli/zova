@@ -10,6 +10,7 @@ const ZOVA_SQL_FUNCTION_DIRECT_ONLY = @import("types.zig").ZOVA_SQL_FUNCTION_DIR
 const ZOVA_SQL_FUNCTION_INNOCUOUS = @import("types.zig").ZOVA_SQL_FUNCTION_INNOCUOUS;
 const allocator = @import("values.zig").allocator;
 const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
+const lockFailure = @import("handles.zig").lockFailure;
 const failDb = @import("errors.zig").failDb;
 const failDbSqliteResult = @import("errors.zig").failDbSqliteResult;
 const okDb = @import("errors.zig").okDb;
@@ -23,7 +24,7 @@ const zova_status = @import("types.zig").zova_status;
 
 pub fn zova_database_register_function(request: ?*const zova_sql_function_register_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
 
     const name_z = req.name orelse return failDb(handle, error.InvalidArgument);

@@ -1248,12 +1248,12 @@ test "fuzz: bundle manifest parsing and validation reject or accept arbitrary by
     try std.testing.fuzz({}, fuzzBundleManifest, .{ .corpus = comptime &.{
         corpus.slice(
             \\{"name": "dyn_test", "version": "0.1.0", "storage_prefix": "_zova_ext_dyn_test_",
-            \\ "zova_abi_min": "1.0.0", "capabilities": "sql", "library": "libdyn_test.so",
+            \\ "zova_abi_min": "2.0.0", "capabilities": "sql", "library": "libdyn_test.so",
             \\ "entrypoint": "zova_extension_entry"}
         ),
         corpus.slice(
             \\{"name": "dyn_test", "version": "0.1.0", "storage_prefix": "_zova_ext_dyn_test_",
-            \\ "zova_abi_min": "1.0.0", "capabilities": "sql", "library": "../escape.so", "entrypoint": null}
+            \\ "zova_abi_min": "2.0.0", "capabilities": "sql", "library": "../escape.so", "entrypoint": null}
         ),
     } });
 }
@@ -1294,7 +1294,7 @@ test "dynamic extension bundle validation rejects unsafe library paths" {
         \\  "name": "dyn_test",
         \\  "version": "0.1.0",
         \\  "storage_prefix": "_zova_ext_dyn_test_",
-        \\  "zova_abi_min": "1.0.0",
+        \\  "zova_abi_min": "2.0.0",
         \\  "capabilities": "sql",
         \\  "library": "../libdyn_test.dylib"
         \\}
@@ -1328,7 +1328,7 @@ test "dynamic extension trust store detects changed bundle contents" {
         \\  "name": "dyn_test",
         \\  "version": "0.1.0",
         \\  "storage_prefix": "_zova_ext_dyn_test_",
-        \\  "zova_abi_min": "1.0.0",
+        \\  "zova_abi_min": "2.0.0",
         \\  "capabilities": "sql",
         \\  "library": "libdyn_test.dylib"
         \\}
@@ -1392,7 +1392,7 @@ test "dynamic extension trust covers sibling dependency changes" {
         \\  "name": "dyn_test",
         \\  "version": "0.1.0",
         \\  "storage_prefix": "_zova_ext_dyn_test_",
-        \\  "zova_abi_min": "1.0.0",
+        \\  "zova_abi_min": "2.0.0",
         \\  "capabilities": "sql",
         \\  "library": "libdyn_test.dll"
         \\}
@@ -1479,7 +1479,7 @@ test "dynamic extension legacy trust record without bundle digest stays untruste
         \\  "name": "dyn_test",
         \\  "version": "0.1.0",
         \\  "storage_prefix": "_zova_ext_dyn_test_",
-        \\  "zova_abi_min": "1.0.0",
+        \\  "zova_abi_min": "2.0.0",
         \\  "capabilities": "sql",
         \\  "library": "libdyn_test.dylib"
         \\}
@@ -1551,7 +1551,7 @@ test "dynamic extension bundle digest rejects unexpected directory entries" {
         \\  "name": "dyn_test",
         \\  "version": "0.1.0",
         \\  "storage_prefix": "_zova_ext_dyn_test_",
-        \\  "zova_abi_min": "1.0.0",
+        \\  "zova_abi_min": "2.0.0",
         \\  "capabilities": "sql",
         \\  "library": "libdyn_test.dll"
         \\}
@@ -1667,7 +1667,7 @@ test "windows bundle dependency resolves from the bundle directory, never the cu
     defer allocator.free(dependency_sub_path);
     try tmp.dir.writeFile(io, .{ .sub_path = dependency_sub_path, .data = dependency_bytes });
     const manifest = try std.fmt.allocPrint(allocator,
-        \\{{"name":"c_test","version":"1.0.0","storage_prefix":"_zova_ext_c_test_","zova_abi_min":"1.0.0","capabilities":"","library":"{s}","entrypoint":"zova_plugin_entry_v1"}}
+        \\{{"name":"c_test","version":"1.0.0","storage_prefix":"_zova_ext_c_test_","zova_abi_min":"2.0.0","capabilities":"","library":"{s}","entrypoint":"zova_plugin_entry_v1"}}
     , .{library_name});
     defer allocator.free(manifest);
     try tmp.dir.writeFile(io, .{ .sub_path = "bundle.zovaext/extension.json", .data = manifest });
@@ -1761,7 +1761,7 @@ test "windows trusted bundle rejects a sibling dependency replaced after trust" 
     try tmp.dir.writeFile(io, .{ .sub_path = "bundle.zovaext/plugin.dll", .data = plugin_bytes });
     try tmp.dir.writeFile(io, .{ .sub_path = "bundle.zovaext/plugin_dependency_fixture.dll", .data = dependency_bytes });
     const manifest = try std.fmt.allocPrint(allocator,
-        \\{{"name":"c_test","version":"1.0.0","storage_prefix":"_zova_ext_c_test_","zova_abi_min":"1.0.0","capabilities":"","library":"plugin.dll","entrypoint":"zova_plugin_entry_v1"}}
+        \\{{"name":"c_test","version":"1.0.0","storage_prefix":"_zova_ext_c_test_","zova_abi_min":"2.0.0","capabilities":"","library":"plugin.dll","entrypoint":"zova_plugin_entry_v1"}}
     , .{});
     defer allocator.free(manifest);
     try tmp.dir.writeFile(io, .{ .sub_path = "bundle.zovaext/extension.json", .data = manifest });

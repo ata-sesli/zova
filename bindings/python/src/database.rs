@@ -424,42 +424,106 @@ impl PyDatabase {
             .map_err(zova_error)
     }
 
-    /// Bind the store file at `path` for `role` ("object", "vector" or
-    /// "graph"), or replace the store already bound for it. The path is
-    /// recorded as given. A first bind raises `ZOVA_BOUND_STORE_EXISTS` while
-    /// this database still holds data of that role; `split_store` moves it
-    /// instead.
+    /// Bind the store file at `path` as the store `name` (default
+    /// "default") of `role` ("object", "vector" or "graph"). The path is
+    /// recorded as given. Raises `ZOVA_BOUND_STORE_EXISTS` when that store, or
+    /// that file, is already bound, and, for the first store of a role, while
+    /// this database still holds data of that role (`split_store` moves it
+    /// instead); `ZOVA_BOUND_STORE_LIMIT` when 30 stores are bound; and
+    /// `ZOVA_INVALID_ARGUMENT` for a name that does not match
+    /// `[a-z][a-z0-9_]{0,31}`.
     ///
     /// Bind, split and unbind need a read-write handle (`ZOVA_READ_ONLY`)
     /// outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`) on a set whose
-    /// commit protocol is "none" (`ZOVA_MISUSE`). Changing the object store
+    /// commit protocol is "none" (`ZOVA_MISUSE`). Changing an object store
     /// also needs no open object writers or readers (`ZOVA_MISUSE`).
-    pub(crate) fn bind_store(&mut self, role: &str, path: &str) -> PyResult<()> {
+    #[pyo3(signature = (role, path, name = None))]
+    pub(crate) fn bind_store(
+        &mut self,
+        role: &str,
+        path: &str,
+        name: Option<&str>,
+    ) -> PyResult<()> {
         let role = parse_store_role(role)?;
-        self.db_mut()?.bind_store(role, path).map_err(zova_error)
+        let db = self.db_mut()?;
+        match name {
+            Some(name) => db.bind_named_store(role, name, path),
+            None => db.bind_store(role, path),
+        }
+        .map_err(zova_error)
     }
 
     /// Create a store file at `path`, move this database's data of `role`
-    /// into it in one transaction, and bind it. Raises
-    /// `ZOVA_BOUND_STORE_EXISTS` when `role` is already bound.
-    pub(crate) fn split_store(&mut self, role: &str, path: &str) -> PyResult<PySplitStoreCounts> {
+    /// into it in one transaction, and bind it as the store `name` (default
+    /// "default"). Raises `ZOVA_BOUND_STORE_EXISTS` when `role` already has a
+    /// store.
+    #[pyo3(signature = (role, path, name = None))]
+    pub(crate) fn split_store(
+        &mut self,
+        role: &str,
+        path: &str,
+        name: Option<&str>,
+    ) -> PyResult<PySplitStoreCounts> {
         let role = parse_store_role(role)?;
-        let counts = self.db_mut()?.split_store(role, path).map_err(zova_error)?;
+        let db = self.db_mut()?;
+        let counts = match name {
+            Some(name) => db.split_named_store(role, name, path),
+            None => db.split_store(role, path),
+        }
+        .map_err(zova_error)?;
         Ok(PySplitStoreCounts::from(counts))
     }
 
-    /// Remove the binding of `role` (`ZOVA_BOUND_STORE_NOT_FOUND` when there
-    /// is none). The store file is left as it is.
-    pub(crate) fn unbind_store(&mut self, role: &str) -> PyResult<()> {
+    /// Remove the binding of the store `name` (default "default") of `role`
+    /// (`ZOVA_BOUND_STORE_NOT_FOUND` when there is none). The store file is
+    /// left as it is.
+    #[pyo3(signature = (role, name = None))]
+    pub(crate) fn unbind_store(&mut self, role: &str, name: Option<&str>) -> PyResult<()> {
         let role = parse_store_role(role)?;
-        self.db_mut()?.unbind_store(role).map_err(zova_error)
+        let db = self.db_mut()?;
+        match name {
+            Some(name) => db.unbind_named_store(role, name),
+            None => db.unbind_store(role),
+        }
+        .map_err(zova_error)
     }
 
-    /// The store bound for `role`, or `None`.
-    pub(crate) fn bound_store(&mut self, role: &str) -> PyResult<Option<PyBoundStoreInfo>> {
+    /// The store `name` (default "default") of `role`, or `None`.
+    #[pyo3(signature = (role, name = None))]
+    pub(crate) fn bound_store(
+        &mut self,
+        role: &str,
+        name: Option<&str>,
+    ) -> PyResult<Option<PyBoundStoreInfo>> {
         let role = parse_store_role(role)?;
-        let info = self.db_mut()?.bound_store(role).map_err(zova_error)?;
+        let db = self.db_mut()?;
+        let info = match name {
+            Some(name) => db.named_store(role, name),
+            None => db.bound_store(role),
+        }
+        .map_err(zova_error)?;
         Ok(info.map(PyBoundStoreInfo::from))
+    }
+
+    /// Every bound store, ordered by slot, read from one snapshot.
+    pub(crate) fn list_stores(&mut self) -> PyResult<Vec<PyStoreEntry>> {
+        let stores = self.db_mut()?.list_stores().map_err(zova_error)?;
+        Ok(stores.into_iter().map(PyStoreEntry::from).collect())
+    }
+
+    /// A `Database` whose calls of `kind` ("objects", "vectors" or "graphs";
+    /// the singular names work too) go to the bound store `name`. It shares
+    /// this database's connection: calls of another kind, and other database
+    /// calls, raise `ZOVA_MISUSE`, except the transaction calls, which act on
+    /// this database. Calls raise `ZOVA_BOUND_STORE_NOT_FOUND` once the store
+    /// is unbound. The view keeps this database open until it is closed.
+    pub(crate) fn store(&mut self, kind: &str, name: &str) -> PyResult<PyDatabase> {
+        let kind = parse_store_role(kind)?;
+        let view = self.db_mut()?.store_view(kind, name).map_err(zova_error)?;
+        Ok(PyDatabase {
+            inner: Some(view.into_database()),
+            release_gil: false,
+        })
     }
 
     pub(crate) fn set_busy_timeout(&mut self, milliseconds: u32) -> PyResult<()> {
@@ -1710,12 +1774,56 @@ pub(crate) fn create_store(role: &str, path: &str) -> PyResult<()> {
 
 fn parse_store_role(role: &str) -> PyResult<zova_rust::StoreRole> {
     match role {
-        "object" => Ok(zova_rust::StoreRole::Object),
-        "vector" => Ok(zova_rust::StoreRole::Vector),
-        "graph" => Ok(zova_rust::StoreRole::Graph),
+        "object" | "objects" => Ok(zova_rust::StoreRole::Object),
+        "vector" | "vectors" => Ok(zova_rust::StoreRole::Vector),
+        "graph" | "graphs" => Ok(zova_rust::StoreRole::Graph),
         _ => Err(PyValueError::new_err(
             "store role must be 'object', 'vector' or 'graph'",
         )),
+    }
+}
+
+fn store_role_name(role: zova_rust::StoreRole) -> &'static str {
+    match role {
+        zova_rust::StoreRole::Object => "object",
+        zova_rust::StoreRole::Vector => "vector",
+        zova_rust::StoreRole::Graph => "graph",
+    }
+}
+
+/// One bound store, from `Database.list_stores`. `role` is "object",
+/// "vector" or "graph"; `slot` runs from 1 to 30; `path` is recorded as
+/// given at bind time.
+#[pyclass(name = "StoreEntry", frozen, skip_from_py_object)]
+pub(crate) struct PyStoreEntry {
+    #[pyo3(get)]
+    role: &'static str,
+    #[pyo3(get)]
+    name: String,
+    #[pyo3(get)]
+    slot: u32,
+    #[pyo3(get)]
+    path: String,
+}
+
+#[pymethods]
+impl PyStoreEntry {
+    fn __repr__(&self) -> String {
+        format!(
+            "StoreEntry(role='{}', name='{}', slot={}, path='{}')",
+            self.role, self.name, self.slot, self.path
+        )
+    }
+}
+
+impl From<zova_rust::StoreEntry> for PyStoreEntry {
+    fn from(entry: zova_rust::StoreEntry) -> Self {
+        Self {
+            role: store_role_name(entry.role),
+            name: entry.name,
+            slot: entry.slot,
+            path: entry.path.to_string_lossy().into_owned(),
+        }
     }
 }
 

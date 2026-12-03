@@ -3369,7 +3369,7 @@ test "c abi manages bundled extension lifecycle" {
     try std.testing.expectEqualStrings("trgm", info.name.?[0..info.name_len]);
     try std.testing.expectEqualStrings("0.1.0", info.version.?[0..info.version_len]);
     try std.testing.expectEqualStrings("_zova_ext_trgm_", info.storage_prefix.?[0..info.storage_prefix_len]);
-    try std.testing.expectEqualStrings("1.0.0", info.zova_abi_min.?[0..info.zova_abi_min_len]);
+    try std.testing.expectEqualStrings("2.0.0", info.zova_abi_min.?[0..info.zova_abi_min_len]);
     try std.testing.expectEqualStrings("sql,trgm", info.capabilities.?[0..info.capabilities_len]);
     try std.testing.expectEqual(@as(u8, 1), info.required);
 
@@ -3412,7 +3412,7 @@ const linked_plugin: c_api_internal.zova_plugin_descriptor_v1 = .{
     .name = "linked_test",
     .version = "1.0.0",
     .storage_prefix = "_zova_ext_linked_test_",
-    .zova_abi_min = "1.0.0",
+    .zova_abi_min = "2.0.0",
 };
 
 test "c api opens with plugin descriptors linked into the process" {

@@ -15,7 +15,7 @@ mod vector;
 use database::{
     convert_sqlite_to_zova, create_store, migrate_database, probe_format, restore_backup,
     restore_backup_to_memory, PyBoundStoreInfo, PyCheckpointedMember, PyDatabase, PyFormatInfo,
-    PyReclaimedMember, PySavepointContext, PySplitStoreCounts,
+    PyReclaimedMember, PySavepointContext, PySplitStoreCounts, PyStoreEntry,
 };
 use error::{ClosedHandleError, ZovaError};
 use extension::{
@@ -77,6 +77,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCheckpointedMember>()?;
     m.add_class::<PyBoundStoreInfo>()?;
     m.add_class::<PySplitStoreCounts>()?;
+    m.add_class::<PyStoreEntry>()?;
     m.add_class::<PyGraphInfo>()?;
     m.add_class::<PyGraphNodeInput>()?;
     m.add_class::<PyGraphNode>()?;

@@ -29,7 +29,7 @@ extern "C" {
 fn packaged_sqlite_modules_and_native_carray() {
     // Ensure the zova-sys native archive is linked in this test executable.
     unsafe {
-        assert_eq!(zova_sys::zova_abi_version_major(), 1);
+        assert_eq!(zova_sys::zova_abi_version_major(), 2);
     }
     unsafe {
         for option in [

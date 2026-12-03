@@ -12,7 +12,7 @@ pub fn prepareSchemaSql(db: *sqlite.Database, comptime sql_format: []const u8, a
     return try db.prepare(sql);
 }
 
-pub fn attachedTableExists(db: *sqlite.Database, comptime schema_name: []const u8, table_name: []const u8) Error!bool {
+pub fn attachedTableExists(db: *sqlite.Database, schema_name: []const u8, table_name: []const u8) Error!bool {
     var stmt = try prepareSchemaSql(db,
         \\select count(*)
         \\from {s}.sqlite_master
@@ -28,7 +28,7 @@ pub fn attachedTableExists(db: *sqlite.Database, comptime schema_name: []const u
 
 pub fn attachedTableColumnExists(
     db: *sqlite.Database,
-    comptime schema_name: []const u8,
+    schema_name: []const u8,
     table_name: []const u8,
     column_name: []const u8,
 ) Error!bool {
@@ -49,7 +49,7 @@ pub fn attachedTableColumnExists(
 pub fn attachedObjectStoreIdAlloc(
     allocator: std.mem.Allocator,
     db: *sqlite.Database,
-    comptime schema_name: []const u8,
+    schema_name: []const u8,
 ) Error![]u8 {
     const store_id = (try attachedMetadataValueAlloc(allocator, db, schema_name, "store_id")) orelse return error.BoundStoreInvalid;
     errdefer allocator.free(store_id);
@@ -59,7 +59,7 @@ pub fn attachedObjectStoreIdAlloc(
 
 pub fn expectAttachedMetadataValue(
     db: *sqlite.Database,
-    comptime schema_name: []const u8,
+    schema_name: []const u8,
     key: [:0]const u8,
     expected: []const u8,
     metadata_key: MetadataKey,
@@ -81,7 +81,7 @@ pub fn expectAttachedMetadataValue(
 pub fn attachedMetadataValueAlloc(
     allocator: std.mem.Allocator,
     db: *sqlite.Database,
-    comptime schema_name: []const u8,
+    schema_name: []const u8,
     key: []const u8,
 ) Error!?[]u8 {
     var stmt = try prepareSchemaSql(db, "select value from {s}._zova_meta where key = ?", .{schema_name});
@@ -96,7 +96,7 @@ pub fn attachedMetadataValueAlloc(
 
 pub fn attachedMetadataU64(
     db: *sqlite.Database,
-    comptime schema_name: []const u8,
+    schema_name: []const u8,
     key: []const u8,
 ) Error!u64 {
     var stmt = try prepareSchemaSql(db, "select value from {s}._zova_meta where key = ?", .{schema_name});
@@ -123,7 +123,7 @@ fn setMetadataValue(db: *sqlite.Database, key: []const u8, value: []const u8) Er
 
 pub fn setAttachedMetadataValue(
     db: *sqlite.Database,
-    comptime schema_name: []const u8,
+    schema_name: []const u8,
     key: []const u8,
     value: []const u8,
 ) Error!void {

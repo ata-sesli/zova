@@ -137,6 +137,9 @@ pub const zova_database_split_store_request = internal.zova_database_split_store
 pub const zova_database_unbind_store_request = internal.zova_database_unbind_store_request;
 pub const zova_bound_store_info = internal.zova_bound_store_info;
 pub const zova_database_bound_store_info_request = internal.zova_database_bound_store_info_request;
+pub const zova_store_info = internal.zova_store_info;
+pub const zova_store_list = internal.zova_store_list;
+pub const zova_database_list_stores_request = internal.zova_database_list_stores_request;
 pub const zova_database_restore_request = internal.zova_database_restore_request;
 pub const zova_database_exec_request = internal.zova_database_exec_request;
 pub const zova_sql_function_register_request = internal.zova_sql_function_register_request;
@@ -377,6 +380,10 @@ pub fn zova_bound_store_info_free(info: ?*zova_bound_store_info) callconv(.c) vo
     return internal.zova_bound_store_info_free(info);
 }
 
+pub fn zova_store_list_free(list: ?*zova_store_list) callconv(.c) void {
+    return internal.zova_store_list_free(list);
+}
+
 pub fn zova_extension_list_free(list: ?*zova_extension_list) callconv(.c) void {
     return internal.zova_extension_list_free(list);
 }
@@ -577,6 +584,18 @@ pub fn zova_database_unbind_store(request: ?*const zova_database_unbind_store_re
 
 pub fn zova_database_bound_store_info(request: ?*const zova_database_bound_store_info_request) callconv(.c) zova_status {
     return internal.zova_database_bound_store_info(request);
+}
+
+pub fn zova_database_list_stores(request: ?*const zova_database_list_stores_request) callconv(.c) zova_status {
+    return internal.zova_database_list_stores(request);
+}
+
+pub fn zova_database_store_view(db: ?*zova_database, member: u32, name: ?[*:0]const u8, out_view: ?*?*zova_database) callconv(.c) zova_status {
+    return internal.zova_database_store_view(db, member, name, out_view);
+}
+
+pub fn zova_database_store_view_free(view: ?*zova_database) callconv(.c) void {
+    return internal.zova_database_store_view_free(view);
 }
 
 pub fn zova_database_set_busy_timeout(request: ?*const zova_database_busy_timeout_request) callconv(.c) zova_status {
@@ -1373,6 +1392,10 @@ comptime {
             "zova_database_unbind_store",
             "zova_database_bound_store_info",
             "zova_bound_store_info_free",
+            "zova_database_list_stores",
+            "zova_store_list_free",
+            "zova_database_store_view",
+            "zova_database_store_view_free",
             "zova_database_backup_with_progress",
             "zova_database_compact_with_progress",
             "zova_database_restore_to_memory",

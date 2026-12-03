@@ -167,7 +167,7 @@ test "sql graph virtual tables route to attached graph store" {
 
     var graphs = graph.Database{
         .sqlite_db = &db.sqlite_db,
-        .storage_schema = .graph_store,
+        .storage_schema = .init("graph_store", 1),
     };
     try graphs.createGraph("external");
     try graphs.putGraphNodes(&.{

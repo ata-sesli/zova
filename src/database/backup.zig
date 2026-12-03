@@ -473,6 +473,19 @@ pub fn backupMainDatabaseReporting(
     progress: ?ProgressCallback,
     member: ProgressMember,
 ) Error!void {
+    return backupSchemaReporting(source, "main", dest, progress, member);
+}
+
+/// Copy schema `source_schema` of the source connection (main or an
+/// attached store) into the destination's main database, as
+/// `backupMainDatabaseReporting` copies main.
+pub fn backupSchemaReporting(
+    source: *sqlite.Database,
+    source_schema: [:0]const u8,
+    dest: *sqlite.Database,
+    progress: ?ProgressCallback,
+    member: ProgressMember,
+) Error!void {
     const hold_snapshot = sqlite.c.sqlite3_get_autocommit(source.handle) != 0;
     if (hold_snapshot) {
         // Through the connection's commit protocol, if it has one: a CWAL
@@ -480,11 +493,13 @@ pub fn backupMainDatabaseReporting(
         try source.begin();
         errdefer source.rollback() catch {};
         // Start the read transaction now; a deferred `begin` alone takes no lock.
-        try source.exec("pragma main.schema_version");
+        var sql_buffer: [128]u8 = undefined;
+        const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma {s}.schema_version", .{source_schema}, 0) catch return error.InvalidArgument;
+        try source.exec(sql);
     }
     defer if (hold_snapshot) source.rollback() catch {};
 
-    const backup = sqlite.c.sqlite3_backup_init(dest.handle, "main", source.handle, "main") orelse {
+    const backup = sqlite.c.sqlite3_backup_init(dest.handle, "main", source.handle, source_schema.ptr) orelse {
         return mapSqliteResultCode(sqlite.c.sqlite3_errcode(dest.handle));
     };
 
@@ -513,7 +528,7 @@ pub fn verifyQuickCheckMain(db: *sqlite.Database) Error!void {
     try expectQuickCheckOk(&stmt);
 }
 
-pub fn verifyQuickCheckAttached(db: *sqlite.Database, comptime schema_name: []const u8) Error!void {
+pub fn verifyQuickCheckAttached(db: *sqlite.Database, schema_name: []const u8) Error!void {
     var stmt = try prepareSchemaSql(db, "pragma {s}.quick_check", .{schema_name});
     defer stmt.deinit();
     try expectQuickCheckOk(&stmt);

@@ -97,7 +97,7 @@ fn validateObjectStoreDatabase(db: *sqlite.Database) Error!void {
 pub fn validateAttachedObjectStoreAlloc(
     allocator: std.mem.Allocator,
     db: *sqlite.Database,
-    comptime schema_name: []const u8,
+    schema_name: []const u8,
 ) Error![]u8 {
     try expectAttachedMetadataValue(db, schema_name, "magic", magic_value, .magic);
     try expectAttachedMetadataValue(db, schema_name, "format_version", format_version, .format_version);
@@ -128,7 +128,7 @@ fn validateVectorStoreDatabase(db: *sqlite.Database) Error!void {
 pub fn validateAttachedVectorStoreAlloc(
     allocator: std.mem.Allocator,
     db: *sqlite.Database,
-    comptime schema_name: []const u8,
+    schema_name: []const u8,
 ) Error![]u8 {
     try expectAttachedMetadataValue(db, schema_name, "magic", magic_value, .magic);
     try expectAttachedMetadataValue(db, schema_name, "format_version", format_version, .format_version);
@@ -159,7 +159,7 @@ fn validateGraphStoreDatabase(db: *sqlite.Database) Error!void {
 pub fn validateAttachedGraphStoreAlloc(
     allocator: std.mem.Allocator,
     db: *sqlite.Database,
-    comptime schema_name: []const u8,
+    schema_name: []const u8,
 ) Error![]u8 {
     try expectAttachedMetadataValue(db, schema_name, "magic", magic_value, .magic);
     try expectAttachedMetadataValue(db, schema_name, "format_version", format_version, .format_version);
@@ -172,7 +172,7 @@ pub fn validateAttachedGraphStoreAlloc(
     return store_id;
 }
 
-fn validateAttachedObjectSchema(db: *sqlite.Database, comptime schema_name: []const u8) Error!void {
+fn validateAttachedObjectSchema(db: *sqlite.Database, schema_name: []const u8) Error!void {
     const object_columns = [_][]const u8{
         "object_id",
         "size_bytes",
@@ -196,10 +196,12 @@ fn validateAttachedObjectSchema(db: *sqlite.Database, comptime schema_name: []co
         "size_bytes",
     };
     try validateAttachedRequiredTable(db, schema_name, object_impl.object_chunks_table, &object_chunk_columns, object_impl.object_chunks_schema_sql);
-    try validateObjectChunkIndex(db, schema_name ++ ".");
+    var prefix_buffer: [80]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&prefix_buffer, "{s}.", .{schema_name}) catch return error.InvalidArgument;
+    try validateObjectChunkIndex(db, prefix);
 }
 
-fn validateAttachedVectorSchema(db: *sqlite.Database, comptime schema_name: []const u8) Error!void {
+fn validateAttachedVectorSchema(db: *sqlite.Database, schema_name: []const u8) Error!void {
     if (try attachedTableExists(db, schema_name, "_zova_vector_norms")) return error.NotZovaDatabase;
     const vector_collection_columns = [_][]const u8{
         "collection_key",
@@ -218,10 +220,12 @@ fn validateAttachedVectorSchema(db: *sqlite.Database, comptime schema_name: []co
         "norm_squared",
     };
     try validateAttachedRequiredTable(db, schema_name, vector_impl.vectors_table, &vector_columns, vector_impl.vectors_schema_sql);
-    try validateVectorMaintenance(db, schema_name ++ ".");
+    var prefix_buffer: [80]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&prefix_buffer, "{s}.", .{schema_name}) catch return error.InvalidArgument;
+    try validateVectorMaintenance(db, prefix);
 }
 
-fn validateAttachedGraphSchema(db: *sqlite.Database, comptime schema_name: []const u8) Error!void {
+fn validateAttachedGraphSchema(db: *sqlite.Database, schema_name: []const u8) Error!void {
     const graph_columns = [_][]const u8{ "graph_key", "name", "created_order" };
     try validateAttachedRequiredTable(db, schema_name, graph_impl.graphs_table, &graph_columns, graph_impl.graphs_schema_sql);
 
@@ -235,7 +239,7 @@ fn validateAttachedGraphSchema(db: *sqlite.Database, comptime schema_name: []con
     try validateAttachedRequiredTable(db, schema_name, graph_impl.graph_edges_table, &edge_columns, graph_impl.graph_edges_schema_sql);
 }
 
-fn validateAttachedExtensionSchema(db: *sqlite.Database, comptime schema_name: []const u8) Error!void {
+fn validateAttachedExtensionSchema(db: *sqlite.Database, schema_name: []const u8) Error!void {
     const extension_columns = [_][]const u8{
         "name",
         "version",
@@ -251,7 +255,7 @@ fn validateAttachedExtensionSchema(db: *sqlite.Database, comptime schema_name: [
 
 fn validateAttachedRequiredTable(
     db: *sqlite.Database,
-    comptime schema_name: []const u8,
+    schema_name: []const u8,
     table_name: []const u8,
     required_columns: []const []const u8,
     expected_sql: []const u8,

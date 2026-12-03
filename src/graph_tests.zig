@@ -952,7 +952,7 @@ test "native graph database routes persistent queries to attached graph store" {
 
     var graphs = graph.Database{
         .sqlite_db = &raw,
-        .storage_schema = .graph_store,
+        .storage_schema = .init("graph_store", 1),
     };
     try graphs.createGraph("external");
     var external_node_keys: [2]i64 = undefined;
@@ -2254,6 +2254,7 @@ test "bound graph store rebind recreates indexes in the new store only" {
     // Drop indexes in the old store, then rebind to a fresh store and write:
     // the new store must end with the full index set.
     try db.sqlite_db.exec("drop index graph_store._zova_graph_edges_to_node_idx");
+    try db.unbindGraphStore();
     try db.bindGraphStore(new_store_path);
     try db.createGraph("app");
     try db.putGraphNodes(&.{.{ .graph_name = "app", .node_id = "a", .kind = "function" }});

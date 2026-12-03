@@ -72,7 +72,7 @@ READMEs for external CMake builds and pinned dependency/license packaging.
 | Vector maintenance | Snapshot-visible incarnation/revision/token and bounded history | Validate coverage; reconstruct or fail on missing/divergent history |
 
 Edge payload reads (`ZOVA_PLUGIN_GRAPH_EDGE_PAYLOADS_GET`) need a Zova 1.3.0 or
-newer host, so a plugin that uses them declares `zova_abi_min` `1.3.0`. A batch
+newer host; on a 2.x host every plugin declares a 2.x `zova_abi_min`. A batch
 returns one row per input key with the application's opaque payload bytes; the
 bytes count toward the byte budget, so an over-budget batch fails with `LIMIT`
 and is retried with fewer keys.

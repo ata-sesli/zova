@@ -21,7 +21,7 @@ include = [
 ]
 
 [dependencies]
-zova-sys = { version = "=1.6.0", path = "../zova-sys" }
+zova-sys = { version = "=2.0.0-alpha.1", path = "../zova-sys" }
 
 [lib]
 path = "src/lib.rs"

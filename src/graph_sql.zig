@@ -7,6 +7,7 @@
 const std = @import("std");
 const graph = @import("graph.zig");
 const sqlite = @import("sqlite.zig");
+const store_sql = @import("store_sql.zig");
 
 const c = sqlite.c;
 const allocator = std.heap.c_allocator;
@@ -14,14 +15,15 @@ const allocator = std.heap.c_allocator;
 const Error = sqlite.Error || graph.Error || error{
     InvalidArgument,
     OutOfMemory,
+    BoundStoreNotFound,
 };
 
 const default_sql_limit: usize = 10;
 
-fn graphStorageSchema(db: *sqlite.Database) graph.StorageSchema {
-    var stmt = db.prepare("select 1 from graph_store.sqlite_master limit 1") catch return .main;
-    defer stmt.deinit();
-    return .graph_store;
+/// The graph schema a helper reads: the hidden `store` argument when given,
+/// else the routing of calls that name no store (see `store_sql`).
+fn graphStorageSchema(db: *sqlite.Database, store: ?[]const u8) store_sql.Error!graph.StorageSchema {
+    return store_sql.resolve(db, "graph_store", store);
 }
 
 const NeighborTable = extern struct {
@@ -43,7 +45,8 @@ const NeighborConstraintBits = packed struct(u8) {
     direction: bool = false,
     edge_type_filter: bool = false,
     limit: bool = false,
-    _: u3 = 0,
+    store: bool = false,
+    _: u2 = 0,
 };
 
 const NeighborColumn = enum(c_int) {
@@ -56,6 +59,7 @@ const NeighborColumn = enum(c_int) {
     direction = 6,
     edge_type_filter = 7,
     limit = 8,
+    store = 9,
 };
 
 const WalkTable = extern struct {
@@ -77,7 +81,8 @@ const WalkConstraintBits = packed struct(u8) {
     edge_type_filter: bool = false,
     max_depth: bool = false,
     limit: bool = false,
-    _: u3 = 0,
+    store: bool = false,
+    _: u2 = 0,
 };
 
 const WalkColumn = enum(c_int) {
@@ -92,6 +97,7 @@ const WalkColumn = enum(c_int) {
     edge_type_filter = 8,
     max_depth = 9,
     limit = 10,
+    store = 11,
 };
 
 /// Register v0.20 SQL graph integration on one Zova-owned SQLite connection.
@@ -196,7 +202,8 @@ fn neighborsConnect(
         \\  source_node_id text hidden,
         \\  direction text hidden,
         \\  edge_type_filter text hidden,
-        \\  "limit" integer hidden
+        \\  "limit" integer hidden,
+        \\  store text hidden
         \\)
     );
     if (rc != c.SQLITE_OK) return rc;
@@ -221,6 +228,7 @@ fn neighborsBestIndex(vtab: ?*c.sqlite3_vtab, info: ?*c.sqlite3_index_info) call
     bits.direction = assignConstraint(idx, @backingInt(NeighborColumn.direction), &argv_index);
     bits.edge_type_filter = assignConstraint(idx, @backingInt(NeighborColumn.edge_type_filter), &argv_index);
     bits.limit = assignConstraint(idx, @backingInt(NeighborColumn.limit), &argv_index);
+    bits.store = assignConstraint(idx, @backingInt(NeighborColumn.store), &argv_index);
 
     if (!bits.graph_name or !bits.source_node_id) return c.SQLITE_CONSTRAINT;
 
@@ -289,7 +297,8 @@ fn neighborsFilter(
         @as(u8, @intFromBool(bits.source_node_id)) +
         @as(u8, @intFromBool(bits.direction)) +
         @as(u8, @intFromBool(bits.edge_type_filter)) +
-        @as(u8, @intFromBool(bits.limit)));
+        @as(u8, @intFromBool(bits.limit)) +
+        @as(u8, @intFromBool(bits.store)));
     if (argc != expected_argc) return setNeighborCursorError(neighbor_cursor, "invalid zova_graph_neighbors argument plan");
 
     var arg_index: usize = 0;
@@ -317,11 +326,17 @@ fn neighborsFilter(
         arg_index += 1;
     }
 
+    var store: ?[]const u8 = null;
+    if (bits.store) {
+        store = valueText(argv[arg_index] orelse return setNeighborCursorError(neighbor_cursor, "missing store")) catch |err| return setNeighborCursorError(neighbor_cursor, errorMessage(err));
+        arg_index += 1;
+    }
+
     const db = neighbor_cursor.db orelse return c.SQLITE_ERROR;
     var wrapper = sqlite.Database{ .handle = db };
     var graph_db = graph.Database{
         .sqlite_db = &wrapper,
-        .storage_schema = graphStorageSchema(&wrapper),
+        .storage_schema = graphStorageSchema(&wrapper, store) catch |err| return setNeighborCursorError(neighbor_cursor, errorMessage(err)),
     };
     const rows = graph_db.graphNeighbors(allocator, .{
         .graph_name = graph_name,
@@ -408,7 +423,8 @@ fn walkConnect(
         \\  start_node_id text hidden,
         \\  edge_type_filter text hidden,
         \\  max_depth integer hidden,
-        \\  "limit" integer hidden
+        \\  "limit" integer hidden,
+        \\  store text hidden
         \\)
     );
     if (rc != c.SQLITE_OK) return rc;
@@ -433,6 +449,7 @@ fn walkBestIndex(vtab: ?*c.sqlite3_vtab, info: ?*c.sqlite3_index_info) callconv(
     bits.edge_type_filter = assignConstraint(idx, @backingInt(WalkColumn.edge_type_filter), &argv_index);
     bits.max_depth = assignConstraint(idx, @backingInt(WalkColumn.max_depth), &argv_index);
     bits.limit = assignConstraint(idx, @backingInt(WalkColumn.limit), &argv_index);
+    bits.store = assignConstraint(idx, @backingInt(WalkColumn.store), &argv_index);
 
     if (!bits.graph_name or !bits.start_node_id or !bits.max_depth) return c.SQLITE_CONSTRAINT;
 
@@ -501,7 +518,8 @@ fn walkFilter(
         @as(u8, @intFromBool(bits.start_node_id)) +
         @as(u8, @intFromBool(bits.edge_type_filter)) +
         @as(u8, @intFromBool(bits.max_depth)) +
-        @as(u8, @intFromBool(bits.limit)));
+        @as(u8, @intFromBool(bits.limit)) +
+        @as(u8, @intFromBool(bits.store)));
     if (argc != expected_argc) return setWalkCursorError(walk_cursor, "invalid zova_graph_walk argument plan");
 
     var arg_index: usize = 0;
@@ -525,11 +543,17 @@ fn walkFilter(
         arg_index += 1;
     }
 
+    var store: ?[]const u8 = null;
+    if (bits.store) {
+        store = valueText(argv[arg_index] orelse return setWalkCursorError(walk_cursor, "missing store")) catch |err| return setWalkCursorError(walk_cursor, errorMessage(err));
+        arg_index += 1;
+    }
+
     const db = walk_cursor.db orelse return c.SQLITE_ERROR;
     var wrapper = sqlite.Database{ .handle = db };
     var graph_db = graph.Database{
         .sqlite_db = &wrapper,
-        .storage_schema = graphStorageSchema(&wrapper),
+        .storage_schema = graphStorageSchema(&wrapper, store) catch |err| return setWalkCursorError(walk_cursor, errorMessage(err)),
     };
     const rows = graph_db.graphWalk(allocator, .{
         .graph_name = graph_name,
@@ -686,6 +710,7 @@ fn errorMessage(err: anyerror) []const u8 {
         error.GraphNodeNotFound => "Zova graph node not found",
         error.GraphEdgeNotFound => "Zova graph edge not found",
         error.GraphInvalid => "invalid Zova graph value",
+        error.BoundStoreNotFound => "Zova graph store not found",
         error.NoMemory, error.OutOfMemory => "out of memory",
         else => "Zova graph SQL error",
     };

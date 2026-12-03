@@ -46,7 +46,7 @@ import {
 } from "./types.js";
 import type {
   BoundStoreInfo, CheckpointedMember, CheckpointModeName, CommitProtocolName, SplitStoreCounts,
-  StoreRole,
+  StoreEntry, StoreKind, StoreRole,
   CreateOptions, ExtensionInfo, ExtensionOptions, FormatInfo, KvEntry, KvScanOptions, KvScanPage, OpenOptions, ReclaimedMember,
   ReclaimOptions,
 } from "./types.js";
@@ -387,40 +387,66 @@ export class Database {
   }
 
   /**
-   * Bind the store file at `path` for `role`, or replace the store already
-   * bound for it. The path is recorded as given. A first bind throws
-   * `ZOVA_BOUND_STORE_EXISTS` while this database still holds data of that
-   * role; `splitStore` moves it instead.
+   * Bind the store file at `path` as the store `name` (default "default") of
+   * `role`. A database binds up to 30 stores, several of each role; names
+   * match `[a-z][a-z0-9_]{0,31}` (`ZOVA_INVALID_ARGUMENT`). The path is
+   * recorded as given. Throws `ZOVA_BOUND_STORE_EXISTS` when that store, or
+   * that file, is already bound, and, for the first store of a role, while
+   * this database still holds data of that role (`splitStore` moves it
+   * instead); `ZOVA_BOUND_STORE_LIMIT` when 30 stores are bound.
+   *
+   * Once a role has a store, the calls of that role on this database go to
+   * its "default" store (`ZOVA_BOUND_STORE_NOT_FOUND` when it has none);
+   * `store` reaches the others.
    *
    * Bind, split and unbind need a read-write handle (`ZOVA_READ_ONLY`)
    * outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`) on a set whose
-   * commit protocol is "none" (`ZOVA_MISUSE`). Changing the object store also
+   * commit protocol is "none" (`ZOVA_MISUSE`). Changing an object store also
    * needs no open object writers or readers (`ZOVA_MISUSE`).
    */
-  bindStore(role: StoreRole, path: string): void {
-    callNative(() => this.#native.bindStore(role, path));
+  bindStore(role: StoreRole, path: string, name?: string): void {
+    callNative(() => this.#native.bindStore(role, path, name));
   }
 
   /**
    * Create a store file at `path`, move this database's data of `role` into
-   * it in one transaction, and bind it. Throws `ZOVA_BOUND_STORE_EXISTS` when
-   * `role` is already bound.
+   * it in one transaction, and bind it as the store `name` (default
+   * "default"). Throws `ZOVA_BOUND_STORE_EXISTS` when `role` already has a
+   * store.
    */
-  splitStore(role: StoreRole, path: string): SplitStoreCounts {
-    return callNative(() => this.#native.splitStore(role, path));
+  splitStore(role: StoreRole, path: string, name?: string): SplitStoreCounts {
+    return callNative(() => this.#native.splitStore(role, path, name));
   }
 
   /**
-   * Remove the binding of `role` (`ZOVA_BOUND_STORE_NOT_FOUND` when there is
-   * none). The store file is left as it is.
+   * Remove the binding of the store `name` (default "default") of `role`
+   * (`ZOVA_BOUND_STORE_NOT_FOUND` when there is none). The store file is
+   * left as it is.
    */
-  unbindStore(role: StoreRole): void {
-    callNative(() => this.#native.unbindStore(role));
+  unbindStore(role: StoreRole, name?: string): void {
+    callNative(() => this.#native.unbindStore(role, name));
   }
 
-  /** The store bound for `role`, or `null`. */
-  boundStore(role: StoreRole): BoundStoreInfo | null {
-    return callNative(() => this.#native.boundStore(role)) ?? null;
+  /** The store `name` (default "default") of `role`, or `null`. */
+  boundStore(role: StoreRole, name?: string): BoundStoreInfo | null {
+    return callNative(() => this.#native.boundStore(role, name)) ?? null;
+  }
+
+  /** Every bound store, ordered by slot, read from one snapshot. */
+  listStores(): StoreEntry[] {
+    return callNative(() => this.#native.listStores()) as StoreEntry[];
+  }
+
+  /**
+   * A `Database` whose calls of `kind` go to the bound store `name`. It
+   * shares this database's connection: calls of another kind, and other
+   * database calls, throw `ZOVA_MISUSE`, except the transaction calls, which
+   * act on this database. Calls throw `ZOVA_BOUND_STORE_NOT_FOUND` once the
+   * store is unbound. The view keeps this database's connection open until
+   * the view is closed too.
+   */
+  store(kind: StoreKind, name: string): Database {
+    return new Database(callNative(() => this.#native.store(kind, name)));
   }
 
   lastInsertRowid(): bigint {

@@ -12,12 +12,14 @@ const ProgressMember = @import("types.zig").ProgressMember;
 /// One member file of a set: its progress identity and attached schema name.
 pub const Member = struct {
     member: ProgressMember,
+    /// Bound-store slot, or 0 for main.
+    slot: u8 = 0,
     schema: [:0]const u8,
 };
 
 /// Whether SQLite reports WAL mode for one attached schema.
 pub fn isWal(db: *sqlite.Database, schema: [:0]const u8) Error!bool {
-    var sql_buffer: [64]u8 = undefined;
+    var sql_buffer: [128]u8 = undefined;
     const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma {s}.journal_mode", .{schema}, 0) catch return error.InvalidArgument;
     return pragmaReportsWal(db, sql);
 }
@@ -28,7 +30,7 @@ pub fn isWal(db: *sqlite.Database, schema: [:0]const u8) Error!bool {
 /// has checked that no transaction is open.
 pub fn enableAll(db: *sqlite.Database, members: []const Member) Error!void {
     for (members) |member| {
-        var sql_buffer: [64]u8 = undefined;
+        var sql_buffer: [128]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma {s}.journal_mode=wal", .{member.schema}, 0) catch return error.InvalidArgument;
         if (!try pragmaReportsWal(db, sql)) return error.Busy;
     }
@@ -45,6 +47,7 @@ pub fn checkpoint(db: *sqlite.Database, member: Member, mode: CheckpointMode) Er
     });
     return .{
         .member = member.member,
+        .slot = member.slot,
         .busy = wal and result.busy,
         .wal_frames = if (wal) frameCount(result.log_frames) else 0,
         .checkpointed_frames = if (wal) frameCount(result.checkpointed_frames) else 0,

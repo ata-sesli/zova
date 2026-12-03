@@ -100,4 +100,56 @@ describe("bound stores", () => {
       db.close();
     }
   });
+
+  test("named stores are listed and reached through store views", () => {
+    const main = path("main.zova");
+    const objectsA = join(main, "..", "objects-a.zova");
+    const objectsB = join(main, "..", "objects-b.zova");
+    const graphs = join(main, "..", "graphs.zova");
+    createStore("object", objectsA);
+    createStore("object", objectsB);
+    createStore("graph", graphs);
+
+    const db = Database.create(main);
+    try {
+      expectCode(() => db.bindStore("object", objectsA, "Bad-Name"), "ZOVA_INVALID_ARGUMENT");
+      db.bindStore("object", objectsA, "images");
+      db.bindStore("object", objectsB);
+      db.bindStore("graph", graphs, "social");
+      expectCode(() => db.bindStore("object", objectsB, "images"), "ZOVA_BOUND_STORE_EXISTS");
+
+      expect(db.listStores()).toEqual([
+        { role: "object", name: "images", slot: 1, path: objectsA },
+        { role: "object", name: "default", slot: 2, path: objectsB },
+        { role: "graph", name: "social", slot: 3, path: graphs },
+      ]);
+      expect(db.boundStore("object", "images")?.path).toBe(objectsA);
+
+      const images = db.store("objects", "images");
+      const inImages = images.putObject(encoder.encode("image bytes"));
+      const inDefault = db.putObject(encoder.encode("default bytes"));
+      expect(db.hasObject(inImages)).toBe(false);
+      expect(images.hasObject(inDefault)).toBe(false);
+      expect(images.hasObject(inImages)).toBe(true);
+
+      expectCode(() => db.createGraph("g"), "ZOVA_BOUND_STORE_NOT_FOUND");
+      expectCode(() => images.createGraph("g"), "ZOVA_MISUSE");
+      expectCode(() => images.exec("select 1"), "ZOVA_MISUSE");
+
+      images.begin();
+      const rolledBack = images.putObject(encoder.encode("rolled back"));
+      db.rollback();
+      expect(images.hasObject(rolledBack)).toBe(false);
+
+      const social = db.store("graphs", "social");
+      social.createGraph("g");
+      expectCode(() => db.store("graphs", "missing"), "ZOVA_BOUND_STORE_NOT_FOUND");
+      images.close();
+      db.unbindStore("graph", "social");
+      expectCode(() => social.createGraph("h"), "ZOVA_BOUND_STORE_NOT_FOUND");
+      social.close();
+    } finally {
+      db.close();
+    }
+  });
 });

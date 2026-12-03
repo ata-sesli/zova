@@ -312,7 +312,7 @@ static const zova_plugin_recovery_descriptor_v1 recovery_descriptor = {
        UINT64_C(0x8000000000000000) |
 #endif
        ZOVA_PLUGIN_HAS_RECOVERY_V1 | ZOVA_PLUGIN_REQUIRES_OPERATIONS_V1 | ZOVA_PLUGIN_REQUIRES_QUERY_V1 | ZOVA_PLUGIN_REQUIRES_STORAGE_V1,
-       "c_test", "1.0.0", "_zova_ext_c_test_", "1.0.0", "", install, NULL, drop, register_cached},
+       "c_test", "1.0.0", "_zova_ext_c_test_", "2.0.0", "", install, NULL, drop, register_cached},
        NULL, NULL}, NULL, NULL}, rebuild, salvage
 };
 #elif defined(ZOVA_UPGRADE_FIXTURE)
@@ -328,14 +328,14 @@ static int32_t ZOVA_PLUGIN_CALL check(const zova_plugin_host_v1 *host, void *db)
 static const zova_plugin_compatibility_descriptor_v1 compatible_descriptor = {
     {{ sizeof(zova_plugin_compatibility_descriptor_v1), ZOVA_PLUGIN_ABI_V1,
        ZOVA_PLUGIN_HAS_UPGRADE_V1 | ZOVA_PLUGIN_HAS_DATA_COMPATIBILITY_V1,
-       "c_test", "3.2.0", "_zova_ext_c_test_", "1.0.0", "", install, check, drop, NULL },
+       "c_test", "3.2.0", "_zova_ext_c_test_", "2.0.0", "", install, check, drop, NULL },
      "1.0.0", upgrade},
     "2.0.0", "2.0.0"
 };
 #else
 static const zova_plugin_upgrade_descriptor_v1 upgraded_descriptor = {
     { sizeof(zova_plugin_upgrade_descriptor_v1), ZOVA_PLUGIN_ABI_V1, ZOVA_PLUGIN_HAS_UPGRADE_V1,
-      "c_test", "2.0.0", "_zova_ext_c_test_", "1.0.0", "", install, check, drop, NULL },
+      "c_test", "2.0.0", "_zova_ext_c_test_", "2.0.0", "", install, check, drop, NULL },
     "1.0.0", upgrade
 };
 #endif
@@ -344,7 +344,7 @@ static const zova_plugin_upgrade_descriptor_v1 upgraded_descriptor = {
 static const zova_plugin_compatibility_descriptor_v1 compatible_descriptor = {
     {{ sizeof(zova_plugin_compatibility_descriptor_v1), ZOVA_PLUGIN_ABI_V1,
        ZOVA_PLUGIN_HAS_DATA_COMPATIBILITY_V1,
-       "c_test", "3.1.0", "_zova_ext_c_test_", "1.0.0", "", install, NULL, drop, NULL },
+       "c_test", "3.1.0", "_zova_ext_c_test_", "2.0.0", "", install, NULL, drop, NULL },
      NULL, NULL},
     "1.0.0", "1.0.0"
 };
@@ -358,7 +358,7 @@ static const zova_plugin_descriptor_v1 descriptor = {
 #else
     0,
 #endif
-    "c_test", "1.0.0", "_zova_ext_c_test_", "1.0.0", "",
+    "c_test", "1.0.0", "_zova_ext_c_test_", "2.0.0", "",
     install,
 #ifdef ZOVA_SERVICES_FIXTURE
     check_services,

@@ -145,7 +145,7 @@ pub fn requireCurrent(value: []const u8) Error!void {
 /// Validate main's protocol key and the marker table of member `schema_name`
 /// (`main` or an attached store). A marker table needs main's key and the
 /// exact definition.
-pub fn validateMember(db: *sqlite.Database, comptime schema_name: []const u8) Error!void {
+pub fn validateMember(db: *sqlite.Database, schema_name: []const u8) Error!void {
     const declared = try mainDeclaresProtocol(db);
     var stmt = try prepareSchemaSql(db, "select sql from {s}.sqlite_schema where name = ?1", .{schema_name});
     defer stmt.deinit();

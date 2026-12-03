@@ -114,6 +114,19 @@ export type CommitProtocolName = "cwal" | "plain_wal";
 /** Role of a bound store. */
 export type StoreRole = "object" | "vector" | "graph";
 
+/** Kind of a bound store for `Database.store`; the singular names work too. */
+export type StoreKind = "objects" | "vectors" | "graphs" | StoreRole;
+
+/** One bound store, from `listStores`. */
+export interface StoreEntry {
+  readonly role: StoreRole;
+  readonly name: string;
+  /** The store's slot, from 1 to 30. */
+  readonly slot: number;
+  /** The path as recorded at bind time. */
+  readonly path: string;
+}
+
 /** The store bound for one role, from `boundStore`. */
 export interface BoundStoreInfo {
   /** The path as recorded at bind time. */

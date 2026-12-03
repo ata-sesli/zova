@@ -372,13 +372,14 @@ pub const Database = struct {
         try self.exec(sql);
     }
 
-    /// Attach another SQLite database under a compile-time schema name.
+    /// Attach another SQLite database under an internal schema name.
     ///
-    /// This helper is intentionally narrow: the schema name is not a caller
-    /// string, while the path is bound as data. Zova uses this for internal
-    /// bound object stores without exposing a SQL-identifier escaping API.
-    pub fn attachDatabase(self: *Database, path: []const u8, comptime schema_name: []const u8) Error!void {
-        comptime validateInternalSchemaName(schema_name);
+    /// This helper is intentionally narrow: the schema name must be a plain
+    /// ASCII identifier (Zova derives it from a validated store name), while
+    /// the path is bound as data. Zova uses this for bound stores without
+    /// exposing a SQL-identifier escaping API.
+    pub fn attachDatabase(self: *Database, path: []const u8, schema_name: []const u8) Error!void {
+        if (!isInternalSchemaName(schema_name)) return error.InvalidArgument;
 
         var sql_buffer: [128]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(&sql_buffer, "attach database ? as {s}", .{schema_name}, 0) catch unreachable;
@@ -391,8 +392,8 @@ pub const Database = struct {
     }
 
     /// Detach a database previously attached with `attachDatabase`.
-    pub fn detachDatabase(self: *Database, comptime schema_name: []const u8) Error!void {
-        comptime validateInternalSchemaName(schema_name);
+    pub fn detachDatabase(self: *Database, schema_name: []const u8) Error!void {
+        if (!isInternalSchemaName(schema_name)) return error.InvalidArgument;
 
         var sql_buffer: [64]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(&sql_buffer, "detach database {s}", .{schema_name}, 0) catch unreachable;
@@ -712,12 +713,13 @@ fn validateSavepointName(name: []const u8) Error!void {
     }
 }
 
-fn validateInternalSchemaName(comptime name: []const u8) void {
-    if (name.len == 0) @compileError("schema name must not be empty");
-    if (!isAsciiIdentStart(name[0])) @compileError("schema name must start with an identifier byte");
+fn isInternalSchemaName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    if (!isAsciiIdentStart(name[0])) return false;
     for (name[1..]) |byte| {
-        if (!isAsciiIdentContinue(byte)) @compileError("schema name must be an identifier");
+        if (!isAsciiIdentContinue(byte)) return false;
     }
+    return true;
 }
 
 fn hasReservedZovaPrefix(name: []const u8) bool {

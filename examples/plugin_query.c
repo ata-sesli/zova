@@ -80,7 +80,7 @@ static int32_t ZOVA_PLUGIN_CALL register_sql(const zova_plugin_host_v1 *host, vo
 static const zova_plugin_descriptor_v1 descriptor = {
     sizeof(zova_plugin_descriptor_v1), ZOVA_PLUGIN_ABI_V1,
     ZOVA_PLUGIN_REQUIRES_QUERY_V1 | ZOVA_PLUGIN_REQUIRES_OPERATIONS_V1,
-    "c_test", "1.0.0", "_zova_ext_c_test_", "1.0.0", "",
+    "c_test", "1.0.0", "_zova_ext_c_test_", "2.0.0", "",
     install, check, drop, register_sql
 };
 

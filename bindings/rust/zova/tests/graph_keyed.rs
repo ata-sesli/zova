@@ -45,8 +45,11 @@ fn fresh_node(node_id: &str) -> GraphFreshNodeInput<'_> {
 #[test]
 fn abi_version_matches_the_version_string() {
     let version = abi_version();
+    // A prerelease string such as "2.0.0-alpha.1" carries the numeric ABI
+    // before its "-" suffix.
+    let string = abi_version_string();
     assert_eq!(
-        abi_version_string(),
+        string.split('-').next().unwrap(),
         format!("{}.{}.{}", version.major, version.minor, version.patch)
     );
 }

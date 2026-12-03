@@ -70,6 +70,8 @@ impl CommitProtocol {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointedMember {
     pub member: ProgressMember,
+    /// The bound store's slot, or 0 for the main database.
+    pub slot: u32,
     /// The checkpoint could not finish because another handle held a lock.
     pub busy: bool,
     /// Frames in the WAL file after the checkpoint; 0 when not in WAL mode.
@@ -110,6 +112,7 @@ pub(crate) fn checkpointed_members(
         .filter_map(|entry| {
             Some(CheckpointedMember {
                 member: member_from_code(entry.member)?,
+                slot: entry.slot,
                 busy: entry.busy != 0,
                 wal_frames: entry.wal_frames,
                 checkpointed_frames: entry.checkpointed_frames,

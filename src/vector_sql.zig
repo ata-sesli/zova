@@ -9,6 +9,7 @@ const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const vector_storage = @import("vector.zig");
 const prepareSchema = @import("database/metadata.zig").prepareSchemaSql;
+const store_sql = @import("store_sql.zig");
 
 const c = sqlite.c;
 const allocator = std.heap.c_allocator;
@@ -23,6 +24,7 @@ const Error = sqlite.Error || error{
     VectorDimensionMismatch,
     VectorCorrupt,
     VectorInvalid,
+    BoundStoreNotFound,
     OutOfMemory,
 };
 
@@ -94,7 +96,8 @@ const ConstraintBits = packed struct(u8) {
     source_vector_id: bool = false,
     top_k: bool = false,
     max_distance: bool = false,
-    _: u3 = 0,
+    store: bool = false,
+    _: u2 = 0,
 };
 
 const Column = enum(c_int) {
@@ -106,6 +109,7 @@ const Column = enum(c_int) {
     source_vector_id = 5,
     top_k = 6,
     max_distance = 7,
+    store = 8,
 };
 
 /// Register v0.12 SQL vector integration on one Zova-owned SQLite connection.
@@ -124,11 +128,35 @@ pub fn register(db: *sqlite.Database) sqlite.Error!void {
         null,
     );
     if (rc != c.SQLITE_OK) return mapResultCode(rc);
+    rc = c.sqlite3_create_function_v2(
+        db.handle,
+        "zova_vector_distance",
+        4,
+        flags,
+        null,
+        vectorDistanceFunc,
+        null,
+        null,
+        null,
+    );
+    if (rc != c.SQLITE_OK) return mapResultCode(rc);
 
     rc = c.sqlite3_create_function_v2(
         db.handle,
         "zova_vector_distance_by_id",
         3,
+        flags,
+        null,
+        vectorDistanceByIdFunc,
+        null,
+        null,
+        null,
+    );
+    if (rc != c.SQLITE_OK) return mapResultCode(rc);
+    rc = c.sqlite3_create_function_v2(
+        db.handle,
+        "zova_vector_distance_by_id",
+        4,
         flags,
         null,
         vectorDistanceByIdFunc,
@@ -176,12 +204,12 @@ pub fn register(db: *sqlite.Database) sqlite.Error!void {
 
 fn vectorDistanceFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
     if (ctx == null) return;
-    if (argc != 3) {
-        resultError(ctx.?, "zova_vector_distance expects 3 arguments");
+    if (argc != 3 and argc != 4) {
+        resultError(ctx.?, "zova_vector_distance expects 3 or 4 arguments");
         return;
     }
 
-    const result = computeScalarDistance(ctx.?, argv, false) catch |err| {
+    const result = computeScalarDistance(ctx.?, argc, argv, false) catch |err| {
         resultError(ctx.?, errorMessage(err));
         return;
     };
@@ -190,12 +218,12 @@ fn vectorDistanceFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlit
 
 fn vectorDistanceByIdFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
     if (ctx == null) return;
-    if (argc != 3) {
-        resultError(ctx.?, "zova_vector_distance_by_id expects 3 arguments");
+    if (argc != 3 and argc != 4) {
+        resultError(ctx.?, "zova_vector_distance_by_id expects 3 or 4 arguments");
         return;
     }
 
-    const result = computeScalarDistance(ctx.?, argv, true) catch |err| {
+    const result = computeScalarDistance(ctx.?, argc, argv, true) catch |err| {
         resultError(ctx.?, errorMessage(err));
         return;
     };
@@ -246,25 +274,28 @@ fn vectorEncodeI8Func(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlit
     resultBlob(ctx.?, blob);
 }
 
-fn computeScalarDistance(ctx: *c.sqlite3_context, argv: [*c]?*c.sqlite3_value, by_id: bool) Error!f64 {
+fn computeScalarDistance(ctx: *c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value, by_id: bool) Error!f64 {
     const db = c.sqlite3_context_db_handle(ctx) orelse return error.SqliteError;
     const collection_name = try valueText(argv[0] orelse return error.InvalidArgument);
     const vector_id = try valueText(argv[1] orelse return error.InvalidArgument);
 
     var wrapper = sqlite.Database{ .handle = db };
-    const collection = try loadCollection(&wrapper, collection_name);
+    const store_name = if (argc == 4) try valueText(argv[3] orelse return error.InvalidArgument) else null;
+    const schema = try store_sql.resolve(&wrapper, "vector_store", store_name);
+    const prefix = schema.prefix();
+    const collection = try loadCollection(&wrapper, prefix, collection_name);
 
     var query: VectorValuesOwned = undefined;
     if (by_id) {
         const source_vector_id = try valueText(argv[2] orelse return error.InvalidArgument);
-        query = try loadVectorValues(&wrapper, collection_name, source_vector_id, collection);
+        query = try loadVectorValues(&wrapper, prefix, collection_name, source_vector_id, collection);
     } else {
         const query_blob = try valueBlob(argv[2] orelse return error.InvalidArgument);
         query = try decodeQueryBlob(query_blob, collection);
     }
     defer query.deinit();
 
-    const encoded = try loadVectorEncoded(&wrapper, collection_name, vector_id, collection);
+    const encoded = try loadVectorEncoded(&wrapper, prefix, collection_name, vector_id, collection);
     defer allocator.free(encoded);
 
     return try vectorDistanceFromEncoded(collection.element_type, collection.metric, query.asConst(), encoded, collection.dimensions);
@@ -322,7 +353,8 @@ fn searchConnect(
         \\  query_vector blob hidden,
         \\  source_vector_id text hidden,
         \\  top_k integer hidden,
-        \\  max_distance real hidden
+        \\  max_distance real hidden,
+        \\  store text hidden
         \\)
     );
     if (rc != c.SQLITE_OK) return rc;
@@ -348,6 +380,7 @@ fn searchBestIndex(vtab: ?*c.sqlite3_vtab, info: ?*c.sqlite3_index_info) callcon
     bits.source_vector_id = assignConstraint(idx, .source_vector_id, &argv_index);
     bits.top_k = assignConstraint(idx, .top_k, &argv_index);
     bits.max_distance = assignConstraint(idx, .max_distance, &argv_index);
+    bits.store = assignConstraint(idx, .store, &argv_index);
 
     if (!bits.collection) return c.SQLITE_CONSTRAINT;
     if (bits.query_vector == bits.source_vector_id) return c.SQLITE_CONSTRAINT;
@@ -435,7 +468,8 @@ fn searchFilter(
         @as(u8, @intFromBool(bits.query_vector)) +
         @as(u8, @intFromBool(bits.source_vector_id)) +
         @as(u8, @intFromBool(bits.top_k)) +
-        @as(u8, @intFromBool(bits.max_distance)));
+        @as(u8, @intFromBool(bits.max_distance)) +
+        @as(u8, @intFromBool(bits.store)));
     if (argc != expected_argc) return setCursorError(search_cursor, "invalid zova_vector_search argument plan");
 
     var arg_index: usize = 0;
@@ -444,7 +478,11 @@ fn searchFilter(
 
     const db = search_cursor.db orelse return c.SQLITE_ERROR;
     var wrapper = sqlite.Database{ .handle = db };
-    const collection = loadCollection(&wrapper, collection_name) catch |err| return setCursorError(search_cursor, errorMessage(err));
+    // The store argument, when given, is the last one.
+    const store_name = if (bits.store) valueText(argv[@intCast(argc - 1)] orelse return setCursorError(search_cursor, "missing store")) catch |err| return setCursorError(search_cursor, errorMessage(err)) else null;
+    const schema = store_sql.resolve(&wrapper, "vector_store", store_name) catch |err| return setCursorError(search_cursor, errorMessage(err));
+    const prefix = schema.prefix();
+    const collection = loadCollection(&wrapper, prefix, collection_name) catch |err| return setCursorError(search_cursor, errorMessage(err));
 
     var query: VectorValuesOwned = undefined;
     if (bits.query_vector) {
@@ -453,7 +491,7 @@ fn searchFilter(
         arg_index += 1;
     } else {
         const source_vector_id = valueText(argv[arg_index] orelse return setCursorError(search_cursor, "missing source_vector_id")) catch |err| return setCursorError(search_cursor, errorMessage(err));
-        query = loadVectorValues(&wrapper, collection_name, source_vector_id, collection) catch |err| return setCursorError(search_cursor, errorMessage(err));
+        query = loadVectorValues(&wrapper, prefix, collection_name, source_vector_id, collection) catch |err| return setCursorError(search_cursor, errorMessage(err));
         arg_index += 1;
     }
     defer query.deinit();
@@ -470,7 +508,7 @@ fn searchFilter(
         arg_index += 1;
     }
 
-    const rows = searchAll(&wrapper, collection_name, collection, query.asConst(), top_k, max_distance, if (bits.source_vector_id) querySourceId(argv, bits) else null) catch |err| {
+    const rows = searchAll(&wrapper, prefix, collection_name, collection, query.asConst(), top_k, max_distance, if (bits.source_vector_id) querySourceId(argv, bits) else null) catch |err| {
         return setCursorError(search_cursor, errorMessage(err));
     };
     search_cursor.rows = rows.ptr;
@@ -529,16 +567,9 @@ fn searchRowid(cursor: ?*c.sqlite3_vtab_cursor, rowid: [*c]c.sqlite3_int64) call
     return c.SQLITE_OK;
 }
 
-fn vectorSchemaPrefix(db: *sqlite.Database) []const u8 {
-    var stmt = db.prepare("select 1 from vector_store.sqlite_master limit 1") catch return "";
-    defer stmt.deinit();
-    return "vector_store.";
-}
-
-fn loadCollection(db: *sqlite.Database, name: []const u8) Error!Collection {
+fn loadCollection(db: *sqlite.Database, prefix: []const u8, name: []const u8) Error!Collection {
     try validateName(name);
 
-    const prefix = vectorSchemaPrefix(db);
     var stmt = try prepareSchema(db,
         \\select collection_key, dimensions, metric, element_type
         \\from {s}_zova_vector_collections
@@ -562,10 +593,9 @@ fn loadCollection(db: *sqlite.Database, name: []const u8) Error!Collection {
     };
 }
 
-fn loadVectorEncoded(db: *sqlite.Database, collection_name: []const u8, vector_id: []const u8, collection: Collection) Error![]u8 {
+fn loadVectorEncoded(db: *sqlite.Database, prefix: []const u8, collection_name: []const u8, vector_id: []const u8, collection: Collection) Error![]u8 {
     try validateName(vector_id);
 
-    const prefix = vectorSchemaPrefix(db);
     var stmt = try prepareSchema(db,
         \\select "values"
         \\from {s}_zova_vectors
@@ -586,8 +616,8 @@ fn loadVectorEncoded(db: *sqlite.Database, collection_name: []const u8, vector_i
     };
 }
 
-fn loadVectorValues(db: *sqlite.Database, collection_name: []const u8, vector_id: []const u8, collection: Collection) Error!VectorValuesOwned {
-    const encoded = try loadVectorEncoded(db, collection_name, vector_id, collection);
+fn loadVectorValues(db: *sqlite.Database, prefix: []const u8, collection_name: []const u8, vector_id: []const u8, collection: Collection) Error!VectorValuesOwned {
+    const encoded = try loadVectorEncoded(db, prefix, collection_name, vector_id, collection);
     defer allocator.free(encoded);
     const values = try decodeValuesLe(encoded, collection.element_type, collection.dimensions, .corrupt);
     errdefer values.deinit();
@@ -597,6 +627,7 @@ fn loadVectorValues(db: *sqlite.Database, collection_name: []const u8, vector_id
 
 fn searchAll(
     db: *sqlite.Database,
+    prefix: []const u8,
     collection_name: []const u8,
     collection: Collection,
     query: VectorValuesConst,
@@ -614,7 +645,6 @@ fn searchAll(
         if (limit == 0) return try rows.toOwnedSlice(allocator);
     }
 
-    const prefix = vectorSchemaPrefix(db);
     var stmt = try prepareSchema(db,
         \\select vector_id, "values"
         \\from {s}_zova_vectors
@@ -1042,6 +1072,7 @@ fn errorMessage(err: anyerror) []const u8 {
         error.VectorDimensionMismatch => "Zova vector dimension mismatch",
         error.VectorCorrupt => "Zova vector row is corrupt",
         error.VectorInvalid => "invalid Zova vector value",
+        error.BoundStoreNotFound => "Zova vector store not found",
         error.NoMemory, error.OutOfMemory => "out of memory",
         else => "Zova vector SQL error",
     };

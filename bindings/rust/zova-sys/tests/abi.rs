@@ -76,6 +76,21 @@ fn extension_upgrade_entrypoints_reject_null_requests() {
         );
         zova_sys::zova_bound_store_info_free(ptr::null_mut());
         assert_eq!(
+            zova_sys::zova_database_list_stores(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        zova_sys::zova_store_list_free(ptr::null_mut());
+        assert_eq!(
+            zova_sys::zova_database_store_view(
+                ptr::null_mut(),
+                zova_sys::ZOVA_PROGRESS_MEMBER_OBJECT_STORE,
+                ptr::null(),
+                ptr::null_mut()
+            ),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        zova_sys::zova_database_store_view_free(ptr::null_mut());
+        assert_eq!(
             zova_sys::zova_database_extension_upgrade(ptr::null()),
             zova_sys::ZOVA_INVALID_ARGUMENT
         );
@@ -137,14 +152,14 @@ fn f32_values(values: &[f32]) -> zova_sys::zova_vector_values {
 #[test]
 fn abi_version_and_status_names_are_available() {
     unsafe {
-        assert_eq!(zova_sys::zova_abi_version_major(), 1);
-        assert_eq!(zova_sys::zova_abi_version_minor(), 6);
+        assert_eq!(zova_sys::zova_abi_version_major(), 2);
+        assert_eq!(zova_sys::zova_abi_version_minor(), 0);
         assert_eq!(zova_sys::zova_abi_version_patch(), 0);
         assert_eq!(
             CStr::from_ptr(zova_sys::zova_abi_version_string())
                 .to_str()
                 .unwrap(),
-            "1.6.0"
+            "2.0.0-alpha.1"
         );
         assert_eq!(
             CStr::from_ptr(zova_sys::zova_status_name(zova_sys::ZOVA_OK))
@@ -165,21 +180,22 @@ fn abi_version_and_status_names_are_available() {
         assert_eq!(std::mem::size_of::<zova_sys::zova_reclaimed_member>(), 32);
         assert_eq!(
             std::mem::size_of::<zova_sys::zova_reclaim_result>(),
-            std::mem::size_of::<usize>() + 4 * 32
+            std::mem::size_of::<usize>() + 31 * 32
         );
         assert_eq!(
             std::mem::size_of::<zova_sys::zova_database_reclaim_request>(),
             32
         );
         assert_eq!(zova_sys::ZOVA_CHECKPOINT_TRUNCATE, 3);
-        assert_eq!(zova_sys::ZOVA_CHECKPOINT_MAX_MEMBERS, 4);
+        assert_eq!(zova_sys::ZOVA_RECLAIM_MAX_MEMBERS, 31);
+        assert_eq!(zova_sys::ZOVA_CHECKPOINT_MAX_MEMBERS, 31);
         assert_eq!(
             std::mem::size_of::<zova_sys::zova_checkpointed_member>(),
-            24
+            32
         );
         assert_eq!(
             std::mem::size_of::<zova_sys::zova_checkpoint_result>(),
-            std::mem::size_of::<usize>() + 4 * 24
+            std::mem::size_of::<usize>() + 31 * 32
         );
         assert_eq!(
             std::mem::size_of::<zova_sys::zova_database_checkpoint_request>(),
@@ -198,21 +214,27 @@ fn abi_version_and_status_names_are_available() {
             ),
             (
                 std::mem::size_of::<zova_sys::zova_database_bind_store_request>(),
-                24,
+                32,
             ),
             (std::mem::size_of::<zova_sys::zova_split_store_result>(), 64),
             (
                 std::mem::size_of::<zova_sys::zova_database_split_store_request>(),
-                32,
+                40,
             ),
             (
                 std::mem::size_of::<zova_sys::zova_database_unbind_store_request>(),
-                16,
+                24,
             ),
             (std::mem::size_of::<zova_sys::zova_bound_store_info>(), 56),
             (
                 std::mem::size_of::<zova_sys::zova_database_bound_store_info_request>(),
-                24,
+                32,
+            ),
+            (std::mem::size_of::<zova_sys::zova_store_info>(), 40),
+            (std::mem::size_of::<zova_sys::zova_store_list>(), 16),
+            (
+                std::mem::size_of::<zova_sys::zova_database_list_stores_request>(),
+                16,
             ),
         ] {
             assert_eq!(size, expected);

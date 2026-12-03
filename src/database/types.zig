@@ -318,8 +318,6 @@ pub const BoundObjectStoreInfo = struct {
     }
 };
 
-pub const BoundObjectStore = struct {};
-
 pub const SplitObjectStoreCounts = struct {
     objects: u64 = 0,
     chunks: u64 = 0,
@@ -354,8 +352,6 @@ pub const BoundVectorStoreInfo = struct {
     }
 };
 
-pub const BoundVectorStore = struct {};
-
 pub const SplitVectorStoreCounts = struct {
     vector_collections: u64 = 0,
     vectors: u64 = 0,
@@ -384,8 +380,6 @@ pub const BoundGraphStoreInfo = struct {
         allocator.free(self.bound_set_id);
     }
 };
-
-pub const BoundGraphStore = struct {};
 
 pub const SplitGraphStoreCounts = struct {
     graphs: u64 = 0,
@@ -505,6 +499,8 @@ pub const AutoVacuumMode = enum {
 /// What `Database.reclaimSpace` did for one member file.
 pub const ReclaimedMember = struct {
     member: ProgressMember,
+    /// Bound-store slot (`Database.listStores`), or 0 for main.
+    slot: u8,
     auto_vacuum: AutoVacuumMode,
     page_size: u32,
     /// Free pages released back to the filesystem by this call.
@@ -515,9 +511,10 @@ pub const ReclaimedMember = struct {
 };
 
 /// Members visited by `Database.reclaimSpace`: the main database first, then
-/// each bound store (object, vector, graph) that is attached.
+/// each attached bound store: the object stores, then the vector stores, then
+/// the graph stores, each kind in slot order.
 pub const ReclaimResult = struct {
-    entries: [4]ReclaimedMember = undefined,
+    entries: [1 + max_bound_store_slot]ReclaimedMember = undefined,
     count: usize = 0,
 
     pub fn members(self: *const ReclaimResult) []const ReclaimedMember {
@@ -540,6 +537,8 @@ pub const CheckpointMode = enum {
 /// What `Database.checkpoint` did for one member file.
 pub const CheckpointedMember = struct {
     member: ProgressMember,
+    /// Bound-store slot (`Database.listStores`), or 0 for main.
+    slot: u8,
     /// The checkpoint could not finish because another handle held a lock it
     /// waited for. Always false for `passive` and for members not in WAL mode.
     busy: bool,
@@ -551,10 +550,9 @@ pub const CheckpointedMember = struct {
     checkpointed_frames: u64,
 };
 
-/// Members visited by `Database.checkpoint`: the main database first, then
-/// each attached object, vector and graph store.
+/// Members visited by `Database.checkpoint`, in `ReclaimResult` order.
 pub const CheckpointResult = struct {
-    entries: [4]CheckpointedMember = undefined,
+    entries: [1 + max_bound_store_slot]CheckpointedMember = undefined,
     count: usize = 0,
 
     pub fn members(self: *const CheckpointResult) []const CheckpointedMember {

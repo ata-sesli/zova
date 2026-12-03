@@ -164,10 +164,11 @@ test "main and bound store read statements stay distinct and are disposed before
     try db.bindObjectStore(store_path);
     const bound_id = try db.putObjectWithOptions(&bytes, .{ .profile = .streaming });
     try std.testing.expectEqual(@as(usize, 512), try db.readObjectRange(bound_id, 0, &buffer));
-    try std.testing.expectEqual(@as(usize, 0), db.idle_statements.countFor(.object_metadata, false));
-    try std.testing.expectEqual(@as(usize, 1), db.idle_statements.countFor(.object_metadata, true));
+    try std.testing.expectEqual(@as(usize, 0), db.idle_statements.countFor(.object_metadata, 0));
+    try std.testing.expectEqual(@as(usize, 1), db.idle_statements.countFor(.object_metadata, 1));
 
-    // Replacing the store must not leave statements pointing at the old schema.
+    // Rebinding must not leave statements pointing at the old schema.
+    try db.unbindObjectStore();
     try db.bindObjectStore(other_path);
     try std.testing.expectEqual(@as(usize, 0), db.idle_statements.retained());
     const rebound_id = try db.putObjectWithOptions(&bytes, .{ .profile = .streaming });
@@ -177,8 +178,8 @@ test "main and bound store read statements stay distinct and are disposed before
     try std.testing.expectEqual(@as(usize, 0), db.idle_statements.retained());
     const main_id = try db.putObjectWithOptions(&bytes, .{ .profile = .streaming });
     try std.testing.expectEqual(@as(usize, 512), try db.readObjectRange(main_id, 0, &buffer));
-    try std.testing.expectEqual(@as(usize, 1), db.idle_statements.countFor(.object_metadata, false));
-    try std.testing.expectEqual(@as(usize, 0), db.idle_statements.countFor(.object_metadata, true));
+    try std.testing.expectEqual(@as(usize, 1), db.idle_statements.countFor(.object_metadata, 0));
+    try std.testing.expectEqual(@as(usize, 0), db.idle_statements.countFor(.object_metadata, 1));
     try db.vacuum();
 }
 
@@ -271,8 +272,8 @@ test "single-row vector writes reuse one idle statement per store" {
         try db.putVector("points", "gone", .{ .f32 = &.{ 1, value } });
         try db.deleteVector("points", "gone");
     }
-    try std.testing.expectEqual(@as(usize, 1), db.idle_statements.countFor(.vector_upsert, false));
-    try std.testing.expectEqual(@as(usize, 1), db.idle_statements.countFor(.vector_delete, false));
+    try std.testing.expectEqual(@as(usize, 1), db.idle_statements.countFor(.vector_upsert, 0));
+    try std.testing.expectEqual(@as(usize, 1), db.idle_statements.countFor(.vector_delete, 0));
     try std.testing.expectEqual(@as(u64, 10), db.idle_statements.reuses);
     try std.testing.expectEqual(db.idle_statements.retained(), countLiveStatements(&db));
 
@@ -310,15 +311,15 @@ test "bound vector store write statements are disposed before unbind" {
     try db.createVectorCollection("points", .{ .dimensions = 2, .metric = .l2, .element_type = .f32 });
     try db.putVector("points", "a", .{ .f32 = &.{ 1, 2 } });
     try db.putVector("points", "a", .{ .f32 = &.{ 3, 4 } });
-    try std.testing.expectEqual(@as(usize, 0), db.idle_statements.countFor(.vector_upsert, false));
-    try std.testing.expectEqual(@as(usize, 1), db.idle_statements.countFor(.vector_upsert, true));
+    try std.testing.expectEqual(@as(usize, 0), db.idle_statements.countFor(.vector_upsert, 0));
+    try std.testing.expectEqual(@as(usize, 1), db.idle_statements.countFor(.vector_upsert, 1));
 
     try db.unbindVectorStore();
     try std.testing.expectEqual(@as(usize, 0), db.idle_statements.retained());
     try db.createVectorCollection("points", .{ .dimensions = 2, .metric = .l2, .element_type = .f32 });
     try db.putVector("points", "a", .{ .f32 = &.{ 5, 6 } });
-    try std.testing.expectEqual(@as(usize, 1), db.idle_statements.countFor(.vector_upsert, false));
-    try std.testing.expectEqual(@as(usize, 0), db.idle_statements.countFor(.vector_upsert, true));
+    try std.testing.expectEqual(@as(usize, 1), db.idle_statements.countFor(.vector_upsert, 0));
+    try std.testing.expectEqual(@as(usize, 0), db.idle_statements.countFor(.vector_upsert, 1));
     var a = try db.getVector(std.testing.allocator, "points", "a");
     defer a.deinit(std.testing.allocator);
     try std.testing.expectEqualSlices(f32, &.{ 5, 6 }, a.values.f32);

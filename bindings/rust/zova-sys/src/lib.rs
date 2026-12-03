@@ -154,14 +154,14 @@ pub const ZOVA_AUTO_VACUUM_NONE: u32 = 0;
 pub const ZOVA_AUTO_VACUUM_FULL: u32 = 1;
 pub const ZOVA_AUTO_VACUUM_INCREMENTAL: u32 = 2;
 
-pub const ZOVA_RECLAIM_MAX_MEMBERS: usize = 4;
+pub const ZOVA_RECLAIM_MAX_MEMBERS: usize = 31;
 
 pub const ZOVA_CHECKPOINT_PASSIVE: u32 = 0;
 pub const ZOVA_CHECKPOINT_FULL: u32 = 1;
 pub const ZOVA_CHECKPOINT_RESTART: u32 = 2;
 pub const ZOVA_CHECKPOINT_TRUNCATE: u32 = 3;
 
-pub const ZOVA_CHECKPOINT_MAX_MEMBERS: usize = 4;
+pub const ZOVA_CHECKPOINT_MAX_MEMBERS: usize = 31;
 
 pub const ZOVA_COMMIT_PROTOCOL_CWAL: u32 = 1;
 pub const ZOVA_COMMIT_PROTOCOL_PLAIN_WAL: u32 = 2;
@@ -948,6 +948,7 @@ pub struct zova_reclaimed_member {
     pub member: u32,
     pub auto_vacuum: u32,
     pub page_size: u32,
+    pub slot: u32,
     pub pages_released: u64,
     pub free_pages_left: u64,
 }
@@ -974,6 +975,7 @@ pub struct zova_checkpointed_member {
     pub busy: u32,
     pub wal_frames: u64,
     pub checkpointed_frames: u64,
+    pub slot: u32,
 }
 
 #[repr(C)]
@@ -1008,6 +1010,7 @@ pub struct zova_database_bind_store_request {
     pub db: *mut zova_database,
     pub member: u32,
     pub path: *const c_char,
+    pub name: *const c_char,
 }
 
 #[repr(C)]
@@ -1029,12 +1032,14 @@ pub struct zova_database_split_store_request {
     pub member: u32,
     pub path: *const c_char,
     pub out_result: *mut zova_split_store_result,
+    pub name: *const c_char,
 }
 
 #[repr(C)]
 pub struct zova_database_unbind_store_request {
     pub db: *mut zova_database,
     pub member: u32,
+    pub name: *const c_char,
 }
 
 #[repr(C)]
@@ -1054,6 +1059,31 @@ pub struct zova_database_bound_store_info_request {
     pub db: *mut zova_database,
     pub member: u32,
     pub out_info: *mut zova_bound_store_info,
+    pub name: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct zova_store_info {
+    pub member: u32,
+    pub slot: u32,
+    pub name: *mut c_char,
+    pub name_len: usize,
+    pub path: *mut c_char,
+    pub path_len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct zova_store_list {
+    pub items: *mut zova_store_info,
+    pub len: usize,
+}
+
+#[repr(C)]
+pub struct zova_database_list_stores_request {
+    pub db: *mut zova_database,
+    pub out_list: *mut zova_store_list,
 }
 
 #[repr(C)]
@@ -2267,6 +2297,16 @@ extern "C" {
     pub fn zova_database_unbind_store(
         request: *const zova_database_unbind_store_request,
     ) -> zova_status;
+    pub fn zova_database_list_stores(
+        request: *const zova_database_list_stores_request,
+    ) -> zova_status;
+    pub fn zova_database_store_view(
+        db: *mut zova_database,
+        member: u32,
+        name: *const c_char,
+        out_view: *mut *mut zova_database,
+    ) -> zova_status;
+    pub fn zova_database_store_view_free(view: *mut zova_database);
     pub fn zova_database_bound_store_info(
         request: *const zova_database_bound_store_info_request,
     ) -> zova_status;
@@ -2495,6 +2535,7 @@ extern "C" {
     pub fn zova_extension_info_free(info: *mut zova_extension_info);
     pub fn zova_extension_list_free(list: *mut zova_extension_list);
     pub fn zova_bound_store_info_free(info: *mut zova_bound_store_info);
+    pub fn zova_store_list_free(list: *mut zova_store_list);
     pub fn zova_graph_node_free(node: *mut zova_graph_node);
     pub fn zova_graph_edge_free(edge: *mut zova_graph_edge);
     pub fn zova_graph_neighbor_results_free(results: *mut zova_graph_neighbor_results);

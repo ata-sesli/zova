@@ -58,6 +58,7 @@ fn plugin_operations_use_existing_safe_statements_after_reopen() {
             inner: Rc::new(DatabaseInner {
                 raw: NonNull::new(handle).unwrap(),
                 pool: None,
+                parent: None,
                 _not_send_sync: PhantomData,
             }),
         };

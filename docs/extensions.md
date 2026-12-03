@@ -31,15 +31,15 @@ library paths, search paths, or anything that Zova auto-loads.
 
 ## Availability and binding matrix
 
-The matrix describes 1.6.0. Published 1.1.0
+The matrix describes 2.0.0-alpha.1. Published 1.1.0
 packages retain their previous generated-C and binding loading restrictions.
 
 The `1.0.0` release introduced bundled lifecycle management,
 application C scalar callbacks, and the legacy native bundle contract subject
-to the build restrictions below; `1.6.0` retains that contract. The portable plugin ABI and explicit
+to the build restrictions below; `2.0.0-alpha.1` retains that contract. The portable plugin ABI and explicit
 extension-data upgrades described later are also included; application-authored
 extensions in those published releases remain outside the stable authoring
-contract. The [1.6.0 target boundary](extension-authoring.md#support-and-compatibility)
+contract. The [2.0.0-alpha.1 target boundary](extension-authoring.md#support-and-compatibility)
 is narrower than promising stability for every implementation in this repository.
 
 | Host build | Bundled `trgm` lifecycle | Application C scalar callbacks | Dynamic `.zovaext` loading |
@@ -79,7 +79,7 @@ must use `_zova_ext_<name>_...` names. For example, an extension named `trgm`
 owns `_zova_ext_trgm_docs`, `_zova_ext_trgm_postings`, and indexes with the
 same prefix.
 
-In the current v1.6.0 model, all installed extensions are required. Opening a
+In the current v2.0.0-alpha.1 model, all installed extensions are required. Opening a
 database with installed extension metadata but without matching process code
 fails during normal open. Diagnostic commands can still inspect the metadata so
 they can explain what is missing.
@@ -97,7 +97,7 @@ A `.zova` file may say which extensions it needs, but the application or CLI
 process decides which extension code is available. Zova never loads code just
 because a database asks for it.
 
-Zova supports three process-owned extension sources in v1.6.0:
+Zova supports three process-owned extension sources in v2.0.0-alpha.1:
 
 - bundled extensions shipped with Zova, such as `trgm`
 - app-registered native Zig extensions supplied by the application process
@@ -141,7 +141,7 @@ extension ABI.
   "name": "my_ext",
   "version": "0.1.0",
   "storage_prefix": "_zova_ext_my_ext_",
-  "zova_abi_min": "1.6.0",
+  "zova_abi_min": "2.0.0",
   "capabilities": "sql",
   "library": "libmy_ext",
   "entrypoint": "zova_extension_entry"
@@ -414,8 +414,13 @@ invalid installed rows are rejected.
 
 `zova_abi_min` must be a canonical `major.minor.patch` version. Zova rejects a
 manifest when its ABI major differs from the host or its minimum version is
-newer than the host. The `1.6.0` host reports numeric ABI `1.6.0`; extension
-authors should rebuild and retest whenever their required ABI changes.
+newer than the host. The `2.0.0-alpha.1` host reports numeric ABI `2.0.0`, so
+an extension built for a 1.x host must declare a 2.x minimum and be rebuilt
+and retested before a 2.x host loads it. A database keeps the minimum its
+extension was installed with; when the host's registry supplies the code and
+declares an `X.0.0` minimum, a stored minimum of an older major is accepted,
+and an upgrade records the registry's. Extension authors should rebuild and
+retest whenever their required ABI changes.
 
 ## Lifecycle
 
@@ -602,7 +607,7 @@ skips that extension's private storage and reports bounded skipped counts. The
 destination is not marked as having that extension installed unless the hook
 explicitly rebuilt enough storage and asks Zova to write installed metadata.
 
-In v1.6.0, the bundled `trgm` extension retains the valid-subset salvage hook
+In v2.0.0-alpha.1, the bundled `trgm` extension retains the valid-subset salvage hook
 introduced in v1.0.0. When
 the source has required trgm private schema and metadata, the hook copies valid
 indexes, documents, and postings, rebuilds derived term rows, and asks Zova to
@@ -639,7 +644,7 @@ const ext = zova.Extension{
         .name = "my_ext",
         .version = "0.1.0",
         .storage_prefix = "_zova_ext_my_ext_",
-        .zova_abi_min = "1.6.0",
+        .zova_abi_min = "2.0.0",
         .capabilities = "sql",
     },
     .install = install,
@@ -763,7 +768,7 @@ Existing high-level bindings are unchanged.
 
 ### Opt-in code/data compatibility
 
-The 1.6.0 host supports `ZOVA_PLUGIN_HAS_DATA_COMPATIBILITY_V1`
+The 2.0.0-alpha.1 host supports `ZOVA_PLUGIN_HAS_DATA_COMPATIBILITY_V1`
 without changing the storage format or installed metadata. Legacy descriptors and bundled
 `trgm` keep the exact-version behavior above. A code-only update may instead
 declare explicitly that it understands the installed data, with no upgrade hook
@@ -1074,7 +1079,7 @@ support, unregister APIs, raw `sqlite3 *` exposure as the normal extension path,
 and safe high-level Rust, Go, Python, and JavaScript callbacks. Since 1.5.0 the
 bindings register scalar SQL callbacks (`register_function` in Rust and Python,
 `RegisterFunction` in Go, `registerFunction` in JavaScript); the other
-limitations remain in 1.6.0.
+limitations remain in 2.0.0-alpha.1.
 
 ## Transactional vector maintenance (format 12)
 

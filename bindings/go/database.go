@@ -33,6 +33,11 @@ type DB struct {
 	// and returns its token to poolTokens.
 	pool       *Pool
 	poolTokens chan struct{}
+
+	// parent is set for a store view (DB.StoreView); views holds a handle's
+	// open views, closed with it. Locks go parent first, then view.
+	parent *DB
+	views  map[*DB]struct{}
 }
 
 // OpenOptions controls optional behavior for opening an existing .zova file.
@@ -376,6 +381,9 @@ func (db *DB) Close() error {
 	if db == nil {
 		return closedError("database")
 	}
+	if db.parent != nil {
+		return db.closeView()
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
@@ -383,6 +391,53 @@ func (db *DB) Close() error {
 		return closedError("database")
 	}
 
+	for view := range db.views {
+		view.mu.Lock()
+		view.closeViewLocked()
+		view.mu.Unlock()
+		delete(db.views, view)
+	}
+	db.releaseLocked()
+
+	var status C.zova_status
+	if db.pool != nil {
+		status = db.pool.release(db.ptr, db.poolTokens)
+	} else {
+		status = C.zova_database_close(db.ptr)
+	}
+	db.ptr = nil
+	db.closed = true
+	return statusWithMessage(status, "")
+}
+
+// closeView closes a store view: its parent's lock first, then its own.
+func (db *DB) closeView() error {
+	parent := db.parent
+	parent.mu.Lock()
+	defer parent.mu.Unlock()
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return closedError("database")
+	}
+	db.closeViewLocked()
+	delete(parent.views, db)
+	return nil
+}
+
+func (db *DB) closeViewLocked() {
+	if db.closed {
+		return
+	}
+	db.releaseLocked()
+	C.zova_database_store_view_free(db.ptr)
+	db.ptr = nil
+	db.closed = true
+}
+
+// releaseLocked destroys the statements, object writers and readers, fresh
+// builds and subscriptions opened through db.
+func (db *DB) releaseLocked() {
 	for build := range db.freshBuilds {
 		build.destroyLocked(db)
 	}
@@ -432,16 +487,6 @@ func (db *DB) Close() error {
 		}
 		delete(db.subs, sub)
 	}
-
-	var status C.zova_status
-	if db.pool != nil {
-		status = db.pool.release(db.ptr, db.poolTokens)
-	} else {
-		status = C.zova_database_close(db.ptr)
-	}
-	db.ptr = nil
-	db.closed = true
-	return statusWithMessage(status, "")
 }
 
 // Exec executes SQL through the Zova database handle.

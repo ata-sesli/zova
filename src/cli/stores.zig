@@ -104,7 +104,7 @@ pub fn objectStoreCommand(
             defer db.deinit();
 
             db.bindObjectStore(store_z) catch |err| {
-                if (err == error.BoundStoreExists) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, .objects, main_path, store_path);
+                if (err == error.BoundStoreExists and !try kindHasStore(&db, allocator, .object)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, .objects, main_path, store_path);
                 return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
             };
             var info = (try db.boundObjectStore(allocator)).?;
@@ -179,7 +179,7 @@ pub fn vectorStoreCommand(
             defer db.deinit();
 
             db.bindVectorStore(store_z) catch |err| {
-                if (err == error.BoundStoreExists) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, .vectors, main_path, store_path);
+                if (err == error.BoundStoreExists and !try kindHasStore(&db, allocator, .vector)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, .vectors, main_path, store_path);
                 return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
             };
             var info = (try db.boundVectorStore(allocator)).?;
@@ -251,7 +251,7 @@ pub fn graphStoreCommand(
             var db = openManagementDatabase(ctx, main_z) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
             defer db.deinit();
             db.bindGraphStore(store_z) catch |err| {
-                if (err == error.BoundStoreExists) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, .graphs, main_path, store_path);
+                if (err == error.BoundStoreExists and !try kindHasStore(&db, allocator, .graph)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, .graphs, main_path, store_path);
                 return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
             };
             var info = (try db.boundGraphStore(allocator)).?;
@@ -320,6 +320,19 @@ fn objectStoreErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: O
         .json => try writeJsonErrorWithKind(stderr, command, "operation failed", @errorName(err)),
     }
     return ExitCode.open;
+}
+
+/// Whether `kind` has a bound store. A bind that fails with
+/// `BoundStoreExists` while it has none means main still holds data of
+/// `kind`, which `zova split` moves; otherwise the store, or its file, is
+/// already bound.
+fn kindHasStore(db: *zova.Database, allocator: std.mem.Allocator, kind: zova.StoreKind) !bool {
+    var stores = try db.listStores(allocator);
+    defer stores.deinit(allocator);
+    for (stores.items) |store| {
+        if (store.kind == kind) return true;
+    }
+    return false;
 }
 
 fn boundStoreMigrationRequiredFormat(

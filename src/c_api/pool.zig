@@ -6,6 +6,7 @@ const zova = @import("../zova.zig");
 const pool_impl = @import("../pool.zig");
 
 const DatabaseHandle = @import("handles.zig").DatabaseHandle;
+const databaseAbi = @import("handles.zig").databaseAbi;
 const PoolHandle = @import("handles.zig").PoolHandle;
 const SubscriptionHandle = @import("handles.zig").SubscriptionHandle;
 const ZOVA_OPEN_READ_ONLY = @import("types.zig").ZOVA_OPEN_READ_ONLY;
@@ -185,7 +186,7 @@ fn handOut(handle: *DatabaseHandle, out: *?*zova_database) zova_status {
     std.debug.assert(handle.pool_idle);
     handle.pool_idle = false;
     clearLastError(handle);
-    out.* = @ptrCast(handle);
+    out.* = databaseAbi(handle);
     return .OK;
 }
 

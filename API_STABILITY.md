@@ -2,7 +2,7 @@
 
 This document defines the stable public contract for Zova 1.x. The
 `1.0.0` release establishes the compatibility commitments below, following
-the release-candidate validation period. The current `1.6.0` release extends
+the release-candidate validation period. The current `2.0.0-alpha.1` release extends
 the implementation without weakening those commitments.
 
 The separate `zova-wasm` browser package was experimental from rc.3 through
@@ -201,8 +201,8 @@ authoritative for these stricter rules.
 
 The bundled-extension lifecycle, manifest validation, ABI minimum enforcement,
 and extension records are supported. Extension minimum ABI values use numeric
-`major.minor.patch`; the release reports numeric ABI components `1.6.0` and
-the full release identity `1.6.0` separately.
+`major.minor.patch`; the release reports numeric ABI components `2.0.0` and
+the full release identity `2.0.0-alpha.1` separately.
 
 In published 1.0.0/1.1.0, the experimental bundle-producer CLI and
 application-authored callback surfaces are outside the stable authoring contract.

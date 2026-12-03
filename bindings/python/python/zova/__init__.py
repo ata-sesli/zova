@@ -43,6 +43,7 @@ from ._native import (
     ReclaimedMember,
     SavepointContext,
     SplitStoreCounts,
+    StoreEntry,
     Subscription,
     Vector,
     VectorCollectionInfo,
@@ -66,7 +67,7 @@ from ._native import (
     verify_extension_bundle,
 )
 
-__version__ = "1.6.0"
+__version__ = "2.0.0a1"
 
 
 class Step(IntEnum):
@@ -239,6 +240,7 @@ __all__ = [
     "ReclaimedMember",
     "SavepointContext",
     "SplitStoreCounts",
+    "StoreEntry",
     "Subscription",
     "Step",
     "Vector",

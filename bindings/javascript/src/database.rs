@@ -230,6 +230,15 @@ pub struct NativeBoundStoreInfo {
     pub epoch: BigInt,
 }
 
+/// One bound store, from `listStores`.
+#[napi(object)]
+pub struct NativeStoreEntry {
+    pub role: String,
+    pub name: String,
+    pub slot: u32,
+    pub path: String,
+}
+
 /// Rows `splitStore` moved into the new store.
 #[napi(object)]
 pub struct NativeSplitStoreCounts {
@@ -260,9 +269,9 @@ impl From<zova::SplitStoreCounts> for NativeSplitStoreCounts {
 
 pub(crate) fn parse_store_role(role: &str) -> Result<zova::StoreRole> {
     Ok(match role {
-        "object" => zova::StoreRole::Object,
-        "vector" => zova::StoreRole::Vector,
-        "graph" => zova::StoreRole::Graph,
+        "object" | "objects" => zova::StoreRole::Object,
+        "vector" | "vectors" => zova::StoreRole::Vector,
+        "graph" | "graphs" => zova::StoreRole::Graph,
         _ => {
             return Err(invalid_argument_error(
                 "store role must be \"object\", \"vector\" or \"graph\"",
@@ -764,41 +773,87 @@ impl NativeDatabase {
     }
 
     #[napi]
-    pub fn bind_store(&self, role: String, path: String) -> Result<()> {
+    pub fn bind_store(&self, role: String, path: String, name: Option<String>) -> Result<()> {
         let role = parse_store_role(&role)?;
-        self.state
-            .database()?
-            .bind_store(role, path)
-            .map_err(zova_error)
+        let db = self.state.database()?;
+        match name {
+            Some(name) => db.bind_named_store(role, &name, path),
+            None => db.bind_store(role, path),
+        }
+        .map_err(zova_error)
     }
 
     #[napi]
-    pub fn split_store(&self, role: String, path: String) -> Result<NativeSplitStoreCounts> {
+    pub fn split_store(
+        &self,
+        role: String,
+        path: String,
+        name: Option<String>,
+    ) -> Result<NativeSplitStoreCounts> {
         let role = parse_store_role(&role)?;
-        self.state
-            .database()?
-            .split_store(role, path)
-            .map(NativeSplitStoreCounts::from)
-            .map_err(zova_error)
+        let db = self.state.database()?;
+        match name {
+            Some(name) => db.split_named_store(role, &name, path),
+            None => db.split_store(role, path),
+        }
+        .map(NativeSplitStoreCounts::from)
+        .map_err(zova_error)
     }
 
     #[napi]
-    pub fn unbind_store(&self, role: String) -> Result<()> {
+    pub fn unbind_store(&self, role: String, name: Option<String>) -> Result<()> {
         let role = parse_store_role(&role)?;
-        self.state
-            .database()?
-            .unbind_store(role)
-            .map_err(zova_error)
+        let db = self.state.database()?;
+        match name {
+            Some(name) => db.unbind_named_store(role, &name),
+            None => db.unbind_store(role),
+        }
+        .map_err(zova_error)
     }
 
     #[napi]
-    pub fn bound_store(&self, role: String) -> Result<Option<NativeBoundStoreInfo>> {
-        let role = parse_store_role(&role)?;
-        let info = self
+    pub fn list_stores(&self) -> Result<Vec<NativeStoreEntry>> {
+        let stores = self.state.database()?.list_stores().map_err(zova_error)?;
+        Ok(stores
+            .into_iter()
+            .map(|store| NativeStoreEntry {
+                role: match store.role {
+                    zova::StoreRole::Object => "object",
+                    zova::StoreRole::Vector => "vector",
+                    zova::StoreRole::Graph => "graph",
+                }
+                .to_owned(),
+                name: store.name,
+                slot: store.slot,
+                path: store.path.to_string_lossy().into_owned(),
+            })
+            .collect())
+    }
+
+    #[napi]
+    pub fn store(&self, kind: String, name: String) -> Result<NativeDatabase> {
+        let kind = parse_store_role(&kind)?;
+        let view = self
             .state
             .database()?
-            .bound_store(role)
+            .store_view(kind, &name)
             .map_err(zova_error)?;
+        Ok(Self::from_shared(view))
+    }
+
+    #[napi]
+    pub fn bound_store(
+        &self,
+        role: String,
+        name: Option<String>,
+    ) -> Result<Option<NativeBoundStoreInfo>> {
+        let role = parse_store_role(&role)?;
+        let db = self.state.database()?;
+        let info = match name {
+            Some(name) => db.named_store(role, &name),
+            None => db.bound_store(role),
+        }
+        .map_err(zova_error)?;
         Ok(info.map(|info| NativeBoundStoreInfo {
             path: info.path.to_string_lossy().into_owned(),
             store_id: info.store_id,

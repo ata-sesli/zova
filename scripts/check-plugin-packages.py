@@ -89,7 +89,7 @@ def main():
         if label == "cpp":
             dependency = one_library(out / "fixtures", "plugin_package_dependency")
             shutil.copy2(dependency, bundle / dependency.name)
-        manifest = {"name": "c_test", "version": "1.0.0", "storage_prefix": "_zova_ext_c_test_", "zova_abi_min": "1.0.0", "capabilities": "", "library": library.name, "entrypoint": "zova_plugin_entry_v1"}
+        manifest = {"name": "c_test", "version": "1.0.0", "storage_prefix": "_zova_ext_c_test_", "zova_abi_min": "2.0.0", "capabilities": "", "library": library.name, "entrypoint": "zova_plugin_entry_v1"}
         (bundle / "extension.json").write_text(json.dumps(manifest), encoding="utf-8")
         trust = out / (label + "-trust.json")
         run([host, bundle, out / (label + ".zova"), trust], env=env)

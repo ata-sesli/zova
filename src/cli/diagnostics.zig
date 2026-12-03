@@ -95,12 +95,30 @@ fn validateCommitProtocol(allocator: std.mem.Allocator, db: *zova.Database, repo
 /// without a marker. It is a `bound_store` issue, a disagreement between
 /// the set's members, so salvage still copies what each member holds.
 pub fn addRefusedCwalSetIssue(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport) !void {
-    const schemas = [_][]const u8{ "main", "object_store", "vector_store", "graph_store" };
-    const present = [_]bool{ true, db.bound_object_store != null, db.bound_vector_store != null, db.bound_graph_store != null };
-    var markers: [schemas.len]?i64 = @splat(null);
+    // Every attached member of the set, in attach order: main, then each
+    // bound store.
+    var schema_names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (schema_names.items) |name| allocator.free(name);
+        schema_names.deinit(allocator);
+    }
+    {
+        var list = try db.prepare("select name from pragma_database_list where name <> 'temp' order by seq");
+        defer list.deinit();
+        while (try list.step() == .row) {
+            const name = try allocator.dupe(u8, list.columnText(0));
+            schema_names.append(allocator, name) catch |err| {
+                allocator.free(name);
+                return err;
+            };
+        }
+    }
+    const schemas = schema_names.items;
+    const markers = try allocator.alloc(?i64, schemas.len);
+    defer allocator.free(markers);
+    @memset(markers, null);
     var newest: ?i64 = null;
-    for (schemas, present, &markers) |schema, is_present, *marker| {
-        if (!is_present) continue;
+    for (schemas, markers) |schema, *marker| {
         marker.* = try memberMarkerTxn(allocator, db, schema);
         if (marker.*) |txn| newest = @max(newest orelse txn, txn);
     }
@@ -124,8 +142,8 @@ pub fn addRefusedCwalSetIssue(allocator: std.mem.Allocator, db: *zova.Database, 
         }
     }
     var unmarked = false;
-    for (schemas, present, markers) |schema, is_present, marker| {
-        if (!is_present or marker != null) continue;
+    for (schemas, markers) |schema, marker| {
+        if (marker != null) continue;
         try writer.writeAll(if (unmarked) ", " else "; no marker:");
         try writer.print(" {s}", .{schema});
         unmarked = true;
@@ -230,67 +248,32 @@ fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report:
     // Open accepts an epoch mismatch on a plain WAL set, so check reports it
     // as a warning there.
     const plain_wal = try isPlainWalSet(db);
-    if (try db.boundObjectStore(allocator)) |info_value| {
-        var info = info_value;
-        defer info.deinit(allocator);
-        try validateOneBoundStore(
-            allocator,
-            report,
-            issues,
-            info.path,
-            "object_store",
-            info.store_id,
-            info.bound_set_id,
-            "object_epoch",
-            "missing_object_epoch",
-            "object_epoch_unreadable",
-            "object_epoch_invalid",
-            "object_epoch_mismatch",
-            info.object_epoch,
-            if (plain_wal) &report.epoch_mismatch_warnings.object else null,
-        );
-    }
-
-    if (try db.boundVectorStore(allocator)) |info_value| {
-        var info = info_value;
-        defer info.deinit(allocator);
-        try validateOneBoundStore(
-            allocator,
-            report,
-            issues,
-            info.path,
-            "vector_store",
-            info.store_id,
-            info.bound_set_id,
-            "vector_epoch",
-            "missing_vector_epoch",
-            "vector_epoch_unreadable",
-            "vector_epoch_invalid",
-            "vector_epoch_mismatch",
-            info.vector_epoch,
-            if (plain_wal) &report.epoch_mismatch_warnings.vector else null,
-        );
-    }
-
-    if (try db.boundGraphStore(allocator)) |info_value| {
-        var info = info_value;
-        defer info.deinit(allocator);
-        try validateOneBoundStore(
-            allocator,
-            report,
-            issues,
-            info.path,
-            "graph_store",
-            info.store_id,
-            info.bound_set_id,
-            "graph_epoch",
-            "missing_graph_epoch",
-            "graph_epoch_unreadable",
-            "graph_epoch_invalid",
-            "graph_epoch_mismatch",
-            info.graph_epoch,
-            if (plain_wal) &report.epoch_mismatch_warnings.graph else null,
-        );
+    var stores = try db.listStores(allocator);
+    defer stores.deinit(allocator);
+    for (stores.items) |*store| {
+        const warning: *bool = switch (store.kind) {
+            .object => &report.epoch_mismatch_warnings.object,
+            .vector => &report.epoch_mismatch_warnings.vector,
+            .graph => &report.epoch_mismatch_warnings.graph,
+        };
+        switch (store.kind) {
+            inline else => |kind| try validateOneBoundStore(
+                allocator,
+                report,
+                issues,
+                store.path,
+                @tagName(kind) ++ "_store",
+                store.store_id,
+                store.bound_set_id,
+                @tagName(kind) ++ "_epoch",
+                "missing_" ++ @tagName(kind) ++ "_epoch",
+                @tagName(kind) ++ "_epoch_unreadable",
+                @tagName(kind) ++ "_epoch_invalid",
+                @tagName(kind) ++ "_epoch_mismatch",
+                store.epoch,
+                if (plain_wal) warning else null,
+            ),
+        }
     }
 }
 
