@@ -4,7 +4,7 @@
 #
 #   scripts/stress-multi-handle.sh <empty work dir> [seconds per config]
 #
-# Default timing: threaded stress 4 x 60 s, multi-process stress 4 x 60 s,
+# Default timing: threaded stress 4 x 60 s, multi-process stress 5 x 60 s,
 # benchmark 2 modes x (1 warm-up + 4 reader counts x 3 trials) x 5 s. A full
 # pass took 11 min 11 s on a 4-core laptop, build included. The stress
 # programs build with ReleaseSafe, so safety checks stay on; the benchmark

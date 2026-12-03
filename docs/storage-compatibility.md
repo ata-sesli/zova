@@ -501,8 +501,11 @@ create table _zova_bound_stores (
   main is not attached. A bind when all 30 slots are taken fails with
   `BoundStoreLimit` (`ZOVA_BOUND_STORE_LIMIT`, `64`) and leaves the store file
   untouched.
-- `epoch` replaces format 15's three per-kind columns. It mirrors the store's
-  own `<kind>_epoch`, as the per-kind column did; the store keeps its key.
+- `epoch` replaces format 15's three per-kind columns. In a plain set it
+  mirrors the store's own `<kind>_epoch`, as the per-kind column did; the store
+  keeps its key. A CWAL set neither writes nor reads the column: the store's
+  `<kind>_epoch` alone is the epoch, and switching the set to plain WAL writes
+  it into the column first (#310).
 
 The 15 → 16 step rebuilds the table inside the step's transaction. Each
 format-15 row becomes the `default` store of its role, slots follow the kind
