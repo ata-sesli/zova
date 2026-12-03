@@ -76,6 +76,20 @@ fn queryInt(conn: *Conn, sql: [:0]const u8) i64 {
     return c.sqlite3_column_int64(stmt, 0);
 }
 
+/// A writer's first key: one more than the largest in the set, read at one
+/// view of every member. A bare statement reads each member's live WAL,
+/// which can hold a dead writer's published, fenced commit (Zova gives
+/// every autocommit query this read, database/cwal_set.zig).
+fn firstKey(conn: *Conn, n: usize, buf: []u8) i64 {
+    conn.beginRead(0) catch |err| {
+        out("writer-read-error {s}\n", .{@errorName(err)});
+        cwal.flushPending();
+        c.exit(if (err == error.Broken) 3 else 2);
+    };
+    defer conn.exec("rollback") catch {};
+    return queryInt(conn, unionSql(buf, n, "select coalesce(max(k), 0) from u")) + 1;
+}
+
 fn queryText(conn: *Conn, sql: [:0]const u8, buf: []u8) []const u8 {
     var stmt: ?*c.sqlite3_stmt = null;
     if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) die("prepare {s}", .{sql});
@@ -146,6 +160,19 @@ fn tortureAutoCheckpoint(conn: *Conn) bool {
     return conn.autocheckpoint != 0;
 }
 
+/// A writer's checkpoint, the way Zova runs one. The multi-writer engine
+/// denies a checkpoint outside R[m] EX, so it checkpoints each member under
+/// `checkpointMemberMode`; the other builds run SQLite's over every member.
+fn writerCheckpoint(conn: *Conn, mode: c_int) void {
+    if (@hasDecl(Conn, "checkpointMemberMode")) {
+        for (0..cwal.max_members) |m| {
+            if (conn.has(m)) _ = conn.checkpointMemberMode(m, mode) catch {};
+        }
+        return;
+    }
+    _ = c.sqlite3_wal_checkpoint_v2(conn.db, null, mode, null, null);
+}
+
 fn openSet(dir: []const u8, options: cwal.Options) cwal.Error!*Conn {
     const p = Paths.init(dir);
     const l = p.list();
@@ -211,7 +238,7 @@ fn cmdWriter(dir: []const u8, args: Args) void {
                 // writer reuse the WAL from frame 0 (RESTART without
                 // shrinking the file).
                 const modes = [_]c_int{ c.SQLITE_CHECKPOINT_PASSIVE, c.SQLITE_CHECKPOINT_RESTART, c.SQLITE_CHECKPOINT_TRUNCATE };
-                _ = c.sqlite3_wal_checkpoint_v2(conn.db, null, if (passive_only) modes[0] else modes[(r / 6) % 3], null, null);
+                writerCheckpoint(conn, if (passive_only) modes[0] else modes[(r / 6) % 3]);
             },
         }
     }
@@ -481,7 +508,7 @@ fn cmdNWriter(dir: []const u8, args: Args) void {
         c.exit(if (err == error.Broken) 3 else 2);
     };
     var buf: [8192]u8 = undefined;
-    const k = queryInt(conn, unionSql(&buf, n, "select coalesce(max(k), 0) from u")) + 1;
+    const k = firstKey(conn, n, &buf);
     var prng = std.Random.DefaultPrng.init(args.int("--seed", 1) *% 0x9e3779b97f4a7c15 +% @as(u64, @intCast(k)));
     const rand = prng.random();
     const delay_us = args.int("--delay-us", 0);
@@ -527,7 +554,7 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, rounds: u64, rand: std.Ra
         if (auto) conn.autoCheckpoint();
         if (r % 10 == 9) {
             const modes = [_]c_int{ c.SQLITE_CHECKPOINT_PASSIVE, c.SQLITE_CHECKPOINT_RESTART, c.SQLITE_CHECKPOINT_TRUNCATE };
-            _ = c.sqlite3_wal_checkpoint_v2(conn.db, null, if (passive_only) modes[0] else modes[(r / 10) % 3], null, null);
+            writerCheckpoint(conn, if (passive_only) modes[0] else modes[(r / 10) % 3]);
             continue;
         }
         const size = 50 + rand.uintLessThan(u32, 400);
@@ -571,6 +598,9 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, rounds: u64, rand: std.Ra
 }
 
 fn multiCommit(conn: *Conn, k: i64, txn: u64, mask: u32, count: usize, size: u32, files: []const usize) cwal.Error!void {
+    // Zova's BEGIN on a multi-writer handle reserves every member first,
+    // which also recovers a fenced member (database/cwal_set.zig).
+    if (@hasDecl(Conn, "beginWriteStatement")) try conn.beginWriteStatement();
     try conn.exec("begin");
     errdefer conn.rollbackOpen();
     for (files) |f| try execFmt(conn, "insert into {s}.t values ({d}, {d}, {d}, {d}, randomblob({d}))", .{ Conn.schemaName(f), k, txn, mask, count, size });
@@ -1023,7 +1053,7 @@ fn cmdNSem(dir: []const u8, args: Args) void {
         c.exit(if (err == error.Broken) 3 else 2);
     };
     var buf: [8192]u8 = undefined;
-    const k = queryInt(conn, unionSql(&buf, n, "select coalesce(max(k), 0) from u")) + 1;
+    const k = firstKey(conn, n, &buf);
     var prng = std.Random.DefaultPrng.init(args.int("--seed", 1) *% 0x9e3779b97f4a7c15 +% @as(u64, @intCast(k)));
     var s: Sem = .{ .conn = conn, .mode = mode, .n = n, .k = k, .rand = prng.random() };
     // Per-file audit trigger (a trigger write inside each file's commit)
@@ -1058,7 +1088,7 @@ fn cmdNSem(dir: []const u8, args: Args) void {
             s.ok("delete from temp.fan", .{});
             const modes = [_]c_int{ c.SQLITE_CHECKPOINT_PASSIVE, c.SQLITE_CHECKPOINT_RESTART, c.SQLITE_CHECKPOINT_TRUNCATE };
             const denied = conn.stats.checkpoint_denied;
-            _ = c.sqlite3_wal_checkpoint_v2(conn.db, null, if (passive_only) modes[0] else modes[(r / sem_names.len) % 3], null, null);
+            writerCheckpoint(conn, if (passive_only) modes[0] else modes[(r / sem_names.len) % 3]);
             if (conn.stats.checkpoint_denied != denied) die("k={d}: writer checkpoint denied after a temp-only commit", .{s.k});
             continue;
         }
@@ -1221,6 +1251,19 @@ fn cmdState(dir: []const u8) void {
         return;
     }
     defer _ = c.close(fd);
+    if (@hasDecl(cwal, "snap_layout")) {
+        // Multi-writer page (layout 3): seq, cur, ctr, then the checkpoint
+        // counter. Fences live in the data copies; see `ncheck`.
+        var p: [48]u8 = undefined;
+        if (c.pread(fd, &p, p.len, 0) != p.len) die("read {s}", .{path});
+        const ckpt = std.mem.readInt(u64, p[24..32], .native);
+        out("state seq={d} ctr={d} ckpt_active={d} ckpt_started={d} layout={d}\n", .{
+            std.mem.readInt(u64, p[0..8], .native), std.mem.readInt(u64, p[16..24], .native),
+            @as(u32, @truncate(ckpt)),              ckpt >> 32,
+            std.mem.readInt(u32, p[44..48], .native),
+        });
+        return;
+    }
     var b: [24]u8 = undefined;
     if (c.pread(fd, &b, b.len, 0) != b.len) die("read {s}", .{path});
     const ckpt = std.mem.readInt(u64, b[16..24], .native);

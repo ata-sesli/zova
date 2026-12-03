@@ -22,10 +22,20 @@ const gpa = std.testing.allocator;
 const max_procs = 80;
 const max_members = 4;
 
+var last_now: u64 = 0;
+
+/// Strictly increasing: the real-time order (`checkGraph`) needs an end
+/// stamped before a begin to compare lower, and a clock that ticks in
+/// microseconds can give both the same value.
 fn now() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @intCast(ts.sec * std.time.ns_per_s + ts.nsec);
+    const t: u64 = @intCast(ts.sec * std.time.ns_per_s + ts.nsec);
+    var prev = @atomicLoad(u64, &last_now, .seq_cst);
+    while (true) {
+        const v = @max(t, prev + 1);
+        prev = @cmpxchgWeak(u64, &last_now, prev, v, .seq_cst, .seq_cst) orelse return v;
+    }
 }
 
 fn sleepMs(ms: u64) void {
