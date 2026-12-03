@@ -1967,6 +1967,52 @@ fn expectCwalReport(root: std.json.ObjectMap, writer_present: bool) !void {
     }
 }
 
+test "cli doctor compares no epochs on a CWAL set, and finds main's mirrors matching after a switch to plain WAL" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "cwal-epoch-main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "cwal-epoch-vectors.zova");
+    try createCwalSet(main_path, store_path);
+    {
+        // Under CWAL the store keeps the epoch; main's row is not kept (#310).
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try db.putVector("docs", "b", .{ .f32 = &.{ 3, 4 } });
+        var stores = try db.listStores(std.testing.allocator);
+        defer stores.deinit(std.testing.allocator);
+        var row = try db.prepare("select epoch from main._zova_bound_stores");
+        defer row.deinit();
+        try std.testing.expect(try row.step() == .row);
+        try std.testing.expect(@as(u64, @intCast(row.columnInt64(0))) < stores.items[0].epoch);
+    }
+    {
+        var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
+        defer doctor.deinit();
+        try expectCliCode(&doctor, 0);
+        var json = try parseJson(doctor.stdout);
+        defer json.deinit();
+        try expectJsonString(json.value.object, "status", "ok");
+        try expectJsonInt(json.value.object, "issue_count", 0);
+        try std.testing.expectEqual(@as(usize, 0), (try jsonWarnings(json.value.object)).len);
+    }
+    {
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try db.setCommitProtocol(.plain_wal);
+    }
+    var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
+    defer doctor.deinit();
+    try expectCliCode(&doctor, 0);
+    var json = try parseJson(doctor.stdout);
+    defer json.deinit();
+    try expectJsonInt(json.value.object, "issue_count", 0);
+    const warnings = try jsonWarnings(json.value.object);
+    try std.testing.expectEqual(@as(usize, 1), warnings.len);
+    try expectJsonString(warnings[0].object, "kind", "wal_bound_set");
+}
+
 test "cli inspects a CWAL set as a reader beside its writer" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

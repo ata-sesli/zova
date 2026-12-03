@@ -11,6 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sqlite = @import("../sqlite.zig");
 
+const bound_stores = @import("bound_stores.zig");
 const commit_protocol = @import("commit_protocol.zig");
 const max_bound_store_slot = @import("types.zig").max_bound_store_slot;
 const metadataValueAlloc = @import("metadata.zig").metadataValueAlloc;
@@ -602,6 +603,14 @@ pub fn disable(conn: *Conn, db: *sqlite.Database) Error!void {
     if (conn.role != .writer) return error.ReadOnly;
     if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
+    if (try commit_protocol.sqliteFlagSet(db)) {
+        // Plain WAL keeps the epoch in main's binding rows; CWAL kept it in
+        // each store only (#310). A disable that stops later repeats this.
+        try db.begin();
+        errdefer db.rollback() catch {};
+        try bound_stores.mirrorStoreEpochs(db);
+        try db.commit();
+    }
     var schema_buffer: [max_set_members][:0]const u8 = undefined;
     var count: usize = 0;
     for (0..cwal.max_members) |slot| {

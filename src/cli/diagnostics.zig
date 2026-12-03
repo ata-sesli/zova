@@ -245,8 +245,10 @@ fn extensionDiagnosticIssueKind(name: []const u8, err: anyerror) []const u8 {
 }
 
 fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
-    // Open accepts an epoch mismatch on a plain WAL set, so check reports it
-    // as a warning there.
+    // Under CWAL a store's own counter is its epoch and main keeps no copy
+    // (#310), so only a plain set compares the two. Open accepts an epoch
+    // mismatch on a plain WAL set, so check reports it as a warning there.
+    const cwal = db.commitProtocol() == .cwal;
     const plain_wal = try isPlainWalSet(db);
     var stores = try db.listStores(allocator);
     defer stores.deinit(allocator);
@@ -270,11 +272,20 @@ fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report:
                 @tagName(kind) ++ "_epoch_unreadable",
                 @tagName(kind) ++ "_epoch_invalid",
                 @tagName(kind) ++ "_epoch_mismatch",
-                store.epoch,
+                if (cwal) null else try mainEpoch(db, store.slot),
                 if (plain_wal) warning else null,
             ),
         }
     }
+}
+
+/// The epoch main's binding row records for the store in `slot`.
+fn mainEpoch(db: *zova.Database, slot: u8) !u64 {
+    var stmt = try db.prepare("select epoch from main._zova_bound_stores where slot = ?1");
+    defer stmt.deinit();
+    try stmt.bindInt64(1, slot);
+    if (try stmt.step() != .row) return error.BoundStoreInvalid;
+    return std.math.cast(u64, stmt.columnInt64(0)) orelse error.BoundStoreInvalid;
 }
 
 fn validateOneBoundStore(
@@ -290,7 +301,8 @@ fn validateOneBoundStore(
     unreadable_epoch_kind: []const u8,
     invalid_epoch_kind: []const u8,
     mismatch_epoch_kind: []const u8,
-    expected_epoch: u64,
+    /// Main's binding-row epoch; null on a CWAL set, which does not compare.
+    expected_epoch: ?u64,
     /// Set instead of adding an issue when the epochs differ, on a plain WAL set.
     epoch_mismatch_warning: ?*bool,
 ) !void {
@@ -347,7 +359,7 @@ fn validateOneBoundStore(
         try addDiagnosticIssue(allocator, report, issues, .bound_store, invalid_epoch_kind, "BoundStoreInvalid", null, null, null, null);
         return;
     };
-    if (epoch != expected_epoch) {
+    if (epoch != expected_epoch orelse return) {
         if (epoch_mismatch_warning) |warning| {
             warning.* = true;
             report.severity_counts.warning += 1;

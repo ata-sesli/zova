@@ -2108,7 +2108,10 @@ pub const Database = struct {
         if (!isValidStoreName(name)) return error.InvalidArgument;
         const read_scope = try self.beginRead();
         defer self.endRead(read_scope);
-        return try loadBoundStoreRow(allocator, &self.sqlite_db, kind, name);
+        var info = (try loadBoundStoreRow(allocator, &self.sqlite_db, kind, name)) orelse return null;
+        errdefer info.deinit(allocator);
+        try self.readStoreEpoch(&info);
+        return info;
     }
 
     /// Every bound store, ordered by slot, read at one commit. Free the list
@@ -2116,7 +2119,21 @@ pub const Database = struct {
     pub fn listStores(self: *Database, allocator: std.mem.Allocator) Error!StoreList {
         const read_scope = try self.beginRead();
         defer self.endRead(read_scope);
-        return try loadBoundStoreRows(allocator, &self.sqlite_db);
+        var stores = try loadBoundStoreRows(allocator, &self.sqlite_db);
+        errdefer stores.deinit(allocator);
+        for (stores.items) |*info| try self.readStoreEpoch(info);
+        return stores;
+    }
+
+    /// Set `info.epoch`, read from main's binding row, to the store's own
+    /// counter: the public epoch in both protocols. Under CWAL main's column
+    /// is not kept; under plain WAL it mirrors the store's (#310). A handle
+    /// that opened main without its stores (the CLI's repair paths, always
+    /// plain) keeps main's value.
+    fn readStoreEpoch(self: *Database, info: *StoreInfo) Error!void {
+        if (self.findBoundStore(info.kind, info.name) == null) return;
+        const schema = info.schema();
+        info.epoch = try attachedMetadataU64(&self.sqlite_db, schema.sqliteName(), info.kind.epochKey());
     }
 
     /// A view that routes the calls of `kind` to the bound store `name`.

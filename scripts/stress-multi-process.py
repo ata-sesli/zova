@@ -1,7 +1,7 @@
 """Multi-process stress test for issue #265.
 
-For each configuration ({single file, bound set} x {rollback journal, WAL})
-one writer process and several reader processes run on their own handles.
+For each configuration ({single file, bound set} x {rollback journal, WAL},
+and a bound set under the cross-file commit protocol, CWAL) one writer process and several reader processes run on their own handles.
 Each cycle kills the writer at a random moment, usually inside a commit,
 stops the readers, verifies the closed set, and starts the next cycle on the
 same files, so the next writer reopens after the kill.
@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 
-CONFIGS = ("single-rollback", "single-wal", "bound-rollback", "bound-wal")
+CONFIGS = ("single-rollback", "single-wal", "bound-rollback", "bound-wal", "bound-cwal")
 CROSS_FILE_MISMATCH = 3
 
 
