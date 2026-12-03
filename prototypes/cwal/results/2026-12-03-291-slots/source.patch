@@ -1,0 +1,1341 @@
+diff --git a/prototypes/cwal/torture.py b/prototypes/cwal/torture.py
+index 3a44baa..ba3e5d1 100644
+--- a/prototypes/cwal/torture.py
++++ b/prototypes/cwal/torture.py
+@@ -1755,8 +1755,10 @@ def ownership_static(work, da, db, dc):
+     for role in ("reader", "writer"):
+         r = own_open(db, 2, role)
+         case(f"B ({role}) while A held, other process", line == "ready" and r == "open-error MemberOwned", r)
++    # cwal-2: the set's identity is main's, so another member list of the
++    # same main joins A's set (#291).
+     r = own_open(da, 2)
+-    case("A's main with 2 members while A held, other process", r == "open-error MemberOwned", r)
++    case("A's main with 2 members joins A's set, other process", r == "ready ok", r)
+     r = own_open(da, 3)
+     case("A again while A held, other process", r == "ready ok", r)
+     case("A's WAL files unchanged by the refusals", wal_sizes(da) == before, str(wal_sizes(da)))
+@@ -1770,7 +1772,7 @@ def ownership_static(work, da, db, dc):
+     r = own_open(da, 3, extra=["--hold", db, "--hold-files", 2])
+     case("A while B held, same process", r == "open-error MemberOwned", r)
+     r = own_open(da, 2, extra=["--hold", da, "--hold-files", 3])
+-    case("A's main with 2 members while A held, same process", r == "open-error MemberOwned", r)
++    case("A's main with 2 members joins A's set, same process", r == "ready ok", r)
+     r = own_open(da, 3, extra=["--hold", da, "--hold-files", 3])
+     case("A twice in one process", r == "ready ok", r)
+     h, line = holder(da, 3)
+@@ -1823,11 +1825,17 @@ def ownership_tests(work):
+     dc = dp_set(work, "own-c", 2)
+     _link_member(dc, "s1.db", os.path.join(dc, "main.db"))
+     rows = ownership_static(work, da, db, dc)
+-    for label, (d1, n1, d2, n2) in (("race: A vs B (shared member via symlink)", (da, 3, db, 2)),
+-                                    ("race: A vs A's main with 2 members", (da, 3, da, 2))):
++    for label, (d1, n1, d2, n2), joins in (("race: A vs B (shared member via symlink)", (da, 3, db, 2), False),
++                                           ("race: A vs A's main with 2 members (one set)", (da, 3, da, 2), True)):
+         overlaps, t, samples = ownership_race(work, d1, n1, d2, n2)
+-        ok = overlaps == 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and t["refused"] > 0
++        if joins:
++            ok = overlaps > 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and t["refused"] == 0
++        else:
++            ok = overlaps == 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and t["refused"] > 0
+         rows.append((label, ok, f"overlaps={overlaps} opened_a={t['opened_a']} opened_b={t['opened_b']} refused={t['refused']} errors={t['errors']} {' '.join(samples[:2])}"))
++    for d, n in ((da, 3), (db, 2)):
++        cerr, _ = ncheck(d, n, "cwal", [])
++        rows.append((f"{os.path.basename(d)} intact after the races", cerr is None, cerr or "check ok"))
+     _unlink_links(db)
+     _unlink_links(dc)
+     return rows + ownership_hardlinks(work) + ownership_bind(work)
+diff --git a/src/cli/doctor.zig b/src/cli/doctor.zig
+index ff6d781..c4806bf 100644
+--- a/src/cli/doctor.zig
++++ b/src/cli/doctor.zig
+@@ -707,7 +707,7 @@ fn writeCommitProtocolText(writer: *std.Io.Writer, report: DiagnosticReport) !vo
+         \\
+     , .{ if (state.writer) "writer" else "reader", state.writer_present, state.window_open, state.broken, state.torn });
+     for (state.memberSlice()) |member| {
+-        try writer.print("cwal_member: {s} marker_txn={d} marker_mask={d}\n", .{ member.schema, member.marker_txn, member.marker_mask });
++        try writer.print("cwal_member: {s} slot={d} marker_txn={d} marker_mask={d}\n", .{ member.schema, member.slot, member.marker_txn, member.marker_mask });
+     }
+ }
+ 
+@@ -728,7 +728,7 @@ fn writeCommitProtocolJson(writer: *std.Io.Writer, report: DiagnosticReport) !vo
+         if (index != 0) try writer.writeByte(',');
+         try writer.writeAll("\n      {\"schema\": ");
+         try writeJsonString(writer, member.schema);
+-        try writer.print(", \"marker_txn\": {d}, \"marker_mask\": {d}}}", .{ member.marker_txn, member.marker_mask });
++        try writer.print(", \"slot\": {d}, \"marker_txn\": {d}, \"marker_mask\": {d}}}", .{ member.slot, member.marker_txn, member.marker_mask });
+     }
+     try writer.writeAll("\n    ]\n  }");
+ }
+diff --git a/src/cwal/cwal.zig b/src/cwal/cwal.zig
+index b57f678..e366cb3 100644
+--- a/src/cwal/cwal.zig
++++ b/src/cwal/cwal.zig
+@@ -33,6 +33,11 @@ fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) std.fmt.BufPrin
+ 
+ pub const max_members = 31;
+ 
++/// The mask bit of member slot `s`.
++fn slotBit(s: usize) u32 {
++    return @as(u32, 1) << @intCast(s);
++}
++
+ /// Every member's marker table, in Zova's private `_zova_` namespace. Row 0
+ /// holds `(txn, mask)` in every member; row 1 holds main's writer epoch.
+ pub const marker_table = "_zova_cwal_marker";
+@@ -1674,10 +1679,35 @@ const SnapPage = extern struct {
+     /// The current window may restart a member's WAL: readers wait for it
+     /// to end instead of opening snapshots (`startPublication`).
+     restart_due: u32,
+-    reserved: [36]u8,
++    /// Membership (cwal-2): the set's slot mask, bit `s` for slot `s`.
++    present: u32,
++    /// Membership changes so far (#295). An opener that finds no other
++    /// handle starts it at 0.
++    generation: u64,
++    /// Page layout version, `snap_layout`. An opener that is not alone and
++    /// finds another value refuses the set: another process runs a build
++    /// with an incompatible page.
++    layout: u32,
++    reserved: [20]u8,
++    /// Per slot, the wal-index header saved for snapshot reads.
+     hdr: [max_members][48]u8,
+ };
+ const snap_page_size = 4096;
++/// `SnapPage.layout` of a cwal-2 set.
++pub const snap_layout: u32 = 2;
++
++comptime {
++    std.debug.assert(@offsetOf(SnapPage, "seq") == 0);
++    std.debug.assert(@offsetOf(SnapPage, "cross") == 8);
++    std.debug.assert(@offsetOf(SnapPage, "broken") == 12);
++    std.debug.assert(@offsetOf(SnapPage, "ckpt") == 16);
++    std.debug.assert(@offsetOf(SnapPage, "restart_due") == 24);
++    std.debug.assert(@offsetOf(SnapPage, "present") == 28);
++    std.debug.assert(@offsetOf(SnapPage, "generation") == 32);
++    std.debug.assert(@offsetOf(SnapPage, "layout") == 40);
++    std.debug.assert(@offsetOf(SnapPage, "hdr") == 64);
++    std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
++}
+ const ckpt_started: u64 = 1 << 32;
+ 
+ // ---------------------------------------------------------------------------
+@@ -1696,8 +1726,13 @@ pub const Options = struct {
+     cache_pages: i32 = 0,
+     busy_timeout_ms: c_int = 10_000,
+     /// Schema name of each member, `paths.len` of them, the first `main`.
+-    /// They must outlive the handle. Default: `main`, `m1`, `m2`, ....
++    /// The handle copies them. Default: `m<slot>` (`main` for slot 0).
+     schemas: ?[]const [:0]const u8 = null,
++    /// Persistent slot of each member, `paths.len` of them, the first 0,
++    /// all distinct and below `max_members`. Slots index the marker masks,
++    /// the shared page's headers, the `cwm=` URIs and every per-member
++    /// array. Default: 0, 1, 2, ... in `paths` order.
++    slots: ?[]const u8 = null,
+     /// Refuse a set whose members do not all have a marker table already
+     /// (`ProtocolViolation`) instead of creating them: a Zova set creates
+     /// them when it enables the protocol.
+@@ -1771,9 +1806,15 @@ pub const Conn = struct {
+     mode: Mode,
+     role: Role,
+     db: ?*c.sqlite3 = null,
+-    nmembers: u32,
++    /// The members' slots (`Options.slots`): bit `s` for slot `s`. Every
++    /// per-member array below is indexed by slot; `slotIter` visits them.
++    present: u32,
++    /// The shared page's membership generation this handle opened at.
++    generation: u64 = 0,
++    /// Main's file identity, part of the set's identity (`identity`).
++    main_id: ?FileId = null,
+     paths: [max_members][:0]u8 = undefined,
+-    /// Each member's schema name on `db` (`Options.schemas`).
++    /// Each member's schema name on `db` (`Options.schemas`), owned.
+     schemas: [max_members][:0]const u8 = schema_names,
+     member_db: [max_members]?*File = @splat(null),
+     write_locked: [max_members]bool = @splat(false),
+@@ -1863,17 +1904,36 @@ pub const Conn = struct {
+         if (options.schemas) |names| {
+             if (names.len != paths.len or !std.mem.eql(u8, names[0], "main")) return error.ProtocolViolation;
+         }
++        var present: u32 = 0;
++        if (options.slots) |slots| {
++            if (slots.len != paths.len or slots[0] != 0) return error.ProtocolViolation;
++            for (slots) |s| {
++                if (s >= max_members or present & slotBit(s) != 0) return error.ProtocolViolation;
++                present |= slotBit(s);
++            }
++        } else present = @intCast((@as(u64, 1) << @intCast(paths.len)) - 1);
+         const conn = allocator.create(Conn) catch return error.Io;
+-        conn.* = .{ .id = 0, .mode = options.mode, .role = options.role, .nmembers = @intCast(paths.len), .autocheckpoint = options.autocheckpoint, .guard_max_pct = options.guard_max_pct };
+-        if (options.schemas) |names| @memcpy(conn.schemas[0..names.len], names);
+-        for (paths, 0..) |p, i| conn.paths[i] = fullPath(p) catch {
+-            for (conn.paths[0..i]) |q| allocator.free(q);
+-            allocator.destroy(conn);
+-            return error.Io;
+-        };
++        conn.* = .{ .id = 0, .mode = options.mode, .role = options.role, .present = 0, .autocheckpoint = options.autocheckpoint, .guard_max_pct = options.guard_max_pct };
++        for (paths, 0..) |p, i| {
++            const s: usize = if (options.slots) |slots| slots[i] else i;
++            const name: [:0]const u8 = if (options.schemas) |names| names[i] else schema_names[s];
++            const path = fullPath(p) catch {
++                conn.freeMembers();
++                return error.Io;
++            };
++            const schema = allocator.dupeSentinel(u8, name, 0) catch {
++                allocator.free(path);
++                conn.freeMembers();
++                return error.Io;
++            };
++            conn.paths[s] = path;
++            conn.schemas[s] = schema;
++            conn.present |= slotBit(s);
++        }
++        std.debug.assert(conn.present == present);
++        conn.main_id = fileId(conn.paths[0].ptr);
+         const id = claimSlot(conn) orelse {
+-            for (conn.paths[0..paths.len]) |q| allocator.free(q);
+-            allocator.destroy(conn);
++            conn.freeMembers();
+             return error.Io;
+         };
+         conn.id = id;
+@@ -1888,7 +1948,7 @@ pub const Conn = struct {
+             try conn.acquireMembers();
+             try conn.openCoordination();
+         }
+-        try conn.openSqlite(paths, options);
++        try conn.openSqlite(options);
+         if (options.mode == .cwal and try conn.aloneAfterMapping()) {
+             // Every other handle closed or died between the `-alive` check
+             // and SQLite mapping the wal-indexes, so this handle may have been
+@@ -1902,10 +1962,11 @@ pub const Conn = struct {
+             conn.db = null;
+             if (fault.mutated("no-early-heads")) conn.readShmHeads();
+             try conn.recoverAlone();
+-            try conn.openSqlite(paths, options);
++            try conn.openSqlite(options);
+         }
+         if (options.mode == .cwal and options.require_markers) {
+-            for (0..paths.len) |i| {
++            for (0..max_members) |i| {
++                if (!conn.has(i)) continue;
+                 var sql_buf: [160]u8 = undefined;
+                 const q = bufPrintZ(&sql_buf, "select count(*) from {s}.sqlite_schema where type = 'table' and name = '" ++ marker_table ++ "'", .{conn.schemas[i]}) catch return error.Io;
+                 if (try conn.queryU64(q) == 0) return error.ProtocolViolation;
+@@ -1918,7 +1979,8 @@ pub const Conn = struct {
+                 try conn.discardUnpublished();
+                 conn.resetCheckpointers();
+                 // One single-member commit per statement.
+-                for (0..paths.len) |i| {
++                for (0..max_members) |i| {
++                    if (!conn.has(i)) continue;
+                     var sql_buf: [160]u8 = undefined;
+                     const schema = conn.schemas[i];
+                     try conn.exec(bufPrintZ(&sql_buf, "create table if not exists {s}." ++ marker_table ++ "(k integer primary key, txn integer not null, mask integer not null)", .{schema}) catch return error.Io);
+@@ -2007,7 +2069,7 @@ pub const Conn = struct {
+     }
+ 
+     /// Open SQLite on every member and, in CWAL mode, map its wal-index.
+-    fn openSqlite(conn: *Conn, paths: []const []const u8, options: Options) Error!void {
++    fn openSqlite(conn: *Conn, options: Options) Error!void {
+         const id = conn.id;
+         var uri_buf: [1024]u8 = undefined;
+         const main_uri = bufPrintZ(&uri_buf, "file:{s}?cwal={d}&cwm=0", .{ conn.paths[0], id }) catch return error.Io;
+@@ -2019,12 +2081,14 @@ pub const Conn = struct {
+         }
+         conn.db = db;
+         _ = c.sqlite3_busy_timeout(db, options.busy_timeout_ms);
+-        for (1..paths.len) |i| {
++        for (0..max_members) |i| {
++            if (i == 0 or !conn.has(i)) continue;
+             var sql_buf: [1200]u8 = undefined;
+             const sql = bufPrintZ(&sql_buf, "attach 'file:{s}?cwal={d}&cwm={d}' as {s}", .{ conn.paths[i], id, i, conn.schemas[i] }) catch return error.Io;
+             try conn.exec(sql);
+         }
+-        for (0..paths.len) |i| {
++        for (0..max_members) |i| {
++            if (!conn.has(i)) continue;
+             var sql_buf: [128]u8 = undefined;
+             const schema = conn.schemas[i];
+             try conn.exec(bufPrintZ(&sql_buf, "pragma {s}.synchronous={s}", .{ schema, options.synchronous }) catch return error.Io);
+@@ -2039,7 +2103,8 @@ pub const Conn = struct {
+             // Every member must be in WAL mode. Switch one that is not (WAL
+             // mode persists); this fails while another connection has it
+             // open in another mode.
+-            for (0..paths.len) |i| {
++            for (0..max_members) |i| {
++                if (!conn.has(i)) continue;
+                 var sql_buf: [64]u8 = undefined;
+                 const sql = bufPrintZ(&sql_buf, "pragma {s}.journal_mode=wal", .{conn.schemas[i]}) catch return error.Io;
+                 if (!try conn.queryIs(sql, "wal")) {
+@@ -2049,7 +2114,8 @@ pub const Conn = struct {
+             }
+             // Read every member once, so each pager has its WAL open (which
+             // sqlite3_snapshot_open requires) and its wal-index mapped.
+-            for (0..paths.len) |i| {
++            for (0..max_members) |i| {
++                if (!conn.has(i)) continue;
+                 var sql_buf: [96]u8 = undefined;
+                 try conn.exec(bufPrintZ(&sql_buf, "select count(*) from {s}.sqlite_schema", .{conn.schemas[i]}) catch return error.Io);
+             }
+@@ -2137,10 +2203,29 @@ pub const Conn = struct {
+             @atomicStore(u64, &registry_set[conn.id], 0, .seq_cst);
+             @atomicStore(?*Conn, &registry[conn.id], null, .seq_cst);
+         }
+-        for (conn.paths[0..conn.nmembers]) |p| allocator.free(p);
++        conn.freeMembers();
++    }
++
++    /// Free each member's path and schema name, then the handle.
++    fn freeMembers(conn: *Conn) void {
++        for (0..max_members) |s| {
++            if (!conn.has(s)) continue;
++            allocator.free(conn.paths[s]);
++            allocator.free(conn.schemas[s]);
++        }
+         allocator.destroy(conn);
+     }
+ 
++    /// Whether slot `s` is a member of this handle's set.
++    pub fn has(conn: *const Conn, s: usize) bool {
++        return conn.present & slotBit(s) != 0;
++    }
++
++    /// Number of members.
++    pub fn memberCount(conn: *const Conn) u32 {
++        return @popCount(conn.present);
++    }
++
+     fn log(conn: *Conn, comptime fmt: []const u8, args: anytype) void {
+         if (!hooks or !fault.debug) return;
+         var pbuf: [1100]u8 = undefined;
+@@ -2254,6 +2339,13 @@ pub const Conn = struct {
+             try conn.recoverAlone();
+         } else {
+             if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
++            // The handle that opened alone initialised the page before it
++            // shared `-alive`; another layout is another build's page.
++            if (@atomicLoad(u32, &conn.snap.?.layout, .seq_cst) != snap_layout) {
++                conn.log("shared page layout {d}", .{conn.snap.?.layout});
++                return error.ProtocolViolation;
++            }
++            conn.generation = @atomicLoad(u64, &conn.snap.?.generation, .seq_cst);
+             conn.log("shared seq={d} cross={d} broken={d}", .{ conn.snap.?.seq, conn.snap.?.cross, conn.snap.?.broken });
+             if (!conn.markersReadable(@atomicLoad(u64, &conn.snap.?.seq, .seq_cst))) return error.Broken;
+             // Reading a member's -shm opens and closes it, and close(2)
+@@ -2287,7 +2379,9 @@ pub const Conn = struct {
+     /// possibly rebuilt, the wal-indexes, which loses nBackfill; it uses the
+     /// heads read here, before `openSqlite`.
+     fn readShmHeads(conn: *Conn) void {
+-        for (0..conn.nmembers) |i| conn.shm_heads[i] = readShmHead(conn.paths[i]);
++        for (0..max_members) |i| {
++            if (conn.has(i)) conn.shm_heads[i] = readShmHead(conn.paths[i]);
++        }
+     }
+ 
+     /// Whether another handle of this process has this set open (or is
+@@ -2299,28 +2393,23 @@ pub const Conn = struct {
+         return false;
+     }
+ 
+-    /// The set's identity: every member's resolved path, in order, each
+-    /// followed by a newline.
++    /// The set's identity (cwal-2): main's resolved path and main's file
++    /// identity (device and inode), independent of the member list, so
++    /// handles of one main with different member lists (a live bind or
++    /// unbind, #295) are one set. A missing main (its open fails later)
++    /// has identity 0:0.
+     fn identity(conn: *const Conn) Error![]u8 {
+-        var len: usize = 0;
+-        for (conn.paths[0..conn.nmembers]) |p| len += p.len + 1;
+-        const id = allocator.alloc(u8, len) catch return error.Io;
+-        var at: usize = 0;
+-        for (conn.paths[0..conn.nmembers]) |p| {
+-            @memcpy(id[at..][0..p.len], p);
+-            id[at + p.len] = '\n';
+-            at += p.len + 1;
+-        }
+-        return id;
++        const id = conn.main_id orelse FileId{ .dev = 0, .ino = 0, .links = 0 };
++        return std.fmt.allocPrint(allocator, "cwal-2\n{s}\n{d}:{d}\n", .{ conn.paths[0], id.dev, id.ino }) catch error.Io;
+     }
+ 
+     /// Never 0, which marks a free registry slot.
+     fn setHash(conn: *const Conn) u64 {
++        const id = conn.main_id orelse FileId{ .dev = 0, .ino = 0, .links = 0 };
+         var h = std.hash.Wyhash.init(0);
+-        for (conn.paths[0..conn.nmembers]) |p| {
+-            h.update(p);
+-            h.update("\n");
+-        }
++        h.update(conn.paths[0]);
++        h.update(std.mem.asBytes(&id.dev));
++        h.update(std.mem.asBytes(&id.ino));
+         return h.final() | 1;
+     }
+ 
+@@ -2353,23 +2442,27 @@ pub const Conn = struct {
+         if (fault.mutated("no-ownership")) return;
+         const path_keyed = fault.mutated("path-keyed-ownership");
+         var ids: [max_members]?FileId = @splat(null);
+-        for (0..conn.nmembers) |i| {
++        for (0..max_members) |i| {
++            if (!conn.has(i)) continue;
+             if (!path_keyed) {
+                 // A missing member fails later, when SQLite opens it.
+                 ids[i] = fileId(conn.paths[i].ptr);
+                 if (ids[i] == null and std.c._errno().* != sys.ENOENT) return error.Io;
+             }
+             for (0..i) |j| {
++                if (!conn.has(j)) continue;
+                 if (std.mem.eql(u8, conn.paths[i], conn.paths[j])) return error.ProtocolViolation;
+                 if (ids[i] != null and ids[j] != null and ids[i].?.same(ids[j].?)) return error.ProtocolViolation;
+             }
+         }
+-        for (ids[0..conn.nmembers]) |id| {
++        for (ids) |id| {
+             if (id != null and id.?.links > 1) return error.MemberOwned;
+         }
+         const id = try conn.identity();
+         defer allocator.free(id);
+-        for (0..conn.nmembers) |i| conn.own_fd[i] = try acquireMember(conn.paths[i], id);
++        for (0..max_members) |i| {
++            if (conn.has(i)) conn.own_fd[i] = try acquireMember(conn.paths[i], id);
++        }
+     }
+ 
+     fn acquireMember(path: []const u8, id: []const u8) Error!c_int {
+@@ -2417,6 +2510,11 @@ pub const Conn = struct {
+         @atomicStore(u64, &conn.snap.?.seq, 0, .seq_cst);
+         @atomicStore(u32, &conn.snap.?.cross, 0, .seq_cst);
+         @atomicStore(u32, &conn.snap.?.broken, 0, .seq_cst);
++        // Membership, from the member list this handle read at open.
++        @atomicStore(u32, &conn.snap.?.present, conn.present, .seq_cst);
++        @atomicStore(u64, &conn.snap.?.generation, 0, .seq_cst);
++        @atomicStore(u32, &conn.snap.?.layout, snap_layout, .seq_cst);
++        conn.generation = 0;
+         if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
+     }
+ 
+@@ -2432,19 +2530,21 @@ pub const Conn = struct {
+         test_delay.pause("recover-begin");
+         var markers: [max_members]Marker = @splat(.{});
+         var newest: Marker = .{};
+-        for (0..conn.nmembers) |i| {
++        for (0..max_members) |i| {
++            if (!conn.has(i)) continue;
+             markers[i] = try readMarker(conn.paths[i]);
+             if (markers[i].txn > newest.txn) newest = markers[i];
+             conn.log("recover member {d} txn={d} mask={d}", .{ i, markers[i].txn, markers[i].mask });
+         }
+         // Marker numbers are unique, so every member with the newest number
+         // must carry the same member set and belong to it.
+-        if (newest.txn != 0 and newest.mask >> @intCast(conn.nmembers - 1) >> 1 != 0) return error.ProtocolViolation;
++        if (newest.txn != 0 and newest.mask & ~conn.present != 0) return error.ProtocolViolation;
+         var torn = false;
+-        for (0..conn.nmembers) |i| {
+-            const bit = @as(u32, 1) << @intCast(i);
+-            if (newest.txn != 0 and markers[i].txn == newest.txn and (markers[i].mask != newest.mask or newest.mask & bit == 0)) return error.ProtocolViolation;
+-            if (newest.mask & bit != 0 and markers[i].txn != newest.txn) torn = true;
++        for (0..max_members) |i| {
++            if (!conn.has(i)) continue;
++            const slot_bit = slotBit(i);
++            if (newest.txn != 0 and markers[i].txn == newest.txn and (markers[i].mask != newest.mask or newest.mask & slot_bit == 0)) return error.ProtocolViolation;
++            if (newest.mask & slot_bit != 0 and markers[i].txn != newest.txn) torn = true;
+         }
+         if (torn and !fault.mutated("no-marker-rollback")) {
+             last_recovery = "rollback";
+@@ -2461,7 +2561,8 @@ pub const Conn = struct {
+                 if (l) |d| _ = c.sqlite3_close(d);
+             };
+             var keep: [max_members]i64 = @splat(0);
+-            for (0..conn.nmembers) |i| {
++            for (0..max_members) |i| {
++                if (!conn.has(i)) continue;
+                 if (markers[i].txn != newest.txn) continue;
+                 if (!fault.mutated("no-repair-lock")) {
+                     locks[i] = lockForRepair(conn.paths[i]) catch |err| {
+@@ -2496,7 +2597,8 @@ pub const Conn = struct {
+                 keep[i] = last.start;
+             }
+             test_delay.pause("recover-truncate");
+-            for (0..conn.nmembers) |i| {
++            for (0..max_members) |i| {
++                if (!conn.has(i)) continue;
+                 if (fds[i] < 0) continue;
+                 var buf: [1100]u8 = undefined;
+                 const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[i]}) catch return error.Io;
+@@ -2504,7 +2606,8 @@ pub const Conn = struct {
+             }
+         }
+         // readMarker left wal-index files built before the truncation.
+-        for (0..conn.nmembers) |i| {
++        for (0..max_members) |i| {
++            if (!conn.has(i)) continue;
+             var buf: [1100]u8 = undefined;
+             const shm = bufPrintZ(&buf, "{s}-shm", .{conn.paths[i]}) catch return error.Io;
+             fault.event("recover-unlink-shm");
+@@ -2555,14 +2658,16 @@ pub const Conn = struct {
+     fn resetCheckpointers(conn: *Conn) void {
+         if (fault.mutated("no-ckpt-reset")) return;
+         var held: [max_members]bool = @splat(false);
+-        defer for (0..conn.nmembers) |m| {
++        defer for (0..max_members) |m| {
++            if (!conn.has(m)) continue;
+             if (held[m]) {
+                 const f = conn.member_db[m].?;
+                 _ = realMethods(f).xShmLock.?(f.real, wal_ckpt_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
+             }
+         };
+         const deadline = monotonicNs() + 1_000_000_000;
+-        for (0..conn.nmembers) |m| {
++        for (0..max_members) |m| {
++            if (!conn.has(m)) continue;
+             const f = conn.member_db[m] orelse return;
+             while (realMethods(f).xShmLock.?(f.real, wal_ckpt_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) != c.SQLITE_OK) {
+                 conn.stats.reset_waits += 1;
+@@ -2611,7 +2716,8 @@ pub const Conn = struct {
+     /// Truncate every member's WAL to its published end, each under its
+     /// WAL write lock.
+     fn truncateMembers(conn: *Conn, comptime tag: []const u8) Error!void {
+-        for (0..conn.nmembers) |m| {
++        for (0..max_members) |m| {
++            if (!conn.has(m)) continue;
+             const f = conn.member_db[m] orelse return error.ProtocolViolation;
+             const deadline = monotonicNs() + 2_000_000_000;
+             while (realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) != c.SQLITE_OK) {
+@@ -2685,7 +2791,7 @@ pub const Conn = struct {
+     fn commitHook(arg: ?*anyopaque) callconv(.c) c_int {
+         const conn: *Conn = @ptrCast(@alignCast(arg.?));
+         var written: u32 = 0;
+-        for (0..conn.nmembers) |m| written += @intFromBool(conn.write_locked[m]);
++        for (0..max_members) |m| written += @intFromBool(conn.has(m) and conn.write_locked[m]);
+         // A reader commits only what touches no member: TEMP tables.
+         if (conn.role != .writer) return @intFromBool(written != 0);
+         fault.event("commit-hook");
+@@ -2722,7 +2828,8 @@ pub const Conn = struct {
+         // No member has published yet: their current headers are the last
+         // committed state of the set.
+         const page = conn.snap.?;
+-        for (0..conn.nmembers) |m| {
++        for (0..max_members) |m| {
++            if (!conn.has(m)) continue;
+             if (!conn.readHeader(m, &page.hdr[m])) {
+                 conn.log("window not opened: no header for member {d}", .{m});
+                 return false;
+@@ -2737,7 +2844,8 @@ pub const Conn = struct {
+         // wait for such a window to end instead (`beginSnapshotRead`).
+         var restart_due = false;
+         var guarded = false;
+-        for (0..conn.nmembers) |m| {
++        for (0..max_members) |m| {
++            if (!conn.has(m)) continue;
+             if (m != sync_member and conn.write_locked[m] and restartPending(conn.member_db[m])) {
+                 if (conn.guarded[m]) {
+                     guarded = true;
+@@ -2832,16 +2940,18 @@ pub const Conn = struct {
+     pub fn writeMarkers(conn: *Conn) Error!void {
+         if (conn.mode != .cwal or fault.mutated("no-markers")) return;
+         var mask: u32 = 0;
+-        for (0..conn.nmembers) |m| {
+-            if (conn.write_locked[m]) mask |= @as(u32, 1) << @intCast(m);
++        for (0..max_members) |m| {
++            if (!conn.has(m)) continue;
++            if (conn.write_locked[m]) mask |= slotBit(m);
+         }
+         if (@popCount(mask) < 2) return;
+         const t = conn.txn + 1;
+         {
+             conn.internal = true;
+             defer conn.internal = false;
+-            for (0..conn.nmembers) |m| {
+-                if (mask & (@as(u32, 1) << @intCast(m)) == 0) continue;
++            for (0..max_members) |m| {
++                if (!conn.has(m)) continue;
++                if (mask & slotBit(m) == 0) continue;
+                 var buf: [128]u8 = undefined;
+                 try conn.exec(bufPrintZ(&buf, "update {s}." ++ marker_table ++ " set txn = {d}, mask = {d} where k = 0", .{ conn.schemas[m], t, mask }) catch return error.Io);
+             }
+@@ -2902,7 +3012,8 @@ pub const Conn = struct {
+         conn.releaseGuard();
+         defer if (!hooks or experiment.guardActive()) conn.acquireGuard();
+         const mode: experiment.Reset = if (hooks) experiment.reset else .pending;
+-        for (0..conn.nmembers) |m| {
++        for (0..max_members) |m| {
++            if (!conn.has(m)) continue;
+             const f = conn.member_db[m];
+             const reset = mode != .off and (m != 0 or (hooks and experiment.reset_main));
+             if (reset and mode == .replace) {
+@@ -2938,7 +3049,8 @@ pub const Conn = struct {
+         const cap: u64 = if (hooks and experiment.guard_max_pct != 0) experiment.guard_max_pct else conn.guard_max_pct;
+         var want: [max_members]bool = @splat(false);
+         var any = false;
+-        for (1..conn.nmembers) |m| {
++        for (0..max_members) |m| {
++            if (m == 0 or !conn.has(m)) continue;
+             const f = conn.member_db[m];
+             if (!restartPending(f)) continue;
+             if (cap != 0 and @as(u64, walFrames(f)) * 100 >= cap * conn.autocheckpoint) {
+@@ -2958,8 +3070,17 @@ pub const Conn = struct {
+         };
+         if (conn.guard == null) {
+             var paths: [max_members][]const u8 = undefined;
+-            for (0..conn.nmembers) |m| paths[m] = conn.paths[m];
+-            conn.guard = Conn.open(paths[0..conn.nmembers], .{ .mode = .cwal, .role = .reader, .busy_timeout_ms = 0, .schemas = conn.schemas[0..conn.nmembers] }) catch {
++            var schemas: [max_members][:0]const u8 = undefined;
++            var slots: [max_members]u8 = undefined;
++            var n: usize = 0;
++            for (0..max_members) |m| {
++                if (!conn.has(m)) continue;
++                paths[n] = conn.paths[m];
++                schemas[n] = conn.schemas[m];
++                slots[n] = @intCast(m);
++                n += 1;
++            }
++            conn.guard = Conn.open(paths[0..n], .{ .mode = .cwal, .role = .reader, .busy_timeout_ms = 0, .schemas = schemas[0..n], .slots = slots[0..n] }) catch {
+                 if (hooks) g.failures += 1;
+                 return;
+             };
+@@ -2975,7 +3096,8 @@ pub const Conn = struct {
+         };
+         conn.guard_open = true;
+         if (hooks) g.acquires += 1;
+-        for (1..conn.nmembers) |m| {
++        for (0..max_members) |m| {
++            if (m == 0 or !conn.has(m)) continue;
+             if (!want[m]) continue;
+             var hdr: [48]u8 = undefined;
+             var snapshot: c.sqlite3_snapshot = undefined;
+@@ -3076,7 +3198,8 @@ pub const Conn = struct {
+ 
+     /// Start the read transaction on every member, in order.
+     fn pinMembers(conn: *Conn, gap_us: u32) Error!void {
+-        for (0..conn.nmembers) |i| {
++        for (0..max_members) |i| {
++            if (!conn.has(i)) continue;
+             if (i != 0 and gap_us != 0) _ = sys.usleep(gap_us);
+             var buf: [96]u8 = undefined;
+             const sql = bufPrintZ(&buf, "select count(*) from {s}.sqlite_schema", .{conn.schemas[i]}) catch return error.Io;
+@@ -3134,7 +3257,8 @@ pub const Conn = struct {
+     /// snapshot open; afterwards the reader's read mark does.
+     pub fn snapshotIntact(conn: *Conn) bool {
+         if (!conn.snapshot_open) return true;
+-        for (0..conn.nmembers) |m| {
++        for (0..max_members) |m| {
++            if (!conn.has(m)) continue;
+             const f = conn.member_db[m] orelse continue;
+             const shm: [*]u8 = @ptrCast(f.shm0 orelse continue);
+             const attempted = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 128))), .seq_cst);
+@@ -3172,7 +3296,9 @@ pub const Conn = struct {
+             }
+             var hdrs: [max_members][48]u8 = undefined;
+             const shared: *volatile [max_members][48]u8 = &page.hdr;
+-            for (0..conn.nmembers) |m| hdrs[m] = shared[m];
++            for (0..max_members) |m| {
++                if (conn.has(m)) hdrs[m] = shared[m];
++            }
+             // A read-modify-write orders the copy before the recheck.
+             if (@atomicRmw(u64, &page.seq, .Add, 0, .seq_cst) != s1) {
+                 conn.stats.seq_retries += 1;
+@@ -3186,7 +3312,8 @@ pub const Conn = struct {
+             var opened = true;
+             conn.opening_seq = s1;
+             conn.ckpt_race = false;
+-            for (0..conn.nmembers) |m| {
++            for (0..max_members) |m| {
++                if (!conn.has(m)) continue;
+                 if (m != 0 and gap_us != 0) _ = sys.usleep(gap_us);
+                 var snapshot: c.sqlite3_snapshot = .{ .hidden = hdrs[m] };
+                 if (c.sqlite3_snapshot_open(conn.db, conn.schemas[m].ptr, &snapshot) != c.SQLITE_OK) {
+@@ -3201,7 +3328,9 @@ pub const Conn = struct {
+                 continue;
+             }
+             if (opened) {
+-                for (0..conn.nmembers) |m| conn.snapshot_mx[m] = std.mem.readInt(u32, hdrs[m][16..20], native_endian);
++                for (0..max_members) |m| {
++                    if (conn.has(m)) conn.snapshot_mx[m] = std.mem.readInt(u32, hdrs[m][16..20], native_endian);
++                }
+                 conn.snapshot_open = true;
+                 conn.stats.snapshot_reads += 1;
+                 return;
+diff --git a/src/cwal/cwal_tests.zig b/src/cwal/cwal_tests.zig
+index e52fab8..4d0ba75 100644
+--- a/src/cwal/cwal_tests.zig
++++ b/src/cwal/cwal_tests.zig
+@@ -330,6 +330,196 @@ test "recovery rolls back a cross-file commit that reached only one member" {
+     try std.testing.expectEqual(@as(i64, 2), try count(conn, "select count(*) from m1.t"));
+ }
+ 
++/// Members in slots 0, 3, 17 and 30 (cwal-2): the schema names follow the
++/// slots (`m3`, `m17`, `m30`).
++const gap_slots = [_]u8{ 0, 3, 17, 30 };
++const gap_schemas = [_][:0]const u8{ "main", "m3", "m17", "m30" };
++const gap_writer: cwal.Options = .{ .mode = .cwal, .role = .writer, .slots = &gap_slots };
++const gap_reader: cwal.Options = .{ .mode = .cwal, .role = .reader, .slots = &gap_slots };
++
++fn gapCommit(conn: *cwal.Conn, k: i64) !void {
++    var buf: [160]u8 = undefined;
++    try conn.exec("begin");
++    errdefer conn.rollbackOpen();
++    for (gap_schemas) |schema| try conn.exec(try std.fmt.bufPrintSentinel(&buf, "insert into {s}.t values ({d}, 'x')", .{ schema, k }, 0));
++    try conn.commit();
++}
++
++fn snapWord(main_path: []const u8, comptime T: type, offset: u64) !T {
++    var buf: [300]u8 = undefined;
++    const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
++    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY });
++    if (fd < 0) return error.Open;
++    defer _ = std.c.close(fd);
++    var bytes: [@sizeOf(T)]u8 = undefined;
++    if (std.c.pread(fd, &bytes, bytes.len, @intCast(offset)) != bytes.len) return error.Read;
++    return std.mem.readInt(T, &bytes, @import("builtin").cpu.arch.endian());
++}
++
++fn writeSnapLayout(main_path: []const u8, layout: u32) !void {
++    var buf: [300]u8 = undefined;
++    const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
++    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR });
++    if (fd < 0) return error.Open;
++    defer _ = std.c.close(fd);
++    var bytes: [4]u8 = undefined;
++    std.mem.writeInt(u32, &bytes, layout, @import("builtin").cpu.arch.endian());
++    if (std.c.pwrite(fd, &bytes, bytes.len, 40) != bytes.len) return error.Write;
++}
++
++test "slots with gaps index the markers, and the shared page records them" {
++    registerOnce();
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var paths: Paths = .{};
++    try createMember(try paths.add(&tmp.sub_path, "main.db"));
++    try createMember(try paths.add(&tmp.sub_path, "s3.db"));
++    try createMember(try paths.add(&tmp.sub_path, "s17.db"));
++    try createMember(try paths.add(&tmp.sub_path, "s30.db"));
++
++    const conn = try cwal.Conn.open(paths.slice(), gap_writer);
++    try std.testing.expectEqual(@as(u32, 4), conn.memberCount());
++    try gapCommit(conn, 1);
++    const mask: i64 = 1 | 1 << 3 | 1 << 17 | 1 << 30;
++    try std.testing.expectEqual(mask, try count(conn, "select mask from main._zova_cwal_marker where k = 0"));
++    try std.testing.expectEqual(mask, try count(conn, "select mask from m17._zova_cwal_marker where k = 0"));
++    try std.testing.expectEqual(mask, try count(conn, "select mask from m30._zova_cwal_marker where k = 0"));
++    // A commit of two members carries only their slots.
++    try conn.exec("begin");
++    try conn.exec("insert into m3.t values (2, 'x')");
++    try conn.exec("insert into m30.t values (2, 'x')");
++    try conn.commit();
++    try std.testing.expectEqual(@as(i64, 1 << 3 | 1 << 30), try count(conn, "select mask from m30._zova_cwal_marker where k = 0"));
++    try std.testing.expectEqual(mask, try count(conn, "select mask from main._zova_cwal_marker where k = 0"));
++
++    // The opener that found the set closed recorded the slots, generation 0
++    // and layout 2 (offsets 28, 32 and 40).
++    try std.testing.expectEqual(@as(u32, @intCast(mask)), try snapWord(paths.list[0], u32, 28));
++    try std.testing.expectEqual(@as(u64, 0), try snapWord(paths.list[0], u64, 32));
++    try std.testing.expectEqual(cwal.snap_layout, try snapWord(paths.list[0], u32, 40));
++
++    // A reader in the same slots sees one commit across them.
++    const r = try cwal.Conn.open(paths.slice(), gap_reader);
++    try r.beginRead(0);
++    try std.testing.expectEqual(@as(i64, 2), try count(r, "select count(*) from m30.t"));
++    try std.testing.expectEqual(@as(i64, 1), try count(r, "select count(*) from m17.t"));
++    try r.exec("commit");
++    r.close();
++    conn.close();
++}
++
++test "recovery rolls back a torn commit in every present slot of a set with gaps" {
++    registerOnce();
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var paths: Paths = .{};
++    var image: Paths = .{};
++    const names = [_][]const u8{ "main.db", "s3.db", "s17.db", "s30.db" };
++    const image_names = [_][]const u8{ "image-main.db", "image-s3.db", "image-s17.db", "image-s30.db" };
++    for (names, image_names) |name, image_name| {
++        try createMember(try paths.add(&tmp.sub_path, name));
++        _ = try image.add(&tmp.sub_path, image_name);
++    }
++    // The crash image: slots 0 and 17 after transactions 1 and 2, slots 3
++    // and 30 after 1 only.
++    var buf: [2][300]u8 = undefined;
++    {
++        const conn = try cwal.Conn.open(paths.slice(), gap_writer);
++        defer conn.close();
++        try gapCommit(conn, 1);
++        for ([_]usize{ 1, 3 }) |i| {
++            try copyFile(paths.list[i], image.list[i]);
++            try copyFile(try std.fmt.bufPrint(&buf[0], "{s}-wal", .{paths.list[i]}), try std.fmt.bufPrint(&buf[1], "{s}-wal", .{image.list[i]}));
++        }
++        try gapCommit(conn, 2);
++        for ([_]usize{ 0, 2 }) |i| {
++            try copyFile(paths.list[i], image.list[i]);
++            try copyFile(try std.fmt.bufPrint(&buf[0], "{s}-wal", .{paths.list[i]}), try std.fmt.bufPrint(&buf[1], "{s}-wal", .{image.list[i]}));
++        }
++    }
++
++    cwal.last_recovery = "none";
++    const conn = try cwal.Conn.open(image.slice(), gap_writer);
++    defer conn.close();
++    try std.testing.expectEqualStrings("rollback", cwal.last_recovery);
++    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from main.t"));
++    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m3.t"));
++    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m17.t"));
++    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m30.t"));
++    try std.testing.expect(try integrityOk(conn));
++    try gapCommit(conn, 3);
++    try std.testing.expectEqual(@as(i64, 2), try count(conn, "select count(*) from m17.t"));
++}
++
++test "handles of one main with different member lists join one set" {
++    registerOnce();
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var two: Paths = .{};
++    try createMember(try two.add(&tmp.sub_path, "main.db"));
++    try createMember(try two.add(&tmp.sub_path, "s1.db"));
++    var one: Paths = .{};
++    _ = try one.add(&tmp.sub_path, "main.db");
++    var three: Paths = .{};
++    _ = try three.add(&tmp.sub_path, "main.db");
++    _ = try three.add(&tmp.sub_path, "s1.db");
++    try createMember(try three.add(&tmp.sub_path, "s2.db"));
++
++    const w = try cwal.Conn.open(two.slice(), writer);
++    defer w.close();
++    try crossCommit(w, 1);
++    // The set's identity is main's: a member list without s1, or with
++    // another store, is the same set.
++    const a = try cwal.Conn.open(one.slice(), reader);
++    defer a.close();
++    try std.testing.expectEqual(@as(i64, 1), try count(a, "select count(*) from main.t"));
++    const b = try cwal.Conn.open(three.slice(), reader);
++    defer b.close();
++    try std.testing.expectEqual(@as(i64, 1), try count(b, "select count(*) from m1.t"));
++    // s2 now belongs to this set: another main cannot take it.
++    var other: Paths = .{};
++    try createMember(try other.add(&tmp.sub_path, "other.db"));
++    _ = try other.add(&tmp.sub_path, "s2.db");
++    try expectOpenError(error.MemberOwned, other.slice(), reader);
++}
++
++test "an opener that finds another shared-page layout refuses the set" {
++    registerOnce();
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var paths: Paths = .{};
++    try createMember(try paths.add(&tmp.sub_path, "main.db"));
++    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
++
++    const w = try cwal.Conn.open(paths.slice(), writer);
++    try writeSnapLayout(paths.list[0], 1);
++    try expectOpenError(error.ProtocolViolation, paths.slice(), reader);
++    try writeSnapLayout(paths.list[0], cwal.snap_layout);
++    const r = try cwal.Conn.open(paths.slice(), reader);
++    r.close();
++    // An opener that finds the set closed initialises the page again.
++    try writeSnapLayout(paths.list[0], 1);
++    w.close();
++    const again = try cwal.Conn.open(paths.slice(), reader);
++    again.close();
++    try std.testing.expectEqual(cwal.snap_layout, try snapWord(paths.list[0], u32, 40));
++}
++
++test "slots must start with main at 0, be distinct and below max_members" {
++    registerOnce();
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var paths: Paths = .{};
++    try createMember(try paths.add(&tmp.sub_path, "main.db"));
++    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
++    const cases = [_][]const u8{ &.{ 1, 0 }, &.{ 0, 0 }, &.{ 0, cwal.max_members }, &.{0} };
++    for (cases) |slots| {
++        var options = writer;
++        options.slots = slots;
++        try expectOpenError(error.ProtocolViolation, paths.slice(), options);
++    }
++}
++
+ /// Copies the newest WAL frame for `page` in `wal_path` into the database
+ /// file, as a checkpointer does page by page. Nothing else changes: the
+ /// marker page stays, and the -shm and nBackfill are untouched.
+diff --git a/src/database/commit_protocol.zig b/src/database/commit_protocol.zig
+index 12ca390..35c9648 100644
+--- a/src/database/commit_protocol.zig
++++ b/src/database/commit_protocol.zig
+@@ -2,9 +2,16 @@
+ //!
+ //! A set in CWAL mode carries three durable markers (notes/cwal-integration-260.md §7):
+ //! the `_zova_cwal_marker` table in every member, `_zova_meta` key
+-//! `commit_protocol = 'cwal-1'` in main, and SQLite's `application_id` header
++//! `commit_protocol = 'cwal-2'` in main, and SQLite's `application_id` header
+ //! field in main, which is readable before SQLite opens the file.
+ //!
++//! cwal-2 (format 16, notes/cwal-2-design.md) indexes members by persistent
++//! slot: main is slot 0, each bound store the `slot` of its
++//! `_zova_bound_stores` row, and marker masks use slot bits. cwal-1 (1.6.0
++//! `-Dexperimental-cwal` builds, format 15) used dense member positions and
++//! is refused with `MigrationRequired`. Both keep the same `application_id`,
++//! so stable 1.x builds refuse either before SQLite opens the file.
++//!
+ //! Enabling sets `commit_protocol` before it creates any marker table, and
+ //! disabling drops every marker table before it clears the key. So a marker
+ //! table never exists without the key, at any crash point, and validation can
+@@ -30,8 +37,10 @@ pub const first_format_version: u32 = 15;
+ 
+ /// `_zova_meta` key in main that names the commit protocol.
+ pub const meta_key = "commit_protocol";
+-/// The only protocol value format 15 defines.
+-pub const cwal_value = "cwal-1";
++/// The protocol value this release writes and opens.
++pub const cwal_value = "cwal-2";
++/// The value of 1.6.0 `-Dexperimental-cwal` builds: dense member positions.
++pub const cwal1_value = "cwal-1";
+ 
+ pub const marker_table = "_zova_cwal_marker";
+ /// Row 0 holds `(txn, mask)` in every member; row 1 holds main's writer epoch.
+@@ -121,10 +130,18 @@ fn readApplicationId(db: *sqlite.Database) Error!i64 {
+ pub fn mainDeclaresProtocol(db: *sqlite.Database) Error!bool {
+     const value = try metadataValueAlloc(std.heap.c_allocator, db, meta_key) orelse return false;
+     defer std.heap.c_allocator.free(value);
+-    if (!std.mem.eql(u8, value, cwal_value)) return error.UnsupportedZovaVersion;
++    try requireCurrent(value);
+     return true;
+ }
+ 
++/// Accept only `cwal_value`: a cwal-1 set needs migration (#297), any other
++/// value is a protocol this release does not know.
++pub fn requireCurrent(value: []const u8) Error!void {
++    if (std.mem.eql(u8, value, cwal_value)) return;
++    if (std.mem.eql(u8, value, cwal1_value)) return error.MigrationRequired;
++    return error.UnsupportedZovaVersion;
++}
++
+ /// Validate main's protocol key and the marker table of member `schema_name`
+ /// (`main` or an attached store). A marker table needs main's key and the
+ /// exact definition.
+diff --git a/src/database/cwal_set.zig b/src/database/cwal_set.zig
+index c3f6423..e84e258 100644
+--- a/src/database/cwal_set.zig
++++ b/src/database/cwal_set.zig
+@@ -11,9 +11,10 @@ const builtin = @import("builtin");
+ const build_options = @import("zova_build_options");
+ const sqlite = @import("../sqlite.zig");
+ 
+-const StoreKind = @import("bound_stores.zig").StoreKind;
+ const commit_protocol = @import("commit_protocol.zig");
+-const loadBoundStoreRow = @import("bound_stores.zig").loadBoundStoreRow;
++const max_bound_store_slot = @import("types.zig").max_bound_store_slot;
++const metadataValueAlloc = @import("metadata.zig").metadataValueAlloc;
++const tableExists = @import("metadata.zig").tableExists;
+ const setAttachedMetadataValue = @import("metadata.zig").setAttachedMetadataValue;
+ const Error = @import("types.zig").Error;
+ const OpenOptions = @import("types.zig").OpenOptions;
+@@ -33,30 +34,36 @@ pub const Conn = if (available) cwal.Conn else opaque {};
+ 
+ const allocator = std.heap.c_allocator;
+ 
+-/// Members in their fixed order: main, then the bound stores in `StoreKind`
+-/// order (§3).
+-const max_set_members = 1 + std.meta.tags(StoreKind).len;
++/// Main (slot 0) plus one member per bound-store slot (1-30).
++const max_set_members = 1 + max_bound_store_slot;
+ 
++/// A set's members in slot order, main first. Each member keeps its
++/// persistent slot (cwal-2): main is slot 0, a store the `slot` of its
++/// `_zova_bound_stores` row.
+ const Members = struct {
+     len: usize = 0,
+     paths: [max_set_members][:0]u8 = undefined,
+-    schemas: [max_set_members][:0]const u8 = undefined,
++    schemas: [max_set_members][:0]u8 = undefined,
++    slots: [max_set_members]u8 = undefined,
+ 
+     fn deinit(self: *Members) void {
+-        for (self.paths[0..self.len]) |path| allocator.free(path);
++        for (self.paths[0..self.len], self.schemas[0..self.len]) |path, schema| {
++            allocator.free(path);
++            allocator.free(schema);
++        }
+     }
+ 
+-    fn add(self: *Members, path: []const u8, schema: [:0]const u8) Error!void {
+-        self.paths[self.len] = try allocator.dupeSentinel(u8, path, 0);
+-        self.schemas[self.len] = schema;
++    fn add(self: *Members, path: []const u8, schema: []const u8, slot: u8) Error!void {
++        if (self.len == max_set_members) return error.BoundStoreInvalid;
++        const owned_path = try allocator.dupeSentinel(u8, path, 0);
++        errdefer allocator.free(owned_path);
++        self.schemas[self.len] = try allocator.dupeSentinel(u8, schema, 0);
++        self.paths[self.len] = owned_path;
++        self.slots[self.len] = slot;
+         self.len += 1;
+     }
+ };
+ 
+-fn schemaNameZ(comptime kind: StoreKind) [:0]const u8 {
+-    return comptime std.fmt.comptimePrint("{s}", .{kind.schemaName()});
+-}
+-
+ /// Read main's member list before anything opens the set: main's
+ /// `_zova_bound_stores` rows, read through an `immutable=1` connection that
+ /// takes no lock and neither reads nor maps `-wal` and `-shm`. A CWAL set's
+@@ -64,25 +71,48 @@ fn schemaNameZ(comptime kind: StoreKind) [:0]const u8 {
+ /// database file holds the current list; the open path still compares it
+ /// with the list SQLite sees once the set is open
+ /// (`validateAttachedBoundStore`).
++///
++/// A set that declares another commit protocol than cwal-2 is refused here,
++/// before any sidecar is created or any file is touched: a cwal-1 set (a
++/// 1.6.0 `-Dexperimental-cwal` build's) with `MigrationRequired`, an
++/// unknown protocol with `UnsupportedZovaVersion`.
+ fn readMembers(main_path: [:0]const u8) Error!Members {
+     var members: Members = .{};
+     errdefer members.deinit();
+-    try members.add(main_path, "main");
+ 
+     var db = try openImmutable(main_path);
+     defer db.deinit();
+-    inline for (comptime std.meta.tags(StoreKind)) |kind| {
+-        if (try loadBoundStoreRow(allocator, &db, kind)) |found| {
+-            var row = found;
+-            defer row.deinit(allocator);
+-            if (!paths.isZovaPath(row.path)) return error.NotZovaPath;
+-            try paths.ensurePathExists(row.path);
+-            try members.add(row.path, schemaNameZ(kind));
++    if (try tableExists(&db, "_zova_meta")) {
++        if (try metadataValueAlloc(allocator, &db, commit_protocol.meta_key)) |value| {
++            defer allocator.free(value);
++            try commit_protocol.requireCurrent(value);
+         }
+     }
++    try members.add(main_path, "main", 0);
++    if (!try tableExists(&db, "_zova_bound_stores")) return members;
++    var stmt = try db.prepare("select role, name, slot, path from _zova_bound_stores order by slot");
++    defer stmt.deinit();
++    while (try stmt.step() == .row) {
++        const slot = stmt.columnInt64(2);
++        if (slot < 1 or slot > max_bound_store_slot) return error.BoundStoreInvalid;
++        const path = stmt.columnText(3);
++        if (!paths.isZovaPath(path)) return error.NotZovaPath;
++        try paths.ensurePathExists(path);
++        var schema_buffer: [96]u8 = undefined;
++        const schema = memberSchemaName(&schema_buffer, stmt.columnText(0), stmt.columnText(1)) orelse return error.BoundStoreInvalid;
++        try members.add(path, schema, @intCast(slot));
++    }
+     return members;
+ }
+ 
++/// A store's attached schema name (#309): its role (`object_store`,
++/// `vector_store`, `graph_store`) for the `default` store, `<role>_<name>`
++/// otherwise. Null if it does not fit `buffer`.
++fn memberSchemaName(buffer: []u8, role: []const u8, name: []const u8) ?[]const u8 {
++    if (std.mem.eql(u8, name, "default")) return std.fmt.bufPrint(buffer, "{s}", .{role}) catch null;
++    return std.fmt.bufPrint(buffer, "{s}_{s}", .{ role, name }) catch null;
++}
++
+ fn openImmutable(path: [:0]const u8) Error!sqlite.Database {
+     var resolved_buffer: [std.c.PATH_MAX]u8 = undefined;
+     const resolved = std.c.realpath(path.ptr, &resolved_buffer) orelse return error.CantOpen;
+@@ -140,11 +170,16 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
+     var members = try readMembers(path);
+     defer members.deinit();
+     var member_paths: [max_set_members][]const u8 = undefined;
+-    for (members.paths[0..members.len], 0..) |member, index| member_paths[index] = member;
++    var member_schemas: [max_set_members][:0]const u8 = undefined;
++    for (0..members.len) |index| {
++        member_paths[index] = members.paths[index];
++        member_schemas[index] = members.schemas[index];
++    }
+     var cwal_options: cwal.Options = .{
+         .mode = .cwal,
+         .role = if (options.read_only) .reader else .writer,
+-        .schemas = members.schemas[0..members.len],
++        .schemas = member_schemas[0..members.len],
++        .slots = members.slots[0..members.len],
+         .require_markers = true,
+         // SQLite's default, as on a plain set.
+         .autocheckpoint = 1000,
+@@ -332,9 +367,11 @@ pub fn endVacuum(conn: *Conn) void {
+ 
+ /// One member's commit marker (row 0 of its `_zova_cwal_marker`): the last
+ /// cross-file commit that wrote the member, and that commit's members (bit
+-/// `i` is member `i`).
++/// `s` is the member in slot `s`).
+ pub const MemberState = struct {
+     schema: [:0]const u8,
++    /// The member's persistent slot: 0 for main.
++    slot: u8,
+     marker_txn: i64,
+     marker_mask: i64,
+ };
+@@ -371,17 +408,21 @@ pub fn setState(conn: *Conn) Error!State {
+         .window_open = conn.windowOpen(),
+         .broken = conn.isBroken(),
+         .torn = false,
+-        .member_count = conn.nmembers,
++        .member_count = 0,
+         .members = undefined,
+     };
+     var db = connection(conn);
+-    for (conn.schemas[0..conn.nmembers], result.members[0..conn.nmembers]) |schema, *member| {
++    for (0..cwal.max_members) |slot| {
++        if (!conn.has(slot)) continue;
++        const schema = conn.schemas[slot];
++        const member = &result.members[result.member_count];
++        result.member_count += 1;
+         var sql_buffer: [128]u8 = undefined;
+         const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select txn, mask from {s}._zova_cwal_marker where k = 0", .{schema}, 0) catch unreachable;
+         var stmt = try db.prepare(sql);
+         defer stmt.deinit();
+         if (try stmt.step() != .row) return error.CommitSetNeedsRepair;
+-        member.* = .{ .schema = schema, .marker_txn = stmt.columnInt64(0), .marker_mask = stmt.columnInt64(1) };
++        member.* = .{ .schema = schema, .slot = @intCast(slot), .marker_txn = stmt.columnInt64(0), .marker_mask = stmt.columnInt64(1) };
+     }
+     result.torn = markersTorn(result.memberSlice());
+     return result;
+@@ -391,8 +432,8 @@ pub fn setState(conn: *Conn) Error!State {
+ /// listed member with an older marker never got that commit.
+ pub fn markersTorn(members: []const MemberState) bool {
+     for (members) |member| {
+-        for (members, 0..) |other, index| {
+-            const listed = (member.marker_mask >> @intCast(index)) & 1 != 0;
++        for (members) |other| {
++            const listed = (member.marker_mask >> @intCast(other.slot)) & 1 != 0;
+             if (listed and other.marker_txn < member.marker_txn) return true;
+         }
+     }
+@@ -541,7 +582,14 @@ pub fn disable(conn: *Conn, db: *sqlite.Database) Error!void {
+     if (conn.role != .writer) return error.ReadOnly;
+     if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
+     defer conn.releaseAlone() catch {};
+-    const schemas = conn.schemas[0..conn.nmembers];
++    var schema_buffer: [max_set_members][:0]const u8 = undefined;
++    var count: usize = 0;
++    for (0..cwal.max_members) |slot| {
++        if (!conn.has(slot)) continue;
++        schema_buffer[count] = conn.schemas[slot];
++        count += 1;
++    }
++    const schemas = schema_buffer[0..count];
+     for (schemas) |schema| try checkpointTruncate(db, schema);
+     try stopAfter(db, .disable_checkpoints);
+ 
+diff --git a/src/database_commit_protocol_tests.zig b/src/database_commit_protocol_tests.zig
+index 7eaa54e..aca2c6d 100644
+--- a/src/database_commit_protocol_tests.zig
++++ b/src/database_commit_protocol_tests.zig
+@@ -35,9 +35,9 @@ fn createBoundSet(main_path: [:0]const u8, store_path: [:0]const u8) !void {
+ }
+ 
+ const marker_sql = commit_protocol.marker_schema_sql ++ "; insert into _zova_cwal_marker values (0, 0, 0)";
+-const declare_sql = "insert into _zova_meta (key, value) values ('commit_protocol', 'cwal-1')";
++const declare_sql = "insert into _zova_meta (key, value) values ('commit_protocol', 'cwal-2')";
+ 
+-test "format 15 opens a set that declares the protocol and has every marker table" {
++test "a set opens that declares the protocol and has every marker table" {
+     var tmp = std.testing.tmpDir(.{});
+     defer tmp.cleanup();
+     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+@@ -84,7 +84,7 @@ test "a marker table without the protocol key is refused in main and in a store"
+     try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+ }
+ 
+-test "a marker table with another definition is not Zova, and an unknown protocol value is unsupported" {
++test "a marker table with another definition is not Zova, cwal-1 needs migration, and an unknown protocol value is unsupported" {
+     var tmp = std.testing.tmpDir(.{});
+     defer tmp.cleanup();
+     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+@@ -95,10 +95,13 @@ test "a marker table with another definition is not Zova, and an unknown protoco
+     try execRaw(main_path, declare_sql ++ "; create table _zova_cwal_marker(k integer primary key, txn integer not null)");
+     try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+ 
+-    try execRaw(main_path, "drop table _zova_cwal_marker; update _zova_meta set value = 'cwal-2' where key = 'commit_protocol'");
++    try execRaw(main_path, "drop table _zova_cwal_marker; update _zova_meta set value = 'cwal-3' where key = 'commit_protocol'");
+     try std.testing.expectError(error.UnsupportedZovaVersion, Database.open(main_path));
+ 
+     try execRaw(main_path, "update _zova_meta set value = 'cwal-1' where key = 'commit_protocol'");
++    try std.testing.expectError(error.MigrationRequired, Database.open(main_path));
++
++    try execRaw(main_path, "update _zova_meta set value = 'cwal-2' where key = 'commit_protocol'");
+     var reopened = try Database.open(main_path);
+     reopened.deinit();
+ }
+diff --git a/src/database_cwal_set_tests.zig b/src/database_cwal_set_tests.zig
+index 807c89c..d4f25d2 100644
+--- a/src/database_cwal_set_tests.zig
++++ b/src/database_cwal_set_tests.zig
+@@ -866,23 +866,36 @@ test "migrating a CWAL set finds no migration path" {
+ test "markers are torn when a member lists another member with an older marker" {
+     const Member = cwal_set.MemberState;
+     const whole = [_]Member{
+-        .{ .schema = "main", .marker_txn = 3, .marker_mask = 0b11 },
+-        .{ .schema = "vector_store", .marker_txn = 3, .marker_mask = 0b11 },
++        .{ .schema = "main", .slot = 0, .marker_txn = 3, .marker_mask = 0b11 },
++        .{ .schema = "vector_store", .slot = 1, .marker_txn = 3, .marker_mask = 0b11 },
+     };
+     try std.testing.expect(!cwal_set.markersTorn(&whole));
+     // A later single-member commit leaves the markers as they were; a later
+     // cross-file commit of other members raises only theirs.
+     const later = [_]Member{
+-        .{ .schema = "main", .marker_txn = 5, .marker_mask = 0b101 },
+-        .{ .schema = "object_store", .marker_txn = 3, .marker_mask = 0b011 },
+-        .{ .schema = "vector_store", .marker_txn = 5, .marker_mask = 0b101 },
++        .{ .schema = "main", .slot = 0, .marker_txn = 5, .marker_mask = 0b101 },
++        .{ .schema = "object_store", .slot = 1, .marker_txn = 3, .marker_mask = 0b011 },
++        .{ .schema = "vector_store", .slot = 2, .marker_txn = 5, .marker_mask = 0b101 },
+     };
+     try std.testing.expect(!cwal_set.markersTorn(&later));
+     const torn = [_]Member{
+-        .{ .schema = "main", .marker_txn = 3, .marker_mask = 0b11 },
+-        .{ .schema = "vector_store", .marker_txn = 2, .marker_mask = 0b11 },
++        .{ .schema = "main", .slot = 0, .marker_txn = 3, .marker_mask = 0b11 },
++        .{ .schema = "vector_store", .slot = 1, .marker_txn = 2, .marker_mask = 0b11 },
+     };
+     try std.testing.expect(cwal_set.markersTorn(&torn));
++    // Mask bits are slots (cwal-2), not positions in the member list.
++    const gap = [_]Member{
++        .{ .schema = "main", .slot = 0, .marker_txn = 4, .marker_mask = 1 | 1 << 17 },
++        .{ .schema = "object_store", .slot = 3, .marker_txn = 2, .marker_mask = 0 },
++        .{ .schema = "graph_store", .slot = 17, .marker_txn = 4, .marker_mask = 1 | 1 << 17 },
++    };
++    try std.testing.expect(!cwal_set.markersTorn(&gap));
++    const gap_torn = [_]Member{
++        .{ .schema = "main", .slot = 0, .marker_txn = 4, .marker_mask = 1 | 1 << 17 },
++        .{ .schema = "object_store", .slot = 3, .marker_txn = 2, .marker_mask = 0 },
++        .{ .schema = "graph_store", .slot = 17, .marker_txn = 3, .marker_mask = 1 | 1 << 17 },
++    };
++    try std.testing.expect(cwal_set.markersTorn(&gap_torn));
+ }
+ 
+ test "cwalState reports a reader beside the writer, and null on a plain set" {
+@@ -919,3 +932,130 @@ test "cwalState reports a reader beside the writer, and null on a plain set" {
+     try std.testing.expectEqual(Database.CommitProtocol.cwal, try zova.probeCommitProtocol(paths.main));
+     try std.testing.expectEqual(Database.CommitProtocol.plain_wal, try zova.probeCommitProtocol(plain_path));
+ }
++
++test "cwal-2 indexes a store by its persistent slot, not its position" {
++    if (!cwal_set.available) return error.SkipZigTest;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var paths: Paths = .{};
++    try paths.init(&tmp);
++    try createWalSet(&paths);
++    // The vector store keeps slot 17, as after unbinding the stores that
++    // held slots 1-16: the second member, at bit 17.
++    {
++        var raw = try sqlite.Database.open(paths.main);
++        defer raw.deinit();
++        try raw.exec("update _zova_bound_stores set slot = 17 where role = 'vector_store'");
++    }
++    {
++        var db = try Database.open(paths.main);
++        defer db.deinit();
++        try db.setCommitProtocol(.cwal);
++        var value_buffer: [16]u8 = undefined;
++        var stmt = try db.sqlite_db.prepare("select value from _zova_meta where key = 'commit_protocol'");
++        defer stmt.deinit();
++        try std.testing.expect(try stmt.step() == .row);
++        try std.testing.expectEqualStrings("cwal-2", try std.fmt.bufPrint(&value_buffer, "{s}", .{stmt.columnText(0)}));
++    }
++    {
++        var writer = try Database.open(paths.main);
++        defer writer.deinit();
++        try writer.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
++        try crossCommit(&writer, 1);
++        const main_marker = try marker(&writer, "main");
++        try std.testing.expectEqual(main_marker, try marker(&writer, "vector_store"));
++        try std.testing.expectEqual(@as(i64, 1 | 1 << 17), main_marker[1]);
++
++        var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
++        defer reader.deinit();
++        const state = (try reader.cwalState()).?;
++        const members = state.memberSlice();
++        try std.testing.expectEqual(@as(usize, 2), members.len);
++        try std.testing.expectEqual(@as(u8, 0), members[0].slot);
++        try std.testing.expectEqualStrings("vector_store", members[1].schema);
++        try std.testing.expectEqual(@as(u8, 17), members[1].slot);
++        try std.testing.expect(!state.torn);
++    }
++    var db = try Database.open(paths.main);
++    defer db.deinit();
++    try std.testing.expect(try expectWhole(&db, 1));
++}
++
++/// Every file in the test directory: its name and a hash of its bytes,
++/// sorted by name.
++const DirImage = struct {
++    entries: std.ArrayList(Entry) = .empty,
++
++    const Entry = struct { name: []u8, hash: [32]u8 };
++
++    fn take(tmp: *std.testing.TmpDir) !DirImage {
++        const io = std.testing.io;
++        var image: DirImage = .{};
++        errdefer image.deinit();
++        var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
++        const dir_path = try std.fmt.bufPrint(&dir_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
++        var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
++        defer dir.close(io);
++        var iterator = dir.iterate();
++        while (try iterator.next(io)) |entry| {
++            const bytes = try dir.readFileAlloc(io, entry.name, std.testing.allocator, .limited(64 * 1024 * 1024));
++            defer std.testing.allocator.free(bytes);
++            var hash: [32]u8 = undefined;
++            std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
++            const name = try std.testing.allocator.dupe(u8, entry.name);
++            errdefer std.testing.allocator.free(name);
++            try image.entries.append(std.testing.allocator, .{ .name = name, .hash = hash });
++        }
++        std.mem.sort(Entry, image.entries.items, {}, struct {
++            fn less(_: void, a: Entry, b: Entry) bool {
++                return std.mem.lessThan(u8, a.name, b.name);
++            }
++        }.less);
++        return image;
++    }
++
++    fn deinit(self: *DirImage) void {
++        for (self.entries.items) |entry| std.testing.allocator.free(entry.name);
++        self.entries.deinit(std.testing.allocator);
++    }
++
++    fn expectEqual(self: *const DirImage, other: *const DirImage) !void {
++        try std.testing.expectEqual(self.entries.items.len, other.entries.items.len);
++        for (self.entries.items, other.entries.items) |a, b| {
++            try std.testing.expectEqualStrings(a.name, b.name);
++            try std.testing.expectEqualSlices(u8, &a.hash, &b.hash);
++        }
++    }
++};
++
++test "a cwal-1 set needs migration and is left exactly as it was" {
++    if (!cwal_set.available) return error.SkipZigTest;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var paths: Paths = .{};
++    try paths.init(&tmp);
++    try createCwalSet(&paths);
++    {
++        var db = try Database.open(paths.main);
++        defer db.deinit();
++        try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
++        try crossCommit(&db, 1);
++    }
++    // What a 1.6.0 `-Dexperimental-cwal` build leaves: the same flag and
++    // marker tables, with the key naming cwal-1. Checkpointed into the file.
++    {
++        var raw = try sqlite.Database.open(paths.main);
++        defer raw.deinit();
++        try raw.exec("update _zova_meta set value = 'cwal-1' where key = 'commit_protocol'");
++        try raw.exec("pragma wal_checkpoint(truncate)");
++    }
++    var before = try DirImage.take(&tmp);
++    defer before.deinit();
++
++    try std.testing.expectError(error.MigrationRequired, Database.open(paths.main));
++    try std.testing.expectError(error.MigrationRequired, Database.openWithOptions(paths.main, .{ .read_only = true }));
++
++    var after = try DirImage.take(&tmp);
++    defer after.deinit();
++    try before.expectEqual(&after);
++}

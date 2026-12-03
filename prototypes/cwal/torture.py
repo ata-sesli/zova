@@ -1755,8 +1755,10 @@ def ownership_static(work, da, db, dc):
     for role in ("reader", "writer"):
         r = own_open(db, 2, role)
         case(f"B ({role}) while A held, other process", line == "ready" and r == "open-error MemberOwned", r)
+    # cwal-2: the set's identity is main's, so another member list of the
+    # same main joins A's set (#291).
     r = own_open(da, 2)
-    case("A's main with 2 members while A held, other process", r == "open-error MemberOwned", r)
+    case("A's main with 2 members joins A's set, other process", r == "ready ok", r)
     r = own_open(da, 3)
     case("A again while A held, other process", r == "ready ok", r)
     case("A's WAL files unchanged by the refusals", wal_sizes(da) == before, str(wal_sizes(da)))
@@ -1770,7 +1772,7 @@ def ownership_static(work, da, db, dc):
     r = own_open(da, 3, extra=["--hold", db, "--hold-files", 2])
     case("A while B held, same process", r == "open-error MemberOwned", r)
     r = own_open(da, 2, extra=["--hold", da, "--hold-files", 3])
-    case("A's main with 2 members while A held, same process", r == "open-error MemberOwned", r)
+    case("A's main with 2 members joins A's set, same process", r == "ready ok", r)
     r = own_open(da, 3, extra=["--hold", da, "--hold-files", 3])
     case("A twice in one process", r == "ready ok", r)
     h, line = holder(da, 3)
@@ -1823,11 +1825,17 @@ def ownership_tests(work):
     dc = dp_set(work, "own-c", 2)
     _link_member(dc, "s1.db", os.path.join(dc, "main.db"))
     rows = ownership_static(work, da, db, dc)
-    for label, (d1, n1, d2, n2) in (("race: A vs B (shared member via symlink)", (da, 3, db, 2)),
-                                    ("race: A vs A's main with 2 members", (da, 3, da, 2))):
+    for label, (d1, n1, d2, n2), joins in (("race: A vs B (shared member via symlink)", (da, 3, db, 2), False),
+                                           ("race: A vs A's main with 2 members (one set)", (da, 3, da, 2), True)):
         overlaps, t, samples = ownership_race(work, d1, n1, d2, n2)
-        ok = overlaps == 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and t["refused"] > 0
+        if joins:
+            ok = overlaps > 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and t["refused"] == 0
+        else:
+            ok = overlaps == 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and t["refused"] > 0
         rows.append((label, ok, f"overlaps={overlaps} opened_a={t['opened_a']} opened_b={t['opened_b']} refused={t['refused']} errors={t['errors']} {' '.join(samples[:2])}"))
+    for d, n in ((da, 3), (db, 2)):
+        cerr, _ = ncheck(d, n, "cwal", [])
+        rows.append((f"{os.path.basename(d)} intact after the races", cerr is None, cerr or "check ok"))
     _unlink_links(db)
     _unlink_links(dc)
     return rows + ownership_hardlinks(work) + ownership_bind(work)

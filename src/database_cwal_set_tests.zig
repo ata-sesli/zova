@@ -866,23 +866,36 @@ test "migrating a CWAL set finds no migration path" {
 test "markers are torn when a member lists another member with an older marker" {
     const Member = cwal_set.MemberState;
     const whole = [_]Member{
-        .{ .schema = "main", .marker_txn = 3, .marker_mask = 0b11 },
-        .{ .schema = "vector_store", .marker_txn = 3, .marker_mask = 0b11 },
+        .{ .schema = "main", .slot = 0, .marker_txn = 3, .marker_mask = 0b11 },
+        .{ .schema = "vector_store", .slot = 1, .marker_txn = 3, .marker_mask = 0b11 },
     };
     try std.testing.expect(!cwal_set.markersTorn(&whole));
     // A later single-member commit leaves the markers as they were; a later
     // cross-file commit of other members raises only theirs.
     const later = [_]Member{
-        .{ .schema = "main", .marker_txn = 5, .marker_mask = 0b101 },
-        .{ .schema = "object_store", .marker_txn = 3, .marker_mask = 0b011 },
-        .{ .schema = "vector_store", .marker_txn = 5, .marker_mask = 0b101 },
+        .{ .schema = "main", .slot = 0, .marker_txn = 5, .marker_mask = 0b101 },
+        .{ .schema = "object_store", .slot = 1, .marker_txn = 3, .marker_mask = 0b011 },
+        .{ .schema = "vector_store", .slot = 2, .marker_txn = 5, .marker_mask = 0b101 },
     };
     try std.testing.expect(!cwal_set.markersTorn(&later));
     const torn = [_]Member{
-        .{ .schema = "main", .marker_txn = 3, .marker_mask = 0b11 },
-        .{ .schema = "vector_store", .marker_txn = 2, .marker_mask = 0b11 },
+        .{ .schema = "main", .slot = 0, .marker_txn = 3, .marker_mask = 0b11 },
+        .{ .schema = "vector_store", .slot = 1, .marker_txn = 2, .marker_mask = 0b11 },
     };
     try std.testing.expect(cwal_set.markersTorn(&torn));
+    // Mask bits are slots (cwal-2), not positions in the member list.
+    const gap = [_]Member{
+        .{ .schema = "main", .slot = 0, .marker_txn = 4, .marker_mask = 1 | 1 << 17 },
+        .{ .schema = "object_store", .slot = 3, .marker_txn = 2, .marker_mask = 0 },
+        .{ .schema = "graph_store", .slot = 17, .marker_txn = 4, .marker_mask = 1 | 1 << 17 },
+    };
+    try std.testing.expect(!cwal_set.markersTorn(&gap));
+    const gap_torn = [_]Member{
+        .{ .schema = "main", .slot = 0, .marker_txn = 4, .marker_mask = 1 | 1 << 17 },
+        .{ .schema = "object_store", .slot = 3, .marker_txn = 2, .marker_mask = 0 },
+        .{ .schema = "graph_store", .slot = 17, .marker_txn = 3, .marker_mask = 1 | 1 << 17 },
+    };
+    try std.testing.expect(cwal_set.markersTorn(&gap_torn));
 }
 
 test "cwalState reports a reader beside the writer, and null on a plain set" {
@@ -918,4 +931,131 @@ test "cwalState reports a reader beside the writer, and null on a plain set" {
     try std.testing.expect(try plain.cwalState() == null);
     try std.testing.expectEqual(Database.CommitProtocol.cwal, try zova.probeCommitProtocol(paths.main));
     try std.testing.expectEqual(Database.CommitProtocol.plain_wal, try zova.probeCommitProtocol(plain_path));
+}
+
+test "cwal-2 indexes a store by its persistent slot, not its position" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createWalSet(&paths);
+    // The vector store keeps slot 17, as after unbinding the stores that
+    // held slots 1-16: the second member, at bit 17.
+    {
+        var raw = try sqlite.Database.open(paths.main);
+        defer raw.deinit();
+        try raw.exec("update _zova_bound_stores set slot = 17 where role = 'vector_store'");
+    }
+    {
+        var db = try Database.open(paths.main);
+        defer db.deinit();
+        try db.setCommitProtocol(.cwal);
+        var value_buffer: [16]u8 = undefined;
+        var stmt = try db.sqlite_db.prepare("select value from _zova_meta where key = 'commit_protocol'");
+        defer stmt.deinit();
+        try std.testing.expect(try stmt.step() == .row);
+        try std.testing.expectEqualStrings("cwal-2", try std.fmt.bufPrint(&value_buffer, "{s}", .{stmt.columnText(0)}));
+    }
+    {
+        var writer = try Database.open(paths.main);
+        defer writer.deinit();
+        try writer.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+        try crossCommit(&writer, 1);
+        const main_marker = try marker(&writer, "main");
+        try std.testing.expectEqual(main_marker, try marker(&writer, "vector_store"));
+        try std.testing.expectEqual(@as(i64, 1 | 1 << 17), main_marker[1]);
+
+        var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
+        defer reader.deinit();
+        const state = (try reader.cwalState()).?;
+        const members = state.memberSlice();
+        try std.testing.expectEqual(@as(usize, 2), members.len);
+        try std.testing.expectEqual(@as(u8, 0), members[0].slot);
+        try std.testing.expectEqualStrings("vector_store", members[1].schema);
+        try std.testing.expectEqual(@as(u8, 17), members[1].slot);
+        try std.testing.expect(!state.torn);
+    }
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    try std.testing.expect(try expectWhole(&db, 1));
+}
+
+/// Every file in the test directory: its name and a hash of its bytes,
+/// sorted by name.
+const DirImage = struct {
+    entries: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct { name: []u8, hash: [32]u8 };
+
+    fn take(tmp: *std.testing.TmpDir) !DirImage {
+        const io = std.testing.io;
+        var image: DirImage = .{};
+        errdefer image.deinit();
+        var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_path = try std.fmt.bufPrint(&dir_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+        defer dir.close(io);
+        var iterator = dir.iterate();
+        while (try iterator.next(io)) |entry| {
+            const bytes = try dir.readFileAlloc(io, entry.name, std.testing.allocator, .limited(64 * 1024 * 1024));
+            defer std.testing.allocator.free(bytes);
+            var hash: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
+            const name = try std.testing.allocator.dupe(u8, entry.name);
+            errdefer std.testing.allocator.free(name);
+            try image.entries.append(std.testing.allocator, .{ .name = name, .hash = hash });
+        }
+        std.mem.sort(Entry, image.entries.items, {}, struct {
+            fn less(_: void, a: Entry, b: Entry) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.less);
+        return image;
+    }
+
+    fn deinit(self: *DirImage) void {
+        for (self.entries.items) |entry| std.testing.allocator.free(entry.name);
+        self.entries.deinit(std.testing.allocator);
+    }
+
+    fn expectEqual(self: *const DirImage, other: *const DirImage) !void {
+        try std.testing.expectEqual(self.entries.items.len, other.entries.items.len);
+        for (self.entries.items, other.entries.items) |a, b| {
+            try std.testing.expectEqualStrings(a.name, b.name);
+            try std.testing.expectEqualSlices(u8, &a.hash, &b.hash);
+        }
+    }
+};
+
+test "a cwal-1 set needs migration and is left exactly as it was" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+    {
+        var db = try Database.open(paths.main);
+        defer db.deinit();
+        try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+        try crossCommit(&db, 1);
+    }
+    // What a 1.6.0 `-Dexperimental-cwal` build leaves: the same flag and
+    // marker tables, with the key naming cwal-1. Checkpointed into the file.
+    {
+        var raw = try sqlite.Database.open(paths.main);
+        defer raw.deinit();
+        try raw.exec("update _zova_meta set value = 'cwal-1' where key = 'commit_protocol'");
+        try raw.exec("pragma wal_checkpoint(truncate)");
+    }
+    var before = try DirImage.take(&tmp);
+    defer before.deinit();
+
+    try std.testing.expectError(error.MigrationRequired, Database.open(paths.main));
+    try std.testing.expectError(error.MigrationRequired, Database.openWithOptions(paths.main, .{ .read_only = true }));
+
+    var after = try DirImage.take(&tmp);
+    defer after.deinit();
+    try before.expectEqual(&after);
 }

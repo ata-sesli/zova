@@ -11,9 +11,10 @@ const builtin = @import("builtin");
 const build_options = @import("zova_build_options");
 const sqlite = @import("../sqlite.zig");
 
-const StoreKind = @import("bound_stores.zig").StoreKind;
 const commit_protocol = @import("commit_protocol.zig");
-const loadBoundStoreRow = @import("bound_stores.zig").loadBoundStoreRow;
+const max_bound_store_slot = @import("types.zig").max_bound_store_slot;
+const metadataValueAlloc = @import("metadata.zig").metadataValueAlloc;
+const tableExists = @import("metadata.zig").tableExists;
 const setAttachedMetadataValue = @import("metadata.zig").setAttachedMetadataValue;
 const Error = @import("types.zig").Error;
 const OpenOptions = @import("types.zig").OpenOptions;
@@ -33,29 +34,35 @@ pub const Conn = if (available) cwal.Conn else opaque {};
 
 const allocator = std.heap.c_allocator;
 
-/// Members in their fixed order: main, then the bound stores in `StoreKind`
-/// order (§3).
-const max_set_members = 1 + std.meta.tags(StoreKind).len;
+/// Main (slot 0) plus one member per bound-store slot (1-30).
+const max_set_members = 1 + max_bound_store_slot;
 
+/// A set's members in slot order, main first. Each member keeps its
+/// persistent slot (cwal-2): main is slot 0, a store the `slot` of its
+/// `_zova_bound_stores` row.
 const Members = struct {
     len: usize = 0,
     paths: [max_set_members][:0]u8 = undefined,
-    schemas: [max_set_members][:0]const u8 = undefined,
+    schemas: [max_set_members][:0]u8 = undefined,
+    slots: [max_set_members]u8 = undefined,
 
     fn deinit(self: *Members) void {
-        for (self.paths[0..self.len]) |path| allocator.free(path);
+        for (self.paths[0..self.len], self.schemas[0..self.len]) |path, schema| {
+            allocator.free(path);
+            allocator.free(schema);
+        }
     }
 
-    fn add(self: *Members, path: []const u8, schema: [:0]const u8) Error!void {
-        self.paths[self.len] = try allocator.dupeSentinel(u8, path, 0);
-        self.schemas[self.len] = schema;
+    fn add(self: *Members, path: []const u8, schema: []const u8, slot: u8) Error!void {
+        if (self.len == max_set_members) return error.BoundStoreInvalid;
+        const owned_path = try allocator.dupeSentinel(u8, path, 0);
+        errdefer allocator.free(owned_path);
+        self.schemas[self.len] = try allocator.dupeSentinel(u8, schema, 0);
+        self.paths[self.len] = owned_path;
+        self.slots[self.len] = slot;
         self.len += 1;
     }
 };
-
-fn schemaNameZ(comptime kind: StoreKind) [:0]const u8 {
-    return comptime std.fmt.comptimePrint("{s}", .{kind.schemaName()});
-}
 
 /// Read main's member list before anything opens the set: main's
 /// `_zova_bound_stores` rows, read through an `immutable=1` connection that
@@ -64,23 +71,46 @@ fn schemaNameZ(comptime kind: StoreKind) [:0]const u8 {
 /// database file holds the current list; the open path still compares it
 /// with the list SQLite sees once the set is open
 /// (`validateAttachedBoundStore`).
+///
+/// A set that declares another commit protocol than cwal-2 is refused here,
+/// before any sidecar is created or any file is touched: a cwal-1 set (a
+/// 1.6.0 `-Dexperimental-cwal` build's) with `MigrationRequired`, an
+/// unknown protocol with `UnsupportedZovaVersion`.
 fn readMembers(main_path: [:0]const u8) Error!Members {
     var members: Members = .{};
     errdefer members.deinit();
-    try members.add(main_path, "main");
 
     var db = try openImmutable(main_path);
     defer db.deinit();
-    inline for (comptime std.meta.tags(StoreKind)) |kind| {
-        if (try loadBoundStoreRow(allocator, &db, kind)) |found| {
-            var row = found;
-            defer row.deinit(allocator);
-            if (!paths.isZovaPath(row.path)) return error.NotZovaPath;
-            try paths.ensurePathExists(row.path);
-            try members.add(row.path, schemaNameZ(kind));
+    if (try tableExists(&db, "_zova_meta")) {
+        if (try metadataValueAlloc(allocator, &db, commit_protocol.meta_key)) |value| {
+            defer allocator.free(value);
+            try commit_protocol.requireCurrent(value);
         }
     }
+    try members.add(main_path, "main", 0);
+    if (!try tableExists(&db, "_zova_bound_stores")) return members;
+    var stmt = try db.prepare("select role, name, slot, path from _zova_bound_stores order by slot");
+    defer stmt.deinit();
+    while (try stmt.step() == .row) {
+        const slot = stmt.columnInt64(2);
+        if (slot < 1 or slot > max_bound_store_slot) return error.BoundStoreInvalid;
+        const path = stmt.columnText(3);
+        if (!paths.isZovaPath(path)) return error.NotZovaPath;
+        try paths.ensurePathExists(path);
+        var schema_buffer: [96]u8 = undefined;
+        const schema = memberSchemaName(&schema_buffer, stmt.columnText(0), stmt.columnText(1)) orelse return error.BoundStoreInvalid;
+        try members.add(path, schema, @intCast(slot));
+    }
     return members;
+}
+
+/// A store's attached schema name (#309): its role (`object_store`,
+/// `vector_store`, `graph_store`) for the `default` store, `<role>_<name>`
+/// otherwise. Null if it does not fit `buffer`.
+fn memberSchemaName(buffer: []u8, role: []const u8, name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "default")) return std.fmt.bufPrint(buffer, "{s}", .{role}) catch null;
+    return std.fmt.bufPrint(buffer, "{s}_{s}", .{ role, name }) catch null;
 }
 
 fn openImmutable(path: [:0]const u8) Error!sqlite.Database {
@@ -140,11 +170,16 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
     var members = try readMembers(path);
     defer members.deinit();
     var member_paths: [max_set_members][]const u8 = undefined;
-    for (members.paths[0..members.len], 0..) |member, index| member_paths[index] = member;
+    var member_schemas: [max_set_members][:0]const u8 = undefined;
+    for (0..members.len) |index| {
+        member_paths[index] = members.paths[index];
+        member_schemas[index] = members.schemas[index];
+    }
     var cwal_options: cwal.Options = .{
         .mode = .cwal,
         .role = if (options.read_only) .reader else .writer,
-        .schemas = members.schemas[0..members.len],
+        .schemas = member_schemas[0..members.len],
+        .slots = members.slots[0..members.len],
         .require_markers = true,
         // SQLite's default, as on a plain set.
         .autocheckpoint = 1000,
@@ -332,9 +367,11 @@ pub fn endVacuum(conn: *Conn) void {
 
 /// One member's commit marker (row 0 of its `_zova_cwal_marker`): the last
 /// cross-file commit that wrote the member, and that commit's members (bit
-/// `i` is member `i`).
+/// `s` is the member in slot `s`).
 pub const MemberState = struct {
     schema: [:0]const u8,
+    /// The member's persistent slot: 0 for main.
+    slot: u8,
     marker_txn: i64,
     marker_mask: i64,
 };
@@ -371,17 +408,21 @@ pub fn setState(conn: *Conn) Error!State {
         .window_open = conn.windowOpen(),
         .broken = conn.isBroken(),
         .torn = false,
-        .member_count = conn.nmembers,
+        .member_count = 0,
         .members = undefined,
     };
     var db = connection(conn);
-    for (conn.schemas[0..conn.nmembers], result.members[0..conn.nmembers]) |schema, *member| {
+    for (0..cwal.max_members) |slot| {
+        if (!conn.has(slot)) continue;
+        const schema = conn.schemas[slot];
+        const member = &result.members[result.member_count];
+        result.member_count += 1;
         var sql_buffer: [128]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select txn, mask from {s}._zova_cwal_marker where k = 0", .{schema}, 0) catch unreachable;
         var stmt = try db.prepare(sql);
         defer stmt.deinit();
         if (try stmt.step() != .row) return error.CommitSetNeedsRepair;
-        member.* = .{ .schema = schema, .marker_txn = stmt.columnInt64(0), .marker_mask = stmt.columnInt64(1) };
+        member.* = .{ .schema = schema, .slot = @intCast(slot), .marker_txn = stmt.columnInt64(0), .marker_mask = stmt.columnInt64(1) };
     }
     result.torn = markersTorn(result.memberSlice());
     return result;
@@ -391,8 +432,8 @@ pub fn setState(conn: *Conn) Error!State {
 /// listed member with an older marker never got that commit.
 pub fn markersTorn(members: []const MemberState) bool {
     for (members) |member| {
-        for (members, 0..) |other, index| {
-            const listed = (member.marker_mask >> @intCast(index)) & 1 != 0;
+        for (members) |other| {
+            const listed = (member.marker_mask >> @intCast(other.slot)) & 1 != 0;
             if (listed and other.marker_txn < member.marker_txn) return true;
         }
     }
@@ -541,7 +582,14 @@ pub fn disable(conn: *Conn, db: *sqlite.Database) Error!void {
     if (conn.role != .writer) return error.ReadOnly;
     if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
-    const schemas = conn.schemas[0..conn.nmembers];
+    var schema_buffer: [max_set_members][:0]const u8 = undefined;
+    var count: usize = 0;
+    for (0..cwal.max_members) |slot| {
+        if (!conn.has(slot)) continue;
+        schema_buffer[count] = conn.schemas[slot];
+        count += 1;
+    }
+    const schemas = schema_buffer[0..count];
     for (schemas) |schema| try checkpointTruncate(db, schema);
     try stopAfter(db, .disable_checkpoints);
 
