@@ -70,7 +70,7 @@ database is one file.
 The cross-file commit protocol (CWAL, `zova_database_set_commit_protocol` and
 the statuses `ZOVA_COMMIT_SET_BROKEN`, `ZOVA_COMMIT_SET_NEEDS_REPAIR` and
 `ZOVA_MEMBER_OWNED`) is experimental and outside the stable 1.x contract. Only
-libraries built with `-Dexperimental-cwal` support it; other builds return
+native libraries for Linux and macOS support it; Windows builds return
 `ZOVA_UNSUPPORTED_ZOVA_VERSION`. The call's name and the status numbers are
 reserved, but its behavior may change, and the browser package does not offer
 it. `zova_database_commit_protocol` reports `ZOVA_COMMIT_PROTOCOL_CWAL` or

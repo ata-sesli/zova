@@ -115,8 +115,8 @@ func (db *DB) CommitProtocol() (CommitProtocol, error) {
 }
 
 // SetCommitProtocol switches the set this handle has open to protocol, then
-// opens it again through the same handle. Experimental: only libraries built
-// with -Dexperimental-cwal support it; others fail with
+// opens it again through the same handle. Experimental: only libraries for
+// Linux and macOS support it; others (Windows) fail with
 // StatusUnsupportedZovaVersion for either protocol. A set already in protocol
 // returns nil without any change. CommitProtocolCWAL first switches every
 // member to WAL mode; CommitProtocolPlainWAL leaves every member in WAL mode.

@@ -30,15 +30,8 @@ bun run build
 bun run test
 ```
 
-To test against a native library built with `-Dexperimental-cwal`, build it
-from the repository root with `zig build c-abi -Dexperimental-cwal
--Doptimize=ReleaseFast -Denable-dynamic-extensions=false -p <prefix>` and set
-`ZOVA_LIB_DIR=<prefix>/lib` and `ZOVA_INCLUDE_DIR=<prefix>/include` for the
-build. Cargo does not notice a rebuilt library at the same path, so build
-with a separate target directory (`bunx napi build --platform --target-dir
-<dir>`, then `bun run normalize:package-names`).
-The CWAL tests return early, and pass, on a library without CWAL; set
-`ZOVA_REQUIRE_CWAL=1` to make them fail instead.
+The CWAL tests return early, and pass, on a library without CWAL (Windows);
+CI sets `ZOVA_REQUIRE_CWAL=1` on Linux and macOS to make them fail instead.
 
 Node and Bun load the same `.node` addon:
 
@@ -112,8 +105,8 @@ The synchronous `Database` facade exposes:
   `"plain_wal"`, and experimental `setCommitProtocol("cwal" | "plain_wal")`,
   which switches the set to or from the cross-file commit protocol (CWAL) and
   reopens the handle; `"cwal"` first switches every member to WAL mode, and
-  `"plain_wal"` leaves every member in WAL mode. Only native libraries built
-  with `-Dexperimental-cwal` support switching (see `docs/concurrency.md`)
+  `"plain_wal"` leaves every member in WAL mode. Only native libraries for
+  Linux and macOS support switching (see `docs/concurrency.md`)
 - storage-format probing and explicit copy-forward migration (`probeFormat`,
   `migrateDatabase`, and their async `AsyncDatabase` counterparts), with the
   same optional `ExtensionOptions` as `Database.open` for databases with a

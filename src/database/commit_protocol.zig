@@ -11,7 +11,7 @@
 //! require the key. The key without marker tables is an interrupted transition
 //! and stays valid.
 //!
-//! Builds without `-Dexperimental-cwal` refuse a set whose `application_id`
+//! Builds without CWAL refuse a set whose `application_id`
 //! holds the CWAL value with `UnsupportedZovaVersion`, without letting SQLite
 //! checkpoint it, because a plain open would act as an outsider and could
 //! checkpoint a torn commit. CWAL builds open it through the protocol.

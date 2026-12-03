@@ -23,6 +23,33 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("sqlite_c");
 const sys = @import("cwal_sys");
+
+/// The libc functions that Zig's std declares as well, called through
+/// `std.c` instead of `cwal_sys`: generated C must not declare one function
+/// twice with different types. Same shapes as the `cwal_sys` calls.
+const libc = struct {
+    fn bits(comptime T: type, value: c_int) T {
+        return @bitCast(@as(@Int(.unsigned, @bitSizeOf(T)), @intCast(value)));
+    }
+
+    fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
+        return std.c.open(path, bits(std.c.O, flags), mode);
+    }
+
+    fn pread(fd: c_int, buf: *anyopaque, len: usize, offset: anytype) isize {
+        return std.c.pread(fd, @ptrCast(buf), len, @intCast(offset));
+    }
+
+    fn pwrite(fd: c_int, buf: *const anyopaque, len: usize, offset: anytype) isize {
+        return std.c.pwrite(fd, @ptrCast(buf), len, @intCast(offset));
+    }
+
+    /// A shared mapping of `len` bytes of `fd`, or null.
+    fn mmapShared(len: usize, prot: c_int, fd: c_int) ?*anyopaque {
+        const mapped = std.c.mmap(null, len, bits(std.c.PROT, prot), bits(std.c.MAP, sys.MAP_SHARED), fd, 0);
+        return if (mapped == std.c.MAP_FAILED) null else mapped;
+    }
+};
 /// Fault injection, mutations, delay and pause points, and the debug log.
 /// False in every build except CWAL's own tests.
 pub const hooks = @import("cwal_options").test_hooks;
@@ -322,10 +349,10 @@ const overlay = struct {
     }
 
     fn writeRaw(path: [:0]const u8, offset: i64, bytes: []const u8) void {
-        const fd = sys.open(path.ptr, sys.O_WRONLY | sys.O_CLOEXEC);
+        const fd = libc.open(path.ptr, sys.O_WRONLY | sys.O_CLOEXEC, 0);
         if (fd < 0) return;
         defer _ = sys.close(fd);
-        _ = sys.pwrite(fd, bytes.ptr, bytes.len, offset);
+        _ = libc.pwrite(fd, bytes.ptr, bytes.len, offset);
     }
 
     fn freeList(list: *std.ArrayList(Pending)) void {
@@ -410,7 +437,7 @@ const overlay = struct {
             if (end > size) g.data = g.data[0..@intCast(size - g.offset)];
             i += 1;
         }
-        const fd = sys.open(slot.path.ptr, sys.O_RDONLY | sys.O_CLOEXEC);
+        const fd = libc.open(slot.path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
         if (fd < 0) return;
         defer _ = sys.close(fd);
         var end = fileSize(fd) orelse return;
@@ -420,7 +447,7 @@ const overlay = struct {
         }
         if (end <= size) return;
         const cut = allocator.alloc(u8, @intCast(end - size)) catch @panic("oom");
-        if (sys.pread(fd, cut.ptr, cut.len, size) != cut.len) {
+        if (libc.pread(fd, cut.ptr, cut.len, size) != cut.len) {
             allocator.free(cut);
             return;
         }
@@ -515,7 +542,7 @@ const overlay = struct {
             }
         }
         if (sys.getenv("CWAL_PL_LOG")) |log_path| {
-            const fd = sys.open(log_path, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND | sys.O_CLOEXEC, @as(c_uint, 0o644));
+            const fd = libc.open(log_path, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND | sys.O_CLOEXEC, @as(c_uint, 0o644));
             if (fd >= 0) {
                 var buf: [256]u8 = undefined;
                 const line = std.fmt.bufPrint(&buf, "pl unsynced_writes={d} lost_entries={d} revived={d} undone_truncates={d} scattered={d} ghosts={d} failures={d}\n", .{ unsynced_writes, lost_entries, revived, undone_truncates, scattered, ghost_writes, fault.failureCount() }) catch "";
@@ -635,7 +662,7 @@ pub const test_delay = struct {
         if (!std.mem.eql(u8, want, name) or @atomicRmw(bool, &paused, .Xchg, true, .seq_cst)) return;
         var buf: [1100]u8 = undefined;
         const reached = bufPrintZ(&buf, "{s}.reached", .{base}) catch return;
-        const fd = sys.open(reached.ptr, sys.O_WRONLY | sys.O_CREAT | sys.O_CLOEXEC, @as(c_uint, 0o644));
+        const fd = libc.open(reached.ptr, sys.O_WRONLY | sys.O_CREAT | sys.O_CLOEXEC, @as(c_uint, 0o644));
         if (fd >= 0) _ = sys.close(fd);
         const go = bufPrintZ(&buf, "{s}.go", .{base}) catch return;
         const deadline = monotonicNs() + 30 * std.time.ns_per_s;
@@ -1389,7 +1416,7 @@ const LastCommit = struct { start: i64, end: i64 = 0, writes_page: bool, page_fr
 /// chain. Null if the WAL holds no valid commit.
 fn walLastCommit(fd: c_int, page: u32) ?LastCommit {
     var header: [wal_header_size]u8 = undefined;
-    if (sys.pread(fd, &header, header.len, 0) != header.len) return null;
+    if (libc.pread(fd, &header, header.len, 0) != header.len) return null;
     const magic = std.mem.readInt(u32, header[0..4], .big);
     if (magic & 0xffff_fffe != 0x377f_0682) return null;
     const big = magic & 1 != 0;
@@ -1409,7 +1436,7 @@ fn walLastCommit(fd: c_int, page: u32) ?LastCommit {
     var last_frame: i64 = 0;
     var offset: i64 = wal_header_size;
     while (true) : (offset += @intCast(frame_size)) {
-        if (sys.pread(fd, frame.ptr, frame_size, offset) != frame_size) break;
+        if (libc.pread(fd, frame.ptr, frame_size, offset) != frame_size) break;
         if (!std.mem.eql(u8, frame[8..16], header[16..24])) break;
         if (std.mem.readInt(u32, frame[0..4], .big) == 0) break;
         walChecksum(big, frame[0..8], &s);
@@ -1479,11 +1506,11 @@ const ShmHead = [136]u8;
 fn readShmHead(path: [:0]const u8) ?ShmHead {
     var buf: [1100]u8 = undefined;
     const shm_path = bufPrintZ(&buf, "{s}-shm", .{path}) catch return null;
-    const fd = sys.open(shm_path.ptr, sys.O_RDONLY | sys.O_CLOEXEC);
+    const fd = libc.open(shm_path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
     if (fd < 0) return null;
     defer _ = sys.close(fd);
     var shm: ShmHead = undefined;
-    if (sys.pread(fd, &shm, shm.len, 0) != shm.len) return null;
+    if (libc.pread(fd, &shm, shm.len, 0) != shm.len) return null;
     return shm;
 }
 
@@ -1501,7 +1528,7 @@ fn backfilledPast(head: ?ShmHead, wal_fd: c_int, keep: i64) bool {
     // Two equal, initialised copies of the header.
     if (!std.mem.eql(u8, shm[0..48], shm[48..96]) or shm[12] == 0) return false;
     var header: [wal_header_size]u8 = undefined;
-    if (sys.pread(wal_fd, &header, header.len, 0) != header.len) return false;
+    if (libc.pread(wal_fd, &header, header.len, 0) != header.len) return false;
     // A restart increments salt-1 (walRestartHdr); both are stored big-endian.
     if (std.mem.readInt(u32, shm[32..36], .big) == std.mem.readInt(u32, header[16..20], .big) +% 1) return true;
     if (!std.mem.eql(u8, shm[32..40], header[16..24])) return false;
@@ -1557,11 +1584,11 @@ fn lockForRepair(path: [:0]const u8) Error!*c.sqlite3 {
 /// another descriptor of the file would drop the handle's POSIX locks.
 fn pageCheckpointed(db: ?*c.sqlite3, path: [:0]const u8, wal_fd: c_int, page: u32, frame: i64) Error!bool {
     var header: [wal_header_size]u8 = undefined;
-    if (sys.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
+    if (libc.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
     const page_size: usize = std.mem.readInt(u32, header[8..12], .big);
     const buf = std.heap.c_allocator.alloc(u8, 2 * page_size) catch return error.Io;
     defer std.heap.c_allocator.free(buf);
-    if (sys.pread(wal_fd, buf.ptr, page_size, frame + wal_frame_header_size) != page_size) return error.Io;
+    if (libc.pread(wal_fd, buf.ptr, page_size, frame + wal_frame_header_size) != page_size) return error.Io;
     const at: i64 = @as(i64, page - 1) * @as(i64, @intCast(page_size));
     if (!try readDatabase(db, path, buf[page_size..], at)) return false;
     return std.mem.eql(u8, buf[0..page_size], buf[page_size..]);
@@ -1576,10 +1603,10 @@ fn readDatabase(db: ?*c.sqlite3, path: [:0]const u8, buf: []u8, at: i64) Error!b
         if (c.sqlite3_file_control(d, "main", c.SQLITE_FCNTL_FILE_POINTER, @ptrCast(&file)) != c.SQLITE_OK or file == null) return error.Io;
         return file.?.pMethods.*.xRead.?(file, buf.ptr, @intCast(buf.len), at) == c.SQLITE_OK;
     }
-    const fd = sys.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC);
+    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
     if (fd < 0) return error.Io;
     defer _ = sys.close(fd);
-    return sys.pread(fd, buf.ptr, buf.len, at) == buf.len;
+    return libc.pread(fd, buf.ptr, buf.len, at) == buf.len;
 }
 
 /// Whether a checkpointer copied a page of the torn commit (WAL frames
@@ -1599,7 +1626,7 @@ fn readDatabase(db: ?*c.sqlite3, path: [:0]const u8, buf: []u8, at: i64) Error!b
 fn tornPageCheckpointed(db: ?*c.sqlite3, path: [:0]const u8, wal_fd: c_int, start: i64, end: i64) Error!bool {
     const allocator = std.heap.c_allocator;
     var header: [wal_header_size]u8 = undefined;
-    if (sys.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
+    if (libc.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
     const page_size: usize = std.mem.readInt(u32, header[8..12], .big);
     const frame_size: i64 = wal_frame_header_size + @as(i64, @intCast(page_size));
     // Pages with an earlier copy in the WAL, and the database size after
@@ -1610,7 +1637,7 @@ fn tornPageCheckpointed(db: ?*c.sqlite3, path: [:0]const u8, wal_fd: c_int, star
     var fh: [wal_frame_header_size]u8 = undefined;
     var offset: i64 = wal_header_size;
     while (offset < start) : (offset += frame_size) {
-        if (sys.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
+        if (libc.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
         earlier.put(allocator, std.mem.readInt(u32, fh[0..4], .big), {}) catch return error.Io;
         const commit_pages = std.mem.readInt(u32, fh[4..8], .big);
         if (commit_pages != 0) kept_pages = commit_pages;
@@ -1620,7 +1647,7 @@ fn tornPageCheckpointed(db: ?*c.sqlite3, path: [:0]const u8, wal_fd: c_int, star
     defer torn.deinit(allocator);
     offset = start;
     while (offset < end) : (offset += frame_size) {
-        if (sys.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
+        if (libc.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
         const page = std.mem.readInt(u32, fh[0..4], .big);
         if (!earlier.contains(page)) torn.put(allocator, page, offset) catch return error.Io;
     }
@@ -1638,7 +1665,7 @@ fn tornPageCheckpointed(db: ?*c.sqlite3, path: [:0]const u8, wal_fd: c_int, star
     while (it.next()) |entry| {
         const page = entry.key_ptr.*;
         if (kept_pages != 0 and page > kept_pages) continue;
-        if (sys.pread(wal_fd, buf.ptr, page_size, entry.value_ptr.* + wal_frame_header_size) != page_size) return error.Io;
+        if (libc.pread(wal_fd, buf.ptr, page_size, entry.value_ptr.* + wal_frame_header_size) != page_size) return error.Io;
         const at: i64 = @as(i64, page - 1) * @as(i64, @intCast(page_size));
         if (try readDatabase(db, path, buf[page_size..], at) and std.mem.eql(u8, buf[0..page_size], buf[page_size..])) return true;
     }
@@ -2119,7 +2146,9 @@ pub const Conn = struct {
         if (conn.gate_fd >= 0 and !conn.gate_held and !fault.mutated("no-open-gate")) conn.gate_held = lock(conn.gate_fd, sys.LOCK_EX);
         if (conn.db) |db| _ = c.sqlite3_close_v2(db);
         conn.db = null;
-        if (conn.snap) |page| _ = sys.munmap(@ptrCast(page), snap_page_size);
+        // std.c's munmap, not cwal_sys's: generated C must not declare
+        // the same libc function twice with different types.
+        if (conn.snap) |page| _ = std.c.munmap(@ptrCast(@alignCast(page)), snap_page_size);
         conn.snap = null;
         for ([_]*c_int{ &conn.writer_fd, &conn.live_fd, &conn.snap_fd, &conn.alive_fd }) |fd| {
             if (fd.* >= 0) _ = sys.close(fd.*);
@@ -2145,7 +2174,7 @@ pub const Conn = struct {
         if (!hooks or !fault.debug) return;
         var pbuf: [1100]u8 = undefined;
         const path = bufPrintZ(&pbuf, "{s}-cwal-debug", .{conn.paths[0]}) catch return;
-        const fd = sys.open(path.ptr, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND | sys.O_CLOEXEC, @as(c_uint, 0o644));
+        const fd = libc.open(path.ptr, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND | sys.O_CLOEXEC, @as(c_uint, 0o644));
         if (fd < 0) return;
         defer _ = sys.close(fd);
         var buf: [512]u8 = undefined;
@@ -2203,7 +2232,7 @@ pub const Conn = struct {
         var buf: [1100]u8 = undefined;
         const path = bufPrintZ(&buf, "{s}-cwal-{s}", .{ base, suffix }) catch return error.Io;
         const creating = fault.powerLoss() and sys.access(path.ptr, sys.F_OK) != 0;
-        const fd = sys.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, @as(c_uint, 0o644));
+        const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, @as(c_uint, 0o644));
         if (fd < 0) return error.Io;
         if (creating) overlay.created(path);
         return fd;
@@ -2242,8 +2271,7 @@ pub const Conn = struct {
         conn.snap_fd = try conn.openLockFile("snap");
         const snap_size = fileSize(conn.snap_fd) orelse return error.Io;
         if (snap_size < snap_page_size and sys.ftruncate(conn.snap_fd, snap_page_size) != 0) return error.Io;
-        const mapped = sys.mmap(null, snap_page_size, sys.PROT_READ | sys.PROT_WRITE, sys.MAP_SHARED, conn.snap_fd, 0);
-        if (mapped == null or @intFromPtr(mapped) == std.math.maxInt(usize)) return error.Io;
+        const mapped = libc.mmapShared(snap_page_size, sys.PROT_READ | sys.PROT_WRITE, conn.snap_fd) orelse return error.Io;
         conn.snap = @ptrCast(@alignCast(mapped));
 
         if (conn.role == .writer and !lock(conn.writer_fd, sys.LOCK_EX | sys.LOCK_NB)) return error.WriterBusy;
@@ -2380,7 +2408,7 @@ pub const Conn = struct {
         const fd = try openSideFile(path, "own");
         errdefer _ = sys.close(fd);
         if (sys.flock(fd, sys.LOCK_EX | sys.LOCK_NB) == 0) {
-            const wrote = sys.pwrite(fd, id.ptr, id.len, 0);
+            const wrote = libc.pwrite(fd, id.ptr, id.len, 0);
             if (wrote < 0 or @as(usize, @intCast(wrote)) != id.len or sys.ftruncate(fd, @intCast(id.len)) != 0) return error.Io;
             // flock(2) converts by unlocking first; openers wait at the gate.
             if (!lock(fd, sys.LOCK_SH)) return error.Io;
@@ -2393,7 +2421,7 @@ pub const Conn = struct {
         if (size != id.len) return error.MemberOwned;
         const recorded = allocator.alloc(u8, id.len) catch return error.Io;
         defer allocator.free(recorded);
-        const got = sys.pread(fd, recorded.ptr, recorded.len, 0);
+        const got = libc.pread(fd, recorded.ptr, recorded.len, 0);
         if (got < 0 or @as(usize, @intCast(got)) != id.len) return error.Io;
         if (!std.mem.eql(u8, recorded, id)) return error.MemberOwned;
         if (!lock(fd, sys.LOCK_SH | sys.LOCK_NB)) return error.Io;
@@ -2473,7 +2501,7 @@ pub const Conn = struct {
                 }
                 var buf: [1100]u8 = undefined;
                 const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[i]}) catch return error.Io;
-                fds[i] = sys.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC);
+                fds[i] = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
                 if (fds[i] < 0) return error.ProtocolViolation;
                 const last = walLastCommit(fds[i], markers[i].root) orelse return error.ProtocolViolation;
                 // The torn commit cannot have been checkpointed: the writer
@@ -2628,7 +2656,7 @@ pub const Conn = struct {
         if (!conn.readHeader(m, &hdr)) return error.ProtocolViolation;
         var buf: [1100]u8 = undefined;
         const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[m]}) catch return error.Io;
-        const fd = sys.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC);
+        const fd = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
         if (fd < 0) return;
         defer _ = sys.close(fd);
         // wal-index header (native byte order): szPage u16 @14, mxFrame
@@ -2639,7 +2667,7 @@ pub const Conn = struct {
             const sz: u32 = std.mem.readInt(u16, hdr[14..16], native_endian);
             const page_size = (sz & 0xfe00) + ((sz & 1) << 16);
             var file_hdr: [wal_header_size]u8 = undefined;
-            if (sys.pread(fd, &file_hdr, file_hdr.len, 0) != file_hdr.len or !std.mem.eql(u8, file_hdr[16..24], hdr[32..40])) return error.ProtocolViolation;
+            if (libc.pread(fd, &file_hdr, file_hdr.len, 0) != file_hdr.len or !std.mem.eql(u8, file_hdr[16..24], hdr[32..40])) return error.ProtocolViolation;
             keep = wal_header_size + @as(i64, mx) * (wal_frame_header_size + page_size);
         }
         const size = fileSize(fd) orelse return error.Io;
@@ -3230,11 +3258,11 @@ pub const Conn = struct {
 pub var last_recovery: []const u8 = "none";
 
 pub fn monotonicNs() u64 {
-    // struct timespec as {tv_sec, tv_nsec} (64-bit Linux): musl's has
-    // padding bitfields that translate-c cannot represent.
-    var ts: [2]c_long = undefined;
-    _ = sys.clock_gettime(sys.CLOCK_MONOTONIC, @ptrCast(&ts));
-    return @as(u64, @intCast(ts[0])) * 1_000_000_000 + @as(u64, @intCast(ts[1]));
+    // std.c's clock_gettime, not cwal_sys's: generated C must not declare
+    // the same libc function twice with different types.
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
 /// A file's size without struct stat (opaque under musl's translate-c).

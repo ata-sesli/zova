@@ -1,14 +1,14 @@
-//! A Zova set in the experimental cross-file commit protocol (CWAL): the open
-//! path, and enabling and disabling the protocol
+//! A Zova set in the cross-file commit protocol (CWAL): the open path, and
+//! enabling and disabling the protocol
 //! (notes/cwal-integration-260.md §3, §7, §8).
 //!
-//! Compiled in only with `-Dexperimental-cwal` on a 64-bit POSIX target
-//! (`available`). Other builds refuse a CWAL set with
-//! `UnsupportedZovaVersion` (commit_protocol.zig).
+//! Compiled into every native build for a qualified target (`qualified`).
+//! The browser build and, until #304, Windows build without it
+//! (`available` is false) and refuse a CWAL set with `UnsupportedZovaVersion`
+//! (commit_protocol.zig). Any other target fails to compile.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("zova_build_options");
 const sqlite = @import("../sqlite.zig");
 
 const StoreKind = @import("bound_stores.zig").StoreKind;
@@ -20,10 +20,30 @@ const OpenOptions = @import("types.zig").OpenOptions;
 const mapSqliteResultCode = @import("metadata.zig").mapSqliteResultCode;
 const paths = @import("paths.zig");
 
-/// CWAL is compiled in. Build-option sets written outside build.zig
-/// (generated C, WASM) do not declare `experimental_cwal`: off.
-pub const available = @hasDecl(build_options, "experimental_cwal") and build_options.experimental_cwal and !paths.wasm_opfs and
-    builtin.os.tag != .windows and @bitSizeOf(usize) == 64;
+/// The targets CWAL is qualified on: Linux and macOS, x86_64 and aarch64.
+/// Keep in step with `cwalQualified` in build.zig and with
+/// scripts/update-generated-c.sh, which supply CWAL's modules.
+const qualified = switch (builtin.os.tag) {
+    .linux, .macos => switch (builtin.cpu.arch) {
+        .x86_64, .aarch64 => true,
+        else => false,
+    },
+    else => false,
+};
+
+/// CWAL is compiled in.
+pub const available = qualified and !paths.wasm_opfs;
+
+comptime {
+    // The browser build keeps its own path. Windows builds without CWAL
+    // until #304 qualifies it. No other target falls back to plain WAL: its
+    // default crash guarantees would differ from every other build's.
+    if (!qualified and !paths.wasm_opfs and builtin.os.tag != .windows) {
+        @compileError(std.fmt.comptimePrint("CWAL is not qualified on {s}-{s}; it is qualified on Linux and macOS, x86_64 and aarch64", .{
+            @tagName(builtin.cpu.arch), @tagName(builtin.os.tag),
+        }));
+    }
+}
 
 const cwal = if (available) @import("../cwal/cwal.zig") else struct {};
 

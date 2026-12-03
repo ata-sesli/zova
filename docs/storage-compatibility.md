@@ -454,12 +454,11 @@ A plain open of a CWAL set could checkpoint a partly written cross-file commit
 into a member's database file. Zova therefore reads main's `application_id`
 from the raw file header before SQLite opens it, and again through SQLite
 after opening, because a just-committed value can still be only in the WAL.
-Builds without the experimental CWAL option, which include every published
-package, have no CWAL open path, so open, logical inspection and migration
-refuse a file with the CWAL `application_id` with `UnsupportedZovaVersion`
-(`ZOVA_UNSUPPORTED_ZOVA_VERSION`, `32`), and the refused connection does not
-checkpoint. Builds with `-Dexperimental-cwal` open such a set through the
-protocol. Releases that predate format 15 classify a CWAL set as
+Builds without CWAL (Windows, and every 1.x package) have no CWAL open path,
+so open, logical inspection and migration refuse a file with the CWAL
+`application_id` with `UnsupportedZovaVersion` (`ZOVA_UNSUPPORTED_ZOVA_VERSION`,
+`32`), and the refused connection does not checkpoint. Native builds for Linux
+and macOS open such a set through the protocol. Releases that predate format 15 classify a CWAL set as
 `unsupported_future` and refuse it as well.
 
 The 14 → 15 step changes only `_zova_meta.format_version`. A migrated set
