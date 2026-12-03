@@ -607,6 +607,112 @@ test "R6: a torn page checkpointed over an earlier WAL copy is rolled back" {
     try std.testing.expect(try integrityOk(conn));
 }
 
+/// Whether the newest WAL frame of `page` holds the same bytes as the
+/// database file's copy of the page.
+fn walPageEqualsDatabase(db_path: []const u8, wal_path: []const u8, page: u32) !bool {
+    const io = std.testing.io;
+    const wal = try std.Io.Dir.cwd().readFileAlloc(io, wal_path, std.testing.allocator, .limited(64 * 1024 * 1024));
+    defer std.testing.allocator.free(wal);
+    const page_size = std.mem.readInt(u32, wal[8..12], .big);
+    const frame_size = 24 + page_size;
+    var newest: ?usize = null;
+    var offset: usize = 32;
+    while (offset + frame_size <= wal.len) : (offset += frame_size) {
+        if (std.mem.readInt(u32, wal[offset..][0..4], .big) == page) newest = offset;
+    }
+    const at = newest orelse return error.TestPageNotInWal;
+    const db = try std.Io.Dir.cwd().readFileAlloc(io, db_path, std.testing.allocator, .limited(64 * 1024 * 1024));
+    defer std.testing.allocator.free(db);
+    const start = (page - 1) * page_size;
+    return std.mem.eql(u8, db[start..][0..page_size], wal[at + 24 ..][0..page_size]);
+}
+
+/// One cross-file commit that also inserts and deletes row 1 of main.u.
+/// With secure_delete on, the second such commit leaves u's page with the
+/// bytes the first left, but SQLite still writes it to the WAL.
+fn crossCommitWithChurn(conn: *cwal.Conn, k: i64) !void {
+    var buf: [160]u8 = undefined;
+    try conn.exec("begin");
+    errdefer conn.rollbackOpen();
+    try conn.exec(try std.fmt.bufPrintSentinel(&buf, "insert into main.t values ({d}, 'x')", .{k}, 0));
+    try conn.exec("insert into main.u values (1, 'churn')");
+    try conn.exec("delete from main.u where k = 1");
+    try conn.exec(try std.fmt.bufPrintSentinel(&buf, "insert into m1.t values ({d}, 'x')", .{k}, 0));
+    try conn.commit();
+}
+
+/// The crash image of #327: main holds a torn cross-file commit
+/// (transaction 2) that also rewrote u's page with unchanged content; s1
+/// stops after transaction 1. Main's WAL was emptied after transaction 1,
+/// so no page of transaction 2 has an earlier copy. Returns t's and u's
+/// root pages; t's is lower.
+fn unchangedRewriteImage(tmp: *std.testing.TmpDir, image: *Paths) !struct { t: u32, u: u32 } {
+    var paths: Paths = .{};
+    const main_path = try paths.add(&tmp.sub_path, "main.db");
+    const s1_path = try paths.add(&tmp.sub_path, "s1.db");
+    try createMember(main_path);
+    try createMember(s1_path);
+    const image_main = try image.add(&tmp.sub_path, "image-main.db");
+    const image_s1 = try image.add(&tmp.sub_path, "image-s1.db");
+    var buf: [2][300]u8 = undefined;
+    var t_root: u32 = 0;
+    var u_root: u32 = 0;
+    {
+        const conn = try cwal.Conn.open(paths.slice(), writer);
+        defer conn.close();
+        try conn.exec("pragma main.secure_delete=on");
+        try conn.exec("create table main.u(k integer primary key, v text)");
+        try crossCommitWithChurn(conn, 1);
+        t_root = try rootPage(conn, "t");
+        u_root = try rootPage(conn, "u");
+        try std.testing.expect(t_root < u_root);
+        try conn.exec("pragma main.wal_checkpoint(TRUNCATE)");
+        try copyFile(s1_path, image_s1);
+        try copyFile(try std.fmt.bufPrint(&buf[0], "{s}-wal", .{s1_path}), try std.fmt.bufPrint(&buf[1], "{s}-wal", .{image_s1}));
+        try crossCommitWithChurn(conn, 2);
+        try copyFile(main_path, image_main);
+        try copyFile(try std.fmt.bufPrint(&buf[0], "{s}-wal", .{main_path}), try std.fmt.bufPrint(&buf[1], "{s}-wal", .{image_main}));
+    }
+    // Nothing was checkpointed after transaction 2, yet u's page in the WAL
+    // equals the database file, and t's lower page does not.
+    const image_wal = try std.fmt.bufPrint(&buf[1], "{s}-wal", .{image_main});
+    try std.testing.expect(try walPageEqualsDatabase(image_main, image_wal, u_root));
+    try std.testing.expect(!try walPageEqualsDatabase(image_main, image_wal, t_root));
+    return .{ .t = t_root, .u = u_root };
+}
+
+test "a torn commit that rewrote a page unchanged is rolled back (#327)" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var image: Paths = .{};
+    _ = try unchangedRewriteImage(&tmp, &image);
+    // t's page differs from its newest frame, so no checkpoint reached u's
+    // page: its match is an unchanged rewrite.
+    cwal.last_recovery = "none";
+    const conn = try cwal.Conn.open(image.slice(), writer);
+    defer conn.close();
+    try std.testing.expectEqualStrings("rollback", cwal.last_recovery);
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from main.t"));
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m1.t"));
+    try std.testing.expectEqual(@as(i64, 0), try count(conn, "select count(*) from main.u"));
+    try std.testing.expect(try integrityOk(conn));
+}
+
+test "a checkpoint that copied the pages below an unchanged rewrite still refuses recovery (#327)" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var image: Paths = .{};
+    const roots = try unchangedRewriteImage(&tmp, &image);
+    // An outside checkpointer copied t's page of transaction 2 and died.
+    // Every page below u's now equals its newest frame, so the matches
+    // cannot be told from a copy, and t's old version is gone.
+    var buf: [300]u8 = undefined;
+    try copyFrameToDatabase(image.list[0], try std.fmt.bufPrint(&buf, "{s}-wal", .{image.list[0]}), roots.t);
+    try expectOpenError(error.ProtocolViolation, image.slice(), writer);
+}
+
 test "a CWAL set syncs with F_FULLFSYNC on Apple platforms" {
     registerOnce();
     var tmp = std.testing.tmpDir(.{});

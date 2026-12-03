@@ -1625,9 +1625,20 @@ fn readDatabase(db: ?*c.sqlite3, path: [:0]const u8, buf: []u8, at: i64) Error!b
 /// This catches a checkpointer that died after a partial copy, before the
 /// marker page (`pageCheckpointed`) and before advancing nBackfill
 /// (`backfilledPast`). Pages past the kept database size are ignored:
-/// nothing committed refers to them. A torn page that SQLite rewrote with
-/// unchanged content compares equal and refuses the open, a safe false
-/// positive. Runs only when recovery repairs a torn set.
+/// nothing committed refers to them.
+///
+/// SQLite also writes pages whose content did not change, and such a torn
+/// page compares equal without any checkpoint (#327). A match counts only
+/// if a checkpoint could have reached it: SQLite's checkpoint copies the
+/// newest frame of each page in ascending page order, and one that copied a
+/// frame of the torn commit, the last commit in the WAL, ran to the end of
+/// the WAL. So if a lower page's database copy differs from its newest
+/// frame, no checkpoint got as far as the matching page, and the match is
+/// an unchanged rewrite. This relies on the copies reaching the file in
+/// order, which holds when the checkpointer dies but not across a power
+/// loss before its sync; an outside checkpoint cut short by power loss can
+/// go undetected. With no lower page to compare, a match still refuses the
+/// open. Runs only when recovery repairs a torn set.
 fn tornPageCheckpointed(db: ?*c.sqlite3, path: [:0]const u8, wal_fd: c_int, start: i64, end: i64) Error!bool {
     const allocator = std.heap.c_allocator;
     var header: [wal_header_size]u8 = undefined;
@@ -1647,14 +1658,18 @@ fn tornPageCheckpointed(db: ?*c.sqlite3, path: [:0]const u8, wal_fd: c_int, star
         const commit_pages = std.mem.readInt(u32, fh[4..8], .big);
         if (commit_pages != 0) kept_pages = commit_pages;
     }
-    // The torn commit's newest frame per page without an earlier copy.
+    // The torn commit's newest frame per page without an earlier copy, and
+    // the database size after the torn commit.
     var torn: std.AutoHashMapUnmanaged(u32, i64) = .empty;
     defer torn.deinit(allocator);
+    var torn_pages: u32 = 0;
     offset = start;
     while (offset < end) : (offset += frame_size) {
         if (libc.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
         const page = std.mem.readInt(u32, fh[0..4], .big);
         if (!earlier.contains(page)) torn.put(allocator, page, offset) catch return error.Io;
+        const commit_pages = std.mem.readInt(u32, fh[4..8], .big);
+        if (commit_pages != 0) torn_pages = commit_pages;
     }
     if (torn.count() == 0) return false;
     // With no kept commit in the WAL, the database file's header holds the
@@ -1666,13 +1681,44 @@ fn tornPageCheckpointed(db: ?*c.sqlite3, path: [:0]const u8, wal_fd: c_int, star
     }
     const buf = allocator.alloc(u8, 2 * page_size) catch return error.Io;
     defer allocator.free(buf);
+    // The lowest matching page: a checkpoint that reached any match reached
+    // this one.
+    var lowest: ?u32 = null;
     var it = torn.iterator();
     while (it.next()) |entry| {
         const page = entry.key_ptr.*;
         if (kept_pages != 0 and page > kept_pages) continue;
+        if (lowest != null and page > lowest.?) continue;
         if (libc.pread(wal_fd, buf.ptr, page_size, entry.value_ptr.* + wal_frame_header_size) != page_size) return error.Io;
         const at: i64 = @as(i64, page - 1) * @as(i64, @intCast(page_size));
-        if (try readDatabase(db, path, buf[page_size..], at) and std.mem.eql(u8, buf[0..page_size], buf[page_size..])) return true;
+        if (try readDatabase(db, path, buf[page_size..], at) and std.mem.eql(u8, buf[0..page_size], buf[page_size..])) lowest = page;
+    }
+    const match = lowest orelse return false;
+    return !try lowerPageUncopied(db, path, wal_fd, end, match, torn_pages, buf);
+}
+
+/// Whether a page below `below` (and within `size`, the database size a
+/// checkpoint to `end` copies up to) has a database copy that differs from
+/// its newest WAL frame before `end`: a checkpoint to `end` would have
+/// written that frame, so none got past it. `buf` holds two pages.
+fn lowerPageUncopied(db: ?*c.sqlite3, path: [:0]const u8, wal_fd: c_int, end: i64, below: u32, size: u32, buf: []u8) Error!bool {
+    const allocator = std.heap.c_allocator;
+    const page_size = buf.len / 2;
+    const frame_size: i64 = wal_frame_header_size + @as(i64, @intCast(page_size));
+    var newest: std.AutoHashMapUnmanaged(u32, i64) = .empty;
+    defer newest.deinit(allocator);
+    var fh: [wal_frame_header_size]u8 = undefined;
+    var offset: i64 = wal_header_size;
+    while (offset < end) : (offset += frame_size) {
+        if (libc.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
+        const page = std.mem.readInt(u32, fh[0..4], .big);
+        if (page < below and (size == 0 or page <= size)) newest.put(allocator, page, offset) catch return error.Io;
+    }
+    var it = newest.iterator();
+    while (it.next()) |entry| {
+        if (libc.pread(wal_fd, buf.ptr, page_size, entry.value_ptr.* + wal_frame_header_size) != page_size) return error.Io;
+        const at: i64 = @as(i64, entry.key_ptr.* - 1) * @as(i64, @intCast(page_size));
+        if (!try readDatabase(db, path, buf[page_size..], at) or !std.mem.eql(u8, buf[0..page_size], buf[page_size..])) return true;
     }
     return false;
 }
