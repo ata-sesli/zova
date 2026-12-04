@@ -117,7 +117,16 @@ pub fn canAccess(path: []const u8, options: std.Io.Dir.AccessOptions) bool {
 /// The `file:` URI that opens `path` with `immutable=1`: no lock, no
 /// `-wal` or `-shm` read or created. Free it with `allocator`.
 pub fn immutableUri(allocator: std.mem.Allocator, path: []const u8) Error![:0]u8 {
-    if (comptime wasm_opfs or builtin.os.tag == .windows) return error.CantOpen;
+    // An `else` branch keeps `realpath`, which Windows lacks, out of the build.
+    return if (comptime opens_immutable) posixImmutableUri(allocator, path) else error.CantOpen;
+}
+
+/// Whether this target can classify a read-only filesystem and so open a
+/// database immutable. Windows and the browser classify everything as
+/// local and writable.
+pub const opens_immutable = !(wasm_opfs or builtin.os.tag == .windows);
+
+fn posixImmutableUri(allocator: std.mem.Allocator, path: []const u8) Error![:0]u8 {
     var path_buffer: [std.c.PATH_MAX]u8 = undefined;
     const path_z = std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{path}, 0) catch return error.CantOpen;
     var resolved_buffer: [std.c.PATH_MAX]u8 = undefined;

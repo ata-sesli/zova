@@ -1360,7 +1360,7 @@ pub const Database = struct {
             const schema = row.schema();
             raw.detachDatabase(schema.sqliteName()) catch {};
         };
-        const immutable_cwal = mode == .immutable and try commit_protocol.sqliteFlagSet(&raw);
+        const immutable_cwal = filesystem.opens_immutable and mode == .immutable and try commit_protocol.sqliteFlagSet(&raw);
         // An `immutable=1` member reports no WAL mode; every native 2.0 set
         // is in WAL mode.
         const plain_wal_set = mode == .immutable or try isPlainWalSet(&raw, rows.items);

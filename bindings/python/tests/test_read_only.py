@@ -1,4 +1,5 @@
 import os
+import sys
 
 import pytest
 
@@ -15,6 +16,8 @@ def test_a_read_write_open_of_a_main_file_it_cannot_write_is_read_only(tmp_path)
     with zova.Database.open(path, read_only=True) as db:
         assert db.is_read_only is True
 
+    if sys.platform == "win32":
+        pytest.skip("Windows does not classify a read-only main file yet (#304)")
     os.chmod(path, 0o444)
     try:
         # Permissions are no barrier to root.

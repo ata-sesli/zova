@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -34,6 +35,10 @@ func TestReadWriteOpenOfAMainFileItCannotWriteIsReadOnly(t *testing.T) {
 	}
 	reader.Close()
 
+	// The Windows location check is #304.
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not classify a read-only main file yet (#304)")
+	}
 	if err := os.Chmod(path, 0o444); err != nil {
 		t.Fatal(err)
 	}

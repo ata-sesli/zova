@@ -37,6 +37,8 @@ test("a read-write open of a main file it cannot write is read-only", async () =
   expect(reader.isReadOnly()).toBe(true);
   reader.close();
 
+  // Windows does not classify a read-only main file yet (#304).
+  if (process.platform === "win32") return;
   chmodSync(file, 0o444);
   try {
     if (canWrite(file)) return;
