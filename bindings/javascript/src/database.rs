@@ -776,6 +776,11 @@ impl NativeDatabase {
             .collect())
     }
 
+    #[napi]
+    pub fn is_read_only(&self) -> Result<bool> {
+        self.state.database()?.is_read_only().map_err(zova_error)
+    }
+
     #[napi(ts_return_type = "\"cwal\" | \"plain_wal\"")]
     pub fn commit_protocol(&self) -> Result<String> {
         Ok(self

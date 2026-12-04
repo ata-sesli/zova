@@ -744,6 +744,7 @@ pub const zova_database_reclaim = @import("c_api/database.zig").zova_database_re
 pub const zova_database_checkpoint = @import("c_api/database.zig").zova_database_checkpoint;
 pub const zova_database_set_commit_protocol = @import("c_api/database.zig").zova_database_set_commit_protocol;
 pub const zova_database_commit_protocol = @import("c_api/database.zig").zova_database_commit_protocol;
+pub const zova_database_is_read_only = @import("c_api/database.zig").zova_database_is_read_only;
 pub const zova_database_create_store = @import("c_api/database.zig").zova_database_create_store;
 pub const zova_database_bind_store = @import("c_api/database.zig").zova_database_bind_store;
 pub const zova_database_split_store = @import("c_api/database.zig").zova_database_split_store;

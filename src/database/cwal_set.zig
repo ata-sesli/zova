@@ -134,27 +134,7 @@ fn memberSchemaName(buffer: []u8, role: []const u8, name: []const u8) ?[]const u
     return std.fmt.bufPrint(buffer, "{s}_{s}", .{ role, name }) catch null;
 }
 
-pub fn openImmutable(path: [:0]const u8) Error!sqlite.Database {
-    var resolved_buffer: [std.c.PATH_MAX]u8 = undefined;
-    const resolved = std.c.realpath(path.ptr, &resolved_buffer) orelse return error.CantOpen;
-    var uri: std.ArrayList(u8) = .empty;
-    defer uri.deinit(allocator);
-    try uri.appendSlice(allocator, "file:");
-    for (std.mem.span(resolved)) |byte| switch (byte) {
-        '%', '?', '#' => try uri.print(allocator, "%{X:0>2}", .{byte}),
-        else => try uri.append(allocator, byte),
-    };
-    try uri.appendSlice(allocator, "?immutable=1");
-    try uri.append(allocator, 0);
-
-    var raw: ?*sqlite.c.sqlite3 = null;
-    const rc = sqlite.c.sqlite3_open_v2(uri.items.ptr, &raw, sqlite.c.SQLITE_OPEN_READONLY | sqlite.c.SQLITE_OPEN_URI, null);
-    if (rc != sqlite.c.SQLITE_OK) {
-        if (raw) |handle| _ = sqlite.c.sqlite3_close(handle);
-        return mapSqliteResultCode(rc);
-    }
-    return .{ .handle = raw.? };
-}
+pub const openImmutable = @import("filesystem.zig").openImmutable;
 
 var registered = std.atomic.Value(u8).init(0);
 
@@ -176,7 +156,7 @@ fn mapError(err: anyerror) Error {
         error.Broken, error.Fenced => error.CommitSetBroken,
         error.ProtocolViolation => error.CommitSetNeedsRepair,
         error.MemberOwned => error.MemberOwned,
-        error.WriterBusy, error.Busy, error.Retry, error.Rebuild => error.Busy,
+        error.WriterBusy, error.Busy, error.Retry, error.Rebuild, error.Stale => error.Busy,
         error.Conflict => error.Conflict,
         else => error.SqliteError,
     };
@@ -334,7 +314,7 @@ fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
         error.Sqlite => @errorCast(mapSqliteResultCode(sqlite.c.sqlite3_extended_errcode(conn.db))),
         error.Broken, error.Fenced => error.CommitSetBroken,
         error.Io => error.CantOpen,
-        error.Busy, error.WriterBusy, error.Retry, error.Rebuild => error.Busy,
+        error.Busy, error.WriterBusy, error.Retry, error.Rebuild, error.Stale => error.Busy,
         error.Conflict => error.Conflict,
         else => error.SqliteError,
     };

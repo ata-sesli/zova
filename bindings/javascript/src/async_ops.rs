@@ -121,6 +121,29 @@ impl Task for ExecTask {
     }
 }
 
+pub struct IsReadOnlyTask {
+    state: Option<DatabaseTaskState>,
+}
+
+impl Task for IsReadOnlyTask {
+    type Output = bool;
+    type JsValue = bool;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let database = &self.state.as_ref().expect("task state").database;
+        database.is_read_only().map_err(zova_error)
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+
+    fn finally(mut self, _: Env) -> Result<()> {
+        self.state.take().expect("task state").finish();
+        Ok(())
+    }
+}
+
 pub struct CommitProtocolTask {
     state: Option<DatabaseTaskState>,
     /// `None` reports the protocol; `Some` switches the set to it first.
@@ -915,6 +938,13 @@ impl NativeDatabase {
     ) -> Result<AsyncTask<ReclaimTask>> {
         Ok(AsyncTask::new(ReclaimTask {
             options: reclaim_options(max_pages, step_pages)?,
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<boolean>")]
+    pub fn async_is_read_only(&self) -> Result<AsyncTask<IsReadOnlyTask>> {
+        Ok(AsyncTask::new(IsReadOnlyTask {
             state: Some(DatabaseTaskState::new(self)?),
         }))
     }

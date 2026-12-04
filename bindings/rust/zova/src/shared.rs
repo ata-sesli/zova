@@ -592,6 +592,17 @@ impl SharedDatabase {
         commit_protocol_from_code(code)
     }
 
+    /// [`crate::Database::is_read_only`] for a shared handle.
+    pub fn is_read_only(&self) -> Result<bool> {
+        let _guard = self.inner.enter()?;
+        let mut out = 0u8;
+        // SAFETY: `out` outlives the synchronous call.
+        self.inner.status_locked(unsafe {
+            zova_sys::zova_database_is_read_only(self.inner.raw_ptr(), &mut out)
+        })?;
+        Ok(out != 0)
+    }
+
     /// [`crate::Database::set_commit_protocol`] for a shared handle.
     pub fn set_commit_protocol(&self, protocol: CommitProtocol) -> Result<()> {
         let _guard = self.inner.enter()?;
