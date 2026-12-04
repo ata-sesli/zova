@@ -114,6 +114,11 @@ done
 # even when the package release itself is a prerelease.
 replace_line "$ROOT/examples/zig_bridge/bridge.zig" '\.zova_abi_min = "[^"]*"' ".zova_abi_min = \"$core_version\""
 replace_line "$ROOT/tests/cli.zig" '\.zova_abi_min = "[^"]*"' ".zova_abi_min = \"$core_version\""
+# Bundled and fixture extensions declare the major's X.0.0 minimum: only an
+# X.0.0 registry minimum accepts a stored older-major one, so databases that
+# an earlier major installed keep opening.
+replace_line "$ROOT/src/trgm.zig" '\.zova_abi_min = "[^"]*"' ".zova_abi_min = \"$major.0.0\""
+replace_line "$ROOT/examples/plugin_query.zig" '\.zova_abi_min = "[^"]*"' ".zova_abi_min = \"$major.0.0\""
 
 # The reference extensions require the release they are built against.
 for file in \
