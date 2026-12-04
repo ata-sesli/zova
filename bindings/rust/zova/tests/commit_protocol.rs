@@ -86,14 +86,15 @@ fn create_makes_a_cwal_set_by_default_and_plain_wal_on_request() {
 
 #[test]
 fn a_1x_database_is_refused_with_migration_required_and_left_unchanged() {
+    // format-9 is the 1.x fixture the packaged crate carries.
     let mut fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let packaged = fixture.join("tests/fixtures/format-15.zova");
+    let packaged = fixture.join("tests/fixtures/format-9.zova");
     if packaged.is_file() {
         fixture = packaged;
     } else {
-        fixture.push("../../../tests/fixtures/format-15.zova");
+        fixture.push("../../../tests/fixtures/format-9.zova");
     }
-    let path = temp_path("format-15");
+    let path = temp_path("format-9");
     std::fs::copy(&fixture, &path).unwrap();
     let before = std::fs::read(&path).unwrap();
     let err = Database::open(&path).err().expect("a 1.x database opened");
