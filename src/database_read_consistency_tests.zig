@@ -13,6 +13,7 @@ const createVectorStore = @import("zova.zig").createVectorStore;
 const sqlite = @import("sqlite.zig");
 const std = @import("std");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
 const allocator = std.testing.allocator;
@@ -30,7 +31,7 @@ const SetPaths = struct {
 /// WAL lets the writer commit while the reader holds a read transaction.
 fn createWalSet(paths: *SetPaths, sub_path: []const u8, bound: bool) !Database {
     paths.main = try testingDbPath(&paths.main_buffer, sub_path, "main.zova");
-    var db = try Database.create(paths.main);
+    var db = try testingCreatePlain(paths.main);
     errdefer db.deinit();
     if (bound) {
         const object_path = try testingDbPath(&paths.object_buffer, sub_path, "objects.zova");

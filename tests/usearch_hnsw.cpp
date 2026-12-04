@@ -45,6 +45,18 @@ static std::string build(zova_database *db, const char *name) {
     Statement s(db, ("SELECT zova_usearch_build('" + std::string(name) + "',16,64)").c_str());
     require(s.step(), "build report row"); auto result = s.text(0); require(!s.step(), "one report"); return result;
 }
+// The database is plain WAL: the snapshot checks hold a read on this
+// read-write handle while a second handle writes, and the bound run binds a
+// store (#295). On CWAL that read holds the writer reservation.
+static zova_status create_plain_with_extensions(zova_database_open_extensions_request *open) {
+    zova_database *created = nullptr;
+    zova_database_create_options_request create{open->path, 0, &created, open->out_error_message, ZOVA_COMMIT_PROTOCOL_PLAIN_WAL};
+    zova_status status = zova_database_create_with_options(&create);
+    if (status != ZOVA_OK) return status;
+    status = zova_database_close(created);
+    if (status != ZOVA_OK) return status;
+    return zova_database_open_with_extensions(open);
+}
 int main(int argc, char **argv) {
     if (argc != 4 && argc != 5) return 2;
     zova_database *db = nullptr;
@@ -57,7 +69,7 @@ int main(int argc, char **argv) {
         bool bound = argc == 5 && std::string(argv[4]) == "bound";
         bool checking = argc == 5 && std::string(argv[4]) == "check";
         if (checking) open.flags = ZOVA_OPEN_READ_ONLY;
-        ok((bound || checking) ? zova_database_open_with_extensions(&open) : zova_database_create_with_extensions(&open)); zova_message_free(&message);
+        ok((bound || checking) ? zova_database_open_with_extensions(&open) : create_plain_with_extensions(&open)); zova_message_free(&message);
         if (checking) { require(search(db,"points",{0,0})[0].id == "one","restored persistent index/source parity");
             ok(zova_database_close(db)); std::puts("USearch restored copy: ok"); return 0; }
         if (argc == 5 && std::string(argv[4]) == "create") { ok(zova_database_close(db)); return 0; }
@@ -104,7 +116,7 @@ int main(int argc, char **argv) {
         ok(zova_database_close(db)); db = nullptr; ok(zova_database_open_with_extensions(&open)); zova_message_free(&message);
         require(search(db, "points", {0,0}).size() == 2, "persistent reopen");
         std::puts("USearch persistence and failure checks passed");
-        exec(db, "PRAGMA main.journal_mode=WAL; BEGIN");
+        exec(db, "BEGIN");
         require(search(db, "points", {0,0}).size() == 2, "pin reader snapshot");
         zova_database *writer = nullptr; open.out_db = &writer; ok(zova_database_open_with_extensions(&open)); zova_message_free(&message);
         put(writer, "points", "committed", {0.5f,0}); build(writer, "points");

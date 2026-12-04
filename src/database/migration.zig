@@ -64,6 +64,56 @@ pub fn probeDatabaseFormat(path: [:0]const u8) Error!DatabaseFormatInfo {
     return readFormatClassification(&raw);
 }
 
+/// The message for `MigrationRequired` from an open (#293).
+pub const migration_required_message = "this database was created by Zova 1.x; run `zova migrate`";
+
+/// What a raw probe reads of a database's commit protocol (#293).
+pub const CommitProtocolProbe = enum {
+    /// Format 16 with `commit_protocol = 'cwal-2'`.
+    cwal2,
+    /// A Zova 1.6.0 experimental CWAL set.
+    cwal1,
+    /// Format 16 without a commit protocol key.
+    plain_wal,
+    /// Any other 1.x database.
+    legacy,
+    /// A protocol or format this build cannot use.
+    unsupported,
+
+    pub fn label(self: CommitProtocolProbe) []const u8 {
+        return switch (self) {
+            .cwal2 => "cwal-2",
+            .cwal1 => "cwal-1 (migrate required)",
+            .plain_wal => "plain WAL (2.0)",
+            .legacy => "1.x (migrate required)",
+            .unsupported => "unsupported",
+        };
+    }
+};
+
+/// Classify `path`'s commit protocol with raw read-only connections, without
+/// the checks or recovery of an open, so a database that open refuses still
+/// reports what it is. A CWAL set is read immutable through CWAL; a build
+/// without CWAL reports it unsupported.
+pub fn classifyCommitProtocol(path: [:0]const u8) Error!CommitProtocolProbe {
+    const info = try probeDatabaseFormat(path);
+    if (info.compatibility != .current and info.compatibility != .migratable) return .unsupported;
+    const flagged = try commit_protocol.rawFlagSet(path);
+    var db = openMigrationSource(path, if (flagged) .immutable else .read_only) catch |err| switch (err) {
+        error.UnsupportedZovaVersion => return .unsupported,
+        else => return err,
+    };
+    defer db.deinit();
+    const value = try metadataValueAlloc(std.heap.c_allocator, &db, commit_protocol.meta_key);
+    defer if (value) |bytes| std.heap.c_allocator.free(bytes);
+    if (info.compatibility == .migratable) {
+        const cwal1 = if (value) |bytes| std.mem.eql(u8, bytes, commit_protocol.cwal1_value) else false;
+        return if (cwal1) .cwal1 else .legacy;
+    }
+    const bytes = value orelse return .plain_wal;
+    return if (std.mem.eql(u8, bytes, commit_protocol.cwal_value)) .cwal2 else .unsupported;
+}
+
 pub const migration_steps = [_]MigrationStep{
     .{ .from_version = 9, .to_version = 10, .apply = migrateFormat9To10 },
     .{ .from_version = 10, .to_version = 11, .apply = migrateFormat10To11 },

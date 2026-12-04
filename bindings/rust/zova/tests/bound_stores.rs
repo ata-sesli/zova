@@ -1,9 +1,17 @@
 use std::path::PathBuf;
 use zova::{
-    create_store, Database, OpenOptions, SharedDatabase, SplitStoreCounts, Status, Step,
-    StoreEntry, StoreKind, StoreRole, VectorCollectionOptions, VectorElementType, VectorMetric,
-    VectorValues,
+    create_store, CommitProtocol, CreateOptions, Database, OpenOptions, SharedDatabase,
+    SplitStoreCounts, Status, Step, StoreEntry, StoreKind, StoreRole, VectorCollectionOptions,
+    VectorElementType, VectorMetric, VectorValues,
 };
+
+/// Store management needs a plain WAL database until #295 adds it to CWAL.
+fn plain() -> CreateOptions {
+    CreateOptions {
+        commit_protocol: CommitProtocol::PlainWal,
+        ..CreateOptions::default()
+    }
+}
 
 fn temp_dir(name: &str) -> PathBuf {
     let mut path = std::env::temp_dir();
@@ -40,7 +48,7 @@ fn create_bind_unbind_and_report_an_object_store() {
     let vectors = dir.join("vectors.zova");
     create_store(StoreRole::Vector, &vectors).unwrap();
 
-    let mut db = Database::create(&main).unwrap();
+    let mut db = Database::create_with_options(&main, plain()).unwrap();
     assert_eq!(db.bound_store(StoreRole::Object).unwrap(), None);
     // A store of another role is refused.
     let err = db.bind_store(StoreRole::Object, &vectors).unwrap_err();
@@ -92,7 +100,7 @@ fn split_moves_vectors_into_a_new_store() {
     let main = dir.join("main.zova");
     let store = dir.join("vectors.zova");
 
-    let mut db = Database::create(&main).unwrap();
+    let mut db = Database::create_with_options(&main, plain()).unwrap();
     db.create_vector_collection(
         "docs",
         VectorCollectionOptions {
@@ -135,7 +143,7 @@ fn shared_handles_manage_graph_stores() {
     let store = dir.join("graphs.zova");
     create_store(StoreRole::Graph, &store).unwrap();
 
-    let db = SharedDatabase::create(&main).unwrap();
+    let db = SharedDatabase::create_with_options(&main, plain()).unwrap();
     // A live object writer keeps the object store from changing.
     let writer = db.object_writer().unwrap();
     let err = db
@@ -162,7 +170,7 @@ fn shared_handles_manage_graph_stores() {
 #[test]
 fn named_stores_are_listed_and_reached_through_views() {
     let dir = temp_dir("named");
-    let mut db = Database::create(dir.join("main.zova")).unwrap();
+    let mut db = Database::create_with_options(dir.join("main.zova"), plain()).unwrap();
     let objects_a = dir.join("objects-a.zova");
     let objects_b = dir.join("objects-b.zova");
     let graphs = dir.join("graphs.zova");
@@ -269,7 +277,7 @@ fn a_view_fails_after_its_store_is_unbound() {
     let graphs = dir.join("graphs.zova");
     create_store(StoreRole::Graph, &graphs).unwrap();
     // A borrowed view keeps its database from unbinding; a shared view does not.
-    let db = SharedDatabase::create(dir.join("main.zova")).unwrap();
+    let db = SharedDatabase::create_with_options(dir.join("main.zova"), plain()).unwrap();
     db.bind_named_store(StoreRole::Graph, "social", &graphs)
         .unwrap();
     let social = db.store_view(StoreKind::Graph, "social").unwrap();
@@ -293,7 +301,7 @@ fn one_transaction_spans_main_and_two_vector_stores() {
     let text = dir.join("vectors-text.zova");
     create_store(StoreRole::Vector, &images).unwrap();
     create_store(StoreRole::Vector, &text).unwrap();
-    let mut db = Database::create(dir.join("main.zova")).unwrap();
+    let mut db = Database::create_with_options(dir.join("main.zova"), plain()).unwrap();
     db.bind_named_store(StoreRole::Vector, "images", &images)
         .unwrap();
     db.bind_named_store(StoreRole::Vector, "text", &text)
@@ -365,7 +373,7 @@ fn shared_handles_reach_named_stores_through_views() {
     let vectors = dir.join("vectors-images.zova");
     create_store(StoreRole::Vector, &vectors).unwrap();
 
-    let db = SharedDatabase::create(dir.join("main.zova")).unwrap();
+    let db = SharedDatabase::create_with_options(dir.join("main.zova"), plain()).unwrap();
     db.bind_named_store(StoreRole::Vector, "images", &vectors)
         .unwrap();
     assert_eq!(

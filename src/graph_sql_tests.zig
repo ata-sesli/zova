@@ -161,7 +161,8 @@ test "sql graph virtual tables route to attached graph store" {
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "graph-sql-bound-store.zova");
 
     try zova.createGraphStore(store_path);
-    var db = try Database.create(main_path);
+    // Plain WAL: CWAL refuses a raw ATTACH.
+    var db = try Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
     defer db.deinit();
     try db.sqlite_db.attachDatabase(store_path, "graph_store");
 

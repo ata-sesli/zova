@@ -155,7 +155,8 @@ test "main and bound store read statements stay distinct and are disposed before
     try createObjectStore(store_path);
     try createObjectStore(other_path);
 
-    var db = try Database.create(main_path);
+    // Binding a store needs plain WAL until #295.
+    var db = try Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
     defer db.deinit();
     const bytes = @as([8192]u8, @splat(0x11));
     var buffer: [512]u8 = undefined;
@@ -305,7 +306,8 @@ test "bound vector store write statements are disposed before unbind" {
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "stmt-vector-store.zova");
     try zova.createVectorStore(store_path);
 
-    var db = try Database.create(main_path);
+    // Binding a store needs plain WAL until #295.
+    var db = try Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
     defer db.deinit();
     try db.bindVectorStore(store_path);
     try db.createVectorCollection("points", .{ .dimensions = 2, .metric = .l2, .element_type = .f32 });

@@ -99,6 +99,18 @@ static void probability(const std::vector<Score> &rank) {
     }
     require(rank.empty() || std::abs(sum - 1) < 1e-10, "probabilities sum to one");
 }
+// The database is plain WAL: the snapshot checks hold a read on this
+// read-write handle while a second handle writes, and the bound run binds a
+// store (#295). On CWAL that read holds the writer reservation.
+static zova_status create_plain_with_extensions(zova_database_open_extensions_request *open) {
+    zova_database *created = nullptr;
+    zova_database_create_options_request create{open->path, 0, &created, open->out_error_message, ZOVA_COMMIT_PROTOCOL_PLAIN_WAL};
+    zova_status status = zova_database_create_with_options(&create);
+    if (status != ZOVA_OK) return status;
+    status = zova_database_close(created);
+    if (status != ZOVA_OK) return status;
+    return zova_database_open_with_extensions(open);
+}
 int main(int argc, char **argv) {
     if (argc != 4 && argc != 5) return 2;
     zova_database *db = nullptr;
@@ -109,7 +121,7 @@ int main(int argc, char **argv) {
         ok(zova_extension_bundle_trust(&trust)); zova_message_free(&message);
         zova_database_open_extensions_request open{argv[2], 0, 0, bundles, 1, argv[3], &db, &message};
         const bool bound = argc == 5 && std::string(argv[4]) == "bound";
-        ok(bound ? zova_database_open_with_extensions(&open) : zova_database_create_with_extensions(&open));
+        ok(bound ? zova_database_open_with_extensions(&open) : create_plain_with_extensions(&open));
         zova_message_free(&message);
         if (argc == 5 && std::string(argv[4]) == "create") { ok(zova_database_close(db)); return 0; }
         zova_database_extension_request install{db, "networkit"}; ok(zova_database_extension_install(&install));
@@ -161,7 +173,6 @@ int main(int argc, char **argv) {
         }
         // A caller-held WAL snapshot must never be replaced by a newest cache.
         std::puts("PageRank semantics/limits passed; checking WAL snapshots");
-        exec(db, "PRAGMA main.journal_mode=WAL");
         exec(db, "BEGIN");
         require(scores(db, "cycle").size() == 3, "pin old source snapshot");
         zova_database *writer = nullptr;

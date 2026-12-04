@@ -5,6 +5,9 @@ import (
 	"testing"
 )
 
+// plainCreate: store management needs plain WAL until #295 adds it to CWAL.
+var plainCreate = CreateOptions{CommitProtocol: CommitProtocolPlainWAL}
+
 func TestBoundStoreCreateBindUnbindAndInfo(t *testing.T) {
 	dir := t.TempDir()
 	main := filepath.Join(dir, "main.zova")
@@ -23,7 +26,7 @@ func TestBoundStoreCreateBindUnbindAndInfo(t *testing.T) {
 		t.Fatalf("create with the main member: got %v", err)
 	}
 
-	db, err := Create(main)
+	db, err := CreateWithOptions(main, plainCreate)
 	must(t, err)
 	info, err := db.BoundStore(StoreRoleObject)
 	must(t, err)
@@ -84,7 +87,7 @@ func TestBoundStoreCreateBindUnbindAndInfo(t *testing.T) {
 
 func TestSplitStoreMovesObjects(t *testing.T) {
 	dir := t.TempDir()
-	db, err := Create(filepath.Join(dir, "main.zova"))
+	db, err := CreateWithOptions(filepath.Join(dir, "main.zova"), plainCreate)
 	must(t, err)
 	defer db.Close()
 	id, err := db.PutObject([]byte("moved"))
@@ -111,7 +114,7 @@ func TestSplitStoreMovesObjects(t *testing.T) {
 
 func TestNamedStoresListAndViews(t *testing.T) {
 	dir := t.TempDir()
-	db, err := Create(filepath.Join(dir, "main.zova"))
+	db, err := CreateWithOptions(filepath.Join(dir, "main.zova"), plainCreate)
 	must(t, err)
 	defer db.Close()
 
@@ -220,7 +223,7 @@ func TestOneTransactionSpansMainAndTwoVectorStores(t *testing.T) {
 	textPath := filepath.Join(dir, "vectors-text.zova")
 	must(t, CreateStore(StoreRoleVector, imagesPath))
 	must(t, CreateStore(StoreRoleVector, textPath))
-	db, err := Create(filepath.Join(dir, "main.zova"))
+	db, err := CreateWithOptions(filepath.Join(dir, "main.zova"), plainCreate)
 	must(t, err)
 	defer db.Close()
 	must(t, db.BindNamedStore(StoreRoleVector, "images", imagesPath))

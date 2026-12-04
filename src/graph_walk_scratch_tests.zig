@@ -129,7 +129,8 @@ test "walk scratch main and bound stores have independent lifecycle" {
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "walk-scratch-store.zova");
     try zova.createGraphStore(store_path);
 
-    var db = try zova.Database.create(main_path);
+    // Binding a store needs plain WAL until #295.
+    var db = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
     defer db.deinit();
     try db.bindGraphStore(store_path);
     try fixture(&db);

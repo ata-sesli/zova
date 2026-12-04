@@ -233,6 +233,9 @@ pub const DatabaseSummary = struct {
     private_table_count: u64,
     /// Commit protocol of the set: CWAL or plain WAL.
     commit_protocol: zova.Database.CommitProtocol = .plain_wal,
+    /// What a raw probe read of the main file's commit protocol (`zova
+    /// doctor`); null when not probed.
+    protocol: ?zova.CommitProtocolProbe = null,
 
     pub fn deinit(self: *DatabaseSummary, allocator: std.mem.Allocator) void {
         allocator.free(self.format_version);

@@ -12,8 +12,8 @@ function walDatabase(): string {
   const directory = mkdtempSync(join(tmpdir(), "zova-javascript-pool-"));
   temporaryDirectories.push(directory);
   const path = join(directory, "pool.zova");
+  // A new database is in WAL mode already.
   const db = Database.create(path);
-  db.exec("pragma journal_mode=wal");
   db.exec("CREATE TABLE records(id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
   db.exec("CREATE TABLE filler(value INTEGER NOT NULL)");
   db.exec("INSERT INTO records(body) VALUES ('seed')");

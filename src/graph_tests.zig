@@ -818,7 +818,8 @@ test "fresh keyed graph build routes to a bound graph store" {
     const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "fresh-bound-main.zova");
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "fresh-bound-store.zova");
-    var db = try zova.Database.create(main_path);
+    // Binding a store needs plain WAL until #295.
+    var db = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
     defer db.deinit();
     try zova.createGraphStore(store_path);
     try db.bindGraphStore(store_path);
@@ -840,7 +841,8 @@ test "integer walk keys route through a bound store and caller rollback" {
     const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "walk-bound-main.zova");
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "walk-bound-store.zova");
-    var db = try zova.Database.create(main_path);
+    // Binding a store needs plain WAL until #295.
+    var db = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
     defer db.deinit();
     try zova.createGraphStore(store_path);
     try db.bindGraphStore(store_path);
@@ -1141,6 +1143,9 @@ test "graph edge batches resolve each graph's repeated endpoints once before wri
     defer legacy_resolved_table.deinit();
     try std.testing.expectEqual(sqlite.Step.row, try legacy_resolved_table.step());
     try std.testing.expectEqual(@as(i64, 0), legacy_resolved_table.columnInt64(0));
+    // Finish the query: on CWAL a statement still stepping keeps its read
+    // open, and the batch below may not start a savepoint inside it.
+    try std.testing.expectEqual(sqlite.Step.done, try legacy_resolved_table.step());
 
     var order = try db.sqlite_db.prepare(
         \\select et.name
@@ -1175,6 +1180,7 @@ test "graph edge batches resolve each graph's repeated endpoints once before wri
     defer staged_after_error.deinit();
     try std.testing.expectEqual(sqlite.Step.row, try staged_after_error.step());
     try std.testing.expectEqual(@as(i64, 0), staged_after_error.columnInt64(0));
+    try std.testing.expectEqual(sqlite.Step.done, try staged_after_error.step());
     try std.testing.expectEqual(@as(usize, 3), counter.graph_endpoint_stage_steps);
     try std.testing.expectEqual(@as(usize, 1), counter.graph_endpoint_resolution_statements);
     try std.testing.expectEqual(@as(usize, 0), counter.graph_edge_insert_steps);
@@ -1527,9 +1533,10 @@ test "graph scan pages retain a caller transaction WAL snapshot" {
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "graph-keyed-snapshot.zova");
-    var reader = try zova.Database.create(db_path);
+    // Plain WAL: on CWAL the reader's read transaction on a read-write
+    // handle holds the writer reservation, so `writer` would wait for it.
+    var reader = try zova.Database.createWithOptions(db_path, .{ .commit_protocol = .plain_wal });
     defer reader.deinit();
-    try reader.exec("pragma journal_mode=wal");
     try reader.createGraph("app");
     try reader.putGraphNodes(&.{
         .{ .graph_name = "app", .node_id = "root", .kind = "node" },
@@ -2245,7 +2252,8 @@ test "bound graph store rebind recreates indexes in the new store only" {
     try zova.createGraphStore(old_store_path);
     try zova.createGraphStore(new_store_path);
 
-    var db = try zova.Database.create(main_path);
+    // Binding a store needs plain WAL until #295.
+    var db = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
     defer db.deinit();
     try db.bindGraphStore(old_store_path);
     try db.createGraph("app");

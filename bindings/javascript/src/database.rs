@@ -492,13 +492,22 @@ impl NativeDatabase {
     }
 
     /// Create a database with creation-time settings. `page_size` 0 or absent
-    /// keeps SQLite's default.
+    /// keeps SQLite's default. `commit_protocol` is `"cwal"` (the default) or
+    /// `"plain_wal"`.
     #[napi(factory)]
-    pub fn create_with_options(path: String, page_size: Option<u32>) -> Result<Self> {
+    pub fn create_with_options(
+        path: String,
+        page_size: Option<u32>,
+        commit_protocol: Option<String>,
+    ) -> Result<Self> {
         let database = zova::SharedDatabase::create_with_options(
             path,
             zova::CreateOptions {
                 page_size: page_size.unwrap_or(0),
+                commit_protocol: match commit_protocol {
+                    Some(protocol) => parse_commit_protocol(&protocol)?,
+                    None => zova::CommitProtocol::Cwal,
+                },
             },
         )
         .map_err(zova_error)?;

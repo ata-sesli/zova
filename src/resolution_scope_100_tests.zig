@@ -110,7 +110,8 @@ test "typed neighbors resolve identity once and return correct rows on main and 
     const main_path = try test_support.testingDbPath(&main_buffer, tmp.sub_path[0..], "scope-typed-neighbors-main.zova");
     const store_path = try test_support.testingDbPath(&path_buffer, tmp.sub_path[0..], "scope-typed-neighbors.zova");
     try zova.createGraphStore(store_path);
-    var bound = try zova.Database.create(main_path);
+    // Binding a store needs plain WAL until #295.
+    var bound = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
     defer bound.deinit();
     try bound.bindGraphStore(store_path);
     const fixture_bound = Fixture{ .graph = true };
@@ -249,7 +250,8 @@ test "readObjectRange loads metadata once and returns correct bytes on main and 
     const main_path = try test_support.testingDbPath(&main_buffer, tmp.sub_path[0..], "scope-range-main.zova");
     const store_path = try test_support.testingDbPath(&store_buffer, tmp.sub_path[0..], "scope-range-objects.zova");
     try zova.createObjectStore(store_path);
-    var bound = try zova.Database.create(main_path);
+    // Binding a store needs plain WAL until #295.
+    var bound = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
     defer bound.deinit();
     try bound.bindObjectStore(store_path);
     const bound_id = try bound.putObjectWithOptions(&bytes, .{ .profile = .streaming });

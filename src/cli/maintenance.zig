@@ -100,6 +100,7 @@ fn writeFormatSuccess(
     writer: *std.Io.Writer,
     parsed: FormatCommandArgs,
     info: ?zova.DatabaseFormatInfo,
+    protocol: ?zova.CommitProtocolProbe,
 ) !void {
     const current_format = std.fmt.parseInt(u32, zova.version.format_version, 10) catch 0;
     const minimum_format = std.fmt.parseInt(u32, zova.minimum_migratable_format, 10) catch 0;
@@ -118,6 +119,7 @@ fn writeFormatSuccess(
             try writer.print("current_format: {d}\n", .{current_format});
             try writer.print("minimum_migratable_format: {d}\n", .{minimum_format});
             try writer.print("compatibility: {s}\n", .{compat_str});
+            try writer.print("protocol: {s}\n", .{if (protocol) |p| p.label() else "null"});
             try writer.print("recommended_action: {s}\n", .{action});
         },
         .json => {
@@ -137,6 +139,8 @@ fn writeFormatSuccess(
             try writer.print("  \"minimum_migratable_format\": {d},\n", .{minimum_format});
             try writer.writeAll("  \"compatibility\": ");
             try writeJsonString(writer, compat_str);
+            try writer.writeAll(",\n  \"protocol\": ");
+            if (protocol) |p| try writeJsonString(writer, p.label()) else try writer.writeAll("null");
             try writer.writeAll(",\n  \"recommended_action\": ");
             try writeJsonString(writer, action);
             try writer.writeAll("\n}\n");
@@ -160,11 +164,11 @@ pub fn formatCommand(
     defer allocator.free(path_z);
     const info_or_err = zova.probeDatabaseFormat(path_z);
     if (info_or_err) |info| {
-        try writeFormatSuccess(stdout, parsed, info);
+        try writeFormatSuccess(stdout, parsed, info, zova.classifyCommitProtocol(path_z) catch null);
         return ExitCode.ok;
     } else |err| switch (err) {
         error.NotZovaDatabase, error.NotZovaPath => {
-            try writeFormatSuccess(stdout, parsed, null);
+            try writeFormatSuccess(stdout, parsed, null, null);
             return ExitCode.ok;
         },
         else => return openErrorFormat(stderr, "format", parsed.format, err),

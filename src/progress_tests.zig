@@ -273,7 +273,11 @@ test "cancelling migration at each phase boundary leaves the state of a failure 
 
 /// Fill a database past several backup steps with incompressible object data.
 fn createLargeDatabase(path: [:0]const u8) !void {
-    var db = try Database.create(path);
+    return createLargeDatabaseWith(path, .{});
+}
+
+fn createLargeDatabaseWith(path: [:0]const u8, options: zova.CreateOptions) !void {
+    var db = try Database.createWithOptions(path, options);
     defer db.deinit();
     const bytes = try std.testing.allocator.alloc(u8, 6 * 1024 * 1024);
     defer std.testing.allocator.free(bytes);
@@ -353,12 +357,9 @@ test "stepped backup copies one snapshot while another connection writes" {
     const path = try test_support.testingDbPath(&path_buffer, tmp.sub_path[0..], "wal.zova");
     var backup_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const backup_path = try test_support.testingDbPath(&backup_buffer, tmp.sub_path[0..], "wal-backup.zova");
-    try createLargeDatabase(path);
-    {
-        var raw = try sqlite.Database.open(path);
-        defer raw.deinit();
-        try raw.exec("pragma journal_mode=wal");
-    }
+    // Plain WAL: on a CWAL set, the backup's read on this read-write handle
+    // holds the writer reservation, so the other connection's open waits.
+    try createLargeDatabaseWith(path, .{ .commit_protocol = .plain_wal });
 
     var db = try Database.open(path);
     defer db.deinit();
@@ -433,7 +434,8 @@ test "backup and compact report inlined bound stores as copy boundaries" {
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try test_support.testingDbPath(&store_buffer, tmp.sub_path[0..], "bound.objects.zova");
 
-    var db = try Database.create(path);
+    // Binding a store needs plain WAL until #295.
+    var db = try Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
     defer db.deinit();
     try zova.createObjectStore(store_path);
     try db.bindObjectStore(store_path);
@@ -467,7 +469,8 @@ test "backup and compact of a named set report each store with its slot" {
     const text_path = try test_support.testingDbPath(&buffers[2], tmp.sub_path[0..], "named.vectors.text.zova");
     const docs_path = try test_support.testingDbPath(&buffers[3], tmp.sub_path[0..], "named.objects.docs.zova");
 
-    var db = try Database.create(path);
+    // Binding stores needs plain WAL until #295.
+    var db = try Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
     defer db.deinit();
     try zova.createVectorStore(images_path);
     try zova.createVectorStore(text_path);

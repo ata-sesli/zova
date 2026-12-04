@@ -11,9 +11,9 @@ const zova_status = internal.zova_status;
 /// Create a WAL database with one `records` row.
 fn createWalDatabase(buffer: []u8, sub_path: []const u8) ![:0]u8 {
     const path = try std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/c-abi-pool.zova", .{sub_path}, 0);
+    // A new database is in WAL mode already.
     var db = try zova.Database.create(path);
     defer db.deinit();
-    try db.exec("pragma journal_mode=wal");
     try db.exec("create table records(id integer primary key, body text not null)");
     try db.exec("insert into records(body) values('seed')");
     return path;

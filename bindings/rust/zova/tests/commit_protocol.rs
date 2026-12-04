@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use zova::{
-    create_store, CheckpointMode, CommitProtocol, Database, OpenOptions, ProgressMember,
-    SharedDatabase, Status, Step, StoreRole,
+    create_store, CheckpointMode, CommitProtocol, CreateOptions, Database, OpenOptions,
+    ProgressMember, SharedDatabase, Status, Step, StoreRole,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -35,10 +35,84 @@ fn remove_set(path: &PathBuf) {
     }
 }
 
+fn create_plain(path: &PathBuf) -> Database {
+    Database::create_with_options(
+        path,
+        CreateOptions {
+            commit_protocol: CommitProtocol::PlainWal,
+            ..CreateOptions::default()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn create_makes_a_cwal_set_by_default_and_plain_wal_on_request() {
+    assert_eq!(
+        CreateOptions::default().commit_protocol,
+        CommitProtocol::Cwal
+    );
+    let default_path = temp_path("create-default");
+    let plain_path = temp_path("create-plain");
+    let default_protocol = {
+        let mut db = Database::create(&default_path).unwrap();
+        db.kv_put(b"n", b"k", b"v").unwrap();
+        db.commit_protocol().unwrap()
+    };
+    if default_protocol == CommitProtocol::PlainWal {
+        // Only a native library without CWAL creates plain WAL by default.
+        fail_if_cwal_required();
+    }
+    {
+        let mut db = create_plain(&plain_path);
+        assert_eq!(db.commit_protocol().unwrap(), CommitProtocol::PlainWal);
+    }
+    let mut reopened = Database::open(&default_path).unwrap();
+    assert_eq!(reopened.commit_protocol().unwrap(), default_protocol);
+    assert_eq!(
+        reopened.kv_get(b"n", b"k").unwrap().as_deref(),
+        Some(&b"v"[..])
+    );
+    drop(reopened);
+    let mut reopened = Database::open(&plain_path).unwrap();
+    assert_eq!(
+        reopened.commit_protocol().unwrap(),
+        CommitProtocol::PlainWal
+    );
+    drop(reopened);
+    remove_set(&default_path);
+    remove_set(&plain_path);
+}
+
+#[test]
+fn a_1x_database_is_refused_with_migration_required_and_left_unchanged() {
+    // format-9 is the 1.x fixture the packaged crate carries.
+    let mut fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let packaged = fixture.join("tests/fixtures/format-9.zova");
+    if packaged.is_file() {
+        fixture = packaged;
+    } else {
+        fixture.push("../../../tests/fixtures/format-9.zova");
+    }
+    let path = temp_path("format-9");
+    std::fs::copy(&fixture, &path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let err = Database::open(&path).err().expect("a 1.x database opened");
+    assert_eq!(err.status(), Some(Status::MigrationRequired));
+    assert!(
+        err.to_string()
+            .contains("this database was created by Zova 1.x; run `zova migrate`"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    remove_set(&path);
+}
+
 #[test]
 fn checkpoint_reports_wal_frames() {
     let path = temp_path("checkpoint");
-    let mut db = Database::create(&path).unwrap();
+    let mut db = create_plain(&path);
+    db.exec("pragma journal_mode=delete").unwrap();
     let rollback = db.checkpoint(CheckpointMode::default()).unwrap();
     assert_eq!(rollback[0].member, ProgressMember::Main);
     assert_eq!(rollback[0].wal_frames, 0);
@@ -77,7 +151,7 @@ fn a_set_outside_cwal_reports_plain_wal() {
 
     let path = temp_path("plain");
     {
-        let mut db = Database::create(&path).unwrap();
+        let mut db = create_plain(&path);
         assert_eq!(db.commit_protocol().unwrap(), CommitProtocol::PlainWal);
         let shared = SharedDatabase::open(&path).unwrap();
         assert_eq!(shared.commit_protocol().unwrap(), CommitProtocol::PlainWal);
@@ -259,8 +333,8 @@ fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
     let path = dir.join("main.zova");
     let store = dir.join("objects.zova");
     create_store(StoreRole::Object, &store).unwrap();
-    Database::create(&path)
-        .unwrap()
+    // Binding a store needs plain WAL until #295.
+    create_plain(&path)
         .bind_store(StoreRole::Object, &store)
         .unwrap();
     let (kept, lost);
@@ -326,10 +400,8 @@ fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
 fn a_write_from_a_stale_wal_view_reports_busy_snapshot() {
     let path = temp_path("busy-snapshot");
     {
-        let mut writer = Database::create(&path).unwrap();
-        writer
-            .exec("pragma journal_mode=wal; create table t(x integer)")
-            .unwrap();
+        let mut writer = create_plain(&path);
+        writer.exec("create table t(x integer)").unwrap();
         let mut stale = Database::open(&path).unwrap();
 
         stale.begin().unwrap();

@@ -20,11 +20,14 @@ Use one handle for all writes and one handle per concurrent reader.
 2. **Reader handles.** Open each reader with the read-only open option.
    Read-only handles cannot write by accident, and each one reads
    independently of the others.
-3. **Busy timeout.** Set a busy timeout on every handle. Without one, a handle
-   that meets a lock fails at once with a busy error (`error.Busy`,
-   `ZOVA_BUSY`). With one, it waits up to that long for the lock to clear.
-4. **Journal mode.** For a database without bound stores, switch it to WAL
-   once, after creating it, with `PRAGMA journal_mode=WAL`.
+3. **Busy timeout.** Set a busy timeout on every handle. Without one, a plain
+   WAL handle that meets a lock fails at once with a busy error (`error.Busy`,
+   `ZOVA_BUSY`). With one, it waits up to that long for the lock to clear. A
+   CWAL handle opened with busy timeout 0 waits up to 10 seconds.
+4. **Journal mode.** Since 2.0, a native database is created in WAL mode: a
+   one-member CWAL set by default, or plain WAL when the create options ask
+   for it (see [Cross-file commit protocol](#cross-file-commit-protocol)).
+   The browser package creates its databases in its own journal mode.
 
    WAL mode is stored in the file. Later opens, from any handle or process,
    use it without setting it again. For a database with bound stores, read
@@ -287,14 +290,29 @@ checks are unchanged. Switching the set to plain WAL first writes each store's
 epoch into main's binding record. Replacing or restoring one file of a set
 outside Zova's APIs is unsupported, and on a CWAL set nothing detects it.
 
-### Cross-file commit protocol (experimental)
+### Cross-file commit protocol
 
-Native libraries for Linux and macOS offer a third choice for a WAL set
-with bound stores: the cross-file commit protocol (CWAL). On a CWAL set, a
-transaction that writes several members commits atomically across them, even
-across a crash, and one read transaction sees every member at one commit, so
-neither limit above applies. Windows builds refuse the call with an
+Native libraries for Linux and macOS commit with the cross-file commit
+protocol (CWAL) by default. On a CWAL set, a transaction that writes several
+members commits atomically across them, even across a crash, and one read
+transaction sees every member at one commit, so neither limit above applies.
+Windows builds create plain WAL databases and refuse a switch to CWAL with an
 unsupported-version error.
+
+A new database is a one-member CWAL set unless its create options ask for
+plain WAL:
+
+| Surface | Create a plain WAL database |
+| --- | --- |
+| Zig | `Database.createWithOptions(path, .{ .commit_protocol = .plain_wal })` |
+| C | `commit_protocol = ZOVA_COMMIT_PROTOCOL_PLAIN_WAL` in the create-with-options request; 0 means CWAL |
+| Rust | `create_with_options(path, CreateOptions { commit_protocol: CommitProtocol::PlainWal, ..Default::default() })` |
+| Python | `Database.create(path, commit_protocol="plain_wal")` |
+| Go | `CreateWithOptions(path, CreateOptions{CommitProtocol: CommitProtocolPlainWAL})`; the zero value means CWAL |
+| JavaScript | `Database.createWithOptions(path, { commitProtocol: "plain_wal" })` |
+
+An in-memory database is always plain WAL. An existing set changes protocol
+with the calls below.
 
 | Surface | Switch the set | Report the protocol |
 | --- | --- | --- |
@@ -312,7 +330,8 @@ unsupported-version error.
   object readers or writers, subscriptions, a fresh build or registered SQL
   functions. Register SQL functions after switching. A busy timeout set after
   open returns to the value the handle was opened with.
-- **Opening** needs no option: open detects a CWAL set.
+- **Opening** needs no option: open detects a CWAL set. A handle opened
+  with busy timeout 0 waits up to 10 seconds for a lock.
 - **Writers.** A CWAL set admits 64 read-write handles at once; the next
   read-write open fails with a busy error. Read-only handles are unlimited and
   run beside the writers.

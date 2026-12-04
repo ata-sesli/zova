@@ -9,6 +9,8 @@ const cwal_available = @import("database/cwal_set.zig").available;
 const probeCommitProtocol = @import("zova.zig").probeCommitProtocol;
 const std = @import("std");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
+const testingUseRollback = @import("zova_test_support.zig").testingUseRollback;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
 const Paths = struct {
@@ -26,7 +28,7 @@ fn createBoundSet(paths: *Paths, sub_path: []const u8) !Database {
     const object_path = try testingDbPath(&paths.object_buffer, sub_path, "objects.zova");
     const vector_path = try testingDbPath(&paths.vector_buffer, sub_path, "vectors.zova");
     paths.graph = try testingDbPath(&paths.graph_buffer, sub_path, "graphs.zova");
-    var db = try Database.create(paths.main);
+    var db = try testingCreatePlain(paths.main);
     errdefer db.deinit();
     try createObjectStore(object_path);
     try createVectorStore(vector_path);
@@ -34,6 +36,8 @@ fn createBoundSet(paths: *Paths, sub_path: []const u8) !Database {
     try db.bindObjectStore(object_path);
     try db.bindVectorStore(vector_path);
     try db.bindGraphStore(paths.graph);
+    // A rollback-journal set; the tests switch it to WAL themselves.
+    _ = try testingUseRollback(&db);
     return db;
 }
 
@@ -94,7 +98,7 @@ test "checkpoint is refused inside a transaction and runs on a read-only handle"
 }
 
 test "a set outside CWAL reports plain WAL, and only CWAL builds switch it" {
-    var memory = try Database.createWithOptions(":memory:", .{});
+    var memory = try Database.createWithOptions(":memory:", .{ .commit_protocol = .plain_wal });
     defer memory.deinit();
     try std.testing.expectEqual(Database.CommitProtocol.plain_wal, memory.commitProtocol());
 

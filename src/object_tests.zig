@@ -981,7 +981,9 @@ test "object writer cancel removes its chunks in one transaction" {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "writer-cancel-one-transaction.zova");
 
-    var db = try Database.create(db_path);
+    // Plain WAL: CWAL commits through its own commit hook, which the
+    // counting hook below would replace.
+    var db = try test_support.testingCreatePlain(db_path);
     defer db.deinit();
 
     // Cross the commit threshold so the writer has stored many chunks.
@@ -2723,8 +2725,11 @@ test "range reads report sqlite lock errors under exclusive lock" {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "range-read-exclusive-lock.zova");
 
-    var first = try Database.create(db_path);
+    // Rollback journal: an exclusive writer blocks readers only there. A
+    // WAL reader is not blocked, and this test is about the lock error.
+    var first = try test_support.testingCreatePlain(db_path);
     defer first.deinit();
+    _ = try test_support.testingUseRollback(&first);
     const id = try first.putObject("locked range read");
 
     var second = try Database.open(db_path);
@@ -3730,7 +3735,8 @@ test "put inside caller transaction with bound store verifies stored bytes" {
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "put-chunk-txn-objects.zova");
     try zova.createObjectStore(store_path);
 
-    var db = try Database.create(main_path);
+    // Binding a store needs plain WAL until #295.
+    var db = try test_support.testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindObjectStore(store_path);
 

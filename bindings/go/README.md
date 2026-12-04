@@ -398,6 +398,13 @@ if err := db.BindStore(zova.StoreRoleObject, "objects.zova"); err != nil {
 }
 ```
 
+A new file database is a one-member CWAL set;
+`CreateWithOptions(path, zova.CreateOptions{CommitProtocol: zova.CommitProtocolPlainWAL})`
+creates a plain WAL database instead. Libraries without CWAL (Windows) create
+plain WAL either way. Opening a database from Zova 1.x fails with
+`StatusMigrationRequired` ("this database was created by Zova 1.x; run `zova migrate`") and leaves
+its files unchanged.
+
 `CommitProtocol()` reports the set's commit protocol: `CommitProtocolCWAL` or
 `CommitProtocolPlainWAL`. Experimental:
 `SetCommitProtocol(zova.CommitProtocolCWAL)` switches every member to WAL mode
@@ -409,8 +416,8 @@ support it; others (Windows) fail with
 `ZOVA_UNSUPPORTED_ZOVA_VERSION`. The handle must be on a file and the only one
 on the set, outside a
 transaction, with no open child handles or registered SQL functions; register
-SQL functions after switching. A CWAL set allows one read-write handle and any
-number of read-only ones. Do not open its member files with another SQLite
+SQL functions after switching. A CWAL set allows up to 64 read-write handles and
+any number of read-only ones. Do not open its member files with another SQLite
 library in the same process. See `docs/concurrency.md`.
 
 Diagnostic recovery commands such as `zova doctor`, `zova salvage --dry-run`,

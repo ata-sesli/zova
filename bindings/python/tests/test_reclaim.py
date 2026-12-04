@@ -34,7 +34,8 @@ def test_reclaim_space_releases_free_pages_in_bounded_steps(tmp_path):
 
 
 def test_reclaim_space_reports_none_mode(tmp_path):
-    with zova.Database.create(str(tmp_path / "none.zova")) as db:
+    # CWAL refuses VACUUM, so this database is plain WAL.
+    with zova.Database.create(str(tmp_path / "none.zova"), commit_protocol="plain_wal") as db:
         db.exec("pragma auto_vacuum = none; vacuum")
         db.exec(LEAVE_FREE_PAGES)
         (member,) = db.reclaim_space()

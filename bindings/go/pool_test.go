@@ -14,7 +14,7 @@ func walPoolDatabase(t *testing.T, name string) string {
 	path := tempZovaPath(t, name)
 	db, err := Create(path)
 	must(t, err)
-	must(t, db.Exec("pragma journal_mode=wal"))
+	// A new database is in WAL mode already.
 	must(t, db.Exec("create table records(id integer primary key, body text not null)"))
 	must(t, db.Exec("insert into records(body) values ('seed')"))
 	must(t, db.Close())

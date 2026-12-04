@@ -1,5 +1,8 @@
 use std::path::PathBuf;
-use zova::{AutoVacuum, Database, ProgressMember, ReclaimOptions, SharedDatabase, Status};
+use zova::{
+    AutoVacuum, CommitProtocol, CreateOptions, Database, ProgressMember, ReclaimOptions,
+    SharedDatabase, Status,
+};
 
 fn temp_path(name: &str) -> PathBuf {
     let mut path = std::env::temp_dir();
@@ -62,7 +65,15 @@ fn reclaim_space_releases_free_pages_in_bounded_steps() {
 fn reclaim_space_reports_none_mode_and_works_on_shared_handles() {
     let path = temp_path("none");
     {
-        let mut db = Database::create(&path).unwrap();
+        // CWAL refuses VACUUM, so this database is plain WAL.
+        let mut db = Database::create_with_options(
+            &path,
+            CreateOptions {
+                commit_protocol: CommitProtocol::PlainWal,
+                ..CreateOptions::default()
+            },
+        )
+        .unwrap();
         db.exec("pragma auto_vacuum = none; vacuum").unwrap();
         free_pages(&mut db);
     }

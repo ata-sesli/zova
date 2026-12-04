@@ -15,6 +15,9 @@ function path(name: string): string {
   return join(created, name);
 }
 
+/** Store management needs plain WAL until #295 adds it to CWAL. */
+const plain = { commitProtocol: "plain_wal" } as const;
+
 afterEach(() => {
   for (const created of temporaryDirectories.splice(0)) {
     rmSync(created, { force: true, recursive: true });
@@ -46,7 +49,7 @@ describe("bound stores", () => {
     createStore("vector", vectors);
     expectCode(() => createStore("table" as never, join(main, "..", "t.zova")), "ZOVA_INVALID_ARGUMENT");
 
-    const db = Database.create(main);
+    const db = Database.createWithOptions(main, plain);
     try {
       expect(db.boundStore("object")).toBeNull();
       expectCode(() => db.bindStore("object", vectors), "ZOVA_NOT_ZOVA_DATABASE");
@@ -88,7 +91,7 @@ describe("bound stores", () => {
   test("split moves objects into a new store", () => {
     const main = path("main.zova");
     const store = join(main, "..", "objects.zova");
-    const db = Database.create(main);
+    const db = Database.createWithOptions(main, plain);
     try {
       const id = db.putObject(encoder.encode("moved"));
       const counts = db.splitStore("object", store);
@@ -112,7 +115,7 @@ describe("bound stores", () => {
     createStore("object", objectsB);
     createStore("graph", graphs);
 
-    const db = Database.create(main);
+    const db = Database.createWithOptions(main, plain);
     try {
       expectCode(() => db.bindStore("object", objectsA, "Bad-Name"), "ZOVA_INVALID_ARGUMENT");
       db.bindStore("object", objectsA, "images");
@@ -165,7 +168,7 @@ describe("bound stores", () => {
     const textPath = path("vectors-text.zova");
     createStore("vector", imagesPath);
     createStore("vector", textPath);
-    const db = Database.create(path("main.zova"));
+    const db = Database.createWithOptions(path("main.zova"), plain);
     try {
       db.bindStore("vector", imagesPath, "images");
       db.bindStore("vector", textPath, "text");

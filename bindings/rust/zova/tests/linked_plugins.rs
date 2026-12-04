@@ -60,7 +60,14 @@ impl Drop for TempDir {
 fn create_with_options_sets_the_page_size() {
     let dir = TempDir::new("page-size");
     let path = dir.0.join("pages.zova");
-    let mut db = Database::create_with_options(&path, CreateOptions { page_size: 8192 }).unwrap();
+    let mut db = Database::create_with_options(
+        &path,
+        CreateOptions {
+            page_size: 8192,
+            ..CreateOptions::default()
+        },
+    )
+    .unwrap();
     let mut statement = db.prepare("pragma page_size").unwrap();
     assert_eq!(statement.step().unwrap(), Step::Row);
     assert_eq!(statement.column_i64(0).unwrap(), 8192);

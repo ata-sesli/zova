@@ -4,6 +4,7 @@ const std = @import("std");
 const sqlite = @import("../sqlite.zig");
 const zova_version = @import("../version.zig");
 const cwal_set = @import("../database/cwal_set.zig");
+const migration_required_message = @import("../database/migration.zig").migration_required_message;
 
 const DatabaseHandle = @import("handles.zig").DatabaseHandle;
 const allocator = @import("values.zig").allocator;
@@ -161,6 +162,7 @@ fn fixedMessage(err: anyerror) ?[]const u8 {
         error.MemberOwned => "a CWAL member file belongs to another set, has more than one hard link, or is still held by a reader of the set it was unbound from",
         error.UnsupportedFilesystem => "the database is on a network filesystem; CWAL needs a local filesystem",
         error.Conflict => "the transaction conflicted with another CWAL writer and was aborted; roll back and retry the whole transaction",
+        error.MigrationRequired => migration_required_message,
         error.BoundStoreLimit => "every bound-store slot is taken: a database binds at most 30 stores; unbind a store first",
         else => null,
     };

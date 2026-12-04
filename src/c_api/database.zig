@@ -892,8 +892,14 @@ fn createDatabaseWithOptions(request: ?*const zova_database_create_options_reque
     out.* = null;
     const path = req.path orelse return failMessage(req.out_error_message, error.InvalidArgument);
 
+    const commit_protocol: zova.Database.CommitProtocol = switch (req.commit_protocol) {
+        0, ZOVA_COMMIT_PROTOCOL_CWAL => .cwal,
+        ZOVA_COMMIT_PROTOCOL_PLAIN_WAL => .plain_wal,
+        else => return failMessage(req.out_error_message, error.InvalidArgument),
+    };
     var db = zova.Database.createWithOptions(std.mem.span(path), .{
         .page_size = req.page_size,
+        .commit_protocol = commit_protocol,
     }) catch |err| return failMessage(req.out_error_message, err);
 
     const handle = allocator.create(DatabaseHandle) catch |err| {

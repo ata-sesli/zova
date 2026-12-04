@@ -168,6 +168,10 @@ pub const CreateOptions = struct {
     /// SQLite page size selected before Zova creates its private schema.
     /// Zero preserves SQLite's default page size.
     page_size: u32 = 0,
+    /// Commit protocol of the new database: a one-member CWAL set, or plain
+    /// WAL. A build without CWAL (Windows), an in-memory database and the
+    /// browser package create plain WAL either way.
+    commit_protocol: CommitProtocol = .cwal,
 };
 
 pub const max_vector_dimensions = vector_impl.max_vector_dimensions;
@@ -573,7 +577,8 @@ pub const RestoreOptions = struct {
 
 /// The commit protocol of a Zova set (main and its bound stores).
 pub const CommitProtocol = enum {
-    /// Experimental cross-file commit protocol (`-Dexperimental-cwal`).
+    /// Cross-file commit protocol: a transaction that writes several
+    /// members commits atomically across them. The 2.0 default.
     cwal,
     /// Plain SQLite WAL: each member commits on its own, so a
     /// transaction that writes several members is not atomic across

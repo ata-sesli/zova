@@ -244,6 +244,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         .begin_statement_read = beginStatementRead,
         .begin_statement_write = beginStatementWrite,
         .end_statement_read = endStatementRead,
+        .in_statement_read = inStatementRead,
     };
     var db = connection(conn);
     db.setCoordinator(coordinator, destroyCoordinator) catch |err| {
@@ -416,6 +417,11 @@ fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) void
     conn.statement_read = null;
     // The transaction only read: a failed commit loses nothing.
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) conn.exec("commit") catch conn.rollbackOpen();
+}
+
+fn inStatementRead(context: *anyopaque) bool {
+    const conn = connFrom(context);
+    return conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0;
 }
 
 /// Hand a query's open read to the caller. False when there is none (a

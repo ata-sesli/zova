@@ -244,6 +244,12 @@ with zova.Database.open("app.zova") as db:
     print(db.bound_store("object").path)
 ```
 
+A new file database is a one-member CWAL set;
+`Database.create(path, commit_protocol="plain_wal")` creates a plain WAL
+database instead. Libraries without CWAL (Windows) create plain WAL either way.
+Opening a database from Zova 1.x fails with `ZOVA_MIGRATION_REQUIRED`
+("this database was created by Zova 1.x; run `zova migrate`") and leaves its files unchanged.
+
 The `commit_protocol` property reports the set's commit protocol: `"cwal"` or
 `"plain_wal"`. Experimental: `set_commit_protocol("cwal")` switches every
 member to WAL mode and the set to the cross-file commit protocol (CWAL), so a
@@ -254,8 +260,8 @@ support it; others (Windows) fail with
 `ZOVA_UNSUPPORTED_ZOVA_VERSION`. The handle must be on a file and the only one
 on the set, outside a
 transaction, with no open child handles or registered SQL functions; register
-SQL functions after switching. A CWAL set allows one read-write handle and any
-number of read-only ones. Do not open its member files with Python's `sqlite3`
+SQL functions after switching. A CWAL set allows up to 64 read-write handles and
+any number of read-only ones. Do not open its member files with Python's `sqlite3`
 or another SQLite library in the same process. See `docs/concurrency.md`.
 
 Diagnostic recovery commands such as `zova doctor`, `zova salvage --dry-run`,
@@ -609,7 +615,7 @@ The Python package wraps every function in the C ABI. Beyond the APIs above:
 - `Database.open_for_extension_upgrade` opens without running installed
   extension hooks, so `extension_upgrade` and `extension_rebuild` can repair a
   database whose extension check fails.
-- `Database.create(path, page_size=...)`, `abi_version()`, and the
+- `Database.create(path, page_size=..., commit_protocol=...)`, `abi_version()`, and the
   `verify_extension_bundle`, `trust_extension_bundle` and
   `untrust_extension_bundle` functions.
 
