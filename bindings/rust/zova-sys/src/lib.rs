@@ -2289,6 +2289,7 @@ extern "C" {
         request: *const zova_database_set_commit_protocol_request,
     ) -> zova_status;
     pub fn zova_database_commit_protocol(db: *mut zova_database, out: *mut u32) -> zova_status;
+    pub fn zova_database_is_read_only(db: *mut zova_database, out: *mut u8) -> zova_status;
     pub fn zova_database_create_store(
         request: *const zova_database_create_store_request,
     ) -> zova_status;

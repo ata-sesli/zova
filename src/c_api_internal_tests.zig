@@ -3829,6 +3829,51 @@ fn expectOpenStatus(path: [:0]const u8, status: zova_status, text: []const u8) !
     try std.testing.expect(std.mem.indexOf(u8, message.data.?[0..message.len], text) != null);
 }
 
+test "c api reports a network filesystem, read-only media and a read-only handle (#296)" {
+    const filesystem = @import("database/filesystem.zig");
+    defer filesystem.test_override = null;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/c-api-filesystem.zova", .{tmp.sub_path[0..]}, 0);
+    {
+        var db: ?*zova_database = null;
+        try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+        var read_only: u8 = 1;
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_is_read_only(db, &read_only));
+        try std.testing.expectEqual(@as(u8, 0), read_only);
+        try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_is_read_only(db, null));
+        try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "create table t(x)" }));
+        try std.testing.expectEqual(zova_status.OK, zova_database_close(db));
+    }
+
+    filesystem.test_override = .{ .network = "nfs" };
+    try expectOpenStatus(db_path, .UNSUPPORTED_FILESYSTEM, "is on nfs; Zova databases need a local filesystem");
+    {
+        var db: ?*zova_database = null;
+        var message: zova_message = .{ .data = null, .len = 0 };
+        defer zova_message_free(&message);
+        var new_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const new_path = try std.fmt.bufPrintSentinel(&new_buffer, ".zig-cache/tmp/{s}/c-api-new.zova", .{tmp.sub_path[0..]}, 0);
+        try std.testing.expectEqual(zova_status.UNSUPPORTED_FILESYSTEM, zova_database_create(&.{ .path = new_path, .out_db = &db, .out_error_message = &message }));
+        try std.testing.expect(std.mem.indexOf(u8, message.data.?[0..message.len], "is on nfs") != null);
+        filesystem.test_override = .read_only_filesystem;
+        zova_message_free(&message);
+        try std.testing.expectEqual(zova_status.READ_ONLY, zova_database_create(&.{ .path = new_path, .out_db = &db, .out_error_message = &message }));
+        try std.testing.expect(std.mem.indexOf(u8, message.data.?[0..message.len], "read-only filesystem") != null);
+    }
+
+    // On read-only media a read-write open is a read-only handle.
+    filesystem.test_override = .read_only_filesystem;
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    defer _ = zova_database_close(db);
+    var read_only: u8 = 0;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_is_read_only(db, &read_only));
+    try std.testing.expectEqual(@as(u8, 1), read_only);
+    try std.testing.expectEqual(zova_status.READ_ONLY, zova_database_exec(&.{ .db = db, .sql = "insert into t values (1)" }));
+}
+
 test "c api reports CWAL member ownership, repair and a broken set with their messages" {
     // The body reaches into the CWAL connection, which only exists in a CWAL
     // build.

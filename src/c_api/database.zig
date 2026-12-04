@@ -404,6 +404,14 @@ pub fn zova_database_commit_protocol(db: ?*zova_database, out: ?*u32) callconv(.
     return okDb(handle);
 }
 
+pub fn zova_database_is_read_only(db: ?*zova_database, out: ?*u8) callconv(.c) zova_status {
+    const handle = lockDatabaseHandle(db) orelse return lockFailure(db);
+    defer handle.mutex.unlock();
+    const out_read_only = out orelse return failDb(handle, error.InvalidArgument);
+    out_read_only.* = @intFromBool(handle.db.isReadOnly());
+    return okDb(handle);
+}
+
 fn commitProtocolFromCode(code: u32) ?zova.Database.CommitProtocol {
     return switch (code) {
         ZOVA_COMMIT_PROTOCOL_CWAL => .cwal,

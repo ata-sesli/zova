@@ -913,6 +913,9 @@ pub fn planMigrationSet(
             if (failure == null) failure = err;
         };
         if (index == 0 and recovery_directory_exists and failure == null) failure = error.DestinationExists;
+        if (index == 0 and failure == null) @import("filesystem.zig").requireWritableLocal(member.destination_path) catch |err| {
+            failure = err;
+        };
     }
 
     var preflight: MigrationPreflight = .skipped;

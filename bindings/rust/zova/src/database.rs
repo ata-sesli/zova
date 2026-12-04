@@ -886,6 +886,19 @@ impl Database {
         commit_protocol_from_code(code)
     }
 
+    /// Whether this handle cannot write: it was opened read-only, or a
+    /// read-write open found the database on read-only media, in a directory
+    /// this process cannot write in, or with its main file not writable,
+    /// and opened it read-only. Writes then fail with
+    /// [`Status::ReadOnly`](crate::Status::ReadOnly).
+    pub fn is_read_only(&mut self) -> Result<bool> {
+        let mut out = 0u8;
+        let db = self.raw_ptr();
+        // SAFETY: `out` outlives the synchronous call.
+        self.status(unsafe { zova_sys::zova_database_is_read_only(db, &mut out) })?;
+        Ok(out != 0)
+    }
+
     /// Experimental: switch this database set (the main database and each
     /// attached bound store) to `protocol`, then open it again through this
     /// handle. A set already in `protocol` is left as it is.
