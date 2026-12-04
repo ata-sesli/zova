@@ -988,8 +988,10 @@ pub const Database = struct {
     /// How this handle was opened, so `setCommitProtocol` can open the set
     /// again. Null on handles that cannot change the protocol.
     reopen: ?Reopen = null,
-    /// Set on a pool's writer (pool.zig): `begin` starts an immediate
-    /// transaction, so a write transaction takes the write lock first.
+    /// Set on a pool's writer (pool.zig): on plain WAL, `begin` starts an
+    /// immediate transaction, so a write transaction takes the write lock
+    /// first. On CWAL a pool writer's `begin` is an ordinary (optimistic)
+    /// begin, as any caller's (#315).
     immediate_begin: bool = false,
     /// Data versions `hasChanged` saw last, one per set member in
     /// `setMembers` order. `change_member_count` 0: never looked.
@@ -1486,9 +1488,11 @@ pub const Database = struct {
     }
 
     /// Start a deferred SQLite transaction and notification delivery scope.
-    /// On a pool's writer handle the transaction is immediate.
+    /// On a plain WAL pool's writer handle the transaction is immediate. On a
+    /// CWAL writer it is optimistic: it may end in `error.Conflict`, after
+    /// which the caller rolls back and runs the whole transaction again.
     pub fn begin(self: *Database) Error!void {
-        if (self.immediate_begin) return self.beginImmediate();
+        if (self.immediate_begin and self.cwal_conn == null) return self.beginImmediate();
         try self.sqlite_db.begin();
         self.notifications.begin() catch |err| {
             self.sqlite_db.rollback() catch {};
@@ -4784,5 +4788,6 @@ comptime {
         _ = @import("database_cwal_set_tests.zig");
         _ = @import("database_cwal_default_tests.zig");
         _ = @import("database_footprint_tests.zig");
+        _ = @import("database_cwal_strategy_tests.zig");
     }
 }

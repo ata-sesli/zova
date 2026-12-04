@@ -177,7 +177,7 @@ fn mapError(err: anyerror) Error {
         error.ProtocolViolation => error.CommitSetNeedsRepair,
         error.MemberOwned => error.MemberOwned,
         error.WriterBusy, error.Busy, error.Retry, error.Rebuild => error.Busy,
-        error.Conflict => error.BusySnapshot,
+        error.Conflict => error.Conflict,
         else => error.SqliteError,
     };
 }
@@ -245,6 +245,11 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         .begin_statement_write = beginStatementWrite,
         .end_statement_read = endStatementRead,
         .in_statement_read = inStatementRead,
+        .conflict = onConflict,
+        .rollback = rollback,
+        .conflicted = conflicted,
+        .set_busy_timeout = setBusyTimeout,
+        .refusal = refusal,
     };
     var db = connection(conn);
     db.setCoordinator(coordinator, destroyCoordinator) catch |err| {
@@ -267,6 +272,9 @@ const Coordination = struct {
     savepoints: Savepoints = .{},
     /// `loadSchemas`'s statement, once prepared.
     schemas: ?*sqlite.c.sqlite3_stmt = null,
+    /// The caller's transaction ended in `Conflict`: every statement fails
+    /// with `Conflict` until the caller's `rollback`.
+    conflicted: bool = false,
 };
 
 /// The savepoints of the open transaction that came through `savepoint`,
@@ -326,64 +334,89 @@ fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
         error.Broken, error.Fenced => error.CommitSetBroken,
         error.Io => error.CantOpen,
         error.Busy, error.WriterBusy, error.Retry, error.Rebuild => error.Busy,
-        error.Conflict => error.BusySnapshot,
+        error.Conflict => error.Conflict,
         else => error.SqliteError,
     };
 }
 
-/// A writer's transaction is declared over every member: it reserves each
-/// member exclusively before it starts (`beginWriteStatement`, run for the
-/// `BEGIN`), so other writers wait for it, and its reads see no other
-/// writer's commit in progress. It starts deferred and write-locks only the
-/// members it writes: only those carry its commit markers. A Zova call's
-/// `footprint` (#313) is recorded for the commit check. A reader's
-/// transaction reads every member at one point between commits.
+/// Select the transaction's strategy at its begin (#315, D18). On a writer:
+/// a Zova call's complete `footprint` (#313) that writes is declared on it
+/// (R[s] SH on what it reads, EX on what it writes, waiting up to the busy
+/// timeout); one that only reads, like a reader's transaction, reads every
+/// member at one cut (the coordinated snapshot). `immediate` without a
+/// footprint (`beginImmediate`) is declared exclusive on every member, and
+/// never ends in `Conflict`. Any other begin is optimistic (OCC): a cut of
+/// every member, R[s] EX at the first write to s, validated at commit;
+/// `Conflict` when another writer got there first. The strategy never
+/// changes within the transaction.
 fn begin(context: *anyopaque, immediate: bool, footprint: ?sqlite.Footprint) sqlite.Error!void {
-    const conn = connFrom(context);
+    const coordination = coordinationFrom(context);
+    if (coordination.conflicted) return error.Conflict;
+    const conn = coordination.conn;
     var db = connection(conn);
     if (immediate and conn.role != .writer) return error.ReadOnly;
-    coordinationFrom(context).savepoints = .{};
-    // A query still holds the read it started in autocommit mode: that
-    // read becomes the caller's transaction. On a writer, its writes are
-    // then checked against that read (optimistic).
+    coordination.savepoints = .{};
     const declared: ?Conn.Masks = if (footprint) |f| .{ .read = f.read, .write = f.write } else null;
-    if (adoptStatementRead(conn)) {
+    if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {
+        // A query still holds the read it started in autocommit mode: that
+        // read becomes the caller's transaction, and on a writer its writes
+        // are checked against that read (optimistic). A begin that must
+        // not end in `Conflict` cannot adopt it.
+        if (immediate) return error.Misuse;
+        _ = adoptStatementRead(conn);
         if (conn.role == .writer) conn.declare(declared);
         return;
     }
-    if (conn.role == .writer) {
-        // SQLite loads every unloaded schema at the next prepare, reading
-        // each member, as after a rollback of a schema change. Load them
-        // before a declared transaction, so it reads its footprint only.
-        if (footprint != null) try loadSchemas(coordinationFrom(context), &db);
-        try db.exec("begin");
-        conn.declare(declared);
+    conn.statement_read = null;
+    if (conn.role != .writer) {
+        conn.beginRead(0) catch |err| return stepError(conn, err);
         return;
     }
-    conn.beginRead(0) catch |err| return stepError(conn, err);
+    // SQLite loads every unloaded schema at the next prepare, reading each
+    // member, as after a rollback of a schema change. Load them before a
+    // declared transaction, so it reads its footprint only.
+    if (footprint != null) try loadSchemas(coordination, &db);
+    const started = if (footprint) |f|
+        (if (f.write != 0) conn.beginDeclared(f.read | f.write, f.write) else conn.beginRead(0))
+    else if (immediate)
+        conn.beginDeclared(conn.present, conn.present)
+    else
+        conn.beginOcc();
+    started catch |err| return stepError(conn, err);
+    conn.declare(declared);
 }
 
-/// A savepoint that starts a reader's transaction opens the same
-/// consistent read as `begin`, with the savepoint as its first statement.
+/// A savepoint that starts a transaction starts it as `begin` would without
+/// a footprint: optimistic on a writer, one consistent read on a reader,
+/// with the savepoint as its first statement.
 fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
-    const conn = connFrom(context);
+    const coordination = coordinationFrom(context);
+    if (coordination.conflicted) return error.Conflict;
+    const conn = coordination.conn;
     var db = connection(conn);
-    if (conn.role == .writer or sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {
         // Inside a query's own read, releasing this savepoint would not end
         // the transaction, and that query's end would release it early.
-        if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.Misuse;
-        const starts = conn.role == .writer and sqlite.c.sqlite3_get_autocommit(conn.db) != 0;
+        if (conn.statement_read != null) return error.Misuse;
         try db.exec(sql);
-        // A transaction a savepoint starts declares no footprint.
-        if (starts) conn.declare(null);
-        const savepoints = &coordinationFrom(context).savepoints;
-        if (starts) savepoints.* = .{};
-        const prefix = "savepoint ";
-        savepoints.push(if (std.mem.startsWith(u8, sql, prefix)) sql[prefix.len..] else "", starts);
+        coordination.savepoints.push(savepointName(sql), false);
         return;
     }
     conn.statement_read = null;
-    conn.beginReadAs(0, sql) catch |err| return stepError(conn, err);
+    coordination.savepoints = .{};
+    if (conn.role != .writer) {
+        conn.beginReadAs(0, sql) catch |err| return stepError(conn, err);
+        return;
+    }
+    conn.beginOccAs(sql) catch |err| return stepError(conn, err);
+    // A transaction a savepoint starts declares no footprint.
+    conn.declare(null);
+    coordination.savepoints.push(savepointName(sql), true);
+}
+
+fn savepointName(sql: []const u8) []const u8 {
+    const prefix = "savepoint ";
+    return if (std.mem.startsWith(u8, sql, prefix)) sql[prefix.len..] else "";
 }
 
 /// Before the first step of a query in autocommit mode: SQLite would start
@@ -392,22 +425,71 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
 /// with the query.
 fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
     const conn = connFrom(context);
+    if (coordinationFrom(context).conflicted) return error.Conflict;
     coordinationFrom(context).savepoints = .{};
     conn.beginRead(0) catch |err| return stepError(conn, err);
     conn.statement_read = statement;
 }
 
-/// On a writer, before a statement that may start a transaction or write
-/// in autocommit mode (`BEGIN`, a savepoint, an autocommit write): the
-/// automatic checkpoint SQLite would run after commits, then every member's
-/// reservation, until the statement or the transaction it starts ends.
-fn beginStatementWrite(context: *anyopaque) sqlite.Error!void {
-    const conn = connFrom(context);
+/// Before any other statement in autocommit mode. After `Conflict`, a
+/// `ROLLBACK` is the caller's rollback (done, with nothing to run) and any
+/// other statement fails with `Conflict`. On a writer, SQL text that starts
+/// a transaction starts it as the API would: `BEGIN` and `SAVEPOINT`
+/// optimistic, `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` declared exclusive
+/// on every member; the protocol runs it. Any other statement runs as its
+/// own optimistic transaction (`Conn.beginWriteStatement`), after the
+/// automatic checkpoint SQLite would run after commits.
+fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!bool {
+    const coordination = coordinationFrom(context);
+    const conn = coordination.conn;
     // A statement in autocommit mode: no savepoint of an earlier
     // transaction is open any more.
-    coordinationFrom(context).savepoints = .{};
-    if (conn.role != .writer) return;
-    conn.beginWriteStatement() catch |err| return stepError(conn, err);
+    coordination.savepoints = .{};
+    const kind = statementKind(statement);
+    if (coordination.conflicted) {
+        if (kind != .rollback) return error.Conflict;
+        coordination.conflicted = false;
+        return true;
+    }
+    if (conn.role != .writer) return false;
+    const sql: [:0]const u8 = std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return false);
+    switch (kind) {
+        .begin, .savepoint => {
+            conn.statement_read = null;
+            conn.beginOccAs(sql) catch |err| return stepError(conn, err);
+        },
+        .begin_immediate => {
+            conn.statement_read = null;
+            conn.beginDeclaredAs(conn.present, conn.present, sql) catch |err| return stepError(conn, err);
+        },
+        .rollback, .other => {
+            conn.beginWriteStatement() catch |err| return stepError(conn, err);
+            return false;
+        },
+    }
+    conn.declare(null);
+    return true;
+}
+
+const StatementKind = enum { begin, begin_immediate, savepoint, rollback, other };
+
+/// What a statement in autocommit mode does to the transaction, from its
+/// leading keywords.
+fn statementKind(statement: *sqlite.c.sqlite3_stmt) StatementKind {
+    const text = sqlite.sqlAfterTrivia(std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return .other));
+    var words = std.mem.tokenizeAny(u8, text, " \t\n\r\x0b\x0c;");
+    const first = words.next() orelse return .other;
+    if (std.ascii.eqlIgnoreCase(first, "savepoint")) return .savepoint;
+    if (std.ascii.eqlIgnoreCase(first, "rollback")) {
+        while (words.next()) |word| {
+            if (std.ascii.eqlIgnoreCase(word, "to")) return .other;
+        }
+        return .rollback;
+    }
+    if (!std.ascii.eqlIgnoreCase(first, "begin")) return .other;
+    const second = words.next() orelse return .begin;
+    if (std.ascii.eqlIgnoreCase(second, "immediate") or std.ascii.eqlIgnoreCase(second, "exclusive")) return .begin_immediate;
+    return .begin;
 }
 
 fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) void {
@@ -434,6 +516,7 @@ fn adoptStatementRead(conn: *Conn) bool {
 
 fn prepareCommit(context: *anyopaque, release: ?[]const u8) sqlite.Error!void {
     const conn = connFrom(context);
+    if (coordinationFrom(context).conflicted) return error.Conflict;
     // The open transaction is a query's own read, not the caller's: as
     // without CWAL, there is no transaction to commit.
     if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.SqliteError;
@@ -512,11 +595,47 @@ fn commitRefused(context: *anyopaque) sqlite.Error {
     if (conn.violation) return error.Misuse;
     return switch (conn.refused) {
         .fenced => error.CommitSetBroken,
-        .conflict => error.BusySnapshot,
+        .conflict => error.Conflict,
         .busy => error.Busy,
         .protocol, .rebuild => error.Misuse,
         .none => if (conn.isBroken()) error.CommitSetBroken else error.Constraint,
     };
+}
+
+/// A statement failed with `Conflict`. In the caller's transaction, end it
+/// now, savepoints and all (SQLite keeps a transaction open after a refused
+/// write; a refused commit has already rolled back), and fail every later
+/// statement with `Conflict` until the caller's `rollback`, so no statement
+/// runs in autocommit mode believing it is in that transaction. A statement
+/// in autocommit mode was its own transaction: nothing is left.
+fn onConflict(context: *anyopaque, in_transaction: bool) void {
+    const coordination = coordinationFrom(context);
+    const conn = coordination.conn;
+    if (!in_transaction) return;
+    conn.statement_read = null;
+    conn.rollbackOpen();
+    coordination.savepoints = .{};
+    conn.endCommit();
+    coordination.conflicted = true;
+}
+
+fn rollback(context: *anyopaque) bool {
+    const coordination = coordinationFrom(context);
+    if (!coordination.conflicted) return false;
+    coordination.conflicted = false;
+    return true;
+}
+
+fn conflicted(context: *anyopaque) bool {
+    return coordinationFrom(context).conflicted;
+}
+
+fn setBusyTimeout(context: *anyopaque, milliseconds: u32) void {
+    connFrom(context).setBusyTimeout(@intCast(milliseconds));
+}
+
+fn refusal(context: *anyopaque) ?sqlite.Error {
+    return if (connFrom(context).refused == .conflict) error.Conflict else null;
 }
 
 fn setAuthorizer(context: *anyopaque, callback: ?sqlite.Authorizer, user: ?*anyopaque) void {

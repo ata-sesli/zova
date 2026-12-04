@@ -54,9 +54,12 @@ pub const Error = error{
     /// A connection's commit protocol (`Coordinator`) found its set broken
     /// (zova_error.zig).
     CommitSetBroken,
+    /// A multi-writer CWAL transaction was aborted because it conflicted
+    /// with another writer (zova_error.zig).
+    Conflict,
 };
 
-fn sqlAfterTrivia(sql: []const u8) []const u8 {
+pub fn sqlAfterTrivia(sql: []const u8) []const u8 {
     var rest = sql;
     while (rest.len != 0) {
         rest = std.mem.trimStart(u8, rest, " \t\n\r\x0b\x0c");
@@ -175,14 +178,31 @@ pub const Coordinator = struct {
     begin_statement_read: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) Error!void,
     /// Before the first step of any other statement in autocommit mode: it
     /// may start a transaction, or write and commit on its own. An error
-    /// fails the step before SQLite runs it.
-    begin_statement_write: *const fn (context: *anyopaque) Error!void,
+    /// fails the step before SQLite runs it. True: the protocol ran the
+    /// statement itself (a transaction start it opens its own way), and the
+    /// step reports it done without running it.
+    begin_statement_write: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) Error!bool,
     /// `statement` finished, was reset or was finalized: end the read
     /// transaction it owns, if any.
     end_statement_read: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) void,
     /// The open transaction is a query's own read from
     /// `begin_statement_read`, not one the caller started.
     in_statement_read: *const fn (context: *anyopaque) bool,
+    /// A statement failed with `Conflict`; `in_transaction`: the caller had
+    /// a transaction open when it started. The protocol ends that
+    /// transaction, and later statements fail with `Conflict` until
+    /// `rollback`.
+    conflict: *const fn (context: *anyopaque, in_transaction: bool) void,
+    /// The caller's `rollback`. True when it was the rollback a `Conflict`
+    /// awaits: no transaction is open, and nothing is left to run.
+    rollback: *const fn (context: *anyopaque) bool,
+    /// Whether a `Conflict` awaits the caller's `rollback`.
+    conflicted: *const fn (context: *anyopaque) bool,
+    /// Set the busy timeout of the protocol and of the connection.
+    set_busy_timeout: *const fn (context: *anyopaque, milliseconds: u32) void,
+    /// The error for a statement the protocol refused in a way SQLite
+    /// reports as `SQLITE_LOCKED`, if it did.
+    refusal: *const fn (context: *anyopaque) ?Error,
 };
 
 const coordinator_key = "zova_commit_coordinator";
@@ -278,7 +298,13 @@ fn connectionError(handle: *c.sqlite3, rc: c_int) Error {
     if (extended == c.SQLITE_CONSTRAINT_COMMITHOOK) {
         if (coordinatorOf(handle)) |co| return recordFailure(handle, co.commit_refused(co.context));
     }
-    if (rc == c.SQLITE_BUSY and extended == c.SQLITE_BUSY_SNAPSHOT) return recordFailure(handle, error.BusySnapshot);
+    if (rc == c.SQLITE_BUSY and extended == c.SQLITE_BUSY_SNAPSHOT) {
+        // On a multi-writer set a stale write is a conflict with another
+        // writer: the whole transaction must run again.
+        if (coordinatorOf(handle) != null) return recordFailure(handle, error.Conflict);
+        return recordFailure(handle, error.BusySnapshot);
+    }
+    if (rc == c.SQLITE_LOCKED) if (coordinatorOf(handle)) |co| if (co.refusal(co.context)) |err| return recordFailure(handle, err);
     return failed(handle, rc);
 }
 
@@ -463,8 +489,17 @@ pub const Database = struct {
     }
 
     /// Roll back the active transaction using SQLite's normal `rollback` semantics.
+    /// After `Conflict` on a CWAL set, it succeeds with nothing to roll back.
     pub fn rollback(self: *Database) Error!void {
+        if (self.coordinator()) |co| if (co.rollback(co.context)) return;
         try self.exec("rollback");
+    }
+
+    /// Whether a `Conflict` on a CWAL set awaits `rollback`: until then,
+    /// every statement fails with `Conflict`.
+    pub fn conflicted(self: *const Database) bool {
+        const co = self.coordinator() orelse return false;
+        return co.conflicted(co.context);
     }
 
     /// Create a named SQLite savepoint.
@@ -504,6 +539,7 @@ pub const Database = struct {
     /// Passing 0 clears the busy handler, matching SQLite's C API.
     pub fn setBusyTimeout(self: *Database, milliseconds: u32) Error!void {
         if (milliseconds > std.math.maxInt(c_int)) return error.Misuse;
+        if (self.coordinator()) |co| return co.set_busy_timeout(co.context, milliseconds);
         const rc = c.sqlite3_busy_timeout(self.handle, @intCast(milliseconds));
         if (rc != c.SQLITE_OK) return mapResultCode(rc);
     }
@@ -930,15 +966,20 @@ pub const Statement = struct {
         // A commit protocol may give a query that would read in autocommit
         // mode a read transaction of its own (a CWAL reader: one view of
         // every member, which SQLite's per-file lazy reads cannot promise).
-        if (c.sqlite3_stmt_busy(self.handle) == 0 and c.sqlite3_get_autocommit(connection_handle) != 0) {
-            if (coordinatorOf(connection_handle)) |co| {
-                if (isQuery(self.handle)) try co.begin_statement_read(co.context, self.handle) else try co.begin_statement_write(co.context);
+        const co = coordinatorOf(connection_handle);
+        const in_transaction = c.sqlite3_get_autocommit(connection_handle) == 0;
+        if (c.sqlite3_stmt_busy(self.handle) == 0 and !in_transaction) {
+            if (co) |coord| {
+                if (isQuery(self.handle)) {
+                    try coord.begin_statement_read(coord.context, self.handle);
+                } else if (try coord.begin_statement_write(coord.context, self.handle)) return .done;
             }
         }
         const rc = c.sqlite3_step(self.handle);
         if (rc == c.SQLITE_ROW) return .row;
         const result: Error!Step = if (rc == c.SQLITE_DONE) .done else connectionError(connection_handle, rc);
         endStatementRead(connection_handle, self.handle);
+        if (result == error.Conflict) if (co) |coord| coord.conflict(coord.context, in_transaction);
         return result;
     }
 

@@ -5,7 +5,7 @@ pub const version = @import("version.zig");
 const zova = @import("zova.zig");
 
 pub const Database = zova.Database;
-/// One writer and N read-only readers on one database set; see pool.zig.
+/// Writers and N read-only readers on one database set; see pool.zig.
 pub const Pool = @import("pool.zig").Pool;
 pub const PoolOptions = @import("pool.zig").PoolOptions;
 pub const Error = zova.Error;

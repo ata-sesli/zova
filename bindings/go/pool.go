@@ -17,6 +17,10 @@ type PoolOptions struct {
 	// ReaderCount is the number of read-only reader handles, fixed for the
 	// life of the pool. Zero selects 4; at most 64.
 	ReaderCount uint32
+	// WriterCount is the number of writer handles, fixed for the life of
+	// the pool. Zero selects 1; at most 64. More than one needs a CWAL
+	// database: on plain WAL OpenPool fails with StatusInvalidArgument.
+	WriterCount uint32
 	// ReadOnly opens every handle, the writer included, read-only.
 	ReadOnly bool
 	// BusyTimeoutMS is the SQLite busy timeout of every handle. Zero
@@ -29,21 +33,29 @@ type PoolOptions struct {
 	Plugins []LinkedPlugin
 }
 
-// Pool holds one writer handle and N read-only reader handles on one
-// database file. It is safe for concurrent use by multiple goroutines.
+// Pool holds writer handles and read-only reader handles on one database
+// file. It is safe for concurrent use by multiple goroutines.
 //
 // Reader and Writer check out a handle as a *DB that belongs to the caller
 // until it calls Close on it; Close hands the handle back to the pool,
-// rolling back a transaction still open on it. The writer's Begin starts an
-// immediate transaction. Reads on different readers run in parallel with
-// each other and with the writer.
+// rolling back a transaction still open on it. Reads on different readers
+// run in parallel with each other and with the writers.
+//
+// On plain WAL the pool has one writer, and its Begin starts an immediate
+// transaction. On CWAL a pool may have up to 64 writers. A writer's Begin is
+// optimistic: it waits for nothing, and when another writer committed a
+// change the transaction read or wrote first, a statement or Commit fails
+// with StatusConflict until the transaction is rolled back. BeginImmediate
+// reserves every member instead. Zova calls such as KVPut or PutVector
+// reserve only the members they write, so writers on different members
+// commit in parallel.
 type Pool struct {
 	// mu is held for reading around every native call on a live pool and
 	// for writing by Close, so the native pool is not freed under a call.
 	mu      sync.RWMutex
 	ptr     *C.zova_pool
 	readers chan struct{} // one token per free reader
-	writer  chan struct{} // one token while the writer is free
+	writers chan struct{} // one token per free writer
 	done    chan struct{} // closed by Close
 }
 
@@ -76,7 +88,7 @@ func OpenPool(path string, options PoolOptions) (*Pool, error) {
 		busy_timeout_ms:        C.uint32_t(options.BusyTimeoutMS),
 		extension_bundle_paths: args.paths, extension_bundle_count: args.count,
 		trust_store_path: args.trust, plugins: cPlugins, plugin_count: C.size_t(len(options.Plugins)),
-		out_pool: out, out_error_message: message,
+		out_pool: out, out_error_message: message, writer_count: C.uint32_t(options.WriterCount),
 	}
 	if status := C.zova_pool_open(&request); status != C.ZOVA_OK {
 		return nil, statusWithMessage(status, takeMessage(message))
@@ -84,20 +96,29 @@ func OpenPool(path string, options PoolOptions) (*Pool, error) {
 	if *out == nil {
 		return nil, newError(StatusInvalidArgument, "Zova returned a nil pool handle")
 	}
-	pool := &Pool{ptr: *out, writer: make(chan struct{}, 1), done: make(chan struct{})}
+	pool := &Pool{ptr: *out, done: make(chan struct{})}
 	var count C.uint32_t
 	_ = C.zova_pool_reader_count(pool.ptr, &count)
 	pool.readers = make(chan struct{}, int(count))
 	for i := 0; i < int(count); i++ {
 		pool.readers <- struct{}{}
 	}
-	pool.writer <- struct{}{}
+	_ = C.zova_pool_writer_count(pool.ptr, &count)
+	pool.writers = make(chan struct{}, int(count))
+	for i := 0; i < int(count); i++ {
+		pool.writers <- struct{}{}
+	}
 	return pool, nil
 }
 
 // ReaderCount returns the number of reader handles.
 func (p *Pool) ReaderCount() int {
 	return cap(p.readers)
+}
+
+// WriterCount returns the number of writer handles.
+func (p *Pool) WriterCount() int {
+	return cap(p.writers)
 }
 
 // Reader checks out a free read-only reader, waiting until one is free, ctx
@@ -108,10 +129,10 @@ func (p *Pool) Reader(ctx context.Context) (*DB, error) {
 	})
 }
 
-// Writer checks out the writer, waiting like Reader. Close the returned DB to
-// hand it back.
+// Writer checks out a free writer, waiting like Reader. Close the returned DB
+// to hand it back.
 func (p *Pool) Writer(ctx context.Context) (*DB, error) {
-	return p.checkout(ctx, p.writer, func(request *C.zova_pool_acquire_request) C.zova_status {
+	return p.checkout(ctx, p.writers, func(request *C.zova_pool_acquire_request) C.zova_status {
 		return C.zova_pool_acquire_writer(request)
 	})
 }

@@ -254,8 +254,8 @@ private `_zova_*` tables.
 
 ## Pools
 
-`OpenPool` opens one writer and a fixed number of read-only readers on one
-database file. A `*Pool` is safe to use from many goroutines.
+`OpenPool` opens a fixed number of writers (one by default) and read-only
+readers on one database file. A `*Pool` is safe to use from many goroutines.
 
 ```go
 pool, err := zova.OpenPool("app.zova", zova.PoolOptions{ReaderCount: 4})
@@ -277,8 +277,13 @@ reader, err := pool.Reader(ctx)
 What runs in parallel: each reader and the writer are separate SQLite
 connections, so up to `ReaderCount` reads run at the same time as one write.
 In WAL mode a reader sees the last committed state and does not wait for the
-writer. Writes still run one at a time, on the single writer. A reader
-rejects writes with `StatusReadOnly`.
+writer. With one writer, writes run one at a time. On a CWAL database,
+`WriterCount` up to 64 opens several writers: their `Begin` is optimistic, a
+transaction that conflicts with another writer's commit fails with
+`StatusConflict` until it is rolled back, and Zova calls such as `KvPut` or
+`PutVector` on different members commit in parallel. `BeginImmediate`
+reserves every member instead. A reader rejects writes with
+`StatusReadOnly`.
 
 - `Reader(ctx)` and `Writer(ctx)` wait until a handle is free, the context is
   done (its error is returned), or the pool closes.
@@ -290,7 +295,9 @@ rejects writes with `StatusReadOnly`.
   functions run on several handles at once, so they must be safe for
   concurrent use.
 - In-memory databases are refused. `ReaderCount` 0 selects 4 and at most 64
-  are allowed; `BusyTimeoutMS` 0 selects 5000.
+  are allowed; `WriterCount` 0 selects 1 and at most 64 are allowed, more than
+  one only on CWAL (`StatusInvalidArgument` on plain WAL); `BusyTimeoutMS` 0
+  selects 5000.
 
 ## Savepoints
 

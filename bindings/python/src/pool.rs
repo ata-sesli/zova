@@ -1,4 +1,4 @@
-//! `Pool`: one writer and N read-only readers shared by Python threads.
+//! `Pool`: writers and read-only readers shared by Python threads.
 
 use crate::database::PyDatabase;
 use crate::error::{closed_error, zova_error};
@@ -30,7 +30,8 @@ pub(crate) fn without_gil<T>(py: Python<'_>, f: impl FnOnce() -> T) -> T {
         .into_inner()
 }
 
-/// One writer and N read-only readers on one database file.
+/// Writers (one on plain WAL, up to 64 on CWAL) and read-only readers on
+/// one database file.
 ///
 /// The pool is safe to share between threads. `reader()` and `writer()`
 /// check out a handle as a `Database` that belongs to the calling thread
@@ -64,10 +65,12 @@ fn checkout_timeout(timeout: Option<f64>) -> PyResult<Option<Duration>> {
 #[pymethods]
 impl PyPool {
     /// Open a pool on an existing database file. `reader_count` 0 selects 4
-    /// (at most 64); `busy_timeout_ms` 0 selects 5000. Bundles and plugins
+    /// (at most 64); `writer_count` 0 selects 1 (at most 64; more than one
+    /// needs CWAL); `busy_timeout_ms` 0 selects 5000. Bundles and plugins
     /// load once for every handle. In-memory databases are refused.
     #[staticmethod]
-    #[pyo3(signature = (path, *, reader_count = 0, read_only = false, busy_timeout_ms = 0, extension_bundles = None, trust_store_path = None, plugins = None))]
+    #[pyo3(signature = (path, *, reader_count = 0, read_only = false, busy_timeout_ms = 0, extension_bundles = None, trust_store_path = None, plugins = None, writer_count = 0))]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         path: &str,
         reader_count: u32,
@@ -76,9 +79,11 @@ impl PyPool {
         extension_bundles: Option<Vec<String>>,
         trust_store_path: Option<String>,
         plugins: Option<Vec<PyRef<'_, PyLinkedPlugin>>>,
+        writer_count: u32,
     ) -> PyResult<Self> {
         let options = zova_rust::PoolOptions {
             reader_count,
+            writer_count,
             read_only,
             busy_timeout_ms,
         };
@@ -108,6 +113,12 @@ impl PyPool {
         Ok(self.pool()?.reader_count())
     }
 
+    /// Number of writer handles.
+    #[getter]
+    pub(crate) fn writer_count(&self) -> PyResult<u32> {
+        Ok(self.pool()?.writer_count())
+    }
+
     /// Check out a free reader, waiting up to `timeout` seconds (None: until
     /// one is free). Raises `ZovaError` with status `BUSY` on timeout. The
     /// wait releases the GIL.
@@ -119,7 +130,9 @@ impl PyPool {
         Ok(PyDatabase::pooled(reader.into_database()))
     }
 
-    /// Check out the writer, waiting like `reader()`.
+    /// Check out a free writer, waiting like `reader()`. On CWAL a writer's
+    /// `begin()` is optimistic: a conflicting transaction raises `ZovaError`
+    /// with status `CONFLICT` until it is rolled back.
     #[pyo3(signature = (timeout = None))]
     pub(crate) fn writer(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<PyDatabase> {
         let pool = self.pool()?;

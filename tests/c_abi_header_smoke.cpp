@@ -32,8 +32,9 @@ static_assert(ZOVA_UNSUPPORTED_LEGACY_FORMAT == 37, "legacy format status values
 static_assert(ZOVA_NO_MIGRATION_PATH == 38, "no migration path status values are stable");
 static_assert(ZOVA_BUSY_SNAPSHOT == 19, "busy snapshot status value is stable");
 static_assert(ZOVA_POOL_WAIT_FOREVER == UINT32_MAX, "pool wait-forever value is stable");
-static_assert(sizeof(zova_pool_open_request) == 80 && offsetof(zova_pool_open_request, reader_count) == 12 &&
-                  offsetof(zova_pool_open_request, busy_timeout_ms) == 16 && offsetof(zova_pool_open_request, out_pool) == 64,
+static_assert(sizeof(zova_pool_open_request) == 88 && offsetof(zova_pool_open_request, reader_count) == 12 &&
+                  offsetof(zova_pool_open_request, busy_timeout_ms) == 16 && offsetof(zova_pool_open_request, out_pool) == 64 &&
+                  offsetof(zova_pool_open_request, writer_count) == 80,
               "pool open request layout is stable");
 static_assert(sizeof(zova_pool_acquire_request) == 24 && offsetof(zova_pool_acquire_request, timeout_ms) == 8 &&
                   offsetof(zova_pool_acquire_request, out_db) == 16,
@@ -150,6 +151,7 @@ int main() {
         zova_pool_open(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_pool_close(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_pool_reader_count(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_pool_writer_count(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_pool_acquire_reader(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_pool_acquire_writer(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_pool_release(nullptr) != ZOVA_INVALID_ARGUMENT ||

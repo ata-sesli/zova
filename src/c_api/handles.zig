@@ -88,8 +88,10 @@ pub const DatabaseHandle = struct {
     /// pool handle is closed by `zova_pool_close`, never by
     /// `zova_database_close`.
     pool: ?*PoolHandle = null,
-    /// Reader index in the pool, or `pool_writer_slot` for the writer.
+    /// Reader or writer index in the pool (`pool_writer`).
     pool_slot: u32 = 0,
+    /// A pool writer, not a reader.
+    pool_writer: bool = false,
     /// Set while a pool handle is not checked out; ordinary calls refuse it.
     pool_idle: bool = false,
 };
@@ -124,11 +126,9 @@ pub fn storeViewHandle(db: ?*zova_database) ?*StoreViewHandle {
     return @alignCast(@fieldParentPtr("abi_tag", tag));
 }
 
-pub const pool_writer_slot = std.math.maxInt(u32);
-
 pub const PoolHandle = struct {
     checkout: pool_impl.Checkout,
-    writer: *DatabaseHandle,
+    writers: []*DatabaseHandle,
     readers: []*DatabaseHandle,
     dynamic_extensions: ?zova.DynamicExtensionSet = null,
     extension_registry: ?zova.DynamicExtensionOwnedRegistry = null,
@@ -138,13 +138,13 @@ pub const PoolHandle = struct {
     /// is open.
     live_subscriptions: std.atomic.Value(usize) = .init(0),
 
-    /// The writer first, then every reader.
+    /// Every writer, then every reader.
     pub fn member(self: *PoolHandle, index: usize) *DatabaseHandle {
-        return if (index == 0) self.writer else self.readers[index - 1];
+        return if (index < self.writers.len) self.writers[index] else self.readers[index - self.writers.len];
     }
 
     pub fn memberCount(self: *const PoolHandle) usize {
-        return self.readers.len + 1;
+        return self.writers.len + self.readers.len;
     }
 };
 

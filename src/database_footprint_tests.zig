@@ -375,7 +375,7 @@ test "under CWAL hasChanged and notifications leave declared calls to their memb
     try expectDeclaredCommit(.member(vectors));
 }
 
-test "the commit check reports a declared transaction that wrote outside its footprint" {
+test "a declared transaction cannot write outside its footprint, and the commit check reports a read outside it" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -389,12 +389,20 @@ test "the commit check reports a declared transaction that wrote outside its foo
     cwal_set.assert_footprints = false;
     defer cwal_set.assert_footprints = assert_footprints;
     try db.exec("create table main.t (x)");
+    try db.setBusyTimeout(1);
+    // The declared transaction reserved only {vector store} (#315): the
+    // engine refuses a write to main.
     try db.sqlite_db.beginDeclared(.member(vectors));
-    try db.exec("insert into main.t values (1)");
+    try std.testing.expectError(error.Busy, db.exec("insert into main.t values (1)"));
+    try db.sqlite_db.rollback();
+    // Reads are not refused: the commit check reports one outside the
+    // footprint.
+    try db.sqlite_db.beginDeclared(.member(vectors));
+    try std.testing.expectEqual(@as(i64, 0), try testingCount(&db, "select count(*) from main.t"));
+    try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
     try db.sqlite_db.commit();
-    // Main was written, and read for the write, outside {vector store}.
     const commit = cwal_set.last_declared_commit.?;
     const excess = commit.declared.excess(commit.touched.read, commit.touched.write);
-    try std.testing.expectEqual(slotBit(0), excess.write);
-    try std.testing.expectEqual(@as(u32, 0), excess.read & ~slotBit(0));
+    try std.testing.expectEqual(@as(u32, 0), excess.write);
+    try std.testing.expectEqual(slotBit(0), excess.read);
 }

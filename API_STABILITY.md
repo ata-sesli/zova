@@ -190,9 +190,10 @@ new one.
 One C database handle may be called from multiple threads, but calls on that
 handle are serialized. Child handles share the same serialization boundary.
 This is safety, not parallel execution. Use separate database handles for true
-concurrent SQLite work. A pool (`Pool` in Zig, `zova_pool` in C) owns one
-writer handle and N read-only reader handles and hands each to one caller at a
-time; see [Concurrency](docs/concurrency.md#pool-one-writer-and-n-readers).
+concurrent SQLite work. A pool (`Pool` in Zig, `zova_pool` in C) owns
+writer handles (one on plain WAL, up to 64 on a CWAL set) and N read-only
+reader handles and hands each to one caller at a time; see
+[Concurrency](docs/concurrency.md#pool-writers-and-readers).
 
 Language bindings may impose a stricter policy. Rust's single-owner `Database`
 is not `Send` or `Sync`; `SharedDatabase` is the explicit serialized shared

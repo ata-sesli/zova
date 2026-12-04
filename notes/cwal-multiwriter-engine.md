@@ -219,26 +219,86 @@ next write after a full backfill.
 
 ### Strategies
 
-The engine provides two transaction strategies as primitives
-(`Conn.beginDeclared(read_mask, write_mask)` and `Conn.beginOcc()`). #315
-selects between them. Until then, `cwal_set` begins every writable
-transaction declared on all members, read and write. That serialises
-writers on one set, so no Zova caller sees `Conflict`, and 64 writable
-handles can be open at once.
+The engine provides the transaction strategies as primitives
+(`Conn.beginDeclared(read_mask, write_mask)`, `Conn.beginOcc()` and the
+statement-level `Conn.beginWriteStatement`). #315 selects between them in
+`cwal_set.begin`, once per transaction:
+
+- a Zova call whose footprint is complete and writes: declared on exactly
+  its footprint (`read | write`, `write`);
+- a Zova call whose footprint only reads: the coordinated read snapshot;
+- `beginImmediate` and SQL `BEGIN IMMEDIATE`: declared EX on every present
+  member, never `Conflict`;
+- `begin`, SQL `BEGIN` and a `SAVEPOINT` outside a transaction: OCC;
+- a SQL statement outside a transaction that writes: statement-level OCC
+  (`stmt_occ`), whose read set is exactly the members the statement read
+  (`read_touched`).
+
+The strategy is fixed at begin; a Zova call or savepoint inside a
+transaction keeps the transaction's strategy.
+
+`Conflict` is produced in `cwal.zig` by the OCC first write
+(`firstWrite`, `statementOccWrite`) and by the commit check (`commitHook`),
+reported to SQLite through `refusalCode` (`SQLITE_BUSY_SNAPSHOT`, or
+`SQLITE_LOCKED` for a statement so that SQLite does not retry it), and
+mapped to `error.Conflict` in `sqlite.zig` (`connectionError`). `cwal_set`
+makes it sticky until the rollback (`onConflict`, `conflicted`): every later
+statement, Zova call, savepoint and commit returns `Conflict`, the
+transaction's notifications are discarded, and any rollback succeeds. A
+statement-level OCC that times out on its first member returns `Busy`, not
+`Conflict`, because it holds nothing to roll back.
 
 **OCC read set (deviation from the prototype).** The prototype opened a
 member's snapshot lazily at its first access and validated only the members
 a transaction touched. The engine opens every member's snapshot at begin,
 because SQLite starts a member's read transaction on its own at first
-access and the engine cannot place it at the cut from inside the VFS. An
-OCC commit therefore validates and takes `R[s]` SH on every member it did
-not write (`present & ~wmask`). This is conservative, never unsafe: two
-OCC writers with disjoint write sets refuse each other (`Busy` or
-`Conflict`) while either holds its `R` EX, where the prototype let both
-commit. Tracking the touched members needs either an explicit access
-declaration in the API or SQLite-level snapshot placement; #315 decides
-whether the strategy needs it. The directed scenario C4 (two torn commits)
-is therefore exercised with declared writers only.
+access and the engine cannot place it at the cut from inside the VFS. A
+caller's OCC commit therefore validates and takes `R[s]` SH on every member
+it did not write (`present & ~wmask`). This is conservative, never unsafe:
+two caller OCC transactions with disjoint write sets that overlap in time
+conflict when one commits first, where the prototype let both commit.
+#315 keeps this for caller transactions: an exact read set needs per-member
+access tracking (an authorizer or SQLite-level snapshot placement), and the
+writers that must run in parallel on disjoint members (D17) are Zova calls,
+which are declared on their exact footprint, and raw statements outside a
+transaction, whose statement-level OCC records the members each statement
+read. The directed scenario C4 (two torn commits) is therefore exercised
+with declared writers only.
+
+### Contention (REPORT.md section 5)
+
+Section 5 requires that OCC writers keep making progress beside a stream of
+declared writers on the same member. The mechanism is a bounded wait for the
+first `R[s]` EX of an OCC transaction or statement (`acquireFirst`): a
+non-blocking attempt, then randomized exponential backoff within the busy
+timeout. The pause starts at 20 µs shifted left by the number of recent
+conflicts on that member (at most 6, so at most 1.28 ms), is drawn from
+`[d/2, d]`, and doubles up to 4 ms. A transaction that does not get the
+member before its deadline fails with `Conflict` (`Busy` for a statement).
+
+A pending-exclusive flag on the shared page, which made new declared
+reservations of a member yield to a waiting OCC writer, was implemented and
+measured, then removed. On the X6 scenario of `mw_process_tests.zig` (two
+declared workers, 40 transactions each, reading member 0 and writing member 1
+or 2 with a 10 ms hold, beside two OCC workers with 20 transactions each
+writing member 0, real processes), the mean number of failed attempts per
+OCC commit was:
+
+| Variant | Mean failed attempts per commit |
+| --- | --- |
+| backoff only (kept) | 0.10-0.28 |
+| backoff and pending-exclusive flag | 1.45-1.63 |
+| no first wait (`occ-no-first-wait` mutation) | 7.4-10 |
+
+With three declared workers at 20 ms holds, the flag gave 2.05-2.2 and
+backoff alone 0.18-0.23 (the mutation 22-25). The flag starves no one, but it
+makes declared writers queue behind OCC writers whose validation then fails
+on the members those declared writers changed meanwhile, so it costs more
+attempts than it saves. The shared page layout is unchanged.
+
+The X6 test fails when any OCC worker exhausts its deadline or the mean
+exceeds `x6_mean_failed_bound` (3.0), and catches the `occ-no-first-wait`
+mutation.
 
 ### Recovery when alone
 

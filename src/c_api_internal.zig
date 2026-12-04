@@ -772,6 +772,7 @@ pub const zova_subscription_close = @import("c_api/notifications.zig").zova_subs
 pub const zova_pool_open = @import("c_api/pool.zig").zova_pool_open;
 pub const zova_pool_close = @import("c_api/pool.zig").zova_pool_close;
 pub const zova_pool_reader_count = @import("c_api/pool.zig").zova_pool_reader_count;
+pub const zova_pool_writer_count = @import("c_api/pool.zig").zova_pool_writer_count;
 pub const zova_pool_acquire_reader = @import("c_api/pool.zig").zova_pool_acquire_reader;
 pub const zova_pool_acquire_writer = @import("c_api/pool.zig").zova_pool_acquire_writer;
 pub const zova_pool_release = @import("c_api/pool.zig").zova_pool_release;
