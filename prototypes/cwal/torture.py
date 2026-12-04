@@ -112,6 +112,13 @@ def snap_state(d):
     return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", out)}
 
 
+def multi_writer(state):
+    """Whether snap_state's fields come from the multi-writer engine's page.
+    Only that page reports a layout (3 from #314, 4 from #303's clean-close
+    flag), so this holds for every later layout too."""
+    return "layout" in state
+
+
 class Progress:
     def __init__(self, label, total):
         self.label, self.total, self.done, self.t0, self.last = label, total, 0, time.time(), 0
@@ -1589,8 +1596,9 @@ def dp_no_cross_flag(work):
     keeping the set open (so no recovery runs): a new writer must refuse
     (Broken, exit 3), readers must see no mixed state, and recovery after
     the last handle closes must repair the set. On the multi-writer engine
-    (page layout 3, #314 section 4) the dead commit is fenced instead, and
-    the new writer recovers the fence online while the holder stays open."""
+    (page layout 3 or later, #314 section 4) the dead commit is fenced
+    instead, and the new writer recovers the fence online while the holder
+    stays open."""
     d, h, err = torn_under_holder(work, "xflag", "commit-sync-next")
     if err:
         kill(h)
@@ -1602,11 +1610,11 @@ def dp_no_cross_flag(work):
     mixed = int(m.group(1)) if m else -1
     release(h)
     cerr, rec = ncheck(d, 3, "cwal", [])
-    if st.get("layout") == 3:
+    if multi_writer(st):
         log = debug_log(d)
         fence = "dead commit" in log and re.search(r"fence \d+ (dropped|completed)", log) is not None
         ok = fence and w2.returncode == 0 and rd.returncode == 0 and mixed == 0 and cerr is None
-        return ok, f"layout=3 fence_recovered={fence} writer2_exit={w2.returncode} reader_exit={rd.returncode} mixed={mixed} check={cerr or 'ok'} recovery={rec}"
+        return ok, f"layout={st['layout']} fence_recovered={fence} writer2_exit={w2.returncode} reader_exit={rd.returncode} mixed={mixed} check={cerr or 'ok'} recovery={rec}"
     ok =st.get("seq", 0) % 2 == 1 and st.get("cross") == 1 and w2.returncode == 3 and rd.returncode == 0 and mixed == 0 and cerr is None and rec == "rollback"
     return ok, f"seq={st.get('seq')} cross={st.get('cross')} writer2_exit={w2.returncode} reader_exit={rd.returncode} mixed={mixed} check={cerr or 'ok'} recovery={rec}"
 
@@ -1643,12 +1651,12 @@ def dp_r3(work, same_process):
     read before mapping) and refuse, changing no WAL. With same_process,
     the opener's process also holds a handle on an unrelated set.
 
-    On the multi-writer engine (page layout 3) an opener that is not alone
-    refuses a page of another layout before it reads any head, so the late
-    alone path is not reachable this way (dp_late_alone covers it). The
-    opener must refuse at once, and the next opener, alone once the holder
-    died, must see the checkpointed torn commit and refuse; neither changes
-    a WAL."""
+    On the multi-writer engine (page layout 3 or later) an opener that is
+    not alone refuses a page of another layout before it reads any head, so
+    the late alone path is not reachable this way (dp_late_alone covers it).
+    The opener must refuse at once, and the next opener, alone once the
+    holder died, must see the checkpointed torn commit and refuse; neither
+    changes a WAL."""
     name = "r3-proc" if same_process else "r3"
     d, h, err = torn_under_holder(work, name, "commit-sync-next")
     if err:
@@ -1660,7 +1668,7 @@ def dp_r3(work, same_process):
             "print(*r, flush=True)\n"
             "os._exit(0)\n")
     ck = subprocess.run([sys.executable, "-c", code, os.path.join(d, "main.db")], capture_output=True, text=True).stdout.split()
-    layout = snap_state(d).get("layout")
+    st = snap_state(d)
     os.remove(os.path.join(d, "main.db-cwal-snap"))
     before = wal_sizes(d)
     args = ["nexec", d, "--files", 3, "--role", "reader", "--ready", 1] + (["--hold", other, "--hold-files", 2] if same_process else [])
@@ -1673,7 +1681,7 @@ def dp_r3(work, same_process):
     late = "alone after mapping" in log
     seen = "torn commit already checkpointed" in log
     ckpt_ok = len(ck) == 3 and ck[0] == "0" and int(ck[2]) > 0 and ck[1] == ck[2]
-    if layout == 3:
+    if multi_writer(st):
         refused = "shared page layout 0" in log and not seen
         o2 = run(args, {"CWAL_DEBUG": 1}, input="")
         alone_out = o2.stdout + o2.stderr
@@ -1682,7 +1690,7 @@ def dp_r3(work, same_process):
         ok = ckpt_ok and refused and "open-error ProtocolViolation" in out and after == before and "open-error ProtocolViolation" in alone_out and after2 == before and seen
         if other:
             rmset(other, ignore_errors=True)
-        return ok, f"layout=3 outsider_ckpt={'/'.join(ck)} shared_refused={refused} opener={' '.join(out.split())[:40]} alone_opener={' '.join(alone_out.split())[-40:]} wal_unchanged={after == before and after2 == before} backfill_seen={seen}"
+        return ok, f"layout={st['layout']} outsider_ckpt={'/'.join(ck)} shared_refused={refused} opener={' '.join(out.split())[:40]} alone_opener={' '.join(alone_out.split())[-40:]} wal_unchanged={after == before and after2 == before} backfill_seen={seen}"
     ok = ckpt_ok and reached and "open-error ProtocolViolation" in out and after == before and late and seen
     if other:
         rmset(other, ignore_errors=True)
