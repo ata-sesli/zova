@@ -157,7 +157,9 @@ const ObjectCase = struct {
 
 test "object reads keep one view while another handle deletes the object" {
     // Several content-defined chunks, so a read issues several statements.
-    const bytes = try allocator.alloc(u8, 400 * 1024);
+    // Every step of every read repeats a delete and a re-put of the object, so
+    // keep it to a few chunks; the check below keeps it at least that many.
+    const bytes = try allocator.alloc(u8, 32 * 1024);
     defer allocator.free(bytes);
     var prng = std.Random.DefaultPrng.init(259);
     prng.random().bytes(bytes);
@@ -169,6 +171,9 @@ test "object reads keep one view while another handle deletes the object" {
         var writer = try createWalSet(&paths, tmp.sub_path[0..], bound);
         defer writer.deinit();
         const id = try writer.putObject(bytes);
+        var manifest = try writer.objectManifest(allocator, id);
+        defer manifest.deinit(allocator);
+        try std.testing.expect(manifest.chunk_count >= 3);
         var reader = try Database.open(paths.main);
         defer reader.deinit();
 
