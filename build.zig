@@ -532,6 +532,20 @@ pub fn build(b: *std.Build) void {
     const install_read_scope_benchmark = b.addInstallArtifact(read_scope_benchmark, .{});
     b.step("build-read-scope-259", "Build bounded issue-259 read-scope benchmark").dependOn(&install_read_scope_benchmark.step);
 
+    // Issue #303: CWAL against plain WAL. scripts/bench-commit-modes.sh runs it.
+    const commit_modes_benchmark = b.addExecutable(.{
+        .name = "zova_commit_modes_benchmark",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/commit_modes.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    commit_modes_benchmark.root_module.addImport("zova", zova_module);
+    const install_commit_modes = b.addInstallArtifact(commit_modes_benchmark, .{});
+    b.step("build-commit-modes", "Build the issue-303 CWAL against plain WAL benchmark").dependOn(&install_commit_modes.step);
+
     // Issue #265: multi-handle stress programs and the reader-scaling
     // benchmark. scripts/stress-multi-handle.sh builds and runs all three.
     const stress_step = b.step("build-stress-265", "Build the issue-265 multi-handle stress programs and reader-scaling benchmark");
