@@ -944,3 +944,95 @@ test "test hooks are compiled in only when the build asks for them" {
         try std.testing.expect(!cwal.fault.powerLoss());
     }
 }
+
+/// How an optimistic write ends when another handle changes the set's
+/// membership generation between its begin and its commit (#315): true if
+/// the commit was refused with `Conflict` and wrote nothing. `statement`:
+/// a raw SQL statement in autocommit mode (statement-level OCC) instead of
+/// a caller transaction.
+fn occAcrossMembershipChange(statement: bool) !bool {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    const a = try cwal.Conn.open(paths.slice(), writer);
+    defer a.close();
+    const b = try cwal.Conn.open(paths.slice(), writer);
+    defer b.close();
+
+    if (statement) try b.beginWriteStatement() else try b.beginOcc();
+    if (!statement) try b.exec("insert into m1.t values (1, 'x')");
+    a.testingBumpGeneration();
+    const result = if (statement) b.exec("insert into m1.t values (1, 'x')") else b.commit();
+    b.rollbackOpen();
+    const refused = if (result) |_| false else |err| switch (err) {
+        error.Conflict => true,
+        else => return err,
+    };
+    try std.testing.expectEqual(@as(i64, if (refused) 0 else 1), try count(b, "select count(*) from m1.t"));
+    return refused;
+}
+
+test "an optimistic commit after a membership change returns Conflict (#315)" {
+    try std.testing.expect(try occAcrossMembershipChange(false));
+    try std.testing.expect(try occAcrossMembershipChange(true));
+    if (!cwal.hooks) return;
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "occ-no-generation-check";
+    try std.testing.expect(!try occAcrossMembershipChange(false));
+    try std.testing.expect(!try occAcrossMembershipChange(true));
+}
+
+/// After another handle changes the set's membership generation, run one
+/// begin of `kind` on a second writer and commit a write: whether the begin
+/// refreshed the handle to the new generation and the commit succeeded.
+fn beginAfterMembershipChange(kind: enum { occ, declared, read, statement }) !bool {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    const a = try cwal.Conn.open(paths.slice(), writer);
+    defer a.close();
+    const b = try cwal.Conn.open(paths.slice(), writer);
+    defer b.close();
+
+    a.testingBumpGeneration();
+    const page_generation = a.snap.?.generation;
+    switch (kind) {
+        .occ => try b.beginOcc(),
+        .declared => try b.beginDeclared(0b10, 0b10),
+        .read => try b.beginRead(0),
+        .statement => try b.beginWriteStatement(),
+    }
+    const refreshed = b.generation == page_generation and b.stats.generation_restarts == 1;
+    const result = if (kind == .statement) b.exec("insert into m1.t values (1, 'x')") else blk: {
+        b.exec("insert into m1.t values (1, 'x')") catch |err| break :blk err;
+        break :blk b.commit();
+    };
+    b.rollbackOpen();
+    if (result) |_| {} else |err| switch (err) {
+        error.Conflict => return false,
+        else => return err,
+    }
+    return refreshed;
+}
+
+test "a begin after a membership change refreshes the handle's generation and restarts (#315)" {
+    try std.testing.expect(try beginAfterMembershipChange(.occ));
+    try std.testing.expect(try beginAfterMembershipChange(.declared));
+    try std.testing.expect(try beginAfterMembershipChange(.read));
+    try std.testing.expect(try beginAfterMembershipChange(.statement));
+    if (!cwal.hooks) return;
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "no-generation-restart";
+    try std.testing.expect(!try beginAfterMembershipChange(.occ));
+    try std.testing.expect(!try beginAfterMembershipChange(.declared));
+    try std.testing.expect(!try beginAfterMembershipChange(.read));
+    try std.testing.expect(!try beginAfterMembershipChange(.statement));
+}
