@@ -316,6 +316,11 @@ unsupported-version error.
 - **Writers.** A CWAL set admits 64 read-write handles at once; the next
   read-write open fails with a busy error. Read-only handles are unlimited and
   run beside the writers.
+- **Queries outside a transaction.** A query stepped outside a transaction
+  reads every member at one commit and keeps that read until it finishes,
+  fails, or is reset or finalized. On the same handle, a write call or a
+  savepoint made meanwhile fails with a misuse error; finish or reset the
+  query first. New in 2.0: plain WAL and Zova 1.x allow the write.
 - **Do not open a member file with another SQLite library in the same
   process,** such as Python's `sqlite3` or a second copy of SQLite linked into
   the application. POSIX file locks belong to the process, so closing that

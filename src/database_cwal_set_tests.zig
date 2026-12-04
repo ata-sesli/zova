@@ -547,6 +547,39 @@ test "an autocommit select on a reader reads every member at one commit" {
     try std.testing.expect(try expectWhole(&reader, 1));
 }
 
+test "a Zova write while a query on the same writer is active returns Misuse" {
+    // 2.0 behavior change: an autocommit query on a CWAL writer holds a read
+    // of every member until it ends, and a write call's savepoint cannot
+    // start inside that read. Plain WAL and the 1.x engine allowed it.
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    {
+        var stmt = try db.prepare("select count(*) from t");
+        defer stmt.deinit();
+        try std.testing.expect(try stmt.step() == .row);
+        try std.testing.expectError(error.Misuse, db.kvPut("ns", "key", "value"));
+        try std.testing.expectError(error.Misuse, db.savepoint("s"));
+        try std.testing.expect(try stmt.step() == .done);
+    }
+    // The refused write left nothing behind, and the handle writes once the
+    // query has ended.
+    try std.testing.expect(sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
+    var missing = try db.kvGet(std.testing.allocator, "ns", "key");
+    defer missing.deinit(std.testing.allocator);
+    try std.testing.expect(!missing.found);
+    try db.kvPut("ns", "key", "value");
+    var got = try db.kvGet(std.testing.allocator, "ns", "key");
+    defer got.deinit(std.testing.allocator);
+    try std.testing.expect(got.found);
+}
+
 const BackupCommits = struct {
     writer: *Database,
     next: u32 = 0,
