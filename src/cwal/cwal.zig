@@ -226,7 +226,10 @@ pub const fault = struct {
     /// does not compare the marker root page with the torn commit's copy),
     /// "occ-no-first-wait" (an optimistic transaction does not wait for its
     /// first reservation), "stmt-occ-no-read-set" (a statement's optimistic
-    /// commit validates no member it read).
+    /// commit validates no member it read), "occ-no-generation-check" (an
+    /// optimistic commit ignores a membership change since its begin),
+    /// "no-generation-restart" (a begin keeps the handle's old membership
+    /// generation).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -1826,8 +1829,10 @@ pub const Role = enum { writer, reader };
 /// transaction's member changed since its cut. `Fenced`: a member belongs
 /// to a fenced commit that recovery did not finish. `Retry`: a snapshot
 /// could not open at the cut. `Rebuild`: a member's wal-index needs a
-/// rebuild outside the transaction (the begin restarts, N3).
-pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild };
+/// rebuild outside the transaction (the begin restarts, N3). `Stale`: the
+/// set's membership changed since this handle last refreshed it (the begin
+/// restarts, #315).
+pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale };
 
 /// Why the VFS gate or the commit hook refused SQLite (`Conn.refused`).
 /// `footprint`: a WAL lock on a member outside the open transaction's
@@ -1929,6 +1934,9 @@ pub const Stats = struct {
     truncated_failed: u64 = 0,
     gate_refusals: u64 = 0,
     rebuild_restarts: u64 = 0,
+    /// Begins that found the membership generation changed and refreshed
+    /// this handle's member set first (#315).
+    generation_restarts: u64 = 0,
     /// Online fence recoveries this handle ran, and how each ended.
     fence_recoveries: u64 = 0,
     fence_completed: u64 = 0,
@@ -1943,7 +1951,10 @@ pub const Conn = struct {
     /// The members' slots (`Options.slots`): bit `s` for slot `s`. Every
     /// per-member array below is indexed by slot.
     present: u32,
-    /// The shared page's membership generation this handle opened at.
+    /// The shared page's membership generation this handle's member set
+    /// and routing are for: set at open, and refreshed at the next begin
+    /// once the page's has changed (#315). An optimistic commit is refused
+    /// unless the page still has it.
     generation: u64 = 0,
     /// Main's file identity, part of the set's identity (`identity`).
     main_id: ?FileId = null,
@@ -2013,6 +2024,8 @@ pub const Conn = struct {
     cut_win: u32 = 0,
     /// The fenced members at the cut (`takeCut`).
     cut_fence: u32 = 0,
+    /// The membership generation at the cut (`takeCut`, `takeVersions`).
+    cut_generation: u64 = 0,
     cut_ver: [max_members]u64 = @splat(0),
     /// Members whose WAL write lock SQLite holds now.
     write_locked: u32 = 0,
@@ -3805,6 +3818,34 @@ pub const Conn = struct {
         conn.resetTxn();
     }
 
+    /// Whether the set's membership `generation` (read from the page) is
+    /// newer than the one this handle's member set is for, so the begin
+    /// must refresh it and restart (#315).
+    fn membershipStale(conn: *const Conn, generation: u64) bool {
+        if (fault.mutated("no-generation-restart")) return false;
+        return generation != conn.generation;
+    }
+
+    /// Bring this handle's member set up to the page's membership
+    /// generation, outside any transaction. Live membership changes (#295)
+    /// attach the members added and detach those removed here; until they
+    /// exist, only the generation changes.
+    fn refreshMembership(conn: *Conn) void {
+        conn.generation = @atomicLoad(u64, &conn.snap.?.generation, .seq_cst);
+        conn.stats.generation_restarts += 1;
+    }
+
+    /// Test-only: change the membership generation in a page update, as a
+    /// membership change (#295) does when its commit becomes visible.
+    pub fn testingBumpGeneration(conn: *Conn) void {
+        const p = conn.snap.?;
+        conn.pageLock();
+        _ = conn.pageBegin();
+        _ = @atomicRmw(u64, &p.generation, .Add, 1, .seq_cst);
+        conn.pageCommit(false);
+        conn.pageUnlock();
+    }
+
     /// Copy the cut, all under one unchanged `seq`: each member's `ver`,
     /// and, if `full` or some window is open, its header: the saved one if
     /// its window is open, its live one otherwise. Returns whether the cut
@@ -3817,6 +3858,7 @@ pub const Conn = struct {
             const win = d.win;
             conn.cut_win = win;
             conn.cut_fence = d.fence;
+            conn.cut_generation = @atomicLoad(u64, &p.generation, .seq_cst);
             for (0..max_members) |m| {
                 if (conn.has(m)) conn.cut_ver[m] = d.ver[m];
             }
@@ -3926,6 +3968,12 @@ pub const Conn = struct {
                     try conn.recoverFence(conn.fenced_member);
                     continue;
                 },
+                error.Stale => {
+                    if (restarts >= 8) return err;
+                    restarts += 1;
+                    conn.refreshMembership();
+                    continue;
+                },
                 else => return err,
             };
             return;
@@ -3961,6 +4009,7 @@ pub const Conn = struct {
         conn.resetTxn();
         errdefer conn.abandonBegin();
         const headers = try conn.takeCut(full);
+        if (conn.membershipStale(conn.cut_generation)) return error.Stale;
         try conn.exec(start);
         conn.txn = .read;
         if (!headers) {
@@ -3993,6 +4042,7 @@ pub const Conn = struct {
         conn.resetTxn();
         errdefer conn.abandonBegin();
         _ = try conn.takeCut(true);
+        if (conn.membershipStale(conn.cut_generation)) return error.Stale;
         // A fenced member would refuse the first write to it or the
         // commit: recover it first and restart, as a declared begin does.
         if (conn.cut_fence & conn.present != 0) {
@@ -4025,6 +4075,10 @@ pub const Conn = struct {
         conn.resetTxn();
         errdefer conn.abandonBegin();
         try conn.reserve(rmask, wmask);
+        // Under the reservations: a membership change that removes one of
+        // these members waits for them (#295), so the footprint, computed
+        // at this handle's generation, stays valid to the commit.
+        if (conn.membershipStale(@atomicLoad(u64, &conn.snap.?.generation, .seq_cst))) return error.Stale;
         conn.txn = .declared;
         try conn.exec(start);
     }
@@ -4114,6 +4168,12 @@ pub const Conn = struct {
         while (true) {
             conn.resetTxn();
             conn.takeVersions();
+            if (conn.membershipStale(conn.cut_generation)) {
+                if (restarts >= 8) return error.Stale;
+                restarts += 1;
+                conn.refreshMembership();
+                continue;
+            }
             const fenced = conn.cut_fence & conn.present;
             if (fenced == 0) break;
             if (restarts >= 8) return error.Fenced;
@@ -4135,6 +4195,7 @@ pub const Conn = struct {
             const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
             conn.cut_win = d.win;
             conn.cut_fence = d.fence;
+            conn.cut_generation = @atomicLoad(u64, &p.generation, .seq_cst);
             for (0..max_members) |m| {
                 if (conn.has(m)) conn.cut_ver[m] = d.ver[m];
             }
@@ -4281,6 +4342,17 @@ pub const Conn = struct {
         }
         conn.pageLock();
         const cur = conn.view();
+        // A membership change since this handle's begin (#295) may have
+        // removed or rerouted a member this transaction wrote or read
+        // routing for (I5). Membership changes only in page updates, so
+        // under the page lock it cannot change before this commit's window
+        // opens.
+        if (optimistic and !fault.mutated("occ-no-generation-check") and @atomicLoad(u64, &conn.snap.?.generation, .seq_cst) != conn.generation) {
+            conn.pageUnlock();
+            conn.refused = .conflict;
+            conn.log("commit hook: membership generation changed", .{});
+            return 1;
+        }
         if (optimistic and !fault.mutated("occ-no-read-validation")) {
             for (0..max_members) |m| {
                 const b = slotBit(m);
