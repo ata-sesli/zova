@@ -516,7 +516,9 @@ const Proc = struct {
         return std.fmt.bufPrintSentinel(buf, "{s}/{s}.{s}." ++ ext, .{ p.sc.dir, p.label, point }, 0) catch unreachable;
     }
 
-    /// Whether the process reached pause point `point` within 15 s.
+    /// Whether the process reached pause point `point` within 15 s. A reply
+    /// line means its pending command finished without pausing there, so
+    /// stop waiting; the line stays buffered for the caller's `*Done`.
     fn reached(p: *Proc, point: []const u8) bool {
         var buf: [400]u8 = undefined;
         const path = p.pointPath(&buf, point, "reached");
@@ -532,7 +534,7 @@ const Proc = struct {
                 p.exited = true;
                 return false;
             }
-            sleepMs(2);
+            if (p.fill(2)) return false;
         }
     }
 
