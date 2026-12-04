@@ -4294,6 +4294,9 @@ test "c abi fresh build on a CWAL set commits main and the store with one marker
         before[i] = stmt.columnInt64(0);
     }
 
+    const cwal_set = @import("database/cwal_set.zig");
+    const vector_slot = (try handle.db.storeView(.vector, "default")).slot;
+    cwal_set.last_declared_commit = null;
     var build: ?*zova_fresh_build = null;
     try std.testing.expectEqual(zova_status.OK, zova_fresh_build_begin(&.{ .db = db, .out_build = &build }));
     defer zova_fresh_build_destroy(build);
@@ -4324,6 +4327,12 @@ test "c abi fresh build on a CWAL set commits main and the store with one marker
         .out_edge_keys_capacity = 0,
         .out_profile = null,
     }));
+    // The session declared main and the vector store, where its rows and
+    // vectors went; with no graph store bound, its graphs would go to main.
+    const footprint: sqlite.Footprint = .{ .read = 1 | (@as(u32, 1) << @intCast(vector_slot)), .write = 1 | (@as(u32, 1) << @intCast(vector_slot)) };
+    const commit = cwal_set.last_declared_commit orelse return error.TestExpectedDeclaredCommit;
+    try std.testing.expectEqual(footprint, commit.declared);
+    try std.testing.expectEqual(footprint.write, commit.touched.write);
 
     for (marker_sql, 0..) |sql, i| {
         var stmt = try handle.db.sqlite_db.prepare(sql);

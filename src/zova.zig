@@ -1505,6 +1505,29 @@ pub const Database = struct {
         };
     }
 
+    /// Start the transaction and notification scope of a fresh-build session
+    /// (`zova_fresh_build_begin`), declared (#313, database/footprint.zig)
+    /// over main, whose tables the session fills and checks, and the members
+    /// its graph and vector loads route to. Ordinary calls are refused while
+    /// a session is open, so no other member is reached.
+    pub fn beginFreshBuild(self: *Database) Error!void {
+        var footprint: Footprint = .main;
+        // With no default store of a kind, the session's loads of that kind
+        // fail and reach no member.
+        const graphs: ?u8 = if (self.defaultGraphs()) |view| view.slot else |_| null;
+        const vectors: ?u8 = if (self.defaultVectors()) |view| view.slot else |_| null;
+        for ([_]?u8{ graphs, vectors }) |slot| {
+            const member = Footprint.member(slot orelse continue);
+            footprint.read |= member.read;
+            footprint.write |= member.write;
+        }
+        try self.sqlite_db.beginDeclared(footprint);
+        self.notifications.begin() catch |err| {
+            self.sqlite_db.rollback() catch {};
+            return err;
+        };
+    }
+
     /// Commit the active transaction, then deliver pending notifications.
     pub fn commit(self: *Database) Error!void {
         try self.sqlite_db.commit();

@@ -165,6 +165,10 @@ pub const Coordinator = struct {
     end_commit: *const fn (context: *anyopaque) void,
     /// The error for a commit the protocol's commit hook refused.
     commit_refused: *const fn (context: *anyopaque) Error,
+    /// After SQLITE_MISUSE: a message naming the member the protocol's lock
+    /// gate refused for being outside the open transaction's declared
+    /// footprint (#313), written into `buffer`, or null for another misuse.
+    footprint_violation: *const fn (context: *anyopaque, buffer: []u8) ?[]const u8,
     /// Set the authorizer the protocol consults after its own checks.
     set_authorizer: *const fn (context: *anyopaque, callback: ?Authorizer, user: ?*anyopaque) void,
     /// Run a `savepoint` statement, `sql`, which starts a transaction when
@@ -224,9 +228,13 @@ fn failureOf(handle: *c.sqlite3) ?*Failure {
 /// come from cleanup. Copies into the record's fixed buffer, so recording
 /// never allocates.
 fn recordFailure(handle: *c.sqlite3, err: Error) Error {
+    return recordFailureText(handle, err, std.mem.span(c.sqlite3_errmsg(handle)));
+}
+
+/// `recordFailure` with the message `text` instead of SQLite's.
+fn recordFailureText(handle: *c.sqlite3, err: Error, text: []const u8) Error {
     const failure = failureOf(handle) orelse return err;
     if (failure.err != null) return err;
-    const text = std.mem.span(c.sqlite3_errmsg(handle));
     if (text.len == 0 or std.mem.eql(u8, text, "not an error")) return err;
     var len = @min(text.len, failure.buffer.len);
     // Do not cut a UTF-8 sequence in half.
@@ -239,6 +247,12 @@ fn recordFailure(handle: *c.sqlite3, err: Error) Error {
 
 /// A SQLite call on `handle` returned `rc`.
 fn failed(handle: *c.sqlite3, rc: c_int) Error {
+    if (rc & 0xff == c.SQLITE_MISUSE) {
+        if (coordinatorOf(handle)) |co| {
+            var buffer: [256]u8 = undefined;
+            if (co.footprint_violation(co.context, &buffer)) |text| return recordFailureText(handle, error.Misuse, text);
+        }
+    }
     return recordFailure(handle, mapResultCode(rc));
 }
 

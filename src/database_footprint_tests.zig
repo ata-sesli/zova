@@ -2,7 +2,8 @@
 //! caller transaction, and declares the members it reads and writes (#313).
 //! The two-handle tests stop one handle at its busy handler, so the other
 //! handle's commit lands at a known point. The CWAL tests read the footprint
-//! check of the last declared commit (`cwal_set.last_declared_commit`).
+//! check of the last declared commit (`cwal_set.last_declared_commit`), and
+//! reach undeclared members to see the lock gate refuse them.
 
 const Database = @import("zova.zig").Database;
 const Footprint = sqlite.Footprint;
@@ -375,7 +376,50 @@ test "under CWAL hasChanged and notifications leave declared calls to their memb
     try expectDeclaredCommit(.member(vectors));
 }
 
-test "the commit check reports a declared transaction that wrote outside its footprint" {
+test "under CWAL calls route by the binding list read at open, and a bind is refused before any transaction" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: CwalPaths = .{};
+    try paths.create(&tmp);
+    var extra_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const extra_path = try testingDbPath(&extra_buffer, tmp.sub_path[0..], "cwal-extra.zova");
+    try createVectorStore(extra_path);
+    var later_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const later_path = try testingDbPath(&later_buffer, tmp.sub_path[0..], "cwal-later.zova");
+    try createVectorStore(later_path);
+    {
+        // Membership changes only outside CWAL.
+        var setup = try Database.open(paths.main);
+        defer setup.deinit();
+        try setup.setCommitProtocol(.plain_wal);
+        try setup.bindNamedStore(.vector, "extra", extra_path);
+        try (try (try setup.storeView(.vector, "extra")).vectors()).createVectorCollection("w", .{ .dimensions = 2, .metric = .l2 });
+        try setup.setCommitProtocol(.cwal);
+    }
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    const vectors = try storeSlot(&db, .vector);
+    const extra = try (try db.storeView(.vector, "extra")).vectors();
+    try std.testing.expect(extra.slot != vectors);
+
+    // Each call routes through the handle's own binding list, with its
+    // generation, and reads no binding row.
+    cwal_set.last_declared_commit = null;
+    try extra.putVector("w", "a", .{ .f32 = &.{ 1, 2 } });
+    try expectDeclaredCommit(.member(extra.slot));
+    try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
+    try expectDeclaredCommit(.member(vectors));
+
+    // A CWAL handle does not change the membership: the bind fails before
+    // it opens a transaction.
+    try std.testing.expectError(error.Misuse, db.bindNamedStore(.vector, "later", later_path));
+    try std.testing.expectEqual(null, cwal_set.last_declared_commit);
+    try extra.putVector("w", "b", .{ .f32 = &.{ 3, 4 } });
+    try expectDeclaredCommit(.member(extra.slot));
+}
+
+test "under CWAL a declared transaction that reads an undeclared member gets Misuse naming it" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -384,17 +428,55 @@ test "the commit check reports a declared transaction that wrote outside its foo
     var db = try Database.open(paths.main);
     defer db.deinit();
     const vectors = try storeSlot(&db, .vector);
+    var failure: sqlite.Failure = .{};
+    db.sqlite_db.recordFailures(&failure);
 
-    const assert_footprints = cwal_set.assert_footprints;
-    cwal_set.assert_footprints = false;
-    defer cwal_set.assert_footprints = assert_footprints;
     try db.exec("create table main.t (x)");
     try db.sqlite_db.beginDeclared(.member(vectors));
+    try std.testing.expectError(error.Misuse, db.exec("insert into main.t values (1)"));
+    try std.testing.expectEqualStrings(
+        "member \"main\" (slot 0) is outside the footprint this transaction declared",
+        failure.message(error.Misuse).?,
+    );
+    // The refusal fails the statement only: the transaction stays usable
+    // inside its footprint, and nothing reached main.
+    try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
+    try db.sqlite_db.rollback();
+    try std.testing.expectEqual(@as(i64, 0), try testingCount(&db, "select count(*) from main.t"));
+    // Outside a declared transaction, main is open to every statement.
     try db.exec("insert into main.t values (1)");
-    try db.sqlite_db.commit();
-    // Main was written, and read for the write, outside {vector store}.
-    const commit = cwal_set.last_declared_commit.?;
-    const excess = commit.declared.excess(commit.touched.read, commit.touched.write);
-    try std.testing.expectEqual(slotBit(0), excess.write);
-    try std.testing.expectEqual(@as(u32, 0), excess.read & ~slotBit(0));
+}
+
+test "under CWAL a declared transaction that writes a member it declared only to read gets Misuse" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: CwalPaths = .{};
+    try paths.create(&tmp);
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    const vectors = try storeSlot(&db, .vector);
+    var failure: sqlite.Failure = .{};
+    db.sqlite_db.recordFailures(&failure);
+
+    try db.exec("create table main.t (x)");
+    try db.sqlite_db.beginDeclared(.{ .read = slotBit(0), .write = slotBit(vectors) });
+    try std.testing.expectEqual(@as(i64, 0), try testingCount(&db, "select count(*) from main.t"));
+    try std.testing.expectError(error.Misuse, db.exec("insert into main.t values (1)"));
+    try std.testing.expectEqualStrings(
+        "member \"main\" (slot 0) is outside the footprint this transaction declared",
+        failure.message(error.Misuse).?,
+    );
+    try db.sqlite_db.rollback();
+
+    // A store member is named by its schema.
+    failure = .{};
+    try db.sqlite_db.beginDeclared(.main);
+    try std.testing.expectError(error.Misuse, testingCount(&db, "select count(*) from vector_store._zova_meta"));
+    var expected: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&expected, "member \"vector_store\" (slot {d}) is outside the footprint this transaction declared", .{vectors}),
+        failure.message(error.Misuse).?,
+    );
+    try db.sqlite_db.rollback();
 }
