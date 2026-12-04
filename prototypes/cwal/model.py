@@ -25,6 +25,14 @@ crashes on a small set of members. Two models:
               O2 (alone recovery never truncates a member that another
               handle has open).
 
+  membership  live bind, split and unbind (#295) on a multi-writer set:
+              a membership-changing writer, an optimistic writer, a reader,
+              a foreign set that claims free store files, autocheckpoints of
+              main, and a crash with the opener rule at any step. Checks I1
+              to I5 of #295 for the rule variants in `Membership` (B and A
+              must hold; the issue's rules as written must show the
+              counterexample reported in #295).
+
   ./model.py                       # all models, then every mutation
   ./model.py --model protocol --mutation no-seq-check --trace
 
@@ -518,6 +526,426 @@ class Own:
 
 
 # ---------------------------------------------------------------------------
+# Membership model (#295, live bind, unbind and split)
+# ---------------------------------------------------------------------------
+
+# A record is one commit on one file: (tid, num, mask, files, op). num and
+# mask are the marker the commit writes (num 0: no marker change, except the
+# ops "reset" and "clearbit"); files are the commit's files, for checking.
+# Files are main (0) and the store files x (1) and y (2). A store's slot is
+# its file number, so a mask bit names a file. Slot 3 belongs to a set the
+# store file x was bound to before (a stale marker).
+MS = collections.namedtuple("MS", "logs ck page ctr w1 w2 r b acked")
+# page: (generation, present mask, window, pending member op)
+# window: (owner, tid, num, mask, todo files, files, ops per file, member op)
+# w1: (pc, op index, own, retained, base members, target members)
+# w2: (pc, generation, attached, footprint, transactions left)
+# r: (cut or None, generation, attached, reads left)
+
+
+def bits(files):
+    return sum(1 << f for f in files)
+
+
+def files_of(mask):
+    return frozenset(f for f in range(4) if mask >> f & 1)
+
+
+class Membership:
+    """Live membership changes on a multi-writer CWAL set, as #295 and its
+    multi-writer amendment propose them, at the level of commits, windows,
+    markers, main's checkpoint and member ownership.
+
+    Actors: W1 runs a script of membership changes (bind, split, unbind);
+    W2 runs optimistic transactions over the members it has attached; a
+    reader R takes cuts; a foreign set claims store x whenever no handle of
+    this set holds x; autocheckpoints copy main's WAL into its database
+    file (never past R's snapshot). One commit window is open at a time
+    (declared reservations serialise the membership commits against the
+    writers of their members; disjoint windows are covered by the protocol
+    model). A crash kills every handle of the set and ends the run; the
+    opener then reads main's database file (the immutable read: rows and
+    the pending key), runs `Conn.recover`'s decision on the files it
+    attached, applies the opener rule, and checks:
+
+      I1  every commit is on all of its member files or on none, and an
+          acknowledged commit is never rolled back;
+      I2  a reader's cut shows a binding row exactly with its store's
+          activation, and the reader has that store attached;
+      I3  recovery is not refused, the opener can claim every file it
+          lists, and the members are the set before or after the change
+          in flight;
+      I4  (as I3's claim check) a file the foreign set took is never
+          listed by this set again;
+      I5  no optimistic commit writes a file outside the present members.
+
+    Variants (`variant`) of the unbind marker rule and the store's prepare
+    step, for the maintainer's decision on the counterexample in #295:
+      issue      the issue text: unbind clears the bit in main's marker
+                 only; prepare keeps an existing marker (`insert or
+                 ignore`); a failed bind releases ownership at once;
+      issue+reset  the issue text, with prepare resetting the marker to
+                 (0, 0) and a failed bind keeping ownership until main's
+                 database file no longer lists the store;
+      B          as issue+reset, and the removal commit rewrites the marker
+                 of every member whose marker names the store;
+      A          recovery ignores marker bits of non-members and unbind
+                 leaves the markers; prepare gives the store a fresh marker
+                 number;
+      A-reset    as A, but prepare resets the marker to (0, 0).
+    """
+    SCENARIOS = {
+        # name: (initial stores, script, store x was in another set)
+        "grow": (frozenset(), (("bind", 1),), True),
+        "bind": (frozenset({2}), (("bind", 1),), True),
+        "split": (frozenset({2}), (("split", 1),), True),
+        "unbind": (frozenset({1, 2}), (("unbind", 1),), False),
+        "rebind": (frozenset({1, 2}), (("unbind", 1), ("bind", 1)), False),
+    }
+
+    def __init__(self, mut, scenario, variant="B", txns=2, reads=2):
+        self.mut, self.variant, self.txns, self.reads = mut, variant, txns, reads
+        self.init_stores, self.script, self.stale = self.SCENARIOS[scenario]
+
+    def m(self, name):
+        return name in self.mut
+
+    def init(self):
+        main = ((0, 0, 0, frozenset({0}), ("init", self.init_stores)),)
+        x = ((0, 50, bits({1, 3}), frozenset({1, 3}), ("stale",)),) if self.stale else ()
+        members = frozenset({0}) | self.init_stores
+        return MS((main, x, ()), (1, len(x), 0), (0, bits(members), None, None), 1,
+                  ("next", 0, frozenset(self.init_stores & {1}), frozenset(), members, members),
+                  ("idle", 0, members, frozenset(), self.txns),
+                  (None, 0, members, self.reads), False, frozenset())
+
+    # -- Derived state ---------------------------------------------------
+
+    @staticmethod
+    def main_state(log):
+        """Main's binding rows and pending key after the records in log."""
+        rows, key = frozenset(), None
+        for _, _, _, _, op in log:
+            if op[0] == "init":
+                rows = op[1]
+            elif op[0] == "key":
+                key = op[1]
+            elif op[0] == "unkey":
+                key = None
+            elif op[0] == "bind":
+                rows, key = rows | {op[1]}, None
+            elif op[0] in ("unbind", "clearbit"):
+                rows = rows - {op[1]}
+        return rows, key
+
+    @staticmethod
+    def marker(log):
+        num, mask = 0, 0
+        for _, n, msk, _, op in log:
+            if n:
+                num, mask = n, msk
+            elif op[0] == "reset":
+                num, mask = 0, 0
+            elif op[0] == "clearbit":
+                mask &= ~(1 << op[2])
+        return num, mask
+
+    @staticmethod
+    def marker_index(log):
+        """The last record that wrote the marker row (walLastCommit)."""
+        for i in range(len(log) - 1, -1, -1):
+            if log[i][1] or log[i][4][0] in ("reset", "clearbit"):
+                return i
+        return None
+
+    def present(self, s):
+        return files_of(s.page[1])
+
+    def full_ckpt_ok(self, s):
+        """A FULL checkpoint of main can finish: no reader on an older
+        snapshot of main."""
+        cut = s.r[0]
+        return cut is None or cut[0] >= len(s.logs[0])
+
+    def listed_in_db(self, s, f):
+        rows, key = self.main_state(s.logs[0][:s.ck[0]])
+        return f in rows or key == f
+
+    def held(self, s, f):
+        return f in s.w1[2] or any(g == f for g, _ in s.w1[3]) or f in s.w2[2] or f in s.r[2]
+
+    def in_db(self, s, tid):
+        return any(r[0] == tid for r in s.logs[0][:s.ck[0]])
+
+    # -- Steps -------------------------------------------------------------
+
+    def next(self, s):
+        yield from self.opener(s)
+        yield from self.w1_steps(s)
+        yield from self.window_steps(s)
+        yield from self.w2_steps(s)
+        yield from self.reader_steps(s)
+        if not s.b and not self.held(s, 1):
+            yield "foreign set claims x", s._replace(b=True), None
+        win = s.page[2]
+        if win is None and s.page[3] is None:
+            cut = s.r[0]
+            limit = len(s.logs[0]) if cut is None else min(len(s.logs[0]), cut[0])
+            if limit > s.ck[0]:
+                yield "autocheckpoint main", s._replace(ck=setm(s.ck, 0, limit)), None
+
+    def open_window(self, s, owner, files, ops, member_op, cross):
+        tid = s.ctr
+        num = tid if cross else 0
+        mask = bits(files) if cross else 0
+        win = (owner, tid, num, mask, tuple(sorted(files)), frozenset(files), tuple(sorted(ops.items())), member_op)
+        return s._replace(ctr=s.ctr + 1, page=(s.page[0], s.page[1], win, s.page[3]))
+
+    def apply_member_op(self, page, op):
+        gen, present, win, pend = page
+        kind, f = op
+        present = present | (1 << f) if kind == "activate" else present & ~(1 << f)
+        return (gen + 1, present, win, pend)
+
+    def window_steps(self, s):
+        win = s.page[2]
+        if win is None:
+            if s.page[3] is not None:
+                yield "page update: membership op after the window", s._replace(page=self.apply_member_op((s.page[0], s.page[1], None, None), s.page[3])), None
+            return
+        owner, tid, num, mask, todo, files, ops, member_op = win
+        if todo:
+            f = todo[0]
+            rec = (tid, num, mask, files, dict(ops)[f])
+            logs = setm(s.logs, f, s.logs[f] + (rec,))
+            yield f"{owner} writes t{tid} on f{f}", s._replace(logs=logs, page=(s.page[0], s.page[1], win[:4] + (todo[1:],) + win[5:], s.page[3])), None
+            return
+        page = (s.page[0], s.page[1], None, s.page[3])
+        if member_op is not None:
+            if self.m("generation-outside-window"):
+                page = (page[0], page[1], None, member_op)
+            else:
+                page = self.apply_member_op(page, member_op)
+        yield f"{owner} closes window t{tid}", s._replace(page=page, acked=s.acked | {tid}), None
+
+    def w1_steps(self, s):
+        pc, i, own, retained, base, target = s.w1
+        busy = s.page[2] is not None or s.page[3] is not None
+        go = lambda st, pc2, own2=own, ret2=retained, base2=base, target2=target, i2=i: st._replace(w1=(pc2, i2, own2, ret2, base2, target2))
+        # A store kept after unbind (or a failed bind) is released once a
+        # checkpoint has copied the commit that removed it into main's
+        # database file, which an immutable read then sees.
+        for f, tid in retained:
+            if self.in_db(s, tid):
+                yield f"W1 releases retained f{f}", go(s, pc, ret2=retained - {(f, tid)}), None
+        if pc == "next":
+            if i >= len(self.script):
+                return
+            kind, f = self.script[i]
+            if kind in ("bind", "split"):
+                yield f"W1 {kind} f{f}: begin", go(s, "prepare", target2=base | {f}), None
+            else:
+                yield f"W1 unbind f{f}: begin", go(s, "remove", target2=base - {f}), None
+            return
+        kind, f = self.script[i]
+        # Keeps the ownership the step before left in st.
+        done = lambda st, ok: st._replace(w1=("next", i + 1, st.w1[2], st.w1[3], target if ok else base, target if ok else base))
+        if pc == "prepare":
+            if any(g == f for g, _ in retained):
+                return  # this set still owns it: wait for the release
+            if s.b:
+                yield f"W1 {kind} f{f}: MemberOwned", done(s, False), None
+                return
+            log = s.logs[f]
+            if self.m("no-prepare-truncate"):
+                yield f"W1 claims f{f}, prepares nothing", go(s, "key", own2=own | {f}), None
+                return
+            if self.variant in ("issue+reset", "B", "A-reset"):
+                log = log + ((0, 0, 0, frozenset({f}), ("reset",)),)
+                ctr = s.ctr
+            elif self.variant == "A":
+                log = log + ((s.ctr, s.ctr, 1 << f, frozenset({f}), ("mark",)),)
+                ctr = s.ctr + 1
+            else:
+                ctr = s.ctr
+            st = s._replace(logs=setm(s.logs, f, log), ck=setm(s.ck, f, len(log)), ctr=ctr)
+            yield f"W1 claims f{f}, prepares it, TRUNCATE checkpoint", go(st, "key", own2=own | {f}), None
+        elif pc == "key":
+            if self.m("skip-pending-key"):
+                yield f"W1 (no pending key) attaches f{f}", go(s, "activate"), None
+            elif not busy:
+                st = self.open_window(s, "W1", {0}, {0: ("key", f)}, None, False)
+                yield f"W1 commits pending key f{f}", go(st, "keyckpt"), None
+        elif pc == "keyckpt":
+            if busy:
+                return
+            if self.full_ckpt_ok(s):
+                yield "W1 FULL checkpoint of main", go(s._replace(ck=setm(s.ck, 0, len(s.logs[0]))), "activate"), None
+            else:
+                tid = s.ctr
+                st = self.open_window(s, "W1", {0}, {0: ("unkey",)}, None, False)
+                if self.variant == "issue" or self.m("undo-release-early"):
+                    yield "W1 checkpoint blocked: undo, release", go(st, "undone", own2=own - {f}), None
+                else:
+                    yield "W1 checkpoint blocked: undo, keep ownership", go(st, "undone", own2=own - {f}, ret2=retained | {(f, tid)}), None
+        elif pc == "undone":
+            if not busy:
+                yield f"W1 {kind} f{f}: Busy", done(s, False), None
+        elif pc == "activate":
+            if busy:
+                return
+            ops = {0: ("bind", f), f: ("act", kind)}
+            st = self.open_window(s, "W1", {0, f}, ops, ("activate", f), True)
+            yield f"W1 opens activation window f{f}", go(st, "activated"), None
+        elif pc == "activated":
+            if not busy:
+                st = s._replace(ck=setm(s.ck, 0, len(s.logs[0]))) if self.full_ckpt_ok(s) else s
+                yield f"W1 {kind} f{f}: done (best-effort checkpoint)", done(st, True), None
+        elif pc == "remove":
+            if busy:
+                return
+            if self.variant == "B":
+                naming = {g for g in self.present(s) - {0, f} if self.marker(s.logs[g])[1] >> f & 1}
+                files = {0} | naming
+                ops = {g: ("mark",) for g in naming}
+                ops[0] = ("unbind", f)
+                tid = s.ctr
+                win = ("W1", tid, tid, bits(files), tuple(sorted(files)), frozenset(files), tuple(sorted(ops.items())), ("remove", f))
+                st = s._replace(ctr=s.ctr + 1, page=(s.page[0], s.page[1], win, s.page[3]))
+            elif self.variant.startswith("issue"):
+                st = self.open_window(s, "W1", {0}, {0: ("clearbit", f, f)}, ("remove", f), False)
+            else:
+                st = self.open_window(s, "W1", {0}, {0: ("unbind", f)}, ("remove", f), False)
+            yield f"W1 opens removal window f{f}", go(st, "removed", i2=i), None
+        elif pc == "removed":
+            if busy:
+                return
+            tid = s.logs[0][-1][0]  # the removal commit, main's newest
+            if self.full_ckpt_ok(s) or self.m("own-release-early"):
+                st = s._replace(ck=setm(s.ck, 0, len(s.logs[0]))) if self.full_ckpt_ok(s) else s
+                yield f"W1 checkpoints main, detaches and releases f{f}", done(go(st, pc, own2=own - {f}), True), None
+            else:
+                yield f"W1 checkpoint blocked: detaches f{f}, keeps ownership", done(go(s, pc, own2=own - {f}, ret2=retained | {(f, tid)}), True), None
+
+    def w2_steps(self, s):
+        pc, gen, att, fp, left = s.w2
+        page_gen, present = s.page[0], self.present(s)
+        if pc == "idle":
+            if not left:
+                return
+            # The begin refreshes the member set (#315).
+            if gen != page_gen and s.page[2] is None:
+                att = present
+                gen = page_gen
+            stores = att - {0}
+            choices = {att} | {frozenset({g}) for g in stores}
+            if len(stores) >= 2:
+                choices.add(stores)
+            for c in sorted(choices, key=sorted):
+                yield f"W2 begins on {sorted(c)}", s._replace(w2=("open", gen, att, c, left)), None
+        elif pc == "open":
+            if s.page[2] is not None or s.page[3] is not None:
+                return
+            if page_gen != gen and not self.m("occ-no-generation-check"):
+                yield "W2 commit: Conflict (generation)", s._replace(w2=("idle", gen, att, frozenset(), left - 1)), None
+                return
+            if not fp <= present:
+                yield "W2 commits", None, ("I5", f"W2 commits on {sorted(fp - present)} outside the members {sorted(present)}")
+                return
+            st = self.open_window(s, "W2", fp, {g: ("data",) for g in fp}, None, len(fp) >= 2)
+            yield f"W2 commits on {sorted(fp)}", st._replace(w2=("idle", gen, att, frozenset(), left - 1)), None
+
+    def reader_steps(self, s):
+        cut, gen, att, left = s.r
+        if cut is not None:
+            yield "R ends its read", s._replace(r=(None, gen, att, left)), None
+            return
+        if not left:
+            return
+        win = s.page[2]
+        if gen != s.page[0]:
+            att, gen = self.present(s), s.page[0]
+        # The cut: a window's frames are not in it (its saved headers).
+        cut = tuple(len([r for r in log if win is None or r[0] != win[1]]) for log in s.logs)
+        rows, _ = self.main_state(s.logs[0][:cut[0]])
+        for g in (1, 2):
+            binds = {tid for tid, _, _, _, op in s.logs[0][:cut[0]] if op[0] == "bind" and op[1] == g}
+            acts = {tid for tid, _, _, _, op in s.logs[g][:cut[g]] if op[0] == "act"}
+            if g in rows and g not in att:
+                yield "R begins", None, ("I2", f"R sees the row of f{g} but has not attached it")
+                return
+            if binds - acts:
+                yield "R begins", None, ("I2", f"R sees the row of f{g} without its activation")
+                return
+            if acts - binds:
+                yield "R begins", None, ("I2", f"R sees f{g}'s activation without its row")
+                return
+        yield "R begins a read", s._replace(r=(cut, gen, att, left - 1)), None
+
+    # -- Crash and the opener ----------------------------------------------
+
+    def opener(self, s):
+        why = self.reopen(s)
+        yield "crash, reopen", None, ("I1/I3", why) if why else None
+
+    def reopen(self, s):
+        main = s.logs[0]
+        rows, key = self.main_state(main[:s.ck[0]])
+        listed = set(rows) | ({key} if key is not None else set())
+        if s.b and 1 in listed:
+            return "opener lists x, which another set owns (MemberOwned)"
+        P = {0} | listed
+        logs = list(s.logs)
+        markers = {f: self.marker(logs[f]) for f in P}
+        pbits = bits(P)
+        done = set()
+        truncate = {}
+        while True:
+            n = max((markers[f][0] for f in P if f not in done), default=0)
+            if n == 0:
+                break
+            holders, mask = set(), None
+            for f in P:
+                if markers[f][0] != n:
+                    continue
+                mk = markers[f][1] & pbits if self.variant.startswith("A") else markers[f][1]
+                if mask is not None and mk != mask:
+                    return f"recovery refused at marker {n}: markers disagree"
+                mask, holders = mk, holders | {f}
+            done |= holders
+            if mask & bits(holders) != bits(holders) or mask & ~pbits:
+                return f"recovery refused at marker {n}: marker outside its member set"
+            if any(mask >> f & 1 and markers[f][0] < n for f in P):
+                for f in holders:
+                    i = self.marker_index(logs[f])
+                    if i is None or i < s.ck[f]:
+                        return f"recovery refused at marker {n}: torn commit already checkpointed"
+                    truncate[f] = i
+        for f, i in truncate.items():
+            logs[f] = logs[f][:i]
+        rows, key = self.main_state(logs[0])
+        members = frozenset({0} | rows)
+        if not members <= P:
+            return f"members {sorted(members)} include a store the opener did not attach"
+        if members not in (s.w1[4], s.w1[5]):
+            return f"members {sorted(members)} are neither {sorted(s.w1[4])} nor {sorted(s.w1[5])}"
+        tids = {f: {r[0] for r in logs[f]} for f in members}
+        for f in members:
+            for tid, num, _, files, op in logs[f]:
+                if op[0] in ("init", "stale"):
+                    continue
+                for g in files & members:
+                    if tid not in tids[g]:
+                        return f"t{tid} is on f{f} but not on f{g}"
+        for f in members:
+            before = {r[0] for r in s.logs[f]}
+            lost = (before & s.acked) - tids[f]
+            if lost:
+                return f"acknowledged t{min(lost)} rolled back on f{f}"
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Search
 # ---------------------------------------------------------------------------
 
@@ -553,6 +981,11 @@ PROTOCOL_MUTATIONS = ["no-gate", "no-solo-window", "no-seq-check", "no-snapshot-
                       "no-ckpt-gate", "no-backfill-check", "no-root-check"]
 CKPT_MUTATIONS = ["no-ckpt-validate", "no-ckpt-skip", "ckpt-inc-late", "ckpt-dec-early"]
 OWN_MUTATIONS = ["no-ownership", "no-mgate", "no-identity-check", "own-early"]
+MEMBERSHIP_MUTATIONS = ["skip-pending-key", "generation-outside-window", "own-release-early",
+                        "undo-release-early", "no-prepare-truncate", "occ-no-generation-check"]
+# Variants that must hold, and those that must show the #295 counterexample.
+MEMBERSHIP_SOUND = ["B", "A"]
+MEMBERSHIP_COUNTEREXAMPLES = ["issue", "issue+reset", "A-reset"]
 
 
 def run(name, model, trace):
@@ -569,7 +1002,9 @@ def run(name, model, trace):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", choices=["protocol", "ckpt", "own", "all"], default="all")
+    ap.add_argument("--model", choices=["protocol", "ckpt", "own", "membership", "all"], default="all")
+    ap.add_argument("--variant", default="B", help="membership: the unbind and prepare rules (see Membership)")
+    ap.add_argument("--scenario", default="", help="membership: one scenario; default: every one")
     ap.add_argument("--mutation", default="", help="comma list; default: none, then each in turn")
     ap.add_argument("--txns", type=int, default=3)
     ap.add_argument("--trace", action="store_true")
@@ -605,6 +1040,23 @@ def main():
             bad += run("own", Own(set()), a.trace)["violation"] is not None
             for mu in OWN_MUTATIONS:
                 bad += run(f"own {mu}", Own({mu}), a.trace)["violation"] is None
+    if a.model in ("membership", "all"):
+        scenarios = [a.scenario] if a.scenario else list(Membership.SCENARIOS)
+        if a.mutation or a.model == "membership" and (a.scenario or a.variant != "B"):
+            muts = set(a.mutation.split(",")) - {""}
+            for sc in scenarios:
+                run(f"membership {a.variant} {sc} {a.mutation}".rstrip(), Membership(muts, sc, a.variant), a.trace)
+        else:
+            for variant in MEMBERSHIP_SOUND:
+                for sc in scenarios:
+                    bad += run(f"membership {variant} {sc}", Membership(set(), sc, variant), a.trace)["violation"] is not None
+            # The issue's rules as written: each must show its counterexample.
+            for variant in MEMBERSHIP_COUNTEREXAMPLES:
+                found = [run(f"membership {variant} {sc}", Membership(set(), sc, variant), a.trace)["violation"] for sc in scenarios]
+                bad += not any(found)
+            for mu in MEMBERSHIP_MUTATIONS:
+                found = [run(f"membership B {sc} {mu}", Membership({mu}, sc, "B"), a.trace)["violation"] for sc in scenarios]
+                bad += not any(found)
     sys.exit(1 if bad else 0)
 
 
