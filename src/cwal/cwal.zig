@@ -1172,6 +1172,10 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
         }
         // A write, or SQLite's own wal-index rebuild: R[m] EX first.
         if (write_exclusive and !cn.gateWrite(f.member)) return cn.refusalCode();
+        // A read of a member the open transaction did not declare (#313).
+        if (flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_SHARED and n == 1 and
+            offset >= wal_read_lock0 and offset < wal_read_lock0 + 5 and cn.outsideFootprint(f.member, false))
+            return cn.refusalCode();
         if (ckpt_exclusive and flags & c.SQLITE_SHM_UNLOCK != 0 and cn.ckpt_ex[f.member]) {
             // Retire the checkpointer after everything it wrote but before
             // it releases the lock: the counter includes a live process
@@ -1823,7 +1827,9 @@ pub const Role = enum { writer, reader };
 pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild };
 
 /// Why the VFS gate or the commit hook refused SQLite (`Conn.refused`).
-pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild };
+/// `footprint`: a WAL lock on a member outside the open transaction's
+/// declared footprint (`declare`, #313).
+pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint };
 
 /// The kind of the transaction this module runs on a handle.
 pub const Txn = enum {
@@ -1951,6 +1957,8 @@ pub const Conn = struct {
     declared: ?Masks = null,
     /// The members this handle took a WAL read lock on since `declare`.
     read_touched: u32 = 0,
+    /// The member of the last `footprint` refusal (`takeFootprintRefusal`).
+    footprint_refused: ?u8 = null,
     alive_fd: c_int = -1,
     /// Per member, `-cwal-own`, held shared while this handle is open (see
     /// `acquireMembers`).
@@ -2502,7 +2510,7 @@ pub const Conn = struct {
             .busy => error.Busy,
             .conflict => error.Conflict,
             .fenced => error.Fenced,
-            .protocol => error.ProtocolViolation,
+            .protocol, .footprint => error.ProtocolViolation,
             .rebuild => error.Rebuild,
         };
     }
@@ -3340,6 +3348,8 @@ pub const Conn = struct {
     fn gateWrite(conn: *Conn, m: u8) bool {
         conn.refused = .none;
         if (conn.alone_held or fault.mutated("no-gate")) return true;
+        // A wal-index rebuild only reads the member.
+        if (conn.declared != null and conn.outsideFootprint(m, conn.shmHeaderValid(m))) return false;
         const b = slotBit(m);
         if (conn.r_ex & b != 0) return true;
         // With an invalid header, SQLite asks for the lock to rebuild the
@@ -3448,6 +3458,29 @@ pub const Conn = struct {
         }
     }
 
+    /// Whether the open transaction declared a footprint (`declare`) that
+    /// leaves out reading member m, or writing it when `write`. Refuses the
+    /// lock (`footprint`): SQLITE_MISUSE fails the statement at once, with
+    /// no busy retry, and the transaction stays open.
+    fn outsideFootprint(conn: *Conn, m: u8, write: bool) bool {
+        const declared = conn.declared orelse return false;
+        if (conn.internal or c.sqlite3_get_autocommit(conn.db) != 0) return false;
+        const allowed = if (write) declared.write else declared.read | declared.write;
+        if (allowed & slotBit(m) != 0) return false;
+        conn.stats.gate_refusals += 1;
+        conn.refused = .footprint;
+        conn.footprint_refused = m;
+        return true;
+    }
+
+    /// The member of the last lock refused for being outside the declared
+    /// footprint, and its schema name, once: the caller reports it.
+    pub fn takeFootprintRefusal(conn: *Conn) ?struct { slot: u8, schema: []const u8 } {
+        const m = conn.footprint_refused orelse return null;
+        conn.footprint_refused = null;
+        return .{ .slot = m, .schema = conn.schemas[m] };
+    }
+
     /// The xShmLock result for a refused WAL write lock. A rebuild refused
     /// under R[m] SH (N3) returns a BUSY code other than SQLITE_BUSY:
     /// walIndexReadHdr passes it up at once instead of retrying for about
@@ -3457,6 +3490,7 @@ pub const Conn = struct {
         return switch (conn.refused) {
             .rebuild => c.SQLITE_BUSY_RECOVERY,
             .conflict => c.SQLITE_BUSY_SNAPSHOT,
+            .footprint => c.SQLITE_MISUSE,
             else => c.SQLITE_BUSY,
         };
     }
@@ -4070,6 +4104,7 @@ pub const Conn = struct {
     pub fn declare(conn: *Conn, footprint: ?Masks) void {
         conn.declared = footprint;
         conn.read_touched = 0;
+        conn.footprint_refused = null;
     }
 
     /// The members the open transaction has read and write-locked so far
