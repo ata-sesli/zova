@@ -1056,6 +1056,40 @@ test "object writer rejects active transactions and can retry after finish failu
     try testingExpectObjectBytes(&db, id, bytes);
 }
 
+test "object write failure keeps its error message after sqlite ends the transaction" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "writer-auto-rollback.zova");
+
+    var db = try Database.create(db_path);
+    defer db.deinit();
+
+    // RAISE(ROLLBACK) ends the whole transaction, as SQLite does by itself
+    // after some I/O, disk-full and out-of-memory errors.
+    try db.exec(
+        \\create trigger force_chunk_rollback
+        \\before insert on _zova_chunks
+        \\begin
+        \\  select raise(rollback, 'forced chunk rollback');
+        \\end;
+    );
+
+    var writer = try db.objectWriter(std.testing.allocator);
+    defer writer.deinit();
+    try writer.write("writer auto rollback");
+    try std.testing.expectError(error.Constraint, writer.finish());
+    try std.testing.expectEqualStrings("forced chunk rollback", db.sqlite_db.errorMessage());
+
+    // Inside a caller transaction the mutation uses a savepoint, which the
+    // same rollback removes.
+    try db.sqlite_db.begin();
+    try std.testing.expectError(error.Constraint, db.putObject("put auto rollback"));
+    try std.testing.expectEqualStrings("forced chunk rollback", db.sqlite_db.errorMessage());
+    try std.testing.expect(sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
+}
+
 test "object writer works after reopen and on converted databases" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
