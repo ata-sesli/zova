@@ -88,7 +88,7 @@ export class Database {
   /** Create a new database with creation-time settings such as page size. */
   static createWithOptions(path: string, options: CreateOptions = {}): Database {
     return new Database(
-      callNative(() => native.NativeDatabase.createWithOptions(path, options.pageSize)),
+      callNative(() => native.NativeDatabase.createWithOptions(path, options.pageSize, options.commitProtocol)),
     );
   }
 

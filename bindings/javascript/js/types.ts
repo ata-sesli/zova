@@ -28,6 +28,12 @@ export interface ExtensionOptions {
 export interface CreateOptions {
   /** SQLite page size in bytes; omitted or 0 keeps SQLite's default. */
   readonly pageSize?: number;
+  /**
+   * Commit protocol of the new database: `"cwal"` (the default, a one-member
+   * CWAL set; plain WAL where the native library has no CWAL) or
+   * `"plain_wal"`.
+   */
+  readonly commitProtocol?: CommitProtocolName;
 }
 
 /** Copy only the array containers for the synchronous native request. */

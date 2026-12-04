@@ -32,7 +32,8 @@ test "c abi graph operations route through a bound store after reopen" {
 
     try zova.createGraphStore(store_path);
     {
-        var db = try zova.Database.create(main_path);
+        // Binding a store needs plain WAL until #295.
+        var db = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
         defer db.deinit();
         try db.bindGraphStore(store_path);
         try db.createGraph("deps");

@@ -429,7 +429,9 @@ pub const Hub = struct {
     pub fn notifyFromSql(self: *Hub, channel: []const u8, payload: []const u8) Error!void {
         if (self.scopes.items.len == 0) {
             if (self.sqlite_handle) |handle| {
-                if (c.sqlite3_get_autocommit(handle) == 0) return error.InvalidArgument;
+                // A CWAL query's own read transaction is not the caller's:
+                // as in autocommit mode, the notification is delivered now.
+                if (c.sqlite3_get_autocommit(handle) == 0 and !sqlite.inStatementRead(handle)) return error.InvalidArgument;
             }
         }
         try self.notify(channel, payload);

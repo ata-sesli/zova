@@ -112,6 +112,9 @@ pub const DatabaseFormatInfo = @import("database/types.zig").DatabaseFormatInfo;
 /// incompatible databases probe successfully; malformed or non-Zova inputs are
 /// rejected exactly as `Database.open` rejects them.
 pub const probeDatabaseFormat = @import("database/migration.zig").probeDatabaseFormat;
+pub const CommitProtocolProbe = @import("database/migration.zig").CommitProtocolProbe;
+pub const classifyCommitProtocol = @import("database/migration.zig").classifyCommitProtocol;
+pub const migration_required_message = @import("database/migration.zig").migration_required_message;
 
 /// Experimental: the commit protocol a set opens with, from main's raw
 /// header, without SQLite. Sees only checkpointed content, so an enable
@@ -1053,17 +1056,30 @@ pub const Database = struct {
         try enableIncrementalAutoVacuum(&raw);
         try enableForeignKeys(&raw);
         try initializeZovaSchema(&raw);
+        // Every native 2.0 database is in WAL mode; the browser package
+        // keeps its own journal mode.
+        const native_file = !memory and !@import("database/paths.zig").wasm_opfs;
+        if (native_file) try migration_impl.setStagedWal(&raw);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
         try extension_impl.registerSqlForInstalled(&raw, registry);
         const notifications = try initNotifications(&raw);
         errdefer deinitNotifications(notifications);
-        return .{
+        var db: Database = .{
             .sqlite_db = raw,
             .notifications = notifications,
             .extension_registry = registry,
             .reopen = if (memory) null else .{ .options = .{}, .extension_mode = .enforce },
         };
+        // A one-member CWAL set by default (#293). A build without CWAL
+        // creates plain WAL either way.
+        if (native_file and options.commit_protocol == .cwal and cwal_set.available) {
+            db.setCommitProtocol(.cwal) catch |err| {
+                db.deinit();
+                return err;
+            };
+        }
+        return db;
     }
 
     /// Create a new initialized volatile in-memory database.
@@ -1207,7 +1223,12 @@ pub const Database = struct {
         const flags: sqlite.OpenFlags = if (options.read_only) .read_only else .read_write;
         var raw = try sqlite.Database.openWithFlags(path, flags);
         var raw_open = true;
-        errdefer if (raw_open) raw.deinit();
+        // A refused open, such as a 1.x database that needs migration, must
+        // leave the files as they were: no checkpoint at close.
+        errdefer if (raw_open) {
+            _ = sqlite.c.sqlite3_db_config(raw.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+            raw.deinit();
+        };
         if (mode == .salvage) {
             // A read-only connection never checkpoints; this makes sure.
             _ = sqlite.c.sqlite3_db_config(raw.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
@@ -4753,6 +4774,7 @@ comptime {
         _ = @import("database_read_consistency_tests.zig");
         _ = @import("database_commit_protocol_tests.zig");
         _ = @import("database_cwal_set_tests.zig");
+        _ = @import("database_cwal_default_tests.zig");
         _ = @import("database_footprint_tests.zig");
     }
 }

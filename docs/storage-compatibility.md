@@ -50,12 +50,36 @@ rather than transforming anything:
 | Older than the earliest migratable format | `unsupported_legacy` | `UnsupportedLegacyFormat`, no mutation | `ZOVA_UNSUPPORTED_LEGACY_FORMAT` (`37`) |
 | Newer than this release | `unsupported_future` | `UnsupportedFutureFormat`, no mutation | `ZOVA_UNSUPPORTED_FUTURE_FORMAT` (`36`) |
 
-Every one of these results leaves the file byte-identical. No open path writes,
-attaches bound stores, or repairs a schema.
+Every one of these results leaves the file byte-identical, its `-wal` file
+included: a refusing open neither checkpoints a WAL nor switches the journal
+mode. No open path writes, attaches bound stores, or repairs a schema. Every
+Zova 1.x database is `migratable`; its `MigrationRequired` carries the message
+"this database was created by Zova 1.x; run `zova migrate`", in the C ABI's
+error message and the CLI's open errors. Read-only opens follow the same
+rules.
+
+Since 2.0, the commit protocol recorded in `_zova_meta.commit_protocol`
+decides how a current-format database opens:
+
+| Format and `commit_protocol` | Open result | `zova format` / `zova doctor` `protocol` |
+| --- | --- | --- |
+| 16, `cwal-2` | opens as a CWAL set | `cwal-2` |
+| 16, absent | opens as plain WAL | `plain WAL (2.0)` |
+| 16, any other value | `UnsupportedZovaVersion` | `unsupported` |
+| 15, `cwal-1` (Zova 1.6.0 experimental CWAL) | `MigrationRequired` | `cwal-1 (migrate required)` |
+| 9 through 15, otherwise | `MigrationRequired` | `1.x (migrate required)` |
+
+A new native database is format 16 and a one-member `cwal-2` set, unless its
+create options ask for plain WAL; a build without CWAL (Windows) and an
+in-memory database create plain WAL. The browser package has no CWAL: it
+creates format-16 databases without the key and refuses formats 9 through 15
+with `MigrationRequired`.
 
 Probing is separate from opening and is always safe: `zova format` and
 `probeDatabaseFormat` open a read-only raw SQLite connection, read only the
-identity metadata required for classification, and never write.
+identity metadata required for classification, and never write. `zova format`
+and `zova doctor` report the `protocol` row above from the same kind of raw
+probe, so a database that open refuses still reports what it is.
 
 ## Migrating formats 9 through 15 to format 16
 

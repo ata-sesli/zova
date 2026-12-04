@@ -639,6 +639,7 @@ pub const zova_database_create_options_request = extern struct {
     page_size: u32,
     out_db: ?*?*zova_database,
     out_error_message: ?*zova_message,
+    commit_protocol: u32,
 };
 
 pub const zova_database_open_options_request = extern struct {

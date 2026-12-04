@@ -125,6 +125,9 @@ pub fn doctorCommand(
     const parsed = parseBoundedCommandArgs(args, false) catch |err| return usageErrorFormat(stderr, "doctor", boundedCommandErrorFormat(args), boundedCommandUsageMessage("doctor", err));
     const path = try allocator.dupeSentinel(u8, parsed.path, 0);
     defer allocator.free(path);
+    // Probed before the open, with raw connections, so a database the open
+    // refuses still reports what it is.
+    const protocol = zova.classifyCommitProtocol(path) catch null;
 
     var db = open_db: {
         const opened = openInspectionDatabase(ctx, path) catch |err| {
@@ -134,6 +137,10 @@ pub fn doctorCommand(
                 };
             }
             if (try writeBoundStoreOpenFailureDoctor(ctx, allocator, stderr, parsed.format, parsed.path, path, err)) |exit_code| return exit_code;
+            if (protocol) |probe| switch (err) {
+                error.MigrationRequired, error.UnsupportedZovaVersion => return doctorProtocolRefusalFormat(stderr, parsed.format, parsed.path, probe, err),
+                else => {},
+            };
             return openErrorFormat(stderr, "doctor", parsed.format, err);
         };
         break :open_db opened;
@@ -146,6 +153,7 @@ pub fn doctorCommand(
 
     var summary = loadDatabaseSummary(allocator, &db, path) catch |err| return doctorCheckErrorFormat(stderr, parsed.format, parsed.path, "summary failed", err);
     defer summary.deinit(allocator);
+    summary.protocol = protocol;
 
     var report = runDiagnostics(allocator, &db, parsed.limit) catch |err| return doctorCheckErrorFormat(stderr, parsed.format, parsed.path, "diagnostic check failed", err);
     defer report.deinit(allocator);
@@ -163,6 +171,40 @@ pub fn doctorCommand(
         .json => try writeDoctorJson(stdout, parsed.path, summary, report),
     }
     return ExitCode.ok;
+}
+
+/// A database the open refused for its format or commit protocol: what the
+/// raw probe read, and what to do about it.
+fn doctorProtocolRefusalFormat(stderr: *std.Io.Writer, format: OutputFormat, source_path: []const u8, protocol: zova.CommitProtocolProbe, err: anyerror) !u8 {
+    const message: []const u8 = if (err == error.MigrationRequired) zova.migration_required_message else "this build of Zova cannot open this database";
+    const action: []const u8 = if (err == error.MigrationRequired) "run 'zova migrate <source> <destination>'" else "upgrade Zova";
+    switch (format) {
+        .text => try stderr.print(
+            \\Zova doctor: {s}
+            \\status: needs_attention
+            \\protocol: {s}
+            \\error: {s}: {s}
+            \\suggested_actions:
+            \\  {s}
+            \\
+        , .{ source_path, protocol.label(), @errorName(err), message, action }),
+        .json => {
+            try stderr.writeAll("{\n");
+            try stderr.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
+            try stderr.writeAll("  \"status\": \"needs_attention\",\n  \"command\": \"doctor\",\n  \"source_path\": ");
+            try writeJsonString(stderr, source_path);
+            try stderr.writeAll(",\n  \"protocol\": ");
+            try writeJsonString(stderr, protocol.label());
+            try stderr.writeAll(",\n  \"error\": ");
+            try writeJsonString(stderr, message);
+            try stderr.writeAll(",\n  \"kind\": ");
+            try writeJsonString(stderr, @errorName(err));
+            try stderr.writeAll(",\n  \"suggested_actions\": [");
+            try writeJsonString(stderr, action);
+            try stderr.writeAll("]\n}\n");
+        },
+    }
+    return ExitCode.open;
 }
 
 fn writeBoundStoreOpenFailureCheck(
@@ -481,6 +523,10 @@ fn writeDoctorText(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
     try writer.print(
         \\Zova doctor: {s}
         \\status: {s}
+        \\
+    , .{ source_path, if (has_issues) "needs_attention" else "ok" });
+    if (summary.protocol) |protocol| try writer.print("protocol: {s}\n", .{protocol.label()});
+    try writer.print(
         \\quick_check: ok
         \\schema: ok
         \\extensions_checked: {d}
@@ -514,8 +560,6 @@ fn writeDoctorText(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
         \\issues_truncated: {}
         \\
     , .{
-        source_path,
-        if (has_issues) "needs_attention" else "ok",
         report.stats.extensions,
         report.stats.objects,
         report.stats.chunks,
@@ -600,6 +644,10 @@ fn writeDoctorJson(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
     try writer.writeAll("  \"command\": \"doctor\",\n");
     try writer.writeAll("  \"source_path\": ");
     try writeJsonString(writer, source_path);
+    if (summary.protocol) |protocol| {
+        try writer.writeAll(",\n  \"protocol\": ");
+        try writeJsonString(writer, protocol.label());
+    }
     try writer.print(
         \\,
         \\  "quick_check": "ok",

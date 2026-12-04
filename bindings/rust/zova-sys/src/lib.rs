@@ -839,6 +839,7 @@ pub struct zova_database_create_options_request {
     pub page_size: u32,
     pub out_db: *mut *mut zova_database,
     pub out_error_message: *mut zova_message,
+    pub commit_protocol: u32,
 }
 
 #[repr(C)]

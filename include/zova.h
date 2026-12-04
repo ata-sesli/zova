@@ -828,12 +828,20 @@ typedef struct zova_database_restore_to_memory_request {
     zova_message *out_error_message;
 } zova_database_restore_to_memory_request;
 
-/* Fresh-database options. page_size = 0 preserves SQLite's default. */
+/*
+ * Fresh-database options. page_size = 0 preserves SQLite's default.
+ * commit_protocol is a zova_commit_protocol value; 0 means
+ * ZOVA_COMMIT_PROTOCOL_CWAL, a one-member CWAL set, and
+ * ZOVA_COMMIT_PROTOCOL_PLAIN_WAL creates a plain WAL database. A library
+ * without CWAL (Windows), an in-memory database and the browser package
+ * create plain WAL either way. Any other value returns ZOVA_INVALID_ARGUMENT.
+ */
 typedef struct zova_database_create_options_request {
     const char *path;
     uint32_t page_size;
     zova_database **out_db;
     zova_message *out_error_message;
+    uint32_t commit_protocol;
 } zova_database_create_options_request;
 
 /*

@@ -17,10 +17,74 @@ func failIfCWALRequired(t *testing.T) {
 	}
 }
 
-func TestCheckpointReportsWALFrames(t *testing.T) {
-	db, err := Create(tempZovaPath(t, "checkpoint"))
+// createPlain creates a plain WAL database at path.
+func createPlain(t *testing.T, path string) *DB {
+	t.Helper()
+	db, err := CreateWithOptions(path, CreateOptions{CommitProtocol: CommitProtocolPlainWAL})
 	must(t, err)
+	return db
+}
+
+func TestCreateMakesACWALSetByDefaultAndPlainWALOnRequest(t *testing.T) {
+	defaultPath := tempZovaPath(t, "create-default")
+	db, err := Create(defaultPath)
+	must(t, err)
+	must(t, db.KvPut([]byte("n"), []byte("k"), []byte("v")))
+	defaultProtocol, err := db.CommitProtocol()
+	must(t, err)
+	must(t, db.Close())
+	if defaultProtocol == CommitProtocolPlainWAL {
+		// Only a native library without CWAL creates plain WAL by default.
+		failIfCWALRequired(t)
+	} else if defaultProtocol != CommitProtocolCWAL {
+		t.Fatalf("default protocol: got %v", defaultProtocol)
+	}
+
+	plainPath := tempZovaPath(t, "create-plain")
+	must(t, createPlain(t, plainPath).Close())
+
+	for path, want := range map[string]CommitProtocol{defaultPath: defaultProtocol, plainPath: CommitProtocolPlainWAL} {
+		reopened, err := Open(path)
+		must(t, err)
+		protocol, err := reopened.CommitProtocol()
+		must(t, err)
+		must(t, reopened.Close())
+		if protocol != want {
+			t.Fatalf("%s: got %v, want %v", path, protocol, want)
+		}
+	}
+
+	// An undefined protocol is refused, and no file is created.
+	bogus := tempZovaPath(t, "create-bogus")
+	if _, err := CreateWithOptions(bogus, CreateOptions{CommitProtocol: 3}); !errorStatusIs(err, StatusInvalidArgument) {
+		t.Fatalf("undefined protocol: got %v", err)
+	}
+	if _, err := os.Stat(bogus); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("undefined protocol left a file: %v", err)
+	}
+}
+
+func TestA1xDatabaseIsRefusedWithMigrationRequired(t *testing.T) {
+	source, err := os.ReadFile(filepath.Join("..", "..", "tests", "fixtures", "format-15.zova"))
+	must(t, err)
+	path := tempZovaPath(t, "format-15")
+	must(t, os.WriteFile(path, source, 0o644))
+	_, err = Open(path)
+	if !errorStatusIs(err, StatusMigrationRequired) ||
+		!strings.Contains(err.Error(), "this database was created by Zova 1.x; run `zova migrate`") {
+		t.Fatalf("1.x open: got %v", err)
+	}
+	after, err := os.ReadFile(path)
+	must(t, err)
+	if string(after) != string(source) {
+		t.Fatal("a refused open changed the 1.x database")
+	}
+}
+
+func TestCheckpointReportsWALFrames(t *testing.T) {
+	db := createPlain(t, tempZovaPath(t, "checkpoint"))
 	defer db.Close()
+	must(t, db.Exec("pragma journal_mode=delete"))
 
 	members, err := db.Checkpoint(CheckpointPassive)
 	must(t, err)
@@ -69,8 +133,7 @@ func TestASetOutsideCWALReportsPlainWAL(t *testing.T) {
 	}
 
 	path := tempZovaPath(t, "plain")
-	db, err := Create(path)
-	must(t, err)
+	db := createPlain(t, path)
 	protocol, err = db.CommitProtocol()
 	must(t, err)
 	if protocol != CommitProtocolPlainWAL {
@@ -160,8 +223,8 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 	path := filepath.Join(dir, "main.zova")
 	store := filepath.Join(dir, "objects.zova")
 	must(t, CreateStore(StoreRoleObject, store))
-	setup, err := Create(path)
-	must(t, err)
+	// Binding a store needs plain WAL until #295.
+	setup := createPlain(t, path)
 	must(t, setup.BindStore(StoreRoleObject, store))
 	must(t, setup.Close())
 
@@ -226,10 +289,9 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 
 func TestWriteFromStaleWALViewReportsBusySnapshot(t *testing.T) {
 	path := tempZovaPath(t, "busy-snapshot")
-	writer, err := Create(path)
-	must(t, err)
+	writer := createPlain(t, path)
 	defer writer.Close()
-	must(t, writer.Exec("pragma journal_mode=wal; create table t(x integer)"))
+	must(t, writer.Exec("create table t(x integer)"))
 	stale, err := Open(path)
 	must(t, err)
 	defer stale.Close()

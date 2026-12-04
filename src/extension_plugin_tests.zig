@@ -295,13 +295,14 @@ test "extension_plugin SQL streaming holds main and bound WAL snapshots" {
         defer a.free(main);
         const store = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/graph.zova", .{tmp.sub_path}, 0);
         defer a.free(store);
-        var db = try zova.Database.create(main);
+        // Plain WAL: on CWAL a read on this read-write handle holds the
+        // writer reservation, so the second handle's write would wait.
+        var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
         defer db.deinit();
         if (bound) {
             try zova.createGraphStore(store);
             try db.bindGraphStore(store);
         }
-        try db.exec("pragma journal_mode=wal");
         if (bound) try db.exec("pragma graph_store.journal_mode=wal");
         try db.createGraph("topo");
         try db.putGraphNodes(&.{ .{ .graph_name = "topo", .node_id = "a", .kind = "node" }, .{ .graph_name = "topo", .node_id = "b", .kind = "node" } });
@@ -354,7 +355,8 @@ test "extension_plugin live source cursors reject interleaved graph writes" {
         defer a.free(main);
         const store = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/graph.zova", .{tmp.sub_path}, 0);
         defer a.free(store);
-        var db = try zova.Database.create(main);
+        // Binding a store needs plain WAL until #295.
+        var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
         defer db.deinit();
         if (bound) {
             try zova.createGraphStore(store);
@@ -623,7 +625,8 @@ test "extension_plugin operation registration preserves query-only bound-store p
     const ext = try plugin.validate(&d);
     const registry: extension.Registry = .{ .extensions = &.{ext}, .plugins = &.{d} };
     {
-        var db = try zova.Database.createWithExtensions(main, registry);
+        // Binding a store needs plain WAL until #295.
+        var db = try zova.Database.createWithOptionsAndExtensions(main, .{ .commit_protocol = .plain_wal }, registry);
         defer db.deinit();
         try db.bindGraphStore(graphs);
         try db.createGraph("source");
@@ -667,7 +670,8 @@ test "extension_plugin operation registration on a CWAL reader" {
     const ext = try plugin.validate(&d);
     const registry: extension.Registry = .{ .extensions = &.{ext}, .plugins = &.{d} };
     {
-        var db = try zova.Database.createWithExtensions(main, registry);
+        // Binding a store needs plain WAL until #295.
+        var db = try zova.Database.createWithOptionsAndExtensions(main, .{ .commit_protocol = .plain_wal }, registry);
         defer db.deinit();
         try db.bindGraphStore(graphs);
         try db.createGraph("source");
@@ -1447,7 +1451,8 @@ test "extension_plugin source access follows bound stores and read only reopen" 
     var d = descriptor();
     d.check = dataHook;
     {
-        var db = try zova.Database.create(main);
+        // Binding a store needs plain WAL until #295.
+        var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
         defer db.deinit();
         try db.bindGraphStore(graphs);
         try db.bindVectorStore(vectors);
@@ -1569,9 +1574,10 @@ test "extension_plugin autocommit pages hold one WAL snapshot" {
     defer tmp.cleanup();
     const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/snapshot.zova", .{tmp.sub_path}, 0);
     defer std.testing.allocator.free(path);
-    var db = try zova.Database.create(path);
+    // Plain WAL: on CWAL a read on this read-write handle holds the
+    // writer reservation, so the second handle's write would wait.
+    var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
     defer db.deinit();
-    try db.exec("pragma journal_mode=wal");
     try db.createGraph("topo");
     try db.putGraphNode(.{ .graph_name = "topo", .node_id = "first", .kind = "node" });
     var writer = try zova.Database.open(path);
@@ -1612,9 +1618,10 @@ test "extension_plugin main and bound vectors retain caller and autocommit WAL v
             defer allocator.free(main);
             const store = try std.fmt.allocPrintSentinel(allocator, ".zig-cache/tmp/{s}/vectors.zova", .{tmp.sub_path}, 0);
             defer allocator.free(store);
-            var db = try zova.Database.create(main);
+            // Plain WAL: on CWAL a read on this read-write handle holds the
+            // writer reservation, so the second handle's write would wait.
+            var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
             defer db.deinit();
-            try db.exec("pragma journal_mode=wal");
             if (bound) {
                 try zova.createVectorStore(store);
                 try db.bindVectorStore(store);
@@ -2119,7 +2126,8 @@ test "extension_plugin recovery preserves bound data backup restore and read-onl
     try zova.createGraphStore(paths[1]);
     try zova.createVectorStore(paths[2]);
     {
-        var db = try zova.Database.createWithExtensions(paths[0], registry);
+        // Binding a store needs plain WAL until #295.
+        var db = try zova.Database.createWithOptionsAndExtensions(paths[0], .{ .commit_protocol = .plain_wal }, registry);
         defer db.deinit();
         try db.bindGraphStore(paths[1]);
         try db.bindVectorStore(paths[2]);

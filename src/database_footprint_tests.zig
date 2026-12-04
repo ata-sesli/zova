@@ -16,6 +16,7 @@ const sqlite = @import("sqlite.zig");
 const std = @import("std");
 const testingCount = @import("zova_test_support.zig").testingCount;
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
 /// A busy handler that reports the first time its handle waits for the
@@ -88,7 +89,7 @@ test "a bound object put counts an object another handle stored while it waited"
     const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "put-race-objects.zova");
     try createObjectStore(store_path);
 
-    var first = try Database.create(main_path);
+    var first = try testingCreatePlain(main_path);
     defer first.deinit();
     try first.bindObjectStore(store_path);
     _ = try testingUseWal(&first);
@@ -114,7 +115,7 @@ test "a bound graph write that fails inside a caller transaction leaves no part 
     const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "graph-scope-store.zova");
     try createGraphStore(store_path);
 
-    var db = try Database.create(main_path);
+    var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindGraphStore(store_path);
     try db.createGraph("g");
@@ -144,7 +145,7 @@ test "an unbound vector put checks the collection another handle replaced while 
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const main_path = try testingDbPath(&buffer, tmp.sub_path[0..], "vector-race-main.zova");
 
-    var first = try Database.create(main_path);
+    var first = try testingCreatePlain(main_path);
     defer first.deinit();
     _ = try testingUseWal(&first);
     try first.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
@@ -176,7 +177,7 @@ test "an object writer advances its store's epoch once, at finish" {
     const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "writer-epoch-main.zova");
     const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "writer-epoch-objects.zova");
     try createObjectStore(store_path);
-    var db = try Database.create(main_path);
+    var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindObjectStore(store_path);
 
@@ -235,7 +236,7 @@ const CwalPaths = struct {
         try createVectorStore(self.vectors);
         try createGraphStore(self.graphs);
         {
-            var db = try Database.create(self.main);
+            var db = try testingCreatePlain(self.main);
             defer db.deinit();
             try db.bindVectorStore(self.vectors);
             try db.bindGraphStore(self.graphs);

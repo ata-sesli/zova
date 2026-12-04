@@ -6,6 +6,14 @@ const object = @import("object.zig");
 const sqlite = @import("sqlite.zig");
 const vector = @import("vector.zig");
 
+/// Create a plain-WAL database (#293), for a test of plain-WAL or plain
+/// SQLite behaviour (journal-mode switches, raw writes, several handles
+/// without CWAL), or of store management, which a CWAL set refuses until
+/// #295.
+pub fn testingCreatePlain(path: [:0]const u8) @import("zova.zig").Error!@import("zova.zig").Database {
+    return @import("zova.zig").Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
+}
+
 pub fn testingDbPath(buffer: []u8, sub_path: []const u8, filename: []const u8) ![:0]u8 {
     return std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/{s}", .{ sub_path, filename }, 0);
 }
@@ -50,6 +58,17 @@ pub fn testingExpectTableCount(db: *sqlite.Database, table_name: []const u8, exp
 /// a plain-WAL set before 2.0 creates one itself (#293). Returns the number
 /// of members, which must all report WAL afterwards.
 pub fn testingUseWal(db: anytype) !usize {
+    return testingUseJournal(db, "wal");
+}
+
+/// Switch every attached schema to the rollback journal; returns how many.
+/// A plain database is created in WAL mode (#293), so a test of the rollback
+/// journal asks for it.
+pub fn testingUseRollback(db: anytype) !usize {
+    return testingUseJournal(db, "delete");
+}
+
+fn testingUseJournal(db: anytype, comptime mode: []const u8) !usize {
     var names: [4][32]u8 = undefined;
     var lens: [4]usize = undefined;
     var count: usize = 0;
@@ -66,11 +85,11 @@ pub fn testingUseWal(db: anytype) !usize {
     }
     for (names[0..count], lens[0..count]) |*name, len| {
         var sql_buffer: [80]u8 = undefined;
-        const sql = try std.fmt.bufPrintSentinel(&sql_buffer, "pragma \"{s}\".journal_mode=wal", .{name[0..len]}, 0);
+        const sql = try std.fmt.bufPrintSentinel(&sql_buffer, "pragma \"{s}\".journal_mode=" ++ mode, .{name[0..len]}, 0);
         var stmt = try db.prepare(sql);
         defer stmt.deinit();
         try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
-        try std.testing.expectEqualStrings("wal", stmt.columnText(0));
+        try std.testing.expectEqualStrings(mode, stmt.columnText(0));
     }
     return count;
 }

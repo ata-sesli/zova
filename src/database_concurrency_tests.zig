@@ -13,6 +13,7 @@ const createVectorStore = @import("zova.zig").createVectorStore;
 const std = @import("std");
 const testingCount = @import("zova_test_support.zig").testingCount;
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 
 const Journal = enum { rollback, wal };
 
@@ -44,7 +45,7 @@ const SetPaths = struct {
 /// each subsystem.
 fn createSeededSet(paths: *SetPaths, sub_path: []const u8, bound: bool, journal: Journal) !Database {
     try paths.init(sub_path);
-    var writer = try Database.create(paths.main);
+    var writer = try testingCreatePlain(paths.main);
     errdefer writer.deinit();
 
     if (bound) {
@@ -66,6 +67,14 @@ fn createSeededSet(paths: *SetPaths, sub_path: []const u8, bound: bool, journal:
             try writer.exec("pragma object_store.journal_mode=wal");
             try writer.exec("pragma vector_store.journal_mode=wal");
             try writer.exec("pragma graph_store.journal_mode=wal");
+        }
+    } else {
+        // A plain database is created in WAL mode (#293).
+        try writer.exec("pragma main.journal_mode=delete");
+        if (bound) {
+            try writer.exec("pragma object_store.journal_mode=delete");
+            try writer.exec("pragma vector_store.journal_mode=delete");
+            try writer.exec("pragma graph_store.journal_mode=delete");
         }
     }
 

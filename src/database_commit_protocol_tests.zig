@@ -5,6 +5,7 @@ const zova = @import("zova.zig");
 const commit_protocol = @import("database/commit_protocol.zig");
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 
 const Database = zova.Database;
 const cwal_available = @import("database/cwal_set.zig").available;
@@ -29,7 +30,7 @@ fn execRaw(path: [:0]const u8, sql: [:0]const u8) !void {
 /// A main file bound to a vector store, both closed.
 fn createBoundSet(main_path: [:0]const u8, store_path: [:0]const u8) !void {
     try zova.createVectorStore(store_path);
-    var db = try Database.create(main_path);
+    var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindVectorStore(store_path);
 }
@@ -89,7 +90,7 @@ test "a marker table with another definition is not Zova, cwal-1 needs migration
     defer tmp.cleanup();
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "main.zova");
-    var db = try Database.create(main_path);
+    var db = try testingCreatePlain(main_path);
     db.deinit();
 
     try execRaw(main_path, declare_sql ++ "; create table _zova_cwal_marker(k integer primary key, txn integer not null)");
@@ -187,7 +188,7 @@ test "a CWAL flag still only in the WAL is refused without a checkpoint" {
     const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "main.zova");
     var wal_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const wal_path = try testingDbPath(&wal_buffer, tmp.sub_path[0..], "main.zova-wal");
-    var db = try Database.create(main_path);
+    var db = try testingCreatePlain(main_path);
     db.deinit();
 
     // Enable crashed between committing the flag and checkpointing it.

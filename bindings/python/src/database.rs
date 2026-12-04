@@ -76,24 +76,33 @@ pub(crate) struct PySavepointContext {
 #[pymethods]
 impl PyDatabase {
     /// Create a new `.zova` file. `plugins` adds `LinkedPlugin` descriptors
-    /// to the selected bundles. `page_size` sets SQLite's page size in bytes
-    /// and cannot be combined with bundles, a trust store, or plugins.
+    /// to the selected bundles. `page_size` sets SQLite's page size in bytes.
+    /// `commit_protocol` is `"cwal"` (the default, a one-member CWAL set;
+    /// plain WAL where the native library has no CWAL) or `"plain_wal"`.
+    /// Neither option can be combined with bundles, a trust store, or plugins.
     #[staticmethod]
-    #[pyo3(signature = (path, *, extension_bundles = None, trust_store_path = None, plugins = None, page_size = None))]
+    #[pyo3(signature = (path, *, extension_bundles = None, trust_store_path = None, plugins = None, page_size = None, commit_protocol = None))]
     pub(crate) fn create(
         path: &str,
         extension_bundles: Option<Vec<String>>,
         trust_store_path: Option<String>,
         plugins: Option<Vec<PyRef<'_, PyLinkedPlugin>>>,
         page_size: Option<u32>,
+        commit_protocol: Option<&str>,
     ) -> PyResult<Self> {
-        if let Some(page_size) = page_size {
+        if page_size.is_some() || commit_protocol.is_some() {
             if extension_bundles.is_some() || trust_store_path.is_some() || plugins.is_some() {
                 return Err(PyValueError::new_err(
-                    "page_size cannot be combined with extension_bundles, trust_store_path, or plugins",
+                    "page_size and commit_protocol cannot be combined with extension_bundles, trust_store_path, or plugins",
                 ));
             }
-            let options = zova_rust::CreateOptions { page_size };
+            let options = zova_rust::CreateOptions {
+                page_size: page_size.unwrap_or(0),
+                commit_protocol: match commit_protocol {
+                    Some(protocol) => parse_commit_protocol(protocol)?,
+                    None => zova_rust::CommitProtocol::Cwal,
+                },
+            };
             return Ok(Self {
                 release_gil: false,
                 inner: Some(

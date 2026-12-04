@@ -9,6 +9,7 @@ const Database = zova.Database;
 const Pool = pool_impl.Pool;
 const testingCount = @import("zova_test_support.zig").testingCount;
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -29,7 +30,7 @@ fn sleepMs(ms: i64) void {
 /// Create a WAL database with one `records` row and return its path.
 fn createWalDatabase(buffer: []u8, sub_path: []const u8) ![:0]u8 {
     const path = try testingDbPath(buffer, sub_path, "pool.zova");
-    var db = try Database.create(path);
+    var db = try testingCreatePlain(path);
     defer db.deinit();
     try db.exec("pragma journal_mode=wal");
     try db.exec("create table records(id integer primary key, body text not null)");

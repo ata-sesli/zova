@@ -101,6 +101,11 @@ The synchronous `Database` facade exposes:
   (which moves existing rows and returns `SplitStoreCounts`), `unbindStore` and
   `boundStore` (a `BoundStoreInfo`, or `null` when unbound) run on `Database`
   only, not `AsyncDatabase`
+- a new file database is a one-member CWAL set;
+  `Database.createWithOptions(path, { commitProtocol: "plain_wal" })` creates
+  a plain WAL database instead, and libraries without CWAL (Windows) create
+  plain WAL either way. Opening a database from Zova 1.x fails with
+  `ZOVA_MIGRATION_REQUIRED` and leaves its files unchanged
 - `commitProtocol()`, also on `AsyncDatabase`, which returns `"cwal"` or
   `"plain_wal"`, and experimental `setCommitProtocol("cwal" | "plain_wal")`,
   which switches the set to or from the cross-file commit protocol (CWAL) and
@@ -176,7 +181,7 @@ above:
 - `Database.openForExtensionUpgrade` opens without running installed extension
   hooks, so `extensionUpgrade` and `extensionRebuild` can repair a database
   whose extension check fails.
-- `Database.createWithOptions(path, { pageSize })`, `abiVersionParts`, and the
+- `Database.createWithOptions(path, { pageSize, commitProtocol })`, `abiVersionParts`, and the
   `verifyExtensionBundle`, `trustExtensionBundle` and `untrustExtensionBundle`
   functions.
 

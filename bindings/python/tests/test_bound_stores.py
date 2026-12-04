@@ -21,7 +21,8 @@ def test_create_bind_unbind_and_report_an_object_store(tmp_path):
     with pytest.raises(ValueError):
         zova.create_store("table", str(tmp_path / "t.zova"))
 
-    with zova.Database.create(main) as db:
+    # Store management needs plain WAL until #295 adds it to CWAL.
+    with zova.Database.create(main, commit_protocol="plain_wal") as db:
         assert db.bound_store("object") is None
         assert _status(lambda: db.bind_store("object", vectors)) == "ZOVA_NOT_ZOVA_DATABASE"
 
@@ -56,7 +57,8 @@ def test_create_bind_unbind_and_report_an_object_store(tmp_path):
 def test_split_moves_objects_into_a_new_store(tmp_path):
     main = str(tmp_path / "main.zova")
     store = str(tmp_path / "objects.zova")
-    with zova.Database.create(main) as db:
+    # Store management needs plain WAL until #295 adds it to CWAL.
+    with zova.Database.create(main, commit_protocol="plain_wal") as db:
         object_id = db.put_object(b"moved")
         counts = db.split_store("object", store)
         assert isinstance(counts, zova.SplitStoreCounts)
@@ -78,7 +80,8 @@ def test_named_stores_are_listed_and_reached_through_store_views(tmp_path):
     zova.create_store("object", objects_b)
     zova.create_store("graph", graphs)
 
-    with zova.Database.create(main) as db:
+    # Store management needs plain WAL until #295 adds it to CWAL.
+    with zova.Database.create(main, commit_protocol="plain_wal") as db:
         assert _status(lambda: db.bind_store("object", objects_a, name="Bad-Name")) == "ZOVA_INVALID_ARGUMENT"
         db.bind_store("object", objects_a, name="images")
         db.bind_store("object", objects_b)
@@ -134,7 +137,8 @@ def test_one_transaction_spans_main_and_two_vector_stores(tmp_path):
     zova.create_store("vector", images_path)
     zova.create_store("vector", text_path)
 
-    with zova.Database.create(main) as db:
+    # Store management needs plain WAL until #295 adds it to CWAL.
+    with zova.Database.create(main, commit_protocol="plain_wal") as db:
         db.bind_store("vector", images_path, name="images")
         db.bind_store("vector", text_path, name="text")
         db.exec("create table notes(body text)")

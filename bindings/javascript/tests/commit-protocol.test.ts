@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { linkSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -63,10 +63,54 @@ function count(db: Database, sql: string): bigint {
   }
 }
 
+function createPlain(file: string): Database {
+  return Database.createWithOptions(file, { commitProtocol: "plain_wal" });
+}
+
 describe("checkpoint and commit protocol", () => {
+  test("create makes a CWAL set by default and plain WAL on request", () => {
+    const defaultFile = path("default.zova");
+    const plainFile = path("plain.zova");
+    const db = Database.create(defaultFile);
+    const defaultProtocol = db.commitProtocol();
+    db.kvPut(Buffer.from("n"), Buffer.from("k"), Buffer.from("v"));
+    db.close();
+    // Only a native library without CWAL creates plain WAL by default.
+    if (defaultProtocol === "plain_wal") cwalUnsupported();
+    else expect(defaultProtocol).toBe("cwal");
+    const plain = createPlain(plainFile);
+    expect(plain.commitProtocol()).toBe("plain_wal");
+    plain.close();
+
+    for (const [file, expected] of [
+      [defaultFile, defaultProtocol],
+      [plainFile, "plain_wal"],
+    ] as const) {
+      const reopened = Database.open(file);
+      try {
+        expect(reopened.commitProtocol()).toBe(expected);
+      } finally {
+        reopened.close();
+      }
+    }
+    const bogus = path("bogus.zova");
+    expectCode(() => Database.createWithOptions(bogus, { commitProtocol: "none" as never }), "ZOVA_INVALID_ARGUMENT");
+    expect(existsSync(bogus)).toBe(false);
+  });
+
+  test("a 1.x database is refused with MigrationRequired and left unchanged", () => {
+    const file = path("format-15.zova");
+    copyFileSync(join(import.meta.dir, "..", "..", "..", "tests", "fixtures", "format-15.zova"), file);
+    const before = readFileSync(file);
+    const error = expectCode(() => Database.open(file), "ZOVA_MIGRATION_REQUIRED");
+    expect(error.message).toContain("this database was created by Zova 1.x; run `zova migrate`");
+    expect(readFileSync(file).equals(before)).toBe(true);
+  });
+
   test("checkpoint reports WAL frames per member", () => {
-    const db = Database.create(path("checkpoint.zova"));
+    const db = createPlain(path("checkpoint.zova"));
     try {
+      db.exec("pragma journal_mode=delete");
       const [rollback] = db.checkpoint();
       expect(rollback).toEqual({ member: "main", busy: false, walFrames: 0, checkpointedFrames: 0 });
       expectCode(() => db.checkpoint("bogus" as never), "ZOVA_INVALID_ARGUMENT");
@@ -109,7 +153,7 @@ describe("checkpoint and commit protocol", () => {
     }
 
     const file = path("plain.zova");
-    const db = Database.create(file);
+    const db = createPlain(file);
     expect(db.commitProtocol()).toBe("plain_wal");
     db.close();
     const reader = Database.open(file, { readOnly: true });
@@ -123,8 +167,11 @@ describe("checkpoint and commit protocol", () => {
   test("runs on AsyncDatabase", async () => {
     const db = AsyncDatabase.create(path("async.zova"));
     try {
-      expect(await db.commitProtocol()).toBe("plain_wal");
-      await db.exec("pragma journal_mode=wal; create table rows(x); insert into rows values(1)");
+      const protocol = await db.commitProtocol();
+      if (protocol === "plain_wal") cwalUnsupported();
+      else expect(protocol).toBe("cwal");
+      // A new database is in WAL mode already.
+      await db.exec("create table rows(x); insert into rows values(1)");
       const [member] = await db.checkpoint("passive");
       expect(member.walFrames).toBeGreaterThan(0);
     } finally {
@@ -258,7 +305,8 @@ describe("checkpoint and commit protocol", () => {
     const file = path("main.zova");
     const store = file.replace(/main\.zova$/, "objects.zova");
     createStore("object", store);
-    const setup = Database.create(file);
+    // Binding a store needs plain WAL until #295.
+    const setup = createPlain(file);
     setup.bindStore("object", store);
     setup.close();
     const db = Database.open(file);

@@ -7,8 +7,45 @@ import pytest
 import zova
 
 
+def test_create_makes_a_cwal_set_by_default_and_plain_wal_on_request(tmp_path):
+    default_path = str(tmp_path / "default.zova")
+    plain_path = str(tmp_path / "plain.zova")
+    with zova.Database.create(default_path) as db:
+        default_protocol = db.commit_protocol
+        db.kv_put(b"n", b"k", b"v")
+    if default_protocol == "plain_wal":
+        # Only a native library without CWAL creates plain WAL by default.
+        _fail_if_cwal_required()
+    else:
+        assert default_protocol == "cwal"
+    with zova.Database.create(plain_path, commit_protocol="plain_wal") as db:
+        assert db.commit_protocol == "plain_wal"
+    with zova.Database.open(default_path) as db:
+        assert db.commit_protocol == default_protocol
+        assert db.kv_get(b"n", b"k") == b"v"
+    with zova.Database.open(plain_path) as db:
+        assert db.commit_protocol == "plain_wal"
+    with pytest.raises(ValueError):
+        zova.Database.create(str(tmp_path / "bogus.zova"), commit_protocol="bogus")
+
+
+def test_a_1x_database_is_refused_with_migration_required(tmp_path):
+    import shutil
+
+    fixture = os.path.join(os.path.dirname(__file__), "..", "..", "..", "tests", "fixtures", "format-15.zova")
+    path = str(tmp_path / "format-15.zova")
+    shutil.copyfile(fixture, path)
+    with open(path, "rb") as f:
+        before = f.read()
+    error = _expect_status(lambda: zova.Database.open(path), "ZOVA_MIGRATION_REQUIRED")
+    assert "this database was created by Zova 1.x; run `zova migrate`" in str(error)
+    with open(path, "rb") as f:
+        assert f.read() == before
+
+
 def test_checkpoint_reports_wal_frames(tmp_path):
-    with zova.Database.create(str(tmp_path / "checkpoint.zova")) as db:
+    with zova.Database.create(str(tmp_path / "checkpoint.zova"), commit_protocol="plain_wal") as db:
+        db.exec("pragma journal_mode=delete")
         (member,) = db.checkpoint()
         assert (member.member, member.wal_frames, member.busy) == ("main", 0, False)
 
@@ -39,7 +76,7 @@ def test_a_set_outside_cwal_reports_plain_wal(tmp_path):
         if exc.value.status_name == "ZOVA_MISUSE":
             assert "in-memory" in str(exc.value)
     path = str(tmp_path / "plain.zova")
-    with zova.Database.create(path) as db:
+    with zova.Database.create(path, commit_protocol="plain_wal") as db:
         assert db.commit_protocol == "plain_wal"
     with zova.Database.open(path, read_only=True) as reader:
         assert reader.commit_protocol == "plain_wal"
@@ -157,7 +194,8 @@ def _bound_object_set(tmp_path):
     main = str(tmp_path / "main.zova")
     store = str(tmp_path / "objects.zova")
     zova.create_store("object", store)
-    with zova.Database.create(main) as db:
+    # Binding a store needs plain WAL until #295.
+    with zova.Database.create(main, commit_protocol="plain_wal") as db:
         db.bind_store("object", store)
     return main, store
 

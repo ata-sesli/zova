@@ -8,6 +8,7 @@ const commit_protocol = @import("database/commit_protocol.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingIsWal = @import("zova_test_support.zig").testingIsWal;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
@@ -28,7 +29,7 @@ const Paths = struct {
 /// A main file bound to a vector store, both in WAL mode, closed.
 fn createWalSet(paths: *const Paths) !void {
     try zova.createVectorStore(paths.store);
-    var db = try Database.create(paths.main);
+    var db = try testingCreatePlain(paths.main);
     defer db.deinit();
     try db.bindVectorStore(paths.store);
     _ = try testingUseWal(&db);
@@ -152,7 +153,7 @@ test "enable is refused while another handle has the set open" {
 
 test "enable is refused for in-memory and read-only handles and with an open statement" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var memory = try Database.createWithOptions(":memory:", .{});
+    var memory = try Database.createWithOptions(":memory:", .{ .commit_protocol = .plain_wal });
     defer memory.deinit();
     try std.testing.expectError(error.Misuse, memory.setCommitProtocol(.cwal));
     try std.testing.expectEqual(Database.CommitProtocol.plain_wal, memory.commitProtocol());
@@ -185,8 +186,9 @@ test "a set enables CWAL from new files outside WAL mode, with nothing written" 
     var paths: Paths = .{};
     try paths.init(&tmp);
     {
-        var db = try Database.create(paths.main);
+        var db = try testingCreatePlain(paths.main);
         defer db.deinit();
+        try db.exec("pragma main.journal_mode=delete");
         try std.testing.expect(!try testingIsWal(&db, "main"));
         try db.setCommitProtocol(.cwal);
         try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
@@ -904,7 +906,7 @@ test "backupTo and compactTo copy a CWAL set with named stores as a plain set" {
     try zova.createVectorStore(images_path);
     try zova.createVectorStore(text_path);
     {
-        var db = try Database.create(main_path);
+        var db = try testingCreatePlain(main_path);
         defer db.deinit();
         try db.bindNamedStore(.vector, "images", images_path);
         try db.bindNamedStore(.vector, "text", text_path);
@@ -1019,7 +1021,7 @@ test "cwalState reports a reader beside the writer, and null on a plain set" {
 
     var plain_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const plain_path = try testingDbPath(&plain_buffer, tmp.sub_path[0..], "plain.zova");
-    var plain = try Database.create(plain_path);
+    var plain = try testingCreatePlain(plain_path);
     defer plain.deinit();
     try std.testing.expect(try plain.cwalState() == null);
     try std.testing.expectEqual(Database.CommitProtocol.cwal, try zova.probeCommitProtocol(paths.main));

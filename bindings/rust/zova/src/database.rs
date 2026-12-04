@@ -46,10 +46,24 @@ pub struct ExtensionOptions {
 }
 
 /// Settings applied when a new database file is created.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreateOptions {
     /// SQLite page size in bytes; 0 keeps SQLite's default.
     pub page_size: u32,
+    /// Commit protocol of the new database. The default,
+    /// [`CommitProtocol::Cwal`], creates a one-member CWAL set and needs a
+    /// native library for Linux or macOS; elsewhere, and for `:memory:`, the
+    /// database is plain WAL.
+    pub commit_protocol: CommitProtocol,
+}
+
+impl Default for CreateOptions {
+    fn default() -> Self {
+        Self {
+            page_size: 0,
+            commit_protocol: CommitProtocol::Cwal,
+        }
+    }
 }
 
 /// A C-v1 plugin descriptor linked into the host process.
@@ -478,6 +492,7 @@ pub(crate) fn create_with_options_raw(
         page_size: options.page_size,
         out_db: &mut db,
         out_error_message: &mut message,
+        commit_protocol: options.commit_protocol.code(),
     };
     let status = unsafe { zova_sys::zova_database_create_with_options(&request) };
     if status != zova_sys::ZOVA_OK {

@@ -632,7 +632,9 @@ fn executeSalvage(
 ) !SalvageExecutionResult {
     if (plan.report.issue_counts.sqlite != 0) return error.Corrupt;
 
-    var destination = try zova.Database.createWithExtensions(destination_path, registry);
+    // Binding a store needs plain WAL until #295.
+    const protocol: zova.Database.CommitProtocol = if (try hasNamedStores(allocator, source)) .plain_wal else .cwal;
+    var destination = try zova.Database.createWithOptionsAndExtensions(destination_path, .{ .commit_protocol = protocol }, registry);
     defer destination.deinit();
     try bindDestinationStores(allocator, source, &destination, destination_path);
 
@@ -703,11 +705,9 @@ fn bindDestinationStores(
     destination: *zova.Database,
     destination_path: [:0]const u8,
 ) !void {
+    if (!try hasNamedStores(allocator, source)) return;
     var stores = try source.listStores(allocator);
     defer stores.deinit(allocator);
-    for (stores.items) |store| {
-        if (!std.mem.eql(u8, store.name, zova.default_store_name)) break;
-    } else return;
 
     const stem = destination_path[0 .. destination_path.len - ".zova".len];
     for (stores.items) |store| {
@@ -725,6 +725,17 @@ fn bindDestinationStores(
         }
         try destination.bindNamedStore(store.kind, store.name, path);
     }
+}
+
+/// Whether the source has a bound store not named `default`, which
+/// `bindDestinationStores` binds into the destination.
+fn hasNamedStores(allocator: std.mem.Allocator, source: *zova.Database) !bool {
+    var stores = try source.listStores(allocator);
+    defer stores.deinit(allocator);
+    for (stores.items) |store| {
+        if (!std.mem.eql(u8, store.name, zova.default_store_name)) return true;
+    }
+    return false;
 }
 
 /// The destination view that takes the data of the source `place`: the

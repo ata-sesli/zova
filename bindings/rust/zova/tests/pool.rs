@@ -23,8 +23,8 @@ fn temp_path(name: &str) -> String {
 /// A WAL database with one `records` row.
 fn wal_database(name: &str) -> String {
     let path = temp_path(name);
+    // A new database is in WAL mode already.
     let mut db = Database::create(&path).unwrap();
-    db.exec("pragma journal_mode=wal").unwrap();
     db.exec("create table records(id integer primary key, body text not null)")
         .unwrap();
     db.exec("insert into records(body) values ('seed')")

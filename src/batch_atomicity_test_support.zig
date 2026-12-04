@@ -41,7 +41,8 @@ pub fn check(comptime op: Operation) !void {
             var store_buf: [std.fs.max_path_bytes]u8 = undefined;
             const path = try support.testingDbPath(&main_buf, tmp.sub_path[0..], "batch.zova");
             const store = try support.testingDbPath(&store_buf, tmp.sub_path[0..], "store.zova");
-            var db = try zova.Database.create(path);
+            // Binding a store needs plain WAL until #295.
+            var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = if (bound) .plain_wal else .cwal });
             defer db.deinit();
             const vector = op == .vector_put or op == .vector_delete;
             const schema = if (!bound) "main" else if (vector) "vector_store" else "graph_store";

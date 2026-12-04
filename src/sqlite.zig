@@ -178,6 +178,9 @@ pub const Coordinator = struct {
     /// `statement` finished, was reset or was finalized: end the read
     /// transaction it owns, if any.
     end_statement_read: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) void,
+    /// The open transaction is a query's own read from
+    /// `begin_statement_read`, not one the caller started.
+    in_statement_read: *const fn (context: *anyopaque) bool,
 };
 
 const coordinator_key = "zova_commit_coordinator";
@@ -247,6 +250,14 @@ fn isQuery(statement: *c.sqlite3_stmt) bool {
     } else sql.len;
     const word = sql[0..word_end];
     return std.ascii.eqlIgnoreCase(word, "select") or std.ascii.eqlIgnoreCase(word, "with") or std.ascii.eqlIgnoreCase(word, "values");
+}
+
+/// Whether the transaction open on `handle` is only the read its commit
+/// protocol opened for a query in autocommit mode: the caller is still in
+/// autocommit mode.
+pub fn inStatementRead(handle: *c.sqlite3) bool {
+    const co = coordinatorOf(handle) orelse return false;
+    return co.in_statement_read(co.context);
 }
 
 /// End the read transaction `statement` owns, if its connection's commit

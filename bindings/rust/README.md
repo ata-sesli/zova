@@ -424,6 +424,13 @@ db.bind_store(StoreRole::Object, "objects.zova")?;
 let info = db.bound_store(StoreRole::Object)?.expect("bound");
 ```
 
+A new file database is a one-member CWAL set; `create_with_options` with
+`CreateOptions { commit_protocol: CommitProtocol::PlainWal, ..CreateOptions::default() }`
+creates a plain WAL database instead. Libraries without CWAL (Windows) create
+plain WAL either way. Opening a database from Zova 1.x fails with
+`ZOVA_MIGRATION_REQUIRED` ("this database was created by Zova 1.x; run `zova migrate`") and leaves
+its files unchanged.
+
 `commit_protocol()` reports the set's commit protocol: `CommitProtocol::Cwal`
 or `CommitProtocol::PlainWal`. Experimental:
 `set_commit_protocol(CommitProtocol::Cwal)` switches every member to WAL mode
@@ -435,7 +442,7 @@ libraries for Linux and macOS support it; others (Windows) fail with
 `ZOVA_UNSUPPORTED_ZOVA_VERSION`. The handle must be on a file and the only one
 on the set, outside a transaction, with no open
 child handles or registered SQL functions; register SQL functions after
-switching. A CWAL set allows one read-write handle and any number of read-only
+switching. A CWAL set allows up to 64 read-write handles and any number of read-only
 ones. Do not open its member files with another SQLite library in the same
 process. See `docs/concurrency.md`.
 

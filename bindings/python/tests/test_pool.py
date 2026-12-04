@@ -18,8 +18,8 @@ def scalar(db, sql):
 @pytest.fixture
 def wal_path(tmp_path):
     path = str(tmp_path / "pool.zova")
+    # A new database is in WAL mode already.
     with zova.Database.create(path) as db:
-        db.exec("pragma journal_mode=wal")
         db.exec("create table records(id integer primary key, body text not null)")
         db.exec("insert into records(body) values ('seed')")
     return path

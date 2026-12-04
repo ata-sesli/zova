@@ -7,6 +7,7 @@ const zova = @import("zova.zig");
 const object_impl = @import("object.zig");
 const query_plan = @import("query_plan_test_support.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingIntegrityCheckOk = @import("zova_test_support.zig").testingIntegrityCheckOk;
 
 const Database = zova.Database;
@@ -128,7 +129,7 @@ test "open rejects a bound object store without the chunk-reference index" {
     const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "main.objects.zova");
 
     {
-        var db = try Database.create(main_path);
+        var db = try testingCreatePlain(main_path);
         defer db.deinit();
         _ = try db.splitObjectStore(store_path);
     }
@@ -148,7 +149,7 @@ test "chunk-reference checks search the chunk-hash index in main and bound store
     const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "plans.zova");
     const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "plans.objects.zova");
 
-    var db = try Database.create(main_path);
+    var db = try testingCreatePlain(main_path);
     defer db.deinit();
 
     for ([_]bool{ false, true }) |bound| {
@@ -247,7 +248,7 @@ test "split stores and compact copies are incremental, backups keep the source m
 
     {
         // A format-13 file whose mode is still `none`, as a migrated file is.
-        var db = try Database.create(legacy_path);
+        var db = try testingCreatePlain(legacy_path);
         defer db.deinit();
         try db.exec("pragma auto_vacuum = none; vacuum");
     }
@@ -342,7 +343,7 @@ test "reclaimSpace covers bound stores and reports members without incremental m
     const vector_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "bound.vectors.zova");
 
     {
-        var db = try Database.create(main_path);
+        var db = try testingCreatePlain(main_path);
         defer db.deinit();
         try db.exec("pragma auto_vacuum = none; vacuum");
         _ = try db.splitObjectStore(store_path);

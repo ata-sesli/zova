@@ -1,6 +1,7 @@
 //! CLI help, error output, and shared JSON/diagnostic rendering.
 
 const std = @import("std");
+const zova = @import("zova");
 
 const DiagnosticIssue = @import("types.zig").DiagnosticIssue;
 const DiagnosticIssueArea = @import("types.zig").DiagnosticIssueArea;
@@ -160,7 +161,10 @@ pub fn openErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: Outp
     }
 
     switch (format) {
-        .text => try stderr.print("{s} open failed: {s}\n", .{ command, @errorName(err) }),
+        .text => if (err == error.MigrationRequired)
+            try stderr.print("{s} open failed: {s}: {s}\n", .{ command, @errorName(err), zova.migration_required_message })
+        else
+            try stderr.print("{s} open failed: {s}\n", .{ command, @errorName(err) }),
         .json => try writeJsonError(stderr, command, @errorName(err)),
     }
     return ExitCode.open;

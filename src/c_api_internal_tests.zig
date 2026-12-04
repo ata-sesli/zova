@@ -25,6 +25,18 @@ const zova_database_close = @import("c_api/database.zig").zova_database_close;
 const zova_database_commit = @import("c_api/database.zig").zova_database_commit;
 const zova_database_compact = @import("c_api/database.zig").zova_database_compact;
 const zova_database_create = @import("c_api/database.zig").zova_database_create;
+
+/// Create a plain WAL database through the C ABI, for tests of store
+/// management (CWAL gets it in #295), plain WAL itself, or protocol switching.
+fn createPlainC(path: [*:0]const u8, out_db: *?*zova_database) zova_status {
+    return c_api_internal.zova_database_create_with_options(&.{
+        .path = path,
+        .page_size = 0,
+        .out_db = out_db,
+        .out_error_message = null,
+        .commit_protocol = c_api_internal.ZOVA_COMMIT_PROTOCOL_PLAIN_WAL,
+    });
+}
 const zova_database_create_memory = @import("c_api/database.zig").zova_database_create_memory;
 const zova_database_create_with_extensions = @import("c_api/database.zig").zova_database_create_with_extensions;
 const zova_database_exec = @import("c_api/database.zig").zova_database_exec;
@@ -444,8 +456,9 @@ test "c abi probe and migrate cover compatibility success failure and immutabili
     }) |case| {
         var src_buf: [std.fs.max_path_bytes]u8 = undefined;
         const src = try std.fmt.bufPrintSentinel(&src_buf, ".zig-cache/tmp/{s}/c-migrate-unsupported-{s}.zova", .{ tmp.sub_path[0..], case.ver }, 0);
+        // Plain WAL: raw SQLite edits the file below.
         {
-            var db = try zova.Database.create(src);
+            var db = try zova.Database.createWithOptions(src, .{ .commit_protocol = .plain_wal });
             defer db.deinit();
         }
         {
@@ -3743,7 +3756,7 @@ test "c api checkpoint covers the set and validates requests" {
     const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/checkpoint.zova", .{tmp.sub_path[0..]}, 0);
 
     var db: ?*zova_database = null;
-    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.OK, createPlainC(db_path, &db));
     defer _ = zova_database_close(db);
 
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_checkpoint(null));
@@ -3883,7 +3896,7 @@ test "c api store views accept only the calls of their store's kind" {
     var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
     const db_path = try std.fmt.bufPrintSentinel(&buffers[0], ".zig-cache/tmp/{s}/kinds.zova", .{tmp.sub_path[0..]}, 0);
     var db: ?*zova_database = null;
-    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.OK, createPlainC(db_path, &db));
     defer _ = zova_database_close(db);
 
     var views: [3]?*zova_database = .{ null, null, null };
@@ -3932,7 +3945,7 @@ test "c api store views reject bad requests, see no rebound store, and join one 
     const images_path = try std.fmt.bufPrintSentinel(&buffers[1], ".zig-cache/tmp/{s}/edges-images.zova", .{tmp.sub_path[0..]}, 0);
     const text_path = try std.fmt.bufPrintSentinel(&buffers[2], ".zig-cache/tmp/{s}/edges-text.zova", .{tmp.sub_path[0..]}, 0);
     var db: ?*zova_database = null;
-    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.OK, createPlainC(db_path, &db));
     defer _ = zova_database_close(db);
     for ([_][*:0]const u8{ images_path, text_path }, [_][*:0]const u8{ "images", "text" }) |path, name| {
         try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = vector_member, .path = path, .out_error_message = null }));
@@ -4019,7 +4032,7 @@ test "c api backup progress names each store of a kind by its slot" {
     const backup_path = try std.fmt.bufPrintSentinel(&buffers[3], ".zig-cache/tmp/{s}/slots-backup.zova", .{tmp.sub_path[0..]}, 0);
 
     var db: ?*zova_database = null;
-    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.OK, createPlainC(db_path, &db));
     defer _ = zova_database_close(db);
     for ([_][:0]const u8{ images_path, text_path }, [_][*:0]const u8{ "images", "text" }) |path, name| {
         try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = vector_member, .path = path, .out_error_message = null }));
@@ -4069,7 +4082,7 @@ test "c api reports a bind with every slot taken as BOUND_STORE_LIMIT with its m
 
     try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = object_member, .path = store_path, .out_error_message = null }));
     {
-        var setup = try zova.Database.create(db_path);
+        var setup = try zova.Database.createWithOptions(db_path, .{ .commit_protocol = .plain_wal });
         defer setup.deinit();
         for (0..30) |i| {
             var graph_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -4096,7 +4109,7 @@ test "c api reports a write from a stale WAL view as BUSY_SNAPSHOT" {
     const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/snapshot.zova", .{tmp.sub_path[0..]}, 0);
 
     var writer: ?*zova_database = null;
-    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &writer, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.OK, createPlainC(db_path, &writer));
     defer _ = zova_database_close(writer);
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = writer, .sql = "pragma journal_mode=wal; create table t(x integer)" }));
     var stale: ?*zova_database = null;
@@ -4119,7 +4132,7 @@ test "c api set commit protocol validates the request and the handle" {
     const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/protocol.zova", .{tmp.sub_path[0..]}, 0);
 
     var db: ?*zova_database = null;
-    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.OK, createPlainC(db_path, &db));
     defer _ = zova_database_close(db);
     const handle = databaseHandleRaw(db).?;
 
@@ -4251,7 +4264,7 @@ test "c abi fresh build on a CWAL set commits main and the store with one marker
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "vectors.zova");
     try zova.createVectorStore(store_path);
     {
-        var setup = try zova.Database.create(main_path);
+        var setup = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
         defer setup.deinit();
         try setup.bindVectorStore(store_path);
         try setup.exec("create table records(id integer primary key, body text not null)");
@@ -4364,7 +4377,7 @@ test "c api manages bound stores for each role" {
     try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .path = graphs_path, .member = graph_member }));
 
     var db: ?*zova_database = null;
-    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = main_path, .out_db = &db, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.OK, createPlainC(main_path, &db));
     defer _ = zova_database_close(db);
     const handle = databaseHandleRaw(db).?;
 
