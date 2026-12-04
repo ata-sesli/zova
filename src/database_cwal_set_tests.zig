@@ -802,6 +802,51 @@ test "autocommit writes on a CWAL writer keep main's WAL near SQLite's autocheck
     try std.testing.expect(wal.size < 1500 * (24 + 4096));
 }
 
+test "Zova calls and caller transactions on a CWAL writer run the automatic checkpoint" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    const conn = db.cwal_conn.?;
+    const value: [3000]u8 = @splat(7);
+    var key_buffer: [32]u8 = undefined;
+    var n: usize = 0;
+    // Each commit writes at least one frame to main, so 1200 commits pass
+    // the 1000-frame autocheckpoint size whatever the WAL held before.
+    // A Zova call (declared on its footprint), a caller's `begin`
+    // (optimistic) and `beginImmediate` (declared exclusive) each run it.
+    for (0..3) |strategy| {
+        const checkpoints = conn.stats.auto_checkpoints;
+        for (0..1200) |_| {
+            n += 1;
+            const key = try std.fmt.bufPrint(&key_buffer, "k{d}", .{n});
+            switch (strategy) {
+                0 => try db.kvPut("ns", key, &value),
+                1 => {
+                    try db.begin();
+                    try db.kvPut("ns", key, &value);
+                    try db.commit();
+                },
+                else => {
+                    try db.beginImmediate();
+                    try db.kvPut("ns", key, &value);
+                    try db.commit();
+                },
+            }
+        }
+        try std.testing.expect(conn.stats.auto_checkpoints > checkpoints);
+    }
+    var wal_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const wal_path = try std.fmt.bufPrint(&wal_buffer, "{s}-wal", .{paths.main});
+    const wal = try std.Io.Dir.cwd().statFile(std.testing.io, wal_path, .{});
+    try std.testing.expect(wal.size < 1500 * (24 + 4096));
+}
+
 test "reclaimSpace releases free pages on the writer and is read-only on a reader" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
