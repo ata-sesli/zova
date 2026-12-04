@@ -251,7 +251,7 @@ Opening a database from Zova 1.x fails with `ZOVA_MIGRATION_REQUIRED`
 ("this database was created by Zova 1.x; run `zova migrate`") and leaves its files unchanged.
 
 The `commit_protocol` property reports the set's commit protocol: `"cwal"` or
-`"plain_wal"`. Experimental: `set_commit_protocol("cwal")` switches every
+`"plain_wal"`. `set_commit_protocol("cwal")` switches every
 member to WAL mode and the set to the cross-file commit protocol (CWAL), so a
 transaction that writes several members commits atomically across them, and
 `set_commit_protocol("plain_wal")` switches back and leaves every member in WAL

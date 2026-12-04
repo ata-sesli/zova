@@ -19,6 +19,7 @@ const databaseHandleRaw = @import("handles.zig").databaseHandleRaw;
 const deinitSqlFunctionRegistrations = @import("sql_functions.zig").deinitSqlFunctionRegistrations;
 const failDbStatusString = @import("errors.zig").failDbStatusString;
 const failMessage = @import("errors.zig").failMessage;
+const failOpenMessage = @import("errors.zig").failOpenMessage;
 const failMessageStatusString = @import("errors.zig").failMessageStatusString;
 const objectCompressionFromAbi = @import("values.zig").objectCompressionFromAbi;
 const pluginSlice = @import("database.zig").pluginSlice;
@@ -100,7 +101,7 @@ pub fn zova_pool_open(request: ?*const zova_pool_open_request) callconv(.c) zova
         const is_writer = opened == 0;
         var db = pool_impl.openMember(path, if (is_writer) .writer else .reader, read_only, busy_timeout_ms, registry) catch |err| {
             destroyPool(pool, opened);
-            return failMessage(req.out_error_message, err);
+            return failOpenMessage(req.out_error_message, err);
         };
         const handle = allocator.create(DatabaseHandle) catch |err| {
             db.deinit();

@@ -301,6 +301,25 @@ describe("checkpoint and commit protocol", () => {
     expectCode(() => Database.open(file, { readOnly: true }), "ZOVA_COMMIT_SET_NEEDS_REPAIR");
   });
 
+  test("CWAL refuses a read-write open past the writer-slot limit with ZOVA_BUSY", () => {
+    // A set admits 64 read-write handles; the next read-write open is
+    // ZOVA_BUSY with the writer-slot message, and a read-only open works.
+    const file = path("writers.zova");
+    const writers = [Database.create(file)];
+    try {
+      if (writers[0].commitProtocol() !== "cwal") {
+        cwalUnsupported();
+        return;
+      }
+      while (writers.length < 64) writers.push(Database.open(file));
+      const busy = expectCode(() => Database.open(file), "ZOVA_BUSY");
+      expect(busy.message).toContain("writer slot is taken");
+      Database.open(file, { readOnly: true }).close();
+    } finally {
+      for (const writer of writers) writer.close();
+    }
+  });
+
   test("CWAL commits a transaction across main and a bound store", () => {
     const file = path("main.zova");
     const store = file.replace(/main\.zova$/, "objects.zova");

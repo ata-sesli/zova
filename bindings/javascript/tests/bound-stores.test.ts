@@ -208,4 +208,23 @@ describe("bound stores", () => {
       db.close();
     }
   });
+
+  test("a bind with every slot taken fails with ZOVA_BOUND_STORE_LIMIT", () => {
+    const stores = Array.from({ length: 31 }, (_, index) => path(`s${index}.zova`));
+    for (const store of stores) createStore("object", store);
+    const db = Database.createWithOptions(path("main.zova"), plain);
+    try {
+      stores.slice(0, 30).forEach((store, index) => db.bindStore("object", store, `s${index}`));
+      try {
+        db.bindStore("object", stores[30], "s30");
+        throw new Error("expected ZOVA_BOUND_STORE_LIMIT");
+      } catch (error) {
+        expect(error).toBeInstanceOf(ZovaError);
+        expect((error as ZovaError).code).toBe("ZOVA_BOUND_STORE_LIMIT");
+        expect((error as ZovaError).message).toContain("30 stores");
+      }
+    } finally {
+      db.close();
+    }
+  });
 });

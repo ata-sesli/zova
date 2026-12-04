@@ -31,7 +31,7 @@ const (
 type CommitProtocol uint32
 
 const (
-	// CommitProtocolCWAL is the experimental cross-file commit protocol: a
+	// CommitProtocolCWAL is the cross-file commit protocol: a
 	// transaction that writes several members commits atomically across
 	// them.
 	CommitProtocolCWAL CommitProtocol = C.ZOVA_COMMIT_PROTOCOL_CWAL
@@ -101,8 +101,8 @@ func (db *DB) Checkpoint(mode CheckpointMode) ([]CheckpointedMember, error) {
 }
 
 // CommitProtocol reports the commit protocol of the set this handle has
-// open: CommitProtocolCWAL when it uses the experimental cross-file commit
-// protocol, otherwise CommitProtocolPlainWAL.
+// open: CommitProtocolCWAL when it uses the cross-file commit protocol,
+// otherwise CommitProtocolPlainWAL.
 func (db *DB) CommitProtocol() (CommitProtocol, error) {
 	var out C.zova_commit_protocol
 	err := db.withLock(func() error {
@@ -115,7 +115,7 @@ func (db *DB) CommitProtocol() (CommitProtocol, error) {
 }
 
 // SetCommitProtocol switches the set this handle has open to protocol, then
-// opens it again through the same handle. Experimental: only libraries for
+// opens it again through the same handle. Only libraries for
 // Linux and macOS support it; others (Windows) fail with
 // StatusUnsupportedZovaVersion for either protocol. A set already in protocol
 // returns nil without any change. CommitProtocolCWAL first switches every

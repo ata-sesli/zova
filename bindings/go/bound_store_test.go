@@ -1,7 +1,10 @@
 package zova
 
 import (
+	"errors"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -274,5 +277,24 @@ func TestOneTransactionSpansMainAndTwoVectorStores(t *testing.T) {
 	must(t, db.Rollback())
 	if got := present("dropped"); got != [3]bool{false, false, false} {
 		t.Fatalf("rolled-back writes: %v", got)
+	}
+}
+
+func TestBindWithEverySlotTakenFailsWithBoundStoreLimit(t *testing.T) {
+	dir := t.TempDir()
+	db, err := CreateWithOptions(filepath.Join(dir, "main.zova"), plainCreate)
+	must(t, err)
+	defer db.Close()
+	store := func(index int) string { return filepath.Join(dir, fmt.Sprintf("s%d.zova", index)) }
+	for index := 0; index <= 30; index++ {
+		must(t, CreateStore(StoreRoleObject, store(index)))
+	}
+	for index := 0; index < 30; index++ {
+		must(t, db.BindNamedStore(StoreRoleObject, fmt.Sprintf("s%d", index), store(index)))
+	}
+	err = db.BindNamedStore(StoreRoleObject, "s30", store(30))
+	var zerr *Error
+	if !errors.As(err, &zerr) || zerr.Status != StatusBoundStoreLimit || !strings.Contains(zerr.Message, "30 stores") {
+		t.Fatalf("31st bind: got %v, want ZOVA_BOUND_STORE_LIMIT", err)
 	}
 }

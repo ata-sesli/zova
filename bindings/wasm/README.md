@@ -620,7 +620,7 @@ name is missing from the first column.
 | `LinkedPlugin` (`fromAddress`, `address`) and `ExtensionOptions` (`bundlePaths`, `trustStorePath`) | not applicable: browsers cannot load code at run time; link plugins into the module at build time |
 | `verifyExtensionBundle`, `trustExtensionBundle`, `untrustExtensionBundle` | not applicable: there are no `.zovaext` bundles or trust store in a browser |
 | `checkpoint` | not applicable: the browser runtime keeps every writable database in `DELETE` journal mode, and one connection owns a persistent name, so there is no WAL to checkpoint |
-| `commitProtocol`, `setCommitProtocol` | not applicable: the browser runtime keeps its own internal journal mode and exposes no commit-protocol choice; the experimental cross-file commit protocol (CWAL) needs WAL mode and POSIX file locks, and the browser build does not compile it |
+| `commitProtocol`, `setCommitProtocol` | not applicable: the browser runtime keeps its own internal journal mode and exposes no commit-protocol choice; the cross-file commit protocol (CWAL) needs WAL mode and POSIX file locks, and the browser build does not compile it |
 | `AsyncPool` (`open`, `readerCount`, `query`, `getObject`, `exec`, `putObject`, `listen`) | not applicable: one connection owns a persistent name, so there are no separate reader and writer handles to pool |
 | `hasChanged` | not applicable: a browser database is written only through its own worker connection, which already knows when it commits |
 | `createStore`, `bindStore`, `splitStore`, `unbindStore`, `boundStore`, `listStores`, `store`, `ObjectStoreView`, `VectorStoreView`, `GraphStoreView`, `kind` | not applicable: a named browser database is one file, and bound stores are separate files attached by path |

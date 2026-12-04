@@ -874,7 +874,7 @@ fn openDatabase(request: ?*const zova_database_open_request, mode: OpenMode) zov
     var db = switch (mode) {
         .create => zova.Database.create(std.mem.span(path)),
         .open => zova.Database.open(std.mem.span(path)),
-    } catch |err| return failMessage(req.out_error_message, err);
+    } catch |err| return failOpenMessage(req.out_error_message, err);
 
     const handle = allocator.create(DatabaseHandle) catch |err| {
         db.deinit();
