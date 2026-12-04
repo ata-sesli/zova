@@ -239,6 +239,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         .prepare_commit = prepareCommit,
         .end_commit = endCommit,
         .commit_refused = commitRefused,
+        .footprint_violation = footprintViolation,
         .set_authorizer = setAuthorizer,
         .savepoint = savepoint,
         .begin_statement_read = beginStatementRead,
@@ -597,7 +598,7 @@ fn commitRefused(context: *anyopaque) sqlite.Error {
         .fenced => error.CommitSetBroken,
         .conflict => error.Conflict,
         .busy => error.Busy,
-        .protocol, .rebuild => error.Misuse,
+        .protocol, .rebuild, .footprint => error.Misuse,
         .none => if (conn.isBroken()) error.CommitSetBroken else error.Constraint,
     };
 }
@@ -636,6 +637,13 @@ fn setBusyTimeout(context: *anyopaque, milliseconds: u32) void {
 
 fn refusal(context: *anyopaque) ?sqlite.Error {
     return if (connFrom(context).refused == .conflict) error.Conflict else null;
+}
+
+/// The lock gate refused a member outside the open transaction's declared
+/// footprint (#313): a Zova call reached a member it did not declare.
+fn footprintViolation(context: *anyopaque, buffer: []u8) ?[]const u8 {
+    const refused = connFrom(context).takeFootprintRefusal() orelse return null;
+    return std.fmt.bufPrint(buffer, "member \"{s}\" (slot {d}) is outside the footprint this transaction declared", .{ refused.schema, refused.slot }) catch buffer;
 }
 
 fn setAuthorizer(context: *anyopaque, callback: ?sqlite.Authorizer, user: ?*anyopaque) void {

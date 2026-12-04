@@ -260,7 +260,7 @@ pub fn zova_fresh_build_begin(request: ?*const zova_fresh_build_begin_request) c
         if ((empty.step() catch |err| return failDb(database, err)) != .row or empty.columnInt64(0) != 0) return failDb(database, error.InvalidArgument);
     }
     const owns_transaction = sqlite.c.sqlite3_get_autocommit(database.db.sqlite_db.handle) != 0;
-    if (owns_transaction) database.db.beginImmediate() catch |err| return failDb(database, err) else database.db.savepoint("fresh_build_session") catch |err| return failDb(database, err);
+    if (owns_transaction) database.db.beginFreshBuild() catch |err| return failDb(database, err) else database.db.savepoint("fresh_build_session") catch |err| return failDb(database, err);
     const baseline_foreign_key_check_start = freshBuildTimestamp();
     freshBuildRunForeignKeyCheck(database) catch |err| {
         if (owns_transaction) database.db.rollback() catch {} else {
