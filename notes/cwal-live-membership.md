@@ -4,12 +4,12 @@ Status: **design for the maintainer's review. Nothing here is implemented.**
 #295 makes this review a gate before production code.
 
 The model in `prototypes/cwal/model.py` (`--model membership`) found a
-counterexample to the issue's unbind rule. Two fixes are described below.
-Choosing between them is the maintainer's decision:
-- **B** (recommended) changes the removal commit;
+counterexample to the issue's unbind rule. Two fixes were considered:
+- **B** changes the removal commit;
 - **A** changes recovery.
 
-The protocol in this note is written for B. Where A differs, the text says so.
+**The maintainer chose B (2026-12-05).** The protocol in this note is written
+for B. A is kept for the record, and the model still checks both.
 
 Related:
 - #291 (persistent slots, `present` and `generation` on the page);
@@ -20,7 +20,7 @@ Related:
 
 ## 1. Decisions for the maintainer
 
-1. **Unbind marker rule: A or B** (section 3). The issue's rule as written breaks I3 on any set with two or more stores.
+1. **Unbind marker rule: B, chosen** (section 3). The issue's rule as written breaks I3 on any set with two or more stores.
 2. **Prepare resets the store's marker row** to `(0, 0)` under B, or gives it a fresh number under A. The issue says "create the marker table as `enable` does". `enable` keeps an existing row (`insert or ignore`), which breaks I3 for a store file used before (section 3.2).
 3. **A failed bind keeps the store's ownership until main's database file no longer lists it.** The issue says to release it at once, which breaks I3 and I4 (section 3.3).
 4. **Membership changes go through the page's `member_op`, applied when the commit's window closes** (section 4.1). This needs a page-layout bump (`snap_layout`). It is not a storage-format change.
@@ -56,7 +56,7 @@ The opener finds neither the old set nor the new one, which breaks I3. A set of 
 
 `prototypes/cwal/model.py --model membership` reproduces it as variant `issue` in the `unbind` and `rebind` scenarios. So does the marker-only script from the issue comment.
 
-**Fix B (recommended).** The removal commit becomes a marker-writing commit over main plus every present member whose current marker names S. It deletes S's row in main, and `writeMarkers` gives each file it writes the commit's own marker `(n, mask)`. The mask is the written set, which excludes S (section 4.5). No marker of a present member then names S, and `recover` keeps all its checks.
+**Fix B (chosen).** The removal commit becomes a marker-writing commit over main plus every present member whose current marker names S. It deletes S's row in main, and `writeMarkers` gives each file it writes the commit's own marker `(n, mask)`. The mask is the written set, which excludes S (section 4.5). No marker of a present member then names S, and `recover` keeps all its checks.
 - Main is always written, so main's marker is replaced even when no store names S.
 - Cost: the removal commit also writes one row in each store whose last cross-file commit included S.
 - Under multi-writer, "whose marker names S" must be read under reservations that stop a writer from adding a marker naming S. The removal already holds `R[S]` exclusive (the multi-writer amendment), and any commit that names S writes S, so it needs `R[S]`. Reading the markers after taking `R[S]` is therefore enough. The other members are reserved only for the rows the commit writes.
@@ -67,7 +67,7 @@ The opener finds neither the old set nor the new one, which breaks I3. A set of 
 - The fresh number must exceed every marker number held by a present member. The page counter `snap.ctr` gives that: writeMarkers takes numbers from it, and an alone opener seeds it with the largest marker it read (`cwal.zig`, around line 2791). Prepare would take one number from it and write `(n, bit(s))`.
 - A also weakens a check that #314 relies on to detect a member missing from the member list. A torn commit whose missing member was dropped from `present` by mistake would then be accepted silently.
 
-**Recommendation: B.** It keeps `recover` unchanged, so the #314 model, torture sections and tests keep their meaning. Its cost is confined to unbind.
+**B was chosen.** It keeps `recover` unchanged, so the #314 model, torture sections and tests keep their meaning. Its cost is confined to unbind.
 
 ### 3.2 Stale marker on a reused store file (prepare)
 
