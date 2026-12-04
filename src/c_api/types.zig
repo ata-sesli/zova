@@ -539,6 +539,8 @@ pub const ZOVA_RESTORE_NO_VERIFY: u32 = 1 << 0;
 
 pub const ZOVA_MIGRATE_NO_VERIFY: u32 = 1 << 0;
 
+pub const ZOVA_MIGRATE_PLAIN_WAL: u32 = 1 << 1;
+
 pub const zova_format_compatibility = enum(c_int) {
     CURRENT = 0,
     MIGRATABLE = 1,

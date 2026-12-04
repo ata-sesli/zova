@@ -73,8 +73,9 @@ zova migrate app.zova app-format-16.zova
 `zova format` prints the source format, the current format, the earliest
 migratable format, the compatibility class, and the recommended action. Add
 `--json` for machine-readable output. `zova migrate` accepts `--json`,
-`--no-verify`, `--dry-run` and `--progress`; verification is on by default and
-reopens the migrated destination set through the full open path.
+`--no-verify`, `--dry-run`, `--progress` and `--plain-wal`; verification is on
+by default and reopens the migrated destination set through the full open path.
+The result reports the destination's `commit_protocol`.
 
 #### Progress
 
@@ -177,6 +178,53 @@ data.
 In Zig, `zova.planMigration(allocator, source, destination, options, registry)`
 returns the same plan as a `MigrationPlan`, with `failure` set to the error
 `migrateDatabaseWithExtensions` would return from those checks.
+
+### Commit protocol of the migrated set
+
+A migration writes the destination set with the cross-file commit protocol
+(CWAL, `commit_protocol = 'cwal-2'`) by default, every member in WAL mode. Ask
+for a plain-WAL destination with:
+
+| Interface | Plain WAL |
+| --- | --- |
+| CLI | `zova migrate --plain-wal` |
+| Zig | `MigrateOptions.commit_protocol = .plain_wal` |
+| C ABI | the `ZOVA_MIGRATE_PLAIN_WAL` (`1u << 1`) flag |
+| Rust | `MigrateOptions { commit_protocol: CommitProtocol::PlainWal, .. }` |
+| Python | `migrate_database(..., commit_protocol="plain_wal")` |
+| Go | `MigrateOptions{CommitProtocol: zova.CommitProtocolPlainWAL}`; the zero value means CWAL |
+| JavaScript | a trailing `commitProtocol` argument of `"plain_wal"` on `migrateDatabase` and `AsyncDatabase.migrateDatabase` |
+
+A build without CWAL (Windows) writes plain WAL whatever the option says. The
+browser package keeps its own journal mode and has no option. Verification runs
+on the staged set before CWAL is enabled, and enabling it creates no lock
+files: the first open of the destination creates them. In a CWAL destination
+each binding row's `epoch` is the store's own `<kind>_epoch`, which the set
+reads instead of the row.
+
+Every 1.x format-9 to format-15 file is a source, whatever its journal mode:
+
+- a rollback-journal (DELETE) or plain-WAL set migrates as before. Migration
+  reads it through a read-only connection under the source write lock.
+- a Zova 1.6.0 CWAL set (`commit_protocol = 'cwal-1'`, made by a build with
+  `-Dexperimental-cwal`) migrates only when it is clean: no member has a
+  non-empty `-wal` file. Migration takes the 1.6.0 writer lock
+  (`<main>-cwal-writer`) for the cleanliness check and the copy, so a 1.6.0
+  writer still holding the set gives `Busy`. It reads every member through
+  SQLite's `immutable=1` mode, never writing a source file. The lock file is
+  created beside the source if it is missing. The `cwal-1` key, marker tables
+  and `application_id` are removed in the copy before the format-16 step.
+- a `cwal-1` set with unrecovered transactions (a member with a non-empty
+  `-wal`) is refused with `NoMigrationPath` (`ZOVA_NO_MIGRATION_PATH`, `38`)
+  and nothing is written. Open it once with the Zova 1.6.0 build that created
+  it, close it cleanly, then migrate.
+
+A Zova 2 (format 16) source is refused with `NoMigrationPath` as well: change
+its protocol with `setCommitProtocol` instead. For both refusals the C ABI
+error message, the bindings' error message and the CLI say which case it is
+and what to do. In Zig, `zova.migrationRefusal(source)` returns the
+`MigrationRefusal` (`zova2` or `unrecovered_cwal`, each with a `message()`)
+after `NoMigrationPath`, or null for any other failure.
 
 ### C ABI
 
@@ -530,7 +578,8 @@ Open validation accepts `commit_protocol` absent or exactly `cwal-2`.
 
 - A `cwal-1` set, made by a Zova 1.6.0 build with `-Dexperimental-cwal`, is
   refused with `MigrationRequired` (`ZOVA_MIGRATION_REQUIRED`, `35`) before
-  any of its files is written.
+  any of its files is written. `zova migrate` copies a clean one forward; see
+  "Commit protocol of the migrated set".
 - Zova 1.6.0 builds read `cwal-2` as an unknown protocol and refuse it with
   `UnsupportedZovaVersion`. A 1.6.0 experimental CWAL build is not supported
   against a 2.0 set.
@@ -560,7 +609,11 @@ produced by editing metadata in a newer database. The format-12 fixtures were
 produced by the CLI built from the unmodified `v1.3.0` tag, the format-13
 fixtures by the CLI built from the unmodified `v1.4.0` tag, the format-14
 fixtures by the CLI built from the unmodified `v1.5.0` tag, and the format-15
-fixtures by the CLI built from the unmodified `v2.0.0-alpha.1` tag.
+fixtures by the CLI built from the unmodified `v2.0.0-alpha.1` tag. The
+format-15 WAL and CWAL fixtures (`format-15-wal`, `bound-wal-format-15.*`,
+`cwal1-one`, `cwal1-clean.*` and the torn `cwal1-torn.*` set with its `-wal`
+files) were written by the unmodified `v1.6.0` tag built with
+`-Dexperimental-cwal`, through `scripts/export-format-15-cwal-fixtures.sh`.
 
 `zig build check-storage-compat` is a release gate. It runs in
 `scripts/check-release.sh` and in CI, and it verifies that:

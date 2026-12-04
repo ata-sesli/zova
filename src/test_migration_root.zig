@@ -17,3 +17,7 @@ test "migration_plan_tests suite" {
 test "progress_tests suite" {
     _ = @import("progress_tests.zig");
 }
+
+test "migration_cwal_tests suite" {
+    _ = @import("migration_cwal_tests.zig");
+}

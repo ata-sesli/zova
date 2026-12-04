@@ -14,6 +14,8 @@ const extension_impl = @import("../extension.zig");
 const Error = @import("types.zig").Error;
 const MigrationStep = @import("types.zig").MigrationStep;
 const backupMainDatabaseReporting = @import("backup.zig").backupMainDatabaseReporting;
+const commit_protocol = @import("commit_protocol.zig");
+const cwal_set = @import("cwal_set.zig");
 const ProgressCallback = @import("types.zig").ProgressCallback;
 const ProgressMember = @import("types.zig").ProgressMember;
 const bound_graph_store_role = @import("types.zig").bound_graph_store_role;
@@ -79,6 +81,12 @@ fn migrateFormat15To16(db: *sqlite.Database) Error!void {
     // roles present; `epoch` takes the row's own kind column, which format
     // 15 keeps equal to the store's `<kind>_epoch` (migration preflight
     // checks it). Store files are not touched.
+    //
+    // A 1.6.0 `-Dexperimental-cwal` set (cwal-1) also leaves its protocol in
+    // every member: a marker table, and in main the `commit_protocol` key and
+    // the application_id. Format 16 knows only cwal-2, so they are removed;
+    // a CWAL migration output enables cwal-2 afresh.
+    try stripCwal1(db);
     if (!try tableExists(db, bound_stores_table)) return;
     try db.exec("alter table _zova_bound_stores rename to _zova_bound_stores_format15");
     try db.exec(bound_stores_schema_sql);
@@ -93,6 +101,16 @@ fn migrateFormat15To16(db: *sqlite.Database) Error!void {
         \\);
         \\drop table _zova_bound_stores_format15;
     );
+}
+
+fn stripCwal1(db: *sqlite.Database) Error!void {
+    const value = try metadataValueAlloc(std.heap.c_allocator, db, commit_protocol.meta_key);
+    defer if (value) |text| std.heap.c_allocator.free(text);
+    if (value) |text| if (!std.mem.eql(u8, text, commit_protocol.cwal1_value)) return error.UnsupportedZovaVersion;
+    try db.exec("drop table if exists main." ++ commit_protocol.marker_table);
+    if (value == null) return;
+    try db.exec("delete from main._zova_meta where key = '" ++ commit_protocol.meta_key ++ "'");
+    try db.exec("pragma main.application_id = 0");
 }
 
 fn migrateFormat14To15(db: *sqlite.Database) Error!void {
@@ -353,12 +371,13 @@ pub const MigrateBindingPlan = struct {
 pub fn collectMigrationBindings(
     allocator: std.mem.Allocator,
     source_path: [:0]const u8,
+    access: SourceAccess,
     out: *[3]MigrateBindingPlan,
     count: *usize,
 ) Error!void {
     count.* = 0;
 
-    var raw = try sqlite.Database.openWithFlags(source_path, .read_only);
+    var raw = try openMigrationSource(source_path, access);
     defer raw.deinit();
     if (!try tableExists(&raw, bound_stores_table)) return;
 
@@ -405,9 +424,10 @@ pub fn collectMigrationBindings(
 /// identity must match the main database's binding row exactly.
 pub fn validateMigrationStoreBinding(
     binding: *MigrateBindingPlan,
+    access: SourceAccess,
     expected_format: []const u8,
 ) Error!void {
-    var store = sqlite.Database.openWithFlags(binding.store_path, .read_only) catch |err| switch (err) {
+    var store = openMigrationSource(binding.store_path, access) catch |err| switch (err) {
         error.CantOpen, error.SqliteError => return error.BoundStoreNotFound,
         else => return err,
     };
@@ -447,6 +467,39 @@ pub fn copyForwardMember(
     try backupMainDatabaseReporting(source, &staged, progress, member, slot);
 }
 
+/// Put a staged member in WAL mode, the journal mode of every 2.0 output.
+pub fn setStagedWal(staged: *sqlite.Database) Error!void {
+    var stmt = try staged.prepare("pragma journal_mode=wal");
+    defer stmt.deinit();
+    if (try stmt.step() != .row or !std.ascii.eqlIgnoreCase(stmt.columnText(0), "wal")) return error.Misuse;
+}
+
+/// Enable cwal-2 on a staged, verified WAL set: every member is attached
+/// under its schema name and `cwal_set.enable` writes the marker tables, the
+/// `commit_protocol` key and the application_id, truncating every WAL. Plain
+/// SQLite only: no CWAL sidecar or ownership record is created.
+pub fn enableStagedCwal(staged_main_path: [:0]const u8, bindings: []const MigrateBindingPlan) Error!void {
+    if (comptime !cwal_set.available) return error.UnsupportedZovaVersion;
+    var db = try sqlite.Database.open(staged_main_path);
+    defer db.deinit();
+    var schemas: [4][:0]const u8 = undefined;
+    schemas[0] = "main";
+    for (bindings, 1..) |binding, index| {
+        // A migrated store is the `default` store of its role, attached
+        // under the role (`cwal_set.memberSchemaName`).
+        var sql_buffer: [64]u8 = undefined;
+        const sql = std.fmt.bufPrintSentinel(&sql_buffer, "attach database ?1 as {s}", .{binding.role}, 0) catch return error.Misuse;
+        var attach = try db.prepare(sql);
+        defer attach.deinit();
+        try attach.bindText(1, binding.staging_path);
+        _ = try attach.step();
+        schemas[index] = inline for (.{ bound_object_store_role, bound_vector_store_role, bound_graph_store_role }) |role| {
+            if (std.mem.eql(u8, binding.role, role)) break role;
+        } else return error.BoundStoreInvalid;
+    }
+    try cwal_set.enable(&db, schemas[0 .. bindings.len + 1]);
+}
+
 const MigrateRebindTarget = enum { staging, final };
 
 /// Rewrite only the destination binding paths in a staged main database.
@@ -482,10 +535,128 @@ pub fn migrationSiblingPath(allocator: std.mem.Allocator, destination_path: []co
     return buffer;
 }
 
+/// How a migration reads its source members.
+pub const SourceAccess = enum {
+    /// Ordinary read-only connections. A 1.x plain source is locked by
+    /// `BEGIN IMMEDIATE` on main, which every 1.x writer takes on each write.
+    read_only,
+    /// `immutable=1` connections, for a clean cwal-1 set: they never read a
+    /// WAL, never checkpoint and take no locks, so nothing is written beside
+    /// the source. The 1.6.0 writer lock (`Cwal1WriterLock`) stands in for
+    /// SQLite's.
+    immutable,
+};
+
+/// The access a migration of `source_path` uses: `immutable` for a main that
+/// carries the CWAL application_id in its database file. A build without
+/// CWAL cannot read such a set.
+pub fn sourceAccess(source_path: [:0]const u8) Error!SourceAccess {
+    if (!try commit_protocol.rawFlagSet(source_path)) return .read_only;
+    return if (cwal_set.available) .immutable else error.UnsupportedZovaVersion;
+}
+
+pub fn openMigrationSource(path: [:0]const u8, access: SourceAccess) Error!sqlite.Database {
+    return switch (access) {
+        .read_only => sqlite.Database.openWithFlags(path, .read_only),
+        .immutable => if (comptime cwal_set.available) cwal_set.openImmutable(path) else error.UnsupportedZovaVersion,
+    };
+}
+
+/// Why `migrateDatabase` returned `NoMigrationPath` for a source it can read.
+pub const MigrationRefusal = enum {
+    /// Format 16, plain or CWAL.
+    zova2,
+    /// A cwal-1 set with a non-empty WAL in any member.
+    unrecovered_cwal,
+
+    pub fn message(self: MigrationRefusal) [:0]const u8 {
+        return switch (self) {
+            .zova2 => "already a Zova 2 database; use setCommitProtocol to change its commit protocol",
+            .unrecovered_cwal => "this CWAL set has unrecovered transactions; open it once with the Zova 1.6.0 build that created it (-Dexperimental-cwal), close it cleanly, then migrate",
+        };
+    }
+};
+
+/// Explain a `NoMigrationPath` from migrating `source_path`, by reading the
+/// source again without writing it. Null when no refusal applies now, or the
+/// source cannot be read.
+pub fn migrationRefusal(source_path: [:0]const u8) ?MigrationRefusal {
+    const access = sourceAccess(source_path) catch return null;
+    if (access == .immutable) {
+        requireCwal1Source(source_path) catch |err| return if (err == error.NoMigrationPath) .zova2 else null;
+        requireEmptyWal(source_path) catch return .unrecovered_cwal;
+    }
+    const info = classifyMigrationSource(source_path, access) catch return null;
+    if (info.compatibility == .current) return .zova2;
+    if (access == .read_only) return null;
+    var bindings: [3]MigrateBindingPlan = undefined;
+    var count: usize = 0;
+    defer for (bindings[0..count]) |*binding| binding.deinit(std.heap.c_allocator);
+    collectMigrationBindings(std.heap.c_allocator, source_path, access, &bindings, &count) catch return null;
+    for (bindings[0..count]) |binding| requireEmptyWal(binding.store_path) catch return .unrecovered_cwal;
+    return null;
+}
+
+/// Accept a CWAL-flagged main only as a cwal-1 set (Zova 1.6.0
+/// `-Dexperimental-cwal`). Any other flagged main, a cwal-2 set included, is
+/// treated as a current-format set that needs no migration.
+pub fn requireCwal1Source(main_path: [:0]const u8) Error!void {
+    var db = try openMigrationSource(main_path, .immutable);
+    defer db.deinit();
+    const value = (try metadataValueAlloc(std.heap.c_allocator, &db, commit_protocol.meta_key)) orelse return error.NoMigrationPath;
+    defer std.heap.c_allocator.free(value);
+    if (!std.mem.eql(u8, value, commit_protocol.cwal1_value)) return error.NoMigrationPath;
+}
+
+/// A cwal-1 member is clean when its `-wal` is absent or empty; 2.0 has no
+/// cwal-1 recovery, so any WAL content refuses the set.
+pub fn requireEmptyWal(member_path: []const u8) Error!void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const wal = std.fmt.bufPrint(&buffer, "{s}-wal", .{member_path}) catch return error.CantOpen;
+    const stat = std.Io.Dir.cwd().statFile(defaultIo(), wal, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return error.CantOpen,
+    };
+    if (stat.size != 0) return error.NoMigrationPath;
+}
+
+/// The 1.6.0 writer exclusion of a cwal-1 set: an exclusive `flock` on
+/// `<main>-cwal-writer`, which every 1.6.0 writer handle holds while open.
+/// Holding it keeps a 1.6.0 writer out across the cleanliness check and the
+/// copy. A read-only filesystem that has no lock file can have no writer.
+pub const Cwal1WriterLock = struct {
+    file: ?std.Io.File = null,
+
+    pub fn acquire(main_path: []const u8) Error!Cwal1WriterLock {
+        const io = defaultIo();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&buffer, "{s}-cwal-writer", .{main_path}) catch return error.CantOpen;
+        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |open_err| switch (open_err) {
+            error.FileNotFound => std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = false, .exclusive = false }) catch |create_err| switch (create_err) {
+                error.ReadOnlyFileSystem, error.AccessDenied, error.PermissionDenied => return .{},
+                else => return error.CantOpen,
+            },
+            else => return error.CantOpen,
+        };
+        errdefer file.close(io);
+        const locked = file.tryLock(io, .exclusive) catch return error.CantOpen;
+        if (!locked) return error.Busy;
+        return .{ .file = file };
+    }
+
+    pub fn release(self: *Cwal1WriterLock) void {
+        const file = self.file orelse return;
+        const io = defaultIo();
+        file.unlock(io);
+        file.close(io);
+        self.file = null;
+    }
+};
+
 /// Classify a migration source with a raw read-only connection, before any
 /// destination is touched.
-pub fn classifyMigrationSource(source_path: [:0]const u8) Error!DatabaseFormatInfo {
-    var probe = try sqlite.Database.openWithFlags(source_path, .read_only);
+pub fn classifyMigrationSource(source_path: [:0]const u8, access: SourceAccess) Error!DatabaseFormatInfo {
+    var probe = try openMigrationSource(source_path, access);
     defer probe.deinit();
     return readFormatClassification(&probe);
 }
@@ -504,15 +675,16 @@ pub fn requireMigratable(compatibility: FormatCompatibility) Error!void {
 /// recorded store's identity, role, epoch, schema, and cross-checked IDs.
 pub fn preflightMigrationSet(
     source_path: [:0]const u8,
+    access: SourceAccess,
     source_format_version: u32,
     bindings: []MigrateBindingPlan,
 ) Error!void {
-    var snapshot = try sqlite.Database.openWithFlags(source_path, .read_only);
+    var snapshot = try openMigrationSource(source_path, access);
     defer snapshot.deinit();
     var source_format_buffer: [16]u8 = undefined;
     const source_format_text = std.fmt.bufPrint(&source_format_buffer, "{d}", .{source_format_version}) catch unreachable;
     try validateMigrationSourceSchema(&snapshot, source_format_text);
-    for (bindings) |*binding| try validateMigrationStoreBinding(binding, source_format_text);
+    for (bindings) |*binding| try validateMigrationStoreBinding(binding, access, source_format_text);
 }
 
 /// Result of the source-schema and bound-store preflight in a migration plan.
@@ -626,18 +798,28 @@ pub fn planMigrationSet(
     if (!isZovaPath(source_path)) return error.NotZovaPath;
     if (!isZovaPath(destination_path)) return error.NotZovaPath;
     try ensureSourcePathExists(source_path);
-    const info = try classifyMigrationSource(source_path);
-
+    const access = try sourceAccess(source_path);
     var failure: ?Error = null;
+    if (access == .immutable) {
+        requireCwal1Source(source_path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => failure = err,
+        };
+        if (failure == null) requireEmptyWal(source_path) catch |err| {
+            failure = err;
+        };
+    }
+    const info = try classifyMigrationSource(source_path, access);
+
     requireMigratable(info.compatibility) catch |err| {
-        failure = err;
+        if (failure == null) failure = err;
     };
 
     var bindings: [3]MigrateBindingPlan = undefined;
     var binding_count: usize = 0;
     defer for (bindings[0..binding_count]) |*binding| binding.deinit(allocator);
     var bindings_collected = true;
-    collectMigrationBindings(allocator, source_path, &bindings, &binding_count) catch |err| switch (err) {
+    collectMigrationBindings(allocator, source_path, access, &bindings, &binding_count) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             bindings_collected = false;
@@ -663,7 +845,12 @@ pub fn planMigrationSet(
         const destination = try migrationSiblingPath(allocator, destination_path, binding.suffix);
         members.appendAssumeCapacity(.{ .role = binding.suffix, .source_path = source, .destination_path = destination });
     }
-    for (members.items) |*member| member.sizes = readMemberSizes(member.source_path) catch null;
+    for (members.items) |*member| member.sizes = readMemberSizes(member.source_path, access) catch null;
+    if (access == .immutable and failure == null) {
+        for (bindings[0..binding_count]) |binding| requireEmptyWal(binding.store_path) catch |err| {
+            if (failure == null) failure = err;
+        };
+    }
 
     // Destination checks in the real migration's order: main, the recovery
     // directory, then each sibling.
@@ -680,7 +867,7 @@ pub fn planMigrationSet(
 
     var preflight: MigrationPreflight = .skipped;
     if (info.compatibility == .migratable and bindings_collected) {
-        if (preflightMigrationSet(source_path, info.format_version, bindings[0..binding_count])) |_| {
+        if (preflightMigrationSet(source_path, access, info.format_version, bindings[0..binding_count])) |_| {
             preflight = .passed;
         } else |err| {
             if (err == error.OutOfMemory) return err;
@@ -689,7 +876,7 @@ pub fn planMigrationSet(
         }
     }
 
-    const extensions = try planExtensions(allocator, source_path, registry, bundled_registry, verify, &failure);
+    const extensions = try planExtensions(allocator, source_path, access, registry, bundled_registry, verify, &failure);
     errdefer {
         for (extensions) |*item| item.deinit(allocator);
         allocator.free(extensions);
@@ -716,12 +903,13 @@ pub fn planMigrationSet(
 fn planExtensions(
     allocator: std.mem.Allocator,
     source_path: [:0]const u8,
+    access: SourceAccess,
     registry: Registry,
     bundled_registry: Registry,
     verify: bool,
     failure: *?Error,
 ) Error![]MigrationPlanExtension {
-    var raw = try sqlite.Database.openWithFlags(source_path, .read_only);
+    var raw = try openMigrationSource(source_path, access);
     defer raw.deinit();
     var installed = extension_impl.listInstalled(allocator, &raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -756,8 +944,8 @@ fn planExtensions(
     return result.toOwnedSlice(allocator);
 }
 
-fn readMemberSizes(path: [:0]const u8) Error!MigrationMemberSizes {
-    var db = try sqlite.Database.openWithFlags(path, .read_only);
+fn readMemberSizes(path: [:0]const u8, access: SourceAccess) Error!MigrationMemberSizes {
+    var db = try openMigrationSource(path, access);
     defer db.deinit();
     return .{
         .page_size = try pragmaCount(&db, "pragma page_size"),

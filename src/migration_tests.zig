@@ -1921,7 +1921,7 @@ test "collectMigrationBindings does not leak on allocation failure" {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
         var out: [3]zova.MigrateBindingPlan = undefined;
         var count: usize = 0;
-        const result = zova.collectMigrationBindings(failing.allocator(), source_main, &out, &count);
+        const result = zova.collectMigrationBindings(failing.allocator(), source_main, .read_only, &out, &count);
         if (result) |_| {
             // Success: free what was allocated and verify no leak.
             for (out[0..count]) |*binding| binding.deinit(failing.allocator());

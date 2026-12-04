@@ -571,10 +571,24 @@ pub const RestoreOptions = struct {
     verify: bool = true,
 };
 
+/// The commit protocol of a Zova set (main and its bound stores).
+pub const CommitProtocol = enum {
+    /// Experimental cross-file commit protocol (`-Dexperimental-cwal`).
+    cwal,
+    /// Plain SQLite WAL: each member commits on its own, so a
+    /// transaction that writes several members is not atomic across
+    /// them after a crash.
+    plain_wal,
+};
+
 /// Options for `migrateDatabase`.
 pub const MigrateOptions = struct {
     /// Open and validate the migrated destination set after copying.
     verify: bool = true,
+    /// Commit protocol of the destination set. A build without CWAL
+    /// (Windows) writes plain WAL either way, and the browser package keeps
+    /// its own journal mode.
+    commit_protocol: CommitProtocol = .cwal,
     /// Receives copy, migrate, verify, and publish progress. The event after
     /// the destination main database is published follows the commit, so an
     /// error returned from it is ignored.

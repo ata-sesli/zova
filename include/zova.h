@@ -680,7 +680,8 @@ enum {
 };
 
 enum {
-    ZOVA_MIGRATE_NO_VERIFY = 1u << 0
+    ZOVA_MIGRATE_NO_VERIFY = 1u << 0,
+    ZOVA_MIGRATE_PLAIN_WAL = 1u << 1
 };
 
 typedef enum zova_format_compatibility {

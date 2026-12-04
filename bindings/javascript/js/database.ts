@@ -1051,16 +1051,25 @@ export function probeFormat(path: string): FormatInfo {
 /**
  * Migrate a `.zova` file forward to this release's storage format. A database
  * with a non-bundled extension installed needs that extension's trusted
- * bundle in `extensions`, exactly as `Database.open` does.
+ * bundle in `extensions`, exactly as `Database.open` does. `commitProtocol`
+ * is `"cwal"` (the default; plain WAL where the native library has no CWAL)
+ * or `"plain_wal"`.
  */
 export function migrateDatabase(
   source: string,
   destination: string,
   verify = true,
   extensions?: ExtensionOptions,
+  commitProtocol: CommitProtocolName = "cwal",
 ): void {
   callNative(() =>
-    native.migrateDatabase(source, destination, verify, nativeExtensionOptions(extensions)),
+    native.migrateDatabase(
+      source,
+      destination,
+      verify,
+      nativeExtensionOptions(extensions),
+      commitProtocol,
+    ),
   );
 }
 

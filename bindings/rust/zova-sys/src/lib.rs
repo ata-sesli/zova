@@ -139,6 +139,7 @@ pub const ZOVA_BACKUP_NO_VERIFY: u32 = 1 << 0;
 pub const ZOVA_COMPACT_NO_VERIFY: u32 = 1 << 0;
 pub const ZOVA_RESTORE_NO_VERIFY: u32 = 1 << 0;
 pub const ZOVA_MIGRATE_NO_VERIFY: u32 = 1 << 0;
+pub const ZOVA_MIGRATE_PLAIN_WAL: u32 = 1 << 1;
 
 pub const ZOVA_PROGRESS_COPY: u32 = 0;
 pub const ZOVA_PROGRESS_MIGRATE: u32 = 1;

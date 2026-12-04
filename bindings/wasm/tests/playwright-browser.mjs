@@ -26,11 +26,18 @@ const nativeCli = process.env.ZOVA_NATIVE_CLI;
 const previousPackage = process.env.ZOVA_WASM_PREVIOUS_PACKAGE;
 if (!nativeCli || !previousPackage) throw new Error("Set ZOVA_NATIVE_CLI and ZOVA_WASM_PREVIOUS_PACKAGE (see tools/check-browser-package.sh)");
 const fixtures = new URL("../../../tests/fixtures/", import.meta.url).pathname;
-const migrationFormats = [9, 10, 11, 12, 13, 14];
+const migrationFormats = [9, 10, 11, 12, 13, 14, 15];
 const nativeMigrated = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "zova-native-migrated-"));
 for (const format of migrationFormats) {
-  const migrated = Bun.spawnSync([nativeCli, "migrate", join(fixtures, `format-${format}.zova`), join(nativeMigrated, `format-${format}.zova`)], { stderr: "inherit" });
+  // Native migration writes CWAL by default, which the browser cannot open.
+  // Ask for plain WAL and return the copy to a rollback journal, as the
+  // browser keeps its databases, before the browser imports it.
+  const destination = join(nativeMigrated, `format-${format}.zova`);
+  const migrated = Bun.spawnSync([nativeCli, "migrate", "--plain-wal", join(fixtures, `format-${format}.zova`), destination], { stderr: "inherit" });
   if (migrated.exitCode !== 0) throw new Error(`Native migration of format ${format} failed`);
+  const copy = new SQLite(destination);
+  copy.exec("pragma journal_mode=delete");
+  copy.close();
 }
 // An ordinary SQLite database for Database.convertSqliteToPersistent.
 const plainSqlite = join(nativeMigrated, "plain.sqlite");

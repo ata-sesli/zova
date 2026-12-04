@@ -134,7 +134,7 @@ fn memberSchemaName(buffer: []u8, role: []const u8, name: []const u8) ?[]const u
     return std.fmt.bufPrint(buffer, "{s}_{s}", .{ role, name }) catch null;
 }
 
-fn openImmutable(path: [:0]const u8) Error!sqlite.Database {
+pub fn openImmutable(path: [:0]const u8) Error!sqlite.Database {
     var resolved_buffer: [std.c.PATH_MAX]u8 = undefined;
     const resolved = std.c.realpath(path.ptr, &resolved_buffer) orelse return error.CantOpen;
     var uri: std.ArrayList(u8) = .empty;

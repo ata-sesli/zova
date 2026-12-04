@@ -7,8 +7,8 @@ use napi::{Env, Result, Task};
 use napi_derive::napi;
 
 use crate::database::{
-    native_kv_scan_page, parse_checkpoint_mode, parse_commit_protocol, reclaim_options,
-    DatabaseState, ExtensionSelection, NativeCheckpointedMember, NativeDatabase,
+    migrate_options, native_kv_scan_page, parse_checkpoint_mode, parse_commit_protocol,
+    reclaim_options, DatabaseState, ExtensionSelection, NativeCheckpointedMember, NativeDatabase,
     NativeExtensionOptions, NativeFormatInfo, NativeKvEntry, NativeKvScanOptions, NativeKvScanPage,
     NativeReclaimedMember, OwnedKvScanOptions,
 };
@@ -747,7 +747,7 @@ impl Task for ProbeFormatTask {
 pub struct MigrateTask {
     source: String,
     destination: String,
-    verify: bool,
+    options: Result<zova::MigrateOptions>,
     extensions: Result<ExtensionSelection>,
     progress: TaskProgress,
 }
@@ -757,10 +757,17 @@ impl Task for MigrateTask {
     type JsValue = ();
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let options = zova::MigrateOptions {
-            verify: self.verify,
-        };
         let progress = &self.progress;
+        let options = match std::mem::replace(
+            &mut self.options,
+            Err(napi::Error::from_reason("migration already ran")),
+        ) {
+            Ok(options) => options,
+            Err(error) => {
+                progress.finish();
+                return Err(error);
+            }
+        };
         let extensions = match std::mem::replace(
             &mut self.extensions,
             Err(napi::Error::from_reason("migration already ran")),
@@ -815,11 +822,12 @@ pub fn async_migrate_database(
         ProgressFunction,
     >,
     cancel: Option<&NativeCancelToken>,
+    commit_protocol: Option<String>,
 ) -> AsyncTask<MigrateTask> {
     AsyncTask::new(MigrateTask {
         source,
         destination,
-        verify: verify.unwrap_or(true),
+        options: migrate_options(verify, commit_protocol),
         extensions: NativeExtensionOptions::selection(extensions),
         progress: TaskProgress::new(progress, cancel),
     })

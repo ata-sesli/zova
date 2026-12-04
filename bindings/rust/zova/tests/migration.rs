@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use zova::{
-    migrate_database, migrate_database_with_extensions, probe_format, Database, Error,
-    ExtensionOptions, FormatCompatibility, FormatInfo, MigrateOptions, Status,
+    migrate_database, migrate_database_with_extensions, probe_format, CommitProtocol, Database,
+    Error, ExtensionOptions, FormatCompatibility, FormatInfo, MigrateOptions, Status,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -133,7 +133,15 @@ fn migrate_with_no_verify_flag() {
     let destination = temp_path("migrate-nv-destination");
     std::fs::copy(&fixture, &source).unwrap();
 
-    migrate_database(&source, &destination, MigrateOptions { verify: false }).unwrap();
+    migrate_database(
+        &source,
+        &destination,
+        MigrateOptions {
+            verify: false,
+            ..MigrateOptions::default()
+        },
+    )
+    .unwrap();
     let info = probe_format(&destination).unwrap();
     assert_eq!(
         info,
@@ -183,6 +191,10 @@ fn migrate_current_format_reports_no_migration_path() {
     let error = migrate_database(&current, &destination, MigrateOptions::default()).unwrap_err();
     assert_eq!(error.status(), Some(Status::NoMigrationPath));
     assert_eq!(error.status().unwrap().name(), "ZOVA_NO_MIGRATION_PATH");
+    assert!(
+        error.to_string().contains("already a Zova 2 database"),
+        "{error}"
+    );
     assert!(
         !destination.exists(),
         "current-format migration published output"
@@ -265,5 +277,50 @@ fn migrate_with_unloadable_bundle_fails_without_output() {
     assert!(!matches!(error, Error::Zova { .. }), "{error:?}");
     assert!(!destination.exists());
 
+    let _ = std::fs::remove_file(source);
+}
+
+/// Migration writes a CWAL set by default where the native library supports
+/// CWAL, and a plain-WAL set when asked.
+#[test]
+fn migrate_selects_the_destination_commit_protocol() {
+    let fixture = fixture_path("format-9.zova");
+    let source = temp_path("migrate-protocol-source");
+    std::fs::copy(&fixture, &source).unwrap();
+    let cwal_supported = cfg!(any(target_os = "linux", target_os = "macos"));
+
+    for (protocol, expected) in [
+        (
+            CommitProtocol::Cwal,
+            if cwal_supported {
+                CommitProtocol::Cwal
+            } else {
+                CommitProtocol::PlainWal
+            },
+        ),
+        (CommitProtocol::PlainWal, CommitProtocol::PlainWal),
+    ] {
+        let destination = temp_path(&format!("migrate-protocol-{}", protocol.name()));
+        migrate_database(
+            &source,
+            &destination,
+            MigrateOptions {
+                commit_protocol: protocol,
+                ..MigrateOptions::default()
+            },
+        )
+        .unwrap();
+        {
+            let mut db = Database::open(&destination).unwrap();
+            assert_eq!(db.commit_protocol().unwrap(), expected);
+        }
+        let _ = std::fs::remove_file(&destination);
+        let _ = std::fs::remove_file(destination.with_extension("zova-wal"));
+        let _ = std::fs::remove_file(destination.with_extension("zova-shm"));
+    }
+    assert_eq!(
+        MigrateOptions::default().commit_protocol,
+        CommitProtocol::Cwal
+    );
     let _ = std::fs::remove_file(source);
 }

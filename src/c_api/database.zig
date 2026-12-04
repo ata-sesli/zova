@@ -8,6 +8,7 @@ const databaseAbi = @import("handles.zig").databaseAbi;
 const ZOVA_BACKUP_NO_VERIFY = @import("types.zig").ZOVA_BACKUP_NO_VERIFY;
 const ZOVA_COMPACT_NO_VERIFY = @import("types.zig").ZOVA_COMPACT_NO_VERIFY;
 const ZOVA_MIGRATE_NO_VERIFY = @import("types.zig").ZOVA_MIGRATE_NO_VERIFY;
+const ZOVA_MIGRATE_PLAIN_WAL = @import("types.zig").ZOVA_MIGRATE_PLAIN_WAL;
 const ZOVA_OPEN_READ_ONLY = @import("types.zig").ZOVA_OPEN_READ_ONLY;
 const ZOVA_PROGRESS_COPY = @import("types.zig").ZOVA_PROGRESS_COPY;
 const ZOVA_PROGRESS_MIGRATE = @import("types.zig").ZOVA_PROGRESS_MIGRATE;
@@ -30,6 +31,7 @@ const databaseHandleRaw = @import("handles.zig").databaseHandleRaw;
 const deinitSqlFunctionRegistrations = @import("sql_functions.zig").deinitSqlFunctionRegistrations;
 const failDb = @import("errors.zig").failDb;
 const failDbStatusString = @import("errors.zig").failDbStatusString;
+const zova_message = @import("types.zig").zova_message;
 const failMessage = @import("errors.zig").failMessage;
 const failOpenMessage = @import("errors.zig").failOpenMessage;
 const failMessageStatusString = @import("errors.zig").failMessageStatusString;
@@ -735,19 +737,39 @@ pub fn zova_database_probe_format(request: ?*const zova_database_probe_format_re
     return .OK;
 }
 
+const migrate_flag_mask = ZOVA_MIGRATE_NO_VERIFY | ZOVA_MIGRATE_PLAIN_WAL;
+
+fn migrateCommitProtocol(flags: u32) zova.Database.CommitProtocol {
+    return if ((flags & ZOVA_MIGRATE_PLAIN_WAL) != 0) .plain_wal else .cwal;
+}
+
+// A source migration refuses on purpose (a Zova 2 database, or a cwal-1 set
+// with unrecovered transactions) gets a message that says what to do instead.
+fn failMigrate(message: ?*zova_message, source_path: [*:0]const u8, err: anyerror) zova_status {
+    if (err == error.NoMigrationPath) {
+        if (zova.migrationRefusal(std.mem.span(source_path))) |refusal| {
+            return failMessageStatusString(message, .NO_MIGRATION_PATH, refusal.message());
+        }
+    }
+    return failMessage(message, err);
+}
+
 pub fn zova_database_migrate(request: ?*const zova_database_migrate_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     clearMessage(req.out_error_message);
     const source_path = req.source_path orelse return failMessage(req.out_error_message, error.InvalidArgument);
     const destination_path = req.destination_path orelse return failMessage(req.out_error_message, error.InvalidArgument);
-    if ((req.flags & ~ZOVA_MIGRATE_NO_VERIFY) != 0) return failMessage(req.out_error_message, error.InvalidArgument);
+    if ((req.flags & ~migrate_flag_mask) != 0) return failMessage(req.out_error_message, error.InvalidArgument);
     zova.migrateDatabaseWithExtensions(
         std.mem.span(source_path),
         std.mem.span(destination_path),
-        .{ .verify = (req.flags & ZOVA_MIGRATE_NO_VERIFY) == 0 },
+        .{
+            .verify = (req.flags & ZOVA_MIGRATE_NO_VERIFY) == 0,
+            .commit_protocol = migrateCommitProtocol(req.flags),
+        },
         zova.bundledExtensionRegistry(),
     ) catch |err| {
-        return failMessage(req.out_error_message, err);
+        return failMigrate(req.out_error_message, source_path, err);
     };
     return .OK;
 }
@@ -772,7 +794,7 @@ pub fn zova_database_migrate_with_progress(request: ?*const zova_database_migrat
     clearMessage(req.out_error_message);
     const source_path = req.source_path orelse return failMessage(req.out_error_message, error.InvalidArgument);
     const destination_path = req.destination_path orelse return failMessage(req.out_error_message, error.InvalidArgument);
-    if ((req.flags & ~ZOVA_MIGRATE_NO_VERIFY) != 0) return failMessage(req.out_error_message, error.InvalidArgument);
+    if ((req.flags & ~migrate_flag_mask) != 0) return failMessage(req.out_error_message, error.InvalidArgument);
     const bundle_paths = bundlePathSlices(allocator, req.extension_bundle_paths, req.extension_bundle_count) catch |err| {
         return failMessage(req.out_error_message, err);
     };
@@ -798,12 +820,13 @@ pub fn zova_database_migrate_with_progress(request: ?*const zova_database_migrat
         std.mem.span(destination_path),
         .{
             .verify = (req.flags & ZOVA_MIGRATE_NO_VERIFY) == 0,
+            .commit_protocol = migrateCommitProtocol(req.flags),
             .progress = bridge.zovaCallback(),
         },
         owned_registry.registry(),
     ) catch |err| {
         if (bridge.cancelled) return failMessageStatusString(req.out_error_message, .INTERRUPTED, interrupted_message);
-        return failMessage(req.out_error_message, err);
+        return failMigrate(req.out_error_message, source_path, err);
     };
     return .OK;
 }
