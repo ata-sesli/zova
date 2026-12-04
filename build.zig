@@ -953,25 +953,44 @@ pub fn build(b: *std.Build) void {
     const e2e_step = b.step("e2e", "Run end-to-end tests");
     e2e_step.dependOn(&e2e_cmd.step);
 
-    const cli_tests_module = b.createModule(.{
-        .root_source_file = b.path("tests/cli.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    cli_tests_module.addImport("zova", zova_module);
-    cli_tests_module.addImport("cli", cli_module);
+    // The CLI tests that build a scaffolded extension with `zig build` take
+    // most of the suite's time, so test-cli skips them and
+    // test-cli-extensions runs only them. cli-test and test run both.
+    const cli_extension_build_tests: []const []const u8 = &.{
+        "cli experimental extension builder",
+        "cli extension verify smoke",
+        "cli extension build produces",
+    };
+    const cli_test_step = b.step("cli-test", "Run all CLI tests");
+    const test_cli_step = b.step("test-cli", "Run CLI tests except the ones that build extensions");
+    const test_cli_extensions_step = b.step("test-cli-extensions", "Run the CLI tests that build extensions");
+    var cli_tests_module: *std.Build.Module = undefined;
+    for ([_]bool{ false, true }) |extension_builds| {
+        const cli_test_options = b.addOptions();
+        cli_test_options.addOption(bool, "extension_builds", extension_builds);
+        const module = b.createModule(.{
+            .root_source_file = b.path("tests/cli.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        module.addImport("zova", zova_module);
+        module.addImport("cli", cli_module);
+        module.addOptions("cli_test_options", cli_test_options);
+        if (!extension_builds) cli_tests_module = module;
 
-    const cli_tests = b.addTest(.{
-        .root_module = cli_tests_module,
-    });
-    cli_tests.rdynamic = true;
-    const cli_tests_cmd = b.addRunArtifact(cli_tests);
-    cli_tests_cmd.step.dependOn(b.getInstallStep());
-    const cli_test_step = b.step("cli-test", "Run CLI tests");
-    cli_test_step.dependOn(&cli_tests_cmd.step);
-    const test_cli_step = b.step("test-cli", "Run CLI tests");
-    test_cli_step.dependOn(&cli_tests_cmd.step);
-    test_step.dependOn(test_cli_step);
+        // Keep the default name "test": the CLI's extension smoke check
+        // recognises the test executable by it (cli/extensions.zig).
+        const cli_tests = b.addTest(.{
+            .root_module = module,
+            .filters = if (extension_builds) cli_extension_build_tests else &.{},
+        });
+        cli_tests.rdynamic = true;
+        const cli_tests_cmd = b.addRunArtifact(cli_tests);
+        cli_tests_cmd.step.dependOn(b.getInstallStep());
+        cli_test_step.dependOn(&cli_tests_cmd.step);
+        (if (extension_builds) test_cli_extensions_step else test_cli_step).dependOn(&cli_tests_cmd.step);
+    }
+    test_step.dependOn(cli_test_step);
 
     // Fuzz targets are the tests named "fuzz: ..." beside code that reads
     // untrusted bytes. Their suites above already replay each corpus once;

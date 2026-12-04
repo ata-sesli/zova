@@ -2,6 +2,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cli = @import("cli");
 const zova = @import("zova");
+/// False in test-cli, which skips the tests that build an extension with
+/// `zig build`; test-cli-extensions runs only those (see build.zig).
+const extension_builds = @import("cli_test_options").extension_builds;
 
 /// Store bind, unbind and split need plain WAL until #295.
 fn createPlain(path: [:0]const u8) zova.Error!zova.Database {
@@ -324,6 +327,7 @@ test "cli trusted dynamic extension loads only when explicitly requested" {
 
 test "cli experimental extension builder scaffolds builds packs verifies and installs" {
     if (comptime !zova.extension_dynamic.supports_dynamic_loading) return error.SkipZigTest;
+    if (comptime !extension_builds) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -463,6 +467,7 @@ test "cli experimental extension builder scaffolds builds packs verifies and ins
 
 test "cli extension verify smoke runs install and check hooks" {
     if (comptime !zova.extension_dynamic.supports_dynamic_loading) return error.SkipZigTest;
+    if (comptime !extension_builds) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -505,6 +510,7 @@ test "cli extension verify smoke runs install and check hooks" {
 
 test "cli extension verify smoke uses os temp directory" {
     if (comptime !zova.extension_dynamic.supports_dynamic_loading) return error.SkipZigTest;
+    if (comptime !extension_builds) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -553,6 +559,7 @@ test "cli extension verify smoke uses os temp directory" {
 
 test "cli extension verify smoke contains hook errors in child process" {
     if (comptime !zova.extension_dynamic.supports_dynamic_loading) return error.SkipZigTest;
+    if (comptime !extension_builds) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -720,6 +727,7 @@ test "cli extension pack rejects broken source artifacts and removes bundle outp
 
 test "cli extension build produces symbol-bearing bundle artifact" {
     if (comptime !zova.extension_dynamic.supports_dynamic_loading) return error.SkipZigTest;
+    if (comptime !extension_builds) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
