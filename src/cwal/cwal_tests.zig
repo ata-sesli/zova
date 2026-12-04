@@ -198,14 +198,15 @@ fn clearCleanFlag(main_path: []const u8) !void {
     if (std.c.pwrite(fd, &zero, zero.len, 48) != zero.len) return error.Write;
 }
 
-test "a lone open reads the markers unless the last handle closed cleanly and no WAL has frames (#303)" {
+test "a lone open reads the markers unless the last handle closed cleanly and no member changed since (#303)" {
     registerOnce();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: Paths = .{};
     const main_path = try paths.add(&tmp.sub_path, "main.db");
     try createMember(main_path);
-    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    const store_path = try paths.add(&tmp.sub_path, "s1.db");
+    try createMember(store_path);
 
     const conn = try cwal.Conn.open(paths.slice(), writer);
     try crossCommit(conn, 1);
@@ -240,6 +241,30 @@ test "a lone open reads the markers unless the last handle closed cleanly and no
         defer again.close();
         try std.testing.expect(cwal.last_recovery_read_markers);
         try std.testing.expectEqual(@as(i64, 3), try count(again, "select count(*) from main.t"));
+    }
+    // Clean again.
+    {
+        const again = try cwal.Conn.open(paths.slice(), writer);
+        again.close();
+    }
+    {
+        const again = try cwal.Conn.open(paths.slice(), reader);
+        defer again.close();
+        try std.testing.expect(!cwal.last_recovery_read_markers);
+    }
+    // A foreign commit checkpointed into a member leaves no WAL frame, but
+    // changes the member file: recovery reads the markers.
+    {
+        var db: ?*c.sqlite3 = null;
+        defer _ = c.sqlite3_close(db);
+        if (c.sqlite3_open_v2(store_path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK) return error.Sqlite;
+        if (c.sqlite3_exec(db, "insert into t values (9, 'foreign')", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+    }
+    {
+        const again = try cwal.Conn.open(paths.slice(), reader);
+        defer again.close();
+        try std.testing.expect(cwal.last_recovery_read_markers);
+        try std.testing.expectEqual(@as(i64, 3), try count(again, "select count(*) from m1.t"));
     }
 }
 
