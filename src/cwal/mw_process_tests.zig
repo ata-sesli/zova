@@ -1,0 +1,1667 @@
+//! Real-process scenarios for the multi-writer engine (#314): the directed
+//! scenarios C1-C10 of the prototype (C10 is N2, `no-fenced-rebuild`), the
+//! marker scenario and N3. Each runs without a mutation, where it must show
+//! no violation, and with each mutation that removes the defense it targets,
+//! where it must show one. Port of
+//! prototypes/cwal-multiwriter/mwtest.py (DIRECTED): every handle is a
+//! forked process driven over pipes; hit points pause or kill it
+//! (`cwal.test_delay.hit`); afterwards a fresh handle recovers the set and a
+//! checker looks for atomicity (ATOM), durability (DUR) and serializability
+//! (SER) violations in the transactions' log. Test builds with hooks only.
+//!
+//! Members are `m<i>.db` with `kv(k, v, t)` (`t`: the writer of the row's
+//! current version) and `log(id, t)` (one row per transaction that wrote the
+//! member). Every scenario starts after transaction 1000 wrote every member.
+const std = @import("std");
+const cwal = @import("cwal.zig");
+const c = @import("sqlite_c");
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+const gpa = std.testing.allocator;
+const max_procs = 80;
+const max_members = 4;
+
+var last_now: u64 = 0;
+
+/// Strictly increasing: the real-time order (`checkGraph`) needs an end
+/// stamped before a begin to compare lower, and a clock that ticks in
+/// microseconds can give both the same value.
+fn now() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    const t: u64 = @intCast(ts.sec * std.time.ns_per_s + ts.nsec);
+    var prev = @atomicLoad(u64, &last_now, .seq_cst);
+    while (true) {
+        const v = @max(t, prev + 1);
+        prev = @cmpxchgWeak(u64, &last_now, prev, v, .seq_cst, .seq_cst) orelse return v;
+    }
+}
+
+fn sleepMs(ms: u64) void {
+    _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
+}
+
+fn schema(buf: []u8, m: usize) []const u8 {
+    if (m == 0) return "main";
+    return std.fmt.bufPrint(buf, "m{d}", .{m}) catch unreachable;
+}
+
+fn registerOnce() void {
+    if (c.sqlite3_vfs_find("cwal") == null) cwal.register();
+}
+
+// ---------------------------------------------------------------------------
+// The child: one handle, one command per line, one reply line each
+// ---------------------------------------------------------------------------
+
+const Strategy = enum { declared, occ, mixed };
+
+const Spec = struct {
+    role: cwal.Role = .writer,
+    /// The strategy of a `begin` without one; null: the scenario's mode.
+    mode: ?Strategy = null,
+    wait_ms: c_int = 3000,
+    /// Extra environment: hit points (`CWAL_PAUSE`, `CWAL_KILL`) and I/O
+    /// failures (`CWAL_FAIL_*`).
+    env: []const [2][:0]const u8 = &.{},
+    wait_ready: bool = true,
+};
+
+fn errName(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ProtocolViolation => "Protocol",
+        else => @errorName(err),
+    };
+}
+
+const Child = struct {
+    conn: *cwal.Conn,
+    up: c_int,
+    members: usize,
+    mode: Strategy,
+    tid: u64 = 0,
+    logged: u32 = 0,
+
+    fn out(ch: *Child, comptime fmt: []const u8, args: anytype) void {
+        var buf: [512]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch return;
+        _ = std.c.write(ch.up, line.ptr, line.len);
+    }
+
+    fn fail(ch: *Child, err: anyerror) void {
+        ch.out("err {s}", .{errName(err)});
+    }
+
+    /// The integer columns of the first row of `sql`; null if it has none.
+    fn row(ch: *Child, sql: [:0]const u8, cols: []i64) cwal.Error!?void {
+        const conn = ch.conn;
+        conn.refused = .none;
+        defer conn.endStatement();
+        var stmt: ?*c.sqlite3_stmt = null;
+        defer _ = c.sqlite3_finalize(stmt);
+        if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return conn.refusalError() orelse error.Sqlite;
+        const rc = c.sqlite3_step(stmt);
+        if (rc == c.SQLITE_DONE) return null;
+        if (rc != c.SQLITE_ROW) return conn.refusalError() orelse error.Sqlite;
+        for (cols, 0..) |*v, i| v.* = c.sqlite3_column_int64(stmt, @intCast(i));
+    }
+
+    fn get(ch: *Child, m: usize, k: u64) cwal.Error!i64 {
+        var sb: [8]u8 = undefined;
+        var buf: [128]u8 = undefined;
+        const sql = std.fmt.bufPrintSentinel(&buf, "select t from {s}.kv where k = {d}", .{ schema(&sb, m), k }, 0) catch unreachable;
+        var v: [1]i64 = undefined;
+        (try ch.row(sql, &v)) orelse return error.ProtocolViolation;
+        return v[0];
+    }
+
+    fn put(ch: *Child, m: usize, k: u64) cwal.Error!void {
+        var sb: [8]u8 = undefined;
+        var buf: [160]u8 = undefined;
+        const s = schema(&sb, m);
+        try ch.conn.exec(std.fmt.bufPrintSentinel(&buf, "update {s}.kv set v = v + 1, t = {d} where k = {d}", .{ s, ch.tid, k }, 0) catch unreachable);
+        if (ch.logged & (@as(u32, 1) << @intCast(m)) == 0) {
+            try ch.conn.exec(std.fmt.bufPrintSentinel(&buf, "insert into {s}.log(t) values ({d})", .{ s, ch.tid }, 0) catch unreachable);
+            ch.logged |= @as(u32, 1) << @intCast(m);
+        }
+    }
+
+    /// One whole transaction, so that many handles can run theirs at once:
+    /// begin, a `get` of key 0 on each member of `r`, a `put` of key 0 on
+    /// each member of `w`, commit. Replies "ok" and each read's source in
+    /// member order, or "err <stage> <Name>" and the reads before it.
+    /// An optimistic transaction refused with `Busy` or `Conflict` is
+    /// retried, as a pool would: with many handles writing at once, a single
+    /// attempt each may all be refused (an OCC commit validates every member
+    /// it did not write). A declared one waits for its reservations instead.
+    fn txn(ch: *Child, tid: u64, r: u32, w: u32, strat: Strategy) void {
+        var attempt: u32 = 0;
+        while (true) : (attempt += 1) {
+            var buf: [400]u8 = undefined;
+            const reply = ch.txnOnce(tid, r, w, strat, &buf);
+            const retry = strat == .occ and attempt < 20 and
+                (std.mem.indexOf(u8, reply, " Busy") != null or std.mem.indexOf(u8, reply, " Conflict") != null);
+            if (!retry) return ch.out("{s}", .{reply});
+            sleepMs(1 + (@as(u64, @intCast(std.c.getpid())) +% attempt *% 7) % 10);
+        }
+    }
+
+    fn txnOnce(ch: *Child, tid: u64, r: u32, w: u32, strat: Strategy, reply: []u8) []const u8 {
+        ch.tid = tid;
+        ch.logged = 0;
+        var buf: [400]u8 = undefined;
+        var n: usize = 0;
+        const res = if (strat == .occ) ch.conn.beginOcc() else ch.conn.beginDeclared(r, w);
+        res catch |err| return std.fmt.bufPrint(reply, "err begin {s}", .{errName(err)}) catch "err reply";
+        for (0..ch.members) |m| {
+            if (r & (@as(u32, 1) << @intCast(m)) == 0) continue;
+            const t = ch.get(m, 0) catch |err| {
+                ch.conn.rollbackOpen();
+                return std.fmt.bufPrint(reply, "err get {s}{s}", .{ errName(err), buf[0..n] }) catch "err reply";
+            };
+            n += (std.fmt.bufPrint(buf[n..], " {d}", .{t}) catch unreachable).len;
+        }
+        for (0..ch.members) |m| {
+            if (w & (@as(u32, 1) << @intCast(m)) == 0) continue;
+            ch.put(m, 0) catch |err| {
+                ch.conn.rollbackOpen();
+                return std.fmt.bufPrint(reply, "err put {s}{s}", .{ errName(err), buf[0..n] }) catch "err reply";
+            };
+        }
+        ch.conn.commit() catch |err| {
+            ch.conn.rollbackOpen();
+            return std.fmt.bufPrint(reply, "err commit {s}{s}", .{ errName(err), buf[0..n] }) catch "err reply";
+        };
+        return std.fmt.bufPrint(reply, "ok{s}", .{buf[0..n]}) catch "err reply";
+    }
+
+    /// A reader's view: each member's log length and last writer.
+    fn read(ch: *Child) void {
+        ch.conn.beginRead(0) catch |err| return ch.fail(err);
+        var buf: [256]u8 = undefined;
+        var n: usize = 0;
+        for (0..ch.members) |m| {
+            var sb: [8]u8 = undefined;
+            var qb: [200]u8 = undefined;
+            const s = schema(&sb, m);
+            const sql = std.fmt.bufPrintSentinel(&qb, "select count(*), coalesce((select t from {s}.log order by id desc limit 1), 0) from {s}.log", .{ s, s }, 0) catch unreachable;
+            var v: [2]i64 = undefined;
+            const got = ch.row(sql, &v) catch |err| {
+                ch.conn.rollbackOpen();
+                return ch.fail(err);
+            };
+            if (got == null) {
+                ch.conn.rollbackOpen();
+                return ch.fail(error.Sqlite);
+            }
+            n += (std.fmt.bufPrint(buf[n..], " {d}:{d}", .{ v[0], v[1] }) catch unreachable).len;
+        }
+        ch.conn.rollbackOpen();
+        ch.out("ok{s}", .{buf[0..n]});
+    }
+
+    fn command(ch: *Child, line: []const u8) void {
+        var it = std.mem.tokenizeScalar(u8, line, ' ');
+        const cmd = it.next() orelse "";
+        const word = struct {
+            fn next(i: *std.mem.TokenIterator(u8, .scalar)) u64 {
+                return std.fmt.parseInt(u64, i.next() orelse "0", 0) catch 0;
+            }
+        }.next;
+        if (std.mem.eql(u8, cmd, "begin")) {
+            ch.tid = word(&it);
+            const r: u32 = @intCast(word(&it));
+            const w: u32 = @intCast(word(&it));
+            const strat: Strategy = if (it.next()) |s| (if (s[0] == 'o') .occ else .declared) else if (ch.mode == .occ) .occ else .declared;
+            ch.logged = 0;
+            const res = if (ch.conn.role == .reader) ch.conn.beginRead(0) else if (strat == .occ) ch.conn.beginOcc() else ch.conn.beginDeclared(r, w);
+            if (res) ch.out("ok", .{}) else |err| ch.fail(err);
+        } else if (std.mem.eql(u8, cmd, "txn")) {
+            const tid = word(&it);
+            const r: u32 = @intCast(word(&it));
+            const w: u32 = @intCast(word(&it));
+            ch.txn(tid, r, w, if (ch.mode == .occ) .occ else .declared);
+        } else if (std.mem.eql(u8, cmd, "get")) {
+            const m = word(&it);
+            if (ch.get(m, word(&it))) |t| ch.out("ok {d}", .{t}) else |err| ch.fail(err);
+        } else if (std.mem.eql(u8, cmd, "put")) {
+            const m = word(&it);
+            if (ch.put(m, word(&it))) ch.out("ok", .{}) else |err| ch.fail(err);
+        } else if (std.mem.eql(u8, cmd, "commit")) {
+            if (ch.conn.commit()) ch.out("ok", .{}) else |err| {
+                ch.conn.rollbackOpen();
+                ch.fail(err);
+            }
+        } else if (std.mem.eql(u8, cmd, "rollback")) {
+            ch.conn.rollbackOpen();
+            ch.out("ok", .{});
+        } else if (std.mem.eql(u8, cmd, "read")) {
+            ch.read();
+        } else if (std.mem.eql(u8, cmd, "ckpt")) {
+            if (ch.conn.checkpointMember(word(&it))) |ran| ch.out("ok {s}", .{if (ran) "ran" else "skipped"}) else |err| ch.fail(err);
+        } else if (std.mem.eql(u8, cmd, "close")) {
+            ch.conn.close();
+            ch.out("ok", .{});
+            std.c._exit(0);
+        } else {
+            ch.out("err unknown", .{});
+        }
+    }
+};
+
+fn childMain(sc: *const Scenario, label: [:0]const u8, spec: Spec, up: c_int, down: c_int) noreturn {
+    var buf: [400]u8 = undefined;
+    const err_path = std.fmt.bufPrintSentinel(&buf, "{s}/stderr-{s}.txt", .{ sc.dir, label }, 0) catch std.c._exit(3);
+    const fd = std.c.open(err_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(c_uint, 0o644));
+    if (fd >= 0) _ = std.c.dup2(fd, 2);
+    // The test runner's stdin and stdout are its build-runner protocol
+    // pipes (`--listen=-`), and other children's pipe ends are inherited
+    // too: keep only stderr and this child's two pipes.
+    const null_fd = std.c.open("/dev/null", .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
+    if (null_fd >= 0) {
+        _ = std.c.dup2(null_fd, 0);
+        _ = std.c.dup2(null_fd, 1);
+    }
+    var other: c_int = 3;
+    while (other < 1024) : (other += 1) {
+        if (other != up and other != down) _ = std.c.close(other);
+    }
+    _ = setenv("CWAL_LABEL", label.ptr, 1);
+    _ = setenv("CWAL_PAUSE_DIR", sc.dirZ().ptr, 1);
+    if (sc.mutate.len > 0) _ = setenv("CWAL_MUTATE", sc.mutateZ().ptr, 1);
+    for (spec.env) |kv| _ = setenv(kv[0].ptr, kv[1].ptr, 1);
+    cwal.reloadHooks();
+    var paths: Paths = .{};
+    paths.fill(sc);
+    var ch: Child = .{
+        .conn = undefined,
+        .up = up,
+        .members = sc.members,
+        .mode = spec.mode orelse sc.mode,
+    };
+    ch.conn = cwal.Conn.open(paths.slice(), .{ .mode = .cwal, .role = spec.role, .busy_timeout_ms = spec.wait_ms }) catch |err| {
+        ch.out("open-err {s}", .{errName(err)});
+        std.c._exit(2);
+    };
+    ch.out("ready", .{});
+    var line: [1024]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        if (std.mem.indexOfScalar(u8, line[0..len], '\n')) |nl| {
+            ch.command(line[0..nl]);
+            std.mem.copyForwards(u8, &line, line[nl + 1 .. len]);
+            len -= nl + 1;
+            continue;
+        }
+        const got = std.c.read(down, line[len..].ptr, line.len - len);
+        if (got <= 0) break;
+        len += @intCast(got);
+    }
+    ch.conn.close();
+    std.c._exit(0);
+}
+
+const Paths = struct {
+    buf: [max_members][300]u8 = undefined,
+    list: [max_members][]const u8 = undefined,
+    len: usize = 0,
+
+    fn fill(p: *Paths, sc: *const Scenario) void {
+        for (0..sc.members) |m| {
+            p.list[m] = std.fmt.bufPrint(&p.buf[m], "{s}/m{d}.db", .{ sc.dir, m }) catch unreachable;
+        }
+        p.len = sc.members;
+    }
+
+    fn slice(p: *const Paths) []const []const u8 {
+        return p.list[0..p.len];
+    }
+};
+
+// ---------------------------------------------------------------------------
+// The parent's side of a handle (mwtest.py `Proc`), logging transactions
+// ---------------------------------------------------------------------------
+
+const Proc = struct {
+    sc: *Scenario,
+    label: []const u8,
+    pid: std.c.pid_t,
+    to: c_int,
+    from: c_int,
+    buf: [4096]u8 = undefined,
+    len: usize = 0,
+    line: [4096]u8 = undefined,
+    tid: u64 = 0,
+    active: bool = false,
+    committing: bool = false,
+    pending_tb: u64 = 0,
+    exited: bool = false,
+    saved: [256]u8 = undefined,
+    txn_r: u32 = 0,
+    txn_w: u32 = 0,
+
+    fn send(p: *Proc, comptime fmt: []const u8, args: anytype) void {
+        var b: [256]u8 = undefined;
+        const s = std.fmt.bufPrint(&b, fmt ++ "\n", args) catch unreachable;
+        _ = std.c.write(p.to, s.ptr, s.len);
+    }
+
+    /// Fill `buf` until it holds a line or `timeout_ms` passes.
+    fn fill(p: *Proc, timeout_ms: u64) bool {
+        const deadline = now() + timeout_ms * std.time.ns_per_ms;
+        while (std.mem.indexOfScalar(u8, p.buf[0..p.len], '\n') == null) {
+            const t = now();
+            if (t >= deadline or p.len == p.buf.len) return false;
+            var fds = [_]std.c.pollfd{.{ .fd = p.from, .events = std.c.POLL.IN, .revents = 0 }};
+            const left: c_int = @intCast((deadline - t) / std.time.ns_per_ms + 1);
+            if (std.c.poll(&fds, 1, left) <= 0) return false;
+            const got = std.c.read(p.from, p.buf[p.len..].ptr, p.buf.len - p.len);
+            if (got <= 0) return false;
+            p.len += @intCast(got);
+        }
+        return true;
+    }
+
+    /// The next reply line, or null after `timeout_ms` (or if the process
+    /// died). Valid until the next reply.
+    fn reply(p: *Proc, timeout_ms: u64) ?[]const u8 {
+        if (!p.fill(timeout_ms)) return null;
+        const nl = std.mem.indexOfScalar(u8, p.buf[0..p.len], '\n').?;
+        @memcpy(p.line[0..nl], p.buf[0..nl]);
+        std.mem.copyForwards(u8, &p.buf, p.buf[nl + 1 .. p.len]);
+        p.len -= nl + 1;
+        return p.line[0..nl];
+    }
+
+    fn call(p: *Proc, comptime fmt: []const u8, args: anytype) ?[]const u8 {
+        p.send(fmt, args);
+        return p.reply(15_000);
+    }
+
+    fn begin(p: *Proc, tid: u64, r: u32, w: u32, strat: ?u8) ?[]const u8 {
+        p.beginAsync(tid, r, w, strat);
+        return p.beginDone(15_000);
+    }
+
+    fn beginAsync(p: *Proc, tid: u64, r: u32, w: u32, strat: ?u8) void {
+        p.tid = tid;
+        p.pending_tb = now();
+        if (strat) |s| p.send("begin {d} {d} {d} {c}", .{ tid, r, w, s }) else p.send("begin {d} {d} {d}", .{ tid, r, w });
+    }
+
+    /// Whether a `beginAsync` is still waiting after 300 ms.
+    fn beginWaits(p: *Proc) bool {
+        return !p.fill(300);
+    }
+
+    fn beginDone(p: *Proc, timeout_ms: u64) ?[]const u8 {
+        const res = p.reply(timeout_ms);
+        p.active = isOk(res);
+        if (p.active) p.sc.logBegin(p.tid, p.pending_tb);
+        return res;
+    }
+
+    fn abort(p: *Proc) void {
+        if (p.active) _ = p.call("rollback", .{});
+        p.active = false;
+    }
+
+    /// End the transaction a statement failed in, keeping that failure's
+    /// reply (the rollback's own reply reuses `line`).
+    fn failed(p: *Proc, res: ?[]const u8) ?[]const u8 {
+        const r = res orelse {
+            p.abort();
+            return null;
+        };
+        const n = @min(r.len, p.saved.len);
+        @memcpy(p.saved[0..n], r[0..n]);
+        p.abort();
+        return p.saved[0..n];
+    }
+
+    fn get(p: *Proc, m: usize, k: u64) ?[]const u8 {
+        if (!p.active) return "inactive";
+        const res = p.call("get {d} {d}", .{ m, k });
+        if (res != null and std.mem.startsWith(u8, res.?, "ok ")) {
+            const src = std.fmt.parseInt(u64, res.?[3..], 10) catch 0;
+            p.sc.logRead(p.tid, m, k, src);
+            return res;
+        }
+        return p.failed(res);
+    }
+
+    fn put(p: *Proc, m: usize, k: u64) ?[]const u8 {
+        if (!p.active) return "inactive";
+        const res = p.call("put {d} {d}", .{ m, k });
+        if (isOk(res)) {
+            p.sc.logWrite(p.tid, m, k);
+            return res;
+        }
+        return p.failed(res);
+    }
+
+    fn commitAsync(p: *Proc) void {
+        p.committing = p.active;
+        p.active = false;
+        if (p.committing) p.send("commit", .{});
+    }
+
+    fn commitDone(p: *Proc, timeout_ms: u64) ?[]const u8 {
+        if (!p.committing) return "inactive";
+        const res = p.reply(timeout_ms) orelse return null;
+        p.sc.logEnd(p.tid, isOk(res));
+        return res;
+    }
+
+    fn commit(p: *Proc, timeout_ms: u64) ?[]const u8 {
+        p.commitAsync();
+        return p.commitDone(timeout_ms);
+    }
+
+    /// Start a whole transaction in the child (`Child.txn`).
+    fn txnAsync(p: *Proc, tid: u64, r: u32, w: u32) void {
+        p.tid = tid;
+        p.txn_r = r;
+        p.txn_w = w;
+        p.pending_tb = now();
+        p.send("txn {d} {d} {d}", .{ tid, r, w });
+    }
+
+    /// The reply of `txnAsync`, logged: nothing if it failed before its
+    /// commit (it wrote nothing); an unacknowledged transaction if its
+    /// commit failed or no reply came.
+    fn txnDone(p: *Proc, timeout_ms: u64) ?[]const u8 {
+        const res = p.reply(timeout_ms);
+        var rest: []const u8 = "";
+        if (res) |r| {
+            if (std.mem.eql(u8, r, "ok") or std.mem.startsWith(u8, r, "ok ")) {
+                rest = r[2..];
+            } else if (std.mem.startsWith(u8, r, "err commit ")) {
+                const tail = r["err commit ".len..];
+                rest = tail[(std.mem.indexOfScalar(u8, tail, ' ') orelse tail.len)..];
+            } else return res;
+        }
+        p.sc.logBegin(p.tid, p.pending_tb);
+        var it = std.mem.tokenizeScalar(u8, rest, ' ');
+        for (0..p.sc.members) |m| {
+            if (p.txn_r & (@as(u32, 1) << @intCast(m)) == 0) continue;
+            const src = std.fmt.parseInt(u64, it.next() orelse break, 10) catch break;
+            p.sc.logRead(p.tid, m, 0, src);
+        }
+        for (0..p.sc.members) |m| {
+            if (p.txn_w & (@as(u32, 1) << @intCast(m)) != 0) p.sc.logWrite(p.tid, m, 0);
+        }
+        if (res != null) p.sc.logEnd(p.tid, isOk(res));
+        return res;
+    }
+
+    fn read(p: *Proc) ?[]const u8 {
+        p.readAsync();
+        return p.readDone();
+    }
+
+    fn readAsync(p: *Proc) void {
+        p.pending_tb = now();
+        p.send("read", .{});
+    }
+
+    fn readDone(p: *Proc) ?[]const u8 {
+        const res = p.reply(15_000);
+        if (res != null and std.mem.startsWith(u8, res.?, "ok")) p.sc.logView(p.pending_tb, now(), res.?[2..]);
+        return res;
+    }
+
+    fn pointPath(p: *Proc, buf: []u8, point: []const u8, comptime ext: []const u8) [:0]const u8 {
+        return std.fmt.bufPrintSentinel(buf, "{s}/{s}.{s}." ++ ext, .{ p.sc.dir, p.label, point }, 0) catch unreachable;
+    }
+
+    /// Whether the process reached pause point `point` within 15 s.
+    fn reached(p: *Proc, point: []const u8) bool {
+        var buf: [400]u8 = undefined;
+        const path = p.pointPath(&buf, point, "reached");
+        const deadline = now() + 15 * std.time.ns_per_s;
+        while (true) {
+            const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+            if (fd >= 0) {
+                _ = std.c.close(fd);
+                return true;
+            }
+            var status: c_int = 0;
+            if (now() > deadline or std.c.waitpid(p.pid, &status, std.c.W.NOHANG) == p.pid) {
+                p.exited = true;
+                return false;
+            }
+            sleepMs(2);
+        }
+    }
+
+    fn go(p: *Proc, point: []const u8) void {
+        var buf: [400]u8 = undefined;
+        const fd = std.c.open(p.pointPath(&buf, point, "go").ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c_uint, 0o644));
+        if (fd >= 0) _ = std.c.close(fd);
+    }
+
+    fn kill(p: *Proc) void {
+        if (!p.exited) {
+            _ = std.c.kill(p.pid, std.c.SIG.KILL);
+            var status: c_int = 0;
+            _ = std.c.waitpid(p.pid, &status, 0);
+            p.exited = true;
+        }
+        if (p.to >= 0) _ = std.c.close(p.to);
+        if (p.from >= 0) _ = std.c.close(p.from);
+        p.to = -1;
+        p.from = -1;
+    }
+};
+
+fn isOk(res: ?[]const u8) bool {
+    const r = res orelse return false;
+    return std.mem.eql(u8, r, "ok") or std.mem.startsWith(u8, r, "ok ");
+}
+
+fn eq(res: ?[]const u8, want: []const u8) bool {
+    return res != null and std.mem.eql(u8, res.?, want);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario, log and checker (mwtest.py `Scenario` and `check`)
+// ---------------------------------------------------------------------------
+
+const Read = struct { m: usize, k: u64, src: u64 };
+const Write = struct { m: usize, k: u64 };
+
+const TxnLog = struct {
+    tid: u64,
+    begin: u64,
+    end: ?u64 = null,
+    ok: bool = false,
+    reads: std.ArrayList(Read) = .empty,
+    writes: std.ArrayList(Write) = .empty,
+
+    fn wmask(t: *const TxnLog) u32 {
+        var mask: u32 = 0;
+        for (t.writes.items) |w| mask |= @as(u32, 1) << @intCast(w.m);
+        return mask;
+    }
+
+    fn wrote(t: *const TxnLog, m: usize, k: u64) bool {
+        for (t.writes.items) |w| if (w.m == m and w.k == k) return true;
+        return false;
+    }
+};
+
+const ViewLog = struct {
+    tb: u64,
+    te: u64,
+    cnt: [max_members]u64 = @splat(0),
+    last: [max_members]u64 = @splat(0),
+};
+
+const Scenario = struct {
+    tmp: std.testing.TmpDir,
+    dir_buf: [256]u8 = undefined,
+    dir: [:0]const u8 = "",
+    mutate_buf: [64]u8 = undefined,
+    mutate: [:0]const u8 = "",
+    members: usize,
+    mode: Strategy,
+    procs: [max_procs]Proc = undefined,
+    nprocs: usize = 0,
+    txns: std.ArrayList(TxnLog) = .empty,
+    views: std.ArrayList(ViewLog) = .empty,
+    notes: std.ArrayList(u8) = .empty,
+    violations: std.ArrayList([]u8) = .empty,
+
+    fn dirZ(sc: *const Scenario) [:0]const u8 {
+        return sc.dir;
+    }
+
+    fn mutateZ(sc: *const Scenario) [:0]const u8 {
+        return sc.mutate;
+    }
+
+    fn create(members: usize, mode: Strategy, mutate: []const u8) !*Scenario {
+        registerOnce();
+        const sc = try gpa.create(Scenario);
+        sc.* = .{ .tmp = std.testing.tmpDir(.{}), .members = members, .mode = mode };
+        sc.dir = try std.fmt.bufPrintSentinel(&sc.dir_buf, ".zig-cache/tmp/{s}", .{&sc.tmp.sub_path}, 0);
+        sc.mutate = try std.fmt.bufPrintSentinel(&sc.mutate_buf, "{s}", .{mutate}, 0);
+        errdefer sc.destroy();
+        try sc.seed();
+        // Transaction 1000 writes every member.
+        const w = try sc.proc("init", .{ .mode = .declared });
+        _ = w.begin(1000, 0, (@as(u32, 1) << @intCast(members)) - 1, null);
+        for (0..members) |m| _ = w.put(m, 1);
+        if (!isOk(w.commit(15_000)) or !isOk(w.call("close", .{}))) return error.WarmUpFailed;
+        w.kill();
+        return sc;
+    }
+
+    fn destroy(sc: *Scenario) void {
+        for (sc.procs[0..sc.nprocs]) |*p| p.kill();
+        for (sc.txns.items) |*t| {
+            t.reads.deinit(gpa);
+            t.writes.deinit(gpa);
+        }
+        sc.txns.deinit(gpa);
+        sc.views.deinit(gpa);
+        sc.notes.deinit(gpa);
+        for (sc.violations.items) |v| gpa.free(v);
+        sc.violations.deinit(gpa);
+        if (std.c.getenv("MW_KEEP") != null) std.debug.print("kept {s}\n", .{sc.dir}) else sc.tmp.cleanup();
+        gpa.destroy(sc);
+    }
+
+    fn seed(sc: *Scenario) !void {
+        for (0..sc.members) |m| {
+            var buf: [300]u8 = undefined;
+            const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db", .{ sc.dir, m }, 0);
+            var db: ?*c.sqlite3 = null;
+            defer _ = c.sqlite3_close(db);
+            if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE, null) != c.SQLITE_OK) return error.Sqlite;
+            if (c.sqlite3_exec(db, "pragma journal_mode=wal; create table kv(k integer primary key, v integer not null, t integer not null);" ++
+                " create table log(id integer primary key, t integer not null); insert into kv values (0, 0, 0), (1, 0, 0)", null, null, null) != c.SQLITE_OK)
+                return error.Sqlite;
+        }
+    }
+
+    fn proc(sc: *Scenario, label: [:0]const u8, spec: Spec) !*Proc {
+        if (sc.nprocs == max_procs) return error.TooManyProcs;
+        var up: [2]c_int = undefined;
+        var down: [2]c_int = undefined;
+        if (std.c.pipe(&up) != 0 or std.c.pipe(&down) != 0) return error.PipeFailed;
+        const pid = std.c.fork();
+        if (pid < 0) return error.ForkFailed;
+        if (pid == 0) {
+            _ = std.c.close(up[0]);
+            _ = std.c.close(down[1]);
+            childMain(sc, label, spec, up[1], down[0]);
+        }
+        _ = std.c.close(up[1]);
+        _ = std.c.close(down[0]);
+        const p = &sc.procs[sc.nprocs];
+        p.* = .{ .sc = sc, .label = label, .pid = pid, .to = down[1], .from = up[0] };
+        sc.nprocs += 1;
+        if (spec.wait_ready) {
+            const first = p.reply(30_000);
+            if (first == null or !std.mem.eql(u8, first.?, "ready")) {
+                std.debug.print("{s}: {s}\n", .{ label, first orelse "(no reply)" });
+                return error.ProcNotReady;
+            }
+        }
+        return p;
+    }
+
+    fn note(sc: *Scenario, comptime fmt: []const u8, args: anytype) void {
+        sc.notes.print(gpa, fmt ++ "\n", args) catch {};
+    }
+
+    fn violation(sc: *Scenario, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.allocPrint(gpa, fmt, args) catch return;
+        sc.violations.append(gpa, s) catch gpa.free(s);
+    }
+
+    fn txn(sc: *Scenario, tid: u64) ?*TxnLog {
+        for (sc.txns.items) |*t| if (t.tid == tid) return t;
+        return null;
+    }
+
+    fn logBegin(sc: *Scenario, tid: u64, tb: u64) void {
+        sc.txns.append(gpa, .{ .tid = tid, .begin = tb }) catch {};
+    }
+
+    fn logRead(sc: *Scenario, tid: u64, m: usize, k: u64, src: u64) void {
+        const t = sc.txn(tid) orelse return;
+        t.reads.append(gpa, .{ .m = m, .k = k, .src = src }) catch {};
+    }
+
+    fn logWrite(sc: *Scenario, tid: u64, m: usize, k: u64) void {
+        const t = sc.txn(tid) orelse return;
+        t.writes.append(gpa, .{ .m = m, .k = k }) catch {};
+    }
+
+    fn logEnd(sc: *Scenario, tid: u64, ok: bool) void {
+        const t = sc.txn(tid) orelse return;
+        t.end = now();
+        t.ok = ok;
+    }
+
+    /// `text`: " cnt:last" per member.
+    fn logView(sc: *Scenario, tb: u64, te: u64, text: []const u8) void {
+        var v: ViewLog = .{ .tb = tb, .te = te };
+        var it = std.mem.tokenizeScalar(u8, text, ' ');
+        var m: usize = 0;
+        while (it.next()) |pair| : (m += 1) {
+            if (m == max_members) break;
+            const colon = std.mem.indexOfScalar(u8, pair, ':') orelse continue;
+            v.cnt[m] = std.fmt.parseInt(u64, pair[0..colon], 10) catch 0;
+            v.last[m] = std.fmt.parseInt(u64, pair[colon + 1 ..], 10) catch 0;
+        }
+        sc.views.append(gpa, v) catch {};
+    }
+
+    /// Kill every process, recover the set with a fresh handle and check
+    /// the log against the members' final state. The mutation applies to
+    /// that recovery too.
+    fn finish(sc: *Scenario) !void {
+        for (sc.procs[0..sc.nprocs]) |*p| p.kill();
+        // The engine reports a live writer that named a member without its
+        // reservation on stderr ("LIVE"): a protocol violation.
+        for (sc.procs[0..sc.nprocs]) |*p| sc.scanStderr(p.label);
+        var logs: [max_members]std.ArrayList(u64) = @splat(.empty);
+        defer for (&logs) |*l| l.deinit(gpa);
+        try sc.dump(&logs);
+        try sc.check(logs[0..sc.members]);
+    }
+
+    fn scanStderr(sc: *Scenario, label: []const u8) void {
+        var buf: [300]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&buf, "{s}/stderr-{s}.txt", .{ sc.dir, label }, 0) catch return;
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+        if (fd < 0) return;
+        defer _ = std.c.close(fd);
+        var text: [16384]u8 = undefined;
+        const got = std.c.read(fd, &text, text.len);
+        if (got <= 0) return;
+        var it = std.mem.tokenizeScalar(u8, text[0..@intCast(got)], '\n');
+        while (it.next()) |line| {
+            if (std.mem.indexOf(u8, line, "LIVE") != null) sc.violation("LIVE {s}: {s}", .{ label, line });
+        }
+    }
+
+    fn dump(sc: *Scenario, logs: *[max_members]std.ArrayList(u64)) !void {
+        const saved = cwal.fault.mutate;
+        cwal.fault.mutate = sc.mutate;
+        defer cwal.fault.mutate = saved;
+        var paths: Paths = .{};
+        paths.fill(sc);
+        const conn = cwal.Conn.open(paths.slice(), .{ .mode = .cwal, .role = .reader }) catch |err| {
+            sc.violation("REC open-err {s}", .{@errorName(err)});
+            return;
+        };
+        defer conn.close();
+        var attempt: u32 = 0;
+        while (true) : (attempt += 1) {
+            if (conn.beginRead(0)) break else |err| {
+                if (attempt > 100) {
+                    sc.violation("REC dump begin {s}", .{@errorName(err)});
+                    return;
+                }
+            }
+        }
+        defer conn.rollbackOpen();
+        for (0..sc.members) |m| {
+            var sb: [8]u8 = undefined;
+            var buf: [160]u8 = undefined;
+            const s = schema(&sb, m);
+            var stmt: ?*c.sqlite3_stmt = null;
+            const ic = try std.fmt.bufPrintSentinel(&buf, "pragma {s}.integrity_check", .{s}, 0);
+            if (c.sqlite3_prepare_v2(conn.db, ic.ptr, -1, &stmt, null) != c.SQLITE_OK) return error.Sqlite;
+            while (c.sqlite3_step(stmt) == c.SQLITE_ROW) {
+                const text = std.mem.span(c.sqlite3_column_text(stmt, 0));
+                if (!std.mem.eql(u8, text, "ok")) sc.violation("INTEGRITY m{d} {s}", .{ m, text });
+            }
+            _ = c.sqlite3_finalize(stmt);
+            const q = try std.fmt.bufPrintSentinel(&buf, "select t from {s}.log order by id", .{s}, 0);
+            stmt = null;
+            if (c.sqlite3_prepare_v2(conn.db, q.ptr, -1, &stmt, null) != c.SQLITE_OK) return error.Sqlite;
+            defer _ = c.sqlite3_finalize(stmt);
+            while (true) {
+                const rc = c.sqlite3_step(stmt);
+                if (rc == c.SQLITE_DONE) break;
+                if (rc != c.SQLITE_ROW) {
+                    sc.violation("REC dump m{d}: {s}", .{ m, c.sqlite3_errmsg(conn.db) });
+                    break;
+                }
+                try logs[m].append(gpa, @intCast(c.sqlite3_column_int64(stmt, 0)));
+            }
+        }
+    }
+
+    fn check(sc: *Scenario, logs: []std.ArrayList(u64)) !void {
+        // Committed transactions and the members they are on.
+        var committed: std.ArrayList(struct { tid: u64, mask: u32 }) = .empty;
+        defer committed.deinit(gpa);
+        for (logs, 0..) |l, m| {
+            for (l.items, 0..) |t, i| {
+                if (std.mem.indexOfScalar(u64, l.items[0..i], t) != null) sc.violation("ATOM t{d} twice on m{d}", .{ t, m });
+                const bit = @as(u32, 1) << @intCast(m);
+                for (committed.items) |*e| {
+                    if (e.tid == t) {
+                        e.mask |= bit;
+                        break;
+                    }
+                } else try committed.append(gpa, .{ .tid = t, .mask = bit });
+            }
+        }
+        const Lookup = struct {
+            fn mask(list: anytype, tid: u64) ?u32 {
+                for (list) |e| if (e.tid == tid) return e.mask;
+                return null;
+            }
+        };
+        for (committed.items) |e| {
+            const t = sc.txn(e.tid) orelse {
+                sc.violation("ATOM t{d} committed without a log", .{e.tid});
+                continue;
+            };
+            if (e.mask != t.wmask()) sc.violation("ATOM t{d} on {x} but wrote {x}", .{ e.tid, e.mask, t.wmask() });
+        }
+        for (sc.txns.items) |*t| {
+            const on = Lookup.mask(committed.items, t.tid);
+            if (t.ok and on == null and t.writes.items.len > 0) sc.violation("DUR t{d} acknowledged but lost", .{t.tid});
+            if (on == null) continue;
+            for (t.reads.items) |r| {
+                if (r.src != 0 and r.src != t.tid and Lookup.mask(committed.items, r.src) == null)
+                    sc.violation("SER t{d} read m{d}.{d} from uncommitted t{d}", .{ t.tid, r.m, r.k, r.src });
+            }
+        }
+        // Reader views: a prefix of each member's final log, and every
+        // transaction seen on all of its members or none.
+        for (sc.views.items, 0..) |v, i| {
+            var seen: std.ArrayList(struct { tid: u64, mask: u32 }) = .empty;
+            defer seen.deinit(gpa);
+            for (logs, 0..) |l, m| {
+                const n = v.cnt[m];
+                if (n > l.items.len or (n > 0 and l.items[n - 1] != v.last[m]) or (n == 0 and v.last[m] != 0)) {
+                    sc.violation("DUR view#{d} saw m{d}={d}:{d}, final log has {d}", .{ i, m, n, v.last[m], l.items.len });
+                    continue;
+                }
+                for (l.items[0..n]) |t| {
+                    const bit = @as(u32, 1) << @intCast(m);
+                    for (seen.items) |*e| {
+                        if (e.tid == t) {
+                            e.mask |= bit;
+                            break;
+                        }
+                    } else try seen.append(gpa, .{ .tid = t, .mask = bit });
+                }
+            }
+            for (seen.items) |e| {
+                const all = Lookup.mask(committed.items, e.tid) orelse continue;
+                if (all != e.mask) sc.violation("ATOM view#{d} saw t{d} on {x} of {x}", .{ i, e.tid, e.mask, all });
+            }
+        }
+        try sc.checkGraph(logs, committed.items.len, committed.items);
+    }
+
+    /// The serialization graph: log order per member, read-from and
+    /// anti-dependency edges, reader views and real-time order. A cycle is a
+    /// SER violation.
+    fn checkGraph(sc: *Scenario, logs: []std.ArrayList(u64), nc: usize, committed: anytype) !void {
+        const nv = sc.views.items.len;
+        // Nodes: committed transactions, views, then end events.
+        const Time = struct { tb: u64, te: ?u64, node: u32 };
+        var timed: std.ArrayList(Time) = .empty;
+        defer timed.deinit(gpa);
+        for (committed, 0..) |e, i| {
+            const t = sc.txn(e.tid) orelse continue;
+            try timed.append(gpa, .{ .tb = t.begin, .te = if (t.ok) t.end else null, .node = @intCast(i) });
+        }
+        for (sc.views.items, 0..) |v, i| try timed.append(gpa, .{ .tb = v.tb, .te = v.te, .node = @intCast(nc + i) });
+        var ends: std.ArrayList(struct { te: u64, node: u32 }) = .empty;
+        defer ends.deinit(gpa);
+        for (timed.items) |t| if (t.te) |te| try ends.append(gpa, .{ .te = te, .node = t.node });
+        std.mem.sort(@TypeOf(ends.items[0]), ends.items, {}, struct {
+            fn lt(_: void, a: @TypeOf(ends.items[0]), b: @TypeOf(ends.items[0])) bool {
+                return a.te < b.te;
+            }
+        }.lt);
+        const n = nc + nv + ends.items.len;
+        var edges: std.ArrayList([2]u32) = .empty;
+        defer edges.deinit(gpa);
+        const Idx = struct {
+            fn of(list: anytype, tid: u64) ?u32 {
+                for (list, 0..) |e, i| if (e.tid == tid) return @intCast(i);
+                return null;
+            }
+        };
+        for (logs) |l| {
+            for (1..@max(l.items.len, 1)) |i| {
+                const a = Idx.of(committed, l.items[i - 1]).?;
+                const b = Idx.of(committed, l.items[i]).?;
+                if (a != b) try edges.append(gpa, .{ a, b });
+            }
+        }
+        var writers: std.ArrayList(u64) = .empty;
+        defer writers.deinit(gpa);
+        for (committed, 0..) |e, ti| {
+            const t = sc.txn(e.tid) orelse continue;
+            for (t.reads.items) |r| {
+                if (r.src == t.tid) continue;
+                writers.clearRetainingCapacity();
+                for (logs[r.m].items) |w| {
+                    const wt = sc.txn(w) orelse continue;
+                    if (!wt.wrote(r.m, r.k)) continue;
+                    if (writers.items.len == 0 or writers.items[writers.items.len - 1] != w) try writers.append(gpa, w);
+                }
+                var next: []const u64 = writers.items;
+                if (r.src != 0) {
+                    const s = Idx.of(committed, r.src) orelse continue;
+                    if (s != ti) try edges.append(gpa, .{ s, @intCast(ti) });
+                    const at = std.mem.indexOfScalar(u64, writers.items, r.src) orelse {
+                        sc.violation("SER t{d} read m{d}.{d} from t{d}, which did not write it", .{ t.tid, r.m, r.k, r.src });
+                        continue;
+                    };
+                    next = writers.items[at + 1 ..];
+                }
+                for (next) |x| {
+                    if (x == t.tid) continue;
+                    try edges.append(gpa, .{ @intCast(ti), Idx.of(committed, x).? });
+                    break;
+                }
+            }
+        }
+        for (sc.views.items, 0..) |v, i| {
+            const node: u32 = @intCast(nc + i);
+            for (logs, 0..) |l, m| {
+                const cnt = v.cnt[m];
+                if (cnt > l.items.len) continue;
+                if (cnt > 0) try edges.append(gpa, .{ Idx.of(committed, l.items[cnt - 1]).?, node });
+                if (cnt < l.items.len) try edges.append(gpa, .{ node, Idx.of(committed, l.items[cnt]).? });
+            }
+        }
+        // Real time: whatever ended before another began precedes it.
+        for (ends.items, 0..) |e, j| {
+            const end: u32 = @intCast(nc + nv + j);
+            try edges.append(gpa, .{ e.node, end });
+            if (j > 0) try edges.append(gpa, .{ end - 1, end });
+        }
+        for (timed.items) |t| {
+            var j: usize = 0;
+            while (j < ends.items.len and ends.items[j].te < t.tb) j += 1;
+            if (j > 0) try edges.append(gpa, .{ @intCast(nc + nv + j - 1), t.node });
+        }
+        // Kahn's algorithm.
+        const indeg = try gpa.alloc(u32, n);
+        defer gpa.free(indeg);
+        @memset(indeg, 0);
+        for (edges.items) |e| indeg[e[1]] += 1;
+        var queue: std.ArrayList(u32) = .empty;
+        defer queue.deinit(gpa);
+        for (indeg, 0..) |d, i| if (d == 0) try queue.append(gpa, @intCast(i));
+        var done: usize = 0;
+        while (queue.pop()) |x| {
+            done += 1;
+            for (edges.items) |e| {
+                if (e[0] != x) continue;
+                indeg[e[1]] -= 1;
+                if (indeg[e[1]] == 0) try queue.append(gpa, e[1]);
+            }
+        }
+        if (done == n) return;
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(gpa);
+        for (indeg, 0..) |d, i| {
+            if (d == 0) continue;
+            if (i < nc) try text.print(gpa, " t{d}", .{committed[i].tid}) else if (i < nc + nv) try text.print(gpa, " view#{d}", .{i - nc});
+        }
+        sc.violation("SER cycle among{s}", .{text.items});
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Scenarios (mwtest.py, same names)
+// ---------------------------------------------------------------------------
+
+/// Write skew: t1 r[0] w[1] and t2 r[1] w[0], overlapping.
+fn c1(s: *Scenario) !void {
+    const a = try s.proc("a", .{});
+    const b = try s.proc("b", .{});
+    _ = a.begin(1, 1, 2, null);
+    _ = a.get(0, 0);
+    _ = a.put(1, 0);
+    if (s.mode == .declared) {
+        b.beginAsync(2, 2, 1, null);
+        s.note("t1 commit: {?s}", .{a.commit(15_000)});
+        s.note("t2 begin: {?s}", .{b.beginDone(15_000)});
+    } else {
+        s.note("t2 begin: {?s}", .{b.begin(2, 2, 1, null)});
+    }
+    _ = b.get(1, 0);
+    s.note("t2 put m0: {?s}", .{b.put(0, 0)});
+    if (s.mode != .declared) s.note("t1 commit: {?s}", .{a.commit(15_000)});
+    s.note("t2 commit: {?s}", .{b.commit(15_000)});
+}
+
+/// Read-only anomaly: t1 r[1] w[0] in flight; t2 w[1,2] commits; a reader
+/// sees t2 only.
+fn c2(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "hook" }} });
+    const b = try s.proc("b", .{});
+    const r = try s.proc("r", .{ .role = .reader });
+    _ = a.begin(1, 2, 1, null);
+    _ = a.get(1, 0);
+    _ = a.put(0, 0);
+    a.commitAsync();
+    s.note("t1 at hook: {}", .{a.reached("hook")});
+    s.note("t2 begin: {?s}", .{b.begin(2, 0, 6, null)});
+    s.note("t2 put m1: {?s}", .{b.put(1, 0)});
+    _ = b.put(2, 0);
+    s.note("t2 commit: {?s}", .{b.commit(15_000)});
+    s.note("reader: {?s}", .{r.read()});
+    a.go("hook");
+    s.note("t1 commit: {?s}", .{a.commitDone(15_000)});
+}
+
+fn walSize(s: *Scenario, m: usize) i64 {
+    var buf: [300]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db-wal", .{ s.dir, m }, 0) catch return -1;
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+    if (fd < 0) return -1;
+    defer _ = std.c.close(fd);
+    return std.c.lseek(fd, 0, std.c.SEEK.END);
+}
+
+/// t1 r[0] w[1] fails its sync; t2 r[1] w[0] commits; process crash. The
+/// WAL starts empty, so SQLite's first WAL sync is the new WAL header's;
+/// the second is t1's commit frame.
+fn c3FailedSync(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{ .{ "CWAL_FAIL_TAG", "sync-wal" }, .{ "CWAL_FAIL_AT", "2" } } });
+    const b = try s.proc("b", .{});
+    s.note("m1 wal before: {d}", .{walSize(s, 1)});
+    _ = a.begin(1, 1, 2, null);
+    _ = a.get(0, 0);
+    _ = a.put(1, 0);
+    s.note("t1 commit: {?s}", .{a.commit(15_000)});
+    s.note("m1 wal after: {d}", .{walSize(s, 1)});
+    _ = b.begin(2, 2, 1, null);
+    _ = b.get(1, 0);
+    _ = b.put(0, 0);
+    s.note("t2 commit: {?s}", .{b.commit(15_000)});
+}
+
+/// The only handle, which opened alone, commits t1 w[0,1]: m0 publishes and
+/// m1's commit sync fails, so t1 is fenced. The handle then closes. Its
+/// close must not checkpoint: the torn t1 would reach m0's database file,
+/// where recovery cannot roll it back. With empty WALs the syncs are m0's
+/// header, m0's commit, m1's header, m1's commit.
+fn c3FencedClose(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{ .{ "CWAL_FAIL_TAG", "sync-wal" }, .{ "CWAL_FAIL_AT", "4" } } });
+    _ = a.begin(1, 0, 3, null);
+    _ = a.put(0, 0);
+    _ = a.put(1, 0);
+    s.note("t1 commit: {?s}", .{a.commit(15_000)});
+    s.note("close: {?s}", .{a.call("close", .{})});
+    s.note("m0 wal after close: {d}", .{walSize(s, 0)});
+}
+
+/// t1 r[1] w[0] fails its sync and its truncation; t2 w[1,2] commits; a
+/// reader sees t2.
+fn c3FenceReadSet(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{ .{ "CWAL_FAIL_TAG", "sync-wal,rollback-truncate" }, .{ "CWAL_FAIL_AT", "2" }, .{ "CWAL_FAIL_STICKY", "1" } } });
+    const b = try s.proc("b", .{});
+    const r = try s.proc("r", .{ .role = .reader });
+    // In mixed mode t1 is optimistic and t2 declared: an optimistic t2
+    // would refuse to commit on m1 (still in t1's read set) for reasons
+    // other than the fence the mutation removes.
+    _ = a.begin(1, 2, 1, if (s.mode == .mixed) 'o' else null);
+    _ = a.get(1, 0);
+    _ = a.put(0, 0);
+    s.note("t1 commit: {?s}", .{a.commit(15_000)});
+    s.note("t2 begin: {?s}", .{b.begin(2, 0, 6, null)});
+    s.note("t2 put m1: {?s}", .{b.put(1, 0)});
+    _ = b.put(2, 0);
+    s.note("t2 commit: {?s}", .{b.commit(15_000)});
+    s.note("reader: {?s}", .{r.read()});
+}
+
+/// t1 r[1] w[0] is killed after syncing m0; t2 w[1,2] commits; a reader sees
+/// t2.
+fn c3ReadIntent(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "sync-m0" }} });
+    const b = try s.proc("b", .{});
+    const r = try s.proc("r", .{ .role = .reader });
+    _ = a.begin(1, 2, 1, if (s.mode == .mixed) 'o' else null);
+    _ = a.get(1, 0);
+    _ = a.put(0, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    s.note("t2 begin: {?s}", .{b.begin(2, 0, 6, null)});
+    s.note("t2 put m1: {?s}", .{b.put(1, 0)});
+    _ = b.put(2, 0);
+    s.note("t2 commit: {?s}", .{b.commit(15_000)});
+    s.note("reader: {?s}", .{r.read()});
+}
+
+/// t1 r[0] w[1] killed after syncing m1; a checkpointer clears it; t3 w[0];
+/// a reader sees t3.
+fn c3SoloDiscard(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "sync-m1" }} });
+    const b = try s.proc("b", .{});
+    const r = try s.proc("r", .{ .role = .reader });
+    _ = a.begin(1, 1, 2, null);
+    _ = a.get(0, 0);
+    _ = a.put(1, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    s.note("ckpt m1: {?s}", .{b.call("ckpt 1", .{})});
+    _ = b.begin(3, 0, 1, null);
+    _ = b.put(0, 0);
+    s.note("t3 commit: {?s}", .{b.commit(15_000)});
+    s.note("reader: {?s}", .{r.read()});
+}
+
+/// t1 w[0,1] and t2 w[2,3] are both killed after their first member synced.
+fn c4(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "sync-m0" }} });
+    const b = try s.proc("b", .{ .env = &.{.{ "CWAL_PAUSE", "sync-m2" }} });
+    _ = a.begin(1, 0, 3, null);
+    _ = a.put(0, 0);
+    _ = a.put(1, 0);
+    _ = b.begin(2, 0, 12, null);
+    _ = b.put(2, 0);
+    _ = b.put(3, 0);
+    a.commitAsync();
+    b.commitAsync();
+    const pa = a.reached("sync-m0");
+    const pb = b.reached("sync-m2");
+    s.note("paused: {} {}", .{ pa, pb });
+    if (!pa) s.note("t1 commit: {?s}", .{a.commitDone(100)});
+    if (!pb) s.note("t2 commit: {?s}", .{b.commitDone(100)});
+    a.kill();
+    b.kill();
+}
+
+/// t1 w[0,1] completes; t2 w[0,1] is killed after syncing m0.
+fn c5(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "sync-m0:2" }} });
+    _ = a.begin(1, 0, 3, null);
+    _ = a.put(0, 0);
+    _ = a.put(1, 0);
+    s.note("t1 commit: {?s}", .{a.commit(15_000)});
+    _ = a.begin(2, 0, 3, null);
+    _ = a.put(0, 0);
+    _ = a.put(1, 0);
+    a.commitAsync();
+    s.note("paused: {}", .{a.reached("sync-m0")});
+    a.kill();
+}
+
+/// t1 w[0,1] killed after publishing m0; a checkpointer takes R[m0].
+fn c6Death(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "write-m1" }} });
+    const b = try s.proc("b", .{});
+    _ = a.begin(1, 0, 3, null);
+    _ = a.put(0, 0);
+    _ = a.put(1, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    s.note("ckpt m0: {?s}", .{b.call("ckpt 0", .{})});
+}
+
+/// t1 w[0,1] publishes m0 and fails writing m1; then m0 is checkpointed.
+fn c6Rollback(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{ .{ "CWAL_FAIL_TAG", "write-wal" }, .{ "CWAL_FAIL_AT", c6_fail_at } } });
+    const b = try s.proc("b", .{});
+    _ = a.begin(1, 0, 3, null);
+    _ = a.put(0, 0);
+    _ = a.put(1, 0);
+    s.note("t1 commit: {?s}", .{a.commit(15_000)});
+    s.note("wal m0 {d} m1 {d}", .{ walSize(s, 0), walSize(s, 1) });
+    s.note("ckpt m0: {?s}", .{b.call("ckpt 0", .{})});
+}
+
+/// The WAL write of t1's commit that fails in `c6Rollback`: the first one
+/// on m1. Every scenario starts with empty WALs (the warm-up's last close
+/// checkpoints them), so m0's commit is its WAL header (1) and three frames
+/// of two writes each (frame header, page): 2-7.
+const c6_fail_at = "8";
+
+/// t1 w[0,1] pauses after SQLite released m0's write lock; t2 w[0] begins.
+fn c7(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "wunlock-m0" }} });
+    const b = try s.proc("b", .{ .wait_ms = 500 });
+    _ = a.begin(1, 0, 3, null);
+    _ = a.put(0, 0);
+    _ = a.put(1, 0);
+    a.commitAsync();
+    s.note("paused: {}", .{a.reached("wunlock-m0")});
+    if (s.mode == .declared) {
+        s.note("t2 begin: {?s}", .{b.begin(2, 0, 1, null)});
+    } else {
+        _ = b.begin(2, 0, 1, null);
+        s.note("t2 put m0: {?s}", .{b.put(0, 0)});
+    }
+    s.note("t2 commit: {?s}", .{b.commit(15_000)});
+    a.go("wunlock-m0");
+    s.note("t1 commit: {?s}", .{a.commitDone(15_000)});
+}
+
+/// A reader pins m0 (no window is open, so it reads without a cut); t1 w[0]
+/// commits; then t2 w[1] commits; the reader pins m1.
+fn c8(s: *Scenario) !void {
+    const r = try s.proc("r", .{ .role = .reader, .env = &.{.{ "CWAL_PAUSE", "pin-m0" }} });
+    const a = try s.proc("a", .{});
+    const b = try s.proc("b", .{});
+    r.readAsync();
+    s.note("paused: {}", .{r.reached("pin-m0")});
+    _ = a.begin(1, 0, 1, null);
+    _ = a.put(0, 0);
+    s.note("t1 commit: {?s}", .{a.commit(15_000)});
+    _ = b.begin(2, 0, 2, null);
+    _ = b.put(1, 0);
+    s.note("t2 commit: {?s}", .{b.commit(15_000)});
+    r.go("pin-m0");
+    s.note("reader: {?s}", .{r.readDone()});
+}
+
+/// t1 w[0,1] is killed after publishing m0 (recovery needs markers).
+fn c9NoMarkers(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "write-m1" }} });
+    _ = a.begin(1, 0, 3, null);
+    _ = a.put(0, 0);
+    _ = a.put(1, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+}
+
+/// C10 (N2): t1 w[0,1] dies at phase two (published on both, windows still
+/// open) while b has its writer slot but has not opened SQLite yet. b must
+/// rebuild the fenced members' wal-indexes, then recover.
+fn c10FencedRebuild(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "phase2" }} });
+    const b = try s.proc("b", .{ .env = &.{.{ "CWAL_PAUSE", "open-sqlite" }}, .wait_ready = false });
+    s.note("b paused in open: {}", .{b.reached("open-sqlite")});
+    _ = a.begin(1, 0, 3, null);
+    _ = a.put(0, 0);
+    _ = a.put(1, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    b.go("open-sqlite");
+    const first = b.reply(30_000);
+    s.note("b: {?s}", .{first});
+    if (!eq(first, "ready")) s.violation("REC b could not open: {?s}", .{first});
+}
+
+fn shmHeader(s: *Scenario, m: usize, out: *[96]u8) !void {
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db-shm", .{ s.dir, m }, 0);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    if (std.c.pread(fd, out, 96, 0) != 96) return error.ReadFailed;
+}
+
+fn zeroHeader(s: *Scenario, m: usize) !void {
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db-shm", .{ s.dir, m }, 0);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    const zero: [96]u8 = @splat(0);
+    if (std.c.pwrite(fd, &zero, 96, 0) != 96) return error.WriteFailed;
+}
+
+/// N3: declared r={m1} w={m0}: begin, read m1, write m0, commit.
+fn n3Declared(s: *Scenario, d: *Proc, tid: u64) bool {
+    const b = isOk(d.begin(tid, 2, 1, 'd'));
+    const g = isOk(d.get(1, 0));
+    _ = d.put(0, 0);
+    const cm = d.commit(15_000);
+    s.note("D begin={} get m1={} commit={?s}", .{ b, g, cm });
+    return b and g and isOk(cm);
+}
+
+/// N3a1: every handle with the members' -shm open is gone; a new handle's
+/// declared transaction reads m1 (SQLite rebuilds the wal-index at open).
+fn n3a1(s: *Scenario) !void {
+    const a = try s.proc("a", .{});
+    _ = a.begin(1, 0, 2, 'o');
+    _ = a.put(1, 0);
+    s.note("A commit: {?s}", .{a.commit(15_000)});
+    a.kill();
+    const d = try s.proc("d", .{});
+    if (!n3Declared(s, d, 2)) s.violation("N3 declared transaction refused", .{});
+}
+
+/// N3a2: m1's wal-index header is uninitialised (zeroed) under a live, idle
+/// handle: a declared transaction, an occ one and a reader read m1.
+fn n3a2(s: *Scenario) !void {
+    const a = try s.proc("a", .{});
+    _ = a.begin(1, 0, 2, 'o');
+    _ = a.put(1, 0);
+    s.note("A commit: {?s}", .{a.commit(15_000)});
+    a.kill();
+    const d = try s.proc("d", .{});
+    const r = try s.proc("r", .{ .role = .reader });
+    try zeroHeader(s, 1);
+    const ok = n3Declared(s, d, 2);
+    try zeroHeader(s, 1);
+    const b = isOk(d.begin(3, 0, 2, 'o'));
+    const g = isOk(d.get(1, 0));
+    _ = d.put(1, 0);
+    const cm = isOk(d.commit(15_000));
+    try zeroHeader(s, 1);
+    const rv = r.read();
+    s.note("O begin={} get={} commit={} reader: {?s}", .{ b, g, cm, rv });
+    if (!ok) s.violation("N3 declared transaction refused", .{});
+    if (!(b and g and cm and isOk(rv))) s.violation("N3 occ transaction or reader refused", .{});
+}
+
+/// N3b: a writer (strategy `killed`) dies between the two wal-index header
+/// copies of its solo commit on m1; a declared transaction reads m1.
+fn n3b(s: *Scenario, killed: u8) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "hdr-m1" }} });
+    const d = try s.proc("d", .{});
+    _ = a.begin(1, 0, 2, killed);
+    _ = a.put(1, 0);
+    s.note("A commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    var h: [96]u8 = undefined;
+    try shmHeader(s, 1, &h);
+    const torn = !std.mem.eql(u8, h[0..48], h[48..96]);
+    s.note("m1 header torn: {}", .{torn});
+    if (!torn) s.violation("HARNESS m1's header is not torn", .{});
+    if (!n3Declared(s, d, 2)) s.violation("N3 declared transaction refused", .{});
+}
+
+fn n3bOcc(s: *Scenario) !void {
+    return n3b(s, 'o');
+}
+
+fn n3bDeclared(s: *Scenario) !void {
+    return n3b(s, 'd');
+}
+
+// ---------------------------------------------------------------------------
+// Online fence recovery under load (#314 section 4)
+// ---------------------------------------------------------------------------
+
+const crowd_writers = 62;
+const crowd_readers = 6;
+
+fn crowdLabels(comptime prefix: []const u8, comptime n: usize) [n][:0]const u8 {
+    @setEvalBranchQuota(100_000);
+    var out: [n][:0]const u8 = undefined;
+    for (&out, 0..) |*l, i| l.* = std.fmt.comptimePrint("{s}{d}", .{ prefix, i });
+    return out;
+}
+
+const writer_labels = crowdLabels("w", crowd_writers);
+const reader_labels = crowdLabels("q", crowd_readers);
+
+/// t1 w[0,1] dies at `a_kill`, leaving a commit for the fence: torn at
+/// `write-m1` (m0 published, m1 not), complete at `phase2` (both published,
+/// windows open). A reader `h` begins before anyone notices. If `x_kill` is
+/// set, a declared writer `x` finds the dead commit first, fences it and is
+/// killed at that recovery hit point. Then `crowd_writers` writers (with
+/// `a` and `x`, 64 writer handles were open) run one transaction each at
+/// once, every one on a footprint member, while `crowd_readers` readers
+/// read: each that needs a fenced member recovers or waits for the one that
+/// does. `h` then reads again from its snapshot.
+fn fenceCrowd(s: *Scenario, a_kill: [:0]const u8, x_kill: ?[:0]const u8) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", a_kill }} });
+    const x: ?*Proc = if (x_kill) |k| try s.proc("x", .{ .env = &.{.{ "CWAL_KILL", k }} }) else null;
+    const h = try s.proc("h", .{ .role = .reader });
+    var writers: [crowd_writers]*Proc = undefined;
+    for (&writers, writer_labels) |*w, label| w.* = try s.proc(label, .{ .wait_ms = 60_000 });
+    var readers: [crowd_readers]*Proc = undefined;
+    for (&readers, reader_labels) |*r, label| r.* = try s.proc(label, .{ .role = .reader });
+
+    _ = a.begin(1, 0, 3, 'd');
+    _ = a.put(0, 0);
+    _ = a.put(1, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+
+    s.note("h begin: {?s}", .{h.begin(2, 0, 0, null)});
+    s.note("h get m0: {?s}", .{h.get(0, 0)});
+
+    if (x) |p| {
+        s.note("x begin: {?s}", .{p.begin(3, 0, 3, 'd')});
+        p.kill();
+    }
+
+    for (writers, 0..) |w, i| {
+        const r: u32, const wm: u32 = switch (i % 3) {
+            0 => .{ 0, 3 },
+            1 => .{ 1, 4 },
+            else => .{ 4, 2 },
+        };
+        w.txnAsync(10 + i, r, wm);
+    }
+    for (readers) |r| r.readAsync();
+    var committed: usize = 0;
+    var refused: [8]struct { name: []const u8 = "", n: usize = 0 } = @splat(.{});
+    for (writers) |w| {
+        const res = w.txnDone(120_000) orelse "(no reply)";
+        if (isOk(res)) {
+            committed += 1;
+            continue;
+        }
+        for (&refused) |*e| {
+            if (e.n == 0) {
+                e.name = res[0..@min(res.len, 40)];
+                e.n = 1;
+                break;
+            }
+            if (std.mem.startsWith(u8, res, e.name)) {
+                e.n += 1;
+                break;
+            }
+        }
+        // A declared writer waits up to 60 s for each member: it must not
+        // be refused.
+        if (s.mode == .declared) s.violation("PROGRESS t{d} refused: {s}", .{ w.tid, res });
+    }
+    s.note("crowd: {d}/{d} committed", .{ committed, crowd_writers });
+    for (refused) |e| if (e.n != 0) s.note("  {d}x {s}", .{ e.n, e.name });
+    if (committed == 0) s.violation("PROGRESS no crowd writer committed", .{});
+    for (readers) |r| {
+        const res = r.readDone();
+        if (!isOk(res)) s.note("{s} read: {?s}", .{ r.label, res });
+    }
+
+    // `h` keeps its snapshot (or is told BusySnapshot).
+    s.note("h get m1: {?s}", .{h.get(1, 0)});
+    s.note("h get m0: {?s}", .{h.get(0, 0)});
+    s.note("h end: {?s}", .{h.commit(15_000)});
+
+    // Recovery completed t1 (it published both members) or dropped it.
+    // m0's log: the warm-up, t1 if kept, and every third crowd writer.
+    if (s.mode == .declared and committed == crowd_writers) {
+        const view = readers[0].read() orelse "";
+        const want_t1 = std.mem.eql(u8, a_kill, "phase2");
+        var buf: [16]u8 = undefined;
+        const want = std.fmt.bufPrint(&buf, "ok {d}:", .{1 + @as(usize, @intFromBool(want_t1)) + (crowd_writers + 2) / 3}) catch unreachable;
+        s.note("final view: {s}", .{view});
+        if (!std.mem.startsWith(u8, view, want)) s.violation("FENCE t1 {s}, but m0's log is {s}", .{ if (want_t1) "complete" else "torn", view });
+    }
+}
+
+fn fenceCase(comptime a_kill: [:0]const u8, comptime x_kill: ?[:0]const u8) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            return fenceCrowd(s, a_kill, x_kill);
+        }
+    }.run;
+}
+
+// ---------------------------------------------------------------------------
+// Runs
+// ---------------------------------------------------------------------------
+
+const Run = struct { mode: Strategy, mutate: []const u8 = "" };
+
+/// Run `body` without a mutation in each of `modes` (no violation allowed)
+/// and once per entry of `defects` (a violation required).
+fn directed(comptime title: []const u8, members: usize, body: fn (*Scenario) anyerror!void, modes: []const Strategy, defects: []const Run) !void {
+    if (!cwal.hooks) return error.SkipZigTest;
+    // Debugging aids: MW_ONLY=<title substring> runs only matching
+    // scenarios; MW_KEEP=1 keeps each run's directory; MW_VERBOSE=1 prints
+    // every run's events.
+    if (std.c.getenv("MW_ONLY")) |only| {
+        if (std.mem.indexOf(u8, title, std.mem.span(only)) == null) return error.SkipZigTest;
+    }
+    var failed: usize = 0;
+    var runs: [8]Run = undefined;
+    var n: usize = 0;
+    for (modes) |m| {
+        runs[n] = .{ .mode = m };
+        n += 1;
+    }
+    for (defects) |d| {
+        runs[n] = d;
+        n += 1;
+    }
+    for (runs[0..n]) |run| {
+        const s = try Scenario.create(members, run.mode, run.mutate);
+        defer s.destroy();
+        try body(s);
+        try s.finish();
+        const mutated = run.mutate.len > 0;
+        var harness = false;
+        for (s.violations.items) |v| harness = harness or std.mem.startsWith(u8, v, "HARNESS");
+        const pass = !harness and (if (mutated) s.violations.items.len > 0 else s.violations.items.len == 0);
+        if (pass and std.c.getenv("MW_VERBOSE") != null) std.debug.print("\n{s} [{s} {s}]: ok, {d} violations\n{s}", .{ title, @tagName(run.mode), if (mutated) run.mutate else "none", s.violations.items.len, s.notes.items });
+        if (pass) continue;
+        failed += 1;
+        std.debug.print("\n{s} [{s} {s}]: {s}\n", .{ title, @tagName(run.mode), if (mutated) run.mutate else "none", if (mutated) "mutation not caught" else "violations" });
+        for (s.violations.items) |v| std.debug.print("  {s}\n", .{v});
+        std.debug.print("  events:\n{s}", .{s.notes.items});
+    }
+    if (failed > 0) return error.ScenarioFailed;
+}
+
+const both: []const Strategy = &.{ .declared, .occ };
+const mixed: []const Strategy = &.{.mixed};
+const all_modes: []const Strategy = &.{ .declared, .occ, .mixed };
+
+test "mw C1 write skew" {
+    try directed("C1 write skew", 2, c1, both, &.{.{ .mode = .occ, .mutate = "occ-no-read-validation" }});
+}
+
+test "mw C2 read-only anomaly" {
+    try directed("C2 read-only anomaly", 3, c2, both, &.{.{ .mode = .occ, .mutate = "occ-no-read-validation" }});
+}
+
+test "mw C3 failed sync" {
+    try directed("C3 failed sync", 2, c3FailedSync, both, &.{
+        .{ .mode = .occ, .mutate = "no-truncate-on-failure" },
+        .{ .mode = .declared, .mutate = "no-truncate-on-failure" },
+    });
+}
+
+test "mw C3 fenced commit, then the last close" {
+    try directed("C3 fenced close", 2, c3FencedClose, both, &.{
+        .{ .mode = .declared, .mutate = "close-ignores-fence" },
+    });
+}
+
+test "mw C3 read set not fenced" {
+    try directed("C3 read set not fenced", 3, c3FenceReadSet, all_modes, &.{
+        .{ .mode = .mixed, .mutate = "fence-wset-only" },
+        .{ .mode = .declared, .mutate = "fence-wset-only" },
+    });
+}
+
+test "mw C3 dead writer read set" {
+    try directed("C3 dead writer read set", 3, c3ReadIntent, all_modes, &.{
+        .{ .mode = .mixed, .mutate = "no-read-intent" },
+        .{ .mode = .declared, .mutate = "no-read-intent" },
+    });
+}
+
+test "mw C3 dead solo commit" {
+    try directed("C3 dead solo commit", 2, c3SoloDiscard, both, &.{
+        .{ .mode = .occ, .mutate = "no-solo-discard" },
+        .{ .mode = .declared, .mutate = "no-solo-discard" },
+    });
+}
+
+test "mw C4 two torn commits" {
+    // Declared only: two OCC writers on disjoint members refuse each other
+    // at commit (each validates every member it did not write), so they
+    // cannot both reach their first member's sync. See the OCC read set in
+    // notes/cwal-multiwriter-engine.md.
+    try directed("C4 two torn commits", 4, c4, both, &.{
+        .{ .mode = .declared, .mutate = "single-newest-recovery" },
+    });
+}
+
+test "mw C5 recovery rule" {
+    try directed("C5 != recovery rule", 2, c5, both, &.{
+        .{ .mode = .occ, .mutate = "ne-rule" },
+        .{ .mode = .declared, .mutate = "ne-rule" },
+    });
+}
+
+test "mw C6 death without fence" {
+    try directed("C6 death without fence", 2, c6Death, both, &.{
+        .{ .mode = .occ, .mutate = "no-death-fence" },
+        .{ .mode = .occ, .mutate = "no-death-check" },
+        .{ .mode = .declared, .mutate = "no-death-fence" },
+    });
+}
+
+test "mw C6 failure without fence" {
+    try directed("C6 failure without fence", 2, c6Rollback, both, &.{
+        .{ .mode = .occ, .mutate = "no-fence-on-rollback" },
+        .{ .mode = .occ, .mutate = "ckpt-ignores-fence" },
+        .{ .mode = .declared, .mutate = "no-fence-on-rollback" },
+    });
+}
+
+test "mw C7 early release" {
+    try directed("C7 early release", 2, c7, both, &.{
+        .{ .mode = .occ, .mutate = "early-release" },
+        .{ .mode = .declared, .mutate = "early-release" },
+    });
+}
+
+test "mw C8 no solo window" {
+    try directed("C8 no solo window", 2, c8, both, &.{
+        .{ .mode = .occ, .mutate = "no-solo-window" },
+        .{ .mode = .declared, .mutate = "no-solo-window" },
+    });
+}
+
+test "mw C9 markers" {
+    try directed("C9 markers", 2, c9NoMarkers, both, &.{.{ .mode = .occ, .mutate = "no-markers" }});
+}
+
+test "mw C10 (N2) fenced wal-index rebuild" {
+    try directed("C10 fenced wal-index rebuild", 2, c10FencedRebuild, both, &.{
+        .{ .mode = .occ, .mutate = "no-fenced-rebuild" },
+        .{ .mode = .declared, .mutate = "no-fenced-rebuild" },
+    });
+}
+
+test "mw F1 fence recovery of a torn commit, 64 writer handles" {
+    try directed("F1 fence recovery (torn)", 3, fenceCase("write-m1", null), both, &.{.{ .mode = .declared, .mutate = "no-fence-recovery" }});
+}
+
+test "mw F2 fence recovery of a complete commit, 64 writer handles" {
+    try directed("F2 fence recovery (complete)", 3, fenceCase("phase2", null), both, &.{.{ .mode = .declared, .mutate = "no-fence-recovery" }});
+}
+
+test "mw F3 the recovering handle dies, torn commit" {
+    try directed("F3 recoverer dies at fence-begin (torn)", 3, fenceCase("write-m1", "fence-begin"), both, &.{});
+    try directed("F3 recoverer dies at fence-reserved (torn)", 3, fenceCase("write-m1", "fence-reserved"), both, &.{});
+    try directed("F3 recoverer dies at fence-truncated-m0 (torn)", 3, fenceCase("write-m1", "fence-truncated-m0"), both, &.{});
+    try directed("F3 recoverer dies at fence-member-m0 (torn)", 3, fenceCase("write-m1", "fence-member-m0"), both, &.{});
+    try directed("F3 recoverer dies at fence-truncated-m1 (torn)", 3, fenceCase("write-m1", "fence-truncated-m1"), both, &.{});
+}
+
+test "mw F4 the recovering handle dies, complete commit" {
+    try directed("F4 recoverer dies at fence-begin (complete)", 3, fenceCase("phase2", "fence-begin"), both, &.{});
+    try directed("F4 recoverer dies at fence-reserved (complete)", 3, fenceCase("phase2", "fence-reserved"), both, &.{});
+}
+
+test "mw N3a1 rebuild at open" {
+    try directed("N3a1 rebuild at open", 2, n3a1, mixed, &.{});
+}
+
+test "mw N3a2 uninitialised header" {
+    try directed("N3a2 uninitialised header", 2, n3a2, mixed, &.{.{ .mode = .mixed, .mutate = "no-rebuild-restart" }});
+}
+
+test "mw N3b torn header, occ writer dies" {
+    try directed("N3b torn header (occ dies)", 2, n3bOcc, mixed, &.{.{ .mode = .mixed, .mutate = "no-rebuild-restart" }});
+}
+
+test "mw N3b torn header, declared writer dies" {
+    try directed("N3b torn header (decl dies)", 2, n3bDeclared, mixed, &.{.{ .mode = .mixed, .mutate = "no-rebuild-restart" }});
+}

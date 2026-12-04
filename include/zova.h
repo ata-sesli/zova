@@ -101,10 +101,9 @@ typedef enum zova_status {
     ZOVA_OK = 0,
     ZOVA_INVALID_ARGUMENT = 1,
     ZOVA_OUT_OF_MEMORY = 2,
-    /* From a CWAL open: the set has no free read-write slot (until
-     * multi-writer CWAL, its one read-write handle is open elsewhere), or a
-     * protocol switch or repair holds it. Open read-only, or retry after the
-     * writer closes. */
+    /* From a CWAL open: the set has no free read-write slot (64 read-write
+     * handles are open), or a protocol switch or repair holds it. Open
+     * read-only, or retry after a writer closes. */
     ZOVA_BUSY = 10,
     ZOVA_LOCKED = 11,
     ZOVA_CONSTRAINT = 12,
@@ -130,9 +129,12 @@ typedef enum zova_status {
     ZOVA_UNSUPPORTED_FUTURE_FORMAT = 36,
     ZOVA_UNSUPPORTED_LEGACY_FORMAT = 37,
     ZOVA_NO_MIGRATION_PATH = 38,
-    /* A writer rolled back after a member of its CWAL set had published.
-     * Every handle of the set gets this status until every handle has closed;
-     * the next open recovers. Close all handles of the set, then reopen. */
+    /* A CWAL member this call needs is fenced: a cross-file commit failed or
+     * died after part of it had published, and recovery could not clear the
+     * fence for this call. Recovery applies that commit whole or not at all.
+     * Roll back and retry the transaction: the next transaction that needs
+     * the member recovers it while other handles stay open. If the status
+     * persists, close every handle of the set, then reopen. */
     ZOVA_COMMIT_SET_BROKEN = 39,
     /* CWAL recovery found a state it cannot resolve alone. Run zova salvage;
      * do not retry the open. */
@@ -1059,9 +1061,9 @@ typedef struct zova_database_checkpoint_request {
  *
  * With CWAL, a transaction that writes several members commits atomically
  * across them, and one read sees every member at one commit. A CWAL set is
- * detected at open, so opening it needs no option. It has one writer: a
- * second read-write open returns ZOVA_BUSY, and read-only opens are
- * unlimited. Do not open a member file with another SQLite library in the
+ * detected at open, so opening it needs no option. It admits 64 read-write
+ * handles at once (the next read-write open returns ZOVA_BUSY), and read-only
+ * opens are unlimited. Do not open a member file with another SQLite library in the
  * same process: closing that connection releases this process's POSIX locks
  * on the file, including CWAL's.
  *

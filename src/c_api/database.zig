@@ -33,6 +33,7 @@ const failDb = @import("errors.zig").failDb;
 const failDbStatusString = @import("errors.zig").failDbStatusString;
 const zova_message = @import("types.zig").zova_message;
 const failMessage = @import("errors.zig").failMessage;
+const failOpenMessage = @import("errors.zig").failOpenMessage;
 const failMessageStatusString = @import("errors.zig").failMessageStatusString;
 const okDb = @import("errors.zig").okDb;
 const trustStoreOptions = @import("extensions.zig").trustStoreOptions;
@@ -916,7 +917,7 @@ fn openDatabaseWithOptions(request: ?*const zova_database_open_options_request) 
     var db = zova.Database.openWithOptions(std.mem.span(path), .{
         .read_only = (req.flags & ZOVA_OPEN_READ_ONLY) != 0,
         .busy_timeout_ms = req.busy_timeout_ms,
-    }) catch |err| return failMessage(req.out_error_message, err);
+    }) catch |err| return failOpenMessage(req.out_error_message, err);
 
     const handle = allocator.create(DatabaseHandle) catch |err| {
         db.deinit();
@@ -1002,7 +1003,7 @@ fn openDatabaseWithPlugins(req: *const zova_database_open_plugins_request, mode:
     }) catch |err| {
         owned_registry.deinit();
         dynamic_extensions.deinit();
-        return failMessage(req.out_error_message, err);
+        return failOpenMessage(req.out_error_message, err);
     };
 
     const handle = allocator.create(DatabaseHandle) catch |err| {

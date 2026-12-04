@@ -65,6 +65,15 @@ fn slotBit(s: usize) u32 {
     return @as(u32, 1) << @intCast(s);
 }
 
+/// The slots of `mask` as one run of consecutive slots, if they are one.
+fn slotRun(mask: u32) ?struct { lo: usize, len: usize } {
+    if (mask == 0) return null;
+    const lo: usize = @ctz(mask);
+    const len: usize = @popCount(mask);
+    if (@as(u64, mask) >> @intCast(lo) != (@as(u64, 1) << @intCast(len)) - 1) return null;
+    return .{ .lo = lo, .len = len };
+}
+
 /// Every member's marker table, in Zova's private `_zova_` namespace. Row 0
 /// holds `(txn, mask)` in every member; row 1 holds main's writer epoch.
 pub const marker_table = "_zova_cwal_marker";
@@ -92,6 +101,83 @@ const wal_ckpt_lock = 1;
 const wal_read_lock0 = 3;
 const wal_header_size = 32;
 const wal_frame_header_size = 24;
+
+/// One-byte open-file-description (OFD) locks, the lock primitive of the
+/// multi-writer protocol (`-cwal-lock`, notes/cwal-multiwriter-engine.md).
+/// A lock belongs to the open file description, not the process: two
+/// handles in one process that open the file separately exclude each other,
+/// closing another descriptor of the file releases nothing, and the kernel
+/// releases a lock when its last descriptor closes, including at process
+/// death. `src/cwal/lock_tests.zig` checks these properties on each platform.
+pub const ofd = struct {
+    // F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW: Linux <bits/fcntl-linux.h>
+    // (glibc defines them only with _GNU_SOURCE), Darwin <sys/fcntl.h>.
+    const cmd: struct { getlk: c_int, setlk: c_int, setlkw: c_int } = switch (builtin.os.tag) {
+        .linux => .{ .getlk = 36, .setlk = 37, .setlkw = 38 },
+        else => .{ .getlk = 92, .setlk = 90, .setlkw = 91 },
+    };
+
+    pub const Access = enum { shared, exclusive };
+
+    fn request(fd: c_int, command: c_int, l_type: c_int, byte: i64) bool {
+        return requestRange(fd, command, l_type, byte, 1);
+    }
+
+    fn requestRange(fd: c_int, command: c_int, l_type: c_int, byte: i64, len: i64) bool {
+        var fl = std.mem.zeroes(sys.struct_flock);
+        fl.l_type = @intCast(l_type);
+        fl.l_whence = sys.SEEK_SET;
+        fl.l_start = @intCast(byte);
+        fl.l_len = @intCast(len);
+        while (true) {
+            if (sys.fcntl(fd, command, &fl) == 0) return true;
+            if (std.c._errno().* != sys.EINTR) return false;
+        }
+    }
+
+    fn lockType(kind: Access) c_int {
+        return if (kind == .exclusive) sys.F_WRLCK else sys.F_RDLCK;
+    }
+
+    /// Take `byte` without waiting (or convert this description's lock on
+    /// it). False if another description holds a conflicting lock.
+    pub fn tryLock(fd: c_int, byte: i64, kind: Access) bool {
+        return request(fd, cmd.setlk, lockType(kind), byte);
+    }
+
+    /// Take `byte`, waiting for conflicting holders.
+    pub fn lockWait(fd: c_int, byte: i64, kind: Access) bool {
+        return request(fd, cmd.setlkw, lockType(kind), byte);
+    }
+
+    pub fn unlock(fd: c_int, byte: i64) void {
+        _ = request(fd, cmd.setlk, sys.F_UNLCK, byte);
+    }
+
+    /// `tryLock` of `len` bytes from `byte` in one request: all or none.
+    pub fn tryLockRange(fd: c_int, byte: i64, len: i64, kind: Access) bool {
+        return requestRange(fd, cmd.setlk, lockType(kind), byte, len);
+    }
+
+    pub fn unlockRange(fd: c_int, byte: i64, len: i64) void {
+        _ = requestRange(fd, cmd.setlk, sys.F_UNLCK, byte, len);
+    }
+
+    /// Whether another open file description holds any lock on `byte`. It
+    /// only queries, so a live holder keeps its lock; this description's own
+    /// lock does not count. A failed query counts as held.
+    pub fn heldElsewhere(fd: c_int, byte: i64) bool {
+        var fl = std.mem.zeroes(sys.struct_flock);
+        fl.l_type = @intCast(sys.F_WRLCK);
+        fl.l_whence = sys.SEEK_SET;
+        fl.l_start = @intCast(byte);
+        fl.l_len = 1;
+        while (true) {
+            if (sys.fcntl(fd, cmd.getlk, &fl) == 0) return fl.l_type != sys.F_UNLCK;
+            if (std.c._errno().* != sys.EINTR) return true;
+        }
+    }
+};
 
 fn envU64(name: [*:0]const u8) ?u64 {
     const value = sys.getenv(name);
@@ -595,9 +681,6 @@ const File = extern struct {
     /// A WAL opened for creation: SQLite's unix VFS syncs the directory at
     /// its first sync (power-loss model only).
     dir_sync_pending: bool,
-    /// Test hooks only (`experiment`): a WAL file's size as this handle
-    /// last wrote or truncated it, -1 until its first write.
-    wal_end: i64,
 };
 
 var unix_vfs: [*c]c.sqlite3_vfs = null;
@@ -679,336 +762,89 @@ pub const test_delay = struct {
             _ = sys.usleep(1000);
         }
     }
+
+    /// Protocol points for the process tests (`hit`): `CWAL_PAUSE` and
+    /// `CWAL_KILL` are lists of `name[:nth]` (nth hit, default the first).
+    /// A pause creates `{CWAL_PAUSE_DIR}/{CWAL_LABEL}.{name}.reached` and
+    /// waits until `.go` exists (exit 5 after 120 s); a kill crashes the
+    /// process (`fault.crash`). Per-member points are named `prefix<slot>`
+    /// (`hitm`). Points: rex-m and rsh-m (R[m] granted), hook-begin and
+    /// hook (commit hook entered; windows open), page (a page update about
+    /// to become current), write-m (a commit's first frame on m), sync-m (m's
+    /// commit frame synced), hdr-m (m publishing), phase2 and closed (phase
+    /// two; windows closed), wunlock-m (m's WAL write lock released inside a
+    /// commit), cut-m (a cut read m's header), snap (a cut taken, snapshots
+    /// not opened), pin-m (a read without a cut pinned m),
+    /// recover-begin and recover-truncate (alone recovery),
+    /// rebuilt-m (wal-index rebuilt outside a transaction), ckpt-m (a
+    /// checkpoint of m holds R[m]), fence-begin, fence-reserved,
+    /// fence-member-m and fence-truncated-m (online fence recovery),
+    /// open-sqlite (an open has its writer slot, SQLite not open yet).
+    const Hit = struct { name: []const u8, nth: u32, seen: u32 = 0 };
+    var pauses: [16]Hit = undefined;
+    var npauses: usize = 0;
+    var kills: [16]Hit = undefined;
+    var nkills: usize = 0;
+    var pause_dir: ?[]const u8 = null;
+    var label: []const u8 = "p";
+
+    fn parseList(env: [*:0]const u8, out: *[16]Hit, count: *usize) void {
+        const value = sys.getenv(env) orelse return;
+        var it = std.mem.tokenizeScalar(u8, std.mem.span(value), ',');
+        while (it.next()) |item| {
+            if (count.* == out.len) break;
+            const colon = std.mem.indexOfScalar(u8, item, ':');
+            const name = if (colon) |i| item[0..i] else item;
+            const nth = if (colon) |i| std.fmt.parseInt(u32, item[i + 1 ..], 10) catch 1 else 1;
+            out[count.*] = .{ .name = name, .nth = nth };
+            count.* += 1;
+        }
+    }
+
+    fn parseHits() void {
+        parseList("CWAL_PAUSE", &pauses, &npauses);
+        parseList("CWAL_KILL", &kills, &nkills);
+        if (sys.getenv("CWAL_PAUSE_DIR")) |v| pause_dir = std.mem.span(v);
+        if (sys.getenv("CWAL_LABEL")) |v| label = std.mem.span(v);
+    }
+
+    fn matches(list: []Hit, name: []const u8) bool {
+        for (list) |*h| {
+            if (!std.mem.eql(u8, h.name, name)) continue;
+            h.seen += 1;
+            if (h.seen == h.nth) return true;
+        }
+        return false;
+    }
+
+    pub fn hit(name: []const u8) void {
+        if (!hooks or npauses + nkills == 0) return;
+        if (matches(kills[0..nkills], name)) fault.crash();
+        if (!matches(pauses[0..npauses], name)) return;
+        const dir = pause_dir orelse return;
+        var buf: [1100]u8 = undefined;
+        const reached = bufPrintZ(&buf, "{s}/{s}.{s}.reached", .{ dir, label, name }) catch return;
+        const fd = libc.open(reached.ptr, sys.O_WRONLY | sys.O_CREAT | sys.O_CLOEXEC, @as(c_uint, 0o644));
+        if (fd >= 0) _ = sys.close(fd);
+        const go = bufPrintZ(&buf, "{s}/{s}.{s}.go", .{ dir, label, name }) catch return;
+        const deadline = monotonicNs() + 120 * std.time.ns_per_s;
+        while (sys.access(go.ptr, sys.F_OK) != 0) {
+            if (monotonicNs() > deadline) {
+                std.debug.print("pause {s}: timed out\n", .{name});
+                sys._exit(5);
+            }
+            _ = sys.usleep(1000);
+        }
+    }
+
+    pub fn hitm(comptime prefix: []const u8, m: usize) void {
+        if (!hooks or npauses + nkills == 0) return;
+        var buf: [32]u8 = undefined;
+        hit(std.fmt.bufPrint(&buf, prefix ++ "{d}", .{m}) catch return);
+    }
 };
 
 /// Test builds only (T8 option 1 experiments): reader admission and WAL
-/// reset policies, chosen per process from the environment so one binary
-/// runs every candidate, with process-wide counters. Without test hooks the
-/// defaults apply.
-pub const experiment = struct {
-    /// `CWAL_ADMISSION`: readers wait for a window that may restart a
-    /// member's WAL (`restart`, as without test hooks) or never wait for
-    /// that reason (`off`).
-    pub const Admission = enum { restart, off };
-    /// `CWAL_RESET`, before a write (`Conn.autoCheckpoint`): reset each WAL
-    /// already fully copied with a TRUNCATE checkpoint that waits for no
-    /// reader (`Conn.resetWal`), also right after an automatic PASSIVE
-    /// checkpoint completes (`pending`, the default and the only behavior
-    /// without test hooks); run that TRUNCATE checkpoint in place of the
-    /// PASSIVE one (`replace`); or never (`off`).
-    pub const Reset = enum { off, pending, replace };
-    pub var admission: Admission = .restart;
-    pub var reset: Reset = .pending;
-    /// `CWAL_RESET_MAIN=1`: reset main's WAL too. Main is written first in
-    /// every transaction that writes it, so its WAL restarts before the
-    /// publication window without help.
-    pub var reset_main: bool = false;
-    /// `CWAL_PRESSURE_PCT`: when non-zero, a window whose only pending
-    /// restarts are of members holding fewer than this percentage of the
-    /// autocheckpoint size in frames admits readers to snapshots (their
-    /// read marks refuse the restart, so the WAL grows), and asks them to
-    /// wait only above it. 0: always ask (as without test hooks).
-    pub var pressure_pct: u64 = 0;
-
-    pub const Pressure = struct {
-        /// Pending restarts in windows that admitted readers anyway.
-        admitted: u64 = 0,
-        /// Pending restarts at or above the threshold (selective windows).
-        selective: u64 = 0,
-        /// Changes of a member's decision between admitted and selective.
-        switches: u64 = 0,
-        last_selective: [max_members]bool = @splat(false),
-    };
-    pub var pressure: Pressure = .{};
-    /// Reader waits by path, counted across connections for phase splits:
-    /// selective admission (`Stats.admission_waits`) and failed snapshot
-    /// opens (`Stats.snapshot_waits`).
-    pub var admission_waits: u64 = 0;
-    pub var snapshot_waits: u64 = 0;
-
-    /// `CWAL_GUARD`: the writer's guard (`Conn.acquireGuard`), `on` by
-    /// default and always without test hooks; `off` leaves every pending
-    /// restart to selective admission. The guard depends on the resets:
-    /// with `CWAL_RESET=off` it is never taken (`guardActive`), since a
-    /// guarded WAL that is never reset only grows. `CWAL_GUARD_MAX_PCT`,
-    /// when non-zero, overrides `Options.guard_max_pct`.
-    pub const GuardMode = enum { off, on };
-    pub var guard: GuardMode = .on;
-    pub var guard_max_pct: u64 = 0;
-    /// `CWAL_RESET_REFUSE=1`, a test fault: every reset of a pending
-    /// restart counts as refused by a reader's read mark and runs no
-    /// checkpoint, so the guard can be exercised with the resets on.
-    pub var reset_refuse: bool = false;
-
-    pub fn guardActive() bool {
-        return guard == .on and reset != .off;
-    }
-
-    fn countReset(rc: c_int, frames: c_int, copied: c_int, ns: u64) void {
-        const r = &resets;
-        r.attempts += 1;
-        r.ns_sum += ns;
-        r.ns_max = @max(r.ns_max, ns);
-        if (rc == c.SQLITE_OK and frames == 0) {
-            r.done += 1;
-        } else if (rc == c.SQLITE_BUSY and frames >= 0 and copied == frames) {
-            r.busy_marks += 1;
-        } else if (rc == c.SQLITE_BUSY) {
-            r.busy_copy += 1;
-        } else {
-            r.failed += 1;
-        }
-    }
-    pub const Guards = struct {
-        /// Writes that guarded at least one member.
-        acquires: u64 = 0,
-        /// Member snapshots opened, and those that failed (the member then
-        /// gets selective admission).
-        members: u64 = 0,
-        failures: u64 = 0,
-        /// Pending restarts not guarded because of the WAL size cap.
-        capped: u64 = 0,
-        /// Windows in which a guarded member's pending restart admitted
-        /// readers.
-        windows: u64 = 0,
-        releases: u64 = 0,
-        /// Guard connection opens and their time.
-        opens: u64 = 0,
-        open_ns: u64 = 0,
-        /// Acquisition time (begin plus snapshot opens), and release time.
-        ns_sum: u64 = 0,
-        ns_max: u64 = 0,
-        release_ns: u64 = 0,
-    };
-    pub var guards: Guards = .{};
-
-    /// Whether a pending restart of member `m` should make readers wait.
-    fn restartSelective(conn: *const Conn, m: usize) bool {
-        if (pressure_pct == 0) return true;
-        const selective = @as(u64, walFrames(conn.member_db[m])) * 100 >= pressure_pct * conn.autocheckpoint;
-        if (selective) pressure.selective += 1 else pressure.admitted += 1;
-        if (selective != pressure.last_selective[m]) pressure.switches += 1;
-        pressure.last_selective[m] = selective;
-        return selective;
-    }
-
-    pub const Resets = struct {
-        attempts: u64 = 0,
-        /// The WAL was reset (SQLITE_OK, no frames left).
-        done: u64 = 0,
-        /// SQLITE_BUSY with every frame copied: a reader held read marks.
-        busy_marks: u64 = 0,
-        /// SQLITE_BUSY before the copy reached the WAL end.
-        busy_copy: u64 = 0,
-        failed: u64 = 0,
-        ns_sum: u64 = 0,
-        ns_max: u64 = 0,
-    };
-    pub var resets: Resets = .{};
-    /// WAL file growth: writes past the file's end and the bytes they
-    /// added, and truncations of WAL files and their time.
-    pub var wal_extend_writes: u64 = 0;
-    pub var wal_extend_bytes: u64 = 0;
-    pub var wal_truncates: u64 = 0;
-    pub var wal_truncate_ns: u64 = 0;
-
-    fn parse() void {
-        if (sys.getenv("CWAL_ADMISSION")) |v| admission = std.meta.stringToEnum(Admission, std.mem.span(v)) orelse admission;
-        if (sys.getenv("CWAL_RESET")) |v| reset = std.meta.stringToEnum(Reset, std.mem.span(v)) orelse reset;
-        reset_main = (envU64("CWAL_RESET_MAIN") orelse 0) != 0;
-        pressure_pct = envU64("CWAL_PRESSURE_PCT") orelse 0;
-        if (sys.getenv("CWAL_GUARD")) |v| guard = std.meta.stringToEnum(GuardMode, std.mem.span(v)) orelse guard;
-        guard_max_pct = envU64("CWAL_GUARD_MAX_PCT") orelse guard_max_pct;
-        reset_refuse = (envU64("CWAL_RESET_REFUSE") orelse 0) != 0;
-    }
-
-    /// Called by ioWrite for a WAL file, before the write.
-    fn walWrite(f: *File, amount: c_int, offset: i64) void {
-        if (!hooks) return;
-        if (f.wal_end < 0) {
-            var size: c.sqlite3_int64 = 0;
-            f.wal_end = if (realMethods(f).xFileSize.?(f.real, &size) == c.SQLITE_OK) size else 0;
-        }
-        const end = offset + amount;
-        if (end > f.wal_end) {
-            _ = @atomicRmw(u64, &wal_extend_writes, .Add, 1, .monotonic);
-            _ = @atomicRmw(u64, &wal_extend_bytes, .Add, @intCast(end - @max(f.wal_end, offset)), .monotonic);
-            f.wal_end = end;
-        }
-    }
-};
-
-/// Test builds only (T8 measurements): who holds each member's WAL read
-/// locks, which read mark stopped a checkpoint short, why a WAL restart was
-/// refused, and how long publication windows last. Process-wide and keyed by
-/// member number, so it assumes one set per process. Every hook returns at
-/// once without test hooks.
-pub const read_trace = struct {
-    /// Who took a read lock: a reader pinning members normally, a reader
-    /// opening snapshots during a publication window, or the writer.
-    pub const Holder = enum(u2) { normal, window_start, writer };
-    pub const Holders = [3]u32;
-    /// The read lock that stopped a checkpoint: the last read mark the
-    /// checkpointer could not take (SQLite then copies no further than
-    /// that mark's value), with the holders of that lock at that moment.
-    pub const Blocker = struct { index: u8 = 0, mark: u32 = 0, holders: Holders = @splat(0) };
-    pub const Restarts = struct {
-        attempts: u64 = 0,
-        refused: u64 = 0,
-        /// Refusals with a window-start reader, a normal reader or the
-        /// writer among the holders of read locks 1..4.
-        refused_window_start: u64 = 0,
-        refused_normal: u64 = 0,
-        refused_writer: u64 = 0,
-        refused_unknown: u64 = 0,
-        /// Attempts and refusals while the writer's publication window was
-        /// open (members written after the one whose sync opened it).
-        attempts_in_window: u64 = 0,
-        refused_in_window: u64 = 0,
-        /// In-window refusals with a reader that began its snapshot open in
-        /// that same window among the holders, and those where such readers
-        /// were the only holders.
-        refused_current_window: u64 = 0,
-        refused_current_only: u64 = 0,
-    };
-    const nreaders = 5;
-
-    var lock: std.atomic.Value(u32) = .init(0);
-    var holders: [max_members][nreaders]Holders = @splat(@splat(@splat(0)));
-    /// Per read lock, the latest window (odd sequence) in which a
-    /// window-start reader took it, and how many such readers hold it now.
-    var ws_seq: [max_members][nreaders]u64 = @splat(@splat(0));
-    var ws_count: [max_members][nreaders]u32 = @splat(@splat(0));
-    var restarts: [max_members]Restarts = @splat(.{});
-    pub var window_count: u64 = 0;
-    pub var window_ns_sum: u64 = 0;
-    pub var window_ns_max: u64 = 0;
-    var window_start_ns: u64 = 0;
-
-    fn acquire() void {
-        while (lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-    }
-
-    fn release() void {
-        lock.store(0, .release);
-    }
-
-    fn kindOf(conn: *const Conn) Holder {
-        if (conn.role == .writer) return .writer;
-        return if (conn.opening_seq != 0) .window_start else .normal;
-    }
-
-    fn readMark(f: *const File, index: u8) u32 {
-        const shm: [*]u8 = @ptrCast(f.shm0 orelse return 0);
-        return @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 100 + 4 * @as(usize, index)))), .seq_cst);
-    }
-
-    /// Called by ioShmLock after the real lock call.
-    fn observe(conn: *Conn, f: *const File, offset: c_int, n: c_int, flags: c_int, rc: c_int) void {
-        if (!hooks) return;
-        const m = f.member;
-        if (offset == wal_ckpt_lock and n == 1 and flags & c.SQLITE_SHM_EXCLUSIVE != 0) {
-            // A checkpoint holds the checkpoint lock exclusively, in either
-            // mode, while it moves read marks and copies frames.
-            if (flags & c.SQLITE_SHM_LOCK != 0 and rc == c.SQLITE_OK) {
-                conn.trace_ckpt[m] = true;
-                conn.trace_blocker[m] = null;
-            } else if (flags & c.SQLITE_SHM_UNLOCK != 0) {
-                conn.trace_ckpt[m] = false;
-            }
-            return;
-        }
-        if (offset < wal_read_lock0 or offset >= wal_read_lock0 + nreaders) return;
-        const index: u8 = @intCast(offset - wal_read_lock0);
-        acquire();
-        defer release();
-        if (n == 1 and flags & c.SQLITE_SHM_SHARED != 0) {
-            if (flags & c.SQLITE_SHM_LOCK != 0 and rc == c.SQLITE_OK) {
-                const kind = kindOf(conn);
-                holders[m][index][@backingInt(kind)] += 1;
-                conn.trace_read_lock[m] = .{ .index = index, .kind = kind, .seq = conn.opening_seq };
-                if (kind == .window_start) {
-                    if (conn.opening_seq > ws_seq[m][index]) {
-                        ws_seq[m][index] = conn.opening_seq;
-                        ws_count[m][index] = 1;
-                    } else if (conn.opening_seq == ws_seq[m][index]) {
-                        ws_count[m][index] += 1;
-                    }
-                }
-            } else if (flags & c.SQLITE_SHM_UNLOCK != 0) {
-                if (conn.trace_read_lock[m]) |held| {
-                    if (held.index == index) {
-                        holders[m][index][@backingInt(held.kind)] -|= 1;
-                        if (held.kind == .window_start and held.seq == ws_seq[m][index]) ws_count[m][index] -|= 1;
-                        conn.trace_read_lock[m] = null;
-                    }
-                }
-            }
-            return;
-        }
-        if (flags != c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) return;
-        if (conn.trace_ckpt[m] and n == 1 and index != 0) {
-            // A checkpoint taking read mark `index` to move it forward; when
-            // refused, it copies no further than the mark's value.
-            if (rc == c.SQLITE_BUSY) conn.trace_blocker[m] = .{ .index = index, .mark = readMark(f, index), .holders = holders[m][index] };
-            return;
-        }
-        if (!conn.trace_ckpt[m] and index == 1 and n == nreaders - 1) {
-            // walRestartLog: the first write after a checkpoint that reached
-            // the WAL end restarts the WAL only if no reader holds marks 1..4.
-            const r = &restarts[m];
-            r.attempts += 1;
-            if (conn.window_open) r.attempts_in_window += 1;
-            if (rc != c.SQLITE_BUSY) return;
-            r.refused += 1;
-            var sum: Holders = @splat(0);
-            for (holders[m][1..]) |h| {
-                for (&sum, h) |*s, v| s.* += v;
-            }
-            if (sum[@backingInt(Holder.window_start)] != 0) r.refused_window_start += 1;
-            if (sum[@backingInt(Holder.normal)] != 0) r.refused_normal += 1;
-            if (sum[@backingInt(Holder.writer)] != 0) r.refused_writer += 1;
-            if (sum[0] + sum[1] + sum[2] == 0) r.refused_unknown += 1;
-            if (conn.window_open) {
-                r.refused_in_window += 1;
-                const seq = @atomicLoad(u64, &conn.snap.?.seq, .seq_cst);
-                var current: u32 = 0;
-                for (1..nreaders) |i| {
-                    if (ws_seq[m][i] == seq) current += ws_count[m][i];
-                }
-                if (current != 0) r.refused_current_window += 1;
-                if (current != 0 and current == sum[0] + sum[1] + sum[2]) r.refused_current_only += 1;
-            }
-        }
-    }
-
-    fn windowOpened() void {
-        if (!hooks) return;
-        window_start_ns = monotonicNs();
-    }
-
-    fn windowClosed() void {
-        if (!hooks) return;
-        const ns = monotonicNs() - window_start_ns;
-        window_count += 1;
-        window_ns_sum += ns;
-        window_ns_max = @max(window_ns_max, ns);
-    }
-
-    /// The read lock that stopped `conn`'s last checkpoint of `member`, or
-    /// null if no read mark stopped it.
-    pub fn lastBlocker(conn: *const Conn, member: usize) ?Blocker {
-        return conn.trace_blocker[member];
-    }
-
-    pub fn restartStats(member: usize) Restarts {
-        acquire();
-        defer release();
-        return restarts[member];
-    }
-};
-
-/// Test builds only: read the hook settings from the environment.
 fn registerHooks() void {
     fault.init();
     test_delay.window_delay_us = @intCast(envU64("CWAL_WINDOW_DELAY_US") orelse 0);
@@ -1018,7 +854,31 @@ fn registerHooks() void {
     test_delay.parsePoints();
     if (sys.getenv("CWAL_PAUSE_AT")) |v| test_delay.pause_at = std.mem.span(v);
     if (sys.getenv("CWAL_PAUSE_FILE")) |v| test_delay.pause_file = std.mem.span(v);
-    experiment.parse();
+    test_delay.parseHits();
+}
+
+/// Test builds only: read the test hook settings from the environment again,
+/// as `register` does, for a forked process-test child that set its own
+/// environment after the parent registered the VFS. Counters start over.
+pub fn reloadHooks() void {
+    if (!hooks) return;
+    fault.mutate = "";
+    fault.crash_tag = null;
+    fault.fail_tag = null;
+    fault.fail_also = null;
+    fault.fail_at = 0;
+    fault.fail_sticky = false;
+    fault.fail_full = false;
+    fault.fail_seen = 0;
+    fault.failures = 0;
+    fault.also_done = 0;
+    fault.events = 0;
+    fault.tagged = 0;
+    test_delay.npauses = 0;
+    test_delay.nkills = 0;
+    test_delay.pause_dir = null;
+    test_delay.label = "p";
+    registerHooks();
 }
 
 /// Registers the "cwal" VFS (not as the default). Call once per process
@@ -1060,7 +920,6 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
     f.conn_id = 0;
     f.shm0 = null;
     f.dir_sync_pending = false;
-    f.wal_end = -1;
     if (name != null and f.kind != .other) {
         if (c.sqlite3_uri_parameter(name, "cwal")) |id| f.conn_id = std.fmt.parseInt(u32, std.mem.span(id), 10) catch 0;
         if (c.sqlite3_uri_parameter(name, "cwm")) |m| f.member = std.fmt.parseInt(u8, std.mem.span(m), 10) catch 0;
@@ -1160,9 +1019,8 @@ fn ioWrite(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_int, o
     const bytes = @as([*]const u8, @ptrCast(buffer.?))[0..@intCast(amount)];
     if (f.kind == .wal) {
         if (connFor(f)) |conn| {
-            if (!conn.observeWalWrite(bytes)) return c.SQLITE_IOERR_WRITE;
+            if (!conn.observeWalWrite(f.member, bytes)) return c.SQLITE_IOERR_WRITE;
         }
-        experiment.walWrite(f, amount, offset);
     }
     if (fault.shouldFail(tag)) {
         // A failed write may have written a prefix of its sectors.
@@ -1190,14 +1048,6 @@ fn ioTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_in
         overlay.flush(pathSlice(f));
         overlay.truncating(pathSlice(f), size);
     }
-    if (hooks and f.kind == .wal) {
-        const start = monotonicNs();
-        const rc = realMethods(f).xTruncate.?(f.real, size);
-        _ = @atomicRmw(u64, &experiment.wal_truncates, .Add, 1, .monotonic);
-        _ = @atomicRmw(u64, &experiment.wal_truncate_ns, .Add, monotonicNs() - start, .monotonic);
-        if (rc == c.SQLITE_OK) f.wal_end = size;
-        return rc;
-    }
     return realMethods(f).xTruncate.?(f.real, size);
 }
 
@@ -1222,13 +1072,13 @@ fn ioSync(file: [*c]c.sqlite3_file, flags: c_int) callconv(.c) c_int {
     fault.event("sync-done");
     if (f.kind == .wal) {
         // With synchronous=FULL, SQLite syncs a member's WAL after writing
-        // its commit frame and before publishing it in the wal-index. The
-        // first such sync of a commit starts the publication window.
+        // its commit frame and before publishing it in the wal-index.
         if (connFor(f)) |conn| {
-            conn.log("wal sync member {d} in_commit={} window_open={} cross={}", .{ f.member, conn.in_commit, conn.window_open, conn.cross });
-            if (rc == c.SQLITE_OK and conn.in_commit and conn.cross) fault.probe(if (conn.window_open) "commit-sync-next" else "commit-sync-first");
-            // Fail the commit before this member publishes.
-            if (rc == c.SQLITE_OK and !conn.startPublication(f.member)) return c.SQLITE_IOERR_FSYNC;
+            if (rc == c.SQLITE_OK and conn.in_commit and conn.commit_frame & slotBit(f.member) != 0) {
+                if (@popCount(conn.hook_w) >= 2) fault.probe(if (conn.synced_any) "commit-sync-next" else "commit-sync-first");
+                conn.synced_any = true;
+                test_delay.hitm("sync-m", f.member);
+            }
         }
     }
     return rc;
@@ -1251,7 +1101,13 @@ fn ioLock(file: [*c]c.sqlite3_file, level: c_int) callconv(.c) c_int {
     // it skips the shared-memory checkpoint lock. Gate it the same way.
     if (level == c.SQLITE_LOCK_EXCLUSIVE and f.kind == .main_db) {
         if (connFor(f)) |conn| {
-            if (conn.mode == .cwal and !fault.mutated("no-lock-gate") and !conn.checkpointAllowed()) return c.SQLITE_BUSY;
+            // Allowed only while no other handle has the set open: an alone
+            // opener switching a member to WAL mode, a last close, a
+            // `holdAlone` holder.
+            if (conn.mode == .cwal and !fault.mutated("no-lock-gate") and !conn.alone_held and !(conn.gate_held and conn.opened_alone)) {
+                conn.stats.checkpoint_denied += 1;
+                return c.SQLITE_BUSY;
+            }
         }
     }
     return realMethods(f).xLock.?(f.real, level);
@@ -1271,7 +1127,7 @@ fn ioFileControl(file: [*c]c.sqlite3_file, op: c_int, arg: ?*anyopaque) callconv
     const f = asFile(file);
     const rc = realMethods(f).xFileControl.?(f.real, op, arg);
     if (op == c.SQLITE_FCNTL_COMMIT_PHASETWO and f.kind == .main_db) {
-        if (connFor(f)) |conn| conn.commitPhaseTwo();
+        if (connFor(f)) |conn| conn.phaseTwo();
     }
     return rc;
 }
@@ -1296,20 +1152,26 @@ fn ioShmMap(file: [*c]c.sqlite3_file, page: c_int, size: c_int, extend: c_int, o
 fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) callconv(.c) c_int {
     const f = asFile(file);
     fault.event("shm-lock");
-    const conn = connFor(f);
+    const conn: ?*Conn = if (connFor(f)) |cn| (if (cn.mode == .cwal) cn else null) else null;
     // Exclusive locks on the checkpoint byte: checkpoints, snapshot recovery
     // and wal-index recovery (which locks 1..2).
     const ckpt_exclusive = offset <= wal_ckpt_lock and wal_ckpt_lock < offset + n and flags & c.SQLITE_SHM_EXCLUSIVE != 0;
+    const write_exclusive = offset == wal_write_lock and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE;
     if (conn) |cn| {
-        if (cn.opening_seq != 0 and offset == wal_ckpt_lock and n == 1 and flags & c.SQLITE_SHM_SHARED != 0) {
+        if (cn.opening and offset == wal_ckpt_lock and n == 1 and flags & c.SQLITE_SHM_SHARED != 0) {
             if (cn.ckptLockShared(f.member, flags & c.SQLITE_SHM_LOCK != 0)) return c.SQLITE_OK;
         }
-        if (cn.mode == .cwal and offset == wal_ckpt_lock and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) {
-            if (!fault.mutated("no-ckpt-gate") and !cn.checkpointAllowed()) return c.SQLITE_BUSY;
-            // The writer's own checkpoint (outside any transaction) must not
-            // be refused by its guard's read marks.
-            if (cn.role == .writer) cn.releaseGuard();
+        // A checkpoint runs only under R[m] EX (`checkpointMember`), or
+        // while no other handle has the set open.
+        if (offset == wal_ckpt_lock and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) {
+            const own = cn.ckpt_member != null and cn.ckpt_member.? == f.member;
+            if (!fault.mutated("no-ckpt-gate") and !cn.alone_held and !own) {
+                cn.stats.checkpoint_denied += 1;
+                return c.SQLITE_BUSY;
+            }
         }
+        // A write, or SQLite's own wal-index rebuild: R[m] EX first.
+        if (write_exclusive and !cn.gateWrite(f.member)) return cn.refusalCode();
         if (ckpt_exclusive and flags & c.SQLITE_SHM_UNLOCK != 0 and cn.ckpt_ex[f.member]) {
             // Retire the checkpointer after everything it wrote but before
             // it releases the lock: the counter includes a live process
@@ -1325,10 +1187,9 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
     }
     const rc = realMethods(f).xShmLock.?(f.real, offset, n, flags);
     if (conn) |cn| {
-        read_trace.observe(cn, f, offset, n, flags, rc);
         if (offset == 1 and n >= 2 and flags & c.SQLITE_SHM_EXCLUSIVE != 0 and flags & c.SQLITE_SHM_LOCK != 0)
             cn.log("wal-index recovery lock member {d} rc={d}", .{ f.member, rc });
-        if (cn.mode == .cwal and ckpt_exclusive and flags & c.SQLITE_SHM_LOCK != 0 and rc == c.SQLITE_OK) {
+        if (ckpt_exclusive and flags & c.SQLITE_SHM_LOCK != 0 and rc == c.SQLITE_OK) {
             // Announce the checkpointer before SQLite, holding the lock, can
             // look at read marks or write anything.
             test_delay.point("ckpt-pre-inc");
@@ -1343,28 +1204,16 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             cn.stats.ckpt_locks += 1;
             test_delay.point("ckpt-locked");
         }
-        if (rc == c.SQLITE_OK and offset == wal_write_lock and n == 1) {
-            if (flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) cn.write_locked[f.member] = true;
-            if (flags & c.SQLITE_SHM_UNLOCK != 0) cn.write_locked[f.member] = false;
-        }
         // A read of the member: SQLite starts each read on one read mark.
         if (rc == c.SQLITE_OK and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_SHARED and
             offset >= wal_read_lock0 and offset < wal_read_lock0 + 5)
         {
             cn.read_touched |= slotBit(f.member);
         }
-        // Every transaction of the writer, read-only or not, however it
-        // ends (commit, rollback, RELEASE, an autocommit statement, an
-        // error), ends its read of each member here, after
-        // phase two of a commit and after its WAL write lock is released.
-        // A WAL restart also drops and retakes the read lock, but only
-        // under the write lock. Releasing the guard any earlier (a read
-        // that SQLite retries as it begins) only falls back to selective
-        // admission.
-        if (cn.role == .writer and flags == c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED and n == 1 and
-            offset >= wal_read_lock0 and offset < wal_read_lock0 + 5 and !cn.in_commit and !cn.write_locked[f.member])
-        {
-            cn.releaseGuard();
+        if (write_exclusive) {
+            if (rc == c.SQLITE_OK) cn.write_locked |= slotBit(f.member) else cn.writeLockFailed(f.member);
+        } else if (offset == wal_write_lock and n == 1 and flags & c.SQLITE_SHM_UNLOCK != 0 and rc == c.SQLITE_OK) {
+            cn.writeUnlocked(f.member);
         }
     }
     return rc;
@@ -1392,6 +1241,12 @@ fn ioShmBarrier(file: [*c]c.sqlite3_file) callconv(.c) void {
     // SQLite issues barriers around wal-index header writes, so this marks
     // the points where a member publishes a commit.
     fault.event("shm-barrier");
+    if (hooks and f.kind == .main_db) {
+        if (connFor(f)) |conn| {
+            const b = slotBit(f.member);
+            if (conn.in_commit and conn.frame_seen & b != 0 and conn.write_locked & b != 0) test_delay.hitm("hdr-m", f.member);
+        }
+    }
     realMethods(f).xShmBarrier.?(f.real);
 }
 
@@ -1741,53 +1596,160 @@ fn markerOf(db: ?*c.sqlite3) Error!Marker {
     };
 }
 
-/// Seqlock page shared by every handle of a set (`main.db-cwal-snap`). The
-/// writer stores each member's wal-index header, then makes `seq` odd for
-/// the publication window, and even again after it.
+// ---------------------------------------------------------------------------
+// Shared page and lock file (notes/cwal-multiwriter-engine.md)
+// ---------------------------------------------------------------------------
+
+/// Writable handles one set admits at once: one writer slot each.
+pub const max_writers = 64;
+
+/// `-cwal-lock` bytes, OFD locks (`ofd`): the page lock, the members'
+/// reservations `R[s]`, and the writer slots.
+const lock_page: i64 = 0;
+const lock_r0: i64 = 1;
+const lock_slot0: i64 = 64;
+
+/// A commit in flight, owned by writer slot `w` (`Data.commit[w]`), or a
+/// fenced one (`Data.fenced`): its write members, its read intent (the
+/// read-only members whose `R` its owner holds until its windows close),
+/// and its marker number (0 for a single-member commit). Present from the
+/// commit hook until the windows close; the owner holds `R` on every member
+/// meanwhile, so an acquirer of `R` that finds an entry knows the owner
+/// died or failed.
+pub const Entry = extern struct {
+    active: u32 = 0,
+    wmask: u32 = 0,
+    rmask: u32 = 0,
+    _pad: u32 = 0,
+    tid: u64 = 0,
+    num: u64 = 0,
+};
+
+/// One copy of the page's double-buffered state.
+pub const Data = extern struct {
+    /// Slots with an open publication window (saved header in `hdr`).
+    win: u32,
+    /// Slots in a fenced commit's footprint: no writer, reservation or
+    /// checkpoint until fence recovery.
+    fence: u32,
+    /// Per slot, bumped when a commit on it ends (its window closes).
+    ver: [max_members]u64,
+    /// Per slot, the wal-index header saved when its window opened.
+    hdr: [max_members][48]u8,
+    /// Per writer slot, its commit in flight.
+    commit: [max_writers]Entry,
+    /// Fenced commits, each at its lowest write slot. Fenced footprints are
+    /// disjoint: a fenced slot admits no reservation.
+    fenced: [max_members]Entry,
+};
+
+/// Page shared by every handle of a set (`main.db-cwal-snap`). Updated only
+/// under the page lock: `seq` turns odd, the next version is written into
+/// the other `data` copy, `cur` flips, `seq` turns even. A holder that dies
+/// mid-update leaves `seq` odd and `cur` naming the old, complete copy; the
+/// next holder only makes `seq` even again.
 const SnapPage = extern struct {
     seq: u64,
-    /// Commit markers: the current or last window belongs to a cross-file
-    /// commit.
-    cross: u32,
-    /// Commit markers: a writer rolled back after a member published.
-    broken: u32,
+    cur: u64,
+    /// Commit-marker numbers, taken with a fetch-add.
+    ctr: u64,
     /// Checkpoint counter: low 32 bits, checkpointers holding (or taking)
     /// the exclusive checkpoint lock on any member; high 32 bits, how many
     /// have started. See `Conn.ckptLockShared`.
     ckpt: u64,
-    /// The current window may restart a member's WAL: readers wait for it
-    /// to end instead of opening snapshots (`startPublication`).
-    restart_due: u32,
-    /// Membership (cwal-2): the set's slot mask, bit `s` for slot `s`.
-    present: u32,
     /// Membership changes so far (#295). An opener that finds no other
     /// handle starts it at 0.
     generation: u64,
+    /// Membership (cwal-2): the set's slot mask, bit `s` for slot `s`.
+    present: u32,
     /// Page layout version, `snap_layout`. An opener that is not alone and
     /// finds another value refuses the set: another process runs a build
     /// with an incompatible page.
     layout: u32,
-    reserved: [20]u8,
-    /// Per slot, the wal-index header saved for snapshot reads.
-    hdr: [max_members][48]u8,
+    reserved: [16]u8,
+    data: [2]Data,
 };
-const snap_page_size = 4096;
-/// `SnapPage.layout` of a cwal-2 set.
-pub const snap_layout: u32 = 2;
+const snap_page_size = 16384;
+/// `SnapPage.layout` of a multi-writer set.
+pub const snap_layout: u32 = 3;
 
 comptime {
+    std.debug.assert(@sizeOf(Entry) == 32);
     std.debug.assert(@offsetOf(SnapPage, "seq") == 0);
-    std.debug.assert(@offsetOf(SnapPage, "cross") == 8);
-    std.debug.assert(@offsetOf(SnapPage, "broken") == 12);
-    std.debug.assert(@offsetOf(SnapPage, "ckpt") == 16);
-    std.debug.assert(@offsetOf(SnapPage, "restart_due") == 24);
-    std.debug.assert(@offsetOf(SnapPage, "present") == 28);
+    std.debug.assert(@offsetOf(SnapPage, "cur") == 8);
+    std.debug.assert(@offsetOf(SnapPage, "ctr") == 16);
+    std.debug.assert(@offsetOf(SnapPage, "ckpt") == 24);
     std.debug.assert(@offsetOf(SnapPage, "generation") == 32);
-    std.debug.assert(@offsetOf(SnapPage, "layout") == 40);
-    std.debug.assert(@offsetOf(SnapPage, "hdr") == 64);
+    std.debug.assert(@offsetOf(SnapPage, "present") == 40);
+    std.debug.assert(@offsetOf(SnapPage, "layout") == 44);
+    std.debug.assert(@offsetOf(SnapPage, "data") == 64);
+    std.debug.assert(@offsetOf(Data, "ver") == 8);
+    std.debug.assert(@offsetOf(Data, "hdr") == 256);
+    std.debug.assert(@offsetOf(Data, "commit") == 1744);
+    std.debug.assert(@offsetOf(Data, "fenced") == 3792);
     std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
 }
 const ckpt_started: u64 = 1 << 32;
+
+fn hdrMx(h: *const [48]u8) u32 {
+    return std.mem.readInt(u32, h[16..20], native_endian);
+}
+
+fn hdrSaltsEqual(a: *const [48]u8, b: *const [48]u8) bool {
+    return std.mem.eql(u8, a[32..40], b[32..40]);
+}
+
+/// Whether a commit has published on a member since its window saved
+/// `saved`. A WAL restart (at the commit's first frame) rewrites the live
+/// header with mxFrame 0 and new salts before anything is published.
+fn publishedSince(live: *const [48]u8, saved: *const [48]u8) bool {
+    const mx = hdrMx(live);
+    if (mx == 0) return false;
+    return !hdrSaltsEqual(live, saved) or mx > hdrMx(saved);
+}
+
+/// Whether a wal-index header is one SQLite accepts (walIndexTryHdr): both
+/// copies equal, initialised, and its checksum valid.
+fn hdrValid(a: *const [48]u8, b: *const [48]u8) bool {
+    if (!std.mem.eql(u8, a, b) or a[12] != 1) return false;
+    var s: [2]u32 = .{ 0, 0 };
+    walChecksum(native_endian == .big, a[0..40], &s);
+    return s[0] == std.mem.readInt(u32, a[40..44], native_endian) and s[1] == std.mem.readInt(u32, a[44..48], native_endian);
+}
+
+/// Recompute a wal-index header's checksum (native byte order, as
+/// walIndexWriteHdr does).
+fn hdrSeal(h: *[48]u8) void {
+    var s: [2]u32 = .{ 0, 0 };
+    walChecksum(native_endian == .big, h[0..40], &s);
+    std.mem.writeInt(u32, h[40..44], s[0], native_endian);
+    std.mem.writeInt(u32, h[44..48], s[1], native_endian);
+}
+
+/// A member's wal-index, mapped (region 0).
+fn shmOf(f: *File) ?[*]volatile u8 {
+    if (f.shm0 == null) {
+        var region: ?*volatile anyopaque = null;
+        if (realMethods(f).xShmMap.?(f.real, 0, shm_region_size, 0, &region) != c.SQLITE_OK or region == null) return null;
+        f.shm0 = @volatileCast(region);
+    }
+    return @ptrCast(f.shm0.?);
+}
+
+/// Read both header copies (copy 0 first: SQLite writes copy 1, then copy
+/// 0). Null if the wal-index is not mapped; otherwise whether it is valid.
+fn readHeaderCopies(f: *File, out: *[48]u8) ?bool {
+    const shm = shmOf(f) orelse return null;
+    var second: [48]u8 = undefined;
+    for (out, 0..) |*b, i| b.* = shm[i];
+    realMethods(f).xShmBarrier.?(f.real);
+    for (&second, 0..) |*b, i| b.* = shm[48 + i];
+    return hdrValid(out, &second);
+}
+
+fn lowestSlot(mask: u32) usize {
+    return @ctz(mask);
+}
 
 // ---------------------------------------------------------------------------
 // Connections
@@ -1796,36 +1758,54 @@ const ckpt_started: u64 = 1 << 32;
 pub const Mode = enum { plain, cwal };
 pub const Role = enum { writer, reader };
 
-pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned };
+/// `Busy`: a reservation was not granted in time, or every writer slot is
+/// taken (`WriterBusy`, `max_writers`). `Conflict`: an optimistic
+/// transaction's member changed since its cut. `Fenced`: a member belongs
+/// to a fenced commit that recovery did not finish. `Retry`: a snapshot
+/// could not open at the cut. `Rebuild`: a member's wal-index needs a
+/// rebuild outside the transaction (the begin restarts, N3).
+pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild };
+
+/// Why the VFS gate or the commit hook refused SQLite (`Conn.refused`).
+pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild };
+
+/// The kind of the transaction this module runs on a handle.
+pub const Txn = enum {
+    none,
+    /// One cut of every member (`beginRead`). On a writer, its writes are
+    /// validated against the cut, as `occ`.
+    read,
+    /// A declared footprint: reservations taken at begin (`beginDeclared`).
+    declared,
+    /// Optimistic: a cut at begin, `R[s]` EX at the first write to `s`,
+    /// validated against the cut (`beginOcc`).
+    occ,
+};
 
 pub const Options = struct {
     mode: Mode,
     role: Role,
     synchronous: [:0]const u8 = "FULL",
     cache_pages: i32 = 0,
+    /// SQLite's busy timeout, and how long a reservation, a read retry or
+    /// fence recovery waits.
     busy_timeout_ms: c_int = 10_000,
     /// Schema name of each member, `paths.len` of them, the first `main`.
     /// The handle copies them. Default: `m<slot>` (`main` for slot 0).
     schemas: ?[]const [:0]const u8 = null,
     /// Persistent slot of each member, `paths.len` of them, the first 0,
     /// all distinct and below `max_members`. Slots index the marker masks,
-    /// the shared page's headers, the `cwm=` URIs and every per-member
-    /// array. Default: 0, 1, 2, ... in `paths` order.
+    /// the shared page's per-slot state, the reservations, the `cwm=` URIs
+    /// and every per-member array. Default: 0, 1, 2, ... in `paths` order.
     slots: ?[]const u8 = null,
     /// Refuse a set whose members do not all have a marker table already
     /// (`ProtocolViolation`) instead of creating them: a Zova set creates
     /// them when it enables the protocol.
     require_markers: bool = false,
     /// Checkpoint a member once its WAL holds this many frames; 0 never
-    /// does. In CWAL mode the writer runs it before a write transaction
+    /// does. In CWAL mode a writer runs it before a write transaction
     /// (`autoCheckpoint`); in plain mode it is SQLite's own autocheckpoint.
     autocheckpoint: u32 = 0,
-    /// Optional cap on the writer's guard (`Conn.acquireGuard`): a member
-    /// whose WAL holds this percentage of `autocheckpoint` frames or more
-    /// is not guarded, so its restart makes readers wait (selective
-    /// admission) and keeps its WAL from growing while resets are refused.
-    /// 0, the default: no cap.
-    guard_max_pct: u32 = 0,
 };
 
 var registry: [256]?*Conn = @splat(null);
@@ -1849,35 +1829,45 @@ fn connFor(f: *File) ?*Conn {
 
 pub const Stats = struct {
     commits: u64 = 0,
-    /// Time readers spent waiting for a publication window to end.
-    window_wait_ns: u64 = 0,
-    checkpoint_denied: u64 = 0,
-    /// Reads that started inside a publication window and used snapshots.
-    snapshot_reads: u64 = 0,
-    /// Reads retried because a window started while pinning members.
+    cross_commits: u64 = 0,
+    /// Cuts and pinned reads taken again because the page changed.
     seq_retries: u64 = 0,
-    /// Snapshot opens that failed, so the reader waited for the window.
-    snapshot_waits: u64 = 0,
+    /// Reads that opened snapshots at a cut.
+    snapshot_reads: u64 = 0,
+    /// Snapshot opens that failed, so the begin ran again.
+    snapshot_retries: u64 = 0,
     /// Snapshot opens during which a checkpoint started (each is retried).
     ckpt_races: u64 = 0,
     /// Snapshot opens that took the real checkpoint lock because a
     /// checkpoint was running.
     ckpt_fallbacks: u64 = 0,
-    /// Exclusive checkpoint locks this handle was granted (checkpoints,
-    /// wal-index and snapshot recovery).
+    /// Exclusive checkpoint locks this handle was granted (checkpoints and
+    /// wal-index recovery).
     ckpt_locks: u64 = 0,
+    /// Exclusive checkpoint locks the gate refused.
+    checkpoint_denied: u64 = 0,
     /// Times a writer's counter reset found another handle holding a
     /// member's checkpoint lock and waited.
     reset_waits: u64 = 0,
-    /// WAL bytes past mxFrame that a writer dropped at open.
-    discarded_bytes: u64 = 0,
-    /// Reads that found a publication window open that may restart a
-    /// member's WAL, and waited for it to end instead of opening snapshots.
-    admission_waits: u64 = 0,
-    /// Writer: publication windows that asked readers to wait.
-    restart_windows: u64 = 0,
-    /// Writer: checkpoints `autoCheckpoint` ran.
+    /// Checkpoints `autoCheckpoint` ran.
     auto_checkpoints: u64 = 0,
+    /// WAL bytes past mxFrame this handle dropped (dead or failed commits).
+    discarded_bytes: u64 = 0,
+    /// Death checks: dead single-member commits finished or discarded, dead
+    /// multi-member commits fenced.
+    finished_dead: u64 = 0,
+    discarded_dead: u64 = 0,
+    fenced_dead: u64 = 0,
+    /// This handle's failed commits: fenced (a member had published, or the
+    /// truncation failed), or truncated.
+    fenced_failed: u64 = 0,
+    truncated_failed: u64 = 0,
+    gate_refusals: u64 = 0,
+    rebuild_restarts: u64 = 0,
+    /// Online fence recoveries this handle ran, and how each ended.
+    fence_recoveries: u64 = 0,
+    fence_completed: u64 = 0,
+    fence_dropped: u64 = 0,
 };
 
 pub const Conn = struct {
@@ -1886,7 +1876,7 @@ pub const Conn = struct {
     role: Role,
     db: ?*c.sqlite3 = null,
     /// The members' slots (`Options.slots`): bit `s` for slot `s`. Every
-    /// per-member array below is indexed by slot; `slotIter` visits them.
+    /// per-member array below is indexed by slot.
     present: u32,
     /// The shared page's membership generation this handle opened at.
     generation: u64 = 0,
@@ -1896,7 +1886,6 @@ pub const Conn = struct {
     /// Each member's schema name on `db` (`Options.schemas`), owned.
     schemas: [max_members][:0]const u8 = schema_names,
     member_db: [max_members]?*File = @splat(null),
-    write_locked: [max_members]bool = @splat(false),
     /// The footprint the open transaction declared (#313), as slot masks,
     /// or null when it declared none (`declare`).
     declared: ?Masks = null,
@@ -1916,33 +1905,64 @@ pub const Conn = struct {
     /// Each member's wal-index head, read before SQLite mapped it (see
     /// `readShmHeads`).
     shm_heads: [max_members]?ShmHead = @splat(null),
-    writer_fd: c_int = -1,
-    live_fd: c_int = -1,
+    /// `-cwal-lock`, this handle's own open file description: its OFD locks
+    /// (page lock, reservations, writer slot) are this handle's.
+    lock_fd: c_int = -1,
     snap_fd: c_int = -1,
     snap: ?*SnapPage = null,
-    /// Number of the last cross-file transaction (its commit markers).
-    txn: u64 = 0,
-    /// The publication window is open: the seqlock is odd.
-    window_open: bool = false,
-    /// The writer's reader connection holding snapshots that refuse pending
-    /// restarts (`acquireGuard`), whether its read transaction is open, and
-    /// which members it guards.
-    guard: ?*Conn = null,
-    guard_open: bool = false,
-    guarded: [max_members]bool = @splat(false),
-    in_commit: bool = false,
+    /// Writer slot (writers only).
+    slot: ?u8 = null,
+    /// `Options.busy_timeout_ms`.
+    wait_ms: u64 = 0,
     /// `Options.autocheckpoint`.
     autocheckpoint: u32 = 0,
-    /// `Options.guard_max_pct`.
-    guard_max_pct: u32 = 0,
-    /// The commit in progress writes two or more members.
-    cross: bool = false,
-    /// `commit` wrote the markers of the commit in progress.
-    marker_pending: bool = false,
+
+    // Reservations held, EX and SH. Of the EX ones: taken by the gate for
+    // SQLite's own wal-index rebuild (`temp_r`), and for a write outside a
+    // transaction of this module (`stmt_r`).
+    r_ex: u32 = 0,
+    r_sh: u32 = 0,
+    temp_r: u32 = 0,
+    stmt_r: u32 = 0,
+    /// Members whose wal-index must be rebuilt outside a transaction (N3).
+    rebuild: u32 = 0,
+    /// The member whose `Fenced` stopped the last reservation.
+    fenced_member: u8 = 0,
+    /// `holdAlone`: no other handle has the set open; the gates let this
+    /// one write and checkpoint without reservations.
+    alone_held: bool = false,
+
+    // Transaction state.
+    txn: Txn = .none,
+    tid: u64 = 0,
+    decl_r: u32 = 0,
+    decl_w: u32 = 0,
+    cut: [max_members][48]u8 = undefined,
+    cut_seq: u64 = 0,
+    cut_win: u32 = 0,
+    /// The fenced members at the cut (`takeCut`).
+    cut_fence: u32 = 0,
+    cut_ver: [max_members]u64 = @splat(0),
+    /// Members whose WAL write lock SQLite holds now.
+    write_locked: u32 = 0,
+    /// The markers `writeMarkers` wrote for the next commit.
+    marker_num: u64 = 0,
+    marker_mask: u32 = 0,
+    /// A commit the hook approved is in progress: its windows are open.
+    in_commit: bool = false,
+    hook_w: u32 = 0,
+    hook_ro: u32 = 0,
+    frame_seen: u32 = 0,
+    commit_frame: u32 = 0,
+    synced_any: bool = false,
     /// The commit in progress has written a commit frame to some member.
     any_commit_frame: bool = false,
     /// The commit hook refused a cross-file commit that carried no markers.
     violation: bool = false,
+    refused: Refusal = .none,
+    /// The member this handle checkpoints now (`checkpointMember`).
+    ckpt_member: ?u8 = null,
+
     /// A statement of this handle's own is running: the authorizer lets it
     /// write the marker tables.
     internal: bool = false,
@@ -1950,12 +1970,11 @@ pub const Conn = struct {
     /// (`setInnerAuthorizer`).
     inner_authorizer: ?Authorizer = null,
     inner_context: ?*anyopaque = null,
-    /// Reader: the statement whose autocommit read transaction this handle
-    /// started (database/cwal_set.zig), ended when that statement finishes.
+    /// The statement whose autocommit read transaction this handle started
+    /// (database/cwal_set.zig), ended when that statement finishes.
     statement_read: ?*anyopaque = null,
-    /// Snapshot reads: the window (odd sequence) whose snapshots are being
-    /// opened, 0 otherwise.
-    opening_seq: u64 = 0,
+    /// Snapshot opens in progress (`ckptLockShared`).
+    opening: bool = false,
     /// Per member, during a snapshot open: SQLite's shared checkpoint lock
     /// was granted without a real lock, at checkpoint count `ckpt_start`.
     ckpt_skipped: [max_members]bool = @splat(false),
@@ -1969,18 +1988,13 @@ pub const Conn = struct {
     snapshot_open: bool = false,
     snapshot_mx: [max_members]u32 = @splat(0),
     stats: Stats = .{},
-    /// Test hooks only (`read_trace`): the read lock this handle holds on
-    /// each member, the read lock that stopped its last checkpoint, and
-    /// whether it holds the checkpoint lock.
-    trace_read_lock: [max_members]?struct { index: u8, kind: read_trace.Holder, seq: u64 } = @splat(null),
-    trace_blocker: [max_members]?read_trace.Blocker = @splat(null),
-    trace_ckpt: [max_members]bool = @splat(false),
 
     const allocator = std.heap.c_allocator;
 
     /// Open the set: `paths[0]` is the main database, the rest are attached
     /// as `m1`, `m2`, ... In CWAL mode the first handle to open a set that no
-    /// other handle has open runs recovery.
+    /// other handle has open runs recovery, and a writer takes one of
+    /// `max_writers` writer slots (`WriterBusy` when none is free).
     pub fn open(paths: []const []const u8, options: Options) Error!*Conn {
         // One connection attaches every member but main, within SQLite's
         // SQLITE_MAX_ATTACHED (30 in Zova's native builds).
@@ -1997,7 +2011,14 @@ pub const Conn = struct {
             }
         } else present = @intCast((@as(u64, 1) << @intCast(paths.len)) - 1);
         const conn = allocator.create(Conn) catch return error.Io;
-        conn.* = .{ .id = 0, .mode = options.mode, .role = options.role, .present = 0, .autocheckpoint = options.autocheckpoint, .guard_max_pct = options.guard_max_pct };
+        conn.* = .{
+            .id = 0,
+            .mode = options.mode,
+            .role = options.role,
+            .present = 0,
+            .autocheckpoint = options.autocheckpoint,
+            .wait_ms = @intCast(@max(options.busy_timeout_ms, 0)),
+        };
         for (paths, 0..) |p, i| {
             const s: usize = if (options.slots) |slots| slots[i] else i;
             const name: [:0]const u8 = if (options.schemas) |names| names[i] else schema_names[s];
@@ -2026,8 +2047,8 @@ pub const Conn = struct {
         errdefer conn.close();
 
         if (options.mode == .cwal) {
-            // The publication window starts at a commit-time WAL sync, which
-            // SQLite issues only with synchronous=FULL or EXTRA.
+            // A member publishes only after its WAL sync, which SQLite runs
+            // at commit only with synchronous=FULL or EXTRA.
             if (!std.ascii.eqlIgnoreCase(options.synchronous, "FULL") and !std.ascii.eqlIgnoreCase(options.synchronous, "EXTRA")) return error.ProtocolViolation;
             try conn.acquireMembers();
             try conn.openCoordination();
@@ -2048,45 +2069,22 @@ pub const Conn = struct {
             try conn.recoverAlone();
             try conn.openSqlite(options);
         }
-        if (options.mode == .cwal and options.require_markers) {
-            for (0..max_members) |i| {
-                if (!conn.has(i)) continue;
-                var sql_buf: [160]u8 = undefined;
-                const q = bufPrintZ(&sql_buf, "select count(*) from {s}.sqlite_schema where type = 'table' and name = '" ++ marker_table ++ "'", .{conn.schemas[i]}) catch return error.Io;
-                if (try conn.queryU64(q) == 0) return error.ProtocolViolation;
-            }
-        }
         if (options.mode == .cwal) {
             _ = c.sqlite3_commit_hook(conn.db, &commitHook, conn);
             _ = c.sqlite3_rollback_hook(conn.db, &rollbackHook, conn);
-            if (options.role == .writer) {
-                try conn.discardUnpublished();
-                conn.resetCheckpointers();
+            for (0..max_members) |i| {
+                if (!conn.has(i)) continue;
+                var sql_buf: [200]u8 = undefined;
+                const q = bufPrintZ(&sql_buf, "select count(*) from {s}.sqlite_schema where type = 'table' and name = '" ++ marker_table ++ "'", .{conn.schemas[i]}) catch return error.Io;
+                if (try conn.queryU64(q) != 0) continue;
+                if (options.require_markers) return error.ProtocolViolation;
+                if (options.role != .writer) continue;
                 // One single-member commit per statement.
-                for (0..max_members) |i| {
-                    if (!conn.has(i)) continue;
-                    var sql_buf: [160]u8 = undefined;
-                    const schema = conn.schemas[i];
-                    try conn.exec(bufPrintZ(&sql_buf, "create table if not exists {s}." ++ marker_table ++ "(k integer primary key, txn integer not null, mask integer not null)", .{schema}) catch return error.Io);
-                    try conn.exec(bufPrintZ(&sql_buf, "insert or ignore into {s}." ++ marker_table ++ " values (0, 0, 0)", .{schema}) catch return error.Io);
-                    const q = bufPrintZ(&sql_buf, "select txn from {s}." ++ marker_table ++ " where k = 0", .{schema}) catch return error.Io;
-                    conn.txn = @max(conn.txn, try conn.queryU64(q));
-                }
-                if (!fault.mutated("no-txn-epoch")) {
-                    // Marker numbers identify one transaction for the life of
-                    // the set, also when a writer died with a number in flight
-                    // that recovery then removed: each writer takes a new epoch,
-                    // durably, before it numbers anything, and numbers its
-                    // transactions epoch << 32 | 1, 2, .... The epoch is in
-                    // main's marker table, row 1.
-                    try conn.exec("insert or ignore into main." ++ marker_table ++ " values (1, 0, 0)");
-                    const stored = try conn.queryU64("select txn from main." ++ marker_table ++ " where k = 1");
-                    const epoch = @max(stored, conn.txn >> 32) + 1;
-                    var sql_buf: [96]u8 = undefined;
-                    try conn.exec(bufPrintZ(&sql_buf, "update main." ++ marker_table ++ " set txn = {d} where k = 1", .{epoch}) catch return error.Io);
-                    conn.txn = epoch << 32;
-                }
+                const schema = conn.schemas[i];
+                try conn.exec(bufPrintZ(&sql_buf, "create table if not exists {s}." ++ marker_table ++ "(k integer primary key, txn integer not null, mask integer not null)", .{schema}) catch return error.Io);
+                try conn.exec(bufPrintZ(&sql_buf, "insert or ignore into {s}." ++ marker_table ++ " values (0, 0, 0)", .{schema}) catch return error.Io);
             }
+            if (options.role == .writer) conn.resetCheckpointers();
             conn.releaseGate();
             _ = c.sqlite3_set_authorizer(conn.db, &authorize, conn);
         }
@@ -2178,7 +2176,7 @@ pub const Conn = struct {
             try conn.exec(bufPrintZ(&sql_buf, "pragma {s}.synchronous={s}", .{ schema, options.synchronous }) catch return error.Io);
             if (options.cache_pages != 0) try conn.exec(bufPrintZ(&sql_buf, "pragma {s}.cache_size={d}", .{ schema, options.cache_pages }) catch return error.Io);
         }
-        // A CWAL writer checkpoints before a write instead (`autoCheckpoint`).
+        // A CWAL handle checkpoints before a write instead (`autoCheckpoint`).
         _ = c.sqlite3_wal_autocheckpoint(db, if (options.mode == .plain) @intCast(options.autocheckpoint) else 0);
         if (options.mode == .cwal) {
             // Connection-wide: SQLite's commit and checkpoint syncs on every
@@ -2202,6 +2200,7 @@ pub const Conn = struct {
                 if (!conn.has(i)) continue;
                 var sql_buf: [96]u8 = undefined;
                 try conn.exec(bufPrintZ(&sql_buf, "select count(*) from {s}.sqlite_schema", .{conn.schemas[i]}) catch return error.Io);
+                if (conn.member_db[i] == null) return error.ProtocolViolation;
             }
         }
     }
@@ -2224,29 +2223,41 @@ pub const Conn = struct {
         return schema_names[i];
     }
 
-    /// Number the next cross-file transaction's commit markers will carry.
+    /// A number above every commit marker numbered so far: the next one is
+    /// this or later.
     pub fn nextTxn(conn: *const Conn) u64 {
-        return conn.txn + 1;
+        const page = conn.snap orelse return 1;
+        return @atomicLoad(u64, &page.ctr, .seq_cst) + 1;
     }
 
     /// Take `-alive` exclusively if no other handle has the set open, and
     /// keep it until `releaseAlone`: openers then wait at their `-alive`
-    /// check. False, with nothing changed, when another handle has the set
-    /// open. Runs under the gate, because a flock(2) conversion drops the
-    /// old lock first and only gate holders may take `-alive` exclusively.
+    /// check, and this handle writes and checkpoints without reservations.
+    /// Before that, it finishes or recovers what dead handles left (death
+    /// checks and fence recovery on every member). False, with nothing
+    /// changed, when another handle has the set open. Runs under the gate,
+    /// because a flock(2) conversion drops the old lock first and only gate
+    /// holders may take `-alive` exclusively.
     pub fn holdAlone(conn: *Conn) Error!bool {
         if (conn.mode != .cwal) return error.ProtocolViolation;
-        // The writer's own guard connection shares `-alive` too.
-        conn.closeGuard();
         if (!lock(conn.gate_fd, sys.LOCK_EX)) return error.Io;
         defer _ = sys.flock(conn.gate_fd, sys.LOCK_UN);
-        if (lock(conn.alive_fd, sys.LOCK_EX | sys.LOCK_NB)) return true;
-        if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
-        return false;
+        if (!lock(conn.alive_fd, sys.LOCK_EX | sys.LOCK_NB)) {
+            if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
+            return false;
+        }
+        conn.acquireDeclared(conn.present, conn.present) catch |err| {
+            _ = lock(conn.alive_fd, sys.LOCK_SH);
+            return err;
+        };
+        conn.releaseAll();
+        conn.alone_held = true;
+        return true;
     }
 
     /// Share `-alive` again after `holdAlone`.
     pub fn releaseAlone(conn: *Conn) Error!void {
+        conn.alone_held = false;
         if (!lock(conn.gate_fd, sys.LOCK_EX)) return error.Io;
         defer _ = sys.flock(conn.gate_fd, sys.LOCK_UN);
         if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
@@ -2261,19 +2272,33 @@ pub const Conn = struct {
     }
 
     pub fn close(conn: *Conn) void {
-        // The writer's guard connection first, while the writer still has
-        // the set open (so the guard is never the last connection).
-        conn.closeGuard();
+        // `opened_alone` lets ioLock grant SQLite's EXCLUSIVE lock under the
+        // gate while the open runs. A close retakes the gate: its checkpoint
+        // is allowed only through `alone_held` below, which refuses it while
+        // a window is open or a member is fenced (a torn commit must never
+        // reach a database file).
+        if (!fault.mutated("close-ignores-fence")) conn.opened_alone = false;
         // Unmap the wal-indexes and leave `-alive` under the gate (see
         // openCoordination).
         if (conn.gate_fd >= 0 and !conn.gate_held and !fault.mutated("no-open-gate")) conn.gate_held = lock(conn.gate_fd, sys.LOCK_EX);
+        // The last handle to close checkpoints on close (SQLite's EXCLUSIVE
+        // lock, see ioLock) if no commit is unfinished. A failed conversion
+        // drops the shared `-alive` lock, which a closer under the gate may.
+        if (conn.mode == .cwal and conn.gate_held and conn.snap != null and conn.db != null and lock(conn.alive_fd, sys.LOCK_EX | sys.LOCK_NB)) {
+            const masks = conn.pageMasks();
+            if (masks.win | masks.fence == 0) conn.alone_held = true;
+        }
+        // SQLite rolls back an open transaction here, which may run the
+        // rollback hook: the page and the lock file stay until it is done.
         if (conn.db) |db| _ = c.sqlite3_close_v2(db);
         conn.db = null;
         // std.c's munmap, not cwal_sys's: generated C must not declare
         // the same libc function twice with different types.
         if (conn.snap) |page| _ = std.c.munmap(@ptrCast(@alignCast(page)), snap_page_size);
         conn.snap = null;
-        for ([_]*c_int{ &conn.writer_fd, &conn.live_fd, &conn.snap_fd, &conn.alive_fd }) |fd| {
+        // Closing the lock file releases this handle's writer slot and
+        // reservations.
+        for ([_]*c_int{ &conn.lock_fd, &conn.snap_fd, &conn.alive_fd }) |fd| {
             if (fd.* >= 0) _ = sys.close(fd.*);
             fd.* = -1;
         }
@@ -2346,23 +2371,47 @@ pub const Conn = struct {
         return @intCast(c.sqlite3_column_int64(stmt, 0));
     }
 
+    /// Run `sql`. A failure the gate or the commit hook caused returns its
+    /// reason (`Busy`, `Conflict`, `Fenced`, `ProtocolViolation`,
+    /// `Rebuild`); any other failure returns `Sqlite`.
     pub fn exec(conn: *Conn, sql: [:0]const u8) Error!void {
         var message: [*c]u8 = null;
         defer conn.endStatement();
+        conn.refused = .none;
         if (c.sqlite3_exec(conn.db, sql.ptr, null, null, &message) != c.SQLITE_OK) {
             if (message != null) {
                 if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, message });
                 c.sqlite3_free(message);
             }
-            return error.Sqlite;
+            return conn.refusalError() orelse error.Sqlite;
         }
     }
 
-    /// On the writer, after each statement, release the guard once no
-    /// transaction is open. An empty transaction takes no lock and runs no
-    /// commit hook, so nothing else marks its end.
+    /// The error for the refusal of the last statement, if the gate or the
+    /// commit hook refused it.
+    pub fn refusalError(conn: *const Conn) ?Error {
+        return switch (conn.refused) {
+            .none => null,
+            .busy => error.Busy,
+            .conflict => error.Conflict,
+            .fenced => error.Fenced,
+            .protocol => error.ProtocolViolation,
+            .rebuild => error.Rebuild,
+        };
+    }
+
+    /// After each statement: once no transaction is open, end this module's
+    /// transaction and release its reservations. An empty transaction takes
+    /// no lock and runs no commit hook, so nothing else marks its end; nor
+    /// does a commit that SQLite abandoned without phase two or the rollback
+    /// hook.
     pub fn endStatement(conn: *Conn) void {
-        if (conn.role == .writer and c.sqlite3_get_autocommit(conn.db) != 0) conn.releaseGuard();
+        if (conn.mode != .cwal or conn.db == null) return;
+        if (c.sqlite3_get_autocommit(conn.db) == 0) return;
+        if (conn.in_commit) conn.failedCommit();
+        if (conn.txn == .none and conn.r_ex | conn.r_sh == 0) return;
+        conn.releaseAll();
+        conn.resetTxn();
     }
 
     fn openLockFile(conn: *Conn, suffix: []const u8) Error!c_int {
@@ -2408,15 +2457,13 @@ pub const Conn = struct {
             conn.gate_held = true;
         }
         conn.alive_fd = try conn.openLockFile("alive");
-        conn.writer_fd = try conn.openLockFile("writer");
-        conn.live_fd = try conn.openLockFile("live");
+        conn.lock_fd = try conn.openLockFile("lock");
         conn.snap_fd = try conn.openLockFile("snap");
         const snap_size = fileSize(conn.snap_fd) orelse return error.Io;
         if (snap_size < snap_page_size and sys.ftruncate(conn.snap_fd, snap_page_size) != 0) return error.Io;
         const mapped = libc.mmapShared(snap_page_size, sys.PROT_READ | sys.PROT_WRITE, conn.snap_fd) orelse return error.Io;
         conn.snap = @ptrCast(@alignCast(mapped));
 
-        if (conn.role == .writer and !lock(conn.writer_fd, sys.LOCK_EX | sys.LOCK_NB)) return error.WriterBusy;
         fault.event("open-alive");
         if (lock(conn.alive_fd, sys.LOCK_EX | sys.LOCK_NB)) {
             conn.opened_alone = true;
@@ -2431,8 +2478,6 @@ pub const Conn = struct {
                 return error.ProtocolViolation;
             }
             conn.generation = @atomicLoad(u64, &conn.snap.?.generation, .seq_cst);
-            conn.log("shared seq={d} cross={d} broken={d}", .{ conn.snap.?.seq, conn.snap.?.cross, conn.snap.?.broken });
-            if (!conn.markersReadable(@atomicLoad(u64, &conn.snap.?.seq, .seq_cst))) return error.Broken;
             // Reading a member's -shm opens and closes it, and close(2)
             // drops every POSIX lock this process holds on the file, which
             // would break another connection of this process that has the
@@ -2447,16 +2492,28 @@ pub const Conn = struct {
             test_delay.pause("open-shared");
             if (hooks and test_delay.alive_delay_us != 0) _ = sys.usleep(test_delay.alive_delay_us);
         }
-        if (conn.role == .writer) {
-            // A writer that died inside a single-member commit's window left
-            // the seqlock odd, and no recovery ran (a cross-file window makes
-            // the set unreadable until recovery). Close that window, or every
-            // later window would flip its parity.
-            const page = conn.snap.?;
-            if (@atomicLoad(u64, &page.seq, .seq_cst) & 1 != 0) _ = @atomicRmw(u64, &page.seq, .Add, 1, .seq_cst);
-            // The set is readable: announce a live writer (see writerLive).
-            if (!lock(conn.live_fd, sys.LOCK_EX)) return error.Io;
+        if (conn.role == .writer) try conn.claimWriterSlot();
+        test_delay.hit("open-sqlite");
+    }
+
+    /// Take the first free writer slot whose page entry is inactive. An
+    /// active entry is a dead writer's commit, left for a death check.
+    fn claimWriterSlot(conn: *Conn) Error!void {
+        for (0..max_writers) |w| {
+            const byte = lock_slot0 + @as(i64, @intCast(w));
+            if (!ofd.tryLock(conn.lock_fd, byte, .exclusive)) continue;
+            conn.pageLock();
+            const active = conn.view().commit[w].active != 0;
+            conn.pageUnlock();
+            if (active) {
+                ofd.unlock(conn.lock_fd, byte);
+                continue;
+            }
+            conn.slot = @intCast(w);
+            return;
         }
+        conn.log("no free writer slot (at most {d} writable handles)", .{max_writers});
+        return error.WriterBusy;
     }
 
     /// Read each member's wal-index head for `recover`. On the late-alone
@@ -2586,109 +2643,138 @@ pub const Conn = struct {
     }
 
     /// With `-alive` held exclusively (no other handle has the set open):
-    /// repair an interrupted commit before SQLite reads any WAL file, then
-    /// share `-alive`.
+    /// repair interrupted commits before SQLite reads any WAL file, reset
+    /// the shared page, then share `-alive`.
     fn recoverAlone(conn: *Conn) Error!void {
-        conn.log("alone seq={d} cross={d} broken={d}", .{ conn.snap.?.seq, conn.snap.?.cross, conn.snap.?.broken });
-        try conn.recover();
-        // A writer that died inside a window left the seqlock odd.
-        @atomicStore(u64, &conn.snap.?.seq, 0, .seq_cst);
-        @atomicStore(u32, &conn.snap.?.cross, 0, .seq_cst);
-        @atomicStore(u32, &conn.snap.?.broken, 0, .seq_cst);
+        conn.log("alone", .{});
+        const max_txn = try conn.recover();
+        const p = conn.snap.?;
+        const seq = @atomicLoad(u64, &p.seq, .seq_cst);
+        if (@atomicLoad(u32, &p.layout, .seq_cst) != snap_layout) {
+            // Another layout's header: its counters mean something else.
+            @atomicStore(u64, &p.ctr, 0, .seq_cst);
+            @atomicStore(u64, &p.ckpt, 0, .seq_cst);
+        }
+        p.data = std.mem.zeroes([2]Data);
+        @atomicStore(u64, &p.cur, 0, .seq_cst);
+        @atomicStore(u64, &p.ctr, @max(@atomicLoad(u64, &p.ctr, .seq_cst), max_txn), .seq_cst);
         // Membership, from the member list this handle read at open.
-        @atomicStore(u32, &conn.snap.?.present, conn.present, .seq_cst);
-        @atomicStore(u64, &conn.snap.?.generation, 0, .seq_cst);
-        @atomicStore(u32, &conn.snap.?.layout, snap_layout, .seq_cst);
+        @atomicStore(u32, &p.present, conn.present, .seq_cst);
+        @atomicStore(u64, &p.generation, 0, .seq_cst);
+        @atomicStore(u32, &p.layout, snap_layout, .seq_cst);
+        // A holder that died mid-update left `seq` odd.
+        @atomicStore(u64, &p.seq, (seq | 1) + 1, .seq_cst);
         conn.generation = 0;
         if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
     }
 
-    /// Repair an interrupted cross-file commit. Runs only while this handle
-    /// is the only one with the set open, before SQLite opens any member.
-    /// Only the newest cross-file transaction can be torn, because the
-    /// writer starts the next commit only after every member of this one is
-    /// durable. If a member it wrote lacks its marker, remove it from the
-    /// members that have it; it is their last commit. Idempotent, so a crash
-    /// during recovery leaves it to be run again.
-    fn recover(conn: *Conn) Error!void {
+    /// Repair interrupted cross-file commits. Runs only while this handle is
+    /// the only one with the set open, before SQLite opens any member. For
+    /// every marker number on the members, newest first: commit `n` is torn
+    /// if a member of its mask has an older newest marker (`<`); it is then
+    /// dropped from the members whose newest commit it is. A dead or failed
+    /// commit's members were fenced, so nothing committed on them after it.
+    /// Checks every member before truncating any, so that a refusal leaves
+    /// the set as the crash left it. Idempotent, so a crash during recovery
+    /// leaves it to be run again. Returns the newest marker number found.
+    fn recover(conn: *Conn) Error!u64 {
         fault.event("recover-begin");
         test_delay.pause("recover-begin");
+        test_delay.hit("recover-begin");
         var markers: [max_members]Marker = @splat(.{});
-        var newest: Marker = .{};
+        var max_txn: u64 = 0;
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
             markers[i] = try readMarker(conn.paths[i]);
-            if (markers[i].txn > newest.txn) newest = markers[i];
+            max_txn = @max(max_txn, markers[i].txn);
             conn.log("recover member {d} txn={d} mask={d}", .{ i, markers[i].txn, markers[i].mask });
         }
-        // Marker numbers are unique, so every member with the newest number
-        // must carry the same member set and belong to it.
-        if (newest.txn != 0 and newest.mask & ~conn.present != 0) return error.ProtocolViolation;
-        var torn = false;
-        for (0..max_members) |i| {
-            if (!conn.has(i)) continue;
-            const slot_bit = slotBit(i);
-            if (newest.txn != 0 and markers[i].txn == newest.txn and (markers[i].mask != newest.mask or newest.mask & slot_bit == 0)) return error.ProtocolViolation;
-            if (newest.mask & slot_bit != 0 and markers[i].txn != newest.txn) torn = true;
+        var fds: [max_members]c_int = @splat(-1);
+        defer for (fds) |fd| {
+            if (fd >= 0) _ = sys.close(fd);
+        };
+        // Until the truncation, no other connection may checkpoint a member
+        // about to be truncated (lockForRepair).
+        var locks: [max_members]?*c.sqlite3 = @splat(null);
+        defer for (locks) |l| {
+            if (l) |d| _ = c.sqlite3_close(d);
+        };
+        var keep: [max_members]i64 = @splat(0);
+        var done: u32 = 0;
+        var newest_only = fault.mutated("single-newest-recovery");
+        while (true) {
+            // The newest number not yet handled.
+            var n: u64 = 0;
+            for (0..max_members) |i| {
+                if (conn.has(i) and done & slotBit(i) == 0 and markers[i].txn > n) n = markers[i].txn;
+            }
+            if (n == 0) break;
+            var holders: u32 = 0;
+            var mask: u32 = 0;
+            for (0..max_members) |i| {
+                if (!conn.has(i) or markers[i].txn != n) continue;
+                // Marker numbers are unique: every member with this number
+                // carries the same member set.
+                if (holders != 0 and markers[i].mask != mask) return conn.refuseRecovery("markers disagree", n);
+                mask = markers[i].mask;
+                holders |= slotBit(i);
+            }
+            done |= holders;
+            if (mask & holders != holders or mask & ~conn.present != 0) return conn.refuseRecovery("marker outside its member set", n);
+            var torn = false;
+            for (0..max_members) |i| {
+                if (mask & slotBit(i) == 0) continue;
+                const lacks = if (fault.mutated("ne-rule")) markers[i].txn != n else markers[i].txn < n;
+                if (lacks) torn = true;
+            }
+            if (torn and !fault.mutated("no-marker-rollback")) {
+                last_recovery = "rollback";
+                for (0..max_members) |i| {
+                    if (holders & slotBit(i) == 0) continue;
+                    if (!fault.mutated("no-repair-lock")) {
+                        locks[i] = lockForRepair(conn.paths[i]) catch |err| {
+                            conn.log("recover member {d}: cannot lock out other connections: {s}", .{ i, @errorName(err) });
+                            return err;
+                        };
+                        const again = try markerOf(locks[i]);
+                        if (again.txn != markers[i].txn or again.mask != markers[i].mask) return conn.refuseRecovery("marker changed", n);
+                    }
+                    var buf: [1100]u8 = undefined;
+                    const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[i]}) catch return error.Io;
+                    fds[i] = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
+                    if (fds[i] < 0) return conn.refuseRecovery("no WAL", n);
+                    const last = walLastCommit(fds[i], markers[i].root) orelse return conn.refuseRecovery("no commit in WAL", n);
+                    // A torn commit is never checkpointed: its members are
+                    // fenced. A connection outside the protocol may have
+                    // checkpointed it, and may then have written a commit of
+                    // its own, which the marker update is not part of. The
+                    // heads read at open miss a checkpoint made after it, and
+                    // the -shm read now has lost nBackfill if a marker read
+                    // above rebuilt it; comparing the marker root page does
+                    // not depend on the wal-index.
+                    if (!fault.mutated("no-backfill-check") and (!last.writes_page or
+                        backfilledPast(conn.shm_heads[i], fds[i], last.start) or
+                        backfilledPast(readShmHead(conn.paths[i]), fds[i], last.start) or
+                        (!fault.mutated("no-root-check") and try pageCheckpointed(locks[i], conn.paths[i], fds[i], markers[i].root, last.page_frame)) or
+                        (!fault.mutated("no-torn-page-check") and try tornPageCheckpointed(locks[i], conn.paths[i], fds[i], last.start, last.end))))
+                    {
+                        return conn.refuseRecovery("torn commit already checkpointed", n);
+                    }
+                    keep[i] = last.start;
+                }
+            }
+            if (newest_only) {
+                newest_only = false;
+                break;
+            }
         }
-        if (torn and !fault.mutated("no-marker-rollback")) {
-            last_recovery = "rollback";
-            // Check every member before truncating any, so that a refusal
-            // leaves the set as the crash left it.
-            var fds: [max_members]c_int = @splat(-1);
-            defer for (fds) |fd| {
-                if (fd >= 0) _ = sys.close(fd);
-            };
-            // Until the truncation, no other connection may checkpoint a
-            // member about to be truncated (lockForRepair).
-            var locks: [max_members]?*c.sqlite3 = @splat(null);
-            defer for (locks) |l| {
-                if (l) |d| _ = c.sqlite3_close(d);
-            };
-            var keep: [max_members]i64 = @splat(0);
-            for (0..max_members) |i| {
-                if (!conn.has(i)) continue;
-                if (markers[i].txn != newest.txn) continue;
-                if (!fault.mutated("no-repair-lock")) {
-                    locks[i] = lockForRepair(conn.paths[i]) catch |err| {
-                        conn.log("recover member {d}: cannot lock out other connections: {s}", .{ i, @errorName(err) });
-                        return err;
-                    };
-                    const again = try markerOf(locks[i]);
-                    if (again.txn != markers[i].txn or again.mask != markers[i].mask) return error.ProtocolViolation;
-                }
-                var buf: [1100]u8 = undefined;
-                const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[i]}) catch return error.Io;
-                fds[i] = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
-                if (fds[i] < 0) return error.ProtocolViolation;
-                const last = walLastCommit(fds[i], markers[i].root) orelse return error.ProtocolViolation;
-                // The torn commit cannot have been checkpointed: the writer
-                // checkpoints only between commits. A connection outside the
-                // protocol may have checkpointed it, and may then have written
-                // a commit of its own, which the marker update is not part of.
-                // The heads read at open miss a checkpoint made after it, and
-                // the -shm read now has lost nBackfill if a marker read above
-                // rebuilt it; comparing the marker root page does not depend
-                // on the wal-index.
-                if (!fault.mutated("no-backfill-check") and (!last.writes_page or
-                    backfilledPast(conn.shm_heads[i], fds[i], last.start) or
-                    backfilledPast(readShmHead(conn.paths[i]), fds[i], last.start) or
-                    (!fault.mutated("no-root-check") and try pageCheckpointed(locks[i], conn.paths[i], fds[i], markers[i].root, last.page_frame)) or
-                    (!fault.mutated("no-torn-page-check") and try tornPageCheckpointed(locks[i], conn.paths[i], fds[i], last.start, last.end))))
-                {
-                    conn.log("recover member {d}: torn commit already checkpointed", .{i});
-                    return error.ProtocolViolation;
-                }
-                keep[i] = last.start;
-            }
-            test_delay.pause("recover-truncate");
-            for (0..max_members) |i| {
-                if (!conn.has(i)) continue;
-                if (fds[i] < 0) continue;
-                var buf: [1100]u8 = undefined;
-                const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[i]}) catch return error.Io;
-                try truncateDurably(fds[i], wal, keep[i], "recover");
-            }
+        test_delay.pause("recover-truncate");
+        test_delay.hit("recover-truncate");
+        for (0..max_members) |i| {
+            if (!conn.has(i) or fds[i] < 0) continue;
+            var buf: [1100]u8 = undefined;
+            const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[i]}) catch return error.Io;
+            try truncateDurably(fds[i], wal, keep[i], "recover");
         }
         // readMarker left wal-index files built before the truncation.
         for (0..max_members) |i| {
@@ -2698,40 +2784,560 @@ pub const Conn = struct {
             fault.event("recover-unlink-shm");
             _ = sys.unlink(shm.ptr);
         }
+        return max_txn;
     }
 
-    /// Whether the members' published states form one committed state. A
-    /// writer that died inside a cross-file window may have published some
-    /// members only, and one that rolled back after publishing marked the
-    /// set broken; either needs recovery. While the writer is alive, readers
-    /// see the window and use snapshots.
-    fn markersReadable(conn: *Conn, seq: u64) bool {
-        const page = conn.snap.?;
-        if (@atomicLoad(u32, &page.broken, .seq_cst) != 0) return false;
-        if (seq & 1 == 0 or @atomicLoad(u32, &page.cross, .seq_cst) == 0 or fault.mutated("no-cross-flag")) return true;
-        return conn.role == .reader and conn.writerLive();
+    fn refuseRecovery(conn: *Conn, why: []const u8, n: u64) Error {
+        last_recovery = "refused";
+        conn.log("recovery refused at marker {d}: {s}", .{ n, why });
+        if (hooks) std.debug.print("cwal: recovery refused at marker {d}: {s}\n", .{ n, why });
+        return error.ProtocolViolation;
     }
 
-    /// The writer holds `-live` from the end of a successful open (set
-    /// readable) until it closes or dies. A writer that finds an interrupted
-    /// cross-file window never takes it, so it always belongs to the writer
-    /// of the current window.
-    fn writerLive(conn: *Conn) bool {
-        if (sys.flock(conn.live_fd, sys.LOCK_SH | sys.LOCK_NB) == 0) {
-            _ = sys.flock(conn.live_fd, sys.LOCK_UN);
+    // -- Shared page ------------------------------------------------------------
+
+    fn pageLock(conn: *Conn) void {
+        while (!ofd.lockWait(conn.lock_fd, lock_page, .exclusive)) _ = sys.usleep(100);
+        const p = conn.snap.?;
+        // A holder died mid-update: its version never became current.
+        if (@atomicLoad(u64, &p.seq, .seq_cst) & 1 != 0) _ = @atomicRmw(u64, &p.seq, .Add, 1, .seq_cst);
+    }
+
+    fn pageUnlock(conn: *Conn) void {
+        ofd.unlock(conn.lock_fd, lock_page);
+    }
+
+    /// The current version, under the page lock.
+    fn view(conn: *Conn) *Data {
+        const p = conn.snap.?;
+        return &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
+    }
+
+    /// Start an update under the page lock: the next version, initialised
+    /// from the current one.
+    fn pageBegin(conn: *Conn) *Data {
+        const p = conn.snap.?;
+        _ = @atomicRmw(u64, &p.seq, .Add, 1, .seq_cst);
+        const cur = @atomicLoad(u64, &p.cur, .seq_cst) & 1;
+        p.data[cur ^ 1] = p.data[cur];
+        return &p.data[cur ^ 1];
+    }
+
+    /// Publish the next version. `quiet` (mutation no-solo-window only)
+    /// leaves `seq` as readers last saw it.
+    fn pageCommit(conn: *Conn, quiet: bool) void {
+        const p = conn.snap.?;
+        test_delay.hit("page");
+        const cur = @atomicLoad(u64, &p.cur, .seq_cst) & 1;
+        @atomicStore(u64, &p.cur, cur ^ 1, .seq_cst);
+        if (quiet) {
+            _ = @atomicRmw(u64, &p.seq, .Sub, 1, .seq_cst);
+        } else {
+            _ = @atomicRmw(u64, &p.seq, .Add, 1, .seq_cst);
+        }
+    }
+
+    /// Wait for an even `seq` without the page lock, repairing one a dead
+    /// holder left odd. Returns it.
+    fn evenSeq(conn: *Conn) u64 {
+        const p = conn.snap.?;
+        var spins: u32 = 0;
+        while (true) {
+            const s1 = @atomicLoad(u64, &p.seq, .seq_cst);
+            if (s1 & 1 == 0) return s1;
+            spins += 1;
+            if (spins % 1000 == 0 and ofd.tryLock(conn.lock_fd, lock_page, .exclusive)) {
+                if (@atomicLoad(u64, &p.seq, .seq_cst) == s1) _ = @atomicRmw(u64, &p.seq, .Add, 1, .seq_cst);
+                conn.pageUnlock();
+            }
+            _ = sys.usleep(20);
+        }
+    }
+
+    /// Lock-free copy of the current version; returns its (even) seq.
+    fn readPage(conn: *Conn, out: *Data) u64 {
+        const p = conn.snap.?;
+        while (true) {
+            const s1 = conn.evenSeq();
+            const src: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
+            out.* = src.*;
+            if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) == s1) return s1;
+            conn.stats.seq_retries += 1;
+        }
+    }
+
+    /// The current version's `fence` and `win`, lock-free.
+    fn pageMasks(conn: *Conn) struct { fence: u32, win: u32 } {
+        const page = conn.snap orelse return .{ .fence = 0, .win = 0 };
+        while (true) {
+            const s1 = conn.evenSeq();
+            const d: *volatile Data = &page.data[@atomicLoad(u64, &page.cur, .seq_cst) & 1];
+            const fence = d.fence;
+            const win = d.win;
+            if (@atomicRmw(u64, &page.seq, .Add, 0, .seq_cst) == s1) return .{ .fence = fence, .win = win };
+        }
+    }
+
+    /// Record a fenced commit: its footprint's `fence` bits and its entry
+    /// in `fenced`, at its lowest write slot. Inside a page update.
+    fn recordFence(d: *Data, e: Entry, foot: u32) void {
+        d.fence |= foot;
+        if (e.wmask == 0) return;
+        const i = lowestSlot(e.wmask);
+        if (d.fenced[i].active != 0) {
+            // Cannot happen: a fenced slot admits no reservation, so no
+            // commit on it. Keep both footprints in one record.
+            d.fenced[i].wmask |= e.wmask;
+            d.fenced[i].rmask |= e.rmask;
+            return;
+        }
+        d.fenced[i] = e;
+        d.fenced[i].active = 1;
+        if (fault.mutated("fence-wset-only")) d.fenced[i].rmask = 0;
+    }
+
+    // -- wal-index headers ------------------------------------------------------
+
+    /// Whether member m's live wal-index header is valid now.
+    fn shmHeaderValid(conn: *Conn, m: usize) bool {
+        const f = conn.member_db[m] orelse return false;
+        var hdr: [48]u8 = undefined;
+        return readHeaderCopies(f, &hdr) orelse false;
+    }
+
+    /// A member's live wal-index header. Only a holder of R[m] EX updates
+    /// it, so an invalid header is definitive when the caller holds R[m]
+    /// (`held`) or can take R[m] EX now: its writer died between the two
+    /// copies, or the wal-index is uninitialised. That needs a rebuild
+    /// (error.Rebuild, N3). Otherwise a live writer is publishing: wait.
+    fn liveHeader(conn: *Conn, m: usize, out: *[48]u8, held: bool) Error!void {
+        const f = conn.member_db[m] orelse return error.ProtocolViolation;
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            if (readHeaderCopies(f, out) orelse return error.ProtocolViolation) return;
+            if (held) return conn.needRebuild(m);
+            if (tries % 256 == 255 and conn.tryR(m, true)) {
+                const valid = readHeaderCopies(f, out) orelse false;
+                ofd.unlock(conn.lock_fd, rByte(m));
+                if (!valid) return conn.needRebuild(m);
+                return;
+            }
+            if (tries > 100_000) return error.ProtocolViolation;
+            _ = sys.usleep(10);
+        }
+    }
+
+    fn needRebuild(conn: *Conn, m: usize) Error {
+        conn.log("member {d}: wal-index needs a rebuild", .{m});
+        conn.rebuild |= slotBit(m);
+        return error.Rebuild;
+    }
+
+    /// Rebuild the wal-index of each member in `mask`, outside a
+    /// transaction: a read of the member makes SQLite run its recovery,
+    /// which the gate grants under R[m] EX.
+    fn rebuildMembers(conn: *Conn, mask: u32) Error!void {
+        for (0..max_members) |m| {
+            if (mask & slotBit(m) == 0 or !conn.has(m)) continue;
+            var buf: [96]u8 = undefined;
+            conn.exec(bufPrintZ(&buf, "select count(*) from {s}.sqlite_schema", .{conn.schemas[m]}) catch return error.Io) catch |err| {
+                conn.log("rebuild member {d} failed: {s}", .{ m, @errorName(err) });
+                return error.Busy;
+            };
+            conn.rebuild &= ~slotBit(m);
+            test_delay.hitm("rebuilt-m", m);
+        }
+    }
+
+    // -- Reservations -----------------------------------------------------------
+
+    fn rByte(m: usize) i64 {
+        return lock_r0 + @as(i64, @intCast(m));
+    }
+
+    fn tryR(conn: *Conn, m: usize, ex: bool) bool {
+        return ofd.tryLock(conn.lock_fd, rByte(m), if (ex) .exclusive else .shared);
+    }
+
+    fn dropR(conn: *Conn, m: usize) void {
+        ofd.unlock(conn.lock_fd, rByte(m));
+        const b = ~slotBit(m);
+        conn.r_ex &= b;
+        conn.r_sh &= b;
+        conn.temp_r &= b;
+        conn.stmt_r &= b;
+    }
+
+    fn releaseAll(conn: *Conn) void {
+        const held = conn.r_ex | conn.r_sh;
+        if (held == 0) return;
+        // Consecutive slots (a writer's whole set): one request, not one
+        // per member.
+        if (slotRun(held)) |run| {
+            ofd.unlockRange(conn.lock_fd, rByte(run.lo), @intCast(run.len));
+            conn.r_ex = 0;
+            conn.r_sh = 0;
+            conn.temp_r &= ~held;
+            conn.stmt_r &= ~held;
+            return;
+        }
+        for (0..max_members) |m| {
+            if ((conn.r_ex | conn.r_sh) & slotBit(m) != 0) conn.dropR(m);
+        }
+    }
+
+    /// Take R[m] (waiting up to the busy timeout if `wait`), then run the
+    /// death check. On error R[m] is not held.
+    fn acquireR(conn: *Conn, m: usize, ex: bool, wait: bool) Error!void {
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        while (!conn.tryR(m, ex)) {
+            if (!wait or monotonicNs() > deadline) return error.Busy;
+            _ = sys.usleep(100);
+        }
+        return conn.heldR(m, ex);
+    }
+
+    /// The rest of `acquireR`, once R[m] is held: the death check, then
+    /// record it. On error R[m] is released.
+    fn heldR(conn: *Conn, m: usize, ex: bool) Error!void {
+        if (conn.deathCheckNeeded(m, ex)) {
+            conn.pageLock();
+            conn.deathCheck(m, ex) catch |err| {
+                conn.pageUnlock();
+                ofd.unlock(conn.lock_fd, rByte(m));
+                if (err == error.Fenced) conn.fenced_member = @intCast(m);
+                return err;
+            };
+            conn.pageUnlock();
+        }
+        if (ex) conn.r_ex |= slotBit(m) else conn.r_sh |= slotBit(m);
+        if (ex) test_delay.hitm("rex-m", m) else test_delay.hitm("rsh-m", m);
+    }
+
+    /// Lock-free, holding R[m]: whether the current page names m in an
+    /// entry the death check must look at, or fences it. Entries naming m
+    /// appear only under R[m], so an unchanged, clean version stays clean.
+    fn deathCheckNeeded(conn: *Conn, m: usize, ex: bool) bool {
+        if (fault.mutated("always-death-check")) return true;
+        const p = conn.snap.?;
+        const b = slotBit(m);
+        while (true) {
+            const s1 = conn.evenSeq();
+            const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
+            var need = d.fence & b != 0;
+            if (!need) {
+                for (0..max_writers) |w| {
+                    if (d.commit[w].active != 0 and (d.commit[w].wmask & b != 0 or (ex and d.commit[w].rmask & b != 0))) {
+                        need = true;
+                        break;
+                    }
+                }
+            }
+            if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) == s1) return need;
+        }
+    }
+
+    fn slotAlive(conn: *Conn, w: usize) bool {
+        if (conn.slot != null and conn.slot.? == w) return true;
+        return ofd.heldElsewhere(conn.lock_fd, lock_slot0 + @as(i64, @intCast(w)));
+    }
+
+    /// Called holding R[m] and the page lock. An entry that names m as a
+    /// write member, or (for EX) as a read member, belongs to a writer that
+    /// no longer holds R[m]: it died, or failed and could not undo.
+    fn deathCheck(conn: *Conn, m: usize, ex: bool) Error!void {
+        const b = slotBit(m);
+        var dead: [max_writers]usize = undefined;
+        var ndead: usize = 0;
+        for (conn.view().commit, 0..) |e, w| {
+            if (e.active == 0) continue;
+            if (e.wmask & b != 0 or (ex and e.rmask & b != 0)) {
+                dead[ndead] = w;
+                ndead += 1;
+            }
+        }
+        for (dead[0..ndead]) |w| {
+            if (conn.slotAlive(w)) {
+                conn.log("live writer slot {d} named member {d} without its reservation", .{ w, m });
+                if (hooks) std.debug.print("cwal: LIVE: slot {d} is alive but R[{d}] was free\n", .{ w, m });
+                return error.ProtocolViolation;
+            }
+        }
+        for (dead[0..ndead]) |w| {
+            const e = conn.view().commit[w];
+            conn.log("dead commit {d} wmask={x} rmask={x} found on member {d}", .{ e.tid, e.wmask, e.rmask, m });
+            fault.event("death-check");
+            if (fault.mutated("no-death-check") or fault.mutated("no-death-fence")) {
+                const d = conn.pageBegin();
+                d.win &= ~e.wmask;
+                d.commit[w] = .{};
+                conn.pageCommit(false);
+                continue;
+            }
+            const solo = @popCount(e.wmask) == 1 and e.wmask & b != 0;
+            if (solo) {
+                var live: [48]u8 = undefined;
+                try conn.liveHeader(m, &live, true);
+                if (publishedSince(&live, &conn.view().hdr[m])) {
+                    // Published on its one member: finish it.
+                    const d = conn.pageBegin();
+                    d.win &= ~b;
+                    d.ver[m] += 1;
+                    d.commit[w] = .{};
+                    conn.pageCommit(false);
+                    conn.stats.finished_dead += 1;
+                } else {
+                    // Not published: discard its frames durably, so a crash
+                    // cannot bring it back after commits that read around it.
+                    if (!fault.mutated("no-solo-discard")) {
+                        conn.discardUnpublished(m, "discard") catch {
+                            const d = conn.pageBegin();
+                            recordFence(d, e, e.wmask | e.rmask);
+                            d.commit[w] = .{};
+                            conn.pageCommit(false);
+                            return error.Fenced;
+                        };
+                    }
+                    const d = conn.pageBegin();
+                    d.win &= ~b;
+                    d.commit[w] = .{};
+                    conn.pageCommit(false);
+                    conn.stats.discarded_dead += 1;
+                }
+                continue;
+            }
+            const d = conn.pageBegin();
+            recordFence(d, e, if (fault.mutated("fence-wset-only")) e.wmask else e.wmask | e.rmask);
+            d.commit[w] = .{};
+            conn.pageCommit(false);
+            conn.stats.fenced_dead += 1;
+            return error.Fenced;
+        }
+        if (conn.view().fence & b != 0) return error.Fenced;
+    }
+
+    /// Take SQLite's WAL write lock on member m directly (the caller holds
+    /// R[m] EX), waiting up to `ms`.
+    fn walWriteLock(conn: *Conn, m: usize, ms: u64) Error!*File {
+        const f = conn.member_db[m] orelse return error.ProtocolViolation;
+        const deadline = monotonicNs() + ms * std.time.ns_per_ms;
+        while (realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) != c.SQLITE_OK) {
+            if (monotonicNs() > deadline) return error.Busy;
+            _ = sys.usleep(100);
+        }
+        return f;
+    }
+
+    fn walWriteUnlock(f: *File) void {
+        _ = realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
+    }
+
+    /// Durably truncate member m's WAL to its published end, under SQLite's
+    /// WAL write lock (taken directly; the caller holds R[m]).
+    fn discardUnpublished(conn: *Conn, m: usize, comptime tag: []const u8) Error!void {
+        const f = try conn.walWriteLock(m, 2000);
+        defer walWriteUnlock(f);
+        var hdr: [48]u8 = undefined;
+        try conn.liveHeader(m, &hdr, true);
+        var buf: [1100]u8 = undefined;
+        const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[m]}) catch return error.Io;
+        const fd = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
+        if (fd < 0) return;
+        defer _ = sys.close(fd);
+        const mx = hdrMx(&hdr);
+        var keep: i64 = 0;
+        if (mx != 0) {
+            var file_hdr: [wal_header_size]u8 = undefined;
+            if (libc.pread(fd, &file_hdr, file_hdr.len, 0) != file_hdr.len or !std.mem.eql(u8, file_hdr[16..24], hdr[32..40])) return error.ProtocolViolation;
+            keep = frameEnd(&hdr);
+        }
+        const size = fileSize(fd) orelse return error.Io;
+        conn.log(tag ++ " member {d} mx={d} size={d} keep={d}", .{ m, mx, size, keep });
+        if (size <= keep) return;
+        try truncateDurably(fd, wal, keep, tag);
+        conn.stats.discarded_bytes += @intCast(size - keep);
+    }
+
+    /// The WAL file offset just past frame mxFrame of header `hdr`.
+    fn frameEnd(hdr: *const [48]u8) i64 {
+        const mx = hdrMx(hdr);
+        if (mx == 0) return 0;
+        const sz: u32 = std.mem.readInt(u16, hdr[14..16], native_endian);
+        const page_size = (sz & 0xfe00) + ((sz & 1) << 16);
+        return wal_header_size + @as(i64, mx) * (wal_frame_header_size + page_size);
+    }
+
+    // -- VFS gate ---------------------------------------------------------------
+
+    /// SQLite asks for member m's WAL write lock.
+    fn gateWrite(conn: *Conn, m: u8) bool {
+        conn.refused = .none;
+        if (conn.alone_held or fault.mutated("no-gate")) return true;
+        const b = slotBit(m);
+        if (conn.r_ex & b != 0) return true;
+        // With an invalid header, SQLite asks for the lock to rebuild the
+        // wal-index, not to write (a write after an invalid header ends in
+        // SQLITE_BUSY_SNAPSHOT, before any frame).
+        const rebuild = !conn.shmHeaderValid(m);
+        if (!rebuild) {
+            switch (conn.txn) {
+                .declared => if (!fault.mutated("no-footprint-gate")) {
+                    // Writing an undeclared member.
+                    conn.stats.gate_refusals += 1;
+                    conn.refused = .protocol;
+                    return false;
+                } else return conn.statementWrite(m),
+                .occ => return conn.firstWrite(m),
+                .read => return if (conn.role == .writer) conn.firstWrite(m) else conn.statementWrite(m),
+                .none => return conn.statementWrite(m),
+            }
+        }
+        // A wal-index rebuild (SQLite's own recovery). A transaction that
+        // holds R[m] SH cannot upgrade it without risking a deadlock: it
+        // ends and rebuilds outside (N3).
+        if (conn.r_sh & b != 0) {
+            if (conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) {
+                conn.refused = .rebuild;
+                conn.rebuild |= b;
+            }
+            return false;
+        }
+        conn.acquireR(m, true, false) catch |err| switch (err) {
+            // A fenced member stays readable, and its wal-index may need
+            // rebuilding (every process that had its -shm open is gone).
+            // The rebuild writes no file; the fence keeps every writer and
+            // checkpointer off m, and its windows stay open, so readers
+            // still see m as it was before the dead commit (N2).
+            // error.Rebuild: the death check itself needs the header; the
+            // dead commit is handled at the next acquisition, after the
+            // rebuild (its window stays open meanwhile).
+            error.Fenced, error.Rebuild => {
+                if (err == error.Fenced and fault.mutated("no-fenced-rebuild")) return false;
+                if (!conn.tryR(m, true)) return false;
+                conn.r_ex |= b;
+            },
+            else => return false,
+        };
+        conn.temp_r |= b;
+        return true;
+    }
+
+    /// A write outside a transaction of this module (a statement of the
+    /// handle's own, or SQL that bypassed the coordinator): R[m] EX without
+    /// waiting; SQLite's busy handler retries the statement.
+    fn statementWrite(conn: *Conn, m: u8) bool {
+        conn.acquireR(m, true, false) catch |err| {
+            conn.stats.gate_refusals += 1;
+            conn.refused = switch (err) {
+                error.Fenced => .fenced,
+                error.Rebuild => .rebuild,
+                error.ProtocolViolation => .protocol,
+                else => .busy,
+            };
+            return false;
+        };
+        conn.stmt_r |= slotBit(m);
+        return true;
+    }
+
+    /// An optimistic transaction (or a writer's read): R[m] EX at the first
+    /// write to m, which must be unchanged since the transaction's cut.
+    /// SQLite itself refuses the write if m's header moved since its read
+    /// (SQLITE_BUSY_SNAPSHOT).
+    fn firstWrite(conn: *Conn, m: u8) bool {
+        conn.acquireR(m, true, false) catch |err| {
+            conn.stats.gate_refusals += 1;
+            conn.refused = switch (err) {
+                error.Fenced => .fenced,
+                error.Busy => .busy,
+                error.Rebuild => .rebuild,
+                else => .protocol,
+            };
+            return false;
+        };
+        const b = slotBit(m);
+        var changed = conn.cut_win & b != 0;
+        if (!changed) {
+            const masks = conn.pageMasks();
+            changed = masks.win & b != 0 or conn.pageVer(m) != conn.cut_ver[m];
+        }
+        if (changed and !fault.mutated("occ-no-write-validation")) {
+            conn.dropR(m);
+            conn.stats.gate_refusals += 1;
+            conn.refused = .conflict;
             return false;
         }
         return true;
     }
 
-    /// Whether this handle may copy WAL frames into a database file now.
-    fn checkpointAllowed(conn: *Conn) bool {
-        fault.event("checkpoint-check");
-        const broken = @atomicLoad(u32, &conn.snap.?.broken, .seq_cst) != 0;
-        const allowed = conn.role == .writer and !conn.in_commit and !conn.window_open and !broken;
-        if (!allowed) conn.stats.checkpoint_denied += 1;
-        return allowed;
+    /// Member m's `ver` in the current version, lock-free.
+    fn pageVer(conn: *Conn, m: usize) u64 {
+        const p = conn.snap.?;
+        while (true) {
+            const s1 = conn.evenSeq();
+            const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
+            const v = d.ver[m];
+            if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) == s1) return v;
+        }
     }
+
+    /// The xShmLock result for a refused WAL write lock. A rebuild refused
+    /// under R[m] SH (N3) returns a BUSY code other than SQLITE_BUSY:
+    /// walIndexReadHdr passes it up at once instead of retrying for about
+    /// 10 s and failing with SQLITE_PROTOCOL. A conflict is a stale write,
+    /// as SQLite's own SQLITE_BUSY_SNAPSHOT.
+    fn refusalCode(conn: *const Conn) c_int {
+        return switch (conn.refused) {
+            .rebuild => c.SQLITE_BUSY_RECOVERY,
+            .conflict => c.SQLITE_BUSY_SNAPSHOT,
+            else => c.SQLITE_BUSY,
+        };
+    }
+
+    fn writeLockFailed(conn: *Conn, m: u8) void {
+        if ((conn.temp_r | conn.stmt_r) & slotBit(m) != 0) conn.dropR(m);
+    }
+
+    fn writeUnlocked(conn: *Conn, m: u8) void {
+        const b = slotBit(m);
+        conn.write_locked &= ~b;
+        if (conn.temp_r & b != 0) {
+            conn.dropR(m);
+            return;
+        }
+        if (conn.in_commit) {
+            // C7: R[m] stays until the windows close; this mutation drops
+            // it together with SQLite's write lock, before.
+            if (fault.mutated("early-release") and conn.r_ex & b != 0) conn.dropR(m);
+            test_delay.hitm("wunlock-m", m);
+            return;
+        }
+        if (conn.stmt_r & b != 0) conn.dropR(m);
+    }
+
+    /// Returns false for a commit frame written outside a commit the hook
+    /// (or `beginVacuum`) approved: a path that bypasses the commit hook
+    /// would publish it without a window, and from a reader handle.
+    fn observeWalWrite(conn: *Conn, m: u8, bytes: []const u8) bool {
+        if (conn.mode != .cwal) return true;
+        const b = slotBit(m);
+        const commit_frame = bytes.len == wal_frame_header_size and std.mem.readInt(u32, bytes[4..8], .big) != 0;
+        if (commit_frame and !conn.in_commit) {
+            conn.log("refused commit frame outside a commit (member {d})", .{m});
+            return fault.mutated("no-frame-guard");
+        }
+        if (conn.in_commit and conn.frame_seen & b == 0) {
+            conn.frame_seen |= b;
+            test_delay.hitm("write-m", m);
+        }
+        if (commit_frame) {
+            conn.any_commit_frame = true;
+            conn.commit_frame |= b;
+        }
+        return true;
+    }
+
+    // -- Checkpoints --------------------------------------------------------------
 
     /// A process killed while holding an exclusive checkpoint lock leaves
     /// the counter's active count raised, and every later snapshot open
@@ -2767,552 +3373,73 @@ pub const Conn = struct {
         _ = @atomicRmw(u64, &conn.snap.?.ckpt, .And, ~(ckpt_started - 1), .seq_cst);
     }
 
-    /// A writer killed after writing a member's frames but before publishing
-    /// them leaves frames past that member's mxFrame. While other handles
-    /// keep the set open no recovery runs, and the next writer may never
-    /// overwrite them (it need not write that member), so SQLite's WAL
-    /// recovery would accept them once every handle has closed, reviving a
-    /// commit out of order or one that recovery should have removed. Drop
-    /// them before this writer commits anything, holding each member's WAL
-    /// write lock: only a writer appends frames (and a wal-index recovery,
-    /// which also takes that lock), and readers never read past mxFrame.
-    fn discardUnpublished(conn: *Conn) Error!void {
-        if (fault.mutated("no-discard-unpublished")) return;
-        try conn.truncateMembers("discard");
-    }
-
-    /// A single-member commit that failed after writing its commit frame
-    /// (its WAL sync failed, or its window could not open) leaves that
-    /// frame past the member's mxFrame, perhaps already on disk. Later
-    /// commits need not write that member, so nothing overwrites it, and
-    /// SQLite's WAL recovery after a crash would accept it behind commits
-    /// that read its absence. Drop it durably before the next commit. If
-    /// that fails, mark the set broken: nothing commits after the failed
-    /// commit until every handle closes.
-    fn discardFailedCommit(conn: *Conn) void {
-        if (fault.mutated("no-rollback-discard")) return;
-        conn.truncateMembers("rollback") catch |err| {
-            conn.log("rollback discard failed: {s}", .{@errorName(err)});
-            if (fault.mutated("no-rollback-broken")) return;
-            @atomicStore(u32, &conn.snap.?.broken, 1, .seq_cst);
-        };
-    }
-
-    /// Truncate every member's WAL to its published end, each under its
-    /// WAL write lock.
-    fn truncateMembers(conn: *Conn, comptime tag: []const u8) Error!void {
-        for (0..max_members) |m| {
-            if (!conn.has(m)) continue;
-            const f = conn.member_db[m] orelse return error.ProtocolViolation;
-            const deadline = monotonicNs() + 2_000_000_000;
-            while (realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) != c.SQLITE_OK) {
-                if (monotonicNs() > deadline) return error.Sqlite;
-                _ = sys.usleep(100);
-            }
-            defer _ = realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
-            try conn.truncateUnpublished(m, tag);
-        }
-    }
-
-    fn truncateUnpublished(conn: *Conn, m: usize, comptime tag: []const u8) Error!void {
-        var hdr: [48]u8 = undefined;
-        if (!conn.readHeader(m, &hdr)) return error.ProtocolViolation;
-        var buf: [1100]u8 = undefined;
-        const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[m]}) catch return error.Io;
-        const fd = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
-        if (fd < 0) return;
-        defer _ = sys.close(fd);
-        // wal-index header (native byte order): szPage u16 @14, mxFrame
-        // u32 @16, salts @32 (copied from the WAL header's bytes 16..24).
-        const mx = std.mem.readInt(u32, hdr[16..20], native_endian);
-        var keep: i64 = 0;
-        if (mx != 0) {
-            const sz: u32 = std.mem.readInt(u16, hdr[14..16], native_endian);
-            const page_size = (sz & 0xfe00) + ((sz & 1) << 16);
-            var file_hdr: [wal_header_size]u8 = undefined;
-            if (libc.pread(fd, &file_hdr, file_hdr.len, 0) != file_hdr.len or !std.mem.eql(u8, file_hdr[16..24], hdr[32..40])) return error.ProtocolViolation;
-            keep = wal_header_size + @as(i64, mx) * (wal_frame_header_size + page_size);
-        }
-        const size = fileSize(fd) orelse return error.Io;
-        conn.log(tag ++ " member {d} mx={d} size={d} keep={d}", .{ m, mx, size, keep });
-        if (size <= keep) return;
-        try truncateDurably(fd, wal, keep, tag);
-        conn.stats.discarded_bytes += @intCast(size - keep);
-    }
-
-    /// Copy a member's wal-index header (the first of its two copies).
-    fn readHeader(conn: *Conn, member: usize, out: *[48]u8) bool {
-        const f = conn.member_db[member] orelse return false;
-        var region: ?*volatile anyopaque = null;
-        if (realMethods(f).xShmMap.?(f.real, 0, shm_region_size, 0, &region) != c.SQLITE_OK or region == null) return false;
-        const h: [*]volatile u8 = @ptrCast(region.?);
-        if (h[12] != 1) return false; // isInit
-        for (out, 0..) |*b, i| b.* = h[i];
-        return true;
-    }
-
-    /// Returns false for a commit frame written outside a commit the hook
-    /// (or `beginVacuum`) approved: a path that bypasses the commit hook
-    /// (VACUUM) would publish it without a window, and from a reader handle.
-    fn observeWalWrite(conn: *Conn, bytes: []const u8) bool {
-        if (conn.mode != .cwal) return true;
-        if (bytes.len != wal_frame_header_size or std.mem.readInt(u32, bytes[4..8], .big) == 0) return true;
-        if (!conn.in_commit) {
-            conn.log("refused commit frame outside a commit", .{});
-            return fault.mutated("no-frame-guard");
-        }
-        conn.any_commit_frame = true;
-        return true;
-    }
-
-    /// End the publication window: make the seqlock even again.
-    fn closeWindow(conn: *Conn) void {
-        fault.event("gate-release");
-        _ = @atomicRmw(u64, &conn.snap.?.seq, .Add, 1, .seq_cst);
-        conn.window_open = false;
-        read_trace.windowClosed();
-    }
-
-    fn commitHook(arg: ?*anyopaque) callconv(.c) c_int {
-        const conn: *Conn = @ptrCast(@alignCast(arg.?));
-        var written: u32 = 0;
-        for (0..max_members) |m| written += @intFromBool(conn.has(m) and conn.write_locked[m]);
-        // A reader commits only what touches no member: TEMP tables.
-        if (conn.role != .writer) return @intFromBool(written != 0);
-        fault.event("commit-hook");
-        conn.in_commit = true;
-        conn.any_commit_frame = false;
-        conn.cross = written >= 2;
-        conn.log("commit hook written={d}", .{written});
-        const marked = conn.marker_pending;
-        conn.marker_pending = false;
-        if (@atomicLoad(u32, &conn.snap.?.broken, .seq_cst) != 0) return 1;
-        // Only TEMP was written: no member commits, so no phase two or
-        // rollback hook would end this commit.
-        if (written == 0) {
-            conn.in_commit = false;
-            conn.releaseGuard();
-            return 0;
-        }
-        // A cross-file commit without markers could not be recovered.
-        if (conn.cross and !marked and !fault.mutated("no-markers")) {
-            conn.violation = true;
-            return 1;
-        }
-        return 0;
-    }
-
-    /// Returns false if the commit must fail: its window could not open.
-    /// `sync_member` is the member whose WAL sync opens it.
-    fn startPublication(conn: *Conn, sync_member: u8) bool {
-        if (conn.mode != .cwal or !conn.in_commit or conn.window_open or fault.mutated("no-gate")) return true;
-        // Single-member commits open the window too: otherwise a reader
-        // pinning members in order could see a later solo commit on one
-        // member but miss an earlier one on another.
-        if (!conn.cross and fault.mutated("no-solo-window")) return true;
-        // No member has published yet: their current headers are the last
-        // committed state of the set.
-        const page = conn.snap.?;
-        for (0..max_members) |m| {
-            if (!conn.has(m)) continue;
-            if (!conn.readHeader(m, &page.hdr[m])) {
-                conn.log("window not opened: no header for member {d}", .{m});
-                return false;
-            }
-        }
-        conn.log("window open cross={}", .{conn.cross});
-        @atomicStore(u32, &page.cross, @intFromBool(conn.cross), .seq_cst);
-        // Members written after the one whose sync opens the window write
-        // their first frames inside it. Each such member whose WAL is fully
-        // checkpointed restarts it then, unless a reader holds a read mark:
-        // a reader opening snapshots in this window would hold one. Readers
-        // wait for such a window to end instead (`beginSnapshotRead`).
-        var restart_due = false;
-        var guarded = false;
-        for (0..max_members) |m| {
-            if (!conn.has(m)) continue;
-            if (m != sync_member and conn.write_locked[m] and restartPending(conn.member_db[m])) {
-                if (conn.guarded[m]) {
-                    guarded = true;
-                    continue;
-                }
-                if (hooks and !experiment.restartSelective(conn, m)) continue;
-                restart_due = true;
-            }
-        }
-        @atomicStore(u32, &page.restart_due, @intFromBool(restart_due), .seq_cst);
-        if (restart_due) conn.stats.restart_windows += 1;
-        if (hooks and guarded) experiment.guards.windows += 1;
-        fault.event("gate-acquire");
-        _ = @atomicRmw(u64, &page.seq, .Add, 1, .seq_cst);
-        conn.window_open = true;
-        read_trace.windowOpened();
-        if (hooks and test_delay.window_delay_us != 0) _ = sys.usleep(test_delay.window_delay_us);
-        return true;
-    }
-
-    fn commitPhaseTwo(conn: *Conn) void {
-        if (conn.mode != .cwal or !conn.in_commit) return;
-        // SQLite runs phase one (WAL frames, sync, wal-index update) for every
-        // member before phase two of any, so every member has published and
-        // every commit frame is durable.
-        fault.event("phase-two");
-        conn.log("phase two window_open={}", .{conn.window_open});
-        if (conn.window_open) conn.closeWindow();
-        conn.in_commit = false;
-        conn.stats.commits += 1;
-        conn.releaseGuard();
-    }
-
-    fn rollbackHook(arg: ?*anyopaque) callconv(.c) void {
-        const conn: *Conn = @ptrCast(@alignCast(arg.?));
-        defer conn.releaseGuard();
-        if (!conn.in_commit) return;
-        // A commit frame already published on one member cannot be taken
-        // back while other handles may read it: mark the set broken before
-        // the window ends.
-        if (conn.cross and conn.any_commit_frame) {
-            @atomicStore(u32, &conn.snap.?.broken, 1, .seq_cst);
-        } else if (conn.any_commit_frame) {
-            conn.discardFailedCommit();
-        }
-        if (conn.window_open) conn.closeWindow();
-        conn.in_commit = false;
-    }
-
-    /// Before `VACUUM` of one member on this writer. `sqlite3RunVacuum`
-    /// commits through the b-tree layer, so the commit hook never runs:
-    /// approve the commit here as a single-file one, so the frame guard
-    /// accepts its commit frame and the publication window opens as for any
-    /// solo commit. Its `ATTACH` of `vacuum_db` bypasses the authorizer.
-    /// `VACUUM INTO` writes only its output file, which is no member, so it
-    /// needs only the bypass (`commits = false`). Call `endVacuum` once the
-    /// statement has run.
-    pub fn beginVacuum(conn: *Conn, commits: bool) Error!void {
-        if (conn.role != .writer) return error.Sqlite;
-        if (conn.isBroken()) return error.Broken;
-        conn.internal = true;
-        if (!commits) return;
-        conn.in_commit = true;
-        conn.cross = false;
-        conn.any_commit_frame = false;
-    }
-
-    /// After `beginVacuum`. Phase two has ended a commit that finished;
-    /// end one the statement stopped before or during its commit.
-    pub fn endVacuum(conn: *Conn) void {
-        conn.internal = false;
-        conn.releaseGuard();
-        if (!conn.in_commit) return;
-        if (conn.window_open) conn.closeWindow();
-        conn.in_commit = false;
-    }
-
-    /// Commit the open write transaction. A transaction that writes two or
-    /// more members first records its number and member set (its commit
-    /// marker) in each of them.
-    pub fn commit(conn: *Conn) Error!void {
-        try conn.writeMarkers();
-        defer conn.endCommit();
-        try conn.exec("commit");
-    }
-
-    /// The first half of `commit`, for a caller that commits with its own
-    /// statement (`COMMIT`, or the `RELEASE` of an outermost savepoint):
-    /// when the open transaction has write-locked two or more members, write
-    /// its markers in each of them and let the commit hook accept the next
-    /// commit. Call `endCommit` once that statement has run.
-    pub fn writeMarkers(conn: *Conn) Error!void {
-        if (conn.mode != .cwal or fault.mutated("no-markers")) return;
-        var mask: u32 = 0;
-        for (0..max_members) |m| {
-            if (!conn.has(m)) continue;
-            if (conn.write_locked[m]) mask |= slotBit(m);
-        }
-        if (@popCount(mask) < 2) return;
-        const t = conn.txn + 1;
-        {
-            conn.internal = true;
-            defer conn.internal = false;
-            for (0..max_members) |m| {
-                if (!conn.has(m)) continue;
-                if (mask & slotBit(m) == 0) continue;
-                var buf: [128]u8 = undefined;
-                try conn.exec(bufPrintZ(&buf, "update {s}." ++ marker_table ++ " set txn = {d}, mask = {d} where k = 0", .{ conn.schemas[m], t, mask }) catch return error.Io);
-            }
-        }
-        conn.marker_pending = true;
-        // Used even if the commit fails: never reuse a number.
-        conn.txn = t;
-    }
-
-    /// The second half of `commit`: a later commit needs markers of its own,
-    /// also when the statement after `writeMarkers` did not commit.
-    pub fn endCommit(conn: *Conn) void {
-        conn.marker_pending = false;
-        conn.declared = null;
-    }
-
-    /// Read and write members as slot masks (`slotBit`).
-    pub const Masks = struct { read: u32 = 0, write: u32 = 0 };
-
-    /// Record the footprint of the transaction that just began (null when it
-    /// declared none) and start counting the members it reads (#313).
-    pub fn declare(conn: *Conn, footprint: ?Masks) void {
-        conn.declared = footprint;
-        conn.read_touched = 0;
-    }
-
-    /// The members the open transaction has read and write-locked so far.
-    pub fn touched(conn: *const Conn) Masks {
-        var write: u32 = 0;
-        for (0..max_members) |m| {
-            if (conn.has(m) and conn.write_locked[m]) write |= slotBit(m);
-        }
-        return .{ .read = conn.read_touched, .write = write };
-    }
-
-    /// A handle crashed inside a cross-file commit while this one had the
-    /// set open: every handle must close before the set opens again.
-    pub fn isBroken(conn: *const Conn) bool {
-        const page = conn.snap orelse return false;
-        return @atomicLoad(u32, &page.broken, .seq_cst) != 0;
-    }
-
-    /// A writer's publication window is open now: the seqlock is odd.
-    pub fn windowOpen(conn: *const Conn) bool {
-        const page = conn.snap orelse return false;
-        return @atomicLoad(u64, &page.seq, .seq_cst) & 1 != 0;
-    }
-
-    /// A handle, this one or another, holds the writer role now.
-    pub fn writerPresent(conn: *Conn) bool {
-        // A writer must not probe `-live`: flock on the fd it holds
-        // exclusively would downgrade its own lock.
-        return conn.role == .writer or conn.writerLive();
-    }
-
     /// Call before a write transaction begins: a PASSIVE checkpoint of each
     /// member whose WAL holds at least `Options.autocheckpoint` frames not
-    /// all copied yet. SQLite's own autocheckpoint, which runs after each
-    /// commit, is off in CWAL mode: right after a commit, readers that
-    /// began in its publication window still hold read marks at the
-    /// pre-window state and stop the checkpoint short. By the next write
-    /// most have finished, so the checkpoint reaches the WAL end and the
-    /// transaction's first frame restarts the WAL.
-    ///
-    /// Each member other than main whose WAL is then fully copied is reset
-    /// by a TRUNCATE checkpoint that waits for no reader (`resetWal`), so
-    /// its restart does not fall inside the next publication window. Each
-    /// whose reset a reader refused is guarded (`acquireGuard`). Main is
-    /// written first in every transaction that writes it, so its restart
-    /// lands before the window without help.
-    ///
-    /// Runs outside any transaction and window, as any checkpoint of this
-    /// writer; a no-op on readers, in plain mode, inside a transaction and
-    /// with no autocheckpoint size.
+    /// all copied yet (`checkpointMember`). SQLite's own autocheckpoint,
+    /// which runs after each commit, is off in CWAL mode. A no-op on
+    /// readers, in plain mode, inside a transaction and with no
+    /// autocheckpoint size.
     pub fn autoCheckpoint(conn: *Conn) void {
         if (conn.autocheckpoint == 0 or conn.mode != .cwal or conn.role != .writer) return;
-        if (c.sqlite3_get_autocommit(conn.db) == 0) return;
-        conn.releaseGuard();
-        defer if (!hooks or experiment.guardActive()) conn.acquireGuard();
-        const mode: experiment.Reset = if (hooks) experiment.reset else .pending;
+        if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
         for (0..max_members) |m| {
             if (!conn.has(m)) continue;
             const f = conn.member_db[m];
-            const reset = mode != .off and (m != 0 or (hooks and experiment.reset_main));
-            if (reset and mode == .replace) {
-                if (walFrames(f) >= conn.autocheckpoint or restartPending(f)) {
-                    if (!restartPending(f)) conn.stats.auto_checkpoints += 1;
-                    conn.resetWal(m);
-                }
-                continue;
-            }
             if (walFrames(f) >= conn.autocheckpoint and !restartPending(f)) {
-                conn.stats.auto_checkpoints += 1;
-                _ = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, c.SQLITE_CHECKPOINT_PASSIVE, null, null);
+                if (conn.checkpointMember(m) catch false) conn.stats.auto_checkpoints += 1;
             }
-            if (reset and restartPending(f)) conn.resetWal(m);
         }
     }
 
-    /// Open, on the guard connection, a snapshot at the current state of
-    /// each member other than main whose WAL is fully copied (its restart
-    /// pending) and below the size cap, if any (`Options.guard_max_pct`).
-    /// Opening a snapshot of a non-empty WAL takes read mark 1..4, never
-    /// mark 0, so the writer's restart (which needs marks 1..4 exclusively)
-    /// is refused and it appends instead, and the publication window admits
-    /// readers to snapshots for that member (`startPublication`). Runs on
-    /// the writer outside any transaction and window, after its own
-    /// checkpoints; the snapshot opens take SQLite's real checkpoint lock
-    /// shared, which no other handle's checkpoint can hold meanwhile
-    /// (`checkpointAllowed`). A member whose snapshot fails to open is left
-    /// to selective admission. Released when the writer's transaction ends
-    /// (`releaseGuard`).
-    fn acquireGuard(conn: *Conn) void {
-        const g = &experiment.guards;
-        const cap: u64 = if (hooks and experiment.guard_max_pct != 0) experiment.guard_max_pct else conn.guard_max_pct;
-        var want: [max_members]bool = @splat(false);
-        var any = false;
-        for (0..max_members) |m| {
-            if (m == 0 or !conn.has(m)) continue;
-            const f = conn.member_db[m];
-            if (!restartPending(f)) continue;
-            if (cap != 0 and @as(u64, walFrames(f)) * 100 >= cap * conn.autocheckpoint) {
-                if (hooks) g.capped += 1;
-                continue;
-            }
-            want[m] = true;
-            any = true;
-        }
-        if (!any) return;
-        fault.event("guard-begin");
-        const start = if (hooks) monotonicNs() else 0;
-        defer if (hooks) {
-            const ns = monotonicNs() - start;
-            g.ns_sum += ns;
-            g.ns_max = @max(g.ns_max, ns);
-        };
-        if (conn.guard == null) {
-            var paths: [max_members][]const u8 = undefined;
-            var schemas: [max_members][:0]const u8 = undefined;
-            var slots: [max_members]u8 = undefined;
-            var n: usize = 0;
-            for (0..max_members) |m| {
-                if (!conn.has(m)) continue;
-                paths[n] = conn.paths[m];
-                schemas[n] = conn.schemas[m];
-                slots[n] = @intCast(m);
-                n += 1;
-            }
-            conn.guard = Conn.open(paths[0..n], .{ .mode = .cwal, .role = .reader, .busy_timeout_ms = 0, .schemas = schemas[0..n], .slots = slots[0..n] }) catch {
-                if (hooks) g.failures += 1;
-                return;
+    /// PASSIVE checkpoint of member m by an idle handle, under a
+    /// non-blocking R[m] EX. A fenced member is recovered first; one with a
+    /// commit in flight is skipped. Returns whether it ran.
+    pub fn checkpointMember(conn: *Conn, m: usize) Error!bool {
+        return (try conn.checkpointMemberMode(m, c.SQLITE_CHECKPOINT_PASSIVE)).ran;
+    }
+
+    /// The outcome of `checkpointMemberMode`. The frame counts are SQLite's
+    /// (`sqlite3_wal_checkpoint_v2`), -1 when the checkpoint did not run.
+    pub const Checkpointed = struct {
+        ran: bool = false,
+        log_frames: c_int = -1,
+        checkpointed_frames: c_int = -1,
+    };
+
+    /// `checkpointMember` in any SQLite checkpoint mode. A mode that waits
+    /// for readers (FULL, RESTART, TRUNCATE) does so under R[m] EX, up to
+    /// the busy timeout, and reports `ran = false` if it could not finish.
+    /// Any SQLite failure other than `SQLITE_BUSY` is `Io`.
+    pub fn checkpointMemberMode(conn: *Conn, m: usize, mode: c_int) Error!Checkpointed {
+        var out: Checkpointed = .{};
+        if (conn.mode != .cwal) return error.ProtocolViolation;
+        if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return error.ProtocolViolation;
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            conn.acquireR(m, true, false) catch |err| switch (err) {
+                error.Busy, error.Rebuild => return out,
+                error.Fenced => {
+                    if (fault.mutated("ckpt-ignores-fence")) {
+                        if (!conn.tryR(m, true)) return out;
+                        conn.r_ex |= slotBit(m);
+                        break;
+                    }
+                    if (tries != 0) return out;
+                    conn.recoverFence(m) catch return out;
+                    continue;
+                },
+                else => return err,
             };
-            if (hooks) {
-                g.opens += 1;
-                g.open_ns += monotonicNs() - start;
-            }
+            break;
         }
-        const gc = conn.guard.?;
-        gc.exec("begin") catch {
-            if (hooks) g.failures += 1;
-            return;
-        };
-        conn.guard_open = true;
-        if (hooks) g.acquires += 1;
-        for (0..max_members) |m| {
-            if (m == 0 or !conn.has(m)) continue;
-            if (!want[m]) continue;
-            var hdr: [48]u8 = undefined;
-            var snapshot: c.sqlite3_snapshot = undefined;
-            const opened = conn.readHeader(m, &hdr) and blk: {
-                snapshot = .{ .hidden = hdr };
-                break :blk c.sqlite3_snapshot_open(gc.db, gc.schemas[m].ptr, &snapshot) == c.SQLITE_OK;
-            };
-            if (opened) conn.guarded[m] = true;
-            if (hooks) {
-                if (opened) g.members += 1 else g.failures += 1;
-            }
-        }
-        fault.event("guard-acquired");
-    }
-
-    /// End the guard connection's read transaction, if open.
-    fn releaseGuard(conn: *Conn) void {
-        if (!conn.guard_open) return;
-        fault.event("guard-release");
-        const start = if (hooks) monotonicNs() else 0;
-        conn.guard.?.exec("rollback") catch {};
-        conn.guard_open = false;
-        conn.guarded = @splat(false);
-        if (hooks) {
-            experiment.guards.releases += 1;
-            experiment.guards.release_ns += monotonicNs() - start;
-        }
-        fault.event("guard-released");
-    }
-
-    /// Close the guard connection, if open, so that this writer is the only
-    /// connection of its own on the set.
-    fn closeGuard(conn: *Conn) void {
-        conn.releaseGuard();
-        if (conn.guard) |g| g.close();
-        conn.guard = null;
-    }
-
-    /// A TRUNCATE checkpoint of member `m` that waits for no reader. SQLite
-    /// calls the busy handler while it waits for read marks in every mode
-    /// but PASSIVE, so the handler is cleared for the call and the busy
-    /// timeout restored after it. Zova installs a busy handler only with
-    /// `sqlite3_busy_timeout`, whose value `PRAGMA busy_timeout` returns.
-    fn resetWal(conn: *Conn, m: usize) void {
-        if (hooks and experiment.reset_refuse) {
-            experiment.countReset(c.SQLITE_BUSY, 0, 0, 0);
-            return;
-        }
-        const saved = conn.queryU64("pragma busy_timeout") catch return;
-        _ = c.sqlite3_busy_timeout(conn.db, 0);
-        defer _ = c.sqlite3_busy_timeout(conn.db, @intCast(saved));
-        fault.event("reset-begin");
-        const start = if (hooks) monotonicNs() else 0;
-        var frames: c_int = -1;
-        var copied: c_int = -1;
-        const rc = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, c.SQLITE_CHECKPOINT_TRUNCATE, &frames, &copied);
-        fault.event("reset-end");
-        if (hooks) experiment.countReset(rc, frames, copied, monotonicNs() - start);
-    }
-
-    /// Run one statement as its own transaction. A statement that writes
-    /// several members cannot autocommit (it would carry no markers), so it
-    /// runs inside an explicit transaction.
-    pub fn autocommit(conn: *Conn, sql: [:0]const u8) Error!void {
-        if (conn.mode != .cwal) return conn.exec(sql);
-        conn.autoCheckpoint();
-        try conn.exec("begin");
-        conn.exec(sql) catch |err| {
-            conn.rollbackOpen();
-            return err;
-        };
-        conn.commit() catch |err| {
-            conn.rollbackOpen();
-            return err;
-        };
-    }
-
-    /// Roll back the transaction, if a failed statement or commit has not
-    /// already ended it (SQLite rolls back on I/O errors and full disks).
-    pub fn rollbackOpen(conn: *Conn) void {
-        if (c.sqlite3_get_autocommit(conn.db) == 0) conn.exec("rollback") catch {};
-    }
-
-    /// Begin a read transaction that sees every member at one point between
-    /// commits. `gap_us` waits between pinning members, to widen the window a
-    /// mixed view needs.
-    pub fn beginRead(conn: *Conn, gap_us: u32) Error!void {
-        return conn.beginReadAs(gap_us, "begin");
-    }
-
-    /// `beginRead`, with `start` as the statement that opens the transaction
-    /// (`begin`, or a `savepoint` in autocommit mode).
-    pub fn beginReadAs(conn: *Conn, gap_us: u32, start: [:0]const u8) Error!void {
-        if (conn.mode == .cwal) return conn.beginSnapshotRead(gap_us, start);
-        try conn.exec(start);
-        try conn.pinMembers(gap_us);
-    }
-
-    /// Start the read transaction on every member, in order.
-    fn pinMembers(conn: *Conn, gap_us: u32) Error!void {
-        for (0..max_members) |i| {
-            if (!conn.has(i)) continue;
-            if (i != 0 and gap_us != 0) _ = sys.usleep(gap_us);
-            var buf: [96]u8 = undefined;
-            const sql = bufPrintZ(&buf, "select count(*) from {s}.sqlite_schema", .{conn.schemas[i]}) catch return error.Io;
-            conn.exec(sql) catch |err| {
-                conn.exec("rollback") catch {};
-                return err;
-            };
-        }
+        defer conn.dropR(m);
+        test_delay.hitm("ckpt-m", m);
+        conn.ckpt_member = @intCast(m);
+        defer conn.ckpt_member = null;
+        const rc = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, mode, &out.log_frames, &out.checkpointed_frames);
+        if (rc != c.SQLITE_OK and rc != c.SQLITE_BUSY) return error.Io;
+        out.ran = rc == c.SQLITE_OK;
+        return out;
     }
 
     /// SQLite takes a shared checkpoint lock around each snapshot open (two
@@ -3372,95 +3499,874 @@ pub const Conn = struct {
         return true;
     }
 
-    /// Seqlock read. Outside a publication window, pin the members normally
-    /// and retry if a window started meanwhile. Inside one, open each member
-    /// at the header the writer saved before any member published.
-    fn beginSnapshotRead(conn: *Conn, gap_us: u32, start_sql: [:0]const u8) Error!void {
-        const page = conn.snap.?;
+    // -- Transactions -------------------------------------------------------------
+
+    fn resetTxn(conn: *Conn) void {
+        conn.txn = .none;
+        conn.decl_r = 0;
+        conn.decl_w = 0;
+        conn.cut_win = 0;
+        conn.marker_num = 0;
+        conn.marker_mask = 0;
+        conn.in_commit = false;
+        conn.hook_w = 0;
+        conn.hook_ro = 0;
+        conn.frame_seen = 0;
+        conn.commit_frame = 0;
+        conn.synced_any = false;
+        conn.any_commit_frame = false;
         conn.snapshot_open = false;
+    }
+
+    /// Roll back a transaction a begin left open, release everything.
+    fn abandonBegin(conn: *Conn) void {
+        if (c.sqlite3_get_autocommit(conn.db) == 0) _ = c.sqlite3_exec(conn.db, "rollback", null, null, null);
+        conn.releaseAll();
+        conn.resetTxn();
+    }
+
+    /// Copy the cut, all under one unchanged `seq`: each member's `ver`,
+    /// and, if `full` or some window is open, its header: the saved one if
+    /// its window is open, its live one otherwise. Returns whether the cut
+    /// has headers (the read must open snapshots).
+    fn takeCut(conn: *Conn, full: bool) Error!bool {
+        const p = conn.snap.?;
         while (true) {
-            const s1 = @atomicLoad(u64, &page.seq, .seq_cst);
-            // Check after reading the sequence: a writer that rolls back
-            // after publishing marks the set broken before the window ends.
-            if (!conn.markersReadable(s1)) return error.Broken;
-            if (s1 & 1 == 0) {
-                try conn.exec(start_sql);
-                try conn.pinMembers(gap_us);
-                if (fault.mutated("no-seq-check") or @atomicLoad(u64, &page.seq, .seq_cst) == s1) return;
-                conn.exec("rollback") catch {};
-                conn.stats.seq_retries += 1;
-                continue;
-            }
-            // This window may restart a member's WAL, which a snapshot's
-            // read mark would refuse.
-            if (@atomicLoad(u32, &page.restart_due, .seq_cst) != 0 and !(hooks and experiment.admission == .off)) {
-                conn.stats.admission_waits += 1;
-                if (hooks) _ = @atomicRmw(u64, &experiment.admission_waits, .Add, 1, .monotonic);
-                try conn.waitWindowEnd(s1);
-                continue;
-            }
-            var hdrs: [max_members][48]u8 = undefined;
-            const shared: *volatile [max_members][48]u8 = &page.hdr;
+            const s1 = conn.evenSeq();
+            const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
+            const win = d.win;
+            conn.cut_win = win;
+            conn.cut_fence = d.fence;
             for (0..max_members) |m| {
-                if (conn.has(m)) hdrs[m] = shared[m];
+                if (conn.has(m)) conn.cut_ver[m] = d.ver[m];
             }
-            // A read-modify-write orders the copy before the recheck.
-            if (@atomicRmw(u64, &page.seq, .Add, 0, .seq_cst) != s1) {
-                conn.stats.seq_retries += 1;
-                continue;
-            }
-            try conn.exec(start_sql);
-            if (fault.mutated("no-snapshot-open")) {
-                try conn.pinMembers(gap_us);
-                return;
-            }
-            var opened = true;
-            conn.opening_seq = s1;
-            conn.ckpt_race = false;
-            for (0..max_members) |m| {
-                if (!conn.has(m)) continue;
-                if (m != 0 and gap_us != 0) _ = sys.usleep(gap_us);
-                var snapshot: c.sqlite3_snapshot = .{ .hidden = hdrs[m] };
-                if (c.sqlite3_snapshot_open(conn.db, conn.schemas[m].ptr, &snapshot) != c.SQLITE_OK) {
-                    opened = false;
-                    break;
-                }
-            }
-            conn.opening_seq = 0;
-            conn.ckpt_skipped = @splat(false);
-            if (conn.ckpt_race) {
-                conn.exec("rollback") catch {};
-                continue;
-            }
-            if (opened) {
+            const headers = full or win != 0;
+            if (headers) {
                 for (0..max_members) |m| {
-                    if (conn.has(m)) conn.snapshot_mx[m] = std.mem.readInt(u32, hdrs[m][16..20], native_endian);
+                    if (!conn.has(m)) continue;
+                    const held = (conn.r_ex | conn.r_sh) & slotBit(m) != 0;
+                    if (win & slotBit(m) != 0 and !fault.mutated("no-window-cut")) {
+                        for (&conn.cut[m], 0..) |*byte, i| byte.* = d.hdr[m][i];
+                        var live: [48]u8 = undefined;
+                        try conn.liveHeader(m, &live, held);
+                        if (!hdrSaltsEqual(&live, &conn.cut[m])) {
+                            // The window's commit restarted the WAL (only
+                            // after a full checkpoint): the state before it
+                            // is the database file alone.
+                            std.mem.writeInt(u32, conn.cut[m][16..20], 0, native_endian);
+                            @memcpy(conn.cut[m][32..40], live[32..40]);
+                        }
+                    } else {
+                        try conn.liveHeader(m, &conn.cut[m], held);
+                    }
+                    test_delay.hitm("cut-m", m);
                 }
-                conn.snapshot_open = true;
-                conn.stats.snapshot_reads += 1;
-                return;
             }
-            // The saved state is no longer available (rare: SQLite could not
-            // keep a read mark at it). Wait for the window to end.
-            conn.exec("rollback") catch {};
-            conn.stats.snapshot_waits += 1;
-            if (hooks) _ = @atomicRmw(u64, &experiment.snapshot_waits, .Add, 1, .monotonic);
-            try conn.waitWindowEnd(s1);
+            if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) == s1) {
+                conn.cut_seq = s1;
+                return headers;
+            }
+            conn.stats.seq_retries += 1;
         }
     }
 
-    /// Wait for the publication window with sequence `s1` to end.
-    fn waitWindowEnd(conn: *Conn, s1: u64) Error!void {
-        const start = monotonicNs();
-        defer conn.stats.window_wait_ns += monotonicNs() - start;
-        while (@atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == s1) {
-            if (!conn.writerLive()) return error.Broken;
-            _ = sys.usleep(50);
+    /// Start the read transaction on every member, in order.
+    fn pinMembers(conn: *Conn, gap_us: u32) Error!void {
+        for (0..max_members) |i| {
+            if (!conn.has(i)) continue;
+            if (i != 0 and gap_us != 0) _ = sys.usleep(gap_us);
+            var buf: [96]u8 = undefined;
+            const sql = bufPrintZ(&buf, "select count(*) from {s}.sqlite_schema", .{conn.schemas[i]}) catch return error.Io;
+            try conn.exec(sql);
+            test_delay.hitm("pin-m", i);
         }
+    }
+
+    /// Open a snapshot at the cut on every member. error.Retry: a snapshot
+    /// could not open there, or a checkpoint raced the opens.
+    fn openSnapshots(conn: *Conn, gap_us: u32) Error!void {
+        conn.opening = true;
+        conn.ckpt_race = false;
+        defer {
+            conn.opening = false;
+            conn.ckpt_skipped = @splat(false);
+        }
+        for (0..max_members) |m| {
+            if (!conn.has(m)) continue;
+            if (m != 0 and gap_us != 0) _ = sys.usleep(gap_us);
+            conn.refused = .none;
+            var snapshot: c.sqlite3_snapshot = .{ .hidden = conn.cut[m] };
+            const rc = c.sqlite3_snapshot_open(conn.db, conn.schemas[m].ptr, &snapshot);
+            if (rc != c.SQLITE_OK) {
+                conn.log("snapshot_open member {d} rc={d}", .{ m, rc });
+                if (conn.refused == .rebuild) return error.Rebuild;
+                conn.stats.snapshot_retries += 1;
+                return error.Retry;
+            }
+        }
+        if (conn.ckpt_race) return error.Retry;
+        for (0..max_members) |m| {
+            if (conn.has(m)) conn.snapshot_mx[m] = hdrMx(&conn.cut[m]);
+        }
+        conn.snapshot_open = true;
+    }
+
+    const BeginKind = enum { read, occ, declared };
+
+    /// Run one begin attempt with the restarts the protocol allows: a
+    /// rebuild outside the transaction (N3) or fence recovery, each at most
+    /// 8 times in all; a failed snapshot open until the busy timeout.
+    fn beginLoop(conn: *Conn, kind: BeginKind, rmask: u32, wmask: u32, gap_us: u32, start: [:0]const u8) Error!void {
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        var restarts: u32 = 0;
+        var attempt: u32 = 0;
+        while (true) : (attempt += 1) {
+            const result = switch (kind) {
+                .read => conn.readOnce(gap_us, start, attempt != 0),
+                .occ => conn.occOnce(start),
+                .declared => conn.declaredOnce(rmask, wmask, start),
+            };
+            result catch |err| switch (err) {
+                error.Retry => {
+                    if (monotonicNs() > deadline) return error.Busy;
+                    continue;
+                },
+                error.Rebuild => {
+                    if (restarts >= 8 or fault.mutated("no-rebuild-restart")) return err;
+                    restarts += 1;
+                    conn.stats.rebuild_restarts += 1;
+                    try conn.rebuildMembers(conn.rebuild);
+                    continue;
+                },
+                error.Fenced => {
+                    if (restarts >= 8 or fault.mutated("no-fence-recovery")) return err;
+                    restarts += 1;
+                    try conn.recoverFence(conn.fenced_member);
+                    continue;
+                },
+                else => return err,
+            };
+            return;
+        }
+    }
+
+    /// Begin a read transaction that sees every member at one cut. `gap_us`
+    /// waits between pinning members, to widen the window a mixed view
+    /// needs.
+    pub fn beginRead(conn: *Conn, gap_us: u32) Error!void {
+        return conn.beginReadAs(gap_us, "begin");
+    }
+
+    /// `beginRead`, with `start` as the statement that opens the transaction
+    /// (`begin`, or a `savepoint` in autocommit mode).
+    pub fn beginReadAs(conn: *Conn, gap_us: u32, start: [:0]const u8) Error!void {
+        if (conn.mode != .cwal) {
+            try conn.exec(start);
+            conn.pinMembers(gap_us) catch |err| {
+                conn.exec("rollback") catch {};
+                return err;
+            };
+            return;
+        }
+        return conn.beginLoop(.read, 0, 0, gap_us, start);
+    }
+
+    /// With no window open, pin every member normally and check that no
+    /// page update happened meanwhile (every publication is inside a
+    /// window). Otherwise, or after a failed attempt, open snapshots at a
+    /// cut with headers.
+    fn readOnce(conn: *Conn, gap_us: u32, start: [:0]const u8, full: bool) Error!void {
+        conn.resetTxn();
+        errdefer conn.abandonBegin();
+        const headers = try conn.takeCut(full);
+        try conn.exec(start);
+        conn.txn = .read;
+        if (!headers) {
+            try conn.pinMembers(gap_us);
+            if (fault.mutated("no-seq-check") or @atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == conn.cut_seq) return;
+            conn.stats.seq_retries += 1;
+            return error.Retry;
+        }
+        test_delay.hit("snap");
+        if (fault.mutated("no-snapshot-open")) return conn.pinMembers(gap_us);
+        try conn.openSnapshots(gap_us);
+        conn.stats.snapshot_reads += 1;
+    }
+
+    /// Begin an optimistic write transaction: a cut of every member now;
+    /// R[s] EX at the first write to s, refused (`Conflict`) if s changed
+    /// since the cut; read-only members validated at commit.
+    pub fn beginOcc(conn: *Conn) Error!void {
+        if (conn.mode != .cwal or conn.role != .writer) return error.ProtocolViolation;
+        return conn.beginLoop(.occ, 0, 0, 0, "begin");
+    }
+
+    fn occOnce(conn: *Conn, start: [:0]const u8) Error!void {
+        conn.resetTxn();
+        errdefer conn.abandonBegin();
+        _ = try conn.takeCut(true);
+        // A fenced member would refuse the first write to it or the
+        // commit: recover it first and restart, as a declared begin does.
+        if (conn.cut_fence & conn.present != 0) {
+            conn.fenced_member = @intCast(@ctz(conn.cut_fence & conn.present));
+            return error.Fenced;
+        }
+        test_delay.hit("snap");
+        try conn.exec(start);
+        conn.txn = .occ;
+        try conn.openSnapshots(0);
+    }
+
+    /// Begin a declared transaction: R[s] SH on each read member and EX on
+    /// each write member, in slot order, waiting up to the busy timeout
+    /// (`Busy`). Writing another member fails. A fenced member is recovered
+    /// and the begin restarts.
+    pub fn beginDeclared(conn: *Conn, rmask: u32, wmask: u32) Error!void {
+        return conn.beginDeclaredAs(rmask, wmask, "begin");
+    }
+
+    /// `beginDeclared`, with `start` as the statement that opens the
+    /// transaction.
+    pub fn beginDeclaredAs(conn: *Conn, rmask: u32, wmask: u32, start: [:0]const u8) Error!void {
+        if (conn.mode != .cwal) return conn.exec(start);
+        if (conn.role != .writer and wmask != 0) return error.ProtocolViolation;
+        return conn.beginLoop(.declared, rmask, wmask, 0, start);
+    }
+
+    fn declaredOnce(conn: *Conn, rmask: u32, wmask: u32, start: [:0]const u8) Error!void {
+        conn.resetTxn();
+        errdefer conn.abandonBegin();
+        try conn.reserve(rmask, wmask);
+        conn.txn = .declared;
+        try conn.exec(start);
+    }
+
+    /// Take the declared reservations (R[s] SH for read members, EX for
+    /// write members, in slot order) and record the footprint. A read
+    /// member's wal-index that needs a rebuild ends the attempt: a
+    /// transaction holding R[s] SH cannot rebuild it (N3).
+    fn reserve(conn: *Conn, rmask_in: u32, wmask_in: u32) Error!void {
+        const rmask = rmask_in & conn.present;
+        const wmask = wmask_in & conn.present;
+        conn.decl_r = rmask & ~wmask;
+        conn.decl_w = wmask;
+        try conn.reserveRun(rmask | wmask, wmask);
+        for (0..max_members) |m| {
+            const b = slotBit(m);
+            if ((rmask | wmask) & b == 0) continue;
+            const ex = wmask & b != 0;
+            if (!ex and fault.mutated("declared-no-read-reservation")) continue;
+            if ((if (ex) conn.r_ex else conn.r_sh) & b != 0) continue;
+            try conn.acquireR(m, ex, true);
+        }
+        for (0..max_members) |m| {
+            if (conn.r_sh & slotBit(m) == 0) continue;
+            var live: [48]u8 = undefined;
+            try conn.liveHeader(m, &live, true);
+        }
+    }
+
+    /// Take every reservation in `want` with one request when they are all
+    /// of one kind over consecutive slots and none is held yet (a writer
+    /// declaring its whole set), then run each member's death check. The
+    /// request takes all or none without waiting, so it cannot deadlock;
+    /// when it does not apply or is refused, `reserve` takes the members
+    /// one by one, in slot order, waiting as before.
+    fn reserveRun(conn: *Conn, want: u32, wmask: u32) Error!void {
+        const run = slotRun(want) orelse return;
+        if ((conn.r_ex | conn.r_sh) & want != 0) return;
+        const ex = wmask == want;
+        if (!ex and (wmask != 0 or fault.mutated("declared-no-read-reservation"))) return;
+        if (!ofd.tryLockRange(conn.lock_fd, rByte(run.lo), @intCast(run.len), if (ex) .exclusive else .shared)) return;
+        const end = run.lo + run.len;
+        for (run.lo..end) |m| {
+            conn.heldR(m, ex) catch |err| {
+                if (m + 1 < end) ofd.unlockRange(conn.lock_fd, rByte(m + 1), @intCast(end - m - 1));
+                return err;
+            };
+        }
+    }
+
+    /// `reserve` with the begin's restarts, outside any transaction, for a
+    /// caller that runs its own statements under the reservations
+    /// (`holdAlone`, `beginWriteStatement`).
+    fn acquireDeclared(conn: *Conn, rmask: u32, wmask: u32) Error!void {
+        var restarts: u32 = 0;
+        while (true) {
+            conn.reserve(rmask, wmask) catch |err| {
+                conn.releaseAll();
+                if (restarts >= 8) return err;
+                restarts += 1;
+                switch (err) {
+                    error.Rebuild => {
+                        conn.stats.rebuild_restarts += 1;
+                        try conn.rebuildMembers(conn.rebuild);
+                    },
+                    error.Fenced => try conn.recoverFence(conn.fenced_member),
+                    else => return err,
+                }
+                continue;
+            };
+            return;
+        }
+    }
+
+    /// Before a statement that may write or start a transaction on a
+    /// writer in autocommit mode: R[s] EX on every member, in slot order,
+    /// until the statement (or the transaction it starts) ends
+    /// (`endStatement`). Its reads then see no other writer's commit in
+    /// progress, so they are one state of the set.
+    pub fn beginWriteStatement(conn: *Conn) Error!void {
+        if (conn.mode != .cwal or conn.role != .writer) return;
+        if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
+        conn.autoCheckpoint();
+        try conn.acquireDeclared(conn.present, conn.present);
+        conn.decl_w = conn.present;
+        conn.txn = .declared;
+    }
+
+    /// Run one statement as its own transaction. A statement that writes
+    /// several members cannot autocommit (it would carry no markers), so it
+    /// runs inside an explicit transaction.
+    pub fn autocommit(conn: *Conn, sql: [:0]const u8) Error!void {
+        if (conn.mode != .cwal) return conn.exec(sql);
+        conn.autoCheckpoint();
+        try conn.beginDeclared(conn.present, conn.present);
+        conn.exec(sql) catch |err| {
+            conn.rollbackOpen();
+            return err;
+        };
+        conn.commit() catch |err| {
+            conn.rollbackOpen();
+            return err;
+        };
+    }
+
+    /// Roll back the transaction, if a failed statement or commit has not
+    /// already ended it (SQLite rolls back on I/O errors and full disks).
+    pub fn rollbackOpen(conn: *Conn) void {
+        if (c.sqlite3_get_autocommit(conn.db) == 0) conn.exec("rollback") catch {};
+        conn.endStatement();
+    }
+
+    // -- Commits --------------------------------------------------------------------
+
+    /// Commit the open write transaction. A transaction that writes two or
+    /// more members first records its number and member set (its commit
+    /// marker) in each of them.
+    pub fn commit(conn: *Conn) Error!void {
+        try conn.writeMarkers();
+        defer conn.endCommit();
+        try conn.exec("commit");
+    }
+
+    /// The first half of `commit`, for a caller that commits with its own
+    /// statement (`COMMIT`, or the `RELEASE` of an outermost savepoint):
+    /// when the open transaction has write-locked two or more members, take
+    /// the next marker number and write its markers in each of them, so the
+    /// commit hook accepts the next commit. Call `endCommit` once that
+    /// statement has run.
+    pub fn writeMarkers(conn: *Conn) Error!void {
+        if (conn.mode != .cwal or fault.mutated("no-markers")) return;
+        const mask = conn.write_locked & ~conn.temp_r & conn.present;
+        if (@popCount(mask) < 2) return;
+        const n = @atomicRmw(u64, &conn.snap.?.ctr, .Add, 1, .seq_cst) + 1;
+        {
+            conn.internal = true;
+            defer conn.internal = false;
+            for (0..max_members) |m| {
+                if (mask & slotBit(m) == 0) continue;
+                var buf: [160]u8 = undefined;
+                try conn.exec(bufPrintZ(&buf, "update {s}." ++ marker_table ++ " set txn = {d}, mask = {d} where k = 0", .{ conn.schemas[m], n, mask }) catch return error.Io);
+            }
+        }
+        conn.marker_num = n;
+        conn.marker_mask = mask;
+    }
+
+    /// The second half of `commit`: a later commit needs markers of its own,
+    /// also when the statement after `writeMarkers` did not commit.
+    pub fn endCommit(conn: *Conn) void {
+        conn.marker_num = 0;
+        conn.marker_mask = 0;
+        conn.declared = null;
+    }
+
+    /// Read and write members as slot masks (`slotBit`).
+    pub const Masks = struct { read: u32 = 0, write: u32 = 0 };
+
+    /// Record the footprint of the transaction that just began (null when it
+    /// declared none) and start counting the members it reads (#313).
+    pub fn declare(conn: *Conn, footprint: ?Masks) void {
+        conn.declared = footprint;
+        conn.read_touched = 0;
+    }
+
+    /// The members the open transaction has read and write-locked so far
+    /// (a write lock for SQLite's wal-index rebuild is no write).
+    pub fn touched(conn: *const Conn) Masks {
+        return .{ .read = conn.read_touched, .write = conn.write_locked & ~conn.temp_r & conn.present };
+    }
+
+    fn commitHook(arg: ?*anyopaque) callconv(.c) c_int {
+        const conn: *Conn = @ptrCast(@alignCast(arg.?));
+        const w = conn.write_locked & ~conn.temp_r & conn.present;
+        // A reader commits only what touches no member: TEMP tables.
+        if (conn.role != .writer) return @intFromBool(w != 0);
+        // Only TEMP was written: no member commits, so no phase two or
+        // rollback hook would end this commit.
+        if (w == 0) return 0;
+        fault.event("commit-hook");
+        test_delay.hit("hook-begin");
+        const optimistic = conn.txn == .occ or conn.txn == .read;
+        const ro: u32 = switch (conn.txn) {
+            .declared => conn.decl_r & ~w,
+            .occ, .read => conn.present & ~w,
+            .none => 0,
+        };
+        // A cross-file commit without markers could not be recovered.
+        if (@popCount(w) >= 2 and (conn.marker_num == 0 or conn.marker_mask != w) and !fault.mutated("no-markers")) {
+            conn.violation = true;
+            conn.refused = .protocol;
+            return 1;
+        }
+        if (optimistic and !fault.mutated("occ-no-read-validation")) {
+            // A read-only member that a dead writer's commit still names
+            // (window open, or fenced) would fail validation until some
+            // handle took R[m] and ran the death check, which nothing
+            // here would ever do: run it now. A live owner holds R[m] EX,
+            // so the try fails and validation refuses as before.
+            for (0..max_members) |m| {
+                const b = slotBit(m);
+                if (ro & b == 0 or (conn.r_ex | conn.r_sh) & b != 0 or !conn.deathCheckNeeded(m, false)) continue;
+                conn.acquireR(m, false, false) catch |err| switch (err) {
+                    error.Busy => continue,
+                    error.Fenced => {
+                        conn.refused = .fenced;
+                        return 1;
+                    },
+                    else => {
+                        conn.refused = .protocol;
+                        return 1;
+                    },
+                };
+            }
+        }
+        conn.pageLock();
+        const cur = conn.view();
+        if (optimistic and !fault.mutated("occ-no-read-validation")) {
+            for (0..max_members) |m| {
+                const b = slotBit(m);
+                if (ro & b == 0) continue;
+                var owned = false;
+                for (cur.commit) |e| {
+                    if (e.active != 0 and e.wmask & b != 0) owned = true;
+                }
+                if (conn.cut_win & b != 0 or cur.ver[m] != conn.cut_ver[m] or cur.win & b != 0 or cur.fence & b != 0 or owned) {
+                    conn.pageUnlock();
+                    conn.refused = .conflict;
+                    conn.log("commit hook: read member {d} changed", .{m});
+                    return 1;
+                }
+            }
+            // Hold R[m] SH on read-only members until the windows close.
+            for (0..max_members) |m| {
+                const b = slotBit(m);
+                if (ro & b == 0 or (conn.r_ex | conn.r_sh) & b != 0) continue;
+                if (!conn.tryR(m, false)) {
+                    conn.pageUnlock();
+                    conn.refused = .busy;
+                    return 1;
+                }
+                conn.r_sh |= b;
+            }
+        }
+        // A statement's transaction (SQL text, no strategy) has no read set:
+        // it may have read a fenced member as it was before the fenced
+        // commit, and recovery after a crash can still keep that commit (a
+        // single-member commit has no markers). Refuse it while any member
+        // is fenced, as the single-writer engine refused every commit of a
+        // broken set; a strategy's begin recovers the fence.
+        const fence_hit = if (conn.txn == .none and !fault.mutated("statement-ignores-fence")) cur.fence & conn.present else cur.fence & w;
+        if (fence_hit != 0) {
+            conn.pageUnlock();
+            conn.refused = .fenced;
+            return 1;
+        }
+        const solo_quiet = @popCount(w) == 1 and fault.mutated("no-solo-window");
+        const d = conn.pageBegin();
+        for (0..max_members) |m| {
+            if (w & slotBit(m) == 0 or solo_quiet) continue;
+            d.win |= slotBit(m);
+            conn.liveHeader(m, &d.hdr[m], true) catch {};
+        }
+        const read_intent = conn.txn != .none and !fault.mutated("no-read-intent");
+        d.commit[conn.slot.?] = .{ .active = 1, .wmask = w, .rmask = if (read_intent) ro else 0, .tid = conn.tid, .num = conn.marker_num };
+        conn.pageCommit(solo_quiet);
+        conn.pageUnlock();
+        conn.in_commit = true;
+        conn.hook_w = w;
+        conn.hook_ro = ro;
+        conn.frame_seen = 0;
+        conn.commit_frame = 0;
+        conn.synced_any = false;
+        conn.any_commit_frame = false;
+        conn.log("commit hook w={x} ro={x} num={d}", .{ w, ro, conn.marker_num });
+        test_delay.hit("hook");
+        return 0;
+    }
+
+    /// The first FCNTL_COMMIT_PHASETWO of a commit: SQLite runs phase one
+    /// (WAL frames, sync, wal-index update) for every member before phase
+    /// two of any, so every member has published. Close the windows.
+    fn phaseTwo(conn: *Conn) void {
+        if (conn.mode != .cwal or !conn.in_commit) return;
+        fault.event("phase-two");
+        test_delay.hit("phase2");
+        conn.stats.commits += 1;
+        if (@popCount(conn.hook_w) >= 2) conn.stats.cross_commits += 1;
+        conn.closeWindows(true);
+        test_delay.hit("closed");
+    }
+
+    fn closeWindows(conn: *Conn, bump: bool) void {
+        const w = conn.hook_w;
+        const quiet = @popCount(w) == 1 and fault.mutated("no-solo-window");
+        conn.pageLock();
+        const d = conn.pageBegin();
+        for (0..max_members) |m| {
+            if (w & slotBit(m) == 0) continue;
+            if (bump) d.ver[m] += 1;
+            d.win &= ~slotBit(m);
+        }
+        d.commit[conn.slot.?] = .{};
+        conn.pageCommit(quiet);
+        conn.pageUnlock();
+        conn.in_commit = false;
+        // A statement's reservations whose write lock is gone.
+        for (0..max_members) |m| {
+            if (conn.stmt_r & slotBit(m) != 0 and conn.write_locked & slotBit(m) == 0) conn.dropR(m);
+        }
+    }
+
+    fn rollbackHook(arg: ?*anyopaque) callconv(.c) void {
+        const conn: *Conn = @ptrCast(@alignCast(arg.?));
+        conn.failedCommit();
+    }
+
+    /// A commit the hook approved failed. A member that published cannot be
+    /// taken back while other handles may read it: fence the footprint and
+    /// keep the windows open. Otherwise truncate each write member's
+    /// unpublished frames durably, and fence if that fails.
+    fn failedCommit(conn: *Conn) void {
+        if (!conn.in_commit) return;
+        conn.in_commit = false;
+        const w = conn.hook_w;
+        const foot = if (fault.mutated("fence-wset-only")) w else w | conn.hook_ro;
+        const entry: Entry = .{ .active = 1, .wmask = w, .rmask = conn.hook_ro, .tid = conn.tid, .num = conn.marker_num };
+        conn.pageLock();
+        defer conn.pageUnlock();
+        var published = false;
+        for (0..max_members) |m| {
+            if (w & slotBit(m) == 0) continue;
+            var live: [48]u8 = undefined;
+            conn.liveHeader(m, &live, true) catch {
+                published = true;
+                continue;
+            };
+            if (publishedSince(&live, &conn.view().hdr[m])) published = true;
+        }
+        conn.log("commit failed published={}", .{published});
+        if (published and !fault.mutated("no-fence-on-rollback")) {
+            const d = conn.pageBegin();
+            recordFence(d, entry, foot);
+            d.commit[conn.slot.?] = .{};
+            conn.pageCommit(false);
+            conn.stats.fenced_failed += 1;
+            return;
+        }
+        var failed = false;
+        if (!fault.mutated("no-truncate-on-failure")) {
+            for (0..max_members) |m| {
+                if (w & slotBit(m) == 0) continue;
+                conn.discardUnpublished(m, "rollback") catch {
+                    failed = true;
+                };
+            }
+        }
+        const d = conn.pageBegin();
+        if (failed and !fault.mutated("no-rollback-broken")) {
+            recordFence(d, entry, foot);
+            conn.stats.fenced_failed += 1;
+        } else {
+            d.win &= ~w;
+            conn.stats.truncated_failed += 1;
+        }
+        d.commit[conn.slot.?] = .{};
+        conn.pageCommit(false);
+    }
+
+    /// Before `VACUUM` of one member on this writer. `sqlite3RunVacuum`
+    /// commits through the b-tree layer, so the commit hook never runs: take
+    /// R[s] EX on every member and open every member's window here, as the
+    /// hook would for a commit of the whole set, so the frame guard accepts
+    /// the commit frame. Its `ATTACH` of `vacuum_db` bypasses the
+    /// authorizer. `VACUUM INTO` writes only its output file, which is no
+    /// member, so it needs only the bypass (`commits = false`). Call
+    /// `endVacuum` once the statement has run.
+    pub fn beginVacuum(conn: *Conn, commits: bool) Error!void {
+        if (conn.role != .writer) return error.Sqlite;
+        if (!commits) {
+            conn.internal = true;
+            return;
+        }
+        if (c.sqlite3_get_autocommit(conn.db) == 0) return error.Sqlite;
+        conn.resetTxn();
+        try conn.acquireDeclared(conn.present, conn.present);
+        conn.decl_w = conn.present;
+        conn.txn = .declared;
+        conn.internal = true;
+        conn.pageLock();
+        const d = conn.pageBegin();
+        for (0..max_members) |m| {
+            if (!conn.has(m)) continue;
+            d.win |= slotBit(m);
+            conn.liveHeader(m, &d.hdr[m], true) catch {};
+        }
+        d.commit[conn.slot.?] = .{ .active = 1, .wmask = conn.present };
+        conn.pageCommit(false);
+        conn.pageUnlock();
+        conn.in_commit = true;
+        conn.hook_w = conn.present;
+        conn.hook_ro = 0;
+        conn.any_commit_frame = false;
+    }
+
+    /// After `beginVacuum`. Phase two has closed the windows of a commit
+    /// that finished; end one the statement stopped before or during its
+    /// commit.
+    pub fn endVacuum(conn: *Conn) void {
+        conn.internal = false;
+        if (conn.in_commit) {
+            if (conn.any_commit_frame) conn.failedCommit() else conn.closeWindows(false);
+        }
+        if (c.sqlite3_get_autocommit(conn.db) != 0) {
+            conn.releaseAll();
+            conn.resetTxn();
+        }
+    }
+
+    // -- Online fence recovery -------------------------------------------------------
+
+    /// Finish or roll back the fenced commit whose footprint holds member m,
+    /// outside any transaction (notes/cwal-multiwriter-engine.md, "Online
+    /// fence recovery"). Bounded by the busy timeout (`Busy`); refused
+    /// (`ProtocolViolation`) if the commit's frames were checkpointed.
+    /// Crash-safe: the record stays until the last page update.
+    pub fn recoverFence(conn: *Conn, m: usize) Error!void {
+        if (conn.mode != .cwal) return error.ProtocolViolation;
+        if (c.sqlite3_get_autocommit(conn.db) == 0) return error.Fenced;
+        var d0: Data = undefined;
+        _ = conn.readPage(&d0);
+        if (d0.fence & slotBit(m) == 0) return;
+        var idx: ?usize = null;
+        for (d0.fenced, 0..) |e, i| {
+            if (e.active != 0 and (e.wmask | e.rmask) & slotBit(m) != 0) idx = i;
+        }
+        const i = idx orelse {
+            conn.log("member {d} fenced without a record", .{m});
+            return error.Fenced;
+        };
+        const rec = d0.fenced[i];
+        const foot = if (fault.mutated("fence-wset-only")) rec.wmask else rec.wmask | rec.rmask;
+        if ((foot | d0.fence) & ~conn.present != 0 and foot & ~conn.present != 0) return error.ProtocolViolation;
+        conn.stats.fence_recoveries += 1;
+        fault.event("fence-begin");
+        test_delay.hit("fence-begin");
+
+        // 1. R EX on the footprint, in slot order, bounded by the timeout.
+        var held: u32 = 0;
+        defer for (0..max_members) |s| {
+            if (held & slotBit(s) != 0) ofd.unlock(conn.lock_fd, rByte(s));
+        };
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        for (0..max_members) |s| {
+            if (foot & slotBit(s) == 0) continue;
+            while (!conn.tryR(s, true)) {
+                if (monotonicNs() > deadline) return error.Busy;
+                _ = sys.usleep(100);
+            }
+            held |= slotBit(s);
+        }
+        test_delay.hit("fence-reserved");
+
+        // 2. The record, again, under the page lock.
+        var saved: [max_members][48]u8 = undefined;
+        conn.pageLock();
+        {
+            const cur = conn.view();
+            if (!std.meta.eql(cur.fenced[i], rec)) {
+                conn.pageUnlock();
+                return;
+            }
+            // 3. Complete if every write member published.
+            var complete = true;
+            for (0..max_members) |s| {
+                if (rec.wmask & slotBit(s) == 0) continue;
+                saved[s] = cur.hdr[s];
+                const f = conn.member_db[s] orelse {
+                    conn.pageUnlock();
+                    return error.ProtocolViolation;
+                };
+                var live: [48]u8 = undefined;
+                const valid = readHeaderCopies(f, &live) orelse {
+                    conn.pageUnlock();
+                    return error.ProtocolViolation;
+                };
+                // A header torn by a writer that died between its two copies
+                // was being published.
+                if (valid and !publishedSince(&live, &cur.hdr[s])) complete = false;
+            }
+            if (complete and !fault.mutated("fence-always-drop")) {
+                // 4. One page update makes the commit visible everywhere.
+                const d = conn.pageBegin();
+                for (0..max_members) |s| {
+                    if (rec.wmask & slotBit(s) == 0) continue;
+                    d.win &= ~slotBit(s);
+                    d.ver[s] += 1;
+                }
+                d.fence &= ~foot;
+                d.fenced[i] = .{};
+                conn.pageCommit(false);
+                conn.pageUnlock();
+                conn.stats.fence_completed += 1;
+                conn.log("fence {d} completed", .{rec.num});
+                return;
+            }
+        }
+        conn.pageUnlock();
+
+        // 5. Torn: put each write member back at its saved header.
+        for (0..max_members) |s| {
+            if (rec.wmask & slotBit(s) == 0) continue;
+            try conn.rollBackMember(s, &saved[s], deadline);
+            test_delay.hitm("fence-member-m", s);
+        }
+        conn.pageLock();
+        {
+            const cur = conn.view();
+            if (std.meta.eql(cur.fenced[i], rec)) {
+                const d = conn.pageBegin();
+                d.win &= ~rec.wmask;
+                d.fence &= ~foot;
+                d.fenced[i] = .{};
+                conn.pageCommit(false);
+            }
+        }
+        conn.pageUnlock();
+        conn.stats.fence_dropped += 1;
+        conn.log("fence {d} dropped", .{rec.num});
+    }
+
+    /// Fence recovery, torn: put member s back at the header its window
+    /// saved, under SQLite's WAL write lock. Truncate the WAL to the saved
+    /// end (to 0 if the commit restarted the WAL), then write the saved
+    /// header, or the synthetic one (the restarted WAL's salts, mxFrame 0),
+    /// into both wal-index header copies as walIndexWriteHdr does. Readers
+    /// reading past the saved end are waited for first.
+    fn rollBackMember(conn: *Conn, s: usize, saved: *const [48]u8, deadline: u64) Error!void {
+        const now = monotonicNs();
+        const f = try conn.walWriteLock(s, if (deadline > now) (deadline - now) / std.time.ns_per_ms else 0);
+        defer walWriteUnlock(f);
+        const shm = shmOf(f) orelse return error.ProtocolViolation;
+        var buf: [1100]u8 = undefined;
+        const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[s]}) catch return error.Io;
+        const fd = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
+        defer if (fd >= 0) {
+            _ = sys.close(fd);
+        };
+        var file_hdr: [wal_header_size]u8 = undefined;
+        const got = if (fd >= 0) libc.pread(fd, &file_hdr, file_hdr.len, 0) else 0;
+        const same = got == file_hdr.len and std.mem.eql(u8, file_hdr[16..24], saved[32..40]);
+        var target = saved.*;
+        if (!same and got == file_hdr.len) {
+            std.mem.writeInt(u32, target[16..20], 0, native_endian);
+            @memcpy(target[32..40], file_hdr[16..24]);
+        }
+        const target_mx = hdrMx(&target);
+        // nBackfill (WalCkptInfo at 96): the commit's frames must not have
+        // been copied into the database file.
+        const backfill = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(@volatileCast(shm + 96)))), .seq_cst);
+        if (backfill > target_mx and !fault.mutated("fence-no-backfill-check")) {
+            conn.log("fence member {d}: frames checkpointed (nBackfill={d} > {d})", .{ s, backfill, target_mx });
+            last_recovery = "refused";
+            return error.ProtocolViolation;
+        }
+        // Readers holding a read mark past the target read the commit's
+        // frames: wait until they are gone, and keep them out meanwhile.
+        var readers: u32 = 0;
+        defer for (1..5) |r| {
+            if (readers & slotBit(r) != 0) _ = realMethods(f).xShmLock.?(f.real, @intCast(wal_read_lock0 + r), 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
+        };
+        for (1..5) |r| {
+            const mark = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(@volatileCast(shm + 100 + 4 * r)))), .seq_cst);
+            if (mark == 0xffffffff or mark <= target_mx) continue;
+            while (realMethods(f).xShmLock.?(f.real, @intCast(wal_read_lock0 + r), 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) != c.SQLITE_OK) {
+                if (monotonicNs() > deadline) return error.Busy;
+                _ = sys.usleep(100);
+            }
+            readers |= slotBit(r);
+        }
+        if (fd >= 0) {
+            const keep = if (same) frameEnd(&target) else 0;
+            const size = fileSize(fd) orelse return error.Io;
+            if (size > keep) {
+                try truncateDurably(fd, wal, keep, "fence");
+                conn.stats.discarded_bytes += @intCast(size - keep);
+            }
+        }
+        test_delay.hitm("fence-truncated-m", s);
+        var live: [48]u8 = undefined;
+        const valid = readHeaderCopies(f, &live) orelse return error.ProtocolViolation;
+        if (valid and std.mem.eql(u8, &live, &target)) return;
+        // A new change counter makes every connection drop its page cache.
+        const change = std.mem.readInt(u32, (if (valid) &live else saved)[8..12], native_endian);
+        std.mem.writeInt(u32, target[8..12], change +% 1, native_endian);
+        hdrSeal(&target);
+        for (target, 0..) |byte, k| shm[48 + k] = byte;
+        realMethods(f).xShmBarrier.?(f.real);
+        for (target, 0..) |byte, k| shm[k] = byte;
+        realMethods(f).xShmBarrier.?(f.real);
+    }
+
+    // -- State --------------------------------------------------------------------------
+
+    /// Some member is fenced now: a commit failed or died after publishing
+    /// on part of its members, and fence recovery has not run yet.
+    pub fn isBroken(conn: *Conn) bool {
+        if (conn.snap == null) return false;
+        return conn.pageMasks().fence != 0;
+    }
+
+    /// Some publication window is open now.
+    pub fn windowOpen(conn: *Conn) bool {
+        if (conn.snap == null) return false;
+        return conn.pageMasks().win != 0;
+    }
+
+    /// A handle, this one or another, holds a writer slot now.
+    pub fn writerPresent(conn: *Conn) bool {
+        if (conn.role == .writer) return true;
+        if (conn.lock_fd < 0) return false;
+        for (0..max_writers) |w| {
+            if (ofd.heldElsewhere(conn.lock_fd, lock_slot0 + @as(i64, @intCast(w)))) return true;
+        }
+        return false;
     }
 };
 
-/// Outcome of the last recovery this process ran: "none" or "rollback".
+/// Outcome of the last recovery this process ran: "none", "rollback" or
+/// "refused".
 pub var last_recovery: []const u8 = "none";
 
 pub fn monotonicNs() u64 {

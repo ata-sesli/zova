@@ -62,9 +62,11 @@ pub enum Status {
     UnsupportedFutureFormat,
     UnsupportedLegacyFormat,
     NoMigrationPath,
-    /// A writer rolled back after a member of its CWAL set had published.
-    /// Every handle of the set gets this status until every handle has
-    /// closed: close them all, then reopen; the next open recovers.
+    /// A CWAL member the call needs is fenced: a cross-file commit failed or
+    /// died after part of it had published, and recovery could not clear the
+    /// fence for this call. Roll back and retry the transaction; the next
+    /// transaction that needs the member recovers it while other handles stay
+    /// open. If this persists, close every handle of the set, then reopen.
     CommitSetBroken,
     /// CWAL recovery found a state it cannot resolve alone: run
     /// `zova salvage`. Retrying the open does not help.

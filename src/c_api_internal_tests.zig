@@ -3835,14 +3835,19 @@ fn expectCwalStatuses() !void {
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_commit_protocol(&.{ .db = db, .protocol = c_api_internal.ZOVA_COMMIT_PROTOCOL_CWAL }));
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "create table rows(x)" }));
 
-    // A writer rolled back after publishing marks the set broken; every
-    // handle then reports it until all have closed.
+    // A fenced member that fence recovery cannot finish (here: a fence bit
+    // without its commit's record) breaks the set for writers; readers
+    // still read the member as it was before the fenced commit.
     var reader: ?*zova_database = null;
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_open_with_options(&.{ .path = db_path, .flags = c_api_internal.ZOVA_OPEN_READ_ONLY, .busy_timeout_ms = 0, .out_db = &reader, .out_error_message = null }));
     const conn = databaseHandleRaw(db).?.db.cwal_conn.?;
-    @atomicStore(u32, &conn.snap.?.broken, 1, .seq_cst);
-    try std.testing.expectEqual(zova_status.COMMIT_SET_BROKEN, zova_database_exec(&.{ .db = reader, .sql = "select count(*) from rows" }));
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(reader)), "close every handle") != null);
+    const page = conn.snap.?;
+    const current = &page.data[@atomicLoad(u64, &page.cur, .seq_cst) & 1];
+    @atomicStore(u32, &current.fence, 1, .seq_cst);
+    try std.testing.expectEqual(zova_status.COMMIT_SET_BROKEN, zova_database_exec(&.{ .db = db, .sql = "insert into rows values (1)" }));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(db)), "close every handle") != null);
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = reader, .sql = "select count(*) from rows" }));
+    @atomicStore(u32, &current.fence, 0, .seq_cst);
     try std.testing.expectEqual(zova_status.OK, zova_database_close(reader));
     try std.testing.expectEqual(zova_status.OK, zova_database_close(db));
 
@@ -4178,9 +4183,12 @@ test "c api set commit protocol validates the request and the handle" {
     try std.testing.expectEqual(c_api_internal.ZOVA_COMMIT_PROTOCOL_CWAL, current);
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_commit_protocol(&cwal_request));
 
-    // One writer per set; readers are unlimited.
+    // Several writers per set; readers are unlimited.
     var second: ?*zova_database = null;
-    try std.testing.expectEqual(zova_status.BUSY, zova_database_open(&.{ .path = db_path, .out_db = &second, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = db_path, .out_db = &second, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = second, .sql = "insert into rows values(3)" }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = second, .sql = "delete from rows where x = 3" }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_close(second));
     var reader: ?*zova_database = null;
     try std.testing.expectEqual(zova_status.OK, zova_database_open_with_options(&.{ .path = db_path, .flags = ZOVA_OPEN_READ_ONLY, .busy_timeout_ms = 0, .out_db = &reader, .out_error_message = null }));
     try std.testing.expectEqual(zova_status.READ_ONLY, c_api_internal.zova_database_set_commit_protocol(&.{ .db = reader, .protocol = c_api_internal.ZOVA_COMMIT_PROTOCOL_PLAIN_WAL }));

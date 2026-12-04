@@ -203,7 +203,7 @@ On a CWAL set (see below), three more errors can occur:
 
 | Error | What to do |
 | --- | --- |
-| `CommitSetBroken` | Another handle crashed mid-commit. Close every handle on the set, then open it again. |
+| `CommitSetBroken` | A cross-file commit failed or crashed after part of it had published, and recovery could not clear the member for this call. Roll back and retry the transaction: the next transaction recovers the member while other handles stay open. If it persists, close every handle on the set, then open it again. |
 | `CommitSetNeedsRepair` | Open refused a set it cannot repair safely. Do not retry; recover the data with `zova salvage` from a CWAL build, or the Zig salvage open. |
 | `MemberOwned` | A member file belongs to another open set. Close that set first. |
 
@@ -313,16 +313,23 @@ unsupported-version error.
   functions. Register SQL functions after switching. A busy timeout set after
   open returns to the value the handle was opened with.
 - **Opening** needs no option: open detects a CWAL set.
-- **One writer.** A second read-write open of a CWAL set fails with a busy
-  error. Read-only handles are unlimited and run beside the writer.
+- **Writers.** A CWAL set admits 64 read-write handles at once; the next
+  read-write open fails with a busy error. Read-only handles are unlimited and
+  run beside the writers.
+- **Queries outside a transaction.** A query stepped outside a transaction
+  reads every member at one commit and keeps that read until it finishes,
+  fails, or is reset or finalized. On the same handle, a write call or a
+  savepoint made meanwhile fails with a misuse error; finish or reset the
+  query first. New in 2.0: plain WAL and Zova 1.x allow the write.
 - **Do not open a member file with another SQLite library in the same
   process,** such as Python's `sqlite3` or a second copy of SQLite linked into
   the application. POSIX file locks belong to the process, so closing that
   connection releases every lock this process holds on the file, including
   CWAL's.
-- **Errors.** A set that crashed mid-commit while other handles had it open
-  fails with `CommitSetBroken` until every handle closes and it is opened
-  again; a set that cannot be repaired safely fails with
+- **Errors.** A cross-file commit that crashed or failed after part of it had
+  published fences its members until the next transaction that needs them
+  recovers them, while other handles stay open; a call fails with
+  `CommitSetBroken` only when that recovery cannot finish; a set that cannot be repaired safely fails with
   `CommitSetNeedsRepair`; a member file that another open set owns fails with
   `MemberOwned`.
 - The browser package does not offer CWAL.

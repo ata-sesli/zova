@@ -1949,8 +1949,11 @@ pub const Database = struct {
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return error.ObjectTransactionActive;
         var buffer: [max_set_members]wal_mode.Member = undefined;
         var result: CheckpointResult = .{};
+        // A CWAL writer checkpoints through the engine; a CWAL reader's
+        // direct checkpoint is refused by the VFS and reports busy.
+        const cwal_writer: ?*cwal_set.Conn = if (self.cwal_conn) |conn| (if (cwal_set.isWriter(conn)) conn else null) else null;
         for (self.setMembers(&buffer)) |member| {
-            result.entries[result.count] = try wal_mode.checkpoint(&self.sqlite_db, member, mode);
+            result.entries[result.count] = try wal_mode.checkpoint(&self.sqlite_db, member, mode, cwal_writer);
             result.count += 1;
         }
         return result;

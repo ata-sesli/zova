@@ -139,12 +139,10 @@ func TestSetCommitProtocolSwitchesASetOrReportsAnUnsupportedLibrary(t *testing.T
 	must(t, db.SetCommitProtocol(CommitProtocolCWAL))
 	must(t, db.SetCommitProtocol(CommitProtocolCWAL))
 
-	if second, err := Open(path); !errorStatusIs(err, StatusBusy) {
-		if second != nil {
-			second.Close()
-		}
-		t.Fatalf("second writer: got %v", err)
-	}
+	// A CWAL set admits several writers.
+	second, err := Open(path)
+	must(t, err)
+	must(t, second.Close())
 	reader, err := OpenWithOptions(path, OpenOptions{ReadOnly: true})
 	must(t, err)
 	if err := reader.SetCommitProtocol(CommitProtocolPlainWAL); !errorStatusIs(err, StatusReadOnly) {
@@ -181,13 +179,10 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 		t.Skip("the native library was built without CWAL")
 	}
 	must(t, err)
-	// The set has one writer, and its bindings stay fixed while CWAL is on.
-	if second, err := Open(path); !errorStatusIs(err, StatusBusy) {
-		if second != nil {
-			second.Close()
-		}
-		t.Fatalf("second writer: got %v", err)
-	}
+	// The set admits several writers, and its bindings stay fixed while CWAL is on.
+	second, err := Open(path)
+	must(t, err)
+	must(t, second.Close())
 	info, err := db.BoundStore(StoreRoleObject)
 	must(t, err)
 	if info == nil || info.Path != store {
@@ -224,7 +219,7 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 
 	must(t, db.SetCommitProtocol(CommitProtocolPlainWAL))
 	// A plain set again: a second read-write handle opens.
-	second, err := Open(path)
+	second, err = Open(path)
 	must(t, err)
 	must(t, second.Close())
 }

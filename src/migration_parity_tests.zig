@@ -900,10 +900,14 @@ test "migrated format-9 database receives an empty transactional key-value store
     var db = try Database.open(dest_path);
     defer db.deinit();
 
-    var count = try db.prepare("select count(*) from _zova_kv");
-    defer count.deinit();
-    try std.testing.expectEqual(sqlite.Step.row, try count.step());
-    try std.testing.expectEqual(@as(i64, 0), count.columnInt64(0));
+    {
+        // Finished before the writes below: on a CWAL writer a query keeps
+        // its read open until it ends, and a write inside it returns Misuse.
+        var count = try db.prepare("select count(*) from _zova_kv");
+        defer count.deinit();
+        try std.testing.expectEqual(sqlite.Step.row, try count.step());
+        try std.testing.expectEqual(@as(i64, 0), count.columnInt64(0));
+    }
 
     // Transactional round trip.
     try db.kvPut("parity", "key", "value");

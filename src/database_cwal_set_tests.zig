@@ -77,7 +77,7 @@ fn expectCwal(paths: *const Paths) !void {
     try std.testing.expectEqual(@as(i64, 2), try markerTables(&db));
 }
 
-test "a set enables CWAL, opens one writer and readers, and disables" {
+test "a set enables CWAL, opens writers and readers, and disables" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -93,8 +93,14 @@ test "a set enables CWAL, opens one writer and readers, and disables" {
     try std.testing.expectEqual(@as(i64, 2), try markerTables(&db));
     try db.exec("insert into t values (1)");
 
-    // One writer per set; readers share it.
-    try std.testing.expectError(error.Busy, Database.open(paths.main));
+    // Writers and readers share the set.
+    {
+        var second = try Database.open(paths.main);
+        defer second.deinit();
+        try second.exec("insert into t values (2)");
+        try std.testing.expectEqual(@as(i64, 2), try queryCount(&db, "select count(*) from t"));
+        try second.exec("delete from t where rowid = 2");
+    }
     {
         var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
         defer reader.deinit();
@@ -541,6 +547,39 @@ test "an autocommit select on a reader reads every member at one commit" {
     try std.testing.expect(try expectWhole(&reader, 1));
 }
 
+test "a Zova write while a query on the same writer is active returns Misuse" {
+    // 2.0 behavior change: an autocommit query on a CWAL writer holds a read
+    // of every member until it ends, and a write call's savepoint cannot
+    // start inside that read. Plain WAL and the 1.x engine allowed it.
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    {
+        var stmt = try db.prepare("select count(*) from t");
+        defer stmt.deinit();
+        try std.testing.expect(try stmt.step() == .row);
+        try std.testing.expectError(error.Misuse, db.kvPut("ns", "key", "value"));
+        try std.testing.expectError(error.Misuse, db.savepoint("s"));
+        try std.testing.expect(try stmt.step() == .done);
+    }
+    // The refused write left nothing behind, and the handle writes once the
+    // query has ended.
+    try std.testing.expect(sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
+    var missing = try db.kvGet(std.testing.allocator, "ns", "key");
+    defer missing.deinit(std.testing.allocator);
+    try std.testing.expect(!missing.found);
+    try db.kvPut("ns", "key", "value");
+    var got = try db.kvGet(std.testing.allocator, "ns", "key");
+    defer got.deinit(std.testing.allocator);
+    try std.testing.expect(got.found);
+}
+
 const BackupCommits = struct {
     writer: *Database,
     next: u32 = 0,
@@ -796,7 +835,7 @@ test "vacuum on the writer rebuilds main as one single-file commit" {
         const commits = conn.stats.commits;
         try db.vacuum();
         try std.testing.expectEqual(commits + 1, conn.stats.commits);
-        try std.testing.expect(!conn.in_commit and !conn.window_open);
+        try std.testing.expect(!conn.in_commit and !conn.windowOpen());
         try std.testing.expectEqual(@as(i64, 0), try queryCount(&db, "pragma main.freelist_count"));
         for (1..5) |i| try std.testing.expect(try expectWhole(&reader, @intCast(i)));
         // VACUUM may move the marker table: later cross-file commits and

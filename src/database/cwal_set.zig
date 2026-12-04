@@ -173,20 +173,39 @@ fn mapError(err: anyerror) Error {
     return switch (err) {
         error.Sqlite => error.SqliteError,
         error.Io => error.CantOpen,
-        error.Broken => error.CommitSetBroken,
+        error.Broken, error.Fenced => error.CommitSetBroken,
         error.ProtocolViolation => error.CommitSetNeedsRepair,
         error.MemberOwned => error.MemberOwned,
-        error.WriterBusy => error.Busy,
+        error.WriterBusy, error.Busy, error.Retry, error.Rebuild => error.Busy,
+        error.Conflict => error.BusySnapshot,
         else => error.SqliteError,
     };
 }
 
+/// The message for a read-write open refused because every writer slot is
+/// taken.
+pub const writer_limit_message = std.fmt.comptimePrint("every CWAL writer slot is taken: a set admits at most {d} read-write handles at once; close one, or open read-only", .{if (available) cwal.max_writers else 64});
+
+/// Detail for the last failed open on this thread, and the error it goes
+/// with (`takeOpenDetail`).
+threadlocal var open_detail: ?struct { err: anyerror, text: []const u8 } = null;
+
+/// The detail of this thread's last failed CWAL open, if it failed with
+/// `err`. Clears it.
+pub fn takeOpenDetail(err: anyerror) ?[]const u8 {
+    const detail = open_detail orelse return null;
+    open_detail = null;
+    return if (detail.err == err) detail.text else null;
+}
+
 /// Open the CWAL set whose main file is `path`: member ownership, the open
 /// gate, recovery, then SQLite, with the bound stores attached under their
-/// usual schema names. A read-write open is the set's one writer (a second
-/// one gets `Busy`); a read-only open is a reader.
+/// usual schema names. A read-write open takes one of the set's
+/// `max_writers` writer slots (`Busy` when every one is taken); a
+/// read-only open is a reader.
 pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
     if (!available) return error.UnsupportedZovaVersion;
+    open_detail = null;
     ensureRegistered();
     var members = try readMembers(path);
     defer members.deinit();
@@ -206,7 +225,10 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         .autocheckpoint = 1000,
     };
     if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
-    const conn = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| return mapError(err);
+    const conn = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
+        if (err == error.WriterBusy) open_detail = .{ .err = error.Busy, .text = writer_limit_message };
+        return mapError(err);
+    };
     errdefer conn.close();
     const coordinator = try allocator.create(sqlite.Coordinator);
     coordinator.* = .{
@@ -242,33 +264,42 @@ fn connFrom(context: *anyopaque) *Conn {
 fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
     return switch (err) {
         error.Sqlite => @errorCast(mapSqliteResultCode(sqlite.c.sqlite3_extended_errcode(conn.db))),
-        error.Broken => error.CommitSetBroken,
+        error.Broken, error.Fenced => error.CommitSetBroken,
         error.Io => error.CantOpen,
+        error.Busy, error.WriterBusy, error.Retry, error.Rebuild => error.Busy,
+        error.Conflict => error.BusySnapshot,
         else => error.SqliteError,
     };
 }
 
-/// The writer is the set's only writer, so taking the write lock up front
-/// gains nothing, and `BEGIN IMMEDIATE` would write-lock every member: each
-/// commit would count as cross-file and write markers everywhere. Its
-/// transactions start deferred and lock only the members they write. A
-/// reader's transaction reads every member at one point between commits.
+/// A writer's transaction is declared over every member: it reserves each
+/// member exclusively before it starts (`beginWriteStatement`, run for the
+/// `BEGIN`), so other writers wait for it, and its reads see no other
+/// writer's commit in progress. It starts deferred and write-locks only the
+/// members it writes: only those carry its commit markers. A Zova call's
+/// `footprint` (#313) is recorded for the commit check. A reader's
+/// transaction reads every member at one point between commits.
 fn begin(context: *anyopaque, immediate: bool, footprint: ?sqlite.Footprint) sqlite.Error!void {
     const conn = connFrom(context);
     var db = connection(conn);
+    if (immediate and conn.role != .writer) return error.ReadOnly;
+    // A query still holds the read it started in autocommit mode: that
+    // read becomes the caller's transaction. On a writer, its writes are
+    // then checked against that read (optimistic).
+    const declared: ?Conn.Masks = if (footprint) |f| .{ .read = f.read, .write = f.write } else null;
+    if (adoptStatementRead(conn)) {
+        if (conn.role == .writer) conn.declare(declared);
+        return;
+    }
     if (conn.role == .writer) {
         // SQLite loads every unloaded schema at the next prepare, reading
         // each member, as after a rollback of a schema change. Load them
         // before a declared transaction, so it reads its footprint only.
         if (footprint != null) try loadSchemas(&db);
         try db.exec("begin");
-        conn.declare(if (footprint) |f| .{ .read = f.read, .write = f.write } else null);
+        conn.declare(declared);
         return;
     }
-    if (immediate) return error.ReadOnly;
-    // A query still holds the read it started in autocommit mode: that
-    // read becomes the caller's transaction.
-    if (adoptStatementRead(conn)) return;
     conn.beginRead(0) catch |err| return stepError(conn, err);
 }
 
@@ -280,7 +311,7 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
     if (conn.role == .writer or sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {
         // Inside a query's own read, releasing this savepoint would not end
         // the transaction, and that query's end would release it early.
-        if (conn.role == .reader and conn.statement_read != null) return error.Misuse;
+        if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.Misuse;
         const starts = conn.role == .writer and sqlite.c.sqlite3_get_autocommit(conn.db) != 0;
         try db.exec(sql);
         // A transaction a savepoint starts declares no footprint.
@@ -291,23 +322,24 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
     conn.beginReadAs(0, sql) catch |err| return stepError(conn, err);
 }
 
-/// On a reader, before the first step of a query in autocommit mode: SQLite
-/// would start each member's read as the query reaches it, so a commit can
-/// land between them. Read every member at one point instead, in a
-/// transaction that ends with the query.
+/// Before the first step of a query in autocommit mode: SQLite would start
+/// each member's read as the query reaches it, so a commit can land between
+/// them. Read every member at one point instead, in a transaction that ends
+/// with the query.
 fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
     const conn = connFrom(context);
-    if (conn.role == .writer) return;
     conn.beginRead(0) catch |err| return stepError(conn, err);
     conn.statement_read = statement;
 }
 
-/// On the writer, before a statement that may start a transaction or write
+/// On a writer, before a statement that may start a transaction or write
 /// in autocommit mode (`BEGIN`, a savepoint, an autocommit write): the
-/// automatic checkpoint SQLite would run after commits (`autoCheckpoint`).
-fn beginStatementWrite(context: *anyopaque) void {
+/// automatic checkpoint SQLite would run after commits, then every member's
+/// reservation, until the statement or the transaction it starts ends.
+fn beginStatementWrite(context: *anyopaque) sqlite.Error!void {
     const conn = connFrom(context);
-    if (conn.role == .writer) conn.autoCheckpoint();
+    if (conn.role != .writer) return;
+    conn.beginWriteStatement() catch |err| return stepError(conn, err);
 }
 
 fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) void {
@@ -329,12 +361,10 @@ fn adoptStatementRead(conn: *Conn) bool {
 
 fn prepareCommit(context: *anyopaque) sqlite.Error!void {
     const conn = connFrom(context);
-    if (conn.role != .writer) {
-        // The open transaction is a query's own read, not the caller's: as
-        // without CWAL, there is no transaction to commit.
-        if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.SqliteError;
-        return;
-    }
+    // The open transaction is a query's own read, not the caller's: as
+    // without CWAL, there is no transaction to commit.
+    if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.SqliteError;
+    if (conn.role != .writer) return;
     conn.writeMarkers() catch |err| return stepError(conn, err);
     checkFootprint(conn);
 }
@@ -379,9 +409,14 @@ fn commitRefused(context: *anyopaque) sqlite.Error {
     const conn = connFrom(context);
     defer conn.violation = false;
     if (conn.role != .writer) return error.ReadOnly;
-    if (conn.isBroken()) return error.CommitSetBroken;
     if (conn.violation) return error.Misuse;
-    return error.Constraint;
+    return switch (conn.refused) {
+        .fenced => error.CommitSetBroken,
+        .conflict => error.BusySnapshot,
+        .busy => error.Busy,
+        .protocol, .rebuild => error.Misuse,
+        .none => if (conn.isBroken()) error.CommitSetBroken else error.Constraint,
+    };
 }
 
 fn setAuthorizer(context: *anyopaque, callback: ?sqlite.Authorizer, user: ?*anyopaque) void {
@@ -411,6 +446,16 @@ pub fn close(conn: *Conn, db: *sqlite.Database) void {
 pub fn isWriter(conn: *Conn) bool {
     if (!available) unreachable;
     return conn.role == .writer;
+}
+
+/// Checkpoint the member in `slot` on a writer handle through the engine,
+/// which runs it under a non-blocking R[slot] EX (a checkpoint outside one
+/// is refused by the VFS). A member the engine could not lock, or whose
+/// checkpoint could not finish, reports `busy`.
+pub fn checkpoint(conn: *Conn, slot: u8, mode: sqlite.Database.WalCheckpointMode) Error!sqlite.Database.WalCheckpoint {
+    if (!available) unreachable;
+    const result = conn.checkpointMemberMode(slot, @backingInt(mode)) catch |err| return mapError(err);
+    return .{ .busy = !result.ran, .log_frames = result.log_frames, .checkpointed_frames = result.checkpointed_frames };
 }
 
 /// Before `VACUUM` of main (`into = false`), which CWAL then commits as a
@@ -443,12 +488,12 @@ pub const MemberState = struct {
 pub const State = struct {
     /// This handle is the set's writer.
     writer: bool,
-    /// A handle, this one or another, holds the writer role.
+    /// A handle, this one or another, holds a writer slot.
     writer_present: bool,
-    /// A writer's publication window is open: the shared seqlock is odd.
+    /// A commit's publication window is open on some member.
     window_open: bool,
-    /// A writer rolled back after a member published; the set opens again
-    /// only after every handle closes.
+    /// Some member is fenced: a commit died or failed after publishing on
+    /// part of its members, and fence recovery has not finished it yet.
     broken: bool,
     /// A member's marker names a cross-file commit that another member it
     /// lists has not reached.

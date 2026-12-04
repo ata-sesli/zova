@@ -98,7 +98,7 @@ fn validateCommitProtocol(allocator: std.mem.Allocator, db: *zova.Database, repo
     const state = try db.cwalState() orelse return;
     report.commit_protocol = state;
     if (state.broken) {
-        try addDiagnosticIssue(allocator, report, issues, .sqlite, "cwal_set_broken", "a handle rolled back a cross-file commit after a member published; close every handle of the set, then reopen it", null, null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .sqlite, "cwal_set_broken", "a cross-file commit failed or died after part of it had published and fenced its members; the next write transaction that needs them recovers them", null, null, null, null, null);
     }
     if (state.torn) {
         try addDiagnosticIssue(allocator, report, issues, .sqlite, "cwal_torn_commit", "a member's commit marker names a cross-file commit that another member it lists has not reached", null, null, null, null, null);

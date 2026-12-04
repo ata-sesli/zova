@@ -3,6 +3,7 @@
 const std = @import("std");
 const sqlite = @import("../sqlite.zig");
 const zova_version = @import("../version.zig");
+const cwal_set = @import("../database/cwal_set.zig");
 
 const DatabaseHandle = @import("handles.zig").DatabaseHandle;
 const allocator = @import("values.zig").allocator;
@@ -80,6 +81,16 @@ pub fn failMessage(message: ?*zova_message, err: anyerror) zova_status {
     return statusFromError(err);
 }
 
+/// `failMessage` for a failed open: a CWAL open's own detail first (the
+/// writer-slot limit), when it failed with the error being reported.
+pub fn failOpenMessage(message: ?*zova_message, err: anyerror) zova_status {
+    if (cwal_set.takeOpenDetail(err)) |detail| {
+        setMessage(message, detail);
+        return statusFromError(err);
+    }
+    return failMessage(message, err);
+}
+
 pub fn failMessageStatusString(message: ?*zova_message, status: zova_status, text: []const u8) zova_status {
     setMessage(message, text);
     return status;
@@ -145,7 +156,7 @@ pub fn clearMessage(message: ?*zova_message) void {
 /// never reaches the caller with an empty or unrelated SQLite message.
 fn fixedMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.CommitSetBroken => "the CWAL set is broken: a writer rolled back after a member had published; close every handle of the set, then reopen",
+        error.CommitSetBroken => "the CWAL set is broken: a member is fenced by a cross-file commit that failed or died after part of it had published, and recovery could not clear it for this call; roll back and retry the transaction, and if this persists, close every handle of the set, then reopen",
         error.CommitSetNeedsRepair => "the CWAL set needs repair: recovery found a state it cannot resolve; run zova salvage instead of retrying the open",
         error.MemberOwned => "a CWAL member file belongs to another set, has more than one hard link, or is still held by a reader of the set it was unbound from",
         error.UnsupportedFilesystem => "the database is on a network filesystem; CWAL needs a local filesystem",

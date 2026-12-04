@@ -64,9 +64,8 @@ def test_set_commit_protocol_switches_a_set_or_reports_an_unsupported_library(tm
         # CWAL switched every member to WAL mode itself.
         assert db.commit_protocol == "cwal"
         db.exec("create table rows(x)")
-        with pytest.raises(zova.ZovaError) as exc:
-            zova.Database.open(path)
-        assert exc.value.status_name == "ZOVA_BUSY"
+        # A CWAL set admits several writers.
+        zova.Database.open(path).close()
         db.set_commit_protocol("plain_wal")
         assert db.commit_protocol == "plain_wal"
         # Members stay in WAL mode after switching back.
@@ -103,13 +102,13 @@ def _expect_status(run, status_name):
     return exc.value
 
 
-def test_cwal_set_has_one_writer_and_readers_and_switches_back(tmp_path):
+def test_cwal_set_has_writers_and_readers_and_switches_back(tmp_path):
     path = str(tmp_path / "fresh.zova")
     with zova.Database.create(path) as db:
         # Right after create, with nothing written yet.
         _enable_cwal_or_skip(db)
         db.exec("create table rows(x); insert into rows values (1)")
-        _expect_status(lambda: zova.Database.open(path), "ZOVA_BUSY")
+        zova.Database.open(path).close()
         with zova.Database.open(path, read_only=True) as reader:
             assert _count(reader, "select count(*) from rows") == 1
             _expect_status(lambda: reader.exec("insert into rows values (2)"), "ZOVA_READ_ONLY")
@@ -168,8 +167,8 @@ def test_cwal_commits_a_transaction_across_main_and_a_bound_store(tmp_path):
     with zova.Database.open(path) as db:
         assert [m.member for m in db.checkpoint()] == ["main", "object_store"]
         _enable_cwal_or_skip(db)
-        # The set has one writer, and its bindings stay fixed while CWAL is on.
-        _expect_status(lambda: zova.Database.open(path), "ZOVA_BUSY")
+        # The set admits several writers, and its bindings stay fixed while CWAL is on.
+        zova.Database.open(path).close()
         assert db.bound_store("object").path == store
         _expect_status(lambda: db.unbind_store("object"), "ZOVA_MISUSE")
         db.exec("create table rows(x)")

@@ -1,0 +1,13 @@
+base: origin/main 87dcbaf (engine before #314); candidate: the commit that adds this directory
+Linux 7.2.15-300.fc45.x86_64 x86_64
+model name	: Intel(R) Core(TM) i7-6700HQ CPU @ 2.60GHz
+cpus: 8
+Mem:              11           5           1           0           5           5
+/dev/sda5      btrfs  446G  269G  174G  61% /home
+tmpfs          tmpfs  5.8G  4.2G  1.6G  73% /tmp
+0.17.0
+Python 3.15.0
+gate builds: zig build -Dimpl=integrated -Doptimize=ReleaseFast -p zig-out-int (base and candidate)
+torture builds: zig build -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks (base and candidate)
+gate dirs: tmpfs /tmp (session quota 4.7 GB), disk btrfs /home
+torture work dirs: btrfs /home (<worktree>/.zig-cache/tw, twb)

@@ -1,0 +1,204 @@
+== injected I/O errors (ENOSPC, EIO, failed fsync; one-shot and sticky) under power loss, clean exit or crash
+  [2 files cwal io errors] 1/228 (2s)
+  [2 files cwal io errors] 41/228 (7s)
+  [2 files cwal io errors] 84/228 (12s)
+  [2 files cwal io errors] 120/228 (17s)
+  [2 files cwal io errors] 159/228 (23s)
+  [2 files cwal io errors] 193/228 (28s)
+  [2 files cwal io errors] 228/228 (30s)
+2 files cwal power-loss model: {'crashes': 87, 'unsynced_writes': 78, 'lost_entries': 1, 'revived': 0, 'undone_truncates': 0, 'scattered': 22, 'ghosts': 16, 'failures': 30}
+2 files cwal write-wal eio: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 20, 'rollback': 4} failures=0
+2 files cwal write-wal eio sticky: runs=24 failed_ops=81 broken=0 writer_exits={4: 15, -9: 7, 0: 2} recoveries={'none': 22, 'rollback': 2} failures=0
+2 files cwal write-wal full: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 22, 'rollback': 2} failures=0
+2 files cwal write-wal full sticky: runs=24 failed_ops=88 broken=0 writer_exits={4: 17, -9: 6, 0: 1} recoveries={'none': 23, 'rollback': 1} failures=0
+2 files cwal sync-wal eio: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 22, 'rollback': 2} failures=0
+2 files cwal sync-wal eio sticky: runs=24 failed_ops=110 broken=0 writer_exits={4: 16, -9: 7, 0: 1} recoveries={'none': 22, 'rollback': 2} failures=0
+2 files cwal write-db full: runs=20 failed_ops=10 broken=0 writer_exits={0: 10, -9: 10} recoveries={'none': 16, 'rollback': 4} failures=0
+2 files cwal sync-db eio: runs=4 failed_ops=2 broken=0 writer_exits={0: 2, -9: 2} recoveries={'none': 4} failures=0
+2 files cwal sync-db eio sticky: runs=4 failed_ops=3 broken=0 writer_exits={0: 2, -9: 2} recoveries={'none': 4} failures=0
+2 files cwal truncate eio: runs=4 failed_ops=2 broken=0 writer_exits={0: 2, -9: 2} recoveries={'none': 4} failures=0
+2 files cwal read-wal eio: runs=20 failed_ops=10 broken=0 writer_exits={0: 10, -9: 10} recoveries={'none': 18, 'rollback': 2} failures=0
+2 files cwal read-db eio: runs=24 failed_ops=3 broken=0 writer_exits={2: 16, 0: 3, -9: 3, 1: 2} recoveries={'none': 23, 'rollback': 1} failures=0
+2 files cwal open-wal eio: runs=8 failed_ops=2 broken=0 writer_exits={0: 2, -9: 2, 2: 4} recoveries={'none': 8} failures=0
+  [3 files cwal io errors] 1/246 (2s)
+  [3 files cwal io errors] 39/246 (7s)
+  [3 files cwal io errors] 67/246 (12s)
+  [3 files cwal io errors] 101/246 (17s)
+  [3 files cwal io errors] 136/246 (22s)
+  [3 files cwal io errors] 166/246 (27s)
+  [3 files cwal io errors] 191/246 (33s)
+  [3 files cwal io errors] 232/246 (38s)
+  [3 files cwal io errors] 246/246 (39s)
+3 files cwal power-loss model: {'crashes': 95, 'unsynced_writes': 100, 'lost_entries': 8, 'revived': 3, 'undone_truncates': 0, 'scattered': 23, 'ghosts': 13, 'failures': 38}
+3 files cwal write-wal eio: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 18, 'rollback': 6} failures=0
+3 files cwal write-wal eio sticky: runs=24 failed_ops=85 broken=0 writer_exits={4: 17, -9: 7} recoveries={'none': 24} failures=0
+3 files cwal write-wal full: runs=24 failed_ops=13 broken=0 writer_exits={0: 13, -9: 11} recoveries={'none': 22, 'rollback': 2} failures=0
+3 files cwal write-wal full sticky: runs=24 failed_ops=85 broken=0 writer_exits={4: 17, -9: 7} recoveries={'none': 21, 'rollback': 3} failures=0
+3 files cwal sync-wal eio: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 21, 'rollback': 3} failures=0
+3 files cwal sync-wal eio sticky: runs=24 failed_ops=133 broken=0 writer_exits={4: 17, -9: 6, 0: 1} recoveries={'none': 22, 'rollback': 2} failures=0
+3 files cwal write-db full: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 19, 'rollback': 5} failures=0
+3 files cwal sync-db eio: runs=6 failed_ops=3 broken=0 writer_exits={0: 3, -9: 3} recoveries={'none': 5, 'rollback': 1} failures=0
+3 files cwal sync-db eio sticky: runs=6 failed_ops=6 broken=0 writer_exits={0: 3, -9: 3} recoveries={'none': 6} failures=0
+3 files cwal truncate eio: runs=6 failed_ops=3 broken=0 writer_exits={0: 3, -9: 3} recoveries={'none': 6} failures=0
+3 files cwal read-wal eio: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 20, 'rollback': 4} failures=0
+3 files cwal read-db eio: runs=24 failed_ops=4 broken=0 writer_exits={2: 14, 0: 4, -9: 4, 1: 2} recoveries={'none': 24} failures=0
+3 files cwal open-wal eio: runs=12 failed_ops=3 broken=0 writer_exits={0: 3, -9: 3, 2: 6} recoveries={'none': 12} failures=0
+  [8 files cwal io errors] 1/288 (3s)
+  [8 files cwal io errors] 15/288 (8s)
+  [8 files cwal io errors] 37/288 (13s)
+  [8 files cwal io errors] 55/288 (18s)
+  [8 files cwal io errors] 79/288 (24s)
+  [8 files cwal io errors] 89/288 (30s)
+  [8 files cwal io errors] 111/288 (36s)
+  [8 files cwal io errors] 136/288 (41s)
+  [8 files cwal io errors] 151/288 (47s)
+  [8 files cwal io errors] 169/288 (53s)
+  [8 files cwal io errors] 183/288 (59s)
+  [8 files cwal io errors] 199/288 (64s)
+  [8 files cwal io errors] 215/288 (69s)
+  [8 files cwal io errors] 233/288 (75s)
+  [8 files cwal io errors] 263/288 (81s)
+  [8 files cwal io errors] 288/288 (83s)
+8 files cwal power-loss model: {'crashes': 112, 'unsynced_writes': 95, 'lost_entries': 36, 'revived': 4, 'undone_truncates': 0, 'scattered': 25, 'ghosts': 5, 'failures': 28}
+8 files cwal write-wal eio: runs=24 failed_ops=13 broken=0 writer_exits={0: 13, -9: 11} recoveries={'none': 19, 'rollback': 5} failures=0
+8 files cwal write-wal eio sticky: runs=24 failed_ops=88 broken=0 writer_exits={4: 17, -9: 6, 0: 1} recoveries={'none': 23, 'rollback': 1} failures=0
+8 files cwal write-wal full: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 17, 'rollback': 7} failures=0
+8 files cwal write-wal full sticky: runs=24 failed_ops=88 broken=0 writer_exits={4: 17, -9: 6, 0: 1} recoveries={'none': 21, 'rollback': 3} failures=0
+8 files cwal sync-wal eio: runs=24 failed_ops=13 broken=0 writer_exits={0: 13, -9: 11} recoveries={'none': 16, 'rollback': 8} failures=0
+8 files cwal sync-wal eio sticky: runs=24 failed_ops=183 broken=0 writer_exits={4: 15, -9: 7, 0: 2} recoveries={'none': 22, 'rollback': 2} failures=0
+8 files cwal write-db full: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 20, 'rollback': 4} failures=0
+8 files cwal sync-db eio: runs=16 failed_ops=8 broken=0 writer_exits={0: 8, -9: 8} recoveries={'none': 15, 'rollback': 1} failures=0
+8 files cwal sync-db eio sticky: runs=16 failed_ops=36 broken=0 writer_exits={0: 8, -9: 8} recoveries={'none': 15, 'rollback': 1} failures=0
+8 files cwal truncate eio: runs=16 failed_ops=8 broken=0 writer_exits={0: 8, -9: 8} recoveries={'none': 15, 'rollback': 1} failures=0
+8 files cwal read-wal eio: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 20, 'rollback': 4} failures=0
+8 files cwal read-db eio: runs=24 failed_ops=4 broken=0 writer_exits={2: 14, 0: 4, -9: 4, 1: 2} recoveries={'none': 22, 'rollback': 2} failures=0
+8 files cwal open-wal eio: runs=24 failed_ops=6 broken=0 writer_exits={0: 6, -9: 7, 2: 11} recoveries={'none': 22, 'rollback': 2} failures=0
+  [3 files plain io errors] 1/294 (3s)
+  [3 files plain io errors] 43/294 (8s)
+  [3 files plain io errors] 80/294 (14s)
+  [3 files plain io errors] 107/294 (19s)
+  [3 files plain io errors] 141/294 (24s)
+  [3 files plain io errors] 167/294 (29s)
+  [3 files plain io errors] 185/294 (35s)
+  [3 files plain io errors] 213/294 (40s)
+  [3 files plain io errors] 245/294 (46s)
+  [3 files plain io errors] 294/294 (50s)
+3 files plain power-loss model: {'crashes': 114, 'unsynced_writes': 73, 'lost_entries': 5, 'revived': 2, 'undone_truncates': 7, 'scattered': 20, 'ghosts': 7, 'failures': 47}
+3 files plain write-wal eio: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 12, '-': 12} failures=12
+       12  FAIL torn transactions=#
+3 files plain write-wal eio sticky: runs=24 failed_ops=90 broken=0 writer_exits={4: 18, -9: 6} recoveries={'none': 16, '-': 8} failures=8
+        8  FAIL torn transactions=#
+3 files plain write-wal full: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 13, '-': 11} failures=11
+       11  FAIL torn transactions=#
+3 files plain write-wal full sticky: runs=24 failed_ops=90 broken=0 writer_exits={4: 18, -9: 6} recoveries={'none': 17, '-': 7} failures=7
+        7  FAIL torn transactions=#
+3 files plain sync-wal eio: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 14, '-': 10} failures=10
+        9  FAIL torn transactions=#
+        1  Page #: never used
+3 files plain sync-wal eio sticky: runs=24 failed_ops=126 broken=0 writer_exits={4: 17, -9: 6, 0: 1} recoveries={'none': 19, '-': 5} failures=5
+        5  FAIL torn transactions=#
+3 files plain write-db full: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 21, '-': 3} failures=3
+        3  FAIL torn transactions=#
+3 files plain sync-db eio: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 20, '-': 4} failures=4
+        4  FAIL torn transactions=#
+3 files plain sync-db eio sticky: runs=24 failed_ops=63 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 22, '-': 2} failures=2
+        2  FAIL torn transactions=#
+3 files plain truncate eio: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 19, '-': 5} failures=5
+        5  FAIL torn transactions=#
+3 files plain read-wal eio: runs=24 failed_ops=12 broken=0 writer_exits={0: 12, -9: 12} recoveries={'none': 24} failures=0
+3 files plain read-db eio: runs=24 failed_ops=0 broken=0 writer_exits={2: 18, 1: 6} recoveries={'none': 24} failures=0
+3 files plain open-wal eio: runs=6 failed_ops=0 broken=0 writer_exits={2: 6} recoveries={'none': 6} failures=0
+== a failed single-member commit, then a commit that read its absence; crash, power loss (16 seeds) or clean exit (P1)
+  [solo-commit failures] 1/324 (2s)
+  [solo-commit failures] 32/324 (7s)
+  [solo-commit failures] 69/324 (12s)
+  [solo-commit failures] 104/324 (17s)
+  [solo-commit failures] 133/324 (23s)
+  [solo-commit failures] 149/324 (28s)
+  [solo-commit failures] 182/324 (33s)
+  [solo-commit failures] 220/324 (38s)
+  [solo-commit failures] 244/324 (44s)
+  [solo-commit failures] 272/324 (49s)
+  [solo-commit failures] 306/324 (54s)
+  [solo-commit failures] 324/324 (56s)
+2 files a@0 b@1 sync-wal crash: runs=2 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal clean: runs=3 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal powerloss: runs=32 t1_failed_t2_ok=32 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 write-wal crash: runs=3 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 write-wal clean: runs=3 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 write-wal powerloss: runs=48 t1_failed_t2_ok=48 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal +rollback-truncate crash: runs=2 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+2 files a@0 b@1 sync-wal +rollback-truncate clean: runs=3 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+2 files a@0 b@1 sync-wal +rollback-truncate powerloss: runs=32 t1_failed_t2_ok=7 t1_back=4 broken=0 failures=0
+2 files a@0 b@1 sync-wal +rollback-fsync crash: runs=2 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal +rollback-fsync clean: runs=3 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal +rollback-fsync powerloss: runs=32 t1_failed_t2_ok=7 t1_back=2 broken=0 failures=0
+2 files a@0 b@1 sync-wal,rollback-truncate sticky crash: runs=2 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+2 files a@0 b@1 sync-wal,rollback-truncate sticky clean: runs=3 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+2 files a@0 b@1 sync-wal,rollback-truncate sticky powerloss: runs=32 t1_failed_t2_ok=0 t1_back=4 broken=0 failures=0
+2 files a@0 b@1 sync-wal,rollback-fsync sticky crash: runs=2 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal,rollback-fsync sticky clean: runs=3 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal,rollback-fsync sticky powerloss: runs=32 t1_failed_t2_ok=0 t1_back=2 broken=0 failures=0
+2 files a@1 b@0 sync-wal crash: runs=2 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal clean: runs=3 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal powerloss: runs=32 t1_failed_t2_ok=32 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 write-wal crash: runs=3 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 write-wal clean: runs=3 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 write-wal powerloss: runs=48 t1_failed_t2_ok=48 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal +rollback-truncate crash: runs=2 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+2 files a@1 b@0 sync-wal +rollback-truncate clean: runs=3 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+2 files a@1 b@0 sync-wal +rollback-truncate powerloss: runs=32 t1_failed_t2_ok=7 t1_back=4 broken=0 failures=0
+2 files a@1 b@0 sync-wal +rollback-fsync crash: runs=2 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal +rollback-fsync clean: runs=3 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal +rollback-fsync powerloss: runs=32 t1_failed_t2_ok=7 t1_back=2 broken=0 failures=0
+2 files a@1 b@0 sync-wal,rollback-truncate sticky crash: runs=2 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+2 files a@1 b@0 sync-wal,rollback-truncate sticky clean: runs=3 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+2 files a@1 b@0 sync-wal,rollback-truncate sticky powerloss: runs=32 t1_failed_t2_ok=0 t1_back=4 broken=0 failures=0
+2 files a@1 b@0 sync-wal,rollback-fsync sticky crash: runs=2 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal,rollback-fsync sticky clean: runs=3 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal,rollback-fsync sticky powerloss: runs=32 t1_failed_t2_ok=0 t1_back=2 broken=0 failures=0
+3 files a@2 b@1 sync-wal crash: runs=2 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal clean: runs=3 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal powerloss: runs=32 t1_failed_t2_ok=32 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 write-wal crash: runs=3 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 write-wal clean: runs=3 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 write-wal powerloss: runs=48 t1_failed_t2_ok=48 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal +rollback-truncate crash: runs=2 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+3 files a@2 b@1 sync-wal +rollback-truncate clean: runs=3 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+3 files a@2 b@1 sync-wal +rollback-truncate powerloss: runs=32 t1_failed_t2_ok=7 t1_back=4 broken=0 failures=0
+3 files a@2 b@1 sync-wal +rollback-fsync crash: runs=2 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal +rollback-fsync clean: runs=3 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal +rollback-fsync powerloss: runs=32 t1_failed_t2_ok=7 t1_back=2 broken=0 failures=0
+3 files a@2 b@1 sync-wal,rollback-truncate sticky crash: runs=2 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+3 files a@2 b@1 sync-wal,rollback-truncate sticky clean: runs=3 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+3 files a@2 b@1 sync-wal,rollback-truncate sticky powerloss: runs=32 t1_failed_t2_ok=0 t1_back=4 broken=0 failures=0
+3 files a@2 b@1 sync-wal,rollback-fsync sticky crash: runs=2 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal,rollback-fsync sticky clean: runs=3 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal,rollback-fsync sticky powerloss: runs=32 t1_failed_t2_ok=0 t1_back=2 broken=0 failures=0
+== injected I/O errors with 2 reader processes x 2 threads
+3 files sync-wal eio at=5: writer_exit=0 failed_commits=1 broken=0 reads=3936 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files sync-wal eio at=20: writer_exit=0 failed_commits=1 broken=0 reads=4301 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files sync-wal eio at=60: writer_exit=0 failed_commits=1 broken=0 reads=4452 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files write-wal eio at=5: writer_exit=0 failed_commits=1 broken=0 reads=4670 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files write-wal eio at=20: writer_exit=0 failed_commits=1 broken=0 reads=4586 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files write-wal eio at=60: writer_exit=0 failed_commits=1 broken=0 reads=4271 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files write-wal full sticky at=5: writer_exit=4 failed_commits=5 broken=0 reads=7118 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files write-wal full sticky at=20: writer_exit=4 failed_commits=5 broken=0 reads=7725 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files write-wal full sticky at=60: writer_exit=4 failed_commits=5 broken=0 reads=7058 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files sync-db eio at=5: writer_exit=0 failed_commits=0 broken=0 reads=4075 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files sync-db eio at=20: writer_exit=0 failed_commits=0 broken=0 reads=4189 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+3 files sync-db eio at=60: writer_exit=0 failed_commits=0 broken=0 reads=4535 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files sync-wal eio at=5: writer_exit=0 failed_commits=1 broken=0 reads=2834 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files sync-wal eio at=20: writer_exit=0 failed_commits=1 broken=0 reads=2885 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files sync-wal eio at=60: writer_exit=0 failed_commits=1 broken=0 reads=2922 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files write-wal eio at=5: writer_exit=0 failed_commits=1 broken=0 reads=3016 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files write-wal eio at=20: writer_exit=0 failed_commits=1 broken=0 reads=2836 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files write-wal eio at=60: writer_exit=0 failed_commits=1 broken=0 reads=2981 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files write-wal full sticky at=5: writer_exit=4 failed_commits=5 broken=0 reads=4104 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files write-wal full sticky at=20: writer_exit=4 failed_commits=5 broken=0 reads=4133 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files write-wal full sticky at=60: writer_exit=4 failed_commits=5 broken=0 reads=4024 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files sync-db eio at=5: writer_exit=0 failed_commits=0 broken=0 reads=2658 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files sync-db eio at=20: writer_exit=0 failed_commits=0 broken=0 reads=2994 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+8 files sync-db eio at=60: writer_exit=0 failed_commits=0 broken=0 reads=2861 reader_broken=0 mixed=0 violations=0 recovery=none check=ok
+RESULT PASS
+failures exit=0 356s

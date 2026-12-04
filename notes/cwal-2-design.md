@@ -89,18 +89,14 @@ A cwal-2 set has, created at create and enable time:
 
 Test-hook builds also write `-cwal-debug`.
 
-## Left to #314
+## Multi-writer (#314)
 
-#314's amendment builds multi-writer support into cwal-2, so there is no
-cwal-3. Its design note decides, and this note will then point to it:
+#314 builds multi-writer support into cwal-2, so there is no cwal-3. Its
+design is in `notes/cwal-multiwriter-engine.md`:
 
-- the reservation and writer-slot lock file(s) that replace `-cwal-writer`
-  (64 writable handles, D20), indexed by the slots above (`R[0..30]`);
-- whether the multi-writer page (per slot `ver[s]`, `hdr[s]` and window
-  state, commit entries, the fence) merges into `-cwal-snap`. The current page
-  has 2544 unused bytes after `hdr`; whether that is enough depends on the
-  entry sizes #314 chooses;
-- the lock mapping per platform (OFD byte locks on Linux; macOS to be
-  qualified; Windows in #304).
-
-`present` and `generation` stay on whichever page #314 chooses.
+- `-cwal-lock` (OFD byte locks: page lock, `R[0..30]` by slot, 64 writer
+  slots) replaces `-cwal-writer`; `-cwal-live` is removed;
+- the multi-writer page merges into `-cwal-snap`, which grows to 16384 bytes
+  as layout 3; `present` and `generation` stay in its header;
+- the lock mapping per platform (OFD on Linux; macOS through CI; Windows in
+  #304).

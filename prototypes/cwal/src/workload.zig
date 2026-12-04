@@ -1067,9 +1067,9 @@ fn readerThread(job: *ReaderJob) void {
     job.bytes = r.bytes;
     job.cpu_ns = threadCpuNs();
     job.snapshot_reads = conn.stats.snapshot_reads;
-    job.snapshot_waits = conn.stats.snapshot_waits;
+    if (@hasField(cwal.Stats, "snapshot_waits")) job.snapshot_waits = conn.stats.snapshot_waits;
     if (@hasField(cwal.Stats, "admission_waits")) job.admission_waits = conn.stats.admission_waits;
-    job.window_wait_ns = conn.stats.window_wait_ns;
+    if (@hasField(cwal.Stats, "window_wait_ns")) job.window_wait_ns = conn.stats.window_wait_ns;
     r.deinit();
     conn.close();
 }

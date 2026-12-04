@@ -76,6 +76,20 @@ fn queryInt(conn: *Conn, sql: [:0]const u8) i64 {
     return c.sqlite3_column_int64(stmt, 0);
 }
 
+/// A writer's first key: one more than the largest in the set, read at one
+/// view of every member. A bare statement reads each member's live WAL,
+/// which can hold a dead writer's published, fenced commit (Zova gives
+/// every autocommit query this read, database/cwal_set.zig).
+fn firstKey(conn: *Conn, n: usize, buf: []u8) i64 {
+    conn.beginRead(0) catch |err| {
+        out("writer-read-error {s}\n", .{@errorName(err)});
+        cwal.flushPending();
+        c.exit(if (err == error.Broken) 3 else 2);
+    };
+    defer conn.exec("rollback") catch {};
+    return queryInt(conn, unionSql(buf, n, "select coalesce(max(k), 0) from u")) + 1;
+}
+
 fn queryText(conn: *Conn, sql: [:0]const u8, buf: []u8) []const u8 {
     var stmt: ?*c.sqlite3_stmt = null;
     if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) die("prepare {s}", .{sql});
@@ -146,6 +160,19 @@ fn tortureAutoCheckpoint(conn: *Conn) bool {
     return conn.autocheckpoint != 0;
 }
 
+/// A writer's checkpoint, the way Zova runs one. The multi-writer engine
+/// denies a checkpoint outside R[m] EX, so it checkpoints each member under
+/// `checkpointMemberMode`; the other builds run SQLite's over every member.
+fn writerCheckpoint(conn: *Conn, mode: c_int) void {
+    if (@hasDecl(Conn, "checkpointMemberMode")) {
+        for (0..cwal.max_members) |m| {
+            if (conn.has(m)) _ = conn.checkpointMemberMode(m, mode) catch {};
+        }
+        return;
+    }
+    _ = c.sqlite3_wal_checkpoint_v2(conn.db, null, mode, null, null);
+}
+
 fn openSet(dir: []const u8, options: cwal.Options) cwal.Error!*Conn {
     const p = Paths.init(dir);
     const l = p.list();
@@ -211,7 +238,7 @@ fn cmdWriter(dir: []const u8, args: Args) void {
                 // writer reuse the WAL from frame 0 (RESTART without
                 // shrinking the file).
                 const modes = [_]c_int{ c.SQLITE_CHECKPOINT_PASSIVE, c.SQLITE_CHECKPOINT_RESTART, c.SQLITE_CHECKPOINT_TRUNCATE };
-                _ = c.sqlite3_wal_checkpoint_v2(conn.db, null, if (passive_only) modes[0] else modes[(r / 6) % 3], null, null);
+                writerCheckpoint(conn, if (passive_only) modes[0] else modes[(r / 6) % 3]);
             },
         }
     }
@@ -481,7 +508,7 @@ fn cmdNWriter(dir: []const u8, args: Args) void {
         c.exit(if (err == error.Broken) 3 else 2);
     };
     var buf: [8192]u8 = undefined;
-    const k = queryInt(conn, unionSql(&buf, n, "select coalesce(max(k), 0) from u")) + 1;
+    const k = firstKey(conn, n, &buf);
     var prng = std.Random.DefaultPrng.init(args.int("--seed", 1) *% 0x9e3779b97f4a7c15 +% @as(u64, @intCast(k)));
     const rand = prng.random();
     const delay_us = args.int("--delay-us", 0);
@@ -527,7 +554,7 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, rounds: u64, rand: std.Ra
         if (auto) conn.autoCheckpoint();
         if (r % 10 == 9) {
             const modes = [_]c_int{ c.SQLITE_CHECKPOINT_PASSIVE, c.SQLITE_CHECKPOINT_RESTART, c.SQLITE_CHECKPOINT_TRUNCATE };
-            _ = c.sqlite3_wal_checkpoint_v2(conn.db, null, if (passive_only) modes[0] else modes[(r / 10) % 3], null, null);
+            writerCheckpoint(conn, if (passive_only) modes[0] else modes[(r / 10) % 3]);
             continue;
         }
         const size = 50 + rand.uintLessThan(u32, 400);
@@ -555,7 +582,7 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, rounds: u64, rand: std.Ra
             const txn: u64 = if (mode == .cwal) conn.nextTxn() else @intCast(k);
             out("try {d} {d}\n", .{ k, txn });
             if (multiCommit(conn, k, txn, mask, count, size, idx[0..count])) |_| {
-                if (mode == .cwal and conn.txn != txn) die("txn {d} committed as {d}", .{ txn, conn.txn });
+                if (mode == .cwal and committedAs(conn) != txn) die("txn {d} committed as {d}", .{ txn, committedAs(conn) });
                 out("ack {d} {d}\n", .{ k, txn });
                 fails = 0;
             } else |err| {
@@ -571,6 +598,9 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, rounds: u64, rand: std.Ra
 }
 
 fn multiCommit(conn: *Conn, k: i64, txn: u64, mask: u32, count: usize, size: u32, files: []const usize) cwal.Error!void {
+    // Zova's BEGIN on a multi-writer handle reserves every member first,
+    // which also recovers a fenced member (database/cwal_set.zig).
+    if (@hasDecl(Conn, "beginWriteStatement")) try conn.beginWriteStatement();
     try conn.exec("begin");
     errdefer conn.rollbackOpen();
     for (files) |f| try execFmt(conn, "insert into {s}.t values ({d}, {d}, {d}, {d}, randomblob({d}))", .{ Conn.schemaName(f), k, txn, mask, count, size });
@@ -680,6 +710,9 @@ const Sem = struct {
     }
 
     fn lockedMask(s: *Sem) u32 {
+        const members = (@as(u32, 1) << @intCast(s.n)) - 1;
+        // The integrated engine keeps a mask; the prototype an array.
+        if (@TypeOf(s.conn.write_locked) == u32) return s.conn.write_locked & members;
         var mask: u32 = 0;
         for (0..s.n) |m| {
             if (s.conn.write_locked[m]) mask |= @as(u32, 1) << @intCast(m);
@@ -746,7 +779,7 @@ const Sem = struct {
         }
         out("try {d} {d}\n", .{ s.k, txn });
         s.conn.commit() catch return c.sqlite3_extended_errcode(s.conn.db);
-        if (s.mode == .cwal and txn != 0 and s.conn.txn != txn) die("k={d}: txn {d} committed as {d}", .{ s.k, txn, s.conn.txn });
+        if (s.mode == .cwal and txn != 0 and committedAs(s.conn) != txn) die("k={d}: txn {d} committed as {d}", .{ s.k, txn, committedAs(s.conn) });
         out("ack {d} {d}\n", .{ s.k, txn });
         s.k += 1;
         return c.SQLITE_OK;
@@ -808,7 +841,7 @@ const Sem = struct {
                 var buf: [256]u8 = undefined;
                 out("try {d} {d}\n", .{ s.k, txn });
                 s.conn.autocommit(s.fanSql(&buf, mask, txn, 0)) catch die("k={d}: trigger autocommit", .{s.k});
-                if (s.mode == .cwal and s.conn.txn != txn) die("k={d}: txn {d} committed as {d}", .{ s.k, txn, s.conn.txn });
+                if (s.mode == .cwal and committedAs(s.conn) != txn) die("k={d}: txn {d} committed as {d}", .{ s.k, txn, committedAs(s.conn) });
                 out("ack {d} {d}\n", .{ s.k, txn });
                 s.k += 1;
             },
@@ -1020,7 +1053,7 @@ fn cmdNSem(dir: []const u8, args: Args) void {
         c.exit(if (err == error.Broken) 3 else 2);
     };
     var buf: [8192]u8 = undefined;
-    const k = queryInt(conn, unionSql(&buf, n, "select coalesce(max(k), 0) from u")) + 1;
+    const k = firstKey(conn, n, &buf);
     var prng = std.Random.DefaultPrng.init(args.int("--seed", 1) *% 0x9e3779b97f4a7c15 +% @as(u64, @intCast(k)));
     var s: Sem = .{ .conn = conn, .mode = mode, .n = n, .k = k, .rand = prng.random() };
     // Per-file audit trigger (a trigger write inside each file's commit)
@@ -1055,7 +1088,7 @@ fn cmdNSem(dir: []const u8, args: Args) void {
             s.ok("delete from temp.fan", .{});
             const modes = [_]c_int{ c.SQLITE_CHECKPOINT_PASSIVE, c.SQLITE_CHECKPOINT_RESTART, c.SQLITE_CHECKPOINT_TRUNCATE };
             const denied = conn.stats.checkpoint_denied;
-            _ = c.sqlite3_wal_checkpoint_v2(conn.db, null, if (passive_only) modes[0] else modes[(r / sem_names.len) % 3], null, null);
+            writerCheckpoint(conn, if (passive_only) modes[0] else modes[(r / sem_names.len) % 3]);
             if (conn.stats.checkpoint_denied != denied) die("k={d}: writer checkpoint denied after a temp-only commit", .{s.k});
             continue;
         }
@@ -1218,6 +1251,19 @@ fn cmdState(dir: []const u8) void {
         return;
     }
     defer _ = c.close(fd);
+    if (@hasDecl(cwal, "snap_layout")) {
+        // Multi-writer page (layout 3): seq, cur, ctr, then the checkpoint
+        // counter. Fences live in the data copies; see `ncheck`.
+        var p: [48]u8 = undefined;
+        if (c.pread(fd, &p, p.len, 0) != p.len) die("read {s}", .{path});
+        const ckpt = std.mem.readInt(u64, p[24..32], .native);
+        out("state seq={d} ctr={d} ckpt_active={d} ckpt_started={d} layout={d}\n", .{
+            std.mem.readInt(u64, p[0..8], .native), std.mem.readInt(u64, p[16..24], .native),
+            @as(u32, @truncate(ckpt)),              ckpt >> 32,
+            std.mem.readInt(u32, p[44..48], .native),
+        });
+        return;
+    }
     var b: [24]u8 = undefined;
     if (c.pread(fd, &b, b.len, 0) != b.len) die("read {s}", .{path});
     const ckpt = std.mem.readInt(u64, b[16..24], .native);
@@ -1286,10 +1332,18 @@ fn openReader(job: *ReaderJob) ?*Conn {
     return null;
 }
 
+/// The marker number of this handle's last cross-file commit. The prototype
+/// records it in `txn`; the integrated engine numbers commits from the
+/// shared counter, which a single writer's last commit left at its number.
+fn committedAs(conn: *const Conn) u64 {
+    if (@TypeOf(conn.txn) == u64) return conn.txn;
+    return @atomicLoad(u64, &conn.snap.?.ctr, .seq_cst);
+}
+
 fn closeReader(job: *ReaderJob, conn: *Conn) void {
     job.stats.snapshot_reads += conn.stats.snapshot_reads;
     job.stats.seq_retries += conn.stats.seq_retries;
-    job.stats.snapshot_waits += conn.stats.snapshot_waits;
+    if (@hasField(cwal.Stats, "snapshot_waits")) job.stats.snapshot_waits += conn.stats.snapshot_waits;
     if (@hasField(cwal.Stats, "admission_waits")) job.stats.admission_waits += conn.stats.admission_waits;
     job.stats.ckpt_races += conn.stats.ckpt_races;
     job.stats.ckpt_fallbacks += conn.stats.ckpt_fallbacks;
@@ -1449,7 +1503,7 @@ fn rwReader(job: *RwJob) void {
         conn.exec("rollback") catch {};
         job.count += 1;
     }
-    job.window_wait_ns = conn.stats.window_wait_ns;
+    if (@hasField(cwal.Stats, "window_wait_ns")) job.window_wait_ns = conn.stats.window_wait_ns;
     job.snapshot_reads = conn.stats.snapshot_reads;
     job.seq_retries = conn.stats.seq_retries;
     conn.close();
@@ -1530,6 +1584,80 @@ fn cmdWRun(dir: []const u8, args: Args) void {
     });
 }
 
+/// gbench <dir> --files N [--commits C] [--opens O] [--kind all|main]
+/// The single-writer gate of #314 (baseline: #303), for comparing the
+/// engine before and after the multi-writer change, built from the same
+/// harness against either: one CWAL writer on an N-member set (1..31),
+/// begun as Zova begins a writable transaction (declared on every member
+/// where the engine has declared transactions, `begin` otherwise). Reports
+/// the open time of a writer alone and beside an open reader (p50 of O
+/// opens), then C closed-loop commits of one row into every member (`all`)
+/// or into main only (`main`): p50 and p99 latency, commits per second and
+/// fsyncs per commit.
+fn cmdGBench(dir: []const u8, args: Args) void {
+    const n: usize = @intCast(args.int("--files", 2));
+    if (n < 1 or n > cwal.max_members) die("--files must be 1..{d}", .{cwal.max_members});
+    const commits: usize = @intCast(args.int("--commits", 500));
+    const opens: usize = @intCast(args.int("--opens", 50));
+    const all = std.mem.eql(u8, args.get("--kind") orelse "all", "all");
+    var bufs: [cwal.max_members][max_path]u8 = undefined;
+    var list: [cwal.max_members][]const u8 = undefined;
+    for (0..n) |i| {
+        list[i] = (if (i == 0) std.fmt.bufPrint(&bufs[i], "{s}/main.db", .{dir}) else std.fmt.bufPrint(&bufs[i], "{s}/s{d}.db", .{ dir, i })) catch unreachable;
+        seedOne(list[i], "pragma journal_mode=wal; create table if not exists t(k integer primary key, v blob not null);");
+    }
+    const paths = list[0..n];
+    const writer: cwal.Options = .{ .mode = .cwal, .role = .writer };
+    const samples = std.heap.c_allocator.alloc(u64, @max(commits, opens)) catch die("oom", .{});
+
+    // Open time: alone (the opener resets the set), then beside a reader.
+    for (samples[0..opens]) |*s| {
+        const t0 = cwal.monotonicNs();
+        const conn = Conn.open(paths, writer) catch |err| die("open: {s}", .{@errorName(err)});
+        s.* = cwal.monotonicNs() - t0;
+        conn.close();
+    }
+    std.mem.sort(u64, samples[0..opens], {}, std.sort.asc(u64));
+    const open_alone = samples[opens / 2];
+    const reader = Conn.open(paths, .{ .mode = .cwal, .role = .reader }) catch |err| die("open reader: {s}", .{@errorName(err)});
+    for (samples[0..opens]) |*s| {
+        const t0 = cwal.monotonicNs();
+        const conn = Conn.open(paths, writer) catch |err| die("open beside reader: {s}", .{@errorName(err)});
+        s.* = cwal.monotonicNs() - t0;
+        conn.close();
+    }
+    reader.close();
+    std.mem.sort(u64, samples[0..opens], {}, std.sort.asc(u64));
+    const open_joined = samples[opens / 2];
+
+    const conn = Conn.open(paths, writer) catch |err| die("open: {s}", .{@errorName(err)});
+    const every: u32 = @intCast((@as(u64, 1) << @intCast(n)) - 1);
+    var k = queryInt(conn, "select coalesce(max(k), 0) from main.t") + 1;
+    const syncs_before = cwal.fault.syncs;
+    const start = cwal.monotonicNs();
+    for (samples[0..commits]) |*s| {
+        const t0 = cwal.monotonicNs();
+        if (@hasDecl(Conn, "beginDeclared")) {
+            conn.beginDeclared(every, every) catch |err| die("begin: {s}", .{@errorName(err)});
+        } else {
+            conn.exec("begin") catch |err| die("begin: {s}", .{@errorName(err)});
+        }
+        for (0..if (all) n else 1) |m| execFmt(conn, "insert into {s}.t values ({d}, randomblob(100))", .{ Conn.schemaName(m), k }) catch |err| die("insert: {s}", .{@errorName(err)});
+        conn.commit() catch |err| die("commit: {s}", .{@errorName(err)});
+        s.* = cwal.monotonicNs() - t0;
+        k += 1;
+    }
+    const elapsed = cwal.monotonicNs() - start;
+    const syncs = cwal.fault.syncs - syncs_before;
+    conn.close();
+    std.mem.sort(u64, samples[0..commits], {}, std.sort.asc(u64));
+    out("gbench files={d} kind={s} commits={d} open_alone_us={d:.1} open_joined_us={d:.1} commit_p50_us={d:.1} commit_p99_us={d:.1} commits_per_s={d:.1} syncs_per_commit={d:.3}\n", .{
+        n,                                                                    if (all) "all" else "main",                                                    commits,
+        @as(f64, @floatFromInt(open_alone)) / 1000.0,                         @as(f64, @floatFromInt(open_joined)) / 1000.0,                                 @as(f64, @floatFromInt(samples[commits / 2])) / 1000.0,
+        @as(f64, @floatFromInt(samples[commits * 99 / 100])) / 1000.0,        @as(f64, @floatFromInt(commits)) * 1e9 / @as(f64, @floatFromInt(elapsed)),     @as(f64, @floatFromInt(syncs)) / @as(f64, @floatFromInt(commits)),
+    });
+}
+
 /// nbench <dir> --mode plain|cwal [--files N] [--readers N] [--read-rate R]
 ///   [--rate R] [--span N] [--row-bytes B] [--duration-s S] [--autocheckpoint N]
 fn cmdNBench(dir: []const u8, args: Args) void {
@@ -1560,5 +1688,5 @@ pub fn main(init: std.process.Init.Minimal) void {
     const args: Args = .{ .list = list };
     const cmd = list[1];
     const dir = list[2];
-    if (std.mem.eql(u8, cmd, "seed")) cmdSeed(dir) else if (std.mem.eql(u8, cmd, "writer")) cmdWriter(dir, args) else if (std.mem.eql(u8, cmd, "reader")) cmdReader(dir, args) else if (std.mem.eql(u8, cmd, "check")) cmdCheck(dir, args) else if (std.mem.eql(u8, cmd, "recover")) cmdRecover(dir, args) else if (std.mem.eql(u8, cmd, "state")) cmdState(dir) else if (std.mem.eql(u8, cmd, "bench")) cmdBench(dir, args) else if (std.mem.eql(u8, cmd, "benchrw")) cmdBenchRw(dir, args) else if (std.mem.eql(u8, cmd, "nseed")) cmdNSeed(dir, args) else if (std.mem.eql(u8, cmd, "nwriter")) cmdNWriter(dir, args) else if (std.mem.eql(u8, cmd, "nreader")) cmdReader(dir, args) else if (std.mem.eql(u8, cmd, "ncheck")) cmdNCheck(dir, args) else if (std.mem.eql(u8, cmd, "nsem")) cmdNSem(dir, args) else if (std.mem.eql(u8, cmd, "nwriters")) cmdNWriters(dir, args) else if (std.mem.eql(u8, cmd, "nexec")) cmdNExec(dir, args) else if (std.mem.eql(u8, cmd, "nown")) cmdNOwn(dir, args) else if (std.mem.eql(u8, cmd, "wseed")) cmdWSeed(dir, args) else if (std.mem.eql(u8, cmd, "wrun")) cmdWRun(dir, args) else if (std.mem.eql(u8, cmd, "wcheck")) cmdWCheck(dir, args) else if (std.mem.eql(u8, cmd, "nbench")) cmdNBench(dir, args) else die("unknown command {s}", .{cmd});
+    if (std.mem.eql(u8, cmd, "seed")) cmdSeed(dir) else if (std.mem.eql(u8, cmd, "writer")) cmdWriter(dir, args) else if (std.mem.eql(u8, cmd, "reader")) cmdReader(dir, args) else if (std.mem.eql(u8, cmd, "check")) cmdCheck(dir, args) else if (std.mem.eql(u8, cmd, "recover")) cmdRecover(dir, args) else if (std.mem.eql(u8, cmd, "state")) cmdState(dir) else if (std.mem.eql(u8, cmd, "bench")) cmdBench(dir, args) else if (std.mem.eql(u8, cmd, "benchrw")) cmdBenchRw(dir, args) else if (std.mem.eql(u8, cmd, "nseed")) cmdNSeed(dir, args) else if (std.mem.eql(u8, cmd, "nwriter")) cmdNWriter(dir, args) else if (std.mem.eql(u8, cmd, "nreader")) cmdReader(dir, args) else if (std.mem.eql(u8, cmd, "ncheck")) cmdNCheck(dir, args) else if (std.mem.eql(u8, cmd, "nsem")) cmdNSem(dir, args) else if (std.mem.eql(u8, cmd, "nwriters")) cmdNWriters(dir, args) else if (std.mem.eql(u8, cmd, "nexec")) cmdNExec(dir, args) else if (std.mem.eql(u8, cmd, "nown")) cmdNOwn(dir, args) else if (std.mem.eql(u8, cmd, "wseed")) cmdWSeed(dir, args) else if (std.mem.eql(u8, cmd, "wrun")) cmdWRun(dir, args) else if (std.mem.eql(u8, cmd, "wcheck")) cmdWCheck(dir, args) else if (std.mem.eql(u8, cmd, "nbench")) cmdNBench(dir, args) else if (std.mem.eql(u8, cmd, "gbench")) cmdGBench(dir, args) else die("unknown command {s}", .{cmd});
 }
