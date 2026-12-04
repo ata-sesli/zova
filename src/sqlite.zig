@@ -57,6 +57,9 @@ pub const Error = error{
     /// A multi-writer CWAL transaction was aborted because it conflicted
     /// with another writer (zova_error.zig).
     Conflict,
+    /// A Zova call's transaction named a bound store that another handle
+    /// unbound meanwhile (#295, zova_error.zig).
+    BoundStoreNotFound,
 };
 
 pub fn sqlAfterTrivia(sql: []const u8) []const u8 {

@@ -109,8 +109,6 @@ test "a set enables CWAL, opens writers and readers, and disables" {
         try std.testing.expectEqual(@as(i64, 1), try queryCount(&reader, "select count(*) from t"));
         try std.testing.expectError(error.ReadOnly, reader.exec("insert into t values (2)"));
         try std.testing.expectError(error.ReadOnly, reader.setCommitProtocol(.plain_wal));
-        // A membership change waits for disable.
-        try std.testing.expectError(error.Misuse, db.unbindVectorStore());
         // Disable needs the set to itself.
         try std.testing.expectError(error.Busy, db.setCommitProtocol(.plain_wal));
     }

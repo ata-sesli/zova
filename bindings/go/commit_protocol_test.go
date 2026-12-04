@@ -223,7 +223,7 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 	path := filepath.Join(dir, "main.zova")
 	store := filepath.Join(dir, "objects.zova")
 	must(t, CreateStore(StoreRoleObject, store))
-	// Binding a store needs plain WAL until #295.
+	// Bound before the switch; the set changes its members live below.
 	setup := createPlain(t, path)
 	must(t, setup.BindStore(StoreRoleObject, store))
 	must(t, setup.Close())
@@ -242,18 +242,28 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 		t.Skip("the native library was built without CWAL")
 	}
 	must(t, err)
-	// The set admits several writers, and its bindings stay fixed while CWAL is on.
+	// The set admits several writers, and changes its members while
+	// another handle has it open; that handle sees each change.
 	second, err := Open(path)
 	must(t, err)
-	must(t, second.Close())
 	info, err := db.BoundStore(StoreRoleObject)
 	must(t, err)
 	if info == nil || info.Path != store {
 		t.Fatalf("bound info under CWAL: got %+v", info)
 	}
-	if err := db.UnbindStore(StoreRoleObject); !errorStatusIs(err, StatusMisuse) {
-		t.Fatalf("unbind under CWAL: got %v", err)
+	must(t, db.UnbindStore(StoreRoleObject))
+	info, err = second.BoundStore(StoreRoleObject)
+	must(t, err)
+	if info != nil {
+		t.Fatalf("bound info after a live unbind: got %+v", info)
 	}
+	must(t, db.BindStore(StoreRoleObject, store))
+	info, err = second.BoundStore(StoreRoleObject)
+	must(t, err)
+	if info == nil || info.Path != store {
+		t.Fatalf("bound info after a live bind: got %+v", info)
+	}
+	must(t, second.Close())
 
 	must(t, db.Exec("create table rows(x)"))
 	must(t, db.Begin())

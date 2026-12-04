@@ -376,7 +376,7 @@ test "under CWAL hasChanged and notifications leave declared calls to their memb
     try expectDeclaredCommit(.member(vectors));
 }
 
-test "under CWAL calls route by the binding list read at open, and a bind is refused before any transaction" {
+test "under CWAL calls route by the binding list read at open, and a bind routes from its commit on" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -411,10 +411,14 @@ test "under CWAL calls route by the binding list read at open, and a bind is ref
     try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
     try expectDeclaredCommit(.member(vectors));
 
-    // A CWAL handle does not change the membership: the bind fails before
-    // it opens a transaction.
-    try std.testing.expectError(error.Misuse, db.bindNamedStore(.vector, "later", later_path));
-    try std.testing.expectEqual(null, cwal_set.last_declared_commit);
+    // A bind on a CWAL handle activates the store in one commit over main
+    // and the new slot (#295); calls route to it from then on.
+    try db.bindNamedStore(.vector, "later", later_path);
+    const later = try (try db.storeView(.vector, "later")).vectors();
+    try std.testing.expect(later.slot != vectors and later.slot != extra.slot);
+    try later.createVectorCollection("l", .{ .dimensions = 2, .metric = .l2 });
+    try later.putVector("l", "a", .{ .f32 = &.{ 5, 6 } });
+    try expectDeclaredCommit(.member(later.slot));
     try extra.putVector("w", "b", .{ .f32 = &.{ 3, 4 } });
     try expectDeclaredCommit(.member(extra.slot));
 }

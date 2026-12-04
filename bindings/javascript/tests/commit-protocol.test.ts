@@ -305,7 +305,7 @@ describe("checkpoint and commit protocol", () => {
     const file = path("main.zova");
     const store = file.replace(/main\.zova$/, "objects.zova");
     createStore("object", store);
-    // Binding a store needs plain WAL until #295.
+    // Bound before the switch; the set changes its members live below.
     const setup = createPlain(file);
     setup.bindStore("object", store);
     setup.close();
@@ -313,10 +313,18 @@ describe("checkpoint and commit protocol", () => {
     try {
       expect(db.checkpoint().map((member) => member.member)).toEqual(["main", "object_store"]);
       if (!enableCwal(db)) return;
-      // The set admits several writers, and its bindings stay fixed while CWAL is on.
-      Database.open(file).close();
-      expect(db.boundStore("object")?.path).toBe(store);
-      expectCode(() => db.unbindStore("object"), "ZOVA_MISUSE");
+      // The set admits several writers, and changes its members while
+      // another handle has it open; that handle sees each change.
+      const other = Database.open(file);
+      try {
+        expect(db.boundStore("object")?.path).toBe(store);
+        db.unbindStore("object");
+        expect(other.boundStore("object")).toBeNull();
+        db.bindStore("object", store);
+        expect(other.boundStore("object")?.path).toBe(store);
+      } finally {
+        other.close();
+      }
       db.exec("create table rows(x)");
       db.begin();
       db.exec("insert into rows values (1)");

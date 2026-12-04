@@ -1,0 +1,1138 @@
+//! Live membership on a CWAL set (#295, notes/cwal-live-membership.md):
+//! bind, unbind and split while other handles keep the set open, their
+//! failed preconditions, the three defects of section 3, crashes at each
+//! membership step (forked handles killed through CWAL_KILL and
+//! CWAL_CRASH_AT), and the mutations that must be caught. Built with CWAL's
+//! test hooks (build.zig: test-cwal-membership).
+
+const std = @import("std");
+const zova = @import("zova.zig");
+const cwal = @import("cwal/cwal.zig");
+const cwal_set = @import("database/cwal_set.zig");
+const sqlite = @import("sqlite.zig");
+const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+
+const Database = zova.Database;
+const gpa = std.testing.allocator;
+
+fn sleepMs(ms: u64) void {
+    _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+const Dir = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+
+    fn init() Dir {
+        return .{ .tmp = std.testing.tmpDir(.{}), .arena = .init(gpa) };
+    }
+
+    fn deinit(d: *Dir) void {
+        d.arena.deinit();
+        d.tmp.cleanup();
+    }
+
+    fn path(d: *Dir, name: []const u8) ![:0]const u8 {
+        const buf = try d.arena.allocator().alloc(u8, std.fs.max_path_bytes);
+        return testingDbPath(buf, d.tmp.sub_path[0..], name);
+    }
+};
+
+fn storeCount(db: *Database) !usize {
+    var list = try db.listStores(gpa);
+    defer list.deinit(gpa);
+    return list.items.len;
+}
+
+fn rowCount(db: *Database) !i64 {
+    var stmt = try db.sqlite_db.prepare("select count(*) from main._zova_bound_stores");
+    defer stmt.deinit();
+    try std.testing.expect(try stmt.step() == .row);
+    return stmt.columnInt64(0);
+}
+
+fn vectorsOf(db: *Database, name: []const u8) !zova.VectorStoreView {
+    return (try db.storeView(.vector, name)).vectors();
+}
+
+/// A CWAL set: main bound to a vector store `default` holding collection
+/// `v`, closed.
+fn createSet(main: [:0]const u8, store: [:0]const u8) !void {
+    try zova.createVectorStore(store);
+    var db = try Database.create(main);
+    defer db.deinit();
+    try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+    try db.bindVectorStore(store);
+    try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+    try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
+}
+
+/// SQLite's quick_check on every member, and a set that is neither broken
+/// nor torn.
+fn expectHealthy(db: *Database) !void {
+    const state = (try db.cwalState()).?;
+    try std.testing.expect(!state.broken);
+    try std.testing.expect(!state.torn);
+    var list = try db.listStores(gpa);
+    defer list.deinit(gpa);
+    var buf: [256]u8 = undefined;
+    try quickCheck(db, "main");
+    for (list.items) |*info| {
+        const schema = info.schema();
+        try quickCheck(db, try std.fmt.bufPrint(&buf, "{s}", .{schema.sqliteName()}));
+    }
+}
+
+fn quickCheck(db: *Database, schema: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    const sql = try std.fmt.bufPrintSentinel(&buf, "pragma \"{s}\".quick_check", .{schema}, 0);
+    var stmt = try db.sqlite_db.prepare(sql);
+    defer stmt.deinit();
+    try std.testing.expect(try stmt.step() == .row);
+    try std.testing.expectEqualStrings("ok", stmt.columnText(0));
+}
+
+test "a bind and an unbind run while another writer and a reader keep the set open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const extra = try d.path("extra.zova");
+    try createSet(main, try d.path("store.zova"));
+    try zova.createVectorStore(extra);
+
+    var a = try Database.open(main);
+    defer a.deinit();
+    var b = try Database.open(main);
+    defer b.deinit();
+    var r = try Database.openWithOptions(main, .{ .read_only = true });
+    defer r.deinit();
+    try std.testing.expectEqual(@as(usize, 1), try storeCount(&r));
+
+    try a.bindNamedStore(.vector, "extra", extra);
+    try std.testing.expectEqual(@as(usize, 2), try storeCount(&a));
+    try std.testing.expectEqual(@as(usize, 2), try storeCount(&b));
+    try std.testing.expectEqual(@as(usize, 2), try storeCount(&r));
+
+    // Another writer writes the new store; the reader and the binder read it.
+    const bv = try vectorsOf(&b, "extra");
+    try bv.createVectorCollection("e", .{ .dimensions = 2, .metric = .l2 });
+    try bv.putVector("e", "k", .{ .f32 = &.{ 3, 4 } });
+    try std.testing.expect(try (try vectorsOf(&r, "extra")).hasVectorCollection("e"));
+    const av = try vectorsOf(&a, "extra");
+    try std.testing.expect(try av.hasVectorCollection("e"));
+    // The old store routes as before.
+    try a.putVector("v", "b", .{ .f32 = &.{ 5, 6 } });
+    try std.testing.expect(try r.hasVectorCollection("v"));
+
+    // The other writer unbinds it: views of it on every handle fail.
+    try b.unbindNamedStore(.vector, "extra");
+    try std.testing.expectError(error.BoundStoreNotFound, av.hasVectorCollection("e"));
+    try std.testing.expectError(error.BoundStoreNotFound, a.storeView(.vector, "extra"));
+    try std.testing.expectError(error.BoundStoreNotFound, r.storeView(.vector, "extra"));
+    try std.testing.expectEqual(@as(usize, 1), try storeCount(&r));
+    try a.putVector("v", "c", .{ .f32 = &.{ 7, 8 } });
+
+    // The file is free again: bound once more, it keeps its data.
+    try a.bindNamedStore(.vector, "extra", extra);
+    try std.testing.expect(try (try vectorsOf(&r, "extra")).hasVectorCollection("e"));
+    try expectHealthy(&a);
+    try expectHealthy(&r);
+}
+
+var hook_reader: ?*Database = null;
+var hook_rows: ?i64 = null;
+var hook_failed: ?anyerror = null;
+
+fn beginReaderAtPending(name: []const u8) void {
+    if (!std.mem.eql(u8, name, "bind-pending")) return;
+    const r = hook_reader orelse return;
+    r.exec("begin") catch |err| {
+        hook_failed = err;
+        return;
+    };
+    hook_rows = rowCount(r) catch |err| {
+        hook_failed = err;
+        return;
+    };
+}
+
+test "a reader keeps its membership view for its transaction, and sees a bind at its next one" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const extra = try d.path("extra.zova");
+    try createSet(main, try d.path("store.zova"));
+    try zova.createVectorStore(extra);
+
+    var a = try Database.open(main);
+    defer a.deinit();
+    var r = try Database.openWithOptions(main, .{ .read_only = true });
+    defer r.deinit();
+
+    // The reader's transaction begins once the bind's key is checkpointed,
+    // so the key checkpoint does not wait for it (section 3.3 covers a
+    // reader that begins earlier).
+    hook_reader = &r;
+    hook_rows = null;
+    hook_failed = null;
+    cwal.test_delay.point_hook = beginReaderAtPending;
+    defer cwal.test_delay.point_hook = null;
+    try a.bindNamedStore(.vector, "extra", extra);
+    cwal.test_delay.point_hook = null;
+    if (hook_failed) |err| return err;
+    try std.testing.expectEqual(@as(?i64, 1), hook_rows);
+
+    // Inside its transaction the reader still sees one store.
+    try std.testing.expectEqual(@as(i64, 1), try rowCount(&r));
+    try r.exec("commit");
+    try std.testing.expectEqual(@as(i64, 2), try rowCount(&r));
+    try std.testing.expectEqual(@as(usize, 2), try storeCount(&r));
+    try std.testing.expect(!try (try vectorsOf(&r, "extra")).hasVectorCollection("e"));
+    try expectHealthy(&a);
+}
+
+test "a bind and an unbind refuse each failed precondition and leave the set unchanged" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const extra = try d.path("extra.zova");
+    try createSet(main, try d.path("store.zova"));
+    try zova.createVectorStore(extra);
+
+    var a = try Database.open(main);
+    defer a.deinit();
+    var b = try Database.open(main);
+    defer b.deinit();
+    var r = try Database.openWithOptions(main, .{ .read_only = true });
+    defer r.deinit();
+
+    // A read-only handle changes nothing.
+    try std.testing.expectError(error.ReadOnly, r.bindNamedStore(.vector, "extra", extra));
+    try std.testing.expectError(error.ReadOnly, r.unbindNamedStore(.vector, "default"));
+    // Not inside a transaction, and not with a statement open.
+    try a.exec("begin");
+    try std.testing.expectError(error.ObjectTransactionActive, a.bindNamedStore(.vector, "extra", extra));
+    try std.testing.expectError(error.ObjectTransactionActive, a.unbindNamedStore(.vector, "default"));
+    try a.exec("rollback");
+    {
+        var stmt = try a.prepare("select 1 union all select 2");
+        defer stmt.deinit();
+        try std.testing.expect(try stmt.step() == .row);
+        try std.testing.expectError(error.ObjectTransactionActive, a.bindNamedStore(.vector, "extra", extra));
+        try std.testing.expectError(error.ObjectTransactionActive, a.unbindNamedStore(.vector, "default"));
+    }
+    // Names.
+    try std.testing.expectError(error.BoundStoreExists, a.bindNamedStore(.vector, "default", extra));
+    try std.testing.expectError(error.BoundStoreNotFound, a.unbindNamedStore(.vector, "missing"));
+    // Another handle holds the membership gate.
+    try cwal_set.lockGate(b.cwal_conn.?);
+    try std.testing.expectError(error.Busy, a.bindNamedStore(.vector, "extra", extra));
+    try std.testing.expectError(error.Busy, a.unbindNamedStore(.vector, "default"));
+    cwal_set.unlockGate(b.cwal_conn.?);
+    // A member of the set, and a store of another kind: the second fails
+    // in the activation, after the key and the grow, and is undone.
+    try std.testing.expectError(error.BoundStoreExists, a.bindNamedStore(.vector, "extra", main));
+    const graphs = try d.path("graphs.zova");
+    try zova.createGraphStore(graphs);
+    try std.testing.expectError(error.NotZovaDatabase, a.bindNamedStore(.vector, "extra", graphs));
+
+    try std.testing.expectEqual(@as(usize, 1), try storeCount(&a));
+    try std.testing.expectEqual(@as(usize, 1), try storeCount(&r));
+    try std.testing.expectEqual(@as(i64, 1), try rowCount(&b));
+    try expectHealthy(&a);
+    // Nothing was left behind: the bind now succeeds.
+    try a.bindNamedStore(.vector, "extra", extra);
+    try std.testing.expectEqual(@as(usize, 2), try storeCount(&r));
+}
+
+test "a store file that another open set owns is refused with MemberOwned" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const other_main = try d.path("other.zova");
+    const shared = try d.path("shared.zova");
+    try createSet(main, try d.path("store.zova"));
+    try createSet(other_main, shared);
+
+    var other = try Database.open(other_main);
+    defer other.deinit();
+    var a = try Database.open(main);
+    defer a.deinit();
+    try std.testing.expectError(error.MemberOwned, a.bindNamedStore(.vector, "shared", shared));
+    try std.testing.expectEqual(@as(usize, 1), try storeCount(&a));
+    try other.putVector("v", "z", .{ .f32 = &.{ 9, 9 } });
+    try expectHealthy(&a);
+    try expectHealthy(&other);
+}
+
+test "a set grows from main alone to 30 stores with a reader open, refuses the 31st, and reuses a freed slot" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    {
+        var db = try Database.create(main);
+        db.deinit();
+    }
+    var a = try Database.open(main);
+    defer a.deinit();
+    var r = try Database.openWithOptions(main, .{ .read_only = true });
+    defer r.deinit();
+
+    var name_buf: [32]u8 = undefined;
+    for (1..zova.max_bound_store_slot + 1) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "s{d}", .{i});
+        const path = try d.path(try std.fmt.bufPrint(&name_buf, "s{d}.zova", .{i}));
+        try zova.createVectorStore(path);
+        try a.bindNamedStore(.vector, try std.fmt.bufPrint(&name_buf, "s{d}", .{i}), path);
+        _ = name;
+        try std.testing.expectEqual(i, try storeCount(&r));
+        const view = (try r.storeView(.vector, try std.fmt.bufPrint(&name_buf, "s{d}", .{i})));
+        try std.testing.expectEqual(@as(u8, @intCast(i)), view.slot);
+    }
+    const extra = try d.path("s31.zova");
+    try zova.createVectorStore(extra);
+    try std.testing.expectError(error.BoundStoreLimit, a.bindNamedStore(.vector, "s31", extra));
+    try std.testing.expectEqual(@as(usize, zova.max_bound_store_slot), try storeCount(&r));
+
+    // Writes reach the last store while the reader stays open.
+    const last = try vectorsOf(&a, "s30");
+    try last.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+    try last.putVector("c", "k", .{ .f32 = &.{ 1, 1 } });
+    try std.testing.expect(try (try vectorsOf(&r, "s30")).hasVectorCollection("c"));
+
+    // Unbinding s5 frees slot 5 for the next bind.
+    try a.unbindNamedStore(.vector, "s5");
+    try a.bindNamedStore(.vector, "s31", extra);
+    try std.testing.expectEqual(@as(u8, 5), (try r.storeView(.vector, "s31")).slot);
+    try std.testing.expectEqual(@as(usize, zova.max_bound_store_slot), try storeCount(&r));
+    try expectHealthy(&a);
+    try expectHealthy(&r);
+}
+
+test "a split moves main's graph into a new store while a reader keeps the set open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const graphs = try d.path("graphs.zova");
+    try createSet(main, try d.path("store.zova"));
+    {
+        var db = try Database.open(main);
+        defer db.deinit();
+        try db.createGraph("g");
+        try db.putGraphNode(.{ .graph_name = "g", .node_id = "n1", .kind = "k" });
+    }
+    var a = try Database.open(main);
+    defer a.deinit();
+    var r = try Database.openWithOptions(main, .{ .read_only = true });
+    defer r.deinit();
+    try std.testing.expect(try r.hasGraphNode("g", "n1"));
+
+    const result = try a.splitNamedStore(.graph, "default", graphs);
+    try std.testing.expect(result.graph.verified);
+    try std.testing.expectEqual(@as(usize, 2), try storeCount(&r));
+    try std.testing.expect(try r.hasGraphNode("g", "n1"));
+    try a.putGraphNode(.{ .graph_name = "g", .node_id = "n2", .kind = "k" });
+    try std.testing.expect(try r.hasGraphNode("g", "n2"));
+    try expectHealthy(&a);
+    try expectHealthy(&r);
+}
+
+// ---------------------------------------------------------------------------
+// Forked handles: crashes at each membership step, partial and whole
+// ---------------------------------------------------------------------------
+
+const Outcome = enum { finished, failed, killed };
+
+/// A forked handle. It waits for `start`, so the parent can open its own
+/// handles after the fork (SQLite connections must not cross a fork), then
+/// sets its environment, reloads CWAL's hooks and runs `op`.
+const Child = struct {
+    pid: std.c.pid_t,
+    ready: c_int,
+
+    fn spawn(env: []const [2][:0]const u8, case: *const Case, comptime op: fn (*const Case) anyerror!void) !Child {
+        var fds: [2]c_int = undefined;
+        if (std.c.pipe(&fds) != 0) return error.Unexpected;
+        const pid = std.c.fork();
+        if (pid < 0) return error.Unexpected;
+        if (pid == 0) {
+            _ = std.c.close(fds[1]);
+            var byte: [1]u8 = undefined;
+            _ = std.c.read(fds[0], &byte, 1);
+            for (env) |kv| _ = setenv(kv[0], kv[1], 1);
+            cwal.reloadHooks();
+            op(case) catch |err| {
+                std.debug.print("child: {s}\n", .{@errorName(err)});
+                std.c._exit(1);
+            };
+            std.c._exit(0);
+        }
+        _ = std.c.close(fds[0]);
+        return .{ .pid = pid, .ready = fds[1] };
+    }
+
+    fn start(ch: *Child) void {
+        _ = std.c.write(ch.ready, "g", 1);
+        _ = std.c.close(ch.ready);
+        ch.ready = -1;
+    }
+
+    fn wait(ch: *Child) Outcome {
+        if (ch.ready >= 0) ch.start();
+        var status: c_int = 0;
+        _ = std.c.waitpid(ch.pid, &status, 0);
+        if (status & 0x7f != 0) return .killed;
+        return if ((status >> 8) & 0xff == 0) .finished else .failed;
+    }
+};
+
+const Op = enum { bind, unbind, split };
+
+/// One set's files. `extra` is the store the operation binds, splits into
+/// or unbinds; `t` is a second store an unbind keeps.
+const Case = struct {
+    d: *Dir,
+    op: Op,
+    main: [:0]const u8,
+    store: [:0]const u8,
+    extra: [:0]const u8,
+    t: [:0]const u8,
+    /// `extra`'s bound_set_id before the operation (bind and split: none).
+    set_id_before: ?[64]u8 = null,
+
+    fn init(d: *Dir, op: Op) !Case {
+        return .{
+            .d = d,
+            .op = op,
+            .main = try d.path("main.zova"),
+            .store = try d.path("store.zova"),
+            .extra = try d.path("extra.zova"),
+            .t = try d.path("t.zova"),
+        };
+    }
+
+    /// bind: main and `default`. split: the same, with a graph in main.
+    /// unbind: main, `default`, `extra` and `t`, after a commit over
+    /// `extra` and `t` (section 3.1: T's newest marker names S).
+    /// `stale`: `extra` was in another set before (section 3.2).
+    fn setup(case: *Case, stale: bool) !void {
+        try createSet(case.main, case.store);
+        switch (case.op) {
+            .bind => {
+                try zova.createVectorStore(case.extra);
+                if (stale) try makeStale(case.d, case.extra);
+            },
+            .split => {
+                var db = try Database.open(case.main);
+                defer db.deinit();
+                try db.createGraph("g");
+                try db.putGraphNode(.{ .graph_name = "g", .node_id = "n1", .kind = "k" });
+            },
+            .unbind => {
+                try zova.createVectorStore(case.extra);
+                try zova.createVectorStore(case.t);
+                var db = try Database.open(case.main);
+                defer db.deinit();
+                try db.bindNamedStore(.vector, "extra", case.extra);
+                try db.bindNamedStore(.vector, "t", case.t);
+                const s = try vectorsOf(&db, "extra");
+                const t = try vectorsOf(&db, "t");
+                try s.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+                try t.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+                try db.begin();
+                try s.putVector("c", "st", .{ .f32 = &.{ 1, 1 } });
+                try t.putVector("c", "st", .{ .f32 = &.{ 2, 2 } });
+                try db.commit();
+            },
+        }
+        if (case.op == .bind) case.set_id_before = try boundSetId(case.extra);
+    }
+
+    fn run(case: *const Case) anyerror!void {
+        var db = try Database.open(case.main);
+        defer db.deinit();
+        switch (case.op) {
+            .bind => try db.bindNamedStore(.vector, "extra", case.extra),
+            .split => _ = try db.splitNamedStore(.graph, "default", case.extra),
+            .unbind => try db.unbindNamedStore(.vector, "extra"),
+        }
+    }
+
+    /// Whether the operation's store is listed: the new set.
+    fn changed(case: *const Case, db: *Database) !bool {
+        const kind: zova.StoreKind = if (case.op == .split) .graph else .vector;
+        const name = if (case.op == .split) "default" else "extra";
+        const listed = if (db.storeView(kind, name)) |_| true else |err| switch (err) {
+            error.BoundStoreNotFound => false,
+            else => return err,
+        };
+        return if (case.op == .unbind) !listed else listed;
+    }
+};
+
+/// Make `path` a store that was in another set before: bound there, many
+/// cross-file commits so its marker names that set's members with a high
+/// number, then unbound.
+fn makeStale(d: *Dir, path: [:0]const u8) !void {
+    const other_main = try d.path("other.zova");
+    try createSet(other_main, try d.path("other-store.zova"));
+    var db = try Database.open(other_main);
+    defer db.deinit();
+    try db.bindNamedStore(.vector, "x", path);
+    const x = try vectorsOf(&db, "x");
+    try x.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+    var key_buf: [16]u8 = undefined;
+    for (0..40) |i| {
+        const key = try std.fmt.bufPrint(&key_buf, "k{d}", .{i});
+        try db.begin();
+        try x.putVector("c", key, .{ .f32 = &.{ 1, 1 } });
+        try db.putVector("v", key, .{ .f32 = &.{ 1, 1 } });
+        try db.commit();
+    }
+    try db.unbindNamedStore(.vector, "x");
+}
+
+/// `path`'s bound_set_id, read outside any set.
+fn boundSetId(path: [:0]const u8) !?[64]u8 {
+    var db = try sqlite.Database.open(path);
+    defer db.deinit();
+    var stmt = try db.prepare("select value from _zova_meta where key = 'bound_set_id'");
+    defer stmt.deinit();
+    if (try stmt.step() != .row) return null;
+    const text = stmt.columnText(0);
+    if (text.len != 64) return null;
+    var out: [64]u8 = undefined;
+    @memcpy(&out, text);
+    return out;
+}
+
+/// The membership state a crash may leave: the old set, the new one, or
+/// either (inside the window, where recovery decides).
+const Expect = enum { old, new, either };
+
+var violation_buf: [512]u8 = undefined;
+
+/// I3 and the checks after a crash, from a fresh handle once every
+/// handle of the crashed run is gone: the set opens, is healthy, holds the
+/// old or the new membership as `expect` allows, keeps the data of both
+/// states, and the store's file agrees with main's row (atomicity). Null,
+/// or what was violated.
+fn verify(case: *const Case, expect: Expect) ?[]const u8 {
+    verifyInner(case, expect) catch |err| {
+        if (std.mem.indexOfScalar(u8, &violation_buf, 0) == null or violation_buf[0] == 0)
+            return std.fmt.bufPrint(&violation_buf, "{s}", .{@errorName(err)}) catch "violation";
+        return std.mem.sliceTo(&violation_buf, 0);
+    };
+    return null;
+}
+
+fn fail(comptime fmt: []const u8, args: anytype) error{Violation} {
+    _ = std.fmt.bufPrintSentinel(&violation_buf, fmt, args, 0) catch {};
+    return error.Violation;
+}
+
+fn verifyInner(case: *const Case, expect: Expect) !void {
+    violation_buf[0] = 0;
+    var row_set_id: ?[64]u8 = null;
+    var changed: bool = undefined;
+    {
+        var db = Database.open(case.main) catch |err| return fail("open: {s}", .{@errorName(err)});
+        defer db.deinit();
+        expectHealthy(&db) catch |err| return fail("unhealthy: {s}", .{@errorName(err)});
+        changed = try case.changed(&db);
+        switch (expect) {
+            .old => if (changed) return fail("new set where only the old one may be", .{}),
+            .new => if (!changed) return fail("old set where only the new one may be", .{}),
+            .either => {},
+        }
+        // Both states keep the data.
+        if (!try db.hasVectorCollection("v")) return fail("default store lost v", .{});
+        switch (case.op) {
+            .split => if (!try db.hasGraphNode("g", "n1")) return fail("graph node lost", .{}),
+            .unbind => {
+                if (!try (try vectorsOf(&db, "t")).hasVectorCollection("c")) return fail("t lost c", .{});
+                if (!changed and !try (try vectorsOf(&db, "extra")).hasVectorCollection("c")) return fail("extra lost c", .{});
+            },
+            .bind => {},
+        }
+        if (case.op == .bind and changed) {
+            var list = try db.listStores(gpa);
+            defer list.deinit(gpa);
+            for (list.items) |*info| {
+                if (!std.mem.eql(u8, info.name, "extra")) continue;
+                if (info.bound_set_id.len == 64) row_set_id = info.bound_set_id[0..64].*;
+            }
+        }
+        // A write and a read on every member still work.
+        try db.putVector("v", "after", .{ .f32 = &.{ 0, 0 } });
+    }
+    if (case.op == .bind) {
+        // Atomicity: the store's file has the activation exactly when main
+        // has the row.
+        const id = try boundSetId(case.extra);
+        if (changed) {
+            if (!std.meta.eql(id, row_set_id)) return fail("store's bound_set_id differs from main's row", .{});
+        } else if (!std.meta.eql(id, case.set_id_before)) {
+            return fail("store kept a rolled-back activation", .{});
+        }
+        // I4: the old set left the file free; it binds now.
+        if (!changed) {
+            var db = try Database.open(case.main);
+            defer db.deinit();
+            db.bindNamedStore(.vector, "extra", case.extra) catch |err| return fail("rebind after crash: {s}", .{@errorName(err)});
+        }
+    }
+}
+
+const bind_points = [_]struct { []const u8, Expect }{
+    .{ "bind-gate", .old },
+    .{ "bind-prepared", .old },
+    .{ "bind-pending", .old },
+    .{ "bind-attached", .old },
+    .{ "bind-window", .old },
+    .{ "bind-committed", .new },
+    .{ "bind-checkpointed", .new },
+};
+
+const unbind_points = [_]struct { []const u8, Expect }{
+    .{ "unbind-gate", .old },
+    .{ "unbind-window", .old },
+    .{ "unbind-committed", .new },
+    .{ "unbind-checkpointed", .new },
+};
+
+/// Kill the handle running `op` at `point`. `partial`: another writer has
+/// the set open throughout, keeps writing after the death (#314's death
+/// check and fence recovery) and must see the same membership state.
+fn crashAt(op: Op, point: []const u8, expect: Expect, partial: bool, env_extra: []const [2][:0]const u8, stale: bool) !?[]const u8 {
+    var d = Dir.init();
+    defer d.deinit();
+    var case = try Case.init(&d, op);
+    try case.setup(stale);
+    var kill_buf: [64]u8 = undefined;
+    var env: [8][2][:0]const u8 = undefined;
+    env[0] = .{ "CWAL_KILL", try std.fmt.bufPrintSentinel(&kill_buf, "{s}", .{point}, 0) };
+    for (env_extra, 1..) |kv, i| env[i] = kv;
+    var child = try Child.spawn(env[0 .. env_extra.len + 1], &case, Case.run);
+    var outcome: Outcome = undefined;
+    if (partial) {
+        var w = try Database.openWithOptions(case.main, .{ .busy_timeout_ms = 10_000 });
+        defer w.deinit();
+        child.start();
+        outcome = child.wait();
+        w.putVector("v", "w", .{ .f32 = &.{ 1, 1 } }) catch |err| return fail("survivor write: {s}", .{@errorName(err)});
+        const changed = try case.changed(&w);
+        if (expect == .old and changed) return fail("survivor sees the new set", .{});
+        if (expect == .new and !changed) return fail("survivor sees the old set", .{});
+        expectHealthy(&w) catch |err| return fail("survivor unhealthy: {s}", .{@errorName(err)});
+    } else outcome = child.wait();
+    if (outcome != .killed) return fail("{s} not reached ({s})", .{ point, @tagName(outcome) });
+    return verify(&case, expect);
+}
+
+fn expectNoViolation(v: ?[]const u8, label: []const u8) !void {
+    if (v) |text| {
+        std.debug.print("{s}: {s}\n", .{ label, text });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a bind, a split and an unbind killed at each step leave the old set or the new one" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |partial| {
+        for (bind_points) |p| {
+            try expectNoViolation(try crashAt(.bind, p[0], p[1], partial, &.{}, false), p[0]);
+            try expectNoViolation(try crashAt(.split, p[0], p[1], partial, &.{}, false), p[0]);
+        }
+        for (unbind_points) |p| try expectNoViolation(try crashAt(.unbind, p[0], p[1], partial, &.{}, false), p[0]);
+    }
+}
+
+test "section 3.2: a store that was in another set before binds, and a crash after its grow leaves the old set" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |partial| {
+        for (bind_points) |p| try expectNoViolation(try crashAt(.bind, p[0], p[1], partial, &.{}, true), p[0]);
+    }
+}
+
+test "mutation no-prepare-truncate: a stale store marker is caught after a crash" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const env = [_][2][:0]const u8{.{ "CWAL_MUTATE", "no-prepare-truncate" }};
+    var caught: usize = 0;
+    for ([_][]const u8{ "bind-attached", "bind-window" }) |point| {
+        if (try crashAt(.bind, point, .old, false, &env, true)) |text| {
+            std.debug.print("no-prepare-truncate at {s}: {s}\n", .{ point, text });
+            caught += 1;
+        }
+    }
+    try std.testing.expect(caught > 0);
+}
+
+/// Crash the operation at every CWAL event in turn (`CWAL_CRASH_AT`), with
+/// or without power loss, until it finishes. Returns the violations.
+fn sweep(op: Op, env_extra: []const [2][:0]const u8, powerloss_seed: ?u64, stride: u64, max_runs: usize) !usize {
+    return sweepFrom(op, env_extra, powerloss_seed, 1, stride, max_runs);
+}
+
+fn sweepFrom(op: Op, env_extra: []const [2][:0]const u8, powerloss_seed: ?u64, first: u64, stride: u64, max_runs: usize) !usize {
+    var violations: usize = 0;
+    var at: u64 = first;
+    var runs: usize = 0;
+    while (runs < max_runs) : ({
+        at += stride;
+        runs += 1;
+    }) {
+        var d = Dir.init();
+        defer d.deinit();
+        var case = try Case.init(&d, op);
+        try case.setup(false);
+        var at_buf: [24]u8 = undefined;
+        var seed_buf: [24]u8 = undefined;
+        var env: [8][2][:0]const u8 = undefined;
+        var n: usize = 0;
+        env[n] = .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0) };
+        n += 1;
+        if (powerloss_seed) |seed| {
+            env[n] = .{ "CWAL_POWERLOSS", "1" };
+            env[n + 1] = .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buf, "{d}", .{seed + at}, 0) };
+            n += 2;
+        }
+        for (env_extra) |kv| {
+            env[n] = kv;
+            n += 1;
+        }
+        var child = try Child.spawn(env[0..n], &case, Case.run);
+        const outcome = child.wait();
+        if (outcome == .failed) {
+            violations += 1;
+            std.debug.print("{s} crash at {d}: the operation failed\n", .{ @tagName(op), at });
+            continue;
+        }
+        // Finished: the operation completed before event `at`.
+        const expect: Expect = if (outcome == .finished) .new else .either;
+        if (verify(&case, expect)) |text| {
+            violations += 1;
+            std.debug.print("{s} crash at {d}{s}: {s}\n", .{ @tagName(op), at, if (powerloss_seed != null) " (power loss)" else "", text });
+        }
+        if (outcome == .finished) break;
+    }
+    return violations;
+}
+
+test "a bind, a split and an unbind crashed at every CWAL event keep I3 and atomicity" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Op{ .bind, .split, .unbind }) |op| {
+        try std.testing.expectEqual(@as(usize, 0), try sweep(op, &.{}, null, 1, 4000));
+    }
+}
+
+test "a bind, a split and an unbind crashed with power loss keep I3 and atomicity" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Op{ .bind, .split, .unbind }) |op| {
+        try std.testing.expectEqual(@as(usize, 0), try sweep(op, &.{}, 7, 3, 4000));
+    }
+}
+
+test "mutation skip-pending-key: a crashed bind is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const env = [_][2][:0]const u8{.{ "CWAL_MUTATE", "skip-pending-key" }};
+    try std.testing.expect(try sweep(.bind, &env, null, 1, 4000) > 0);
+}
+
+// ---------------------------------------------------------------------------
+// Retention (sections 3.3, 4.7) and the two release-early mutations
+// ---------------------------------------------------------------------------
+
+fn setMutation(value: [:0]const u8) void {
+    _ = setenv("CWAL_MUTATE", value, 1);
+    cwal.reloadHooks();
+}
+
+/// Bind `path` into `other` as `extra`: true if refused with MemberOwned.
+fn claimRefused(other: *Database, path: [:0]const u8) !bool {
+    other.bindNamedStore(.vector, "extra", path) catch |err| switch (err) {
+        error.MemberOwned => return true,
+        else => return err,
+    };
+    return false;
+}
+
+var pin_reader: ?*Database = null;
+var pin_armed = false;
+var pin_failed: ?anyerror = null;
+
+/// Begin `pin_reader`'s read at the first commit the binder closes once
+/// armed: the bind's key commit.
+fn pinAfterFirstCommit(name: []const u8) void {
+    if (!pin_armed or !std.mem.eql(u8, name, "closed")) return;
+    pin_armed = false;
+    const r = pin_reader orelse return;
+    r.exec("begin") catch |err| {
+        pin_failed = err;
+        return;
+    };
+    _ = rowCount(r) catch |err| {
+        pin_failed = err;
+    };
+}
+
+/// Section 3.3: a bind whose key checkpoint fails (reader `r1` pins main
+/// before the key) is undone and keeps the store until main's checkpoint
+/// passes the undo. Reader `r2` pins main between the key and its delete,
+/// so a checkpoint copies the key, not the delete, into main's database
+/// file. Null, or what was violated: another set took the store, and an
+/// opener of this set, which lists the store from main's file, fails.
+fn undoRetention() !?[]const u8 {
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const other_main = try d.path("other.zova");
+    const extra = try d.path("extra.zova");
+    try createSet(main, try d.path("store.zova"));
+    try createSet(other_main, try d.path("other-store.zova"));
+    try zova.createVectorStore(extra);
+
+    var a = try Database.open(main);
+    defer a.deinit();
+    var r1 = try Database.openWithOptions(main, .{ .read_only = true });
+    defer r1.deinit();
+    var r2 = try Database.openWithOptions(main, .{ .read_only = true });
+    defer r2.deinit();
+    var other = try Database.open(other_main);
+    defer other.deinit();
+
+    try r1.exec("begin");
+    _ = try rowCount(&r1);
+    pin_reader = &r2;
+    pin_failed = null;
+    pin_armed = true;
+    cwal.test_delay.point_hook = pinAfterFirstCommit;
+    const bound = a.bindNamedStore(.vector, "extra", extra);
+    cwal.test_delay.point_hook = null;
+    pin_armed = false;
+    if (pin_failed) |err| return err;
+    try std.testing.expectError(error.Busy, bound);
+    try std.testing.expectEqual(@as(usize, 1), try storeCount(&a));
+
+    const refused = try claimRefused(&other, extra);
+    try r1.exec("commit");
+    // Copies main's WAL up to r2's snapshot: the key, not its delete.
+    _ = try a.checkpoint(.passive);
+    var violation: ?[]const u8 = null;
+    if (Database.open(main)) |opened| {
+        var fresh = opened;
+        fresh.deinit();
+    } else |err| violation = try std.fmt.bufPrint(&violation_buf, "opener failed: {s}", .{@errorName(err)});
+    if (!refused and violation == null) violation = "another set took the store while main's file listed it";
+    try r2.exec("commit");
+    if (refused) {
+        // Main's checkpoint now passes the undo: the store is given up.
+        _ = try a.checkpoint(.full);
+        try a.putVector("v", "x", .{ .f32 = &.{ 1, 1 } });
+        try std.testing.expect(!try claimRefused(&other, extra));
+    }
+    return violation;
+}
+
+/// Unbind's retention (4.7): with reader `r` pinning main since the bind's
+/// key, an unbind detaches the store but keeps it until main's checkpoint
+/// passes the removal. Null, or what was violated.
+fn unbindRetention() !?[]const u8 {
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const other_main = try d.path("other.zova");
+    const extra = try d.path("extra.zova");
+    try createSet(main, try d.path("store.zova"));
+    try createSet(other_main, try d.path("other-store.zova"));
+    try zova.createVectorStore(extra);
+
+    var a = try Database.open(main);
+    defer a.deinit();
+    var r = try Database.openWithOptions(main, .{ .read_only = true });
+    defer r.deinit();
+    var other = try Database.open(other_main);
+    defer other.deinit();
+
+    // r's read begins after the key checkpoint and before the grow, so r
+    // never attaches the store and pins main short of the activation.
+    hook_reader = &r;
+    hook_rows = null;
+    hook_failed = null;
+    cwal.test_delay.point_hook = beginReaderAtPending;
+    const bound = a.bindNamedStore(.vector, "extra", extra);
+    cwal.test_delay.point_hook = null;
+    if (hook_failed) |err| return err;
+    try bound;
+    try a.unbindNamedStore(.vector, "extra");
+
+    const refused = try claimRefused(&other, extra);
+    var violation: ?[]const u8 = null;
+    // Main's file still lists the store (the key): an opener claims it.
+    if (Database.open(main)) |opened| {
+        var fresh = opened;
+        fresh.deinit();
+    } else |err| violation = try std.fmt.bufPrint(&violation_buf, "opener failed: {s}", .{@errorName(err)});
+    if (!refused and violation == null) violation = "another set took the store while main's file listed it";
+    try r.exec("commit");
+    if (refused) {
+        _ = try a.checkpoint(.full);
+        try a.putVector("v", "x", .{ .f32 = &.{ 1, 1 } });
+        try std.testing.expect(!try claimRefused(&other, extra));
+    }
+    return violation;
+}
+
+test "section 3.3: a bind undone after a failed key checkpoint keeps the store until main's checkpoint" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try expectNoViolation(try undoRetention(), "undo retention");
+}
+
+test "an unbind keeps the store until main's checkpoint passes the removal" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try expectNoViolation(try unbindRetention(), "unbind retention");
+}
+
+test "mutations undo-release-early and own-release-early are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer setMutation("");
+    setMutation("undo-release-early");
+    const undo = try undoRetention();
+    std.debug.print("undo-release-early: {s}\n", .{undo orelse "not caught"});
+    try std.testing.expect(undo != null);
+    setMutation("own-release-early");
+    const own = try unbindRetention();
+    std.debug.print("own-release-early: {s}\n", .{own orelse "not caught"});
+    try std.testing.expect(own != null);
+}
+
+// ---------------------------------------------------------------------------
+// I2 at the window's close, and the generation-outside-window mutation
+// ---------------------------------------------------------------------------
+
+/// Pause the binder (a forked handle) right after its activation's
+/// window closed: at `op-late` under the mutation, else after the second
+/// commit's close. A reader that looks then must see the row and the
+/// store together, or neither. Null, or what was violated.
+fn windowCloseView(mutate: bool) !?[]const u8 {
+    var d = Dir.init();
+    defer d.deinit();
+    var case = try Case.init(&d, .bind);
+    try case.setup(false);
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrintSentinel(&dir_buf, ".zig-cache/tmp/{s}", .{d.tmp.sub_path[0..]}, 0);
+    const point: [:0]const u8 = if (mutate) "op-late" else "closed:2";
+    const name = if (mutate) "op-late" else "closed";
+    var env = [_][2][:0]const u8{
+        .{ "CWAL_PAUSE", point },
+        .{ "CWAL_PAUSE_DIR", dir },
+        .{ "CWAL_LABEL", "b" },
+        .{ "CWAL_MUTATE", if (mutate) "generation-outside-window" else "" },
+    };
+    var child = try Child.spawn(&env, &case, Case.run);
+    var r = try Database.openWithOptions(case.main, .{ .read_only = true });
+    defer r.deinit();
+    child.start();
+    var path_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+    const reached = try std.fmt.bufPrintSentinel(&path_buf, "{s}/b.{s}.reached", .{ dir, name }, 0);
+    var waited: usize = 0;
+    while (std.c.access(reached.ptr, 0) != 0) : (waited += 1) {
+        if (waited > 15_000) {
+            _ = std.c.kill(child.pid, std.c.SIG.KILL);
+            _ = child.wait();
+            return error.Timeout;
+        }
+        sleepMs(1);
+    }
+    const rows = try rowCount(&r);
+    const listed = if (r.storeView(.vector, "extra")) |_| true else |err| switch (err) {
+        error.BoundStoreNotFound => false,
+        else => return err,
+    };
+    var violation: ?[]const u8 = null;
+    if ((rows == 2) != listed) violation = try std.fmt.bufPrint(&violation_buf, "I2: {d} rows, store {s}", .{ rows, if (listed) "routed" else "not routed" });
+    const go = try std.fmt.bufPrintSentinel(&path_buf, "{s}/b.{s}.go", .{ dir, name }, 0);
+    const fd = std.c.open(go.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c_uint, 0o644));
+    if (fd >= 0) _ = std.c.close(fd);
+    if (child.wait() != .finished) return error.TestUnexpectedResult;
+    return violation;
+}
+
+test "a reader at the activation's window close sees the row and the store together; generation-outside-window is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try expectNoViolation(try windowCloseView(false), "window close");
+    const caught = try windowCloseView(true);
+    std.debug.print("generation-outside-window: {s}\n", .{caught orelse "not caught"});
+    try std.testing.expect(caught != null);
+}
+
+// ---------------------------------------------------------------------------
+// Several writers (sections 7 and 8)
+// ---------------------------------------------------------------------------
+
+test "an unbind waits for an open optimistic write to its store; an optimistic transaction begun before an unbind fails at commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    var case = try Case.init(&d, .unbind);
+    try case.setup(false);
+    var a = try Database.open(case.main);
+    defer a.deinit();
+    var b = try Database.open(case.main);
+    defer b.deinit();
+    const bs = try vectorsOf(&b, "extra");
+
+    // b's open write holds its reservation on the store: the unbind waits
+    // for it (I5), and runs once b has committed.
+    try a.setBusyTimeout(200);
+    try b.begin();
+    try bs.putVector("c", "occ", .{ .f32 = &.{ 3, 3 } });
+    try std.testing.expectError(error.Busy, a.unbindNamedStore(.vector, "extra"));
+    try b.commit();
+    try a.unbindNamedStore(.vector, "extra");
+    try std.testing.expectError(error.BoundStoreNotFound, bs.putVector("c", "occ2", .{ .f32 = &.{ 3, 3 } }));
+
+    // A transaction begun before a membership change commits nothing: its
+    // footprint was computed under the older generation (#315).
+    try a.bindNamedStore(.vector, "extra", case.extra);
+    try b.begin();
+    try a.unbindNamedStore(.vector, "extra");
+    try b.putVector("v", "occ3", .{ .f32 = &.{ 1, 1 } });
+    try std.testing.expectError(error.Conflict, b.commit());
+    b.rollback() catch {};
+    try std.testing.expect(!try b.hasVector("v", "occ3"));
+    try b.putVector("v", "after", .{ .f32 = &.{ 1, 1 } });
+    try expectHealthy(&b);
+}
+
+const TimedUnbind = struct {
+    db: *Database,
+    elapsed_ms: u64 = 0,
+    result: ?anyerror = null,
+
+    fn run(self: *TimedUnbind) void {
+        const start = cwal.monotonicNs();
+        self.db.unbindNamedStore(.vector, "extra") catch |err| {
+            self.result = err;
+        };
+        self.elapsed_ms = (cwal.monotonicNs() - start) / std.time.ns_per_ms;
+    }
+};
+
+test "an unbind's checkpoint does not stall an optimistic writer whose read predates the unbind" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    var case = try Case.init(&d, .unbind);
+    try case.setup(false);
+    var a = try Database.open(case.main);
+    defer a.deinit();
+    var b = try Database.open(case.main);
+    defer b.deinit();
+    try a.setBusyTimeout(3000);
+    try b.setBusyTimeout(3000);
+    try a.sqlite_db.exec("create table t(x)");
+
+    // b's read pins main's older snapshot, so the unbind's FULL checkpoint
+    // of main cannot finish until b ends it; b's first write to main waits
+    // for R[main] EX, which each checkpoint attempt holds. The attempts
+    // must leave room for b: b writes, fails at commit (#315), and ends
+    // its read, and the checkpoint then finishes, well inside the timeout.
+    try b.begin();
+    try b.sqlite_db.exec("select count(*) from t");
+    var unbind: TimedUnbind = .{ .db = &a };
+    const thread = try std.Thread.spawn(.{}, TimedUnbind.run, .{&unbind});
+    sleepMs(100);
+    const write_start = cwal.monotonicNs();
+    const wrote = b.sqlite_db.exec("insert into t values (1)");
+    const committed = if (wrote) |_| b.commit() else |err| err;
+    b.rollback() catch {};
+    const write_ms = (cwal.monotonicNs() - write_start) / std.time.ns_per_ms;
+    thread.join();
+    try std.testing.expectError(error.Conflict, committed);
+    try std.testing.expectEqual(@as(?anyerror, null), unbind.result);
+    try std.testing.expect(write_ms < 1500);
+    try std.testing.expect(unbind.elapsed_ms < 1500);
+    try expectHealthy(&b);
+}
+
+fn releaseAfter(go: [:0]const u8) void {
+    sleepMs(300);
+    const fd = std.c.open(go.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c_uint, 0o644));
+    if (fd >= 0) _ = std.c.close(fd);
+}
+
+test "a declared write waits for an unbind's removal commit, then routes by the new membership" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    var case = try Case.init(&d, .unbind);
+    try case.setup(false);
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrintSentinel(&dir_buf, ".zig-cache/tmp/{s}", .{d.tmp.sub_path[0..]}, 0);
+    var env = [_][2][:0]const u8{
+        .{ "CWAL_PAUSE", "unbind-window" },
+        .{ "CWAL_PAUSE_DIR", dir },
+        .{ "CWAL_LABEL", "u" },
+    };
+    var child = try Child.spawn(&env, &case, Case.run);
+    var w = try Database.openWithOptions(case.main, .{ .busy_timeout_ms = 10_000 });
+    defer w.deinit();
+    const ws = try vectorsOf(&w, "extra");
+    const wt = try vectorsOf(&w, "t");
+    child.start();
+    var path_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+    const reached = try std.fmt.bufPrintSentinel(&path_buf, "{s}/u.unbind-window.reached", .{dir}, 0);
+    var waited: usize = 0;
+    while (std.c.access(reached.ptr, 0) != 0) : (waited += 1) {
+        if (waited > 15_000) return error.Timeout;
+        sleepMs(1);
+    }
+    var go_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+    const go = try std.fmt.bufPrintSentinel(&go_buf, "{s}/u.unbind-window.go", .{dir}, 0);
+    const thread = try std.Thread.spawn(.{}, releaseAfter, .{go});
+    const started = @as(i128, cwal.monotonicNs());
+    try wt.putVector("c", "waited", .{ .f32 = &.{ 4, 4 } });
+    const elapsed_ms = @divTrunc(@as(i128, cwal.monotonicNs()) - started, std.time.ns_per_ms);
+    thread.join();
+    try std.testing.expect(elapsed_ms >= 250);
+    try std.testing.expectEqual(Outcome.finished, child.wait());
+    try std.testing.expectError(error.BoundStoreNotFound, ws.putVector("c", "late", .{ .f32 = &.{ 5, 5 } }));
+    try std.testing.expectEqual(@as(usize, 2), try storeCount(&w));
+    try expectHealthy(&w);
+}
+
+test "an object writer on another handle fails at finish once its store is unbound" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const objs = try d.path("objs.zova");
+    try createSet(main, try d.path("store.zova"));
+    try zova.createObjectStore(objs);
+    var a = try Database.open(main);
+    defer a.deinit();
+    try a.bindNamedStore(.object, "objs", objs);
+    var b = try Database.open(main);
+    defer b.deinit();
+    var writer = try (try (try b.storeView(.object, "objs")).objects()).objectWriter(gpa);
+    defer writer.deinit();
+    try writer.write("hello");
+    try a.unbindNamedStore(.object, "objs");
+    if (writer.finish()) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| switch (err) {
+        error.BoundStoreNotFound, error.Busy => {},
+        else => return err,
+    }
+    try b.putVector("v", "after", .{ .f32 = &.{ 1, 1 } });
+    try expectHealthy(&b);
+}

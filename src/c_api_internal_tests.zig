@@ -27,7 +27,7 @@ const zova_database_compact = @import("c_api/database.zig").zova_database_compac
 const zova_database_create = @import("c_api/database.zig").zova_database_create;
 
 /// Create a plain WAL database through the C ABI, for tests of store
-/// management (CWAL gets it in #295), plain WAL itself, or protocol switching.
+/// management, plain WAL itself, or protocol switching.
 fn createPlainC(path: [*:0]const u8, out_db: *?*zova_database) zova_status {
     return c_api_internal.zova_database_create_with_options(&.{
         .path = path,
@@ -4483,15 +4483,19 @@ test "c api manages bound stores for each role" {
     // A bound role cannot be split, and the result pointer is optional.
     try std.testing.expectEqual(zova_status.BOUND_STORE_EXISTS, ci.zova_database_split_store(&.{ .db = db, .member = vector_member, .path = objects_path }));
 
-    // A CWAL set changes its members only while its protocol is plain WAL.
+    // A CWAL set changes its members while another handle has it open.
     if (@import("database/cwal_set.zig").available) {
         try std.testing.expectEqual(zova_status.OK, ci.zova_database_set_commit_protocol(&.{ .db = db, .protocol = ci.ZOVA_COMMIT_PROTOCOL_CWAL }));
-        try std.testing.expectEqual(zova_status.MISUSE, ci.zova_database_unbind_store(&.{ .db = db, .member = graph_member }));
-        try std.testing.expectEqual(zova_status.MISUSE, ci.zova_database_bind_store(&.{ .db = db, .member = graph_member, .path = graphs_path }));
-        try std.testing.expectEqual(zova_status.OK, ci.zova_database_bound_store_info(&.{ .db = db, .member = graph_member, .out_info = &info }));
-        ci.zova_bound_store_info_free(&info);
-        try std.testing.expectEqual(zova_status.OK, ci.zova_database_set_commit_protocol(&.{ .db = db, .protocol = ci.ZOVA_COMMIT_PROTOCOL_PLAIN_WAL }));
+        var other: ?*zova_database = null;
+        try std.testing.expectEqual(zova_status.OK, zova_database_open_with_options(&.{ .path = main_path, .flags = 0, .busy_timeout_ms = 0, .out_db = &other, .out_error_message = null }));
+        defer _ = zova_database_close(other);
         try std.testing.expectEqual(zova_status.OK, ci.zova_database_unbind_store(&.{ .db = db, .member = graph_member }));
+        try std.testing.expectEqual(zova_status.BOUND_STORE_NOT_FOUND, ci.zova_database_bound_store_info(&.{ .db = other, .member = graph_member, .out_info = &info }));
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_bind_store(&.{ .db = db, .member = graph_member, .path = graphs_path }));
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_bound_store_info(&.{ .db = other, .member = graph_member, .out_info = &info }));
+        try std.testing.expectEqualStrings(graphs_path, info.path.?[0..info.path_len]);
+        ci.zova_bound_store_info_free(&info);
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_unbind_store(&.{ .db = other, .member = graph_member }));
     }
 }
 

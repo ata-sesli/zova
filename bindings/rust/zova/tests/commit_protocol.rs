@@ -333,7 +333,7 @@ fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
     let path = dir.join("main.zova");
     let store = dir.join("objects.zova");
     create_store(StoreRole::Object, &store).unwrap();
-    // Binding a store needs plain WAL until #295.
+    // Bound before the switch; the set changes its members live below.
     create_plain(&path)
         .bind_store(StoreRole::Object, &store)
         .unwrap();
@@ -356,14 +356,22 @@ fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
             }
             result => result.unwrap(),
         }
-        // The set admits several writers, and its bindings stay fixed while CWAL is on.
-        drop(Database::open(&path).unwrap());
-        assert_eq!(
-            db.bound_store(StoreRole::Object).unwrap().unwrap().path,
-            store
-        );
-        let err = db.unbind_store(StoreRole::Object).unwrap_err();
-        assert_eq!(err.status(), Some(Status::Misuse));
+        // The set admits several writers, and changes its members while
+        // another handle has it open; that handle sees each change.
+        {
+            let mut other = Database::open(&path).unwrap();
+            assert_eq!(
+                db.bound_store(StoreRole::Object).unwrap().unwrap().path,
+                store
+            );
+            db.unbind_store(StoreRole::Object).unwrap();
+            assert!(other.bound_store(StoreRole::Object).unwrap().is_none());
+            db.bind_store(StoreRole::Object, &store).unwrap();
+            assert_eq!(
+                other.bound_store(StoreRole::Object).unwrap().unwrap().path,
+                store
+            );
+        }
 
         db.exec("create table rows(x)").unwrap();
         db.begin().unwrap();
