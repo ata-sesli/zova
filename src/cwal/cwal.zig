@@ -3652,7 +3652,8 @@ pub const Conn = struct {
         _ = @atomicRmw(u64, &conn.snap.?.ckpt, .And, ~(ckpt_started - 1), .seq_cst);
     }
 
-    /// Call before a write transaction begins: a PASSIVE checkpoint of each
+    /// Run before a write transaction begins (`beginOccAs`, a writing
+    /// `beginDeclaredAs`, `beginWriteStatement`): a PASSIVE checkpoint of each
     /// member whose WAL holds at least `Options.autocheckpoint` frames not
     /// all copied yet (`checkpointMember`). SQLite's own autocheckpoint,
     /// which runs after each commit, is off in CWAL mode. A no-op on
@@ -3852,8 +3853,12 @@ pub const Conn = struct {
 
     /// Start the read transaction on every member, in order. The statement
     /// reads no row: its schema check (OP_Transaction) starts the read,
-    /// which scanning the schema table only made slower (#303).
+    /// which scanning the schema table only made slower (#303). It is the
+    /// protocol's statement, not the caller's: the caller's authorizer
+    /// does not see it.
     fn pinMembers(conn: *Conn, gap_us: u32) Error!void {
+        conn.internal = true;
+        defer conn.internal = false;
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
             if (i != 0 and gap_us != 0) _ = sys.usleep(gap_us);
@@ -3905,7 +3910,7 @@ pub const Conn = struct {
         while (true) : (attempt += 1) {
             const result = switch (kind) {
                 .read => conn.readOnce(gap_us, start, attempt != 0),
-                .occ => conn.occOnce(start),
+                .occ => conn.occOnce(start, attempt != 0),
                 .declared => conn.declaredOnce(rmask, wmask, start),
             };
             result catch |err| switch (err) {
@@ -3986,18 +3991,31 @@ pub const Conn = struct {
     /// (`begin`, or a `savepoint` in autocommit mode).
     pub fn beginOccAs(conn: *Conn, start: [:0]const u8) Error!void {
         if (conn.mode != .cwal or conn.role != .writer) return error.ProtocolViolation;
+        conn.autoCheckpoint();
         return conn.beginLoop(.occ, 0, 0, 0, start);
     }
 
-    fn occOnce(conn: *Conn, start: [:0]const u8) Error!void {
+    /// The cut is taken as a read takes it (`readOnce`). With no window
+    /// open, members are pinned normally, so a WAL the automatic
+    /// checkpoint has fully copied is read from the database file and the
+    /// first write restarts it; a snapshot open never does.
+    fn occOnce(conn: *Conn, start: [:0]const u8, full: bool) Error!void {
         conn.resetTxn();
         errdefer conn.abandonBegin();
-        _ = try conn.takeCut(true);
+        const headers = try conn.takeCut(full);
         // A fenced member would refuse the first write to it or the
         // commit: recover it first and restart, as a declared begin does.
         if (conn.cut_fence & conn.present != 0) {
             conn.fenced_member = @intCast(@ctz(conn.cut_fence & conn.present));
             return error.Fenced;
+        }
+        if (!headers) {
+            try conn.exec(start);
+            conn.txn = .occ;
+            try conn.pinMembers(0);
+            if (@atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == conn.cut_seq) return;
+            conn.stats.seq_retries += 1;
+            return error.Retry;
         }
         test_delay.hit("snap");
         try conn.exec(start);
@@ -4018,6 +4036,7 @@ pub const Conn = struct {
     pub fn beginDeclaredAs(conn: *Conn, rmask: u32, wmask: u32, start: [:0]const u8) Error!void {
         if (conn.mode != .cwal) return conn.exec(start);
         if (conn.role != .writer and wmask != 0) return error.ProtocolViolation;
+        if (wmask != 0) conn.autoCheckpoint();
         return conn.beginLoop(.declared, rmask, wmask, 0, start);
     }
 
@@ -4151,7 +4170,6 @@ pub const Conn = struct {
     /// runs inside an explicit transaction.
     pub fn autocommit(conn: *Conn, sql: [:0]const u8) Error!void {
         if (conn.mode != .cwal) return conn.exec(sql);
-        conn.autoCheckpoint();
         try conn.beginDeclared(conn.present, conn.present);
         conn.exec(sql) catch |err| {
             conn.rollbackOpen();
