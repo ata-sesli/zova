@@ -248,6 +248,26 @@ transaction's notifications are discarded, and any rollback succeeds. A
 statement-level OCC that times out on its first member returns `Busy`, not
 `Conflict`, because it holds nothing to roll back.
 
+**Membership generation (#315).** A handle's member set and routing are for
+the page's membership `generation` it last saw (`Conn.generation`, set at
+open). Only a membership change (#295) changes the page's, in a page
+update.
+- Every begin compares the two: a read or OCC begin at its cut
+  (`takeCut`), a declared begin under its reservations, and a statement's
+  OCC at its versions (`takeVersions`). When they differ, the begin ends
+  with `error.Stale`, refreshes the handle (`refreshMembership`) and
+  restarts before any statement runs. The restart counts toward the limit
+  of 8. Until #295, the refresh only adopts the new generation; #295 adds
+  attaching and detaching members there.
+- An OCC commit, transaction or statement, is refused with `Conflict` when
+  the page's generation is no longer the handle's (`commitHook`, under the
+  page lock, so no membership change can come between the check and the
+  window). A declared transaction needs no commit check: #295's membership
+  changes wait for the reservations of the members they remove.
+- Mutations `occ-no-generation-check` and `no-generation-restart`, caught
+  by the two #315 tests in `src/cwal/cwal_tests.zig`. Until #295 the tests
+  change the generation with `Conn.testingBumpGeneration`.
+
 **OCC read set (deviation from the prototype).** The prototype opened a
 member's snapshot lazily at its first access and validated only the members
 a transaction touched. The engine opens every member's snapshot at begin,

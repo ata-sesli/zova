@@ -176,7 +176,7 @@ fn mapError(err: anyerror) Error {
         error.Broken, error.Fenced => error.CommitSetBroken,
         error.ProtocolViolation => error.CommitSetNeedsRepair,
         error.MemberOwned => error.MemberOwned,
-        error.WriterBusy, error.Busy, error.Retry, error.Rebuild => error.Busy,
+        error.WriterBusy, error.Busy, error.Retry, error.Rebuild, error.Stale => error.Busy,
         error.Conflict => error.Conflict,
         else => error.SqliteError,
     };
@@ -334,7 +334,7 @@ fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
         error.Sqlite => @errorCast(mapSqliteResultCode(sqlite.c.sqlite3_extended_errcode(conn.db))),
         error.Broken, error.Fenced => error.CommitSetBroken,
         error.Io => error.CantOpen,
-        error.Busy, error.WriterBusy, error.Retry, error.Rebuild => error.Busy,
+        error.Busy, error.WriterBusy, error.Retry, error.Rebuild, error.Stale => error.Busy,
         error.Conflict => error.Conflict,
         else => error.SqliteError,
     };
