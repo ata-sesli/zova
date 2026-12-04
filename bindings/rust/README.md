@@ -156,8 +156,8 @@ again. `docs/concurrency.md` lists, per lock error, whether to wait or retry.
 
 ## Pools
 
-`Pool` opens one writer and a fixed number of read-only readers on one
-database file. It is `Clone + Send + Sync`; share it between threads.
+`Pool` opens a fixed number of writers (one by default) and read-only readers
+on one database file. It is `Clone + Send + Sync`; share it between threads.
 
 ```rust,no_run
 use zova::{Pool, PoolOptions};
@@ -173,8 +173,13 @@ let reader = pool.reader(Some(std::time::Duration::from_millis(50)))?;
 What runs in parallel: each reader and the writer are separate SQLite
 connections, so up to `reader_count` reads run at the same time as one write.
 In WAL mode a reader sees the last committed state and does not wait for the
-writer. Writes still run one at a time, on the single writer. A reader
-rejects writes with `Status::ReadOnly`.
+writer. With one writer, writes run one at a time. On a CWAL database,
+`writer_count` up to 64 opens several writers: their `begin` is optimistic, a
+transaction that conflicts with another writer's commit fails with
+`Status::Conflict` until it is rolled back, and Zova calls such as `kv_put`
+or `put_vector` on different members commit in parallel. `begin_immediate`
+reserves every member instead. A reader rejects writes with
+`Status::ReadOnly`.
 
 - `reader(timeout)` and `writer(timeout)` return guards that deref to
   `Database`. `None` waits until a handle is free; a timeout that expires
@@ -188,7 +193,9 @@ rejects writes with `Status::ReadOnly`.
   be `Send + Sync`, since several handles call them at once.
 - The native pool closes when the last `Pool` clone and the last checked-out
   handle are dropped. In-memory databases are refused. `reader_count` 0
-  selects 4 and at most 64 are allowed; `busy_timeout_ms` 0 selects 5000.
+  selects 4 and at most 64 are allowed; `writer_count` 0 selects 1 and at most
+  64 are allowed, more than one only on CWAL (`Status::InvalidArgument` on
+  plain WAL); `busy_timeout_ms` 0 selects 5000.
 
 ## Example
 

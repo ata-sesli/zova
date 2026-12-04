@@ -647,6 +647,10 @@ pub fn zova_pool_reader_count(pool: ?*zova_pool, out_count: ?*u32) callconv(.c) 
     return internal.zova_pool_reader_count(pool, out_count);
 }
 
+pub fn zova_pool_writer_count(pool: ?*zova_pool, out_count: ?*u32) callconv(.c) zova_status {
+    return internal.zova_pool_writer_count(pool, out_count);
+}
+
 pub fn zova_pool_acquire_reader(request: ?*const zova_pool_acquire_request) callconv(.c) zova_status {
     return internal.zova_pool_acquire_reader(request);
 }

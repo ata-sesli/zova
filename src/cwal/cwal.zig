@@ -223,7 +223,10 @@ pub const fault = struct {
     /// "path-keyed-ownership" (members compared by path and hard links
     /// accepted, as before T7), "no-repair-lock" (recovery does not lock
     /// out other connections before truncating), "no-root-check" (recovery
-    /// does not compare the marker root page with the torn commit's copy).
+    /// does not compare the marker root page with the torn commit's copy),
+    /// "occ-no-first-wait" (an optimistic transaction does not wait for its
+    /// first reservation), "stmt-occ-no-read-set" (a statement's optimistic
+    /// commit validates no member it read).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -2052,6 +2055,15 @@ pub const Conn = struct {
     /// Per member: this handle holds an exclusive lock on the checkpoint
     /// byte that the counter includes.
     ckpt_ex: [max_members]bool = @splat(false),
+    /// The open optimistic transaction is one statement's own
+    /// (`beginWriteStatement`): its read set is the members it took a read
+    /// lock on, and SQLite's busy handler retries its first write.
+    stmt_occ: bool = false,
+    /// Per member, the optimistic first writes refused on it in a row; the
+    /// backoff before the first reservation grows with it.
+    occ_fails: [max_members]u8 = @splat(0),
+    /// Backoff jitter state.
+    rng: u64 = 0,
     /// The current read uses snapshots, with these mxFrame values.
     snapshot_open: bool = false,
     snapshot_mx: [max_members]u32 = @splat(0),
@@ -3172,6 +3184,31 @@ pub const Conn = struct {
         return conn.heldR(m, ex);
     }
 
+    /// An optimistic transaction's first reservation, R[m] EX, while it
+    /// holds no other: wait for it up to the busy timeout, with a
+    /// randomized exponential backoff that starts longer after repeated
+    /// failures on m (#315 section 5; notes/cwal-multiwriter-engine.md).
+    /// Holding nothing, the wait cannot deadlock (#312).
+    fn acquireFirst(conn: *Conn, m: usize) Error!void {
+        if (fault.mutated("occ-no-first-wait")) return conn.acquireR(m, true, false);
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        var delay_us: u64 = @as(u64, 20) << @intCast(@min(conn.occ_fails[m], 6));
+        while (!conn.tryR(m, true)) {
+            if (monotonicNs() > deadline) return error.Busy;
+            _ = sys.usleep(@intCast(delay_us / 2 + conn.nextRandom() % (delay_us / 2 + 1)));
+            delay_us = @min(delay_us * 2, 4000);
+        }
+        return conn.heldR(m, true);
+    }
+
+    fn nextRandom(conn: *Conn) u64 {
+        if (conn.rng == 0) conn.rng = (monotonicNs() ^ (@as(u64, conn.id) << 32)) | 1;
+        conn.rng ^= conn.rng << 13;
+        conn.rng ^= conn.rng >> 7;
+        conn.rng ^= conn.rng << 17;
+        return conn.rng;
+    }
+
     /// The rest of `acquireR`, once R[m] is held: the death check, then
     /// record it. On error R[m] is released.
     fn heldR(conn: *Conn, m: usize, ex: bool) Error!void {
@@ -3422,17 +3459,23 @@ pub const Conn = struct {
     /// SQLite itself refuses the write if m's header moved since its read
     /// (SQLITE_BUSY_SNAPSHOT).
     fn firstWrite(conn: *Conn, m: u8) bool {
-        conn.acquireR(m, true, false) catch |err| {
+        const b = slotBit(m);
+        const first = conn.r_ex | conn.r_sh == 0;
+        if (conn.stmt_occ) return conn.statementOccWrite(m, first);
+        (if (first) conn.acquireFirst(m) else conn.acquireR(m, true, false)) catch |err| {
             conn.stats.gate_refusals += 1;
             conn.refused = switch (err) {
                 error.Fenced => .fenced,
-                error.Busy => .busy,
+                // An optimistic transaction never waits holding a
+                // reservation, and its first one waited the busy timeout:
+                // the transaction must start again.
+                error.Busy => .conflict,
                 error.Rebuild => .rebuild,
                 else => .protocol,
             };
+            if (err == error.Busy) conn.occ_fails[m] +|= 1;
             return false;
         };
-        const b = slotBit(m);
         var changed = conn.cut_win & b != 0;
         if (!changed) {
             const masks = conn.pageMasks();
@@ -3442,9 +3485,40 @@ pub const Conn = struct {
             conn.dropR(m);
             conn.stats.gate_refusals += 1;
             conn.refused = .conflict;
+            conn.occ_fails[m] +|= 1;
             return false;
         }
+        conn.occ_fails[m] = 0;
         return true;
+    }
+
+    /// The first write to m of one statement's optimistic transaction
+    /// (`beginWriteStatement`). SQLite starts a statement's reads of every
+    /// member it names before it reads a row, and the write of m right after
+    /// m's read, refusing it itself (SQLITE_BUSY_SNAPSHOT) if m moved since:
+    /// no cut check is needed here. Holding no reservation, a busy R[m] is
+    /// retried by SQLite's busy handler; holding one, the statement must
+    /// not wait: `Conflict`, with a code SQLite does not retry
+    /// (`refusalCode`).
+    fn statementOccWrite(conn: *Conn, m: u8, first: bool) bool {
+        conn.acquireR(m, true, false) catch |err| {
+            conn.stats.gate_refusals += 1;
+            conn.refused = switch (err) {
+                error.Fenced => .fenced,
+                error.Busy => if (first) .busy else .conflict,
+                error.Rebuild => .rebuild,
+                else => .protocol,
+            };
+            return false;
+        };
+        return true;
+    }
+
+    /// Set the busy timeout: the reservations' waits and SQLite's busy
+    /// handler.
+    pub fn setBusyTimeout(conn: *Conn, ms: c_int) void {
+        conn.wait_ms = @intCast(@max(ms, 0));
+        _ = c.sqlite3_busy_timeout(conn.db, ms);
     }
 
     /// Member m's `ver` in the current version, lock-free.
@@ -3489,7 +3563,11 @@ pub const Conn = struct {
     fn refusalCode(conn: *const Conn) c_int {
         return switch (conn.refused) {
             .rebuild => c.SQLITE_BUSY_RECOVERY,
-            .conflict => c.SQLITE_BUSY_SNAPSHOT,
+            // SQLite's busy handler retries any BUSY code at a statement's
+            // first write to a member, which for a statement holding a
+            // reservation would be the wait the deadlock rule forbids. A
+            // transaction's first write is never retried (it has read).
+            .conflict => if (conn.stmt_occ) c.SQLITE_LOCKED else c.SQLITE_BUSY_SNAPSHOT,
             .footprint => c.SQLITE_MISUSE,
             else => c.SQLITE_BUSY,
         };
@@ -3704,6 +3782,7 @@ pub const Conn = struct {
 
     fn resetTxn(conn: *Conn) void {
         conn.txn = .none;
+        conn.stmt_occ = false;
         conn.decl_r = 0;
         conn.decl_w = 0;
         conn.cut_win = 0;
@@ -3900,8 +3979,14 @@ pub const Conn = struct {
     /// R[s] EX at the first write to s, refused (`Conflict`) if s changed
     /// since the cut; read-only members validated at commit.
     pub fn beginOcc(conn: *Conn) Error!void {
+        return conn.beginOccAs("begin");
+    }
+
+    /// `beginOcc`, with `start` as the statement that opens the transaction
+    /// (`begin`, or a `savepoint` in autocommit mode).
+    pub fn beginOccAs(conn: *Conn, start: [:0]const u8) Error!void {
         if (conn.mode != .cwal or conn.role != .writer) return error.ProtocolViolation;
-        return conn.beginLoop(.occ, 0, 0, 0, "begin");
+        return conn.beginLoop(.occ, 0, 0, 0, start);
     }
 
     fn occOnce(conn: *Conn, start: [:0]const u8) Error!void {
@@ -4014,18 +4099,51 @@ pub const Conn = struct {
         }
     }
 
-    /// Before a statement that may write or start a transaction on a
-    /// writer in autocommit mode: R[s] EX on every member, in slot order,
-    /// until the statement (or the transaction it starts) ends
-    /// (`endStatement`). Its reads then see no other writer's commit in
-    /// progress, so they are one state of the set.
+    /// Before a statement that may write on a writer in autocommit mode:
+    /// an optimistic transaction of its own (#315: raw SQL in autocommit is
+    /// OCC). It records each member's `ver`; R[s] EX is taken at the first
+    /// write to s (`statementOccWrite`), and the commit validates the
+    /// members the statement read, those it took a read lock on, against
+    /// the recorded versions. A fenced member is recovered first. Ends with
+    /// the statement (`endStatement`).
     pub fn beginWriteStatement(conn: *Conn) Error!void {
         if (conn.mode != .cwal or conn.role != .writer) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
         conn.autoCheckpoint();
-        try conn.acquireDeclared(conn.present, conn.present);
-        conn.decl_w = conn.present;
-        conn.txn = .declared;
+        var restarts: u32 = 0;
+        while (true) {
+            conn.resetTxn();
+            conn.takeVersions();
+            const fenced = conn.cut_fence & conn.present;
+            if (fenced == 0) break;
+            if (restarts >= 8) return error.Fenced;
+            restarts += 1;
+            try conn.recoverFence(@ctz(fenced));
+        }
+        conn.txn = .occ;
+        conn.stmt_occ = true;
+        conn.read_touched = 0;
+    }
+
+    /// The part of `takeCut` a statement's optimistic transaction needs:
+    /// each member's `ver`, the open windows and the fenced members, under
+    /// one unchanged `seq`.
+    fn takeVersions(conn: *Conn) void {
+        const p = conn.snap.?;
+        while (true) {
+            const s1 = conn.evenSeq();
+            const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
+            conn.cut_win = d.win;
+            conn.cut_fence = d.fence;
+            for (0..max_members) |m| {
+                if (conn.has(m)) conn.cut_ver[m] = d.ver[m];
+            }
+            if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) == s1) {
+                conn.cut_seq = s1;
+                return;
+            }
+            conn.stats.seq_retries += 1;
+        }
     }
 
     /// Run one statement as its own transaction. A statement that writes
@@ -4126,7 +4244,11 @@ pub const Conn = struct {
         const optimistic = conn.txn == .occ or conn.txn == .read;
         const ro: u32 = switch (conn.txn) {
             .declared => conn.decl_r & ~w,
-            .occ, .read => conn.present & ~w,
+            // A statement's read set is exact: SQLite read only the members
+            // it took a read lock on. A transaction's snapshot reads every
+            // member, so it validates them all.
+            .occ => if (!conn.stmt_occ) conn.present & ~w else if (fault.mutated("stmt-occ-no-read-set")) 0 else conn.read_touched & conn.present & ~w,
+            .read => conn.present & ~w,
             .none => 0,
         };
         // A cross-file commit without markers could not be recovered.

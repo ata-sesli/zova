@@ -1,9 +1,10 @@
-//! `NativePool`: one writer and N readers, used from libuv worker threads.
+//! `NativePool`: writers and readers, used from libuv worker threads.
 //!
 //! Pool handles are not `Send`, so every task checks out, uses and returns
 //! its handle inside one `compute` call on one worker thread. The
-//! TypeScript `AsyncPool` keeps writer tasks in order; reader tasks run
-//! side by side on different readers.
+//! TypeScript `AsyncPool` keeps writer tasks in order when the pool has one
+//! writer; reader tasks, and writer tasks of a pool with several writers,
+//! run side by side on different handles.
 
 use std::sync::Mutex;
 
@@ -19,6 +20,7 @@ use crate::subscription::NativeSubscription;
 #[derive(Default)]
 pub struct NativePoolOptions {
     pub reader_count: Option<u32>,
+    pub writer_count: Option<u32>,
     pub read_only: Option<bool>,
     pub busy_timeout_ms: Option<u32>,
     pub extensions: Option<NativeExtensionOptions>,
@@ -60,6 +62,7 @@ impl NativePool {
             path,
             zova::PoolOptions {
                 reader_count: options.reader_count.unwrap_or(0),
+                writer_count: options.writer_count.unwrap_or(0),
                 read_only: options.read_only.unwrap_or(false),
                 busy_timeout_ms: options.busy_timeout_ms.unwrap_or(0),
             },
@@ -75,6 +78,11 @@ impl NativePool {
     #[napi(getter)]
     pub fn reader_count(&self) -> Result<u32> {
         Ok(self.pool()?.reader_count())
+    }
+
+    #[napi(getter)]
+    pub fn writer_count(&self) -> Result<u32> {
+        Ok(self.pool()?.writer_count())
     }
 
     /// Subscribe to notifications committed on any handle of the pool. The

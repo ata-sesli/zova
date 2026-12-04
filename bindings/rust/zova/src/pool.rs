@@ -1,4 +1,4 @@
-//! One writer and N read-only readers on one database file, shared by threads.
+//! Writers and read-only readers on one database file, shared by threads.
 //!
 //! [`Pool`] is `Send + Sync`: clone it into any number of threads. A thread
 //! checks out a handle with [`Pool::reader`] or [`Pool::writer`] and gets a
@@ -29,6 +29,10 @@ pub struct PoolOptions {
     /// Number of read-only reader handles, fixed for the life of the pool.
     /// 0 selects 4; at most 64.
     pub reader_count: u32,
+    /// Number of writer handles, fixed for the life of the pool. 0 selects 1;
+    /// at most 64. More than one needs a CWAL database: on plain WAL the pool
+    /// open fails with [`Status::InvalidArgument`](crate::Status::InvalidArgument).
+    pub writer_count: u32,
     /// Open every handle, the writer included, read-only.
     pub read_only: bool,
     /// SQLite busy timeout of every handle in milliseconds; 0 selects 5000.
@@ -45,10 +49,15 @@ impl PoolOptions {
     }
 }
 
-/// One writer handle and N read-only reader handles on one database file.
+/// Writer handles and read-only reader handles on one database file.
 ///
 /// Every handle is opened from the same path, options, extensions and
-/// plugins. The writer's `begin` starts an immediate transaction. The pool
+/// plugins. On plain WAL there is one writer, and its `begin` starts an
+/// immediate transaction. On CWAL a writer's `begin` is optimistic: it
+/// waits for nothing, and when another writer committed a change the
+/// transaction read or wrote first, a statement or the commit fails with
+/// [`Status::Conflict`](crate::Status::Conflict) until the transaction is
+/// rolled back; `begin_immediate` reserves every member instead. The pool
 /// closes when the last clone and the last checked-out handle are dropped.
 #[derive(Clone)]
 pub struct Pool {
@@ -116,6 +125,7 @@ impl Pool {
             path.as_ref(),
             options.flags(),
             options.reader_count,
+            options.writer_count,
             options.busy_timeout_ms,
             extensions,
             plugins,
@@ -136,6 +146,15 @@ impl Pool {
         count
     }
 
+    /// Number of writer handles.
+    pub fn writer_count(&self) -> u32 {
+        let mut count = 0;
+        unsafe {
+            let _ = zova_sys::zova_pool_writer_count(self.raw(), &mut count);
+        }
+        count
+    }
+
     /// Check out a free reader, waiting up to `timeout` (`None`: until one is
     /// free; `Some(Duration::ZERO)`: not at all). Fails with
     /// [`Status::Busy`](crate::Status::Busy) when none frees in time.
@@ -144,7 +163,7 @@ impl Pool {
         Ok(PoolReader { db })
     }
 
-    /// Check out the writer, waiting up to `timeout` like
+    /// Check out a free writer, waiting up to `timeout` like
     /// [`reader`](Self::reader).
     pub fn writer(&self, timeout: Option<Duration>) -> Result<PoolWriter> {
         let db = self.acquire(timeout, zova_sys::zova_pool_acquire_writer)?;
@@ -251,6 +270,7 @@ impl fmt::Debug for Pool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pool")
             .field("reader_count", &self.reader_count())
+            .field("writer_count", &self.writer_count())
             .finish_non_exhaustive()
     }
 }

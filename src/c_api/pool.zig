@@ -1,5 +1,6 @@
-//! Pool entrypoints: one writer and N read-only readers, checked out by
-//! caller threads (pool.zig holds the shared checkout logic).
+//! Pool entrypoints: writers (one on plain WAL, up to 64 on CWAL) and N
+//! read-only readers, checked out by caller threads (pool.zig holds the
+//! shared checkout logic).
 
 const std = @import("std");
 const zova = @import("../zova.zig");
@@ -23,7 +24,6 @@ const failMessageStatusString = @import("errors.zig").failMessageStatusString;
 const objectCompressionFromAbi = @import("values.zig").objectCompressionFromAbi;
 const pluginSlice = @import("database.zig").pluginSlice;
 const poolHandle = @import("handles.zig").poolHandle;
-const pool_writer_slot = @import("handles.zig").pool_writer_slot;
 const registerSqlFunctionOnHandles = @import("sql_functions.zig").registerSqlFunctionOnHandles;
 const trustStoreOptions = @import("extensions.zig").trustStoreOptions;
 const zova_database = @import("types.zig").zova_database;
@@ -54,6 +54,11 @@ pub fn zova_pool_open(request: ?*const zova_pool_open_request) callconv(.c) zova
         .INVALID_ARGUMENT,
         "reader_count must be at most 64",
     );
+    const writer_count = pool_impl.resolveWriterCount(req.writer_count) catch return failMessageStatusString(
+        req.out_error_message,
+        .INVALID_ARGUMENT,
+        pool_impl.writer_count_message,
+    );
     const busy_timeout_ms = pool_impl.resolveBusyTimeout(req.busy_timeout_ms) catch |err| return failMessage(req.out_error_message, err);
     const read_only = (req.flags & ZOVA_OPEN_READ_ONLY) != 0;
 
@@ -65,12 +70,17 @@ pub fn zova_pool_open(request: ?*const zova_pool_open_request) callconv(.c) zova
 
     const pool = allocator.create(PoolHandle) catch |err| return failMessage(req.out_error_message, err);
     pool.* = .{
-        .checkout = pool_impl.Checkout.init(reader_count),
-        .writer = undefined,
-        .readers = allocator.alloc(*DatabaseHandle, reader_count) catch |err| {
+        .checkout = pool_impl.Checkout.init(reader_count, writer_count),
+        .writers = allocator.alloc(*DatabaseHandle, writer_count) catch |err| {
             allocator.destroy(pool);
             return failMessage(req.out_error_message, err);
         },
+        .readers = &.{},
+    };
+    pool.readers = allocator.alloc(*DatabaseHandle, reader_count) catch |err| {
+        allocator.free(pool.writers);
+        allocator.destroy(pool);
+        return failMessage(req.out_error_message, err);
     };
 
     var registry = zova.bundledExtensionRegistry();
@@ -94,13 +104,18 @@ pub fn zova_pool_open(request: ?*const zova_pool_open_request) callconv(.c) zova
         registry = pool.extension_registry.?.registry();
     }
 
-    // Members open in order: the writer, then reader 0, 1, ...
+    // Members open in order: writer 0, 1, ..., then reader 0, 1, ...
     var opened: usize = 0;
-    while (opened <= reader_count) : (opened += 1) {
-        const is_writer = opened == 0;
+    while (opened < writer_count + reader_count) : (opened += 1) {
+        const is_writer = opened < writer_count;
         var db = pool_impl.openMember(path, if (is_writer) .writer else .reader, read_only, busy_timeout_ms, registry) catch |err| {
             destroyPool(pool, opened);
             return failMessage(req.out_error_message, err);
+        };
+        if (opened == 0) pool_impl.checkWriterCount(&db, writer_count) catch {
+            db.deinit();
+            destroyPool(pool, opened);
+            return failMessageStatusString(req.out_error_message, .INVALID_ARGUMENT, pool_impl.writer_count_message);
         };
         const handle = allocator.create(DatabaseHandle) catch |err| {
             db.deinit();
@@ -110,17 +125,18 @@ pub fn zova_pool_open(request: ?*const zova_pool_open_request) callconv(.c) zova
         handle.* = .{
             .db = db,
             .pool = pool,
-            .pool_slot = if (is_writer) pool_writer_slot else @intCast(opened - 1),
+            .pool_slot = @intCast(if (is_writer) opened else opened - writer_count),
+            .pool_writer = is_writer,
             .pool_idle = true,
         };
         pool_impl.shareNotifications(&handle.db, &pool.subscriptions);
-        if (is_writer) pool.writer = handle else pool.readers[opened - 1] = handle;
+        if (is_writer) pool.writers[opened] = handle else pool.readers[opened - writer_count] = handle;
     }
     out.* = @ptrCast(pool);
     return .OK;
 }
 
-/// Close the first `opened` members (writer first), then free the pool.
+/// Close the first `opened` members (writers first), then free the pool.
 fn destroyPool(pool: *PoolHandle, opened: usize) void {
     for (0..opened) |index| {
         const handle = pool.member(index);
@@ -134,6 +150,7 @@ fn destroyPool(pool: *PoolHandle, opened: usize) void {
     pool.subscriptions.deinit();
     if (pool.extension_registry) |*registry| registry.deinit();
     if (pool.dynamic_extensions) |*dynamic_extensions| dynamic_extensions.deinit();
+    allocator.free(pool.writers);
     allocator.free(pool.readers);
     allocator.destroy(pool);
 }
@@ -176,6 +193,13 @@ pub fn zova_pool_reader_count(pool_ptr: ?*zova_pool, out_count: ?*u32) callconv(
     return .OK;
 }
 
+pub fn zova_pool_writer_count(pool_ptr: ?*zova_pool, out_count: ?*u32) callconv(.c) zova_status {
+    const pool = poolHandle(pool_ptr) orelse return .INVALID_ARGUMENT;
+    const out = out_count orelse return .INVALID_ARGUMENT;
+    out.* = @intCast(pool.writers.len);
+    return .OK;
+}
+
 fn checkoutTimeout(timeout_ms: u32) pool_impl.Timeout {
     return if (timeout_ms == ZOVA_POOL_WAIT_FOREVER) null else timeout_ms;
 }
@@ -204,8 +228,8 @@ pub fn zova_pool_acquire_writer(request: ?*const zova_pool_acquire_request) call
     const pool = poolHandle(req.pool) orelse return .INVALID_ARGUMENT;
     const out = req.out_db orelse return .INVALID_ARGUMENT;
     out.* = null;
-    pool.checkout.acquireWriter(checkoutTimeout(req.timeout_ms)) catch return .BUSY;
-    return handOut(pool.writer, out);
+    const slot = pool.checkout.acquireWriter(checkoutTimeout(req.timeout_ms)) catch return .BUSY;
+    return handOut(pool.writers[slot], out);
 }
 
 pub fn zova_pool_release(request: ?*const zova_pool_release_request) callconv(.c) zova_status {
@@ -232,8 +256,9 @@ pub fn zova_pool_release(request: ?*const zova_pool_release_request) callconv(.c
     clearLastError(handle);
     handle.pool_idle = true;
     const slot = handle.pool_slot;
+    const is_writer = handle.pool_writer;
     handle.mutex.unlock();
-    if (slot == pool_writer_slot) pool.checkout.releaseWriter() else pool.checkout.releaseReader(slot);
+    if (is_writer) pool.checkout.releaseWriter(slot) else pool.checkout.releaseReader(slot);
     return .OK;
 }
 
@@ -254,7 +279,7 @@ pub fn zova_pool_register_function(request: ?*const zova_pool_register_function_
     const pool = poolHandle(req.pool) orelse return .INVALID_ARGUMENT;
     if (!lockAllIdle(pool)) return .MISUSE;
     defer unlockAllIdle(pool);
-    var members: [pool_impl.max_reader_count + 1]*DatabaseHandle = undefined;
+    var members: [pool_impl.max_reader_count + pool_impl.max_writer_count]*DatabaseHandle = undefined;
     for (0..pool.memberCount()) |index| members[index] = pool.member(index);
     return registerSqlFunctionOnHandles(members[0..pool.memberCount()], req);
 }

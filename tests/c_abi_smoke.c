@@ -2276,6 +2276,112 @@ static void run_create_commit_protocol_smoke(const char *db_path) {
     }
 }
 
+/* Several writers on a CWAL set (#315): a caller's begin is optimistic and a
+ * conflicting transaction fails with ZOVA_CONFLICT until its rollback;
+ * begin_immediate reserves every member, so another writer gets ZOVA_BUSY
+ * at its timeout; the 65th read-write handle gets ZOVA_BUSY; a pool takes up
+ * to 64 writers on CWAL and one on plain WAL. */
+static zova_status mw_exec(zova_database *db, const char *sql) {
+    return zova_database_exec(&(zova_database_exec_request){.db = db, .sql = sql});
+}
+
+static zova_database *mw_open(const char *path) {
+    zova_database *db = NULL;
+    expect_status(zova_database_open(&(zova_database_open_request){.path = path, .out_db = &db}), ZOVA_OK, "open a writer");
+    return db;
+}
+
+static void run_multi_writer_smoke(const char *db_path) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s.writers.zova", db_path);
+    remove(path);
+    zova_database *a = NULL;
+    expect_status(zova_database_create_with_options(&(zova_database_create_options_request){.path = path, .out_db = &a}), ZOVA_OK,
+                  "create the multi-writer database");
+    zova_commit_protocol protocol = 0;
+    expect_status(zova_database_commit_protocol(a, &protocol), ZOVA_OK, "multi-writer protocol");
+    expect_status(mw_exec(a, "create table t(x)"), ZOVA_OK, "multi-writer table");
+    zova_pool *pool = NULL;
+    if (protocol != ZOVA_COMMIT_PROTOCOL_CWAL) {
+        expect_status(zova_pool_open(&(zova_pool_open_request){.path = path, .writer_count = 2, .out_pool = &pool}),
+                      ZOVA_INVALID_ARGUMENT, "a plain WAL pool keeps one writer");
+        expect_status(zova_database_close(a), ZOVA_OK, "close the plain WAL database");
+        remove(path);
+        return;
+    }
+
+    zova_database *b = mw_open(path);
+    expect_status(zova_database_begin(&(zova_database_simple_request){.db = a}), ZOVA_OK, "begin a");
+    expect_status(zova_database_begin(&(zova_database_simple_request){.db = b}), ZOVA_OK, "begin b, without waiting for a");
+    expect_status(mw_exec(a, "insert into t values (1)"), ZOVA_OK, "a writes");
+    expect_status(zova_database_commit(&(zova_database_simple_request){.db = a}), ZOVA_OK, "a commits");
+    expect_status(mw_exec(b, "insert into t values (2)"), ZOVA_CONFLICT, "b's write conflicts with a's commit");
+    expect_status(mw_exec(b, "select 1"), ZOVA_CONFLICT, "later statements conflict until the rollback");
+    expect_status(zova_database_rollback(&(zova_database_simple_request){.db = b}), ZOVA_OK, "the rollback after a conflict");
+    expect_status(mw_exec(b, "insert into t values (2)"), ZOVA_OK, "b runs again");
+
+    expect_status(zova_database_set_busy_timeout(&(zova_database_busy_timeout_request){.db = b, .milliseconds = 20}), ZOVA_OK,
+                  "short busy timeout");
+    expect_status(zova_database_begin_immediate(&(zova_database_simple_request){.db = a}), ZOVA_OK, "begin immediate");
+    expect_status(zova_database_begin_immediate(&(zova_database_simple_request){.db = b}), ZOVA_BUSY,
+                  "a second immediate transaction waits, then gets BUSY");
+    expect_status(zova_kv_put(&(zova_kv_put_request){.db = b,
+                                                      .ns = {.data = (const uint8_t *)"ns", .len = 2},
+                                                      .key = {.data = (const uint8_t *)"k", .len = 1},
+                                                      .value = {.data = (const uint8_t *)"v", .len = 1}}),
+                  ZOVA_BUSY, "a Zova call waits for the immediate transaction, then gets BUSY");
+    expect_status(mw_exec(a, "insert into t values (3)"), ZOVA_OK, "the immediate transaction writes");
+    expect_status(zova_database_commit(&(zova_database_simple_request){.db = a}), ZOVA_OK, "the immediate transaction commits");
+
+    // 62 more read-write handles fill the set's 64 writer slots.
+    zova_database *more[62] = {0};
+    for (size_t i = 0; i < 62; i++) more[i] = mw_open(path);
+    zova_database *extra = NULL;
+    zova_message message = {0};
+    expect_status(zova_database_open_with_options(&(zova_database_open_options_request){
+                      .path = path, .out_db = &extra, .out_error_message = &message}),
+                  ZOVA_BUSY, "the 65th read-write handle");
+    if (message.data == NULL || strstr(message.data, "64") == NULL) {
+        fprintf(stderr, "the 65th read-write handle: the message does not name the limit\n");
+        exit(1);
+    }
+    zova_message_free(&message);
+    expect_status(zova_database_open_with_options(&(zova_database_open_options_request){
+                      .path = path, .flags = ZOVA_OPEN_READ_ONLY, .out_db = &extra}),
+                  ZOVA_OK, "a reader takes no writer slot");
+    expect_status(zova_database_close(extra), ZOVA_OK, "close the reader");
+    for (size_t i = 0; i < 62; i++) expect_status(zova_database_close(more[i]), ZOVA_OK, "close a writer");
+    expect_status(zova_database_close(b), ZOVA_OK, "close b");
+    expect_status(zova_database_close(a), ZOVA_OK, "close a");
+
+    expect_status(zova_pool_open(&(zova_pool_open_request){.path = path, .writer_count = 65, .out_pool = &pool}),
+                  ZOVA_INVALID_ARGUMENT, "a pool of 65 writers");
+    expect_status(zova_pool_open(&(zova_pool_open_request){.path = path, .reader_count = 1, .writer_count = 2, .out_pool = &pool}),
+                  ZOVA_OK, "a pool of two writers");
+    uint32_t writers = 0;
+    expect_status(zova_pool_writer_count(pool, &writers), ZOVA_OK, "pool writer count");
+    if (writers != 2) {
+        fprintf(stderr, "pool writer count: expected 2, got %u\n", (unsigned)writers);
+        exit(1);
+    }
+    zova_database *w1 = NULL;
+    zova_database *w2 = NULL;
+    zova_database *none = NULL;
+    expect_status(zova_pool_acquire_writer(&(zova_pool_acquire_request){.pool = pool, .out_db = &w1}), ZOVA_OK, "first pool writer");
+    expect_status(zova_pool_acquire_writer(&(zova_pool_acquire_request){.pool = pool, .out_db = &w2}), ZOVA_OK, "second pool writer");
+    expect_status(zova_pool_acquire_writer(&(zova_pool_acquire_request){.pool = pool, .out_db = &none}), ZOVA_BUSY, "no third pool writer");
+    expect_status(zova_database_begin(&(zova_database_simple_request){.db = w1}), ZOVA_OK, "pool writer begin");
+    expect_status(zova_database_begin(&(zova_database_simple_request){.db = w2}), ZOVA_OK, "second pool writer begin, without waiting");
+    expect_status(mw_exec(w1, "insert into t values (4)"), ZOVA_OK, "pool writer writes");
+    expect_status(zova_database_commit(&(zova_database_simple_request){.db = w1}), ZOVA_OK, "pool writer commits");
+    expect_status(mw_exec(w2, "insert into t values (5)"), ZOVA_CONFLICT, "the second pool writer conflicts");
+    expect_status(zova_database_rollback(&(zova_database_simple_request){.db = w2}), ZOVA_OK, "pool writer rollback after a conflict");
+    expect_status(zova_pool_release(&(zova_pool_release_request){.pool = pool, .db = w1}), ZOVA_OK, "release the first pool writer");
+    expect_status(zova_pool_release(&(zova_pool_release_request){.pool = pool, .db = w2}), ZOVA_OK, "release the second pool writer");
+    expect_status(zova_pool_close(pool), ZOVA_OK, "close the multi-writer pool");
+    remove(path);
+}
+
 int main(int argc, char **argv) {
     if (zova_sqlite_capabilities()) return 1;
     expect_status(zova_graph_build_fresh_keyed(NULL), ZOVA_INVALID_ARGUMENT, "fresh graph null request");
@@ -2320,6 +2426,7 @@ int main(int argc, char **argv) {
     }
 
     run_create_commit_protocol_smoke(db_path);
+    run_multi_writer_smoke(db_path);
 
     zova_database *db = NULL;
     zova_message open_message = {0};

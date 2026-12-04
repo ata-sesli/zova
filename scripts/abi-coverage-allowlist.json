@@ -34,6 +34,7 @@
     "zova_pool_open": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
     "zova_pool_close": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
     "zova_pool_reader_count": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
+    "zova_pool_writer_count": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
     "zova_pool_acquire_reader": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
     "zova_pool_acquire_writer": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
     "zova_pool_release": "a browser database runs on one worker with one connection, so there are no reader handles to pool",

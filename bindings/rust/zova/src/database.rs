@@ -449,6 +449,7 @@ pub(crate) fn open_pool_raw(
     path: &Path,
     flags: u32,
     reader_count: u32,
+    writer_count: u32,
     busy_timeout_ms: u32,
     extensions: &ExtensionOptions,
     plugins: &[LinkedPlugin],
@@ -470,6 +471,7 @@ pub(crate) fn open_pool_raw(
         plugin_count: plugin_ptrs.len(),
         out_pool: &mut pool,
         out_error_message: &mut message,
+        writer_count,
     };
     // SAFETY: all inputs and outputs stay live throughout the synchronous call;
     // `LinkedPlugin` descriptors are 'static, so they outlive the pool.
