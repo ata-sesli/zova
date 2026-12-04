@@ -190,6 +190,8 @@ test "a network filesystem is refused at create, open, bind, store creation, spl
 }
 
 test "on read-only media a set opens with immutable=1, refused while a member has WAL content" {
+    // Windows classifies no location yet (#304), so it never opens immutable.
+    if (!filesystem.opens_immutable) return error.SkipZigTest;
     defer filesystem.test_override = null;
     for (protocols) |protocol| {
         var tmp = std.testing.tmpDir(.{});

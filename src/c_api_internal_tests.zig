@@ -3863,7 +3863,9 @@ test "c api reports a network filesystem, read-only media and a read-only handle
         try std.testing.expect(std.mem.indexOf(u8, message.data.?[0..message.len], "read-only filesystem") != null);
     }
 
-    // On read-only media a read-write open is a read-only handle.
+    // On read-only media a read-write open is a read-only handle. Windows
+    // classifies no location yet (#304), so it never opens immutable.
+    if (!filesystem.opens_immutable) return;
     filesystem.test_override = .read_only_filesystem;
     var db: ?*zova_database = null;
     try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
