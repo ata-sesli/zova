@@ -3848,6 +3848,20 @@ fn expectCwalStatuses() !void {
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_commit_protocol(&.{ .db = db, .protocol = c_api_internal.ZOVA_COMMIT_PROTOCOL_CWAL }));
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "create table rows(x)" }));
 
+    // A set admits 64 read-write handles (zova.h); the next read-write open
+    // is BUSY with the writer-slot message, and a read-only open still works.
+    {
+        var writers: [63]?*zova_database = @splat(null);
+        defer for (writers) |writer| {
+            if (writer != null) _ = zova_database_close(writer);
+        };
+        for (&writers) |*writer| try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = db_path, .out_db = writer, .out_error_message = null }));
+        try expectOpenStatus(db_path, .BUSY, "writer slot is taken");
+        var extra_reader: ?*zova_database = null;
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_open_with_options(&.{ .path = db_path, .flags = c_api_internal.ZOVA_OPEN_READ_ONLY, .busy_timeout_ms = 0, .out_db = &extra_reader, .out_error_message = null }));
+        try std.testing.expectEqual(zova_status.OK, zova_database_close(extra_reader));
+    }
+
     // A fenced member that fence recovery cannot finish (here: a fence bit
     // without its commit's record) breaks the set for writers; readers
     // still read the member as it was before the fenced commit.

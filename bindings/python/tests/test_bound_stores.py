@@ -172,3 +172,16 @@ def test_one_transaction_spans_main_and_two_vector_stores(tmp_path):
         assert present("dropped") == (False, False, False)
         images.close()
         text.close()
+
+
+def test_a_bind_with_every_slot_taken_fails_with_bound_store_limit(tmp_path):
+    stores = [str(tmp_path / f"s{index}.zova") for index in range(31)]
+    for store in stores:
+        zova.create_store("object", store)
+    with zova.Database.create(str(tmp_path / "main.zova"), commit_protocol="plain_wal") as db:
+        for index, store in enumerate(stores[:30]):
+            db.bind_store("object", store, name=f"s{index}")
+        with pytest.raises(zova.ZovaError) as exc:
+            db.bind_store("object", stores[30], name="s30")
+        assert exc.value.status_name == "ZOVA_BOUND_STORE_LIMIT"
+        assert "30 stores" in str(exc.value)

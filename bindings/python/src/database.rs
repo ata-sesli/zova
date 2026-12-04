@@ -393,7 +393,7 @@ impl PyDatabase {
     }
 
     /// Commit protocol of this database set: "cwal" when the set uses the
-    /// experimental cross-file commit protocol, otherwise "plain_wal".
+    /// cross-file commit protocol, otherwise "plain_wal".
     #[getter]
     pub(crate) fn commit_protocol(&mut self) -> PyResult<&'static str> {
         Ok(self.db_mut()?.commit_protocol().map_err(zova_error)?.name())

@@ -358,7 +358,7 @@ export class Database {
 
   /**
    * Commit protocol of this database set: `"cwal"` when the set uses the
-   * experimental cross-file commit protocol, otherwise `"plain_wal"`.
+   * cross-file commit protocol, otherwise `"plain_wal"`.
    */
   commitProtocol(): CommitProtocolName {
     return callNative(() => this.#native.commitProtocol());
