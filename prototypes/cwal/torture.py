@@ -338,9 +338,15 @@ def checkpoint_race(work, tpl, trials=3):
         r = subprocess.run([BIN, "reader", d, "--mode", "cwal", "--threads", "1", "--duration-ms", "2500", "--hold-us", "5000"], env=re_, capture_output=True, text=True)
         wout = w.communicate()[0]
         m = re.search(r"reader (.*)$", r.stdout, re.M)
-        for kv in m.group(1).split():
-            k, v = kv.split("=")
-            stats[k] += int(v)
+        if m is None:
+            # The reader stopped before its summary (a failed read or a
+            # crash): an error, with what it printed last.
+            tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
+            errs.append(f"reader exit {r.returncode} without a summary: {' | '.join(tail)}")
+        else:
+            for kv in m.group(1).split():
+                k, v = kv.split("=")
+                stats[k] += int(v)
         err = check(d, "cwal", acks(wout))
         if err:
             errs.append(err)
@@ -2063,6 +2069,8 @@ def main():
         print("== checkpoint starts during a snapshot open (widened race)", flush=True)
         stats, errs = checkpoint_race(a.work, tpl)
         print(f"cwal: {dict(stats)} check_failures={len(errs)}")
+        for e in errs[:3]:
+            print("    ", e)
         failed |= stats["ckpt_violations"] != 0 or stats["mixed"] != 0 or bool(errs) or (stats["ckpt_races"] == 0 and os.environ.get("CWAL_MUTATE") != "no-ckpt-skip")
 
     if want("ckptreset"):
