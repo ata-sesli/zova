@@ -1365,6 +1365,53 @@ fn fileId(path: [*:0]const u8) ?FileId {
     return .{ .dev = @bitCast(@as(i64, st.dev)), .ino = @intCast(st.ino), .links = @intCast(st.nlink) };
 }
 
+/// A file's identity, size and change times. Equal stamps mean nothing
+/// wrote the file in between, up to the file system's timestamp
+/// granularity: a same-size write within one tick goes unseen.
+const FileStamp = extern struct {
+    dev: u64 = 0,
+    ino: u64 = 0,
+    size: u64 = 0,
+    mtime_sec: i64 = 0,
+    mtime_nsec: u64 = 0,
+    ctime_sec: i64 = 0,
+    ctime_nsec: u64 = 0,
+
+    fn same(a: FileStamp, b: FileStamp) bool {
+        return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+    }
+};
+
+/// stat(2) of a path, following symlinks; null if it fails.
+fn fileStamp(path: [*:0]const u8) ?FileStamp {
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        if (std.c.statx(std.c.AT.FDCWD, path, 0, .{ .INO = true, .SIZE = true, .MTIME = true, .CTIME = true }, &stx) != 0) return null;
+        return .{
+            .dev = @as(u64, stx.dev_major) << 32 | stx.dev_minor,
+            .ino = stx.ino,
+            .size = stx.size,
+            .mtime_sec = stx.mtime.sec,
+            .mtime_nsec = stx.mtime.nsec,
+            .ctime_sec = stx.ctime.sec,
+            .ctime_nsec = stx.ctime.nsec,
+        };
+    }
+    var st: std.c.Stat = undefined;
+    if (std.c.stat(path, &st) != 0) return null;
+    const mtime = st.mtime();
+    const ctime = st.ctime();
+    return .{
+        .dev = @bitCast(@as(i64, st.dev)),
+        .ino = @intCast(st.ino),
+        .size = @intCast(st.size),
+        .mtime_sec = @intCast(mtime.sec),
+        .mtime_nsec = @intCast(mtime.nsec),
+        .ctime_sec = @intCast(ctime.sec),
+        .ctime_nsec = @intCast(ctime.nsec),
+    };
+}
+
 /// Header and checkpoint info of a member's wal-index (`-shm`), read raw:
 /// the first connection to open the member truncates it.
 const ShmHead = [136]u8;
@@ -1672,6 +1719,9 @@ const SnapPage = extern struct {
     clean: u32,
     reserved: [12]u8,
     data: [2]Data,
+    /// Per slot, its member file as the last handle left it, written before
+    /// `clean` is set. A write outside the protocol changes it. See `recover`.
+    stamps: [max_members]FileStamp,
 };
 const snap_page_size = 16384;
 /// `SnapPage.layout` of a multi-writer set.
@@ -1688,6 +1738,7 @@ comptime {
     std.debug.assert(@offsetOf(SnapPage, "layout") == 44);
     std.debug.assert(@offsetOf(SnapPage, "clean") == 48);
     std.debug.assert(@offsetOf(SnapPage, "data") == 64);
+    std.debug.assert(@sizeOf(FileStamp) == 56);
     std.debug.assert(@offsetOf(Data, "ver") == 8);
     std.debug.assert(@offsetOf(Data, "hdr") == 256);
     std.debug.assert(@offsetOf(Data, "commit") == 1744);
@@ -2304,8 +2355,11 @@ pub const Conn = struct {
         if (conn.db) |db| _ = c.sqlite3_close_v2(db);
         conn.db = null;
         // The last handle closed with every commit finished: the next
-        // opener that is alone may skip reading the markers (`recover`).
-        if (conn.alone_held) if (conn.snap) |page| @atomicStore(u32, &page.clean, 1, .seq_cst);
+        // opener that is alone may skip reading the markers if no member
+        // file changed since (`recover`).
+        if (conn.alone_held) if (conn.snap) |page| {
+            if (conn.stampMembers(&page.stamps)) @atomicStore(u32, &page.clean, 1, .seq_cst);
+        };
         // std.c's munmap, not cwal_sys's: generated C must not declare
         // the same libc function twice with different types.
         if (conn.snap) |page| _ = std.c.munmap(@ptrCast(@alignCast(page)), snap_page_size);
@@ -2739,12 +2793,14 @@ pub const Conn = struct {
         test_delay.pause("recover-begin");
         test_delay.hit("recover-begin");
         // Nothing to repair, and no marker read needed (#303), when the
-        // last handle closed rather than died and no member has a WAL frame:
-        // a torn commit needs a death, and lives in WAL frames until a
-        // foreign connection checkpoints it, which the death left the flag
-        // clear for. The page's counter, of the current layout, is past every
-        // marker number, so `recoverAlone` needs no maximum from the members.
-        last_recovery_read_markers = !(clean and !conn.anyWalFrames());
+        // last handle closed rather than died, no member has a WAL frame and
+        // every member file is as that handle left it. A torn commit needs a
+        // death, which leaves the flag clear, or a write outside the
+        // protocol: one not yet checkpointed leaves WAL frames, and one
+        // checkpointed changes the member's stamp. The page's counter, of the
+        // current layout, is past every marker number, so `recoverAlone`
+        // needs no maximum from the members.
+        last_recovery_read_markers = !(clean and !conn.anyWalFrames() and conn.membersUnchanged(&conn.snap.?.stamps));
         if (!last_recovery_read_markers) {
             conn.unlinkShms();
             return 0;
@@ -2857,6 +2913,26 @@ pub const Conn = struct {
             fault.event("recover-unlink-shm");
             _ = sys.unlink(shm.ptr);
         }
+    }
+
+    /// Record every member's stamp; false if one cannot be read.
+    fn stampMembers(conn: *Conn, stamps: *[max_members]FileStamp) bool {
+        for (0..max_members) |i| {
+            stamps[i] = .{};
+            if (!conn.has(i)) continue;
+            stamps[i] = fileStamp(conn.paths[i].ptr) orelse return false;
+        }
+        return true;
+    }
+
+    /// Whether every member file has the stamp the last closer recorded.
+    fn membersUnchanged(conn: *Conn, stamps: *const [max_members]FileStamp) bool {
+        for (0..max_members) |i| {
+            if (!conn.has(i)) continue;
+            const now = fileStamp(conn.paths[i].ptr) orelse return false;
+            if (!now.same(stamps[i])) return false;
+        }
+        return true;
     }
 
     /// Whether some member's WAL file may hold a frame: it exists and is

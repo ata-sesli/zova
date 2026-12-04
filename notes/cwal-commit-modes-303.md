@@ -191,13 +191,19 @@ Each fix follows a cause above. Profiles are `gdb` stack samples and the
      validation statement no longer starts and ends its own read of every
      member. 30-store open: 84K fcntl calls down to 2.1K.
    - A lone opener skips reading every member's marker when the last handle
-     closed rather than died and no member's WAL holds a frame. The shared
-     page gains a `clean` flag (offset 48; layout 3 → 4), set by the last
-     closer and cleared by the next lone opener. A torn commit needs a death,
-     which leaves the flag clear, and the page's counter still covers marker
-     numbers. Builds with layout 3 and 4 refuse each other's open set, as for
-     any layout change. Test: "a lone open reads the markers unless the last
-     handle closed cleanly and no WAL has frames (#303)".
+     closed rather than died, no member's WAL holds a frame, and every member
+     file has the stamp (device, inode, size, mtime, ctime) that the last
+     closer recorded. The shared page gains a `clean` flag (offset 48) and
+     one stamp per slot after `data`; layout 3 → 4. A torn commit needs a
+     death, which leaves the flag clear, or a write outside the protocol: if
+     not yet checkpointed it leaves WAL frames, and if checkpointed it changes
+     the member's stamp. The page's counter still covers marker numbers.
+     The stamp cannot see a same-size write within one tick of a file
+     system's timestamp granularity. Builds with layout 3 and 4 refuse each
+     other's open set, as for any layout change. Test: "a lone open reads the
+     markers unless the last handle closed cleanly and no member changed
+     since (#303)"; the CLI tests for a checkpointed torn commit
+     (`zova doctor`, `zova salvage`) cover the same case end to end.
    - The baseline's epoch fsyncs at writer open were not examined again on
      #314's engine; the open gate below is measured with them.
 3. **Statements parsed on every begin, read and commit** (causes 2 and 3).
