@@ -399,6 +399,16 @@ impl PyDatabase {
         Ok(self.db_mut()?.commit_protocol().map_err(zova_error)?.name())
     }
 
+    /// True when this handle cannot write: it was opened read-only, or a
+    /// read-write open found the database on read-only media, in a
+    /// directory this process cannot write in, or with its main file not
+    /// writable, and opened it read-only. Writes then raise `ZovaError` with
+    /// status `ZOVA_READ_ONLY`.
+    #[getter]
+    pub(crate) fn is_read_only(&mut self) -> PyResult<bool> {
+        self.db_mut()?.is_read_only().map_err(zova_error)
+    }
+
     /// Experimental: switch this database set (the main database and each
     /// attached bound store) to `protocol` ("cwal" or "plain_wal"), then open
     /// it again through this handle. A set already in `protocol` is left as

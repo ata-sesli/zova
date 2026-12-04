@@ -4,6 +4,7 @@ const std = @import("std");
 const sqlite = @import("../sqlite.zig");
 const zova_version = @import("../version.zig");
 const cwal_set = @import("../database/cwal_set.zig");
+const filesystem = @import("../database/filesystem.zig");
 const migration_required_message = @import("../database/migration.zig").migration_required_message;
 
 const DatabaseHandle = @import("handles.zig").DatabaseHandle;
@@ -78,7 +79,8 @@ pub fn okDb(handle: *DatabaseHandle) zova_status {
 }
 
 pub fn failMessage(message: ?*zova_message, err: anyerror) zova_status {
-    setMessage(message, fixedMessage(err) orelse @errorName(err));
+    // A location refusal names the path and why (#296).
+    setMessage(message, filesystem.takeDetail(err) orelse fixedMessage(err) orelse @errorName(err));
     return statusFromError(err);
 }
 
@@ -103,6 +105,7 @@ pub fn failMessageStatusString(message: ?*zova_message, status: zova_status, tex
 // failures or argument validation.
 
 fn setLastError(handle: *DatabaseHandle, err: anyerror) void {
+    if (filesystem.takeDetail(err)) |message| return setLastErrorString(handle, message);
     if (handle.sqlite_failure.message(err)) |message| return setLastErrorString(handle, message);
     if (fixedMessage(err)) |message| return setLastErrorString(handle, message);
     const sqlite_message = handle.db.errorMessage();
@@ -160,7 +163,7 @@ fn fixedMessage(err: anyerror) ?[]const u8 {
         error.CommitSetBroken => "the CWAL set is broken: a member is fenced by a cross-file commit that failed or died after part of it had published, and recovery could not clear it for this call; roll back and retry the transaction, and if this persists, close every handle of the set, then reopen",
         error.CommitSetNeedsRepair => "the CWAL set needs repair: recovery found a state it cannot resolve; run zova salvage instead of retrying the open",
         error.MemberOwned => "a CWAL member file belongs to another set, has more than one hard link, or is still held by a reader of the set it was unbound from",
-        error.UnsupportedFilesystem => "the database is on a network filesystem; CWAL needs a local filesystem",
+        error.UnsupportedFilesystem => "the database is on a network filesystem; Zova databases need a local filesystem",
         error.Conflict => "the transaction conflicted with another CWAL writer and was aborted; roll back and retry the whole transaction",
         error.MigrationRequired => migration_required_message,
         error.BoundStoreLimit => "every bound-store slot is taken: a database binds at most 30 stores; unbind a store first",

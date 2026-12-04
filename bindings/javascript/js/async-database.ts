@@ -172,6 +172,11 @@ export class AsyncDatabase {
     );
   }
 
+  /** `Database.isReadOnly` on the worker thread pool. */
+  isReadOnly(): Promise<boolean> {
+    return this.#enqueue(() => this.#native.asyncIsReadOnly());
+  }
+
   /** `options` works as in `backupTo`. */
   /** `Database.commitProtocol` on the worker thread pool. */
   commitProtocol(): Promise<CommitProtocolName> {

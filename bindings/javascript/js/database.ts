@@ -357,6 +357,16 @@ export class Database {
   }
 
   /**
+   * Whether this handle cannot write: it was opened read-only, or a
+   * read-write open found the database on read-only media, in a directory
+   * this process cannot write in, or with its main file not writable, and
+   * opened it read-only. Writes then fail with `ZOVA_READ_ONLY`.
+   */
+  isReadOnly(): boolean {
+    return callNative(() => this.#native.isReadOnly());
+  }
+
+  /**
    * Commit protocol of this database set: `"cwal"` when the set uses the
    * experimental cross-file commit protocol, otherwise `"plain_wal"`.
    */
