@@ -186,6 +186,88 @@ test "a cross-file commit writes both members and their markers" {
     try std.testing.expectEqualStrings("none", cwal.last_recovery);
 }
 
+/// Clear the shared page's clean-close flag, as a handle that died would
+/// have left it.
+fn clearCleanFlag(main_path: []const u8) !void {
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR });
+    if (fd < 0) return error.Open;
+    defer _ = std.c.close(fd);
+    const zero = [_]u8{ 0, 0, 0, 0 };
+    if (std.c.pwrite(fd, &zero, zero.len, 48) != zero.len) return error.Write;
+}
+
+test "a lone open reads the markers unless the last handle closed cleanly and no member changed since (#303)" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    const main_path = try paths.add(&tmp.sub_path, "main.db");
+    try createMember(main_path);
+    const store_path = try paths.add(&tmp.sub_path, "s1.db");
+    try createMember(store_path);
+
+    const conn = try cwal.Conn.open(paths.slice(), writer);
+    try crossCommit(conn, 1);
+    conn.close();
+
+    // After a clean close with every WAL checkpointed away: no marker read.
+    {
+        const again = try cwal.Conn.open(paths.slice(), writer);
+        defer again.close();
+        try std.testing.expect(!cwal.last_recovery_read_markers);
+        try std.testing.expectEqual(@as(i64, 1), try count(again, "select count(*) from m1.t"));
+        try crossCommit(again, 2);
+    }
+    // After a death (flag left clear), recovery reads them.
+    try clearCleanFlag(main_path);
+    {
+        const again = try cwal.Conn.open(paths.slice(), writer);
+        defer again.close();
+        try std.testing.expect(cwal.last_recovery_read_markers);
+    }
+    // A member's WAL with frames (here a foreign connection's commit, left
+    // uncheckpointed) also makes recovery read them.
+    {
+        var db: ?*c.sqlite3 = null;
+        defer _ = c.sqlite3_close(db);
+        if (c.sqlite3_open_v2(main_path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK) return error.Sqlite;
+        _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        if (c.sqlite3_exec(db, "insert into t values (9, 'foreign')", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+    }
+    {
+        const again = try cwal.Conn.open(paths.slice(), reader);
+        defer again.close();
+        try std.testing.expect(cwal.last_recovery_read_markers);
+        try std.testing.expectEqual(@as(i64, 3), try count(again, "select count(*) from main.t"));
+    }
+    // Clean again.
+    {
+        const again = try cwal.Conn.open(paths.slice(), writer);
+        again.close();
+    }
+    {
+        const again = try cwal.Conn.open(paths.slice(), reader);
+        defer again.close();
+        try std.testing.expect(!cwal.last_recovery_read_markers);
+    }
+    // A foreign commit checkpointed into a member leaves no WAL frame, but
+    // changes the member file: recovery reads the markers.
+    {
+        var db: ?*c.sqlite3 = null;
+        defer _ = c.sqlite3_close(db);
+        if (c.sqlite3_open_v2(store_path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK) return error.Sqlite;
+        if (c.sqlite3_exec(db, "insert into t values (9, 'foreign')", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+    }
+    {
+        const again = try cwal.Conn.open(paths.slice(), reader);
+        defer again.close();
+        try std.testing.expect(cwal.last_recovery_read_markers);
+        try std.testing.expectEqual(@as(i64, 3), try count(again, "select count(*) from m1.t"));
+    }
+}
+
 test "a member open in one set is refused to another set" {
     registerOnce();
     var tmp = std.testing.tmpDir(.{});

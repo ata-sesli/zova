@@ -1307,6 +1307,11 @@ pub const Database = struct {
         }
 
         try enableForeignKeys(&raw);
+        // Validate in one read transaction: outside one, each statement
+        // would begin its own read of every member (#303).
+        try raw.begin();
+        var validated = false;
+        defer if (!validated) raw.rollback() catch {};
         try validateZovaSchema(&raw);
         try @import("vector_maintenance.zig").register(&raw);
         // The binding rows must name exactly the stores the set attached.
@@ -1314,6 +1319,8 @@ pub const Database = struct {
         defer rows.deinit(std.heap.c_allocator);
         if (try attachedSchemaCount(&raw) != rows.items.len) return error.BoundStoreInvalid;
         for (rows.items) |*row| try validateCwalBoundStore(&raw, row);
+        try raw.commit();
+        validated = true;
         if (options.read_only) try raw.setQueryOnly(true);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
@@ -1376,6 +1383,7 @@ pub const Database = struct {
         self.kv_statements = .{};
         self.idle_statements.deinit();
         self.idle_statements = .{};
+        cwal_set.releaseStatements(&self.sqlite_db);
         if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) != null) return error.Misuse;
         const main_path = sqlite.c.sqlite3_db_filename(self.sqlite_db.handle, "main") orelse return error.Misuse;
         const path = try std.heap.c_allocator.dupeSentinel(u8, std.mem.span(main_path), 0);

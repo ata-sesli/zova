@@ -157,8 +157,10 @@ pub const Coordinator = struct {
     /// `footprint` is the complete footprint of a declared transaction
     /// (database/footprint.zig), or null for an undeclared one.
     begin: *const fn (context: *anyopaque, immediate: bool, footprint: ?Footprint) Error!void,
-    /// Before a statement that may commit.
-    prepare_commit: *const fn (context: *anyopaque) Error!void,
+    /// Before a statement that may commit: `COMMIT`, or with `release`
+    /// the `RELEASE` of that savepoint, which commits only when it ends
+    /// the transaction.
+    prepare_commit: *const fn (context: *anyopaque, release: ?[]const u8) Error!void,
     /// After that statement, whether or not it committed.
     end_commit: *const fn (context: *anyopaque) void,
     /// The error for a commit the protocol's commit hook refused.
@@ -379,10 +381,10 @@ pub const Database = struct {
     }
 
     /// Run `sql`, which may commit, through the connection's commit
-    /// protocol.
-    fn execCommitting(self: *Database, sql: [:0]const u8) Error!void {
+    /// protocol: `COMMIT`, or the `RELEASE` of savepoint `release`.
+    fn execCommitting(self: *Database, sql: [:0]const u8, release: ?[]const u8) Error!void {
         const co = self.coordinator() orelse return self.exec(sql);
-        try co.prepare_commit(co.context);
+        try co.prepare_commit(co.context, release);
         defer co.end_commit(co.context);
         try self.exec(sql);
     }
@@ -457,7 +459,7 @@ pub const Database = struct {
 
     /// Commit the active transaction using SQLite's normal `commit` semantics.
     pub fn commit(self: *Database) Error!void {
-        try self.execCommitting("commit");
+        try self.execCommitting("commit", null);
     }
 
     /// Roll back the active transaction using SQLite's normal `rollback` semantics.
@@ -492,7 +494,7 @@ pub const Database = struct {
         try validateSavepointName(name);
         var sql_buffer: [96]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(&sql_buffer, prefix ++ " {s}", .{name}, 0) catch unreachable;
-        if (comptime std.mem.eql(u8, prefix, "release")) return self.execCommitting(sql);
+        if (comptime std.mem.eql(u8, prefix, "release")) return self.execCommitting(sql, name);
         if (comptime std.mem.eql(u8, prefix, "savepoint")) if (self.coordinator()) |co| return co.savepoint(co.context, sql);
         try self.exec(sql);
     }
