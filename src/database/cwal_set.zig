@@ -230,9 +230,11 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         return mapError(err);
     };
     errdefer conn.close();
-    const coordinator = try allocator.create(sqlite.Coordinator);
+    const coordination = try allocator.create(Coordination);
+    coordination.* = .{ .conn = conn, .coordinator = undefined };
+    const coordinator = &coordination.coordinator;
     coordinator.* = .{
-        .context = conn,
+        .context = coordination,
         .begin = begin,
         .prepare_commit = prepareCommit,
         .end_commit = endCommit,
@@ -245,7 +247,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
     };
     var db = connection(conn);
     db.setCoordinator(coordinator, destroyCoordinator) catch |err| {
-        allocator.destroy(coordinator);
+        allocator.destroy(coordination);
         return err;
     };
     return conn;
@@ -256,8 +258,64 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
 // `beginImmediate`, `commit`, `savepoint`, `releaseSavepoint`,
 // `setAuthorizer` and the start and end of every query here.
 
-fn connFrom(context: *anyopaque) *Conn {
+/// The coordinator a CWAL handle installs on its connection, and the
+/// savepoints `savepoint` started in its open transaction.
+const Coordination = struct {
+    coordinator: sqlite.Coordinator,
+    conn: *Conn,
+    savepoints: Savepoints = .{},
+    /// `loadSchemas`'s statement, once prepared.
+    schemas: ?*sqlite.c.sqlite3_stmt = null,
+};
+
+/// The savepoints of the open transaction that came through `savepoint`,
+/// outermost first, to tell a `RELEASE` that commits (of the outermost
+/// savepoint, when it started the transaction) from one that does not and
+/// so needs no commit markers (#303). A `ROLLBACK TO` keeps the savepoints
+/// inside it here; a later release still finds the right one, as it
+/// searches from the innermost. A savepoint that SQL text started is not
+/// here, and its release is taken as one that may commit.
+const Savepoints = struct {
+    const capacity = 32;
+    names: [capacity][64]u8 = undefined,
+    lens: [capacity]u8 = undefined,
+    len: usize = 0,
+    /// The outermost savepoint started the transaction.
+    started: bool = false,
+    /// One could not be recorded: every release may commit.
+    overflow: bool = false,
+
+    fn push(self: *Savepoints, name: []const u8, starts: bool) void {
+        if (self.len == 0) self.started = starts;
+        if (self.len == capacity or name.len == 0 or name.len > self.names[0].len) {
+            self.overflow = true;
+            return;
+        }
+        @memcpy(self.names[self.len][0..name.len], name);
+        self.lens[self.len] = @intCast(name.len);
+        self.len += 1;
+    }
+
+    /// Whether releasing `name` may commit. Forgets it and the savepoints
+    /// inside it. Names compare as SQLite compares them, ignoring ASCII case.
+    fn release(self: *Savepoints, name: []const u8) bool {
+        var index = self.len;
+        while (index > 0) {
+            index -= 1;
+            if (!std.ascii.eqlIgnoreCase(self.names[index][0..self.lens[index]], name)) continue;
+            self.len = index;
+            return self.overflow or (index == 0 and self.started);
+        }
+        return true;
+    }
+};
+
+fn coordinationFrom(context: *anyopaque) *Coordination {
     return @ptrCast(@alignCast(context));
+}
+
+fn connFrom(context: *anyopaque) *Conn {
+    return coordinationFrom(context).conn;
 }
 
 /// A failed CWAL step: the SQLite error it stopped on, when there is one.
@@ -283,6 +341,7 @@ fn begin(context: *anyopaque, immediate: bool, footprint: ?sqlite.Footprint) sql
     const conn = connFrom(context);
     var db = connection(conn);
     if (immediate and conn.role != .writer) return error.ReadOnly;
+    coordinationFrom(context).savepoints = .{};
     // A query still holds the read it started in autocommit mode: that
     // read becomes the caller's transaction. On a writer, its writes are
     // then checked against that read (optimistic).
@@ -295,7 +354,7 @@ fn begin(context: *anyopaque, immediate: bool, footprint: ?sqlite.Footprint) sql
         // SQLite loads every unloaded schema at the next prepare, reading
         // each member, as after a rollback of a schema change. Load them
         // before a declared transaction, so it reads its footprint only.
-        if (footprint != null) try loadSchemas(&db);
+        if (footprint != null) try loadSchemas(coordinationFrom(context), &db);
         try db.exec("begin");
         conn.declare(declared);
         return;
@@ -316,6 +375,10 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
         try db.exec(sql);
         // A transaction a savepoint starts declares no footprint.
         if (starts) conn.declare(null);
+        const savepoints = &coordinationFrom(context).savepoints;
+        if (starts) savepoints.* = .{};
+        const prefix = "savepoint ";
+        savepoints.push(if (std.mem.startsWith(u8, sql, prefix)) sql[prefix.len..] else "", starts);
         return;
     }
     conn.statement_read = null;
@@ -328,6 +391,7 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
 /// with the query.
 fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
     const conn = connFrom(context);
+    coordinationFrom(context).savepoints = .{};
     conn.beginRead(0) catch |err| return stepError(conn, err);
     conn.statement_read = statement;
 }
@@ -338,6 +402,9 @@ fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sq
 /// reservation, until the statement or the transaction it starts ends.
 fn beginStatementWrite(context: *anyopaque) sqlite.Error!void {
     const conn = connFrom(context);
+    // A statement in autocommit mode: no savepoint of an earlier
+    // transaction is open any more.
+    coordinationFrom(context).savepoints = .{};
     if (conn.role != .writer) return;
     conn.beginWriteStatement() catch |err| return stepError(conn, err);
 }
@@ -359,21 +426,48 @@ fn adoptStatementRead(conn: *Conn) bool {
     return sqlite.c.sqlite3_get_autocommit(conn.db) == 0;
 }
 
-fn prepareCommit(context: *anyopaque) sqlite.Error!void {
+fn prepareCommit(context: *anyopaque, release: ?[]const u8) sqlite.Error!void {
     const conn = connFrom(context);
     // The open transaction is a query's own read, not the caller's: as
     // without CWAL, there is no transaction to commit.
     if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.SqliteError;
     if (conn.role != .writer) return;
-    conn.writeMarkers() catch |err| return stepError(conn, err);
+    // A release inside the transaction commits nothing: its markers would
+    // be rewritten by the commit that ends it.
+    const commits = if (release) |name| coordinationFrom(context).savepoints.release(name) else true;
+    if (commits) conn.writeMarkers() catch |err| return stepError(conn, err);
     checkFootprint(conn);
 }
 
-/// Load every schema SQLite has not loaded: naming any table does, and the
-/// temp schema is no member. When all are loaded, the prepare reads nothing.
-fn loadSchemas(db: *sqlite.Database) sqlite.Error!void {
-    var statement = try db.prepare("select 1 from temp.sqlite_schema limit 0");
-    statement.deinit();
+/// Load every schema SQLite has not loaded: preparing a statement that
+/// names any table does, and the temp schema is no member. The statement is
+/// kept and stepped, without parsing it again on every begin (#303): a
+/// reset of any schema clears the temp schema too, which expires it, so its
+/// step prepares it again and loads them. When all are loaded, it reads
+/// nothing. A failed step falls back to a fresh prepare for its error.
+fn loadSchemas(coordination: *Coordination, db: *sqlite.Database) sqlite.Error!void {
+    const sql = "select 1 from temp.sqlite_schema limit 0";
+    if (coordination.schemas) |statement| {
+        // Raw: the statement reads no member, so it needs no read of its own.
+        const rc = sqlite.c.sqlite3_step(statement);
+        _ = sqlite.c.sqlite3_reset(statement);
+        if (rc == sqlite.c.SQLITE_DONE) return;
+        _ = sqlite.c.sqlite3_finalize(statement);
+        coordination.schemas = null;
+    }
+    const statement = try db.prepare(sql);
+    coordination.schemas = statement.handle;
+}
+
+/// Finalize the statements a CWAL handle's coordination keeps, before its
+/// connection closes or changes protocol.
+pub fn releaseStatements(db: *sqlite.Database) void {
+    if (!available) return;
+    const coordinator = db.coordinator() orelse return;
+    const coordination: *Coordination = @constCast(@fieldParentPtr("coordinator", coordinator));
+    if (coordination.schemas) |statement| _ = sqlite.c.sqlite3_finalize(statement);
+    coordination.schemas = null;
+    coordination.conn.finalizeCached();
 }
 
 /// Debug builds panic when a declared transaction commits after reading or
@@ -424,7 +518,8 @@ fn setAuthorizer(context: *anyopaque, callback: ?sqlite.Authorizer, user: ?*anyo
 }
 
 fn destroyCoordinator(value: ?*anyopaque) callconv(.c) void {
-    allocator.destroy(@as(*sqlite.Coordinator, @ptrCast(@alignCast(value.?))));
+    const coordinator: *sqlite.Coordinator = @ptrCast(@alignCast(value.?));
+    allocator.destroy(@as(*Coordination, @fieldParentPtr("coordinator", coordinator)));
 }
 
 /// The SQLite connection a CWAL handle owns.
@@ -437,6 +532,7 @@ pub fn close(conn: *Conn, db: *sqlite.Database) void {
     if (!available) unreachable;
     const cleanup = db.extension_sql_cleanup;
     const state = db.extension_sql_state;
+    releaseStatements(db);
     conn.close();
     if (cleanup) |run| run(state);
     db.extension_sql_state = null;

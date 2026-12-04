@@ -367,6 +367,54 @@ test "Zova's commit points write markers in every member a transaction writes" {
     try std.testing.expect(try db.hasVector("v", "b"));
 }
 
+test "only the commit that ends a transaction writes markers, not a release inside it (#303)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+    const first = (try marker(&db, "main"))[0];
+
+    // A caller transaction: its savepoints and Zova's own (each putVector
+    // inside it is one) commit nothing when released.
+    try db.begin();
+    try db.exec("insert into t values (1)");
+    try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
+    try db.savepoint("inner");
+    try db.exec("insert into t values (2)");
+    try db.releaseSavepoint("inner");
+    try db.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
+    try std.testing.expectEqual(first, (try marker(&db, "main"))[0]);
+    try db.commit();
+    // One marker number for the whole transaction.
+    try std.testing.expectEqual(first + 1, try expectNewMarker(&db, first));
+
+    // A transaction an outermost savepoint started commits at its release
+    // only, also with a nested savepoint of the same name (names ignore
+    // case) and one rolled back to.
+    try db.savepoint("outer");
+    try db.exec("insert into t values (3)");
+    try db.putVector("v", "c", .{ .f32 = &.{ 5, 6 } });
+    try db.savepoint("Outer");
+    try db.exec("insert into t values (4)");
+    try db.releaseSavepoint("OUTER");
+    try std.testing.expect(sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) == 0);
+    try db.savepoint("x");
+    try db.exec("insert into t values (5)");
+    try db.rollbackToSavepoint("x");
+    try std.testing.expectEqual(first + 1, (try marker(&db, "main"))[0]);
+    try db.releaseSavepoint("outer");
+    try std.testing.expect(sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
+    try std.testing.expectEqual(first + 2, try expectNewMarker(&db, first + 1));
+    try std.testing.expectEqual(@as(i64, 4), try queryCount(&db, "select count(*) from t"));
+    try std.testing.expect(try db.hasVector("v", "c"));
+}
+
 test "a cross-file write committed by SQL text is refused and rolled back" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});

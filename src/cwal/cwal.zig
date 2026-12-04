@@ -1666,12 +1666,16 @@ const SnapPage = extern struct {
     /// finds another value refuses the set: another process runs a build
     /// with an incompatible page.
     layout: u32,
-    reserved: [16]u8,
+    /// 1 when the last handle closed (`close`, with no window open and no
+    /// member fenced) rather than died; cleared by the next opener that is
+    /// alone, before it shares `-alive`. See `recover`.
+    clean: u32,
+    reserved: [12]u8,
     data: [2]Data,
 };
 const snap_page_size = 16384;
 /// `SnapPage.layout` of a multi-writer set.
-pub const snap_layout: u32 = 3;
+pub const snap_layout: u32 = 4;
 
 comptime {
     std.debug.assert(@sizeOf(Entry) == 32);
@@ -1682,6 +1686,7 @@ comptime {
     std.debug.assert(@offsetOf(SnapPage, "generation") == 32);
     std.debug.assert(@offsetOf(SnapPage, "present") == 40);
     std.debug.assert(@offsetOf(SnapPage, "layout") == 44);
+    std.debug.assert(@offsetOf(SnapPage, "clean") == 48);
     std.debug.assert(@offsetOf(SnapPage, "data") == 64);
     std.debug.assert(@offsetOf(Data, "ver") == 8);
     std.debug.assert(@offsetOf(Data, "hdr") == 256);
@@ -1886,6 +1891,10 @@ pub const Conn = struct {
     /// Each member's schema name on `db` (`Options.schemas`), owned.
     schemas: [max_members][:0]const u8 = schema_names,
     member_db: [max_members]?*File = @splat(null),
+    /// Each member's `pinMembers` and `writeMarkers` statements, prepared
+    /// at first use and kept (`stepCached`).
+    pin_stmts: [max_members]?*c.sqlite3_stmt = @splat(null),
+    marker_stmts: [max_members]?*c.sqlite3_stmt = @splat(null),
     /// The footprint the open transaction declared (#313), as slot masks,
     /// or null when it declared none (`declare`).
     declared: ?Masks = null,
@@ -2063,6 +2072,7 @@ pub const Conn = struct {
             // checkpoint: the rebuilt state may be torn.
             conn.log("alone after mapping", .{});
             _ = c.sqlite3_db_config(conn.db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+            conn.finalizeCached();
             _ = c.sqlite3_close_v2(conn.db);
             conn.db = null;
             if (fault.mutated("no-early-heads")) conn.readShmHeads();
@@ -2290,8 +2300,12 @@ pub const Conn = struct {
         }
         // SQLite rolls back an open transaction here, which may run the
         // rollback hook: the page and the lock file stay until it is done.
+        conn.finalizeCached();
         if (conn.db) |db| _ = c.sqlite3_close_v2(db);
         conn.db = null;
+        // The last handle closed with every commit finished: the next
+        // opener that is alone may skip reading the markers (`recover`).
+        if (conn.alone_held) if (conn.snap) |page| @atomicStore(u32, &page.clean, 1, .seq_cst);
         // std.c's munmap, not cwal_sys's: generated C must not declare
         // the same libc function twice with different types.
         if (conn.snap) |page| _ = std.c.munmap(@ptrCast(@alignCast(page)), snap_page_size);
@@ -2384,6 +2398,45 @@ pub const Conn = struct {
                 c.sqlite3_free(message);
             }
             return conn.refusalError() orelse error.Sqlite;
+        }
+    }
+
+    /// Run `sql` as `exec` does, binding `params` to ?1 and ?2, through the
+    /// statement kept in `slot`: prepared at first use, then stepped and
+    /// reset (#303: parsing these on every read or commit cost more than
+    /// running them). SQLite prepares a kept statement again after a schema
+    /// change.
+    fn stepCached(conn: *Conn, slot: *?*c.sqlite3_stmt, sql: [:0]const u8, params: ?struct { i64, i64 }) Error!void {
+        defer conn.endStatement();
+        conn.refused = .none;
+        if (slot.* == null and c.sqlite3_prepare_v3(conn.db, sql.ptr, -1, c.SQLITE_PREPARE_PERSISTENT, slot, null) != c.SQLITE_OK) {
+            if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
+            return conn.refusalError() orelse error.Sqlite;
+        }
+        const stmt = slot.*.?;
+        if (params) |p| {
+            _ = c.sqlite3_bind_int64(stmt, 1, p[0]);
+            _ = c.sqlite3_bind_int64(stmt, 2, p[1]);
+        }
+        var rc = c.sqlite3_step(stmt);
+        while (rc == c.SQLITE_ROW) rc = c.sqlite3_step(stmt);
+        _ = c.sqlite3_reset(stmt);
+        if (rc != c.SQLITE_DONE) {
+            if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
+            return conn.refusalError() orelse error.Sqlite;
+        }
+    }
+
+    /// Finalize the statements `stepCached` keeps (before the connection
+    /// closes, or for a caller that needs none open).
+    pub fn finalizeCached(conn: *Conn) void {
+        for (&conn.pin_stmts) |*stmt| {
+            _ = c.sqlite3_finalize(stmt.*);
+            stmt.* = null;
+        }
+        for (&conn.marker_stmts) |*stmt| {
+            _ = c.sqlite3_finalize(stmt.*);
+            stmt.* = null;
         }
     }
 
@@ -2647,8 +2700,12 @@ pub const Conn = struct {
     /// the shared page, then share `-alive`.
     fn recoverAlone(conn: *Conn) Error!void {
         conn.log("alone", .{});
-        const max_txn = try conn.recover();
         const p = conn.snap.?;
+        // Read and clear the clean-close flag before recovery: from here
+        // until this handle's last close, a death leaves it clear.
+        const clean = @atomicLoad(u32, &p.layout, .seq_cst) == snap_layout and @atomicLoad(u32, &p.clean, .seq_cst) == 1;
+        @atomicStore(u32, &p.clean, 0, .seq_cst);
+        const max_txn = try conn.recover(clean);
         const seq = @atomicLoad(u64, &p.seq, .seq_cst);
         if (@atomicLoad(u32, &p.layout, .seq_cst) != snap_layout) {
             // Another layout's header: its counters mean something else.
@@ -2677,10 +2734,21 @@ pub const Conn = struct {
     /// Checks every member before truncating any, so that a refusal leaves
     /// the set as the crash left it. Idempotent, so a crash during recovery
     /// leaves it to be run again. Returns the newest marker number found.
-    fn recover(conn: *Conn) Error!u64 {
+    fn recover(conn: *Conn, clean: bool) Error!u64 {
         fault.event("recover-begin");
         test_delay.pause("recover-begin");
         test_delay.hit("recover-begin");
+        // Nothing to repair, and no marker read needed (#303), when the
+        // last handle closed rather than died and no member has a WAL frame:
+        // a torn commit needs a death, and lives in WAL frames until a
+        // foreign connection checkpoints it, which the death left the flag
+        // clear for. The page's counter, of the current layout, is past every
+        // marker number, so `recoverAlone` needs no maximum from the members.
+        last_recovery_read_markers = !(clean and !conn.anyWalFrames());
+        if (!last_recovery_read_markers) {
+            conn.unlinkShms();
+            return 0;
+        }
         var markers: [max_members]Marker = @splat(.{});
         var max_txn: u64 = 0;
         for (0..max_members) |i| {
@@ -2777,14 +2845,37 @@ pub const Conn = struct {
             try truncateDurably(fds[i], wal, keep[i], "recover");
         }
         // readMarker left wal-index files built before the truncation.
+        conn.unlinkShms();
+        return max_txn;
+    }
+
+    fn unlinkShms(conn: *Conn) void {
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
             var buf: [1100]u8 = undefined;
-            const shm = bufPrintZ(&buf, "{s}-shm", .{conn.paths[i]}) catch return error.Io;
+            const shm = bufPrintZ(&buf, "{s}-shm", .{conn.paths[i]}) catch continue;
             fault.event("recover-unlink-shm");
             _ = sys.unlink(shm.ptr);
         }
-        return max_txn;
+    }
+
+    /// Whether some member's WAL file may hold a frame: it exists and is
+    /// longer than its header, or cannot be checked.
+    fn anyWalFrames(conn: *Conn) bool {
+        for (0..max_members) |i| {
+            if (!conn.has(i)) continue;
+            var buf: [1100]u8 = undefined;
+            const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[i]}) catch return true;
+            const fd = libc.open(wal.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+            if (fd < 0) {
+                if (std.c._errno().* == sys.ENOENT) continue;
+                return true;
+            }
+            defer _ = sys.close(fd);
+            const size = fileSize(fd) orelse return true;
+            if (size > wal_header_size) return true;
+        }
+        return false;
     }
 
     fn refuseRecovery(conn: *Conn, why: []const u8, n: u64) Error {
@@ -3570,14 +3661,16 @@ pub const Conn = struct {
         }
     }
 
-    /// Start the read transaction on every member, in order.
+    /// Start the read transaction on every member, in order. The statement
+    /// reads no row: its schema check (OP_Transaction) starts the read,
+    /// which scanning the schema table only made slower (#303).
     fn pinMembers(conn: *Conn, gap_us: u32) Error!void {
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
             if (i != 0 and gap_us != 0) _ = sys.usleep(gap_us);
             var buf: [96]u8 = undefined;
-            const sql = bufPrintZ(&buf, "select count(*) from {s}.sqlite_schema", .{conn.schemas[i]}) catch return error.Io;
-            try conn.exec(sql);
+            const sql = bufPrintZ(&buf, "select 1 from {s}.sqlite_schema limit 0", .{conn.schemas[i]}) catch return error.Io;
+            try conn.stepCached(&conn.pin_stmts[i], sql, null);
             test_delay.hitm("pin-m", i);
         }
     }
@@ -3877,7 +3970,8 @@ pub const Conn = struct {
             for (0..max_members) |m| {
                 if (mask & slotBit(m) == 0) continue;
                 var buf: [160]u8 = undefined;
-                try conn.exec(bufPrintZ(&buf, "update {s}." ++ marker_table ++ " set txn = {d}, mask = {d} where k = 0", .{ conn.schemas[m], n, mask }) catch return error.Io);
+                const sql = bufPrintZ(&buf, "update {s}." ++ marker_table ++ " set txn = ?1, mask = ?2 where k = 0", .{conn.schemas[m]}) catch return error.Io;
+                try conn.stepCached(&conn.marker_stmts[m], sql, .{ @bitCast(n), mask });
             }
         }
         conn.marker_num = n;
@@ -4368,6 +4462,11 @@ pub const Conn = struct {
 /// Outcome of the last recovery this process ran: "none", "rollback" or
 /// "refused".
 pub var last_recovery: []const u8 = "none";
+
+/// Whether the last recovery this process ran read the members' markers:
+/// false when the last handle had closed cleanly and no member had a WAL
+/// frame (`recover`).
+pub var last_recovery_read_markers: bool = false;
 
 pub fn monotonicNs() u64 {
     // std.c's clock_gettime, not cwal_sys's: generated C must not declare
