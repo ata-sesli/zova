@@ -264,6 +264,33 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 		t.Fatalf("bound info after a live bind: got %+v", info)
 	}
 	must(t, second.Close())
+	// A split with a read-only handle open: at its next read, the reader
+	// sees the new store and the object moved into it.
+	split := filepath.Join(dir, "objects-split.zova")
+	splitReader, err := OpenWithOptions(path, OpenOptions{ReadOnly: true})
+	must(t, err)
+	must(t, db.UnbindStore(StoreRoleObject))
+	info, err = splitReader.BoundStore(StoreRoleObject)
+	must(t, err)
+	if info != nil {
+		t.Fatalf("reader's bound info after a live unbind: got %+v", info)
+	}
+	moved, err := db.PutObject([]byte("moved by the split"))
+	must(t, err)
+	counts, err := db.SplitStore(StoreRoleObject, split)
+	must(t, err)
+	if counts.Objects != 1 {
+		t.Fatalf("split counts: got %+v", counts)
+	}
+	info, err = splitReader.BoundStore(StoreRoleObject)
+	must(t, err)
+	if info == nil || info.Path != split {
+		t.Fatalf("reader's bound info after a live split: got %+v", info)
+	}
+	if has, err := splitReader.HasObject(moved); err != nil || !has {
+		t.Fatalf("reader's moved object: has=%v err=%v", has, err)
+	}
+	must(t, splitReader.Close())
 
 	must(t, db.Exec("create table rows(x)"))
 	must(t, db.Begin())

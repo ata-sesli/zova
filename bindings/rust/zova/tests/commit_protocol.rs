@@ -372,6 +372,29 @@ fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
                 store
             );
         }
+        // A split with a read-only handle open: at its next read, the
+        // reader sees the new store and the object moved into it.
+        let split = dir.join("objects-split.zova");
+        {
+            let mut reader = Database::open_with_options(
+                &path,
+                OpenOptions {
+                    read_only: true,
+                    busy_timeout_ms: 0,
+                },
+            )
+            .unwrap();
+            db.unbind_store(StoreRole::Object).unwrap();
+            assert!(reader.bound_store(StoreRole::Object).unwrap().is_none());
+            let moved = db.put_object(b"moved by the split").unwrap();
+            let counts = db.split_store(StoreRole::Object, &split).unwrap();
+            assert_eq!(counts.objects, 1);
+            assert_eq!(
+                reader.bound_store(StoreRole::Object).unwrap().unwrap().path,
+                split
+            );
+            assert!(reader.has_object(moved).unwrap());
+        }
 
         db.exec("create table rows(x)").unwrap();
         db.begin().unwrap();

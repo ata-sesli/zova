@@ -487,7 +487,8 @@ Fix: `undoBind` shrinks the page only after the undo commit, so S's retention po
 - the Zig CWAL, core and C ABI suites;
 - the membership model and the `shrink` probe;
 - the torture sections `bind`, `unbind`, `split` and `churn` at 4 and 30 files, where each reopen runs `zova check --deep`;
-- the Rust binding suite.
+- the Rust binding suite;
+- the C ABI case and the commit-protocol tests in Go, Python and JavaScript, which bind, unbind and split on a CWAL set while a read-only handle is open.
 
 ### 11.9 Open items
 

@@ -325,6 +325,20 @@ describe("checkpoint and commit protocol", () => {
       } finally {
         other.close();
       }
+      // A split with a read-only handle open: at its next read, the reader
+      // sees the new store and the object moved into it.
+      const split = file.replace(/main\.zova$/, "objects-split.zova");
+      const splitReader = Database.open(file, { readOnly: true });
+      try {
+        db.unbindStore("object");
+        expect(splitReader.boundStore("object")).toBeNull();
+        const moved = db.putObject(new TextEncoder().encode("moved by the split"));
+        expect(db.splitStore("object", split).objects).toBe(1n);
+        expect(splitReader.boundStore("object")?.path).toBe(split);
+        expect(splitReader.hasObject(moved)).toBe(true);
+      } finally {
+        splitReader.close();
+      }
       db.exec("create table rows(x)");
       db.begin();
       db.exec("insert into rows values (1)");

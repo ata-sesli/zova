@@ -213,6 +213,16 @@ def test_cwal_commits_a_transaction_across_main_and_a_bound_store(tmp_path):
             assert other.bound_store("object") is None
             db.bind_store("object", store)
             assert other.bound_store("object").path == store
+        # A split with a read-only handle open: at its next read, the reader
+        # sees the new store and the object moved into it.
+        split = str(tmp_path / "objects-split.zova")
+        with zova.Database.open(path, read_only=True) as reader:
+            db.unbind_store("object")
+            assert reader.bound_store("object") is None
+            moved = db.put_object(b"moved by the split")
+            assert db.split_store("object", split).objects == 1
+            assert reader.bound_store("object").path == split
+            assert reader.has_object(moved)
         db.exec("create table rows(x)")
         db.begin()
         db.exec("insert into rows values (1)")
