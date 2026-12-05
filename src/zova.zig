@@ -1070,7 +1070,9 @@ pub const Database = struct {
         }
 
         var raw = try sqlite.Database.open(path);
-        errdefer raw.deinit();
+        // Until `db` below owns them: its deinit frees both.
+        var raw_owned = true;
+        errdefer if (raw_owned) raw.deinit();
 
         try applyCreateOptions(&raw, options);
         try enableIncrementalAutoVacuum(&raw);
@@ -1084,13 +1086,14 @@ pub const Database = struct {
         try graph_sql.register(&raw);
         try extension_impl.registerSqlForInstalled(&raw, registry);
         const notifications = try initNotifications(&raw);
-        errdefer deinitNotifications(notifications);
+        errdefer if (raw_owned) deinitNotifications(notifications);
         var db: Database = .{
             .sqlite_db = raw,
             .notifications = notifications,
             .extension_registry = registry,
             .reopen = if (memory) null else .{ .options = .{}, .extension_mode = .enforce },
         };
+        raw_owned = false;
         // A one-member CWAL set by default (#293). A build without CWAL
         // creates plain WAL either way.
         if (native_file and options.commit_protocol == .cwal and cwal_set.available) {
