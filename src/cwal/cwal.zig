@@ -219,7 +219,12 @@ pub const fault = struct {
     /// "no-early-heads" (the late-alone path reads the wal-index heads after
     /// SQLite has mapped them), "heads-process-wide" (a shared open reads
     /// the heads only when no other handle of this process is registered,
-    /// the condition before T2), "no-ownership" (no member ownership),
+    /// the condition before T2), "heads-despite-handle" (a shared open
+    /// reads the heads even while another handle of this set in this
+    /// process has the members mapped, so closing the `-shm` descriptor
+    /// drops that handle's locks, its write-lock pin included),
+    /// "no-write-lock-pin" (the set's handles do not pin SQLite's WAL write
+    /// lock, `pinWriteLock`), "no-ownership" (no member ownership),
     /// "path-keyed-ownership" (members compared by path and hard links
     /// accepted, as before T7), "no-repair-lock" (recovery does not lock
     /// out other connections before truncating), "no-root-check" (recovery
@@ -699,6 +704,10 @@ const File = extern struct {
     /// A WAL opened for creation: SQLite's unix VFS syncs the directory at
     /// its first sync (power-loss model only).
     dir_sync_pending: bool,
+    /// This connection holds SQLite's WAL write lock SHARED on the member,
+    /// through the unix VFS, from its first write-lock request until it
+    /// unmaps the wal-index (`pinWriteLock`).
+    pinned: bool,
 };
 
 var unix_vfs: [*c]c.sqlite3_vfs = null;
@@ -943,6 +952,7 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
     f.conn_id = 0;
     f.shm0 = null;
     f.dir_sync_pending = false;
+    f.pinned = false;
     if (name != null and f.kind != .other) {
         if (c.sqlite3_uri_parameter(name, "cwal")) |id| f.conn_id = std.fmt.parseInt(u32, std.mem.span(id), 10) catch 0;
         if (c.sqlite3_uri_parameter(name, "cwm")) |m| f.member = std.fmt.parseInt(u8, std.mem.span(m), 10) catch 0;
@@ -1179,8 +1189,11 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
     // Exclusive locks on the checkpoint byte: checkpoints, snapshot recovery
     // and wal-index recovery (which locks 1..2).
     const ckpt_exclusive = offset <= wal_ckpt_lock and wal_ckpt_lock < offset + n and flags & c.SQLITE_SHM_EXCLUSIVE != 0;
-    const write_exclusive = offset == wal_write_lock and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE;
     if (conn) |cn| {
+        // A write, or SQLite's own wal-index rebuild. SQLite asks for this
+        // byte alone, never within a range (sqlite3.c: every WAL_WRITE_LOCK
+        // request has n = 1).
+        if (offset == wal_write_lock and n == 1) return cn.writeLockRequest(f, flags);
         if (cn.opening and offset == wal_ckpt_lock and n == 1 and flags & c.SQLITE_SHM_SHARED != 0) {
             if (cn.ckptLockShared(f.member, flags & c.SQLITE_SHM_LOCK != 0)) return c.SQLITE_OK;
         }
@@ -1193,8 +1206,6 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
                 return c.SQLITE_BUSY;
             }
         }
-        // A write, or SQLite's own wal-index rebuild: R[m] EX first.
-        if (write_exclusive and !cn.gateWrite(f.member)) return cn.refusalCode();
         // A read of a member the open transaction did not declare (#313).
         if (flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_SHARED and n == 1 and
             offset >= wal_read_lock0 and offset < wal_read_lock0 + 5 and cn.outsideFootprint(f.member, false))
@@ -1237,13 +1248,35 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
         {
             cn.read_touched |= slotBit(f.member);
         }
-        if (write_exclusive) {
-            if (rc == c.SQLITE_OK) cn.write_locked |= slotBit(f.member) else cn.writeLockFailed(f.member);
-        } else if (offset == wal_write_lock and n == 1 and flags & c.SQLITE_SHM_UNLOCK != 0 and rc == c.SQLITE_OK) {
-            cn.writeUnlocked(f.member);
-        }
     }
     return rc;
+}
+
+/// Take SQLite's WAL write lock on f's member SHARED for this connection,
+/// through the unix VFS, and keep it until `unpinWriteLock`. The protocol's
+/// own write locks never reach the unix VFS (`Conn.writeLockRequest`); the
+/// pin is what keeps every connection outside the protocol from taking the
+/// lock meanwhile, in this process (SQLite's per-file lock counts) and in
+/// others (the fcntl lock): such a connection cannot write the member, run
+/// a FULL, RESTART or TRUNCATE checkpoint, or rebuild the wal-index while a
+/// handle of the set may be writing it. Only the first pin of a file in this
+/// process makes a system call. Fails (SQLITE_BUSY) while such a connection
+/// holds the write lock.
+fn pinWriteLock(f: *File) c_int {
+    if (f.pinned or fault.mutated("no-write-lock-pin")) return c.SQLITE_OK;
+    const rc = realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_SHARED);
+    if (rc == c.SQLITE_OK) f.pinned = true;
+    return rc;
+}
+
+/// Release the pin before the wal-index is unmapped: SQLite's unix VFS
+/// frees a connection's lock state at unmap without releasing its locks, so
+/// a pin held through it would keep the write lock taken in this process
+/// until every connection to the file closed.
+fn unpinWriteLock(f: *File) void {
+    if (!f.pinned) return;
+    _ = realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED);
+    f.pinned = false;
 }
 
 /// A member's WAL as its wal-index header describes it, all 0 before
@@ -1278,6 +1311,7 @@ fn ioShmBarrier(file: [*c]c.sqlite3_file) callconv(.c) void {
 
 fn ioShmUnmap(file: [*c]c.sqlite3_file, delete_flag: c_int) callconv(.c) c_int {
     const f = asFile(file);
+    unpinWriteLock(f);
     return realMethods(f).xShmUnmap.?(f.real, delete_flag);
 }
 
@@ -1784,8 +1818,10 @@ const SnapPage = extern struct {
     stamps: [max_members]FileStamp,
 };
 const snap_page_size = 16384;
-/// `SnapPage.layout` of a multi-writer set. 5: `Entry.op` (#295).
-pub const snap_layout: u32 = 5;
+/// `SnapPage.layout` of a multi-writer set. 5: `Entry.op` (#295). 6: the
+/// set's handles no longer take SQLite's WAL write lock, only pin it
+/// (`pinWriteLock`); a build that still takes it would wait on every pin.
+pub const snap_layout: u32 = 6;
 
 comptime {
     std.debug.assert(@sizeOf(Entry) == 32);
@@ -2808,7 +2844,7 @@ pub const Conn = struct {
             // set.
             if (fault.mutated("heads-process-wide")) {
                 if (conn.onlyHandleInProcess()) conn.readShmHeads();
-            } else if (!conn.otherHandleOfSet()) conn.readShmHeads();
+            } else if (fault.mutated("heads-despite-handle") or !conn.otherHandleOfSet()) conn.readShmHeads();
             test_delay.pause("open-shared");
             if (hooks and test_delay.alive_delay_us != 0) _ = sys.usleep(test_delay.alive_delay_us);
         }
@@ -3608,27 +3644,24 @@ pub const Conn = struct {
         if (conn.view().fence & b != 0) return error.Fenced;
     }
 
-    /// Take SQLite's WAL write lock on member m directly (the caller holds
-    /// R[m] EX), waiting up to `ms`.
+    /// Exclude every writer of member m while the caller, holding R[m] EX,
+    /// rewrites its WAL: R[m] excludes the set's handles, and this
+    /// connection's pin on SQLite's write lock every connection outside the
+    /// protocol (`pinWriteLock`), waiting up to `ms` for one that holds it.
     fn walWriteLock(conn: *Conn, m: usize, ms: u64) Error!*File {
         const f = conn.member_db[m] orelse return error.ProtocolViolation;
         const deadline = monotonicNs() + ms * std.time.ns_per_ms;
-        while (realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) != c.SQLITE_OK) {
+        while (pinWriteLock(f) != c.SQLITE_OK) {
             if (monotonicNs() > deadline) return error.Busy;
             _ = sys.usleep(100);
         }
         return f;
     }
 
-    fn walWriteUnlock(f: *File) void {
-        _ = realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
-    }
-
-    /// Durably truncate member m's WAL to its published end, under SQLite's
-    /// WAL write lock (taken directly; the caller holds R[m]).
+    /// Durably truncate member m's WAL to its published end, under the
+    /// member's write exclusion (`walWriteLock`; the caller holds R[m]).
     fn discardUnpublished(conn: *Conn, m: usize, comptime tag: []const u8) Error!void {
-        const f = try conn.walWriteLock(m, 2000);
-        defer walWriteUnlock(f);
+        _ = try conn.walWriteLock(m, 2000);
         var hdr: [48]u8 = undefined;
         try conn.liveHeader(m, &hdr, true);
         var buf: [1100]u8 = undefined;
@@ -3853,8 +3886,26 @@ pub const Conn = struct {
         };
     }
 
-    fn writeLockFailed(conn: *Conn, m: u8) void {
-        if ((conn.temp_r | conn.stmt_r) & slotBit(m) != 0) conn.dropR(m);
+    /// SQLite asks this connection for member m's WAL write lock (`flags`).
+    /// Among the set's handles the reservations already exclude each other
+    /// (`gateWrite`: R[m] EX, or the set held alone), so the lock is granted
+    /// here and never reaches the unix VFS: one lock and one unlock call
+    /// less per written member and commit. The pin, taken first, keeps every
+    /// connection outside the protocol from taking it meanwhile. A shared
+    /// request (a read-only wal-index probing for a writer) and its release
+    /// are answered from the pin.
+    fn writeLockRequest(conn: *Conn, f: *File, flags: c_int) c_int {
+        const m = f.member;
+        if (flags & c.SQLITE_SHM_UNLOCK != 0) {
+            if (flags & c.SQLITE_SHM_EXCLUSIVE != 0) conn.writeUnlocked(m);
+            return c.SQLITE_OK;
+        }
+        const rc = pinWriteLock(f);
+        if (rc != c.SQLITE_OK) return rc;
+        if (flags & c.SQLITE_SHM_EXCLUSIVE == 0) return c.SQLITE_OK;
+        if (!conn.gateWrite(m)) return conn.refusalCode();
+        conn.write_locked |= slotBit(m);
+        return c.SQLITE_OK;
     }
 
     fn writeUnlocked(conn: *Conn, m: u8) void {
@@ -5434,7 +5485,7 @@ pub const Conn = struct {
     }
 
     /// Fence recovery, torn: put member s back at the header its window
-    /// saved, under SQLite's WAL write lock. Truncate the WAL to the saved
+    /// saved, under the member's write exclusion (`walWriteLock`). Truncate the WAL to the saved
     /// end (to 0 if the commit restarted the WAL), then write the saved
     /// header, or the synthetic one (the restarted WAL's salts, mxFrame 0),
     /// into both wal-index header copies as walIndexWriteHdr does. Readers
@@ -5442,7 +5493,6 @@ pub const Conn = struct {
     fn rollBackMember(conn: *Conn, s: usize, saved: *const [48]u8, deadline: u64) Error!void {
         const now = monotonicNs();
         const f = try conn.walWriteLock(s, if (deadline > now) (deadline - now) / std.time.ns_per_ms else 0);
-        defer walWriteUnlock(f);
         const shm = shmOf(f) orelse return error.ProtocolViolation;
         var buf: [1100]u8 = undefined;
         const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[s]}) catch return error.Io;

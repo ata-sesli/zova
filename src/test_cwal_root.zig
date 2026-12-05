@@ -9,3 +9,7 @@ test "cwal lock_tests suite" {
 test "cwal mw_process_tests suite" {
     _ = @import("cwal/mw_process_tests.zig");
 }
+
+test "cwal pin_tests suite" {
+    _ = @import("cwal/pin_tests.zig");
+}

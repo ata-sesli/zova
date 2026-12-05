@@ -372,6 +372,13 @@ with the calls below.
   the application. POSIX file locks belong to the process, so closing that
   connection releases every lock this process holds on the file, including
   CWAL's.
+- **Other SQLite connections** to a member, such as the `sqlite3` shell or
+  another program, can read it and run `passive` checkpoints while CWAL
+  handles have it open. Their writes, and their `full`, `restart` and
+  `truncate` checkpoints, return `SQLITE_BUSY` until the set's last handle in
+  every process has closed. Close them before a set's first handle opens:
+  that open replaces each member's `-shm` file, and a connection that still
+  has the old one open is not held off.
 - **Errors.** A cross-file commit that crashed or failed after part of it had
   published fences its members until the next transaction that needs them
   recovers them, while other handles stay open; a call fails with
