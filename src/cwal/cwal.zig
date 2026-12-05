@@ -2090,6 +2090,10 @@ pub const Conn = struct {
     /// Per member, `-cwal-own`, held shared while this handle is open (see
     /// `acquireMembers`).
     own_fd: [max_members]c_int = @splat(-1),
+    /// Listed slots this opener left out because another set owns their
+    /// store (#295 section 9.3); the open fails with MemberOwned if main
+    /// still lists one once SQL sees its WAL.
+    owned_elsewhere: u32 = 0,
     set_hash: u64 = 0,
     /// Open/close gate (`-gate`), held exclusively while this handle opens
     /// (until SQLite has mapped every member's wal-index) or closes.
@@ -2896,7 +2900,24 @@ pub const Conn = struct {
         const id = try conn.identity();
         defer allocator.free(id);
         for (0..max_members) |i| {
-            if (conn.has(i)) conn.own_fd[i] = try acquireMember(conn.paths[i], id);
+            if (!conn.has(i)) continue;
+            conn.own_fd[i] = acquireMember(conn.paths[i], id) catch |err| {
+                // #295 section 9.3: once every handle of the set is gone,
+                // main's database file can still list a store that a removal
+                // or an undo took out (not yet checkpointed), and another set
+                // may have claimed it since. Open without it; after the open,
+                // with SQL seeing main's WAL, the open fails with MemberOwned
+                // only if main still lists it (`owned_elsewhere`).
+                if (err != error.MemberOwned or i == 0 or conn.resolver == null) return err;
+                conn.log("slot {d}: {s} is owned by another set; opening without it", .{ i, conn.paths[i] });
+                conn.owned_elsewhere |= slotBit(i);
+                conn.present &= ~slotBit(i);
+                conn.pending &= ~slotBit(i);
+                allocator.free(conn.paths[i]);
+                allocator.free(conn.schemas[i]);
+                conn.schemas[i] = schema_names[i];
+                continue;
+            };
         }
     }
 
@@ -2978,6 +2999,7 @@ pub const Conn = struct {
             const fd = acquireMember(path, id) catch |err| {
                 if (err != error.MemberOwned) return err;
                 conn.log("slot {d}: {s} listed in main's WAL is owned by another set", .{ s, path });
+                conn.owned_elsewhere |= slotBit(s);
                 continue;
             };
             conn.log("slot {d}: {s} added from main's WAL", .{ s, path });
@@ -3090,6 +3112,12 @@ pub const Conn = struct {
                 holders |= slotBit(i);
             }
             done |= holders;
+            if (mask & conn.owned_elsewhere != 0) {
+                // The commit needs a store another set has claimed (#295
+                // section 9.3): main still lists it.
+                conn.log("marker {d} names a store another set owns", .{n});
+                return error.MemberOwned;
+            }
             if (mask & holders != holders or mask & ~conn.present != 0) return conn.refuseRecovery("marker outside its member set", n);
             var torn = false;
             for (0..max_members) |i| {

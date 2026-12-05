@@ -891,6 +891,42 @@ fn unbindRetention() !?[]const u8 {
     return violation;
 }
 
+/// #295 section 9.3: kill `op` at `point`, then let another set claim the
+/// operation's store while main's database file may still list it, and
+/// open the set. Returns the open's error, or null after checking that the
+/// set opened healthy without the store.
+fn openAfterClaim(op: Op, point: [:0]const u8) !?anyerror {
+    var d = Dir.init();
+    defer d.deinit();
+    var case = try Case.init(&d, op);
+    try case.setup(false);
+    var child = try Child.spawn(&.{.{ "CWAL_KILL", point }}, &case, Case.run);
+    if (child.wait() != .killed) return error.TestUnexpectedResult;
+    const other_main = try d.path("other.zova");
+    try createSet(other_main, try d.path("other-store.zova"));
+    var other = try Database.open(other_main);
+    defer other.deinit();
+    try other.bindNamedStore(.vector, "extra", case.extra);
+    var db = Database.open(case.main) catch |err| return @as(?anyerror, err);
+    defer db.deinit();
+    try expectHealthy(&db);
+    try std.testing.expectError(error.BoundStoreNotFound, db.storeView(.vector, "extra"));
+    try db.putVector("v", "after", .{ .f32 = &.{ 0, 0 } });
+    if (op == .unbind) try std.testing.expect(try (try vectorsOf(&db, "t")).hasVectorCollection("c"));
+    return null;
+}
+
+test "section 9.3: a store main's file still lists but another set claimed after a crash blocks the open only while main lists it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // The removal committed but main's database file still has the row:
+    // the listing is stale, and the set opens without the store.
+    try std.testing.expectEqual(@as(?anyerror, null), try openAfterClaim(.unbind, "unbind-committed"));
+    // Still a member (row), or a bind's candidate whose key main still
+    // has: the other set holds this set's store.
+    try std.testing.expectEqual(@as(?anyerror, error.MemberOwned), try openAfterClaim(.unbind, "unbind-gate"));
+    try std.testing.expectEqual(@as(?anyerror, error.MemberOwned), try openAfterClaim(.bind, "bind-pending"));
+}
+
 test "section 3.3: a bind undone after a failed key checkpoint keeps the store until main's checkpoint" {
     if (!cwal_set.available) return error.SkipZigTest;
     try expectNoViolation(try undoRetention(), "undo retention");

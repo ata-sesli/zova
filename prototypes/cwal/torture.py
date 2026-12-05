@@ -118,7 +118,8 @@ def snap_state(d):
 def multi_writer(state):
     """Whether snap_state's fields come from the multi-writer engine's page.
     Only that page reports a layout (3 from #314, 4 from #303's clean-close
-    flag), so this holds for every later layout too."""
+    flag, 5 from #295's member_op), so this holds for every later layout
+    too."""
     return "layout" in state
 
 

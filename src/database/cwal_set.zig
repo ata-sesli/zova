@@ -385,12 +385,28 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
 /// reconcile under the gate. A bind holding it reconciles itself, so then
 /// this handle only refreshes its attachments.
 fn reconcileOpen(conn: *Conn) Error!void {
+    if (conn.owned_elsewhere != 0) try checkOwnedElsewhere(conn);
     conn.lockGate() catch |err| {
         if (err != error.Busy) return mapError(err);
         return conn.refreshMembers(true) catch |e| mapError(e);
     };
     defer conn.unlockGate();
     try reconcile(conn);
+}
+
+/// The open left out stores that main's database file lists but another
+/// set owns (#295 section 9.3). Main's SQL, which sees its WAL, decides:
+/// a store it no longer lists (the removal or the undo committed, or the
+/// key is gone) is stale, and the open goes on without it; one it still
+/// lists, by row or by pending key, belongs to this set: `MemberOwned`.
+fn checkOwnedElsewhere(conn: *Conn) Error!void {
+    var listing: cwal.Listing = .{};
+    defer listing.deinit();
+    resolveMembers(conn, &listing) catch |err| return mapError(err);
+    for (1..cwal.max_members) |slot| {
+        if (conn.owned_elsewhere & (@as(u32, 1) << @intCast(slot)) == 0) continue;
+        if (listing.paths[slot] != null) return error.MemberOwned;
+    }
 }
 
 /// Under the gate, so no membership change is in progress: bring the
