@@ -249,6 +249,37 @@ test "shm: recovery does not reset a -shm another process still maps" {
     try brokenLockHolder(&set);
 }
 
+// A member this process cannot write cannot be owned (#296, `ownMember`):
+// the alone open still opens the set, and leaves that member's -shm and the
+// locks of the connection that maps it as they were.
+test "shm: an alone open leaves the -shm of a member this process cannot write as it is" {
+    registerOnce();
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    const plain = try openPlain(set.paths[1]);
+    defer _ = c.sqlite3_close(plain);
+    if (std.c.chmod(set.paths[1].ptr, 0o444) != 0) return error.ChmodFailed;
+    defer _ = std.c.chmod(set.paths[1].ptr, 0o644);
+    // Permissions are no barrier to root.
+    const probe = std.c.open(set.paths[1].ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+    if (probe >= 0) {
+        _ = std.c.close(probe);
+        return error.SkipZigTest;
+    }
+    const before = inode(set.shm) orelse return error.NoShm;
+    const r = try cwal.Conn.open(set.slice(), .{ .mode = .cwal, .role = .reader, .busy_timeout_ms = 0 });
+    defer r.close();
+    try std.testing.expectEqual(before, inode(set.shm).?);
+    child_shm = set.shm;
+    var child = try Child.spawn(dmsHeldElsewhere);
+    const held = try child.report();
+    child.release();
+    if (held != 1) return error.DmsLockLost;
+    try std.testing.expectEqual(@as(i64, 0), try rowCount(plain, "select count(*) from t"));
+    try std.testing.expectEqual(@as(i64, 0), try rowCount(r.db, "select count(*) from " ++ member ++ ".t"));
+}
+
 /// A -shm left by a connection that kept its WAL files: the next alone open
 /// resets it in place, so it keeps its inode.
 fn resetInPlace(set: *Set) anyerror!void {

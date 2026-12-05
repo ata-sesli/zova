@@ -1507,13 +1507,20 @@ fn readMarker(path: [:0]const u8) Error!Marker {
 /// later one gets SQLITE_BUSY. In this process the lock goes through
 /// SQLite's per-inode lock accounting, so it sees other connections here as
 /// well, and SQLite defers closing a descriptor of a locked file. Close it
-/// with sqlite3_close; it never checkpoints.
-fn ownMember(path: [:0]const u8, wait_ms: c_int) Error!*c.sqlite3 {
+/// with sqlite3_close; it never checkpoints. Null when SQLite opens the
+/// member read-only (this process cannot write it, #296): the EXCLUSIVE
+/// lock needs a descriptor open for writing, so the member cannot be
+/// owned, and recovery must leave its -shm alone.
+fn ownMember(path: [:0]const u8, wait_ms: c_int) Error!?*c.sqlite3 {
     var db: ?*c.sqlite3 = null;
     errdefer if (db) |d| {
         _ = c.sqlite3_close(d);
     };
     if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, "cwal") != c.SQLITE_OK) return error.Sqlite;
+    if (c.sqlite3_db_readonly(db, "main") == 1) {
+        _ = c.sqlite3_close(db);
+        return null;
+    }
     _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
     _ = c.sqlite3_busy_timeout(db, wait_ms);
     if (c.sqlite3_exec(db, "pragma locking_mode=exclusive", null, null, null) != c.SQLITE_OK) return error.Sqlite;
@@ -3022,8 +3029,8 @@ pub const Conn = struct {
         const resolver = conn.resolver orelse return;
         if (fault.mutated("no-wal-listing")) return;
         if (conn.db != null) return error.ProtocolViolation;
-        // Main's owner handle when recovery owns the members: another
-        // connection would get SQLITE_BUSY.
+        // Main's owner handle when recovery owns main: another connection
+        // would get SQLITE_BUSY.
         var db: ?*c.sqlite3 = owners[0];
         defer if (owners[0] == null) if (db) |d| {
             _ = c.sqlite3_close(d);
@@ -3065,8 +3072,12 @@ pub const Conn = struct {
             conn.own_fd[s] = fd;
             conn.present |= slotBit(s);
             if (listing.pending & slotBit(s) != 0) conn.pending |= slotBit(s);
-            if (owners[0] != null) owners[s] = try conn.ownMemberLogged(s);
-            conn.shm_heads[s] = readShmHead(conn.paths[s]);
+            if (fault.mutated("no-repair-lock")) {
+                conn.shm_heads[s] = readShmHead(conn.paths[s]);
+            } else if (try conn.ownMemberLogged(s)) |owner| {
+                owners[s] = owner;
+                conn.shm_heads[s] = readShmHead(conn.paths[s]);
+            }
         }
     }
 
@@ -3125,7 +3136,11 @@ pub const Conn = struct {
         defer for (owners) |l| {
             if (l) |d| _ = c.sqlite3_close(d);
         };
-        if (!fault.mutated("no-repair-lock")) {
+        // A member this process cannot write is not owned (`ownMember`):
+        // recovery neither reads nor resets its -shm, and refuses with Busy
+        // if a repair would truncate its WAL.
+        const owning = !fault.mutated("no-repair-lock");
+        if (owning) {
             for (0..max_members) |i| {
                 if (conn.has(i)) owners[i] = try conn.ownMemberLogged(i);
             }
@@ -3140,11 +3155,15 @@ pub const Conn = struct {
         // needs no maximum from the members.
         last_recovery_read_markers = !(clean and !conn.anyWalFrames() and conn.membersUnchanged(&conn.snap.?.stamps));
         if (!last_recovery_read_markers) {
-            try conn.resetShms();
+            try conn.resetShms(if (owning) &owners else null);
             return 0;
         }
         // The late-alone path read them before SQLite mapped the -shm files.
-        if (conn.opened_alone and !fault.mutated("heads-before-ownership")) conn.readShmHeads();
+        if (conn.opened_alone and !fault.mutated("heads-before-ownership")) {
+            for (0..max_members) |i| {
+                if (conn.has(i) and (!owning or owners[i] != null)) conn.shm_heads[i] = readShmHead(conn.paths[i]);
+            }
+        }
         try conn.addWalListed(&owners);
         var markers: [max_members]Marker = @splat(.{});
         var max_txn: u64 = 0;
@@ -3196,6 +3215,10 @@ pub const Conn = struct {
                 last_recovery = "rollback";
                 for (0..max_members) |i| {
                     if (holders & slotBit(i) == 0) continue;
+                    if (owning and owners[i] == null) {
+                        conn.log("recover member {d}: cannot repair a member this process cannot write", .{i});
+                        return error.Busy;
+                    }
                     var buf: [1100]u8 = undefined;
                     const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[i]}) catch return error.Io;
                     fds[i] = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
@@ -3235,15 +3258,16 @@ pub const Conn = struct {
         }
         // A wal-index built before the truncation (by a dead handle, or by
         // this one on the late-alone path) may list frames past it.
-        try conn.resetShms();
+        try conn.resetShms(if (owning) &owners else null);
         return max_txn;
     }
 
-    /// `resetShm` of every member. Busy leaves the rest as they are: the
-    /// next alone open recovers again.
-    fn resetShms(conn: *Conn) Error!void {
+    /// `resetShm` of every member, or with `owners` of every owned one.
+    /// Busy leaves the rest as they are: the next alone open recovers again.
+    fn resetShms(conn: *Conn, owners: ?*const [max_members]?*c.sqlite3) Error!void {
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
+            if (owners) |o| if (o[i] == null) continue;
             resetShm(conn.paths[i]) catch |err| {
                 conn.log("recover member {d}: cannot reset its -shm: {s}", .{ i, @errorName(err) });
                 return err;
@@ -3251,12 +3275,14 @@ pub const Conn = struct {
         }
     }
 
-    /// `ownMember` of member `i`, logging a refusal.
-    fn ownMemberLogged(conn: *Conn, i: usize) Error!*c.sqlite3 {
-        return ownMember(conn.paths[i], std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int)) catch |err| {
+    /// `ownMember` of member `i`, logging a refusal and a read-only member.
+    fn ownMemberLogged(conn: *Conn, i: usize) Error!?*c.sqlite3 {
+        const owner = ownMember(conn.paths[i], std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int)) catch |err| {
             conn.log("recover member {d}: cannot lock out other connections: {s}", .{ i, @errorName(err) });
             return err;
         };
+        if (owner == null) conn.log("recover member {d}: opened read-only, not owned", .{i});
+        return owner;
     }
 
     /// Record every member's stamp; false if one cannot be read.
