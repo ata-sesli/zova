@@ -845,6 +845,43 @@ test "Zova calls and caller transactions on a CWAL writer run the automatic chec
     try std.testing.expect(wal.size < 1500 * (24 + 4096));
 }
 
+test "a CWAL writer checkpoints per autocheckpoint size of new frames while other transactions overlap its commits" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    var others: [2]Database = .{ try Database.open(paths.main), try Database.open(paths.main) };
+    defer for (&others) |*other| other.deinit();
+    const value: [3000]u8 = @splat(7);
+    var key_buffer: [32]u8 = undefined;
+    // Two other handles' transactions overlap in turn, so each begin finds
+    // a read mark older than the last commit: no checkpoint can copy the
+    // whole WAL, no writer can restart it, and its frame count only grows
+    // (SQLite's checkpoint starvation, as under several optimistic writers).
+    // A checkpoint is due per 1000 frames not yet copied, not at every
+    // begin once the WAL holds 1000 frames.
+    try others[1].begin();
+    for (0..1500) |n| {
+        const other = &others[n % 2];
+        try other.begin();
+        const got = try other.kvGet(std.testing.allocator, "ns", "k0");
+        got.deinit(std.testing.allocator);
+        const key = try std.fmt.bufPrint(&key_buffer, "k{d}", .{n});
+        try db.kvPut("ns", key, &value);
+        try others[(n + 1) % 2].rollback();
+    }
+    try others[1499 % 2].rollback();
+    var checkpoints = db.cwal_conn.?.stats.auto_checkpoints;
+    for (&others) |*other| checkpoints += other.cwal_conn.?.stats.auto_checkpoints;
+    try std.testing.expect(checkpoints > 0);
+    try std.testing.expect(checkpoints < 50);
+}
+
 test "reclaimSpace releases free pages on the writer and is read-only on a reader" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});

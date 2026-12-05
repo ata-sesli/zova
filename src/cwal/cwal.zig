@@ -1244,21 +1244,20 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
     return rc;
 }
 
-/// A member's WAL frame count (mxFrame in its wal-index), 0 before SQLite
-/// mapped it.
-fn walFrames(f: ?*File) u32 {
-    const shm: [*]u8 = @ptrCast((f orelse return 0).shm0 orelse return 0);
-    return @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 16))), .seq_cst);
-}
+/// A member's WAL as its wal-index header describes it, all 0 before
+/// SQLite mapped it: the frame count (mxFrame), how many of them no
+/// checkpoint has copied yet (less nBackfill) and the first salt, which
+/// changes at each restart. A fully copied WAL has no uncopied frames: the
+/// writer's first frame of its next transaction restarts it, unless a
+/// reader holds one of read marks 1..4.
+const WalFrames = struct { frames: u32 = 0, uncopied: u32 = 0, salt: u32 = 0 };
 
-/// Whether a member's WAL is fully checkpointed and not empty, so the
-/// writer's first frame of its next transaction restarts it (if no reader
-/// holds read marks 1..4).
-fn restartPending(f: ?*File) bool {
-    const shm: [*]u8 = @ptrCast((f orelse return false).shm0 orelse return false);
+fn walFrames(f: ?*File) WalFrames {
+    const shm: [*]u8 = @ptrCast((f orelse return .{}).shm0 orelse return .{});
     const mx_frame = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 16))), .seq_cst);
+    const salt = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 32))), .seq_cst);
     const backfill = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 96))), .seq_cst);
-    return mx_frame != 0 and backfill == mx_frame;
+    return .{ .frames = mx_frame, .uncopied = mx_frame -| backfill, .salt = salt };
 }
 
 fn ioShmBarrier(file: [*c]c.sqlite3_file) callconv(.c) void {
@@ -2118,6 +2117,8 @@ pub const Conn = struct {
     wait_ms: u64 = 0,
     /// `Options.autocheckpoint`.
     autocheckpoint: u32 = 0,
+    /// Each member's WAL when `autoCheckpoint` last tried it.
+    auto_checkpoint_wal: [max_members]WalFrames = @splat(.{}),
 
     // Reservations held, EX and SH. Of the EX ones: taken by the gate for
     // SQLite's own wal-index rebuild (`temp_r`), and for a write outside a
@@ -3914,20 +3915,28 @@ pub const Conn = struct {
 
     /// Run before a write transaction begins (`beginOccAs`, a writing
     /// `beginDeclaredAs`, `beginWriteStatement`): a PASSIVE checkpoint of each
-    /// member whose WAL holds at least `Options.autocheckpoint` frames not
-    /// all copied yet (`checkpointMember`). SQLite's own autocheckpoint,
-    /// which runs after each commit, is off in CWAL mode. A no-op on
-    /// readers, in plain mode, inside a transaction and with no
-    /// autocheckpoint size.
+    /// member whose WAL holds at least `Options.autocheckpoint` frames no
+    /// checkpoint has copied yet (`checkpointMember`), and, unless the WAL
+    /// restarted since, at least that many frames past its size at this
+    /// handle's last try. SQLite's own autocheckpoint, which runs after
+    /// each commit, is off in CWAL mode. Both limits matter when
+    /// overlapping transactions keep the WAL from restarting: it then only
+    /// grows (SQLite's checkpoint starvation), and an older read mark can
+    /// keep a checkpoint from copying the newest frames, so without them
+    /// every begin would try one and the writers would serialize on R[m]
+    /// EX (#348). A no-op on readers, in plain mode, inside a transaction
+    /// and with no autocheckpoint size.
     pub fn autoCheckpoint(conn: *Conn) void {
         if (conn.autocheckpoint == 0 or conn.mode != .cwal or conn.role != .writer) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
         for (0..max_members) |m| {
             if (!conn.has(m)) continue;
-            const f = conn.member_db[m];
-            if (walFrames(f) >= conn.autocheckpoint and !restartPending(f)) {
-                if (conn.checkpointMember(m) catch false) conn.stats.auto_checkpoints += 1;
-            }
+            const wal = walFrames(conn.member_db[m]);
+            if (wal.uncopied < conn.autocheckpoint) continue;
+            const last = conn.auto_checkpoint_wal[m];
+            if (wal.salt == last.salt and wal.frames -| last.frames < conn.autocheckpoint) continue;
+            conn.auto_checkpoint_wal[m] = wal;
+            if (conn.checkpointMember(m) catch false) conn.stats.auto_checkpoints += 1;
         }
     }
 
