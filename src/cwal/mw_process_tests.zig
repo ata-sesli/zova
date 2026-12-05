@@ -1,6 +1,7 @@
 //! Real-process scenarios for the multi-writer engine (#314): the directed
 //! scenarios C1-C10 of the prototype (C10 is N2, `no-fenced-rebuild`), the
-//! marker scenario and N3. Each runs without a mutation, where it must show
+//! marker scenario, N3 and C11 (a dead commit before an unmapped wal-index
+//! rebuild, `no-unmapped-rebuild`). Each runs without a mutation, where it must show
 //! no violation, and with each mutation that removes the defense it targets,
 //! where it must show one. Port of
 //! prototypes/cwal-multiwriter/mwtest.py (DIRECTED): every handle is a
@@ -1299,6 +1300,32 @@ fn c10FencedRebuild(s: *Scenario) !void {
     if (!eq(first, "ready")) s.violation("REC b could not open: {?s}", .{first});
 }
 
+/// C11: t1 w[0] dies at its WAL sync, so m0 holds its unpublished frames
+/// and its commit entry stays active. Reader b opens while h still holds
+/// the set, then pauses before SQLite opens; h dies. b is now alone:
+/// SQLite empties every -shm and asks for the write lock to rebuild the
+/// wal-index. The dead commit's death check runs before that rebuild with
+/// no wal-index mapped; it must let the rebuild go on, so b opens and
+/// reads.
+fn c11DeadCommitUnmapped(s: *Scenario) !void {
+    const h = try s.proc("h", .{ .role = .reader });
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "sync-m0" }} });
+    _ = a.begin(1, 0, 1, null);
+    _ = a.put(0, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    const b = try s.proc("b", .{ .role = .reader, .env = &.{.{ "CWAL_PAUSE", "open-sqlite" }}, .wait_ready = false });
+    s.note("b paused in open: {}", .{b.reached("open-sqlite")});
+    h.kill();
+    b.go("open-sqlite");
+    const first = b.reply(30_000);
+    s.note("b: {?s}", .{first});
+    if (!eq(first, "ready")) return s.violation("REC b could not open: {?s}", .{first});
+    const view = b.read();
+    s.note("b read: {?s}", .{view});
+    if (!isOk(view)) s.violation("REC b could not read: {?s}", .{view});
+}
+
 fn shmHeader(s: *Scenario, m: usize, out: *[96]u8) !void {
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db-shm", .{ s.dir, m }, 0);
@@ -1708,6 +1735,13 @@ test "mw C8 no solo window" {
 
 test "mw C9 markers" {
     try directed("C9 markers", 2, c9NoMarkers, both, &.{.{ .mode = .occ, .mutate = "no-markers" }});
+}
+
+test "mw C11 dead commit before an unmapped wal-index rebuild" {
+    try directed("C11 dead commit unmapped rebuild", 2, c11DeadCommitUnmapped, both, &.{
+        .{ .mode = .occ, .mutate = "no-unmapped-rebuild" },
+        .{ .mode = .declared, .mutate = "no-unmapped-rebuild" },
+    });
 }
 
 test "mw C10 (N2) fenced wal-index rebuild" {
