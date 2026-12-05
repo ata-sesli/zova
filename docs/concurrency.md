@@ -484,9 +484,25 @@ database is written only through its own worker connection.
   `zova backup` or the backup API, not by copying files.
 - **Read-only handles need the directory to be writable,** or the `-wal` and
   `-shm` files to exist already, because every handle uses the shared `-shm`
-  file.
+  file. On a CWAL set a reader also writes its coordination files, so in a
+  read-only directory every `-cwal-*` file and the `-wal` file must already
+  exist and be writable.
+- **Read-only directories and media open read-only.** Zova checks where each
+  file lives at create, open, bind, store creation and the migration
+  destination, on plain WAL and CWAL alike:
+
+  | Location | Create, bind, store creation, migrate | Open |
+  | --- | --- | --- |
+  | Network filesystem (NFS, SMB/CIFS, AFS, Ceph, Lustre; macOS nfs, smbfs, afpfs, webdav) | `ZOVA_UNSUPPORTED_FILESYSTEM`, naming the directory and filesystem | `ZOVA_UNSUPPORTED_FILESYSTEM`, read-only opens too |
+  | Read-only filesystem (a read-only mount, a CD, a snapshot) | `ZOVA_READ_ONLY` | A read-only handle that opens every file immutable and creates no `-wal` or `-shm` file. A non-empty `-wal` cannot be recovered there: `ZOVA_READ_ONLY`; open it once on writable media. |
+  | Directory, or main file, the process cannot write | `ZOVA_READ_ONLY` | A read-only handle through the normal reader path when the files it needs exist; otherwise `ZOVA_READ_ONLY` naming the missing file. |
+
+  A read-write open in these places succeeds as a read-only handle;
+  `isReadOnly` (`zova_database_is_read_only`) reports it, and writes return
+  `ZOVA_READ_ONLY`. FUSE and 9P mounts are not detected. Windows does not
+  check yet.
 - **Same host only.** SQLite's WAL mode requires all handles to be on the same
-  machine. It does not work across a network filesystem.
+  machine. It does not work across a network filesystem, so Zova refuses one.
 - **Long read transactions make the WAL file grow.** SQLite moves WAL content
   back into the database file in checkpoints, and a checkpoint cannot pass a
   point that an open read transaction still needs. Keep reader transactions

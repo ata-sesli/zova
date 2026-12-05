@@ -752,6 +752,8 @@ pub fn migrateDatabaseInternal(
         }
 
         main_final = try allocator.dupeSentinel(u8, destination_path, 0);
+        // Every destination member is a sibling of main, in one directory.
+        try filesystem.requireWritableLocal(main_final.?);
         try ensureDestinationZovaPathAvailable(main_final.?);
         publication = try @import("database/migration_publication.zig").Publication.init(allocator, destination_path);
         try publication.?.reserve(0, main_final.?);
@@ -1005,6 +1007,11 @@ pub const Database = struct {
     /// `setMembers` order. `change_member_count` 0: never looked.
     change_versions: [max_set_members]u32 = @splat(0),
     change_member_count: u8 = 0,
+    /// The handle cannot write (`isReadOnly`).
+    read_only: bool = false,
+    /// A CWAL set opened with `immutable=1` on read-only media, outside the
+    /// CWAL engine (#296). `cwal_conn` is null on such a handle.
+    immutable_cwal: bool = false,
 
     const Reopen = struct { options: OpenOptions, extension_mode: ExtensionOpenMode };
 
@@ -1044,6 +1051,9 @@ pub const Database = struct {
         const memory = isMemoryPath(path);
         if (!memory) {
             if (!isZovaPath(path)) return error.NotZovaPath;
+            // A network filesystem is refused, and read-only media cannot
+            // hold a new database (#296).
+            try filesystem.requireWritableLocal(path);
 
             if (@import("database/paths.zig").wasm_opfs) {
                 try @import("database/paths.zig").reserveDestinationZovaFile(path);
@@ -1194,16 +1204,99 @@ pub const Database = struct {
         return openInternal(path, options, false, registry, .enforce);
     }
 
-    fn openInternal(path: [:0]const u8, options: OpenOptions, load_bound_stores: bool, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode) Error!Database {
+    fn openInternal(path: [:0]const u8, requested: OpenOptions, load_bound_stores: bool, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode) Error!Database {
         try registry.validate();
         if (!isZovaPath(path)) return error.NotZovaPath;
         try ensurePathExists(path);
+        // Where main lives decides how it opens (#296): never on a network
+        // filesystem; read-only, with no status, on read-only media, in a
+        // read-only directory, or when main itself is not writable.
+        var options = requested;
+        options.read_only = true;
+        switch (try filesystem.classifyParent(path)) {
+            .network => |name| return filesystem.networkError(std.fs.path.dirname(path) orelse ".", name),
+            .read_only_filesystem => return openPlain(path, options, load_bound_stores, registry, extension_mode, .immutable),
+            .read_only_directory => try requireReaderFiles(path),
+            .local_writable => if (filesystem.isWritable(path)) {
+                options.read_only = requested.read_only;
+            },
+        }
         if (try commit_protocol.rawFlagSet(path)) {
             if (!cwal_set.available) return error.UnsupportedZovaVersion;
             if (!load_bound_stores) return error.UnsupportedZovaVersion;
             return openCwal(path, options, registry, extension_mode);
         }
         return openPlain(path, options, load_bound_stores, registry, extension_mode, .detect);
+    }
+
+    /// `ReadOnly` unless `member`'s `-wal` is absent or empty: `immutable=1`
+    /// would ignore what it holds.
+    fn requireRecovered(member: []const u8) Error!void {
+        migration_impl.requireEmptyWal(member) catch |err| switch (err) {
+            error.NoMigrationPath => {
+                filesystem.setDetail(error.ReadOnly, "the database has uncommitted recovery work and the medium is read-only; open it once on writable media", .{});
+                return error.ReadOnly;
+            },
+            else => return err,
+        };
+    }
+
+    /// Check a bound store before it is attached with `immutable=1`: it
+    /// must be on read-only media too, with an empty `-wal`.
+    fn immutableMember(member: []const u8) Error!void {
+        switch (try filesystem.classifyParent(member)) {
+            .read_only_filesystem => {},
+            .network => |name| return filesystem.networkError(std.fs.path.dirname(member) orelse ".", name),
+            else => {
+                filesystem.setDetail(error.ReadOnly, "main is on a read-only filesystem but its store {s} is not; a set opens read-only on read-only media only when every member is on it", .{member});
+                return error.ReadOnly;
+            },
+        }
+        try requireRecovered(member);
+    }
+
+    /// A read-only open in a directory this process cannot write in goes
+    /// through the normal reader path, which cannot create its files there:
+    /// each must exist already (#296), else `ReadOnly` names the missing
+    /// one. A CWAL reader also opens its sidecars and each `-wal` for
+    /// writing (the shared page, member ownership and recovery), so under
+    /// CWAL these must be writable too.
+    fn requireReaderFiles(path: [:0]const u8) Error!void {
+        const cwal = try commit_protocol.rawFlagSet(path);
+        var members: std.ArrayList([:0]u8) = .empty;
+        defer {
+            for (members.items) |member| std.heap.c_allocator.free(member);
+            members.deinit(std.heap.c_allocator);
+        }
+        try members.append(std.heap.c_allocator, try std.heap.c_allocator.dupeSentinel(u8, path, 0));
+        {
+            var db = try filesystem.openImmutable(path);
+            defer db.deinit();
+            var rows = try loadBoundStoreRows(std.heap.c_allocator, &db);
+            defer rows.deinit(std.heap.c_allocator);
+            for (rows.items) |row| try members.append(std.heap.c_allocator, try std.heap.c_allocator.dupeSentinel(u8, row.path, 0));
+        }
+        const dir = std.fs.path.dirname(path) orelse ".";
+        for (members.items, 0..) |member, index| {
+            const suffixes: []const []const u8 = if (!cwal)
+                &.{ "-wal", "-shm" }
+            else if (index == 0)
+                &.{ "-wal", "-shm", "-cwal-mgate", "-cwal-own", "-cwal-gate", "-cwal-alive", "-cwal-lock", "-cwal-snap" }
+            else
+                &.{ "-wal", "-shm", "-cwal-mgate", "-cwal-own" };
+            for (suffixes) |suffix| {
+                var buffer: [std.c.PATH_MAX]u8 = undefined;
+                const file = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ member, suffix }, 0) catch return error.CantOpen;
+                if (!filesystem.canAccess(file, .{})) {
+                    filesystem.setDetail(error.ReadOnly, "the directory {s} is not writable and {s} is missing; open the database once where it can be written", .{ dir, file });
+                    return error.ReadOnly;
+                }
+                if (cwal and !std.mem.eql(u8, suffix, "-shm") and !filesystem.isWritable(file)) {
+                    filesystem.setDetail(error.ReadOnly, "the directory {s} is not writable and a CWAL reader needs to write {s}", .{ dir, file });
+                    return error.ReadOnly;
+                }
+            }
+        }
     }
 
     /// Experimental: open a CWAL set whose open was refused with
@@ -1227,11 +1320,16 @@ pub const Database = struct {
         detect,
         /// Read a refused CWAL set's members outside the protocol.
         salvage,
+        /// Read a set on read-only media with `immutable=1`, outside any
+        /// protocol: nothing can change the files (#296).
+        immutable,
     };
 
     fn openPlain(path: [:0]const u8, options: OpenOptions, load_bound_stores: bool, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, mode: PlainOpenMode) Error!Database {
         const flags: sqlite.OpenFlags = if (options.read_only) .read_only else .read_write;
-        var raw = try sqlite.Database.openWithFlags(path, flags);
+        // `immutable=1` ignores the WAL, so every member's must be empty.
+        if (mode == .immutable) try requireRecovered(path);
+        var raw = if (mode == .immutable) try filesystem.openImmutable(path) else try sqlite.Database.openWithFlags(path, flags);
         var raw_open = true;
         // A refused open, such as a 1.x database that needs migration, must
         // leave the files as they were: no checkpoint at close.
@@ -1239,7 +1337,7 @@ pub const Database = struct {
             _ = sqlite.c.sqlite3_db_config(raw.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
             raw.deinit();
         };
-        if (mode == .salvage) {
+        if (mode != .detect) {
             // A read-only connection never checkpoints; this makes sure.
             _ = sqlite.c.sqlite3_db_config(raw.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
         }
@@ -1264,14 +1362,19 @@ pub const Database = struct {
         try @import("vector_maintenance.zig").register(&raw);
         // Attach every bound store before validating any, so validation
         // sees whether each member is in WAL mode.
-        var rows: BoundStoreRows = if (load_bound_stores) try attachConfiguredBoundStores(std.heap.c_allocator, &raw, options) else .{};
+        var rows: BoundStoreRows = if (load_bound_stores) try attachConfiguredBoundStores(std.heap.c_allocator, &raw, options, if (mode == .immutable) immutableMember else null) else .{};
         defer rows.deinit(std.heap.c_allocator);
         errdefer for (rows.items) |*row| {
             const schema = row.schema();
             raw.detachDatabase(schema.sqliteName()) catch {};
         };
-        const plain_wal_set = try isPlainWalSet(&raw, rows.items);
-        for (rows.items) |*row| try validateConfiguredBoundStore(&raw, row, plain_wal_set);
+        const immutable_cwal = filesystem.opens_immutable and mode == .immutable and try commit_protocol.sqliteFlagSet(&raw);
+        // An `immutable=1` member reports no WAL mode; every native 2.0 set
+        // is in WAL mode.
+        const plain_wal_set = mode == .immutable or try isPlainWalSet(&raw, rows.items);
+        for (rows.items) |*row| {
+            if (immutable_cwal) try validateCwalBoundStore(&raw, row) else try validateConfiguredBoundStore(&raw, row, plain_wal_set);
+        }
         if (load_bound_stores and !options.read_only and try commit_protocol.mainDeclaresProtocol(&raw)) {
             // What a stopped enable, or a disable past its commit point, left.
             var schemas: SetSchemas = .{};
@@ -1293,6 +1396,8 @@ pub const Database = struct {
             .notifications = notifications,
             .extension_registry = registry,
             .reopen = if (load_bound_stores and mode == .detect) .{ .options = options, .extension_mode = extension_mode } else null,
+            .read_only = options.read_only,
+            .immutable_cwal = immutable_cwal,
         };
         errdefer db.removeBoundStores();
         for (rows.items) |*row| try db.addBoundStore(row.kind, row.name, row.slot);
@@ -1354,6 +1459,7 @@ pub const Database = struct {
             .extension_registry = registry,
             .cwal_conn = conn,
             .reopen = .{ .options = options, .extension_mode = extension_mode },
+            .read_only = options.read_only,
         };
         errdefer db.removeBoundStores();
         try db.syncStores();
@@ -1362,7 +1468,15 @@ pub const Database = struct {
 
     /// The commit protocol of the set this handle has open.
     pub fn commitProtocol(self: *const Database) CommitProtocol {
-        return if (self.cwal_conn != null) .cwal else .plain_wal;
+        return if (self.cwal_conn != null or self.immutable_cwal) .cwal else .plain_wal;
+    }
+
+    /// This handle cannot write: it was opened read-only, or a read-write
+    /// open found the set on read-only media, in a directory this process
+    /// cannot write in, or with main not writable, and opened it read-only
+    /// (#296). Writes fail with `ReadOnly`.
+    pub fn isReadOnly(self: *const Database) bool {
+        return self.read_only;
     }
 
     /// State of a CWAL set as one handle sees it (`cwalState`).
@@ -2895,6 +3009,9 @@ pub const Database = struct {
 
         const stored_path = try std.heap.c_allocator.dupeSentinel(u8, path, 0);
         defer std.heap.c_allocator.free(stored_path);
+        // The set writes every member, so a store must be on a local
+        // writable filesystem (#296).
+        try filesystem.requireWritableLocal(path);
 
         if (try hasBoundStoreRow(&self.sqlite_db, kind, name)) return error.BoundStoreExists;
         if (!try hasBoundStoreOfKind(&self.sqlite_db, kind) and try StoreStorage(kind).mainHasRows(&self.sqlite_db)) return error.BoundStoreExists;
@@ -4604,6 +4721,7 @@ fn StoreStorage(comptime kind: StoreKind) type {
 }
 
 const isZovaPath = @import("database/paths.zig").isZovaPath;
+const filesystem = @import("database/filesystem.zig");
 
 const isMemoryPath = @import("database/paths.zig").isMemoryPath;
 
@@ -5076,5 +5194,7 @@ comptime {
         _ = @import("database_cwal_default_tests.zig");
         _ = @import("database_footprint_tests.zig");
         _ = @import("database_cwal_strategy_tests.zig");
+        _ = @import("database_filesystem_tests.zig");
+        _ = @import("database/filesystem.zig");
     }
 }

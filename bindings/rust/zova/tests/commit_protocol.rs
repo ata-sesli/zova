@@ -426,3 +426,41 @@ fn a_write_from_a_stale_wal_view_reports_busy_snapshot() {
     }
     remove_set(&path);
 }
+
+/// #296: a read-write open of a main file this process cannot write is a
+/// read-only handle, with no status, and writes fail with `ReadOnly`.
+#[cfg(unix)]
+#[test]
+fn a_read_write_open_of_a_main_file_it_cannot_write_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_path("read-only-main-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("main.zova");
+    {
+        let mut db = Database::create(&path).unwrap();
+        db.exec("create table t(x); insert into t values (1)")
+            .unwrap();
+        assert!(!db.is_read_only().unwrap());
+    }
+    {
+        let db = SharedDatabase::open_with_options(
+            &path,
+            OpenOptions {
+                read_only: true,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(db.is_read_only().unwrap());
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    // Permissions are no barrier to root.
+    if std::fs::OpenOptions::new().write(true).open(&path).is_err() {
+        let mut db = Database::open(&path).unwrap();
+        assert!(db.is_read_only().unwrap());
+        let err = db.exec("insert into t values (2)").unwrap_err();
+        assert_eq!(err.status(), Some(Status::ReadOnly));
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

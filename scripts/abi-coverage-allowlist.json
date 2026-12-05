@@ -21,6 +21,7 @@
     "zova_database_checkpoint": "the browser runtime keeps every writable database in DELETE journal mode with one connection per persistent name, so there is no WAL to checkpoint",
     "zova_database_set_commit_protocol": "the browser runtime keeps its own internal journal mode and exposes no commit-protocol choice; CWAL needs WAL mode and POSIX file locks, and the browser build does not compile it",
     "zova_database_commit_protocol": "the browser runtime keeps its own internal journal mode and exposes no commit-protocol choice",
+    "zova_database_is_read_only": "browser databases live in OPFS, which has no read-only media or read-only directories, so a browser handle is read-only only when the caller opened it so",
     "zova_database_create_store": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_database_bind_store": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_database_split_store": "a named browser database is one file, and bound stores are separate files attached by path",

@@ -7,6 +7,7 @@
 //! `graph_store`); any other store under `<kind>_store_<name>`.
 
 const std = @import("std");
+const filesystem = @import("filesystem.zig");
 const sqlite = @import("../sqlite.zig");
 const Schema = @import("../store_schema.zig").Schema;
 
@@ -205,7 +206,9 @@ pub fn loadBoundStoreRow(allocator: std.mem.Allocator, db: *sqlite.Database, kin
 /// Attach every bound store of main without validating any, and return their
 /// rows. Open attaches every store before validating any, so validation sees
 /// the whole set. On failure every store this call attached is detached.
-pub fn attachConfiguredBoundStores(allocator: std.mem.Allocator, db: *sqlite.Database, options: OpenOptions) Error!BoundStoreRows {
+/// With `immutable_check`, each store is checked by it, then attached with
+/// `immutable=1` (#296).
+pub fn attachConfiguredBoundStores(allocator: std.mem.Allocator, db: *sqlite.Database, options: OpenOptions, immutable_check: ?*const fn ([]const u8) Error!void) Error!BoundStoreRows {
     var rows = try loadBoundStoreRows(allocator, db);
     errdefer rows.deinit(allocator);
 
@@ -216,7 +219,14 @@ pub fn attachConfiguredBoundStores(allocator: std.mem.Allocator, db: *sqlite.Dat
     };
     for (rows.items) |*row| {
         const schema = row.schema();
-        try attachStore(db, schema.sqliteName(), row.path, options.read_only);
+        if (immutable_check) |check| {
+            if (!isZovaPath(row.path)) return error.NotZovaPath;
+            try ensurePathExists(row.path);
+            try check(row.path);
+            const uri = try filesystem.immutableUri(allocator, row.path);
+            defer allocator.free(uri);
+            try db.attachDatabase(uri, schema.sqliteName());
+        } else try attachStore(db, schema.sqliteName(), row.path, options.read_only);
         attached += 1;
     }
     return rows;
