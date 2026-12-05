@@ -78,6 +78,10 @@ fn slotRun(mask: u32) ?struct { lo: usize, len: usize } {
 /// holds `(txn, mask)` in every member; row 1 holds main's writer epoch.
 pub const marker_table = "_zova_cwal_marker";
 const shm_region_size = 32768;
+/// The -shm byte every connection that maps the file holds shared and its
+/// first user holds exclusively while it reinitialises it (sqlite3.c
+/// UNIX_SHM_DMS).
+const shm_dms = 128;
 
 // SQLite WAL constants (sqlite3.c: WAL_WRITE_LOCK, WAL_CKPT_LOCK, WAL_HDRSIZE,
 // WAL_FRAME_HDRSIZE).
@@ -221,8 +225,12 @@ pub const fault = struct {
     /// the heads only when no other handle of this process is registered,
     /// the condition before T2), "no-ownership" (no member ownership),
     /// "path-keyed-ownership" (members compared by path and hard links
-    /// accepted, as before T7), "no-repair-lock" (recovery does not lock
-    /// out other connections before truncating), "no-root-check" (recovery
+    /// accepted, as before T7), "no-repair-lock" (recovery does not own
+    /// the members before it reads or changes their files),
+    /// "heads-before-ownership" (an alone opener reads the wal-index heads
+    /// before recovery owns the members), "shm-unlink" (recovery unlinks
+    /// each -shm instead of resetting it in place), "no-shm-dms-check" (the
+    /// reset does not take the -shm's dead-man-switch byte), "no-root-check" (recovery
     /// does not compare the marker root page with the torn commit's copy),
     /// "occ-no-first-wait" (an optimistic transaction does not wait for its
     /// first reservation), "stmt-occ-no-read-set" (a statement's optimistic
@@ -1488,36 +1496,73 @@ fn readMarker(path: [:0]const u8) Error!Marker {
     return markerOf(db);
 }
 
-/// Open a member for recovery's repair step so that no other connection can
-/// checkpoint it until the returned handle closes. In exclusive locking mode
-/// SQLite takes an EXCLUSIVE database-file lock before it opens the WAL and
-/// keeps the wal-index in heap memory, so it neither reads nor rebuilds the
-/// member's -shm. Every other connection needs a SHARED lock to read or
-/// checkpoint, and holds it while it has the member open in WAL mode, so an
-/// open outside connection makes this fail with ProtocolViolation (after a
-/// short busy wait), and a later one gets SQLITE_BUSY. Close it with
-/// sqlite3_close; it never checkpoints.
-fn lockForRepair(path: [:0]const u8) Error!*c.sqlite3 {
+/// Open a member for recovery so that no other connection uses it until the
+/// returned handle closes (#351). In exclusive locking mode SQLite takes an
+/// EXCLUSIVE database-file lock before it opens the WAL and keeps the
+/// wal-index in heap memory, so it neither reads nor rebuilds the member's
+/// -shm. Every other connection of this SQLite library, in any process,
+/// takes a SHARED lock before it maps the -shm and holds it while it has the
+/// member open in WAL mode (sqlite3WalClose relies on the same rule), so an
+/// open outside connection makes this fail with Busy after `wait_ms`, and a
+/// later one gets SQLITE_BUSY. In this process the lock goes through
+/// SQLite's per-inode lock accounting, so it sees other connections here as
+/// well, and SQLite defers closing a descriptor of a locked file. Close it
+/// with sqlite3_close; it never checkpoints.
+fn ownMember(path: [:0]const u8, wait_ms: c_int) Error!*c.sqlite3 {
     var db: ?*c.sqlite3 = null;
     errdefer if (db) |d| {
         _ = c.sqlite3_close(d);
     };
     if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, "cwal") != c.SQLITE_OK) return error.Sqlite;
     _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
-    _ = c.sqlite3_busy_timeout(db, 1000);
+    _ = c.sqlite3_busy_timeout(db, wait_ms);
     if (c.sqlite3_exec(db, "pragma locking_mode=exclusive", null, null, null) != c.SQLITE_OK) return error.Sqlite;
     return switch (c.sqlite3_exec(db, "select count(*) from sqlite_schema", null, null, null) & 0xff) {
         c.SQLITE_OK => db.?,
-        c.SQLITE_BUSY => error.ProtocolViolation,
+        c.SQLITE_BUSY => error.Busy,
         else => error.Sqlite,
     };
+}
+
+/// Reinitialise a member's -shm in place, as SQLite's first user does
+/// (unixLockSharedMemory): take the dead-man-switch byte exclusively and
+/// truncate the file to 3 bytes, so the next connection to map it rebuilds
+/// the wal-index from the WAL. Called while `ownMember` holds the member, so
+/// no connection of this SQLite library has it mapped and this process
+/// holds no lock on it that closing `fd` would drop. Never unlinks: a
+/// connection that opened the old file would keep its own wal-index and
+/// lock bytes on it. Busy when another process still holds the byte (its
+/// database lock was lost, for example by a close of another descriptor).
+fn resetShm(path: [:0]const u8) Error!void {
+    var buf: [1100]u8 = undefined;
+    const shm = bufPrintZ(&buf, "{s}-shm", .{path}) catch return error.Io;
+    if (fault.mutated("shm-unlink")) {
+        fault.event("recover-reset-shm");
+        _ = sys.unlink(shm.ptr);
+        return;
+    }
+    const fd = libc.open(shm.ptr, sys.O_RDWR | sys.O_CLOEXEC | sys.O_NOFOLLOW, 0);
+    if (fd < 0) return if (std.c._errno().* == sys.ENOENT) {} else error.Io;
+    defer _ = sys.close(fd);
+    if (!fault.mutated("no-shm-dms-check")) {
+        var fl = std.mem.zeroes(sys.struct_flock);
+        fl.l_type = @intCast(sys.F_WRLCK);
+        fl.l_whence = sys.SEEK_SET;
+        fl.l_start = shm_dms;
+        fl.l_len = 1;
+        while (sys.fcntl(fd, sys.F_SETLK, &fl) != 0) {
+            if (std.c._errno().* != sys.EINTR) return error.Busy;
+        }
+    }
+    fault.event("recover-reset-shm");
+    if (sys.ftruncate(fd, 3) != 0) return error.Io;
 }
 
 /// Whether database page `page` in the file at `path` equals the WAL frame
 /// at `frame` (a page image the last commit wrote): a checkpoint copied that
 /// commit's version of the page. Independent of the wal-index, so it holds
 /// when a later connection rebuilt the -shm and lost nBackfill. With `db`
-/// (a lockForRepair handle) it reads through that handle's file: closing
+/// (an `ownMember` handle) it reads through that handle's file: closing
 /// another descriptor of the file would drop the handle's POSIX locks.
 fn pageCheckpointed(db: ?*c.sqlite3, path: [:0]const u8, wal_fd: c_int, page: u32, frame: i64) Error!bool {
     var header: [wal_header_size]u8 = undefined;
@@ -1532,7 +1577,7 @@ fn pageCheckpointed(db: ?*c.sqlite3, path: [:0]const u8, wal_fd: c_int, page: u3
 }
 
 /// Read `buf.len` bytes of the database file at `at`; false on a short read.
-/// With `db` (a lockForRepair handle) it reads through that handle's file,
+/// With `db` (an `ownMember` handle) it reads through that handle's file,
 /// as `pageCheckpointed` explains.
 fn readDatabase(db: ?*c.sqlite3, path: [:0]const u8, buf: []u8, at: i64) Error!bool {
     if (db) |d| {
@@ -2766,7 +2811,8 @@ pub const Conn = struct {
         fault.event("open-alive");
         if (lock(conn.alive_fd, sys.LOCK_EX | sys.LOCK_NB)) {
             conn.opened_alone = true;
-            conn.readShmHeads();
+            // `recover` reads the heads once it owns every member (#351).
+            if (fault.mutated("heads-before-ownership")) conn.readShmHeads();
             try conn.recoverAlone();
         } else {
             if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
@@ -2972,16 +3018,20 @@ pub const Conn = struct {
     /// no marker of a present member names takes no part in a decision.
     /// One that does not exist holds no frame and is skipped, as is one
     /// another set owns; recovery refuses if a marker names it.
-    fn addWalListed(conn: *Conn) Error!void {
+    fn addWalListed(conn: *Conn, owners: *[max_members]?*c.sqlite3) Error!void {
         const resolver = conn.resolver orelse return;
         if (fault.mutated("no-wal-listing")) return;
         if (conn.db != null) return error.ProtocolViolation;
-        var db: ?*c.sqlite3 = null;
-        defer if (db) |d| {
+        // Main's owner handle when recovery owns the members: another
+        // connection would get SQLITE_BUSY.
+        var db: ?*c.sqlite3 = owners[0];
+        defer if (owners[0] == null) if (db) |d| {
             _ = c.sqlite3_close(d);
         };
-        if (c.sqlite3_open_v2(conn.paths[0].ptr, &db, c.SQLITE_OPEN_READWRITE, "cwal") != c.SQLITE_OK) return error.Sqlite;
-        _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        if (db == null) {
+            if (c.sqlite3_open_v2(conn.paths[0].ptr, &db, c.SQLITE_OPEN_READWRITE, "cwal") != c.SQLITE_OK) return error.Sqlite;
+            _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        }
         var listing: Listing = .{};
         defer listing.deinit();
         conn.db = db;
@@ -3015,6 +3065,7 @@ pub const Conn = struct {
             conn.own_fd[s] = fd;
             conn.present |= slotBit(s);
             if (listing.pending & slotBit(s) != 0) conn.pending |= slotBit(s);
+            if (owners[0] != null) owners[s] = try conn.ownMemberLogged(s);
             conn.shm_heads[s] = readShmHead(conn.paths[s]);
         }
     }
@@ -3064,6 +3115,21 @@ pub const Conn = struct {
         fault.event("recover-begin");
         test_delay.pause("recover-begin");
         test_delay.hit("recover-begin");
+        // Before it reads or changes a member's files, recovery owns every
+        // member (`ownMember`), and Busy if another connection has one open
+        // (#351): until the handles close, no other connection can map a
+        // -shm, so reading the heads (open and close) drops no lock of this
+        // process, a torn commit cannot be checkpointed before its WAL is
+        // truncated, and each -shm can be reset for the next connection.
+        var owners: [max_members]?*c.sqlite3 = @splat(null);
+        defer for (owners) |l| {
+            if (l) |d| _ = c.sqlite3_close(d);
+        };
+        if (!fault.mutated("no-repair-lock")) {
+            for (0..max_members) |i| {
+                if (conn.has(i)) owners[i] = try conn.ownMemberLogged(i);
+            }
+        }
         // Nothing to repair, and no marker read needed (#303), when the
         // last handle closed rather than died, no member has a WAL frame and
         // every member file is as that handle left it. A torn commit needs a
@@ -3074,27 +3140,23 @@ pub const Conn = struct {
         // needs no maximum from the members.
         last_recovery_read_markers = !(clean and !conn.anyWalFrames() and conn.membersUnchanged(&conn.snap.?.stamps));
         if (!last_recovery_read_markers) {
-            conn.unlinkShms();
+            try conn.resetShms();
             return 0;
         }
-        try conn.addWalListed();
+        // The late-alone path read them before SQLite mapped the -shm files.
+        if (conn.opened_alone and !fault.mutated("heads-before-ownership")) conn.readShmHeads();
+        try conn.addWalListed(&owners);
         var markers: [max_members]Marker = @splat(.{});
         var max_txn: u64 = 0;
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
-            markers[i] = try readMarker(conn.paths[i]);
+            markers[i] = if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i]);
             max_txn = @max(max_txn, markers[i].txn);
             conn.log("recover member {d} txn={d} mask={d}", .{ i, markers[i].txn, markers[i].mask });
         }
         var fds: [max_members]c_int = @splat(-1);
         defer for (fds) |fd| {
             if (fd >= 0) _ = sys.close(fd);
-        };
-        // Until the truncation, no other connection may checkpoint a member
-        // about to be truncated (lockForRepair).
-        var locks: [max_members]?*c.sqlite3 = @splat(null);
-        defer for (locks) |l| {
-            if (l) |d| _ = c.sqlite3_close(d);
         };
         var keep: [max_members]i64 = @splat(0);
         var done: u32 = 0;
@@ -3134,14 +3196,6 @@ pub const Conn = struct {
                 last_recovery = "rollback";
                 for (0..max_members) |i| {
                     if (holders & slotBit(i) == 0) continue;
-                    if (!fault.mutated("no-repair-lock")) {
-                        locks[i] = lockForRepair(conn.paths[i]) catch |err| {
-                            conn.log("recover member {d}: cannot lock out other connections: {s}", .{ i, @errorName(err) });
-                            return err;
-                        };
-                        const again = try markerOf(locks[i]);
-                        if (again.txn != markers[i].txn or again.mask != markers[i].mask) return conn.refuseRecovery("marker changed", n);
-                    }
                     var buf: [1100]u8 = undefined;
                     const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[i]}) catch return error.Io;
                     fds[i] = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
@@ -3158,8 +3212,8 @@ pub const Conn = struct {
                     if (!fault.mutated("no-backfill-check") and (!last.writes_page or
                         backfilledPast(conn.shm_heads[i], fds[i], last.start) or
                         backfilledPast(readShmHead(conn.paths[i]), fds[i], last.start) or
-                        (!fault.mutated("no-root-check") and try pageCheckpointed(locks[i], conn.paths[i], fds[i], markers[i].root, last.page_frame)) or
-                        (!fault.mutated("no-torn-page-check") and try tornPageCheckpointed(locks[i], conn.paths[i], fds[i], last.start, last.end))))
+                        (!fault.mutated("no-root-check") and try pageCheckpointed(owners[i], conn.paths[i], fds[i], markers[i].root, last.page_frame)) or
+                        (!fault.mutated("no-torn-page-check") and try tornPageCheckpointed(owners[i], conn.paths[i], fds[i], last.start, last.end))))
                     {
                         return conn.refuseRecovery("torn commit already checkpointed", n);
                     }
@@ -3179,19 +3233,30 @@ pub const Conn = struct {
             const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[i]}) catch return error.Io;
             try truncateDurably(fds[i], wal, keep[i], "recover");
         }
-        // readMarker left wal-index files built before the truncation.
-        conn.unlinkShms();
+        // A wal-index built before the truncation (by a dead handle, or by
+        // this one on the late-alone path) may list frames past it.
+        try conn.resetShms();
         return max_txn;
     }
 
-    fn unlinkShms(conn: *Conn) void {
+    /// `resetShm` of every member. Busy leaves the rest as they are: the
+    /// next alone open recovers again.
+    fn resetShms(conn: *Conn) Error!void {
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
-            var buf: [1100]u8 = undefined;
-            const shm = bufPrintZ(&buf, "{s}-shm", .{conn.paths[i]}) catch continue;
-            fault.event("recover-unlink-shm");
-            _ = sys.unlink(shm.ptr);
+            resetShm(conn.paths[i]) catch |err| {
+                conn.log("recover member {d}: cannot reset its -shm: {s}", .{ i, @errorName(err) });
+                return err;
+            };
         }
+    }
+
+    /// `ownMember` of member `i`, logging a refusal.
+    fn ownMemberLogged(conn: *Conn, i: usize) Error!*c.sqlite3 {
+        return ownMember(conn.paths[i], std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int)) catch |err| {
+            conn.log("recover member {d}: cannot lock out other connections: {s}", .{ i, @errorName(err) });
+            return err;
+        };
     }
 
     /// Record every member's stamp; false if one cannot be read.

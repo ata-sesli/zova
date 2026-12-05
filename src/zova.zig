@@ -1532,6 +1532,20 @@ pub const Database = struct {
             },
             .plain_wal => try cwal_set.disable(self.cwal_conn.?, &self.sqlite_db),
         }
+        if (protocol == .cwal) {
+            // The CWAL open finds no other handle, so it owns every member
+            // before it recovers, and returns Busy while another connection
+            // has one open (#351): this one included. Close it first, and
+            // keep a connection that has not read the file, so that holds no
+            // lock, for the failure path below.
+            const idle = sqlite.Database.open(path) catch |err| {
+                self.sqlite_db.setQueryOnly(true) catch {};
+                return err;
+            };
+            _ = sqlite.c.sqlite3_db_config(self.sqlite_db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+            self.sqlite_db.deinit();
+            self.sqlite_db = idle;
+        }
         var next = openInternal(path, reopen.options, true, self.extension_registry, reopen.extension_mode) catch |err| {
             // The set changed protocol, so this handle must not write it.
             self.sqlite_db.setQueryOnly(true) catch {};
