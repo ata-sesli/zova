@@ -1,0 +1,67 @@
+== #295 bind: the caller killed at every pause point with 2 writers and a reader running; power loss at sampled events
+  [bind kill points (4 files)] 1/7 (1s)
+  [bind kill points (4 files)] 7/7 (2s)
+bind 4 files kill at bind-gate            progress=[290, 64] mixed=0 check=ok ok
+bind 4 files kill at bind-prepared        progress=[325, 58] mixed=0 check=ok ok
+bind 4 files kill at bind-pending         progress=[18, 38] mixed=0 check=ok ok
+bind 4 files kill at bind-attached        progress=[68, 44] mixed=0 check=ok ok
+bind 4 files kill at bind-window          progress=[36, 292] mixed=0 check=ok ok
+bind 4 files kill at bind-committed       progress=[10, 23] mixed=0 check=ok ok
+bind 4 files kill at bind-checkpointed    progress=[139, 113] mixed=0 check=ok ok
+  [bind power loss (4 files, 520 events)] 1/16 (0s)
+  [bind power loss (4 files, 520 events)] 16/16 (1s)
+bind 4 files power loss: events=520 stride=34 runs=16 finished=0 failures=0
+  [bind kill points (30 files)] 1/7 (2s)
+  [bind kill points (30 files)] 7/7 (6s)
+bind 30 files kill at bind-gate            progress=[85, 68] mixed=0 check=ok ok
+bind 30 files kill at bind-prepared        progress=[49, 59] mixed=0 check=ok ok
+bind 30 files kill at bind-pending         progress=[7, 7] mixed=0 check=ok ok
+bind 30 files kill at bind-attached        progress=[16, 16] mixed=0 check=ok ok
+bind 30 files kill at bind-window          progress=[7, 10] mixed=0 check=ok ok
+bind 30 files kill at bind-committed       progress=[33, 27] mixed=0 check=ok ok
+bind 30 files kill at bind-checkpointed    progress=[35, 19] mixed=0 check=ok ok
+  [bind power loss (30 files, 3652 events)] 1/16 (2s)
+  [bind power loss (30 files, 3652 events)] 16/16 (3s)
+bind 30 files power loss: events=3652 stride=243 runs=16 finished=0 failures=0
+== #295 unbind: the caller killed at every pause point with 2 writers and a reader running; power loss at sampled events
+  [unbind kill points (4 files)] 1/4 (0s)
+  [unbind kill points (4 files)] 4/4 (1s)
+unbind 4 files kill at unbind-gate          progress=[86, 70] mixed=0 check=ok ok
+unbind 4 files kill at unbind-window        progress=[131, 122] mixed=0 check=ok ok
+unbind 4 files kill at unbind-committed     progress=[18, 182] mixed=0 check=ok ok
+unbind 4 files kill at unbind-checkpointed  progress=[48, 253] mixed=0 check=ok ok
+  [unbind power loss (4 files, 359 events)] 1/16 (0s)
+  [unbind power loss (4 files, 359 events)] 16/16 (1s)
+unbind 4 files power loss: events=359 stride=23 runs=16 finished=0 failures=0
+  [unbind kill points (30 files)] 1/4 (2s)
+  [unbind kill points (30 files)] 4/4 (3s)
+unbind 30 files kill at unbind-gate          progress=[62, 61] mixed=0 check=ok ok
+unbind 30 files kill at unbind-window        progress=[17, 23] mixed=0 check=ok ok
+unbind 30 files kill at unbind-committed     progress=[13, 6] mixed=0 check=ok ok
+unbind 30 files kill at unbind-checkpointed  progress=[30, 45] mixed=0 check=ok ok
+  [unbind power loss (30 files, 2087 events)] 1/16 (1s)
+  [unbind power loss (30 files, 2087 events)] 16/16 (3s)
+unbind 30 files power loss: events=2087 stride=139 runs=16 finished=0 failures=0
+== #295 split: the caller killed at every pause point with 2 writers and a reader running; power loss at sampled events
+  [split kill points (1 files)] 1/7 (0s)
+  [split kill points (1 files)] 7/7 (3s)
+split 1 files kill at bind-gate            progress=[12, 144] mixed=0 check=ok ok
+split 1 files kill at bind-prepared        progress=[516, 17] mixed=0 check=ok ok
+split 1 files kill at bind-pending         progress=[195, 132] mixed=0 check=ok ok
+split 1 files kill at bind-attached        progress=[6, 45] mixed=0 check=ok ok
+split 1 files kill at bind-window          progress=[144, 73] mixed=0 check=ok ok
+split 1 files kill at bind-committed       progress=[52, 120] mixed=0 check=ok ok
+split 1 files kill at bind-checkpointed    progress=[1744, 949] mixed=0 check=ok ok
+  [split power loss (1 files, 307 events)] 1/16 (0s)
+  [split power loss (1 files, 307 events)] 16/16 (0s)
+split 1 files power loss: events=307 stride=20 runs=16 finished=0 failures=0
+== #295 churn: 2 writers, a reader and 2 binders/unbinders, all killed at once
+  [churn] 1/4 (4s)
+  [churn] 3/4 (13s)
+  [churn] 4/4 (18s)
+churn 4 files seed 1: acked=5873 changes=2 ok
+churn 4 files seed 2: acked=5864 changes=3 ok
+churn 30 files seed 1: acked=2243 changes=13 ok
+churn 30 files seed 2: acked=1936 changes=16 ok
+RESULT PASS
+exit=0

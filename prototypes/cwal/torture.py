@@ -6,6 +6,9 @@ baseline uses the same VFS with the protocol off, so its failures show that
 the oracle detects torn commits and mixed snapshots.
 
 usage: torture.py [--work DIR] [--jobs N] [--only NAME ...]
+
+The #295 sections (bind, unbind, split, churn) also need Zova's
+ (MEMBERSHIP_BIN).
 """
 import argparse
 import concurrent.futures as cf
@@ -115,7 +118,8 @@ def snap_state(d):
 def multi_writer(state):
     """Whether snap_state's fields come from the multi-writer engine's page.
     Only that page reports a layout (3 from #314, 4 from #303's clean-close
-    flag), so this holds for every later layout too."""
+    flag, 5 from #295's member_op), so this holds for every later layout
+    too."""
     return "layout" in state
 
 
@@ -1986,6 +1990,205 @@ def ownership_bind_child(work):
     for name, ok, detail in rows:
         print(f"ROW\t{name}\t{int(bool(ok))}\t{' '.join(str(detail).split())}", flush=True)
 
+# ---------------------------------------------------------------------------
+# #295: live membership (bind, unbind, split) under writers and readers
+# ---------------------------------------------------------------------------
+# Driven by Zova's `zova-cwal-membership` (src/test_cwal_membership_driver.zig,
+# `zig build cwal-membership-driver`, test hooks on): the membership calls
+# live in Zova, not in the prototype's `cwal` command.
+
+MBIN = os.environ.get("MEMBERSHIP_BIN") or os.path.join(HERE, "..", "..", "zig-out", "bin", "zova-cwal-membership")
+# Zova's CLI (`zig build`), for `check --deep` after each reopen.
+ZOVA_CLI = os.environ.get("ZOVA_CLI") or os.path.join(HERE, "..", "..", "zig-out", "bin", "zova")
+# The pause points of each call (src/zova.zig; `*-window` fires in the
+# commit hook). A split runs the bind's steps.
+MPOINTS = {
+    "bind": ["bind-gate", "bind-prepared", "bind-pending", "bind-attached", "bind-window", "bind-committed", "bind-checkpointed"],
+    "unbind": ["unbind-gate", "unbind-window", "unbind-committed", "unbind-checkpointed"],
+}
+MPOINTS["split"] = MPOINTS["bind"]
+# (files, bound): a small set, and a set that ends at main plus 30 stores.
+MSIZES = {"bind": [(4, 2), (30, 29)], "unbind": [(4, 3), (30, 30)], "split": [(1, 0)]}
+
+
+def mrun(args, env=None, timeout=120):
+    return subprocess.run([MBIN] + [str(a) for a in args], env=_env(env), capture_output=True, text=True, timeout=timeout)
+
+
+def mpopen(args, out, env=None):
+    return subprocess.Popen([MBIN] + [str(a) for a in args], env=_env(env), stdout=open(out, "w"), stderr=subprocess.STDOUT)
+
+
+def mcreate(d, op, files, bound):
+    rmset(d)
+    os.makedirs(d)
+    r = mrun(["create-split", d, files] if op == "split" else ["create", d, files, bound])
+    if r.returncode != 0:
+        raise RuntimeError(f"create {d}: {r.stdout.strip()}")
+
+
+def mtarget(op, files, bound):
+    """The store index the call binds, unbinds or splits into."""
+    return bound + 1 if op in ("bind", "split") else bound
+
+
+def macked(outs):
+    keys = []
+    for o in outs:
+        if os.path.exists(o):
+            keys += re.findall(r"^ack (\S+)$", open(o).read(), re.M)
+    return keys
+
+
+def mcheck(d, outs):
+    """Reopen and check I1-I4 with every acknowledged writer commit, then
+    run `zova check --deep` on the reopened set."""
+    ack_file = d + ".acks"
+    with open(ack_file, "w") as f:
+        f.write("".join(k + "\n" for k in macked(outs)))
+    r = mrun(["check", d, ack_file], timeout=300)
+    lines = r.stdout.strip().splitlines()
+    if not (r.returncode == 0 and lines and lines[-1].startswith("ok")):
+        return lines[-1] if lines else f"check exit {r.returncode}"
+    r = subprocess.run([ZOVA_CLI, "check", "--deep", os.path.join(d, "main.zova")], env=_env(None), capture_output=True, text=True, timeout=300)
+    if r.returncode != 0 or "status: ok" not in r.stdout:
+        out = (r.stderr or r.stdout).strip().splitlines()
+        return f"check --deep exit {r.returncode}: {out[-1] if out else ''}"
+    return None
+
+
+def mmixed(reader_out):
+    text = open(reader_out).read() if os.path.exists(reader_out) else ""
+    return re.findall(r"^mixed .*$", text, re.M)
+
+
+def mwait_acks(outs, n, timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if all(len(macked([o])) >= n for o in outs):
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def mkill_all(procs):
+    for p in procs:
+        if p.poll() is None:
+            p.kill()
+    for p in procs:
+        p.wait(timeout=30)
+
+
+def membership_point(work, op, files, bound, point, writers=2):
+    """Run `op` while `writers` writer processes and a reader process use
+    the set; the calling process dies at `point` (CWAL_KILL), so its
+    commit window, gate and reservations are left to the survivors. The
+    survivors must keep committing; then every process is killed and the
+    reopened set must hold I1-I4."""
+    d = os.path.join(work, f"m-{op}-{files}-{point}")
+    mcreate(d, op, files, bound)
+    outs = [d + f".w{i}" for i in range(writers)]
+    procs = [mpopen(["writer", d, f"w{i}", 100 + i, 1_000_000], o) for i, o in enumerate(outs)]
+    procs.append(mpopen(["reader", d, 600_000], d + ".r"))
+    res = {"point": point, "files": files}
+    try:
+        if not mwait_acks(outs, 3):
+            res["err"] = "writers made no progress before the call"
+            return res
+        r = mrun([op, d, mtarget(op, files, bound)], env={"CWAL_KILL": point})
+        res["call_rc"] = r.returncode
+        res["call"] = (r.stdout.strip().splitlines() or [""])[-1]
+        if r.returncode == 0:
+            res["err"] = f"call finished without reaching {point}: {res['call']}"
+            return res
+        before = [len(macked([o])) for o in outs]
+        # The survivors' next commits run the death check of the killed
+        # handle; each must commit again.
+        progressed = mwait_acks(outs, max(before) + 3, timeout=30)
+        res["progress"] = [len(macked([o])) - b for o, b in zip(outs, before)]
+        if not progressed:
+            res["err"] = f"survivors stalled after the kill: {res['progress']}"
+    finally:
+        mkill_all(procs)
+    res["mixed"] = mmixed(d + ".r")
+    res["check"] = mcheck(d, outs)
+    if not res.get("err") and (res["mixed"] or res["check"]):
+        res["err"] = res["check"] or res["mixed"][0]
+    if not res.get("err"):
+        rmset(d)
+    return res
+
+
+def membership_powerloss(work, op, files, bound, seed, at):
+    """The call alone, crashed at CWAL event `at` with power loss (writes
+    since each file's last sync dropped or kept by `seed`); then I1-I4."""
+    d = os.path.join(work, f"mp-{op}-{files}-{seed}-{at}")
+    mcreate(d, op, files, bound)
+    r = mrun([op, d, mtarget(op, files, bound)], env={"CWAL_CRASH_AT": at, "CWAL_POWERLOSS": 1, "CWAL_SEED": seed})
+    finished = r.returncode == 0
+    err = mcheck(d, [])
+    if err is None:
+        rmset(d)
+    return {"at": at, "seed": seed, "finished": finished, "err": err}
+
+
+def membership_events(work, op, files, bound):
+    d = os.path.join(work, f"me-{op}-{files}")
+    mcreate(d, op, files, bound)
+    r = mrun([op, d, mtarget(op, files, bound)])
+    rmset(d)
+    m = re.search(r"events=(\d+)", r.stdout)
+    if r.returncode != 0 or not m:
+        raise RuntimeError(f"{op} on {files} files: {r.stdout.strip()}")
+    return int(m.group(1))
+
+
+def membership_churn(work, files, bound, seed, seconds, writers=2, churners=2):
+    """Writers, a reader and churners (random binds and unbinds) for a
+    while, then every process is killed at once; I1-I4 on reopen."""
+    d = os.path.join(work, f"mc-{files}-{seed}")
+    mcreate(d, "bind", files, bound)
+    outs = [d + f".w{i}" for i in range(writers)]
+    procs = [mpopen(["writer", d, f"w{i}", seed * 10 + i, 1_000_000], o) for i, o in enumerate(outs)]
+    procs.append(mpopen(["reader", d, 600_000], d + ".r"))
+    couts = [d + f".c{i}" for i in range(churners)]
+    procs += [mpopen(["churn", d, seed * 10 + 5 + i, 1_000_000], o) for i, o in enumerate(couts)]
+    time.sleep(seconds)
+    errs = [l for o in outs + couts for l in re.findall(r"^(?:err|error) .*$", open(o).read(), re.M)]
+    changes = sum(len(re.findall(r"^ack (?:bind|unbind) ", open(o).read(), re.M)) for o in couts)
+    mkill_all(procs)
+    mixed = mmixed(d + ".r")
+    err = mcheck(d, outs)
+    res = {"seed": seed, "files": files, "acked": len(macked(outs)), "changes": changes, "err": err or (mixed[0] if mixed else None) or (errs[0] if errs else None)}
+    if not res["err"]:
+        rmset(d)
+    return res
+
+
+def membership_section(work, op, jobs, powerloss_seeds, plcap):
+    """One section (`bind`, `unbind` or `split`): a kill at every pause
+    point with writers and a reader running, on each set size; then power
+    loss at sampled events of the call alone. Returns whether it failed."""
+    failed = False
+    for files, bound in MSIZES[op]:
+        items = [(files, bound, pt) for pt in MPOINTS[op]]
+        rows = parallel(lambda it: membership_point(work, op, *it), items, max(1, jobs // 4), f"{op} kill points ({files} files)")
+        for r in rows:
+            print(f"{op} {files} files kill at {r['point']:20} progress={r.get('progress')} mixed={len(r.get('mixed', []))} check={r.get('check') or 'ok'} {'FAIL ' + r['err'] if r.get('err') else 'ok'}", flush=True)
+            failed |= bool(r.get("err"))
+        n = membership_events(work, op, files, bound)
+        stride = max(1, n // plcap)
+        pts = [(s, at) for s in powerloss_seeds for at in range(1, n + 1, stride)]
+        rows = parallel(lambda it: membership_powerloss(work, op, files, bound, *it), pts, jobs, f"{op} power loss ({files} files, {n} events)")
+        fails = [r for r in rows if r["err"]]
+        print(f"{op} {files} files power loss: events={n} stride={stride} runs={len(rows)} finished={sum(r['finished'] for r in rows)} failures={len(fails)}", flush=True)
+        for r in fails[:5]:
+            print(f"    seed {r['seed']} at {r['at']}: {r['err']}", flush=True)
+        failed |= bool(fails)
+    return failed
+
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", default=os.environ.get("CWAL_WORK", "/tmp/cwal-torture"))
@@ -1999,6 +2202,9 @@ def main():
     ap.add_argument("--io-positions", type=int, default=12, help="failure points per I/O error case")
     ap.add_argument("--allcap", type=int, default=4000, help="max crash points per all-event matrix")
     ap.add_argument("--split-dirs", nargs="*", default=[], help="put N-file set members on these directories too (other filesystems)")
+    ap.add_argument("--membership-plcap", type=int, default=150, help="max power-loss crash points per membership call and set size")
+    ap.add_argument("--churn-rounds", type=int, default=8)
+    ap.add_argument("--churn-seconds", type=float, default=3.0)
     ap.add_argument("--bind-child", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.bind_child:
@@ -2385,6 +2591,19 @@ def main():
             for e in ex[:3]:
                 print(f"      {e}")
             failed |= bool(ex)
+
+    for op in ("bind", "unbind", "split"):
+        if want(op):
+            print(f"== #295 {op}: the caller killed at every pause point with 2 writers and a reader running; power loss at sampled events", flush=True)
+            failed |= membership_section(a.work, op, a.jobs, pl, a.membership_plcap)
+
+    if want("churn"):
+        print("== #295 churn: 2 writers, a reader and 2 binders/unbinders, all killed at once", flush=True)
+        items = [(files, bound, seed) for files, bound in ((4, 2), (30, 15)) for seed in range(1, a.churn_rounds + 1)]
+        rows = parallel(lambda it: membership_churn(a.work, it[0], it[1], it[2], a.churn_seconds), items, max(1, a.jobs // 5), "churn")
+        for r in rows:
+            print(f"churn {r['files']} files seed {r['seed']}: acked={r['acked']} changes={r['changes']} {'FAIL ' + r['err'] if r['err'] else 'ok'}", flush=True)
+            failed |= bool(r["err"])
 
     print("RESULT", "FAIL" if failed else "PASS")
     sys.exit(1 if failed else 0)
