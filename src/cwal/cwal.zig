@@ -229,8 +229,11 @@ pub const fault = struct {
     /// commit validates no member it read), "occ-no-generation-check" (an
     /// optimistic commit ignores a membership change since its begin),
     /// "no-generation-restart" (a begin keeps the handle's old membership
-    /// generation). Live membership (#295): "skip-pending-key" (a bind's
-    /// pending key never reaches main's database file before activation),
+    /// generation). Live membership (#295): "skip-pending-key" (handles
+    /// that do not hold the gate ignore a bind's pending key, so they do
+    /// not attach its store before the activation), "no-wal-listing" (an
+    /// alone opener lists the stores from main's database file only, not
+    /// through main's WAL),
     /// "generation-outside-window" (a membership commit's change is applied
     /// in a page update after its window closed), "own-release-early" (a
     /// removed member's ownership is given up at its detach),
@@ -2970,6 +2973,7 @@ pub const Conn = struct {
     /// another set owns; recovery refuses if a marker names it.
     fn addWalListed(conn: *Conn) Error!void {
         const resolver = conn.resolver orelse return;
+        if (fault.mutated("no-wal-listing")) return;
         if (conn.db != null) return error.ProtocolViolation;
         var db: ?*c.sqlite3 = null;
         defer if (db) |d| {
@@ -4329,7 +4333,7 @@ pub const Conn = struct {
         const fd = conn.claimed_fd[s];
         conn.claimed_fd[s] = -1;
         if (fd < 0) return;
-        if (retain != .release and !fault.mutated("undo-release-early")) conn.retainFd(s, fd, retain) else _ = sys.close(fd);
+        if (retain != .release) conn.retainFd(s, fd, retain) else _ = sys.close(fd);
     }
 
     /// FULL-checkpoint main until its database file holds its whole WAL,

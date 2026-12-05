@@ -1998,6 +1998,8 @@ def ownership_bind_child(work):
 # live in Zova, not in the prototype's `cwal` command.
 
 MBIN = os.environ.get("MEMBERSHIP_BIN") or os.path.join(HERE, "..", "..", "zig-out", "bin", "zova-cwal-membership")
+# Zova's CLI (`zig build`), for `check --deep` after each reopen.
+ZOVA_CLI = os.environ.get("ZOVA_CLI") or os.path.join(HERE, "..", "..", "zig-out", "bin", "zova")
 # The pause points of each call (src/zova.zig; `*-window` fires in the
 # commit hook). A split runs the bind's steps.
 MPOINTS = {
@@ -2039,13 +2041,20 @@ def macked(outs):
 
 
 def mcheck(d, outs):
-    """Reopen and check I1-I4 with every acknowledged writer commit."""
+    """Reopen and check I1-I4 with every acknowledged writer commit, then
+    run `zova check --deep` on the reopened set."""
     ack_file = d + ".acks"
     with open(ack_file, "w") as f:
         f.write("".join(k + "\n" for k in macked(outs)))
     r = mrun(["check", d, ack_file], timeout=300)
     lines = r.stdout.strip().splitlines()
-    return None if r.returncode == 0 and lines and lines[-1].startswith("ok") else (lines[-1] if lines else f"check exit {r.returncode}")
+    if not (r.returncode == 0 and lines and lines[-1].startswith("ok")):
+        return lines[-1] if lines else f"check exit {r.returncode}"
+    r = subprocess.run([ZOVA_CLI, "check", "--deep", os.path.join(d, "main.zova")], env=_env(None), capture_output=True, text=True, timeout=300)
+    if r.returncode != 0 or "status: ok" not in r.stdout:
+        out = (r.stderr or r.stdout).strip().splitlines()
+        return f"check --deep exit {r.returncode}: {out[-1] if out else ''}"
+    return None
 
 
 def mmixed(reader_out):

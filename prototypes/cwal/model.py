@@ -564,8 +564,9 @@ class Membership:
     (declared reservations serialise the membership commits against the
     writers of their members; disjoint windows are covered by the protocol
     model). A crash kills every handle of the set and ends the run; the
-    opener then reads main's database file (the immutable read: rows and
-    the pending key), runs `Conn.recover`'s decision on the files it
+    opener then lists the stores main's database file names (the immutable
+    read: rows and the pending key) and those main's WAL names
+    (`addWalListed`), runs `Conn.recover`'s decision on the files it
     attached, applies the opener rule, and checks:
 
       I1  every commit is on all of its member files or on none, and an
@@ -601,6 +602,9 @@ class Membership:
         "split": (frozenset({2}), (("split", 1),), True),
         "unbind": (frozenset({1, 2}), (("unbind", 1),), False),
         "rebind": (frozenset({1, 2}), (("unbind", 1), ("bind", 1)), False),
+        # The unbind leaves main alone; later main-only commits open no
+        # window (#294) while R may still have both members pinned.
+        "shrink": (frozenset({1}), (("unbind", 1),), False),
     }
 
     def __init__(self, mut, scenario, variant="B", txns=2, reads=2):
@@ -696,6 +700,12 @@ class Membership:
 
     def open_window(self, s, owner, files, ops, member_op, cross):
         tid = s.ctr
+        if not cross and member_op is None and set(files) == {0} and self.present(s) == {0}:
+            # #294: a commit over the only member opens no window. It is
+            # one WAL commit of main, so it lands and is acknowledged in
+            # one step.
+            rec = (tid, 0, 0, frozenset(files), ops[0])
+            return s._replace(ctr=s.ctr + 1, logs=setm(s.logs, 0, s.logs[0] + (rec,)), acked=s.acked | {tid})
         num = tid if cross else 0
         mask = bits(files) if cross else 0
         win = (owner, tid, num, mask, tuple(sorted(files)), frozenset(files), tuple(sorted(ops.items())), member_op)
@@ -771,32 +781,31 @@ class Membership:
             st = s._replace(logs=setm(s.logs, f, log), ck=setm(s.ck, f, len(log)), ctr=ctr)
             yield f"W1 claims f{f}, prepares it, TRUNCATE checkpoint", go(st, "key", own2=own | {f}), None
         elif pc == "key":
-            if self.m("skip-pending-key"):
-                yield f"W1 (no pending key) attaches f{f}", go(s, "activate"), None
-            elif not busy:
+            # Step 6: the key is a main-only commit, with no checkpoint after
+            # it. Other handles attach f from it before the activation (the
+            # Zig suite covers that live use; this model has no partial
+            # death), and an opener lists f from it through main's WAL.
+            if not busy:
                 st = self.open_window(s, "W1", {0}, {0: ("key", f)}, None, False)
-                yield f"W1 commits pending key f{f}", go(st, "keyckpt"), None
-        elif pc == "keyckpt":
-            if busy:
-                return
-            if self.full_ckpt_ok(s):
-                yield "W1 FULL checkpoint of main", go(s._replace(ck=setm(s.ck, 0, len(s.logs[0]))), "activate"), None
-            else:
-                tid = s.ctr
-                st = self.open_window(s, "W1", {0}, {0: ("unkey",)}, None, False)
-                if self.variant == "issue" or self.m("undo-release-early"):
-                    yield "W1 checkpoint blocked: undo, release", go(st, "undone", own2=own - {f}), None
-                else:
-                    yield "W1 checkpoint blocked: undo, keep ownership", go(st, "undone", own2=own - {f}, ret2=retained | {(f, tid)}), None
+                yield f"W1 commits pending key f{f}", go(st, "activate"), None
         elif pc == "undone":
             if not busy:
-                yield f"W1 {kind} f{f}: Busy", done(s, False), None
+                yield f"W1 {kind} f{f}: failed, undone", done(s, False), None
         elif pc == "activate":
             if busy:
                 return
             ops = {0: ("bind", f), f: ("act", kind)}
             st = self.open_window(s, "W1", {0, f}, ops, ("activate", f), True)
             yield f"W1 opens activation window f{f}", go(st, "activated"), None
+            # The activation fails before its commit (its checks refuse the
+            # store): the undo deletes the key in a main-only commit and keeps
+            # f's ownership until main's database file holds that commit.
+            tid = s.ctr
+            st = self.open_window(s, "W1", {0}, {0: ("unkey",)}, None, False)
+            if self.variant == "issue" or self.m("undo-release-early"):
+                yield "W1 activation fails: undo, release", go(st, "undone", own2=own - {f}), None
+            else:
+                yield "W1 activation fails: undo, keep ownership", go(st, "undone", own2=own - {f}, ret2=retained | {(f, tid)}), None
         elif pc == "activated":
             if not busy:
                 st = s._replace(ck=setm(s.ck, 0, len(s.logs[0]))) if self.full_ckpt_ok(s) else s
@@ -894,6 +903,17 @@ class Membership:
         listed = set(rows) | ({key} if key is not None else set())
         if s.b and 1 in listed:
             return "opener lists x, which another set owns (MemberOwned)"
+        # addWalListed: the stores main lists through its WAL as well. One
+        # another set owns is skipped; recovery refuses if a marker names
+        # it, and the open fails if main still lists it after recovery.
+        skipped = set()
+        if not self.m("no-wal-listing"):
+            wrows, wkey = self.main_state(main)
+            for f in set(wrows) | ({wkey} if wkey is not None else set()):
+                if f == 1 and s.b and f not in listed:
+                    skipped.add(f)
+                else:
+                    listed.add(f)
         P = {0} | listed
         logs = list(s.logs)
         markers = {f: self.marker(logs[f]) for f in P}
@@ -924,6 +944,8 @@ class Membership:
         for f, i in truncate.items():
             logs[f] = logs[f][:i]
         rows, key = self.main_state(logs[0])
+        if skipped & (set(rows) | ({key} if key is not None else set())):
+            return "main still lists x, which another set owns (MemberOwned)"
         members = frozenset({0} | rows)
         if not members <= P:
             return f"members {sorted(members)} include a store the opener did not attach"
@@ -981,7 +1003,7 @@ PROTOCOL_MUTATIONS = ["no-gate", "no-solo-window", "no-seq-check", "no-snapshot-
                       "no-ckpt-gate", "no-backfill-check", "no-root-check"]
 CKPT_MUTATIONS = ["no-ckpt-validate", "no-ckpt-skip", "ckpt-inc-late", "ckpt-dec-early"]
 OWN_MUTATIONS = ["no-ownership", "no-mgate", "no-identity-check", "own-early"]
-MEMBERSHIP_MUTATIONS = ["skip-pending-key", "generation-outside-window", "own-release-early",
+MEMBERSHIP_MUTATIONS = ["no-wal-listing", "generation-outside-window", "own-release-early",
                         "undo-release-early", "no-prepare-truncate", "occ-no-generation-check"]
 # Variants that must hold, and those that must show the #295 counterexample.
 MEMBERSHIP_SOUND = ["B", "A"]

@@ -222,6 +222,9 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
             }
         } else if (!std.mem.startsWith(u8, std.mem.span(sqlite.c.sqlite3_errmsg(db)), "no such table")) return error.Sqlite;
     }
+    // The binder and openers hold the gate; other handles refresh without
+    // it, at a begin or in fence recovery.
+    if (!conn.gate_held and mutated("skip-pending-key")) return;
     var statement: ?*sqlite.c.sqlite3_stmt = null;
     defer _ = sqlite.c.sqlite3_finalize(statement);
     if (sqlite.c.sqlite3_prepare_v2(db, "select value from main._zova_meta where key = '" ++ pending_bind_key ++ "'", -1, &statement, null) != sqlite.c.SQLITE_OK) return error.Sqlite;
@@ -1002,22 +1005,19 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8) Error!void {
     try checkpointTruncate(&store, "main");
 }
 
-/// Bind step 6: list the bind's store in main in a main-only commit, then
-/// FULL-checkpoint main so an opener reads it from main's database file.
-/// False if that checkpoint did not finish within the busy timeout: the
-/// key is committed, and the caller undoes the bind.
-pub fn writePendingKey(conn: *Conn, db: *sqlite.Database, pending: PendingBind) Error!bool {
+/// Bind step 6: list the bind's store in main in a main-only commit. Other
+/// handles attach the store from the key at their next begin, so fence
+/// recovery of a dead activation finds the store's frames. An alone opener
+/// reads the key through main's WAL (`addWalListed`), so the key needs no
+/// checkpoint into main's database file.
+pub fn writePendingKey(db: *sqlite.Database, pending: PendingBind) Error!void {
     if (!available) unreachable;
     const value = try pending.format(allocator);
     defer allocator.free(value);
     try db.beginDeclared(Footprint.main);
-    {
-        errdefer db.rollback() catch {};
-        try setAttachedMetadataValue(db, "main", pending_bind_key, value);
-        try db.commit();
-    }
-    if (mutated("skip-pending-key")) return true;
-    return conn.checkpointMainFull() catch |err| mapError(err);
+    errdefer db.rollback() catch {};
+    try setAttachedMetadataValue(db, "main", pending_bind_key, value);
+    try db.commit();
 }
 
 fn deletePendingKey(db: *sqlite.Database) Error!void {
@@ -1040,15 +1040,19 @@ pub fn grow(conn: *Conn, slot: u8) Error!void {
 /// reconcile does.
 pub fn undoBind(conn: *Conn, db: *sqlite.Database, slot: u8, key_written: bool, grown: bool) void {
     if (!available) unreachable;
-    if (grown) conn.changeMembers(.{ .remove = @as(u32, 1) << @intCast(slot) });
     var deleted = !key_written;
     if (key_written) {
         if (deletePendingKey(db)) |_| {
             deleted = true;
         } else |_| {}
     }
+    // Shrink the set only after the undo commit. A handle's begin detaches
+    // a slot the page no longer lists and retains the store from main's
+    // commit at that point; before the undo commit, that commit still
+    // lists the store, and a checkpoint up to it would release the store.
+    if (grown) conn.changeMembers(.{ .remove = @as(u32, 1) << @intCast(slot) });
     // The store stays owned until main's database file no longer lists it.
-    const retain: cwal.Retain = if (!key_written) .release else if (deleted) .until_checkpoint else .until_close;
+    const retain: cwal.Retain = if (!key_written or mutated("undo-release-early")) .release else if (deleted) .until_checkpoint else .until_close;
     if (conn.has(slot)) {
         conn.detachMember(slot, retain) catch {};
     } else conn.releaseClaim(slot, retain);

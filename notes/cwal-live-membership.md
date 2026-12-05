@@ -1,7 +1,9 @@
 # CWAL live membership: bind, unbind and split on a multi-writer set (#295)
 
-Status: **design for the maintainer's review. Nothing here is implemented.**
-#295 makes this review a gate before production code.
+Status: **implemented with fix B** on `work/issue-295-live-membership`.
+Sections 1 to 10 are the reviewed design. Section 11 records where the
+implementation differs from it, what the implementation found, and the
+evidence.
 
 The model in `prototypes/cwal/model.py` (`--model membership`) found a
 counterexample to the issue's unbind rule. Two fixes were considered:
@@ -24,7 +26,8 @@ Related:
 2. **Prepare resets the store's marker row** to `(0, 0)` under B, or gives it a fresh number under A. The issue says "create the marker table as `enable` does". `enable` keeps an existing row (`insert or ignore`), which breaks I3 for a store file used before (section 3.2).
 3. **A failed bind keeps the store's ownership until main's database file no longer lists it.** The issue says to release it at once, which breaks I3 and I4 (section 3.3).
 4. **Membership changes go through the page's `member_op`, applied when the commit's window closes** (section 4.1). This needs a page-layout bump (`snap_layout`). It is not a storage-format change.
-5. **Stale-listed stores after a crash** (section 9.3). Ownership is lock-only, so once every handle of a set is gone, another set can claim a store that main's database file still lists. This predates #295; this note proposes a later opener tolerance but does not depend on it.
+5. **Stale-listed stores after a crash** (section 9.3). Ownership is lock-only, so once every handle of a set is gone, another set can claim a store that main's database file still lists. This predates #295. The opener tolerance proposed in 9.3 is implemented (section 11.4).
+6. **Openers list stores through main's WAL, and bind step 6 has no checkpoint: chosen (2026-12-05)** (sections 11.2 and 11.6). The pending key stays.
 
 ## 2. Terms and state
 
@@ -87,6 +90,8 @@ The failed FULL checkpoint can still have copied the key commit into main's data
 
 **Fix:** treat a failed bind like an unbind. Retain the store's ownership until main's database file contains the undo commit (section 4.7).
 
+The implementation has no key checkpoint (section 11.6). The undo now follows a failure between the key and the activation's commit, for example the activation's checks refusing the store. An autocheckpoint can copy the key commit into main's database file before the undo commit, so the same rule applies.
+
 Model: `undo-release-early` is caught in `grow`, `bind`, `split` and `rebind`. `own-release-early` is the same defect after an unbind, and is caught in `unbind` and `rebind`.
 
 ## 4. Protocol
@@ -137,7 +142,7 @@ A handle in an open transaction never refreshes. Its open snapshot keeps its mem
 | 3 | **Refresh and reconcile:** `refreshMembers`, then the reconcile of section 4.8 (an abandoned pending key, stale slots). | |
 | 4 | **Slot:** the lowest slot not in `page.present`, not in the rows, not listed in an immutable read of main's database file, and not retained by any handle. If none, `BoundStoreLimit`. | |
 | 5 | **Prepare S** outside the set: `acquireMember` (else `MemberOwned`). Open it with plain SQLite, set WAL mode, create the marker table, **write row 0 as `(0, 0)`** (A: a fresh number), TRUNCATE-checkpoint it, close. | `bind-prepared` |
-| 6 | **Pending key:** a main-only declared commit writes the key, then a FULL checkpoint of main runs. If the checkpoint does not finish within the busy timeout: undo (section 4.6) and return `Busy`. | `bind-pending` |
+| 6 | **Pending key:** a main-only declared commit writes the key. No checkpoint follows: an opener reads the key through main's WAL (4.8), and other handles read it through SQL. The reviewed design ran a FULL checkpoint of main here and undid the bind with `Busy` if it timed out. That checkpoint was dropped (section 11.6). | `bind-pending` |
 | 7 | **Grow:** a page update sets `present |= bit(s)` and `generation += 1`. Then S is attached locally. Other handles attach S at their next begin, through the pending key. Fence recovery of a dead activation needs them to have it. | `bind-attached` |
 | 8 | **Activation:** a declared transaction over {main, S}, exclusive. Inside it: recheck the preconditions, validate the store, write S's metadata (`bound_set_id`, epoch), insert the row, delete the key, set `member_op = activate(s)`. Commit with markers. | `bind-window`, `bind-committed` |
 | 9 | Best-effort FULL checkpoint of main. Release the gate. | `bind-checkpointed` |
@@ -197,7 +202,7 @@ The rule is tied to the commit, not to "a FULL checkpoint finished". A checkpoin
 
 Every open holds the gate.
 
-1. `readMembers` reads the rows **and the pending key** from main's database file through `immutable=1`. A pending slot is a **candidate**: the opener claims and attaches it like a member.
+1. `readMembers` reads the rows **and the pending key** from main's database file through `immutable=1`. A pending slot is a **candidate**: the opener claims and attaches it like a member. An alone opener also adds the stores whose rows or key main's WAL holds (`addWalListed`, section 11.2), so a key not yet checkpointed makes its store a candidate too.
 2. An alone opener rebuilds the page with `present` = rows plus candidates and `generation = 0`. It runs `recover` over the attached members, then marks the set open. A non-alone opener takes `conn.generation` from the page.
 3. **Reconcile** runs after the open. SQL now sees main's WAL as well. A writer opener reconciles under the gate. A reader opener only adjusts its own attachments.
    - For a candidate:
@@ -219,13 +224,13 @@ A crash here means every handle of the set dies: the page is lost, the locks are
 |---|---|---|---|---|
 | gate (2), reconcile (3) | old | old | untouched | old set |
 | prepare (5) | old | old | WAL empty, marker reset, not listed | old set; S is free |
-| key commit, before checkpoint (6) | no key | key | as prepared | old set: S not a candidate; a writer opener deletes the key |
-| key checkpointed (6) | key | key | as prepared | S is a candidate and is attached; no marker to decide; the key is still in SQL, so the reconcile drops S: old set |
-| grow (7) | key | key | as prepared | as the line above: the page is rebuilt, so the grow is lost |
-| inside the activation window (8) | key | activation partial or complete | activation frames possibly partial | candidate attached; `recover` decides the activation from markers on {main, S}: torn → rolled back → old set (the reconcile drops S); complete → row present → new set |
-| activation committed (8) | key | activation | activation | new set (row present; the key is gone in SQL) |
+| key committed (6), not checkpointed | no key | key | as prepared | S is a candidate (from main's WAL) and is attached; no marker to decide; the key is still in SQL, so the reconcile drops S: old set |
+| key checkpointed (6, by an autocheckpoint) | key | key | as prepared | as the line above |
+| grow (7) | key or no key | key | as prepared | as the line above: the page is rebuilt, so the grow is lost |
+| inside the activation window (8) | key or no key | activation partial or complete | activation frames possibly partial | candidate attached (from main's file or WAL); `recover` decides the activation from markers on {main, S}: torn → rolled back → old set (the reconcile drops S); complete → row present → new set |
+| activation committed (8) | key or no key | activation | activation | new set (row present; the key is gone in SQL) |
 | checkpoint (9) | row | — | — | new set |
-| undo: key deleted, not checkpointed (4.6) | key | no key | as prepared | candidate attached; neither row nor key in SQL → stale slot → dropped: old set |
+| undo: key deleted, not checkpointed (4.6) | key or no key | no key | as prepared | if main's file lists the key, candidate attached; neither row nor key in SQL → stale slot → dropped: old set |
 
 For a split, a torn activation is rolled back on both files. Main keeps the kind's tables, and S's copy is discarded.
 
@@ -250,7 +255,7 @@ Under B, no marker in main or in the rewritten members names S after the removal
 - The protocol adds no new commit kind. Every membership commit is a declared cross-file commit, or main-only, with markers. #314's windows, fences and recovery apply to it unchanged.
 - The two membership-specific hazards are both closed:
   - **Recovery runs over the right file set.** Every file that can hold frames of the commit being decided is attached:
-    - candidates are attached from the pending key, which the key checkpoint (step 6) puts in main's database file before activation can start;
+    - candidates are attached from the pending key. An opener reads it from main's database file or, through `addWalListed`, from main's WAL. Another live handle reads it at its next begin or in fence recovery (step 7);
     - stale-listed members are attached until their removal reaches the database file;
     - under B, no marker of a present member names a removed slot (section 3.1).
   - **No marker is stale.** Prepare resets row 0 and empties the WAL (section 3.2). Under A, the fresh number keeps a reused slot from looking torn for an old commit.
@@ -305,7 +310,7 @@ Model: the mutation `occ-no-generation-check` is caught in `unbind` and `rebind`
 
 - Membership changes are serialised by the gate. Ordinary writers are not blocked by it. They are serialised against a membership commit only through `R[m]` on the members it touches.
 - Two writers on unrelated members keep committing during a bind. A writer on main waits for the activation's `R[main]`, which is held for the length of one commit.
-- Bind steps 5 and 6 run without `R[S]` (S is not attached yet) and with only a main-only commit. The long FULL checkpoint of main in step 6 holds no reservation, so it delays only the binding handle.
+- Bind steps 5 and 6 run without `R[S]` (S is not attached yet) and with only a main-only commit.
 - A writer that dies inside a membership commit's window is handled by #314's death check and fence recovery. The `member_op` is applied only when the commit is kept (4.1). Fence recovery of a dead activation needs S attached on the recovering handle, which is why step 7 grows `present` before activation.
 
 ## 9. Model
@@ -313,14 +318,14 @@ Model: the mutation `occ-no-generation-check` is caught in `unbind` and `rebind`
 ### 9.1 What it covers
 
 `Membership` in `prototypes/cwal/model.py` has these actors:
-- **W1** runs a script of bind, split or unbind steps;
+- **W1** runs a script of bind, split or unbind steps. A bind's activation can fail after the key, which undoes the bind (3.3);
 - **W2** runs optimistic transactions over the members it has attached, refreshing at begin;
 - a reader **R** takes cuts;
 - a **foreign set** claims store x whenever no handle of this set holds it;
 - **autocheckpoints** copy main's WAL into its database file, never past R's snapshot.
 
 A crash can happen at any step. The opener then:
-- reads main's database file;
+- lists the stores main's database file names and those main's WAL names (`addWalListed`), skipping one another set owns;
 - runs a port of `Conn.recover` over the files it attached (masking non-member bits in variant A);
 - applies the opener rule;
 - checks I1 to I5 and the durability of acknowledged commits.
@@ -330,7 +335,8 @@ Scenarios:
 - `bind`: main and T, then a bind;
 - `split`;
 - `unbind`: main, S and T, then unbind S;
-- `rebind`: unbind S, then bind into the same slot.
+- `rebind`: unbind S, then bind into the same slot;
+- `shrink`: main and S, then unbind S, which leaves main alone. Later commits over main alone open no window (#294's skip), and R may still hold a cut over both files from before the unbind.
 
 In `grow`, `bind` and `split`, the store file was in another set before, with a stale marker.
 
@@ -341,28 +347,34 @@ Variants:
 
 ### 9.2 Results
 
-From `python3 prototypes/cwal/model.py --model membership`, at 2 OCC transactions and 2 reads. B and A were also run at 3 and 3. The largest of those runs was `A rebind`: 762,062 states in 38 s.
+From `python3 prototypes/cwal/model.py --model membership`, at 2 OCC transactions and 2 reads, rerun on 2026-12-05 for the protocol without the key checkpoint (11.6); the variant verdicts did not change. B and A were also run at 3 and 3. The largest of those runs was `A rebind`: 762,062 states in 38 s.
 
-| Variant | grow | bind | split | unbind | rebind |
-|---|---|---|---|---|---|
-| **B** | ok | ok | ok | ok | ok |
-| **A** | ok | ok | ok | ok | ok |
-| issue | stale marker refused | stale marker refused | stale marker refused | `markers disagree` | `markers disagree` |
-| issue+reset | ok | ok | ok | `markers disagree` | `markers disagree` |
-| A-reset | ok | ok | ok | ok | acknowledged commit rolled back |
+| Variant | grow | bind | split | unbind | rebind | shrink |
+|---|---|---|---|---|---|---|
+| **B** | ok | ok | ok | ok | ok | ok |
+| **A** | ok | ok | ok | ok | ok | ok |
+| issue | stale marker refused | stale marker refused | stale marker refused | `markers disagree` | `markers disagree` | `markers disagree` |
+| issue+reset | ok | ok | ok | `markers disagree` | `markers disagree` | `markers disagree` |
+| A-reset | ok | ok | ok | ok | acknowledged commit rolled back | ok |
+
+`shrink` (added 2026-12-05 for #294): in the B run, W2 commits over main
+alone without a window in 259 transitions, 34 of them while R is inside a
+read whose cut has S attached, 12 of those with S's frames in the cut. No
+invariant breaks. `scripts/probe_shrink.py` in the #295 results folder
+counts these transitions.
 
 Mutations under B. Each is caught in at least one scenario, and the run exits non-zero otherwise.
 
 | Mutation | Caught in | Violation |
 |---|---|---|
-| `skip-pending-key` | grow, bind, split, rebind | recovery refused (S's activation frames unseen) |
+| `no-wal-listing` | grow, bind, split, rebind | recovery refused: the activation's marker names S, which the opener did not list |
 | `generation-outside-window` | grow, bind, split, rebind | I2: the reader sees the row without S attached |
-| `own-release-early` | unbind, rebind | opener lists S, which another set owns |
-| `undo-release-early` | grow, bind, split, rebind | opener lists S, which another set owns |
+| `own-release-early` | unbind, rebind, shrink | opener lists S, which another set owns |
+| `undo-release-early` | grow, bind, split, rebind | main's file, or main after recovery, lists S, which another set owns |
 | `no-prepare-truncate` | grow, bind, split | stale marker refused |
-| `occ-no-generation-check` | unbind, rebind | I5: W2 commits on a removed member |
+| `occ-no-generation-check` | unbind, rebind, shrink | I5: W2 commits on a removed member |
 
-The issue lists four mutations. The model has all four, plus the undo retention (3.3) and #315's check.
+The issue lists four mutations. The model has three of them. The fourth, skipping the pending key, needs a handle that stays alive while another dies, which this model does not have: the Zig suite checks it (11.6). The model adds `no-wal-listing`, the undo retention (3.3) and #315's check.
 
 ### 9.3 Limits
 
@@ -375,7 +387,7 @@ These are the model's limits and the open item they hide:
   - an undo not yet checkpointed;
   - or a current member while the set is closed, which predates #295.
 
-  The opener then fails with `MemberOwned`. Possible later fix: when the claim fails for a listed store, open without it and check SQL after the open. If the row is gone (stale) or the key is gone (an abandoned candidate), continue. Otherwise fail with `MemberOwned`. Under B this is safe, because no present marker names a removed slot. This is not part of #295 unless the maintainer wants it.
+  The opener then fails with `MemberOwned`. Fix, implemented (section 11.4): when the claim fails for a listed store, open without it and check SQL after the open. If the row is gone (stale) or the key is gone (an abandoned candidate), continue. Otherwise fail with `MemberOwned`. Under B this is safe, because no present marker names a removed slot.
 - **W2's own snapshot does not block checkpoints.** Only R's snapshot does.
 - **Split** is modelled as a bind whose activation also moves the data.
 - **`no-prepare-truncate`** merges the WAL truncate and the marker reset into one step at this level of abstraction.
@@ -386,6 +398,97 @@ These are the model's limits and the open item they hide:
 - A test per defect in section 3:
   - unbind S from {main, S, T} after a commit over S and T, kill a writer, reopen;
   - bind a store file that was in another set before;
-  - a failed key checkpoint with a reader pinning main, then another set's claim.
+  - a bind undone after its key (the activation refuses the store) with a reader pinning main at the key, then another set's claim.
 - Multi-writer: a second handle's OCC write to S across an unbind fails with `Conflict` (#315's test already covers the commit check). A declared write waits for the removal. `ObjectWriter.finish` on another handle (section 7).
 - Torture sections `bind`, `unbind` and `split` with two or more writers, a writer killed inside a membership window, and power loss.
+
+## 11. Implementation (2026-12-05)
+
+The implementation follows sections 4 to 8 with fix B. Code:
+- `src/cwal/cwal.zig`: page `member_op` (layout 5), `refreshMembers`, attach and detach, retention, the opener, `checkpointPolled`;
+- `src/database/cwal_set.zig`: the resolver, the reconcile, prepare, the pending key, grow, undo and `finishUnbind`;
+- `src/zova.zig`: `bindStoreCwal` (bind and split) and `unbindStoreCwal`, with the pause points of 4.3 and 4.5;
+- `src/database_cwal_membership_tests.zig`: the test suite (`zig build test-cwal-membership`);
+- `src/test_cwal_membership_driver.zig`: the process driver behind the torture sections `bind`, `unbind`, `split` and `churn` in `prototypes/cwal/torture.py`.
+
+No storage-format, package, ABI or SQLite version changed. The page layout went from 4 to 5 (decision 4).
+
+### 11.1 Differences from the design
+
+- **There is no `createStore`.** Section 4.4's `createStore` does not exist in Zova. `splitStore` creates its store file in step 5, and bind claims an existing file.
+- **The removal commit reserves every present member exclusively**, not only main, S and the stores whose markers name S. Which stores those are is only known after reading their markers, and the reservations are declared at begin. The commit still writes its marker only into main and those stores (`setMarkerExtra`).
+- **The activation declares every present member as read.** Its checks compare the new store's identity with the stores already bound.
+- **The candidate set is a `pending` mask on the handle.** A candidate is attached like a member and counted in `present` until the reconcile decides it.
+- **Retention is per file.** Each retained ownership records main's WAL header after the commit that stopped listing the store. It is released once main's WAL has been backfilled past that header (`nBackfill`) or restarted.
+- **`attachMember` runs with `conn.internal` set.** The authorizer refuses `ATTACH`, `DETACH` and pragmas from user SQL.
+- **Step 6 has no checkpoint** (section 11.6).
+
+### 11.2 Finding: an opener after a torn checkpoint of main
+
+The crash sweep found that a crash inside main's FULL checkpoint after an activation leaves main's database file torn: part old pages, part new. The immutable read of 4.8 can then miss the row of an activation that main's WAL holds in full. The opener does not attach S, and S's marker goes unread.
+
+Fix (`addWalListed`): an alone opener also reads main's store listing through SQLite, which sees main's WAL, and adds every listed store its member list lacks. The checkpoint held `R[main]` exclusively, so no commit window was open on main and main's WAL holds complete commits only. An extra member takes no part in a decision unless a marker names it. A store that does not exist is skipped, and so is one another set owns (11.4). If the file listing itself is `Corrupt`, the opener falls back to main alone and lets `addWalListed` supply the stores.
+
+Consequence: main's WAL now lists the pending key and the row to the opener, so an opener no longer needs step 6's FULL checkpoint to find S. The maintainer chose to keep `addWalListed` and drop that checkpoint (11.6).
+
+### 11.3 Finding: a membership checkpoint stalled an optimistic writer
+
+The `churn` torture section stalled for the whole busy timeout. The FULL checkpoint of main in `finishUnbind` held `R[main]` exclusively and waited in SQLite's busy handler for a reader. That reader was an optimistic writer whose snapshot predated the unbind. It waited for `R[main]` in `acquireFirst` to validate, so neither could proceed.
+
+Fix (`checkpointPolled`): membership checkpoints (main's FULL checkpoint and S's TRUNCATE) set SQLite's busy timeout to 0 for each attempt. Between attempts they release `R[m]` and sleep 0.5 to 1.5 ms, up to the handle's busy timeout. The test "an unbind's checkpoint does not stall an optimistic writer whose read predates the unbind" fails without the fix: both sides wait the full 3 s timeout. With the fix the writer gets `Conflict` in milliseconds.
+
+### 11.4 Section 9.3: stale-listed stores, implemented
+
+- `acquireMembers` skips a listed store (never main) whose claim fails with `MemberOwned`, and records its slot in `owned_elsewhere`. `addWalListed` does the same.
+- `recover` refuses with `MemberOwned` when a marker's mask names such a slot.
+- After the open, `reconcileOpen` resolves the listing through SQL (with main's WAL). If a skipped slot is still listed by row or key, the open fails with `MemberOwned`.
+
+Test: "section 9.3: a store main's file still lists but another set claimed after a crash blocks the open only while main lists it". It kills an unbind after its removal commit, and the open succeeds. It kills an unbind at its gate and a bind after its pending key, and the open fails with `MemberOwned`.
+
+### 11.5 Behaviour of optimistic writers across an unbind
+
+An open optimistic write holds `R` on the member it wrote, so an unbind waits for it. An optimistic transaction begun before the unbind gets `Conflict` at commit (#315's generation check). A declared write waits for the removal commit, then routes by the new membership. An `ObjectWriter` on another handle fails at `finish` with `BoundStoreNotFound` once its store is unbound (section 7's known limitation, now tested).
+
+### 11.6 Decision on 11.2: the pending key without its checkpoint
+
+The maintainer kept `addWalListed` and dropped step 6's FULL checkpoint of main (2026-12-05). No storage-format, package, ABI or SQLite version changed.
+
+The key and its checkpoint carried different guarantees:
+
+| Guarantee | Depends on |
+|---|---|
+| The binder's own grow (step 7) attaches S: the resolver lists S from the key. | the key |
+| Another live handle attaches S before the activation, at its next begin or in fence recovery. If the binder dies inside the activation window before main's frames are published, only the key lists S, and recovery of the fence needs S. | the key |
+| An opener after a crash lists S as a candidate while the activation is not yet in main's database file, so `recover` reads S's marker. | the key, read through main's WAL by `addWalListed`. It used to be the checkpoint, which put the key in main's database file. |
+| An abandoned bind is cleaned up: the reconcile finds the key and drops S. | the key |
+| The store stays owned while main's database file lists it, after an undo or an unbind. | retention (4.7). The checkpoint guarantees nothing here: an autocheckpoint can copy the key at any time. |
+
+So the key is needed and stays. The checkpoint guaranteed only the opener's listing, which `addWalListed` now provides, and step 6 no longer waits for readers.
+
+Mutations and tests:
+- `skip-pending-key`: handles that do not hold the gate ignore the key. The binder and openers hold the gate, so the mutation leaves them alone, and it hits only the live use. Skipping the key's write breaks the binder's own grow (`BoundStoreInvalid`) on every bind.
+  - Test: "a live handle recovers a bind killed inside its activation window; mutation skip-pending-key is caught". Handle `b` keeps the set open. A forked process binds and is killed at main's WAL sync inside the activation (probe `commit-sync-first`), so main's frames are written but unpublished. `b` then writes main, which the dead commit fenced. Without the mutation, `b` attaches S from the key and recovers. With it, recovery fails (`SqliteError`).
+- `no-wal-listing`: an alone opener lists stores from main's database file only, as before 11.2.
+  - Test: "mutation no-wal-listing: a crashed bind is caught". The crash sweep over a bind reports 41 crash points where the open fails with `CommitSetNeedsRepair`.
+  - Model: caught in `grow`, `bind`, `split` and `rebind` (9.2).
+- The section 3.3 test now undoes the bind after the key, with no checkpoint failure: it binds a graph store as a vector store, so the activation's validation refuses it. Reader `r2` pins main at the key.
+
+### 11.7 Finding: an undo after the grow released the store too early
+
+The reworked 3.3 test failed without any mutation: another set took the store while main's database file listed it.
+
+Cause: `undoBind` shrank the page (`changeMembers(.remove)`) before its key-deleting commit. That commit's begin refreshed the members, saw S gone from the page, and detached S. The detach recorded main's WAL header from before the undo commit as S's retention point. A checkpoint up to reader `r2`'s snapshot (the key) then passed that point and released S, while main's database file still held the key. Before 11.6 this path was not tested: the old 3.3 test failed the bind at the key checkpoint, before the grow.
+
+Fix: `undoBind` shrinks the page only after the undo commit, so S's retention point is that commit (4.6, step 3). The test passes. The mutation `undo-release-early` now applies in `undoBind`, for an attached store and for one only claimed. The 3.3 test catches it on the attached path.
+
+### 11.8 Evidence
+
+`prototypes/cwal/results/2026-12-05-295-live-membership/MANIFEST.md` lists each log and the claim it backs. The logs cover:
+- the Zig CWAL, core and C ABI suites;
+- the membership model and the `shrink` probe;
+- the torture sections `bind`, `unbind`, `split` and `churn` at 4 and 30 files, where each reopen runs `zova check --deep`;
+- the Rust binding suite.
+
+### 11.9 Open items
+
+- **Pre-existing, not #295:** a raw SQL `BEGIN` on a read-only CWAL handle goes straight to SQLite (`beginStatementWrite` returns early for non-writers). It takes no coordinated snapshot across members, and readers can see torn cross-file state. `Database.begin` is not affected. The membership driver uses `Database.begin` for its reads.

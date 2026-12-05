@@ -359,7 +359,10 @@ fn checkAcks(db: *Database, path: []const u8) !usize {
 }
 
 fn checkFree(dir: []const u8, list: *const zova.StoreList) !usize {
-    const probe_main = pathZ("{s}/probe.zova", .{dir});
+    // A copy: pathZ's buffer is reused by storePath below, and the deferred
+    // unlink must not delete a store.
+    var probe_buf: [1024]u8 = undefined;
+    const probe_main = try std.fmt.bufPrintSentinel(&probe_buf, "{s}/probe.zova", .{dir}, 0);
     _ = std.c.unlink(probe_main);
     var probe = try Database.create(probe_main);
     defer {

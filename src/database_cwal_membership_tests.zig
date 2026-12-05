@@ -173,9 +173,9 @@ test "a reader keeps its membership view for its transaction, and sees a bind at
     var r = try Database.openWithOptions(main, .{ .read_only = true });
     defer r.deinit();
 
-    // The reader's transaction begins once the bind's key is checkpointed,
-    // so the key checkpoint does not wait for it (section 3.3 covers a
-    // reader that begins earlier).
+    // The reader's transaction begins once the bind's key has committed
+    // (section 3.3 covers a reader that pins main at the key while the bind
+    // is undone).
     hook_reader = &r;
     hook_rows = null;
     hook_failed = null;
@@ -741,10 +741,66 @@ test "a bind, a split and an unbind crashed with power loss keep I3 and atomicit
     }
 }
 
-test "mutation skip-pending-key: a crashed bind is caught" {
+test "mutation no-wal-listing: a crashed bind is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
-    const env = [_][2][:0]const u8{.{ "CWAL_MUTATE", "skip-pending-key" }};
-    try std.testing.expect(try sweep(.bind, &env, null, 1, 4000) > 0);
+    // The pending key and the activation's row reach main's database file
+    // only at a later checkpoint; an opener that reads that file alone
+    // misses the store, whose marker then goes unread. The opener runs
+    // here, in the verifying process.
+    setMutation("no-wal-listing");
+    defer setMutation("");
+    const caught = try sweep(.bind, &.{}, null, 1, 4000);
+    std.debug.print("no-wal-listing: {d} crash points caught\n", .{caught});
+    try std.testing.expect(caught > 0);
+}
+
+/// A bind's caller (a forked process) killed inside its activation commit,
+/// at main's WAL sync (probe commit-sync-first): main's frames are written
+/// but not published, so main lists the new store only by the pending key.
+/// Handle `b` keeps the set open throughout and never attached the store.
+/// `b` then writes main, which the dead commit fenced: fence recovery needs
+/// every store the commit wrote, and `b` attaches the new one from the key.
+/// Null, or `b`'s error.
+fn liveFenceAfterBindKill(mutation: [:0]const u8) !?anyerror {
+    var d = Dir.init();
+    defer d.deinit();
+    var case = try Case.init(&d, .bind);
+    try case.setup(false);
+    var b = try Database.open(case.main);
+    defer b.deinit();
+    try b.exec("create table z(x)");
+    var child = try Child.spawn(&.{ .{ "CWAL_CRASH_TAG", "commit-sync-first" }, .{ "CWAL_CRASH_AT", "1" } }, &case, Case.run);
+    child.start();
+    if (child.wait() != .killed) return error.TestUnexpectedResult;
+    // The mutation applies to b, the handle that recovers the fence.
+    setMutation(mutation);
+    defer setMutation("");
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        b.exec("insert into z values (1)") catch |err| switch (err) {
+            error.Busy, error.Locked, error.Conflict => {
+                if (tries > 200) return @as(?anyerror, err);
+                sleepMs(5);
+                continue;
+            },
+            else => return @as(?anyerror, err),
+        };
+        break;
+    }
+    try expectHealthy(&b);
+    var stmt = try b.sqlite_db.prepare("select count(*) from z");
+    defer stmt.deinit();
+    try std.testing.expect(try stmt.step() == .row);
+    try std.testing.expectEqual(@as(i64, 1), stmt.columnInt64(0));
+    return null;
+}
+
+test "a live handle recovers a bind killed inside its activation window; mutation skip-pending-key is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(?anyerror, null), try liveFenceAfterBindKill(""));
+    const caught = try liveFenceAfterBindKill("skip-pending-key");
+    std.debug.print("skip-pending-key: {s}\n", .{if (caught) |err| @errorName(err) else "not caught"});
+    try std.testing.expect(caught != null);
 }
 
 // ---------------------------------------------------------------------------
@@ -758,7 +814,11 @@ fn setMutation(value: [:0]const u8) void {
 
 /// Bind `path` into `other` as `extra`: true if refused with MemberOwned.
 fn claimRefused(other: *Database, path: [:0]const u8) !bool {
-    other.bindNamedStore(.vector, "extra", path) catch |err| switch (err) {
+    return claimRefusedAs(other, .vector, path);
+}
+
+fn claimRefusedAs(other: *Database, kind: zova.StoreKind, path: [:0]const u8) !bool {
+    other.bindNamedStore(kind, "extra", path) catch |err| switch (err) {
         error.MemberOwned => return true,
         else => return err,
     };
@@ -784,8 +844,9 @@ fn pinAfterFirstCommit(name: []const u8) void {
     };
 }
 
-/// Section 3.3: a bind whose key checkpoint fails (reader `r1` pins main
-/// before the key) is undone and keeps the store until main's checkpoint
+/// Section 3.3: a bind that fails after its pending key (the file is a
+/// graph store, bound as a vector store: the activation's validation
+/// refuses it) is undone and keeps the store until main's checkpoint
 /// passes the undo. Reader `r2` pins main between the key and its delete,
 /// so a checkpoint copies the key, not the delete, into main's database
 /// file. Null, or what was violated: another set took the store, and an
@@ -798,19 +859,15 @@ fn undoRetention() !?[]const u8 {
     const extra = try d.path("extra.zova");
     try createSet(main, try d.path("store.zova"));
     try createSet(other_main, try d.path("other-store.zova"));
-    try zova.createVectorStore(extra);
+    try zova.createGraphStore(extra);
 
     var a = try Database.open(main);
     defer a.deinit();
-    var r1 = try Database.openWithOptions(main, .{ .read_only = true });
-    defer r1.deinit();
     var r2 = try Database.openWithOptions(main, .{ .read_only = true });
     defer r2.deinit();
     var other = try Database.open(other_main);
     defer other.deinit();
 
-    try r1.exec("begin");
-    _ = try rowCount(&r1);
     pin_reader = &r2;
     pin_failed = null;
     pin_armed = true;
@@ -819,11 +876,11 @@ fn undoRetention() !?[]const u8 {
     cwal.test_delay.point_hook = null;
     pin_armed = false;
     if (pin_failed) |err| return err;
-    try std.testing.expectError(error.Busy, bound);
+    // The activation's validation refuses the graph store after the key.
+    if (bound) |_| return error.TestUnexpectedResult else |err| if (err == error.Busy or err == error.MemberOwned) return err;
     try std.testing.expectEqual(@as(usize, 1), try storeCount(&a));
 
-    const refused = try claimRefused(&other, extra);
-    try r1.exec("commit");
+    const refused = try claimRefusedAs(&other, .graph, extra);
     // Copies main's WAL up to r2's snapshot: the key, not its delete.
     _ = try a.checkpoint(.passive);
     var violation: ?[]const u8 = null;
@@ -837,7 +894,7 @@ fn undoRetention() !?[]const u8 {
         // Main's checkpoint now passes the undo: the store is given up.
         _ = try a.checkpoint(.full);
         try a.putVector("v", "x", .{ .f32 = &.{ 1, 1 } });
-        try std.testing.expect(!try claimRefused(&other, extra));
+        try std.testing.expect(!try claimRefusedAs(&other, .graph, extra));
     }
     return violation;
 }
@@ -862,7 +919,7 @@ fn unbindRetention() !?[]const u8 {
     var other = try Database.open(other_main);
     defer other.deinit();
 
-    // r's read begins after the key checkpoint and before the grow, so r
+    // r's read begins after the key's commit and before the grow, so r
     // never attaches the store and pins main short of the activation.
     hook_reader = &r;
     hook_rows = null;
@@ -927,7 +984,7 @@ test "section 9.3: a store main's file still lists but another set claimed after
     try std.testing.expectEqual(@as(?anyerror, error.MemberOwned), try openAfterClaim(.bind, "bind-pending"));
 }
 
-test "section 3.3: a bind undone after a failed key checkpoint keeps the store until main's checkpoint" {
+test "section 3.3: a bind undone after its pending key keeps the store until main's checkpoint" {
     if (!cwal_set.available) return error.SkipZigTest;
     try expectNoViolation(try undoRetention(), "undo retention");
 }

@@ -3166,7 +3166,7 @@ pub const Database = struct {
 
         // Step 6.
         key_written = true;
-        if (!try cwal_set.writePendingKey(conn, &self.sqlite_db, .{ .slot = slot, .role = kind.role(), .name = name, .path = stored_path })) return error.Busy;
+        try cwal_set.writePendingKey(&self.sqlite_db, .{ .slot = slot, .role = kind.role(), .name = name, .path = stored_path });
         cwal_set.hit("bind-pending");
 
         // Step 7.
