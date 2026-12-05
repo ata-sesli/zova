@@ -1,6 +1,7 @@
 //! Real-process scenarios for the multi-writer engine (#314): the directed
 //! scenarios C1-C10 of the prototype (C10 is N2, `no-fenced-rebuild`), the
-//! marker scenario and N3. Each runs without a mutation, where it must show
+//! marker scenario, N3 and C11 (a dead commit before an unmapped wal-index
+//! rebuild, `no-unmapped-rebuild`). Each runs without a mutation, where it must show
 //! no violation, and with each mutation that removes the defense it targets,
 //! where it must show one. Port of
 //! prototypes/cwal-multiwriter/mwtest.py (DIRECTED): every handle is a
@@ -66,6 +67,9 @@ const Spec = struct {
     /// failures (`CWAL_FAIL_*`).
     env: []const [2][:0]const u8 = &.{},
     wait_ready: bool = true,
+    /// `txn` retries an optimistic transaction until `wait_ms` has passed,
+    /// not 20 times, and its reply ends with " a=<failed attempts>" (X6).
+    persist: bool = false,
 };
 
 fn errName(err: anyerror) []const u8 {
@@ -82,6 +86,8 @@ const Child = struct {
     mode: Strategy,
     tid: u64 = 0,
     logged: u32 = 0,
+    wait_ms: u64 = 0,
+    persist: bool = false,
 
     fn out(ch: *Child, comptime fmt: []const u8, args: anytype) void {
         var buf: [512]u8 = undefined;
@@ -135,19 +141,27 @@ const Child = struct {
     /// retried, as a pool would: with many handles writing at once, a single
     /// attempt each may all be refused (an OCC commit validates every member
     /// it did not write). A declared one waits for its reservations instead.
-    fn txn(ch: *Child, tid: u64, r: u32, w: u32, strat: Strategy) void {
+    /// `hold_ms`: wait that long between the reads and the writes, holding
+    /// what the transaction reserved.
+    fn txn(ch: *Child, tid: u64, r: u32, w: u32, strat: Strategy, hold_ms: u64) void {
+        const deadline = now() + ch.wait_ms * std.time.ns_per_ms;
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
             var buf: [400]u8 = undefined;
-            const reply = ch.txnOnce(tid, r, w, strat, &buf);
-            const retry = strat == .occ and attempt < 20 and
+            const reply = ch.txnOnce(tid, r, w, strat, hold_ms, &buf);
+            const more = if (ch.persist) now() < deadline else attempt < 20;
+            const retry = strat == .occ and more and
                 (std.mem.indexOf(u8, reply, " Busy") != null or std.mem.indexOf(u8, reply, " Conflict") != null);
-            if (!retry) return ch.out("{s}", .{reply});
-            sleepMs(1 + (@as(u64, @intCast(std.c.getpid())) +% attempt *% 7) % 10);
+            if (retry) {
+                sleepMs(1 + (@as(u64, @intCast(std.c.getpid())) +% attempt *% 7) % 10);
+                continue;
+            }
+            if (ch.persist) return ch.out("{s} a={d}", .{ reply, attempt });
+            return ch.out("{s}", .{reply});
         }
     }
 
-    fn txnOnce(ch: *Child, tid: u64, r: u32, w: u32, strat: Strategy, reply: []u8) []const u8 {
+    fn txnOnce(ch: *Child, tid: u64, r: u32, w: u32, strat: Strategy, hold_ms: u64, reply: []u8) []const u8 {
         ch.tid = tid;
         ch.logged = 0;
         var buf: [400]u8 = undefined;
@@ -162,6 +176,7 @@ const Child = struct {
             };
             n += (std.fmt.bufPrint(buf[n..], " {d}", .{t}) catch unreachable).len;
         }
+        if (hold_ms > 0) sleepMs(hold_ms);
         for (0..ch.members) |m| {
             if (w & (@as(u32, 1) << @intCast(m)) == 0) continue;
             ch.put(m, 0) catch |err| {
@@ -221,7 +236,7 @@ const Child = struct {
             const tid = word(&it);
             const r: u32 = @intCast(word(&it));
             const w: u32 = @intCast(word(&it));
-            ch.txn(tid, r, w, if (ch.mode == .occ) .occ else .declared);
+            ch.txn(tid, r, w, if (ch.mode == .occ) .occ else .declared, word(&it));
         } else if (std.mem.eql(u8, cmd, "get")) {
             const m = word(&it);
             if (ch.get(m, word(&it))) |t| ch.out("ok {d}", .{t}) else |err| ch.fail(err);
@@ -279,6 +294,8 @@ fn childMain(sc: *const Scenario, label: [:0]const u8, spec: Spec, up: c_int, do
         .up = up,
         .members = sc.members,
         .mode = spec.mode orelse sc.mode,
+        .wait_ms = @intCast(spec.wait_ms),
+        .persist = spec.persist,
     };
     ch.conn = cwal.Conn.open(paths.slice(), .{ .mode = .cwal, .role = spec.role, .busy_timeout_ms = spec.wait_ms }) catch |err| {
         ch.out("open-err {s}", .{errName(err)});
@@ -461,11 +478,17 @@ const Proc = struct {
 
     /// Start a whole transaction in the child (`Child.txn`).
     fn txnAsync(p: *Proc, tid: u64, r: u32, w: u32) void {
+        p.txnHoldAsync(tid, r, w, 0);
+    }
+
+    /// `txnAsync`, holding its reservations `hold_ms` between its reads and
+    /// its writes.
+    fn txnHoldAsync(p: *Proc, tid: u64, r: u32, w: u32, hold_ms: u64) void {
         p.tid = tid;
         p.txn_r = r;
         p.txn_w = w;
         p.pending_tb = now();
-        p.send("txn {d} {d} {d}", .{ tid, r, w });
+        p.send("txn {d} {d} {d} {d}", .{ tid, r, w, hold_ms });
     }
 
     /// The reply of `txnAsync`, logged: nothing if it failed before its
@@ -516,7 +539,9 @@ const Proc = struct {
         return std.fmt.bufPrintSentinel(buf, "{s}/{s}.{s}." ++ ext, .{ p.sc.dir, p.label, point }, 0) catch unreachable;
     }
 
-    /// Whether the process reached pause point `point` within 15 s.
+    /// Whether the process reached pause point `point` within 15 s. A reply
+    /// line means its pending command finished without pausing there, so
+    /// stop waiting; the line stays buffered for the caller's `*Done`.
     fn reached(p: *Proc, point: []const u8) bool {
         var buf: [400]u8 = undefined;
         const path = p.pointPath(&buf, point, "reached");
@@ -532,7 +557,7 @@ const Proc = struct {
                 p.exited = true;
                 return false;
             }
-            sleepMs(2);
+            if (p.fill(2)) return false;
         }
     }
 
@@ -1275,6 +1300,32 @@ fn c10FencedRebuild(s: *Scenario) !void {
     if (!eq(first, "ready")) s.violation("REC b could not open: {?s}", .{first});
 }
 
+/// C11: t1 w[0] dies at its WAL sync, so m0 holds its unpublished frames
+/// and its commit entry stays active. Reader b opens while h still holds
+/// the set, then pauses before SQLite opens; h dies. b is now alone:
+/// SQLite empties every -shm and asks for the write lock to rebuild the
+/// wal-index. The dead commit's death check runs before that rebuild with
+/// no wal-index mapped; it must let the rebuild go on, so b opens and
+/// reads.
+fn c11DeadCommitUnmapped(s: *Scenario) !void {
+    const h = try s.proc("h", .{ .role = .reader });
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "sync-m0" }} });
+    _ = a.begin(1, 0, 1, null);
+    _ = a.put(0, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    const b = try s.proc("b", .{ .role = .reader, .env = &.{.{ "CWAL_PAUSE", "open-sqlite" }}, .wait_ready = false });
+    s.note("b paused in open: {}", .{b.reached("open-sqlite")});
+    h.kill();
+    b.go("open-sqlite");
+    const first = b.reply(30_000);
+    s.note("b: {?s}", .{first});
+    if (!eq(first, "ready")) return s.violation("REC b could not open: {?s}", .{first});
+    const view = b.read();
+    s.note("b read: {?s}", .{view});
+    if (!isOk(view)) s.violation("REC b could not read: {?s}", .{view});
+}
+
 fn shmHeader(s: *Scenario, m: usize, out: *[96]u8) !void {
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db-shm", .{ s.dir, m }, 0);
@@ -1363,6 +1414,70 @@ fn n3bOcc(s: *Scenario) !void {
 
 fn n3bDeclared(s: *Scenario) !void {
     return n3b(s, 'd');
+}
+
+// ---------------------------------------------------------------------------
+// X6: OCC progress under declared contention (#315 section 5)
+// ---------------------------------------------------------------------------
+
+/// The most failed attempts per OCC commit X6 may need on average. Set from
+/// the first measurement, 0.10 to 0.28 in three runs on Linux x86-64 (#312's
+/// prototype, which never waited: 112); `occ-no-first-wait` needs 9 to 10
+/// (notes/cwal-multiwriter-engine.md, section 5).
+const x6_mean_failed_bound: f64 = 3.0;
+
+fn x6Next(p: *Proc, worker: usize, n: u64) void {
+    const tid = 10_000 * (worker + 1) + n;
+    if (worker < 2) {
+        // Declared: read m0, write m1 or m2, holding R[m0] SH for 10 ms.
+        p.txnHoldAsync(tid, 1, if (n % 2 == 0) 2 else 4, 10);
+    } else {
+        p.txnHoldAsync(tid, 0, 1, 0);
+    }
+}
+
+/// X6 (#312): two declared workers each run 40 transactions that read m0
+/// and write m1 or m2, holding R[m0] SH for 10 ms each; two OCC workers each
+/// write m0 20 times and retry a refused attempt as a caller would, within
+/// the busy timeout. Every transaction must commit, with the OCC workers'
+/// failed attempts per commit under `x6_mean_failed_bound`.
+fn x6(s: *Scenario) !void {
+    const labels = [_][:0]const u8{ "d0", "d1", "o0", "o1" };
+    var procs: [4]*Proc = undefined;
+    for (&procs, labels, 0..) |*p, label, i| p.* = try s.proc(label, .{ .mode = if (i < 2) .declared else .occ, .wait_ms = 10_000, .persist = true });
+    const total = [4]u64{ 40, 40, 20, 20 };
+    var done: [4]u64 = @splat(0);
+    var failed_attempts: u64 = 0;
+    var worst: u64 = 0;
+    var refused: u64 = 0;
+    const start = now();
+    for (procs, 0..) |p, i| x6Next(p, i, 0);
+    var active: usize = procs.len;
+    while (active > 0) {
+        var fds: [4]std.c.pollfd = undefined;
+        for (&fds, procs) |*f, p| f.* = .{ .fd = p.from, .events = std.c.POLL.IN, .revents = 0 };
+        if (std.c.poll(&fds, fds.len, 30_000) <= 0) return s.violation("X6 no reply within 30 s", .{});
+        for (fds, procs, 0..) |f, p, i| {
+            if (f.revents == 0 or done[i] == total[i]) continue;
+            const res = p.txnDone(15_000) orelse return s.violation("X6 {s} gave no reply", .{p.label});
+            const attempts = if (std.mem.indexOf(u8, res, " a=")) |at| std.fmt.parseInt(u64, res[at + 3 ..], 10) catch 0 else 0;
+            if (!isOk(res)) {
+                refused += 1;
+                s.note("{s} t{d}: {s}", .{ p.label, p.tid, res });
+            }
+            if (i >= 2) {
+                failed_attempts += attempts;
+                worst = @max(worst, attempts);
+            }
+            done[i] += 1;
+            if (done[i] == total[i]) active -= 1 else x6Next(p, i, done[i]);
+        }
+    }
+    const mean = @as(f64, @floatFromInt(failed_attempts)) / 40.0;
+    s.note("X6 {d} ms: occ failed attempts {d} for 40 commits (mean {d:.2}, worst {d}), refused {d}", .{ (now() - start) / std.time.ns_per_ms, failed_attempts, mean, worst, refused });
+    if (std.c.getenv("MW_X6") != null) std.debug.print("\nX6 [{s}]: occ failed attempts {d} for 40 commits (mean {d:.2}, worst {d}), refused {d}, {d} ms\n", .{ s.mutate, failed_attempts, mean, worst, refused, (now() - start) / std.time.ns_per_ms });
+    if (refused > 0) s.violation("X6 {d} transactions did not commit within the busy timeout", .{refused});
+    if (mean > x6_mean_failed_bound) s.violation("X6 occ needed {d:.2} failed attempts per commit, bound {d:.2}", .{ mean, x6_mean_failed_bound });
 }
 
 // ---------------------------------------------------------------------------
@@ -1475,6 +1590,69 @@ fn fenceCase(comptime a_kill: [:0]const u8, comptime x_kill: ?[:0]const u8) fn (
     return struct {
         fn run(s: *Scenario) anyerror!void {
             return fenceCrowd(s, a_kill, x_kill);
+        }
+    }.run;
+}
+
+// One-member sets (#294): a commit skips both page updates.
+
+/// t1 w[0] pauses at phase two: published, and nothing on the page names
+/// it. A reader sees t1: with no window it pins the live header, where a
+/// window would have made it pin the header saved before t1.
+fn o1PhaseTwoReader(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "phase2" }} });
+    const r = try s.proc("r", .{ .role = .reader });
+    _ = a.begin(1, 0, 1, null);
+    _ = a.put(0, 0);
+    a.commitAsync();
+    s.note("t1 at phase two: {}", .{a.reached("phase2")});
+    s.note("reader: {?s}", .{r.read()});
+    const n = s.views.items.len;
+    if (n == 0 or s.views.items[n - 1].last[0] != 1) s.violation("WINDOW a reader did not see t1, published on the only member", .{});
+    a.go("phase2");
+    s.note("t1 commit: {?s}", .{a.commitDone(15_000)});
+}
+
+/// t1 w[0] is killed at `point`; t2 reads and writes m0 and commits; a
+/// reader reads. Killed once its commit frame is synced but not published
+/// (sync-m0), t1 leaves no commit entry, and t2's frames overwrite its
+/// own, as in plain WAL; killed after publishing (phase2), it stays.
+fn o2Kill(comptime point: [:0]const u8) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", point }} });
+            const b = try s.proc("b", .{});
+            const r = try s.proc("r", .{ .role = .reader });
+            _ = a.begin(1, 0, 1, null);
+            _ = a.put(0, 0);
+            s.note("t1 commit: {?s}", .{a.commit(3000)});
+            a.kill();
+            s.note("t2 begin: {?s}", .{b.begin(2, 0, 1, null)});
+            s.note("t2 get: {?s}", .{b.get(0, 0)});
+            s.note("t2 put: {?s}", .{b.put(0, 0)});
+            s.note("t2 commit: {?s}", .{b.commit(15_000)});
+            s.note("reader: {?s}", .{r.read()});
+        }
+    }.run;
+}
+
+/// t1 w[0]'s commit sync fails (`tags`: also its truncation, which fences
+/// m0); t2 reads and writes m0 and commits (its begin recovers a fence); a
+/// reader reads. With an empty WAL the first WAL sync is the new header's.
+fn o3FailedSync(comptime tags: [:0]const u8) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const a = try s.proc("a", .{ .env = &.{ .{ "CWAL_FAIL_TAG", tags }, .{ "CWAL_FAIL_AT", "2" }, .{ "CWAL_FAIL_STICKY", "1" } } });
+            const b = try s.proc("b", .{});
+            const r = try s.proc("r", .{ .role = .reader });
+            _ = a.begin(1, 0, 1, null);
+            _ = a.put(0, 0);
+            s.note("t1 commit: {?s}", .{a.commit(15_000)});
+            s.note("t2 begin: {?s}", .{b.begin(2, 0, 1, null)});
+            s.note("t2 get: {?s}", .{b.get(0, 0)});
+            s.note("t2 put: {?s}", .{b.put(0, 0)});
+            s.note("t2 commit: {?s}", .{b.commit(15_000)});
+            s.note("reader: {?s}", .{r.read()});
         }
     }.run;
 }
@@ -1615,11 +1793,35 @@ test "mw C8 no solo window" {
     try directed("C8 no solo window", 2, c8, both, &.{
         .{ .mode = .occ, .mutate = "no-solo-window" },
         .{ .mode = .declared, .mutate = "no-solo-window" },
+        // An optimistic transaction validates m1 as read-only, so its
+        // commit never skips the page, mutated or not.
+        .{ .mode = .declared, .mutate = "solo-skip-any" },
     });
+}
+
+test "mw O1 one member: a reader sees a commit at phase two (#294)" {
+    try directed("O1 one-member reader at phase two", 1, o1PhaseTwoReader, all_modes, &.{});
+}
+
+test "mw O2 one member: a dead commit is overwritten or kept (#294)" {
+    try directed("O2 one-member death before publication", 1, o2Kill("sync-m0"), all_modes, &.{});
+    try directed("O2 one-member death after publication", 1, o2Kill("phase2"), all_modes, &.{});
+}
+
+test "mw O3 one member: a failed commit is truncated or fenced (#294)" {
+    try directed("O3 one-member failed sync", 1, o3FailedSync("sync-wal"), all_modes, &.{});
+    try directed("O3 one-member failed sync and truncation", 1, o3FailedSync("sync-wal,rollback-truncate"), all_modes, &.{});
 }
 
 test "mw C9 markers" {
     try directed("C9 markers", 2, c9NoMarkers, both, &.{.{ .mode = .occ, .mutate = "no-markers" }});
+}
+
+test "mw C11 dead commit before an unmapped wal-index rebuild" {
+    try directed("C11 dead commit unmapped rebuild", 2, c11DeadCommitUnmapped, both, &.{
+        .{ .mode = .occ, .mutate = "no-unmapped-rebuild" },
+        .{ .mode = .declared, .mutate = "no-unmapped-rebuild" },
+    });
 }
 
 test "mw C10 (N2) fenced wal-index rebuild" {
@@ -1664,4 +1866,8 @@ test "mw N3b torn header, occ writer dies" {
 
 test "mw N3b torn header, declared writer dies" {
     try directed("N3b torn header (decl dies)", 2, n3bDeclared, mixed, &.{.{ .mode = .mixed, .mutate = "no-rebuild-restart" }});
+}
+
+test "mw X6 occ progress under declared contention" {
+    try directed("X6 occ progress", 3, x6, mixed, &.{.{ .mode = .mixed, .mutate = "occ-no-first-wait" }});
 }

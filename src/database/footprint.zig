@@ -25,7 +25,13 @@
 //!   `finish` and `cancel`;
 //! - KV batches, R = W = {main} (src/kv.zig);
 //! - reads of one member that issue several statements
-//!   (`Database.beginRead`), R = {S}, W = {} (KV reads: R = {main}).
+//!   (`Database.beginRead`), R = {S}, W = {} (KV reads: R = {main});
+//! - fresh-build sessions that open their own transaction
+//!   (`Database.beginFreshBuild`, src/c_api/fresh_build.zig): R = W = {main,
+//!   the default graph store, the default vector store}, each store only when
+//!   bound. The session fills and checks main's tables and loads graphs and
+//!   vectors into those stores; ordinary calls on the handle are refused
+//!   while it is open. A session inside a caller transaction joins it.
 //!
 //! Not declared:
 //! - plugin operations: they pin main, `graph_store` and `vector_store`, and
@@ -40,10 +46,7 @@
 //!   their own (single KV puts and deletes, single-row reads);
 //! - store management (bind, unbind, create and drop store), migration,
 //!   backup, compaction and maintenance, which change or copy the set as a
-//!   whole, and reads across members (`listStores`, `cwalState`);
-//! - fresh builds (src/c_api/fresh_build.zig). A session spans several C
-//!   calls, checks main and loads the graph and vector stores the calls
-//!   route to; it opens its transaction through `Database.beginImmediate`.
+//!   whole, and reads across members (`listStores`, `cwalState`).
 //!
 //! SQLite loads every unloaded schema at the next prepare, for example after
 //! a rollback of a schema change, and reads each member to do it. A declared
@@ -52,10 +55,13 @@
 //!
 //! # Enforcement
 //!
-//! Debug builds check each declared transaction at commit: the members it
-//! wrote must be in W and the members it read in R ∪ W (`excess`,
-//! src/database/cwal_set.zig). The CWAL lock gate that refuses an access
-//! outside the footprint comes with #314's reservations.
+//! Under CWAL the lock gate (src/cwal/cwal.zig) refuses a WAL read lock on a
+//! member outside R ∪ W and a WAL write lock on a member outside W while a
+//! declared transaction is open. The statement fails with `Misuse`, and the
+//! failure's message names the member's schema and slot; the transaction
+//! stays open. Debug builds also check each declared transaction at commit:
+//! the members it wrote must be in W and the members it read in R ∪ W
+//! (`excess`, src/database/cwal_set.zig).
 
 /// The members a transaction reads and writes, as slot bits.
 pub const Footprint = struct {

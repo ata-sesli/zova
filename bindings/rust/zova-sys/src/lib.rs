@@ -1239,6 +1239,7 @@ pub struct zova_pool_open_request {
     pub plugin_count: usize,
     pub out_pool: *mut *mut zova_pool,
     pub out_error_message: *mut zova_message,
+    pub writer_count: u32,
 }
 
 #[repr(C)]
@@ -2288,6 +2289,7 @@ extern "C" {
         request: *const zova_database_set_commit_protocol_request,
     ) -> zova_status;
     pub fn zova_database_commit_protocol(db: *mut zova_database, out: *mut u32) -> zova_status;
+    pub fn zova_database_is_read_only(db: *mut zova_database, out: *mut u8) -> zova_status;
     pub fn zova_database_create_store(
         request: *const zova_database_create_store_request,
     ) -> zova_status;
@@ -2335,6 +2337,7 @@ extern "C" {
     pub fn zova_pool_open(request: *const zova_pool_open_request) -> zova_status;
     pub fn zova_pool_close(pool: *mut zova_pool) -> zova_status;
     pub fn zova_pool_reader_count(pool: *mut zova_pool, out_count: *mut u32) -> zova_status;
+    pub fn zova_pool_writer_count(pool: *mut zova_pool, out_count: *mut u32) -> zova_status;
     pub fn zova_pool_acquire_reader(request: *const zova_pool_acquire_request) -> zova_status;
     pub fn zova_pool_acquire_writer(request: *const zova_pool_acquire_request) -> zova_status;
     pub fn zova_pool_release(request: *const zova_pool_release_request) -> zova_status;

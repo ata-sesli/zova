@@ -9,6 +9,12 @@ import { nativeExtensionOptions } from "./types.js";
 export interface PoolOptions {
   /** Read-only reader handles, fixed for the life of the pool. 0 or unset selects 4; at most 64. */
   readerCount?: number;
+  /**
+   * Writer handles, fixed for the life of the pool. 0 or unset selects 1; at
+   * most 64. More than one needs a CWAL database: on plain WAL the open fails
+   * with ZOVA_INVALID_ARGUMENT.
+   */
+  writerCount?: number;
   /** Open every handle, the writer included, read-only. */
   readOnly?: boolean;
   /** SQLite busy timeout of every handle in milliseconds. 0 or unset selects 5000. */
@@ -18,17 +24,22 @@ export interface PoolOptions {
 }
 
 /**
- * One writer and N read-only readers on one database file, driven from
- * Node's worker threads.
+ * Writers and read-only readers on one database file, driven from Node's
+ * worker threads.
  *
  * Reads (`query`, `getObject`) run on reader handles in parallel with each
- * other and with the writer. Writes (`exec`, `putObject`) run on the writer
- * one at a time, in call order. Each call checks a handle out for that call
- * only, so a transaction must fit in one `exec` call; a transaction left
- * open is rolled back when the call returns its handle.
+ * other and with the writers. With one writer, writes (`exec`, `putObject`)
+ * run one at a time, in call order. With several writers (CWAL only), each
+ * write runs on a free writer as soon as one is free, in no fixed order;
+ * a `BEGIN` in `exec` is optimistic, and a transaction that conflicts with
+ * another writer's commit fails with ZOVA_CONFLICT. Each call checks a
+ * handle out for that call only, so a transaction must fit in one `exec`
+ * call; a transaction left open is rolled back when the call returns its
+ * handle.
  */
 export class AsyncPool {
   readonly #native: native.NativePool;
+  readonly #writerCount: number;
   #writes: Promise<void> = Promise.resolve();
   #closing = false;
   #closed = false;
@@ -36,6 +47,7 @@ export class AsyncPool {
 
   private constructor(pool: native.NativePool) {
     this.#native = pool;
+    this.#writerCount = pool.writerCount;
   }
 
   /** Open a pool on an existing database file. In-memory databases are refused. */
@@ -44,6 +56,7 @@ export class AsyncPool {
       return new AsyncPool(
         native.NativePool.open(path, {
           readerCount: options.readerCount,
+          writerCount: options.writerCount,
           readOnly: options.readOnly,
           busyTimeoutMs: options.busyTimeoutMs,
           extensions: nativeExtensionOptions(options.extensions),
@@ -56,6 +69,10 @@ export class AsyncPool {
 
   get readerCount(): number {
     return this.#native.readerCount;
+  }
+
+  get writerCount(): number {
+    return this.#writerCount;
   }
 
   get closed(): boolean {
@@ -71,7 +88,7 @@ export class AsyncPool {
     return this.#read(() => this.#native.asyncGetObject(id));
   }
 
-  /** Run SQL on the writer after every earlier write. */
+  /** Run SQL on a writer: after every earlier write when the pool has one writer. */
   exec(sql: string): Promise<void> {
     return this.#write(() => this.#native.asyncExec(sql));
   }
@@ -133,13 +150,17 @@ export class AsyncPool {
     if (this.#closing) {
       return Promise.reject(this.#closedError());
     }
-    const result = this.#writes.then(operation).catch((error: unknown) => {
+    // With one writer, each write waits for the one before it; with several,
+    // writes start at once, and close() still waits for every one of them.
+    const start = this.#writerCount > 1 ? Promise.resolve() : this.#writes;
+    const result = start.then(operation).catch((error: unknown) => {
       throw normalizeNativeError(error);
     });
-    this.#writes = result.then(
+    const settled = result.then(
       () => undefined,
       () => undefined,
     );
+    this.#writes = this.#writerCount > 1 ? Promise.all([this.#writes, settled]).then(() => undefined) : settled;
     return result;
   }
 }

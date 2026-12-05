@@ -1,0 +1,163 @@
+test-cwal
++- run test test-cwal-hooks w
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+sqlite: commit: constraint failed
+sqlite: insert into m1.t values (1, 'x'): constraint failed
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: insert into m1.t values (1, 'x'): constraint failed
+failed command: ./.zig-cache/o/e8424a3569af4a9efbc2223da410c454/test-cwal-hooks --cache-dir=./.zig-cache --seed=0xc83f6bdc --listen=-
+
+test-cwal
++- test-cwal-membership
+   +- run test test-cwal-membership w
+cwal: recovery refused at marker 42: no commit in WAL
+no-prepare-truncate at bind-attached: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 42: no commit in WAL
+no-prepare-truncate at bind-window: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 349: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 350: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 351: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 352: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 353: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 354: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 355: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 356: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 357: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 358: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 359: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 360: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 361: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 362: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 363: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 364: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 365: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 366: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 367: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 368: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 369: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 370: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 371: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 372: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 373: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 374: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 375: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 376: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 377: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 378: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 379: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 380: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 381: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 382: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 383: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 384: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 385: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 386: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 387: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 388: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 389: open: CommitSetNeedsRepair
+no-wal-listing: 41 crash points caught
+skip-pending-key: SqliteError
+undo-release-early: another set took the store while main's file listed it
+own-release-early: another set took the store while main's file listed it
+generation-outside-window: I2: 2 rows, store not routed
+failed command: ./.zig-cache/o/22f80d949b1b4218040b1c9223c688a1/test-cwal-membership --cache-dir=./.zig-cache --seed=0xc83f6bdc --listen=-
+
+Build Summary: 28/28 steps succeeded; 121/145 tests passed (24 skipped)
+test-cwal success
++- run test test-cwal 37 pass, 24 skip (61 total) 514ms MaxRSS:13M
+|  +- compile test test-cwal debug native success 1s MaxRSS:167M
+|     +- WriteFile cached
+|     +- compile lib zova_sqlite debug native cached 26ms MaxRSS:39M
+|     +- compile lib zova_sqlite debug native (reused)
+|     +- options cached
+|     +- translate-c cached 19ms MaxRSS:40M
+|     +- options cached
+|     +- options cached
+|     |  +- compile lib plugin_c_fixture debug native cached 33ms MaxRSS:40M
+|     |  +- compile lib plugin_cpp_fixture debug native cached 28ms MaxRSS:38M
+|     |  +- compile lib plugin_upgrade_fixture debug native cached 33ms MaxRSS:40M
+|     |  +- compile lib plugin_services_c_fixture debug native cached 31ms MaxRSS:37M
+|     |  +- compile lib plugin_services_cpp_fixture debug native cached 33ms MaxRSS:38M
+|     |  +- compile lib plugin_compatibility_c_fixture debug native cached 31ms MaxRSS:40M
+|     |  +- compile lib plugin_compatibility_cpp_fixture debug native cached 33ms MaxRSS:37M
+|     |  +- compile lib plugin_compatibility_upgrade_fixture debug native cached 27ms MaxRSS:39M
+|     |  +- compile lib plugin_recovery_c_fixture debug native cached 33ms MaxRSS:40M
+|     |  +- compile lib plugin_recovery_cpp_fixture debug native cached 31ms MaxRSS:40M
+|     |  +- compile lib plugin_zig_fixture debug native cached 33ms MaxRSS:41M
+|     +- translate-c cached 27ms MaxRSS:40M
++- run test test-cwal-hooks 61 pass (61 total) 37s MaxRSS:14M
+|  +- compile test test-cwal-hooks debug native success 2s MaxRSS:180M
+|     +- WriteFile (reused)
+|     +- compile lib zova_sqlite debug native (reused)
+|     +- compile lib zova_sqlite debug native (reused)
+|     +- options (reused)
+|     +- translate-c (reused)
+|     +- options cached
+|     +- options (+11 more reused dependencies)
+|     +- translate-c (reused)
++- test-cwal-membership success
+   +- run test test-cwal-membership 23 pass (23 total) 5m MaxRSS:32M
+      +- compile test test-cwal-membership debug native success 2s MaxRSS:213M
+         +- WriteFile (reused)
+         +- compile lib zova_sqlite debug native (reused)
+         +- compile lib zova_sqlite debug native (reused)
+         +- options (reused)
+         +- translate-c (reused)
+         +- options cached
+         +- options (+11 more reused dependencies)
+         +- translate-c (reused)
+
+
+real	5m47.360s
+user	3m10.723s
+sys	1m20.027s

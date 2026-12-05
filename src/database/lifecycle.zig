@@ -32,6 +32,7 @@ const validateBoundStoreTable = @import("validation.zig").validateBoundStoreTabl
 /// databases.
 pub fn createObjectStore(path: [:0]const u8) Error!void {
     if (!isZovaPath(path)) return error.NotZovaPath;
+    try @import("filesystem.zig").requireWritableLocal(path);
 
     const io = defaultIo();
     var file = std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
@@ -58,6 +59,7 @@ pub fn createObjectStore(path: [:0]const u8) Error!void {
 /// databases.
 pub fn createVectorStore(path: [:0]const u8) Error!void {
     if (!isZovaPath(path)) return error.NotZovaPath;
+    try @import("filesystem.zig").requireWritableLocal(path);
 
     const io = defaultIo();
     var file = std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
@@ -79,6 +81,7 @@ pub fn createVectorStore(path: [:0]const u8) Error!void {
 /// Create a standalone graph-store `.zova` file.
 pub fn createGraphStore(path: [:0]const u8) Error!void {
     if (!isZovaPath(path)) return error.NotZovaPath;
+    try @import("filesystem.zig").requireWritableLocal(path);
 
     const io = defaultIo();
     var file = std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {

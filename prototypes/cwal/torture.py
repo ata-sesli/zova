@@ -6,6 +6,9 @@ baseline uses the same VFS with the protocol off, so its failures show that
 the oracle detects torn commits and mixed snapshots.
 
 usage: torture.py [--work DIR] [--jobs N] [--only NAME ...]
+
+The #295 sections (bind, unbind, split, churn) also need Zova's
+ (MEMBERSHIP_BIN).
 """
 import argparse
 import concurrent.futures as cf
@@ -110,6 +113,14 @@ def snap_state(d):
     """The seqlock page's fields, read without opening the set."""
     out = run(["state", d]).stdout
     return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", out)}
+
+
+def multi_writer(state):
+    """Whether snap_state's fields come from the multi-writer engine's page.
+    Only that page reports a layout (3 from #314, 4 from #303's clean-close
+    flag, 5 from #295's member_op), so this holds for every later layout
+    too."""
+    return "layout" in state
 
 
 class Progress:
@@ -295,22 +306,55 @@ def surviving_readers(work, tpl, mode, trials, seed=11):
     return out
 
 
-def close_checkpoint(work, tpl, mode, n_syncs=40):
+class Workload:
+    """The two-file pair workload (writer/reader/check on the seeded
+    template), or with n the N-file one (nwriter/nreader/ncheck on an
+    n-file set, n = 1 included: single-file commits only)."""
+
+    def __init__(self, work, tpl, n=None):
+        self.work, self.tpl, self.n = work, tpl, n
+
+    def tag(self, name):
+        return name if self.n is None else f"{name}-n{self.n}"
+
+    def copy(self, d):
+        copyset(self.tpl if self.n is None else ntemplate(self.work, self.n), d)
+
+    def writer(self, d):
+        return ["writer", d] if self.n is None else ["nwriter", d, "--files", str(self.n)]
+
+    def reader(self, d):
+        return ["reader", d] if self.n is None else ["nreader", d, "--files", str(self.n)]
+
+    def acks(self, stdout):
+        return acks(stdout) if self.n is None else nacks(stdout)
+
+    def merge(self, acked, more):
+        if self.n is None:
+            return {key: max(acked[key], more[key]) for key in acked}
+        return acked + more
+
+    def check(self, d, mode, acked):
+        return check(d, mode, acked) if self.n is None else ncheck(d, self.n, mode, acked)[0]
+
+
+def close_checkpoint(work, tpl, mode, n_syncs=40, n=None):
     """One reader connection stays open while the writer is killed at each of
     its first fsyncs; the reader then hits Broken (or not), closes as the
     last connection (SQLite checkpoints on close if it can), and we check."""
+    wl = Workload(work, tpl, n)
     fails = []
     prog = Progress(f"{mode} close checkpoint", n_syncs)
     for k in range(1, n_syncs + 1):
-        d = os.path.join(work, f"cc-{mode}-{k}")
+        d = os.path.join(work, wl.tag(f"cc-{mode}-{k}"))
         rmset(d, ignore_errors=True)
-        copyset(tpl, d)
-        r = subprocess.Popen([BIN, "reader", d, "--mode", mode, "--threads", "1", "--duration-ms", "400"], stdout=subprocess.PIPE, text=True)
+        wl.copy(d)
+        r = subprocess.Popen([BIN] + wl.reader(d) + ["--mode", mode, "--threads", "1", "--duration-ms", "400"], stdout=subprocess.PIPE, text=True)
         time.sleep(0.05)
         e = dict(os.environ, CWAL_CRASH_AT=str(k), CWAL_CRASH_TAG="sync")
-        w = subprocess.run([BIN, "writer", d, "--mode", mode, "--rounds", "300", "--delay-us", "300"], env=e, capture_output=True, text=True)
+        w = subprocess.run([BIN] + wl.writer(d) + ["--mode", mode, "--rounds", "300", "--delay-us", "300"], env=e, capture_output=True, text=True)
         r.communicate()
-        err = check(d, mode, acks(w.stdout))
+        err = wl.check(d, mode, wl.acks(w.stdout))
         if err:
             fails.append((k, err))
         rmset(d, ignore_errors=True)
@@ -318,24 +362,25 @@ def close_checkpoint(work, tpl, mode, n_syncs=40):
     return fails
 
 
-def checkpoint_race(work, tpl, trials=3):
+def checkpoint_race(work, tpl, trials=3, n=None):
     """Snapshot opens skip SQLite's shared checkpoint lock and check the
     checkpoint counter instead. Widen the race: the writer pauses inside each
     checkpoint after choosing its end frame and before recording it, and the
     reader pauses inside the skipped lock. One reader thread, so no other
     read mark holds the checkpoint back. Each read then checks that no
     checkpoint recorded an intent to copy past its snapshot."""
+    wl = Workload(work, tpl, n)
     stats = Counter()
     errs = []
     for t in range(trials):
-        d = os.path.join(work, f"cr-{t}")
+        d = os.path.join(work, wl.tag(f"cr-{t}"))
         rmset(d, ignore_errors=True)
-        copyset(tpl, d)
+        wl.copy(d)
         we = dict(WINDOW_ENV, CWAL_CKPT_SCAN_DELAY_US="3000")
-        w = subprocess.Popen([BIN, "writer", d, "--mode", "cwal", "--rounds", "3000", "--delay-us", "100", "--ckpt", "passive"], env=we, stdout=subprocess.PIPE, text=True)
+        w = subprocess.Popen([BIN] + wl.writer(d) + ["--mode", "cwal", "--rounds", "3000", "--delay-us", "100", "--ckpt", "passive"], env=we, stdout=subprocess.PIPE, text=True)
         time.sleep(0.1)
         re_ = dict(os.environ, CWAL_CKPT_OPEN_DELAY_US="1000")
-        r = subprocess.run([BIN, "reader", d, "--mode", "cwal", "--threads", "1", "--duration-ms", "2500", "--hold-us", "5000"], env=re_, capture_output=True, text=True)
+        r = subprocess.run([BIN] + wl.reader(d) + ["--mode", "cwal", "--threads", "1", "--duration-ms", "2500", "--hold-us", "5000"], env=re_, capture_output=True, text=True)
         wout = w.communicate()[0]
         m = re.search(r"reader (.*)$", r.stdout, re.M)
         if m is None:
@@ -347,35 +392,36 @@ def checkpoint_race(work, tpl, trials=3):
             for kv in m.group(1).split():
                 k, v = kv.split("=")
                 stats[k] += int(v)
-        err = check(d, "cwal", acks(wout))
+        err = wl.check(d, "cwal", wl.acks(wout))
         if err:
             errs.append(err)
     return stats, errs
 
 
-def checkpoint_reset(work, tpl, trials=5):
+def checkpoint_reset(work, tpl, trials=5, n=None):
     """A writer killed while it holds an exclusive checkpoint lock leaves
     the checkpoint counter's active count raised, so every later snapshot
     open would take the real lock. The next writer must clear it, also while
     a reader keeps the set open."""
+    wl = Workload(work, tpl, n)
     out = []
     for t in range(trials):
-        d = os.path.join(work, f"ck-{t}")
+        d = os.path.join(work, wl.tag(f"ck-{t}"))
         rmset(d, ignore_errors=True)
-        copyset(tpl, d)
-        w = run(["writer", d, "--mode", "cwal", "--rounds", ROUNDS], {"CWAL_CRASH_TAG": "ckpt-locked", "CWAL_CRASH_AT": t + 1})
-        acked = acks(w.stdout)
+        wl.copy(d)
+        # nwriter checkpoints every 10th round, one lock per member: 60
+        # rounds reach crash point 5 on a one-file set.
+        w = run(wl.writer(d) + ["--mode", "cwal", "--rounds", ROUNDS if n is None else 3 * NROUNDS], {"CWAL_CRASH_TAG": "ckpt-locked", "CWAL_CRASH_AT": t + 1})
+        acked = wl.acks(w.stdout)
         stuck = snap_state(d).get("ckpt_active", 0)
-        r = subprocess.Popen([BIN, "reader", d, "--mode", "cwal", "--threads", "2", "--duration-ms", "1500"], stdout=subprocess.PIPE, text=True)
+        r = subprocess.Popen([BIN] + wl.reader(d) + ["--mode", "cwal", "--threads", "2", "--duration-ms", "1500"], stdout=subprocess.PIPE, text=True)
         time.sleep(0.1)
-        w2 = subprocess.run([BIN, "writer", d, "--mode", "cwal", "--rounds", "300", "--delay-us", "300", "--ckpt", "passive"], env=WINDOW_ENV, capture_output=True, text=True)
-        a2 = acks(w2.stdout)
-        for key in acked:
-            acked[key] = max(acked[key], a2[key])
+        w2 = subprocess.run([BIN] + wl.writer(d) + ["--mode", "cwal", "--rounds", "300", "--delay-us", "300", "--ckpt", "passive"], env=WINDOW_ENV, capture_output=True, text=True)
+        acked = wl.merge(acked, wl.acks(w2.stdout))
         rout = r.communicate()[0]
         stats = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", rout)}
         after = snap_state(d).get("ckpt_active", -1)
-        err = check(d, "cwal", acked)
+        err = wl.check(d, "cwal", acked)
         if w.returncode != -9 or w2.returncode != 0 or r.returncode != 0:
             err = err or f"exit codes writer={w.returncode} writer2={w2.returncode} reader={r.returncode}"
         out.append(dict(crash=t + 1, stuck=stuck, after=after, snapshot_reads=stats.get("snapshot_reads", 0), ckpt_fallbacks=stats.get("ckpt_fallbacks", 0), err=err))
@@ -387,7 +433,7 @@ def checkpoint_reset(work, tpl, trials=5):
 # N-file sets (nseed/nwriter/nreader/ncheck)
 # ---------------------------------------------------------------------------
 
-NFILES = (2, 3, 4, 8, 16, 32)
+NFILES = (1, 2, 3, 4, 8, 16, 32)
 # Every participating file's commit boundary: frame writes, WAL fsyncs,
 # wal-index publication (barriers), and the protocol's own steps.
 NTAGS = "write-wal,sync,shm-barrier,commit-hook,gate-acquire,phase-two"
@@ -406,9 +452,10 @@ def tagged(stdout):
     return int(m.group(1)) if m else None
 
 
-def ncheck(d, n, mode, acked, with_recovery=True, failed=()):
+def ncheck(d, n, mode, acked, with_recovery=True, failed=(), allow_gaps=False):
     """Return (failure line or None, recovery: none/rollback/-). failed
-    lists (k, txn) whose commit returned an error: each may be absent."""
+    lists (k, txn) whose commit returned an error: each may be absent.
+    allow_gaps drops the prefix check, for writers with disjoint keys."""
     path = d.rstrip("/") + ".acked"
     with open(path, "w") as f:
         f.writelines(f"{k} {t}\n" for k, t in acked)
@@ -417,6 +464,8 @@ def ncheck(d, n, mode, acked, with_recovery=True, failed=()):
         with open(d.rstrip("/") + ".failed", "w") as f:
             f.writelines(f"{k} {t}\n" for k, t in failed)
         extra = ["--failed-file", d.rstrip("/") + ".failed"]
+    if allow_gaps:
+        extra += ["--allow-gaps", "1"]
     r = run(["ncheck", d, "--files", n, "--mode", mode, "--acked-file", path] + extra)
     os.unlink(path)
     if failed:
@@ -602,7 +651,7 @@ def n_restart_chain(work, n, seed, runs=15):
             readers = [subprocess.Popen(reader_cmd, stdout=subprocess.PIPE, text=True) for _ in range(2)]
         # A random working set, so later writers often leave untouched a
         # file an earlier one was killed while writing.
-        use = rng.randint(2, n)
+        use = rng.randint(min(2, n), n)
         env = {}
         if rng.random() < 0.8:
             env = {"CWAL_CRASH_TAG": NTAGS, "CWAL_CRASH_AT": rng.randint(1, 30 * n)}
@@ -780,15 +829,17 @@ def competing_writers(work, n, procs, threads, seed, kill):
     rmset(d, ignore_errors=True)
     copyset(ntemplate(work, n), d)
     rnd = random.Random(seed)
-    cmd = lambda ms, s: [BIN, "nwriters", d, "--files", str(n), "--threads", str(threads), "--duration-ms", str(ms), "--seed", str(s)]
-    ws = [Timed(subprocess.Popen(cmd(3000, seed * 100 + i), stdout=subprocess.PIPE, text=True)) for i in range(procs)]
-    rs = start_readers(d, n, "cwal", 2, 2, 3200)
+    # Each writer thread gets its own id (--id-base + thread), and so its
+    # own keys: on the multi-writer engine writers hold the set together.
+    cmd = lambda ms, s, p: [BIN, "nwriters", d, "--files", str(n), "--threads", str(threads), "--duration-ms", str(ms), "--seed", str(s), "--id-base", str(p * threads)]
+    ws = [Timed(subprocess.Popen(cmd(3000, seed * 100 + i, i), stdout=subprocess.PIPE, text=True)) for i in range(procs)]
+    rs = start_readers(d, n, "cwal", 2, 2, 3200, extra=("--allow-gaps", "1"))
     killed = 0
     if kill:
         time.sleep(rnd.uniform(0.3, 2.0))
         ws[0].proc.kill()
         killed = 1
-        ws.append(Timed(subprocess.Popen(cmd(800, seed * 100 + 99), stdout=subprocess.PIPE, text=True)))
+        ws.append(Timed(subprocess.Popen(cmd(800, seed * 100 + 99, procs), stdout=subprocess.PIPE, text=True)))
     outs = [w.finish(stop=False) for w in ws]
     stats = reader_total([r.communicate()[0] for r in rs])
     acked = [a for o in outs for a in nacks(o)]
@@ -797,7 +848,7 @@ def competing_writers(work, n, procs, threads, seed, kill):
         m = re.search(r"^writers (.*)$", o, re.M)
         if m:
             wst.update({k: int(v) for k, v in (kv.split("=") for kv in m.group(1).split())})
-    err, _ = ncheck(d, n, "cwal", acked)
+    err, _ = ncheck(d, n, "cwal", acked, allow_gaps=True)
     if not err and any(w.proc.returncode not in (0, -9) for w in ws):
         err = f"writer exit codes {[w.proc.returncode for w in ws]}"
     rmset(d, ignore_errors=True)
@@ -1129,7 +1180,7 @@ def solo_matrix(work, jobs, max_at=16):
 # Metadata operations whose durability the power-loss model tracks: file
 # creation, deletion and truncation, and the syncs that make them durable.
 # The matrix runs 30 rounds so that round 29 is a TRUNCATE checkpoint.
-META_TAGS = "open-create,delete,truncate,recover-unlink-shm,sync"
+META_TAGS = "open-create,delete,truncate,recover-reset-shm,sync"
 
 LOCK_SUFFIXES = ("-cwal-gate", "-cwal-alive", "-cwal-writer", "-cwal-live", "-cwal-snap")
 
@@ -1589,8 +1640,9 @@ def dp_no_cross_flag(work):
     keeping the set open (so no recovery runs): a new writer must refuse
     (Broken, exit 3), readers must see no mixed state, and recovery after
     the last handle closes must repair the set. On the multi-writer engine
-    (page layout 3, #314 section 4) the dead commit is fenced instead, and
-    the new writer recovers the fence online while the holder stays open."""
+    (page layout 3 or later, #314 section 4) the dead commit is fenced
+    instead, and the new writer recovers the fence online while the holder
+    stays open."""
     d, h, err = torn_under_holder(work, "xflag", "commit-sync-next")
     if err:
         kill(h)
@@ -1602,11 +1654,11 @@ def dp_no_cross_flag(work):
     mixed = int(m.group(1)) if m else -1
     release(h)
     cerr, rec = ncheck(d, 3, "cwal", [])
-    if st.get("layout") == 3:
+    if multi_writer(st):
         log = debug_log(d)
         fence = "dead commit" in log and re.search(r"fence \d+ (dropped|completed)", log) is not None
         ok = fence and w2.returncode == 0 and rd.returncode == 0 and mixed == 0 and cerr is None
-        return ok, f"layout=3 fence_recovered={fence} writer2_exit={w2.returncode} reader_exit={rd.returncode} mixed={mixed} check={cerr or 'ok'} recovery={rec}"
+        return ok, f"layout={st['layout']} fence_recovered={fence} writer2_exit={w2.returncode} reader_exit={rd.returncode} mixed={mixed} check={cerr or 'ok'} recovery={rec}"
     ok =st.get("seq", 0) % 2 == 1 and st.get("cross") == 1 and w2.returncode == 3 and rd.returncode == 0 and mixed == 0 and cerr is None and rec == "rollback"
     return ok, f"seq={st.get('seq')} cross={st.get('cross')} writer2_exit={w2.returncode} reader_exit={rd.returncode} mixed={mixed} check={cerr or 'ok'} recovery={rec}"
 
@@ -1633,6 +1685,41 @@ def dp_late_alone(work):
     return ok, f"paused={reached} reader_exit={o.returncode} reads={reads} mixed={mixed} late_alone_path={late} check={cerr or 'ok'} recovery={rec}"
 
 
+def dp_late_alone_solo(work, n):
+    """dp_late_alone with a dead single-member commit (#294), on an n-file
+    set: the writer, killed at its WAL sync, leaves frames on main past
+    mxFrame (written, unpublished), and the last other handle dies while an
+    opener is paused before SQLite maps the wal-index. SQLite empties the
+    -shm and asks for the write lock to rebuild it; the dead commit's death
+    check runs first and must let the rebuild go on, so the opener reads a
+    consistent set (it used to refuse until SQLITE_PROTOCOL)."""
+    d = dp_set(work, f"late-solo-{n}", n)
+    h, line = holder(d, n)
+    if line != "ready":
+        kill(h)
+        return False, f"holder: {line}"
+    w0 = run(["nexec", d, "--files", n], input="insert into main.t values (1, 0, 1, 1, randomblob(300))\n")
+    if w0.returncode != 0 or w0.stdout.split() != ["ok"]:
+        kill(h)
+        return False, f"setup commit: {' '.join(w0.stdout.split())}"
+    w1 = run(["nexec", d, "--files", n], input="insert into main.t values (2, 0, 1, 1, randomblob(300))\n", env={"CWAL_CRASH_TAG": "sync", "CWAL_CRASH_AT": 1})
+    if w1.returncode != -9:
+        kill(h)
+        return False, f"writer not killed at its first sync: exit {w1.returncode}"
+    o, pf, reached = paused(["nreader", d, "--files", n, "--threads", 1, "--duration-ms", 1500], d, extra_env={"CWAL_DEBUG": 1})
+    kill(h)
+    go(pf)
+    out, _ = o.communicate(timeout=60)
+    reads = int((re.search(r"reads=(\d+)", out) or [0, -1])[1])
+    mixed = int((re.search(r"mixed=(\d+)", out) or [0, -1])[1])
+    broken = int((re.search(r"broken=(\d+)", out) or [0, -1])[1])
+    log = debug_log(d)
+    rebuilt = "wal-index needs a rebuild" in log
+    cerr, rec = ncheck(d, n, "cwal", [])
+    ok = reached and o.returncode == 0 and reads > 0 and mixed == 0 and broken == 0 and cerr is None
+    return ok, f"paused={reached} reader_exit={o.returncode} reads={reads} mixed={mixed} broken={broken} death_check_rebuild={rebuilt} check={cerr or 'ok'} recovery={rec}"
+
+
 def dp_r3(work, same_process):
     """R3. A dead writer's cross-file commit is published on main (window
     open) and an ordinary connection checkpoints it into main.db. The
@@ -1643,12 +1730,12 @@ def dp_r3(work, same_process):
     read before mapping) and refuse, changing no WAL. With same_process,
     the opener's process also holds a handle on an unrelated set.
 
-    On the multi-writer engine (page layout 3) an opener that is not alone
-    refuses a page of another layout before it reads any head, so the late
-    alone path is not reachable this way (dp_late_alone covers it). The
-    opener must refuse at once, and the next opener, alone once the holder
-    died, must see the checkpointed torn commit and refuse; neither changes
-    a WAL."""
+    On the multi-writer engine (page layout 3 or later) an opener that is
+    not alone refuses a page of another layout before it reads any head, so
+    the late alone path is not reachable this way (dp_late_alone covers it).
+    The opener must refuse at once, and the next opener, alone once the
+    holder died, must see the checkpointed torn commit and refuse; neither
+    changes a WAL."""
     name = "r3-proc" if same_process else "r3"
     d, h, err = torn_under_holder(work, name, "commit-sync-next")
     if err:
@@ -1660,7 +1747,7 @@ def dp_r3(work, same_process):
             "print(*r, flush=True)\n"
             "os._exit(0)\n")
     ck = subprocess.run([sys.executable, "-c", code, os.path.join(d, "main.db")], capture_output=True, text=True).stdout.split()
-    layout = snap_state(d).get("layout")
+    st = snap_state(d)
     os.remove(os.path.join(d, "main.db-cwal-snap"))
     before = wal_sizes(d)
     args = ["nexec", d, "--files", 3, "--role", "reader", "--ready", 1] + (["--hold", other, "--hold-files", 2] if same_process else [])
@@ -1673,7 +1760,7 @@ def dp_r3(work, same_process):
     late = "alone after mapping" in log
     seen = "torn commit already checkpointed" in log
     ckpt_ok = len(ck) == 3 and ck[0] == "0" and int(ck[2]) > 0 and ck[1] == ck[2]
-    if layout == 3:
+    if multi_writer(st):
         refused = "shared page layout 0" in log and not seen
         o2 = run(args, {"CWAL_DEBUG": 1}, input="")
         alone_out = o2.stdout + o2.stderr
@@ -1682,7 +1769,7 @@ def dp_r3(work, same_process):
         ok = ckpt_ok and refused and "open-error ProtocolViolation" in out and after == before and "open-error ProtocolViolation" in alone_out and after2 == before and seen
         if other:
             rmset(other, ignore_errors=True)
-        return ok, f"layout=3 outsider_ckpt={'/'.join(ck)} shared_refused={refused} opener={' '.join(out.split())[:40]} alone_opener={' '.join(alone_out.split())[-40:]} wal_unchanged={after == before and after2 == before} backfill_seen={seen}"
+        return ok, f"layout={st['layout']} outsider_ckpt={'/'.join(ck)} shared_refused={refused} opener={' '.join(out.split())[:40]} alone_opener={' '.join(alone_out.split())[-40:]} wal_unchanged={after == before and after2 == before} backfill_seen={seen}"
     ok = ckpt_ok and reached and "open-error ProtocolViolation" in out and after == before and late and seen
     if other:
         rmset(other, ignore_errors=True)
@@ -1697,8 +1784,8 @@ def dp_r6(work, mode):
       outsider copies the torn commit into main.db and dies without
       closing, so the opener's marker read rebuilds main's wal-index and
       loses nBackfill. Recovery must refuse and change no WAL.
-    - open: the same, but the outsider stays open. Recovery must refuse
-      and change no WAL.
+    - open: the same, but the outsider stays open. The opener cannot own
+      main (#351): it must return Busy and change no WAL.
     - truncate: at recover-truncate (every torn member checked, none
       truncated); the outsider's checkpoint must fail, and recovery must
       roll the set back consistently.
@@ -1740,7 +1827,8 @@ def dp_r6(work, mode):
     if mode == "truncate":
         ok = reached and ck[:1] == ["err"] and out.split()[:1] == ["ready"] and cerr is None and after["main.db"] < before["main.db"]
     else:
-        ok = ckpt_done and reached and "open-error ProtocolViolation" in out and after == before and reason != "-"
+        refusal = "open-error Busy" if mode == "open" else "open-error ProtocolViolation"
+        ok = ckpt_done and reached and refusal in out and after == before and reason != "-"
     return ok, (f"outsider_ckpt={'/'.join(ck)} paused={reached} opener={' '.join(out.split())[:40]} "
                 f"wal_unchanged={after == before} wal={before}->{after} refusal={reason} check={cerr or 'ok'} recovery={rec}")
 
@@ -1748,6 +1836,8 @@ def dp_r6(work, mode):
 def delay_point_tests(work):
     return [("no-cross-flag: new writer after a dead cross window", *dp_no_cross_flag(work)),
             ("no-late-alone: last holder dies during open", *dp_late_alone(work)),
+            ("no-late-alone: dead single-member commit, 1 file", *dp_late_alone_solo(work, 1)),
+            ("no-late-alone: dead single-member commit, 3 files", *dp_late_alone_solo(work, 3)),
             ("R3: foreign checkpoint + late alone", *dp_r3(work, False)),
             ("R3: same, opener holds another set", *dp_r3(work, True)),
             ("R6: foreign ckpt during recovery, outsider dies", *dp_r6(work, "dies")),
@@ -1820,6 +1910,42 @@ def ownership_static(work, da, db, dc):
     return rows
 
 
+def ownership_one(work, da):
+    """One-member sets (#294): D's only member is A's s2.db (symlink), so
+    each set refuses the other in both directions; A's main alone joins A's
+    set; E, a one-member set of its own, opens twice in one process."""
+    rows = []
+
+    def case(name, ok, detail):
+        rows.append((name, ok, detail))
+
+    dd = dp_set(work, "own-d", 1)
+    _link_member(dd, "main.db", os.path.join(da, "s2.db"))
+    h, line = holder(da, 3)
+    for role in ("reader", "writer"):
+        r = own_open(dd, 1, role)
+        case(f"1-member D ({role}) on A's member while A held", line == "ready" and r == "open-error MemberOwned", r)
+    r = own_open(da, 1)
+    case("A's main alone (1 member) joins A's set", r == "ready ok", r)
+    release(h)
+    h, line = holder(dd, 1)
+    r = own_open(da, 3, "writer")
+    case("A (writer) while 1-member D held", line == "ready" and r == "open-error MemberOwned", r)
+    release(h)
+    r = own_open(dd, 1, extra=["--hold", da, "--hold-files", 3])
+    case("1-member D while A held, same process", r == "open-error MemberOwned", r)
+    _unlink_links(dd)
+    de = dp_set(work, "own-e", 1)
+    h, line = holder(de, 1)
+    r = own_open(de, 1, "writer", extra=["--hold", de, "--hold-files", 1])
+    case("1-member E twice in one process, another holding it", line == "ready" and r == "ready ok", r)
+    release(h)
+    for d, n in ((da, 3), (de, 1)):
+        cerr, _ = ncheck(d, n, "cwal", [])
+        case(f"{os.path.basename(d)} intact after the one-member cases", cerr is None, cerr or "check ok")
+    return rows
+
+
 def ownership_race(work, d1, n1, d2, n2, procs=2, threads=2, ms=2000):
     """procs processes of `threads` threads open and close set 1 or set 2
     at random. Returns (overlapping intervals, opened, refused, errors)."""
@@ -1869,7 +1995,7 @@ def ownership_tests(work):
         rows.append((f"{os.path.basename(d)} intact after the races", cerr is None, cerr or "check ok"))
     _unlink_links(db)
     _unlink_links(dc)
-    return rows + ownership_hardlinks(work) + ownership_bind(work)
+    return rows + ownership_one(work, da) + ownership_hardlinks(work) + ownership_bind(work)
 
 
 def _hardlink_member(d, name, target):
@@ -1978,6 +2104,205 @@ def ownership_bind_child(work):
     for name, ok, detail in rows:
         print(f"ROW\t{name}\t{int(bool(ok))}\t{' '.join(str(detail).split())}", flush=True)
 
+# ---------------------------------------------------------------------------
+# #295: live membership (bind, unbind, split) under writers and readers
+# ---------------------------------------------------------------------------
+# Driven by Zova's `zova-cwal-membership` (src/test_cwal_membership_driver.zig,
+# `zig build cwal-membership-driver`, test hooks on): the membership calls
+# live in Zova, not in the prototype's `cwal` command.
+
+MBIN = os.environ.get("MEMBERSHIP_BIN") or os.path.join(HERE, "..", "..", "zig-out", "bin", "zova-cwal-membership")
+# Zova's CLI (`zig build`), for `check --deep` after each reopen.
+ZOVA_CLI = os.environ.get("ZOVA_CLI") or os.path.join(HERE, "..", "..", "zig-out", "bin", "zova")
+# The pause points of each call (src/zova.zig; `*-window` fires in the
+# commit hook). A split runs the bind's steps.
+MPOINTS = {
+    "bind": ["bind-gate", "bind-prepared", "bind-pending", "bind-attached", "bind-window", "bind-committed", "bind-checkpointed"],
+    "unbind": ["unbind-gate", "unbind-window", "unbind-committed", "unbind-checkpointed"],
+}
+MPOINTS["split"] = MPOINTS["bind"]
+# (files, bound): a small set, and a set that ends at main plus 30 stores.
+MSIZES = {"bind": [(4, 2), (30, 29)], "unbind": [(4, 3), (30, 30)], "split": [(1, 0)]}
+
+
+def mrun(args, env=None, timeout=120):
+    return subprocess.run([MBIN] + [str(a) for a in args], env=_env(env), capture_output=True, text=True, timeout=timeout)
+
+
+def mpopen(args, out, env=None):
+    return subprocess.Popen([MBIN] + [str(a) for a in args], env=_env(env), stdout=open(out, "w"), stderr=subprocess.STDOUT)
+
+
+def mcreate(d, op, files, bound):
+    rmset(d)
+    os.makedirs(d)
+    r = mrun(["create-split", d, files] if op == "split" else ["create", d, files, bound])
+    if r.returncode != 0:
+        raise RuntimeError(f"create {d}: {r.stdout.strip()}")
+
+
+def mtarget(op, files, bound):
+    """The store index the call binds, unbinds or splits into."""
+    return bound + 1 if op in ("bind", "split") else bound
+
+
+def macked(outs):
+    keys = []
+    for o in outs:
+        if os.path.exists(o):
+            keys += re.findall(r"^ack (\S+)$", open(o).read(), re.M)
+    return keys
+
+
+def mcheck(d, outs):
+    """Reopen and check I1-I4 with every acknowledged writer commit, then
+    run `zova check --deep` on the reopened set."""
+    ack_file = d + ".acks"
+    with open(ack_file, "w") as f:
+        f.write("".join(k + "\n" for k in macked(outs)))
+    r = mrun(["check", d, ack_file], timeout=300)
+    lines = r.stdout.strip().splitlines()
+    if not (r.returncode == 0 and lines and lines[-1].startswith("ok")):
+        return lines[-1] if lines else f"check exit {r.returncode}"
+    r = subprocess.run([ZOVA_CLI, "check", "--deep", os.path.join(d, "main.zova")], env=_env(None), capture_output=True, text=True, timeout=300)
+    if r.returncode != 0 or "status: ok" not in r.stdout:
+        out = (r.stderr or r.stdout).strip().splitlines()
+        return f"check --deep exit {r.returncode}: {out[-1] if out else ''}"
+    return None
+
+
+def mmixed(reader_out):
+    text = open(reader_out).read() if os.path.exists(reader_out) else ""
+    return re.findall(r"^mixed .*$", text, re.M)
+
+
+def mwait_acks(outs, n, timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if all(len(macked([o])) >= n for o in outs):
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def mkill_all(procs):
+    for p in procs:
+        if p.poll() is None:
+            p.kill()
+    for p in procs:
+        p.wait(timeout=30)
+
+
+def membership_point(work, op, files, bound, point, writers=2):
+    """Run `op` while `writers` writer processes and a reader process use
+    the set; the calling process dies at `point` (CWAL_KILL), so its
+    commit window, gate and reservations are left to the survivors. The
+    survivors must keep committing; then every process is killed and the
+    reopened set must hold I1-I4."""
+    d = os.path.join(work, f"m-{op}-{files}-{point}")
+    mcreate(d, op, files, bound)
+    outs = [d + f".w{i}" for i in range(writers)]
+    procs = [mpopen(["writer", d, f"w{i}", 100 + i, 1_000_000], o) for i, o in enumerate(outs)]
+    procs.append(mpopen(["reader", d, 600_000], d + ".r"))
+    res = {"point": point, "files": files}
+    try:
+        if not mwait_acks(outs, 3):
+            res["err"] = "writers made no progress before the call"
+            return res
+        r = mrun([op, d, mtarget(op, files, bound)], env={"CWAL_KILL": point})
+        res["call_rc"] = r.returncode
+        res["call"] = (r.stdout.strip().splitlines() or [""])[-1]
+        if r.returncode == 0:
+            res["err"] = f"call finished without reaching {point}: {res['call']}"
+            return res
+        before = [len(macked([o])) for o in outs]
+        # The survivors' next commits run the death check of the killed
+        # handle; each must commit again.
+        progressed = mwait_acks(outs, max(before) + 3, timeout=30)
+        res["progress"] = [len(macked([o])) - b for o, b in zip(outs, before)]
+        if not progressed:
+            res["err"] = f"survivors stalled after the kill: {res['progress']}"
+    finally:
+        mkill_all(procs)
+    res["mixed"] = mmixed(d + ".r")
+    res["check"] = mcheck(d, outs)
+    if not res.get("err") and (res["mixed"] or res["check"]):
+        res["err"] = res["check"] or res["mixed"][0]
+    if not res.get("err"):
+        rmset(d)
+    return res
+
+
+def membership_powerloss(work, op, files, bound, seed, at):
+    """The call alone, crashed at CWAL event `at` with power loss (writes
+    since each file's last sync dropped or kept by `seed`); then I1-I4."""
+    d = os.path.join(work, f"mp-{op}-{files}-{seed}-{at}")
+    mcreate(d, op, files, bound)
+    r = mrun([op, d, mtarget(op, files, bound)], env={"CWAL_CRASH_AT": at, "CWAL_POWERLOSS": 1, "CWAL_SEED": seed})
+    finished = r.returncode == 0
+    err = mcheck(d, [])
+    if err is None:
+        rmset(d)
+    return {"at": at, "seed": seed, "finished": finished, "err": err}
+
+
+def membership_events(work, op, files, bound):
+    d = os.path.join(work, f"me-{op}-{files}")
+    mcreate(d, op, files, bound)
+    r = mrun([op, d, mtarget(op, files, bound)])
+    rmset(d)
+    m = re.search(r"events=(\d+)", r.stdout)
+    if r.returncode != 0 or not m:
+        raise RuntimeError(f"{op} on {files} files: {r.stdout.strip()}")
+    return int(m.group(1))
+
+
+def membership_churn(work, files, bound, seed, seconds, writers=2, churners=2):
+    """Writers, a reader and churners (random binds and unbinds) for a
+    while, then every process is killed at once; I1-I4 on reopen."""
+    d = os.path.join(work, f"mc-{files}-{seed}")
+    mcreate(d, "bind", files, bound)
+    outs = [d + f".w{i}" for i in range(writers)]
+    procs = [mpopen(["writer", d, f"w{i}", seed * 10 + i, 1_000_000], o) for i, o in enumerate(outs)]
+    procs.append(mpopen(["reader", d, 600_000], d + ".r"))
+    couts = [d + f".c{i}" for i in range(churners)]
+    procs += [mpopen(["churn", d, seed * 10 + 5 + i, 1_000_000], o) for i, o in enumerate(couts)]
+    time.sleep(seconds)
+    errs = [l for o in outs + couts for l in re.findall(r"^(?:err|error) .*$", open(o).read(), re.M)]
+    changes = sum(len(re.findall(r"^ack (?:bind|unbind) ", open(o).read(), re.M)) for o in couts)
+    mkill_all(procs)
+    mixed = mmixed(d + ".r")
+    err = mcheck(d, outs)
+    res = {"seed": seed, "files": files, "acked": len(macked(outs)), "changes": changes, "err": err or (mixed[0] if mixed else None) or (errs[0] if errs else None)}
+    if not res["err"]:
+        rmset(d)
+    return res
+
+
+def membership_section(work, op, jobs, powerloss_seeds, plcap):
+    """One section (`bind`, `unbind` or `split`): a kill at every pause
+    point with writers and a reader running, on each set size; then power
+    loss at sampled events of the call alone. Returns whether it failed."""
+    failed = False
+    for files, bound in MSIZES[op]:
+        items = [(files, bound, pt) for pt in MPOINTS[op]]
+        rows = parallel(lambda it: membership_point(work, op, *it), items, max(1, jobs // 4), f"{op} kill points ({files} files)")
+        for r in rows:
+            print(f"{op} {files} files kill at {r['point']:20} progress={r.get('progress')} mixed={len(r.get('mixed', []))} check={r.get('check') or 'ok'} {'FAIL ' + r['err'] if r.get('err') else 'ok'}", flush=True)
+            failed |= bool(r.get("err"))
+        n = membership_events(work, op, files, bound)
+        stride = max(1, n // plcap)
+        pts = [(s, at) for s in powerloss_seeds for at in range(1, n + 1, stride)]
+        rows = parallel(lambda it: membership_powerloss(work, op, files, bound, *it), pts, jobs, f"{op} power loss ({files} files, {n} events)")
+        fails = [r for r in rows if r["err"]]
+        print(f"{op} {files} files power loss: events={n} stride={stride} runs={len(rows)} finished={sum(r['finished'] for r in rows)} failures={len(fails)}", flush=True)
+        for r in fails[:5]:
+            print(f"    seed {r['seed']} at {r['at']}: {r['err']}", flush=True)
+        failed |= bool(fails)
+    return failed
+
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", default=os.environ.get("CWAL_WORK", "/tmp/cwal-torture"))
@@ -1991,6 +2316,9 @@ def main():
     ap.add_argument("--io-positions", type=int, default=12, help="failure points per I/O error case")
     ap.add_argument("--allcap", type=int, default=4000, help="max crash points per all-event matrix")
     ap.add_argument("--split-dirs", nargs="*", default=[], help="put N-file set members on these directories too (other filesystems)")
+    ap.add_argument("--membership-plcap", type=int, default=150, help="max power-loss crash points per membership call and set size")
+    ap.add_argument("--churn-rounds", type=int, default=8)
+    ap.add_argument("--churn-seconds", type=float, default=3.0)
     ap.add_argument("--bind-child", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.bind_child:
@@ -2067,27 +2395,31 @@ def main():
 
     if want("ckptrace"):
         print("== checkpoint starts during a snapshot open (widened race)", flush=True)
-        stats, errs = checkpoint_race(a.work, tpl)
-        print(f"cwal: {dict(stats)} check_failures={len(errs)}")
-        for e in errs[:3]:
-            print("    ", e)
-        failed |= stats["ckpt_violations"] != 0 or stats["mixed"] != 0 or bool(errs) or (stats["ckpt_races"] == 0 and os.environ.get("CWAL_MUTATE") != "no-ckpt-skip")
+        # The pair workload, and the one-file set when --files has 1.
+        for n in [None] + [x for x in a.files if x == 1]:
+            stats, errs = checkpoint_race(a.work, tpl, n=n)
+            print(f"{'pair' if n is None else f'{n} files'} cwal: {dict(stats)} check_failures={len(errs)}")
+            for e in errs[:3]:
+                print("    ", e)
+            failed |= stats["ckpt_violations"] != 0 or stats["mixed"] != 0 or bool(errs) or (stats["ckpt_races"] == 0 and os.environ.get("CWAL_MUTATE") != "no-ckpt-skip")
 
     if want("ckptreset"):
         print("== writer killed holding a checkpoint lock; the next writer clears the counter", flush=True)
-        res = checkpoint_reset(a.work, tpl)
-        for r in res:
-            print(f"    crash at ckpt-locked#{r['crash']}: active after crash={r['stuck']} after next writer={r['after']} snapshot_reads={r['snapshot_reads']} ckpt_fallbacks={r['ckpt_fallbacks']} check={'ok' if not r['err'] else r['err']}")
-        failed |= any(r["stuck"] == 0 or r["after"] != 0 or r["err"] for r in res)
+        for n in [None] + [x for x in a.files if x == 1]:
+            res = checkpoint_reset(a.work, tpl, n=n)
+            for r in res:
+                print(f"    {'pair' if n is None else f'{n} files'} crash at ckpt-locked#{r['crash']}: active after crash={r['stuck']} after next writer={r['after']} snapshot_reads={r['snapshot_reads']} ckpt_fallbacks={r['ckpt_fallbacks']} check={'ok' if not r['err'] else r['err']}")
+            failed |= any(r["stuck"] == 0 or r["after"] != 0 or r["err"] for r in res)
 
     if want("closeckpt"):
         print("== last reader closes after the writer is killed at each of its first 40 fsyncs", flush=True)
-        for mode in ("plain", "cwal"):
-            fails = close_checkpoint(a.work, tpl, mode)
-            print(f"{mode}: runs=40 check_failures={len(fails)}")
-            for k, e in fails[:3]:
-                print(f"     sync#{k} {e[:120]}")
-            failed |= mode == "cwal" and bool(fails)
+        for n in [None] + [x for x in a.files if x == 1]:
+            for mode in ("plain", "cwal"):
+                fails = close_checkpoint(a.work, tpl, mode, n=n)
+                print(f"{'pair' if n is None else f'{n} files'} {mode}: runs=40 check_failures={len(fails)}")
+                for k, e in fails[:3]:
+                    print(f"     sync#{k} {e[:120]}")
+                failed |= mode == "cwal" and bool(fails)
 
     if want("nfiles"):
         print(f"== N files: process crash at every commit-boundary event ({NTAGS})", flush=True)
@@ -2098,7 +2430,7 @@ def main():
                 for r, cnt in Counter(reason(e) for _, _, e in fails).most_common(3):
                     print(f"    {cnt:5d}  {r}")
                 failed |= mode == "cwal" and (bool(fails) or crashed != runs)
-                if mode == "cwal" and n in (3, 8, 32) and snaps:
+                if mode == "cwal" and n in (1, 3, 8, 32) and snaps:
                     nt, total_r, rfails = recovery_crash(a.work, snaps, a.jobs, cap=8, files=n)
                     print(f"{n} files cwal recovery crash: torn states={nt} runs={total_r} failures={len(rfails)}")
                     for f in rfails[:3]:
@@ -2106,7 +2438,7 @@ def main():
                     failed |= bool(rfails)
                 drop_snaps(snaps)
         print("== N files: power loss at every commit-boundary event (sampled)", flush=True)
-        for n in [x for x in a.files if x in (3, 8, 32)]:
+        for n in [x for x in a.files if x in (1, 3, 8, 32)]:
             for mode in ("plain", "cwal"):
                 total, runs, crashed, fails, recoveries, snaps = n_crash_matrix(a.work, n, mode, a.jobs, pl, cap=a.ncap)
                 drop_snaps(snaps)
@@ -2133,7 +2465,8 @@ def main():
 
     if want("ndangle"):
         print("== N files: frames a killed writer left unpublished, next writer skips that file", flush=True)
-        for n in a.files:
+        # The next writer skips one file and writes the others: two or more.
+        for n in [x for x in a.files if x >= 2]:
             total, runs, crashed, reader_ok, fails, stats = n_dangling(a.work, n, a.jobs)
             print(f"{n} files: syncs={total} runs={runs} crashed={crashed} reader_ok={reader_ok} mixed={stats['mixed']} failures={len(fails)}")
             for r, cnt in Counter(reason(e) for _, _, e in fails).most_common(3):
@@ -2154,13 +2487,14 @@ def main():
 
     if want("nsem"):
         print("== N files: transaction semantics (nsem) with long-lived readers", flush=True)
-        for n in a.files:
+        # nsem's scenarios are cross-file transactions: two or more files.
+        for n in [x for x in a.files if x >= 2]:
             for mode in ("plain", "cwal"):
                 for seed in (1, 2):
                     stats, err, counts = n_sem(a.work, n, mode, seed)
                     keys = ("reads", "mixed", "broken", "snapshot_reads", "ckpt_violations")
                     print(f"{n} files {mode} seed={seed}: {dict((k, stats[k]) for k in keys)} check={'ok' if not err else err}")
-                    if seed == 1 and n == a.files[0]:
+                    if seed == 1 and n == min(x for x in a.files if x >= 2):
                         print(f"    scenarios: {counts}")
                     failed |= bool(err) or (mode == "cwal" and (stats["mixed"] != 0 or stats["ckpt_violations"] != 0 or stats["reads"] == 0))
 
@@ -2203,7 +2537,7 @@ def main():
 
     if want("writers"):
         print("== competing writers: processes x threads contend for the writer lock, readers running", flush=True)
-        for n in [x for x in a.files if x in (2, 3, 8, 32)]:
+        for n in [x for x in a.files if x in (1, 2, 3, 8, 32)]:
             for procs, threads in ((1, 8), (4, 1), (4, 4)):
                 for seed, kill in ((1, False), (2, True), (3, True)):
                     st, wst, nack, killed, err = competing_writers(a.work, n, procs, threads, seed, kill)
@@ -2212,7 +2546,7 @@ def main():
 
     if want("longsnap"):
         print("== long-lived snapshot (1.5 s) under a saturating writer", flush=True)
-        for n in [x for x in a.files if x in (3, 32)]:
+        for n in [x for x in a.files if x in (1, 3, 32)]:
             for ckpt in ("passive", "all"):
                 for mode in ("plain", "cwal"):
                     h, st, err, rate, stall, peak, final = long_snapshot(a.work, n, mode, ckpt)
@@ -2221,7 +2555,7 @@ def main():
 
     if want("ckptpoints"):
         print("== checkpoint race with a pause at each checkpoint-counter point", flush=True)
-        for n in [x for x in a.files if x in (2, 8)]:
+        for n in [x for x in a.files if x in (1, 2, 8)]:
             for point in CKPT_POINTS:
                 st, writers, active, err = ckpt_point_race(a.work, n, point)
                 print(f"{n} files {point}: writers={writers} reads={st['reads']} ckpt_races={st['ckpt_races']} fallbacks={st['ckpt_fallbacks']} reader_ckpt_locks={st['ckpt_locks']} violations={st['ckpt_violations']} mixed={st['mixed']} active_after={active} check={'ok' if not err else err}", flush=True)
@@ -2229,7 +2563,7 @@ def main():
 
     if want("ckptkill"):
         print("== writer killed at each checkpoint-counter point; next writer clears the counter while readers run", flush=True)
-        for n in [x for x in a.files if x in (2, 8)]:
+        for n in [x for x in a.files if x in (1, 2, 8)]:
             for tag, ats in KILL_POINTS:
                 for at in ats:
                   for fresh in (False, True):
@@ -2240,7 +2574,7 @@ def main():
 
     if want("ioerr"):
         print("== injected I/O errors (ENOSPC, EIO, failed fsync; one-shot and sticky) under power loss, clean exit or crash", flush=True)
-        for n, mode in [(x, "cwal") for x in a.files if x in (2, 3, 8)] + [(x, "plain") for x in a.files if x == 3]:
+        for n, mode in [(x, "cwal") for x in a.files if x in (1, 2, 3, 8)] + [(x, "plain") for x in a.files if x == 3]:
             PL_TOTALS.clear()
             results = ioerr_matrix(a.work, n, mode, a.jobs, a.io_positions)
             print(f"{n} files {mode} power-loss model: {dict(PL_TOTALS)}")
@@ -2272,7 +2606,7 @@ def main():
 
     if want("ioerrreaders"):
         print("== injected I/O errors with 2 reader processes x 2 threads", flush=True)
-        for n in [x for x in a.files if x in (3, 8)]:
+        for n in [x for x in a.files if x in (1, 3, 8)]:
             for case in (("sync-wal", "eio", 0), ("write-wal", "eio", 0), ("write-wal", "full", 1), ("sync-db", "eio", 0)):
                 for at in (5, 20, 60):
                     r = ioerr_readers(a.work, n, case, at)
@@ -2345,7 +2679,7 @@ def main():
 
     if want("readerkill"):
         print("== reader processes killed (at random events and by SIGKILL) while a writer and other readers run", flush=True)
-        for n in [x for x in a.files if x in (2, 3, 8, 32)]:
+        for n in [x for x in a.files if x in (1, 2, 3, 8, 32)]:
             for seed in (1, 2, 3):
                 r = reader_kill(a.work, n, seed)
                 st = r["stats"]
@@ -2353,7 +2687,7 @@ def main():
                 failed |= st["mixed"] != 0 or st["ckpt_violations"] != 0 or r["after"] != 0 or bool(r["err"]) or r["commits"] == 0
 
     if want("delaypoints"):
-        print("== T2: deterministic delay points (R3, R6, no-late-alone, no-cross-flag; 3 files)", flush=True)
+        print("== T2: deterministic delay points (R3, R6, no-late-alone, no-cross-flag; 3 files; a dead single-member commit on 1 and 3 files)", flush=True)
         for name, ok, detail in delay_point_tests(a.work):
             print(f"{'pass' if ok else 'FAIL'} {name:52} | {detail}", flush=True)
             failed |= not ok
@@ -2377,6 +2711,19 @@ def main():
             for e in ex[:3]:
                 print(f"      {e}")
             failed |= bool(ex)
+
+    for op in ("bind", "unbind", "split"):
+        if want(op):
+            print(f"== #295 {op}: the caller killed at every pause point with 2 writers and a reader running; power loss at sampled events", flush=True)
+            failed |= membership_section(a.work, op, a.jobs, pl, a.membership_plcap)
+
+    if want("churn"):
+        print("== #295 churn: 2 writers, a reader and 2 binders/unbinders, all killed at once", flush=True)
+        items = [(files, bound, seed) for files, bound in ((4, 2), (30, 15)) for seed in range(1, a.churn_rounds + 1)]
+        rows = parallel(lambda it: membership_churn(a.work, it[0], it[1], it[2], a.churn_seconds), items, max(1, a.jobs // 5), "churn")
+        for r in rows:
+            print(f"churn {r['files']} files seed {r['seed']}: acked={r['acked']} changes={r['changes']} {'FAIL ' + r['err'] if r['err'] else 'ok'}", flush=True)
+            failed |= bool(r["err"])
 
     print("RESULT", "FAIL" if failed else "PASS")
     sys.exit(1 if failed else 0)

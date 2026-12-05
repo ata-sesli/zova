@@ -27,7 +27,7 @@ const zova_database_compact = @import("c_api/database.zig").zova_database_compac
 const zova_database_create = @import("c_api/database.zig").zova_database_create;
 
 /// Create a plain WAL database through the C ABI, for tests of store
-/// management (CWAL gets it in #295), plain WAL itself, or protocol switching.
+/// management, plain WAL itself, or protocol switching.
 fn createPlainC(path: [*:0]const u8, out_db: *?*zova_database) zova_status {
     return c_api_internal.zova_database_create_with_options(&.{
         .path = path,
@@ -3829,6 +3829,53 @@ fn expectOpenStatus(path: [:0]const u8, status: zova_status, text: []const u8) !
     try std.testing.expect(std.mem.indexOf(u8, message.data.?[0..message.len], text) != null);
 }
 
+test "c api reports a network filesystem, read-only media and a read-only handle (#296)" {
+    const filesystem = @import("database/filesystem.zig");
+    defer filesystem.test_override = null;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/c-api-filesystem.zova", .{tmp.sub_path[0..]}, 0);
+    {
+        var db: ?*zova_database = null;
+        try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+        var read_only: u8 = 1;
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_is_read_only(db, &read_only));
+        try std.testing.expectEqual(@as(u8, 0), read_only);
+        try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_is_read_only(db, null));
+        try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "create table t(x)" }));
+        try std.testing.expectEqual(zova_status.OK, zova_database_close(db));
+    }
+
+    filesystem.test_override = .{ .network = "nfs" };
+    try expectOpenStatus(db_path, .UNSUPPORTED_FILESYSTEM, "is on nfs; Zova databases need a local filesystem");
+    {
+        var db: ?*zova_database = null;
+        var message: zova_message = .{ .data = null, .len = 0 };
+        defer zova_message_free(&message);
+        var new_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const new_path = try std.fmt.bufPrintSentinel(&new_buffer, ".zig-cache/tmp/{s}/c-api-new.zova", .{tmp.sub_path[0..]}, 0);
+        try std.testing.expectEqual(zova_status.UNSUPPORTED_FILESYSTEM, zova_database_create(&.{ .path = new_path, .out_db = &db, .out_error_message = &message }));
+        try std.testing.expect(std.mem.indexOf(u8, message.data.?[0..message.len], "is on nfs") != null);
+        filesystem.test_override = .read_only_filesystem;
+        zova_message_free(&message);
+        try std.testing.expectEqual(zova_status.READ_ONLY, zova_database_create(&.{ .path = new_path, .out_db = &db, .out_error_message = &message }));
+        try std.testing.expect(std.mem.indexOf(u8, message.data.?[0..message.len], "read-only filesystem") != null);
+    }
+
+    // On read-only media a read-write open is a read-only handle. Windows
+    // classifies no location yet (#304), so it never opens immutable.
+    if (!filesystem.opens_immutable) return;
+    filesystem.test_override = .read_only_filesystem;
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    defer _ = zova_database_close(db);
+    var read_only: u8 = 0;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_is_read_only(db, &read_only));
+    try std.testing.expectEqual(@as(u8, 1), read_only);
+    try std.testing.expectEqual(zova_status.READ_ONLY, zova_database_exec(&.{ .db = db, .sql = "insert into t values (1)" }));
+}
+
 test "c api reports CWAL member ownership, repair and a broken set with their messages" {
     // The body reaches into the CWAL connection, which only exists in a CWAL
     // build.
@@ -4308,6 +4355,9 @@ test "c abi fresh build on a CWAL set commits main and the store with one marker
         before[i] = stmt.columnInt64(0);
     }
 
+    const cwal_set = @import("database/cwal_set.zig");
+    const vector_slot = (try handle.db.storeView(.vector, "default")).slot;
+    cwal_set.last_declared_commit = null;
     var build: ?*zova_fresh_build = null;
     try std.testing.expectEqual(zova_status.OK, zova_fresh_build_begin(&.{ .db = db, .out_build = &build }));
     defer zova_fresh_build_destroy(build);
@@ -4338,6 +4388,12 @@ test "c abi fresh build on a CWAL set commits main and the store with one marker
         .out_edge_keys_capacity = 0,
         .out_profile = null,
     }));
+    // The session declared main and the vector store, where its rows and
+    // vectors went; with no graph store bound, its graphs would go to main.
+    const footprint: sqlite.Footprint = .{ .read = 1 | (@as(u32, 1) << @intCast(vector_slot)), .write = 1 | (@as(u32, 1) << @intCast(vector_slot)) };
+    const commit = cwal_set.last_declared_commit orelse return error.TestExpectedDeclaredCommit;
+    try std.testing.expectEqual(footprint, commit.declared);
+    try std.testing.expectEqual(footprint.write, commit.touched.write);
 
     for (marker_sql, 0..) |sql, i| {
         var stmt = try handle.db.sqlite_db.prepare(sql);
@@ -4368,8 +4424,9 @@ test "c api manages bound stores for each role" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buffers: [6][std.fs.max_path_bytes]u8 = undefined;
+    var buffers: [7][std.fs.max_path_bytes]u8 = undefined;
     const main_path = try std.fmt.bufPrintSentinel(&buffers[0], ".zig-cache/tmp/{s}/main.zova", .{tmp.sub_path[0..]}, 0);
+    const cwal_split_path = try std.fmt.bufPrintSentinel(&buffers[6], ".zig-cache/tmp/{s}/cwal-split.zova", .{tmp.sub_path[0..]}, 0);
     const objects_path = try std.fmt.bufPrintSentinel(&buffers[1], ".zig-cache/tmp/{s}/objects.zova", .{tmp.sub_path[0..]}, 0);
     const vectors_path = try std.fmt.bufPrintSentinel(&buffers[2], ".zig-cache/tmp/{s}/vectors.zova", .{tmp.sub_path[0..]}, 0);
     const graphs_path = try std.fmt.bufPrintSentinel(&buffers[3], ".zig-cache/tmp/{s}/graphs.zova", .{tmp.sub_path[0..]}, 0);
@@ -4488,15 +4545,34 @@ test "c api manages bound stores for each role" {
     // A bound role cannot be split, and the result pointer is optional.
     try std.testing.expectEqual(zova_status.BOUND_STORE_EXISTS, ci.zova_database_split_store(&.{ .db = db, .member = vector_member, .path = objects_path }));
 
-    // A CWAL set changes its members only while its protocol is plain WAL.
+    // A CWAL set changes its members while another handle has it open.
     if (@import("database/cwal_set.zig").available) {
         try std.testing.expectEqual(zova_status.OK, ci.zova_database_set_commit_protocol(&.{ .db = db, .protocol = ci.ZOVA_COMMIT_PROTOCOL_CWAL }));
-        try std.testing.expectEqual(zova_status.MISUSE, ci.zova_database_unbind_store(&.{ .db = db, .member = graph_member }));
-        try std.testing.expectEqual(zova_status.MISUSE, ci.zova_database_bind_store(&.{ .db = db, .member = graph_member, .path = graphs_path }));
-        try std.testing.expectEqual(zova_status.OK, ci.zova_database_bound_store_info(&.{ .db = db, .member = graph_member, .out_info = &info }));
-        ci.zova_bound_store_info_free(&info);
-        try std.testing.expectEqual(zova_status.OK, ci.zova_database_set_commit_protocol(&.{ .db = db, .protocol = ci.ZOVA_COMMIT_PROTOCOL_PLAIN_WAL }));
+        var other: ?*zova_database = null;
+        try std.testing.expectEqual(zova_status.OK, zova_database_open_with_options(&.{ .path = main_path, .flags = 0, .busy_timeout_ms = 0, .out_db = &other, .out_error_message = null }));
+        defer _ = zova_database_close(other);
         try std.testing.expectEqual(zova_status.OK, ci.zova_database_unbind_store(&.{ .db = db, .member = graph_member }));
+        try std.testing.expectEqual(zova_status.BOUND_STORE_NOT_FOUND, ci.zova_database_bound_store_info(&.{ .db = other, .member = graph_member, .out_info = &info }));
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_bind_store(&.{ .db = db, .member = graph_member, .path = graphs_path }));
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_bound_store_info(&.{ .db = other, .member = graph_member, .out_info = &info }));
+        try std.testing.expectEqualStrings(graphs_path, info.path.?[0..info.path_len]);
+        ci.zova_bound_store_info_free(&info);
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_unbind_store(&.{ .db = other, .member = graph_member }));
+
+        // A split with a read-only handle open: at its next read, the
+        // reader sees the new store and the object moved into it.
+        var cwal_reader: ?*zova_database = null;
+        try std.testing.expectEqual(zova_status.OK, zova_database_open_with_options(&.{ .path = main_path, .flags = ZOVA_OPEN_READ_ONLY, .busy_timeout_ms = 0, .out_db = &cwal_reader, .out_error_message = null }));
+        defer _ = zova_database_close(cwal_reader);
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_unbind_store(&.{ .db = db, .member = object_member }));
+        try std.testing.expectEqual(zova_status.BOUND_STORE_NOT_FOUND, ci.zova_database_bound_store_info(&.{ .db = cwal_reader, .member = object_member, .out_info = &info }));
+        try std.testing.expectEqual(zova_status.OK, zova_object_put(&.{ .db = db, .data = text, .len = text.len, .out_id = &object_id }));
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_split_store(&.{ .db = db, .member = object_member, .path = cwal_split_path, .out_result = &split }));
+        try std.testing.expectEqual(@as(u64, 1), split.objects);
+        try std.testing.expectEqual(zova_status.OK, ci.zova_database_bound_store_info(&.{ .db = cwal_reader, .member = object_member, .out_info = &info }));
+        try std.testing.expectEqualStrings(cwal_split_path, info.path.?[0..info.path_len]);
+        ci.zova_bound_store_info_free(&info);
+        try std.testing.expect(try databaseHandleRaw(cwal_reader).?.db.hasObject(object_id.bytes));
     }
 }
 

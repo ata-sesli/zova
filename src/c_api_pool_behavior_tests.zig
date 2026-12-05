@@ -20,12 +20,16 @@ fn createWalDatabase(buffer: []u8, sub_path: []const u8) ![:0]u8 {
 }
 
 fn openPool(path: [:0]const u8, reader_count: u32) !*zova_pool {
+    return openPoolWriters(path, reader_count, 0, 0);
+}
+
+fn openPoolWriters(path: [:0]const u8, reader_count: u32, writer_count: u32, busy_timeout_ms: u32) !*zova_pool {
     var pool: ?*zova_pool = null;
     try std.testing.expectEqual(zova_status.OK, internal.zova_pool_open(&.{
         .path = path,
         .flags = 0,
         .reader_count = reader_count,
-        .busy_timeout_ms = 0,
+        .busy_timeout_ms = busy_timeout_ms,
         .extension_bundle_paths = null,
         .extension_bundle_count = 0,
         .trust_store_path = null,
@@ -33,6 +37,7 @@ fn openPool(path: [:0]const u8, reader_count: u32) !*zova_pool {
         .plugin_count = 0,
         .out_pool = &pool,
         .out_error_message = null,
+        .writer_count = writer_count,
     }));
     return pool.?;
 }
@@ -184,15 +189,115 @@ test "c abi pool refuses in-memory databases and too many readers" {
         .plugin_count = 0,
         .out_pool = &pool,
         .out_error_message = &message,
+        .writer_count = 0,
     };
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, internal.zova_pool_open(&request));
     try std.testing.expect(pool == null);
     request.path = path;
     request.reader_count = 65;
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, internal.zova_pool_open(&request));
+    request.reader_count = 0;
+    request.writer_count = 65;
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, internal.zova_pool_open(&request));
+    request.writer_count = 0;
     request.flags = 1 << 7;
     request.reader_count = 0;
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, internal.zova_pool_open(&request));
+}
+
+fn putVector(db: *zova_database, id: [*:0]const u8) zova_status {
+    const values = [_]f32{ 1, 2 };
+    return internal.zova_vector_put(&.{
+        .db = db,
+        .collection_name = "v",
+        .vector_id = id,
+        .values = .{ .element_type = 0, .f32_values = &values, .f16_values = null, .i8_values = null, .values_len = values.len },
+    });
+}
+
+fn kvPut(db: *zova_database, key: []const u8) zova_status {
+    return internal.zova_kv_put(&.{
+        .db = db,
+        .ns = .{ .data = "ns".ptr, .len = 2 },
+        .key = .{ .data = key.ptr, .len = key.len },
+        .value = .{ .data = "v".ptr, .len = 1 },
+    });
+}
+
+const DisjointWriter = struct {
+    db: *zova_database,
+    vectors: bool,
+    failures: u32 = 0,
+
+    fn run(self: *DisjointWriter) void {
+        var buffer: [16]u8 = undefined;
+        for (0..50) |i| {
+            const id = std.fmt.bufPrintSentinel(&buffer, "{d}", .{i}, 0) catch unreachable;
+            const status = if (self.vectors) putVector(self.db, id) else kvPut(self.db, id);
+            if (status != .OK) self.failures += 1;
+        }
+    }
+};
+
+test "c abi pool writers on a CWAL set write disjoint members in parallel" {
+    if (!@import("database/cwal_set.zig").available) return error.SkipZigTest;
+    const support = @import("zova_test_support.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const path = try support.testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const vectors = try support.testingDbPath(&buffers[1], tmp.sub_path[0..], "vectors.zova");
+    try zova.createVectorStore(vectors);
+    {
+        var db = try support.testingCreatePlain(path);
+        defer db.deinit();
+        try db.bindVectorStore(vectors);
+        _ = try support.testingUseWal(&db);
+        try db.exec("create table records(id integer primary key, body text not null)");
+        try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+    }
+    {
+        var db = try zova.Database.open(path);
+        defer db.deinit();
+        try db.setCommitProtocol(.cwal);
+    }
+
+    // A short busy timeout: a writer that waited for a whole-set lock would
+    // fail well before the test ends.
+    const pool = try openPoolWriters(path, 1, 2, 50);
+    var writers: u32 = 0;
+    try std.testing.expectEqual(zova_status.OK, internal.zova_pool_writer_count(pool, &writers));
+    try std.testing.expectEqual(@as(u32, 2), writers);
+    const w1 = try acquire(pool, true, 0);
+    const w2 = try acquire(pool, true, 0);
+
+    // w1 holds the main member in an open transaction; w2 writes the vector
+    // store meanwhile.
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_begin(&.{ .db = w1 }));
+    try std.testing.expectEqual(zova_status.OK, exec(w1, "insert into records(body) values('held')"));
+    for (0..10) |i| {
+        var buffer: [16]u8 = undefined;
+        try std.testing.expectEqual(zova_status.OK, putVector(w2, try std.fmt.bufPrintSentinel(&buffer, "held-{d}", .{i}, 0)));
+    }
+    try std.testing.expectEqual(zova_status.OK, internal.zova_database_rollback(&.{ .db = w1 }));
+
+    // Two threads write disjoint members through the two pooled writers.
+    var main_writer: DisjointWriter = .{ .db = w1, .vectors = false };
+    var vector_writer: DisjointWriter = .{ .db = w2, .vectors = true };
+    const t1 = try std.Thread.spawn(.{}, DisjointWriter.run, .{&main_writer});
+    const t2 = try std.Thread.spawn(.{}, DisjointWriter.run, .{&vector_writer});
+    t1.join();
+    t2.join();
+    try std.testing.expectEqual(@as(u32, 0), main_writer.failures);
+    try std.testing.expectEqual(@as(u32, 0), vector_writer.failures);
+
+    try std.testing.expectEqual(zova_status.OK, release(pool, w1));
+    try std.testing.expectEqual(zova_status.OK, release(pool, w2));
+    try std.testing.expectEqual(zova_status.OK, internal.zova_pool_close(pool));
+    var db = try zova.Database.open(path);
+    defer db.deinit();
+    try std.testing.expectEqual(@as(i64, 60), try support.testingCount(&db, "select count(*) from vector_store._zova_vectors"));
+    try std.testing.expectEqual(@as(i64, 0), try support.testingCount(&db, "select count(*) from records"));
 }
 
 const Counter = struct {

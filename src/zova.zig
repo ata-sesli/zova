@@ -752,6 +752,8 @@ pub fn migrateDatabaseInternal(
         }
 
         main_final = try allocator.dupeSentinel(u8, destination_path, 0);
+        // Every destination member is a sibling of main, in one directory.
+        try filesystem.requireWritableLocal(main_final.?);
         try ensureDestinationZovaPathAvailable(main_final.?);
         publication = try @import("database/migration_publication.zig").Publication.init(allocator, destination_path);
         try publication.?.reserve(0, main_final.?);
@@ -967,6 +969,14 @@ pub const Database = struct {
     /// Next `BoundStore.generation`. Views name their handle, so a counter
     /// per handle is enough to tell a store from one bound later at its slot.
     next_store_generation: u64 = 1,
+    /// Under CWAL, the cwal connection's membership generation `stores`
+    /// was last brought in line with (`syncStores`, #295), each store's
+    /// attach serial then, and the stores replaced since, kept allocated
+    /// until the handle closes because a call may still hold one.
+    stores_generation: u64 = 0,
+    stores_synced: bool = false,
+    store_serials: [max_bound_store_slot]u32 = @splat(0),
+    retired_stores: std.ArrayList(*BoundStore) = .empty,
     /// Set by the C ABI for one call made through a store view: calls of
     /// the view's kind that name no store go to the view's store, and calls
     /// of another kind fail with `Misuse`. Zig callers use `storeView`.
@@ -988,13 +998,20 @@ pub const Database = struct {
     /// How this handle was opened, so `setCommitProtocol` can open the set
     /// again. Null on handles that cannot change the protocol.
     reopen: ?Reopen = null,
-    /// Set on a pool's writer (pool.zig): `begin` starts an immediate
-    /// transaction, so a write transaction takes the write lock first.
+    /// Set on a pool's writer (pool.zig): on plain WAL, `begin` starts an
+    /// immediate transaction, so a write transaction takes the write lock
+    /// first. On CWAL a pool writer's `begin` is an ordinary (optimistic)
+    /// begin, as any caller's (#315).
     immediate_begin: bool = false,
     /// Data versions `hasChanged` saw last, one per set member in
     /// `setMembers` order. `change_member_count` 0: never looked.
     change_versions: [max_set_members]u32 = @splat(0),
     change_member_count: u8 = 0,
+    /// The handle cannot write (`isReadOnly`).
+    read_only: bool = false,
+    /// A CWAL set opened with `immutable=1` on read-only media, outside the
+    /// CWAL engine (#296). `cwal_conn` is null on such a handle.
+    immutable_cwal: bool = false,
 
     const Reopen = struct { options: OpenOptions, extension_mode: ExtensionOpenMode };
 
@@ -1034,6 +1051,9 @@ pub const Database = struct {
         const memory = isMemoryPath(path);
         if (!memory) {
             if (!isZovaPath(path)) return error.NotZovaPath;
+            // A network filesystem is refused, and read-only media cannot
+            // hold a new database (#296).
+            try filesystem.requireWritableLocal(path);
 
             if (@import("database/paths.zig").wasm_opfs) {
                 try @import("database/paths.zig").reserveDestinationZovaFile(path);
@@ -1050,7 +1070,9 @@ pub const Database = struct {
         }
 
         var raw = try sqlite.Database.open(path);
-        errdefer raw.deinit();
+        // Until `db` below owns them: its deinit frees both.
+        var raw_owned = true;
+        errdefer if (raw_owned) raw.deinit();
 
         try applyCreateOptions(&raw, options);
         try enableIncrementalAutoVacuum(&raw);
@@ -1064,13 +1086,14 @@ pub const Database = struct {
         try graph_sql.register(&raw);
         try extension_impl.registerSqlForInstalled(&raw, registry);
         const notifications = try initNotifications(&raw);
-        errdefer deinitNotifications(notifications);
+        errdefer if (raw_owned) deinitNotifications(notifications);
         var db: Database = .{
             .sqlite_db = raw,
             .notifications = notifications,
             .extension_registry = registry,
             .reopen = if (memory) null else .{ .options = .{}, .extension_mode = .enforce },
         };
+        raw_owned = false;
         // A one-member CWAL set by default (#293). A build without CWAL
         // creates plain WAL either way.
         if (native_file and options.commit_protocol == .cwal and cwal_set.available) {
@@ -1184,16 +1207,99 @@ pub const Database = struct {
         return openInternal(path, options, false, registry, .enforce);
     }
 
-    fn openInternal(path: [:0]const u8, options: OpenOptions, load_bound_stores: bool, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode) Error!Database {
+    fn openInternal(path: [:0]const u8, requested: OpenOptions, load_bound_stores: bool, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode) Error!Database {
         try registry.validate();
         if (!isZovaPath(path)) return error.NotZovaPath;
         try ensurePathExists(path);
+        // Where main lives decides how it opens (#296): never on a network
+        // filesystem; read-only, with no status, on read-only media, in a
+        // read-only directory, or when main itself is not writable.
+        var options = requested;
+        options.read_only = true;
+        switch (try filesystem.classifyParent(path)) {
+            .network => |name| return filesystem.networkError(std.fs.path.dirname(path) orelse ".", name),
+            .read_only_filesystem => return openPlain(path, options, load_bound_stores, registry, extension_mode, .immutable),
+            .read_only_directory => try requireReaderFiles(path),
+            .local_writable => if (filesystem.isWritable(path)) {
+                options.read_only = requested.read_only;
+            },
+        }
         if (try commit_protocol.rawFlagSet(path)) {
             if (!cwal_set.available) return error.UnsupportedZovaVersion;
             if (!load_bound_stores) return error.UnsupportedZovaVersion;
             return openCwal(path, options, registry, extension_mode);
         }
         return openPlain(path, options, load_bound_stores, registry, extension_mode, .detect);
+    }
+
+    /// `ReadOnly` unless `member`'s `-wal` is absent or empty: `immutable=1`
+    /// would ignore what it holds.
+    fn requireRecovered(member: []const u8) Error!void {
+        migration_impl.requireEmptyWal(member) catch |err| switch (err) {
+            error.NoMigrationPath => {
+                filesystem.setDetail(error.ReadOnly, "the database has uncommitted recovery work and the medium is read-only; open it once on writable media", .{});
+                return error.ReadOnly;
+            },
+            else => return err,
+        };
+    }
+
+    /// Check a bound store before it is attached with `immutable=1`: it
+    /// must be on read-only media too, with an empty `-wal`.
+    fn immutableMember(member: []const u8) Error!void {
+        switch (try filesystem.classifyParent(member)) {
+            .read_only_filesystem => {},
+            .network => |name| return filesystem.networkError(std.fs.path.dirname(member) orelse ".", name),
+            else => {
+                filesystem.setDetail(error.ReadOnly, "main is on a read-only filesystem but its store {s} is not; a set opens read-only on read-only media only when every member is on it", .{member});
+                return error.ReadOnly;
+            },
+        }
+        try requireRecovered(member);
+    }
+
+    /// A read-only open in a directory this process cannot write in goes
+    /// through the normal reader path, which cannot create its files there:
+    /// each must exist already (#296), else `ReadOnly` names the missing
+    /// one. A CWAL reader also opens its sidecars and each `-wal` for
+    /// writing (the shared page, member ownership and recovery), so under
+    /// CWAL these must be writable too.
+    fn requireReaderFiles(path: [:0]const u8) Error!void {
+        const cwal = try commit_protocol.rawFlagSet(path);
+        var members: std.ArrayList([:0]u8) = .empty;
+        defer {
+            for (members.items) |member| std.heap.c_allocator.free(member);
+            members.deinit(std.heap.c_allocator);
+        }
+        try members.append(std.heap.c_allocator, try std.heap.c_allocator.dupeSentinel(u8, path, 0));
+        {
+            var db = try filesystem.openImmutable(path);
+            defer db.deinit();
+            var rows = try loadBoundStoreRows(std.heap.c_allocator, &db);
+            defer rows.deinit(std.heap.c_allocator);
+            for (rows.items) |row| try members.append(std.heap.c_allocator, try std.heap.c_allocator.dupeSentinel(u8, row.path, 0));
+        }
+        const dir = std.fs.path.dirname(path) orelse ".";
+        for (members.items, 0..) |member, index| {
+            const suffixes: []const []const u8 = if (!cwal)
+                &.{ "-wal", "-shm" }
+            else if (index == 0)
+                &.{ "-wal", "-shm", "-cwal-mgate", "-cwal-own", "-cwal-gate", "-cwal-alive", "-cwal-lock", "-cwal-snap" }
+            else
+                &.{ "-wal", "-shm", "-cwal-mgate", "-cwal-own" };
+            for (suffixes) |suffix| {
+                var buffer: [std.c.PATH_MAX]u8 = undefined;
+                const file = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ member, suffix }, 0) catch return error.CantOpen;
+                if (!filesystem.canAccess(file, .{})) {
+                    filesystem.setDetail(error.ReadOnly, "the directory {s} is not writable and {s} is missing; open the database once where it can be written", .{ dir, file });
+                    return error.ReadOnly;
+                }
+                if (cwal and !std.mem.eql(u8, suffix, "-shm") and !filesystem.isWritable(file)) {
+                    filesystem.setDetail(error.ReadOnly, "the directory {s} is not writable and a CWAL reader needs to write {s}", .{ dir, file });
+                    return error.ReadOnly;
+                }
+            }
+        }
     }
 
     /// Experimental: open a CWAL set whose open was refused with
@@ -1217,11 +1323,16 @@ pub const Database = struct {
         detect,
         /// Read a refused CWAL set's members outside the protocol.
         salvage,
+        /// Read a set on read-only media with `immutable=1`, outside any
+        /// protocol: nothing can change the files (#296).
+        immutable,
     };
 
     fn openPlain(path: [:0]const u8, options: OpenOptions, load_bound_stores: bool, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, mode: PlainOpenMode) Error!Database {
         const flags: sqlite.OpenFlags = if (options.read_only) .read_only else .read_write;
-        var raw = try sqlite.Database.openWithFlags(path, flags);
+        // `immutable=1` ignores the WAL, so every member's must be empty.
+        if (mode == .immutable) try requireRecovered(path);
+        var raw = if (mode == .immutable) try filesystem.openImmutable(path) else try sqlite.Database.openWithFlags(path, flags);
         var raw_open = true;
         // A refused open, such as a 1.x database that needs migration, must
         // leave the files as they were: no checkpoint at close.
@@ -1229,7 +1340,7 @@ pub const Database = struct {
             _ = sqlite.c.sqlite3_db_config(raw.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
             raw.deinit();
         };
-        if (mode == .salvage) {
+        if (mode != .detect) {
             // A read-only connection never checkpoints; this makes sure.
             _ = sqlite.c.sqlite3_db_config(raw.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
         }
@@ -1254,14 +1365,19 @@ pub const Database = struct {
         try @import("vector_maintenance.zig").register(&raw);
         // Attach every bound store before validating any, so validation
         // sees whether each member is in WAL mode.
-        var rows: BoundStoreRows = if (load_bound_stores) try attachConfiguredBoundStores(std.heap.c_allocator, &raw, options) else .{};
+        var rows: BoundStoreRows = if (load_bound_stores) try attachConfiguredBoundStores(std.heap.c_allocator, &raw, options, if (mode == .immutable) immutableMember else null) else .{};
         defer rows.deinit(std.heap.c_allocator);
         errdefer for (rows.items) |*row| {
             const schema = row.schema();
             raw.detachDatabase(schema.sqliteName()) catch {};
         };
-        const plain_wal_set = try isPlainWalSet(&raw, rows.items);
-        for (rows.items) |*row| try validateConfiguredBoundStore(&raw, row, plain_wal_set);
+        const immutable_cwal = filesystem.opens_immutable and mode == .immutable and try commit_protocol.sqliteFlagSet(&raw);
+        // An `immutable=1` member reports no WAL mode; every native 2.0 set
+        // is in WAL mode.
+        const plain_wal_set = mode == .immutable or try isPlainWalSet(&raw, rows.items);
+        for (rows.items) |*row| {
+            if (immutable_cwal) try validateCwalBoundStore(&raw, row) else try validateConfiguredBoundStore(&raw, row, plain_wal_set);
+        }
         if (load_bound_stores and !options.read_only and try commit_protocol.mainDeclaresProtocol(&raw)) {
             // What a stopped enable, or a disable past its commit point, left.
             var schemas: SetSchemas = .{};
@@ -1283,6 +1399,8 @@ pub const Database = struct {
             .notifications = notifications,
             .extension_registry = registry,
             .reopen = if (load_bound_stores and mode == .detect) .{ .options = options, .extension_mode = extension_mode } else null,
+            .read_only = options.read_only,
+            .immutable_cwal = immutable_cwal,
         };
         errdefer db.removeBoundStores();
         for (rows.items) |*row| try db.addBoundStore(row.kind, row.name, row.slot);
@@ -1317,8 +1435,13 @@ pub const Database = struct {
         // The binding rows must name exactly the stores the set attached.
         var rows = try loadBoundStoreRows(std.heap.c_allocator, &raw);
         defer rows.deinit(std.heap.c_allocator);
-        if (try attachedSchemaCount(&raw) != rows.items.len) return error.BoundStoreInvalid;
-        for (rows.items) |*row| try validateCwalBoundStore(&raw, row);
+        // A bind's pending store is attached but not routed to (#295).
+        const active = cwal_set.activeMembers(conn);
+        if (@popCount(active & ~@as(u32, 1)) != rows.items.len) return error.BoundStoreInvalid;
+        for (rows.items) |*row| {
+            if (active & (@as(u32, 1) << @intCast(row.slot)) == 0) return error.BoundStoreInvalid;
+            try validateCwalBoundStore(&raw, row);
+        }
         try raw.commit();
         validated = true;
         if (options.read_only) try raw.setQueryOnly(true);
@@ -1339,15 +1462,24 @@ pub const Database = struct {
             .extension_registry = registry,
             .cwal_conn = conn,
             .reopen = .{ .options = options, .extension_mode = extension_mode },
+            .read_only = options.read_only,
         };
         errdefer db.removeBoundStores();
-        for (rows.items) |*row| try db.addBoundStore(row.kind, row.name, row.slot);
+        try db.syncStores();
         return db;
     }
 
     /// The commit protocol of the set this handle has open.
     pub fn commitProtocol(self: *const Database) CommitProtocol {
-        return if (self.cwal_conn != null) .cwal else .plain_wal;
+        return if (self.cwal_conn != null or self.immutable_cwal) .cwal else .plain_wal;
+    }
+
+    /// This handle cannot write: it was opened read-only, or a read-write
+    /// open found the set on read-only media, in a directory this process
+    /// cannot write in, or with main not writable, and opened it read-only
+    /// (#296). Writes fail with `ReadOnly`.
+    pub fn isReadOnly(self: *const Database) bool {
+        return self.read_only;
     }
 
     /// State of a CWAL set as one handle sees it (`cwalState`).
@@ -1400,6 +1532,20 @@ pub const Database = struct {
             },
             .plain_wal => try cwal_set.disable(self.cwal_conn.?, &self.sqlite_db),
         }
+        if (protocol == .cwal) {
+            // The CWAL open finds no other handle, so it owns every member
+            // before it recovers, and returns Busy while another connection
+            // has one open (#351): this one included. Close it first, and
+            // keep a connection that has not read the file, so that holds no
+            // lock, for the failure path below.
+            const idle = sqlite.Database.open(path) catch |err| {
+                self.sqlite_db.setQueryOnly(true) catch {};
+                return err;
+            };
+            _ = sqlite.c.sqlite3_db_config(self.sqlite_db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+            self.sqlite_db.deinit();
+            self.sqlite_db = idle;
+        }
         var next = openInternal(path, reopen.options, true, self.extension_registry, reopen.extension_mode) catch |err| {
             // The set changed protocol, so this handle must not write it.
             self.sqlite_db.setQueryOnly(true) catch {};
@@ -1417,6 +1563,11 @@ pub const Database = struct {
     pub fn deinit(self: *Database) void {
         self.main_graph_edge_types.deinit();
         self.removeBoundStores();
+        for (self.retired_stores.items) |store| {
+            store.edge_types.deinit();
+            std.heap.c_allocator.destroy(store);
+        }
+        self.retired_stores.deinit(std.heap.c_allocator);
         self.kv_statements.deinit();
         self.idle_statements.deinit();
         self.graph_walk_scratch.deinit();
@@ -1486,9 +1637,11 @@ pub const Database = struct {
     }
 
     /// Start a deferred SQLite transaction and notification delivery scope.
-    /// On a pool's writer handle the transaction is immediate.
+    /// On a plain WAL pool's writer handle the transaction is immediate. On a
+    /// CWAL writer it is optimistic: it may end in `error.Conflict`, after
+    /// which the caller rolls back and runs the whole transaction again.
     pub fn begin(self: *Database) Error!void {
-        if (self.immediate_begin) return self.beginImmediate();
+        if (self.immediate_begin and self.cwal_conn == null) return self.beginImmediate();
         try self.sqlite_db.begin();
         self.notifications.begin() catch |err| {
             self.sqlite_db.rollback() catch {};
@@ -1499,6 +1652,29 @@ pub const Database = struct {
     /// Start an immediate SQLite transaction and notification delivery scope.
     pub fn beginImmediate(self: *Database) Error!void {
         try self.sqlite_db.beginImmediate();
+        self.notifications.begin() catch |err| {
+            self.sqlite_db.rollback() catch {};
+            return err;
+        };
+    }
+
+    /// Start the transaction and notification scope of a fresh-build session
+    /// (`zova_fresh_build_begin`), declared (#313, database/footprint.zig)
+    /// over main, whose tables the session fills and checks, and the members
+    /// its graph and vector loads route to. Ordinary calls are refused while
+    /// a session is open, so no other member is reached.
+    pub fn beginFreshBuild(self: *Database) Error!void {
+        var footprint: Footprint = .main;
+        // With no default store of a kind, the session's loads of that kind
+        // fail and reach no member.
+        const graphs: ?u8 = if (self.defaultGraphs()) |view| view.slot else |_| null;
+        const vectors: ?u8 = if (self.defaultVectors()) |view| view.slot else |_| null;
+        for ([_]?u8{ graphs, vectors }) |slot| {
+            const member = Footprint.member(slot orelse continue);
+            footprint.read |= member.read;
+            footprint.write |= member.write;
+        }
+        try self.sqlite_db.beginDeclared(footprint);
         self.notifications.begin() catch |err| {
             self.sqlite_db.rollback() catch {};
             return err;
@@ -2221,6 +2397,7 @@ pub const Database = struct {
     /// store is unbound, its calls fail with `BoundStoreNotFound`.
     pub fn storeView(self: *Database, kind: StoreKind, name: []const u8) Error!StoreView {
         if (!isValidStoreName(name)) return error.InvalidArgument;
+        try self.refreshStores();
         const store = self.findBoundStore(kind, name) orelse return error.BoundStoreNotFound;
         return .{ .db = self, .kind = kind, .slot = store.schema.slot, .generation = store.generation };
     }
@@ -2841,10 +3018,17 @@ pub const Database = struct {
     /// Bind the existing store file `path` as the store `name` of `kind`.
     fn bindStore(self: *Database, comptime kind: StoreKind, name: []const u8, path: [:0]const u8) Error!void {
         if (!isValidStoreName(name)) return error.InvalidArgument;
+        if (self.cwal_conn != null) {
+            _ = try self.bindStoreCwal(kind, name, path, .bind);
+            return;
+        }
         try self.beginStoreManagement();
 
         const stored_path = try std.heap.c_allocator.dupeSentinel(u8, path, 0);
         defer std.heap.c_allocator.free(stored_path);
+        // The set writes every member, so a store must be on a local
+        // writable filesystem (#296).
+        try filesystem.requireWritableLocal(path);
 
         if (try hasBoundStoreRow(&self.sqlite_db, kind, name)) return error.BoundStoreExists;
         if (!try hasBoundStoreOfKind(&self.sqlite_db, kind) and try StoreStorage(kind).mainHasRows(&self.sqlite_db)) return error.BoundStoreExists;
@@ -2876,6 +3060,7 @@ pub const Database = struct {
     /// Move the single-file storage of `kind` into a new bound store `name`.
     fn splitStore(self: *Database, comptime kind: StoreKind, name: []const u8, store_path: [:0]const u8) Error!StoreStorage(kind).SplitResult {
         if (!isValidStoreName(name)) return error.InvalidArgument;
+        if (self.cwal_conn != null) return self.bindStoreCwal(kind, name, store_path, .split);
         try self.beginStoreManagement();
         const storage = StoreStorage(kind);
         if (try hasBoundStoreOfKind(&self.sqlite_db, kind)) return error.BoundStoreExists;
@@ -2933,8 +3118,7 @@ pub const Database = struct {
     /// Remove the binding of the store `name` of `kind`. Never deletes or
     /// mutates the store file.
     fn unbindStore(self: *Database, comptime kind: StoreKind, name: []const u8) Error!void {
-        // A CWAL set changes members only while disabled (§7).
-        if (self.cwal_conn != null) return error.Misuse;
+        if (self.cwal_conn != null) return self.unbindStoreCwal(kind, name);
         try self.rejectBoundStoreManagementInsideMainTransaction();
         var row = (try loadBoundStoreRow(std.heap.c_allocator, &self.sqlite_db, kind, name)) orelse return error.BoundStoreNotFound;
         defer row.deinit(std.heap.c_allocator);
@@ -2950,6 +3134,218 @@ pub const Database = struct {
         errdefer if (attached) self.restoreBoundStore(&row) catch {};
 
         try deleteBoundStoreRow(&self.sqlite_db, kind, name);
+    }
+
+    const CwalBind = enum { bind, split };
+
+    /// Bind (`.bind`) or split out (`.split`) a store of a CWAL set while
+    /// other handles keep the set open and writing (#295,
+    /// notes/cwal-live-membership.md sections 4.3, 4.4 and 4.6). The named
+    /// points are for crash and pause tests (`cwal_set.hit`).
+    fn bindStoreCwal(self: *Database, comptime kind: StoreKind, name: []const u8, path: [:0]const u8, comptime mode: CwalBind) Error!StoreStorage(kind).SplitResult {
+        const conn = self.cwal_conn.?;
+        const storage = StoreStorage(kind);
+        // Step 1.
+        try self.rejectBoundStoreManagementInsideMainTransaction();
+        if (!cwal_set.isWriter(conn)) return error.ReadOnly;
+        if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;
+        try ensureMainDatabaseRole(&self.sqlite_db);
+        try ensureBoundStoreTable(&self.sqlite_db);
+        // Steps 2 and 3.
+        try cwal_set.lockGate(conn);
+        defer cwal_set.unlockGate(conn);
+        cwal_set.hit("bind-gate");
+        try cwal_set.reconcile(conn);
+        try self.syncStores();
+        // Step 1's checks, and step 4, now that no membership change runs.
+        const slot = blk: {
+            const read_scope = try self.beginRead(Footprint.readOf(0));
+            defer self.endRead(read_scope);
+            try self.checkCwalBind(kind, name, mode);
+            break :blk try cwal_set.freeSlot(conn, &self.sqlite_db);
+        };
+        const schema = kind.schema(name, slot);
+
+        // Step 5.
+        if (mode == .split) try storage.create(path);
+        var key_written = false;
+        var grown = false;
+        var undo = true;
+        errdefer if (undo) {
+            cwal_set.undoBind(conn, &self.sqlite_db, slot, key_written, grown);
+            if (mode == .split and !key_written) deleteDestinationFile(path);
+            self.syncStores() catch {};
+        };
+        const stored_path = try std.heap.c_allocator.dupeSentinel(u8, path, 0);
+        defer std.heap.c_allocator.free(stored_path);
+        try cwal_set.prepareStore(conn, slot, stored_path);
+        cwal_set.hit("bind-prepared");
+
+        // Step 6.
+        key_written = true;
+        try cwal_set.writePendingKey(&self.sqlite_db, .{ .slot = slot, .role = kind.role(), .name = name, .path = stored_path });
+        cwal_set.hit("bind-pending");
+
+        // Step 7.
+        grown = true;
+        try cwal_set.grow(conn, slot);
+        cwal_set.hit("bind-attached");
+
+        // Step 8: the activation, one commit over {main, S}. It reads every
+        // member: the checks compare the new store's identity with the
+        // stores already bound.
+        const both = Footprint.main.write | Footprint.member(slot).write;
+        try self.sqlite_db.beginDeclared(.{ .read = cwal_set.presentMembers(conn) | both, .write = both });
+        var committed = false;
+        errdefer if (!committed) self.sqlite_db.rollback() catch {};
+        try self.checkCwalBind(kind, name, mode);
+        const copied = if (mode == .split) try storage.counts(&self.sqlite_db, .main) else std.mem.zeroes(@FieldType(storage.SplitResult, "copied"));
+        const store_id_alloc = try kind.validateAttachedAlloc(std.heap.c_allocator, &self.sqlite_db, schema.sqliteName());
+        defer std.heap.c_allocator.free(store_id_alloc);
+        const store_id = try copyStoreId(store_id_alloc);
+        try self.rejectBoundStoreId(store_id_alloc);
+        var bound_set_id: [64]u8 = undefined;
+        randomHex64(&bound_set_id);
+        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), "bound_set_id", &bound_set_id);
+        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), comptime kind.epochKey(), "0");
+        try insertBoundStoreRowAt(&self.sqlite_db, kind, name, slot, stored_path, store_id_alloc, &bound_set_id);
+        try self.sqlite_db.exec("delete from main._zova_meta where key = '" ++ cwal_set.pending_bind_key ++ "'");
+        if (mode == .split) {
+            if (kind == .graph) self.main_graph_edge_types.clear();
+            try storage.copyMainToStore(&self.sqlite_db, schema);
+            try storage.clearMain(&self.sqlite_db);
+            try storage.expectMainCleared(&self.sqlite_db);
+            if (!std.meta.eql(copied, try storage.counts(&self.sqlite_db, schema))) return error.BoundStoreInvalid;
+        }
+        cwal_set.setMemberOp(conn, true, slot, "bind-window");
+        // Once the commit is published, a failure is a failed commit, not
+        // an undo: fence recovery keeps or drops the activation (4.6).
+        undo = false;
+        try self.sqlite_db.commit();
+        committed = true;
+        cwal_set.hit("bind-committed");
+
+        // Step 9.
+        _ = cwal_set.checkpointMainFull(conn);
+        cwal_set.hit("bind-checkpointed");
+        try cwal_set.refresh(conn);
+        try self.syncStores();
+        return .{
+            .store_path = path,
+            .store_id = store_id,
+            .bound_set_id = bound_set_id,
+            .copied = copied,
+            .cleared = copied,
+            .verified = mode == .split,
+        };
+    }
+
+    /// A CWAL bind's preconditions, read in the transaction the caller
+    /// opened on main: `(kind, name)` is free; a bind into an empty kind
+    /// needs main's own tables of that kind empty, and a split needs no
+    /// store of that kind yet.
+    fn checkCwalBind(self: *Database, kind: StoreKind, name: []const u8, mode: CwalBind) Error!void {
+        if (try hasBoundStoreRow(&self.sqlite_db, kind, name)) return error.BoundStoreExists;
+        const has_kind = try hasBoundStoreOfKind(&self.sqlite_db, kind);
+        switch (mode) {
+            .bind => if (!has_kind) {
+                const has_rows = switch (kind) {
+                    inline else => |k| try StoreStorage(k).mainHasRows(&self.sqlite_db),
+                };
+                if (has_rows) return error.BoundStoreExists;
+            },
+            .split => if (has_kind) return error.BoundStoreExists,
+        }
+    }
+
+    /// Unbind a store of a CWAL set while other handles keep the set open
+    /// and writing (#295, notes/cwal-live-membership.md section 4.5).
+    fn unbindStoreCwal(self: *Database, comptime kind: StoreKind, name: []const u8) Error!void {
+        const conn = self.cwal_conn.?;
+        // Step 1.
+        try self.rejectBoundStoreManagementInsideMainTransaction();
+        if (!cwal_set.isWriter(conn)) return error.ReadOnly;
+        if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;
+        // Step 2.
+        try cwal_set.lockGate(conn);
+        defer cwal_set.unlockGate(conn);
+        cwal_set.hit("unbind-gate");
+        try cwal_set.reconcile(conn);
+        try self.syncStores();
+        // Step 3: the removal commit. It reserves every member, reads which
+        // stores' markers name S, and writes its own marker into main and
+        // each of those (fix B), so no marker that names S stays newest.
+        const present = cwal_set.presentMembers(conn);
+        try self.sqlite_db.beginDeclared(.{ .read = present, .write = present });
+        var committed = false;
+        errdefer if (!committed) self.sqlite_db.rollback() catch {};
+        var row = (try loadBoundStoreRow(std.heap.c_allocator, &self.sqlite_db, kind, name)) orelse return error.BoundStoreNotFound;
+        defer row.deinit(std.heap.c_allocator);
+        const slot = row.slot;
+        cwal_set.setMarkerExtra(conn, try cwal_set.markersNaming(conn, &self.sqlite_db, slot));
+        try deleteBoundStoreRow(&self.sqlite_db, kind, name);
+        cwal_set.setMemberOp(conn, false, slot, "unbind-window");
+        try self.sqlite_db.commit();
+        committed = true;
+        cwal_set.hit("unbind-committed");
+        // Steps 4 and 5; step 6 is the deferred gate release.
+        self.idle_statements.deinit();
+        cwal_set.finishUnbind(conn, slot);
+        cwal_set.hit("unbind-checkpointed");
+        self.syncStores() catch {};
+    }
+
+    /// Under CWAL, bring `stores` in line with the members the cwal
+    /// connection routes to (#295): another handle may have bound or
+    /// unbound a store since. It reads no SQL, so it runs inside a
+    /// transaction declared on one store too. A store attached again since
+    /// (its attach serial changed) gets a new `BoundStore`, so views of the
+    /// old one fail with `BoundStoreNotFound`.
+    fn syncStores(self: *Database) Error!void {
+        const conn = self.cwal_conn orelse return;
+        const generation = cwal_set.generation(conn);
+        if (self.stores_synced and generation == self.stores_generation) return;
+        const active = cwal_set.activeMembers(conn);
+        var changed = false;
+        for (1..max_bound_store_slot + 1) |index| {
+            const slot: u8 = @intCast(index);
+            const routed = active & (@as(u32, 1) << @intCast(slot)) != 0;
+            const serial = cwal_set.attachSerial(conn, slot);
+            if (self.stores[slot - 1]) |store| {
+                if (routed and self.store_serials[slot - 1] == serial and std.mem.eql(u8, store.schema.sqliteName(), cwal_set.memberSchema(conn, slot))) continue;
+                self.retireBoundStore(slot);
+                changed = true;
+            }
+            if (!routed) continue;
+            const member = parseStoreSchema(cwal_set.memberSchema(conn, slot)) orelse return error.BoundStoreInvalid;
+            try self.addBoundStore(member.kind, member.name, slot);
+            self.store_serials[slot - 1] = serial;
+            changed = true;
+        }
+        if (changed) {
+            // Cached statements name schemas by slot.
+            self.idle_statements.deinit();
+            self.main_graph_edge_types.clear();
+        }
+        self.stores_generation = generation;
+        self.stores_synced = true;
+    }
+
+    /// Outside a transaction, bring the cwal member set and then `stores`
+    /// up to the set's; inside one, only `stores`.
+    fn refreshStores(self: *Database) Error!void {
+        const conn = self.cwal_conn orelse return;
+        if (!hasActiveTransaction(&self.sqlite_db)) try cwal_set.refresh(conn);
+        try self.syncStores();
+    }
+
+    fn retireBoundStore(self: *Database, slot: u8) void {
+        const store = self.stores[slot - 1] orelse return;
+        self.stores[slot - 1] = null;
+        self.retired_stores.append(std.heap.c_allocator, store) catch {
+            store.edge_types.deinit();
+            std.heap.c_allocator.destroy(store);
+        };
     }
 
     /// Attach a store again after an unbind failed past its detach.
@@ -3012,6 +3408,7 @@ pub const Database = struct {
     /// a view of main's own tables. `BoundStoreNotFound` once that store is
     /// unbound, or for a view of main once a store of `kind` is bound.
     fn resolveStore(self: *Database, kind: StoreKind, slot: u8, generation: u64) Error!?*BoundStore {
+        try self.refreshStores();
         if (slot == 0) {
             if (self.boundStoreCount(kind) != 0) return error.BoundStoreNotFound;
             return null;
@@ -3025,6 +3422,7 @@ pub const Database = struct {
     /// while no store of `kind` is bound, else the `default` store of `kind`
     /// (`BoundStoreNotFound` when there is none).
     fn defaultView(self: *Database, comptime View: type, kind: StoreKind) Error!View {
+        try self.refreshStores();
         if (self.call_route) |route| {
             if (route.kind != kind) return error.Misuse;
             return .{ .db = self, .slot = route.slot, .generation = route.generation };
@@ -3059,6 +3457,9 @@ pub const Database = struct {
             GraphStoreView => .graph,
             else => @compileError("kindViews takes a store view type"),
         };
+        // A failed refresh keeps the stores this handle knows; calls on a
+        // removed one then fail with `BoundStoreNotFound` at their begin.
+        self.refreshStores() catch {};
         var count: usize = 0;
         for (self.stores) |entry| {
             const store = entry orelse continue;
@@ -3093,6 +3494,29 @@ const BoundStore = struct {
         return self.name_buf[0..self.name_len];
     }
 };
+
+/// The kind and store name of an attached store's schema name
+/// (`StoreKind.schema`): its role for `default`, `<role>_<name>` otherwise.
+fn parseStoreSchema(schema: []const u8) ?struct { kind: StoreKind, name: []const u8 } {
+    for (std.meta.tags(StoreKind)) |kind| {
+        const role = kind.role();
+        if (std.mem.eql(u8, schema, role)) return .{ .kind = kind, .name = default_store_name };
+        if (schema.len > role.len + 1 and std.mem.startsWith(u8, schema, role) and schema[role.len] == '_') {
+            const store_name = schema[role.len + 1 ..];
+            if (isValidStoreName(store_name)) return .{ .kind = kind, .name = store_name };
+        }
+    }
+    return null;
+}
+
+/// Whether a statement of `db` is mid-step.
+fn hasBusyStatement(db: *sqlite.Database) bool {
+    var statement = sqlite.c.sqlite3_next_stmt(db.handle, null);
+    while (statement) |each| : (statement = sqlite.c.sqlite3_next_stmt(db.handle, each)) {
+        if (sqlite.c.sqlite3_stmt_busy(each) != 0) return true;
+    }
+    return false;
+}
 
 /// Compact the standalone copy at `path` in place, with the incremental
 /// `auto_vacuum` every file Zova creates or compacts uses.
@@ -4314,6 +4738,7 @@ fn StoreStorage(comptime kind: StoreKind) type {
 }
 
 const isZovaPath = @import("database/paths.zig").isZovaPath;
+const filesystem = @import("database/filesystem.zig");
 
 const isMemoryPath = @import("database/paths.zig").isMemoryPath;
 
@@ -4484,6 +4909,7 @@ const loadBoundGraphStoreInfo = @import("database/bound_stores.zig").loadBoundGr
 
 const lowestFreeSlot = @import("database/bound_stores.zig").lowestFreeSlot;
 const insertBoundStoreRow = @import("database/bound_stores.zig").insertBoundStoreRow;
+const insertBoundStoreRowAt = @import("database/bound_stores.zig").insertBoundStoreRowAt;
 
 const incrementBoundEpoch = @import("database/bound_stores.zig").incrementBoundEpoch;
 
@@ -4784,5 +5210,8 @@ comptime {
         _ = @import("database_cwal_set_tests.zig");
         _ = @import("database_cwal_default_tests.zig");
         _ = @import("database_footprint_tests.zig");
+        _ = @import("database_cwal_strategy_tests.zig");
+        _ = @import("database_filesystem_tests.zig");
+        _ = @import("database/filesystem.zig");
     }
 }

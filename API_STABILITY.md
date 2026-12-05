@@ -103,8 +103,16 @@ Only native libraries for Linux and macOS support it; Windows builds return
   - `ZOVA_MEMBER_OWNED` (41): the file belongs to another set, has more than
     one hard link, or (after an unbind) a reader of the old set still holds
     it. Close the other set's handles, or remove the extra link.
-  - `ZOVA_UNSUPPORTED_FILESYSTEM` (42): the location is a network filesystem.
-    Use a local filesystem.
+  - `ZOVA_UNSUPPORTED_FILESYSTEM` (42): the location is a network filesystem,
+    at create, open (read-only too), bind, store creation or the migration
+    destination. The message names the directory and filesystem. Use a local
+    filesystem.
+  - `ZOVA_READ_ONLY` (14) from create, bind, store creation or migrate: the
+    directory or medium is read-only. From open: the database is on a
+    read-only directory or medium and cannot be opened there (a file the
+    reader needs is missing, or a `-wal` needs recovery); the message says
+    which. Otherwise such an open succeeds as a read-only handle, which
+    `zova_database_is_read_only` reports.
   - `ZOVA_CONFLICT` (43): a multi-writer CWAL transaction was aborted because
     it conflicted with another writer. Later statements return it until the
     rollback, which succeeds. Retry the whole transaction; Zova never replays
@@ -190,9 +198,10 @@ new one.
 One C database handle may be called from multiple threads, but calls on that
 handle are serialized. Child handles share the same serialization boundary.
 This is safety, not parallel execution. Use separate database handles for true
-concurrent SQLite work. A pool (`Pool` in Zig, `zova_pool` in C) owns one
-writer handle and N read-only reader handles and hands each to one caller at a
-time; see [Concurrency](docs/concurrency.md#pool-one-writer-and-n-readers).
+concurrent SQLite work. A pool (`Pool` in Zig, `zova_pool` in C) owns
+writer handles (one on plain WAL, up to 64 on a CWAL set) and N read-only
+reader handles and hands each to one caller at a time; see
+[Concurrency](docs/concurrency.md#pool-writers-and-readers).
 
 Language bindings may impose a stricter policy. Rust's single-owner `Database`
 is not `Send` or `Sync`; `SharedDatabase` is the explicit serialized shared

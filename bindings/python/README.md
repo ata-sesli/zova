@@ -123,8 +123,8 @@ application SQL record helpers. They do not expose or stabilize Zova's private
 
 ## Pools
 
-`zova.Pool` opens one writer and a fixed number of read-only readers on one
-database file. The pool object is safe to share between threads.
+`zova.Pool` opens a fixed number of writers (one by default) and read-only
+readers on one database file. The pool object is safe to share between threads.
 
 ```python
 import zova
@@ -139,7 +139,12 @@ with zova.Pool.open("app.zova", reader_count=4) as pool:
 What runs in parallel: each reader and the writer are separate SQLite
 connections, so up to `reader_count` reads run at the same time as one write.
 In WAL mode a reader sees the last committed state and does not wait for the
-writer. Writes still run one at a time, on the single writer. On pool
+writer. With one writer, writes run one at a time. On a CWAL database,
+`writer_count` up to 64 opens several writers: their `begin()` is
+optimistic, a transaction that conflicts with another writer's commit raises
+`ZovaError` with `status_name == "ZOVA_CONFLICT"` until it is rolled back,
+and Zova calls such as `kv_put` or `put_vector` on different members commit
+in parallel. `begin_immediate()` reserves every member instead. On pool
 handles, `Database.exec` and `Statement.step` release the GIL, so other
 Python threads run while SQLite works; other calls keep the GIL. A reader
 raises `ZovaError` with `status_name == "ZOVA_READ_ONLY"` for writes.
@@ -155,7 +160,9 @@ raises `ZovaError` with `status_name == "ZOVA_READ_ONLY"` for writes.
 - `Pool.close()` drops the pool; handles still checked out stay usable and
   the native pool closes when they are returned. In-memory databases are
   refused. `reader_count` 0 selects 4 and at most 64 are allowed;
-  `busy_timeout_ms` 0 selects 5000.
+  `writer_count` 0 selects 1 and at most 64 are allowed, more than one only on
+  CWAL (`ZOVA_INVALID_ARGUMENT` on plain WAL); `busy_timeout_ms` 0 selects
+  5000.
 
 ## Savepoints
 

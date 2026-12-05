@@ -194,7 +194,7 @@ def _bound_object_set(tmp_path):
     main = str(tmp_path / "main.zova")
     store = str(tmp_path / "objects.zova")
     zova.create_store("object", store)
-    # Binding a store needs plain WAL until #295.
+    # Bound before the switch; the set changes its members live below.
     with zova.Database.create(main, commit_protocol="plain_wal") as db:
         db.bind_store("object", store)
     return main, store
@@ -205,10 +205,24 @@ def test_cwal_commits_a_transaction_across_main_and_a_bound_store(tmp_path):
     with zova.Database.open(path) as db:
         assert [m.member for m in db.checkpoint()] == ["main", "object_store"]
         _enable_cwal_or_skip(db)
-        # The set admits several writers, and its bindings stay fixed while CWAL is on.
-        zova.Database.open(path).close()
-        assert db.bound_store("object").path == store
-        _expect_status(lambda: db.unbind_store("object"), "ZOVA_MISUSE")
+        # The set admits several writers, and changes its members while
+        # another handle has it open; that handle sees each change.
+        with zova.Database.open(path) as other:
+            assert db.bound_store("object").path == store
+            db.unbind_store("object")
+            assert other.bound_store("object") is None
+            db.bind_store("object", store)
+            assert other.bound_store("object").path == store
+        # A split with a read-only handle open: at its next read, the reader
+        # sees the new store and the object moved into it.
+        split = str(tmp_path / "objects-split.zova")
+        with zova.Database.open(path, read_only=True) as reader:
+            db.unbind_store("object")
+            assert reader.bound_store("object") is None
+            moved = db.put_object(b"moved by the split")
+            assert db.split_store("object", split).objects == 1
+            assert reader.bound_store("object").path == split
+            assert reader.has_object(moved)
         db.exec("create table rows(x)")
         db.begin()
         db.exec("insert into rows values (1)")

@@ -143,7 +143,12 @@ typedef enum zova_status {
      * or (after an unbind) a reader of the old set still holds it. Close the
      * other set's handles, or remove the extra link. */
     ZOVA_MEMBER_OWNED = 41,
-    /* The database is on a network filesystem. Use a local filesystem. */
+    /* The database, a store, or a migration destination is on a network
+     * filesystem (NFS, SMB/CIFS, AFS, Ceph, Lustre on Linux; nfs, smbfs,
+     * afpfs, webdav on macOS), whose locks and shared memory are not
+     * coherent across hosts. Read-only opens are refused too. The message
+     * names the directory and its filesystem type. Move the files to a
+     * local filesystem. FUSE and 9P mounts are not detected. */
     ZOVA_UNSUPPORTED_FILESYSTEM = 42,
     /* A multi-writer CWAL transaction was aborted because it conflicted with
      * another writer. Later statements return ZOVA_CONFLICT until rollback,
@@ -1085,6 +1090,22 @@ typedef struct zova_database_checkpoint_request {
  * Switching to CWAL puts every member in WAL mode first; switching to plain
  * WAL leaves every member in WAL mode.
  *
+ * Read-only media and read-only directories (#296). A read-write open of a
+ * database on a read-only filesystem, in a directory this process cannot
+ * write in, or whose main file it cannot write, opens it read-only with no
+ * status: zova_database_is_read_only sets *out to 1 on such a handle, and
+ * on any handle opened read-only, else 0 (out is required). Writes then
+ * return ZOVA_READ_ONLY. On a read-only filesystem every member opens with
+ * SQLite's immutable=1, outside the commit protocol; this needs every member
+ * on read-only media with an empty -wal, else the open returns
+ * ZOVA_READ_ONLY ("the database has uncommitted recovery work and the medium
+ * is read-only; open it once on writable media"). In a read-only directory
+ * the normal reader path runs, and needs each member's -wal and -shm, and
+ * under CWAL its sidecar files, to exist already (under CWAL, writable),
+ * else ZOVA_READ_ONLY names the file. Creating a database, a store, a split
+ * store or a migration destination on read-only media or in a read-only
+ * directory returns ZOVA_READ_ONLY.
+ *
  * zova_database_commit_protocol sets *out to the protocol of the set this
  * handle has open, in every build. out is required. A busy timeout set after open returns to
  * the value the handle was opened with.
@@ -1350,17 +1371,20 @@ typedef struct zova_subscription_try_receive_request {
 } zova_subscription_try_receive_request;
 
 /*
- * Pool: one writer handle and N read-only reader handles on one database
- * file, opened from one set of options. Callers check handles out from their
+ * Pool: writer handles (one on plain WAL, up to 64 on CWAL) and N read-only
+ * reader handles on one database file, opened from one set of options. Callers check handles out from their
  * own threads and hand them back; the pool starts no threads.
  *
  * zova_pool_open opens an existing file. reader_count = 0 selects 4 readers,
- * and at most 64 are allowed; the count is fixed. busy_timeout_ms = 0 selects
+ * and at most 64 are allowed; the count is fixed. writer_count = 0 selects
+ * one writer. A CWAL database admits up to 64 (each takes one of the set's
+ * writer slots); on plain WAL more than one is INVALID_ARGUMENT.
+ * zova_pool_writer_count reports the count. busy_timeout_ms = 0 selects
  * 5000 ms for every handle. flags accepts ZOVA_OPEN_READ_ONLY, which opens
- * the writer read-only too. Extension bundles and plugins load once and serve
+ * the writers read-only too. Extension bundles and plugins load once and serve
  * every handle; plugin code may then run on several threads at once. An
  * in-memory database (":memory:") is INVALID_ARGUMENT: it belongs to one
- * connection. Readers run in parallel with the writer when the file is in
+ * connection. Readers run in parallel with the writers when the file is in
  * WAL mode; in rollback-journal mode readers and the writer's commit wait for
  * each other within the busy timeout.
  *
@@ -1368,8 +1392,13 @@ typedef struct zova_subscription_try_receive_request {
  * caller until zova_pool_release. Use it with every zova_database_* call
  * except zova_database_close. A checkout waits up to timeout_ms for a free
  * handle and then returns BUSY; timeout_ms = 0 does not wait and
- * ZOVA_POOL_WAIT_FOREVER waits until one is free. zova_database_begin on the
- * writer starts an immediate transaction.
+ * ZOVA_POOL_WAIT_FOREVER waits until one is free. On plain WAL,
+ * zova_database_begin on the writer starts an immediate transaction. On CWAL
+ * it is an ordinary optimistic begin, as on any handle: writers on disjoint
+ * members commit at once, and a transaction that conflicts with another
+ * writer fails with ZOVA_CONFLICT; roll it back and run it again.
+ * zova_database_begin_immediate reserves every member on both, never returns
+ * ZOVA_CONFLICT, and makes other writers wait (BUSY at their timeout).
  *
  * zova_pool_release hands a handle back. A transaction still open on it is
  * rolled back. Statements, object readers and writers, subscriptions and
@@ -1405,6 +1434,7 @@ typedef struct zova_pool_open_request {
     size_t plugin_count;
     zova_pool **out_pool;
     zova_message *out_error_message;
+    uint32_t writer_count;
 } zova_pool_open_request;
 
 typedef struct zova_pool_acquire_request {
@@ -2503,6 +2533,7 @@ zova_status zova_database_reclaim(const zova_database_reclaim_request *request);
 zova_status zova_database_checkpoint(const zova_database_checkpoint_request *request);
 zova_status zova_database_set_commit_protocol(const zova_database_set_commit_protocol_request *request);
 zova_status zova_database_commit_protocol(zova_database *db, zova_commit_protocol *out);
+zova_status zova_database_is_read_only(zova_database *db, uint8_t *out);
 zova_status zova_database_create_store(const zova_database_create_store_request *request);
 zova_status zova_database_bind_store(const zova_database_bind_store_request *request);
 zova_status zova_database_split_store(const zova_database_split_store_request *request);
@@ -2523,6 +2554,7 @@ zova_status zova_subscription_close(zova_subscription *subscription);
 zova_status zova_pool_open(const zova_pool_open_request *request);
 zova_status zova_pool_close(zova_pool *pool);
 zova_status zova_pool_reader_count(zova_pool *pool, uint32_t *out_count);
+zova_status zova_pool_writer_count(zova_pool *pool, uint32_t *out_count);
 zova_status zova_pool_acquire_reader(const zova_pool_acquire_request *request);
 zova_status zova_pool_acquire_writer(const zova_pool_acquire_request *request);
 zova_status zova_pool_release(const zova_pool_release_request *request);

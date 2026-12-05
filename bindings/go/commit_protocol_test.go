@@ -223,7 +223,7 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 	path := filepath.Join(dir, "main.zova")
 	store := filepath.Join(dir, "objects.zova")
 	must(t, CreateStore(StoreRoleObject, store))
-	// Binding a store needs plain WAL until #295.
+	// Bound before the switch; the set changes its members live below.
 	setup := createPlain(t, path)
 	must(t, setup.BindStore(StoreRoleObject, store))
 	must(t, setup.Close())
@@ -242,18 +242,55 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 		t.Skip("the native library was built without CWAL")
 	}
 	must(t, err)
-	// The set admits several writers, and its bindings stay fixed while CWAL is on.
+	// The set admits several writers, and changes its members while
+	// another handle has it open; that handle sees each change.
 	second, err := Open(path)
 	must(t, err)
-	must(t, second.Close())
 	info, err := db.BoundStore(StoreRoleObject)
 	must(t, err)
 	if info == nil || info.Path != store {
 		t.Fatalf("bound info under CWAL: got %+v", info)
 	}
-	if err := db.UnbindStore(StoreRoleObject); !errorStatusIs(err, StatusMisuse) {
-		t.Fatalf("unbind under CWAL: got %v", err)
+	must(t, db.UnbindStore(StoreRoleObject))
+	info, err = second.BoundStore(StoreRoleObject)
+	must(t, err)
+	if info != nil {
+		t.Fatalf("bound info after a live unbind: got %+v", info)
 	}
+	must(t, db.BindStore(StoreRoleObject, store))
+	info, err = second.BoundStore(StoreRoleObject)
+	must(t, err)
+	if info == nil || info.Path != store {
+		t.Fatalf("bound info after a live bind: got %+v", info)
+	}
+	must(t, second.Close())
+	// A split with a read-only handle open: at its next read, the reader
+	// sees the new store and the object moved into it.
+	split := filepath.Join(dir, "objects-split.zova")
+	splitReader, err := OpenWithOptions(path, OpenOptions{ReadOnly: true})
+	must(t, err)
+	must(t, db.UnbindStore(StoreRoleObject))
+	info, err = splitReader.BoundStore(StoreRoleObject)
+	must(t, err)
+	if info != nil {
+		t.Fatalf("reader's bound info after a live unbind: got %+v", info)
+	}
+	moved, err := db.PutObject([]byte("moved by the split"))
+	must(t, err)
+	counts, err := db.SplitStore(StoreRoleObject, split)
+	must(t, err)
+	if counts.Objects != 1 {
+		t.Fatalf("split counts: got %+v", counts)
+	}
+	info, err = splitReader.BoundStore(StoreRoleObject)
+	must(t, err)
+	if info == nil || info.Path != split {
+		t.Fatalf("reader's bound info after a live split: got %+v", info)
+	}
+	if has, err := splitReader.HasObject(moved); err != nil || !has {
+		t.Fatalf("reader's moved object: has=%v err=%v", has, err)
+	}
+	must(t, splitReader.Close())
 
 	must(t, db.Exec("create table rows(x)"))
 	must(t, db.Begin())

@@ -1,0 +1,317 @@
+//! Where a Zova file may live (#296, D10): on a local writable filesystem,
+//! read-only on read-only media or in a read-only directory, and never on a
+//! network filesystem, whose locks and shared mappings are not coherent
+//! across hosts. CWAL and plain WAL follow the same rules, and neither falls
+//! back to a rollback journal.
+//!
+//! `classify` runs on main's directory at create and open, on a store's
+//! directory at bind, store creation and split, and on the destination's
+//! directory at migrate.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Error = @import("types.zig").Error;
+const wasm_opfs = @import("paths.zig").wasm_opfs;
+const sqlite = @import("../sqlite.zig");
+const mapSqliteResultCode = @import("metadata.zig").mapSqliteResultCode;
+
+pub const Location = union(enum) {
+    /// A local filesystem this process can write in.
+    local_writable,
+    /// A read-only filesystem (a mounted image, a read-only bind mount, a
+    /// CD): nothing can change the files.
+    read_only_filesystem,
+    /// A writable filesystem, in a directory this process cannot write in.
+    /// Another user may still change the files.
+    read_only_directory,
+    /// A network filesystem; the payload names its type.
+    network: []const u8,
+};
+
+/// Test builds only: the location `classify` reports instead of looking.
+pub var test_override: if (builtin.is_test) ?Location else void = if (builtin.is_test) null else {};
+
+/// Classify the directory `dir_path` (`""` is the current directory).
+/// Clears this thread's detail (`takeDetail`).
+pub fn classify(dir_path: []const u8) Error!Location {
+    detail = null;
+    if (builtin.is_test) {
+        if (test_override) |location| return location;
+    }
+    // The browser build has no host filesystem; Windows checks come with
+    // #304.
+    if (wasm_opfs or builtin.os.tag == .windows) return .local_writable;
+    var buffer: [std.c.PATH_MAX]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&buffer, "{s}", .{if (dir_path.len == 0) "." else dir_path}, 0) catch return error.CantOpen;
+    const info = try statDirectory(dir);
+    if (info.network) |name| return .{ .network = name };
+    if (info.read_only) return .read_only_filesystem;
+    if (!canAccess(dir, .{ .write = true })) return .read_only_directory;
+    return .local_writable;
+}
+
+/// Classify the directory holding the file `path`.
+pub fn classifyParent(path: []const u8) Error!Location {
+    return classify(std.fs.path.dirname(path) orelse "");
+}
+
+/// Refuse a new file at `path` unless its directory is local and writable:
+/// `UnsupportedFilesystem` on a network filesystem, `ReadOnly` on read-only
+/// media or in a read-only directory, each with a detail naming why.
+pub fn requireWritableLocal(path: []const u8) Error!void {
+    const dir = std.fs.path.dirname(path) orelse ".";
+    switch (try classifyParent(path)) {
+        .local_writable => {},
+        .network => |name| return networkError(dir, name),
+        .read_only_filesystem => {
+            setDetail(error.ReadOnly, "{s} is on a read-only filesystem", .{dir});
+            return error.ReadOnly;
+        },
+        .read_only_directory => {
+            setDetail(error.ReadOnly, "the directory {s} is not writable", .{dir});
+            return error.ReadOnly;
+        },
+    }
+}
+
+/// `UnsupportedFilesystem`, with a detail naming `dir` and its filesystem
+/// type.
+pub fn networkError(dir: []const u8, name: []const u8) Error {
+    setDetail(error.UnsupportedFilesystem, "{s} is on {s}; Zova databases need a local filesystem", .{ dir, name });
+    return error.UnsupportedFilesystem;
+}
+
+/// Detail for this thread's last refusal here, and the error it goes with.
+threadlocal var detail: ?anyerror = null;
+threadlocal var detail_buffer: [1200]u8 = undefined;
+threadlocal var detail_len: usize = 0;
+
+pub fn setDetail(err: anyerror, comptime format: []const u8, args: anytype) void {
+    const text = std.fmt.bufPrint(&detail_buffer, "zova: " ++ format, args) catch {
+        detail = null;
+        return;
+    };
+    detail_len = text.len;
+    detail = err;
+}
+
+/// The detail of this thread's last refusal, if it was `err`. Clears it.
+pub fn takeDetail(err: anyerror) ?[]const u8 {
+    const recorded = detail orelse return null;
+    detail = null;
+    return if (recorded == err) detail_buffer[0..detail_len] else null;
+}
+
+/// This process can write `path`.
+pub fn isWritable(path: []const u8) bool {
+    if (wasm_opfs or builtin.os.tag == .windows) return true;
+    return canAccess(path, .{ .write = true });
+}
+
+/// `path` exists and this process has `options` access to it.
+pub fn canAccess(path: []const u8, options: std.Io.Dir.AccessOptions) bool {
+    std.Io.Dir.cwd().access(@import("paths.zig").defaultIo(), path, options) catch return false;
+    return true;
+}
+
+/// The `file:` URI that opens `path` with `immutable=1`: no lock, no
+/// `-wal` or `-shm` read or created. Free it with `allocator`.
+pub fn immutableUri(allocator: std.mem.Allocator, path: []const u8) Error![:0]u8 {
+    // An `else` branch keeps `realpath`, which Windows lacks, out of the build.
+    return if (comptime opens_immutable) posixImmutableUri(allocator, path) else error.CantOpen;
+}
+
+/// Whether this target can classify a read-only filesystem and so open a
+/// database immutable. Windows and the browser classify everything as
+/// local and writable.
+pub const opens_immutable = !(wasm_opfs or builtin.os.tag == .windows);
+
+fn posixImmutableUri(allocator: std.mem.Allocator, path: []const u8) Error![:0]u8 {
+    var path_buffer: [std.c.PATH_MAX]u8 = undefined;
+    const path_z = std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{path}, 0) catch return error.CantOpen;
+    var resolved_buffer: [std.c.PATH_MAX]u8 = undefined;
+    const resolved = std.c.realpath(path_z.ptr, &resolved_buffer) orelse return error.CantOpen;
+    var uri: std.ArrayList(u8) = .empty;
+    errdefer uri.deinit(allocator);
+    try uri.appendSlice(allocator, "file:");
+    for (std.mem.span(resolved)) |byte| switch (byte) {
+        '%', '?', '#' => try uri.print(allocator, "%{X:0>2}", .{byte}),
+        else => try uri.append(allocator, byte),
+    };
+    try uri.appendSlice(allocator, "?immutable=1");
+    return uri.toOwnedSliceSentinel(allocator, 0);
+}
+
+/// Open `path` read-only with `immutable=1` (`immutableUri`).
+pub fn openImmutable(path: [:0]const u8) Error!sqlite.Database {
+    const uri = try immutableUri(std.heap.c_allocator, path);
+    defer std.heap.c_allocator.free(uri);
+    var raw: ?*sqlite.c.sqlite3 = null;
+    const rc = sqlite.c.sqlite3_open_v2(uri.ptr, &raw, sqlite.c.SQLITE_OPEN_READONLY | sqlite.c.SQLITE_OPEN_URI, null);
+    if (rc != sqlite.c.SQLITE_OK) {
+        if (raw) |handle| _ = sqlite.c.sqlite3_close(handle);
+        return mapSqliteResultCode(rc);
+    }
+    return .{ .handle = raw.? };
+}
+
+const DirectoryInfo = struct { network: ?[]const u8 = null, read_only: bool = false };
+
+fn statDirectory(dir: [:0]const u8) Error!DirectoryInfo {
+    return switch (builtin.os.tag) {
+        .linux => statLinux(dir),
+        .macos => statDarwin(dir),
+        else => .{},
+    };
+}
+
+/// The kernel's 64-bit `struct statfs` (x86_64 and aarch64).
+const LinuxStatfs = extern struct {
+    f_type: i64,
+    f_bsize: i64,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_fsid: [2]i32,
+    f_namelen: i64,
+    f_frsize: i64,
+    f_flags: i64,
+    f_spare: [4]i64,
+};
+
+/// `ST_RDONLY` in `statfs` `f_flags`.
+const linux_st_rdonly = 1;
+
+fn statLinux(dir: [:0]const u8) Error!DirectoryInfo {
+    if (@sizeOf(usize) != 8) return .{};
+    const linux = std.os.linux;
+    var info: LinuxStatfs = undefined;
+    const rc = linux.syscall2(.statfs, @intFromPtr(dir.ptr), @intFromPtr(&info));
+    if (linux.errno(rc) != .SUCCESS) return error.CantOpen;
+    return .{
+        .network = linuxNetworkName(@bitCast(info.f_type)),
+        .read_only = info.f_flags & linux_st_rdonly != 0,
+    };
+}
+
+/// The network filesystem a Linux `statfs` `f_type` names, if any. FUSE
+/// (which may be local or remote) and 9P (WSL's Windows drives) are not
+/// detected.
+pub fn linuxNetworkName(f_type: u64) ?[]const u8 {
+    return switch (f_type & 0xffff_ffff) {
+        0x6969 => "nfs",
+        0x517B => "smb",
+        0xFF534D42 => "cifs",
+        0xFE534D42 => "smb2",
+        0x5346414F, 0x6B414653 => "afs",
+        0x00C36400 => "ceph",
+        // LL_SUPER_MAGIC, lustre/include/uapi/linux/lustre/lustre_user.h.
+        0x0BD00BD0 => "lustre",
+        else => null,
+    };
+}
+
+/// Darwin `struct statfs` (64-bit inode layout).
+const DarwinStatfs = extern struct {
+    f_bsize: u32,
+    f_iosize: i32,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_fsid: [2]i32,
+    f_owner: u32,
+    f_type: u32,
+    f_flags: u32,
+    f_fssubtype: u32,
+    f_fstypename: [16]u8,
+    f_mntonname: [1024]u8,
+    f_mntfromname: [1024]u8,
+    f_flags_ext: u32,
+    f_reserved: [7]u32,
+};
+
+const darwin_mnt_rdonly = 1;
+
+fn statDarwin(dir: [:0]const u8) Error!DirectoryInfo {
+    const symbol = if (builtin.cpu.arch == .x86_64) "statfs$INODE64" else "statfs";
+    const statfs = @extern(*const fn ([*:0]const u8, *DarwinStatfs) callconv(.c) c_int, .{ .name = symbol });
+    var info: DarwinStatfs = undefined;
+    if (statfs(dir.ptr, &info) != 0) return error.CantOpen;
+    return .{
+        .network = darwinNetworkName(std.mem.sliceTo(&info.f_fstypename, 0)),
+        .read_only = info.f_flags & darwin_mnt_rdonly != 0,
+    };
+}
+
+/// The network filesystem a macOS `statfs` `f_fstypename` names, if any.
+pub fn darwinNetworkName(name: []const u8) ?[]const u8 {
+    inline for (.{ "nfs", "smbfs", "afpfs", "webdav" }) |network| {
+        if (std.mem.eql(u8, name, network)) return network;
+    }
+    return null;
+}
+
+test "classify names every network filesystem it refuses" {
+    const linux_table = [_]struct { u64, ?[]const u8 }{
+        .{ 0x6969, "nfs" },
+        .{ 0x517B, "smb" },
+        .{ 0xFF534D42, "cifs" },
+        .{ 0xFE534D42, "smb2" },
+        .{ 0x5346414F, "afs" },
+        .{ 0x6B414653, "afs" },
+        .{ 0x00C36400, "ceph" },
+        .{ 0x0BD00BD0, "lustre" },
+        // ext4, btrfs, xfs, tmpfs: local.
+        .{ 0xEF53, null },
+        .{ 0x9123683E, null },
+        .{ 0x58465342, null },
+        .{ 0x01021994, null },
+        // FUSE and 9P: not detected.
+        .{ 0x65735546, null },
+        .{ 0x01021997, null },
+    };
+    for (linux_table) |row| {
+        const got = linuxNetworkName(row[0]);
+        if (row[1]) |want| try std.testing.expectEqualStrings(want, got.?) else try std.testing.expect(got == null);
+    }
+    // statfs's f_type is a signed long: CIFS's magic arrives sign-extended.
+    try std.testing.expectEqualStrings("cifs", linuxNetworkName(@bitCast(@as(i64, @as(i32, @bitCast(@as(u32, 0xFF534D42)))))).?);
+
+    for ([_][]const u8{ "nfs", "smbfs", "afpfs", "webdav" }) |name| try std.testing.expectEqualStrings(name, darwinNetworkName(name).?);
+    for ([_][]const u8{ "apfs", "hfs", "msdos", "exfat", "macfuse", "nfsx" }) |name| try std.testing.expect(darwinNetworkName(name) == null);
+}
+
+test "requireWritableLocal refuses network and read-only locations with a detail" {
+    defer test_override = null;
+    test_override = .{ .network = "nfs" };
+    try std.testing.expectError(error.UnsupportedFilesystem, requireWritableLocal("/mnt/share/a.zova"));
+    try std.testing.expectEqualStrings("zova: /mnt/share is on nfs; Zova databases need a local filesystem", takeDetail(error.UnsupportedFilesystem).?);
+    try std.testing.expect(takeDetail(error.UnsupportedFilesystem) == null);
+
+    test_override = .read_only_filesystem;
+    try std.testing.expectError(error.ReadOnly, requireWritableLocal("/media/cd/a.zova"));
+    try std.testing.expect(takeDetail(error.Busy) == null);
+
+    test_override = .local_writable;
+    try requireWritableLocal("a.zova");
+}
+
+test "classify sees a local directory and a directory it cannot write" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.c.PATH_MAX]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &buffer);
+    const dir = buffer[0..len];
+    try std.testing.expectEqual(Location.local_writable, try classify(dir));
+    if (std.c.getuid() == 0) return;
+    var path_buffer: [std.c.PATH_MAX]u8 = undefined;
+    const dir_z = try std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{dir}, 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(dir_z.ptr, 0o555));
+    defer _ = std.c.chmod(dir_z.ptr, 0o755);
+    try std.testing.expectEqual(Location.read_only_directory, try classify(dir));
+}

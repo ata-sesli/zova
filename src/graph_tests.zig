@@ -2023,7 +2023,8 @@ test "current format requires graph edge type dictionary and edge payloads" {
     }
 
     var raw = try sqlite.Database.open(db_path);
-    defer raw.deinit();
+    var raw_open = true;
+    defer if (raw_open) raw.deinit();
 
     {
         var meta = try raw.prepare("select value from _zova_meta where key = 'format_version'");
@@ -2038,6 +2039,9 @@ test "current format requires graph edge type dictionary and edge payloads" {
     try std.testing.expect(try tableExists(&raw, "_zova_graph_edges"));
 
     try raw.exec("drop table _zova_graph_edges");
+    // A CWAL open returns Busy while another connection has main open (#351).
+    raw.deinit();
+    raw_open = false;
     try std.testing.expectError(error.NotZovaDatabase, zova.Database.open(db_path));
 }
 

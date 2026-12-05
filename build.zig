@@ -934,6 +934,45 @@ pub fn build(b: *std.Build) void {
             const cwal_tests = b.addTest(.{ .name = if (test_hooks) "test-cwal-hooks" else "test-cwal", .root_module = module });
             cwal_test_step.dependOn(&b.addRunArtifact(cwal_tests).step);
         }
+        // Live membership (#295): the Zova sources with CWAL's test hooks
+        // compiled in, so a forked handle can be killed at a membership step
+        // (CWAL_KILL) or run a mutation (CWAL_MUTATE).
+        const hooked_options = b.addOptions();
+        hooked_options.addOption(bool, "test_hooks", true);
+        const membership_module = b.createModule(.{
+            .root_source_file = b.path("src/test_cwal_membership_root.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        membership_module.addOptions("zova_build_options", zova_build_options);
+        membership_module.addImport("cwal_sys", cwal.sys);
+        membership_module.addOptions("cwal_options", hooked_options);
+        membership_module.addOptions("plugin_fixture_options", plugin_fixture_options);
+        addSqlite(membership_module, b, sqlite_lib);
+        const membership_tests = b.addTest(.{
+            .name = "test-cwal-membership",
+            .root_module = membership_module,
+            .filters = &.{"database_cwal_membership_tests"},
+        });
+        const membership_step = b.step("test-cwal-membership", "Run CWAL live-membership tests (#295) with test hooks");
+        membership_step.dependOn(&b.addRunArtifact(membership_tests).step);
+        cwal_test_step.dependOn(membership_step);
+
+        // The process driver of prototypes/cwal/torture.py's membership
+        // sections, with the same test hooks.
+        const driver_module = b.createModule(.{
+            .root_source_file = b.path("src/test_cwal_membership_driver.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        driver_module.addOptions("zova_build_options", zova_build_options);
+        driver_module.addImport("cwal_sys", cwal.sys);
+        driver_module.addOptions("cwal_options", hooked_options);
+        driver_module.addOptions("plugin_fixture_options", plugin_fixture_options);
+        addSqlite(driver_module, b, sqlite_lib);
+        const driver = b.addExecutable(.{ .name = "zova-cwal-membership", .root_module = driver_module });
+        const driver_step = b.step("cwal-membership-driver", "Build the CWAL membership torture driver (#295) with test hooks");
+        driver_step.dependOn(&b.addInstallArtifact(driver, .{}).step);
     }
     test_step.dependOn(cwal_test_step);
 
@@ -953,25 +992,44 @@ pub fn build(b: *std.Build) void {
     const e2e_step = b.step("e2e", "Run end-to-end tests");
     e2e_step.dependOn(&e2e_cmd.step);
 
-    const cli_tests_module = b.createModule(.{
-        .root_source_file = b.path("tests/cli.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    cli_tests_module.addImport("zova", zova_module);
-    cli_tests_module.addImport("cli", cli_module);
+    // The CLI tests that build a scaffolded extension with `zig build` take
+    // most of the suite's time, so test-cli skips them and
+    // test-cli-extensions runs only them. cli-test and test run both.
+    const cli_extension_build_tests: []const []const u8 = &.{
+        "cli experimental extension builder",
+        "cli extension verify smoke",
+        "cli extension build produces",
+    };
+    const cli_test_step = b.step("cli-test", "Run all CLI tests");
+    const test_cli_step = b.step("test-cli", "Run CLI tests except the ones that build extensions");
+    const test_cli_extensions_step = b.step("test-cli-extensions", "Run the CLI tests that build extensions");
+    var cli_tests_module: *std.Build.Module = undefined;
+    for ([_]bool{ false, true }) |extension_builds| {
+        const cli_test_options = b.addOptions();
+        cli_test_options.addOption(bool, "extension_builds", extension_builds);
+        const module = b.createModule(.{
+            .root_source_file = b.path("tests/cli.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        module.addImport("zova", zova_module);
+        module.addImport("cli", cli_module);
+        module.addOptions("cli_test_options", cli_test_options);
+        if (!extension_builds) cli_tests_module = module;
 
-    const cli_tests = b.addTest(.{
-        .root_module = cli_tests_module,
-    });
-    cli_tests.rdynamic = true;
-    const cli_tests_cmd = b.addRunArtifact(cli_tests);
-    cli_tests_cmd.step.dependOn(b.getInstallStep());
-    const cli_test_step = b.step("cli-test", "Run CLI tests");
-    cli_test_step.dependOn(&cli_tests_cmd.step);
-    const test_cli_step = b.step("test-cli", "Run CLI tests");
-    test_cli_step.dependOn(&cli_tests_cmd.step);
-    test_step.dependOn(test_cli_step);
+        // Keep the default name "test": the CLI's extension smoke check
+        // recognises the test executable by it (cli/extensions.zig).
+        const cli_tests = b.addTest(.{
+            .root_module = module,
+            .filters = if (extension_builds) cli_extension_build_tests else &.{},
+        });
+        cli_tests.rdynamic = true;
+        const cli_tests_cmd = b.addRunArtifact(cli_tests);
+        cli_tests_cmd.step.dependOn(b.getInstallStep());
+        cli_test_step.dependOn(&cli_tests_cmd.step);
+        (if (extension_builds) test_cli_extensions_step else test_cli_step).dependOn(&cli_tests_cmd.step);
+    }
+    test_step.dependOn(cli_test_step);
 
     // Fuzz targets are the tests named "fuzz: ..." beside code that reads
     // untrusted bytes. Their suites above already replay each corpus once;

@@ -2,6 +2,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cli = @import("cli");
 const zova = @import("zova");
+/// False in test-cli, which skips the tests that build an extension with
+/// `zig build`; test-cli-extensions runs only those (see build.zig).
+const extension_builds = @import("cli_test_options").extension_builds;
 
 /// Store bind, unbind and split need plain WAL until #295.
 fn createPlain(path: [:0]const u8) zova.Error!zova.Database {
@@ -324,6 +327,7 @@ test "cli trusted dynamic extension loads only when explicitly requested" {
 
 test "cli experimental extension builder scaffolds builds packs verifies and installs" {
     if (comptime !zova.extension_dynamic.supports_dynamic_loading) return error.SkipZigTest;
+    if (comptime !extension_builds) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -463,6 +467,7 @@ test "cli experimental extension builder scaffolds builds packs verifies and ins
 
 test "cli extension verify smoke runs install and check hooks" {
     if (comptime !zova.extension_dynamic.supports_dynamic_loading) return error.SkipZigTest;
+    if (comptime !extension_builds) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -505,6 +510,7 @@ test "cli extension verify smoke runs install and check hooks" {
 
 test "cli extension verify smoke uses os temp directory" {
     if (comptime !zova.extension_dynamic.supports_dynamic_loading) return error.SkipZigTest;
+    if (comptime !extension_builds) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -553,6 +559,7 @@ test "cli extension verify smoke uses os temp directory" {
 
 test "cli extension verify smoke contains hook errors in child process" {
     if (comptime !zova.extension_dynamic.supports_dynamic_loading) return error.SkipZigTest;
+    if (comptime !extension_builds) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -720,6 +727,7 @@ test "cli extension pack rejects broken source artifacts and removes bundle outp
 
 test "cli extension build produces symbol-bearing bundle artifact" {
     if (comptime !zova.extension_dynamic.supports_dynamic_loading) return error.SkipZigTest;
+    if (comptime !extension_builds) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2044,6 +2052,13 @@ test "cli inspects a CWAL set as a reader beside its writer" {
     var writer_open = true;
     defer if (writer_open) writer.deinit();
     try std.testing.expectEqual(zova.Database.CommitProtocol.cwal, writer.commitProtocol());
+    // A write on both members: the handle pins SQLite's write lock on each,
+    // and every command below runs in this process beside the pins.
+    try writer.begin();
+    try writer.exec("insert into t values (3)");
+    try writer.putVector("docs", "b", .{ .f32 = &.{ 3, 4 } });
+    try writer.commit();
+    for ([_][:0]const u8{ main_path, store_path }) |path| _ = try zova.probeDatabaseFormat(path);
 
     var info = try runCli(&.{ "zova", "info", main_path });
     defer info.deinit();
@@ -2080,6 +2095,10 @@ test "cli inspects a CWAL set as a reader beside its writer" {
 
     // None of them took the writer role from the application.
     try writer.exec("insert into t values (2)");
+    for ([_]zova.CheckpointMode{ .passive, .full, .restart, .truncate }) |mode| {
+        const done = try writer.checkpoint(mode);
+        for (done.members()) |member| try std.testing.expect(!member.busy);
+    }
     writer.deinit();
     writer_open = false;
 

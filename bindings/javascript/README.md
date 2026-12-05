@@ -213,8 +213,8 @@ not exposed.
 
 ## Parallel reads with AsyncPool
 
-`AsyncPool` opens one writer and a fixed number of read-only readers on one
-database file and runs their work on Node's worker pool.
+`AsyncPool` opens a fixed number of writers (one by default) and read-only
+readers on one database file and runs their work on Node's worker pool.
 
 ```ts
 import { AsyncPool } from "zova-js";
@@ -227,8 +227,12 @@ await pool.close();
 
 What runs in parallel: `query` and `getObject` run on reader handles, up to
 `readerCount` at a time and alongside the writer. In WAL mode they see the
-last committed state and do not wait for a write. `exec` and `putObject` run
-on the writer one at a time, in call order. Worker-pool size
+last committed state and do not wait for a write. With one writer, `exec` and
+`putObject` run one at a time, in call order. On a CWAL database,
+`writerCount` up to 64 opens several writers: writes then run on free writers
+in parallel, in no fixed order, a `BEGIN` in `exec` is optimistic, and a
+transaction that conflicts with another writer's commit fails with
+`ZOVA_CONFLICT`. Worker-pool size
 (`UV_THREADPOOL_SIZE`, 4 by default) also bounds how much runs at once.
 
 - Each call checks a handle out for that call only. A transaction must fit in
@@ -238,7 +242,9 @@ on the writer one at a time, in call order. Worker-pool size
 - `close()` rejects new calls, waits for queued writes, and closes the native
   pool once running reads finish.
 - In-memory databases are refused. `readerCount` 0 or unset selects 4 and at
-  most 64 are allowed; `busyTimeoutMs` 0 or unset selects 5000.
+  most 64 are allowed; `writerCount` 0 or unset selects 1 and at most 64 are
+  allowed, more than one only on CWAL (`ZOVA_INVALID_ARGUMENT` on plain WAL);
+  `busyTimeoutMs` 0 or unset selects 5000.
 - `listen(channel)` returns a `Subscription` that receives notifications
   committed on any pool handle, such as SQL `zova_notify(...)` run through
   `exec`. It keeps the native pool open until it is closed.

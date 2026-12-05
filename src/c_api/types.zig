@@ -1884,6 +1884,7 @@ pub const zova_pool_open_request = extern struct {
     plugin_count: usize,
     out_pool: ?*?*zova_pool,
     out_error_message: ?*zova_message,
+    writer_count: u32,
 };
 
 pub const zova_pool_acquire_request = extern struct {

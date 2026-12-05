@@ -21,6 +21,7 @@ const Error = @import("types.zig").Error;
 const OpenOptions = @import("types.zig").OpenOptions;
 const mapSqliteResultCode = @import("metadata.zig").mapSqliteResultCode;
 const paths = @import("paths.zig");
+const Footprint = sqlite.Footprint;
 
 /// The targets CWAL is qualified on: Linux and macOS, x86_64 and aarch64.
 /// Keep in step with `cwalQualified` in build.zig and with
@@ -66,6 +67,8 @@ const Members = struct {
     paths: [max_set_members][:0]u8 = undefined,
     schemas: [max_set_members][:0]u8 = undefined,
     slots: [max_set_members]u8 = undefined,
+    /// Slots of a bind's candidate: its pending key, not a row (#295).
+    pending: u32 = 0,
 
     fn deinit(self: *Members) void {
         for (self.paths[0..self.len], self.schemas[0..self.len]) |path, schema| {
@@ -83,15 +86,55 @@ const Members = struct {
         self.slots[self.len] = slot;
         self.len += 1;
     }
+
+    fn has(self: *const Members, slot: u8, schema: []const u8) bool {
+        for (self.slots[0..self.len], self.schemas[0..self.len]) |s, name| {
+            if (s == slot or std.mem.eql(u8, name, schema)) return true;
+        }
+        return false;
+    }
+};
+
+/// Main's `_zova_meta` key that lists a bind's store from its key commit to
+/// its activation (#295, notes/cwal-live-membership.md section 4.3), as
+/// `<slot> <role> <name> <path>`, the path last.
+pub const pending_bind_key = "cwal_pending_bind";
+
+pub const PendingBind = struct {
+    slot: u8,
+    role: []const u8,
+    name: []const u8,
+    path: []const u8,
+
+    pub fn parse(value: []const u8) ?PendingBind {
+        var parts = std.mem.splitScalar(u8, value, ' ');
+        const slot_text = parts.next() orelse return null;
+        const role = parts.next() orelse return null;
+        const name = parts.next() orelse return null;
+        const path = parts.rest();
+        const slot = std.fmt.parseInt(u8, slot_text, 10) catch return null;
+        if (slot < 1 or slot > max_bound_store_slot or role.len == 0 or name.len == 0 or path.len == 0) return null;
+        return .{ .slot = slot, .role = role, .name = name, .path = path };
+    }
+
+    pub fn format(self: PendingBind, allocator_: std.mem.Allocator) Error![]u8 {
+        return std.fmt.allocPrint(allocator_, "{d} {s} {s} {s}", .{ self.slot, self.role, self.name, self.path }) catch error.NoMemory;
+    }
+
+    fn schema(self: PendingBind, buffer: []u8) ?[]const u8 {
+        return memberSchemaName(buffer, self.role, self.name);
+    }
 };
 
 /// Read main's member list before anything opens the set: main's
 /// `_zova_bound_stores` rows, read through an `immutable=1` connection that
-/// takes no lock and neither reads nor maps `-wal` and `-shm`. A CWAL set's
-/// membership changes only while every member is fully checkpointed, so the
-/// database file holds the current list; the open path still compares it
-/// with the list SQLite sees once the set is open
-/// (`validateAttachedBoundStore`).
+/// takes no lock and neither reads nor maps `-wal` and `-shm`. The file
+/// holds no commit a crash may have torn, so it lists every store a marker
+/// recovery reads can name (#295 section 4.8); it can lag main's WAL, and
+/// it is torn while a checkpoint of main is interrupted, which an alone
+/// opener covers by adding the stores main lists through its WAL
+/// (`cwal.Conn.addWalListed`). The reconcile after the open brings the
+/// membership in line with what SQL sees.
 ///
 /// A set that declares another commit protocol than cwal-2 is refused here,
 /// before any sidecar is created or any file is touched: a cwal-1 set (a
@@ -123,7 +166,77 @@ fn readMembers(main_path: [:0]const u8) Error!Members {
         const schema = memberSchemaName(&schema_buffer, stmt.columnText(0), stmt.columnText(1)) orelse return error.BoundStoreInvalid;
         try members.add(path, schema, @intCast(slot));
     }
+    // A bind's candidate (#295 section 4.8): attached like a member, so
+    // recovery can decide an activation a crash left in its window.
+    if (try metadataValueAlloc(allocator, &db, pending_bind_key)) |value| {
+        defer allocator.free(value);
+        const pending = PendingBind.parse(value) orelse return error.BoundStoreInvalid;
+        var schema_buffer: [96]u8 = undefined;
+        const schema = pending.schema(&schema_buffer) orelse return error.BoundStoreInvalid;
+        // A slot or name a row holds would be a key the activation deleted;
+        // a missing file holds no frame of any commit. The reconcile drops
+        // the key either way.
+        if (!members.has(pending.slot, schema) and paths.isZovaPath(pending.path)) {
+            if (paths.ensurePathExists(pending.path)) |_| {
+                try members.add(pending.path, schema, pending.slot);
+                members.pending |= @as(u32, 1) << @intCast(pending.slot);
+            } else |_| {}
+        }
+    }
     return members;
+}
+
+fn mainOnly(main_path: [:0]const u8) Error!Members {
+    var members: Members = .{};
+    errdefer members.deinit();
+    try members.add(main_path, "main", 0);
+    return members;
+}
+
+fn columnText(statement: ?*sqlite.c.sqlite3_stmt, index: c_int) []const u8 {
+    const text = sqlite.c.sqlite3_column_text(statement, index) orelse return "";
+    return std.mem.span(text);
+}
+
+/// `cwal.Resolver` for a Zova set: main's binding rows and a bind's pending
+/// key, read raw on the handle's own connection in autocommit, so the
+/// committed frames in main's WAL count too (#295 section 4.2).
+fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
+    const was_internal = conn.internal;
+    conn.internal = true;
+    defer conn.internal = was_internal;
+    const db = conn.db.?;
+    {
+        var statement: ?*sqlite.c.sqlite3_stmt = null;
+        defer _ = sqlite.c.sqlite3_finalize(statement);
+        if (sqlite.c.sqlite3_prepare_v2(db, "select slot, role, name, path from main._zova_bound_stores", -1, &statement, null) == sqlite.c.SQLITE_OK) {
+            while (true) {
+                const rc = sqlite.c.sqlite3_step(statement);
+                if (rc == sqlite.c.SQLITE_DONE) break;
+                if (rc != sqlite.c.SQLITE_ROW) return error.Sqlite;
+                const slot = sqlite.c.sqlite3_column_int64(statement, 0);
+                if (slot < 1 or slot > max_bound_store_slot) return error.ProtocolViolation;
+                var schema_buffer: [96]u8 = undefined;
+                const schema = memberSchemaName(&schema_buffer, columnText(statement, 1), columnText(statement, 2)) orelse return error.ProtocolViolation;
+                try out.set(@intCast(slot), columnText(statement, 3), schema);
+            }
+        } else if (!std.mem.startsWith(u8, std.mem.span(sqlite.c.sqlite3_errmsg(db)), "no such table")) return error.Sqlite;
+    }
+    // The binder and openers hold the gate; other handles refresh without
+    // it, at a begin or in fence recovery.
+    if (!conn.gate_held and mutated("skip-pending-key")) return;
+    var statement: ?*sqlite.c.sqlite3_stmt = null;
+    defer _ = sqlite.c.sqlite3_finalize(statement);
+    if (sqlite.c.sqlite3_prepare_v2(db, "select value from main._zova_meta where key = '" ++ pending_bind_key ++ "'", -1, &statement, null) != sqlite.c.SQLITE_OK) return error.Sqlite;
+    const rc = sqlite.c.sqlite3_step(statement);
+    if (rc == sqlite.c.SQLITE_DONE) return;
+    if (rc != sqlite.c.SQLITE_ROW) return error.Sqlite;
+    const pending = PendingBind.parse(columnText(statement, 0)) orelse return error.ProtocolViolation;
+    if (out.paths[pending.slot] != null) return;
+    var schema_buffer: [96]u8 = undefined;
+    const schema = pending.schema(&schema_buffer) orelse return error.ProtocolViolation;
+    out.set(pending.slot, pending.path, schema) catch return;
+    out.pending |= @as(u32, 1) << @intCast(pending.slot);
 }
 
 /// A store's attached schema name (#309): its role (`object_store`,
@@ -134,27 +247,7 @@ fn memberSchemaName(buffer: []u8, role: []const u8, name: []const u8) ?[]const u
     return std.fmt.bufPrint(buffer, "{s}_{s}", .{ role, name }) catch null;
 }
 
-pub fn openImmutable(path: [:0]const u8) Error!sqlite.Database {
-    var resolved_buffer: [std.c.PATH_MAX]u8 = undefined;
-    const resolved = std.c.realpath(path.ptr, &resolved_buffer) orelse return error.CantOpen;
-    var uri: std.ArrayList(u8) = .empty;
-    defer uri.deinit(allocator);
-    try uri.appendSlice(allocator, "file:");
-    for (std.mem.span(resolved)) |byte| switch (byte) {
-        '%', '?', '#' => try uri.print(allocator, "%{X:0>2}", .{byte}),
-        else => try uri.append(allocator, byte),
-    };
-    try uri.appendSlice(allocator, "?immutable=1");
-    try uri.append(allocator, 0);
-
-    var raw: ?*sqlite.c.sqlite3 = null;
-    const rc = sqlite.c.sqlite3_open_v2(uri.items.ptr, &raw, sqlite.c.SQLITE_OPEN_READONLY | sqlite.c.SQLITE_OPEN_URI, null);
-    if (rc != sqlite.c.SQLITE_OK) {
-        if (raw) |handle| _ = sqlite.c.sqlite3_close(handle);
-        return mapSqliteResultCode(rc);
-    }
-    return .{ .handle = raw.? };
-}
+pub const openImmutable = @import("filesystem.zig").openImmutable;
 
 var registered = std.atomic.Value(u8).init(0);
 
@@ -176,8 +269,8 @@ fn mapError(err: anyerror) Error {
         error.Broken, error.Fenced => error.CommitSetBroken,
         error.ProtocolViolation => error.CommitSetNeedsRepair,
         error.MemberOwned => error.MemberOwned,
-        error.WriterBusy, error.Busy, error.Retry, error.Rebuild => error.Busy,
-        error.Conflict => error.BusySnapshot,
+        error.WriterBusy, error.Busy, error.Retry, error.Rebuild, error.Stale => error.Busy,
+        error.Conflict => error.Conflict,
         else => error.SqliteError,
     };
 }
@@ -207,7 +300,15 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
     if (!available) return error.UnsupportedZovaVersion;
     open_detail = null;
     ensureRegistered();
-    var members = try readMembers(path);
+    var members = readMembers(path) catch |err| switch (err) {
+        // A crash during a checkpoint of main leaves its database file torn
+        // until the next checkpoint. Open with main alone: an opener that
+        // finds no other handle adds the stores main lists through its WAL
+        // before recovery (`cwal.Conn.addWalListed`); another opener attaches
+        // the page's members after the open (`reconcileOpen`).
+        error.Corrupt => try mainOnly(path),
+        else => return err,
+    };
     defer members.deinit();
     var member_paths: [max_set_members][]const u8 = undefined;
     var member_schemas: [max_set_members][:0]const u8 = undefined;
@@ -223,6 +324,8 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         .require_markers = true,
         // SQLite's default, as on a plain set.
         .autocheckpoint = 1000,
+        .resolver = resolveMembers,
+        .pending = members.pending,
     };
     if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
     const conn = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
@@ -239,19 +342,92 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         .prepare_commit = prepareCommit,
         .end_commit = endCommit,
         .commit_refused = commitRefused,
+        .footprint_violation = footprintViolation,
         .set_authorizer = setAuthorizer,
         .savepoint = savepoint,
         .begin_statement_read = beginStatementRead,
         .begin_statement_write = beginStatementWrite,
         .end_statement_read = endStatementRead,
         .in_statement_read = inStatementRead,
+        .conflict = onConflict,
+        .rollback = rollback,
+        .conflicted = conflicted,
+        .set_busy_timeout = setBusyTimeout,
+        .refusal = refusal,
+        .kept_statement = keptStatement,
     };
     var db = connection(conn);
     db.setCoordinator(coordinator, destroyCoordinator) catch |err| {
         allocator.destroy(coordination);
         return err;
     };
+    try reconcileOpen(conn);
     return conn;
+}
+
+/// After the open, with SQL seeing main's WAL as well (#295 section 4.8):
+/// reconcile under the gate. A bind holding it reconciles itself, so then
+/// this handle only refreshes its attachments.
+fn reconcileOpen(conn: *Conn) Error!void {
+    if (conn.owned_elsewhere != 0) try checkOwnedElsewhere(conn);
+    conn.lockGate() catch |err| {
+        if (err != error.Busy) return mapError(err);
+        return conn.refreshMembers(true) catch |e| mapError(e);
+    };
+    defer conn.unlockGate();
+    try reconcile(conn);
+}
+
+/// The open left out stores that main's database file lists but another
+/// set owns (#295 section 9.3). Main's SQL, which sees its WAL, decides:
+/// a store it no longer lists (the removal or the undo committed, or the
+/// key is gone) is stale, and the open goes on without it; one it still
+/// lists, by row or by pending key, belongs to this set: `MemberOwned`.
+fn checkOwnedElsewhere(conn: *Conn) Error!void {
+    var listing: cwal.Listing = .{};
+    defer listing.deinit();
+    resolveMembers(conn, &listing) catch |err| return mapError(err);
+    for (1..cwal.max_members) |slot| {
+        if (conn.owned_elsewhere & (@as(u32, 1) << @intCast(slot)) == 0) continue;
+        if (listing.paths[slot] != null) return error.MemberOwned;
+    }
+}
+
+/// Under the gate, so no membership change is in progress: bring the
+/// page's membership in line with main's lists (#295 section 4.8). A
+/// pending slot whose row exists becomes active; a slot that neither a row
+/// nor the pending key lists is stale and leaves the set; a pending key
+/// with no row is an abandoned bind, which a writer deletes. Then this
+/// handle attaches and detaches to match; a detached store's ownership is
+/// kept until main's database file no longer lists it.
+pub fn reconcile(conn: *Conn) Error!void {
+    if (!available) unreachable;
+    conn.refreshMembers(true) catch |err| return mapError(err);
+    var listing: cwal.Listing = .{};
+    defer listing.deinit();
+    resolveMembers(conn, &listing) catch |err| return mapError(err);
+    const page = conn.pageMembers();
+    var change: Conn.MemberChange = .{};
+    var abandoned: u32 = 0;
+    for (1..cwal.max_members) |slot| {
+        const bit = @as(u32, 1) << @intCast(slot);
+        const key = listing.pending & bit != 0;
+        const row = listing.paths[slot] != null and !key;
+        if (key) abandoned |= bit;
+        if (page.present & bit == 0) continue;
+        if (row) {
+            if (page.pending & bit != 0) change.activate |= bit;
+        } else if (!key) change.remove |= bit;
+    }
+    if (abandoned != 0 and conn.role == .writer) {
+        var db = connection(conn);
+        try deletePendingKey(&db);
+        change.remove |= abandoned & page.present;
+    }
+    if (change.remove | change.activate != 0) {
+        conn.changeMembers(change);
+        conn.refreshMembers(true) catch |err| return mapError(err);
+    }
 }
 
 // The transaction layer of a CWAL handle (notes/cwal-integration-260.md §4,
@@ -267,7 +443,48 @@ const Coordination = struct {
     savepoints: Savepoints = .{},
     /// `loadSchemas`'s statement, once prepared.
     schemas: ?*sqlite.c.sqlite3_stmt = null,
+    /// The statements `keptStatement` keeps, replaced in turn.
+    kept: [kept_count]Kept = @splat(.{}),
+    kept_next: usize = 0,
+    /// The caller's transaction ended in `Conflict`: every statement fails
+    /// with `Conflict` until the caller's `rollback`.
+    conflicted: bool = false,
 };
+
+const kept_count = 8;
+const kept_sql_max = 64;
+
+/// A transaction-control statement `sqlite.Database.execKept` runs through
+/// this handle's connection, by its SQL.
+const Kept = struct {
+    statement: ?*sqlite.c.sqlite3_stmt = null,
+    len: usize = 0,
+    sql: [kept_sql_max]u8 = undefined,
+};
+
+/// The slot for `sql`'s statement, or null when `sql` is too long or its
+/// statement is running (a statement run while it runs is prepared anew).
+/// The connection's savepoint names are few, so a full set replaces the
+/// oldest statement that is not running.
+fn keptStatement(context: *anyopaque, sql: [:0]const u8) ?*?*sqlite.c.sqlite3_stmt {
+    const coordination = coordinationFrom(context);
+    if (sql.len > kept_sql_max) return null;
+    for (&coordination.kept) |*kept| {
+        if (kept.statement == null or !std.mem.eql(u8, kept.sql[0..kept.len], sql)) continue;
+        if (sqlite.c.sqlite3_stmt_busy(kept.statement) != 0) return null;
+        return &kept.statement;
+    }
+    for (0..kept_count) |_| {
+        const kept = &coordination.kept[coordination.kept_next];
+        coordination.kept_next = (coordination.kept_next + 1) % kept_count;
+        if (kept.statement != null and sqlite.c.sqlite3_stmt_busy(kept.statement) != 0) continue;
+        _ = sqlite.c.sqlite3_finalize(kept.statement);
+        kept.* = .{ .len = sql.len };
+        @memcpy(kept.sql[0..sql.len], sql);
+        return &kept.statement;
+    }
+    return null;
+}
 
 /// The savepoints of the open transaction that came through `savepoint`,
 /// outermost first, to tell a `RELEASE` that commits (of the outermost
@@ -325,65 +542,111 @@ fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
         error.Sqlite => @errorCast(mapSqliteResultCode(sqlite.c.sqlite3_extended_errcode(conn.db))),
         error.Broken, error.Fenced => error.CommitSetBroken,
         error.Io => error.CantOpen,
-        error.Busy, error.WriterBusy, error.Retry, error.Rebuild => error.Busy,
-        error.Conflict => error.BusySnapshot,
+        error.Busy, error.WriterBusy, error.Retry, error.Rebuild, error.Stale => error.Busy,
+        error.Conflict => error.Conflict,
         else => error.SqliteError,
     };
 }
 
-/// A writer's transaction is declared over every member: it reserves each
-/// member exclusively before it starts (`beginWriteStatement`, run for the
-/// `BEGIN`), so other writers wait for it, and its reads see no other
-/// writer's commit in progress. It starts deferred and write-locks only the
-/// members it writes: only those carry its commit markers. A Zova call's
-/// `footprint` (#313) is recorded for the commit check. A reader's
-/// transaction reads every member at one point between commits.
+/// Select the transaction's strategy at its begin (#315, D18). On a writer:
+/// a Zova call's complete `footprint` (#313) that writes is declared on it
+/// (R[s] SH on what it reads, EX on what it writes, waiting up to the busy
+/// timeout); one that only reads, like a reader's transaction, reads every
+/// member at one cut (the coordinated snapshot). `immediate` without a
+/// footprint (`beginImmediate`) is declared exclusive on every member, and
+/// never ends in `Conflict`. Any other begin is optimistic (OCC): a cut of
+/// every member, R[s] EX at the first write to s, validated at commit;
+/// `Conflict` when another writer got there first. The strategy never
+/// changes within the transaction.
 fn begin(context: *anyopaque, immediate: bool, footprint: ?sqlite.Footprint) sqlite.Error!void {
-    const conn = connFrom(context);
+    const coordination = coordinationFrom(context);
+    if (coordination.conflicted) return error.Conflict;
+    const conn = coordination.conn;
+    // A Zova call routed its footprint to stores at the handle's member
+    // set; the begin may refresh it (#295). A store it names that left the
+    // set, or was replaced at its slot, meanwhile: `BoundStoreNotFound`.
+    const stores: u32 = if (footprint) |f| (f.read | f.write) & ~@as(u32, 1) else 0;
+    const serials = conn.attach_serial;
+    try beginStrategy(coordination, immediate, footprint);
+    if (stores == 0) return;
+    var changed = stores & ~conn.present != 0;
+    for (1..cwal.max_members) |slot| {
+        if (stores & (@as(u32, 1) << @intCast(slot)) != 0 and conn.attach_serial[slot] != serials[slot]) changed = true;
+    }
+    if (!changed) return;
+    conn.statement_read = null;
+    conn.rollbackOpen();
+    conn.endCommit();
+    return error.BoundStoreNotFound;
+}
+
+fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlite.Footprint) sqlite.Error!void {
+    const conn = coordination.conn;
+    if (conn.retained.items.len != 0 and sqlite.c.sqlite3_get_autocommit(conn.db) != 0) conn.releaseRetained();
     var db = connection(conn);
     if (immediate and conn.role != .writer) return error.ReadOnly;
-    coordinationFrom(context).savepoints = .{};
-    // A query still holds the read it started in autocommit mode: that
-    // read becomes the caller's transaction. On a writer, its writes are
-    // then checked against that read (optimistic).
+    coordination.savepoints = .{};
     const declared: ?Conn.Masks = if (footprint) |f| .{ .read = f.read, .write = f.write } else null;
-    if (adoptStatementRead(conn)) {
+    if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {
+        // A query still holds the read it started in autocommit mode: that
+        // read becomes the caller's transaction, and on a writer its writes
+        // are checked against that read (optimistic). A begin that must
+        // not end in `Conflict` cannot adopt it.
+        if (immediate) return error.Misuse;
+        _ = adoptStatementRead(conn);
         if (conn.role == .writer) conn.declare(declared);
         return;
     }
-    if (conn.role == .writer) {
-        // SQLite loads every unloaded schema at the next prepare, reading
-        // each member, as after a rollback of a schema change. Load them
-        // before a declared transaction, so it reads its footprint only.
-        if (footprint != null) try loadSchemas(coordinationFrom(context), &db);
-        try db.exec("begin");
-        conn.declare(declared);
+    conn.statement_read = null;
+    if (conn.role != .writer) {
+        conn.beginRead(0) catch |err| return stepError(conn, err);
         return;
     }
-    conn.beginRead(0) catch |err| return stepError(conn, err);
+    // SQLite loads every unloaded schema at the next prepare, reading each
+    // member, as after a rollback of a schema change. Load them before a
+    // declared transaction, so it reads its footprint only.
+    if (footprint != null) try loadSchemas(coordination, &db);
+    const started = if (footprint) |f|
+        (if (f.write != 0) conn.beginDeclared(f.read | f.write, f.write) else conn.beginRead(0))
+    else if (immediate)
+        conn.beginDeclared(conn.present, conn.present)
+    else
+        conn.beginOcc();
+    started catch |err| return stepError(conn, err);
+    conn.declare(declared);
 }
 
-/// A savepoint that starts a reader's transaction opens the same
-/// consistent read as `begin`, with the savepoint as its first statement.
+/// A savepoint that starts a transaction starts it as `begin` would without
+/// a footprint: optimistic on a writer, one consistent read on a reader,
+/// with the savepoint as its first statement.
 fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
-    const conn = connFrom(context);
+    const coordination = coordinationFrom(context);
+    if (coordination.conflicted) return error.Conflict;
+    const conn = coordination.conn;
     var db = connection(conn);
-    if (conn.role == .writer or sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {
         // Inside a query's own read, releasing this savepoint would not end
         // the transaction, and that query's end would release it early.
-        if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.Misuse;
-        const starts = conn.role == .writer and sqlite.c.sqlite3_get_autocommit(conn.db) != 0;
-        try db.exec(sql);
-        // A transaction a savepoint starts declares no footprint.
-        if (starts) conn.declare(null);
-        const savepoints = &coordinationFrom(context).savepoints;
-        if (starts) savepoints.* = .{};
-        const prefix = "savepoint ";
-        savepoints.push(if (std.mem.startsWith(u8, sql, prefix)) sql[prefix.len..] else "", starts);
+        if (conn.statement_read != null) return error.Misuse;
+        try db.execKept(sql);
+        coordination.savepoints.push(savepointName(sql), false);
         return;
     }
     conn.statement_read = null;
-    conn.beginReadAs(0, sql) catch |err| return stepError(conn, err);
+    coordination.savepoints = .{};
+    if (conn.role != .writer) {
+        conn.beginReadAs(0, sql) catch |err| return stepError(conn, err);
+        return;
+    }
+    conn.beginOccAs(sql) catch |err| return stepError(conn, err);
+    // A transaction a savepoint starts declares no footprint.
+    conn.declare(null);
+    coordination.savepoints.push(savepointName(sql), true);
+}
+
+fn savepointName(sql: []const u8) []const u8 {
+    const prefix = "savepoint ";
+    return if (std.mem.startsWith(u8, sql, prefix)) sql[prefix.len..] else "";
 }
 
 /// Before the first step of a query in autocommit mode: SQLite would start
@@ -392,22 +655,71 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
 /// with the query.
 fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
     const conn = connFrom(context);
+    if (coordinationFrom(context).conflicted) return error.Conflict;
     coordinationFrom(context).savepoints = .{};
     conn.beginRead(0) catch |err| return stepError(conn, err);
     conn.statement_read = statement;
 }
 
-/// On a writer, before a statement that may start a transaction or write
-/// in autocommit mode (`BEGIN`, a savepoint, an autocommit write): the
-/// automatic checkpoint SQLite would run after commits, then every member's
-/// reservation, until the statement or the transaction it starts ends.
-fn beginStatementWrite(context: *anyopaque) sqlite.Error!void {
-    const conn = connFrom(context);
+/// Before any other statement in autocommit mode. After `Conflict`, a
+/// `ROLLBACK` is the caller's rollback (done, with nothing to run) and any
+/// other statement fails with `Conflict`. On a writer, SQL text that starts
+/// a transaction starts it as the API would: `BEGIN` and `SAVEPOINT`
+/// optimistic, `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` declared exclusive
+/// on every member; the protocol runs it. Any other statement runs as its
+/// own optimistic transaction (`Conn.beginWriteStatement`), after the
+/// automatic checkpoint SQLite would run after commits.
+fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!bool {
+    const coordination = coordinationFrom(context);
+    const conn = coordination.conn;
     // A statement in autocommit mode: no savepoint of an earlier
     // transaction is open any more.
-    coordinationFrom(context).savepoints = .{};
-    if (conn.role != .writer) return;
-    conn.beginWriteStatement() catch |err| return stepError(conn, err);
+    coordination.savepoints = .{};
+    const kind = statementKind(statement);
+    if (coordination.conflicted) {
+        if (kind != .rollback) return error.Conflict;
+        coordination.conflicted = false;
+        return true;
+    }
+    if (conn.role != .writer) return false;
+    const sql: [:0]const u8 = std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return false);
+    switch (kind) {
+        .begin, .savepoint => {
+            conn.statement_read = null;
+            conn.beginOccAs(sql) catch |err| return stepError(conn, err);
+        },
+        .begin_immediate => {
+            conn.statement_read = null;
+            conn.beginDeclaredAs(conn.present, conn.present, sql) catch |err| return stepError(conn, err);
+        },
+        .rollback, .other => {
+            conn.beginWriteStatement() catch |err| return stepError(conn, err);
+            return false;
+        },
+    }
+    conn.declare(null);
+    return true;
+}
+
+const StatementKind = enum { begin, begin_immediate, savepoint, rollback, other };
+
+/// What a statement in autocommit mode does to the transaction, from its
+/// leading keywords.
+fn statementKind(statement: *sqlite.c.sqlite3_stmt) StatementKind {
+    const text = sqlite.sqlAfterTrivia(std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return .other));
+    var words = std.mem.tokenizeAny(u8, text, " \t\n\r\x0b\x0c;");
+    const first = words.next() orelse return .other;
+    if (std.ascii.eqlIgnoreCase(first, "savepoint")) return .savepoint;
+    if (std.ascii.eqlIgnoreCase(first, "rollback")) {
+        while (words.next()) |word| {
+            if (std.ascii.eqlIgnoreCase(word, "to")) return .other;
+        }
+        return .rollback;
+    }
+    if (!std.ascii.eqlIgnoreCase(first, "begin")) return .other;
+    const second = words.next() orelse return .begin;
+    if (std.ascii.eqlIgnoreCase(second, "immediate") or std.ascii.eqlIgnoreCase(second, "exclusive")) return .begin_immediate;
+    return .begin;
 }
 
 fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) void {
@@ -434,6 +746,7 @@ fn adoptStatementRead(conn: *Conn) bool {
 
 fn prepareCommit(context: *anyopaque, release: ?[]const u8) sqlite.Error!void {
     const conn = connFrom(context);
+    if (coordinationFrom(context).conflicted) return error.Conflict;
     // The open transaction is a query's own read, not the caller's: as
     // without CWAL, there is no transaction to commit.
     if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.SqliteError;
@@ -473,6 +786,8 @@ pub fn releaseStatements(db: *sqlite.Database) void {
     const coordination: *Coordination = @constCast(@fieldParentPtr("coordinator", coordinator));
     if (coordination.schemas) |statement| _ = sqlite.c.sqlite3_finalize(statement);
     coordination.schemas = null;
+    for (&coordination.kept) |*kept| _ = sqlite.c.sqlite3_finalize(kept.statement);
+    coordination.kept = @splat(.{});
     coordination.conn.finalizeCached();
 }
 
@@ -512,11 +827,54 @@ fn commitRefused(context: *anyopaque) sqlite.Error {
     if (conn.violation) return error.Misuse;
     return switch (conn.refused) {
         .fenced => error.CommitSetBroken,
-        .conflict => error.BusySnapshot,
+        .conflict => error.Conflict,
         .busy => error.Busy,
-        .protocol, .rebuild => error.Misuse,
+        .protocol, .rebuild, .footprint => error.Misuse,
         .none => if (conn.isBroken()) error.CommitSetBroken else error.Constraint,
     };
+}
+
+/// A statement failed with `Conflict`. In the caller's transaction, end it
+/// now, savepoints and all (SQLite keeps a transaction open after a refused
+/// write; a refused commit has already rolled back), and fail every later
+/// statement with `Conflict` until the caller's `rollback`, so no statement
+/// runs in autocommit mode believing it is in that transaction. A statement
+/// in autocommit mode was its own transaction: nothing is left.
+fn onConflict(context: *anyopaque, in_transaction: bool) void {
+    const coordination = coordinationFrom(context);
+    const conn = coordination.conn;
+    if (!in_transaction) return;
+    conn.statement_read = null;
+    conn.rollbackOpen();
+    coordination.savepoints = .{};
+    conn.endCommit();
+    coordination.conflicted = true;
+}
+
+fn rollback(context: *anyopaque) bool {
+    const coordination = coordinationFrom(context);
+    if (!coordination.conflicted) return false;
+    coordination.conflicted = false;
+    return true;
+}
+
+fn conflicted(context: *anyopaque) bool {
+    return coordinationFrom(context).conflicted;
+}
+
+fn setBusyTimeout(context: *anyopaque, milliseconds: u32) void {
+    connFrom(context).setBusyTimeout(@intCast(milliseconds));
+}
+
+fn refusal(context: *anyopaque) ?sqlite.Error {
+    return if (connFrom(context).refused == .conflict) error.Conflict else null;
+}
+
+/// The lock gate refused a member outside the open transaction's declared
+/// footprint (#313): a Zova call reached a member it did not declare.
+fn footprintViolation(context: *anyopaque, buffer: []u8) ?[]const u8 {
+    const refused = connFrom(context).takeFootprintRefusal() orelse return null;
+    return std.fmt.bufPrint(buffer, "member \"{s}\" (slot {d}) is outside the footprint this transaction declared", .{ refused.schema, refused.slot }) catch buffer;
 }
 
 fn setAuthorizer(context: *anyopaque, callback: ?sqlite.Authorizer, user: ?*anyopaque) void {
@@ -573,6 +931,221 @@ pub fn beginVacuum(conn: *Conn, into: bool) Error!void {
 pub fn endVacuum(conn: *Conn) void {
     if (!available) unreachable;
     conn.endVacuum();
+}
+
+// -- Live membership (#295, notes/cwal-live-membership.md) -------------------
+
+/// The membership generation this handle's member set is for.
+pub fn generation(conn: *Conn) u64 {
+    if (!available) unreachable;
+    return conn.generation;
+}
+
+/// The slots this handle routes to: attached and not a bind's pending
+/// store. Bit `s` is slot `s`.
+pub fn activeMembers(conn: *Conn) u32 {
+    if (!available) unreachable;
+    return conn.activeMembers();
+}
+
+/// The slots attached on this handle, a bind's pending store included.
+pub fn presentMembers(conn: *Conn) u32 {
+    if (!available) unreachable;
+    return conn.present;
+}
+
+/// Bumped each time this handle attaches a store at `slot`.
+pub fn attachSerial(conn: *Conn, slot: u8) u32 {
+    if (!available) unreachable;
+    return conn.attach_serial[slot];
+}
+
+/// The schema name of the store attached at `slot`.
+pub fn memberSchema(conn: *Conn, slot: u8) [:0]const u8 {
+    if (!available) unreachable;
+    return conn.schemas[slot];
+}
+
+/// Outside a transaction: bring this handle's member set up to the set's.
+pub fn refresh(conn: *Conn) Error!void {
+    if (!available) unreachable;
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
+    conn.refreshMembers(false) catch |err| return mapError(err);
+}
+
+pub fn lockGate(conn: *Conn) Error!void {
+    if (!available) unreachable;
+    conn.lockGate() catch |err| return mapError(err);
+}
+
+pub fn unlockGate(conn: *Conn) void {
+    if (!available) unreachable;
+    conn.unlockGate();
+}
+
+/// Test builds: a named point of a membership change, for crash and pause
+/// tests (`cwal.test_delay.point_hook`).
+pub fn hit(name: []const u8) void {
+    if (!available) return;
+    cwal.test_delay.hit(name);
+}
+
+pub fn mutated(name: []const u8) bool {
+    if (!available) return false;
+    return cwal.fault.mutated(name);
+}
+
+/// Bind step 4: the lowest slot that the page, main's rows (as SQL sees
+/// them, in `db`'s open read) and main's database file all leave free, or
+/// `BoundStoreLimit`.
+pub fn freeSlot(conn: *Conn, db: *sqlite.Database) Error!u8 {
+    if (!available) unreachable;
+    var taken = conn.pageMembers().present;
+    {
+        var stmt = try db.prepare("select slot from main._zova_bound_stores");
+        defer stmt.deinit();
+        while (try stmt.step() == .row) taken |= @as(u32, 1) << @intCast(stmt.columnInt64(0));
+    }
+    var file = try readMembers(conn.paths[0]);
+    defer file.deinit();
+    for (file.slots[0..file.len]) |slot| taken |= @as(u32, 1) << @intCast(slot);
+    for (1..max_bound_store_slot + 1) |slot| {
+        if (taken & (@as(u32, 1) << @intCast(slot)) == 0) return @intCast(slot);
+    }
+    return error.BoundStoreLimit;
+}
+
+/// Bind step 5 (section 4.3): claim the store file at `path` for `slot`
+/// (`MemberOwned` when another set owns it), then, through a plain
+/// connection outside the set, put it in WAL mode with an empty WAL and its
+/// marker row reset to (0, 0), as a fresh store's (section 3.2).
+pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8) Error!void {
+    if (!available) unreachable;
+    conn.claimMember(slot, path) catch |err| return switch (err) {
+        error.ProtocolViolation => error.BoundStoreExists,
+        else => mapError(err),
+    };
+    errdefer conn.releaseClaim(slot, .release);
+    if (mutated("no-prepare-truncate")) return;
+    var store = try sqlite.Database.open(path);
+    defer store.deinit();
+    try syncFully(&store);
+    {
+        var stmt = try store.prepare("pragma journal_mode=wal");
+        defer stmt.deinit();
+        if (try stmt.step() != .row or !std.ascii.eqlIgnoreCase(stmt.columnText(0), "wal")) return error.Busy;
+    }
+    try store.exec("pragma synchronous=FULL");
+    try store.exec("begin immediate");
+    {
+        errdefer store.exec("rollback") catch {};
+        try store.exec("create table if not exists _zova_cwal_marker(k integer primary key, txn integer not null, mask integer not null)");
+        try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");
+        try store.exec("commit");
+    }
+    try checkpointTruncate(&store, "main");
+}
+
+/// Bind step 6: list the bind's store in main in a main-only commit. Other
+/// handles attach the store from the key at their next begin, so fence
+/// recovery of a dead activation finds the store's frames. An alone opener
+/// reads the key through main's WAL (`addWalListed`), so the key needs no
+/// checkpoint into main's database file.
+pub fn writePendingKey(db: *sqlite.Database, pending: PendingBind) Error!void {
+    if (!available) unreachable;
+    const value = try pending.format(allocator);
+    defer allocator.free(value);
+    try db.beginDeclared(Footprint.main);
+    errdefer db.rollback() catch {};
+    try setAttachedMetadataValue(db, "main", pending_bind_key, value);
+    try db.commit();
+}
+
+fn deletePendingKey(db: *sqlite.Database) Error!void {
+    try db.beginDeclared(Footprint.main);
+    errdefer db.rollback() catch {};
+    try db.exec("delete from main._zova_meta where key = '" ++ pending_bind_key ++ "'");
+    try db.commit();
+}
+
+/// Bind step 7: add `slot` to the set as pending, and attach it here.
+pub fn grow(conn: *Conn, slot: u8) Error!void {
+    if (!available) unreachable;
+    conn.changeMembers(.{ .grow = @as(u32, 1) << @intCast(slot) });
+    conn.refreshMembers(true) catch |err| return mapError(err);
+    if (!conn.has(slot)) return error.BoundStoreInvalid;
+}
+
+/// Undo a bind that failed between its prepare and its activation, outside
+/// a transaction (section 4.6). Best effort: what it cannot undo, the next
+/// reconcile does.
+pub fn undoBind(conn: *Conn, db: *sqlite.Database, slot: u8, key_written: bool, grown: bool) void {
+    if (!available) unreachable;
+    var deleted = !key_written;
+    if (key_written) {
+        if (deletePendingKey(db)) |_| {
+            deleted = true;
+        } else |_| {}
+    }
+    // Shrink the set only after the undo commit. A handle's begin detaches
+    // a slot the page no longer lists and retains the store from main's
+    // commit at that point; before the undo commit, that commit still
+    // lists the store, and a checkpoint up to it would release the store.
+    if (grown) conn.changeMembers(.{ .remove = @as(u32, 1) << @intCast(slot) });
+    // The store stays owned until main's database file no longer lists it.
+    const retain: cwal.Retain = if (!key_written or mutated("undo-release-early")) .release else if (deleted) .until_checkpoint else .until_close;
+    if (conn.has(slot)) {
+        conn.detachMember(slot, retain) catch {};
+    } else conn.releaseClaim(slot, retain);
+    _ = conn.checkpointMainFull() catch {};
+}
+
+/// The membership change the open transaction's commit makes (section
+/// 4.1), and the named point its window passes.
+pub fn setMemberOp(conn: *Conn, activate: bool, slot: u8, point: ?[]const u8) void {
+    if (!available) unreachable;
+    conn.setMemberOp(if (activate) .activate else .remove, slot, point);
+}
+
+/// Inside an unbind's removal transaction, which holds R[m] EX on every
+/// member: the stores whose marker names `slot` (fix B, section 4.5). The
+/// commit writes its own marker into each.
+pub fn markersNaming(conn: *Conn, db: *sqlite.Database, slot: u8) Error!u32 {
+    if (!available) unreachable;
+    var mask: u32 = 0;
+    for (1..cwal.max_members) |member| {
+        if (member == slot or !conn.has(member)) continue;
+        var sql_buffer: [128]u8 = undefined;
+        const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select mask from {s}._zova_cwal_marker where k = 0", .{conn.schemas[member]}, 0) catch return error.Misuse;
+        var stmt = try db.prepare(sql);
+        defer stmt.deinit();
+        if (try stmt.step() != .row) return error.CommitSetNeedsRepair;
+        if ((stmt.columnInt64(0) >> @intCast(slot)) & 1 != 0) mask |= @as(u32, 1) << @intCast(member);
+    }
+    return mask;
+}
+
+pub fn setMarkerExtra(conn: *Conn, mask: u32) void {
+    if (!available) unreachable;
+    conn.setMarkerExtra(mask);
+}
+
+/// Unbind steps 4 and 5 (section 4.5), best effort once the removal
+/// committed: checkpoint main and the store, then detach it, keeping its
+/// ownership until main's database file no longer lists it.
+pub fn finishUnbind(conn: *Conn, slot: u8) void {
+    if (!available) unreachable;
+    _ = conn.checkpointMainFull() catch {};
+    if (conn.has(slot)) _ = conn.checkpointPolled(slot, sqlite.c.SQLITE_CHECKPOINT_TRUNCATE) catch {};
+    conn.refreshMembers(true) catch {};
+    if (conn.has(slot)) conn.detachMember(slot, .until_checkpoint) catch {};
+}
+
+/// FULL-checkpoint main, polling up to the busy timeout; false if it could
+/// not finish.
+pub fn checkpointMainFull(conn: *Conn) bool {
+    if (!available) unreachable;
+    return conn.checkpointMainFull() catch false;
 }
 
 /// One member's commit marker (row 0 of its `_zova_cwal_marker`): the last

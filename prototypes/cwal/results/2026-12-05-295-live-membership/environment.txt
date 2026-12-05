@@ -1,0 +1,16 @@
+base: origin/main b432a9d; candidate: the commit that adds this directory
+Linux 7.2.15-300.fc45.x86_64 x86_64
+model name	: Intel(R) Core(TM) i7-6700HQ CPU @ 2.60GHz
+cpus: 8
+Mem:              11           2           1           0           8           8
+/dev/sda5      btrfs  446G  298G  146G  68% /home
+tmpfs          tmpfs  5.8G  223M  5.6G   4% /tmp
+0.17.0
+Python 3.15.0
+cargo 1.96.0 (30a34c682 2026-05-25)
+go version go1.27.3-X:nodwarf5 linux/amd64
+v22.23.1
+Zig test runs: nice -n 19 eatmydata zig build <step> --summary all (fsync is a no-op under eatmydata)
+torture builds: zig build cwal-membership-driver; zig build (zova CLI); prototypes/cwal: zig build -Dimpl=integrated -Dtest-hooks=true
+torture work dir: tmpfs /tmp (session scratchpad), under nice -n 19 eatmydata
+other load: not controlled (other sessions shared the host)

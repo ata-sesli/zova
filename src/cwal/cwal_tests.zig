@@ -186,6 +186,114 @@ test "a cross-file commit writes both members and their markers" {
     try std.testing.expectEqualStrings("none", cwal.last_recovery);
 }
 
+test "a one-member set commits beside a reader, checkpoints, and reopens clean (#294)" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+
+    const conn = try cwal.Conn.open(paths.slice(), writer);
+    try std.testing.expectEqual(@as(u32, 1), conn.memberCount());
+    const r = try cwal.Conn.open(paths.slice(), reader);
+    // Opening commits the set's own setup; count only the two below. Both
+    // skip the page: `seq` does not move.
+    const before = conn.stats.commits;
+    const solo_before = conn.stats.solo_commits;
+    const seq = @atomicLoad(u64, &conn.snap.?.seq, .seq_cst);
+    try conn.autocommit("insert into main.t values (1, 'a')");
+    try conn.exec("begin");
+    try conn.exec("insert into main.t values (2, 'b')");
+    try conn.exec("insert into main.t values (3, 'c')");
+    try conn.commit();
+    try std.testing.expectEqual(@as(u64, 2), conn.stats.commits - before);
+    try std.testing.expectEqual(@as(u64, 2), conn.stats.solo_commits - solo_before);
+    try std.testing.expectEqual(seq, @atomicLoad(u64, &conn.snap.?.seq, .seq_cst));
+    try std.testing.expectEqual(@as(u64, 0), conn.stats.cross_commits);
+    try std.testing.expect(!conn.windowOpen());
+
+    // A reader's transaction keeps its snapshot while the writer commits,
+    // and the next one sees the commit. No window is open, so neither
+    // needs a cut with saved headers.
+    try r.beginRead(0);
+    try std.testing.expectEqual(@as(i64, 3), try count(r, "select count(*) from main.t"));
+    try conn.autocommit("insert into main.t values (4, 'd')");
+    try std.testing.expectEqual(@as(i64, 3), try count(r, "select count(*) from main.t"));
+    try r.exec("commit");
+    try r.beginRead(0);
+    try std.testing.expectEqual(@as(i64, 4), try count(r, "select count(*) from main.t"));
+    try r.exec("commit");
+    try std.testing.expectEqual(@as(u64, 0), r.stats.snapshot_reads);
+
+    // A checkpoint copies every frame; commits continue after it.
+    const done = try conn.checkpointMemberMode(0, c.SQLITE_CHECKPOINT_TRUNCATE);
+    try std.testing.expect(done.ran and done.log_frames == done.checkpointed_frames);
+    try conn.autocommit("insert into main.t values (5, 'e')");
+    try std.testing.expectEqual(@as(i64, 5), try count(r, "select count(*) from main.t"));
+    try std.testing.expect(try integrityOk(conn));
+    r.close();
+    conn.close();
+
+    // The last close found no window or fence open: the next open reads no
+    // marker and runs no recovery.
+    cwal.last_recovery = "none";
+    const again = try cwal.Conn.open(paths.slice(), writer);
+    defer again.close();
+    try std.testing.expect(!cwal.last_recovery_read_markers);
+    try std.testing.expectEqualStrings("none", cwal.last_recovery);
+    try std.testing.expectEqual(@as(i64, 5), try count(again, "select count(*) from main.t"));
+}
+
+test "an optimistic write in a one-member set refuses a commit or membership change since its begin (#294)" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    const a = try cwal.Conn.open(paths.slice(), writer);
+    defer a.close();
+    const b = try cwal.Conn.open(paths.slice(), writer);
+    defer b.close();
+
+    // A commit between b's begin and its first write: no `ver` moved, and
+    // SQLite refuses the write on b's snapshot.
+    const solo_before = a.stats.solo_commits;
+    try b.beginOcc();
+    try std.testing.expectEqual(@as(i64, 0), try count(b, "select count(*) from main.t"));
+    try a.autocommit("insert into main.t values (1, 'a')");
+    try std.testing.expectEqual(@as(u64, 1), a.stats.solo_commits - solo_before);
+    const write = b.exec("insert into main.t values (2, 'b')");
+    b.rollbackOpen();
+    try std.testing.expectError(error.Conflict, write);
+
+    // A membership change between b's first write and its commit: the
+    // commit takes the page path, which refuses it.
+    try b.beginOcc();
+    try b.exec("insert into main.t values (3, 'c')");
+    a.testingBumpGeneration();
+    const commit = b.commit();
+    b.rollbackOpen();
+    try std.testing.expectError(error.Conflict, commit);
+    try std.testing.expectEqual(@as(i64, 1), try count(a, "select count(*) from main.t"));
+}
+
+test "a single-member commit in a set of two updates the page (#294)" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    const conn = try cwal.Conn.open(paths.slice(), writer);
+    defer conn.close();
+    const solo_before = conn.stats.solo_commits;
+    const seq = @atomicLoad(u64, &conn.snap.?.seq, .seq_cst);
+    try conn.autocommit("insert into main.t values (1, 'a')");
+    try conn.autocommit("insert into m1.t values (1, 'a')");
+    try std.testing.expectEqual(solo_before, conn.stats.solo_commits);
+    try std.testing.expectEqual(seq + 8, @atomicLoad(u64, &conn.snap.?.seq, .seq_cst));
+}
+
 /// Clear the shared page's clean-close flag, as a handle that died would
 /// have left it.
 fn clearCleanFlag(main_path: []const u8) !void {
@@ -943,4 +1051,96 @@ test "test hooks are compiled in only when the build asks for them" {
         try std.testing.expect(!cwal.fault.shouldFail("write-wal"));
         try std.testing.expect(!cwal.fault.powerLoss());
     }
+}
+
+/// How an optimistic write ends when another handle changes the set's
+/// membership generation between its begin and its commit (#315): true if
+/// the commit was refused with `Conflict` and wrote nothing. `statement`:
+/// a raw SQL statement in autocommit mode (statement-level OCC) instead of
+/// a caller transaction.
+fn occAcrossMembershipChange(statement: bool) !bool {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    const a = try cwal.Conn.open(paths.slice(), writer);
+    defer a.close();
+    const b = try cwal.Conn.open(paths.slice(), writer);
+    defer b.close();
+
+    if (statement) try b.beginWriteStatement() else try b.beginOcc();
+    if (!statement) try b.exec("insert into m1.t values (1, 'x')");
+    a.testingBumpGeneration();
+    const result = if (statement) b.exec("insert into m1.t values (1, 'x')") else b.commit();
+    b.rollbackOpen();
+    const refused = if (result) |_| false else |err| switch (err) {
+        error.Conflict => true,
+        else => return err,
+    };
+    try std.testing.expectEqual(@as(i64, if (refused) 0 else 1), try count(b, "select count(*) from m1.t"));
+    return refused;
+}
+
+test "an optimistic commit after a membership change returns Conflict (#315)" {
+    try std.testing.expect(try occAcrossMembershipChange(false));
+    try std.testing.expect(try occAcrossMembershipChange(true));
+    if (!cwal.hooks) return;
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "occ-no-generation-check";
+    try std.testing.expect(!try occAcrossMembershipChange(false));
+    try std.testing.expect(!try occAcrossMembershipChange(true));
+}
+
+/// After another handle changes the set's membership generation, run one
+/// begin of `kind` on a second writer and commit a write: whether the begin
+/// refreshed the handle to the new generation and the commit succeeded.
+fn beginAfterMembershipChange(kind: enum { occ, declared, read, statement }) !bool {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    const a = try cwal.Conn.open(paths.slice(), writer);
+    defer a.close();
+    const b = try cwal.Conn.open(paths.slice(), writer);
+    defer b.close();
+
+    a.testingBumpGeneration();
+    const page_generation = a.snap.?.generation;
+    switch (kind) {
+        .occ => try b.beginOcc(),
+        .declared => try b.beginDeclared(0b10, 0b10),
+        .read => try b.beginRead(0),
+        .statement => try b.beginWriteStatement(),
+    }
+    const refreshed = b.generation == page_generation and b.stats.generation_restarts == 1;
+    const result = if (kind == .statement) b.exec("insert into m1.t values (1, 'x')") else blk: {
+        b.exec("insert into m1.t values (1, 'x')") catch |err| break :blk err;
+        break :blk b.commit();
+    };
+    b.rollbackOpen();
+    if (result) |_| {} else |err| switch (err) {
+        error.Conflict => return false,
+        else => return err,
+    }
+    return refreshed;
+}
+
+test "a begin after a membership change refreshes the handle's generation and restarts (#315)" {
+    try std.testing.expect(try beginAfterMembershipChange(.occ));
+    try std.testing.expect(try beginAfterMembershipChange(.declared));
+    try std.testing.expect(try beginAfterMembershipChange(.read));
+    try std.testing.expect(try beginAfterMembershipChange(.statement));
+    if (!cwal.hooks) return;
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "no-generation-restart";
+    try std.testing.expect(!try beginAfterMembershipChange(.occ));
+    try std.testing.expect(!try beginAfterMembershipChange(.declared));
+    try std.testing.expect(!try beginAfterMembershipChange(.read));
+    try std.testing.expect(!try beginAfterMembershipChange(.statement));
 }

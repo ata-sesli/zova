@@ -7,6 +7,7 @@
 //! `graph_store`); any other store under `<kind>_store_<name>`.
 
 const std = @import("std");
+const filesystem = @import("filesystem.zig");
 const sqlite = @import("../sqlite.zig");
 const Schema = @import("../store_schema.zig").Schema;
 
@@ -205,7 +206,9 @@ pub fn loadBoundStoreRow(allocator: std.mem.Allocator, db: *sqlite.Database, kin
 /// Attach every bound store of main without validating any, and return their
 /// rows. Open attaches every store before validating any, so validation sees
 /// the whole set. On failure every store this call attached is detached.
-pub fn attachConfiguredBoundStores(allocator: std.mem.Allocator, db: *sqlite.Database, options: OpenOptions) Error!BoundStoreRows {
+/// With `immutable_check`, each store is checked by it, then attached with
+/// `immutable=1` (#296).
+pub fn attachConfiguredBoundStores(allocator: std.mem.Allocator, db: *sqlite.Database, options: OpenOptions, immutable_check: ?*const fn ([]const u8) Error!void) Error!BoundStoreRows {
     var rows = try loadBoundStoreRows(allocator, db);
     errdefer rows.deinit(allocator);
 
@@ -216,7 +219,14 @@ pub fn attachConfiguredBoundStores(allocator: std.mem.Allocator, db: *sqlite.Dat
     };
     for (rows.items) |*row| {
         const schema = row.schema();
-        try attachStore(db, schema.sqliteName(), row.path, options.read_only);
+        if (immutable_check) |check| {
+            if (!isZovaPath(row.path)) return error.NotZovaPath;
+            try ensurePathExists(row.path);
+            try check(row.path);
+            const uri = try filesystem.immutableUri(allocator, row.path);
+            defer allocator.free(uri);
+            try db.attachDatabase(uri, schema.sqliteName());
+        } else try attachStore(db, schema.sqliteName(), row.path, options.read_only);
         attached += 1;
     }
     return rows;
@@ -358,6 +368,13 @@ pub fn lowestFreeSlot(db: *sqlite.Database) Error!u8 {
 /// and return that slot.
 pub fn insertBoundStoreRow(db: *sqlite.Database, kind: StoreKind, name: []const u8, path: []const u8, store_id: []const u8, bound_set_id: []const u8) Error!u8 {
     const slot = try lowestFreeSlot(db);
+    try insertBoundStoreRowAt(db, kind, name, slot, path, store_id, bound_set_id);
+    return slot;
+}
+
+/// Insert the binding row of store `name` of `kind` at `slot`: a CWAL bind
+/// chose the slot before its activation (#295).
+pub fn insertBoundStoreRowAt(db: *sqlite.Database, kind: StoreKind, name: []const u8, slot: u8, path: []const u8, store_id: []const u8, bound_set_id: []const u8) Error!void {
     var stmt = try db.prepare("insert into main._zova_bound_stores (role, name, slot, path, store_id, bound_set_id, epoch, created_at_unix)" ++
         " values (?, ?, ?, ?, ?, ?, 0, unixepoch())");
     defer stmt.deinit();
@@ -369,7 +386,6 @@ pub fn insertBoundStoreRow(db: *sqlite.Database, kind: StoreKind, name: []const 
     try stmt.bindText(5, store_id);
     try stmt.bindText(6, bound_set_id);
     try stmt.expectDone();
-    return slot;
 }
 
 pub fn updateBoundStoreRow(db: *sqlite.Database, kind: StoreKind, name: []const u8, path: []const u8, store_id: []const u8, bound_set_id: []const u8) Error!void {

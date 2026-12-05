@@ -567,6 +567,10 @@ pub fn zova_database_commit_protocol(db: ?*zova_database, out: ?*u32) callconv(.
     return internal.zova_database_commit_protocol(db, out);
 }
 
+pub fn zova_database_is_read_only(db: ?*zova_database, out: ?*u8) callconv(.c) zova_status {
+    return internal.zova_database_is_read_only(db, out);
+}
+
 pub fn zova_database_create_store(request: ?*const zova_database_create_store_request) callconv(.c) zova_status {
     return internal.zova_database_create_store(request);
 }
@@ -645,6 +649,10 @@ pub fn zova_pool_close(pool: ?*zova_pool) callconv(.c) zova_status {
 
 pub fn zova_pool_reader_count(pool: ?*zova_pool, out_count: ?*u32) callconv(.c) zova_status {
     return internal.zova_pool_reader_count(pool, out_count);
+}
+
+pub fn zova_pool_writer_count(pool: ?*zova_pool, out_count: ?*u32) callconv(.c) zova_status {
+    return internal.zova_pool_writer_count(pool, out_count);
 }
 
 pub fn zova_pool_acquire_reader(request: ?*const zova_pool_acquire_request) callconv(.c) zova_status {
@@ -1387,6 +1395,7 @@ comptime {
             "zova_database_checkpoint",
             "zova_database_set_commit_protocol",
             "zova_database_commit_protocol",
+            "zova_database_is_read_only",
             "zova_database_create_store",
             "zova_database_bind_store",
             "zova_database_split_store",

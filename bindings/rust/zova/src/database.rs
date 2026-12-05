@@ -449,6 +449,7 @@ pub(crate) fn open_pool_raw(
     path: &Path,
     flags: u32,
     reader_count: u32,
+    writer_count: u32,
     busy_timeout_ms: u32,
     extensions: &ExtensionOptions,
     plugins: &[LinkedPlugin],
@@ -470,6 +471,7 @@ pub(crate) fn open_pool_raw(
         plugin_count: plugin_ptrs.len(),
         out_pool: &mut pool,
         out_error_message: &mut message,
+        writer_count,
     };
     // SAFETY: all inputs and outputs stay live throughout the synchronous call;
     // `LinkedPlugin` descriptors are 'static, so they outlive the pool.
@@ -882,6 +884,19 @@ impl Database {
         // SAFETY: `code` outlives the synchronous call.
         self.status(unsafe { zova_sys::zova_database_commit_protocol(db, &mut code) })?;
         commit_protocol_from_code(code)
+    }
+
+    /// Whether this handle cannot write: it was opened read-only, or a
+    /// read-write open found the database on read-only media, in a directory
+    /// this process cannot write in, or with its main file not writable,
+    /// and opened it read-only. Writes then fail with
+    /// [`Status::ReadOnly`](crate::Status::ReadOnly).
+    pub fn is_read_only(&mut self) -> Result<bool> {
+        let mut out = 0u8;
+        let db = self.raw_ptr();
+        // SAFETY: `out` outlives the synchronous call.
+        self.status(unsafe { zova_sys::zova_database_is_read_only(db, &mut out) })?;
+        Ok(out != 0)
     }
 
     /// Experimental: switch this database set (the main database and each

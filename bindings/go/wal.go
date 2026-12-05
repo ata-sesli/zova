@@ -114,6 +114,21 @@ func (db *DB) CommitProtocol() (CommitProtocol, error) {
 	return CommitProtocol(out), nil
 }
 
+// IsReadOnly reports whether this handle cannot write: it was opened
+// read-only, or a read-write open found the database on read-only media, in
+// a directory this process cannot write in, or with its main file not
+// writable, and opened it read-only. Writes then fail with StatusReadOnly.
+func (db *DB) IsReadOnly() (bool, error) {
+	var out C.uint8_t
+	err := db.withLock(func() error {
+		return statusFromDB(db, C.zova_database_is_read_only(db.ptr, &out))
+	})
+	if err != nil {
+		return false, err
+	}
+	return out != 0, nil
+}
+
 // SetCommitProtocol switches the set this handle has open to protocol, then
 // opens it again through the same handle. Only libraries for
 // Linux and macOS support it; others (Windows) fail with

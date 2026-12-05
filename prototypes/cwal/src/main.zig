@@ -268,7 +268,7 @@ const NSet = struct {
     n: usize = 0,
 
     fn fill(set: *NSet, dir: []const u8, n: usize) void {
-        if (n < 2 or n > cwal.max_members) die("--files must be 2..{d}", .{cwal.max_members});
+        if (n < 1 or n > cwal.max_members) die("--files must be 1..{d}", .{cwal.max_members});
         set.n = n;
         for (0..n) |i| {
             set.names[i] = if (i == 0)
@@ -529,7 +529,7 @@ fn cmdNWriter(dir: []const u8, args: Args) void {
         }
         if (used == 0) die("empty --file-mask", .{});
     }
-    const completed = nRounds(conn, mode, k, rounds, rand, delay_us, passive_only, files[0..used], args.int("--tolerate", 0) != 0);
+    const completed = nRounds(conn, mode, k, 1, rounds, rand, delay_us, passive_only, files[0..used], args.int("--tolerate", 0) != 0);
     const reset_waits = conn.stats.reset_waits;
     conn.close();
     cwal.flushPending();
@@ -538,12 +538,12 @@ fn cmdNWriter(dir: []const u8, args: Args) void {
     if (!completed) c.exit(4);
 }
 
-/// nwriter's workload from transaction k on: odd k a single-file
+/// nwriter's workload from transaction k on (k, k + step, ...): odd k a single-file
 /// autocommit, even k a transaction over 2 or more of `files`, every 10th
 /// round a checkpoint. With `tolerate`, a failed commit prints "fail k txn"
 /// (its outcome is unknown: present or absent, never torn) and the run
 /// goes on with k + 1; it stops after 5 failures in a row and returns false.
-fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, rounds: u64, rand: std.Random, delay_us: u64, passive_only: bool, files: []const usize, tolerate: bool) bool {
+fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, rand: std.Random, delay_us: u64, passive_only: bool, files: []const usize, tolerate: bool) bool {
     var k = first_k;
     const used = files.len;
     var fails: u32 = 0;
@@ -558,7 +558,7 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, rounds: u64, rand: std.Ra
             continue;
         }
         const size = 50 + rand.uintLessThan(u32, 400);
-        if (@mod(k, 2) == 1 or used == 1) {
+        if (@mod(@divFloor(k, step), 2) == 1 or used == 1) {
             const f = files[rand.uintLessThan(usize, used)];
             out("try {d} 0\n", .{k});
             if (autocommitFmt(conn, "insert into {s}.t values ({d}, 0, {d}, 1, randomblob({d}))", .{ Conn.schemaName(f), k, @as(u32, 1) << @intCast(f), size })) |_| {
@@ -579,9 +579,23 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, rounds: u64, rand: std.Ra
                 std.mem.swap(usize, &idx[i], &idx[j]);
                 mask |= @as(u32, 1) << @intCast(idx[i]);
             }
-            const txn: u64 = if (mode == .cwal) conn.nextTxn() else @intCast(k);
+            var txn: u64 = if (mode == .cwal) conn.nextTxn() else @intCast(k);
             out("try {d} {d}\n", .{ k, txn });
-            if (multiCommit(conn, k, txn, mask, count, size, idx[0..count])) |_| {
+            var result = multiCommit(conn, k, txn, mask, count, size, idx[0..count]);
+            // A dead writer's commit that this optimistic transaction finds
+            // at a first write fences the member and fails the transaction
+            // (CommitSetBroken in Zova, docs/concurrency.md): run it once
+            // more, and its begin recovers the fence while other handles
+            // stay open. Nothing of the refused attempt reached a WAL, so a
+            // retry with the same marker number is the same attempt.
+            if (std.meta.isError(result) and (result catch |err| err) == error.Fenced) {
+                out("fenced {d} {d}\n", .{ k, txn });
+                const again: u64 = if (mode == .cwal) conn.nextTxn() else @intCast(k);
+                if (again != txn) out("try {d} {d}\n", .{ k, again });
+                txn = again;
+                result = multiCommit(conn, k, txn, mask, count, size, idx[0..count]);
+            }
+            if (result) |_| {
                 if (mode == .cwal and committedAs(conn) != txn) die("txn {d} committed as {d}", .{ txn, committedAs(conn) });
                 out("ack {d} {d}\n", .{ k, txn });
                 fails = 0;
@@ -591,15 +605,15 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, rounds: u64, rand: std.Ra
                 fails += 1;
             }
         }
-        k += 1;
+        k += step;
         if (fails >= 5) return false;
     }
     return true;
 }
 
 fn multiCommit(conn: *Conn, k: i64, txn: u64, mask: u32, count: usize, size: u32, files: []const usize) cwal.Error!void {
-    // Zova's BEGIN on a multi-writer handle reserves every member first,
-    // which also recovers a fenced member (database/cwal_set.zig).
+    // An optimistic begin recovers a member fenced before it; one fenced
+    // after it fails the transaction with Fenced (nRounds runs it again).
     if (@hasDecl(Conn, "beginWriteStatement")) try conn.beginWriteStatement();
     try conn.exec("begin");
     errdefer conn.rollbackOpen();
@@ -614,6 +628,9 @@ const WritersJob = struct {
     deadline_ns: u64,
     rounds: u64,
     seed: u64,
+    /// This competitor's keys are k = id (mod writer_stride), so writers
+    /// that hold the set open together never choose the same k.
+    id: u64,
     opens: u64 = 0,
     busy: u64 = 0,
     broken: u64 = 0,
@@ -638,20 +655,27 @@ fn writersThread(job: *WritersJob) void {
         };
         job.opens += 1;
         var buf: [8192]u8 = undefined;
-        const k = queryInt(conn, unionSql(&buf, job.n, "select coalesce(max(k), 0) from u")) + 1;
-        _ = nRounds(conn, job.mode, k, 1 + rand.uintLessThan(u64, job.rounds), rand, 0, true, files[0..job.n], false);
+        const next = queryInt(conn, unionSql(&buf, job.n, "select coalesce(max(k), 0) from u")) + 1;
+        const k = next + @mod(@as(i64, @intCast(job.id)) - next, writer_stride);
+        _ = nRounds(conn, job.mode, k, writer_stride, 1 + rand.uintLessThan(u64, job.rounds), rand, 0, true, files[0..job.n], false);
         conn.close();
     }
 }
 
-/// Competing writers: --threads threads in this process, each a writersThread.
+/// Distinct competitor ids (--id-base plus the thread index) a run can use.
+const writer_stride: i64 = 64;
+
+/// Competing writers: --threads threads in this process, each a writersThread
+/// with id --id-base + its index (below writer_stride). On the multi-writer
+/// engine several hold the set open at once, so each writes its own keys.
 fn cmdNWriters(dir: []const u8, args: Args) void {
     const threads = args.int("--threads", 4);
     var jobs: [32]WritersJob = undefined;
     var handles: [32]std.Thread = undefined;
     const deadline = cwal.monotonicNs() + args.int("--duration-ms", 1000) * 1_000_000;
     for (0..threads) |i| {
-        jobs[i] = .{ .dir = dir, .mode = args.mode(), .n = nFiles(args), .deadline_ns = deadline, .rounds = args.int("--rounds", 12), .seed = args.int("--seed", 1) *% 0x9e3779b97f4a7c15 +% i * 7919 +% @as(u64, @intCast(c.getpid())) };
+        jobs[i] = .{ .dir = dir, .mode = args.mode(), .n = nFiles(args), .deadline_ns = deadline, .rounds = args.int("--rounds", 12), .seed = args.int("--seed", 1) *% 0x9e3779b97f4a7c15 +% i * 7919 +% @as(u64, @intCast(c.getpid())), .id = args.int("--id-base", 0) + i };
+        if (jobs[i].id >= writer_stride) die("--id-base + --threads must be at most {d}", .{writer_stride});
         handles[i] = std.Thread.spawn(.{}, writersThread, .{&jobs[i]}) catch die("spawn", .{});
     }
     var opens: u64 = 0;
@@ -1157,7 +1181,9 @@ fn cmdNCheck(dir: []const u8, args: Args) void {
             if (k <= st.max_k and countK(conn, n, k, null) == 0) absent_failed += 1;
         }
     }
-    if (st.distinct + absent_failed != st.max_k) die("not a prefix distinct={d} max={d} absent_failed={d}", .{ st.distinct, st.max_k, absent_failed });
+    // Concurrent writers (--allow-gaps 1) take disjoint, sparse keys, so
+    // only the acked keys below must be present.
+    if (args.int("--allow-gaps", 0) == 0 and st.distinct + absent_failed != st.max_k) die("not a prefix distinct={d} max={d} absent_failed={d}", .{ st.distinct, st.max_k, absent_failed });
     if (st.shared_txn != 0) die("marker numbers shared={d}", .{st.shared_txn});
     if (mode == .cwal) {
         for (0..n) |i| {
