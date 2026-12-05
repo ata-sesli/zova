@@ -210,6 +210,11 @@ pub const Coordinator = struct {
     /// The error for a statement the protocol refused in a way SQLite
     /// reports as `SQLITE_LOCKED`, if it did.
     refusal: *const fn (context: *anyopaque) ?Error,
+    /// Where the protocol keeps the prepared statement for `sql`, one
+    /// transaction-control statement (`execKept`), or null to prepare it
+    /// this time. The protocol finalizes what it keeps before the
+    /// connection closes.
+    kept_statement: *const fn (context: *anyopaque, sql: [:0]const u8) ?*?*c.sqlite3_stmt,
 };
 
 const coordinator_key = "zova_commit_coordinator";
@@ -410,6 +415,28 @@ pub const Database = struct {
         }
     }
 
+    /// `exec` for one transaction-control statement that a connection runs
+    /// again and again (`COMMIT`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`):
+    /// under a commit protocol, through the statement the protocol keeps for
+    /// `sql`, prepared at first use, then stepped and reset. Parsing these
+    /// on every commit cost more than running them (#303).
+    pub fn execKept(self: *Database, sql: [:0]const u8) Error!void {
+        const co = self.coordinator() orelse return self.exec(sql);
+        const slot = co.kept_statement(co.context, sql) orelse return self.execStatements(sql);
+        if (slot.* == null) {
+            const rc = c.sqlite3_prepare_v3(self.handle, sql.ptr, -1, c.SQLITE_PREPARE_PERSISTENT, slot, null);
+            if (rc != c.SQLITE_OK) return failed(self.handle, rc);
+        }
+        const handle = slot.*.?;
+        // As `Statement.deinit`, without finalizing.
+        defer {
+            _ = c.sqlite3_reset(handle);
+            endStatementRead(self.handle, handle);
+        }
+        var stmt: Statement = .{ .db = self, .handle = handle };
+        while (try stmt.step() == .row) {}
+    }
+
     /// Install `coordinator` on this connection, or remove it with null. It
     /// must outlive the connection or its removal; `destroy`, when given,
     /// runs once SQLite drops it (at close, or when it is replaced).
@@ -429,7 +456,7 @@ pub const Database = struct {
         const co = self.coordinator() orelse return self.exec(sql);
         try co.prepare_commit(co.context, release);
         defer co.end_commit(co.context);
-        try self.exec(sql);
+        try self.execKept(sql);
     }
 
     /// Attach another SQLite database under an internal schema name.
@@ -548,7 +575,7 @@ pub const Database = struct {
         const sql = std.fmt.bufPrintSentinel(&sql_buffer, prefix ++ " {s}", .{name}, 0) catch unreachable;
         if (comptime std.mem.eql(u8, prefix, "release")) return self.execCommitting(sql, name);
         if (comptime std.mem.eql(u8, prefix, "savepoint")) if (self.coordinator()) |co| return co.savepoint(co.context, sql);
-        try self.exec(sql);
+        try self.execKept(sql);
     }
 
     /// Set SQLite's busy timeout in milliseconds.

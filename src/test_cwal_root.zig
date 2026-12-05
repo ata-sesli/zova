@@ -13,3 +13,11 @@ test "cwal mw_process_tests suite" {
 test "cwal shm_tests suite" {
     _ = @import("cwal/shm_tests.zig");
 }
+
+test "cwal pin_tests suite" {
+    _ = @import("cwal/pin_tests.zig");
+}
+
+test "cwal mark_tests suite" {
+    _ = @import("cwal/mark_tests.zig");
+}

@@ -354,6 +354,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         .conflicted = conflicted,
         .set_busy_timeout = setBusyTimeout,
         .refusal = refusal,
+        .kept_statement = keptStatement,
     };
     var db = connection(conn);
     db.setCoordinator(coordinator, destroyCoordinator) catch |err| {
@@ -442,10 +443,48 @@ const Coordination = struct {
     savepoints: Savepoints = .{},
     /// `loadSchemas`'s statement, once prepared.
     schemas: ?*sqlite.c.sqlite3_stmt = null,
+    /// The statements `keptStatement` keeps, replaced in turn.
+    kept: [kept_count]Kept = @splat(.{}),
+    kept_next: usize = 0,
     /// The caller's transaction ended in `Conflict`: every statement fails
     /// with `Conflict` until the caller's `rollback`.
     conflicted: bool = false,
 };
+
+const kept_count = 8;
+const kept_sql_max = 64;
+
+/// A transaction-control statement `sqlite.Database.execKept` runs through
+/// this handle's connection, by its SQL.
+const Kept = struct {
+    statement: ?*sqlite.c.sqlite3_stmt = null,
+    len: usize = 0,
+    sql: [kept_sql_max]u8 = undefined,
+};
+
+/// The slot for `sql`'s statement, or null when `sql` is too long or its
+/// statement is running (a statement run while it runs is prepared anew).
+/// The connection's savepoint names are few, so a full set replaces the
+/// oldest statement that is not running.
+fn keptStatement(context: *anyopaque, sql: [:0]const u8) ?*?*sqlite.c.sqlite3_stmt {
+    const coordination = coordinationFrom(context);
+    if (sql.len > kept_sql_max) return null;
+    for (&coordination.kept) |*kept| {
+        if (kept.statement == null or !std.mem.eql(u8, kept.sql[0..kept.len], sql)) continue;
+        if (sqlite.c.sqlite3_stmt_busy(kept.statement) != 0) return null;
+        return &kept.statement;
+    }
+    for (0..kept_count) |_| {
+        const kept = &coordination.kept[coordination.kept_next];
+        coordination.kept_next = (coordination.kept_next + 1) % kept_count;
+        if (kept.statement != null and sqlite.c.sqlite3_stmt_busy(kept.statement) != 0) continue;
+        _ = sqlite.c.sqlite3_finalize(kept.statement);
+        kept.* = .{ .len = sql.len };
+        @memcpy(kept.sql[0..sql.len], sql);
+        return &kept.statement;
+    }
+    return null;
+}
 
 /// The savepoints of the open transaction that came through `savepoint`,
 /// outermost first, to tell a `RELEASE` that commits (of the outermost
@@ -589,7 +628,7 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
         // Inside a query's own read, releasing this savepoint would not end
         // the transaction, and that query's end would release it early.
         if (conn.statement_read != null) return error.Misuse;
-        try db.exec(sql);
+        try db.execKept(sql);
         coordination.savepoints.push(savepointName(sql), false);
         return;
     }
@@ -747,6 +786,8 @@ pub fn releaseStatements(db: *sqlite.Database) void {
     const coordination: *Coordination = @constCast(@fieldParentPtr("coordinator", coordinator));
     if (coordination.schemas) |statement| _ = sqlite.c.sqlite3_finalize(statement);
     coordination.schemas = null;
+    for (&coordination.kept) |*kept| _ = sqlite.c.sqlite3_finalize(kept.statement);
+    coordination.kept = @splat(.{});
     coordination.conn.finalizeCached();
 }
 
