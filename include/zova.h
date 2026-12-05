@@ -1067,8 +1067,8 @@ typedef struct zova_database_checkpoint_request {
  * its bound stores): ZOVA_COMMIT_PROTOCOL_CWAL or
  * ZOVA_COMMIT_PROTOCOL_PLAIN_WAL. The value 0 is not defined, and
  * zova_database_set_commit_protocol returns ZOVA_MISUSE for 0 or any other
- * undefined value. Only libraries built with -Dexperimental-cwal can switch
- * the protocol; other builds return ZOVA_UNSUPPORTED_ZOVA_VERSION for either
+ * undefined value. Only libraries for Linux and macOS can switch the
+ * protocol; other builds (Windows) return ZOVA_UNSUPPORTED_ZOVA_VERSION for either
  * value. A set already in the requested protocol returns ZOVA_OK without any
  * change.
  *

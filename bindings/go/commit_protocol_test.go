@@ -393,3 +393,32 @@ func TestCWALReportsMemberOwnedAndNeedsRepairWithMessages(t *testing.T) {
 	must(t, file.Close())
 	expectOpenStatus(t, path, StatusCommitSetNeedsRepair, "zova salvage")
 }
+
+// A CWAL set admits 64 read-write handles; the next read-write open fails
+// with StatusBusy and the writer-slot message, and a read-only open works.
+func TestCWALRefusesAReadWriteOpenPastTheWriterSlotLimit(t *testing.T) {
+	path := tempZovaPath(t, "cwal-writer-limit")
+	first, err := Create(path)
+	must(t, err)
+	writers := []*DB{first}
+	defer func() {
+		for _, writer := range writers {
+			writer.Close()
+		}
+	}()
+	protocol, err := first.CommitProtocol()
+	must(t, err)
+	if protocol != CommitProtocolCWAL {
+		failIfCWALRequired(t)
+		t.Skip("the native library was built without CWAL")
+	}
+	for len(writers) < 64 {
+		writer, err := Open(path)
+		must(t, err)
+		writers = append(writers, writer)
+	}
+	expectOpenStatus(t, path, StatusBusy, "writer slot is taken")
+	reader, err := OpenWithOptions(path, OpenOptions{ReadOnly: true})
+	must(t, err)
+	must(t, reader.Close())
+}

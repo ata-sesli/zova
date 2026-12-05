@@ -240,3 +240,23 @@ def test_cwal_commits_a_transaction_across_main_and_a_bound_store(tmp_path):
     with zova.Database.open(path) as db:
         assert _count(db, "select count(*) from rows") == 1
         assert db.has_object(kept)
+
+
+def test_cwal_refuses_a_read_write_open_past_the_writer_slot_limit(tmp_path):
+    # A CWAL set admits 64 read-write handles; the next read-write open is
+    # ZOVA_BUSY with the writer-slot message, and a read-only open works.
+    path = str(tmp_path / "writers.zova")
+    writers = [zova.Database.create(path)]
+    try:
+        if writers[0].commit_protocol != "cwal":
+            _fail_if_cwal_required()
+            pytest.skip("the native library was built without CWAL")
+        while len(writers) < 64:
+            writers.append(zova.Database.open(path))
+        error = _expect_status(lambda: zova.Database.open(path), "ZOVA_BUSY")
+        assert "writer slot is taken" in str(error)
+        with zova.Database.open(path, read_only=True):
+            pass
+    finally:
+        for writer in writers:
+            writer.close()

@@ -439,7 +439,7 @@ plain WAL either way. Opening a database from Zova 1.x fails with
 its files unchanged.
 
 `commit_protocol()` reports the set's commit protocol: `CommitProtocol::Cwal`
-or `CommitProtocol::PlainWal`. Experimental:
+or `CommitProtocol::PlainWal`.
 `set_commit_protocol(CommitProtocol::Cwal)` switches every member to WAL mode
 and the set to the cross-file commit protocol (CWAL), so a transaction that
 writes several members commits atomically across them, and

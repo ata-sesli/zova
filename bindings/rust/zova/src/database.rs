@@ -876,7 +876,7 @@ impl Database {
     }
 
     /// Commit protocol of this database set: [`CommitProtocol::Cwal`] when the
-    /// set uses the experimental cross-file commit protocol, otherwise
+    /// set uses the cross-file commit protocol, otherwise
     /// [`CommitProtocol::PlainWal`].
     pub fn commit_protocol(&mut self) -> Result<CommitProtocol> {
         let mut code = 0;

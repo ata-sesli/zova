@@ -319,6 +319,37 @@ fn cwal_reports_member_owned_and_needs_repair_with_messages() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A CWAL set admits 64 read-write handles; the next read-write open fails
+/// with Busy and the writer-slot message, and a read-only open still works.
+/// Skips on a native library built without CWAL.
+#[test]
+fn cwal_refuses_a_read_write_open_past_the_writer_slot_limit() {
+    let path = temp_path("cwal-writer-limit");
+    let mut writers = vec![Database::create(&path).unwrap()];
+    if writers[0].commit_protocol().unwrap() != CommitProtocol::Cwal {
+        drop(writers);
+        remove_set(&path);
+        fail_if_cwal_required();
+        return;
+    }
+    for _ in 1..64 {
+        writers.push(Database::open(&path).unwrap());
+    }
+    let err = Database::open(&path).unwrap_err();
+    assert_eq!(err.status(), Some(Status::Busy));
+    assert!(err.to_string().contains("writer slot is taken"), "{err}");
+    Database::open_with_options(
+        &path,
+        OpenOptions {
+            read_only: true,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    drop(writers);
+    remove_set(&path);
+}
+
 fn count(db: &mut Database, sql: &str) -> i64 {
     let mut statement = db.prepare(sql).unwrap();
     assert_eq!(statement.step().unwrap(), Step::Row);

@@ -295,6 +295,31 @@ fn a_view_fails_after_its_store_is_unbound() {
 }
 
 #[test]
+fn a_bind_with_every_slot_taken_fails_with_bound_store_limit() {
+    let dir = temp_dir("slot-limit");
+    let mut db = Database::create_with_options(dir.join("main.zova"), plain()).unwrap();
+    for index in 0..31 {
+        create_store(StoreRole::Object, dir.join(format!("s{index}.zova"))).unwrap();
+    }
+    for index in 0..30 {
+        db.bind_named_store(
+            StoreRole::Object,
+            &format!("s{index}"),
+            dir.join(format!("s{index}.zova")),
+        )
+        .unwrap();
+    }
+    let err = db
+        .bind_named_store(StoreRole::Object, "s30", dir.join("s30.zova"))
+        .unwrap_err();
+    assert_eq!(err.status(), Some(Status::BoundStoreLimit));
+    assert!(err.to_string().contains("30 stores"), "{err}");
+    drop(db);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn one_transaction_spans_main_and_two_vector_stores() {
     let dir = temp_dir("view-transaction");
     let images = dir.join("vectors-images.zova");

@@ -107,7 +107,7 @@ The synchronous `Database` facade exposes:
   plain WAL either way. Opening a database from Zova 1.x fails with
   `ZOVA_MIGRATION_REQUIRED` and leaves its files unchanged
 - `commitProtocol()`, also on `AsyncDatabase`, which returns `"cwal"` or
-  `"plain_wal"`, and experimental `setCommitProtocol("cwal" | "plain_wal")`,
+  `"plain_wal"`, and `setCommitProtocol("cwal" | "plain_wal")`,
   which switches the set to or from the cross-file commit protocol (CWAL) and
   reopens the handle; `"cwal"` first switches every member to WAL mode, and
   `"plain_wal"` leaves every member in WAL mode. Only native libraries for
