@@ -3356,11 +3356,16 @@ pub const Conn = struct {
     /// (`held`) or can take R[m] EX now: its writer died between the two
     /// copies, or the wal-index is uninitialised. That needs a rebuild
     /// (error.Rebuild, N3). Otherwise a live writer is publishing: wait.
+    /// A held wal-index that is not mapped also needs a rebuild: SQLite
+    /// emptied the -shm when the last other handle died, and the dead
+    /// commit's death check runs before SQLite rebuilds it.
     fn liveHeader(conn: *Conn, m: usize, out: *[48]u8, held: bool) Error!void {
         const f = conn.member_db[m] orelse return error.ProtocolViolation;
         var tries: u32 = 0;
         while (true) : (tries += 1) {
-            if (readHeaderCopies(f, out) orelse return error.ProtocolViolation) return;
+            const mapped = readHeaderCopies(f, out) orelse
+                if (held and !fault.mutated("no-unmapped-rebuild")) return conn.needRebuild(m) else return error.ProtocolViolation;
+            if (mapped) return;
             if (held) return conn.needRebuild(m);
             if (tries % 256 == 255 and conn.tryR(m, true)) {
                 const valid = readHeaderCopies(f, out) orelse false;
