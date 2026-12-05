@@ -367,6 +367,12 @@ with the calls below.
   fails, or is reset or finalized. On the same handle, a write call or a
   savepoint made meanwhile fails with a misuse error; finish or reset the
   query first. New in 2.0: plain WAL and Zova 1.x allow the write.
+- **Other connections at the first open.** The first handle to open a CWAL
+  set, when no other handle has it open, recovers the set and resets each
+  member's `-shm` file. While any other SQLite connection, in this process
+  or another (an `sqlite3` shell, another program), has a member file open,
+  that open waits up to its busy timeout and then fails with a busy error.
+  Close such connections, then open again.
 - **Do not open a member file with another SQLite library in the same
   process,** such as Python's `sqlite3` or a second copy of SQLite linked into
   the application. POSIX file locks belong to the process, so closing that

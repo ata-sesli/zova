@@ -1140,7 +1140,7 @@ def solo_matrix(work, jobs, max_at=16):
 # Metadata operations whose durability the power-loss model tracks: file
 # creation, deletion and truncation, and the syncs that make them durable.
 # The matrix runs 30 rounds so that round 29 is a TRUNCATE checkpoint.
-META_TAGS = "open-create,delete,truncate,recover-unlink-shm,sync"
+META_TAGS = "open-create,delete,truncate,recover-reset-shm,sync"
 
 LOCK_SUFFIXES = ("-cwal-gate", "-cwal-alive", "-cwal-writer", "-cwal-live", "-cwal-snap")
 
@@ -1709,8 +1709,8 @@ def dp_r6(work, mode):
       outsider copies the torn commit into main.db and dies without
       closing, so the opener's marker read rebuilds main's wal-index and
       loses nBackfill. Recovery must refuse and change no WAL.
-    - open: the same, but the outsider stays open. Recovery must refuse
-      and change no WAL.
+    - open: the same, but the outsider stays open. The opener cannot own
+      main (#351): it must return Busy and change no WAL.
     - truncate: at recover-truncate (every torn member checked, none
       truncated); the outsider's checkpoint must fail, and recovery must
       roll the set back consistently.
@@ -1752,7 +1752,8 @@ def dp_r6(work, mode):
     if mode == "truncate":
         ok = reached and ck[:1] == ["err"] and out.split()[:1] == ["ready"] and cerr is None and after["main.db"] < before["main.db"]
     else:
-        ok = ckpt_done and reached and "open-error ProtocolViolation" in out and after == before and reason != "-"
+        refusal = "open-error Busy" if mode == "open" else "open-error ProtocolViolation"
+        ok = ckpt_done and reached and refusal in out and after == before and reason != "-"
     return ok, (f"outsider_ckpt={'/'.join(ck)} paused={reached} opener={' '.join(out.split())[:40]} "
                 f"wal_unchanged={after == before} wal={before}->{after} refusal={reason} check={cerr or 'ok'} recovery={rec}")
 

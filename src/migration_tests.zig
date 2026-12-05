@@ -561,18 +561,21 @@ test "migrateDatabase moves format-14 and format-15 bound sets to format 16 with
         const dest_main = try std.fmt.bufPrintSentinel(&dest_buffer, "{s}/migrated.zova", .{set_dir}, 0);
         try zova.migrateDatabase(source_main, dest_main, .{});
 
-        var raw = try sqlite.Database.open(dest_main);
-        defer raw.deinit();
-        try expectScalarTextRaw(&raw, "select value from _zova_meta where key='format_version'", "16");
-        try expectScalarTextRaw(&raw, "select group_concat(role || '|' || name || '|' || slot, ',') from (select * from _zova_bound_stores order by slot)", "object_store|default|1,vector_store|default|2,graph_store|default|3");
-        inline for (.{ .{ "object", "objects" }, .{ "vector", "vectors" }, .{ "graph", "graphs" } }) |entry| {
-            var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
-            const store_path = try std.fmt.bufPrintSentinel(&store_buffer, "{s}/migrated." ++ entry[1] ++ ".zova", .{set_dir}, 0);
-            var store = try sqlite.Database.openWithFlags(store_path, .read_only);
-            defer store.deinit();
-            const store_epoch = try scalarCount(&store, "select cast(value as integer) from _zova_meta where key = '" ++ entry[0] ++ "_epoch'");
-            try std.testing.expectEqual(store_epoch, try scalarCount(&raw, "select epoch from _zova_bound_stores where role = '" ++ entry[0] ++ "_store'"));
+        {
+            var raw = try sqlite.Database.open(dest_main);
+            defer raw.deinit();
+            try expectScalarTextRaw(&raw, "select value from _zova_meta where key='format_version'", "16");
+            try expectScalarTextRaw(&raw, "select group_concat(role || '|' || name || '|' || slot, ',') from (select * from _zova_bound_stores order by slot)", "object_store|default|1,vector_store|default|2,graph_store|default|3");
+            inline for (.{ .{ "object", "objects" }, .{ "vector", "vectors" }, .{ "graph", "graphs" } }) |entry| {
+                var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const store_path = try std.fmt.bufPrintSentinel(&store_buffer, "{s}/migrated." ++ entry[1] ++ ".zova", .{set_dir}, 0);
+                var store = try sqlite.Database.openWithFlags(store_path, .read_only);
+                defer store.deinit();
+                const store_epoch = try scalarCount(&store, "select cast(value as integer) from _zova_meta where key = '" ++ entry[0] ++ "_epoch'");
+                try std.testing.expectEqual(store_epoch, try scalarCount(&raw, "select epoch from _zova_bound_stores where role = '" ++ entry[0] ++ "_store'"));
+            }
         }
+        // A CWAL open returns Busy while another connection has main open (#351).
         var db = try Database.open(dest_main);
         db.deinit();
     }
