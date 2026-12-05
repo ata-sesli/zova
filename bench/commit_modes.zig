@@ -8,6 +8,8 @@
 //!   <binary> point <empty dir> protocol=cwal|plain stores=N shape=S
 //!            [readers=N] [long_reader=0|1] [read_rate=N] [seconds=N]
 //!            [max_commits=N] [batch=N]
+//!   <binary> point <empty dir> protocol=cwal|plain stores=N shape=single-main
+//!            writers=N strategy=declared|occ|mixed [seconds=N]
 //!   <binary> prepare <empty dir> protocol=cwal|plain stores=N
 //!   <binary> crash <empty dir> protocol=cwal|plain stores=N
 //!   <binary> recover <dir left by crash>
@@ -36,6 +38,17 @@
 //! that reads main and, when the set has stores, store s0. `read_waits`
 //! counts reads retried after `Busy`. A long reader holds one read
 //! transaction, which has read every member, open for the whole point.
+//!
+//! With `writers=N` the point measures conflicting load instead (#316): N
+//! threads, each with its own read-write handle, commit `single-main` writes
+//! to main for `seconds`. A `declared` writer calls `kvPut` outside a
+//! transaction, so Zova declares it on main and it waits for the other
+//! writers (up to CWAL's 10 s busy timeout). An `occ` writer wraps the same
+//! write in `begin`/`commit`; on `Conflict`, `Busy` or `BusySnapshot` it
+//! rolls back, counts an abort and runs it again. `mixed` alternates the two
+//! by thread. `wall_commits_per_s` is commits over wall time, the figure to
+//! compare against `writers=1`; latencies span the first attempt to the
+//! commit, retries included.
 //!
 //! fsyncs are counted only when `bench/commit_modes_syncs.c` is preloaded
 //! (`LD_PRELOAD`, Linux); otherwise `syncs_per_commit=-`.
@@ -67,6 +80,8 @@ const Protocol = enum { cwal, plain };
 
 const ShapeKind = enum { single_main, single_store, cross, batch };
 
+const Strategy = enum { declared, occ, mixed };
+
 const Shape = struct {
     kind: ShapeKind,
     /// Members written per commit (main first, then s0, s1, ...).
@@ -85,6 +100,9 @@ const Config = struct {
     max_commits: u32 = 3000,
     warmup: u32 = 20,
     batch: u32 = 1000,
+    /// 0 runs the ordinary point; N >= 1 the conflicting-load point.
+    writers: u32 = 0,
+    strategy: Strategy = .declared,
 };
 
 fn members(config: Config) u32 {
@@ -128,6 +146,8 @@ fn parseConfig(args: []const [:0]const u8) !Config {
             config.protocol = std.meta.stringToEnum(Protocol, value) orelse return error.InvalidArgument;
         } else if (std.mem.eql(u8, name, "shape")) {
             shape_text = value;
+        } else if (std.mem.eql(u8, name, "strategy")) {
+            config.strategy = std.meta.stringToEnum(Strategy, value) orelse return error.InvalidArgument;
         } else if (std.mem.eql(u8, name, "long_reader")) {
             config.long_reader = (try std.fmt.parseInt(u32, value, 10)) != 0;
         } else {
@@ -139,12 +159,14 @@ fn parseConfig(args: []const [:0]const u8) !Config {
             else if (std.mem.eql(u8, name, "max_commits")) config.max_commits = number //
             else if (std.mem.eql(u8, name, "warmup")) config.warmup = number //
             else if (std.mem.eql(u8, name, "batch")) config.batch = number //
+            else if (std.mem.eql(u8, name, "writers")) config.writers = number //
             else return error.InvalidArgument;
         }
     }
     if (config.stores > max_stores or config.readers > 64 or config.read_rate == 0 or config.max_commits == 0 or config.batch == 0) return error.InvalidArgument;
     config.shape = try parseShape(shape_text, members(config));
     config.shape_text = shape_text;
+    if (config.writers > 64 or (config.writers != 0 and (config.shape.kind != .single_main or config.readers != 0 or config.long_reader))) return error.InvalidArgument;
     return config;
 }
 
@@ -173,7 +195,12 @@ fn storeName(buffer: []u8, index: u32) []const u8 {
 
 fn createSet(paths: Paths, protocol: Protocol, stores: u32) !void {
     var path_buffer: [4096]u8 = undefined;
-    var db = try zova.Database.create(paths.main(&path_buffer));
+    // A database is created as a one-member CWAL set (#293). Binding a store
+    // to a CWAL set is refused until #295, so a set with stores is created
+    // as plain WAL, bound, then switched.
+    var db = try zova.Database.createWithOptions(paths.main(&path_buffer), .{
+        .commit_protocol = if (protocol == .cwal and stores == 0) .cwal else .plain_wal,
+    });
     defer db.deinit();
     var name_buffer: [16]u8 = undefined;
     for (0..stores) |i| {
@@ -196,11 +223,9 @@ fn createSet(paths: Paths, protocol: Protocol, stores: u32) !void {
     }
     switch (protocol) {
         .cwal => try db.setCommitProtocol(.cwal),
-        // Until #293 adds the create option, a fresh database is not in WAL
-        // mode and `setCommitProtocol(.plain_wal)` leaves it as it is, so
-        // switch every member to WAL as the multi-handle stress tests do.
+        // A new store file is not in WAL mode, so switch every store to WAL
+        // as the multi-handle stress tests do.
         .plain => {
-            try db.exec("pragma main.journal_mode=wal");
             for (0..stores) |i| {
                 var sql_buffer: [128]u8 = undefined;
                 const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma {s}_store_s{d}.journal_mode=wal", .{ @tagName(storeKind(@intCast(i))), i }, 0) catch unreachable;
@@ -449,7 +474,115 @@ fn rusageLine() struct { maxrss_kb: i64, cpu_s: f64 } {
     return .{ .maxrss_kb = rss, .cpu_s = cpu };
 }
 
+/// Writers of a conflicting-load point (see the file comment).
+const Contenders = struct {
+    main_path: [:0]const u8,
+    strategy: Strategy,
+    deadline_ns: u64,
+    start: std.Io.Timestamp = undefined,
+    go: std.atomic.Value(bool) = .init(false),
+    ready: std.atomic.Value(u32) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+    aborts: std.atomic.Value(u64) = .init(0),
+    /// Longest run of aborts before one OCC commit succeeded.
+    abort_streak: std.atomic.Value(u64) = .init(0),
+    mutex: std.Io.Mutex = .init,
+    latencies: std.ArrayList(u64) = .empty,
+
+    fn main(self: *Contenders, index: u32) void {
+        self.run(index) catch |err| {
+            std.debug.print("writer {d}: {s}\n", .{ index, @errorName(err) });
+            self.failed.store(true, .release);
+        };
+    }
+
+    fn run(self: *Contenders, index: u32) !void {
+        var db = try zova.Database.open(self.main_path);
+        defer db.deinit();
+        var writer = try Writer.init(&db, 0);
+        writer.n = key_space + @as(u64, index) * 1_000_003;
+        const occ = switch (self.strategy) {
+            .declared => false,
+            .occ => true,
+            .mixed => index % 2 == 1,
+        };
+        var local: std.ArrayList(u64) = .empty;
+        defer local.deinit(allocator);
+        _ = self.ready.fetchAdd(1, .acq_rel);
+        while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+        while (elapsedNs(self.start) < self.deadline_ns) {
+            const start = now();
+            if (occ) {
+                var streak: u64 = 0;
+                while (true) {
+                    occCommit(&db, &writer) catch |err| switch (err) {
+                        error.Conflict, error.Busy, error.BusySnapshot => {
+                            db.rollback() catch {};
+                            streak += 1;
+                            continue;
+                        },
+                        else => return err,
+                    };
+                    break;
+                }
+                _ = self.aborts.fetchAdd(streak, .monotonic);
+                _ = self.abort_streak.fetchMax(streak, .monotonic);
+            } else try writer.write(0);
+            try local.append(allocator, elapsedNs(start));
+        }
+        self.mutex.lockUncancelable(io());
+        defer self.mutex.unlock(io());
+        try self.latencies.appendSlice(allocator, local.items);
+    }
+
+    fn occCommit(db: *zova.Database, writer: *Writer) !void {
+        try db.begin();
+        try writer.write(0);
+        try db.commit();
+    }
+};
+
+fn runContended(dir: []const u8, config: Config) !void {
+    const paths: Paths = .{ .dir = dir };
+    var main_buffer: [4096]u8 = undefined;
+    const main_path = paths.main(&main_buffer);
+    if (!exists(main_path)) try prepareSet(paths, config.protocol, config.stores);
+    var contenders: Contenders = .{ .main_path = main_path, .strategy = config.strategy, .deadline_ns = @as(u64, config.seconds) * std.time.ns_per_s };
+    defer contenders.latencies.deinit(allocator);
+    var threads: [64]std.Thread = undefined;
+    for (0..config.writers) |i| threads[i] = try std.Thread.spawn(.{}, Contenders.main, .{ &contenders, @as(u32, @intCast(i)) });
+    while (contenders.ready.load(.acquire) < config.writers and !contenders.failed.load(.acquire)) io().sleep(.fromMilliseconds(1), .awake) catch {};
+    const counter = syncCounter();
+    const syncs_before = if (counter) |c| c.load(.monotonic) else 0;
+    contenders.start = now();
+    contenders.go.store(true, .release);
+    for (threads[0..config.writers]) |thread| thread.join();
+    const wall_ns = elapsedNs(contenders.start);
+    const syncs_after = if (counter) |c| c.load(.monotonic) else 0;
+    if (contenders.failed.load(.acquire)) return error.BenchmarkFailed;
+    const measured = contenders.latencies.items;
+    std.mem.sort(u64, measured, {}, lessThan);
+    const commits = measured.len;
+    var syncs_text: [32]u8 = undefined;
+    const syncs = if (counter != null and commits > 0)
+        std.fmt.bufPrint(&syncs_text, "{d:.3}", .{@as(f64, @floatFromInt(syncs_after - syncs_before)) / @as(f64, @floatFromInt(commits))}) catch unreachable
+    else
+        "-";
+    var out_buffer: [1024]u8 = undefined;
+    try writeStdout(try std.fmt.bufPrint(&out_buffer, "protocol={s} stores={d} members={d} shape={s} writers={d} strategy={s} commits={d} wall_commits_per_s={d:.1} commit_p50_us={d:.1} commit_p99_us={d:.1} commit_max_us={d:.1} aborts={d} abort_rate={d:.4} max_abort_streak={d} syncs_per_commit={s}\n", .{
+        @tagName(config.protocol),                                                                    config.stores,
+        members(config),                                                                              config.shape_text,
+        config.writers,                                                                               @tagName(config.strategy),
+        commits,                                                                                      @as(f64, @floatFromInt(commits)) * 1e9 / @as(f64, @floatFromInt(@max(wall_ns, 1))),
+        @as(f64, @floatFromInt(percentile(measured, 50))) / 1e3,                                      @as(f64, @floatFromInt(percentile(measured, 99))) / 1e3,
+        @as(f64, @floatFromInt(if (commits == 0) 0 else measured[commits - 1])) / 1e3,                contenders.aborts.load(.monotonic),
+        @as(f64, @floatFromInt(contenders.aborts.load(.monotonic))) / @as(f64, @floatFromInt(@max(commits, 1))), contenders.abort_streak.load(.monotonic),
+        syncs,
+    }));
+}
+
 fn runPoint(dir: []const u8, config: Config) !void {
+    if (config.writers != 0) return runContended(dir, config);
     const paths: Paths = .{ .dir = dir };
     var main_buffer: [4096]u8 = undefined;
     const main_path = paths.main(&main_buffer);
