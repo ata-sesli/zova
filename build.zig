@@ -934,6 +934,45 @@ pub fn build(b: *std.Build) void {
             const cwal_tests = b.addTest(.{ .name = if (test_hooks) "test-cwal-hooks" else "test-cwal", .root_module = module });
             cwal_test_step.dependOn(&b.addRunArtifact(cwal_tests).step);
         }
+        // Live membership (#295): the Zova sources with CWAL's test hooks
+        // compiled in, so a forked handle can be killed at a membership step
+        // (CWAL_KILL) or run a mutation (CWAL_MUTATE).
+        const hooked_options = b.addOptions();
+        hooked_options.addOption(bool, "test_hooks", true);
+        const membership_module = b.createModule(.{
+            .root_source_file = b.path("src/test_cwal_membership_root.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        membership_module.addOptions("zova_build_options", zova_build_options);
+        membership_module.addImport("cwal_sys", cwal.sys);
+        membership_module.addOptions("cwal_options", hooked_options);
+        membership_module.addOptions("plugin_fixture_options", plugin_fixture_options);
+        addSqlite(membership_module, b, sqlite_lib);
+        const membership_tests = b.addTest(.{
+            .name = "test-cwal-membership",
+            .root_module = membership_module,
+            .filters = &.{"database_cwal_membership_tests"},
+        });
+        const membership_step = b.step("test-cwal-membership", "Run CWAL live-membership tests (#295) with test hooks");
+        membership_step.dependOn(&b.addRunArtifact(membership_tests).step);
+        cwal_test_step.dependOn(membership_step);
+
+        // The process driver of prototypes/cwal/torture.py's membership
+        // sections, with the same test hooks.
+        const driver_module = b.createModule(.{
+            .root_source_file = b.path("src/test_cwal_membership_driver.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        driver_module.addOptions("zova_build_options", zova_build_options);
+        driver_module.addImport("cwal_sys", cwal.sys);
+        driver_module.addOptions("cwal_options", hooked_options);
+        driver_module.addOptions("plugin_fixture_options", plugin_fixture_options);
+        addSqlite(driver_module, b, sqlite_lib);
+        const driver = b.addExecutable(.{ .name = "zova-cwal-membership", .root_module = driver_module });
+        const driver_step = b.step("cwal-membership-driver", "Build the CWAL membership torture driver (#295) with test hooks");
+        driver_step.dependOn(&b.addInstallArtifact(driver, .{}).step);
     }
     test_step.dependOn(cwal_test_step);
 

@@ -1,0 +1,5 @@
+//! Live-membership tests (#295), built with CWAL test hooks (build.zig:
+//! test-cwal-membership). The test name matches the step's filter.
+test "database_cwal_membership_tests suite" {
+    _ = @import("database_cwal_membership_tests.zig");
+}

@@ -229,7 +229,17 @@ pub const fault = struct {
     /// commit validates no member it read), "occ-no-generation-check" (an
     /// optimistic commit ignores a membership change since its begin),
     /// "no-generation-restart" (a begin keeps the handle's old membership
-    /// generation).
+    /// generation). Live membership (#295): "skip-pending-key" (handles
+    /// that do not hold the gate ignore a bind's pending key, so they do
+    /// not attach its store before the activation), "no-wal-listing" (an
+    /// alone opener lists the stores from main's database file only, not
+    /// through main's WAL),
+    /// "generation-outside-window" (a membership commit's change is applied
+    /// in a page update after its window closed), "own-release-early" (a
+    /// removed member's ownership is given up at its detach),
+    /// "undo-release-early" (an undone bind gives up the store's ownership at
+    /// once), "no-prepare-truncate" (a bind's prepare leaves the store's WAL
+    /// and marker as they were).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -823,7 +833,12 @@ pub const test_delay = struct {
         return false;
     }
 
+    /// Test builds of the library that embeds CWAL (Zova's) run this at
+    /// every named point, as CWAL_KILL and CWAL_PAUSE do in hook builds.
+    pub var point_hook: ?*const fn (name: []const u8) void = null;
+
     pub fn hit(name: []const u8) void {
+        if (point_hook) |run| run(name);
         if (!hooks or npauses + nkills == 0) return;
         if (matches(kills[0..nkills], name)) fault.crash();
         if (!matches(pauses[0..npauses], name)) return;
@@ -1676,9 +1691,38 @@ pub const Entry = extern struct {
     active: u32 = 0,
     wmask: u32 = 0,
     rmask: u32 = 0,
-    _pad: u32 = 0,
+    /// The commit's membership change (`MemberOp.encode`, #295), applied by
+    /// the page update that closes its windows when the commit is kept.
+    op: u32 = 0,
     tid: u64 = 0,
     num: u64 = 0,
+};
+
+/// A membership change a commit carries in its page entry (#295,
+/// notes/cwal-live-membership.md section 4.1). When the commit is kept, the
+/// page update that closes its windows (the owner's `closeWindows`, a death
+/// check finishing it, or fence recovery completing it) applies it:
+/// `activate` (a bind's store, already in `present` since the bind grew the
+/// set) bumps `generation`; `remove` takes the slot out of `present` and
+/// bumps `generation`. A dropped commit applies nothing.
+pub const MemberOp = enum(u8) {
+    none = 0,
+    activate = 1,
+    remove = 2,
+
+    /// `kind << 8 | slot`; 0 for none.
+    pub fn encode(kind: MemberOp, slot: usize) u32 {
+        if (kind == .none) return 0;
+        return @as(u32, @backingInt(kind)) << 8 | @as(u32, @intCast(slot));
+    }
+
+    fn kindOf(op: u32) MemberOp {
+        return std.enums.fromInt(MemberOp, @as(u8, @truncate(op >> 8))) orelse .none;
+    }
+
+    fn slotOf(op: u32) usize {
+        return op & 0xff;
+    }
 };
 
 /// One copy of the page's double-buffered state.
@@ -1726,15 +1770,19 @@ const SnapPage = extern struct {
     /// member fenced) rather than died; cleared by the next opener that is
     /// alone, before it shares `-alive`. See `recover`.
     clean: u32,
-    reserved: [12]u8,
+    /// Members of `present` a bind added that its activation has not
+    /// committed yet (#295 section 4.1): attached by every handle, routed
+    /// by none. Changes with `generation`.
+    pending: u32,
+    reserved: [8]u8,
     data: [2]Data,
     /// Per slot, its member file as the last handle left it, written before
     /// `clean` is set. A write outside the protocol changes it. See `recover`.
     stamps: [max_members]FileStamp,
 };
 const snap_page_size = 16384;
-/// `SnapPage.layout` of a multi-writer set.
-pub const snap_layout: u32 = 4;
+/// `SnapPage.layout` of a multi-writer set. 5: `Entry.op` (#295).
+pub const snap_layout: u32 = 5;
 
 comptime {
     std.debug.assert(@sizeOf(Entry) == 32);
@@ -1875,6 +1923,68 @@ pub const Options = struct {
     /// does. In CWAL mode a writer runs it before a write transaction
     /// (`autoCheckpoint`); in plain mode it is SQLite's own autocheckpoint.
     autocheckpoint: u32 = 0,
+    /// Lists the set's members as main's SQL sees them, for
+    /// `refreshMembers` (#295). Null: a refresh only adopts the page's
+    /// membership generation.
+    resolver: ?Resolver = null,
+    /// Slots of a bind's candidate (`pending`) at open: an opener that is
+    /// alone puts them on the page as pending (#295 section 4.8).
+    pending: u32 = 0,
+};
+
+/// The members a set lists (#295): per slot, the member's resolved path
+/// and schema name. `set` copies them; `deinit` frees them.
+pub const Listing = struct {
+    paths: [max_members]?[:0]u8 = @splat(null),
+    schemas: [max_members]?[:0]u8 = @splat(null),
+    /// Listed only by a bind's pending key, not by a row.
+    pending: u32 = 0,
+
+    pub fn set(self: *Listing, s: usize, path: []const u8, schema: []const u8) Error!void {
+        if (s == 0 or s >= max_members or self.paths[s] != null) return error.ProtocolViolation;
+        const full = try fullPath(path);
+        errdefer std.heap.c_allocator.free(full);
+        self.schemas[s] = std.heap.c_allocator.dupeSentinel(u8, schema, 0) catch return error.Io;
+        self.paths[s] = full;
+    }
+
+    pub fn deinit(self: *Listing) void {
+        for (&self.paths, &self.schemas) |*path, *schema| {
+            if (path.*) |p| std.heap.c_allocator.free(p);
+            if (schema.*) |n| std.heap.c_allocator.free(n);
+            path.* = null;
+            schema.* = null;
+        }
+    }
+
+    /// The listed slots, main included.
+    pub fn mask(self: *const Listing) u32 {
+        var out: u32 = 1;
+        for (self.paths, 0..) |path, s| {
+            if (path != null) out |= slotBit(s);
+        }
+        return out;
+    }
+};
+
+/// Fill `out` with every store the set lists now (the rows and a bind's
+/// pending key), read in autocommit on `conn`'s own connection.
+pub const Resolver = *const fn (conn: *Conn, out: *Listing) Error!void;
+
+/// The ownership of a detached member, kept until main's database file
+/// holds the commit that stopped listing it (`hdr`: main's wal-index header
+/// just after that commit; #295 section 4.7).
+const Retained = struct { fd: c_int, slot: u8, hdr: [48]u8 = @splat(0), known: bool = false };
+
+/// What a detach does with the member's ownership (#295 section 4.7).
+pub const Retain = enum {
+    /// Give it up now: no list an opener reads names the store.
+    release,
+    /// Keep it until main's database file holds main's current commit.
+    until_checkpoint,
+    /// Keep it until the handle closes: the commit that stops listing the
+    /// store did not happen.
+    until_close,
 };
 
 var registry: [256]?*Conn = @splat(null);
@@ -1936,6 +2046,9 @@ pub const Stats = struct {
     /// Begins that found the membership generation changed and refreshed
     /// this handle's member set first (#315).
     generation_restarts: u64 = 0,
+    /// Members attached and detached after the open (#295).
+    attaches: u64 = 0,
+    detaches: u64 = 0,
     /// Online fence recoveries this handle ran, and how each ended.
     fence_recoveries: u64 = 0,
     fence_completed: u64 = 0,
@@ -1955,6 +2068,9 @@ pub const Conn = struct {
     /// once the page's has changed (#315). An optimistic commit is refused
     /// unless the page still has it.
     generation: u64 = 0,
+    /// The page's `pending` at `generation`: members attached but not yet
+    /// active (#295).
+    pending: u32 = 0,
     /// Main's file identity, part of the set's identity (`identity`).
     main_id: ?FileId = null,
     paths: [max_members][:0]u8 = undefined,
@@ -1976,6 +2092,10 @@ pub const Conn = struct {
     /// Per member, `-cwal-own`, held shared while this handle is open (see
     /// `acquireMembers`).
     own_fd: [max_members]c_int = @splat(-1),
+    /// Listed slots this opener left out because another set owns their
+    /// store (#295 section 9.3); the open fails with MemberOwned if main
+    /// still lists one once SQL sees its WAL.
+    owned_elsewhere: u32 = 0,
     set_hash: u64 = 0,
     /// Open/close gate (`-gate`), held exclusively while this handle opens
     /// (until SQLite has mapped every member's wal-index) or closes.
@@ -2083,6 +2203,33 @@ pub const Conn = struct {
     snapshot_mx: [max_members]u32 = @splat(0),
     stats: Stats = .{},
 
+    // Live membership (#295).
+    /// `Options.resolver`, `synchronous`, `cache_pages` and
+    /// `require_markers`, for members attached after the open.
+    resolver: ?Resolver = null,
+    synchronous: [:0]const u8 = "FULL",
+    cache_pages: i32 = 0,
+    require_markers: bool = false,
+    /// Per slot, bumped each time this handle attaches a member there, so a
+    /// caller that routes by slot tells a store from one attached later at
+    /// the same slot.
+    attach_serial: [max_members]u32 = @splat(0),
+    /// The membership change the next commit carries, its window's pause
+    /// point (`setMemberOp`), and the members its markers also go to
+    /// (`setMarkerExtra`).
+    member_op: u32 = 0,
+    member_pause: ?[]const u8 = null,
+    marker_extra: u32 = 0,
+    /// Per slot, ownership claimed for a store that is not attached yet (a
+    /// bind's prepared store, `claimMember`).
+    claimed_fd: [max_members]c_int = @splat(-1),
+    /// The ownership of members this handle detached, each kept until
+    /// main's database file no longer lists its store (`Retain`). Per file,
+    /// not per slot: a slot can be bound again meanwhile.
+    retained: std.ArrayList(Retained) = .empty,
+    /// `opened_alone`, saved while `lockGate` holds the gate.
+    gate_saved_alone: bool = false,
+
     const allocator = std.heap.c_allocator;
 
     /// Open the set: `paths[0]` is the main database, the rest are attached
@@ -2112,6 +2259,11 @@ pub const Conn = struct {
             .present = 0,
             .autocheckpoint = options.autocheckpoint,
             .wait_ms = @intCast(@max(options.busy_timeout_ms, 0)),
+            .resolver = options.resolver,
+            .synchronous = options.synchronous,
+            .cache_pages = options.cache_pages,
+            .require_markers = options.require_markers,
+            .pending = options.pending,
         };
         for (paths, 0..) |p, i| {
             const s: usize = if (options.slots) |slots| slots[i] else i;
@@ -2408,10 +2560,16 @@ pub const Conn = struct {
         if (conn.gate_fd >= 0) _ = sys.close(conn.gate_fd);
         conn.gate_fd = -1;
         // Give up the members last: until here this handle had them open.
-        for (&conn.own_fd) |*fd| {
-            if (fd.* >= 0) _ = sys.close(fd.*);
-            fd.* = -1;
+        // A close that could not checkpoint main gives up retained members
+        // too, as a crash would (#295 section 9.3).
+        for (&conn.own_fd, &conn.claimed_fd) |*fd, *claimed| {
+            for ([_]*c_int{ fd, claimed }) |each| {
+                if (each.* >= 0) _ = sys.close(each.*);
+                each.* = -1;
+            }
         }
+        for (conn.retained.items) |kept| _ = sys.close(kept.fd);
+        conn.retained.deinit(allocator);
         if (conn.id != 0) {
             @atomicStore(u64, &registry_set[conn.id], 0, .seq_cst);
             @atomicStore(?*Conn, &registry[conn.id], null, .seq_cst);
@@ -2618,7 +2776,9 @@ pub const Conn = struct {
                 conn.log("shared page layout {d}", .{conn.snap.?.layout});
                 return error.ProtocolViolation;
             }
-            conn.generation = @atomicLoad(u64, &conn.snap.?.generation, .seq_cst);
+            const page = conn.pageMembers();
+            conn.generation = page.generation;
+            conn.pending = page.pending & conn.present;
             // Reading a member's -shm opens and closes it, and close(2)
             // drops every POSIX lock this process holds on the file, which
             // would break another connection of this process that has the
@@ -2744,7 +2904,24 @@ pub const Conn = struct {
         const id = try conn.identity();
         defer allocator.free(id);
         for (0..max_members) |i| {
-            if (conn.has(i)) conn.own_fd[i] = try acquireMember(conn.paths[i], id);
+            if (!conn.has(i)) continue;
+            conn.own_fd[i] = acquireMember(conn.paths[i], id) catch |err| {
+                // #295 section 9.3: once every handle of the set is gone,
+                // main's database file can still list a store that a removal
+                // or an undo took out (not yet checkpointed), and another set
+                // may have claimed it since. Open without it; after the open,
+                // with SQL seeing main's WAL, the open fails with MemberOwned
+                // only if main still lists it (`owned_elsewhere`).
+                if (err != error.MemberOwned or i == 0 or conn.resolver == null) return err;
+                conn.log("slot {d}: {s} is owned by another set; opening without it", .{ i, conn.paths[i] });
+                conn.owned_elsewhere |= slotBit(i);
+                conn.present &= ~slotBit(i);
+                conn.pending &= ~slotBit(i);
+                allocator.free(conn.paths[i]);
+                allocator.free(conn.schemas[i]);
+                conn.schemas[i] = schema_names[i];
+                continue;
+            };
         }
     }
 
@@ -2783,6 +2960,65 @@ pub const Conn = struct {
         return true;
     }
 
+    /// Before recovery reads markers (#295): add every store that main
+    /// lists through its WAL and the opener's member list lacks. That list
+    /// comes from main's database file, which a crash during a checkpoint
+    /// of main leaves torn, part old pages and part new, so it can miss the
+    /// row of an activation that main's WAL holds. Such a checkpoint held
+    /// R[main] exclusively, so no commit window was open on main and its WAL
+    /// holds complete commits only. A torn commit in main's WAL (no
+    /// checkpoint in progress) can drop a row the file still lists, so the
+    /// two lists are combined. An extra member is harmless: a member that
+    /// no marker of a present member names takes no part in a decision.
+    /// One that does not exist holds no frame and is skipped, as is one
+    /// another set owns; recovery refuses if a marker names it.
+    fn addWalListed(conn: *Conn) Error!void {
+        const resolver = conn.resolver orelse return;
+        if (fault.mutated("no-wal-listing")) return;
+        if (conn.db != null) return error.ProtocolViolation;
+        var db: ?*c.sqlite3 = null;
+        defer if (db) |d| {
+            _ = c.sqlite3_close(d);
+        };
+        if (c.sqlite3_open_v2(conn.paths[0].ptr, &db, c.SQLITE_OPEN_READWRITE, "cwal") != c.SQLITE_OK) return error.Sqlite;
+        _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        var listing: Listing = .{};
+        defer listing.deinit();
+        conn.db = db;
+        defer conn.db = null;
+        try resolver(conn, &listing);
+        const id = try conn.identity();
+        defer allocator.free(id);
+        for (1..max_members) |s| {
+            const path = listing.paths[s] orelse continue;
+            if (conn.has(s)) {
+                if (std.mem.eql(u8, conn.paths[s], path)) continue;
+                conn.log("slot {d}: main's file lists {s}, its WAL {s}", .{ s, conn.paths[s], path });
+                return error.ProtocolViolation;
+            }
+            for (0..max_members) |j| {
+                if (conn.has(j) and std.mem.eql(u8, conn.paths[j], path)) return error.ProtocolViolation;
+            }
+            const file = fileId(path.ptr) orelse continue;
+            if (file.links > 1) continue;
+            const fd = acquireMember(path, id) catch |err| {
+                if (err != error.MemberOwned) return err;
+                conn.log("slot {d}: {s} listed in main's WAL is owned by another set", .{ s, path });
+                conn.owned_elsewhere |= slotBit(s);
+                continue;
+            };
+            conn.log("slot {d}: {s} added from main's WAL", .{ s, path });
+            conn.paths[s] = path;
+            conn.schemas[s] = listing.schemas[s].?;
+            listing.paths[s] = null;
+            listing.schemas[s] = null;
+            conn.own_fd[s] = fd;
+            conn.present |= slotBit(s);
+            if (listing.pending & slotBit(s) != 0) conn.pending |= slotBit(s);
+            conn.shm_heads[s] = readShmHead(conn.paths[s]);
+        }
+    }
+
     /// With `-alive` held exclusively (no other handle has the set open):
     /// repair interrupted commits before SQLite reads any WAL file, reset
     /// the shared page, then share `-alive`.
@@ -2805,6 +3041,8 @@ pub const Conn = struct {
         @atomicStore(u64, &p.ctr, @max(@atomicLoad(u64, &p.ctr, .seq_cst), max_txn), .seq_cst);
         // Membership, from the member list this handle read at open.
         @atomicStore(u32, &p.present, conn.present, .seq_cst);
+        conn.pending &= conn.present;
+        @atomicStore(u32, &p.pending, conn.pending, .seq_cst);
         @atomicStore(u64, &p.generation, 0, .seq_cst);
         @atomicStore(u32, &p.layout, snap_layout, .seq_cst);
         // A holder that died mid-update left `seq` odd.
@@ -2839,6 +3077,7 @@ pub const Conn = struct {
             conn.unlinkShms();
             return 0;
         }
+        try conn.addWalListed();
         var markers: [max_members]Marker = @splat(.{});
         var max_txn: u64 = 0;
         for (0..max_members) |i| {
@@ -2878,6 +3117,12 @@ pub const Conn = struct {
                 holders |= slotBit(i);
             }
             done |= holders;
+            if (mask & conn.owned_elsewhere != 0) {
+                // The commit needs a store another set has claimed (#295
+                // section 9.3): main still lists it.
+                conn.log("marker {d} names a store another set owns", .{n});
+                return error.MemberOwned;
+            }
             if (mask & holders != holders or mask & ~conn.present != 0) return conn.refuseRecovery("marker outside its member set", n);
             var torn = false;
             for (0..max_members) |i| {
@@ -3305,10 +3550,12 @@ pub const Conn = struct {
                 var live: [48]u8 = undefined;
                 try conn.liveHeader(m, &live, true);
                 if (publishedSince(&live, &conn.view().hdr[m])) {
-                    // Published on its one member: finish it.
+                    // Published on its one member: finish it, with its
+                    // membership change (#295).
                     const d = conn.pageBegin();
                     d.win &= ~b;
                     d.ver[m] += 1;
+                    conn.applyMemberOp(e.op);
                     d.commit[w] = .{};
                     conn.pageCommit(false);
                     conn.stats.finished_dead += 1;
@@ -3741,6 +3988,7 @@ pub const Conn = struct {
         const rc = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, mode, &out.log_frames, &out.checkpointed_frames);
         if (rc != c.SQLITE_OK and rc != c.SQLITE_BUSY) return error.Io;
         out.ran = rc == c.SQLITE_OK;
+        if (m == 0) conn.releaseRetained();
         return out;
     }
 
@@ -3805,6 +4053,9 @@ pub const Conn = struct {
 
     fn resetTxn(conn: *Conn) void {
         conn.txn = .none;
+        conn.member_op = 0;
+        conn.member_pause = null;
+        conn.marker_extra = 0;
         conn.stmt_occ = false;
         conn.decl_r = 0;
         conn.decl_w = 0;
@@ -3836,24 +4087,346 @@ pub const Conn = struct {
         return generation != conn.generation;
     }
 
-    /// Bring this handle's member set up to the page's membership
-    /// generation, outside any transaction. Live membership changes (#295)
-    /// attach the members added and detach those removed here; until they
-    /// exist, only the generation changes.
-    fn refreshMembership(conn: *Conn) void {
-        conn.generation = @atomicLoad(u64, &conn.snap.?.generation, .seq_cst);
-        conn.stats.generation_restarts += 1;
+    // -- Live membership (#295, notes/cwal-live-membership.md) ---------------
+
+    /// The set's members and membership generation on the page, read
+    /// together.
+    pub fn pageMembers(conn: *Conn) struct { present: u32, pending: u32, generation: u64 } {
+        const p = conn.snap.?;
+        while (true) {
+            const s1 = conn.evenSeq();
+            const present = @atomicLoad(u32, &p.present, .seq_cst);
+            const pending = @atomicLoad(u32, &p.pending, .seq_cst);
+            const generation = @atomicLoad(u64, &p.generation, .seq_cst);
+            if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) == s1) return .{ .present = present, .pending = pending, .generation = generation };
+        }
     }
 
-    /// Test-only: change the membership generation in a page update, as a
-    /// membership change (#295) does when its commit becomes visible.
-    pub fn testingBumpGeneration(conn: *Conn) void {
+    /// The members this handle routes to: attached and not pending.
+    pub fn activeMembers(conn: *const Conn) u32 {
+        return conn.present & ~conn.pending;
+    }
+
+    /// Bring this handle's member set up to the page's (section 4.2),
+    /// outside any transaction: detach the members the set no longer lists,
+    /// attach those it gained, and attach again a slot whose file or schema
+    /// name changed (unbound and bound again in between). The resolver lists
+    /// the stores main's SQL names (rows and a bind's pending key); a slot
+    /// is attached while the page has it and the listing names it. Without
+    /// a resolver only the generation is adopted. Runs when the generation
+    /// changed, or always with `force`; loops until it is stable.
+    pub fn refreshMembers(conn: *Conn, force: bool) Error!void {
+        if (conn.mode != .cwal) return;
+        if (conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
+        conn.releaseRetained();
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            const page = conn.pageMembers();
+            if (page.generation == conn.generation and !force and tries == 0) return;
+            if (fault.mutated("no-generation-restart")) return;
+            const resolve = conn.resolver orelse {
+                conn.generation = page.generation;
+                conn.pending = page.pending & conn.present;
+                conn.stats.generation_restarts += 1;
+                return;
+            };
+            var listing: Listing = .{};
+            defer listing.deinit();
+            try resolve(conn, &listing);
+            const target = (page.present & listing.mask()) | 1;
+            for (1..max_members) |s| {
+                const b = slotBit(s);
+                if (conn.present & b == 0) continue;
+                const same = target & b != 0 and std.mem.eql(u8, conn.paths[s], listing.paths[s].?) and
+                    std.mem.eql(u8, conn.schemas[s], listing.schemas[s].?);
+                if (!same) try conn.detachMember(s, .until_checkpoint);
+            }
+            for (1..max_members) |s| {
+                if (target & ~conn.present & slotBit(s) == 0) continue;
+                try conn.attachMember(s, listing.paths[s].?, listing.schemas[s].?);
+            }
+            if (conn.pageMembers().generation == page.generation) {
+                conn.generation = page.generation;
+                conn.pending = page.pending & conn.present;
+                conn.stats.generation_restarts += 1;
+                return;
+            }
+            if (tries >= 8) return error.Busy;
+        }
+    }
+
+    /// Attach the store at `path` (resolved) as member `s` under `schema`,
+    /// outside any transaction: its ownership (a claim from `claimMember`,
+    /// or `acquireMember`), then SQLite, as `openSqlite` does for a member.
+    fn attachMember(conn: *Conn, s: usize, path: [:0]const u8, schema: [:0]const u8) Error!void {
+        const b = slotBit(s);
+        if (s == 0 or conn.present & b != 0) return error.ProtocolViolation;
+        const id = fileId(path.ptr);
+        for (0..max_members) |j| {
+            if (!conn.has(j)) continue;
+            if (std.mem.eql(u8, conn.paths[j], path)) return error.ProtocolViolation;
+            if (id != null) if (fileId(conn.paths[j].ptr)) |other| if (other.same(id.?)) return error.ProtocolViolation;
+        }
+        var fd = conn.claimed_fd[s];
+        conn.claimed_fd[s] = -1;
+        if (fd < 0) {
+            if (id != null and id.?.links > 1) return error.MemberOwned;
+            const identity_text = try conn.identity();
+            defer allocator.free(identity_text);
+            fd = try acquireMember(path, identity_text);
+        }
+        const own_path = allocator.dupeSentinel(u8, path, 0) catch {
+            _ = sys.close(fd);
+            return error.Io;
+        };
+        const own_schema = allocator.dupeSentinel(u8, schema, 0) catch {
+            allocator.free(own_path);
+            _ = sys.close(fd);
+            return error.Io;
+        };
+        // A member from here on: `present` first, so the gate treats its
+        // files as this handle's (section 4.2).
+        conn.paths[s] = own_path;
+        conn.schemas[s] = own_schema;
+        conn.own_fd[s] = fd;
+        conn.present |= b;
+        var attached = false;
+        errdefer {
+            if (attached) {
+                var buf: [128]u8 = undefined;
+                if (bufPrintZ(&buf, "detach {s}", .{schema})) |sql| conn.execInternal(sql) catch {} else |_| {}
+            }
+            conn.forgetMember(s, .release);
+        }
+        // The authorizer refuses ATTACH and these pragmas to the
+        // application; this handle runs them itself.
+        const was_internal = conn.internal;
+        conn.internal = true;
+        defer conn.internal = was_internal;
+        var sql_buf: [1200]u8 = undefined;
+        try conn.exec(bufPrintZ(&sql_buf, "attach 'file:{s}?cwal={d}&cwm={d}' as {s}", .{ path, conn.id, s, schema }) catch return error.Io);
+        attached = true;
+        try conn.exec(bufPrintZ(&sql_buf, "pragma {s}.synchronous={s}", .{ schema, conn.synchronous }) catch return error.Io);
+        if (conn.cache_pages != 0) try conn.exec(bufPrintZ(&sql_buf, "pragma {s}.cache_size={d}", .{ schema, conn.cache_pages }) catch return error.Io);
+        if (!try conn.queryIs(bufPrintZ(&sql_buf, "pragma {s}.journal_mode=wal", .{schema}) catch return error.Io, "wal")) {
+            conn.log("member {d} is not in WAL mode", .{s});
+            return error.ProtocolViolation;
+        }
+        // Its first read maps its wal-index; a rebuild it needs runs under
+        // R[s] EX with a death check, as for any member (`gateWrite`).
+        const markers = try conn.queryU64(bufPrintZ(&sql_buf, "select count(*) from {s}.sqlite_schema where type = 'table' and name = '" ++ marker_table ++ "'", .{schema}) catch return error.Io);
+        if (markers == 0 and conn.require_markers) return error.ProtocolViolation;
+        if (conn.member_db[s] == null) return error.ProtocolViolation;
+        conn.attach_serial[s] +%= 1;
+        conn.stats.attaches += 1;
+        conn.log("attached member {d} as {s}", .{ s, schema });
+    }
+
+    /// Detach member `s`, outside any transaction, and keep or give up its
+    /// ownership as `retain` says.
+    pub fn detachMember(conn: *Conn, s: usize, retain: Retain) Error!void {
+        if (s == 0 or !conn.has(s)) return error.ProtocolViolation;
+        if (conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
+        for ([_]*?*c.sqlite3_stmt{ &conn.pin_stmts[s], &conn.marker_stmts[s] }) |stmt| {
+            if (stmt.*) |st| _ = c.sqlite3_finalize(st);
+            stmt.* = null;
+        }
+        var buf: [128]u8 = undefined;
+        // Fails while a statement still reads the member: the caller
+        // retries at a later begin.
+        conn.execInternal(bufPrintZ(&buf, "detach {s}", .{conn.schemas[s]}) catch return error.Io) catch {
+            conn.log("detach member {d} failed: {s}", .{ s, c.sqlite3_errmsg(conn.db) });
+            return error.Busy;
+        };
+        conn.forgetMember(s, retain);
+        conn.stats.detaches += 1;
+        conn.log("detached member {d} retain={s}", .{ s, @tagName(retain) });
+    }
+
+    /// Drop member `s` from this handle's state once SQLite has let it go.
+    fn forgetMember(conn: *Conn, s: usize, retain: Retain) void {
+        const b = slotBit(s);
+        conn.present &= ~b;
+        conn.pending &= ~b;
+        conn.member_db[s] = null;
+        conn.shm_heads[s] = null;
+        conn.rebuild &= ~b;
+        conn.read_touched &= ~b;
+        conn.occ_fails[s] = 0;
+        conn.ckpt_skipped[s] = false;
+        if (retain != .release and !fault.mutated("own-release-early")) {
+            conn.retainFd(s, conn.own_fd[s], retain);
+        } else if (conn.own_fd[s] >= 0) {
+            _ = sys.close(conn.own_fd[s]);
+        }
+        conn.own_fd[s] = -1;
+        allocator.free(conn.paths[s]);
+        allocator.free(conn.schemas[s]);
+        conn.schemas[s] = schema_names[s];
+    }
+
+    /// Keep `fd`, the ownership of a store no longer attached at slot `s`,
+    /// as `retain` says (section 4.7). Main's current commit is the one that
+    /// stopped listing the store, so the caller runs this after that commit.
+    fn retainFd(conn: *Conn, s: usize, fd: c_int, retain: Retain) void {
+        if (fd < 0) return;
+        var kept: Retained = .{ .fd = fd, .slot = @intCast(s) };
+        if (retain == .until_checkpoint) {
+            if (conn.member_db[0]) |f| kept.known = readHeaderCopies(f, &kept.hdr) orelse false;
+        }
+        conn.retained.append(allocator, kept) catch @panic("oom");
+        conn.releaseRetained();
+    }
+
+    /// Whether main's database file holds every commit up to `r.hdr`: its
+    /// WAL has been backfilled past that header's last frame (nBackfill,
+    /// set only after the database file's sync), or restarted since, which
+    /// needs every frame backfilled.
+    fn retainedReleasable(conn: *Conn, r: *const Retained) bool {
+        if (!r.known) return false;
+        const f = conn.member_db[0] orelse return false;
+        var live: [48]u8 = undefined;
+        if (!(readHeaderCopies(f, &live) orelse false)) return false;
+        if (!hdrSaltsEqual(&live, &r.hdr)) return true;
+        const shm: [*]u8 = @ptrCast(f.shm0 orelse return false);
+        const backfill = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 96))), .seq_cst);
+        return backfill >= hdrMx(&r.hdr);
+    }
+
+    /// Give up each retained ownership main's database file no longer
+    /// needs.
+    pub fn releaseRetained(conn: *Conn) void {
+        var i: usize = 0;
+        while (i < conn.retained.items.len) {
+            const r = &conn.retained.items[i];
+            if (!conn.retainedReleasable(r)) {
+                i += 1;
+                continue;
+            }
+            _ = sys.close(r.fd);
+            conn.log("released retained member {d}", .{r.slot});
+            _ = conn.retained.swapRemove(i);
+        }
+    }
+
+    /// Slots whose former stores this handle still retains.
+    pub fn retainedMask(conn: *const Conn) u32 {
+        var mask: u32 = 0;
+        for (conn.retained.items) |r| mask |= slotBit(r.slot);
+        return mask;
+    }
+
+    /// Claim the store file at `path` for slot `s` before it is a member
+    /// (bind step 5): `MemberOwned` if another set owns it,
+    /// `ProtocolViolation` if it is already a member of this set. Attaching
+    /// slot `s` keeps the claim.
+    pub fn claimMember(conn: *Conn, s: usize, path: []const u8) Error!void {
+        if (s == 0 or s >= max_members or conn.has(s) or conn.claimed_fd[s] >= 0) return error.ProtocolViolation;
+        const full = try fullPath(path);
+        defer allocator.free(full);
+        const id = fileId(full.ptr);
+        for (0..max_members) |j| {
+            if (!conn.has(j)) continue;
+            if (std.mem.eql(u8, conn.paths[j], full)) return error.ProtocolViolation;
+            if (id != null) if (fileId(conn.paths[j].ptr)) |other| if (other.same(id.?)) return error.ProtocolViolation;
+        }
+        if (id != null and id.?.links > 1) return error.MemberOwned;
+        const identity_text = try conn.identity();
+        defer allocator.free(identity_text);
+        conn.claimed_fd[s] = try acquireMember(full, identity_text);
+    }
+
+    /// Give up a claim of slot `s` that was never attached, as `retain`
+    /// says (section 4.6).
+    pub fn releaseClaim(conn: *Conn, s: usize, retain: Retain) void {
+        const fd = conn.claimed_fd[s];
+        conn.claimed_fd[s] = -1;
+        if (fd < 0) return;
+        if (retain != .release) conn.retainFd(s, fd, retain) else _ = sys.close(fd);
+    }
+
+    /// FULL-checkpoint main until its database file holds its whole WAL,
+    /// polling up to the busy timeout. False if it could not (a reader
+    /// pins an older snapshot, or another checkpoint holds R[main]).
+    pub fn checkpointMainFull(conn: *Conn) Error!bool {
+        return conn.checkpointPolled(0, c.SQLITE_CHECKPOINT_FULL);
+    }
+
+    /// Checkpoint member m in `mode` (FULL or TRUNCATE) until its database
+    /// file holds its whole WAL, polling up to the busy timeout. Each
+    /// attempt holds R[m] EX and does not wait in SQLite's busy handler: a
+    /// reader that pins an older snapshot of m can be an optimistic writer
+    /// waiting for R[m] EX at its first write, and only ends its read once
+    /// it gets R[m] (it commits, or fails with `Conflict`). So R[m] is
+    /// released between attempts (#295).
+    pub fn checkpointPolled(conn: *Conn, m: usize, mode: c_int) Error!bool {
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        _ = c.sqlite3_busy_timeout(conn.db, 0);
+        defer _ = c.sqlite3_busy_timeout(conn.db, std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int));
+        while (true) {
+            const done = try conn.checkpointMemberMode(m, mode);
+            if (done.ran and done.log_frames == done.checkpointed_frames) return true;
+            if (monotonicNs() > deadline) return false;
+            _ = sys.usleep(@intCast(500 + conn.nextRandom() % 1000));
+        }
+    }
+
+    /// Take the open/close gate exclusively for a membership change,
+    /// polling up to the busy timeout (`Busy`). Opens and closes wait
+    /// meanwhile; open handles keep reading and writing.
+    pub fn lockGate(conn: *Conn) Error!void {
+        if (conn.mode != .cwal or conn.gate_held) return error.ProtocolViolation;
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        while (sys.flock(conn.gate_fd, sys.LOCK_EX | sys.LOCK_NB) != 0) {
+            const e = std.c._errno().*;
+            if (e != sys.EWOULDBLOCK and e != sys.EINTR) return error.Io;
+            if (monotonicNs() > deadline) return error.Busy;
+            _ = sys.usleep(1000);
+        }
+        conn.gate_held = true;
+        // `opened_alone` with the gate lets SQLite take an EXCLUSIVE lock
+        // (ioLock), which only an open or a close may.
+        conn.gate_saved_alone = conn.opened_alone;
+        conn.opened_alone = false;
+    }
+
+    pub fn unlockGate(conn: *Conn) void {
+        if (!conn.gate_held) return;
+        conn.opened_alone = conn.gate_saved_alone;
+        conn.releaseGate();
+    }
+
+    /// Gate holder: add slots to the page's members, take slots out, and
+    /// bump the generation, in one page update. A bind grows the set before
+    /// its activation (step 7); an undo or the opener's reconcile shrinks it
+    /// (sections 4.6, 4.8).
+    pub const MemberChange = struct {
+        /// Slots added to `present` as pending (a bind's grow).
+        grow: u32 = 0,
+        /// Slots taken out of `present` (an undo, a stale slot).
+        remove: u32 = 0,
+        /// Pending slots made active (a candidate whose row exists).
+        activate: u32 = 0,
+    };
+
+    pub fn changeMembers(conn: *Conn, change: MemberChange) void {
         const p = conn.snap.?;
         conn.pageLock();
         _ = conn.pageBegin();
+        _ = @atomicRmw(u32, &p.present, .Or, change.grow, .seq_cst);
+        _ = @atomicRmw(u32, &p.pending, .Or, change.grow, .seq_cst);
+        _ = @atomicRmw(u32, &p.pending, .And, ~(change.remove | change.activate), .seq_cst);
+        _ = @atomicRmw(u32, &p.present, .And, ~change.remove, .seq_cst);
         _ = @atomicRmw(u64, &p.generation, .Add, 1, .seq_cst);
         conn.pageCommit(false);
         conn.pageUnlock();
+        conn.log("members changed: grow {x} remove {x} activate {x}", .{ change.grow, change.remove, change.activate });
+    }
+
+    /// Test-only: change the membership generation in a page update, as a
+    /// membership change does when its commit becomes visible.
+    pub fn testingBumpGeneration(conn: *Conn) void {
+        conn.changeMembers(.{});
     }
 
     /// Copy the cut, all under one unchanged `seq`: each member's `ver`,
@@ -3985,7 +4558,7 @@ pub const Conn = struct {
                 error.Stale => {
                     if (restarts >= 8) return err;
                     restarts += 1;
-                    conn.refreshMembership();
+                    try conn.refreshMembers(false);
                     continue;
                 },
                 else => return err,
@@ -4199,7 +4772,7 @@ pub const Conn = struct {
             if (conn.membershipStale(conn.cut_generation)) {
                 if (restarts >= 8) return error.Stale;
                 restarts += 1;
-                conn.refreshMembership();
+                try conn.refreshMembers(false);
                 continue;
             }
             const fenced = conn.cut_fence & conn.present;
@@ -4277,8 +4850,11 @@ pub const Conn = struct {
     /// statement has run.
     pub fn writeMarkers(conn: *Conn) Error!void {
         if (conn.mode != .cwal or fault.mutated("no-markers")) return;
-        const mask = conn.write_locked & ~conn.temp_r & conn.present;
-        if (@popCount(mask) < 2) return;
+        // A membership commit's markers also go to `marker_extra`, and it
+        // writes them on main alone too: under #295's fix B they replace
+        // every marker of a present member that named a removed store.
+        const mask = (conn.write_locked | conn.marker_extra) & ~conn.temp_r & conn.present;
+        if (@popCount(mask) < 2 and (conn.member_op == 0 or mask == 0)) return;
         const n = @atomicRmw(u64, &conn.snap.?.ctr, .Add, 1, .seq_cst) + 1;
         {
             conn.internal = true;
@@ -4300,6 +4876,48 @@ pub const Conn = struct {
         conn.marker_num = 0;
         conn.marker_mask = 0;
         conn.declared = null;
+        conn.member_op = 0;
+        conn.member_pause = null;
+        conn.marker_extra = 0;
+    }
+
+    /// Inside a declared transaction, before its commit (#295 section 4.1):
+    /// the membership change the commit carries, and the test pause point
+    /// its window reports (`test_delay.hit`). A `remove` commit writes its
+    /// markers on main alone too, and holds the removed slot as read intent,
+    /// so a fence of the commit covers it.
+    pub fn setMemberOp(conn: *Conn, kind: MemberOp, s: usize, pause: ?[]const u8) void {
+        conn.member_op = MemberOp.encode(kind, s);
+        conn.member_pause = pause;
+    }
+
+    /// Inside a declared transaction that holds R[s] EX on each member in
+    /// `mask`: the next commit's markers also go to those members (#295,
+    /// fix B), which the marker write makes write members of the commit.
+    pub fn setMarkerExtra(conn: *Conn, mask: u32) void {
+        conn.marker_extra = mask & conn.present;
+    }
+
+    /// The slot a `remove` commit takes out of the set, as read intent.
+    fn memberOpRead(conn: *const Conn, w: u32) u32 {
+        if (MemberOp.kindOf(conn.member_op) != .remove) return 0;
+        const s = MemberOp.slotOf(conn.member_op);
+        return slotBit(s) & conn.present & ~w;
+    }
+
+    /// Inside a page update: apply a kept commit's membership change.
+    fn applyMemberOp(conn: *Conn, op: u32) void {
+        if (op == 0) return;
+        const p = conn.snap.?;
+        const b = slotBit(MemberOp.slotOf(op));
+        switch (MemberOp.kindOf(op)) {
+            .activate => _ = @atomicRmw(u32, &p.present, .Or, b, .seq_cst),
+            .remove => _ = @atomicRmw(u32, &p.present, .And, ~b, .seq_cst),
+            .none => return,
+        }
+        _ = @atomicRmw(u32, &p.pending, .And, ~b, .seq_cst);
+        _ = @atomicRmw(u64, &p.generation, .Add, 1, .seq_cst);
+        conn.log("member op {x} applied", .{op});
     }
 
     /// Read and write members as slot masks (`slotBit`).
@@ -4330,7 +4948,7 @@ pub const Conn = struct {
         fault.event("commit-hook");
         test_delay.hit("hook-begin");
         const optimistic = conn.txn == .occ or conn.txn == .read;
-        const ro: u32 = switch (conn.txn) {
+        const ro_txn: u32 = switch (conn.txn) {
             .declared => conn.decl_r & ~w,
             // A statement's read set is exact: SQLite read only the members
             // it took a read lock on. A transaction's snapshot reads every
@@ -4339,6 +4957,7 @@ pub const Conn = struct {
             .read => conn.present & ~w,
             .none => 0,
         };
+        const ro = ro_txn | conn.memberOpRead(w);
         // A cross-file commit without markers could not be recovered.
         if (@popCount(w) >= 2 and (conn.marker_num == 0 or conn.marker_mask != w) and !fault.mutated("no-markers")) {
             conn.violation = true;
@@ -4427,7 +5046,7 @@ pub const Conn = struct {
             conn.liveHeader(m, &d.hdr[m], true) catch {};
         }
         const read_intent = conn.txn != .none and !fault.mutated("no-read-intent");
-        d.commit[conn.slot.?] = .{ .active = 1, .wmask = w, .rmask = if (read_intent) ro else 0, .tid = conn.tid, .num = conn.marker_num };
+        d.commit[conn.slot.?] = .{ .active = 1, .wmask = w, .rmask = if (read_intent) ro else 0, .op = conn.member_op, .tid = conn.tid, .num = conn.marker_num };
         conn.pageCommit(solo_quiet);
         conn.pageUnlock();
         conn.in_commit = true;
@@ -4439,6 +5058,7 @@ pub const Conn = struct {
         conn.any_commit_frame = false;
         conn.log("commit hook w={x} ro={x} num={d}", .{ w, ro, conn.marker_num });
         test_delay.hit("hook");
+        if (conn.member_pause) |name| test_delay.hit(name);
         return 0;
     }
 
@@ -4465,9 +5085,21 @@ pub const Conn = struct {
             if (bump) d.ver[m] += 1;
             d.win &= ~slotBit(m);
         }
+        // The commit's membership change becomes visible with it (#295).
+        const op = if (bump) conn.member_op else 0;
+        const late = fault.mutated("generation-outside-window");
+        if (!late) conn.applyMemberOp(op);
         d.commit[conn.slot.?] = .{};
         conn.pageCommit(quiet);
         conn.pageUnlock();
+        if (late and op != 0) {
+            test_delay.hit("op-late");
+            conn.pageLock();
+            _ = conn.pageBegin();
+            conn.applyMemberOp(op);
+            conn.pageCommit(false);
+            conn.pageUnlock();
+        }
         conn.in_commit = false;
         // A statement's reservations whose write lock is gone.
         for (0..max_members) |m| {
@@ -4489,7 +5121,7 @@ pub const Conn = struct {
         conn.in_commit = false;
         const w = conn.hook_w;
         const foot = if (fault.mutated("fence-wset-only")) w else w | conn.hook_ro;
-        const entry: Entry = .{ .active = 1, .wmask = w, .rmask = conn.hook_ro, .tid = conn.tid, .num = conn.marker_num };
+        const entry: Entry = .{ .active = 1, .wmask = w, .rmask = conn.hook_ro, .op = conn.member_op, .tid = conn.tid, .num = conn.marker_num };
         conn.pageLock();
         defer conn.pageUnlock();
         var published = false;
@@ -4605,7 +5237,11 @@ pub const Conn = struct {
         };
         const rec = d0.fenced[i];
         const foot = if (fault.mutated("fence-wset-only")) rec.wmask else rec.wmask | rec.rmask;
-        if ((foot | d0.fence) & ~conn.present != 0 and foot & ~conn.present != 0) return error.ProtocolViolation;
+        // A write member this handle has not attached (a bind's store whose
+        // activation died, #295) is attached first; a read-only member of
+        // the footprint needs only its reservation.
+        if (rec.wmask & ~conn.present != 0 and conn.resolver != null) conn.refreshMembers(true) catch {};
+        if (rec.wmask & ~conn.present != 0) return error.ProtocolViolation;
         conn.stats.fence_recoveries += 1;
         fault.event("fence-begin");
         test_delay.hit("fence-begin");
@@ -4663,6 +5299,7 @@ pub const Conn = struct {
                 }
                 d.fence &= ~foot;
                 d.fenced[i] = .{};
+                conn.applyMemberOp(rec.op);
                 conn.pageCommit(false);
                 conn.pageUnlock();
                 conn.stats.fence_completed += 1;

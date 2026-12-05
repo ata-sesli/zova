@@ -1,0 +1,6 @@
+=== RUN   TestCWALCommitsATransactionAcrossMainAndABoundStore
+--- PASS: TestCWALCommitsATransactionAcrossMainAndABoundStore (0.12s)
+=== RUN   TestCWALReportsMemberOwnedAndNeedsRepairWithMessages
+--- PASS: TestCWALReportsMemberOwnedAndNeedsRepairWithMessages (0.04s)
+PASS
+ok  	github.com/ata-sesli/zova/bindings/go/v2	0.167s

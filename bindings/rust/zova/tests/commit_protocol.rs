@@ -333,7 +333,7 @@ fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
     let path = dir.join("main.zova");
     let store = dir.join("objects.zova");
     create_store(StoreRole::Object, &store).unwrap();
-    // Binding a store needs plain WAL until #295.
+    // Bound before the switch; the set changes its members live below.
     create_plain(&path)
         .bind_store(StoreRole::Object, &store)
         .unwrap();
@@ -356,14 +356,45 @@ fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
             }
             result => result.unwrap(),
         }
-        // The set admits several writers, and its bindings stay fixed while CWAL is on.
-        drop(Database::open(&path).unwrap());
-        assert_eq!(
-            db.bound_store(StoreRole::Object).unwrap().unwrap().path,
-            store
-        );
-        let err = db.unbind_store(StoreRole::Object).unwrap_err();
-        assert_eq!(err.status(), Some(Status::Misuse));
+        // The set admits several writers, and changes its members while
+        // another handle has it open; that handle sees each change.
+        {
+            let mut other = Database::open(&path).unwrap();
+            assert_eq!(
+                db.bound_store(StoreRole::Object).unwrap().unwrap().path,
+                store
+            );
+            db.unbind_store(StoreRole::Object).unwrap();
+            assert!(other.bound_store(StoreRole::Object).unwrap().is_none());
+            db.bind_store(StoreRole::Object, &store).unwrap();
+            assert_eq!(
+                other.bound_store(StoreRole::Object).unwrap().unwrap().path,
+                store
+            );
+        }
+        // A split with a read-only handle open: at its next read, the
+        // reader sees the new store and the object moved into it.
+        let split = dir.join("objects-split.zova");
+        {
+            let mut reader = Database::open_with_options(
+                &path,
+                OpenOptions {
+                    read_only: true,
+                    busy_timeout_ms: 0,
+                },
+            )
+            .unwrap();
+            db.unbind_store(StoreRole::Object).unwrap();
+            assert!(reader.bound_store(StoreRole::Object).unwrap().is_none());
+            let moved = db.put_object(b"moved by the split").unwrap();
+            let counts = db.split_store(StoreRole::Object, &split).unwrap();
+            assert_eq!(counts.objects, 1);
+            assert_eq!(
+                reader.bound_store(StoreRole::Object).unwrap().unwrap().path,
+                split
+            );
+            assert!(reader.has_object(moved).unwrap());
+        }
 
         db.exec("create table rows(x)").unwrap();
         db.begin().unwrap();

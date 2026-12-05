@@ -1,0 +1,17 @@
+============================= test session starts ==============================
+platform linux -- Python 3.15.0, pytest-9.2.0, pluggy-1.7.0 -- /tmp/claude-1000/-home-atawirtz-workspace-zova-17d60d492ccfd32a-314-mw-engine-f0c28d/b5087b0f-7a79-4f2a-9f10-3696960c206f/scratchpad/pyvenv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/atawirtz/workspace/zova-17d60d492ccfd32a/295-live-membership/bindings/python
+configfile: pyproject.toml
+collecting ... collected 8 items
+
+tests/test_commit_protocol.py::test_create_makes_a_cwal_set_by_default_and_plain_wal_on_request PASSED [ 12%]
+tests/test_commit_protocol.py::test_a_1x_database_is_refused_with_migration_required PASSED [ 25%]
+tests/test_commit_protocol.py::test_checkpoint_reports_wal_frames PASSED [ 37%]
+tests/test_commit_protocol.py::test_a_set_outside_cwal_reports_plain_wal PASSED [ 50%]
+tests/test_commit_protocol.py::test_set_commit_protocol_switches_a_set_or_reports_an_unsupported_library PASSED [ 62%]
+tests/test_commit_protocol.py::test_cwal_set_has_writers_and_readers_and_switches_back PASSED [ 75%]
+tests/test_commit_protocol.py::test_cwal_reports_member_owned_and_needs_repair_by_name PASSED [ 87%]
+tests/test_commit_protocol.py::test_cwal_commits_a_transaction_across_main_and_a_bound_store PASSED [100%]
+
+============================== 8 passed in 0.31s ===============================
