@@ -579,9 +579,23 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
                 std.mem.swap(usize, &idx[i], &idx[j]);
                 mask |= @as(u32, 1) << @intCast(idx[i]);
             }
-            const txn: u64 = if (mode == .cwal) conn.nextTxn() else @intCast(k);
+            var txn: u64 = if (mode == .cwal) conn.nextTxn() else @intCast(k);
             out("try {d} {d}\n", .{ k, txn });
-            if (multiCommit(conn, k, txn, mask, count, size, idx[0..count])) |_| {
+            var result = multiCommit(conn, k, txn, mask, count, size, idx[0..count]);
+            // A dead writer's commit that this optimistic transaction finds
+            // at a first write fences the member and fails the transaction
+            // (CommitSetBroken in Zova, docs/concurrency.md): run it once
+            // more, and its begin recovers the fence while other handles
+            // stay open. Nothing of the refused attempt reached a WAL, so a
+            // retry with the same marker number is the same attempt.
+            if (std.meta.isError(result) and (result catch |err| err) == error.Fenced) {
+                out("fenced {d} {d}\n", .{ k, txn });
+                const again: u64 = if (mode == .cwal) conn.nextTxn() else @intCast(k);
+                if (again != txn) out("try {d} {d}\n", .{ k, again });
+                txn = again;
+                result = multiCommit(conn, k, txn, mask, count, size, idx[0..count]);
+            }
+            if (result) |_| {
                 if (mode == .cwal and committedAs(conn) != txn) die("txn {d} committed as {d}", .{ txn, committedAs(conn) });
                 out("ack {d} {d}\n", .{ k, txn });
                 fails = 0;
@@ -598,8 +612,8 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
 }
 
 fn multiCommit(conn: *Conn, k: i64, txn: u64, mask: u32, count: usize, size: u32, files: []const usize) cwal.Error!void {
-    // Zova's BEGIN on a multi-writer handle reserves every member first,
-    // which also recovers a fenced member (database/cwal_set.zig).
+    // An optimistic begin recovers a member fenced before it; one fenced
+    // after it fails the transaction with Fenced (nRounds runs it again).
     if (@hasDecl(Conn, "beginWriteStatement")) try conn.beginWriteStatement();
     try conn.exec("begin");
     errdefer conn.rollbackOpen();
