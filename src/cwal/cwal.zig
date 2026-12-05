@@ -2161,6 +2161,8 @@ pub const Conn = struct {
     /// at first use and kept (`stepCached`).
     pin_stmts: [max_members]?*c.sqlite3_stmt = @splat(null),
     marker_stmts: [max_members]?*c.sqlite3_stmt = @splat(null),
+    /// `begin`, which starts most transactions (`execStart`).
+    begin_stmt: ?*c.sqlite3_stmt = null,
     /// The footprint the open transaction declared (#313), as slot masks,
     /// or null when it declared none (`declare`).
     declared: ?Masks = null,
@@ -2768,6 +2770,17 @@ pub const Conn = struct {
             _ = c.sqlite3_finalize(stmt.*);
             stmt.* = null;
         }
+        _ = c.sqlite3_finalize(conn.begin_stmt);
+        conn.begin_stmt = null;
+    }
+
+    /// Run a transaction's first statement: `begin` through the statement
+    /// kept in `begin_stmt` (#303: parsing it on every transaction cost
+    /// about 0.7 us of a 22 us commit), any other one (a `savepoint`, or
+    /// `begin` with a mode) as `exec` does.
+    fn execStart(conn: *Conn, start: [:0]const u8) Error!void {
+        if (std.mem.eql(u8, start, "begin")) return conn.stepCached(&conn.begin_stmt, start, null);
+        return conn.exec(start);
     }
 
     /// Why the last statement failed: its refusal, or `Conflict` when SQLite
@@ -4688,7 +4701,7 @@ pub const Conn = struct {
     /// (`begin`, or a `savepoint` in autocommit mode).
     pub fn beginReadAs(conn: *Conn, gap_us: u32, start: [:0]const u8) Error!void {
         if (conn.mode != .cwal) {
-            try conn.exec(start);
+            try conn.execStart(start);
             conn.pinMembers(gap_us) catch |err| {
                 conn.exec("rollback") catch {};
                 return err;
@@ -4708,7 +4721,7 @@ pub const Conn = struct {
         errdefer conn.abandonBegin();
         const headers = try conn.takeCut(full);
         if (conn.membershipStale(conn.cut_generation)) return error.Stale;
-        try conn.exec(start);
+        try conn.execStart(start);
         conn.txn = .read;
         if (!headers) {
             try conn.pinMembers(gap_us);
@@ -4753,7 +4766,7 @@ pub const Conn = struct {
             return error.Fenced;
         }
         if (!headers) {
-            try conn.exec(start);
+            try conn.execStart(start);
             conn.txn = .occ;
             try conn.pinMembers(0);
             if (@atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == conn.cut_seq) return;
@@ -4761,7 +4774,7 @@ pub const Conn = struct {
             return error.Retry;
         }
         test_delay.hit("snap");
-        try conn.exec(start);
+        try conn.execStart(start);
         conn.txn = .occ;
         try conn.openSnapshots(0);
     }
@@ -4792,7 +4805,7 @@ pub const Conn = struct {
         // at this handle's generation, stays valid to the commit.
         if (conn.membershipStale(@atomicLoad(u64, &conn.snap.?.generation, .seq_cst))) return error.Stale;
         conn.txn = .declared;
-        try conn.exec(start);
+        try conn.execStart(start);
     }
 
     /// Take the declared reservations (R[s] SH for read members, EX for
