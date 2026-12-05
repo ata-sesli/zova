@@ -33,6 +33,13 @@ crashes on a small set of members. Two models:
               must hold; the issue's rules as written must show the
               counterexample reported in #295).
 
+  marks       a declared transaction's read that answers SQLite's
+              read-mark update BUSY when a usable mark exists (#294),
+              against another reader and a foreign PASSIVE checkpoint.
+              Checks that every begin ends without SQLITE_PROTOCOL, on a
+              mark at or below its snapshot, and that no checkpoint copies
+              past a held mark.
+
   ./model.py                       # all models, then every mutation
   ./model.py --model protocol --mutation no-seq-check --trace
 
@@ -972,6 +979,173 @@ class Membership:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Read-mark update model (#294: a declared transaction skips the update)
+# ---------------------------------------------------------------------------
+
+NU = 0xFFFFFFFF  # READMARK_NOT_USED
+# Per reader: pc, its mxFrame, the scan's (mxI, mxReadMark), loop index,
+# retries, the slot it holds (None: none) and the runs it has left.
+RD = collections.namedtuple("RD", "pc mx mxi rm i cnt k runs")
+MK = collections.namedtuple("MK", "marks bf ex sh d o p")
+
+
+class Marks:
+    """One member whose WAL holds frames 1..H; no writer appends during the
+    begin (a declared transaction holds R[m], which excludes CWAL writers and
+    checkpoints, and the write-lock pin excludes foreign writers).
+
+    d: the declared transaction's walTryBeginRead (sqlite3.c 70648-70788):
+       slot 0 when the WAL is fully backfilled, else scan marks 1..4 for the
+       largest at or below its mxFrame, ask each slot EXCLUSIVE to raise one
+       to mxFrame when that largest is lower (or none was found), lock the
+       chosen slot SHARED and recheck its mark; WAL_RETRY starts over. The
+       change: an EXCLUSIVE request on slots 1..4 is answered BUSY when some
+       mark is usable (not NOT_USED and at or below the live mxFrame).
+    o: another reader, SQLite unchanged (another handle, or a foreign one).
+    p: a foreign PASSIVE checkpoint (walCheckpoint): mxSafeFrame = H, for
+       each slot whose mark is lower try EXCLUSIVE and raise slot 1 to it or
+       retire slots 2..4, else lower mxSafeFrame to the mark; then copy up
+       to it under EXCLUSIVE slot 0.
+
+    Checks: every begin ends within CAP retries (SQLite gives up with
+    SQLITE_PROTOCOL after about 100); a begin ends holding a slot whose mark
+    is at or below its mxFrame, or slot 0 on a fully backfilled WAL; no
+    checkpoint copies past a mark a reader holds.
+
+    Mutations: mark-skip-unchecked answers BUSY without a usable mark;
+    mark-skip-snapshot applies the skip to a read at an older snapshot
+    (mxFrame H-1, as an optimistic transaction's opened snapshot), checking
+    usability against the live mxFrame.
+    """
+    H, CAP = 2, 6
+    LAYOUTS = {
+        # marks 1..4, nBackfill
+        "recovered-empty": ((NU, NU, NU, NU), 0),  # recovery at mxFrame 0, then commits
+        "restarted": ((0, NU, NU, NU), 0),         # walRestartHdr
+        "behind": ((1, NU, NU, NU), 1),
+        "two-marks": ((1, 2, NU, NU), 0),
+        "backfilled": ((2, NU, NU, NU), 2),        # slot-0 path
+    }
+
+    def __init__(self, mut, layout):
+        self.mut = mut
+        self.layout = layout
+
+    def init(self):
+        marks, bf = self.LAYOUTS[self.layout]
+        dmx = self.H - 1 if "mark-skip-snapshot" in self.mut else self.H
+        return MK((None,) + marks, bf, (None,) * 5, (frozenset(),) * 5,
+                  RD("zero", dmx, 0, 0, 1, 0, None, 1), RD("zero", self.H, 0, 0, 1, 0, None, 2),
+                  RD("start", self.H, 0, 0, 1, 0, None, 2))
+
+    def skip(self, s):
+        if "mark-skip-unchecked" in self.mut:
+            return True
+        return any(m != NU and m <= self.H for m in s.marks[1:])
+
+    @staticmethod
+    def set(t, i, v):
+        return t[:i] + (v,) + t[i + 1:]
+
+    def reader(self, s, who):
+        r = getattr(s, who)
+        free = lambda i: s.ex[i] is None
+        unused = lambda i: s.ex[i] is None and not s.sh[i]
+        upd = lambda st, **kw: st._replace(**{who: r._replace(**kw)})
+
+        def retry(st):
+            if r.cnt + 1 > self.CAP:
+                return st, ("protocol", f"{who}: begin retried {self.CAP} times")
+            return upd(st, pc="zero", mxi=0, rm=0, i=1, cnt=r.cnt + 1), None
+
+        if r.pc == "zero":
+            if s.bf == r.mx:
+                if free(0):
+                    yield f"{who} locks slot 0 shared", upd(s._replace(sh=self.set(s.sh, 0, s.sh[0] | {who})), pc="done", k=0), None
+                    return
+                yield f"{who}: slot 0 busy", upd(s, pc="scan", i=1), None
+            else:
+                yield f"{who} scans", upd(s, pc="scan", i=1), None
+        elif r.pc == "scan":
+            m = s.marks[r.i]
+            mxi, rm = (r.i, m) if r.rm <= m <= r.mx else (r.mxi, r.rm)
+            nxt = "decide" if r.i == 4 else "scan"
+            yield f"{who} loads mark {r.i} = {m}", upd(s, pc=nxt, mxi=mxi, rm=rm, i=r.i + 1), None
+        elif r.pc == "decide":
+            yield f"{who}: best mark {r.rm} at {r.mxi}", upd(s, pc="ex" if r.rm < r.mx or r.mxi == 0 else "sh", i=1), None
+        elif r.pc == "ex":
+            nxt = "after" if r.i == 4 else "ex"
+            if who == "d" and self.skip(s):
+                yield f"d: EX slot {r.i} answered BUSY (skip)", upd(s, pc=nxt, i=r.i + 1), None
+            elif unused(r.i):
+                st = s._replace(marks=self.set(s.marks, r.i, r.mx))
+                yield f"{who} raises mark {r.i} to {r.mx}", upd(st, pc="sh", mxi=r.i, rm=r.mx), None
+            else:
+                yield f"{who}: EX slot {r.i} busy", upd(s, pc=nxt, i=r.i + 1), None
+        elif r.pc == "after":
+            if r.mxi == 0:
+                st, bad = retry(s)
+                yield f"{who}: no mark, WAL_RETRY", st, bad
+            else:
+                yield f"{who}: use mark {r.mxi}", upd(s, pc="sh"), None
+        elif r.pc == "sh":
+            if free(r.mxi):
+                yield f"{who} locks slot {r.mxi} shared", upd(s._replace(sh=self.set(s.sh, r.mxi, s.sh[r.mxi] | {who})), pc="recheck"), None
+            else:
+                st, bad = retry(s)
+                yield f"{who}: slot {r.mxi} busy, WAL_RETRY", st, bad
+        elif r.pc == "recheck":
+            if s.marks[r.mxi] != r.rm:
+                st, bad = retry(s._replace(sh=self.set(s.sh, r.mxi, s.sh[r.mxi] - {who})))
+                yield f"{who}: mark {r.mxi} moved, WAL_RETRY", st, bad
+            else:
+                yield f"{who} reads at slot {r.mxi}", upd(s, pc="done", k=r.mxi), None
+        elif r.pc == "done":
+            if r.k == 0 and s.bf != r.mx:
+                yield "violation", s, ("slot0", f"{who} ignores the WAL at nBackfill {s.bf} < {r.mx}")
+            if r.k and s.marks[r.k] > r.mx:
+                yield "violation", s, ("mark", f"{who} holds mark {s.marks[r.k]} past its mxFrame {r.mx}")
+            st = s._replace(sh=self.set(s.sh, r.k, s.sh[r.k] - {who}))
+            if r.runs > 1:
+                yield f"{who} ends its read", upd(st, pc="zero", mxi=0, rm=0, i=1, k=None, runs=r.runs - 1), None
+            else:
+                yield f"{who} ends its read", upd(st, pc="end", k=None), None
+
+    def ckpt(self, s):
+        p = s.p
+        upd = lambda st, **kw: st._replace(p=p._replace(**kw))
+        if p.pc == "start":
+            yield "ckpt starts", upd(s, pc="loop", rm=self.H, i=1), None
+        elif p.pc == "loop":
+            y, nxt = s.marks[p.i], ("copy" if p.i == 4 else "loop")
+            if p.rm > y:
+                if s.ex[p.i] is None and not s.sh[p.i]:
+                    v = p.rm if p.i == 1 else NU
+                    yield f"ckpt sets mark {p.i} to {v}", upd(s._replace(marks=self.set(s.marks, p.i, v)), pc=nxt, i=p.i + 1), None
+                else:
+                    yield f"ckpt: slot {p.i} busy, limit {y}", upd(s, pc=nxt, rm=y, i=p.i + 1), None
+            else:
+                yield f"ckpt passes slot {p.i}", upd(s, pc=nxt, i=p.i + 1), None
+        elif p.pc == "copy":
+            if s.bf < p.rm and s.ex[0] is None and not s.sh[0]:
+                held = [s.marks[k] for k in range(1, 5) if s.sh[k]]
+                if any(p.rm > m for m in held):
+                    yield "violation", s, ("copy", f"ckpt copies to {p.rm} past a held mark {min(held)}")
+                yield f"ckpt copies to {p.rm}", upd(s._replace(bf=p.rm), pc="next"), None
+            else:
+                yield "ckpt copies nothing", upd(s, pc="next"), None
+        elif p.pc == "next":
+            yield "ckpt ends", upd(s, pc="start" if p.runs > 1 else "end", runs=p.runs - 1), None
+
+    def next(self, s):
+        for who in ("d", "o"):
+            if getattr(s, who).pc != "end":
+                yield from self.reader(s, who)
+        if s.p.pc != "end":
+            yield from self.ckpt(s)
+
+
 def search(model, trace=False, limit=5_000_000):
     start = model.init()
     parent = {start: None}
@@ -1003,6 +1177,7 @@ PROTOCOL_MUTATIONS = ["no-gate", "no-solo-window", "no-seq-check", "no-snapshot-
                       "no-ckpt-gate", "no-backfill-check", "no-root-check"]
 CKPT_MUTATIONS = ["no-ckpt-validate", "no-ckpt-skip", "ckpt-inc-late", "ckpt-dec-early"]
 OWN_MUTATIONS = ["no-ownership", "no-mgate", "no-identity-check", "own-early"]
+MARKS_MUTATIONS = ["mark-skip-unchecked", "mark-skip-snapshot"]
 MEMBERSHIP_MUTATIONS = ["no-wal-listing", "generation-outside-window", "own-release-early",
                         "undo-release-early", "no-prepare-truncate", "occ-no-generation-check"]
 # Variants that must hold, and those that must show the #295 counterexample.
@@ -1024,7 +1199,7 @@ def run(name, model, trace):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", choices=["protocol", "ckpt", "own", "membership", "all"], default="all")
+    ap.add_argument("--model", choices=["protocol", "ckpt", "own", "membership", "marks", "all"], default="all")
     ap.add_argument("--variant", default="B", help="membership: the unbind and prepare rules (see Membership)")
     ap.add_argument("--scenario", default="", help="membership: one scenario; default: every one")
     ap.add_argument("--mutation", default="", help="comma list; default: none, then each in turn")
@@ -1062,6 +1237,16 @@ def main():
             bad += run("own", Own(set()), a.trace)["violation"] is not None
             for mu in OWN_MUTATIONS:
                 bad += run(f"own {mu}", Own({mu}), a.trace)["violation"] is None
+    if a.model in ("marks", "all"):
+        if a.mutation and a.model == "marks":
+            for layout in Marks.LAYOUTS:
+                run(f"marks {layout} {a.mutation}", Marks(set(a.mutation.split(",")), layout), a.trace)
+        elif not a.mutation:
+            for layout in Marks.LAYOUTS:
+                bad += run(f"marks {layout}", Marks(set(), layout), a.trace)["violation"] is not None
+            for mu in MARKS_MUTATIONS:
+                found = [run(f"marks {layout} {mu}", Marks({mu}, layout), a.trace)["violation"] for layout in Marks.LAYOUTS]
+                bad += not any(found)
     if a.model in ("membership", "all"):
         scenarios = [a.scenario] if a.scenario else list(Membership.SCENARIOS)
         if a.mutation or a.model == "membership" and (a.scenario or a.variant != "B"):

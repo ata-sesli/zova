@@ -224,7 +224,10 @@ pub const fault = struct {
     /// process has the members mapped, so closing the `-shm` descriptor
     /// drops that handle's locks, its write-lock pin included),
     /// "no-write-lock-pin" (the set's handles do not pin SQLite's WAL write
-    /// lock, `pinWriteLock`), "no-ownership" (no member ownership),
+    /// lock, `pinWriteLock`), "no-mark-skip" (declared reads raise a read
+    /// mark as SQLite does), "mark-skip-unchecked" (a declared read refuses
+    /// the mark update even when no mark is usable, `keepsReadMark`),
+    /// "no-ownership" (no member ownership),
     /// "path-keyed-ownership" (members compared by path and hard links
     /// accepted, as before T7), "no-repair-lock" (recovery does not lock
     /// out other connections before truncating), "no-root-check" (recovery
@@ -1206,6 +1209,13 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
                 return c.SQLITE_BUSY;
             }
         }
+        // SQLite asks read slots 1..4 in turn, from slot 1, to raise a mark.
+        if (flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE and n == 1 and
+            offset > wal_read_lock0 and offset < wal_read_lock0 + 5 and keepsReadMark(cn, f))
+        {
+            if (offset == wal_read_lock0 + 1) cn.stats.mark_skips += 1;
+            return c.SQLITE_BUSY;
+        }
         // A read of a member the open transaction did not declare (#313).
         if (flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_SHARED and n == 1 and
             offset >= wal_read_lock0 and offset < wal_read_lock0 + 5 and cn.outsideFootprint(f.member, false))
@@ -1250,6 +1260,33 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
         }
     }
     return rc;
+}
+
+/// Whether to refuse, without a system call, SQLite's exclusive request on
+/// read slot 1..4 of f's member, by which a read raises that slot's mark to
+/// the head before it locks it shared (sqlite3.c walTryBeginRead). Only in a
+/// declared transaction holding R[m] (taken before its first statement),
+/// and only while some mark is usable: not READMARK_NOT_USED and at or below
+/// the live mxFrame. SQLite then reads at the best usable mark, locked
+/// shared and checked as it does when other readers hold every slot. Its
+/// snapshot is still the head (R[m] keeps other writers out, the write-lock
+/// pin keeps out connections outside the protocol); a lower mark only
+/// limits how far a checkpoint may copy meanwhile, and no CWAL checkpoint
+/// of m runs under R[m]. Without a usable mark SQLite would retry until
+/// SQLITE_PROTOCOL, so the request goes to the VFS. Optimistic reads keep
+/// SQLite's update: one at an opened snapshot older than the head scans
+/// for a mark at or below that snapshot, which this check cannot see.
+fn keepsReadMark(conn: *const Conn, f: *const File) bool {
+    if (conn.txn != .declared or (conn.r_ex | conn.r_sh) & slotBit(f.member) == 0) return false;
+    if (fault.mutated("no-mark-skip")) return false;
+    if (fault.mutated("mark-skip-unchecked")) return true;
+    const shm: [*]u8 = @ptrCast(f.shm0 orelse return false);
+    const mx = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(@volatileCast(shm + 16)))), .seq_cst);
+    for (1..5) |r| {
+        const mark = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(@volatileCast(shm + 100 + 4 * r)))), .seq_cst);
+        if (mark != 0xffffffff and mark <= mx) return true;
+    }
+    return false;
 }
 
 /// Take SQLite's WAL write lock on f's member SHARED for this connection,
@@ -2050,6 +2087,8 @@ pub const Stats = struct {
     cross_commits: u64 = 0,
     /// Commits that skipped both page updates (`soloCommit`).
     solo_commits: u64 = 0,
+    /// Declared reads that kept an existing read mark (`keepsReadMark`).
+    mark_skips: u64 = 0,
     /// Cuts and pinned reads taken again because the page changed.
     seq_retries: u64 = 0,
     /// Reads that opened snapshots at a cut.
