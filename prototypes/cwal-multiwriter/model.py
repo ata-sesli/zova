@@ -21,6 +21,10 @@ Protocol (MW):
                 take a marker number, open the window on the write set (save
                 each header). Then per member in slot order: write, sync,
                 publish. Then close the window (ver += 1) and release R.
+                A one-member set's commit with no fence or window open skips
+                the page (#294): no window, owner entry, ver or seq change; it
+                keeps its pre-commit header to itself. Scenario "grow" binds a
+                second member with a cross commit, which opens windows.
   readers       copy the cut member by member (hdr for members in a window,
                 the live header otherwise) and recheck seq; then open
                 snapshots (fails if a checkpoint passed the cut: retry).
@@ -100,12 +104,32 @@ def last_marker(frames):
 
 
 class MW:
-    def __init__(self, mode, mut, txns, kills, crashes, power, shapes=SHAPES, reads=2):
+    def __init__(self, mode, mut, txns, kills, crashes, power, shapes=SHAPES, reads=2, grow=False):
         self.mode, self.mut, self.k, self.reads = mode, mut, txns, reads
         self.kills, self.crashes, self.power, self.shapes = kills, crashes, power, shapes
+        self.grow = grow
 
     def m(self, x):
         return x in self.mut
+
+    def members(self, s):
+        """Members in the set. A growing set (#294, #295) starts with m0 only;
+        the first cross commit binds m1 at its commit hook, inside its window
+        (the hook takes the first marker number)."""
+        return 1 if self.grow and s.ctr == 0 else N
+
+    def windowless(self, s, t):
+        """At the commit hook: a single-member commit with no read-only
+        member skips the page in a one-member set with no fence or window
+        open (#294, `soloCommit`). Mutations: solo-skip-any skips it in every
+        set; grow-skip-cross decides by the member count alone, so the
+        commit that binds the second member skips the page too."""
+        if self.m("no-solo-window") or s.fence or any(s.win):
+            return False
+        if self.members(s) == 1 and self.m("grow-skip-cross"):
+            return True
+        return len(t.wset) == 1 and not (t.rset - t.wset) and \
+            (self.members(s) == 1 or self.m("solo-skip-any"))
 
     def init(self):
         e, z = ((),) * N, (0,) * N
@@ -239,6 +263,8 @@ class MW:
             if len(s.hist) < self.k:
                 tid = len(s.hist) + 1
                 for rset, wset in self.shapes:
+                    if self.members(s) == 1 and len(wset) < 2 and any(m > 0 for m in (*rset, *wset)):
+                        continue                  # m1 is not bound yet
                     t = T(tid, w, frozenset(rset), frozenset(wset), (), self.closed(s), "run")
                     first = "lock" if self.mode == "declared" else "snap"
                     yield f"w{w} begin t{tid} r{list(rset)} w{list(wset)}", \
@@ -304,6 +330,13 @@ class MW:
                 yield self.abort(s, w, tid, "read member fenced")
                 return
             num = s.ctr + 1 if len(t.wset) >= 2 else 0
+            wl = self.windowless(s, t)
+            # The windowless commit's own copy of its members' headers.
+            own = tuple(s.mx[m] if m in t.wset else 0 for m in range(N)) if wl else None
+            if wl:
+                s2 = s._replace(ctr=max(s.ctr, num))
+                yield f"w{w} t{tid} commit hook: no page update", go("w", 0, sv + (num, own), s2), None
+                return
             win, hdr, owner, rown = s.win, s.hdr, s.owner, s.rown
             ws, al = tuple(sorted(t.wset)), tuple(allm)
             for m in t.wset:
@@ -315,26 +348,30 @@ class MW:
                     rown = setm(rown, m, rown[m] | {(w, tid, "r", ws, al)})
             bump = 0 if len(t.wset) == 1 and self.m("no-solo-window") else 2
             s2 = s._replace(win=win, hdr=hdr, owner=owner, rown=rown, seq=s.seq + bump, ctr=max(s.ctr, num))
-            yield f"w{w} t{tid} commit hook: window opens", go("w", 0, sv + (num,), s2), None
+            yield f"w{w} t{tid} commit hook: window opens", go("w", 0, sv + (num, own), s2), None
         elif phase in "wsp":
             ws = sorted(t.wset)
-            m, num = ws[i], sv[-1]
+            m, num, own = ws[i], sv[-2], sv[-1]
             if phase == "w":
                 f = (tid, num, tuple(ws))
                 s2 = s._replace(wal=setm(s.wal, m, s.wal[m][:s.mx[m]] + (f,)))
                 yield f"w{w} t{tid} write m{m}", go("s", i, sv, s2), None
             elif phase == "s":
                 yield f"w{w} t{tid} sync m{m}", go("p", i, sv, s._replace(disk=setm(s.disk, m, s.wal[m]))), None
-                yield from self.sync_fails(s, w, t, m)
+                yield from self.sync_fails(s, w, t, m, own)
             else:
                 s2 = s._replace(mx=setm(s.mx, m, len(s.wal[m])))
                 if self.m("early-release"):
                     s2 = s2._replace(ex=setm(s2.ex, m, None))
-                if not s.win[m]:
+                if not s.win[m] and own is None:
                     s2 = s2._replace(ver=setm(s2.ver, m, s2.ver[m] + 1))  # no-solo-window
                 nxt = ("w", i + 1) if i + 1 < len(ws) else ("close", 0)
                 yield f"w{w} t{tid} publish m{m}", go(*nxt, sv, s2), None
         elif phase == "close":
+            if sv[-1] is not None:
+                s2 = self.seth(s, tid, status="closed")
+                yield f"w{w} t{tid} phase two: no page update", go("release", 0, sv, s2), None
+                return
             win, ver, owner = s.win, s.ver, s.owner
             for m in t.wset:
                 if win[m]:
@@ -347,11 +384,28 @@ class MW:
         elif phase == "release":
             yield f"w{w} t{tid} releases R", self.release(s, w)._replace(wr=setm(s.wr, w, ("idle",))), None
 
-    def sync_fails(self, s, w, t, m):
-        """SQLite rolls back. Published members cannot be taken back: fence."""
-        published = any(s.mx[x] > s.hdr[x] for x in t.wset)
+    def sync_fails(self, s, w, t, m, own):
+        """SQLite rolls back. Published members cannot be taken back: fence.
+        own: a windowless commit's saved headers (`failedSolo`)."""
+        hdr = s.hdr if own is None else own
+        published = any(s.mx[x] > hdr[x] for x in t.wset)
         s2 = self.forget(self.release(s, w)._replace(wr=setm(s.wr, w, ("idle",))), t.tid)
         foot = t.wset if self.m("fence-wset-only") else t.wset | t.rset
+        if own is not None and not published:
+            # No page update unless the truncation fails: then fence, with
+            # a window at the saved header, as a windowed commit would be.
+            wal, disk = s2.wal, s2.disk
+            for x in t.wset:
+                if not self.m("no-truncate-on-failure"):
+                    wal, disk = setm(wal, x, wal[x][:s.mx[x]]), setm(disk, x, wal[x][:s.mx[x]])
+            yield f"w{w} t{t.tid} sync m{m} fails: frames truncated", \
+                self.seth(s2._replace(wal=wal, disk=disk), t.tid, status="aborted"), None
+            win, hdr2 = s2.win, s2.hdr
+            for x in t.wset:
+                win, hdr2 = setm(win, x, 1), setm(hdr2, x, own[x])
+            s4 = s2._replace(win=win, hdr=hdr2, fence=s2.fence | foot, seq=s2.seq + 2)
+            yield f"w{w} t{t.tid} sync m{m} fails, truncation fails: fenced", self.seth(s4, t.tid, status="aborted"), None
+            return
         if published and not self.m("no-fence-on-rollback"):
             s2 = s2._replace(fence=s2.fence | foot)
             yield f"w{w} t{t.tid} sync m{m} fails: fenced", self.seth(s2, t.tid, status="aborted"), None
@@ -545,31 +599,39 @@ def run(label, model, trace):
 
 MUTATIONS = ["early-release", "no-solo-window", "single-newest-recovery", "ne-rule", "no-death-check",
              "no-death-fence", "no-fence-on-rollback", "no-solo-discard", "no-truncate-on-failure",
-             "ckpt-ignores-fence", "no-read-intent", "fence-wset-only"]
+             "ckpt-ignores-fence", "no-read-intent", "fence-wset-only", "grow-skip-cross", "solo-skip-any"]
 
 
-# Scenario: (members, shapes, txns, reads, power). Each is sized to finish in
-# about two minutes; one kill and one crash are always allowed.
+# Scenario: (members, shapes, txns, reads, power[, grow]). Each is sized to
+# finish in about two minutes; one kill and one crash are always allowed.
+# grow: the set starts with m0 only and binds m1 at its first cross commit.
 SCENARIOS = {
     "iso": (3, (2, 3, 4), 2, 2, True),     # read-write dependencies, write skew
     "fault": (3, (0, 4, 1), 2, 1, True),   # overlapping cross commits and a solo
     "torn4": (4, (0, 5), 2, 1, True),      # disjoint cross commits torn together
     "solo": (3, (7, 6, 1), 2, 1, True),    # solo commits on different members
     "solo3": (3, (2, 6, 7), 3, 1, False),  # a dead solo commit's leftovers, then more
+    "one": (1, (7,), 2, 2, True),          # a one-member set: no page updates (#294)
+    "grow": (2, (7, 0, 6), 2, 1, True, True),  # one member, then m1 bound by a cross commit
 }
-EXHAUSTIVE = ("iso", "fault", "torn4", "solo")   # solo3 exceeds the state limit
+EXHAUSTIVE = ("iso", "fault", "torn4", "solo", "one", "grow")   # solo3 exceeds the state limit
 # Directed traces for what the exhaustive scenarios are too small to reach:
 # (scenario, trace file, mutation that the trace must catch).
 REPLAYS = (("solo3", "solo-discard.trace", "no-solo-discard"),)
 
 
+def scenario_model(mode, mut, sc):
+    """The model for scenario sc; sets N."""
+    global N
+    N, shapes, txns, reads, power, *grow = SCENARIOS[sc]
+    return MW(mode, mut, txns, 1, 1, power, tuple(SHAPES[i] for i in shapes), reads, bool(grow and grow[0]))
+
+
 def job(args):
     """One model run in a worker process: (label, mode, mutations, scenario)."""
-    global N
     label, mode, mut, sc, trace = args
-    N, shapes, txns, reads, power = SCENARIOS[sc]
     t0 = time.time()
-    r = search(MW(mode, mut, txns, 1, 1, power, tuple(SHAPES[i] for i in shapes), reads))
+    r = search(scenario_model(mode, mut, sc))
     return label, sc, r, time.time() - t0, trace
 
 
@@ -593,9 +655,8 @@ def main():
     if a.mode:
         mut = set(filter(None, a.mutation.split(",")))
         if a.replay:
-            N, shapes, txns, reads, power = SCENARIOS[a.scenario]
             labels = [x.strip() for x in open(a.replay) if x.strip()]
-            n, bad = replay(MW(a.mode, mut, txns, 1, 1, power, tuple(SHAPES[i] for i in shapes), reads), labels)
+            n, bad = replay(scenario_model(a.mode, mut, a.scenario), labels)
             print(f"{a.mode} {a.mutation} [{a.scenario}] replay: {n}/{len(labels)} steps, {bad or 'ok'}")
             sys.exit(1 if bad else 0)
         if a.scenario:
@@ -623,11 +684,10 @@ def main():
             results[label].append((sc, r))
     here = __file__.rsplit("/", 1)[0] if "/" in __file__ else "."
     for sc, path, mu in REPLAYS:
-        N, shapes, txns, reads, power = SCENARIOS[sc]
         labels = [x.strip() for x in open(f"{here}/{path}") if x.strip()]
         for mode, mut in (("occ", set()), ("occ", {mu})):
             label = f"{mode} {' '.join(mut)}".strip()
-            n, why = replay(MW(mode, mut, txns, 1, 1, power, tuple(SHAPES[i] for i in shapes), reads), labels)
+            n, why = replay(scenario_model(mode, mut, sc), labels)
             r = {"states": n, "violation": why, "trace": []}
             report(f"{label} [{sc} replay {path}]", r, 0.0, False)
             results[label].append((f"{sc}-replay", r))

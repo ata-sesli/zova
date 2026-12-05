@@ -247,7 +247,9 @@ pub const fault = struct {
     /// removed member's ownership is given up at its detach),
     /// "undo-release-early" (an undone bind gives up the store's ownership at
     /// once), "no-prepare-truncate" (a bind's prepare leaves the store's WAL
-    /// and marker as they were).
+    /// and marker as they were), "solo-skip-any" (a single-member commit
+    /// skips its page updates (`soloCommit`) in a set of any size, not only
+    /// in a one-member set).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -1784,7 +1786,8 @@ pub const Data = extern struct {
     /// Slots in a fenced commit's footprint: no writer, reservation or
     /// checkpoint until fence recovery.
     fence: u32,
-    /// Per slot, bumped when a commit on it ends (its window closes).
+    /// Per slot, bumped when a commit on it ends (its window closes). A
+    /// one-member set's commit (`soloCommit`) bumps none.
     ver: [max_members]u64,
     /// Per slot, the wal-index header saved when its window opened.
     hdr: [max_members][48]u8,
@@ -2061,6 +2064,8 @@ fn connFor(f: *File) ?*Conn {
 pub const Stats = struct {
     commits: u64 = 0,
     cross_commits: u64 = 0,
+    /// Commits that skipped both page updates (`soloCommit`).
+    solo_commits: u64 = 0,
     /// Cuts and pinned reads taken again because the page changed.
     seq_retries: u64 = 0,
     /// Reads that opened snapshots at a cut.
@@ -2209,6 +2214,10 @@ pub const Conn = struct {
     in_commit: bool = false,
     hook_w: u32 = 0,
     hook_ro: u32 = 0,
+    /// The commit in progress is a one-member set's (`soloCommit`): it
+    /// opened no window, and `solo_hdr` is its member's header before it.
+    hook_solo: bool = false,
+    solo_hdr: [48]u8 = undefined,
     frame_seen: u32 = 0,
     commit_frame: u32 = 0,
     synced_any: bool = false,
@@ -2695,7 +2704,7 @@ pub const Conn = struct {
                 if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, message });
                 c.sqlite3_free(message);
             }
-            return conn.refusalError() orelse error.Sqlite;
+            return conn.statementError();
         }
     }
 
@@ -2709,7 +2718,7 @@ pub const Conn = struct {
         conn.refused = .none;
         if (slot.* == null and c.sqlite3_prepare_v3(conn.db, sql.ptr, -1, c.SQLITE_PREPARE_PERSISTENT, slot, null) != c.SQLITE_OK) {
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
-            return conn.refusalError() orelse error.Sqlite;
+            return conn.statementError();
         }
         const stmt = slot.*.?;
         if (params) |p| {
@@ -2721,7 +2730,7 @@ pub const Conn = struct {
         _ = c.sqlite3_reset(stmt);
         if (rc != c.SQLITE_DONE) {
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
-            return conn.refusalError() orelse error.Sqlite;
+            return conn.statementError();
         }
     }
 
@@ -2736,6 +2745,16 @@ pub const Conn = struct {
             _ = c.sqlite3_finalize(stmt.*);
             stmt.* = null;
         }
+    }
+
+    /// Why the last statement failed: its refusal, or `Conflict` when SQLite
+    /// refused a write on a stale snapshot (as Zova's `connectionError`
+    /// does; the only check of a one-member set's optimistic write since
+    /// #294), else `Sqlite`.
+    fn statementError(conn: *const Conn) Error {
+        if (conn.refusalError()) |err| return err;
+        if (c.sqlite3_extended_errcode(conn.db) == c.SQLITE_BUSY_SNAPSHOT) return error.Conflict;
+        return error.Sqlite;
     }
 
     /// The error for the refusal of the last statement, if the gate or the
@@ -4161,6 +4180,7 @@ pub const Conn = struct {
         conn.in_commit = false;
         conn.hook_w = 0;
         conn.hook_ro = 0;
+        conn.hook_solo = false;
         conn.frame_seen = 0;
         conn.commit_frame = 0;
         conn.synced_any = false;
@@ -4686,8 +4706,9 @@ pub const Conn = struct {
 
     /// With no window open, pin every member normally and check that no
     /// page update happened meanwhile (every publication is inside a
-    /// window). Otherwise, or after a failed attempt, open snapshots at a
-    /// cut with headers.
+    /// window, except a one-member set's commit, which publishes one file
+    /// at once: `soloCommit`). Otherwise, or after a failed attempt, open
+    /// snapshots at a cut with headers.
     fn readOnce(conn: *Conn, gap_us: u32, start: [:0]const u8, full: bool) Error!void {
         conn.resetTxn();
         errdefer conn.abandonBegin();
@@ -5060,6 +5081,7 @@ pub const Conn = struct {
             conn.refused = .protocol;
             return 1;
         }
+        if (conn.soloCommit(w, ro, optimistic)) return conn.hooked(w, 0, true);
         if (optimistic and !fault.mutated("occ-no-read-validation")) {
             // A read-only member that a dead writer's commit still names
             // (window open, or fenced) would fail validation until some
@@ -5145,17 +5167,56 @@ pub const Conn = struct {
         d.commit[conn.slot.?] = .{ .active = 1, .wmask = w, .rmask = if (read_intent) ro else 0, .op = conn.member_op, .tid = conn.tid, .num = conn.marker_num };
         conn.pageCommit(solo_quiet);
         conn.pageUnlock();
+        return conn.hooked(w, ro, false);
+    }
+
+    /// The commit hook approved a commit of w, validating ro.
+    fn hooked(conn: *Conn, w: u32, ro: u32, solo: bool) c_int {
         conn.in_commit = true;
         conn.hook_w = w;
         conn.hook_ro = ro;
+        conn.hook_solo = solo;
         conn.frame_seen = 0;
         conn.commit_frame = 0;
         conn.synced_any = false;
         conn.any_commit_frame = false;
-        conn.log("commit hook w={x} ro={x} num={d}", .{ w, ro, conn.marker_num });
+        conn.log("commit hook w={x} ro={x} num={d} solo={}", .{ w, ro, conn.marker_num, solo });
         test_delay.hit("hook");
         if (conn.member_pause) |name| test_delay.hit(name);
         return 0;
+    }
+
+    /// Whether the commit of w can skip both page updates (#294): its set
+    /// has one member, nothing on the page names it, and its header is
+    /// saved in `solo_hdr`. Read lock-free under R[m] EX, which every
+    /// commit on m holds, membership commits included.
+    ///
+    /// A window makes readers pin the header saved in it, so that they see
+    /// a commit on every member at once and order it against single-member
+    /// commits on other members; a commit on a set's only member needs
+    /// neither: SQLite publishes one file at once. `ver` makes an
+    /// optimistic transaction's first write to m refuse a commit since its
+    /// cut, which SQLite does itself for one member (SQLITE_BUSY_SNAPSHOT);
+    /// a one-member set has no read-only member to validate. A commit that
+    /// dies on the way leaves no entry: its unpublished frames are
+    /// SQLite's, overwritten by the next commit, as in plain WAL; one that
+    /// fails discards them (`failedSolo`).
+    ///
+    /// A pending member (a bind between its grow and its activation) takes
+    /// the full path. A grow takes no R[m], so one can land just after this
+    /// check; its member is neither read nor written until the activation,
+    /// which writes m too and so waits for this commit. A membership change
+    /// since an optimistic transaction's cut takes the full path, which
+    /// refuses it.
+    fn soloCommit(conn: *Conn, w: u32, ro: u32, optimistic: bool) bool {
+        if (@popCount(w) != 1 or ro != 0 or conn.member_op != 0 or fault.mutated("no-solo-window")) return false;
+        const members = conn.pageMembers();
+        if (members.pending != 0 or (members.present != w and !fault.mutated("solo-skip-any"))) return false;
+        if (optimistic and members.generation != conn.generation) return false;
+        const masks = conn.pageMasks();
+        if (masks.fence != 0 or masks.win != 0) return false;
+        conn.liveHeader(lowestSlot(w), &conn.solo_hdr, true) catch return false;
+        return true;
     }
 
     /// The first FCNTL_COMMIT_PHASETWO of a commit: SQLite runs phase one
@@ -5167,7 +5228,10 @@ pub const Conn = struct {
         test_delay.hit("phase2");
         conn.stats.commits += 1;
         if (@popCount(conn.hook_w) >= 2) conn.stats.cross_commits += 1;
-        conn.closeWindows(true);
+        if (conn.hook_solo) {
+            conn.stats.solo_commits += 1;
+            conn.commitEnded();
+        } else conn.closeWindows(true);
         test_delay.hit("closed");
     }
 
@@ -5196,7 +5260,12 @@ pub const Conn = struct {
             conn.pageCommit(false);
             conn.pageUnlock();
         }
+        conn.commitEnded();
+    }
+
+    fn commitEnded(conn: *Conn) void {
         conn.in_commit = false;
+        conn.hook_solo = false;
         // A statement's reservations whose write lock is gone.
         for (0..max_members) |m| {
             if (conn.stmt_r & slotBit(m) != 0 and conn.write_locked & slotBit(m) == 0) conn.dropR(m);
@@ -5218,6 +5287,7 @@ pub const Conn = struct {
         const w = conn.hook_w;
         const foot = if (fault.mutated("fence-wset-only")) w else w | conn.hook_ro;
         const entry: Entry = .{ .active = 1, .wmask = w, .rmask = conn.hook_ro, .op = conn.member_op, .tid = conn.tid, .num = conn.marker_num };
+        if (conn.hook_solo) return conn.failedSolo(entry);
         conn.pageLock();
         defer conn.pageUnlock();
         var published = false;
@@ -5258,6 +5328,38 @@ pub const Conn = struct {
         }
         d.commit[conn.slot.?] = .{};
         conn.pageCommit(false);
+    }
+
+    /// `failedCommit` of a one-member set's commit (`soloCommit`). One that
+    /// published is whole and readers may have seen it: it stays, as a
+    /// finished commit. Otherwise its frames are discarded durably. If its
+    /// state is unknown or the discard fails, it is fenced as a windowed
+    /// commit would be, with the header from before it.
+    fn failedSolo(conn: *Conn, entry: Entry) void {
+        conn.hook_solo = false;
+        const m = lowestSlot(entry.wmask);
+        var live: [48]u8 = undefined;
+        const known = if (conn.liveHeader(m, &live, true)) |_| true else |_| false;
+        if (known and publishedSince(&live, &conn.solo_hdr)) {
+            conn.log("one-member commit failed after it published", .{});
+            return;
+        }
+        if (known) {
+            if (fault.mutated("no-truncate-on-failure")) return;
+            if (conn.discardUnpublished(m, "rollback")) |_| {
+                conn.stats.truncated_failed += 1;
+                return;
+            } else |_| if (fault.mutated("no-rollback-broken")) return;
+        }
+        conn.log("one-member commit failed, fenced", .{});
+        conn.pageLock();
+        defer conn.pageUnlock();
+        const d = conn.pageBegin();
+        d.win |= entry.wmask;
+        d.hdr[m] = conn.solo_hdr;
+        recordFence(d, entry, entry.wmask);
+        conn.pageCommit(false);
+        conn.stats.fenced_failed += 1;
     }
 
     /// Before `VACUUM` of one member on this writer. `sqlite3RunVacuum`

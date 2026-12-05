@@ -1594,6 +1594,69 @@ fn fenceCase(comptime a_kill: [:0]const u8, comptime x_kill: ?[:0]const u8) fn (
     }.run;
 }
 
+// One-member sets (#294): a commit skips both page updates.
+
+/// t1 w[0] pauses at phase two: published, and nothing on the page names
+/// it. A reader sees t1: with no window it pins the live header, where a
+/// window would have made it pin the header saved before t1.
+fn o1PhaseTwoReader(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "phase2" }} });
+    const r = try s.proc("r", .{ .role = .reader });
+    _ = a.begin(1, 0, 1, null);
+    _ = a.put(0, 0);
+    a.commitAsync();
+    s.note("t1 at phase two: {}", .{a.reached("phase2")});
+    s.note("reader: {?s}", .{r.read()});
+    const n = s.views.items.len;
+    if (n == 0 or s.views.items[n - 1].last[0] != 1) s.violation("WINDOW a reader did not see t1, published on the only member", .{});
+    a.go("phase2");
+    s.note("t1 commit: {?s}", .{a.commitDone(15_000)});
+}
+
+/// t1 w[0] is killed at `point`; t2 reads and writes m0 and commits; a
+/// reader reads. Killed once its commit frame is synced but not published
+/// (sync-m0), t1 leaves no commit entry, and t2's frames overwrite its
+/// own, as in plain WAL; killed after publishing (phase2), it stays.
+fn o2Kill(comptime point: [:0]const u8) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", point }} });
+            const b = try s.proc("b", .{});
+            const r = try s.proc("r", .{ .role = .reader });
+            _ = a.begin(1, 0, 1, null);
+            _ = a.put(0, 0);
+            s.note("t1 commit: {?s}", .{a.commit(3000)});
+            a.kill();
+            s.note("t2 begin: {?s}", .{b.begin(2, 0, 1, null)});
+            s.note("t2 get: {?s}", .{b.get(0, 0)});
+            s.note("t2 put: {?s}", .{b.put(0, 0)});
+            s.note("t2 commit: {?s}", .{b.commit(15_000)});
+            s.note("reader: {?s}", .{r.read()});
+        }
+    }.run;
+}
+
+/// t1 w[0]'s commit sync fails (`tags`: also its truncation, which fences
+/// m0); t2 reads and writes m0 and commits (its begin recovers a fence); a
+/// reader reads. With an empty WAL the first WAL sync is the new header's.
+fn o3FailedSync(comptime tags: [:0]const u8) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const a = try s.proc("a", .{ .env = &.{ .{ "CWAL_FAIL_TAG", tags }, .{ "CWAL_FAIL_AT", "2" }, .{ "CWAL_FAIL_STICKY", "1" } } });
+            const b = try s.proc("b", .{});
+            const r = try s.proc("r", .{ .role = .reader });
+            _ = a.begin(1, 0, 1, null);
+            _ = a.put(0, 0);
+            s.note("t1 commit: {?s}", .{a.commit(15_000)});
+            s.note("t2 begin: {?s}", .{b.begin(2, 0, 1, null)});
+            s.note("t2 get: {?s}", .{b.get(0, 0)});
+            s.note("t2 put: {?s}", .{b.put(0, 0)});
+            s.note("t2 commit: {?s}", .{b.commit(15_000)});
+            s.note("reader: {?s}", .{r.read()});
+        }
+    }.run;
+}
+
 // ---------------------------------------------------------------------------
 // Runs
 // ---------------------------------------------------------------------------
@@ -1730,7 +1793,24 @@ test "mw C8 no solo window" {
     try directed("C8 no solo window", 2, c8, both, &.{
         .{ .mode = .occ, .mutate = "no-solo-window" },
         .{ .mode = .declared, .mutate = "no-solo-window" },
+        // An optimistic transaction validates m1 as read-only, so its
+        // commit never skips the page, mutated or not.
+        .{ .mode = .declared, .mutate = "solo-skip-any" },
     });
+}
+
+test "mw O1 one member: a reader sees a commit at phase two (#294)" {
+    try directed("O1 one-member reader at phase two", 1, o1PhaseTwoReader, all_modes, &.{});
+}
+
+test "mw O2 one member: a dead commit is overwritten or kept (#294)" {
+    try directed("O2 one-member death before publication", 1, o2Kill("sync-m0"), all_modes, &.{});
+    try directed("O2 one-member death after publication", 1, o2Kill("phase2"), all_modes, &.{});
+}
+
+test "mw O3 one member: a failed commit is truncated or fenced (#294)" {
+    try directed("O3 one-member failed sync", 1, o3FailedSync("sync-wal"), all_modes, &.{});
+    try directed("O3 one-member failed sync and truncation", 1, o3FailedSync("sync-wal,rollback-truncate"), all_modes, &.{});
 }
 
 test "mw C9 markers" {
