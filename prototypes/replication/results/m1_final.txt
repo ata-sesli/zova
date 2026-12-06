@@ -1,0 +1,2 @@
+M1 none                             states=13429136 ok
+M1 none +post-observe               states=11436369 ok

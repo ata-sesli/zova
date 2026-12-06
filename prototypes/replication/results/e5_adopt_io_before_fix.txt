@@ -1,0 +1,15 @@
+# E5 adopt-io before the fail-closed fix (gate and close rule returned "allow"
+# when adoption failed). Recovered from the session's tool output.
+adopt-io: PROBLEM: gate released the restart=True; invalid after=0/0; verify rc=1; FRAMES LOST WITHOUT INVALIDATION
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  ckpt truncate: rc=0 e5 ckpt: members=3 busy=0 wal_frames=0 ms=8
+  wal bytes: rc=0 
+  write 10 multi {'REPL_FAULT': 'adopt-io'}: rc=0 e5 write: committed=10 err=none ms=92
+  wal bytes: rc=0 s1=247232 s2=0 zova-wal=197792
+  ckpt truncate {'REPL_FAULT': 'adopt-io'}: rc=0 e5 ckpt: members=3 busy=1 wal_frames=0 ms=10039
+  wal bytes: rc=0 s1=0 s2=0 zova-wal=0
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=0 limit=0 refusals=110 allows=3 seals=9 inline=4 close_refusals=2 backpressure=0
+  write 5 multi: rc=0 e5 write: committed=5 err=none ms=208
+  produce 2: rc=0 producer: 2 cuts (last k=4), 0 skipped
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=0 limit=0 refusals=110 allows=3 seals=11 inline=4 close_refusals=6 backpressure=0
+  verify_e3: rc=1 cuts=4 slot_cuts=12 hash_ok=10 hash_skip=0 mismatch=2 errors=2 |    k=3 slot 0 stream 1 c=25: replay hash differs (size 61) |    k=4 slot 0 stream 1 c=25: replay hash differs (size 61)

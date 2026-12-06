@@ -1,0 +1,138 @@
+# Follow-up D: E6 enabled-mode p99 spikes
+# Step 1: followup/run_spikes.sh 8 3 (ReleaseFast, no eatmydata; disabled vs enabled-no-producer, SPIKE_US=20000, REPL_TRACE=1)
+rep=1 variant=disabled shape=single-main spikes=0 commits_per_s=204.6 commit_p50_us=5000.7 commit_p99_us=6359.2
+rep=1 variant=enabled shape=single-main spikes=0 commits_per_s=200.4 commit_p50_us=4930.4 commit_p99_us=6293.1
+rep=1 variant=disabled shape=cross-2 spikes=4 commits_per_s=88.0 commit_p50_us=11004.5 commit_p99_us=21267.5
+rep=1 variant=enabled shape=cross-2 spikes=5 commits_per_s=91.0 commit_p50_us=10801.4 commit_p99_us=25533.6
+rep=2 variant=disabled shape=single-main spikes=1 commits_per_s=205.4 commit_p50_us=4907.1 commit_p99_us=6388.5
+rep=2 variant=enabled shape=single-main spikes=0 commits_per_s=204.2 commit_p50_us=4845.7 commit_p99_us=6293.7
+rep=2 variant=disabled shape=cross-2 spikes=2 commits_per_s=125.5 commit_p50_us=7525.1 commit_p99_us=13648.3
+rep=2 variant=enabled shape=cross-2 spikes=1 commits_per_s=123.2 commit_p50_us=7451.9 commit_p99_us=15989.9
+rep=3 variant=disabled shape=single-main spikes=5 commits_per_s=233.4 commit_p50_us=4013.2 commit_p99_us=7989.9
+rep=3 variant=enabled shape=single-main spikes=1 commits_per_s=203.8 commit_p50_us=4806.8 commit_p99_us=6249.0
+rep=3 variant=disabled shape=cross-2 spikes=3 commits_per_s=91.6 commit_p50_us=10730.9 commit_p99_us=24150.5
+rep=3 variant=enabled shape=cross-2 spikes=8 commits_per_s=90.8 commit_p50_us=10687.9 commit_p99_us=25042.0
+rep=4 variant=disabled shape=single-main spikes=0 commits_per_s=197.3 commit_p50_us=5159.8 commit_p99_us=6516.4
+rep=4 variant=enabled shape=single-main spikes=1 commits_per_s=222.6 commit_p50_us=4615.2 commit_p99_us=6169.2
+rep=4 variant=disabled shape=cross-2 spikes=2 commits_per_s=89.0 commit_p50_us=11074.8 commit_p99_us=13408.2
+rep=4 variant=enabled shape=cross-2 spikes=1 commits_per_s=89.0 commit_p50_us=11239.2 commit_p99_us=13485.0
+rep=5 variant=disabled shape=single-main spikes=1 commits_per_s=199.3 commit_p50_us=4915.8 commit_p99_us=6249.3
+rep=5 variant=enabled shape=single-main spikes=1 commits_per_s=198.1 commit_p50_us=4822.1 commit_p99_us=9057.0
+rep=5 variant=disabled shape=cross-2 spikes=1 commits_per_s=93.4 commit_p50_us=11085.4 commit_p99_us=15280.8
+rep=5 variant=enabled shape=cross-2 spikes=0 commits_per_s=128.4 commit_p50_us=7916.3 commit_p99_us=10279.2
+rep=6 variant=disabled shape=single-main spikes=0 commits_per_s=256.0 commit_p50_us=3674.4 commit_p99_us=7997.6
+rep=6 variant=enabled shape=single-main spikes=9 commits_per_s=34.7 commit_p50_us=13293.3 commit_p99_us=620719.2
+rep=6 variant=disabled shape=cross-2 spikes=1 commits_per_s=101.4 commit_p50_us=9861.6 commit_p99_us=13941.9
+rep=6 variant=enabled shape=cross-2 spikes=0 commits_per_s=115.1 commit_p50_us=8431.2 commit_p99_us=12409.2
+rep=7 variant=disabled shape=single-main spikes=2 commits_per_s=247.1 commit_p50_us=4014.7 commit_p99_us=8035.0
+rep=7 variant=enabled shape=single-main spikes=4 commits_per_s=249.9 commit_p50_us=3899.5 commit_p99_us=8896.8
+rep=7 variant=disabled shape=cross-2 spikes=5 commits_per_s=95.0 commit_p50_us=10422.1 commit_p99_us=29183.0
+rep=7 variant=enabled shape=cross-2 spikes=2 commits_per_s=95.9 commit_p50_us=10460.1 commit_p99_us=13576.4
+rep=8 variant=disabled shape=single-main spikes=6 commits_per_s=104.6 commit_p50_us=5232.7 commit_p99_us=42660.4
+rep=8 variant=enabled shape=single-main spikes=3 commits_per_s=167.6 commit_p50_us=4869.7 commit_p99_us=15632.5
+rep=8 variant=disabled shape=cross-2 spikes=1 commits_per_s=96.5 commit_p50_us=10305.3 commit_p99_us=13566.4
+rep=8 variant=enabled shape=cross-2 spikes=2 commits_per_s=97.5 commit_p50_us=10446.8 commit_p99_us=13966.2
+run-1-cross-2-disabled commit=14 lat_ms=21.3 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-1-cross-2-disabled commit=19 lat_ms=24.0 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-1-cross-2-disabled commit=20 lat_ms=20.7 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-1-cross-2-disabled commit=220 lat_ms=24.2 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-1-cross-2-enabled commit=67 lat_ms=27.9 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-1-cross-2-enabled commit=77 lat_ms=23.7 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-1-cross-2-enabled commit=78 lat_ms=21.7 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-1-cross-2-enabled commit=125 lat_ms=99.2 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-1-cross-2-enabled commit=220 lat_ms=25.5 copylive_ms=0.0 ckpt_ms=11.5 gate_refusals=0 events=2 -> other
+run-2-cross-2-disabled commit=33 lat_ms=31.9 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-2-cross-2-disabled commit=97 lat_ms=28.2 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-2-cross-2-enabled commit=10 lat_ms=79.5 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-2-single-main-disabled commit=198 lat_ms=53.0 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-3-cross-2-disabled commit=86 lat_ms=26.3 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-3-cross-2-disabled commit=87 lat_ms=63.2 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-3-cross-2-disabled commit=220 lat_ms=24.1 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-3-cross-2-enabled commit=78 lat_ms=25.0 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-3-cross-2-enabled commit=79 lat_ms=21.0 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-3-cross-2-enabled commit=80 lat_ms=23.5 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-3-cross-2-enabled commit=81 lat_ms=25.3 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-3-cross-2-enabled commit=82 lat_ms=24.9 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-3-cross-2-enabled commit=83 lat_ms=28.9 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-3-cross-2-enabled commit=84 lat_ms=20.5 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-3-cross-2-enabled commit=220 lat_ms=22.5 copylive_ms=0.0 ckpt_ms=8.7 gate_refusals=0 events=2 -> other
+run-3-single-main-disabled commit=421 lat_ms=64.1 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-3-single-main-disabled commit=450 lat_ms=26.2 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-3-single-main-disabled commit=451 lat_ms=27.5 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-3-single-main-disabled commit=452 lat_ms=25.0 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-3-single-main-disabled commit=456 lat_ms=24.4 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-3-single-main-enabled commit=125 lat_ms=30.6 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-4-cross-2-disabled commit=39 lat_ms=82.5 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-4-cross-2-disabled commit=220 lat_ms=23.8 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-4-cross-2-enabled commit=220 lat_ms=21.4 copylive_ms=0.0 ckpt_ms=7.9 gate_refusals=0 events=2 -> other
+run-4-single-main-enabled commit=146 lat_ms=21.3 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-5-cross-2-disabled commit=75 lat_ms=31.0 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-5-single-main-disabled commit=177 lat_ms=24.3 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-5-single-main-enabled commit=558 lat_ms=108.1 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-6-cross-2-disabled commit=31 lat_ms=102.2 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-6-single-main-enabled commit=41 lat_ms=716.1 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-6-single-main-enabled commit=42 lat_ms=25.7 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-6-single-main-enabled commit=68 lat_ms=22.7 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-6-single-main-enabled commit=69 lat_ms=27.7 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-6-single-main-enabled commit=70 lat_ms=620.7 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-6-single-main-enabled commit=74 lat_ms=24.5 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-6-single-main-enabled commit=75 lat_ms=64.9 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-6-single-main-enabled commit=76 lat_ms=242.4 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-6-single-main-enabled commit=77 lat_ms=359.1 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-7-cross-2-disabled commit=23 lat_ms=29.2 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-7-cross-2-disabled commit=24 lat_ms=37.7 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-7-cross-2-disabled commit=28 lat_ms=34.9 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-7-cross-2-disabled commit=31 lat_ms=29.2 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-7-cross-2-disabled commit=220 lat_ms=24.2 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-7-cross-2-enabled commit=4 lat_ms=46.5 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-7-cross-2-enabled commit=220 lat_ms=24.1 copylive_ms=0.0 ckpt_ms=7.8 gate_refusals=0 events=2 -> other
+run-7-single-main-disabled commit=728 lat_ms=69.0 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-7-single-main-disabled commit=731 lat_ms=35.7 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-7-single-main-enabled commit=703 lat_ms=61.9 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-7-single-main-enabled commit=717 lat_ms=44.2 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-7-single-main-enabled commit=718 lat_ms=33.6 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-7-single-main-enabled commit=721 lat_ms=24.0 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-8-cross-2-disabled commit=220 lat_ms=21.7 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-8-cross-2-enabled commit=2 lat_ms=29.4 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-8-cross-2-enabled commit=220 lat_ms=22.4 copylive_ms=0.0 ckpt_ms=7.6 gate_refusals=0 events=2 -> other
+run-8-single-main-disabled commit=64 lat_ms=23.4 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-8-single-main-disabled commit=256 lat_ms=676.4 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-8-single-main-disabled commit=257 lat_ms=50.5 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-8-single-main-disabled commit=258 lat_ms=139.1 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-8-single-main-disabled commit=259 lat_ms=41.2 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-8-single-main-disabled commit=260 lat_ms=42.7 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> disabled
+run-8-single-main-enabled commit=24 lat_ms=20.8 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-8-single-main-enabled commit=36 lat_ms=163.6 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+run-8-single-main-enabled commit=38 lat_ms=55.1 copylive_ms=0.0 ckpt_ms=0.0 gate_refusals=0 events=0 -> no engine event
+classified: {'disabled': 34, 'no engine event': 33, 'other': 5}
+
+# spike sizes per variant
+disabled: 34 slow commits (>20 ms), 9 over 50 ms, 1 over 200 ms, max 676 ms
+enabled:  38 slow commits (>20 ms), 11 over 50 ms, 4 over 200 ms, max 716 ms
+# engine events in the enabled runs: passive checkpoints (mode=0) and handle closes only; no copylive, no gate refusal; e.g. run-6-single-main-enabled.trace: 3 ckpt, 18 close
+
+# Step 2: followup/run_fsync_check.sh 4 3 (strace -f --seccomp-bpf -T -e fsync,fdatasync)
+run-1-disabled: fsyncs=597 slow_fsyncs>=20ms=2 max_fsync_ms=119.8 | slow_commits=2 max_commit_ms=120.0
+   slowest fsyncs ms: [119.8, 22.7]
+   slowest commits ms: [120.0, 23.0]
+run-1-enabled: fsyncs=666 slow_fsyncs>=20ms=1 max_fsync_ms=23.4 | slow_commits=0 max_commit_ms=0.0
+   slowest fsyncs ms: [23.4]
+   slowest commits ms: []
+run-2-disabled: fsyncs=756 slow_fsyncs>=20ms=1 max_fsync_ms=27.4 | slow_commits=1 max_commit_ms=27.6
+   slowest fsyncs ms: [27.4]
+   slowest commits ms: [27.6]
+run-2-enabled: fsyncs=670 slow_fsyncs>=20ms=6 max_fsync_ms=135.4 | slow_commits=5 max_commit_ms=135.9
+   slowest fsyncs ms: [135.4, 43.0, 23.8, 21.2, 20.9, 20.0]
+   slowest commits ms: [135.9, 43.3, 21.7, 21.4, 20.5]
+run-3-disabled: fsyncs=594 slow_fsyncs>=20ms=1 max_fsync_ms=23.2 | slow_commits=1 max_commit_ms=23.7
+   slowest fsyncs ms: [23.2]
+   slowest commits ms: [23.7]
+run-3-enabled: fsyncs=590 slow_fsyncs>=20ms=3 max_fsync_ms=27.4 | slow_commits=2 max_commit_ms=27.9
+   slowest fsyncs ms: [27.4, 25.7, 22.7]
+   slowest commits ms: [27.9, 26.2]
+run-4-disabled: fsyncs=589 slow_fsyncs>=20ms=1 max_fsync_ms=23.7 | slow_commits=0 max_commit_ms=0.0
+   slowest fsyncs ms: [23.7]
+   slowest commits ms: []
+run-4-enabled: fsyncs=582 slow_fsyncs>=20ms=1 max_fsync_ms=23.1 | slow_commits=0 max_commit_ms=0.0
+   slowest fsyncs ms: [23.1]
+   slowest commits ms: []

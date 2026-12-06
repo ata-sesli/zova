@@ -1,0 +1,24 @@
+# E3 after fixes: workload errors (op 2 = bind a new store)
+~/.cache/zova-repl-proto-out/e3/m0/wA.log:workload op 2: Corrupt
+
+# Reproduction: fresh set, enable, producer (300 us poll, hash), workload seed 10, 1200 ops
+# corrupt/:  repl runs t1-t3 -> 1 of 3 failed; plain runs (no enable, no producer) t4-t5 -> 0 of 2
+# corrupt2/: repl runs t1-t6 -> t3 (s6), t5 (s24, s25) failed at step bind
+# corrupt3/: repl runs t1-t6 -> t6 failed; error return trace:
+bind s6: Corrupt at step bind
+~/.cache/zova-repl-proto/src/sqlite.zig:1152:5: 0x129a30c in mapResultCode (root.zig)
+~/.cache/zova-repl-proto/src/sqlite.zig:264:46: 0x129a3e2 in recordFailureText (root.zig)
+~/.cache/zova-repl-proto/src/sqlite.zig:259:5: 0x129a1dd in recordFailure (root.zig)
+~/.cache/zova-repl-proto/src/sqlite.zig:284:5: 0x129a0c9 in failed (root.zig)
+~/.cache/zova-repl-proto/src/sqlite.zig:624:32: 0x12e72b4 in prepare (root.zig)
+~/.cache/zova-repl-proto/src/database/metadata.zig:203:16: 0x12a2bbe in tableExists (root.zig)
+~/.cache/zova-repl-proto/src/database/cwal_set.zig:151:9: 0x13b86bb in readMembers (root.zig)
+~/.cache/zova-repl-proto/src/database/cwal_set.zig:1013:16: 0x1427ffa in freeSlot (root.zig)
+~/.cache/zova-repl-proto/src/zova.zig:3165:24: 0x141fa6c in bindStoreCwal__func_1623 (root.zig)
+~/.cache/zova-repl-proto/src/zova.zig:3022:17: 0x141c8e3 in bindStore__func_1618 (root.zig)
+~/.cache/zova-repl-proto/src/zova.zig:2333:9: 0x141a96d in bindNamedStore (root.zig)
+~/.cache/zova-repl-proto/proto/repl_tool.zig:81:5: 0x124fd73 in bindSteps (repl_tool.zig)
+
+# quick_check after the failure (corrupt/t1):
+quick_check: ok
+status: ok

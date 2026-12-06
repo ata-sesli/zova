@@ -1,0 +1,10 @@
+shape=cross-2
+  base      n=5 commits/s=93.6 [89.5-95.2] p50 us=10676.5 [10488.2-10863.4] p99 us=13376.3 writer cpu s=1.0 wal peak KiB=6485.0
+  disabled  n=5 commits/s=94.7 (101%) [91.5-96.6] p50 us=10427.1 (98%) [10281.3-10933.8] p99 us=13570.2 (101%) writer cpu s=1.0 (99%) wal peak KiB=6518.0 (101%)
+  enabled   n=5 commits/s=93.3 (100%) [38.2-112.6] p50 us=10623.3 (100%) [8379.5-11156.1] p99 us=14722.3 (110%) writer cpu s=0.8 (80%) wal peak KiB=6477.0 (100%)
+  polling   n=5 commits/s=60.6 (65%) [44.2-65.9] p50 us=15040.1 (141%) [14380.8-15438.9] p99 us=36538.0 (273%) writer cpu s=0.6 (65%) wal peak KiB=5049.0 (78%) producer cpu s=0.69 cuts=83
+shape=single-main
+  base      n=5 commits/s=205.4 [193.8-256.2] p50 us=4900.8 [3488.9-5217.0] p99 us=6210.7 writer cpu s=0.8 wal peak KiB=2558.0
+  disabled  n=5 commits/s=223.3 (109%) [197.7-242.0] p50 us=4310.5 (88%) [4107.2-5238.1] p99 us=6107.0 (98%) writer cpu s=0.8 (103%) wal peak KiB=2776.0 (109%)
+  enabled   n=5 commits/s=193.1 (94%) [192.2-198.8] p50 us=4964.8 (101%) [4691.2-5070.8] p99 us=7351.2 (118%) writer cpu s=0.8 (106%) wal peak KiB=2410.0 (94%)
+  polling   n=5 commits/s=114.2 (56%) [110.5-122.1] p50 us=7650.5 (156%) [7520.5-7900.5] p99 us=28796.1 (464%) writer cpu s=0.5 (67%) wal peak KiB=1460.0 (57%) producer cpu s=0.70 cuts=123

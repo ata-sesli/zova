@@ -1,0 +1,51 @@
+# Follow-up B: E3 bind Corrupt (REPORT 3.10) without replication
+# followup/run_bindrace.sh 6 base-scan base-light base-none proto-scan
+# base = 89b6aa9, proto = prototype tree with replication disabled (cwal-2); workload seed 10, 1200 ops
+base-scan t1: 5 s, bind failures=1 bind s6: Corrupt at step bind errors=1
+base-scan t2: 10 s, bind failures=1 bind s6: Corrupt at step bind errors=1
+base-scan t3: 6 s, bind failures=3 bind s6: Corrupt at step bind bind s25: Corrupt at step bind bind s26: Corrupt at step bind errors=3
+base-scan t4: 6 s, bind failures=0 errors=0
+base-scan t5: 7 s, bind failures=3 bind s6: Corrupt at step bind bind s25: Corrupt at step bind bind s26: Corrupt at step bind errors=3
+base-scan t6: 6 s, bind failures=2 bind s24: Corrupt at step bind bind s25: Corrupt at step bind errors=2
+== base-scan: 5 of 6 trials with a failed bind
+base-light t1: 3 s, bind failures=0 errors=0
+base-light t2: 3 s, bind failures=0 errors=0
+base-light t3: 3 s, bind failures=0 errors=0
+base-light t4: 2 s, bind failures=0 errors=0
+base-light t5: 2 s, bind failures=0 errors=0
+base-light t6: 2 s, bind failures=0 errors=0
+== base-light: 0 of 6 trials with a failed bind
+base-none t1: 2 s, bind failures=0 errors=0
+base-none t2: 2 s, bind failures=0 errors=0
+base-none t3: 2 s, bind failures=0 errors=0
+base-none t4: 2 s, bind failures=0 errors=0
+base-none t5: 2 s, bind failures=0 errors=0
+base-none t6: 2 s, bind failures=0 errors=0
+== base-none: 0 of 6 trials with a failed bind
+proto-scan t1: 6 s, bind failures=2 bind s24: Corrupt at step bind bind s25: Corrupt at step bind errors=2
+proto-scan t2: 7 s, bind failures=2 bind s24: Corrupt at step bind bind s25: Corrupt at step bind errors=2
+proto-scan t3: 9 s, bind failures=2 bind s24: Corrupt at step bind bind s25: Corrupt at step bind errors=2
+proto-scan t4: 7 s, bind failures=1 bind s6: Corrupt at step bind errors=1
+proto-scan t5: 6 s, bind failures=0 errors=0
+proto-scan t6: 5 s, bind failures=1 bind s6: Corrupt at step bind errors=1
+== proto-scan: 5 of 6 trials with a failed bind
+
+# rerun with main's wal-index header printed right after each failure
+# followup/run_bindrace.sh 4 base-scan
+bind s6: Corrupt at step bind (main wal-index: mxFrame=7 nBackfill=5)
+bind s24: Corrupt at step bind (main wal-index: mxFrame=21 nBackfill=4)
+bind s25: Corrupt at step bind (main wal-index: mxFrame=27 nBackfill=4)
+bind s6: Corrupt at step bind (main wal-index: mxFrame=7 nBackfill=5)
+bind s6: Corrupt at step bind (main wal-index: mxFrame=7 nBackfill=5)
+
+# error return trace (base-scan t1, 89b6aa9)
+~/.cache/zova-repl-base/src/sqlite.zig:1152:5: 0x127c7ac in mapResultCode (root.zig)
+~/.cache/zova-repl-base/src/sqlite.zig:264:46: 0x1280cf2 in recordFailureText (root.zig)
+~/.cache/zova-repl-base/src/sqlite.zig:259:5: 0x1280c3d in recordFailure (root.zig)
+~/.cache/zova-repl-base/src/sqlite.zig:284:5: 0x1280819 in failed (root.zig)
+~/.cache/zova-repl-base/src/sqlite.zig:624:32: 0x13e88d4 in prepare (root.zig)
+~/.cache/zova-repl-base/src/database/metadata.zig:203:16: 0x12f68be in tableExists (root.zig)
+~/.cache/zova-repl-base/src/database/cwal_set.zig:149:9: 0x136efcb in readMembers (root.zig)
+~/.cache/zova-repl-base/src/database/cwal_set.zig:1009:16: 0x13ffb3a in freeSlot (root.zig)
+~/.cache/zova-repl-base/src/zova.zig:3165:24: 0x14073ac in bindStoreCwal__func_1567 (root.zig)
+~/.cache/zova-repl-base/src/zova.zig:3022:17: 0x1404fc3 in bindStore__func_1493 (root.zig)

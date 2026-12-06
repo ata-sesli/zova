@@ -1,0 +1,18 @@
+M1 none                             states=13342589 ok
+M1 none +h10                        states=     52 VIOLATION: S3 history of member 0 (2,) is not a prefix of its commits (1, 2) (silent gap)
+    trace: solo0 -> h10-delete -> solo0 -> produce
+M1 none +h10 +post-observe          states=     52 VIOLATION: S3 history of member 0 (2,) is not a prefix of its commits (1, 2) (silent gap)
+    trace: solo0 -> h10-delete -> solo0 -> produce
+M1 no-gate                          states=      9 VIOLATION: S1 silent loss: member 0 frame 1 by restart, invalid=False
+    trace: solo0 -> passive0 -> produce-in-window
+M1 no-close-rule                    states=     13 VIOLATION: S1 silent loss: member 0 frame 1 by last close, invalid=False
+    trace: solo0 -> producer-dies -> producer-dies
+M1 inval-after                      states=    116 VIOLATION: S1 silent loss: member 0 frame 1 by restart, invalid=False
+    trace: solo0 -> solo0 -> solo0 -> passive0 -> produce-in-window
+M1 salt-chain                       states=   1204 VIOLATION: FI false invalidation via ckpt-restart0 (salt-chain rule)
+    trace: solo0 -> ckpt-restart0 -> produce -> crash-reopen -> solo0 -> ckpt-restart0
+M1 no-seen +h10 +post-observe       states=     71 VIOLATION: S3 history of member 0 (2,) is not a prefix of its commits (1, 2) (silent gap)
+    trace: solo0 -> h10-delete -> solo0 -> ckpt-restart0
+M1 no-window                        states=     22 VIOLATION: S2 cut holds part of multi-member commit 1: [True, False]
+    trace: multi-open -> multi-write -> produce-in-window
+M1 no-ckpt-copy                     states=9990073 ok

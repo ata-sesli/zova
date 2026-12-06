@@ -1,0 +1,80 @@
+policy-invalidate: ok: a checkpoint copies inline (inline=3, 87 ms); writer restarts at the limit invalidate (reason copy_lag, slot 1); producer stops rc=3
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  write 20 multi: rc=0 e5 write: committed=20 err=none ms=261
+  ckpt truncate: rc=0 e5 ckpt: members=3 busy=0 wal_frames=0 ms=87
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=0 limit=200 refusals=0 allows=3 seals=10 inline=3 close_refusals=2 backpressure=0
+  write 400 multi: rc=0 e5 write: committed=400 err=none ms=4542
+  status: rc=0 invalid=1 reason=1 slot=1 c=120 policy=0 limit=200 refusals=0 allows=3 seals=10 inline=3 close_refusals=2 backpressure=0
+  wal bytes: rc=0 
+  ckpt truncate: rc=0 e5 ckpt: members=3 busy=0 wal_frames=0 ms=0
+  produce 1: rc=3 producer: history invalidated (reason 1); stopping
+policy-retain: ok: writer restarts refused (3), WAL grows to 10069312 bytes; a checkpoint copies inline and truncates (114 ms); history verifies
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  write 400 multi: rc=0 e5 write: committed=400 err=none ms=3438
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=1 limit=0 refusals=3 allows=0 seals=4 inline=0 close_refusals=2 backpressure=0
+  wal bytes: rc=0 s1=10069312 s2=0 zova-wal=8231792
+  ckpt truncate: rc=0 e5 ckpt: members=3 busy=0 wal_frames=0 ms=114
+  wal bytes: rc=0 
+  produce 1: rc=0 producer: 1 cuts (last k=3), 0 skipped
+  verify_e3: rc=0 cuts=3 slot_cuts=9 hash_ok=9 hash_skip=0 mismatch=0 errors=0
+policy-backpressure: ok: writes blocked at the limit (write: committed=17 err=SqliteError ms=230); unblocked after a copy; history verifies
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  write 400 multi: rc=0 e5 write: committed=17 err=SqliteError ms=230
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=2 limit=100 refusals=0 allows=0 seals=4 inline=0 close_refusals=2 backpressure=1
+  produce 1: rc=0 producer: 1 cuts (last k=3), 0 skipped
+  write 10 multi: rc=0 e5 write: committed=10 err=none ms=205
+  verify_e3: rc=0 cuts=3 slot_cuts=9 hash_ok=9 hash_skip=0 mismatch=0 errors=0
+bypass: ok: raw/pragma checkpoints held the WAL=True; unbind: unbind: ok ms=122; last close kept WALs=True; verify rc=0
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  write 50 multi: rc=0 e5 write: committed=50 err=none ms=594
+  wal bytes: rc=0 s1=1236032 s2=0 zova-wal=1021792
+  sql 0: rc=0 e5 sql: schema=main rc=5 log=-1 ckpt=-1 ms=0
+  sql 1: rc=0 e5 sql: schema=vector_store_s1 rc=5 log=-1 ckpt=-1 ms=0
+  pragma 0: rc=0 e5 pragma: busy=1 log=-1 ckpt=-1 ms=0
+  pragma 1: rc=0 e5 pragma: busy=1 log=-1 ckpt=-1 ms=0
+  wal bytes: rc=0 s1=1236032 s2=0 zova-wal=1021792
+  unbind 1: rc=0 e5 unbind: ok ms=122
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=1 limit=0 refusals=0 allows=1 seals=10 inline=1 close_refusals=11 backpressure=0
+  wal bytes: rc=0 s1=0 s2=0 zova-wal=1038272
+  close 5: rc=0 e5 close: committed=5 err=none ms=107
+  wal bytes: rc=0 s1=0 s2=0 zova-wal=1120672
+  produce 1: rc=0 producer: 1 cuts (last k=3), 0 skipped
+  verify_e3: rc=0 cuts=3 slot_cuts=8 hash_ok=8 hash_skip=0 mismatch=0 errors=0
+crash-before: ok: killed=True; invalid after the crash=0; producer rc=0; verify rc=0
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  write 400 multi {'REPL_CRASH_INVAL': 'before'}: rc=-9 
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=0 limit=100 refusals=0 allows=0 seals=3 inline=0 close_refusals=0 backpressure=0
+  wal bytes: rc=0 s1=4136512 s2=0 zova-wal=3431992
+  produce 1: rc=0 producer: 1 cuts (last k=3), 0 skipped
+  verify_e3: rc=0 cuts=3 slot_cuts=9 hash_ok=9 hash_skip=0 mismatch=0 errors=0
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=0 limit=100 refusals=0 allows=0 seals=6 inline=0 close_refusals=0 backpressure=0
+crash-unsynced: ok: killed=True; invalid after the crash=1; producer rc=3; verify rc=None
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  write 400 multi {'REPL_CRASH_INVAL': 'unsynced'}: rc=-9 
+  status: rc=0 invalid=1 reason=1 slot=1 c=0 policy=0 limit=100 refusals=0 allows=0 seals=3 inline=0 close_refusals=0 backpressure=0
+  wal bytes: rc=0 s1=4136512 s2=0 zova-wal=3431992
+  produce 1: rc=3 producer: history invalidated (reason 1); stopping
+  ckpt truncate: rc=0 e5 ckpt: members=3 busy=0 wal_frames=0 ms=0
+  status: rc=0 invalid=1 reason=1 slot=1 c=0 policy=0 limit=100 refusals=0 allows=0 seals=3 inline=0 close_refusals=0 backpressure=0
+crash-after: ok: killed=True; invalid after the crash=1; producer rc=3; verify rc=None
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  write 400 multi {'REPL_CRASH_INVAL': 'after'}: rc=-9 
+  status: rc=0 invalid=1 reason=1 slot=1 c=0 policy=0 limit=100 refusals=0 allows=0 seals=3 inline=0 close_refusals=0 backpressure=0
+  wal bytes: rc=0 s1=4136512 s2=0 zova-wal=3431992
+  produce 1: rc=3 producer: history invalidated (reason 1); stopping
+  ckpt truncate: rc=0 e5 ckpt: members=3 busy=0 wal_frames=0 ms=0
+  status: rc=0 invalid=1 reason=1 slot=1 c=0 policy=0 limit=100 refusals=0 allows=0 seals=3 inline=0 close_refusals=0 backpressure=0
+adopt-io: ok: gate released the restart=False; invalid after=0/0; verify rc=0
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  ckpt truncate: rc=0 e5 ckpt: members=3 busy=0 wal_frames=0 ms=9
+  wal bytes: rc=0 
+  write 10 multi {'REPL_FAULT': 'adopt-io'}: rc=0 e5 write: committed=10 err=none ms=158
+  wal bytes: rc=0 s1=247232 s2=0 zova-wal=197792
+  ckpt truncate {'REPL_FAULT': 'adopt-io'}: rc=0 e5 ckpt: members=3 busy=3 wal_frames=108 ms=32173
+  wal bytes: rc=0 s1=247232 s2=0 zova-wal=197792
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=0 limit=0 refusals=0 allows=3 seals=9 inline=3 close_refusals=0 backpressure=0
+  write 5 multi: rc=0 e5 write: committed=5 err=none ms=91
+  produce 2: rc=0 producer: 2 cuts (last k=4), 0 skipped
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=0 limit=0 refusals=0 allows=3 seals=13 inline=3 close_refusals=2 backpressure=0
+  verify_e3: rc=0 cuts=4 slot_cuts=12 hash_ok=12 hash_skip=0 mismatch=0 errors=0
+cases=8 problems=0 

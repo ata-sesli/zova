@@ -1,0 +1,66 @@
+== E3 config: 0 initial stores, 1200 ops per phase
+workload done: solo=390 multi=431 bind=65 unbind=28 delete=36 ckpt=84 vacuum=32 update=59 reopen=25 passive=49 errors=1
+1
+phase B: no producer
+workload done: solo=225 multi=220 bind=28 unbind=12 delete=17 ckpt=29 vacuum=14 update=20 reopen=10 passive=25 errors=0
+1
+invalid=0 reason=0 slot=0 c=0 policy=0 limit=0 refusals=209 allows=824 seals=857 inline=498 close_refusals=11 backpressure=0
+workload done: solo=414 multi=412 bind=58 unbind=33 delete=38 ckpt=86 vacuum=29 update=69 reopen=26 passive=35 errors=0
+1
+producer: 1 cuts (last k=250), 0 skipped
+invalid=0 reason=0 slot=0 c=0 policy=0 limit=0 refusals=693 allows=2086 seals=2131 inline=1423 close_refusals=11 backpressure=0
+slot 0: active=1 stream=1 copied_mx=50 c=35871 gen_start=35821 seal=2@50
+slot 1: active=1 stream=13 copied_mx=0 c=104 gen_start=104 seal=2@0
+slot 2: active=1 stream=6 copied_mx=0 c=80 gen_start=80 seal=2@0
+slot 3: active=1 stream=7 copied_mx=0 c=6 gen_start=6 seal=2@0
+slot 4: active=1 stream=6 copied_mx=0 c=62 gen_start=62 seal=2@0
+slot 5: active=1 stream=1 copied_mx=0 c=0 gen_start=0 seal=2@0
+slot 6: active=1 stream=1 copied_mx=0 c=8 gen_start=8 seal=2@0
+slot 7: active=1 stream=1 copied_mx=0 c=6 gen_start=6 seal=2@0
+slot 8: active=1 stream=11 copied_mx=18 c=134 gen_start=116 seal=2@18
+slot 9: active=1 stream=11 copied_mx=6 c=122 gen_start=116 seal=2@6
+slot 10: active=1 stream=10 copied_mx=18 c=56 gen_start=38 seal=2@18
+slot 11: active=1 stream=4 copied_mx=24 c=98 gen_start=74 seal=2@24
+cuts=250 slot_cuts=1813 hash_ok=1813 hash_skip=0 mismatch=0 errors=0
+== E3 config: 1 initial stores, 1200 ops per phase
+workload done: solo=430 multi=399 bind=51 unbind=23 delete=41 ckpt=94 vacuum=30 update=57 reopen=25 passive=50 errors=0
+1
+phase B: no producer
+workload done: solo=210 multi=207 bind=20 unbind=22 delete=21 ckpt=30 vacuum=14 update=39 reopen=14 passive=23 errors=0
+1
+invalid=0 reason=0 slot=0 c=0 policy=0 limit=0 refusals=207 allows=684 seals=700 inline=439 close_refusals=14 backpressure=0
+workload done: solo=412 multi=443 bind=71 unbind=28 delete=43 ckpt=75 vacuum=18 update=50 reopen=21 passive=39 errors=0
+1
+producer: 1 cuts (last k=205), 0 skipped
+invalid=0 reason=0 slot=0 c=0 policy=0 limit=0 refusals=269 allows=1337 seals=1356 inline=868 close_refusals=14 backpressure=0
+slot 0: active=1 stream=1 copied_mx=41 c=29262 gen_start=29221 seal=2@41
+slot 1: active=1 stream=13 copied_mx=14 c=14 gen_start=0 seal=2@14
+slot 2: active=0 stream=15 copied_mx=14 c=14 gen_start=0 seal=1@14
+slot 3: active=1 stream=6 copied_mx=0 c=146 gen_start=146 seal=2@0
+slot 4: active=0 stream=10 copied_mx=0 c=152 gen_start=152 seal=1@60
+slot 5: active=0 stream=5 copied_mx=12 c=62 gen_start=50 seal=1@12
+cuts=205 slot_cuts=890 hash_ok=890 hash_skip=0 mismatch=0 errors=0
+== E3 config: 3 initial stores, 1200 ops per phase
+workload done: solo=423 multi=422 bind=65 unbind=31 delete=32 ckpt=73 vacuum=18 update=72 reopen=16 passive=48 errors=0
+1
+phase B: no producer
+workload done: solo=225 multi=213 bind=24 unbind=17 delete=13 ckpt=33 vacuum=20 update=26 reopen=10 passive=19 errors=0
+1
+invalid=0 reason=0 slot=0 c=0 policy=0 limit=0 refusals=106 allows=654 seals=689 inline=449 close_refusals=9 backpressure=0
+workload done: solo=401 multi=441 bind=60 unbind=31 delete=47 ckpt=75 vacuum=31 update=55 reopen=18 passive=41 errors=0
+1
+producer: 1 cuts (last k=204), 0 skipped
+invalid=0 reason=0 slot=0 c=0 policy=0 limit=0 refusals=645 allows=1710 seals=1753 inline=1245 close_refusals=9 backpressure=0
+slot 0: active=1 stream=1 copied_mx=19 c=38978 gen_start=38959 seal=2@19
+slot 1: active=1 stream=9 copied_mx=0 c=14 gen_start=14 seal=2@0
+slot 2: active=1 stream=8 copied_mx=0 c=74 gen_start=74 seal=2@0
+slot 3: active=1 stream=5 copied_mx=0 c=0 gen_start=0 seal=2@0
+slot 4: active=1 stream=5 copied_mx=0 c=68 gen_start=68 seal=2@0
+slot 5: active=1 stream=1 copied_mx=0 c=0 gen_start=0 seal=2@0
+slot 6: active=1 stream=1 copied_mx=0 c=0 gen_start=0 seal=2@0
+slot 7: active=1 stream=7 copied_mx=30 c=68 gen_start=38 seal=2@30
+slot 8: active=0 stream=9 copied_mx=24 c=110 gen_start=86 seal=1@0
+slot 9: active=0 stream=7 copied_mx=18 c=56 gen_start=38 seal=1@18
+slot 10: active=0 stream=6 copied_mx=24 c=98 gen_start=74 seal=1@24
+cuts=204 slot_cuts=1462 hash_ok=1462 hash_skip=0 mismatch=0 errors=0
+exit=0 secs=262

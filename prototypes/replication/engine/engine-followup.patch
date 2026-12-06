@@ -1,0 +1,168 @@
+# Follow-up engine changes (2026-12-06), on top of engine.patch.
+# Apply: git -C <tree at 89b6aa9> apply engine.patch, then patch -p1 < engine-followup.patch.
+# Trace stamps, checkpoint timing, the commit WAL hook (producer wake-up),
+# the bindrace and producer build steps, and benchmark knobs (SPIKE_US,
+# COMMIT_GAP_US, REPL_PRODUCER_THREAD).
+diff -ru a/bench/commit_modes.zig b/bench/commit_modes.zig
+--- a/bench/commit_modes.zig
++++ b/bench/commit_modes.zig
+@@ -56,6 +56,7 @@
+ const std = @import("std");
+ const builtin = @import("builtin");
+ const zova = @import("zova");
++const producer = @import("repl_producer");
+ 
+ const allocator = std.heap.c_allocator;
+ const key_space = 10_000;
+@@ -593,6 +594,32 @@
+     var writer = try Writer.init(&db, config.stores);
+     writer.n = key_space;
+ 
++    // Replication follow-up C, variant 5: REPL_PRODUCER_THREAD=wake=<min_us>
++    // or poll=<us> runs the producer as a thread of this (the writer's)
++    // process for the measured loop.
++    var prod_stop: std.atomic.Value(bool) = .init(false);
++    var prod_stats: producer.Stats = .{};
++    defer prod_stats.deinit();
++    var prod_cpu: u64 = 0;
++    var prod_thread: ?std.Thread = null;
++    if (std.c.getenv("REPL_PRODUCER_THREAD")) |spec_z| {
++        const spec = std.mem.sliceTo(spec_z, 0);
++        var o: producer.Options = .{ .stop = &prod_stop };
++        if (std.mem.startsWith(u8, spec, "wake=")) {
++            o.wake = true;
++            o.min_interval_us = try std.fmt.parseInt(u32, spec[5..], 10);
++        } else if (std.mem.startsWith(u8, spec, "poll=")) {
++            o.interval_us = try std.fmt.parseInt(u32, spec[5..], 10);
++        } else return error.InvalidArgument;
++        const Run = struct {
++            fn main(path: [:0]const u8, opts: producer.Options, st: *producer.Stats, cpu: *u64) void {
++                _ = producer.run(path, opts, st) catch |err| std.debug.print("producer thread: {s}\n", .{@errorName(err)});
++                cpu.* = producer.threadCpuUs();
++            }
++        };
++        prod_thread = try std.Thread.spawn(.{}, Run.main, .{ main_path, o, &prod_stats, &prod_cpu });
++    }
++
+     var readers: Readers = .{ .main_path = main_path, .has_store = config.stores > 0 and storeKind(0) == .vector, .rate = config.read_rate };
+     defer readers.latencies.deinit(allocator);
+     var threads: [65]std.Thread = undefined;
+@@ -624,12 +651,24 @@
+     var wal_sum: u64 = 0;
+     var wal_samples: u64 = 0;
+     const deadline: u64 = @as(u64, config.seconds) * std.time.ns_per_s;
++    const commit_gap_us: u64 = if (std.c.getenv("COMMIT_GAP_US")) |v| std.fmt.parseInt(u64, std.mem.sliceTo(v, 0), 10) catch 0 else 0;
++    const spike_us: u64 = if (std.c.getenv("SPIKE_US")) |v| std.fmt.parseInt(u64, std.mem.sliceTo(v, 0), 10) catch 0 else 0;
+     const loop_start = now();
+     while (commits < latencies.len and elapsedNs(loop_start) < deadline) {
+         const start = now();
+         try writer.commitOne(config.shape, config.batch);
+         const ns = elapsedNs(start);
+         latencies[commits] = ns;
++        // Replication follow-up D: SPIKE_US=<n> prints each commit slower
++        // than n us with its CLOCK_MONOTONIC end time (the engine trace's clock).
++        // Replication follow-up C: COMMIT_GAP_US=<n> paces commits (a low
++        // commit rate); the gap is outside the measured latency.
++        if (commit_gap_us != 0) io().sleep(.fromMicroseconds(@intCast(commit_gap_us)), .awake) catch {};
++        if (spike_us != 0 and ns / 1000 > spike_us) {
++            var ts: std.c.timespec = undefined;
++            _ = std.c.clock_gettime(.MONOTONIC, &ts);
++            std.debug.print("spike commit={d} end_us={d} lat_us={d}\n", .{ commits, @as(u64, @intCast(ts.sec)) * 1_000_000 + @as(u64, @intCast(ts.nsec)) / 1000, ns / 1000 });
++        }
+         busy_ns += ns;
+         commits += 1;
+         if (commits % 16 == 0) {
+@@ -639,6 +678,12 @@
+             wal_samples += 1;
+         }
+     }
++    if (prod_thread) |th| {
++        prod_stop.store(true, .release);
++        th.join();
++        const wakes = if (db.cwal_conn) |cn| if (cn.repl) |r| r.st.wakes else 0 else 0;
++        prod_stats.print("producer-thread", prod_cpu, wakes);
++    }
+     const syncs_after = if (counter) |c| c.load(.monotonic) else 0;
+     const wal_end = walBytes(paths, member_count);
+     wal_peak = @max(wal_peak, wal_end);
+diff -ru a/build.zig b/build.zig
+--- a/build.zig
++++ b/build.zig
+@@ -548,6 +548,12 @@
+     });
+     commit_modes_benchmark.root_module.addImport("zova", zova_module);
+     const install_commit_modes = b.addInstallArtifact(commit_modes_benchmark, .{});
++    {
++        // Replication follow-up B (prototypes/replication/followup).
++        const bindrace = b.addExecutable(.{ .name = "zova-bindrace", .root_module = b.createModule(.{ .root_source_file = b.path("proto/bindrace.zig"), .target = target, .optimize = optimize, .link_libc = true }) });
++        bindrace.root_module.addImport("zova", zova_module);
++        b.step("bindrace", "Replication follow-up: bind race tool").dependOn(&b.addInstallArtifact(bindrace, .{}).step);
++    }
+     if (cwal_modules) |cwal| {
+         const repl_module = b.createModule(.{ .root_source_file = b.path("proto/repl_mod.zig"), .target = target, .optimize = optimize, .link_libc = true });
+         repl_module.addImport("cwal_sys", cwal.sys);
+@@ -555,6 +561,14 @@
+             .name = "zova-repl",
+             .root_module = b.createModule(.{ .root_source_file = b.path("proto/repl_tool.zig"), .target = target, .optimize = optimize, .link_libc = true }),
+         });
++        // Follow-up C: the producer loop, shared by the tool and (as a
++        // thread in the writer process, variant 5) the commit benchmark.
++        const producer_module = b.createModule(.{ .root_source_file = b.path("proto/producer.zig"), .target = target, .optimize = optimize, .link_libc = true });
++        producer_module.addImport("zova", zova_module);
++        producer_module.addImport("zova_repl", repl_module);
++        producer_module.addImport("cwal_sys", cwal.sys);
++        repl_tool.root_module.addImport("repl_producer", producer_module);
++        commit_modes_benchmark.root_module.addImport("repl_producer", producer_module);
+         repl_tool.root_module.addImport("zova", zova_module);
+         repl_tool.root_module.addImport("zova_repl", repl_module);
+         repl_tool.root_module.addImport("cwal_sys", cwal.sys);
+diff -ru a/src/cwal/cwal.zig b/src/cwal/cwal.zig
+--- a/src/cwal/cwal.zig
++++ b/src/cwal/cwal.zig
+@@ -2602,6 +2602,10 @@
+         }
+         // A CWAL handle checkpoints before a write instead (`autoCheckpoint`).
+         _ = c.sqlite3_wal_autocheckpoint(db, if (options.mode == .plain) @intCast(options.autocheckpoint) else 0);
++        // Replication follow-up C: the commit wake-up. CWAL turns SQLite's
++        // auto-checkpoint off above, so the WAL hook is free; SQLite calls
++        // it after each commit, once per member that got frames.
++        if (conn.repl != null and std.c.getenv("REPL_NOWAKE") == null) _ = c.sqlite3_wal_hook(db, replWalHook, conn);
+         if (options.mode == .cwal) {
+             // Connection-wide: SQLite's commit and checkpoint syncs on every
+             // member become F_FULLFSYNC.
+@@ -2786,6 +2790,12 @@
+         return .{ .salts = h[32..40].*, .mx = std.mem.readInt(u32, h[16..20], native_endian), .page_size = if (psz == 1) 65536 else psz };
+     }
+ 
++    fn replWalHook(arg: ?*anyopaque, _: ?*c.sqlite3, _: [*c]const u8, _: c_int) callconv(.c) c_int {
++        const conn: *Conn = @ptrCast(@alignCast(arg.?));
++        if (conn.repl) |r| r.notifyCommit();
++        return c.SQLITE_OK;
++    }
++
+     /// Replication prototype: copy member m's frames up to its live header
+     /// (before a RESTART or TRUNCATE checkpoint, under R[m] EX, so no
+     /// window is open on m).
+@@ -2797,8 +2807,12 @@
+         defer r.unlockSlot(m);
+         var buf: [4200]u8 = undefined;
+         const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[m]}) catch return;
++        const t0 = monotonicNs();
++        const before = r.slot(m).copied_mx;
+         r.copyTo(m, wal.ptr, h.salts, h.mx, h.page_size) catch return;
+         r.st.inline_copies += 1;
++        // Follow-up D: what the inline copy costs the committing thread.
++        r.trace("copylive m={d} from={d} to={d} us={d}", .{ m, before, r.slot(m).copied_mx, (monotonicNs() - t0) / 1000 });
+     }
+ 
+     /// Free each member's path and schema name, then the handle.
+@@ -4299,7 +4313,9 @@
+         // Replication prototype: copy first, so the restart the gate checks
+         // finds nothing uncopied (P-S5).
+         if (mode >= c.SQLITE_CHECKPOINT_RESTART and !fault.mutated("no-repl-copy")) conn.replCopyLive(m);
++        const ck0 = monotonicNs();
+         const rc = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, mode, &out.log_frames, &out.checkpointed_frames);
++        if (conn.repl) |r| r.trace("ckpt m={d} mode={d} rc={d} log={d} done={d} us={d}", .{ m, mode, rc, out.log_frames, out.checkpointed_frames, (monotonicNs() - ck0) / 1000 });
+         if (rc != c.SQLITE_OK and rc != c.SQLITE_BUSY) return error.Io;
+         out.ran = rc == c.SQLITE_OK;
+         if (m == 0) conn.releaseRetained();

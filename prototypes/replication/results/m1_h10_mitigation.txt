@@ -1,0 +1,6 @@
+M1 none +h10 +post-observe          states=23699192 ok
+M1 stale-seal +h10 +post-observe    states=   5451 VIOLATION: S3 history of member 0 (1, 3) is not a prefix of its commits (1, 2, 3) (silent gap)
+    trace: solo0 -> ckpt-restart0 -> crash-reopen -> solo0 -> h10-delete -> solo0 -> ckpt-restart0
+M1 no-revert-resume +h10 +post-observe states=  19559 VIOLATION: S3 history of member 0 (1, 3) is not a prefix of its commits (1, 2, 3) (silent gap)
+    trace: solo0 -> ckpt-restart0 -> produce -> crash-reopen -> solo0 -> h10-delete -> solo0 -> ckpt-restart0
+

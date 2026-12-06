@@ -1,0 +1,118 @@
+# Follow-up A: member-file protection against incompatible openers
+# eatmydata python3 followup/member_guard.py (E1 drivers b160 = v1.6.0, b89 = 89b6aa9; sets made by bproto)
+# P0 none; P1 vec.zova page-1 bytes 18/19 = 3; P2 vec.zova-wal renamed vec.zova-zwal; P3 = P1 + P2
+# 'untouched' = no file other than -shm changed (an empty new -wal/-shm counts as CHANGED);
+# check = bproto 'zova check main.zova' after undoing the protection
+
+sqlite3 module 3.53.4; sqlite3 cli 3.53.4 2026-07-24 19:02:5
+clean  P0 b160 capi open     untouched check-ok   changed=-  :: rc=0 open ZOVA_UNSUPPORTED_FUTURE_FORMAT UnsupportedFutureFormat
+clean  P0 b160 capi open_ro  CHANGED   check-ok   changed=vec.zova-shm(new),vec.zova-wal(new)  :: rc=0 open_ro ZOVA_UNSUPPORTED_FUTURE_FORMAT UnsupportedFutureFormat
+clean  P0 b160 capi bind     untouched check-ok   changed=-  :: rc=0 bindinto ZOVA_UNSUPPORTED_ZOVA_VERSION UnsupportedZovaVersion
+clean  P0 b160 cli info      untouched check-ok   changed=-  :: rc=3 info open failed: UnsupportedFutureFormat
+clean  P0 b89 capi open      CHANGED   check-ok   changed=vec.zova-shm(new),vec.zova-wal(new)  :: rc=0 open ZOVA_BOUND_STORE_INVALID BoundStoreInvalid
+clean  P0 b89 capi open_ro   CHANGED   check-ok   changed=vec.zova-shm(new),vec.zova-wal(new)  :: rc=0 open_ro ZOVA_BOUND_STORE_INVALID BoundStoreInvalid
+clean  P0 b89 capi bind      CHANGED   check-FAIL changed=vec.zova,vec.zova-cwal-own  :: rc=0 bindinto ZOVA_OK
+clean  P0 b89 cli check      CHANGED   check-ok   changed=vec.zova-shm(new),vec.zova-wal(new)  :: rc=3 check open failed: BoundStoreInvalid
+clean  P0 sqlite3 cli read   untouched check-ok   changed=-  :: rc=0 42
+clean  P0 python read        untouched check-ok   changed=-  :: ok [(42,)]
+clean  P0 python ro          CHANGED   check-ok   changed=vec.zova-shm(new),vec.zova-wal(new)  :: ok [(42,)]
+clean  P0 python write       CHANGED   check-ok   changed=vec.zova  :: ok []
+clean  P1 b160 capi open     untouched check-ok   changed=-  :: rc=0 open ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+clean  P1 b160 capi open_ro  untouched check-ok   changed=-  :: rc=0 open_ro ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+clean  P1 b160 capi bind     untouched check-ok   changed=-  :: rc=0 bindinto ZOVA_SQLITE_ERROR file is not a database
+clean  P1 b160 cli info      untouched check-ok   changed=-  :: rc=3 info open failed: NotZovaDatabase
+clean  P1 b89 capi open      untouched check-ok   changed=-  :: rc=0 open ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+clean  P1 b89 capi open_ro   untouched check-ok   changed=-  :: rc=0 open_ro ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+clean  P1 b89 capi bind      CHANGED   check-ok   changed=vec.zova-cwal-own  :: rc=0 bindinto ZOVA_SQLITE_ERROR SqliteError
+clean  P1 b89 cli check      untouched check-ok   changed=-  :: rc=3 check open failed: NotZovaDatabase
+clean  P1 sqlite3 cli read   untouched check-ok   changed=-  :: rc=1 Parse error in 2nd command line argument: file is not a database (26)
+clean  P1 python read        untouched check-ok   changed=-  :: DatabaseError: file is not a database
+clean  P1 python ro          untouched check-ok   changed=-  :: DatabaseError: file is not a database
+clean  P1 python write       untouched check-ok   changed=-  :: DatabaseError: file is not a database
+clean  P2 b160 capi open     untouched check-ok   changed=-  :: rc=0 open ZOVA_UNSUPPORTED_FUTURE_FORMAT UnsupportedFutureFormat
+clean  P2 b160 capi open_ro  CHANGED   check-ok   changed=vec.zova-shm(new),vec.zova-wal(new)  :: rc=0 open_ro ZOVA_UNSUPPORTED_FUTURE_FORMAT UnsupportedFutureFormat
+clean  P2 b160 capi bind     untouched check-ok   changed=-  :: rc=0 bindinto ZOVA_UNSUPPORTED_ZOVA_VERSION UnsupportedZovaVersion
+clean  P2 b160 cli info      untouched check-ok   changed=-  :: rc=3 info open failed: UnsupportedFutureFormat
+clean  P2 b89 capi open      CHANGED   check-ok   changed=vec.zova-shm(new),vec.zova-wal(new)  :: rc=0 open ZOVA_BOUND_STORE_INVALID BoundStoreInvalid
+clean  P2 b89 capi open_ro   CHANGED   check-ok   changed=vec.zova-shm(new),vec.zova-wal(new)  :: rc=0 open_ro ZOVA_BOUND_STORE_INVALID BoundStoreInvalid
+clean  P2 b89 capi bind      CHANGED   check-FAIL changed=vec.zova,vec.zova-cwal-own  :: rc=0 bindinto ZOVA_OK
+clean  P2 b89 cli check      CHANGED   check-ok   changed=vec.zova-shm(new),vec.zova-wal(new)  :: rc=3 check open failed: BoundStoreInvalid
+clean  P2 sqlite3 cli read   untouched check-ok   changed=-  :: rc=0 42
+clean  P2 python read        untouched check-ok   changed=-  :: ok [(42,)]
+clean  P2 python ro          CHANGED   check-ok   changed=vec.zova-shm(new),vec.zova-wal(new)  :: ok [(42,)]
+clean  P2 python write       CHANGED   check-ok   changed=vec.zova  :: ok []
+clean  P3 b160 capi open     untouched check-ok   changed=-  :: rc=0 open ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+clean  P3 b160 capi open_ro  untouched check-ok   changed=-  :: rc=0 open_ro ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+clean  P3 b160 capi bind     untouched check-ok   changed=-  :: rc=0 bindinto ZOVA_SQLITE_ERROR file is not a database
+clean  P3 b160 cli info      untouched check-ok   changed=-  :: rc=3 info open failed: NotZovaDatabase
+clean  P3 b89 capi open      untouched check-ok   changed=-  :: rc=0 open ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+clean  P3 b89 capi open_ro   untouched check-ok   changed=-  :: rc=0 open_ro ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+clean  P3 b89 capi bind      CHANGED   check-ok   changed=vec.zova-cwal-own  :: rc=0 bindinto ZOVA_SQLITE_ERROR SqliteError
+clean  P3 b89 cli check      untouched check-ok   changed=-  :: rc=3 check open failed: NotZovaDatabase
+clean  P3 sqlite3 cli read   untouched check-ok   changed=-  :: rc=1 Parse error in 2nd command line argument: file is not a database (26)
+clean  P3 python read        untouched check-ok   changed=-  :: DatabaseError: file is not a database
+clean  P3 python ro          untouched check-ok   changed=-  :: DatabaseError: file is not a database
+clean  P3 python write       untouched check-ok   changed=-  :: DatabaseError: file is not a database
+frames P0 b160 capi open     CHANGED   check-ok   changed=vec.zova,vec.zova-shm(gone),vec.zova-wal(gone)  :: rc=0 open ZOVA_UNSUPPORTED_FUTURE_FORMAT UnsupportedFutureFormat
+frames P0 b160 capi open_ro  untouched check-ok   changed=vec.zova-shm  :: rc=0 open_ro ZOVA_UNSUPPORTED_FUTURE_FORMAT UnsupportedFutureFormat
+frames P0 b160 capi bind     CHANGED   check-ok   changed=vec.zova,vec.zova-shm(gone),vec.zova-wal(gone)  :: rc=0 bindinto ZOVA_UNSUPPORTED_ZOVA_VERSION UnsupportedZovaVersion
+frames P0 b160 cli info      CHANGED   check-ok   changed=vec.zova,vec.zova-shm(gone),vec.zova-wal(gone)  :: rc=3 info open failed: UnsupportedFutureFormat
+frames P0 b89 capi open      untouched check-ok   changed=vec.zova-shm  :: rc=0 open ZOVA_BOUND_STORE_INVALID BoundStoreInvalid
+frames P0 b89 capi open_ro   untouched check-ok   changed=vec.zova-shm  :: rc=0 open_ro ZOVA_BOUND_STORE_INVALID BoundStoreInvalid
+frames P0 b89 capi bind      CHANGED   check-FAIL changed=vec.zova,vec.zova-cwal-own,vec.zova-shm(gone),vec.zova-wal(gone)  :: rc=0 bindinto ZOVA_OK
+frames P0 b89 cli check      untouched check-ok   changed=vec.zova-shm  :: rc=3 check open failed: BoundStoreInvalid
+frames P0 sqlite3 cli read   CHANGED   check-ok   changed=vec.zova,vec.zova-shm(gone),vec.zova-wal(gone)  :: rc=0 42
+frames P0 python read        CHANGED   check-ok   changed=vec.zova,vec.zova-shm(gone),vec.zova-wal(gone)  :: ok [(42,)]
+frames P0 python ro          untouched check-ok   changed=vec.zova-shm  :: ok [(42,)]
+frames P0 python write       CHANGED   check-ok   changed=vec.zova,vec.zova-shm(gone),vec.zova-wal(gone)  :: ok []
+frames P1 b160 capi open     CHANGED   check-ok   changed=vec.zova,vec.zova-shm(gone),vec.zova-wal(gone)  :: rc=0 open ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+frames P1 b160 capi open_ro  untouched check-ok   changed=vec.zova-shm  :: rc=0 open_ro ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+frames P1 b160 capi bind     CHANGED   check-ok   changed=vec.zova,vec.zova-shm(gone),vec.zova-wal(gone)  :: rc=0 bindinto ZOVA_SQLITE_ERROR file is not a database
+frames P1 b160 cli info      CHANGED   check-ok   changed=vec.zova,vec.zova-shm(gone),vec.zova-wal(gone)  :: rc=3 info open failed: NotZovaDatabase
+frames P1 b89 capi open      untouched check-ok   changed=vec.zova-shm  :: rc=0 open ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+frames P1 b89 capi open_ro   untouched check-ok   changed=vec.zova-shm  :: rc=0 open_ro ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+frames P1 b89 capi bind      CHANGED   check-ok   changed=vec.zova,vec.zova-cwal-own,vec.zova-shm(gone),vec.zova-wal(gone)  :: rc=0 bindinto ZOVA_SQLITE_ERROR SqliteError
+frames P1 b89 cli check      untouched check-ok   changed=vec.zova-shm  :: rc=3 check open failed: NotZovaDatabase
+frames P1 sqlite3 cli read   CHANGED   check-ok   changed=vec.zova,vec.zova-shm(gone),vec.zova-wal(gone)  :: rc=1 Parse error in 2nd command line argument: file is not a database (26)
+frames P1 python read        CHANGED   check-ok   changed=vec.zova,vec.zova-shm(gone),vec.zova-wal(gone)  :: DatabaseError: file is not a database
+frames P1 python ro          untouched check-ok   changed=vec.zova-shm  :: DatabaseError: file is not a database
+frames P1 python write       CHANGED   check-ok   changed=vec.zova,vec.zova-shm(gone),vec.zova-wal(gone)  :: DatabaseError: file is not a database
+frames P2 b160 capi open     untouched check-ok   changed=vec.zova-shm(gone)  :: rc=0 open ZOVA_UNSUPPORTED_FUTURE_FORMAT UnsupportedFutureFormat
+frames P2 b160 capi open_ro  CHANGED   check-ok   changed=vec.zova-shm,vec.zova-wal(new) foreign -wal present :: rc=0 open_ro ZOVA_UNSUPPORTED_FUTURE_FORMAT UnsupportedFutureFormat
+frames P2 b160 capi bind     untouched check-ok   changed=vec.zova-shm(gone)  :: rc=0 bindinto ZOVA_UNSUPPORTED_ZOVA_VERSION UnsupportedZovaVersion
+frames P2 b160 cli info      untouched check-ok   changed=vec.zova-shm(gone)  :: rc=3 info open failed: UnsupportedFutureFormat
+frames P2 b89 capi open      CHANGED   check-ok   changed=vec.zova-shm,vec.zova-wal(new) foreign -wal present :: rc=0 open ZOVA_BOUND_STORE_INVALID BoundStoreInvalid
+frames P2 b89 capi open_ro   CHANGED   check-ok   changed=vec.zova-shm,vec.zova-wal(new) foreign -wal present :: rc=0 open_ro ZOVA_BOUND_STORE_INVALID BoundStoreInvalid
+frames P2 b89 capi bind      CHANGED   check-ok   changed=vec.zova,vec.zova-cwal-own,vec.zova-shm(gone)  :: rc=0 bindinto ZOVA_OK
+frames P2 b89 cli check      CHANGED   check-ok   changed=vec.zova-shm,vec.zova-wal(new) foreign -wal present :: rc=3 check open failed: BoundStoreInvalid
+frames P2 sqlite3 cli read   untouched check-ok   changed=vec.zova-shm(gone)  :: rc=0 42
+frames P2 python read        untouched check-ok   changed=vec.zova-shm(gone)  :: ok [(42,)]
+frames P2 python ro          CHANGED   check-ok   changed=vec.zova-shm,vec.zova-wal(new) foreign -wal present :: ok [(42,)]
+frames P2 python write       CHANGED   check-FAIL changed=vec.zova,vec.zova-shm(gone)  :: ok []
+frames P3 b160 capi open     untouched check-ok   changed=-  :: rc=0 open ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+frames P3 b160 capi open_ro  untouched check-ok   changed=-  :: rc=0 open_ro ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+frames P3 b160 capi bind     untouched check-ok   changed=-  :: rc=0 bindinto ZOVA_SQLITE_ERROR file is not a database
+frames P3 b160 cli info      untouched check-ok   changed=-  :: rc=3 info open failed: NotZovaDatabase
+frames P3 b89 capi open      untouched check-ok   changed=-  :: rc=0 open ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+frames P3 b89 capi open_ro   untouched check-ok   changed=-  :: rc=0 open_ro ZOVA_NOT_ZOVA_DATABASE NotZovaDatabase
+frames P3 b89 capi bind      CHANGED   check-ok   changed=vec.zova-cwal-own  :: rc=0 bindinto ZOVA_SQLITE_ERROR SqliteError
+frames P3 b89 cli check      untouched check-ok   changed=-  :: rc=3 check open failed: NotZovaDatabase
+frames P3 sqlite3 cli read   untouched check-ok   changed=-  :: rc=1 Parse error in 2nd command line argument: file is not a database (26)
+frames P3 python read        untouched check-ok   changed=-  :: DatabaseError: file is not a database
+frames P3 python ro          untouched check-ok   changed=-  :: DatabaseError: file is not a database
+frames P3 python write       untouched check-ok   changed=-  :: DatabaseError: file is not a database
+
+summary: cells untouched (only -shm may change) and set check after undo
+  clean  P0: untouched 5/12  check-ok 11/12
+  clean  P1: untouched 11/12  check-ok 12/12
+  clean  P2: untouched 5/12  check-ok 11/12
+  clean  P3: untouched 11/12  check-ok 12/12
+  frames P0: untouched 5/12  check-ok 11/12
+  frames P1: untouched 5/12  check-ok 12/12
+  frames P2: untouched 5/12  check-ok 11/12
+  frames P3: untouched 11/12  check-ok 12/12
+
+# check-FAIL details
+frames P2 python write: after undo 'check open failed: SqliteError'; sqlite3 integrity_check on a copy of vec.zova + vec.zova-wal: 'database disk image is malformed (11)' (a foreign write to the db file while the WAL was hidden, then the hidden frames restored)
+clean/frames P0, clean P2 b89 capi bind: ZOVA_OK, the member now belongs to the other set; original set 'check open failed: BoundStoreInvalid' (report 3.2 b)
+clean/frames P3 b89 capi bind: refused (SqliteError) but vec.zova-cwal-own was rewritten before the refusal; original set check still ok

@@ -1,0 +1,4 @@
+workload done: solo=423 multi=422 bind=65 unbind=31 delete=32 ckpt=73 vacuum=18 update=72 reopen=16 passive=48 errors=0
+phase B
+workload 400/600
+workload done: solo=225 multi=213 bind=24 unbind=17 delete=13 ckpt=33 vacuum=20 update=26 reopen=10 passive=19 errors=0

@@ -1,0 +1,31 @@
+workload done: solo=423 multi=422 bind=65 unbind=31 delete=32 ckpt=73 vacuum=18 update=72 reopen=16 passive=48 errors=0
+phase B
+STALLED
+PID 167760 - process
+TID 167760:
+#0  0x00007fbdf0e67c5b clock_nanosleep@GLIBC_2.2.5
+#1  0x00007fbdf0e73f77 __nanosleep
+#2  0x00000000014b7205 unixSleep
+#3  0x00000000014ca8e0 sqlite3OsSleep
+#4  0x00000000014c77fa sqliteDefaultBusyCallback
+#5  0x00000000014df9e1 sqlite3InvokeBusyHandler
+#6  0x00000000014d6008 btreeInvokeBusyHandler
+#7  0x00000000014e884e walBusyLock
+#8  0x00000000014e8dca walCheckpoint
+#9  0x00000000014e8722 sqlite3WalCheckpoint
+#10 0x000000000159d82f sqlite3PagerCheckpoint
+#11 0x000000000159d70e sqlite3BtreeCheckpoint
+#12 0x00000000014c8a48 sqlite3Checkpoint
+#13 0x00000000014c8963 sqlite3_wal_checkpoint_v2
+#14 0x0000000001299284 cwal.cwal.Conn.checkpointMemberMode
+#15 0x000000000140c03f database.cwal_set.checkpoint
+#16 0x000000000140b62e database.wal.checkpoint
+#17 0x000000000140ae8a zova.Database.checkpoint
+#18 0x0000000001255ddb repl_tool.workload
+#19 0x0000000001258336 repl_tool.main
+#20 0x0000000001259032 start.main
+#21 0x00007fbdf0dab301 __libc_start_call_main
+#22 0x00007fbdf0dab418 __libc_start_main@@GLIBC_2.34
+#23 0x00000000014af935 _start
+workload 0/600
+workload 200/600

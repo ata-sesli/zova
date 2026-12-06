@@ -1,0 +1,329 @@
+diff --git a/build.zig b/build.zig
+index 0801717..5e90778 100644
+--- a/build.zig
++++ b/build.zig
+@@ -80,9 +80,13 @@ pub fn build(b: *std.Build) void {
+         .optimize = optimize,
+         .link_libc = true,
+     });
++    // Replication prototype: the wrapper TU (it includes the unmodified
++    // amalgamation) replaces sqlite3.c; sqlite_dbpage serves the producer's
++    // bootstrap images and E3's page hashes.
++    sqlite_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+     sqlite_module.addCSourceFile(.{
+-        .file = b.path("vendor/sqlite3.53.4/sqlite3.c"),
+-        .flags = sqlite_c_flags,
++        .file = b.path("proto/zova_apply.c"),
++        .flags = std.mem.concat(b.allocator, []const u8, &.{ sqlite_c_flags, &.{"-DSQLITE_ENABLE_DBPAGE_VTAB"} }) catch @panic("out of memory"),
+     });
+     if (sqlite_diagnostics) addSqliteDiagnostics(sqlite_module, b);
+     const sqlite_lib = b.addLibrary(.{
+@@ -544,6 +548,18 @@ pub fn build(b: *std.Build) void {
+     });
+     commit_modes_benchmark.root_module.addImport("zova", zova_module);
+     const install_commit_modes = b.addInstallArtifact(commit_modes_benchmark, .{});
++    if (cwal_modules) |cwal| {
++        const repl_module = b.createModule(.{ .root_source_file = b.path("proto/repl_mod.zig"), .target = target, .optimize = optimize, .link_libc = true });
++        repl_module.addImport("cwal_sys", cwal.sys);
++        const repl_tool = b.addExecutable(.{
++            .name = "zova-repl",
++            .root_module = b.createModule(.{ .root_source_file = b.path("proto/repl_tool.zig"), .target = target, .optimize = optimize, .link_libc = true }),
++        });
++        repl_tool.root_module.addImport("zova", zova_module);
++        repl_tool.root_module.addImport("zova_repl", repl_module);
++        repl_tool.root_module.addImport("cwal_sys", cwal.sys);
++        b.step("repl-proto", "Replication prototype tool").dependOn(&b.addInstallArtifact(repl_tool, .{}).step);
++    }
+     b.step("build-commit-modes", "Build the issue-303 CWAL against plain WAL benchmark").dependOn(&install_commit_modes.step);
+ 
+     // Issue #265: multi-handle stress programs and the reader-scaling
+@@ -973,6 +989,16 @@ pub fn build(b: *std.Build) void {
+         const driver = b.addExecutable(.{ .name = "zova-cwal-membership", .root_module = driver_module });
+         const driver_step = b.step("cwal-membership-driver", "Build the CWAL membership torture driver (#295) with test hooks");
+         driver_step.dependOn(&b.addInstallArtifact(driver, .{}).step);
++
++        // Replication prototype, E4: the standby applier, with the same hooks.
++        const standby_module = b.createModule(.{ .root_source_file = b.path("src/repl_standby.zig"), .target = target, .optimize = optimize, .link_libc = true });
++        standby_module.addOptions("zova_build_options", zova_build_options);
++        standby_module.addImport("cwal_sys", cwal.sys);
++        standby_module.addOptions("cwal_options", hooked_options);
++        standby_module.addOptions("plugin_fixture_options", plugin_fixture_options);
++        addSqlite(standby_module, b, sqlite_lib);
++        const standby = b.addExecutable(.{ .name = "zova-repl-standby", .root_module = standby_module });
++        b.step("repl-standby", "Replication prototype standby (E4) with CWAL test hooks").dependOn(&b.addInstallArtifact(standby, .{}).step);
+     }
+     test_step.dependOn(cwal_test_step);
+ 
+diff --git a/src/cwal/cwal.zig b/src/cwal/cwal.zig
+index 7ab8a81..bbf26f9 100644
+--- a/src/cwal/cwal.zig
++++ b/src/cwal/cwal.zig
+@@ -23,6 +23,8 @@ const std = @import("std");
+ const builtin = @import("builtin");
+ const c = @import("sqlite_c");
+ const sys = @import("cwal_sys");
++/// Replication prototype (prototypes/replication): source history and gate.
++pub const repl = @import("repl.zig");
+ 
+ /// The libc functions that Zig's std declares as well, called through
+ /// `std.c` instead of `cwal_sys`: generated C must not declare one function
+@@ -345,6 +347,12 @@ pub const fault = struct {
+         return false;
+     }
+ 
++    /// Replication prototype (E4): crash at the `d`th event from now.
++    pub fn crashAfter(d: u64) void {
++        if (!hooks) return;
++        crash_at = @atomicLoad(u64, &events, .seq_cst) + d;
++    }
++
+     pub fn count() u64 {
+         return @atomicLoad(u64, &events, .seq_cst);
+     }
+@@ -1241,6 +1249,16 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
+             _ = sys.usleep(test_delay.ckpt_scan_delay_us);
+         }
+     }
++    // Replication prototype: the G1 gate on the read-slot range, which
++    // SQLite takes EXCLUSIVE only to restart or truncate the WAL.
++    if (conn) |cn| if (cn.repl) |r| {
++        if (offset == wal_read_lock0 + 1 and n == 4 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE and !fault.mutated("no-repl-gate")) {
++            var h: [48]u8 = undefined;
++            if (!(readHeaderCopies(f, &h) orelse false)) return c.SQLITE_BUSY;
++            const hf = Conn.headerFields(&h);
++            if (!r.gate(f.member, f.path, hf.salts, hf.mx)) return c.SQLITE_BUSY;
++        }
++    };
+     const rc = realMethods(f).xShmLock.?(f.real, offset, n, flags);
+     if (conn) |cn| {
+         if (offset == 1 and n >= 2 and flags & c.SQLITE_SHM_EXCLUSIVE != 0 and flags & c.SQLITE_SHM_LOCK != 0)
+@@ -2058,6 +2076,17 @@ pub const Options = struct {
+     /// Slots of a bind's candidate (`pending`) at open: an opener that is
+     /// alone puts them on the page as pending (#295 section 4.8).
+     pending: u32 = 0,
++    /// Replication prototype: the set declares cwal-2-repl, so the gate and
++    /// the copy hooks run when `<main>-repl/` exists.
++    replication: bool = false,
++    /// Replication prototype, standby (design 4.2): replay mode. The
++    /// applier's commits write no markers (the source's markers arrive in
++    /// the page images), and recovery leaves markers alone: redo from the
++    /// envelope store repairs a torn apply (feasibility B8).
++    replica: bool = false,
++    /// With `replica`: recovery still runs the marker rollback (E4's H2
++    /// experiment).
++    replica_marker_recovery: bool = false,
+ };
+ 
+ /// The members a set lists (#295): per slot, the member's resolved path
+@@ -2268,6 +2297,13 @@ pub const Conn = struct {
+     /// `holdAlone`: no other handle has the set open; the gates let this
+     /// one write and checkpoint without reservations.
+     alone_held: bool = false,
++    /// Replication prototype: the history, or null (not replicated).
++    repl: ?*repl.Source = null,
++    /// Replication prototype: the producer's reads take full cuts.
++    repl_full_cut: bool = false,
++    /// Replication prototype: `Options.replica`, `replica_marker_recovery`.
++    replica: bool = false,
++    replica_markers: bool = false,
+ 
+     // Transaction state.
+     txn: Txn = .none,
+@@ -2421,6 +2457,9 @@ pub const Conn = struct {
+         }
+         std.debug.assert(conn.present == present);
+         conn.main_id = fileId(conn.paths[0].ptr);
++        if (options.replication) conn.repl = repl.Source.open(conn.paths[0]);
++        conn.replica = options.replica;
++        conn.replica_markers = options.replica_marker_recovery;
+         const id = claimSlot(conn) orelse {
+             conn.freeMembers();
+             return error.Io;
+@@ -2676,6 +2715,21 @@ pub const Conn = struct {
+         // SQLite rolls back an open transaction here, which may run the
+         // rollback hook: the page and the lock file stay until it is done.
+         conn.finalizeCached();
++        // Replication prototype: the last close deletes the WALs without the
++        // (4, 4) lock, so it checkpoints only when every frame is copied.
++        if (!conn.alone_held) if (conn.repl) |r| r.trace("conn-close not alone (no close rule)", .{});
++        if (conn.alone_held) if (conn.repl) |r| if (conn.db) |db| {
++            var keep = false;
++            for (0..max_members) |m| {
++                if (!conn.has(m)) continue;
++                const h = conn.replHeader(m) orelse {
++                    keep = true;
++                    continue;
++                };
++                if (!r.closeAllows(m, conn.paths[m].ptr, h.salts, h.mx)) keep = true;
++            }
++            if (keep) _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
++        };
+         if (conn.db) |db| _ = c.sqlite3_close_v2(db);
+         conn.db = null;
+         // The last handle closed with every commit finished: the next
+@@ -2712,9 +2766,41 @@ pub const Conn = struct {
+             @atomicStore(u64, &registry_set[conn.id], 0, .seq_cst);
+             @atomicStore(?*Conn, &registry[conn.id], null, .seq_cst);
+         }
++        if (conn.repl) |r| r.close();
++        conn.repl = null;
+         conn.freeMembers();
+     }
+ 
++    pub const ReplHeader = struct { salts: [8]u8, mx: u32, page_size: u32 };
++
++    /// Replication prototype: member m's live wal-index header.
++    pub fn replHeader(conn: *Conn, m: usize) ?ReplHeader {
++        const f = conn.member_db[m] orelse return null;
++        var h: [48]u8 = undefined;
++        if (!(readHeaderCopies(f, &h) orelse return null)) return null;
++        return headerFields(&h);
++    }
++
++    pub fn headerFields(h: *const [48]u8) ReplHeader {
++        const psz = std.mem.readInt(u16, h[14..16], native_endian);
++        return .{ .salts = h[32..40].*, .mx = std.mem.readInt(u32, h[16..20], native_endian), .page_size = if (psz == 1) 65536 else psz };
++    }
++
++    /// Replication prototype: copy member m's frames up to its live header
++    /// (before a RESTART or TRUNCATE checkpoint, under R[m] EX, so no
++    /// window is open on m).
++    pub fn replCopyLive(conn: *Conn, m: usize) void {
++        const r = conn.repl orelse return;
++        if (r.slot(m).active != 1 or !r.streamOf(m, conn.paths[m].ptr)) return;
++        const h = conn.replHeader(m) orelse return;
++        if (!r.lockSlot(m, true)) return;
++        defer r.unlockSlot(m);
++        var buf: [4200]u8 = undefined;
++        const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[m]}) catch return;
++        r.copyTo(m, wal.ptr, h.salts, h.mx, h.page_size) catch return;
++        r.st.inline_copies += 1;
++    }
++
+     /// Free each member's path and schema name, then the handle.
+     fn freeMembers(conn: *Conn) void {
+         for (0..max_members) |s| {
+@@ -3276,7 +3362,7 @@ pub const Conn = struct {
+         var max_txn: u64 = 0;
+         for (0..max_members) |i| {
+             if (!conn.has(i)) continue;
+-            markers[i] = if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i]);
++            markers[i] = if (conn.replica and !conn.replica_markers) .{} else if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i]);
+             max_txn = @max(max_txn, markers[i].txn);
+             conn.log("recover member {d} txn={d} mask={d}", .{ i, markers[i].txn, markers[i].mask });
+         }
+@@ -4051,6 +4137,13 @@ pub const Conn = struct {
+         const rc = pinWriteLock(f);
+         if (rc != c.SQLITE_OK) return rc;
+         if (flags & c.SQLITE_SHM_EXCLUSIVE == 0) return c.SQLITE_OK;
++        if (conn.repl) |r| {
++            var h: [48]u8 = undefined;
++            if (readHeaderCopies(f, &h) orelse false) {
++                const hf = headerFields(&h);
++                if (r.writeBlocked(m, f.path, hf.salts, hf.mx)) return c.SQLITE_FULL;
++            }
++        }
+         if (!conn.gateWrite(m)) return conn.refusalCode();
+         conn.write_locked |= slotBit(m);
+         return c.SQLITE_OK;
+@@ -4203,6 +4296,9 @@ pub const Conn = struct {
+         test_delay.hitm("ckpt-m", m);
+         conn.ckpt_member = @intCast(m);
+         defer conn.ckpt_member = null;
++        // Replication prototype: copy first, so the restart the gate checks
++        // finds nothing uncopied (P-S5).
++        if (mode >= c.SQLITE_CHECKPOINT_RESTART and !fault.mutated("no-repl-copy")) conn.replCopyLive(m);
+         const rc = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, mode, &out.log_frames, &out.checkpointed_frames);
+         if (rc != c.SQLITE_OK and rc != c.SQLITE_BUSY) return error.Io;
+         out.ran = rc == c.SQLITE_OK;
+@@ -4752,7 +4848,7 @@ pub const Conn = struct {
+         var attempt: u32 = 0;
+         while (true) : (attempt += 1) {
+             const result = switch (kind) {
+-                .read => conn.readOnce(gap_us, start, attempt != 0),
++                .read => conn.readOnce(gap_us, start, attempt != 0 or conn.repl_full_cut),
+                 .occ => conn.occOnce(start, attempt != 0),
+                 .declared => conn.declaredOnce(rmask, wmask, start),
+             };
+@@ -5069,7 +5165,7 @@ pub const Conn = struct {
+     /// commit hook accepts the next commit. Call `endCommit` once that
+     /// statement has run.
+     pub fn writeMarkers(conn: *Conn) Error!void {
+-        if (conn.mode != .cwal or fault.mutated("no-markers")) return;
++        if (conn.mode != .cwal or conn.replica or fault.mutated("no-markers")) return;
+         // A membership commit's markers also go to `marker_extra`, and it
+         // writes them on main alone too: under #295's fix B they replace
+         // every marker of a present member that named a removed store.
+@@ -5179,7 +5275,7 @@ pub const Conn = struct {
+         };
+         const ro = ro_txn | conn.memberOpRead(w);
+         // A cross-file commit without markers could not be recovered.
+-        if (@popCount(w) >= 2 and (conn.marker_num == 0 or conn.marker_mask != w) and !fault.mutated("no-markers")) {
++        if (@popCount(w) >= 2 and (conn.marker_num == 0 or conn.marker_mask != w) and !conn.replica and !fault.mutated("no-markers")) {
+             conn.violation = true;
+             conn.refused = .protocol;
+             return 1;
+diff --git a/src/database/commit_protocol.zig b/src/database/commit_protocol.zig
+index 7f0f20e..df64a03 100644
+--- a/src/database/commit_protocol.zig
++++ b/src/database/commit_protocol.zig
+@@ -41,6 +41,9 @@ pub const meta_key = "commit_protocol";
+ pub const cwal_value = "cwal-2";
+ /// The value of 1.6.0 `-Dexperimental-cwal` builds: dense member positions.
+ pub const cwal1_value = "cwal-1";
++/// Replication prototype (prototypes/replication): a replication-enabled
++/// set declares this value, which every build without replication refuses.
++pub const repl_value = "cwal-2-repl";
+ 
+ pub const marker_table = "_zova_cwal_marker";
+ /// Row 0 holds `(txn, mask)` in every member; row 1 holds main's writer epoch.
+@@ -138,6 +141,7 @@ pub fn mainDeclaresProtocol(db: *sqlite.Database) Error!bool {
+ /// value is a protocol this release does not know.
+ pub fn requireCurrent(value: []const u8) Error!void {
+     if (std.mem.eql(u8, value, cwal_value)) return;
++    if (std.mem.eql(u8, value, repl_value)) return;
+     if (std.mem.eql(u8, value, cwal1_value)) return error.MigrationRequired;
+     return error.UnsupportedZovaVersion;
+ }
+diff --git a/src/database/cwal_set.zig b/src/database/cwal_set.zig
+index 4501a3f..5beb9a0 100644
+--- a/src/database/cwal_set.zig
++++ b/src/database/cwal_set.zig
+@@ -69,6 +69,8 @@ const Members = struct {
+     slots: [max_set_members]u8 = undefined,
+     /// Slots of a bind's candidate: its pending key, not a row (#295).
+     pending: u32 = 0,
++    /// Replication prototype: main declares cwal-2-repl.
++    repl: bool = false,
+ 
+     fn deinit(self: *Members) void {
+         for (self.paths[0..self.len], self.schemas[0..self.len]) |path, schema| {
+@@ -150,6 +152,7 @@ fn readMembers(main_path: [:0]const u8) Error!Members {
+         if (try metadataValueAlloc(allocator, &db, commit_protocol.meta_key)) |value| {
+             defer allocator.free(value);
+             try commit_protocol.requireCurrent(value);
++            members.repl = std.mem.eql(u8, value, commit_protocol.repl_value);
+         }
+     }
+     try members.add(main_path, "main", 0);
+@@ -326,6 +329,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
+         .autocheckpoint = 1000,
+         .resolver = resolveMembers,
+         .pending = members.pending,
++        .replication = members.repl,
+     };
+     if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
+     const conn = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
+diff --git a/src/database/migration.zig b/src/database/migration.zig
+index 84ecb56..9327e1b 100644
+--- a/src/database/migration.zig
++++ b/src/database/migration.zig
+@@ -111,7 +111,7 @@ pub fn classifyCommitProtocol(path: [:0]const u8) Error!CommitProtocolProbe {
+         return if (cwal1) .cwal1 else .legacy;
+     }
+     const bytes = value orelse return .plain_wal;
+-    return if (std.mem.eql(u8, bytes, commit_protocol.cwal_value)) .cwal2 else .unsupported;
++    return if (std.mem.eql(u8, bytes, commit_protocol.cwal_value) or std.mem.eql(u8, bytes, commit_protocol.repl_value)) .cwal2 else .unsupported;
+ }
+ 
+ pub const migration_steps = [_]MigrationStep{

@@ -1,0 +1,76 @@
+# E5 run after the fail-closed fix, before the zero-salt (sealed_now) fix: policy-retain shows the wrong cut position.
+policy-invalidate: ok: a checkpoint copies inline (inline=3, 80 ms); writer restarts at the limit invalidate (reason copy_lag, slot 1); producer stops rc=3
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  write 20 multi: rc=0 e5 write: committed=20 err=none ms=287
+  ckpt truncate: rc=0 e5 ckpt: members=3 busy=0 wal_frames=0 ms=80
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=0 limit=200 refusals=0 allows=3 seals=10 inline=3 close_refusals=2 backpressure=0
+  write 400 multi: rc=0 e5 write: committed=400 err=none ms=6084
+  status: rc=0 invalid=1 reason=1 slot=1 c=120 policy=0 limit=200 refusals=0 allows=3 seals=10 inline=3 close_refusals=2 backpressure=0
+  wal bytes: rc=0 
+  ckpt truncate: rc=0 e5 ckpt: members=3 busy=0 wal_frames=0 ms=0
+  produce 1: rc=3 producer: history invalidated (reason 1); stopping
+policy-retain: PROBLEM: writer restarts refused (3), WAL grows to 10069312 bytes; a checkpoint copies inline and truncates (165 ms); history verifies
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  write 400 multi: rc=0 e5 write: committed=400 err=none ms=5826
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=1 limit=0 refusals=3 allows=0 seals=4 inline=0 close_refusals=2 backpressure=0
+  wal bytes: rc=0 s1=10069312 s2=0 zova-wal=8231792
+  ckpt truncate: rc=0 e5 ckpt: members=3 busy=0 wal_frames=0 ms=165
+  wal bytes: rc=0 
+  produce 1: rc=0 producer: 1 cuts (last k=3), 0 skipped
+  verify_e3: rc=1 cuts=3 slot_cuts=9 hash_ok=7 hash_skip=0 mismatch=2 errors=2 |    k=3 slot 0 stream 1 c=0: replay hash differs (size 46) |    k=3 slot 1 stream 1 c=0: replay hash differs (size 42)
+bypass: PROBLEM: raw/pragma checkpoints held the WAL=True; unbind: unbind: ok ms=73; last close kept WALs=False; verify rc=0
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  write 50 multi: rc=0 e5 write: committed=50 err=none ms=511
+  wal bytes: rc=0 s1=1236032 s2=0 zova-wal=1021792
+  sql main: rc=0 e5 sql: rc=5 log=-1 ckpt=-1 ms=0
+  sql s1: rc=0 e5 sql: rc=1 log=-1 ckpt=-1 ms=0
+  pragma main: rc=0 e5 pragma: busy=1 log=-1 ckpt=-1 ms=0
+  pragma s1: rc=0 e5 pragma: err=SqliteError
+  wal bytes: rc=0 s1=1236032 s2=0 zova-wal=1021792
+  unbind 1: rc=0 e5 unbind: ok ms=73
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=1 limit=0 refusals=0 allows=1 seals=10 inline=1 close_refusals=11 backpressure=0
+  wal bytes: rc=0 s1=0 s2=0 zova-wal=1038272
+  close 5: rc=0 e5 close: committed=5 err=none ms=75
+  wal bytes: rc=0 s1=0 s2=0 zova-wal=1120672
+  produce 1: rc=0 producer: 1 cuts (last k=3), 0 skipped
+  verify_e3: rc=0 cuts=3 slot_cuts=8 hash_ok=8 hash_skip=0 mismatch=0 errors=0
+crash-before: ok: killed=True; invalid after the crash=0; producer rc=0; verify rc=0
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  write 400 multi {'REPL_CRASH_INVAL': 'before'}: rc=-9 
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=0 limit=100 refusals=0 allows=0 seals=3 inline=0 close_refusals=0 backpressure=0
+  wal bytes: rc=0 s1=4136512 s2=0 zova-wal=3431992
+  produce 1: rc=0 producer: 1 cuts (last k=3), 0 skipped
+  verify_e3: rc=0 cuts=3 slot_cuts=9 hash_ok=9 hash_skip=0 mismatch=0 errors=0
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=0 limit=100 refusals=0 allows=0 seals=6 inline=0 close_refusals=0 backpressure=0
+crash-unsynced: ok: killed=True; invalid after the crash=1; producer rc=3; verify rc=None
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  write 400 multi {'REPL_CRASH_INVAL': 'unsynced'}: rc=-9 
+  status: rc=0 invalid=1 reason=1 slot=1 c=0 policy=0 limit=100 refusals=0 allows=0 seals=3 inline=0 close_refusals=0 backpressure=0
+  wal bytes: rc=0 s1=4136512 s2=0 zova-wal=3431992
+  produce 1: rc=3 producer: history invalidated (reason 1); stopping
+  ckpt truncate: rc=0 e5 ckpt: members=3 busy=0 wal_frames=0 ms=1
+  status: rc=0 invalid=1 reason=1 slot=1 c=0 policy=0 limit=100 refusals=0 allows=0 seals=3 inline=0 close_refusals=0 backpressure=0
+crash-after: ok: killed=True; invalid after the crash=1; producer rc=3; verify rc=None
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  write 400 multi {'REPL_CRASH_INVAL': 'after'}: rc=-9 
+  status: rc=0 invalid=1 reason=1 slot=1 c=0 policy=0 limit=100 refusals=0 allows=0 seals=3 inline=0 close_refusals=0 backpressure=0
+  wal bytes: rc=0 s1=4136512 s2=0 zova-wal=3431992
+  produce 1: rc=3 producer: history invalidated (reason 1); stopping
+  ckpt truncate: rc=0 e5 ckpt: members=3 busy=0 wal_frames=0 ms=0
+  status: rc=0 invalid=1 reason=1 slot=1 c=0 policy=0 limit=100 refusals=0 allows=0 seals=3 inline=0 close_refusals=0 backpressure=0
+adopt-io: ok: gate released the restart=False; invalid after=0/0; verify rc=0
+  produce 2: rc=0 producer: 2 cuts (last k=2), 0 skipped
+  ckpt truncate: rc=0 e5 ckpt: members=3 busy=0 wal_frames=0 ms=12
+  wal bytes: rc=0 
+  write 10 multi {'REPL_FAULT': 'adopt-io'}: rc=0 e5 write: committed=10 err=none ms=119
+  wal bytes: rc=0 s1=247232 s2=0 zova-wal=197792
+  ckpt truncate {'REPL_FAULT': 'adopt-io'}: rc=0 e5 ckpt: members=3 busy=3 wal_frames=108 ms=30176
+  wal bytes: rc=0 s1=247232 s2=0 zova-wal=197792
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=0 limit=0 refusals=110 allows=3 seals=9 inline=4 close_refusals=2 backpressure=0
+  write 5 multi: rc=0 e5 write: committed=5 err=none ms=133
+  produce 2: rc=0 producer: 2 cuts (last k=4), 0 skipped
+  status: rc=0 invalid=0 reason=0 slot=0 c=0 policy=0 limit=0 refusals=110 allows=3 seals=11 inline=4 close_refusals=6 backpressure=0
+  verify_e3: rc=0 cuts=4 slot_cuts=12 hash_ok=12 hash_skip=0 mismatch=0 errors=0
+cases=7 problems=2 policy-retain bypass
+exit=1 secs=75
+

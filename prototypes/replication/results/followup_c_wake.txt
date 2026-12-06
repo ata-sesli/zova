@@ -1,0 +1,143 @@
+# Follow-up C: wake-up variants 5 and 6, coalescing and minimum cut intervals
+# followup/run_wake.sh 3 3 (ReleaseFast, no eatmydata, protocol=cwal stores=2, 3 s per point, variants interleaved per repetition)
+# commits/s = commits over the sum of commit times (bench/commit_modes.zig); in gap20ms it is an inverse mean latency, not throughput
+# writer_cpu_s for v5 includes the producer thread (same process); producer_cpu_s is the producer thread or process alone (RUSAGE_THREAD)
+# env_lat = commit (first uncut commit, stamped by the WAL hook) to the cut being durable in cuts.log
+
+## summary (medians of 3)
+== pass=full shape=single-main
+  base            n=3 commits/s=220.5 p50_us=4104 p99_us=20200 writer_cpu_s=0.59
+  disabled        n=3 commits/s=203.0 (92%) p50_us=4957 (121%) p99_us=6112 (30%) writer_cpu_s=0.83
+  enabled         n=3 commits/s=206.6 (94%) p50_us=4744 (116%) p99_us=6087 (30%) writer_cpu_s=0.84
+  enabled-nohook  n=3 commits/s=207.6 (94%) p50_us=4748 (116%) p99_us=6148 (30%) writer_cpu_s=0.88
+  v4-poll-1ms     n=3 commits/s=123.2 (56%) p50_us=7632 (186%) p99_us=18743 (93%) writer_cpu_s=0.56 cuts=131 env_lat_p50_ms=43.2 env_lat_p99_ms=131.1 producer_cpu_s=0.70 writer_wakes=0 idle=0
+  v4-poll-10ms    n=3 commits/s=151.2 (69%) p50_us=6685 (163%) p99_us=26949 (133%) writer_cpu_s=0.57 cuts=95 env_lat_p50_ms=52.0 env_lat_p99_ms=168.0 producer_cpu_s=0.48 writer_wakes=0 idle=0
+  v5-wake-0       n=3 commits/s=112.9 (51%) p50_us=8137 (198%) p99_us=29852 (148%) writer_cpu_s=1.04 cuts=114 env_lat_p50_ms=45.3 env_lat_p99_ms=128.0 producer_cpu_s=0.58 writer_wakes=0 idle=0
+  v5-wake-10ms    n=3 commits/s=118.8 (54%) p50_us=7615 (186%) p99_us=27899 (138%) writer_cpu_s=1.33 cuts=119 env_lat_p50_ms=42.3 env_lat_p99_ms=82.7 producer_cpu_s=0.75 writer_wakes=0 idle=0
+  v5-wake-50ms    n=3 commits/s=150.3 (68%) p50_us=5465 (133%) p99_us=25844 (128%) writer_cpu_s=1.06 cuts=61 env_lat_p50_ms=70.8 env_lat_p99_ms=252.7 producer_cpu_s=0.34 writer_wakes=0 idle=0
+  v6-wake-0       n=3 commits/s=115.9 (53%) p50_us=7986 (195%) p99_us=26098 (129%) writer_cpu_s=0.52 cuts=119 env_lat_p50_ms=44.4 env_lat_p99_ms=99.2 producer_cpu_s=0.75 writer_wakes=0 idle=1
+  v6-wake-10ms    n=3 commits/s=113.2 (51%) p50_us=7903 (193%) p99_us=25357 (126%) writer_cpu_s=0.53 cuts=117 env_lat_p50_ms=45.2 env_lat_p99_ms=85.1 producer_cpu_s=0.76 writer_wakes=0 idle=1
+  v6-wake-50ms    n=3 commits/s=136.1 (62%) p50_us=5498 (134%) p99_us=40415 (200%) writer_cpu_s=0.57 cuts=60 env_lat_p50_ms=70.6 env_lat_p99_ms=149.6 producer_cpu_s=0.36 writer_wakes=0 idle=0
+== pass=full shape=cross-2
+  base            n=3 commits/s=91.1 p50_us=10694 p99_us=17728 writer_cpu_s=0.98
+  disabled        n=3 commits/s=96.3 (106%) p50_us=10538 (99%) p99_us=13071 (74%) writer_cpu_s=0.96
+  enabled         n=3 commits/s=91.9 (101%) p50_us=10845 (101%) p99_us=20219 (114%) writer_cpu_s=0.86
+  enabled-nohook  n=3 commits/s=94.8 (104%) p50_us=10700 (100%) p99_us=13556 (76%) writer_cpu_s=0.98
+  v4-poll-1ms     n=3 commits/s=62.8 (69%) p50_us=15362 (144%) p99_us=32872 (185%) writer_cpu_s=0.70 cuts=87 env_lat_p50_ms=68.9 env_lat_p99_ms=129.7 producer_cpu_s=0.84 writer_wakes=0 idle=0
+  v4-poll-10ms    n=3 commits/s=67.2 (74%) p50_us=14766 (138%) p99_us=27252 (154%) writer_cpu_s=0.76 cuts=65 env_lat_p50_ms=82.3 env_lat_p99_ms=151.9 producer_cpu_s=0.68 writer_wakes=0 idle=0
+  v5-wake-0       n=3 commits/s=60.3 (66%) p50_us=15969 (149%) p99_us=36417 (205%) writer_cpu_s=1.56 cuts=78 env_lat_p50_ms=72.4 env_lat_p99_ms=166.4 producer_cpu_s=0.83 writer_wakes=0 idle=0
+  v5-wake-10ms    n=3 commits/s=62.7 (69%) p50_us=15774 (148%) p99_us=37092 (209%) writer_cpu_s=1.52 cuts=80 env_lat_p50_ms=70.7 env_lat_p99_ms=164.9 producer_cpu_s=0.81 writer_wakes=0 idle=0
+  v5-wake-50ms    n=3 commits/s=68.6 (75%) p50_us=14934 (140%) p99_us=29590 (167%) writer_cpu_s=1.45 cuts=64 env_lat_p50_ms=80.8 env_lat_p99_ms=147.3 producer_cpu_s=0.65 writer_wakes=0 idle=0
+  v6-wake-0       n=3 commits/s=59.0 (65%) p50_us=16003 (150%) p99_us=37983 (214%) writer_cpu_s=0.68 cuts=78 env_lat_p50_ms=72.0 env_lat_p99_ms=134.2 producer_cpu_s=0.81 writer_wakes=0 idle=0
+  v6-wake-10ms    n=3 commits/s=53.2 (58%) p50_us=15998 (150%) p99_us=54460 (307%) writer_cpu_s=0.51 cuts=66 env_lat_p50_ms=71.7 env_lat_p99_ms=342.2 producer_cpu_s=0.68 writer_wakes=0 idle=0
+  v6-wake-50ms    n=3 commits/s=68.6 (75%) p50_us=14264 (133%) p99_us=34542 (195%) writer_cpu_s=0.74 cuts=65 env_lat_p50_ms=82.2 env_lat_p99_ms=126.8 producer_cpu_s=0.63 writer_wakes=0 idle=1
+== pass=gap20ms shape=single-main
+  enabled         n=3 commits/s=199.2 p50_us=4939 p99_us=6867 writer_cpu_s=0.26
+  v4-poll-1ms     n=3 commits/s=163.4 p50_us=5940 p99_us=13909 writer_cpu_s=0.21 cuts=260 env_lat_p50_ms=21.1 env_lat_p99_ms=65.8 producer_cpu_s=0.83 writer_wakes=0 idle=0
+  v4-poll-10ms    n=3 commits/s=160.4 p50_us=6032 p99_us=9913 writer_cpu_s=0.23 cuts=119 env_lat_p50_ms=33.9 env_lat_p99_ms=58.1 producer_cpu_s=0.62 writer_wakes=0 idle=0
+  v5-wake-0       n=3 commits/s=188.1 p50_us=4764 p99_us=19586 writer_cpu_s=1.01 cuts=119 env_lat_p50_ms=16.1 env_lat_p99_ms=20.7 producer_cpu_s=0.73 writer_wakes=116 idle=1
+  v6-wake-0       n=3 commits/s=193.4 p50_us=5168 p99_us=7077 writer_cpu_s=0.22 cuts=122 env_lat_p50_ms=15.4 env_lat_p99_ms=35.9 producer_cpu_s=0.69 writer_wakes=118 idle=1
+  v6-wake-10ms    n=3 commits/s=214.4 p50_us=4507 p99_us=8915 writer_cpu_s=0.24 cuts=124 env_lat_p50_ms=14.2 env_lat_p99_ms=29.8 producer_cpu_s=0.70 writer_wakes=121 idle=1
+  v6-wake-50ms    n=3 commits/s=195.6 p50_us=5064 p99_us=8582 writer_cpu_s=0.23 cuts=62 env_lat_p50_ms=43.8 env_lat_p99_ms=125.7 producer_cpu_s=0.34 writer_wakes=38 idle=1
+
+## idle producer, 5 s, no commits (fc/idle)
+idle-5s poll-1ms: producer: cuts=875 skipped=0 idle=0 writer_wakes=0 lat_p50_us=0 lat_p99_us=0 lat_max_us=0 cpu_us=1091456
+idle-5s poll-10ms: producer: cuts=335 skipped=0 idle=0 writer_wakes=0 lat_p50_us=0 lat_p99_us=0 lat_max_us=0 cpu_us=512589
+idle-5s wake-0: producer: cuts=1 skipped=0 idle=50 writer_wakes=0 lat_p50_us=0 lat_p99_us=0 lat_max_us=0 cpu_us=38086
+idle-5s wake-50ms: producer: cuts=1 skipped=0 idle=49 writer_wakes=0 lat_p50_us=0 lat_p99_us=0 lat_max_us=0 cpu_us=53863
+# the prototype poller cuts even when nothing was committed (empty cuts with fsyncs)
+
+## raw
+rep=1 pass=full shape=single-main variant=base commits_per_s=220.5 commit_p50_us=4104.1 commit_p99_us=20199.5 cpu_writer_s=0.59 
+rep=1 pass=full shape=single-main variant=disabled commits_per_s=206.5 commit_p50_us=4956.7 commit_p99_us=6111.8 cpu_writer_s=0.83 
+rep=1 pass=full shape=single-main variant=enabled commits_per_s=220.4 commit_p50_us=4437.0 commit_p99_us=6081.2 cpu_writer_s=0.83 
+rep=1 pass=full shape=single-main variant=enabled-nohook commits_per_s=203.8 commit_p50_us=4861.8 commit_p99_us=6147.9 cpu_writer_s=0.89 
+rep=1 pass=full shape=single-main variant=v4-poll-1ms commits_per_s=125.0 commit_p50_us=7565.3 commit_p99_us=18743.1 cpu_writer_s=0.56 cuts=133 skipped=0 idle=0 writer_wakes=0 lat_p50_us=41409 lat_p99_us=131052 lat_max_us=135225 cpu_us=703885
+rep=1 pass=full shape=single-main variant=v4-poll-10ms commits_per_s=151.2 commit_p50_us=6796.5 commit_p99_us=12398.3 cpu_writer_s=0.65 cuts=95 skipped=0 idle=0 writer_wakes=0 lat_p50_us=52138 lat_p99_us=168008 lat_max_us=168008 cpu_us=561631
+rep=1 pass=full shape=single-main variant=v5-wake-0 commits_per_s=112.9 commit_p50_us=8137.0 commit_p99_us=26881.8 cpu_writer_s=1.40 cuts=114 skipped=0 idle=0 writer_wakes=0 lat_p50_us=45317 lat_p99_us=84029 lat_max_us=192416 cpu_us=805064
+rep=1 pass=full shape=single-main variant=v5-wake-10ms commits_per_s=118.8 commit_p50_us=7516.3 commit_p99_us=28525.4 cpu_writer_s=1.42 cuts=119 skipped=0 idle=0 writer_wakes=0 lat_p50_us=42317 lat_p99_us=84007 lat_max_us=183399 cpu_us=800316
+rep=1 pass=full shape=single-main variant=v5-wake-50ms commits_per_s=165.1 commit_p50_us=5321.1 commit_p99_us=12980.0 cpu_writer_s=1.07 cuts=61 skipped=0 idle=0 writer_wakes=0 lat_p50_us=71197 lat_p99_us=252654 lat_max_us=252654 cpu_us=343855
+rep=1 pass=full shape=single-main variant=v6-wake-0 commits_per_s=115.8 commit_p50_us=8162.6 commit_p99_us=22701.7 cpu_writer_s=0.55 cuts=118 skipped=0 idle=1 writer_wakes=0 lat_p50_us=45678 lat_p99_us=90169 lat_max_us=144166 cpu_us=788934
+rep=1 pass=full shape=single-main variant=v6-wake-10ms commits_per_s=113.2 commit_p50_us=7903.4 commit_p99_us=27901.0 cpu_writer_s=0.52 cuts=117 skipped=0 idle=0 writer_wakes=0 lat_p50_us=45245 lat_p99_us=94073 lat_max_us=146156 cpu_us=764587
+rep=1 pass=full shape=single-main variant=v6-wake-50ms commits_per_s=136.1 commit_p50_us=5084.0 commit_p99_us=40414.8 cpu_writer_s=0.57 cuts=60 skipped=0 idle=0 writer_wakes=1 lat_p50_us=69942 lat_p99_us=149582 lat_max_us=149582 cpu_us=377821
+rep=1 pass=full shape=cross-2 variant=base commits_per_s=91.1 commit_p50_us=11093.7 commit_p99_us=13919.9 cpu_writer_s=0.99 
+rep=1 pass=full shape=cross-2 variant=disabled commits_per_s=96.3 commit_p50_us=10538.2 commit_p99_us=12742.6 cpu_writer_s=0.97 
+rep=1 pass=full shape=cross-2 variant=enabled commits_per_s=91.9 commit_p50_us=10845.2 commit_p99_us=13086.7 cpu_writer_s=0.97 
+rep=1 pass=full shape=cross-2 variant=enabled-nohook commits_per_s=89.3 commit_p50_us=10900.9 commit_p99_us=22190.5 cpu_writer_s=0.98 
+rep=1 pass=full shape=cross-2 variant=v4-poll-1ms commits_per_s=64.2 commit_p50_us=15362.0 commit_p99_us=32872.1 cpu_writer_s=0.71 cuts=88 skipped=0 idle=0 writer_wakes=0 lat_p50_us=68923 lat_p99_us=129737 lat_max_us=129737 cpu_us=876351
+rep=1 pass=full shape=cross-2 variant=v4-poll-10ms commits_per_s=67.2 commit_p50_us=14765.6 commit_p99_us=27252.2 cpu_writer_s=0.77 cuts=65 skipped=0 idle=0 writer_wakes=0 lat_p50_us=82301 lat_p99_us=151924 lat_max_us=151924 cpu_us=749632
+rep=1 pass=full shape=cross-2 variant=v5-wake-0 commits_per_s=58.6 commit_p50_us=16133.2 commit_p99_us=42763.3 cpu_writer_s=1.56 cuts=76 skipped=0 idle=0 writer_wakes=0 lat_p50_us=73358 lat_p99_us=200472 lat_max_us=200472 cpu_us=830065
+rep=1 pass=full shape=cross-2 variant=v5-wake-10ms commits_per_s=68.2 commit_p50_us=14019.4 commit_p99_us=37092.1 cpu_writer_s=1.23 cuts=88 skipped=0 idle=0 writer_wakes=0 lat_p50_us=67189 lat_p99_us=151980 lat_max_us=151980 cpu_us=636579
+rep=1 pass=full shape=cross-2 variant=v5-wake-50ms commits_per_s=86.0 commit_p50_us=10917.3 commit_p99_us=29691.6 cpu_writer_s=0.70 cuts=64 skipped=0 idle=0 writer_wakes=0 lat_p50_us=75393 lat_p99_us=147331 lat_max_us=147331 cpu_us=249939
+rep=1 pass=full shape=cross-2 variant=v6-wake-0 commits_per_s=51.3 commit_p50_us=13044.4 commit_p99_us=251373.5 cpu_writer_s=0.29 cuts=78 skipped=0 idle=0 writer_wakes=0 lat_p50_us=59208 lat_p99_us=990589 lat_max_us=990589 cpu_us=343349
+rep=1 pass=full shape=cross-2 variant=v6-wake-10ms commits_per_s=53.2 commit_p50_us=15985.7 commit_p99_us=54460.3 cpu_writer_s=0.51 cuts=66 skipped=0 idle=0 writer_wakes=0 lat_p50_us=71281 lat_p99_us=342228 lat_max_us=342228 cpu_us=675462
+rep=1 pass=full shape=cross-2 variant=v6-wake-50ms commits_per_s=70.5 commit_p50_us=14264.0 commit_p99_us=28910.0 cpu_writer_s=0.74 cuts=65 skipped=0 idle=1 writer_wakes=0 lat_p50_us=82164 lat_p99_us=126843 lat_max_us=126843 cpu_us=630693
+rep=1 pass=gap20ms shape=single-main variant=enabled commits_per_s=199.2 commit_p50_us=5111.6 commit_p99_us=6867.0 cpu_writer_s=0.24 
+rep=1 pass=gap20ms shape=single-main variant=v4-poll-1ms commits_per_s=163.4 commit_p50_us=5940.0 commit_p99_us=13909.3 cpu_writer_s=0.21 cuts=260 skipped=0 idle=0 writer_wakes=0 lat_p50_us=21072 lat_p99_us=65834 lat_max_us=129120 cpu_us=832635
+rep=1 pass=gap20ms shape=single-main variant=v4-poll-10ms commits_per_s=117.1 commit_p50_us=8813.9 commit_p99_us=11166.6 cpu_writer_s=0.24 cuts=110 skipped=0 idle=0 writer_wakes=0 lat_p50_us=36725 lat_p99_us=58102 lat_max_us=240310 cpu_us=623801
+rep=1 pass=gap20ms shape=single-main variant=v5-wake-0 commits_per_s=188.1 commit_p50_us=4764.0 commit_p99_us=21558.4 cpu_writer_s=0.87 cuts=119 skipped=0 idle=1 writer_wakes=115 lat_p50_us=16401 lat_p99_us=53910 lat_max_us=142007 cpu_us=661484
+rep=1 pass=gap20ms shape=single-main variant=v6-wake-0 commits_per_s=193.4 commit_p50_us=5359.6 commit_p99_us=7076.9 cpu_writer_s=0.22 cuts=122 skipped=0 idle=1 writer_wakes=118 lat_p50_us=14883 lat_p99_us=35920 lat_max_us=126970 cpu_us=737786
+rep=1 pass=gap20ms shape=single-main variant=v6-wake-10ms commits_per_s=233.7 commit_p50_us=3394.4 commit_p99_us=8914.9 cpu_writer_s=0.17 cuts=126 skipped=0 idle=1 writer_wakes=123 lat_p50_us=10605 lat_p99_us=29835 lat_max_us=130753 cpu_us=472001
+rep=1 pass=gap20ms shape=single-main variant=v6-wake-50ms commits_per_s=219.9 commit_p50_us=4017.0 commit_p99_us=8582.5 cpu_writer_s=0.10 cuts=63 skipped=0 idle=1 writer_wakes=23 lat_p50_us=52767 lat_p99_us=98780 lat_max_us=98780 cpu_us=132418
+rep=2 pass=full shape=single-main variant=base commits_per_s=116.4 commit_p50_us=3864.9 commit_p99_us=85280.6 cpu_writer_s=0.32 
+rep=2 pass=full shape=single-main variant=disabled commits_per_s=160.1 commit_p50_us=5241.7 commit_p99_us=17380.5 cpu_writer_s=0.72 
+rep=2 pass=full shape=single-main variant=enabled commits_per_s=206.6 commit_p50_us=4743.5 commit_p99_us=6087.1 cpu_writer_s=0.84 
+rep=2 pass=full shape=single-main variant=enabled-nohook commits_per_s=207.6 commit_p50_us=4748.0 commit_p99_us=6116.6 cpu_writer_s=0.84 
+rep=2 pass=full shape=single-main variant=v4-poll-1ms commits_per_s=118.5 commit_p50_us=7632.2 commit_p99_us=27763.8 cpu_writer_s=0.49 cuts=124 skipped=0 idle=0 writer_wakes=0 lat_p50_us=43204 lat_p99_us=131886 lat_max_us=136769 cpu_us=637783
+rep=2 pass=full shape=single-main variant=v4-poll-10ms commits_per_s=181.7 commit_p50_us=4515.9 commit_p99_us=26949.1 cpu_writer_s=0.30 cuts=102 skipped=0 idle=0 writer_wakes=0 lat_p50_us=44031 lat_p99_us=111208 lat_max_us=111208 cpu_us=214264
+rep=2 pass=full shape=single-main variant=v5-wake-0 commits_per_s=125.7 commit_p50_us=6641.8 commit_p99_us=35793.9 cpu_writer_s=0.72 cuts=128 skipped=0 idle=0 writer_wakes=0 lat_p50_us=35551 lat_p99_us=127977 lat_max_us=212938 cpu_us=379817
+rep=2 pass=full shape=single-main variant=v5-wake-10ms commits_per_s=122.7 commit_p50_us=7615.3 commit_p99_us=27899.3 cpu_writer_s=1.33 cuts=122 skipped=0 idle=0 writer_wakes=0 lat_p50_us=41758 lat_p99_us=80639 lat_max_us=177280 cpu_us=752922
+rep=2 pass=full shape=single-main variant=v5-wake-50ms commits_per_s=146.4 commit_p50_us=5497.6 commit_p99_us=28242.6 cpu_writer_s=0.99 cuts=58 skipped=0 idle=0 writer_wakes=0 lat_p50_us=68996 lat_p99_us=256479 lat_max_us=256479 cpu_us=336621
+rep=2 pass=full shape=single-main variant=v6-wake-0 commits_per_s=115.9 commit_p50_us=7986.5 commit_p99_us=28069.8 cpu_writer_s=0.52 cuts=119 skipped=0 idle=1 writer_wakes=0 lat_p50_us=44381 lat_p99_us=99249 lat_max_us=140882 cpu_us=750098
+rep=2 pass=full shape=single-main variant=v6-wake-10ms commits_per_s=111.0 commit_p50_us=8038.0 commit_p99_us=25356.8 cpu_writer_s=0.53 cuts=112 skipped=0 idle=1 writer_wakes=0 lat_p50_us=46251 lat_p99_us=85092 lat_max_us=156794 cpu_us=727118
+rep=2 pass=full shape=single-main variant=v6-wake-50ms commits_per_s=82.5 commit_p50_us=5763.0 commit_p99_us=70849.8 cpu_writer_s=0.41 cuts=40 skipped=0 idle=0 writer_wakes=0 lat_p50_us=71083 lat_p99_us=808526 lat_max_us=808526 cpu_us=259958
+rep=2 pass=full shape=cross-2 variant=base commits_per_s=76.7 commit_p50_us=10528.9 commit_p99_us=37577.7 cpu_writer_s=0.84 
+rep=2 pass=full shape=cross-2 variant=disabled commits_per_s=98.1 commit_p50_us=10146.9 commit_p99_us=13070.8 cpu_writer_s=0.96 
+rep=2 pass=full shape=cross-2 variant=enabled commits_per_s=99.0 commit_p50_us=10166.1 commit_p99_us=20219.4 cpu_writer_s=0.85 
+rep=2 pass=full shape=cross-2 variant=enabled-nohook commits_per_s=99.8 commit_p50_us=10080.8 commit_p99_us=12916.8 cpu_writer_s=0.92 
+rep=2 pass=full shape=cross-2 variant=v4-poll-1ms commits_per_s=62.8 commit_p50_us=14998.6 commit_p99_us=37520.5 cpu_writer_s=0.70 cuts=87 skipped=0 idle=0 writer_wakes=0 lat_p50_us=68596 lat_p99_us=141324 lat_max_us=141324 cpu_us=836096
+rep=2 pass=full shape=cross-2 variant=v4-poll-10ms commits_per_s=70.3 commit_p50_us=14550.8 commit_p99_us=20609.1 cpu_writer_s=0.76 cuts=69 skipped=0 idle=0 writer_wakes=0 lat_p50_us=81354 lat_p99_us=124737 lat_max_us=124737 cpu_us=684929
+rep=2 pass=full shape=cross-2 variant=v5-wake-0 commits_per_s=60.3 commit_p50_us=15969.4 commit_p99_us=36416.8 cpu_writer_s=1.54 cuts=78 skipped=0 idle=0 writer_wakes=0 lat_p50_us=72398 lat_p99_us=166413 lat_max_us=166413 cpu_us=828769
+rep=2 pass=full shape=cross-2 variant=v5-wake-10ms commits_per_s=58.6 commit_p50_us=16259.7 commit_p99_us=41946.2 cpu_writer_s=1.52 cuts=77 skipped=0 idle=0 writer_wakes=0 lat_p50_us=73318 lat_p99_us=173998 lat_max_us=173998 cpu_us=814208
+rep=2 pass=full shape=cross-2 variant=v5-wake-50ms commits_per_s=68.6 commit_p50_us=14998.6 commit_p99_us=21362.7 cpu_writer_s=1.45 cuts=64 skipped=0 idle=0 writer_wakes=0 lat_p50_us=83067 lat_p99_us=144631 lat_max_us=144631 cpu_us=654198
+rep=2 pass=full shape=cross-2 variant=v6-wake-0 commits_per_s=60.6 commit_p50_us=16199.4 commit_p99_us=33909.7 cpu_writer_s=0.68 cuts=81 skipped=0 idle=1 writer_wakes=0 lat_p50_us=71968 lat_p99_us=123628 lat_max_us=123628 cpu_us=819556
+rep=2 pass=full shape=cross-2 variant=v6-wake-10ms commits_per_s=33.1 commit_p50_us=16240.9 commit_p99_us=449118.3 cpu_writer_s=0.44 cuts=49 skipped=0 idle=0 writer_wakes=0 lat_p50_us=73368 lat_p99_us=1342561 lat_max_us=1342561 cpu_us=489695
+rep=2 pass=full shape=cross-2 variant=v6-wake-50ms commits_per_s=57.2 commit_p50_us=13911.7 commit_p99_us=231850.1 cpu_writer_s=0.64 cuts=54 skipped=0 idle=1 writer_wakes=0 lat_p50_us=81516 lat_p99_us=837229 lat_max_us=837229 cpu_us=544084
+rep=2 pass=gap20ms shape=single-main variant=enabled commits_per_s=195.8 commit_p50_us=4938.7 commit_p99_us=7452.9 cpu_writer_s=0.28 
+rep=2 pass=gap20ms shape=single-main variant=v4-poll-1ms commits_per_s=167.5 commit_p50_us=5639.3 commit_p99_us=10530.6 cpu_writer_s=0.23 cuts=280 skipped=0 idle=0 writer_wakes=0 lat_p50_us=19936 lat_p99_us=34368 lat_max_us=128872 cpu_us=915035
+rep=2 pass=gap20ms shape=single-main variant=v4-poll-10ms commits_per_s=165.1 commit_p50_us=6032.4 commit_p99_us=9912.9 cpu_writer_s=0.21 cuts=119 skipped=0 idle=0 writer_wakes=0 lat_p50_us=33928 lat_p99_us=42411 lat_max_us=126030 cpu_us=634916
+rep=2 pass=gap20ms shape=single-main variant=v5-wake-0 commits_per_s=183.6 commit_p50_us=5034.1 commit_p99_us=19585.6 cpu_writer_s=1.04 cuts=119 skipped=0 idle=1 writer_wakes=116 lat_p50_us=15610 lat_p99_us=20668 lat_max_us=144359 cpu_us=760221
+rep=2 pass=gap20ms shape=single-main variant=v6-wake-0 commits_per_s=159.6 commit_p50_us=5168.5 commit_p99_us=24413.4 cpu_writer_s=0.22 cuts=116 skipped=0 idle=1 writer_wakes=113 lat_p50_us=16209 lat_p99_us=90746 lat_max_us=148119 cpu_us=675457
+rep=2 pass=gap20ms shape=single-main variant=v6-wake-10ms commits_per_s=184.6 commit_p50_us=5275.7 commit_p99_us=20411.0 cpu_writer_s=0.24 cuts=121 skipped=0 idle=1 writer_wakes=117 lat_p50_us=16247 lat_p99_us=47185 lat_max_us=115081 cpu_us=784914
+rep=2 pass=gap20ms shape=single-main variant=v6-wake-50ms commits_per_s=195.6 commit_p50_us=5064.2 commit_p99_us=8056.0 cpu_writer_s=0.24 cuts=62 skipped=0 idle=1 writer_wakes=46 lat_p50_us=43403 lat_p99_us=147323 lat_max_us=147323 cpu_us=350093
+rep=3 pass=full shape=single-main variant=base commits_per_s=226.8 commit_p50_us=4487.1 commit_p99_us=6950.1 cpu_writer_s=0.81 
+rep=3 pass=full shape=single-main variant=disabled commits_per_s=203.0 commit_p50_us=4953.5 commit_p99_us=6068.4 cpu_writer_s=0.87 
+rep=3 pass=full shape=single-main variant=enabled commits_per_s=186.9 commit_p50_us=5179.6 commit_p99_us=10979.8 cpu_writer_s=0.86 
+rep=3 pass=full shape=single-main variant=enabled-nohook commits_per_s=207.6 commit_p50_us=4695.9 commit_p99_us=6314.1 cpu_writer_s=0.88 
+rep=3 pass=full shape=single-main variant=v4-poll-1ms commits_per_s=123.2 commit_p50_us=7769.9 commit_p99_us=14154.4 cpu_writer_s=0.60 cuts=131 skipped=0 idle=0 writer_wakes=0 lat_p50_us=43988 lat_p99_us=83869 lat_max_us=147435 cpu_us=773670
+rep=3 pass=full shape=single-main variant=v4-poll-10ms commits_per_s=113.1 commit_p50_us=6685.2 commit_p99_us=28893.3 cpu_writer_s=0.57 cuts=77 skipped=0 idle=0 writer_wakes=0 lat_p50_us=51993 lat_p99_us=710181 lat_max_us=710181 cpu_us=484129
+rep=3 pass=full shape=single-main variant=v5-wake-0 commits_per_s=83.9 commit_p50_us=8391.6 commit_p99_us=29852.5 cpu_writer_s=1.04 cuts=87 skipped=0 idle=0 writer_wakes=0 lat_p50_us=45311 lat_p99_us=560397 lat_max_us=560397 cpu_us=583513
+rep=3 pass=full shape=single-main variant=v5-wake-10ms commits_per_s=113.1 commit_p50_us=7870.8 commit_p99_us=27869.0 cpu_writer_s=1.26 cuts=114 skipped=0 idle=0 writer_wakes=0 lat_p50_us=44330 lat_p99_us=82687 lat_max_us=171619 cpu_us=700793
+rep=3 pass=full shape=single-main variant=v5-wake-50ms commits_per_s=150.3 commit_p50_us=5464.6 commit_p99_us=25844.2 cpu_writer_s=1.06 cuts=61 skipped=0 idle=0 writer_wakes=0 lat_p50_us=70771 lat_p99_us=188360 lat_max_us=188360 cpu_us=358968
+rep=3 pass=full shape=single-main variant=v6-wake-0 commits_per_s=128.3 commit_p50_us=7136.7 commit_p99_us=26097.8 cpu_writer_s=0.52 cuts=131 skipped=0 idle=1 writer_wakes=0 lat_p50_us=41195 lat_p99_us=165875 lat_max_us=167479 cpu_us=730234
+rep=3 pass=full shape=single-main variant=v6-wake-10ms commits_per_s=127.7 commit_p50_us=7430.5 commit_p99_us=23416.1 cpu_writer_s=0.57 cuts=131 skipped=0 idle=1 writer_wakes=0 lat_p50_us=41140 lat_p99_us=76567 lat_max_us=127820 cpu_us=811716
+rep=3 pass=full shape=single-main variant=v6-wake-50ms commits_per_s=159.9 commit_p50_us=5498.2 commit_p99_us=25782.1 cpu_writer_s=0.69 cuts=63 skipped=0 idle=0 writer_wakes=0 lat_p50_us=70632 lat_p99_us=140567 lat_max_us=140567 cpu_us=363478
+rep=3 pass=full shape=cross-2 variant=base commits_per_s=93.3 commit_p50_us=10693.5 commit_p99_us=17728.4 cpu_writer_s=0.98 
+rep=3 pass=full shape=cross-2 variant=disabled commits_per_s=59.3 commit_p50_us=10656.1 commit_p99_us=171160.8 cpu_writer_s=0.72 
+rep=3 pass=full shape=cross-2 variant=enabled commits_per_s=73.5 commit_p50_us=10905.9 commit_p99_us=38512.6 cpu_writer_s=0.86 
+rep=3 pass=full shape=cross-2 variant=enabled-nohook commits_per_s=94.8 commit_p50_us=10700.4 commit_p99_us=13556.2 cpu_writer_s=1.02 
+rep=3 pass=full shape=cross-2 variant=v4-poll-1ms commits_per_s=61.8 commit_p50_us=16051.8 commit_p99_us=31753.5 cpu_writer_s=0.69 cuts=83 skipped=0 idle=0 writer_wakes=0 lat_p50_us=72690 lat_p99_us=111490 lat_max_us=111490 cpu_us=806928
+rep=3 pass=full shape=cross-2 variant=v4-poll-10ms commits_per_s=65.6 commit_p50_us=14862.6 commit_p99_us=40640.2 cpu_writer_s=0.70 cuts=64 skipped=0 idle=0 writer_wakes=0 lat_p50_us=82681 lat_p99_us=194728 lat_max_us=194728 cpu_us=660634
+rep=3 pass=full shape=cross-2 variant=v5-wake-0 commits_per_s=65.6 commit_p50_us=15185.9 commit_p99_us=19796.5 cpu_writer_s=1.59 cuts=83 skipped=0 idle=0 writer_wakes=0 lat_p50_us=68342 lat_p99_us=156379 lat_max_us=156379 cpu_us=850662
+rep=3 pass=full shape=cross-2 variant=v5-wake-10ms commits_per_s=62.7 commit_p50_us=15774.4 commit_p99_us=29718.3 cpu_writer_s=1.61 cuts=80 skipped=0 idle=0 writer_wakes=0 lat_p50_us=70692 lat_p99_us=164923 lat_max_us=164923 cpu_us=839441
+rep=3 pass=full shape=cross-2 variant=v5-wake-50ms commits_per_s=65.2 commit_p50_us=14933.8 commit_p99_us=29589.5 cpu_writer_s=1.46 cuts=64 skipped=0 idle=0 writer_wakes=0 lat_p50_us=80817 lat_p99_us=187061 lat_max_us=187061 cpu_us=655978
+rep=3 pass=full shape=cross-2 variant=v6-wake-0 commits_per_s=59.0 commit_p50_us=16003.3 commit_p99_us=37982.6 cpu_writer_s=0.68 cuts=78 skipped=0 idle=0 writer_wakes=0 lat_p50_us=71980 lat_p99_us=134167 lat_max_us=134167 cpu_us=812778
+rep=3 pass=full shape=cross-2 variant=v6-wake-10ms commits_per_s=60.3 commit_p50_us=15998.3 commit_p99_us=37012.7 cpu_writer_s=0.69 cuts=80 skipped=0 idle=1 writer_wakes=0 lat_p50_us=71705 lat_p99_us=132123 lat_max_us=132123 cpu_us=846646
+rep=3 pass=full shape=cross-2 variant=v6-wake-50ms commits_per_s=68.6 commit_p50_us=14564.7 commit_p99_us=34541.6 cpu_writer_s=0.78 cuts=66 skipped=0 idle=1 writer_wakes=0 lat_p50_us=82189 lat_p99_us=119038 lat_max_us=119038 cpu_us=666423
+rep=3 pass=gap20ms shape=single-main variant=enabled commits_per_s=210.9 commit_p50_us=4619.8 commit_p99_us=6301.9 cpu_writer_s=0.26 
+rep=3 pass=gap20ms shape=single-main variant=v4-poll-1ms commits_per_s=26.5 commit_p50_us=20739.8 commit_p99_us=603229.3 cpu_writer_s=0.17 cuts=40 skipped=0 idle=0 writer_wakes=0 lat_p50_us=92743 lat_p99_us=1025133 lat_max_us=1025133 cpu_us=255548
+rep=3 pass=gap20ms shape=single-main variant=v4-poll-10ms commits_per_s=160.4 commit_p50_us=5988.2 commit_p99_us=9689.9 cpu_writer_s=0.23 cuts=123 skipped=0 idle=0 writer_wakes=0 lat_p50_us=31324 lat_p99_us=61190 lat_max_us=166642 cpu_us=538989
+rep=3 pass=gap20ms shape=single-main variant=v5-wake-0 commits_per_s=196.8 commit_p50_us=4619.9 commit_p99_us=18664.4 cpu_writer_s=1.01 cuts=120 skipped=0 idle=1 writer_wakes=118 lat_p50_us=16077 lat_p99_us=20191 lat_max_us=146658 cpu_us=734547
+rep=3 pass=gap20ms shape=single-main variant=v6-wake-0 commits_per_s=204.1 commit_p50_us=4716.9 commit_p99_us=6673.2 cpu_writer_s=0.23 cuts=122 skipped=0 idle=1 writer_wakes=119 lat_p50_us=15423 lat_p99_us=29630 lat_max_us=126894 cpu_us=688975
+rep=3 pass=gap20ms shape=single-main variant=v6-wake-10ms commits_per_s=214.4 commit_p50_us=4507.3 commit_p99_us=8261.5 cpu_writer_s=0.26 cuts=124 skipped=0 idle=1 writer_wakes=121 lat_p50_us=14159 lat_p99_us=28935 lat_max_us=134668 cpu_us=701245
+rep=3 pass=gap20ms shape=single-main variant=v6-wake-50ms commits_per_s=192.1 commit_p50_us=5091.6 commit_p99_us=10374.2 cpu_writer_s=0.23 cuts=62 skipped=0 idle=1 writer_wakes=38 lat_p50_us=43811 lat_p99_us=125689 lat_max_us=125689 cpu_us=336172

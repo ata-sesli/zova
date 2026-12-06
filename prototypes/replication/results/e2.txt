@@ -1,0 +1,24 @@
+sqlite 3.53.4, sourceid 2026-07-24 19:02:57 ..., SQLITE_DEBUG on
+  byte ps=4096  av=none        envelopes 10, shrinks 1, growths 5, mismatches 0, page-1 excluded-byte diffs 20
+  byte ps=4096  av=incremental envelopes 11, shrinks 3, growths 5, mismatches 0, page-1 excluded-byte diffs 22
+  byte ps=4096  av=full        envelopes 10, shrinks 6, growths 4, mismatches 0, page-1 excluded-byte diffs 20, FULL freelist 0 after every commit
+  byte ps=65536 av=none        envelopes 10, shrinks 1, growths 5, mismatches 0, page-1 excluded-byte diffs 20
+  byte ps=65536 av=incremental envelopes 11, shrinks 3, growths 5, mismatches 0, page-1 excluded-byte diffs 22
+  byte ps=65536 av=full        envelopes 10, shrinks 6, growths 4, mismatches 0, page-1 excluded-byte diffs 20, FULL freelist 0 after every commit
+  wset eponymous txn_state main=write a1=write a2=none; WAL write lock held: main=1 a1=1 a2=0
+  wset temp      txn_state main=none a1=write a2=none; WAL write lock held: main=0 a1=1 a2=0
+  cache no reset        (read 3 before) after apply: rows 2 (want 400) n 123456789012 (want 123456789012) check ok; write rc 0, check ok; reopened rows 401 (want 401) check ok
+    (no-reset outcome WRONG: informational)
+  cache release_memory  (read 3 before) after apply: rows 400 (want 400) n 123456789012 (want 123456789012) check ok; write rc 0, check ok; reopened rows 401 (want 401) check ok
+  cache pageReinit      (read 3 before) after apply: rows 400 (want 400) n 123456789012 (want 123456789012) check ok; write rc 0, check ok; reopened rows 401 (want 401) check ok
+  errors wrong size         rc 1 zova_apply: bad page value
+  errors pending-byte page  rc 1 zova_apply: pending-byte page
+  errors temp schema        rc 1 zova_apply: temp is not a member
+  errors unknown schema     rc 1 zova_apply: no such schema
+  errors page 0             rc 1 zova_apply: bad page number
+  errors truncate to 0      rc 1 zova_apply: cannot truncate below one page
+  errors update             rc 101 (no row matched)
+  errors delete             rc 101 (no row matched)
+  errors trigger use        rc 1 unsafe use of virtual table "za"
+E2 passed (0 failures)
+exit=0 secs=2

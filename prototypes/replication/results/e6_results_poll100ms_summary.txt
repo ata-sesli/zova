@@ -1,0 +1,8 @@
+shape=cross-2
+  base      n=3 commits/s=91.9 [84.9-96.4] p50 us=10813.2 [10426.7-11467.4] p99 us=13850.5 writer cpu s=1.0 wal peak KiB=6445.0
+  enabled   n=3 commits/s=89.7 (98%) [85.8-93.3] p50 us=10576.3 (98%) [10398.6-11546.2] p99 us=15494.1 (112%) writer cpu s=0.9 (94%) wal peak KiB=6397.0 (99%)
+  polling   n=3 commits/s=82.3 (90%) [79.7-85.7] p50 us=10971.3 (101%) [10903.0-11329.7] p99 us=28011.6 (202%) writer cpu s=0.9 (91%) wal peak KiB=6658.0 (103%) producer cpu s=0.28 cuts=23
+shape=single-main
+  base      n=3 commits/s=204.7 [199.4-240.7] p50 us=4867.6 [4151.1-5066.3] p99 us=6053.9 writer cpu s=0.9 wal peak KiB=2550.0
+  enabled   n=3 commits/s=188.9 (92%) [57.0-201.7] p50 us=5194.3 (107%) [4945.6-5206.2] p99 us=11190.2 (185%) writer cpu s=0.8 (98%) wal peak KiB=2361.0 (93%)
+  polling   n=3 commits/s=180.2 (88%) [178.7-192.0] p50 us=5194.4 (107%) [4974.9-5305.5] p99 us=11157.8 (184%) writer cpu s=0.8 (90%) wal peak KiB=2257.0 (89%) producer cpu s=0.17 cuts=25

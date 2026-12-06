@@ -1,0 +1,4 @@
+shape=cross-2
+  polling   n=3 commits/s=65.5 [63.1-72.0] p50 us=14067.0 [14006.1-14803.3] p99 us=36286.0 writer cpu s=0.7 wal peak KiB=5484.0 producer cpu s=0.63 cuts=63
+shape=single-main
+  polling   n=3 commits/s=138.1 [87.3-140.3] p50 us=6867.8 [5662.8-7189.3] p99 us=27793.2 writer cpu s=0.6 wal peak KiB=1750.0 producer cpu s=0.52 cuts=89

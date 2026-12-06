@@ -1,0 +1,14 @@
+classes: growth=k3 membership=k4 ordinary=k18 shrink=k15 slot-reuse=k7
+class growth k=3: after-receive=crash, mid-apply=crash, before-commit=crash, after-commit=crash, mid-record=crash, after-record=crash, commit=d=1..118 crashed, d=119 completes
+class membership k=4: after-receive=crash, mid-apply=crash, before-commit=crash, after-commit=crash, mid-record=crash, after-record=crash, commit=d=1..69 crashed, d=70 completes
+class ordinary k=18: after-receive=crash, mid-apply=crash, before-commit=crash, after-commit=crash, mid-record=crash, after-record=crash, commit=d=1..112 crashed, d=113 completes
+class shrink k=15: after-receive=crash, mid-apply=crash, before-commit=crash, after-commit=crash, mid-record=crash, after-record=crash, commit=d=1..116 crashed, d=117 completes
+class slot-reuse k=7: after-receive=crash, mid-apply=crash, before-commit=crash, after-commit=crash, mid-record=crash, after-record=crash, commit=d=1..77 crashed, d=78 completes
+redo: crash in redo commit of 4: rc=-9; crash in redo commit of 5: rc=-9; crash in redo commit of 6: rc=-9; final recovery applied=6 verify_ok=True
+recover: torn at commit:3: recover d=1..120 crashed and recovered; torn at commit:6: recover d=1..120 crashed and recovered
+lagging record: record at 4, members at 7: rc=0 applied=7 verify_ok=True | standby: applied=7 boots=1 pages=35 truncs=1 reopen=1 redone=3 verify=ok
+missing sidecar: rc=4 standby: REFUSED no valid apply record: needs bootstrap
+corrupt stored envelope: rc=4 standby: REFUSED stored envelope 18 is corrupt
+H2 (marker rollback kept) k=18 commit d=1..112: {'recovered': 112, 'refused': 0, 'other': 0}
+counts: cells=773 crashes=765 recovered=763 continued=762 refusals_expected=2
+failures: 0
