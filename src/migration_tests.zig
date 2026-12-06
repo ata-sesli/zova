@@ -77,10 +77,7 @@ fn copyFixture(tmp_sub_path: []const u8, index: usize, name: []const u8) ![:0]co
     var copy_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const copy_path = try std.fmt.bufPrintSentinel(&copy_buffer, ".zig-cache/tmp/{s}/migration-{d}-{s}", .{ tmp_sub_path, index, name }, 0);
 
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), source_path, std.testing.allocator, .limited(64 * 1024 * 1024));
-    defer std.testing.allocator.free(bytes);
-
-    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = copy_path, .data = bytes });
+    try std.Io.Dir.cwd().copyFile(source_path, std.Io.Dir.cwd(), copy_path, io(), .{});
     return try std.testing.allocator.dupeSentinel(u8, copy_path, 0);
 }
 
@@ -1645,9 +1642,7 @@ fn copyFixtureInto(destination_path: [:0]const u8, fixture_name: []const u8) !vo
     var source_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const source_path = try std.fmt.bufPrintSentinel(&source_buffer, "{s}/{s}", .{ fixture_dir, fixture_name }, 0);
 
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), source_path, std.testing.allocator, .limited(64 * 1024 * 1024));
-    defer std.testing.allocator.free(bytes);
-    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = destination_path, .data = bytes });
+    try std.Io.Dir.cwd().copyFile(source_path, std.Io.Dir.cwd(), destination_path, io(), .{});
 }
 
 test "migrateDatabase cleans up after a fault at every phase boundary" {

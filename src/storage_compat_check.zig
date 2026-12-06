@@ -262,9 +262,7 @@ fn readManifest(allocator: std.mem.Allocator, entries: *std.ArrayListUnmanaged(M
 
 fn copyFixtureInto(allocator: std.mem.Allocator, name: []const u8, destination: []const u8) !void {
     const source = try fixturePath(allocator, name);
-    const bytes = try cwd().readFileAlloc(io(), source, allocator, .limited(64 * 1024 * 1024));
-    defer allocator.free(bytes);
-    try cwd().writeFile(io(), .{ .sub_path = destination, .data = bytes });
+    try cwd().copyFile(source, cwd(), destination, io(), .{});
 }
 
 /// Point a main database's bound-store rows at their relocated siblings. The

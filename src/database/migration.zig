@@ -99,12 +99,10 @@ pub fn classifyCommitProtocol(path: [:0]const u8) Error!CommitProtocolProbe {
     const info = try probeDatabaseFormat(path);
     if (info.compatibility != .current and info.compatibility != .migratable) return .unsupported;
     const flagged = try commit_protocol.rawFlagSet(path);
-    var db = openMigrationSource(path, if (flagged) .immutable else .read_only) catch |err| switch (err) {
+    const value = commitProtocolValue(path, if (flagged) .immutable else .read_only) catch |err| switch (err) {
         error.UnsupportedZovaVersion => return .unsupported,
         else => return err,
     };
-    defer db.deinit();
-    const value = try metadataValueAlloc(std.heap.c_allocator, &db, commit_protocol.meta_key);
     defer if (value) |bytes| std.heap.c_allocator.free(bytes);
     if (info.compatibility == .migratable) {
         const cwal1 = if (value) |bytes| std.mem.eql(u8, bytes, commit_protocol.cwal1_value) else false;
@@ -651,9 +649,7 @@ pub fn migrationRefusal(source_path: [:0]const u8) ?MigrationRefusal {
 /// `-Dexperimental-cwal`). Any other flagged main, a cwal-2 set included, is
 /// treated as a current-format set that needs no migration.
 pub fn requireCwal1Source(main_path: [:0]const u8) Error!void {
-    var db = try openMigrationSource(main_path, .immutable);
-    defer db.deinit();
-    const value = (try metadataValueAlloc(std.heap.c_allocator, &db, commit_protocol.meta_key)) orelse return error.NoMigrationPath;
+    const value = (try commitProtocolValue(main_path, .immutable)) orelse return error.NoMigrationPath;
     defer std.heap.c_allocator.free(value);
     if (!std.mem.eql(u8, value, commit_protocol.cwal1_value)) return error.NoMigrationPath;
 }
@@ -668,6 +664,28 @@ pub fn requireEmptyWal(member_path: []const u8) Error!void {
         else => return error.CantOpen,
     };
     if (stat.size != 0) return error.NoMigrationPath;
+}
+
+/// Main's `commit_protocol` metadata value, read through `access`. Another
+/// process can be writing a CWAL main meanwhile, and a checkpoint that
+/// copies only part of the WAL leaves its database file torn, so an
+/// immutable read can fail with `Corrupt` (#356). The key is written once,
+/// when the database is created or migrated, so a read-only connection,
+/// which reads through the WAL, answers then.
+fn commitProtocolValue(path: [:0]const u8, access: SourceAccess) Error!?[]u8 {
+    {
+        var db = try openMigrationSource(path, access);
+        defer db.deinit();
+        if (metadataValueAlloc(std.heap.c_allocator, &db, commit_protocol.meta_key)) |value| {
+            return value;
+        } else |err| switch (err) {
+            error.Corrupt => if (access != .immutable) return err,
+            else => return err,
+        }
+    }
+    var raw = try sqlite.Database.openWithFlags(path, .read_only);
+    defer raw.deinit();
+    return metadataValueAlloc(std.heap.c_allocator, &raw, commit_protocol.meta_key);
 }
 
 /// The 1.6.0 writer exclusion of a cwal-1 set: an exclusive `flock` on

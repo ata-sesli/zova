@@ -94,9 +94,7 @@ fn copyFixture(set: *Set, name: []const u8) !void {
     defer allocator.free(from);
     const to = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ set.dir, name }, 0);
     errdefer allocator.free(to);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), from, allocator, .limited(64 * 1024 * 1024));
-    defer allocator.free(bytes);
-    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = to, .data = bytes });
+    try std.Io.Dir.cwd().copyFile(from, std.Io.Dir.cwd(), to, io(), .{});
     try set.files.append(allocator, to);
 }
 

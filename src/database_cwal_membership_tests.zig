@@ -19,6 +19,12 @@ fn sleepMs(ms: u64) void {
     _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
 }
 
+fn chmod(path: []const u8, mode: std.c.mode_t) !void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path_z = try std.fmt.bufPrintSentinel(&buffer, "{s}", .{path}, 0);
+    if (std.c.chmod(path_z.ptr, mode) != 0) return error.Unexpected;
+}
+
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
 const Dir = struct {
@@ -1228,4 +1234,126 @@ test "an object writer on another handle fails at finish once its store is unbou
     }
     try b.putVector("v", "after", .{ .f32 = &.{ 1, 1 } });
     try expectHealthy(&b);
+}
+
+/// Leave main's database file torn (#356): a page of its schema b-tree is
+/// from a later commit than the page that points to it. `r`'s read pins a
+/// snapshot, so a PASSIVE checkpoint after a later commit copies only the
+/// pages that commit did not touch: it skips page 1, which still points to
+/// schema leaves the dropped tables freed and the fill rows reused. SQLite
+/// reads the set through main's WAL meanwhile; an `immutable=1` read of the
+/// file fails with `Corrupt` until a checkpoint copies the whole WAL.
+fn tearMain(a: *Database, r: *Database, main: [:0]const u8) !void {
+    var name: [128]u8 = undefined;
+    try a.begin();
+    for (0..150) |index| {
+        const sql = try std.fmt.bufPrintSentinel(&name, "create table pad_{d:0>3}_{s}(x)", .{ index, "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp" }, 0);
+        try a.sqlite_db.exec(sql);
+    }
+    try a.commit();
+    _ = try a.checkpoint(.full);
+    try a.begin();
+    for (0..150) |index| {
+        const sql = try std.fmt.bufPrintSentinel(&name, "drop table pad_{d:0>3}_{s}", .{ index, "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp" }, 0);
+        try a.sqlite_db.exec(sql);
+    }
+    try a.sqlite_db.exec("create table fill(b blob)");
+    try a.sqlite_db.exec("with recursive n(i) as (select 1 union all select i + 1 from n where i < 200) insert into fill select randomblob(3000) from n");
+    try a.commit();
+
+    try r.exec("begin");
+    {
+        var stmt = try r.sqlite_db.prepare("select count(*) from main.fill");
+        defer stmt.deinit();
+        try std.testing.expect(try stmt.step() == .row);
+    }
+    try a.sqlite_db.exec("create table after_pin(x)");
+    _ = try a.checkpoint(.passive);
+    try r.exec("commit");
+
+    var file = try cwal_set.openImmutable(main);
+    defer file.deinit();
+    try std.testing.expectError(error.Corrupt, file.exec("select count(*) from sqlite_schema"));
+}
+
+test "#356: a bind after a partial checkpoint of main left its database file torn" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const extra = try d.path("extra.zova");
+    try createSet(main, try d.path("store.zova"));
+    try zova.createVectorStore(extra);
+
+    var a = try Database.open(main);
+    defer a.deinit();
+    var r = try Database.openWithOptions(main, .{ .read_only = true });
+    defer r.deinit();
+    try tearMain(&a, &r, main);
+
+    // The raw probes of main's commit protocol read the file too.
+    try std.testing.expectEqual(zova.CommitProtocolProbe.cwal2, try zova.classifyCommitProtocol(main));
+    try std.testing.expectError(error.NoMigrationPath, zova.migrateDatabase(main, try d.path("migrated.zova"), .{}));
+    try std.testing.expectEqual(@as(?zova.MigrationRefusal, .zova2), zova.migrationRefusal(main));
+    // So does a read-only open in a directory this process cannot write.
+    {
+        const dir = std.fs.path.dirname(main).?;
+        try chmod(dir, 0o555);
+        defer chmod(dir, 0o755) catch {};
+        var ro = try Database.openWithOptions(main, .{ .read_only = true });
+        defer ro.deinit();
+        try std.testing.expectEqual(@as(usize, 1), try storeCount(&ro));
+    }
+
+    try a.bindNamedStore(.vector, "extra", extra);
+    try std.testing.expectEqual(@as(usize, 2), try storeCount(&a));
+    try std.testing.expectEqual(@as(usize, 2), try storeCount(&r));
+    try expectHealthy(&a);
+}
+
+test "#356: a bind and an open while main's database file still lists an unbound store whose file is gone" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const extra = try d.path("extra.zova");
+    const other = try d.path("other.zova");
+    try createSet(main, try d.path("store.zova"));
+    try zova.createVectorStore(extra);
+    try zova.createVectorStore(other);
+
+    var a = try Database.open(main);
+    defer a.deinit();
+    try a.bindNamedStore(.vector, "extra", extra);
+    var r = try Database.openWithOptions(main, .{ .read_only = true });
+    defer r.deinit();
+
+    // r's read pins main at the binding row, so the unbind's FULL
+    // checkpoint of main cannot finish: the file keeps listing extra.
+    try a.setBusyTimeout(200);
+    try r.exec("begin");
+    try std.testing.expectEqual(@as(i64, 2), try rowCount(&r));
+    try a.unbindNamedStore(.vector, "extra");
+    try std.testing.expect(std.c.unlink(extra.ptr) == 0);
+
+    try a.bindNamedStore(.vector, "other", other);
+    try std.testing.expectEqual(@as(usize, 2), try storeCount(&a));
+    var opened = try Database.openWithOptions(main, .{ .read_only = true });
+    try std.testing.expectEqual(@as(usize, 2), try storeCount(&opened));
+    opened.deinit();
+    try r.exec("commit");
+    try std.testing.expectEqual(@as(usize, 2), try storeCount(&r));
+    try expectHealthy(&a);
+}
+
+test "#356: an open still refuses a set whose bound store's file is missing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const store = try d.path("store.zova");
+    try createSet(main, store);
+    try std.testing.expect(std.c.unlink(store.ptr) == 0);
+    try std.testing.expectError(error.NotZovaDatabase, Database.open(main));
+    try std.testing.expectError(error.NotZovaDatabase, Database.openWithOptions(main, .{ .read_only = true }));
 }

@@ -1273,14 +1273,25 @@ pub const Database = struct {
         }
         try members.append(std.heap.c_allocator, try std.heap.c_allocator.dupeSentinel(u8, path, 0));
         {
+            // Main's database file lags its WAL while another process writes
+            // the set, and a checkpoint that copies only part of the WAL
+            // leaves it torn (#356). A torn file names no member reliably:
+            // check main's files alone, and let the open list the members.
             var db = try filesystem.openImmutable(path);
             defer db.deinit();
-            var rows = try loadBoundStoreRows(std.heap.c_allocator, &db);
-            defer rows.deinit(std.heap.c_allocator);
-            for (rows.items) |row| try members.append(std.heap.c_allocator, try std.heap.c_allocator.dupeSentinel(u8, row.path, 0));
+            if (loadBoundStoreRows(std.heap.c_allocator, &db)) |loaded| {
+                var rows = loaded;
+                defer rows.deinit(std.heap.c_allocator);
+                for (rows.items) |row| try members.append(std.heap.c_allocator, try std.heap.c_allocator.dupeSentinel(u8, row.path, 0));
+            } else |err| switch (err) {
+                error.Corrupt => {},
+                else => return err,
+            }
         }
         const dir = std.fs.path.dirname(path) orelse ".";
         for (members.items, 0..) |member, index| {
+            // A store the file still lists after its unbind can be gone.
+            if (index != 0 and !filesystem.canAccess(member, .{})) continue;
             const suffixes: []const []const u8 = if (!cwal)
                 &.{ "-wal", "-shm" }
             else if (index == 0)
@@ -1437,6 +1448,12 @@ pub const Database = struct {
         defer rows.deinit(std.heap.c_allocator);
         // A bind's pending store is attached but not routed to (#295).
         const active = cwal_set.activeMembers(conn);
+        for (rows.items) |row| {
+            // The open skips a store whose file is gone, since main's
+            // database file can still list one it unbound (#356); a store
+            // the rows list must exist.
+            if (active & (@as(u32, 1) << @intCast(row.slot)) == 0) try ensurePathExists(row.path);
+        }
         if (@popCount(active & ~@as(u32, 1)) != rows.items.len) return error.BoundStoreInvalid;
         for (rows.items) |*row| {
             if (active & (@as(u32, 1) << @intCast(row.slot)) == 0) return error.BoundStoreInvalid;
@@ -3157,12 +3174,15 @@ pub const Database = struct {
         cwal_set.hit("bind-gate");
         try cwal_set.reconcile(conn);
         try self.syncStores();
+        // Step 4 reads main's database file before the read scope: a torn
+        // file needs a checkpoint of main, which no open read may hold back.
+        const file_slots = try cwal_set.fileSlots(conn);
         // Step 1's checks, and step 4, now that no membership change runs.
         const slot = blk: {
             const read_scope = try self.beginRead(Footprint.readOf(0));
             defer self.endRead(read_scope);
             try self.checkCwalBind(kind, name, mode);
-            break :blk try cwal_set.freeSlot(conn, &self.sqlite_db);
+            break :blk try cwal_set.freeSlot(conn, &self.sqlite_db, file_slots);
         };
         const schema = kind.schema(name, slot);
 

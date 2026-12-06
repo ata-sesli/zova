@@ -19,16 +19,10 @@ fn readFileAlloc(path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io(), path, std.testing.allocator, .unlimited);
 }
 
-fn writeFile(path: []const u8, bytes: []const u8) !void {
-    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = path, .data = bytes });
-}
-
 fn copyFixture(name: []const u8, destination: []const u8) !void {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const source = try std.fmt.bufPrint(&buffer, "tests/fixtures/{s}", .{name});
-    const bytes = try readFileAlloc(source);
-    defer std.testing.allocator.free(bytes);
-    try writeFile(destination, bytes);
+    try std.Io.Dir.cwd().copyFile(source, std.Io.Dir.cwd(), destination, io(), .{});
 }
 
 fn execRaw(path: [:0]const u8, sql: [:0]const u8) !void {
