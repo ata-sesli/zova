@@ -226,5 +226,7 @@ describe("bound stores", () => {
     } finally {
       db.close();
     }
-  });
+    // 31 store creations and 30 binds take 20-35 s on the Windows CI runner,
+    // too close to the 30 s default of `bun run test`.
+  }, 120_000);
 });
