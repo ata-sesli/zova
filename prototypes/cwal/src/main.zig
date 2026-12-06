@@ -311,7 +311,10 @@ fn nState(conn: *Conn, n: usize) NState {
 /// first column of the first row ("value <text>"). "!crash" kills the
 /// process (the page cache keeps every write); "!powerloss" crashes it
 /// through the power-loss model when CWAL_POWERLOSS=1. "$txn" in a statement becomes
-/// Conn.nextTxn(). With --hold DIR (and --hold-files N), a CWAL reader
+/// Conn.nextTxn(). "!beginread" calls Conn.beginRead (a snapshot read
+/// transaction; end it with "rollback"), "!sleep <ms>" pauses, "!intxn
+/// <sql>" runs <sql> only inside an open transaction (else "err Sqlite"),
+/// "!vacuum" vacuums main as Database.vacuum does. With --hold DIR (and --hold-files N), a CWAL reader
 /// handle on that set is opened first and kept open until the end, so both
 /// handles share one process. With --ready 1, "ready" is printed once the
 /// handle is open, before stdin is read.
@@ -364,8 +367,23 @@ fn cmdNExec(dir: []const u8, args: Args) void {
             }
             continue;
         }
+        if (std.mem.startsWith(u8, line, "!sleep ")) {
+            // Pause this many milliseconds (readers spread over a writer's run).
+            _ = c.usleep(@intCast(1000 * (std.fmt.parseInt(u32, line["!sleep ".len..], 10) catch die("bad !sleep", .{}))));
+            continue;
+        }
         const result = if (std.mem.eql(u8, line, "!commit"))
             conn.commit()
+        else if (std.mem.eql(u8, line, "!beginread"))
+            conn.beginRead(0)
+        else if (std.mem.eql(u8, line, "!vacuum"))
+            // VACUUM of main as Database.vacuum runs it (beginVacuum, the
+            // statement, endVacuum).
+            vacuumMain(conn)
+        else if (std.mem.startsWith(u8, line, "!intxn "))
+            // Only inside an open transaction: a statement after a failed
+            // one must not autocommit on its own.
+            if (c.sqlite3_get_autocommit(conn.db) != 0) error.Sqlite else conn.exec(expandTxn(&sql_buf, line["!intxn ".len..], 0))
         else if (std.mem.eql(u8, line, "!rollback"))
             conn.rollbackOpen()
         else if (std.mem.eql(u8, line, "!noauth"))
@@ -379,6 +397,12 @@ fn cmdNExec(dir: []const u8, args: Args) void {
     conn.close();
     if (hold) |h| h.close();
     cwal.flushPending();
+}
+
+fn vacuumMain(conn: *Conn) cwal.Error!void {
+    try conn.beginVacuum(true);
+    defer conn.endVacuum();
+    try conn.exec("vacuum");
 }
 
 /// `line` with every "$txn" replaced by `txn`.

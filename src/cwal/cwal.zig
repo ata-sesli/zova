@@ -543,6 +543,7 @@ fn truncateDurably(fd: c_int, path: [:0]const u8, size: i64, comptime tag: []con
     if (fault.shouldFail(tag ++ "-fsync")) return error.Io;
     if (syncDurably(fd) != 0) return error.Io;
     if (fault.powerLoss()) overlay.synced(path, false);
+    if (comptime std.mem.eql(u8, tag, "rollback")) fault.probe("rollback-synced");
 }
 
 // ---------------------------------------------------------------------------
@@ -2600,6 +2601,8 @@ pub const Conn = struct {
     /// that fails, mark the set broken: nothing commits after the failed
     /// commit until every handle closes.
     fn discardFailedCommit(conn: *Conn) void {
+        fault.probe("rollback-begin");
+        defer fault.probe("rollback-end");
         if (fault.mutated("no-rollback-discard")) return;
         conn.truncateMembers("rollback") catch |err| {
             conn.log("rollback discard failed: {s}", .{@errorName(err)});
@@ -2619,7 +2622,11 @@ pub const Conn = struct {
                 _ = sys.usleep(100);
             }
             defer _ = realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
+            // Test-only crash points of the failed-commit discard (probes,
+            // not events: CWAL_CRASH_AT numbers elsewhere stay the same).
+            if (comptime std.mem.eql(u8, tag, "rollback")) fault.probe("rollback-locked");
             try conn.truncateUnpublished(m, tag);
+            if (comptime std.mem.eql(u8, tag, "rollback")) fault.probe("rollback-member-done");
         }
     }
 
@@ -2719,6 +2726,9 @@ pub const Conn = struct {
         // pinning members in order could see a later solo commit on one
         // member but miss an earlier one on another.
         if (!conn.cross and fault.mutated("no-solo-window")) return true;
+        // Test-only: the window cannot open (as when a member has no
+        // wal-index header), after this member's WAL sync succeeded.
+        if (fault.shouldFail("window-open")) return false;
         // No member has published yet: their current headers are the last
         // committed state of the set.
         const page = conn.snap.?;

@@ -20,7 +20,11 @@ of t1 and t2 produces, and a state that differs from what every reader saw
 before the crash (a=1, b=0).
 
 usage: repro_solo_sync_failure.py [--bin PATH] [--work DIR] [--fail-at N]
-                                  [--mutate LIST]
+                                  [--mutate LIST] [--end crash|powerloss]
+                                  [--seed N] [--sticky]
+--end powerloss ends the writer with the harness's simulated power cut
+(CWAL_POWERLOSS=1, seed --seed) instead of SIGKILL; --sticky fails every
+WAL sync after the first failing one too (t2 then fails as well).
 Exit 0: the set ends consistent (a=1, b=0). Exit 1: the defect reproduced.
 Needs a binary built with test hooks (Zig 0.17):
   zig build -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks
@@ -52,6 +56,9 @@ def main():
     ap.add_argument("--work", default=None)
     ap.add_argument("--mutate", default="", help="CWAL_MUTATE for the failing writer")
     ap.add_argument("--fail-at", type=int, default=4, help="which WAL sync fails")
+    ap.add_argument("--end", choices=("crash", "powerloss"), default="crash")
+    ap.add_argument("--seed", type=int, default=1, help="power-loss seed")
+    ap.add_argument("--sticky", action="store_true", help="CWAL_FAIL_STICKY=1")
     a = ap.parse_args()
     work = a.work or tempfile.mkdtemp(prefix="cwal-p1-")
     d = os.path.join(work, "set")
@@ -80,17 +87,22 @@ def main():
     env = {"CWAL_FAIL_TAG": "sync-wal", "CWAL_FAIL_AT": a.fail_at, "CWAL_TRACE": 1}
     if a.mutate:
         env["CWAL_MUTATE"] = a.mutate
+    if a.sticky:
+        env["CWAL_FAIL_STICKY"] = 1
+    if a.end == "powerloss":
+        env.update(CWAL_POWERLOSS=1, CWAL_SEED=a.seed)
     rc, out, err = nexec(a.bin, d, [
         "update m1.b set v = 1 where id = 1 and v = 0 and (select v from main.a where id = 1) = 0",
         "update main.a set v = 1 where id = 1 and v = 0 and (select v from m1.b where id = 1) = 0",
         state,
-        "!crash",
+        "!" + a.end,
     ], env)
     fails = [x for x in err.split("\n") if x.startswith("fail ")]
     print("writer:", [x for x in out if x], "rc", rc, "injected:", fails)
-    if len([x for x in out if x]) < 3 or not out[0].startswith("err") or out[1] != "ok":
+    expected = len([x for x in out if x]) >= 3 and out[0].startswith("err") and out[1] == "ok"
+    if not expected and not a.sticky:
         sys.exit("unexpected writer output: t1 must fail and t2 succeed")
-    seen = out[2]
+    seen = out[2] if len(out) > 2 else "-"
 
     rc, out, err = nexec(a.bin, d, [state])
     after = next((x for x in out if x.startswith("value") or x.startswith("err")), "")
@@ -101,7 +113,12 @@ def main():
     if after == "value 1,0":
         print("consistent: t1 is absent")
         sys.exit(0)
-    sys.exit(f"unexpected state after recovery: {after!r} {err}")
+    if a.sticky and after in ("value 0,0", "value 0,1"):
+        # Both failed: neither, or only t1 (serializable: t1 alone).
+        print("consistent: serializable with both commits failed")
+        sys.exit(0)
+    print(f"unexpected state after recovery: {after!r} {err}")
+    sys.exit(2)
 
 
 if __name__ == "__main__":

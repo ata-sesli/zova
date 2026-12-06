@@ -41,7 +41,11 @@ import argparse, collections, sys, time
 
 # A frame is one commit on one member: (tid, num, mask). tid identifies the
 # transaction for checking; num is its marker number (0: single-member).
-P = collections.namedtuple("P", "wal synced mx db shm_ok seq hdr cross broken writer reader hist acked num_hi kills crashes used")
+P = collections.namedtuple("P", "wal synced mx db shm_ok seq hdr cross broken writer reader hist acked num_hi kills crashes used undo")
+# hist: (tid, mask, reads), reads = ((member, tid of the last transaction
+# visible on it when the transaction began), ...). undo[m]: the frames an
+# unsynced discard truncation cut from member m (a power loss may restore
+# them).
 
 
 def visible_at(s, m, mx):
@@ -66,8 +70,20 @@ def setm(t, m, v):
 
 
 class Protocol:
-    def __init__(self, mut, members=3, txns=3, masks=((0,), (1,), (0, 1), (1, 2)), foreign=False, power=True):
+    def __init__(self, mut, members=3, txns=3, masks=((0,), (1,), (0, 1), (1, 2)), foreign=False, power=True,
+                 reads=((),), rule="fixed", trunc_fail=False, need_ack=False):
+        """reads: the read sets a transaction may take (members it reads
+        before writing). rule: "fixed" (I': the rollback hook discards a
+        failed single-member commit's frames, or marks the set broken if
+        that fails) or "prefix" (P and I: only a failed cross-file commit
+        is handled). trunc_fail: the discard's truncation or its fsync may
+        fail."""
         self.mut, self.n, self.k, self.masks, self.foreign, self.power = mut, members, txns, masks, foreign, power
+        self.reads, self.rule, self.trunc_fail = reads, rule, trunc_fail
+        # need_ack: report a SER violation at recovery only once some
+        # transaction issued after a failed one was acknowledged (the shape
+        # of P1: t1 fails, t2 commits, crash).
+        self.need_ack = need_ack
 
     def m(self, name):
         return name in self.mut
@@ -75,7 +91,7 @@ class Protocol:
     def init(self):
         e = ((),) * self.n
         z = (0,) * self.n
-        return P(e, z, z, e, True, 0, z, 0, 0, ("idle", 0), ("idle",), (), frozenset(), 0, 1, 1, frozenset())
+        return P(e, z, z, e, True, 0, z, 0, 0, ("idle", 0), ("idle",), (), frozenset(), 0, 1, 1, frozenset(), e)
 
     # -- helpers ----------------------------------------------------------
 
@@ -93,15 +109,53 @@ class Protocol:
         for m in range(self.n):
             for f in obs[m]:
                 seen.setdefault(f[0], set()).add(m)
-        for tid, mask in s.hist:
+        for tid, mask, _ in s.hist:
             if tid in seen and seen[tid] != set(mask):
                 return f"transaction {tid} on members {sorted(seen[tid])} of {list(mask)}"
         if seen:
             newest = max(seen)
-            for tid, _ in s.hist:
+            for tid, _, _ in s.hist:
                 if tid < newest and tid in committed and tid not in seen:
                     return f"transaction {newest} visible without earlier committed {tid}"
         return None
+
+    def serializable(self, s, obs, acked):
+        """SER: obs[m] are the frames seen on member m (a recovered state or
+        a reader's observation). Some order of the transactions in obs
+        (each member's frames keep their order; acknowledged ones in issue
+        order) must give every one of them the reads it recorded: for each
+        (member, tid) it read, the last transaction before it that wrote
+        that member is tid (0: none). Returns None or the violation."""
+        present = []
+        for m in range(self.n):
+            for f in obs[m]:
+                if f[0] not in present:
+                    present.append(f[0])
+        if not present:
+            return None
+        info = {t: (mask, reads) for t, mask, reads in s.hist}
+        member_order = [[f[0] for f in obs[m]] for m in range(self.n)]
+        import itertools
+        for pi in itertools.permutations(present):
+            pos = {t: i for i, t in enumerate(pi)}
+            if any(pos[a] > pos[b] for o in member_order for a, b in zip(o, o[1:])):
+                continue
+            ack = [t for t in pi if t in acked]
+            if ack != sorted(ack):
+                continue
+            last = [0] * self.n
+            good = True
+            for t in pi:
+                mask, reads = info[t]
+                if any(last[m] != v for m, v in reads):
+                    good = False
+                    break
+                for m in mask:
+                    last[m] = t
+            if good:
+                return None
+        return "no serial order explains " + " ".join(f"m{m}={o}" for m, o in enumerate(member_order)) + \
+            " with reads " + " ".join(f"t{t}:{list(r)}" for t, _, r in s.hist if t in present and r)
 
     def readable(self, s, role):
         if s.broken:
@@ -144,7 +198,8 @@ class Protocol:
                         return None, "torn commit already checkpointed"
                     wal = setm(wal, m, wal[m][:keep])
         mx = tuple(len(w) for w in wal)
-        s = s._replace(wal=wal, synced=mx, mx=mx, shm_ok=True, seq=0, cross=0, broken=0, reader=("idle",))
+        s = s._replace(wal=wal, synced=mx, mx=mx, shm_ok=True, seq=0, cross=0, broken=0, reader=("idle",),
+                       undo=((),) * self.n)
         return s._replace(writer=("idle", self.writer_counter(s))), None
 
     # -- transitions ------------------------------------------------------
@@ -168,7 +223,12 @@ class Protocol:
                 if v is None:
                     lost = [t for t in r.acked if all(t not in {f[0] for f in visible(r, m)} for m in range(self.n))]
                     v = f"acknowledged transaction {lost[0]} lost" if lost else None
-                yield "recover", r, ("S2/S3", v) if v else None
+                kind = "S2/S3"
+                if v is None:
+                    v, kind = self.serializable(r, [visible(r, m) for m in range(self.n)], r.acked), "SER"
+                    if v and self.need_ack and not any(t > f for t in r.acked for f, _, _ in r.hist if f not in r.acked):
+                        v = None
+                yield "recover", r, (kind, v) if v else None
         if self.foreign or self.m("no-ckpt-gate"):
             # A checkpoint the gate would refuse: a reader's or an outside
             # connection's, at any time.
@@ -182,7 +242,7 @@ class Protocol:
         if not self.m("no-discard-unpublished"):
             wal = tuple(w[:s.mx[m]] for m, w in enumerate(wal))
             synced = tuple(min(x, s.mx[m]) for m, x in enumerate(synced))
-        s = s._replace(seq=seq, wal=wal, synced=synced)
+        s = s._replace(seq=seq, wal=wal, synced=synced, undo=((),) * self.n)
         yield "writer open", s._replace(writer=("idle", self.writer_counter(s))), None
 
     def crash(self, s):
@@ -192,6 +252,9 @@ class Protocol:
             return
         # Power loss: unsynced frames may be lost; the -shm may be lost.
         opts = [[w] if len(w) == s.synced[m] else [w, w[:s.synced[m]]] for m, w in enumerate(s.wal)]
+        # An unsynced discard truncation may be undone: the cut frames come
+        # back (as the harness overlay restores them).
+        opts = [o + [s.wal[m] + s.undo[m]] if s.undo[m] else o for m, o in enumerate(opts)]
         def walk(i, acc):
             if i == self.n:
                 yield tuple(acc)
@@ -199,7 +262,7 @@ class Protocol:
                 for w in opts[i]:
                     yield from walk(i + 1, acc + [w])
         for wal in walk(0, []):
-            yield "power loss", dead._replace(wal=wal, synced=tuple(len(w) for w in wal), shm_ok=False), None
+            yield "power loss", dead._replace(wal=wal, synced=tuple(len(w) for w in wal), shm_ok=False, undo=((),) * self.n), None
 
     def writer_steps(self, s):
         w = s.writer
@@ -210,15 +273,21 @@ class Protocol:
             if len(s.hist) < self.k and not s.broken:
                 tid = len(s.hist) + 1
                 for mask in self.masks:
+                  for rset in self.reads:
                     cross = len(mask) >= 2
                     num = counter + 1 if cross and not self.m("no-markers") else 0
                     c2 = num or counter
                     bad = ("S4", f"marker number {num} reused by t{tid}") if num and num in s.used else None
-                    yield f"begin t{tid} {list(mask)}", s._replace(
+                    reads = tuple((r, (visible(s, r) or ((0,),))[-1][0]) for r in rset)
+                    label = f"begin t{tid} {list(mask)}" + (f" reads {list(reads)}" if rset else "")
+                    yield label, s._replace(
                         writer=("c", c2, tid, mask, num, 0, False, False), used=s.used | {num} if num else s.used,
-                        hist=s.hist + ((tid, mask),), num_hi=max(s.num_hi, c2)), bad
+                        hist=s.hist + ((tid, mask, reads),), num_hi=max(s.num_hi, c2)), bad
             if not s.broken and any(len(s.db[m]) < s.mx[m] for m in range(self.n)):
                 yield "checkpoint", s._replace(db=tuple(visible(s, m) for m in range(self.n))), None
+            return
+        if w[0] == "rb":
+            yield from self.discard_steps(s, w)
             return
         _, counter, tid, mask, num, step, any_frame, win = w
         steps = [(op, m) for m in mask for op in "wsp"] + [("2", None)]
@@ -240,6 +309,10 @@ class Protocol:
             f = s._replace(writer=("idle", counter))
             if cross and any_frame:
                 f = f._replace(broken=1)
+            elif any_frame and self.rule == "fixed" and not self.m("no-rollback-discard"):
+                # discardFailedCommit, before the window closes.
+                yield f"t{tid} sync m{m} fails", f._replace(writer=("rb", counter, win, 0, 0)), None
+                return
             if win:
                 f = f._replace(seq=f.seq + 1)
             yield f"t{tid} sync m{m} fails", f, None
@@ -248,6 +321,33 @@ class Protocol:
         else:
             yield f"t{tid} phase two", s._replace(seq=s.seq + 1 if win else s.seq, writer=("idle", counter),
                                                   acked=s.acked | {tid}), None
+
+    def discard_steps(self, s, w):
+        """truncateMembers("rollback"): for each member in order, under its
+        WAL write lock, truncate the WAL to mxFrame, then fsync. A failed
+        truncation or fsync marks the set broken (unless no-rollback-broken)
+        and ends the discard. Then the window closes."""
+        _, counter, win, m, sub = w
+        while m < self.n and sub == 0 and len(s.wal[m]) <= s.mx[m]:
+            m += 1
+        def finish(st, broken=False):
+            if broken and not self.m("no-rollback-broken"):
+                st = st._replace(broken=1)
+            return st._replace(writer=("idle", counter), seq=st.seq + 1 if win else st.seq)
+        if m == self.n:
+            yield "rollback: discard done", finish(s), None
+            return
+        if sub == 0:
+            cut = s.wal[m][s.mx[m]:]
+            t = s._replace(wal=setm(s.wal, m, s.wal[m][:s.mx[m]]), synced=setm(s.synced, m, min(s.synced[m], s.mx[m])),
+                           undo=setm(s.undo, m, cut + s.undo[m]))
+            yield f"rollback: truncate m{m}", t._replace(writer=("rb", counter, win, m, 1)), None
+            if self.trunc_fail:
+                yield f"rollback: truncate m{m} fails", finish(s, True), None
+        else:
+            yield f"rollback: fsync m{m}", s._replace(undo=setm(s.undo, m, ()), writer=("rb", counter, win, m + 1, 0)), None
+            if self.trunc_fail:
+                yield f"rollback: fsync m{m} fails", finish(s, True), None
 
     def reader_steps(self, s):
         r = s.reader
@@ -285,8 +385,11 @@ class Protocol:
 
     def finish_read(self, s, obs):
         v = self.consistent(s, obs, self.committed(s))
+        kind = "S1"
+        if v is None and any(r for _, _, r in s.hist):
+            v, kind = self.serializable(s, obs, set()), "SER"
         yield "read: done " + " ".join(f"m{m}={[f[0] for f in o]}" for m, o in enumerate(obs)), \
-            s._replace(reader=("idle",)), ("S1", v) if v else None
+            s._replace(reader=("idle",)), (kind, v) if v else None
 
 
 # ---------------------------------------------------------------------------
@@ -551,6 +654,8 @@ def search(model, trace=False, limit=5_000_000):
 PROTOCOL_MUTATIONS = ["no-gate", "no-solo-window", "no-seq-check", "no-snapshot-open", "no-markers",
                       "no-marker-rollback", "no-cross-flag", "no-discard-unpublished", "no-txn-epoch",
                       "no-ckpt-gate", "no-backfill-check", "no-root-check"]
+SER_MUTATIONS = ["no-rollback-discard", "no-rollback-broken"]
+SER_MASKS = {2: ((0,), (1,), (0, 1)), 3: ((0,), (1,), (2,), (0, 1), (1, 2))}
 CKPT_MUTATIONS = ["no-ckpt-validate", "no-ckpt-skip", "ckpt-inc-late", "ckpt-dec-early"]
 OWN_MUTATIONS = ["no-ownership", "no-mgate", "no-identity-check", "own-early"]
 
@@ -569,7 +674,10 @@ def run(name, model, trace):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", choices=["protocol", "ckpt", "own", "all"], default="all")
+    ap.add_argument("--model", choices=["protocol", "ckpt", "own", "ser", "all"], default="all")
+    ap.add_argument("--rule", choices=["fixed", "prefix"], default="fixed",
+                    help="protocol: the rollback rule (fixed: I' discards a failed single-member commit; prefix: P and I)")
+    ap.add_argument("--ser-members", type=int, default=2)
     ap.add_argument("--mutation", default="", help="comma list; default: none, then each in turn")
     ap.add_argument("--txns", type=int, default=3)
     ap.add_argument("--trace", action="store_true")
@@ -577,19 +685,34 @@ def main():
     bad = 0
     if a.model in ("protocol", "all"):
         if a.mutation:
-            run(f"protocol {a.mutation}", Protocol(set(a.mutation.split(",")), txns=a.txns), a.trace)
+            run(f"protocol {a.mutation}", Protocol(set(a.mutation.split(",")), txns=a.txns, rule=a.rule), a.trace)
         else:
-            bad += run("protocol", Protocol(set(), txns=a.txns), a.trace)["violation"] is not None
-            bad += run("protocol, foreign checkpoints, no power loss", Protocol(set(), txns=a.txns, foreign=True, power=False), a.trace)["violation"] is not None
-            bad += run("protocol, foreign checkpoints and power loss", Protocol(set(), txns=a.txns, foreign=True), a.trace)["violation"] is not None
+            r = a.rule
+            bad += run(f"protocol [{r}]", Protocol(set(), txns=a.txns, rule=r), a.trace)["violation"] is not None
+            bad += run(f"protocol, foreign checkpoints, no power loss [{r}]", Protocol(set(), txns=a.txns, foreign=True, power=False, rule=r), a.trace)["violation"] is not None
+            bad += run(f"protocol, foreign checkpoints and power loss [{r}]", Protocol(set(), txns=a.txns, foreign=True, rule=r), a.trace)["violation"] is not None
             for mu in PROTOCOL_MUTATIONS:
                 kw = {"foreign": True, "power": False} if mu == "no-backfill-check" else {"foreign": True} if mu == "no-root-check" else {}
                 # The root-page check refuses a reader's checkpoint of a torn
                 # commit, which hides a missing gate; test the gate without it.
                 muts = {mu, "no-root-check"} if mu == "no-ckpt-gate" else {mu}
                 label = f"protocol {mu}" + (" (foreign)" if kw else "") + (" (with no-root-check)" if len(muts) > 1 else "")
-                r = run(label, Protocol(muts, txns=a.txns, **kw), a.trace)
+                r = run(label, Protocol(muts, txns=a.txns, rule=a.rule, **kw), a.trace)
                 bad += r["violation"] is None
+    if a.model in ("ser", "all"):
+        # Read dependencies (P1): transactions read members before writing;
+        # recovered states and reads must be serializable.
+        n = a.ser_members
+        kw = dict(members=n, txns=a.txns, masks=SER_MASKS[n], reads=((),) + tuple((m,) for m in range(n)))
+        if a.mutation and a.model == "ser":
+            run(f"ser {a.mutation} [{a.rule}]", Protocol(set(a.mutation.split(",")), rule=a.rule, trunc_fail=True, **kw), a.trace)
+        elif not a.mutation:
+            bad += run(f"ser {n} members [prefix rule: P, I]", Protocol(set(), rule="prefix", **kw), a.trace)["violation"] is None
+            bad += run(f"ser {n} members [prefix rule], a later commit acknowledged", Protocol(set(), rule="prefix", need_ack=True, **kw), a.trace)["violation"] is None
+            bad += run(f"ser {n} members [fixed rule: I']", Protocol(set(), rule="fixed", **kw), a.trace)["violation"] is not None
+            bad += run(f"ser {n} members, discard can fail [fixed rule: I']", Protocol(set(), rule="fixed", trunc_fail=True, **kw), a.trace)["violation"] is not None
+            for mu in SER_MUTATIONS:
+                bad += run(f"ser {n} members {mu}", Protocol({mu}, rule="fixed", trunc_fail=True, **kw), a.trace)["violation"] is None
     if a.model in ("ckpt", "all"):
         if a.mutation and a.model == "ckpt":
             run(f"ckpt {a.mutation}", Ckpt(set(a.mutation.split(","))), a.trace)

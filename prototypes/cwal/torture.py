@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import json
 import time
 from collections import Counter
 
@@ -1118,6 +1119,257 @@ def solo_matrix(work, jobs, max_at=16):
             rs.append(r)
         return combo, rs
     return parallel(sweep, combos, jobs, "solo-commit failures")
+
+
+# Read dependencies (E2 of the P1 requalification). Each member holds cells
+# rd(1) and rd(2) and a log rdlog(tid). One writer runs 4-8 transactions;
+# each reads a random set of cells (on any member) and writes cells on one
+# member (solo) or 2-3 members (cross), every written cell getting
+# tid * 1000000 + digest(values read), and logs its tid on every member it
+# writes. The run's history (reads, writes, outcomes) and the recovered
+# state go to readdep_check.check: some serial order of the acknowledged
+# transactions and any failed ones must explain every read and the state.
+# The faults are those of solosync, at every WAL write or sync position.
+import readdep_check  # noqa: E402
+
+# E3 adds the window that cannot open (test-only tag "window-open": the
+# commit fails after its WAL sync succeeded).
+RD_CASES = SOLO_CASES + (("window-open", 0, ""),)
+RD_LAYOUTS = (2, 3, 8)
+RD_WORKLOADS = (1, 2, 3)
+RD_REJECTS = os.environ.get("CWAL_RD_REJECTS")
+
+
+def rd_workload(n, wseed):
+    rng = random.Random(1000 * n + wseed)
+    cells = [(m, c) for m in range(n) for c in (1, 2)]
+    txns = []
+    for tid in range(1, rng.randint(4, 8) + 1):
+        members = [rng.randrange(n)] if rng.random() < 0.5 else sorted(rng.sample(range(n), rng.randint(2, min(n, 3))))
+        writes = []
+        for m in members:
+            cs = rng.sample((1, 2), rng.randint(1, 2))
+            writes += [(m, c) for c in sorted(cs)]
+        reads = rng.sample(cells, rng.randint(1, min(4, len(cells))))
+        txns.append(dict(tid=tid, members=members, writes=writes, reads=reads))
+    return cells, txns
+
+
+def rd_state_sql(cells):
+    return "select " + " || ',' || ".join(f"(select v from {_schema(m)}.rd where id = {c})" for m, c in cells)
+
+
+def rd_txn_lines(t):
+    """The script of one transaction and, per line, what it reports."""
+    reads = " || ',' || ".join(f"(select v from {_schema(m)}.rd where id = {c})" for m, c in t["reads"])
+    dig = " + ".join(f"((select v from {_schema(m)}.rd where id = {c}) % 1000003) * {readdep_check.DIGEST_PRIMES[i % 16]}"
+                     for i, (m, c) in enumerate(t["reads"]))
+    lines = [("begin", "begin"), (f"!value select {reads}", "reads"), ("!intxn delete from temp.rdd", "stmt"),
+             (f"!intxn insert into temp.rdd select ({dig}) % 1000000", "stmt")]
+    for m, c in t["writes"]:
+        lines.append((f"!intxn update {_schema(m)}.rd set v = {t['tid']} * 1000000 + (select d from temp.rdd) where id = {c}", "stmt"))
+    for m in t["members"]:
+        lines.append((f"!intxn insert into {_schema(m)}.rdlog values ({t['tid']})", "stmt"))
+    lines += [("!commit", "commit"), ("!rollback", "rollback")]
+    return lines
+
+
+def rd_template(work, n):
+    tpl = os.path.join(work, f"rdtpl-{n}")
+    base = ntemplate(work, n)  # takes _template_lock itself
+    with _template_lock:
+        if not os.path.isdir(tpl):
+            tmp = tpl + ".tmp"
+            rmset(tmp, ignore_errors=True)
+            copyset(base, tmp)
+            setup = []
+            for m in range(n):
+                s = _schema(m)
+                setup += [f"create table {s}.rd(id integer primary key, v integer not null)",
+                          f"create table {s}.rdlog(tid integer primary key)",
+                          f"insert into {s}.rd values (1, 0), (2, 0)"]
+            r = run(["nexec", tmp, "--files", n], input="\n".join(setup) + "\n")
+            if r.stdout.split() != ["ok"] * len(setup):
+                raise RuntimeError(f"readdep setup: {r.stdout} {r.stderr[-200:]}")
+            os.rename(tmp, tpl)
+    return tpl
+
+
+def rd_run(work, n, wseed, case, at, end, seed=0, readers=False, extra=None, rec_crash=0):
+    """`extra`: more writer environment (E3: CWAL_CRASH_TAG and
+    CWAL_CRASH_AT at a discard crash point). `rec_crash`: before the final
+    reopen, one reopen that crashes at that recovery event (power-lost too
+    if `end` is powerloss)."""
+    tags, sticky, also = case
+    cells, txns = rd_workload(n, wseed)
+    xtag = "-".join(f"{v}" for v in (extra or {}).values())
+    d = os.path.join(work, f"rd-{n}-{wseed}-{tags}-{sticky}-{also}-{at}-{end}-{seed}-{int(readers)}-{xtag}-{rec_crash}")
+    rmset(d, ignore_errors=True)
+    copyset(rd_template(work, n), d)
+    script, kinds = ["create temp table rdd(d integer)"], ["stmt"]
+    owner = [None]
+    for i, t in enumerate(txns):
+        for line, kind in rd_txn_lines(t):
+            script.append(line)
+            kinds.append(kind)
+            owner.append(i)
+    if end != "clean":
+        script.append("!" + end)
+        kinds.append("end")
+        owner.append(None)
+    env = {"CWAL_FAIL_TAG": tags, "CWAL_FAIL_AT": at, "CWAL_FAIL_STICKY": sticky, "CWAL_FAIL_ALSO": also, "CWAL_TRACE": 1}
+    if end == "powerloss":
+        env.update(CWAL_POWERLOSS=1, CWAL_SEED=seed)
+    env.update(extra or {})
+    state = rd_state_sql(cells)
+    rp = None
+    if readers:
+        rlines = []
+        for _ in range(60):
+            rlines += ["!beginread", f"!value {state}", "rollback", "!sleep 1"]
+        e = dict(os.environ)
+        for k in list(e):
+            if k.startswith("CWAL_"):
+                e.pop(k)
+        rp = subprocess.Popen([BIN, "nexec", d, "--files", str(n), "--role", "reader"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e)
+        rp.stdin.write("\n".join(rlines) + "\n")
+        rp.stdin.close()
+        time.sleep(0.003)
+    w = run(["nexec", d, "--files", n], env, input="\n".join(script) + "\n")
+    observations, reader_errs = [], Counter()
+    if rp:
+        rout, _ = rp.communicate(timeout=60)
+        rl = [x for x in rout.splitlines() if x]
+        if rl and rl[0].startswith("open-error"):
+            reader_errs[rl[0]] += 1
+            rl = []
+        # Per read: !beginread, !value, rollback. Only a value read inside
+        # a snapshot read transaction that began is an observation (after
+        # a refused begin, the value is a plain read of each member).
+        for k in range(0, len(rl) - 1, 3):
+            if rl[k] != "ok":
+                reader_errs["begin " + rl[k]] += 1
+            elif rl[k + 1].startswith("value "):
+                observations.append([int(v) for v in rl[k + 1][6:].split(",")])
+            else:
+                reader_errs["read " + rl[k + 1]] += 1
+    out = [x for x in w.stdout.splitlines() if x]
+    res = dict(n=n, wseed=wseed, case=case, at=at, end=end, seed=seed, readers=readers)
+    res["injected"] = re.findall(r"^fail (?:\d+|also) (\S+)$", w.stderr, re.M)
+    res["open_error"] = bool(out and out[0].startswith("open-error"))
+    if res["open_error"]:
+        out = []  # the writer never ran a transaction: none may be present
+    hist = []
+    for i, t in enumerate(txns):
+        idx = [k for k in range(len(script)) if owner[k] == i]
+        got = {kinds[k]: (out[k] if k < len(out) else None) for k in idx if kinds[k] in ("begin", "reads", "commit")}
+        stmts = [out[k] if k < len(out) else None for k in idx if kinds[k] == "stmt"]
+        r = got.get("reads")
+        reads_seen = [int(v) for v in r[6:].split(",")] if r and r.startswith("value ") else None
+        cm = got.get("commit")
+        outcome = "ok" if cm == "ok" else ("pending" if cm is None else "error")
+        if outcome == "ok" and any(s != "ok" for s in stmts):
+            res["err"] = f"harness: t{t['tid']} committed after a failed statement"
+        h = dict(t, reads=[list(c) for c in t["reads"]], writes=[list(c) for c in t["writes"]], outcome=outcome, reads_seen=reads_seen,
+                 value=readdep_check.written_value(t["tid"], reads_seen) if reads_seen is not None else None)
+        hist.append(h)
+    res["outcomes"] = "".join(h["outcome"][0] for h in hist)
+    res["broken"] = snap_state(d).get("broken", 0)
+    res["crashed_at_probe"] = bool(extra) and w.returncode == -9
+    if rec_crash:
+        renv = {"CWAL_CRASH_AT": rec_crash}
+        if end == "powerloss":
+            renv.update(CWAL_POWERLOSS=1, CWAL_SEED=seed + 1000)
+        rr = run(["nexec", d, "--files", n], renv, input=f"!value {state}\n")
+        res["rec_crashed"] = rr.returncode == -9
+    q = [f"!value {state}"] + [f"!value select coalesce(group_concat(tid), '') from (select tid from {_schema(m)}.rdlog order by tid)" for m in range(n)]
+    r = run(["nexec", d, "--files", n], input="\n".join(q) + "\n")
+    vals = [x[6:] for x in r.stdout.splitlines() if x.startswith("value ")]
+    rmset(d, ignore_errors=True)
+    if len(vals) != n + 1:
+        res["err"] = f"recovery open: {(r.stdout + r.stderr).strip()[-120:]}"
+        return res
+    final = {f"{m}.{c}": int(v) for (m, c), v in zip(cells, vals[0].split(","))}
+    logs = {m: [int(x) for x in vals[1 + m].split(",") if x] for m in range(n)}
+    history = dict(cells=[list(c) for c in cells], txns=hist, final=final, logs=logs, observations=observations,
+                   run=dict(n=n, wseed=wseed, tags=tags, sticky=sticky, also=also, at=at, end=end, seed=seed, readers=readers,
+                            injected=res["injected"], writer_stdout=out, reader_errors=dict(reader_errs)))
+    verdict, detail = readdep_check.check(history)
+    res["ioerr_rule"] = readdep_check.ioerr_rule(history)
+    res["reader_errs"] = sum(reader_errs.values())
+    res["observations"] = len(observations)
+    if verdict != "accept":
+        res["err"] = detail
+        res["history"] = history
+        if RD_REJECTS:
+            os.makedirs(RD_REJECTS, exist_ok=True)
+            with open(os.path.join(RD_REJECTS, os.path.basename(d) + ".json"), "w") as f:
+                json.dump(history, f, indent=1)
+    return res
+
+
+RD_ENDS = SOLO_ENDS
+
+
+def rd_matrix(work, jobs, files=RD_LAYOUTS, max_at=64):
+    """Every failure position of every case, workload and layout, crashed,
+    power-lost (16 seeds) or clean; then, with a reader process, the crash
+    and clean ends of the one-shot cases. A position past the run's last
+    matching operation injects nothing and ends that sweep."""
+    combos = [(n, ws, case, end, False) for n in files for ws in RD_WORKLOADS for case in RD_CASES for end in RD_ENDS]
+    combos += [(n, ws, case, end, True) for n in files if n >= 3 for ws in RD_WORKLOADS for case in RD_CASES[:2]
+               for end in (("crash", 0), ("clean", 0))]
+
+    def sweep(combo):
+        n, ws, case, (end, seed), readers = combo
+        rs = []
+        for at in range(1, max_at + 1):
+            r = rd_run(work, n, ws, case, at, end, seed, readers)
+            if not r.get("injected") and "err" not in r:
+                break
+            rs.append(r)
+        return combo, rs
+    return parallel(sweep, combos, jobs, "read-dependency histories")
+
+
+# E3: crash points inside the failed-commit discard (probes and events of
+# discardFailedCommit / truncateMembers / truncateDurably, tag "rollback").
+RD_DISCARD_POINTS = ("rollback-begin", "rollback-locked", "rollback-truncate", "rollback-fsync", "rollback-synced",
+                     "rollback-member-done", "rollback-end")
+
+
+def rd_crash_matrix(work, jobs, files=(3, 8), max_at=64, rec=(0, 1, 2, 3, 5, 8)):
+    """E3: each solo-sync failure position of each workload (the failed
+    member's position varies with the workload: first, middle or last),
+    crashed or power-lost (seeds 1-4) at the k-th hit (k = 1, 2, n) of each
+    discard crash point; then the same with a crash during the first
+    recovery (event k of that reopen); then readers at the crash end. A
+    position whose discard never reaches the point ends that sweep."""
+    ends = (("crash", 0),) + tuple(("powerloss", s) for s in range(1, 5))
+    combos = []
+    for n in files:
+        for ws in RD_WORKLOADS:
+            for pt in RD_DISCARD_POINTS:
+                ks = sorted({1, 2, n}) if pt in ("rollback-locked", "rollback-truncate", "rollback-fsync", "rollback-synced",
+                                                 "rollback-member-done") else (1, 2)
+                for k in ks:
+                    for end in ends:
+                        for rc in (rec if end[0] == "crash" else (0, 2)):
+                            combos.append((n, ws, pt, k, end, rc, False))
+                    combos.append((n, ws, pt, k, ("crash", 0), 0, True))
+
+    def sweep(combo):
+        n, ws, pt, k, (end, seed), rc, readers = combo
+        rs = []
+        for at in range(1, max_at + 1):
+            r = rd_run(work, n, ws, ("sync-wal", 0, ""), at, end, seed, readers,
+                       extra={"CWAL_CRASH_TAG": pt, "CWAL_CRASH_AT": k}, rec_crash=rc)
+            if not r.get("injected") and "err" not in r:
+                break
+            rs.append(r)
+        return combo, rs
+    return parallel(sweep, combos, jobs, "discard crash points")
 
 
 # Metadata operations whose durability the power-loss model tracks: file
@@ -2226,6 +2478,44 @@ def main():
             for e in errs[:3]:
                 print(f"    at={e['at']} seed={e['seed']}: {e['err']}")
             failed |= bool(errs)
+
+    if want("readdep"):
+        print("== read dependencies: 4-8 transactions reading any member and writing one (solo) or several (cross); every WAL write/sync failure position, crash, power loss (16 seeds, simulated) or clean exit; serial-history oracle", flush=True)
+        groups = {}
+        for (n, ws, case, (end, _), readers), rs in rd_matrix(a.work, a.jobs, [x for x in a.files if x in RD_LAYOUTS] or RD_LAYOUTS):
+            groups.setdefault((n, case, end, readers), []).extend(rs)
+            failed |= not rs
+        tot = Counter()
+        for (n, case, end, readers), rs in groups.items():
+            errs = [r for r in rs if r.get("err")]
+            weaker = sum(r.get("err") is not None and r.get("ioerr_rule") == "accept" for r in rs)
+            back = sum("e" in r.get("outcomes", "") for r in rs)
+            tot.update(runs=len(rs), failures=len(errs), ioerr_accepts_rejected=weaker)
+            print(f"{n} files {case[0]}{' sticky' if case[1] else ''}{' +' + case[2] if case[2] else ''} {end}{' readers' if readers else ''}: runs={len(rs)} with_failed_txn={back} broken={sum(r.get('broken', 0) > 0 for r in rs)} observations={sum(r.get('observations', 0) for r in rs)} reader_errs={sum(r.get('reader_errs', 0) for r in rs)} failures={len(errs)} rejected_but_ioerr_accepts={weaker}", flush=True)
+            for e in errs[:3]:
+                print(f"    wseed={e['wseed']} at={e['at']} seed={e['seed']} outcomes={e.get('outcomes')}: {e['err']}")
+                if "history" in e:
+                    print("    history " + json.dumps(e["history"]))
+            failed |= bool(errs)
+        print(f"readdep total: {dict(tot)}", flush=True)
+
+    if want("readdepcrash"):
+        print("== failed-commit discard crash points (E3): readdep workloads, solo WAL sync failure at each position, crash or power loss (seeds 1-4, simulated) at the k-th hit of each discard crash point, optionally a crash during the next recovery, optionally a reader; serial-history oracle", flush=True)
+        groups = {}
+        for (n, ws, pt, k, (end, _), rc, readers), rs in rd_crash_matrix(a.work, a.jobs, [x for x in a.files if x in (3, 8)] or (3, 8)):
+            groups.setdefault((n, pt, end, rc > 0, readers), []).extend(rs)
+        tot = Counter()
+        for (n, pt, end, rc, readers), rs in sorted(groups.items()):
+            errs = [r for r in rs if r.get("err")]
+            hit = sum(r.get("crashed_at_probe", False) for r in rs)
+            tot.update(runs=len(rs), crashed_at_point=hit, failures=len(errs))
+            print(f"{n} files {pt} {end}{' +recovery-crash' if rc else ''}{' readers' if readers else ''}: runs={len(rs)} crashed_at_point={hit} rec_crashed={sum(r.get('rec_crashed', False) for r in rs)} broken={sum(r.get('broken', 0) > 0 for r in rs)} observations={sum(r.get('observations', 0) for r in rs)} reader_errs={sum(r.get('reader_errs', 0) for r in rs)} failures={len(errs)}", flush=True)
+            for e in errs[:3]:
+                print(f"    wseed={e['wseed']} at={e['at']} seed={e['seed']} outcomes={e.get('outcomes')}: {e['err']}")
+                if "history" in e:
+                    print("    history " + json.dumps(e["history"]))
+            failed |= bool(errs)
+        print(f"readdepcrash total: {dict(tot)}", flush=True)
 
     if want("ioerrreaders"):
         print("== injected I/O errors with 2 reader processes x 2 threads", flush=True)
