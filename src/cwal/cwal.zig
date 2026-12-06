@@ -2692,6 +2692,9 @@ pub const Conn = struct {
         // pinning members in order could see a later solo commit on one
         // member but miss an earlier one on another.
         if (!conn.cross and fault.mutated("no-solo-window")) return true;
+        // Test-only: the window cannot open (as when a member has no
+        // wal-index header), after this member's WAL sync succeeded.
+        if (fault.shouldFail("window-open")) return false;
         // No member has published yet: their current headers are the last
         // committed state of the set.
         const page = conn.snap.?;
