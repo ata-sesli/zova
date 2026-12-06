@@ -109,7 +109,11 @@ pub const fault = struct {
     /// operation fails; with CWAL_FAIL_STICKY=1 every later one fails too
     /// (a full or dying disk). CWAL_FAIL_KIND=full makes writes fail with
     /// SQLITE_FULL (ENOSPC) instead of SQLITE_IOERR_WRITE (EIO).
+    /// CWAL_FAIL_ALSO (a comma-separated list of tags) fails the first
+    /// operation with each of those tags as well, independently.
     var fail_tag: ?[]const u8 = null;
+    var fail_also: ?[]const u8 = null;
+    var also_done: u64 = 0;
     var fail_at: u64 = 0;
     var fail_sticky: bool = false;
     pub var fail_full: bool = false;
@@ -131,6 +135,7 @@ pub const fault = struct {
         debug = (envU64("CWAL_DEBUG") orelse 0) != 0;
         rng ^= (envU64("CWAL_SEED") orelse 1) *% 0x2545f4914f6cdd1d;
         if (sys.getenv("CWAL_FAIL_TAG")) |tag| fail_tag = std.mem.span(tag);
+        if (sys.getenv("CWAL_FAIL_ALSO")) |tag| fail_also = std.mem.span(tag);
         fail_at = envU64("CWAL_FAIL_AT") orelse 0;
         fail_sticky = (envU64("CWAL_FAIL_STICKY") orelse 0) != 0;
         if (sys.getenv("CWAL_FAIL_KIND")) |kind| fail_full = std.mem.eql(u8, std.mem.span(kind), "full");
@@ -142,6 +147,18 @@ pub const fault = struct {
     /// discard-truncate, discard-fsync.
     pub fn shouldFail(tag: []const u8) bool {
         if (!hooks) return false;
+        if (fail_also) |also| {
+            var it = std.mem.splitScalar(u8, also, ',');
+            var i: u6 = 0;
+            while (it.next()) |w| : (i += 1) {
+                if (!std.mem.eql(u8, tag, w)) continue;
+                const bit = @as(u64, 1) << i;
+                if (@atomicRmw(u64, &also_done, .Or, bit, .seq_cst) & bit != 0) break;
+                _ = @atomicRmw(u64, &failures, .Add, 1, .seq_cst);
+                if (trace) std.debug.print("fail also {s}\n", .{tag});
+                return true;
+            }
+        }
         const want = fail_tag orelse return false;
         var it = std.mem.splitScalar(u8, want, ',');
         while (it.next()) |w| {

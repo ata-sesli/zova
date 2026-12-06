@@ -307,7 +307,10 @@ fn nState(conn: *Conn, n: usize) NState {
 /// writer or reader) and print "ok" or "err <error>" for each. "!commit"
 /// calls Conn.commit, "!autocommit <sql>" Conn.autocommit, "!rollback"
 /// Conn.rollbackOpen, "!noauth" removes the handle's authorizer (as an
-/// application that installs its own would). "$txn" in a statement becomes
+/// application that installs its own would). "!value <sql>" prints the
+/// first column of the first row ("value <text>"). "!crash" kills the
+/// process (the page cache keeps every write); "!powerloss" crashes it
+/// through the power-loss model when CWAL_POWERLOSS=1. "$txn" in a statement becomes
 /// Conn.nextTxn(). With --hold DIR (and --hold-files N), a CWAL reader
 /// handle on that set is opened first and kept open until the end, so both
 /// handles share one process. With --ready 1, "ready" is printed once the
@@ -336,6 +339,31 @@ fn cmdNExec(dir: []const u8, args: Args) void {
     var sql_buf: [4096]u8 = undefined;
     while (it.next()) |line| {
         if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "!crash")) {
+            // A process crash: no close, no checkpoint; the page cache keeps
+            // every write.
+            cwal.flushPending();
+            _ = c.kill(c.getpid(), 9);
+        }
+        // A power loss under CWAL_POWERLOSS=1: unsynced writes and
+        // truncations may be lost, torn or kept (see the overlay model).
+        if (std.mem.eql(u8, line, "!powerloss")) cwal.fault.crash();
+        if (std.mem.startsWith(u8, line, "!value ")) {
+            // The first column of the first row, as text.
+            var stmt: ?*c.sqlite3_stmt = null;
+            const sql = expandTxn(&sql_buf, line["!value ".len..], 0);
+            if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) {
+                out("err prepare\n", .{});
+                continue;
+            }
+            defer _ = c.sqlite3_finalize(stmt);
+            switch (c.sqlite3_step(stmt)) {
+                c.SQLITE_ROW => out("value {s}\n", .{if (c.sqlite3_column_text(stmt, 0)) |t| std.mem.span(t) else "null"}),
+                c.SQLITE_DONE => out("value none\n", .{}),
+                else => out("err step\n", .{}),
+            }
+            continue;
+        }
         const result = if (std.mem.eql(u8, line, "!commit"))
             conn.commit()
         else if (std.mem.eql(u8, line, "!rollback"))
