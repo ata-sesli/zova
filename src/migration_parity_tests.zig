@@ -32,9 +32,7 @@ fn fileSha256(path: []const u8) ![32]u8 {
 fn copyFixtureInto(destination_path: [:0]const u8, fixture_name: []const u8) !void {
     var source_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const source_path = try std.fmt.bufPrintSentinel(&source_buffer, "{s}/{s}", .{ fixture_dir, fixture_name }, 0);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), source_path, std.testing.allocator, .limited(64 * 1024 * 1024));
-    defer std.testing.allocator.free(bytes);
-    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = destination_path, .data = bytes });
+    try std.Io.Dir.cwd().copyFile(source_path, std.Io.Dir.cwd(), destination_path, io(), .{});
 }
 
 fn expectScalarTextRaw(db: *sqlite.Database, sql: [:0]const u8, expected: []const u8) !void {

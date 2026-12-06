@@ -6184,10 +6184,7 @@ test "cli migrate verification failure is reported without publication" {
 }
 
 fn copyFixtureFile(fixture_path: []const u8, dest_path: [:0]const u8) !void {
-    const io = defaultIo();
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, fixture_path, std.testing.allocator, .limited(64 * 1024 * 1024));
-    defer std.testing.allocator.free(bytes);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dest_path, .data = bytes });
+    try std.Io.Dir.cwd().copyFile(fixture_path, std.Io.Dir.cwd(), dest_path, defaultIo(), .{});
 }
 
 fn fileSha256(path: [:0]const u8) ![32]u8 {

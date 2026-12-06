@@ -167,10 +167,7 @@ fn copyFixture(tmp_sub_path: []const u8, index: usize, name: []const u8) ![:0]co
     var copy_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const copy_path = try std.fmt.bufPrintSentinel(&copy_buffer, ".zig-cache/tmp/{s}/migration-red-{d}-{s}", .{ tmp_sub_path, index, name }, 0);
 
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), source_path, std.testing.allocator, .limited(64 * 1024 * 1024));
-    defer std.testing.allocator.free(bytes);
-
-    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = copy_path, .data = bytes });
+    try std.Io.Dir.cwd().copyFile(source_path, std.Io.Dir.cwd(), copy_path, io(), .{});
     return try std.testing.allocator.dupeSentinel(u8, copy_path, 0);
 }
 
