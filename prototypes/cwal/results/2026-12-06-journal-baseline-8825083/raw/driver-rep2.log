@@ -1,0 +1,48 @@
+
+== mixed: writer 7.86 ops/s, readers 8 x 50/s, 30 s
+    interval t_s=5 write_ops_s=7.8 write_p50_us=1015022 write_p99_us=2583691 read_ops_s=396.1 read_p50_us=1761608 read_p99_us=3120562 min_reader_ops_s=49.4 rss_mb=96.0 fds=51 wal_mb=0.0 db_mb=105.7 ckpt_runs=0 ckpt_complete=0 fsyncs=385
+    interval t_s=10 write_ops_s=7.8 write_p50_us=70255 write_p99_us=128975 read_ops_s=396.0 read_p50_us=13500 read_p99_us=133169 min_reader_ops_s=49.5 rss_mb=94.0 fds=54 wal_mb=0.0 db_mb=106.5 ckpt_runs=0 ckpt_complete=0 fsyncs=754
+    interval t_s=15 write_ops_s=8.0 write_p50_us=99615 write_p99_us=199229 read_ops_s=395.6 read_p50_us=50856 read_p99_us=364904 min_reader_ops_s=49.0 rss_mb=89.4 fds=51 wal_mb=0.0 db_mb=108.1 ckpt_runs=0 ckpt_complete=0 fsyncs=1219
+    interval t_s=20 write_ops_s=8.0 write_p50_us=76546 write_p99_us=153092 read_ops_s=410.4 read_p50_us=24379 read_p99_us=203424 min_reader_ops_s=50.8 rss_mb=95.7 fds=48 wal_mb=0.0 db_mb=108.9 ckpt_runs=0 ckpt_complete=0 fsyncs=1586
+    interval t_s=25 write_ops_s=7.8 write_p50_us=89129 write_p99_us=186647 read_ops_s=401.5 read_p50_us=30671 read_p99_us=262144 min_reader_ops_s=49.9 rss_mb=96.8 fds=51 wal_mb=0.0 db_mb=109.8 ckpt_runs=0 ckpt_complete=0 fsyncs=1970
+    interval t_s=30 write_ops_s=6.8 write_p50_us=931135 write_p99_us=1392509 read_ops_s=204.7 read_p50_us=847249 read_p99_us=2785018 min_reader_ops_s=20.7 rss_mb=93.3 fds=51 wal_mb=0.0 db_mb=110.9 ckpt_runs=0 ckpt_complete=0 fsyncs=2336
+    summary mode=journal scenario=mixed target_write_ops_s=7.9 write_ops_s=7.71 write_p50_us=95420 write_p95_us=1761608 write_p99_us=2516582 write_max_us=2608497 max_lag_ms=2608.5 write_retries=0 target_read_ops_s=400.0 read_ops_s=367.4 read_p50_us=48759 read_p95_us=2449474 read_p99_us=2919236 read_max_us=3215619 read_retries=23301 read_mb_s=120.5 snapshot_reads=0 snapshot_waits=0 admission_waits=0 reader_window_wait_ms=0.0 restart_windows=0 auto_checkpoints=0
+    resources mode=journal scenario=mixed wall_s=30.1 cpu_s=21.47 writer_cpu_s=2.94 reader_cpu_s=18.40 ckpt_s=0.00 final_ckpt_ms=0 max_rss_mb=98.1 peak_rss_mb=98.6 peak_fds=55 payload_mb=5.88 wchar_mb=38.7 write_bytes_mb=234.2 write_amp=6.58 disk_write_amp=39.84 fsyncs=2337 fsyncs_per_write_op=10.07 peak_wal_mb=0.0 db_growth_mb=6.0
+    health mode=journal scenario=mixed readers=8 ckpt_runs=0 ckpt_complete=0 reader_ops_min=1359 reader_ops_max=1403 reader_ops_offered=1500 reader_worst_us=3215619 writer_ops=232 writer_ops_offered=236
+    wcheck ok docs=2089 objects=2093 vectors=2089 nodes=2089 edges=6324 pairs=2115
+   journal done in 32 s
+    interval t_s=5 write_ops_s=5.2 write_p50_us=11665 write_p99_us=236978 read_ops_s=297.5 read_p50_us=631 read_p99_us=272630 min_reader_ops_s=32.2 rss_mb=94.2 fds=188 wal_mb=2.1 db_mb=104.9 ckpt_runs=0 ckpt_complete=0 fsyncs=74
+    interval t_s=10 write_ops_s=10.6 write_p50_us=46662 write_p99_us=1856997 read_ops_s=502.8 read_p50_us=463 read_p99_us=1560281 min_reader_ops_s=57.9 rss_mb=92.7 fds=188 wal_mb=6.9 db_mb=104.9 ckpt_runs=0 ckpt_complete=0 fsyncs=227
+    interval t_s=15 write_ops_s=8.0 write_p50_us=45613 write_p99_us=136315 read_ops_s=399.9 read_p50_us=365 read_p99_us=16122 min_reader_ops_s=49.8 rss_mb=92.9 fds=188 wal_mb=9.5 db_mb=107.3 ckpt_runs=1 ckpt_complete=1 fsyncs=387
+    interval t_s=20 write_ops_s=7.8 write_p50_us=40370 write_p99_us=61342 read_ops_s=400.0 read_p50_us=373 read_p99_us=13763 min_reader_ops_s=50.0 rss_mb=95.8 fds=188 wal_mb=9.5 db_mb=107.3 ckpt_runs=1 ckpt_complete=1 fsyncs=496
+    interval t_s=25 write_ops_s=8.0 write_p50_us=41419 write_p99_us=62390 read_ops_s=400.0 read_p50_us=397 read_p99_us=14025 min_reader_ops_s=50.0 rss_mb=97.2 fds=188 wal_mb=9.8 db_mb=107.3 ckpt_runs=1 ckpt_complete=1 fsyncs=614
+    interval t_s=30 write_ops_s=7.6 write_p50_us=47710 write_p99_us=97518 read_ops_s=388.9 read_p50_us=438 read_p99_us=17564 min_reader_ops_s=48.6 rss_mb=83.1 fds=68 wal_mb=9.9 db_mb=109.9 ckpt_runs=2 ckpt_complete=2 fsyncs=751
+    summary mode=cwal scenario=mixed target_write_ops_s=7.9 write_ops_s=7.83 write_p50_us=42467 write_p95_us=595591 write_p99_us=1660944 write_max_us=1856997 max_lag_ms=1857.0 write_retries=0 target_read_ops_s=400.0 read_ops_s=398.1 read_p50_us=422 read_p95_us=186647 read_p99_us=1191182 read_max_us=1908066 read_retries=0 read_mb_s=129.4 snapshot_reads=1369 snapshot_waits=0 admission_waits=27 reader_window_wait_ms=362.7 restart_windows=4 auto_checkpoints=0
+    resources mode=cwal scenario=mixed wall_s=30.1 cpu_s=15.84 writer_cpu_s=1.03 reader_cpu_s=14.54 ckpt_s=0.14 final_ckpt_ms=111 max_rss_mb=98.2 peak_rss_mb=98.8 peak_fds=188 payload_mb=6.01 wchar_mb=32.8 write_bytes_mb=80.8 write_amp=5.45 disk_write_amp=13.44 fsyncs=761 fsyncs_per_write_op=3.22 peak_wal_mb=9.9 db_growth_mb=6.1
+    health mode=cwal scenario=mixed readers=8 ckpt_runs=2 ckpt_complete=2 reader_ops_min=1500 reader_ops_max=1500 reader_ops_offered=1500 reader_worst_us=1908066 writer_ops=236 writer_ops_offered=236
+    wcheck ok docs=2091 objects=2095 vectors=2091 nodes=2091 edges=6330 pairs=2119
+   cwal done in 32 s
+    interval t_s=5 write_ops_s=8.0 write_p50_us=19661 write_p99_us=107069 read_ops_s=400.5 read_p50_us=504 read_p99_us=45613 min_reader_ops_s=49.9 rss_mb=94.4 fds=98 wal_mb=3.0 db_mb=104.9 ckpt_runs=0 ckpt_complete=0 fsyncs=121
+    interval t_s=10 write_ops_s=7.8 write_p50_us=47710 write_p99_us=66585 read_ops_s=399.4 read_p50_us=307 read_p99_us=11141 min_reader_ops_s=49.8 rss_mb=91.7 fds=98 wal_mb=6.0 db_mb=104.9 ckpt_runs=0 ckpt_complete=0 fsyncs=232
+    interval t_s=15 write_ops_s=7.8 write_p50_us=64487 write_p99_us=406263 read_ops_s=400.0 read_p50_us=389 read_p99_us=13763 min_reader_ops_s=49.8 rss_mb=91.9 fds=98 wal_mb=8.2 db_mb=107.3 ckpt_runs=1 ckpt_complete=1 fsyncs=392
+    interval t_s=20 write_ops_s=8.0 write_p50_us=50856 write_p99_us=74449 read_ops_s=400.3 read_p50_us=414 read_p99_us=13238 min_reader_ops_s=50.0 rss_mb=95.6 fds=98 wal_mb=8.2 db_mb=107.3 ckpt_runs=1 ckpt_complete=1 fsyncs=501
+    interval t_s=25 write_ops_s=7.8 write_p50_us=55050 write_p99_us=78643 read_ops_s=399.9 read_p50_us=438 read_p99_us=13238 min_reader_ops_s=50.0 rss_mb=97.1 fds=98 wal_mb=8.6 db_mb=107.3 ckpt_runs=1 ckpt_complete=1 fsyncs=618
+    interval t_s=30 write_ops_s=7.8 write_p50_us=59245 write_p99_us=103809 read_ops_s=390.6 read_p50_us=389 read_p99_us=13238 min_reader_ops_s=48.8 rss_mb=83.0 fds=58 wal_mb=8.7 db_mb=109.9 ckpt_runs=2 ckpt_complete=2 fsyncs=756
+    summary mode=plain scenario=mixed target_write_ops_s=7.9 write_ops_s=7.84 write_p50_us=52953 write_p95_us=78643 write_p99_us=195035 write_max_us=406263 max_lag_ms=406.3 write_retries=0 target_read_ops_s=400.0 read_ops_s=398.4 read_p50_us=414 read_p95_us=10093 read_p99_us=17039 read_max_us=114963 read_retries=0 read_mb_s=129.5 snapshot_reads=0 snapshot_waits=0 admission_waits=0 reader_window_wait_ms=0.0 restart_windows=0 auto_checkpoints=0
+    resources mode=plain scenario=mixed wall_s=30.1 cpu_s=15.63 writer_cpu_s=1.03 reader_cpu_s=14.40 ckpt_s=0.11 final_ckpt_ms=116 max_rss_mb=98.4 peak_rss_mb=98.9 peak_fds=98 payload_mb=6.01 wchar_mb=29.9 write_bytes_mb=78.7 write_amp=4.98 disk_write_amp=13.09 fsyncs=766 fsyncs_per_write_op=3.25 peak_wal_mb=8.7 db_growth_mb=6.1
+    health mode=plain scenario=mixed readers=8 ckpt_runs=2 ckpt_complete=2 reader_ops_min=1500 reader_ops_max=1500 reader_ops_offered=1500 reader_worst_us=114963 writer_ops=236 writer_ops_offered=236
+    wcheck ok docs=2091 objects=2095 vectors=2091 nodes=2091 edges=6330 pairs=2119
+   plain done in 32 s
+mode       write/s  w_p50us  w_p95us  w_p99us  w_maxus   read/s  r_p50us  r_p99us r_retr  cpu_s rss_mb   wamp  dwamp  fs/op  wal_mb
+journal        7.7    95420  1761608  2516582  2608497    367.4    48759  2919236  23301  21.47   98.6   6.58  39.84  10.07     0.0
+cwal           7.8    42467   595591  1660944  1856997    398.1      422  1191182      0  15.84   98.8   5.45  13.44   3.22     9.9
+plain          7.8    52953    78643   195035   406263    398.4      414    17039      0  15.63   98.9   4.98  13.09   3.25     8.7
+per op (p50/p99 us):
+  journal  w:ingest 126878/2583691  w:update 76546/2503595  w:link 74449/2382365  w:kvput 45613/1648294  r:doc_read 49807/2919236  r:vsearch 62390/2852127  r:traverse 44564/2919236
+  cwal     w:ingest 58196/1759191  w:update 38273/1180566  w:link 40370/1856997  w:kvput 34079/97518  r:doc_read 455/1224737  r:vsearch 9830/1191182  r:traverse 340/1090519
+  plain    w:ingest 66585/193398  w:update 48759/73927  w:link 49807/406263  w:kvput 45613/102848  r:doc_read 446/21234  r:vsearch 9830/20709  r:traverse 340/2720
+trend (first third -> last third):
+  journal  readers=8 rss_mb 95.0->95.0 write_ops_s 7.80->7.30 write_p99_ms 1356->790 read_ops_s 396->303 read_p99_ms 1626.9->1523.6 min_reader_ops_s 20.7 wal_mb max 0.0 ckpt_complete 0/0 reader_ops 1359..1403 of 1500 writer_ops 232 of 236
+  cwal     readers=8 rss_mb 93.5->90.2 write_ops_s 7.90->7.80 write_p99_ms 1047->80 read_ops_s 400->394 read_p99_ms 916.5->15.8 min_reader_ops_s 32.2 wal_mb max 9.9 ckpt_complete 2/2 reader_ops 1500..1500 of 1500 writer_ops 236 of 236
+  plain    readers=8 rss_mb 93.1->90.0 write_ops_s 7.90->7.80 write_p99_ms 87->91 read_ops_s 400->395 read_p99_ms 28.4->13.2 min_reader_ops_s 48.8 wal_mb max 8.7 ckpt_complete 2/2 reader_ops 1500..1500 of 1500 writer_ops 236 of 236
+integrity: journal wcheck ok docs=2089 objects=2093 vectors=2089 nodes=2089 edges=6324 pairs=2115; cwal wcheck ok docs=2091 objects=2095 vectors=2091 nodes=2091 edges=6330 pairs=2119; plain wcheck ok docs=2091 objects=2095 vectors=2091 nodes=2091 edges=6330 pairs=2119
