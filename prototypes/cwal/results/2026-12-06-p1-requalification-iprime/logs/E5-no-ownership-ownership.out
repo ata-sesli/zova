@@ -1,0 +1,37 @@
+== T3/T7: exclusive member ownership (cross-process, same-process, races, hard links, bind mounts)
+FAIL B (reader) while A held, other process               | ready ok
+FAIL B (writer) while A held, other process               | ready ok
+FAIL A's main with 2 members while A held, other process  | ready ok
+pass A again while A held, other process                  | ready ok
+pass A's WAL files unchanged by the refusals              | {'main.db': 0, 's1.db': 0, 's2.db': 0}
+FAIL A (writer) while B held, other process               | ready ok
+FAIL B while A held, same process                         | ready ok
+FAIL A while B held, same process                         | ready ok
+FAIL A's main with 2 members while A held, same process   | ready ok
+pass A twice in one process                               | ready ok
+pass B after A's holder was killed                        | ready ok
+pass A after B closed                                     | ready ok
+FAIL set listing one file twice (symlink)                 | ready ok
+pass dp-own-a intact afterwards                           | check ok
+pass dp-own-b intact afterwards                           | check ok
+FAIL race: A vs B (shared member via symlink)             | overlaps=406 opened_a=1202 opened_b=1210 refused=0 errors=1 open-error Sqlite
+FAIL race: A vs A's main with 2 members                   | overlaps=85 opened_a=942 opened_b=1002 refused=0 errors=0 
+FAIL hard link: one file twice in one set                 | ready ok
+FAIL hard link: B (reader) with A's member while A held   | ready ok
+FAIL hard link: B (writer) with A's member while A held   | ready ok
+FAIL hard link: A again while A held and the link exists  | ready ok
+FAIL hard link: A's WAL files unchanged, no WAL under the link's name | {'main.db': 0, 's1.db': 0, 's2.db': 0}
+FAIL hard link: A alone while the link exists             | ready ok
+pass hard link: A after the link is removed               | ready ok
+pass hard link: A intact afterwards                       | check ok
+pass bind mount: same inode under both paths              | 
+FAIL bind mount: one file twice in one set                | ready ok
+FAIL bind mount: A through M while A held, other process  | ready ok
+FAIL bind mount: B with A's member through M while A held | ready ok
+pass bind mount: A's WAL files unchanged by the refusals  | {'main.db': 0, 's1.db': 0, 's2.db': 0}
+FAIL bind mount: A through M while A held, same process   | ready ok
+FAIL bind mount: B through M while A held, same process   | ready ok
+pass bind mount: A through M alone                        | ready ok
+pass bind mount: B alone after A closed                   | ready ok
+pass bind mount: A intact afterwards                      | check ok
+RESULT FAIL

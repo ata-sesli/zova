@@ -1,0 +1,98 @@
+== readers 1/4/8/16/32 (processes x threads) with a saturating writer
+3 files plain ckpt=passive readers=1: reads=43 min_per_thread=43 mixed=27 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=17776 longest_stall_ms=3 wal_peak_kb=244782 check=ok
+3 files plain ckpt=passive readers=4: reads=136 min_per_thread=29 mixed=100 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=14551 longest_stall_ms=3 wal_peak_kb=244162 check=ok
+3 files plain ckpt=passive readers=8: reads=249 min_per_thread=29 mixed=174 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=9920 longest_stall_ms=5 wal_peak_kb=162297 check=ok
+3 files plain ckpt=passive readers=16: reads=315 min_per_thread=17 mixed=183 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=8280 longest_stall_ms=7 wal_peak_kb=138309 check=FAIL torn transactions=1
+3 files plain ckpt=passive readers=32: reads=508 min_per_thread=14 mixed=162 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=3401 longest_stall_ms=17 wal_peak_kb=52739 check=ok
+3 files cwal ckpt=passive readers=1: reads=60 min_per_thread=60 mixed=0 snapshot_reads=11 seq_retries=61 violations=0 commits_per_s=13572 longest_stall_ms=1 wal_peak_kb=340370 check=ok
+3 files cwal ckpt=passive readers=4: reads=180 min_per_thread=39 mixed=0 snapshot_reads=58 seq_retries=219 violations=0 commits_per_s=11164 longest_stall_ms=2 wal_peak_kb=299874 check=ok
+3 files cwal ckpt=passive readers=8: reads=312 min_per_thread=38 mixed=0 snapshot_reads=84 seq_retries=383 violations=0 commits_per_s=7949 longest_stall_ms=6 wal_peak_kb=210948 check=ok
+3 files cwal ckpt=passive readers=16: reads=438 min_per_thread=22 mixed=0 snapshot_reads=89 seq_retries=392 violations=0 commits_per_s=4852 longest_stall_ms=18 wal_peak_kb=125784 check=ok
+3 files cwal ckpt=passive readers=32: reads=491 min_per_thread=12 mixed=0 snapshot_reads=120 seq_retries=383 violations=0 commits_per_s=4260 longest_stall_ms=14 wal_peak_kb=114273 check=ok
+3 files plain ckpt=all readers=1: reads=329 min_per_thread=329 mixed=0 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=298 longest_stall_ms=179 wal_peak_kb=157 check=ok
+3 files plain ckpt=all readers=4: reads=1208 min_per_thread=300 mixed=3 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=662 longest_stall_ms=79 wal_peak_kb=157 check=ok
+3 files plain ckpt=all readers=8: reads=1465 min_per_thread=178 mixed=2 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=98 longest_stall_ms=1192 wal_peak_kb=161 check=ok
+3 files plain ckpt=all readers=16: reads=1457 min_per_thread=85 mixed=2 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=131 longest_stall_ms=186 wal_peak_kb=157 check=ok
+3 files plain ckpt=all readers=32: reads=1506 min_per_thread=41 mixed=3 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=82 longest_stall_ms=341 wal_peak_kb=157 check=ok
+3 files cwal ckpt=all readers=1: reads=487 min_per_thread=487 mixed=0 snapshot_reads=1 seq_retries=1 violations=0 commits_per_s=18 longest_stall_ms=2004 wal_peak_kb=132 check=ok
+3 files cwal ckpt=all readers=4: reads=1490 min_per_thread=366 mixed=0 snapshot_reads=13 seq_retries=30 violations=0 commits_per_s=259 longest_stall_ms=79 wal_peak_kb=261 check=ok
+3 files cwal ckpt=all readers=8: reads=1965 min_per_thread=244 mixed=0 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=13 longest_stall_ms=2017 wal_peak_kb=124 check=ok
+3 files cwal ckpt=all readers=16: reads=1815 min_per_thread=106 mixed=0 snapshot_reads=8 seq_retries=25 violations=0 commits_per_s=177 longest_stall_ms=190 wal_peak_kb=317 check=ok
+3 files cwal ckpt=all readers=32: reads=1830 min_per_thread=47 mixed=0 snapshot_reads=1 seq_retries=1 violations=0 commits_per_s=66 longest_stall_ms=349 wal_peak_kb=245 check=ok
+8 files plain ckpt=passive readers=1: reads=41 min_per_thread=41 mixed=22 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=10869 longest_stall_ms=3 wal_peak_kb=239064 check=ok
+8 files plain ckpt=passive readers=4: reads=158 min_per_thread=31 mixed=101 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=7977 longest_stall_ms=3 wal_peak_kb=229485 check=ok
+8 files plain ckpt=passive readers=8: reads=233 min_per_thread=28 mixed=162 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=6529 longest_stall_ms=6 wal_peak_kb=186607 check=FAIL torn transactions=1
+8 files plain ckpt=passive readers=16: reads=370 min_per_thread=21 mixed=174 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=4310 longest_stall_ms=9 wal_peak_kb=121854 check=ok
+8 files plain ckpt=passive readers=32: reads=496 min_per_thread=14 mixed=189 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=2200 longest_stall_ms=18 wal_peak_kb=58661 check=ok
+8 files cwal ckpt=passive readers=1: reads=60 min_per_thread=60 mixed=0 snapshot_reads=26 seq_retries=77 violations=0 commits_per_s=8535 longest_stall_ms=2 wal_peak_kb=139496 check=ok
+8 files cwal ckpt=passive readers=4: reads=197 min_per_thread=39 mixed=0 snapshot_reads=84 seq_retries=272 violations=0 commits_per_s=6407 longest_stall_ms=2 wal_peak_kb=312371 check=ok
+8 files cwal ckpt=passive readers=8: reads=277 min_per_thread=34 mixed=0 snapshot_reads=127 seq_retries=393 violations=0 commits_per_s=4978 longest_stall_ms=5 wal_peak_kb=246757 check=ok
+8 files cwal ckpt=passive readers=16: reads=346 min_per_thread=18 mixed=0 snapshot_reads=153 seq_retries=407 violations=0 commits_per_s=3483 longest_stall_ms=14 wal_peak_kb=167580 check=ok
+8 files cwal ckpt=passive readers=32: reads=441 min_per_thread=9 mixed=0 snapshot_reads=147 seq_retries=393 violations=0 commits_per_s=3030 longest_stall_ms=10 wal_peak_kb=150382 check=ok
+8 files plain ckpt=all readers=1: reads=424 min_per_thread=424 mixed=0 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=22 longest_stall_ms=1986 wal_peak_kb=257 check=ok
+8 files plain ckpt=all readers=4: reads=1277 min_per_thread=318 mixed=4 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=197 longest_stall_ms=180 wal_peak_kb=285 check=ok
+8 files plain ckpt=all readers=8: reads=1511 min_per_thread=185 mixed=6 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=123 longest_stall_ms=331 wal_peak_kb=261 check=ok
+8 files plain ckpt=all readers=16: reads=1677 min_per_thread=97 mixed=6 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=150 longest_stall_ms=442 wal_peak_kb=261 check=ok
+8 files plain ckpt=all readers=32: reads=2006 min_per_thread=56 mixed=5 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=73 longest_stall_ms=546 wal_peak_kb=293 check=ok
+8 files cwal ckpt=all readers=1: reads=525 min_per_thread=525 mixed=0 snapshot_reads=0 seq_retries=2 violations=0 commits_per_s=15 longest_stall_ms=2004 wal_peak_kb=302 check=ok
+8 files cwal ckpt=all readers=4: reads=1928 min_per_thread=469 mixed=0 snapshot_reads=0 seq_retries=0 violations=0 commits_per_s=13 longest_stall_ms=2006 wal_peak_kb=314 check=ok
+8 files cwal ckpt=all readers=8: reads=1824 min_per_thread=213 mixed=0 snapshot_reads=4 seq_retries=10 violations=0 commits_per_s=76 longest_stall_ms=331 wal_peak_kb=491 check=ok
+8 files cwal ckpt=all readers=16: reads=1939 min_per_thread=110 mixed=0 snapshot_reads=3 seq_retries=5 violations=0 commits_per_s=67 longest_stall_ms=436 wal_peak_kb=487 check=ok
+8 files cwal ckpt=all readers=32: reads=1955 min_per_thread=52 mixed=0 snapshot_reads=1 seq_retries=6 violations=0 commits_per_s=48 longest_stall_ms=739 wal_peak_kb=487 check=ok
+== competing writers: processes x threads contend for the writer lock, readers running
+2 files 1x8 seed=1 kill=0: writer_opens=826 busy=21465 broken=0 acked=5194 reads=1146 min_per_thread=282 mixed=0 violations=0 reader_broken=0 check=ok
+2 files 1x8 seed=2 kill=1: writer_opens=158 busy=6142 broken=0 acked=4897 reads=1210 min_per_thread=301 mixed=0 violations=0 reader_broken=0 check=ok
+2 files 1x8 seed=3 kill=1: writer_opens=218 busy=5610 broken=0 acked=3256 reads=1589 min_per_thread=385 mixed=0 violations=0 reader_broken=0 check=ok
+2 files 4x1 seed=1 kill=0: writer_opens=902 busy=9939 broken=0 acked=5489 reads=1219 min_per_thread=284 mixed=0 violations=0 reader_broken=0 check=ok
+2 files 4x1 seed=2 kill=1: writer_opens=736 busy=8091 broken=0 acked=5623 reads=1184 min_per_thread=276 mixed=0 violations=0 reader_broken=0 check=ok
+2 files 4x1 seed=3 kill=1: writer_opens=812 busy=7744 broken=0 acked=5478 reads=1309 min_per_thread=308 mixed=0 violations=0 reader_broken=0 check=ok
+2 files 4x4 seed=1 kill=0: writer_opens=758 busy=31128 broken=0 acked=4753 reads=1206 min_per_thread=298 mixed=0 violations=0 reader_broken=0 check=ok
+2 files 4x4 seed=2 kill=1: writer_opens=617 busy=25554 broken=0 acked=4706 reads=1281 min_per_thread=310 mixed=0 violations=0 reader_broken=0 check=ok
+2 files 4x4 seed=3 kill=1: writer_opens=693 busy=27496 broken=0 acked=4835 reads=1238 min_per_thread=309 mixed=0 violations=0 reader_broken=0 check=ok
+3 files 1x8 seed=1 kill=0: writer_opens=725 busy=18800 broken=0 acked=4638 reads=1152 min_per_thread=278 mixed=0 violations=0 reader_broken=0 check=ok
+3 files 1x8 seed=2 kill=1: writer_opens=141 busy=5178 broken=0 acked=4192 reads=1254 min_per_thread=308 mixed=0 violations=0 reader_broken=0 check=ok
+3 files 1x8 seed=3 kill=1: writer_opens=192 busy=5138 broken=0 acked=2857 reads=1594 min_per_thread=388 mixed=0 violations=0 reader_broken=0 check=ok
+3 files 4x1 seed=1 kill=0: writer_opens=779 busy=8844 broken=0 acked=4948 reads=1270 min_per_thread=313 mixed=0 violations=0 reader_broken=0 check=ok
+3 files 4x1 seed=2 kill=1: writer_opens=628 busy=7223 broken=0 acked=4920 reads=1095 min_per_thread=272 mixed=0 violations=0 reader_broken=0 check=ok
+3 files 4x1 seed=3 kill=1: writer_opens=705 busy=6908 broken=0 acked=4795 reads=1179 min_per_thread=267 mixed=0 violations=0 reader_broken=0 check=ok
+3 files 4x4 seed=1 kill=0: writer_opens=647 busy=27668 broken=0 acked=3990 reads=1210 min_per_thread=286 mixed=0 violations=0 reader_broken=0 check=ok
+3 files 4x4 seed=2 kill=1: writer_opens=493 busy=22887 broken=0 acked=4134 reads=1231 min_per_thread=305 mixed=0 violations=0 reader_broken=0 check=ok
+3 files 4x4 seed=3 kill=1: writer_opens=614 busy=24153 broken=0 acked=4095 reads=1257 min_per_thread=310 mixed=0 violations=0 reader_broken=0 check=ok
+8 files 1x8 seed=1 kill=0: writer_opens=450 busy=11405 broken=0 acked=2762 reads=1261 min_per_thread=297 mixed=0 violations=0 reader_broken=0 check=ok
+8 files 1x8 seed=2 kill=1: writer_opens=94 busy=3293 broken=0 acked=2600 reads=1244 min_per_thread=281 mixed=0 violations=0 reader_broken=0 check=ok
+8 files 1x8 seed=3 kill=1: writer_opens=125 busy=2738 broken=0 acked=1541 reads=1701 min_per_thread=403 mixed=0 violations=0 reader_broken=0 check=ok
+8 files 4x1 seed=1 kill=0: writer_opens=477 busy=5897 broken=0 acked=3156 reads=1226 min_per_thread=251 mixed=0 violations=0 reader_broken=0 check=ok
+8 files 4x1 seed=2 kill=1: writer_opens=401 busy=4826 broken=0 acked=3089 reads=1126 min_per_thread=278 mixed=0 violations=0 reader_broken=0 check=ok
+8 files 4x1 seed=3 kill=1: writer_opens=466 busy=4601 broken=0 acked=3125 reads=1147 min_per_thread=278 mixed=0 violations=0 reader_broken=0 check=ok
+8 files 4x4 seed=1 kill=0: writer_opens=385 busy=15608 broken=0 acked=2362 reads=1333 min_per_thread=323 mixed=0 violations=0 reader_broken=0 check=ok
+8 files 4x4 seed=2 kill=1: writer_opens=307 busy=12868 broken=0 acked=2368 reads=1101 min_per_thread=261 mixed=0 violations=0 reader_broken=0 check=ok
+8 files 4x4 seed=3 kill=1: writer_opens=369 busy=13915 broken=0 acked=2591 reads=1370 min_per_thread=325 mixed=0 violations=0 reader_broken=0 check=ok
+== long-lived snapshot (1.5 s) under a saturating writer
+3 files plain ckpt=passive: held_reads=2 held_mixed=1 other_reads=108 other_mixed=83 violations=0 commits_per_s=14872 longest_stall_ms=14 wal_peak_kb=376107 wal_final_kb=382882 check=ok
+sqlite: commit: disk I/O error
+Traceback (most recent call last):
+  File "/home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7/prototypes/cwal/torture.py", line 409, in ncheck
+    f.writelines(f"{k} {t}\n" for k, t in acked)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 122] Disk quota exceeded
+
+During handling of the above exception, another exception occurred:
+
+OSError: [Errno 122] Disk quota exceeded
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7/prototypes/cwal/torture.py", line 2633, in <module>
+    main()
+    ~~~~^^
+  File "/home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7/prototypes/cwal/torture.py", line 2427, in main
+    h, st, err, rate, stall, peak, final = long_snapshot(a.work, n, mode, ckpt)
+                                           ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7/prototypes/cwal/torture.py", line 828, in long_snapshot
+    err, _ = ncheck(d, n, mode, acked)
+             ~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "/home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7/prototypes/cwal/torture.py", line 408, in ncheck
+    with open(path, "w") as f:
+         ~~~~^^^^^^^^^^^
+OSError: [Errno 122] Disk quota exceeded

@@ -1,0 +1,13 @@
+MUT none [crash readers survivors ckptrace ckptreset closeckpt ndangle nrestart enforce delaypoints ownership solosync] expected=pass rc=0 pass 270s
+MUT no-rollback-discard [solosync] expected=detect rc=1 detected 15s
+MUT no-rollback-discard [readdep] expected=detect rc=1 detected 249s
+MUT no-rollback-broken [solosync] expected=detect rc=1 detected 15s
+MUT no-rollback-broken [readdep] expected=detect rc=1 detected 242s
+MUT no-markers [crash] expected=detect rc=1 detected 21s
+MUT no-marker-rollback [powerloss] expected=detect rc=1 detected 21s
+MUT no-cross-flag [survivors] expected=detect rc=1 detected 30s
+MUT no-cross-flag [delaypoints] expected=detect rc=1 detected 4s
+MUT no-gate [readers] expected=detect rc=1 detected 15s
+MUT no-seq-check [readers] expected=detect rc=1 detected 18s
+MUT no-snapshot-open [readers] expected=detect rc=1 detected 18s
+MUT no-solo-window [readers] expected=detect rc=1 detected 16s

@@ -1,0 +1,135 @@
+== read dependencies: 4-8 transactions reading any member and writing one (solo) or several (cross); every WAL write/sync failure position, crash, power loss (16 seeds, simulated) or clean exit; serial-history oracle
+  [read-dependency histories] 1/1158 (1s)
+  [read-dependency histories] 19/1158 (7s)
+  [read-dependency histories] 29/1158 (12s)
+  [read-dependency histories] 52/1158 (18s)
+  [read-dependency histories] 87/1158 (23s)
+  [read-dependency histories] 129/1158 (28s)
+  [read-dependency histories] 152/1158 (35s)
+  [read-dependency histories] 189/1158 (40s)
+  [read-dependency histories] 247/1158 (45s)
+  [read-dependency histories] 276/1158 (50s)
+  [read-dependency histories] 285/1158 (55s)
+  [read-dependency histories] 344/1158 (60s)
+  [read-dependency histories] 393/1158 (65s)
+  [read-dependency histories] 404/1158 (73s)
+  [read-dependency histories] 414/1158 (78s)
+  [read-dependency histories] 452/1158 (84s)
+  [read-dependency histories] 490/1158 (89s)
+  [read-dependency histories] 523/1158 (97s)
+  [read-dependency histories] 533/1158 (102s)
+  [read-dependency histories] 553/1158 (107s)
+  [read-dependency histories] 585/1158 (112s)
+  [read-dependency histories] 630/1158 (117s)
+  [read-dependency histories] 649/1158 (124s)
+  [read-dependency histories] 659/1158 (129s)
+  [read-dependency histories] 678/1158 (134s)
+  [read-dependency histories] 708/1158 (140s)
+  [read-dependency histories] 738/1158 (145s)
+  [read-dependency histories] 758/1158 (150s)
+  [read-dependency histories] 773/1158 (155s)
+  [read-dependency histories] 775/1158 (160s)
+  [read-dependency histories] 782/1158 (168s)
+  [read-dependency histories] 789/1158 (176s)
+  [read-dependency histories] 805/1158 (181s)
+  [read-dependency histories] 819/1158 (187s)
+  [read-dependency histories] 833/1158 (193s)
+  [read-dependency histories] 847/1158 (198s)
+  [read-dependency histories] 861/1158 (204s)
+  [read-dependency histories] 884/1158 (210s)
+  [read-dependency histories] 901/1158 (220s)
+  [read-dependency histories] 908/1158 (228s)
+  [read-dependency histories] 915/1158 (236s)
+  [read-dependency histories] 937/1158 (241s)
+  [read-dependency histories] 952/1158 (247s)
+  [read-dependency histories] 967/1158 (253s)
+  [read-dependency histories] 981/1158 (258s)
+  [read-dependency histories] 1006/1158 (263s)
+  [read-dependency histories] 1023/1158 (268s)
+  [read-dependency histories] 1027/1158 (274s)
+  [read-dependency histories] 1034/1158 (280s)
+  [read-dependency histories] 1041/1158 (287s)
+  [read-dependency histories] 1064/1158 (293s)
+  [read-dependency histories] 1082/1158 (298s)
+  [read-dependency histories] 1100/1158 (303s)
+  [read-dependency histories] 1130/1158 (308s)
+  [read-dependency histories] 1137/1158 (315s)
+  [read-dependency histories] 1149/1158 (324s)
+  [read-dependency histories] 1158/1158 (328s)
+2 files sync-wal crash: runs=35 with_failed_txn=29 broken=23 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal clean: runs=41 with_failed_txn=29 broken=23 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal powerloss: runs=560 with_failed_txn=464 broken=368 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files write-wal crash: runs=152 with_failed_txn=143 broken=79 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files write-wal clean: runs=152 with_failed_txn=143 broken=79 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files write-wal powerloss: runs=2432 with_failed_txn=2288 broken=1264 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal +rollback-truncate crash: runs=35 with_failed_txn=29 broken=32 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal +rollback-truncate clean: runs=41 with_failed_txn=29 broken=32 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal +rollback-truncate powerloss: runs=560 with_failed_txn=464 broken=506 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal +rollback-fsync crash: runs=35 with_failed_txn=29 broken=32 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal +rollback-fsync clean: runs=41 with_failed_txn=29 broken=32 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal +rollback-fsync powerloss: runs=560 with_failed_txn=464 broken=506 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal,rollback-truncate sticky crash: runs=35 with_failed_txn=29 broken=32 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal,rollback-truncate sticky clean: runs=41 with_failed_txn=29 broken=32 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal,rollback-truncate sticky powerloss: runs=560 with_failed_txn=464 broken=510 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal,rollback-fsync sticky crash: runs=35 with_failed_txn=29 broken=32 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal,rollback-fsync sticky clean: runs=41 with_failed_txn=29 broken=32 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files sync-wal,rollback-fsync sticky powerloss: runs=560 with_failed_txn=464 broken=510 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files window-open crash: runs=19 with_failed_txn=16 broken=10 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files window-open clean: runs=19 with_failed_txn=16 broken=10 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+2 files window-open powerloss: runs=304 with_failed_txn=256 broken=160 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal crash: runs=43 with_failed_txn=37 broken=26 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal clean: runs=52 with_failed_txn=37 broken=26 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal powerloss: runs=688 with_failed_txn=592 broken=416 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files write-wal crash: runs=181 with_failed_txn=172 broken=95 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files write-wal clean: runs=181 with_failed_txn=172 broken=95 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files write-wal powerloss: runs=2896 with_failed_txn=2752 broken=1520 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal +rollback-truncate crash: runs=43 with_failed_txn=37 broken=39 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal +rollback-truncate clean: runs=52 with_failed_txn=37 broken=39 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal +rollback-truncate powerloss: runs=688 with_failed_txn=592 broken=615 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal +rollback-fsync crash: runs=43 with_failed_txn=37 broken=39 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal +rollback-fsync clean: runs=52 with_failed_txn=37 broken=39 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal +rollback-fsync powerloss: runs=688 with_failed_txn=592 broken=615 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal,rollback-truncate sticky crash: runs=43 with_failed_txn=37 broken=40 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal,rollback-truncate sticky clean: runs=52 with_failed_txn=37 broken=40 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal,rollback-truncate sticky powerloss: runs=688 with_failed_txn=592 broken=639 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal,rollback-fsync sticky crash: runs=43 with_failed_txn=37 broken=40 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal,rollback-fsync sticky clean: runs=52 with_failed_txn=37 broken=40 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal,rollback-fsync sticky powerloss: runs=688 with_failed_txn=592 broken=639 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files window-open crash: runs=22 with_failed_txn=19 broken=9 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files window-open clean: runs=22 with_failed_txn=19 broken=9 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files window-open powerloss: runs=352 with_failed_txn=304 broken=144 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal crash: runs=57 with_failed_txn=51 broken=28 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal clean: runs=77 with_failed_txn=51 broken=28 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal powerloss: runs=912 with_failed_txn=816 broken=448 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files write-wal crash: runs=183 with_failed_txn=174 broken=93 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files write-wal clean: runs=183 with_failed_txn=174 broken=93 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files write-wal powerloss: runs=2928 with_failed_txn=2784 broken=1488 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal +rollback-truncate crash: runs=57 with_failed_txn=51 broken=44 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal +rollback-truncate clean: runs=77 with_failed_txn=51 broken=44 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal +rollback-truncate powerloss: runs=912 with_failed_txn=816 broken=697 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal +rollback-fsync crash: runs=57 with_failed_txn=51 broken=44 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal +rollback-fsync clean: runs=77 with_failed_txn=51 broken=44 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal +rollback-fsync powerloss: runs=912 with_failed_txn=816 broken=697 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal,rollback-truncate sticky crash: runs=57 with_failed_txn=51 broken=53 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal,rollback-truncate sticky clean: runs=77 with_failed_txn=51 broken=53 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal,rollback-truncate sticky powerloss: runs=912 with_failed_txn=816 broken=846 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal,rollback-fsync sticky crash: runs=57 with_failed_txn=51 broken=53 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal,rollback-fsync sticky clean: runs=77 with_failed_txn=51 broken=53 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal,rollback-fsync sticky powerloss: runs=912 with_failed_txn=816 broken=846 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files window-open crash: runs=24 with_failed_txn=21 broken=4 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files window-open clean: runs=24 with_failed_txn=21 broken=4 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+8 files window-open powerloss: runs=384 with_failed_txn=336 broken=64 observations=0 reader_errs=0 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal crash readers: runs=43 with_failed_txn=37 broken=26 observations=1154 reader_errs=1426 failures=0 rejected_but_ioerr_accepts=0
+3 files sync-wal clean readers: runs=43 with_failed_txn=37 broken=26 observations=1159 reader_errs=1421 failures=0 rejected_but_ioerr_accepts=0
+3 files write-wal crash readers: runs=181 with_failed_txn=172 broken=95 observations=5667 reader_errs=5193 failures=0 rejected_but_ioerr_accepts=0
+3 files write-wal clean readers: runs=181 with_failed_txn=172 broken=95 observations=5671 reader_errs=5189 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal crash readers: runs=57 with_failed_txn=51 broken=28 observations=1884 reader_errs=1536 failures=0 rejected_but_ioerr_accepts=0
+8 files sync-wal clean readers: runs=57 with_failed_txn=51 broken=28 observations=1888 reader_errs=1532 failures=0 rejected_but_ioerr_accepts=0
+8 files write-wal crash readers: runs=183 with_failed_txn=174 broken=93 observations=5859 reader_errs=5121 failures=0 rejected_but_ioerr_accepts=0
+8 files write-wal clean readers: runs=183 with_failed_txn=174 broken=93 observations=5863 reader_errs=5117 failures=0 rejected_but_ioerr_accepts=0
+readdep total: {'runs': 23711, 'failures': 0, 'ioerr_accepts_rejected': 0}
+RESULT PASS
+
+real	5m28.678s
+user	10m54.281s
+sys	8m6.548s

@@ -1,0 +1,100 @@
+== a failed single-member commit, then a commit that read its absence; crash, power loss (16 seeds) or clean exit (P1)
+  [solo-commit failures] 1/324 (0s)
+  [solo-commit failures] 110/324 (5s)
+  [solo-commit failures] 233/324 (10s)
+  [solo-commit failures] 324/324 (15s)
+2 files a@0 b@1 sync-wal crash: runs=4 t1_failed_t2_ok=2 t1_back=1 broken=0 failures=1
+    at=4 seed=0: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+2 files a@0 b@1 sync-wal clean: runs=6 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal powerloss: runs=64 t1_failed_t2_ok=32 t1_back=4 broken=0 failures=4
+    at=4 seed=1: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=4 seed=3: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=4 seed=9: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+2 files a@0 b@1 write-wal crash: runs=6 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 write-wal clean: runs=6 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 write-wal powerloss: runs=96 t1_failed_t2_ok=48 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal +rollback-truncate crash: runs=4 t1_failed_t2_ok=2 t1_back=1 broken=0 failures=1
+    at=4 seed=0: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+2 files a@0 b@1 sync-wal +rollback-truncate clean: runs=6 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal +rollback-truncate powerloss: runs=64 t1_failed_t2_ok=32 t1_back=4 broken=0 failures=4
+    at=4 seed=1: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=4 seed=3: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=4 seed=9: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+2 files a@0 b@1 sync-wal +rollback-fsync crash: runs=4 t1_failed_t2_ok=2 t1_back=1 broken=0 failures=1
+    at=4 seed=0: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+2 files a@0 b@1 sync-wal +rollback-fsync clean: runs=6 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal +rollback-fsync powerloss: runs=64 t1_failed_t2_ok=32 t1_back=4 broken=0 failures=4
+    at=4 seed=1: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=4 seed=3: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=4 seed=9: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+2 files a@0 b@1 sync-wal,rollback-truncate sticky crash: runs=4 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=1
+    at=4 seed=0: a=1 b=1: t1 err Sqlite, t2 err Sqlite, writer saw value 0,0
+2 files a@0 b@1 sync-wal,rollback-truncate sticky clean: runs=6 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal,rollback-truncate sticky powerloss: runs=64 t1_failed_t2_ok=0 t1_back=4 broken=0 failures=1
+    at=4 seed=9: a=1 b=1: t1 err Sqlite, t2 err Sqlite, writer saw value 0,0
+2 files a@0 b@1 sync-wal,rollback-fsync sticky crash: runs=4 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=1
+    at=4 seed=0: a=1 b=1: t1 err Sqlite, t2 err Sqlite, writer saw value 0,0
+2 files a@0 b@1 sync-wal,rollback-fsync sticky clean: runs=6 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal,rollback-fsync sticky powerloss: runs=64 t1_failed_t2_ok=0 t1_back=4 broken=0 failures=1
+    at=4 seed=9: a=1 b=1: t1 err Sqlite, t2 err Sqlite, writer saw value 0,0
+2 files a@1 b@0 sync-wal crash: runs=3 t1_failed_t2_ok=1 t1_back=1 broken=0 failures=1
+    at=3 seed=0: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+2 files a@1 b@0 sync-wal clean: runs=4 t1_failed_t2_ok=1 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal powerloss: runs=48 t1_failed_t2_ok=16 t1_back=4 broken=0 failures=4
+    at=3 seed=1: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=3 seed=3: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=3 seed=9: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+2 files a@1 b@0 write-wal crash: runs=5 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 write-wal clean: runs=5 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 write-wal powerloss: runs=80 t1_failed_t2_ok=32 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal +rollback-truncate crash: runs=3 t1_failed_t2_ok=1 t1_back=1 broken=0 failures=1
+    at=3 seed=0: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+2 files a@1 b@0 sync-wal +rollback-truncate clean: runs=4 t1_failed_t2_ok=1 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal +rollback-truncate powerloss: runs=48 t1_failed_t2_ok=16 t1_back=4 broken=0 failures=4
+    at=3 seed=1: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=3 seed=3: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=3 seed=9: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+2 files a@1 b@0 sync-wal +rollback-fsync crash: runs=3 t1_failed_t2_ok=1 t1_back=1 broken=0 failures=1
+    at=3 seed=0: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+2 files a@1 b@0 sync-wal +rollback-fsync clean: runs=4 t1_failed_t2_ok=1 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal +rollback-fsync powerloss: runs=48 t1_failed_t2_ok=16 t1_back=4 broken=0 failures=4
+    at=3 seed=1: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=3 seed=3: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=3 seed=9: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+2 files a@1 b@0 sync-wal,rollback-truncate sticky crash: runs=3 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+2 files a@1 b@0 sync-wal,rollback-truncate sticky clean: runs=4 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+2 files a@1 b@0 sync-wal,rollback-truncate sticky powerloss: runs=48 t1_failed_t2_ok=0 t1_back=4 broken=0 failures=0
+2 files a@1 b@0 sync-wal,rollback-fsync sticky crash: runs=3 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+2 files a@1 b@0 sync-wal,rollback-fsync sticky clean: runs=4 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+2 files a@1 b@0 sync-wal,rollback-fsync sticky powerloss: runs=48 t1_failed_t2_ok=0 t1_back=4 broken=0 failures=0
+3 files a@2 b@1 sync-wal crash: runs=4 t1_failed_t2_ok=2 t1_back=1 broken=0 failures=1
+    at=4 seed=0: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+3 files a@2 b@1 sync-wal clean: runs=6 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal powerloss: runs=64 t1_failed_t2_ok=32 t1_back=4 broken=0 failures=4
+    at=4 seed=1: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=4 seed=3: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=4 seed=9: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+3 files a@2 b@1 write-wal crash: runs=6 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 write-wal clean: runs=6 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 write-wal powerloss: runs=96 t1_failed_t2_ok=48 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal +rollback-truncate crash: runs=4 t1_failed_t2_ok=2 t1_back=1 broken=0 failures=1
+    at=4 seed=0: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+3 files a@2 b@1 sync-wal +rollback-truncate clean: runs=6 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal +rollback-truncate powerloss: runs=64 t1_failed_t2_ok=32 t1_back=4 broken=0 failures=4
+    at=4 seed=1: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=4 seed=3: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=4 seed=9: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+3 files a@2 b@1 sync-wal +rollback-fsync crash: runs=4 t1_failed_t2_ok=2 t1_back=1 broken=0 failures=1
+    at=4 seed=0: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+3 files a@2 b@1 sync-wal +rollback-fsync clean: runs=6 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal +rollback-fsync powerloss: runs=64 t1_failed_t2_ok=32 t1_back=4 broken=0 failures=4
+    at=4 seed=1: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=4 seed=3: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+    at=4 seed=9: a=1 b=1: t1 err Sqlite, t2 ok, writer saw value 1,0
+3 files a@2 b@1 sync-wal,rollback-truncate sticky crash: runs=4 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+3 files a@2 b@1 sync-wal,rollback-truncate sticky clean: runs=6 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal,rollback-truncate sticky powerloss: runs=64 t1_failed_t2_ok=0 t1_back=4 broken=0 failures=0
+3 files a@2 b@1 sync-wal,rollback-fsync sticky crash: runs=4 t1_failed_t2_ok=0 t1_back=1 broken=0 failures=0
+3 files a@2 b@1 sync-wal,rollback-fsync sticky clean: runs=6 t1_failed_t2_ok=0 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal,rollback-fsync sticky powerloss: runs=64 t1_failed_t2_ok=0 t1_back=4 broken=0 failures=0
+RESULT FAIL

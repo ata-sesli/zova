@@ -1,0 +1,277 @@
+== process crash at every writer event
+  [plain crash] 1/1340 (0s)
+  [plain crash] 951/1340 (5s)
+  [plain crash] 1340/1340 (7s)
+plain: events=1340 runs=1340 failures=135 recoveries={'none': 1205, '-': 135}
+      135  FAIL torn pairs main=# store=#
+  [cwal crash] 1/1678 (0s)
+  [cwal crash] 640/1678 (5s)
+  [cwal crash] 1245/1678 (10s)
+  [cwal crash] 1678/1678 (14s)
+cwal: events=1678 runs=1678 failures=0 recoveries={'none': 1527, 'rollback': 151}
+== crash during recovery (every recovery event, once and twice)
+  [recovery crash] 1/8640 (0s)
+  [recovery crash] 718/8640 (5s)
+  [recovery crash] 1436/8640 (10s)
+  [recovery crash] 2154/8640 (15s)
+  [recovery crash] 2879/8640 (20s)
+  [recovery crash] 3596/8640 (25s)
+  [recovery crash] 4318/8640 (30s)
+  [recovery crash] 5038/8640 (35s)
+  [recovery crash] 5756/8640 (40s)
+  [recovery crash] 6472/8640 (45s)
+  [recovery crash] 7191/8640 (50s)
+  [recovery crash] 7906/8640 (55s)
+  [recovery crash] 8622/8640 (60s)
+  [recovery crash] 8640/8640 (60s)
+cwal: torn states=40 runs=8640 failures=0
+== power loss at every writer event, 1 seeds (unsynced writes dropped or torn)
+  [plain crash powerloss] 1/1340 (0s)
+  [plain crash powerloss] 937/1340 (5s)
+  [plain crash powerloss] 1340/1340 (7s)
+plain: events=1340 runs=1340 failures=135 recoveries={'none': 1205, '-': 135}
+      135  FAIL torn pairs main=# store=#
+  [cwal crash powerloss] 1/1678 (0s)
+  [cwal crash powerloss] 649/1678 (5s)
+  [cwal crash powerloss] 1242/1678 (10s)
+  [cwal crash powerloss] 1678/1678 (14s)
+cwal: events=1678 runs=1678 failures=0 recoveries={'none': 1527, 'rollback': 151}
+== power loss during recovery
+  [recovery crash] 1/4320 (0s)
+  [recovery crash] 722/4320 (5s)
+  [recovery crash] 1440/4320 (10s)
+  [recovery crash] 2158/4320 (15s)
+  [recovery crash] 2880/4320 (20s)
+  [recovery crash] 3599/4320 (25s)
+  [recovery crash] 4316/4320 (30s)
+  [recovery crash] 4320/4320 (30s)
+cwal: torn states=20 runs=4320 failures=0
+== concurrent snapshots: writer + 2 reader processes x 2 threads
+plain ckpt=all: {'reads': 781, 'mixed': 23, 'broken': 0, 'reopen': 4, 'ckpt_attempts': 28, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 384} check=ok
+cwal ckpt=all: {'reads': 1368, 'mixed': 0, 'broken': 0, 'reopen': 12, 'ckpt_attempts': 52, 'ckpt_denied': 52, 'snapshot_reads': 27, 'seq_retries': 21, 'snapshot_waits': 0, 'admission_waits': 4, 'ckpt_races': 0, 'ckpt_fallbacks': 1, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 679} check=ok
+plain ckpt=passive: {'reads': 200, 'mixed': 62, 'broken': 0, 'reopen': 0, 'ckpt_attempts': 6, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 90} check=ok
+cwal ckpt=passive: {'reads': 317, 'mixed': 0, 'broken': 0, 'reopen': 0, 'ckpt_attempts': 12, 'ckpt_denied': 12, 'snapshot_reads': 195, 'seq_retries': 206, 'snapshot_waits': 0, 'admission_waits': 2, 'ckpt_races': 2, 'ckpt_fallbacks': 13, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 154} check=ok
+== writer killed while reader processes keep running
+  [plain surviving readers] 1/5 (2s)
+  [plain surviving readers] 5/5 (8s)
+plain: trials=5 crashed=5 restarted=5 {'reads': 114256, 'mixed': 66427, 'broken': 0, 'ckpt_denied': 0, 'restart_broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_violations': 0} check_failures=3
+     sync#33 FAIL pair ids not a prefix main=13/13 store=12/13
+     sync#60 FAIL pair ids not a prefix main=22/22 store=21/22
+     sync#40 FAIL pair ids not a prefix main=18/18 store=17/18
+  [cwal surviving readers] 1/5 (2s)
+  [cwal surviving readers] 5/5 (8s)
+cwal: trials=5 crashed=5 restarted=5 {'reads': 79938, 'mixed': 0, 'broken': 5, 'ckpt_denied': 3188, 'restart_broken': 1, 'snapshot_reads': 689, 'seq_retries': 282, 'snapshot_waits': 18, 'admission_waits': 38, 'ckpt_races': 0, 'ckpt_violations': 0} check_failures=0
+== checkpoint starts during a snapshot open (widened race)
+cwal: {'reads': 271, 'mixed': 0, 'broken': 0, 'reopen': 0, 'ckpt_attempts': 9, 'ckpt_denied': 9, 'snapshot_reads': 134, 'seq_retries': 71, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 40, 'ckpt_fallbacks': 36, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 271} check_failures=0
+== writer killed holding a checkpoint lock; the next writer clears the counter
+    crash at ckpt-locked#1: active after crash=1 after next writer=0 snapshot_reads=364 ckpt_fallbacks=0 check=ok
+    crash at ckpt-locked#2: active after crash=1 after next writer=0 snapshot_reads=455 ckpt_fallbacks=1 check=ok
+    crash at ckpt-locked#3: active after crash=1 after next writer=0 snapshot_reads=240 ckpt_fallbacks=1 check=ok
+    crash at ckpt-locked#4: active after crash=1 after next writer=0 snapshot_reads=287 ckpt_fallbacks=0 check=ok
+    crash at ckpt-locked#5: active after crash=1 after next writer=0 snapshot_reads=107 ckpt_fallbacks=0 check=ok
+== last reader closes after the writer is killed at each of its first 40 fsyncs
+  [plain close checkpoint] 1/40 (0s)
+  [plain close checkpoint] 14/40 (6s)
+  [plain close checkpoint] 27/40 (11s)
+  [plain close checkpoint] 40/40 (16s)
+plain: runs=40 check_failures=11
+     sync#3 FAIL torn pairs main=1 store=0
+     sync#4 FAIL torn pairs main=1 store=0
+     sync#8 FAIL torn pairs main=2 store=1
+  [cwal close checkpoint] 1/40 (0s)
+  [cwal close checkpoint] 14/40 (6s)
+  [cwal close checkpoint] 27/40 (11s)
+  [cwal close checkpoint] 40/40 (16s)
+cwal: runs=40 check_failures=0
+== N files: process crash at every commit-boundary event (write-wal,sync,shm-barrier,commit-hook,gate-acquire,phase-two)
+  [nwriter 2 files plain crash] 1/212 (0s)
+  [nwriter 2 files plain crash] 212/212 (2s)
+2 files plain: events=212 runs=212 crashed=212 failures=40 recoveries={'none': 172, '-': 40}
+       40  FAIL torn transactions=#
+  [nwriter 2 files cwal crash] 1/300 (0s)
+  [nwriter 2 files cwal crash] 300/300 (3s)
+2 files cwal: events=347 runs=300 crashed=300 failures=0 recoveries={'none': 245, 'rollback': 55}
+  [nwriter 3 files plain crash] 1/249 (0s)
+  [nwriter 3 files plain crash] 249/249 (3s)
+3 files plain: events=249 runs=249 crashed=249 failures=67 recoveries={'none': 182, '-': 67}
+       67  FAIL torn transactions=#
+  [nwriter 3 files cwal crash] 1/300 (0s)
+  [nwriter 3 files cwal crash] 300/300 (4s)
+3 files cwal: events=409 runs=300 crashed=300 failures=0 recoveries={'none': 224, 'rollback': 76}
+  [recovery crash] 1/2552 (0s)
+  [recovery crash] 600/2552 (5s)
+  [recovery crash] 1196/2552 (10s)
+  [recovery crash] 1794/2552 (15s)
+  [recovery crash] 2391/2552 (20s)
+  [recovery crash] 2552/2552 (21s)
+3 files cwal recovery crash: torn states=8 runs=2552 failures=0
+  [nwriter 8 files plain crash] 1/300 (0s)
+  [nwriter 8 files plain crash] 217/300 (5s)
+  [nwriter 8 files plain crash] 300/300 (7s)
+8 files plain: events=458 runs=300 crashed=300 failures=114 recoveries={'none': 186, '-': 114}
+      114  FAIL torn transactions=#
+  [nwriter 8 files cwal crash] 1/300 (0s)
+  [nwriter 8 files cwal crash] 217/300 (5s)
+  [nwriter 8 files cwal crash] 300/300 (7s)
+8 files cwal: events=731 runs=300 crashed=300 failures=0 recoveries={'none': 205, 'rollback': 95}
+  [recovery crash] 1/6744 (0s)
+  [recovery crash] 334/6744 (5s)
+  [recovery crash] 650/6744 (10s)
+  [recovery crash] 978/6744 (15s)
+  [recovery crash] 1310/6744 (20s)
+  [recovery crash] 1634/6744 (25s)
+  [recovery crash] 1968/6744 (30s)
+  [recovery crash] 2297/6744 (35s)
+  [recovery crash] 2624/6744 (40s)
+  [recovery crash] 2956/6744 (45s)
+  [recovery crash] 3284/6744 (50s)
+  [recovery crash] 3616/6744 (55s)
+  [recovery crash] 3946/6744 (60s)
+  [recovery crash] 4274/6744 (65s)
+  [recovery crash] 4604/6744 (70s)
+  [recovery crash] 4930/6744 (75s)
+  [recovery crash] 5260/6744 (80s)
+  [recovery crash] 5590/6744 (85s)
+  [recovery crash] 5919/6744 (90s)
+  [recovery crash] 6250/6744 (96s)
+  [recovery crash] 6576/6744 (101s)
+  [recovery crash] 6744/6744 (103s)
+8 files cwal recovery crash: torn states=8 runs=6744 failures=0
+== N files: power loss at every commit-boundary event (sampled)
+  [nwriter 3 files plain crash powerloss] 1/249 (0s)
+  [nwriter 3 files plain crash powerloss] 249/249 (3s)
+3 files plain powerloss: events=249 runs=249 failures=67 recoveries={'none': 182, '-': 67}
+       67  FAIL torn transactions=#
+  [nwriter 3 files cwal crash powerloss] 1/300 (0s)
+  [nwriter 3 files cwal crash powerloss] 300/300 (4s)
+3 files cwal powerloss: events=409 runs=300 failures=0 recoveries={'none': 221, 'rollback': 79}
+  [nwriter 8 files plain crash powerloss] 1/300 (0s)
+  [nwriter 8 files plain crash powerloss] 217/300 (5s)
+  [nwriter 8 files plain crash powerloss] 300/300 (7s)
+8 files plain powerloss: events=458 runs=300 failures=115 recoveries={'none': 185, '-': 115}
+      115  FAIL torn transactions=#
+  [nwriter 8 files cwal crash powerloss] 1/300 (0s)
+  [nwriter 8 files cwal crash powerloss] 217/300 (5s)
+  [nwriter 8 files cwal crash powerloss] 300/300 (7s)
+8 files cwal powerloss: events=731 runs=300 failures=0 recoveries={'none': 204, 'rollback': 96}
+== N files: writer chain killed and restarted while readers keep the set open
+  [restart chains] 1/3 (5s)
+  [restart chains] 3/3 (9s)
+2 files: chains=1 {'crashed': 13, 'open_broken': 0, 'acked': 54, 'reads': 24738, 'mixed': 0, 'broken': 0, 'snapshot_reads': 7, 'ckpt_violations': 0, 'exit_nonzero': 0} failures=0
+3 files: chains=1 {'crashed': 11, 'open_broken': 0, 'acked': 108, 'reads': 17567, 'mixed': 0, 'broken': 11, 'snapshot_reads': 4, 'ckpt_violations': 0, 'exit_nonzero': 0} failures=0
+8 files: chains=1 {'crashed': 15, 'open_broken': 0, 'acked': 12, 'reads': 9337, 'mixed': 0, 'broken': 19, 'snapshot_reads': 2, 'ckpt_violations': 0, 'exit_nonzero': 0} failures=0
+== N files: frames a killed writer left unpublished, next writer skips that file
+  [2 files dangling frames] 1/80 (1s)
+  [2 files dangling frames] 57/80 (6s)
+  [2 files dangling frames] 80/80 (7s)
+2 files: syncs=40 runs=80 crashed=75 reader_ok=80 mixed=0 failures=0
+  [3 files dangling frames] 1/153 (1s)
+  [3 files dangling frames] 57/153 (6s)
+  [3 files dangling frames] 113/153 (11s)
+  [3 files dangling frames] 153/153 (14s)
+3 files: syncs=51 runs=153 crashed=137 reader_ok=153 mixed=0 failures=0
+  [8 files dangling frames] 1/480 (1s)
+  [8 files dangling frames] 57/480 (6s)
+  [8 files dangling frames] 113/480 (11s)
+  [8 files dangling frames] 166/480 (16s)
+  [8 files dangling frames] 221/480 (21s)
+  [8 files dangling frames] 275/480 (26s)
+  [8 files dangling frames] 329/480 (31s)
+  [8 files dangling frames] 384/480 (36s)
+  [8 files dangling frames] 439/480 (42s)
+  [8 files dangling frames] 480/480 (45s)
+8 files: syncs=100 runs=480 crashed=480 reader_ok=480 mixed=0 failures=0
+== N files: live writer + 2 reader processes x 2 threads
+2 files cwal ckpt=all: {'reads': 4687, 'mixed': 0, 'broken': 0, 'snapshot_reads': 310, 'seq_retries': 157, 'snapshot_waits': 0, 'admission_waits': 11, 'ckpt_violations': 0} check=ok
+2 files cwal ckpt=passive: {'reads': 1554, 'mixed': 0, 'broken': 0, 'snapshot_reads': 1266, 'seq_retries': 779, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+3 files plain ckpt=all: {'reads': 3507, 'mixed': 25, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+3 files plain ckpt=passive: {'reads': 933, 'mixed': 432, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+3 files cwal ckpt=all: {'reads': 3801, 'mixed': 0, 'broken': 0, 'snapshot_reads': 115, 'seq_retries': 209, 'snapshot_waits': 0, 'admission_waits': 9, 'ckpt_violations': 0} check=ok
+3 files cwal ckpt=passive: {'reads': 1092, 'mixed': 0, 'broken': 0, 'snapshot_reads': 950, 'seq_retries': 1308, 'snapshot_waits': 0, 'admission_waits': 9, 'ckpt_violations': 0} check=ok
+8 files plain ckpt=all: {'reads': 1485, 'mixed': 80, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+8 files plain ckpt=passive: {'reads': 545, 'mixed': 347, 'broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_violations': 0} check=ok
+8 files cwal ckpt=all: {'reads': 1917, 'mixed': 0, 'broken': 0, 'snapshot_reads': 9, 'seq_retries': 13, 'snapshot_waits': 2, 'admission_waits': 2, 'ckpt_violations': 0} check=ok
+8 files cwal ckpt=passive: {'reads': 526, 'mixed': 0, 'broken': 0, 'snapshot_reads': 484, 'seq_retries': 518, 'snapshot_waits': 31, 'admission_waits': 19, 'ckpt_violations': 0} check=ok
+== N files: transaction semantics (nsem) with long-lived readers
+2 files plain seed=1: {'reads': 1296, 'mixed': 63, 'broken': 0, 'snapshot_reads': 0, 'ckpt_violations': 0} check=ok
+    scenarios: explicit=20 solo=20 trigger=20 trigger-direct=20 savepoint=20 savepoint-outer=20 constraint=20 or-rollback=20 raise-abort=20 raise-rollback=20 deferred-fk=20 busy=20 spill=20 immediate=20 prepared=20
+2 files plain seed=2: {'reads': 1506, 'mixed': 88, 'broken': 0, 'snapshot_reads': 0, 'ckpt_violations': 0} check=ok
+2 files cwal seed=1: {'reads': 1428, 'mixed': 0, 'broken': 0, 'snapshot_reads': 143, 'ckpt_violations': 0} check=ok
+    scenarios: explicit=20 solo=20 trigger=20 trigger-direct=20 savepoint=20 savepoint-outer=20 constraint=20 or-rollback=20 raise-abort=20 raise-rollback=20 deferred-fk=20 busy=20 spill=20 immediate=20 prepared=20
+2 files cwal seed=2: {'reads': 1473, 'mixed': 0, 'broken': 0, 'snapshot_reads': 144, 'ckpt_violations': 0} check=ok
+3 files plain seed=1: {'reads': 1128, 'mixed': 87, 'broken': 0, 'snapshot_reads': 0, 'ckpt_violations': 0} check=ok
+3 files plain seed=2: {'reads': 1207, 'mixed': 95, 'broken': 0, 'snapshot_reads': 0, 'ckpt_violations': 0} check=ok
+3 files cwal seed=1: {'reads': 1277, 'mixed': 0, 'broken': 0, 'snapshot_reads': 101, 'ckpt_violations': 0} check=ok
+3 files cwal seed=2: {'reads': 1222, 'mixed': 0, 'broken': 0, 'snapshot_reads': 93, 'ckpt_violations': 0} check=ok
+8 files plain seed=1: {'reads': 806, 'mixed': 121, 'broken': 0, 'snapshot_reads': 0, 'ckpt_violations': 0} check=ok
+8 files plain seed=2: {'reads': 776, 'mixed': 136, 'broken': 0, 'snapshot_reads': 0, 'ckpt_violations': 0} check=ok
+8 files cwal seed=1: {'reads': 772, 'mixed': 0, 'broken': 0, 'snapshot_reads': 35, 'ckpt_violations': 0} check=ok
+8 files cwal seed=2: {'reads': 853, 'mixed': 0, 'broken': 0, 'snapshot_reads': 10, 'ckpt_violations': 0} check=ok
+== N files: nsem process crash at every commit-boundary event (write-wal,sync,shm-barrier,commit-hook,gate-acquire,phase-two)
+  [nsem 2 files plain crash] 1/300 (0s)
+  [nsem 2 files plain crash] 300/300 (3s)
+2 files plain: events=810 runs=300 crashed=300 failures=85 recoveries={'none': 215, '-': 85}
+       85  FAIL torn transactions=#
+  [nsem 2 files cwal crash] 1/300 (0s)
+  [nsem 2 files cwal crash] 300/300 (4s)
+2 files cwal: events=1056 runs=300 crashed=300 failures=0 recoveries={'none': 233, 'rollback': 67}
+  [nsem 3 files plain crash] 1/300 (0s)
+  [nsem 3 files plain crash] 229/300 (5s)
+  [nsem 3 files plain crash] 300/300 (6s)
+3 files plain: events=970 runs=300 crashed=300 failures=101 recoveries={'none': 199, '-': 101}
+      101  FAIL torn transactions=#
+  [nsem 3 files cwal crash] 1/300 (0s)
+  [nsem 3 files cwal crash] 300/300 (5s)
+3 files cwal: events=1259 runs=300 crashed=300 failures=0 recoveries={'none': 201, 'rollback': 99}
+  [nsem 8 files plain crash] 1/300 (0s)
+  [nsem 8 files plain crash] 138/300 (5s)
+  [nsem 8 files plain crash] 300/300 (10s)
+8 files plain: events=1624 runs=300 crashed=300 failures=144 recoveries={'none': 156, '-': 144}
+      144  FAIL torn transactions=#
+  [nsem 8 files cwal crash] 1/300 (0s)
+  [nsem 8 files cwal crash] 182/300 (5s)
+  [nsem 8 files cwal crash] 300/300 (8s)
+8 files cwal: events=2136 runs=300 crashed=300 failures=0 recoveries={'none': 155, 'rollback': 145}
+  [recovery crash] 1/6808 (0s)
+  [recovery crash] 332/6808 (5s)
+  [recovery crash] 658/6808 (10s)
+  [recovery crash] 986/6808 (15s)
+  [recovery crash] 1314/6808 (20s)
+  [recovery crash] 1642/6808 (25s)
+  [recovery crash] 1972/6808 (30s)
+  [recovery crash] 2298/6808 (35s)
+  [recovery crash] 2624/6808 (40s)
+  [recovery crash] 2956/6808 (45s)
+  [recovery crash] 3284/6808 (50s)
+  [recovery crash] 3614/6808 (55s)
+  [recovery crash] 3944/6808 (60s)
+  [recovery crash] 4271/6808 (65s)
+  [recovery crash] 4600/6808 (70s)
+  [recovery crash] 4924/6808 (75s)
+  [recovery crash] 5250/6808 (80s)
+  [recovery crash] 5582/6808 (85s)
+  [recovery crash] 5910/6808 (90s)
+  [recovery crash] 6240/6808 (95s)
+  [recovery crash] 6568/6808 (101s)
+  [recovery crash] 6808/6808 (104s)
+8 files cwal recovery crash: torn states=8 runs=6808 failures=0
+== N files: nsem power loss at every commit-boundary event (sampled)
+  [nsem 3 files plain crash powerloss] 1/300 (0s)
+  [nsem 3 files plain crash powerloss] 220/300 (5s)
+  [nsem 3 files plain crash powerloss] 300/300 (6s)
+3 files plain powerloss: events=970 runs=300 failures=99 recoveries={'none': 201, '-': 99}
+       99  FAIL torn transactions=#
+  [nsem 3 files cwal crash powerloss] 1/300 (0s)
+  [nsem 3 files cwal crash powerloss] 263/300 (5s)
+  [nsem 3 files cwal crash powerloss] 300/300 (6s)
+3 files cwal powerloss: events=1259 runs=300 failures=0 recoveries={'none': 200, 'rollback': 100}
+  [nsem 8 files plain crash powerloss] 1/300 (1s)
+  [nsem 8 files plain crash powerloss] 210/300 (6s)
+  [nsem 8 files plain crash powerloss] 300/300 (8s)
+8 files plain powerloss: events=1624 runs=300 failures=143 recoveries={'none': 157, '-': 143}
+      143  FAIL torn transactions=#
+  [nsem 8 files cwal crash powerloss] 1/300 (0s)
+  [nsem 8 files cwal crash powerloss] 169/300 (6s)
+  [nsem 8 files cwal crash powerloss] 300/300 (9s)
+8 files cwal powerloss: events=2136 runs=300 failures=0 recoveries={'none': 156, 'rollback': 144}
+RESULT PASS

@@ -1,0 +1,22 @@
+== N files: frames a killed writer left unpublished, next writer skips that file
+  [3 files dangling frames] 1/153 (1s)
+  [3 files dangling frames] 50/153 (6s)
+  [3 files dangling frames] 99/153 (11s)
+  [3 files dangling frames] 148/153 (16s)
+  [3 files dangling frames] 153/153 (16s)
+3 files: syncs=51 runs=153 crashed=139 reader_ok=152 mixed=1600 failures=1
+        1  FAIL torn transactions=# (writer exits #/#, kept /tmp/claude
+     sync#37 skip file 0: FAIL torn transactions=1 (writer exits -9/0, kept /tmp/claude-1000/cwal-e5/nd-3-37-0.before-check)
+  [8 files dangling frames] 1/480 (1s)
+  [8 files dangling frames] 50/480 (6s)
+  [8 files dangling frames] 99/480 (11s)
+  [8 files dangling frames] 148/480 (16s)
+  [8 files dangling frames] 197/480 (21s)
+  [8 files dangling frames] 246/480 (27s)
+  [8 files dangling frames] 295/480 (32s)
+  [8 files dangling frames] 344/480 (37s)
+  [8 files dangling frames] 393/480 (42s)
+  [8 files dangling frames] 440/480 (47s)
+  [8 files dangling frames] 480/480 (51s)
+8 files: syncs=100 runs=480 crashed=480 reader_ok=480 mixed=0 failures=0
+RESULT FAIL

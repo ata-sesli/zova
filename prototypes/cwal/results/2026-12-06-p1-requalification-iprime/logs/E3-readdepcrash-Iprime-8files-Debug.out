@@ -1,0 +1,98 @@
+== failed-commit discard crash points (E3): readdep workloads, solo WAL sync failure at each position, crash or power loss (seeds 1-4, simulated) at the k-th hit of each discard crash point, optionally a crash during the next recovery, optionally a reader; serial-history oracle
+  [discard crash points] 1/855 (3s)
+  [discard crash points] 15/855 (11s)
+  [discard crash points] 30/855 (17s)
+  [discard crash points] 45/855 (22s)
+  [discard crash points] 60/855 (28s)
+  [discard crash points] 74/855 (34s)
+  [discard crash points] 87/855 (39s)
+  [discard crash points] 100/855 (45s)
+  [discard crash points] 113/855 (51s)
+  [discard crash points] 127/855 (56s)
+  [discard crash points] 135/855 (62s)
+  [discard crash points] 150/855 (68s)
+  [discard crash points] 165/855 (74s)
+  [discard crash points] 180/855 (81s)
+  [discard crash points] 195/855 (87s)
+  [discard crash points] 210/855 (94s)
+  [discard crash points] 225/855 (101s)
+  [discard crash points] 240/855 (107s)
+  [discard crash points] 255/855 (113s)
+  [discard crash points] 270/855 (120s)
+  [discard crash points] 285/855 (127s)
+  [discard crash points] 306/855 (132s)
+  [discard crash points] 315/855 (137s)
+  [discard crash points] 330/855 (143s)
+  [discard crash points] 345/855 (148s)
+  [discard crash points] 360/855 (154s)
+  [discard crash points] 375/855 (159s)
+  [discard crash points] 390/855 (165s)
+  [discard crash points] 405/855 (171s)
+  [discard crash points] 420/855 (176s)
+  [discard crash points] 435/855 (182s)
+  [discard crash points] 450/855 (188s)
+  [discard crash points] 465/855 (193s)
+  [discard crash points] 480/855 (199s)
+  [discard crash points] 495/855 (204s)
+  [discard crash points] 510/855 (210s)
+  [discard crash points] 525/855 (215s)
+  [discard crash points] 540/855 (221s)
+  [discard crash points] 555/855 (227s)
+  [discard crash points] 570/855 (232s)
+  [discard crash points] 593/855 (237s)
+  [discard crash points] 610/855 (242s)
+  [discard crash points] 627/855 (247s)
+  [discard crash points] 645/855 (254s)
+  [discard crash points] 667/855 (260s)
+  [discard crash points] 683/855 (265s)
+  [discard crash points] 700/855 (270s)
+  [discard crash points] 719/855 (275s)
+  [discard crash points] 735/855 (282s)
+  [discard crash points] 758/855 (288s)
+  [discard crash points] 775/855 (293s)
+  [discard crash points] 793/855 (298s)
+  [discard crash points] 809/855 (303s)
+  [discard crash points] 825/855 (310s)
+  [discard crash points] 847/855 (315s)
+  [discard crash points] 855/855 (318s)
+8 files rollback-begin crash: runs=114 crashed_at_point=105 rec_crashed=0 broken=56 observations=0 reader_errs=0 failures=0
+8 files rollback-begin crash readers: runs=114 crashed_at_point=105 rec_crashed=0 broken=56 observations=3773 reader_errs=3067 failures=0
+8 files rollback-begin crash +recovery-crash: runs=570 crashed_at_point=525 rec_crashed=570 broken=280 observations=0 reader_errs=0 failures=0
+8 files rollback-begin powerloss: runs=456 crashed_at_point=420 rec_crashed=0 broken=224 observations=0 reader_errs=0 failures=0
+8 files rollback-begin powerloss +recovery-crash: runs=456 crashed_at_point=420 rec_crashed=456 broken=224 observations=0 reader_errs=0 failures=0
+8 files rollback-end crash: runs=114 crashed_at_point=105 rec_crashed=0 broken=56 observations=0 reader_errs=0 failures=0
+8 files rollback-end crash readers: runs=114 crashed_at_point=105 rec_crashed=0 broken=56 observations=3775 reader_errs=3065 failures=0
+8 files rollback-end crash +recovery-crash: runs=570 crashed_at_point=525 rec_crashed=570 broken=280 observations=0 reader_errs=0 failures=0
+8 files rollback-end powerloss: runs=456 crashed_at_point=420 rec_crashed=0 broken=224 observations=0 reader_errs=0 failures=0
+8 files rollback-end powerloss +recovery-crash: runs=456 crashed_at_point=420 rec_crashed=456 broken=224 observations=0 reader_errs=0 failures=0
+8 files rollback-fsync crash: runs=171 crashed_at_point=156 rec_crashed=0 broken=84 observations=0 reader_errs=0 failures=0
+8 files rollback-fsync crash readers: runs=171 crashed_at_point=156 rec_crashed=0 broken=84 observations=5668 reader_errs=4592 failures=0
+8 files rollback-fsync crash +recovery-crash: runs=855 crashed_at_point=780 rec_crashed=855 broken=420 observations=0 reader_errs=0 failures=0
+8 files rollback-fsync powerloss: runs=684 crashed_at_point=624 rec_crashed=0 broken=336 observations=0 reader_errs=0 failures=0
+8 files rollback-fsync powerloss +recovery-crash: runs=684 crashed_at_point=624 rec_crashed=684 broken=336 observations=0 reader_errs=0 failures=0
+8 files rollback-locked crash: runs=171 crashed_at_point=162 rec_crashed=0 broken=84 observations=0 reader_errs=0 failures=0
+8 files rollback-locked crash readers: runs=171 crashed_at_point=162 rec_crashed=0 broken=84 observations=5680 reader_errs=4580 failures=0
+8 files rollback-locked crash +recovery-crash: runs=855 crashed_at_point=810 rec_crashed=855 broken=420 observations=0 reader_errs=0 failures=0
+8 files rollback-locked powerloss: runs=684 crashed_at_point=648 rec_crashed=0 broken=336 observations=0 reader_errs=0 failures=0
+8 files rollback-locked powerloss +recovery-crash: runs=684 crashed_at_point=648 rec_crashed=684 broken=336 observations=0 reader_errs=0 failures=0
+8 files rollback-member-done crash: runs=171 crashed_at_point=162 rec_crashed=0 broken=84 observations=0 reader_errs=0 failures=0
+8 files rollback-member-done crash readers: runs=171 crashed_at_point=162 rec_crashed=0 broken=84 observations=5661 reader_errs=4599 failures=0
+8 files rollback-member-done crash +recovery-crash: runs=855 crashed_at_point=810 rec_crashed=855 broken=420 observations=0 reader_errs=0 failures=0
+8 files rollback-member-done powerloss: runs=684 crashed_at_point=648 rec_crashed=0 broken=336 observations=0 reader_errs=0 failures=0
+8 files rollback-member-done powerloss +recovery-crash: runs=684 crashed_at_point=648 rec_crashed=684 broken=336 observations=0 reader_errs=0 failures=0
+8 files rollback-synced crash: runs=171 crashed_at_point=156 rec_crashed=0 broken=84 observations=0 reader_errs=0 failures=0
+8 files rollback-synced crash readers: runs=171 crashed_at_point=156 rec_crashed=0 broken=84 observations=5662 reader_errs=4598 failures=0
+8 files rollback-synced crash +recovery-crash: runs=855 crashed_at_point=780 rec_crashed=855 broken=420 observations=0 reader_errs=0 failures=0
+8 files rollback-synced powerloss: runs=684 crashed_at_point=624 rec_crashed=0 broken=336 observations=0 reader_errs=0 failures=0
+8 files rollback-synced powerloss +recovery-crash: runs=684 crashed_at_point=624 rec_crashed=684 broken=336 observations=0 reader_errs=0 failures=0
+8 files rollback-truncate crash: runs=171 crashed_at_point=156 rec_crashed=0 broken=84 observations=0 reader_errs=0 failures=0
+8 files rollback-truncate crash readers: runs=171 crashed_at_point=156 rec_crashed=0 broken=84 observations=5658 reader_errs=4602 failures=0
+8 files rollback-truncate crash +recovery-crash: runs=855 crashed_at_point=780 rec_crashed=855 broken=420 observations=0 reader_errs=0 failures=0
+8 files rollback-truncate powerloss: runs=684 crashed_at_point=624 rec_crashed=0 broken=336 observations=0 reader_errs=0 failures=0
+8 files rollback-truncate powerloss +recovery-crash: runs=684 crashed_at_point=624 rec_crashed=684 broken=336 observations=0 reader_errs=0 failures=0
+readdepcrash total: {'runs': 16245, 'crashed_at_point': 15030, 'failures': 0}
+RESULT PASS
+
+real	5m17.994s
+user	11m3.588s
+sys	8m29.737s

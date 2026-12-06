@@ -1,0 +1,20 @@
+== N files: crash and power loss at every guard event (guard-begin,guard-acquired,guard-release,guard-released)
+  [nwriter 2 files cwal crash] 1/80 (0s)
+  [nwriter 2 files cwal crash] 80/80 (1s)
+2 files cwal guard crash: events=80 runs=80 crashed=80 failures=0 recoveries={'none': 80}
+  [nwriter 2 files cwal crash powerloss] 1/80 (0s)
+  [nwriter 2 files cwal crash powerloss] 80/80 (1s)
+2 files cwal guard powerloss: events=80 runs=80 crashed=80 failures=0 recoveries={'none': 80} model={'crashes': 80, 'unsynced_writes': 0, 'lost_entries': 0, 'revived': 0, 'undone_truncates': 0, 'scattered': 0, 'ghosts': 0, 'failures': 0}
+  [nwriter 3 files cwal crash] 1/68 (0s)
+  [nwriter 3 files cwal crash] 68/68 (1s)
+3 files cwal guard crash: events=68 runs=68 crashed=68 failures=0 recoveries={'none': 68}
+  [nwriter 3 files cwal crash powerloss] 1/68 (0s)
+  [nwriter 3 files cwal crash powerloss] 68/68 (1s)
+3 files cwal guard powerloss: events=68 runs=68 crashed=68 failures=0 recoveries={'none': 68} model={'crashes': 68, 'unsynced_writes': 0, 'lost_entries': 0, 'revived': 0, 'undone_truncates': 0, 'scattered': 0, 'ghosts': 0, 'failures': 0}
+  [nwriter 8 files cwal crash] 1/68 (0s)
+  [nwriter 8 files cwal crash] 68/68 (2s)
+8 files cwal guard crash: events=68 runs=68 crashed=68 failures=0 recoveries={'none': 68}
+  [nwriter 8 files cwal crash powerloss] 1/68 (0s)
+  [nwriter 8 files cwal crash powerloss] 68/68 (2s)
+8 files cwal guard powerloss: events=68 runs=68 crashed=68 failures=0 recoveries={'none': 68} model={'crashes': 68, 'unsynced_writes': 0, 'lost_entries': 0, 'revived': 0, 'undone_truncates': 0, 'scattered': 0, 'ghosts': 0, 'failures': 0}
+RESULT PASS

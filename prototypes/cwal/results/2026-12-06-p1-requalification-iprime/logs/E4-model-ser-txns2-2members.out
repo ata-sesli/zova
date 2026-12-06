@@ -1,0 +1,9 @@
++ python3 -u model.py --model ser --txns 2 --ser-members 2
+ser 2 members [prefix rule: P, I]          states=     6406    0.2s  VIOLATION SER: no serial order explains m0=[1] m1=[2] with reads t1:[(1, 0)] t2:[(0, 0)]
+ser 2 members [prefix rule], a later commit acknowledged states=    36858    1.5s  VIOLATION SER: no serial order explains m0=[1] m1=[2] with reads t1:[(1, 0)] t2:[(0, 0)]
+ser 2 members [fixed rule: I']             states=   281869   15.8s  ok
+ser 2 members, discard can fail [fixed rule: I'] states=   308629   17.3s  ok
+ser 2 members no-rollback-discard          states=     6406    0.2s  VIOLATION SER: no serial order explains m0=[1] m1=[2] with reads t1:[(1, 0)] t2:[(0, 0)]
+ser 2 members no-rollback-broken           states=    12620    0.4s  VIOLATION SER: no serial order explains m0=[1] m1=[2] with reads t1:[(1, 0)] t2:[(0, 0)]
+wall=35.51 s maxrss=170636 KB
+exit=0

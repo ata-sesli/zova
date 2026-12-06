@@ -1,0 +1,1792 @@
+# git diff 8825083 07597a0 (I' = I + P1 fix)
+diff --git a/prototypes/cwal/README.md b/prototypes/cwal/README.md
+index b5610be..4404fca 100644
+--- a/prototypes/cwal/README.md
++++ b/prototypes/cwal/README.md
+@@ -353,8 +353,14 @@ fails); `CWAL_FAIL_STICKY=1` fails every later one too, and
+ `SQLITE_IOERR_WRITE` (EIO). Tags: `write-wal`, `write-db`, `sync-wal`,
+ `sync-db`, `truncate`, `read-wal`, `read-db`, `open-wal`, `open-db`, and the
+ protocol's own `recover-truncate`, `recover-fsync`, `discard-truncate`,
+-`discard-fsync`. `CWAL_PL_LOG=path` appends a line per power loss saying what
+-the model dropped, tore, revived or undid. `nwriter --tolerate 1` keeps going
++`discard-fsync`, `rollback-truncate`, `rollback-fsync`.
++`CWAL_FAIL_ALSO=t[,t...]` also fails the first operation of each listed
++tag, once, alongside the `CWAL_FAIL_AT` schedule. The `nexec` commands
++`!powerloss` (simulated power loss, then exit) and `!value <sql>` (print
++`value` and the result) serve `repro_solo_sync_failure.py` and the
++`solosync` section: a failed single-member commit must not come back after
++a crash behind later commits on other members. `CWAL_PL_LOG=path` appends
++a line per power loss saying what the model dropped, tore, revived or undid. `nwriter --tolerate 1` keeps going
+ after a failed commit (printing `fail k txn`) and stops after 5 failures in a
+ row; `ncheck --failed-file` accepts those keys as absent, and `nreader
+ --allow-gaps 1` checks atomicity but not the prefix property. `bench.sh` and `torture.py` take
+@@ -538,6 +544,8 @@ Mutations. Each test-only defect is caught:
+ | `no-ckpt-gate` (`WAL_CKPT_LOCK` not gated) | 2 / 40 sets refused by recovery in the close test |
+ | `no-ckpt-validate` (accept a skipped checkpoint lock without checking the counter) | 37 violations in 37 races |
+ | `no-ckpt-reset` (a writer does not clear a dead checkpointer) | active count stays 1; every snapshot open takes the real lock (2 fallbacks per snapshot read) |
++| `no-rollback-discard` (a writer keeps the frames of its own failed single-member commit past `mxFrame`) | `solosync`: 22 / 54 groups, all `a=1 b=1` (the failed commit comes back behind a later one), under crash and power loss |
++| `no-rollback-broken` (a writer whose truncation of those frames failed keeps committing) | `solosync`: 11 / 54 groups, when the truncation fails (crash, power loss) or only its fsync fails (power loss) |
+ | `no-discard-unpublished` (a writer keeps a dead writer's frames past `mxFrame`) | unpublished-frames test: 3 / 153 torn at 3 files, 7 / 480 at 8 files; 5,808 mixed reads |
+ | `no-late-alone` (no second `-alive` test after mapping) | unpublished-frames test: 13 / 153 torn at 3 files, 10,445 mixed reads (0 at 8 files), only when the race lines up; always in the delay-point test: 100 mixed reads, and the R3 opener serves the set |
+ | `no-early-heads` (the late-alone path reads the wal-index heads after mapping) | delay-point R3 cases: the opener truncates `main.db-wal` although the torn commit is in `main.db` |
+diff --git a/prototypes/cwal/repro_solo_sync_failure.py b/prototypes/cwal/repro_solo_sync_failure.py
+new file mode 100644
+index 0000000..87ca8aa
+--- /dev/null
++++ b/prototypes/cwal/repro_solo_sync_failure.py
+@@ -0,0 +1,108 @@
++#!/usr/bin/env python3
++"""Deterministic reproducer: a solo commit whose WAL sync failed comes back
++after a crash, behind a later commit that read its absence (P1 in
++notes/cwal-multiwriter-research.md).
++
++Two-file CWAL set: main.db holds a(id, v), s1.db (schema m1) holds b(id, v),
++both v = 0. The application keeps a + b <= 1: each transaction sets its own
++row to 1 only if both rows are 0.
++
++  t1  update m1.b ... where (select v from main.a) = 0   reads a, writes b
++      its WAL sync fails (injected EIO): the commit returns an error
++  t2  update main.a ... where (select v from m1.b) = 0   reads b = 0, writes a
++      commits
++  crash (SIGKILL, page cache kept), reopen alone (recovery)
++
++Whatever t1's outcome, a serial history ends with a + b = 1: t1 failed (a=1,
++b=0), or t1 committed before t2 (t2 would have read b = 1: a=0, b=1). If t1
++comes back after recovery, the set shows a=1, b=1, a state no serial order
++of t1 and t2 produces, and a state that differs from what every reader saw
++before the crash (a=1, b=0).
++
++usage: repro_solo_sync_failure.py [--bin PATH] [--work DIR] [--fail-at N]
++                                  [--mutate LIST]
++Exit 0: the set ends consistent (a=1, b=0). Exit 1: the defect reproduced.
++Needs a binary built with test hooks (Zig 0.17):
++  zig build -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks
++Before the fix it exits 1; after it, 0, and 1 again with
++--mutate no-rollback-discard. `torture.py --only solosync` sweeps every
++failure position, layouts, power loss and failed truncations.
++"""
++import argparse
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++
++
++def nexec(bin_, d, lines, env=None):
++    e = {k: v for k, v in os.environ.items() if not k.startswith("CWAL_")}
++    e.update({k: str(v) for k, v in (env or {}).items()})
++    p = subprocess.run([bin_, "nexec", d, "--files", "2"], input="\n".join(lines) + "\n",
++                       capture_output=True, text=True, env=e, timeout=60)
++    return p.returncode, p.stdout.split("\n"), p.stderr
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--bin", default=os.path.join(HERE, "zig-out-int-hooks", "bin", "cwal"))
++    ap.add_argument("--work", default=None)
++    ap.add_argument("--mutate", default="", help="CWAL_MUTATE for the failing writer")
++    ap.add_argument("--fail-at", type=int, default=4, help="which WAL sync fails")
++    a = ap.parse_args()
++    work = a.work or tempfile.mkdtemp(prefix="cwal-p1-")
++    d = os.path.join(work, "set")
++    shutil.rmtree(d, ignore_errors=True)
++    os.makedirs(d)
++    subprocess.run([a.bin, "nseed", d, "--files", "2"], check=True, capture_output=True)
++    state = "!value select (select v from main.a) || ',' || (select v from m1.b)"
++
++    rc, out, err = nexec(a.bin, d, [
++        "create table main.a(id integer primary key, v integer not null)",
++        "create table m1.b(id integer primary key, v integer not null)",
++        "insert into main.a values (1, 0)",
++        "insert into m1.b values (1, 0)",
++        state,
++    ])
++    print("setup:", [x for x in out if x])
++    if rc != 0 or "value 0,0" not in out:
++        sys.exit(f"setup failed: rc={rc} {err}")
++
++    # The failing writer's WAL syncs (synchronous=FULL, counted with
++    # CWAL_DEBUG): 1-2 = a commit on main during its open (WAL header, then
++    # commit frame); 3 = t1's WAL header on s1; 4 = t1's commit frame on s1.
++    # Failing 4 leaves t1's frames written but unsynced past the published
++    # end. Failing 3 fails t1 before any frame is written (control case).
++    # CWAL_TRACE prints each injected failure.
++    env = {"CWAL_FAIL_TAG": "sync-wal", "CWAL_FAIL_AT": a.fail_at, "CWAL_TRACE": 1}
++    if a.mutate:
++        env["CWAL_MUTATE"] = a.mutate
++    rc, out, err = nexec(a.bin, d, [
++        "update m1.b set v = 1 where id = 1 and v = 0 and (select v from main.a where id = 1) = 0",
++        "update main.a set v = 1 where id = 1 and v = 0 and (select v from m1.b where id = 1) = 0",
++        state,
++        "!crash",
++    ], env)
++    fails = [x for x in err.split("\n") if x.startswith("fail ")]
++    print("writer:", [x for x in out if x], "rc", rc, "injected:", fails)
++    if len([x for x in out if x]) < 3 or not out[0].startswith("err") or out[1] != "ok":
++        sys.exit("unexpected writer output: t1 must fail and t2 succeed")
++    seen = out[2]
++
++    rc, out, err = nexec(a.bin, d, [state])
++    after = next((x for x in out if x.startswith("value") or x.startswith("err")), "")
++    print("before crash, the writer saw:", seen, "| after recovery:", after, "| open rc", rc)
++    if after == "value 1,1":
++        print("REPRODUCED: the failed t1 came back behind t2, which read its absence")
++        sys.exit(1)
++    if after == "value 1,0":
++        print("consistent: t1 is absent")
++        sys.exit(0)
++    sys.exit(f"unexpected state after recovery: {after!r} {err}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/prototypes/cwal/src/main.zig b/prototypes/cwal/src/main.zig
+index e2499f9..8ca2db9 100644
+--- a/prototypes/cwal/src/main.zig
++++ b/prototypes/cwal/src/main.zig
+@@ -307,7 +307,10 @@ fn nState(conn: *Conn, n: usize) NState {
+ /// writer or reader) and print "ok" or "err <error>" for each. "!commit"
+ /// calls Conn.commit, "!autocommit <sql>" Conn.autocommit, "!rollback"
+ /// Conn.rollbackOpen, "!noauth" removes the handle's authorizer (as an
+-/// application that installs its own would). "$txn" in a statement becomes
++/// application that installs its own would). "!value <sql>" prints the
++/// first column of the first row ("value <text>"). "!crash" kills the
++/// process (the page cache keeps every write); "!powerloss" crashes it
++/// through the power-loss model when CWAL_POWERLOSS=1. "$txn" in a statement becomes
+ /// Conn.nextTxn(). With --hold DIR (and --hold-files N), a CWAL reader
+ /// handle on that set is opened first and kept open until the end, so both
+ /// handles share one process. With --ready 1, "ready" is printed once the
+@@ -336,6 +339,31 @@ fn cmdNExec(dir: []const u8, args: Args) void {
+     var sql_buf: [4096]u8 = undefined;
+     while (it.next()) |line| {
+         if (line.len == 0) continue;
++        if (std.mem.eql(u8, line, "!crash")) {
++            // A process crash: no close, no checkpoint; the page cache keeps
++            // every write.
++            cwal.flushPending();
++            _ = c.kill(c.getpid(), 9);
++        }
++        // A power loss under CWAL_POWERLOSS=1: unsynced writes and
++        // truncations may be lost, torn or kept (see the overlay model).
++        if (std.mem.eql(u8, line, "!powerloss")) cwal.fault.crash();
++        if (std.mem.startsWith(u8, line, "!value ")) {
++            // The first column of the first row, as text.
++            var stmt: ?*c.sqlite3_stmt = null;
++            const sql = expandTxn(&sql_buf, line["!value ".len..], 0);
++            if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) {
++                out("err prepare\n", .{});
++                continue;
++            }
++            defer _ = c.sqlite3_finalize(stmt);
++            switch (c.sqlite3_step(stmt)) {
++                c.SQLITE_ROW => out("value {s}\n", .{if (c.sqlite3_column_text(stmt, 0)) |t| std.mem.span(t) else "null"}),
++                c.SQLITE_DONE => out("value none\n", .{}),
++                else => out("err step\n", .{}),
++            }
++            continue;
++        }
+         const result = if (std.mem.eql(u8, line, "!commit"))
+             conn.commit()
+         else if (std.mem.eql(u8, line, "!rollback"))
+diff --git a/prototypes/cwal/torture.py b/prototypes/cwal/torture.py
+index f30e85b..44deeb3 100644
+--- a/prototypes/cwal/torture.py
++++ b/prototypes/cwal/torture.py
+@@ -1032,6 +1032,94 @@ def ioerr_readers(work, n, case, at):
+     return dict(stats=stats, rc=w.returncode, broken=broken, failed=len(nacks(w.stdout, "fail")), recovery=rec, err=err)
+ 
+ 
++# A failed single-member commit followed by a commit that read its absence
++# (P1 in the multi-writer research). Tables a (member ia) and b (member ib)
++# start at 0; t1 sets b = 1 if a = 0, then t2 sets a = 1 if b = 0. Every
++# serial history keeps a + b <= 1. (tags, sticky, also): the failing
++# operations. A rollback-* tag fails the writer's truncation of its failed
++# commit's frames: sticky, with every later matching operation (a dying
++# disk); in `also` (CWAL_FAIL_ALSO), once, so later commits can succeed.
++SOLO_CASES = (("sync-wal", 0, ""), ("write-wal", 0, ""), ("sync-wal", 0, "rollback-truncate"), ("sync-wal", 0, "rollback-fsync"),
++              ("sync-wal,rollback-truncate", 1, ""), ("sync-wal,rollback-fsync", 1, ""))
++SOLO_LAYOUTS = ((2, 0, 1), (2, 1, 0), (3, 2, 1))
++
++
++def _schema(i):
++    return "main" if i == 0 else f"m{i}"
++
++
++def solo_run(work, layout, case, at, end, seed=0):
++    """One failure point; the writer then ends (crash: SIGKILL, the page
++    cache keeps every write; powerloss: the power-loss model with this
++    seed; clean: close). Returns a dict with the writer's results, what
++    recovery left and the oracle's verdict (err)."""
++    n, ia, ib = layout
++    tags, sticky, also = case
++    sa, sb = _schema(ia), _schema(ib)
++    d = os.path.join(work, f"solo-{n}-{ia}{ib}-{tags}-{sticky}-{also}-{at}-{end}-{seed}")
++    rmset(d, ignore_errors=True)
++    copyset(ntemplate(work, n), d)
++    state = f"!value select (select v from {sa}.a) || ',' || (select v from {sb}.b)"
++    setup = [f"create table {sa}.a(id integer primary key, v integer not null)",
++             f"create table {sb}.b(id integer primary key, v integer not null)",
++             f"insert into {sa}.a values (1, 0)", f"insert into {sb}.b values (1, 0)", state]
++    s = run(["nexec", d, "--files", n], input="\n".join(setup) + "\n")
++    res = dict(at=at, end=end, seed=seed)
++    if "value 0,0" not in s.stdout:
++        res["err"] = f"setup: {s.stdout.split()[-2:]}"
++        rmset(d, ignore_errors=True)
++        return res
++    lines = [f"update {sb}.b set v = 1 where id = 1 and v = 0 and (select v from {sa}.a where id = 1) = 0",
++             f"update {sa}.a set v = 1 where id = 1 and v = 0 and (select v from {sb}.b where id = 1) = 0",
++             state] + ([] if end == "clean" else ["!" + end])
++    env = {"CWAL_FAIL_TAG": tags, "CWAL_FAIL_AT": at, "CWAL_FAIL_STICKY": sticky, "CWAL_FAIL_ALSO": also, "CWAL_TRACE": 1}
++    if end == "powerloss":
++        env.update(CWAL_POWERLOSS=1, CWAL_SEED=seed)
++    w = run(["nexec", d, "--files", n], env, input="\n".join(lines) + "\n")
++    out = [x for x in w.stdout.splitlines() if x]
++    res["injected"] = re.findall(r"^fail \d+ (\S+)$", w.stderr, re.M)
++    res["broken"] = snap_state(d).get("broken", 0)
++    r1, r2 = (out[0], out[1]) if len(out) >= 2 and not out[0].startswith("open-error") else ("-", "-")
++    seen = out[2] if len(out) >= 3 else "-"
++    res.update(r1=r1, r2=r2, seen=seen)
++    r = run(["nexec", d, "--files", n], input=state + "\n")
++    m = re.search(r"^value (\d),(\d)$", r.stdout, re.M)
++    rmset(d, ignore_errors=True)
++    if not m:
++        res["err"] = f"recovery open: {(r.stdout + r.stderr).strip()[-80:]}"
++        return res
++    a, b = int(m.group(1)), int(m.group(2))
++    res["after"] = f"{a},{b}"
++    if a + b > 1:
++        res["err"] = f"a=1 b=1: t1 {r1}, t2 {r2}, writer saw {seen}"
++    elif r1 == "ok" and b != 1:
++        res["err"] = "acknowledged t1 lost"
++    elif r1 != "ok" and r2 == "ok" and a != 1:
++        res["err"] = "acknowledged t2 lost"
++    return res
++
++
++SOLO_ENDS = (("crash", 0), ("clean", 0)) + tuple(("powerloss", s) for s in range(1, 17))
++
++
++def solo_matrix(work, jobs, max_at=16):
++    """Every failure point of every case and layout, crashed, power-lost
++    (16 seeds) and clean. A position past the run's last matching operation
++    injects nothing and ends that sweep."""
++    combos = [(lay, case, end) for lay in SOLO_LAYOUTS for case in SOLO_CASES for end in SOLO_ENDS]
++
++    def sweep(combo):
++        lay, case, (end, seed) = combo
++        rs = []
++        for at in range(1, max_at + 1):
++            r = solo_run(work, lay, case, at, end, seed)
++            if not r.get("injected") and "err" not in r:
++                break
++            rs.append(r)
++        return combo, rs
++    return parallel(sweep, combos, jobs, "solo-commit failures")
++
++
+ # Metadata operations whose durability the power-loss model tracks: file
+ # creation, deletion and truncation, and the syncs that make them durable.
+ # The matrix runs 30 rounds so that round 29 is a TRUNCATE checkpoint.
+@@ -2124,6 +2212,21 @@ def main():
+                     print(f"    {cnt:5d}  {r}")
+                 failed |= mode == "cwal" and bool(errs)
+ 
++    if want("solosync"):
++        print("== a failed single-member commit, then a commit that read its absence; crash, power loss (16 seeds) or clean exit (P1)", flush=True)
++        groups = {}
++        for (lay, case, (end, _)), rs in solo_matrix(a.work, a.jobs):
++            groups.setdefault((lay, case, end), []).extend(rs)
++            failed |= not rs
++        for (lay, case, end), rs in groups.items():
++            errs = [r for r in rs if r.get("err")]
++            dep = sum(r.get("r1") != "ok" and r.get("r2") == "ok" for r in rs)
++            back = sum(r.get("r1") != "ok" and r.get("after", "").endswith(",1") for r in rs)
++            print(f"{lay[0]} files a@{lay[1]} b@{lay[2]} {case[0]}{' sticky' if case[1] else ''}{' +' + case[2] if case[2] else ''} {end}: runs={len(rs)} t1_failed_t2_ok={dep} t1_back={back} broken={sum(r.get('broken', 0) > 0 for r in rs)} failures={len(errs)}", flush=True)
++            for e in errs[:3]:
++                print(f"    at={e['at']} seed={e['seed']}: {e['err']}")
++            failed |= bool(errs)
++
+     if want("ioerrreaders"):
+         print("== injected I/O errors with 2 reader processes x 2 threads", flush=True)
+         for n in [x for x in a.files if x in (3, 8)]:
+diff --git a/src/cwal/cwal.zig b/src/cwal/cwal.zig
+index 1e6e751..b57f678 100644
+--- a/src/cwal/cwal.zig
++++ b/src/cwal/cwal.zig
+@@ -90,7 +90,11 @@ pub const fault = struct {
+     /// skipped checkpoint lock without checking the counter), "no-ckpt-skip"
+     /// (always take the real lock), "no-ckpt-reset" (a writer does not clear
+     /// checkpointers left by dead processes), "no-discard-unpublished" (a
+-    /// writer keeps frames a dead writer wrote past mxFrame), "no-txn-epoch"
++    /// writer keeps frames a dead writer wrote past mxFrame),
++    /// "no-rollback-discard" (a writer keeps the frames of its own failed
++    /// single-member commit past mxFrame), "no-rollback-broken" (a writer
++    /// whose truncation of those frames failed keeps committing),
++    /// "no-txn-epoch"
+     /// (marker numbers continue from the newest published one), "no-open-gate"
+     /// (opens and closes do not take the open/close gate), "no-late-alone"
+     /// (no `-alive` check after SQLite has mapped the wal-indexes),
+@@ -109,7 +113,11 @@ pub const fault = struct {
+     /// operation fails; with CWAL_FAIL_STICKY=1 every later one fails too
+     /// (a full or dying disk). CWAL_FAIL_KIND=full makes writes fail with
+     /// SQLITE_FULL (ENOSPC) instead of SQLITE_IOERR_WRITE (EIO).
++    /// CWAL_FAIL_ALSO (a comma-separated list of tags) fails the first
++    /// operation with each of those tags as well, independently.
+     var fail_tag: ?[]const u8 = null;
++    var fail_also: ?[]const u8 = null;
++    var also_done: u64 = 0;
+     var fail_at: u64 = 0;
+     var fail_sticky: bool = false;
+     pub var fail_full: bool = false;
+@@ -131,6 +139,7 @@ pub const fault = struct {
+         debug = (envU64("CWAL_DEBUG") orelse 0) != 0;
+         rng ^= (envU64("CWAL_SEED") orelse 1) *% 0x2545f4914f6cdd1d;
+         if (sys.getenv("CWAL_FAIL_TAG")) |tag| fail_tag = std.mem.span(tag);
++        if (sys.getenv("CWAL_FAIL_ALSO")) |tag| fail_also = std.mem.span(tag);
+         fail_at = envU64("CWAL_FAIL_AT") orelse 0;
+         fail_sticky = (envU64("CWAL_FAIL_STICKY") orelse 0) != 0;
+         if (sys.getenv("CWAL_FAIL_KIND")) |kind| fail_full = std.mem.eql(u8, std.mem.span(kind), "full");
+@@ -139,9 +148,21 @@ pub const fault = struct {
+     /// Whether this operation must fail (see `fail_tag`). Tags: write-wal,
+     /// write-db, write-other, sync-wal, sync-db, sync-other, truncate,
+     /// read-wal, read-db, open-wal, open-db, recover-truncate, recover-fsync,
+-    /// discard-truncate, discard-fsync.
++    /// discard-truncate, discard-fsync, rollback-truncate, rollback-fsync.
+     pub fn shouldFail(tag: []const u8) bool {
+         if (!hooks) return false;
++        if (fail_also) |also| {
++            var it = std.mem.splitScalar(u8, also, ',');
++            var i: u6 = 0;
++            while (it.next()) |w| : (i += 1) {
++                if (!std.mem.eql(u8, tag, w)) continue;
++                const bit = @as(u64, 1) << i;
++                if (@atomicRmw(u64, &also_done, .Or, bit, .seq_cst) & bit != 0) break;
++                _ = @atomicRmw(u64, &failures, .Add, 1, .seq_cst);
++                if (trace) std.debug.print("fail also {s}\n", .{tag});
++                return true;
++            }
++        }
+         const want = fail_tag orelse return false;
+         var it = std.mem.splitScalar(u8, want, ',');
+         while (it.next()) |w| {
+@@ -2567,6 +2588,29 @@ pub const Conn = struct {
+     /// which also takes that lock), and readers never read past mxFrame.
+     fn discardUnpublished(conn: *Conn) Error!void {
+         if (fault.mutated("no-discard-unpublished")) return;
++        try conn.truncateMembers("discard");
++    }
++
++    /// A single-member commit that failed after writing its commit frame
++    /// (its WAL sync failed, or its window could not open) leaves that
++    /// frame past the member's mxFrame, perhaps already on disk. Later
++    /// commits need not write that member, so nothing overwrites it, and
++    /// SQLite's WAL recovery after a crash would accept it behind commits
++    /// that read its absence. Drop it durably before the next commit. If
++    /// that fails, mark the set broken: nothing commits after the failed
++    /// commit until every handle closes.
++    fn discardFailedCommit(conn: *Conn) void {
++        if (fault.mutated("no-rollback-discard")) return;
++        conn.truncateMembers("rollback") catch |err| {
++            conn.log("rollback discard failed: {s}", .{@errorName(err)});
++            if (fault.mutated("no-rollback-broken")) return;
++            @atomicStore(u32, &conn.snap.?.broken, 1, .seq_cst);
++        };
++    }
++
++    /// Truncate every member's WAL to its published end, each under its
++    /// WAL write lock.
++    fn truncateMembers(conn: *Conn, comptime tag: []const u8) Error!void {
+         for (0..conn.nmembers) |m| {
+             const f = conn.member_db[m] orelse return error.ProtocolViolation;
+             const deadline = monotonicNs() + 2_000_000_000;
+@@ -2575,11 +2619,11 @@ pub const Conn = struct {
+                 _ = sys.usleep(100);
+             }
+             defer _ = realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
+-            try conn.truncateUnpublished(m);
++            try conn.truncateUnpublished(m, tag);
+         }
+     }
+ 
+-    fn truncateUnpublished(conn: *Conn, m: usize) Error!void {
++    fn truncateUnpublished(conn: *Conn, m: usize, comptime tag: []const u8) Error!void {
+         var hdr: [48]u8 = undefined;
+         if (!conn.readHeader(m, &hdr)) return error.ProtocolViolation;
+         var buf: [1100]u8 = undefined;
+@@ -2599,9 +2643,9 @@ pub const Conn = struct {
+             keep = wal_header_size + @as(i64, mx) * (wal_frame_header_size + page_size);
+         }
+         const size = fileSize(fd) orelse return error.Io;
+-        conn.log("discard member {d} mx={d} size={d} keep={d}", .{ m, mx, size, keep });
++        conn.log(tag ++ " member {d} mx={d} size={d} keep={d}", .{ m, mx, size, keep });
+         if (size <= keep) return;
+-        try truncateDurably(fd, wal, keep, "discard");
++        try truncateDurably(fd, wal, keep, tag);
+         conn.stats.discarded_bytes += @intCast(size - keep);
+     }
+ 
+@@ -2736,6 +2780,8 @@ pub const Conn = struct {
+         // the window ends.
+         if (conn.cross and conn.any_commit_frame) {
+             @atomicStore(u32, &conn.snap.?.broken, 1, .seq_cst);
++        } else if (conn.any_commit_frame) {
++            conn.discardFailedCommit();
+         }
+         if (conn.window_open) conn.closeWindow();
+         conn.in_commit = false;
+
+# git diff 07597a0 fb2f072 (I' harness: test hooks and scripts)
+diff --git a/prototypes/cwal/model.py b/prototypes/cwal/model.py
+index bf9ab51..669760f 100755
+--- a/prototypes/cwal/model.py
++++ b/prototypes/cwal/model.py
+@@ -41,7 +41,11 @@ import argparse, collections, sys, time
+ 
+ # A frame is one commit on one member: (tid, num, mask). tid identifies the
+ # transaction for checking; num is its marker number (0: single-member).
+-P = collections.namedtuple("P", "wal synced mx db shm_ok seq hdr cross broken writer reader hist acked num_hi kills crashes used")
++P = collections.namedtuple("P", "wal synced mx db shm_ok seq hdr cross broken writer reader hist acked num_hi kills crashes used undo")
++# hist: (tid, mask, reads), reads = ((member, tid of the last transaction
++# visible on it when the transaction began), ...). undo[m]: the frames an
++# unsynced discard truncation cut from member m (a power loss may restore
++# them).
+ 
+ 
+ def visible_at(s, m, mx):
+@@ -66,8 +70,20 @@ def setm(t, m, v):
+ 
+ 
+ class Protocol:
+-    def __init__(self, mut, members=3, txns=3, masks=((0,), (1,), (0, 1), (1, 2)), foreign=False, power=True):
++    def __init__(self, mut, members=3, txns=3, masks=((0,), (1,), (0, 1), (1, 2)), foreign=False, power=True,
++                 reads=((),), rule="fixed", trunc_fail=False, need_ack=False):
++        """reads: the read sets a transaction may take (members it reads
++        before writing). rule: "fixed" (I': the rollback hook discards a
++        failed single-member commit's frames, or marks the set broken if
++        that fails) or "prefix" (P and I: only a failed cross-file commit
++        is handled). trunc_fail: the discard's truncation or its fsync may
++        fail."""
+         self.mut, self.n, self.k, self.masks, self.foreign, self.power = mut, members, txns, masks, foreign, power
++        self.reads, self.rule, self.trunc_fail = reads, rule, trunc_fail
++        # need_ack: report a SER violation at recovery only once some
++        # transaction issued after a failed one was acknowledged (the shape
++        # of P1: t1 fails, t2 commits, crash).
++        self.need_ack = need_ack
+ 
+     def m(self, name):
+         return name in self.mut
+@@ -75,7 +91,7 @@ class Protocol:
+     def init(self):
+         e = ((),) * self.n
+         z = (0,) * self.n
+-        return P(e, z, z, e, True, 0, z, 0, 0, ("idle", 0), ("idle",), (), frozenset(), 0, 1, 1, frozenset())
++        return P(e, z, z, e, True, 0, z, 0, 0, ("idle", 0), ("idle",), (), frozenset(), 0, 1, 1, frozenset(), e)
+ 
+     # -- helpers ----------------------------------------------------------
+ 
+@@ -93,16 +109,54 @@ class Protocol:
+         for m in range(self.n):
+             for f in obs[m]:
+                 seen.setdefault(f[0], set()).add(m)
+-        for tid, mask in s.hist:
++        for tid, mask, _ in s.hist:
+             if tid in seen and seen[tid] != set(mask):
+                 return f"transaction {tid} on members {sorted(seen[tid])} of {list(mask)}"
+         if seen:
+             newest = max(seen)
+-            for tid, _ in s.hist:
++            for tid, _, _ in s.hist:
+                 if tid < newest and tid in committed and tid not in seen:
+                     return f"transaction {newest} visible without earlier committed {tid}"
+         return None
+ 
++    def serializable(self, s, obs, acked):
++        """SER: obs[m] are the frames seen on member m (a recovered state or
++        a reader's observation). Some order of the transactions in obs
++        (each member's frames keep their order; acknowledged ones in issue
++        order) must give every one of them the reads it recorded: for each
++        (member, tid) it read, the last transaction before it that wrote
++        that member is tid (0: none). Returns None or the violation."""
++        present = []
++        for m in range(self.n):
++            for f in obs[m]:
++                if f[0] not in present:
++                    present.append(f[0])
++        if not present:
++            return None
++        info = {t: (mask, reads) for t, mask, reads in s.hist}
++        member_order = [[f[0] for f in obs[m]] for m in range(self.n)]
++        import itertools
++        for pi in itertools.permutations(present):
++            pos = {t: i for i, t in enumerate(pi)}
++            if any(pos[a] > pos[b] for o in member_order for a, b in zip(o, o[1:])):
++                continue
++            ack = [t for t in pi if t in acked]
++            if ack != sorted(ack):
++                continue
++            last = [0] * self.n
++            good = True
++            for t in pi:
++                mask, reads = info[t]
++                if any(last[m] != v for m, v in reads):
++                    good = False
++                    break
++                for m in mask:
++                    last[m] = t
++            if good:
++                return None
++        return "no serial order explains " + " ".join(f"m{m}={o}" for m, o in enumerate(member_order)) + \
++            " with reads " + " ".join(f"t{t}:{list(r)}" for t, _, r in s.hist if t in present and r)
++
+     def readable(self, s, role):
+         if s.broken:
+             return False
+@@ -144,7 +198,8 @@ class Protocol:
+                         return None, "torn commit already checkpointed"
+                     wal = setm(wal, m, wal[m][:keep])
+         mx = tuple(len(w) for w in wal)
+-        s = s._replace(wal=wal, synced=mx, mx=mx, shm_ok=True, seq=0, cross=0, broken=0, reader=("idle",))
++        s = s._replace(wal=wal, synced=mx, mx=mx, shm_ok=True, seq=0, cross=0, broken=0, reader=("idle",),
++                       undo=((),) * self.n)
+         return s._replace(writer=("idle", self.writer_counter(s))), None
+ 
+     # -- transitions ------------------------------------------------------
+@@ -168,7 +223,12 @@ class Protocol:
+                 if v is None:
+                     lost = [t for t in r.acked if all(t not in {f[0] for f in visible(r, m)} for m in range(self.n))]
+                     v = f"acknowledged transaction {lost[0]} lost" if lost else None
+-                yield "recover", r, ("S2/S3", v) if v else None
++                kind = "S2/S3"
++                if v is None:
++                    v, kind = self.serializable(r, [visible(r, m) for m in range(self.n)], r.acked), "SER"
++                    if v and self.need_ack and not any(t > f for t in r.acked for f, _, _ in r.hist if f not in r.acked):
++                        v = None
++                yield "recover", r, (kind, v) if v else None
+         if self.foreign or self.m("no-ckpt-gate"):
+             # A checkpoint the gate would refuse: a reader's or an outside
+             # connection's, at any time.
+@@ -182,7 +242,7 @@ class Protocol:
+         if not self.m("no-discard-unpublished"):
+             wal = tuple(w[:s.mx[m]] for m, w in enumerate(wal))
+             synced = tuple(min(x, s.mx[m]) for m, x in enumerate(synced))
+-        s = s._replace(seq=seq, wal=wal, synced=synced)
++        s = s._replace(seq=seq, wal=wal, synced=synced, undo=((),) * self.n)
+         yield "writer open", s._replace(writer=("idle", self.writer_counter(s))), None
+ 
+     def crash(self, s):
+@@ -192,6 +252,9 @@ class Protocol:
+             return
+         # Power loss: unsynced frames may be lost; the -shm may be lost.
+         opts = [[w] if len(w) == s.synced[m] else [w, w[:s.synced[m]]] for m, w in enumerate(s.wal)]
++        # An unsynced discard truncation may be undone: the cut frames come
++        # back (as the harness overlay restores them).
++        opts = [o + [s.wal[m] + s.undo[m]] if s.undo[m] else o for m, o in enumerate(opts)]
+         def walk(i, acc):
+             if i == self.n:
+                 yield tuple(acc)
+@@ -199,7 +262,7 @@ class Protocol:
+                 for w in opts[i]:
+                     yield from walk(i + 1, acc + [w])
+         for wal in walk(0, []):
+-            yield "power loss", dead._replace(wal=wal, synced=tuple(len(w) for w in wal), shm_ok=False), None
++            yield "power loss", dead._replace(wal=wal, synced=tuple(len(w) for w in wal), shm_ok=False, undo=((),) * self.n), None
+ 
+     def writer_steps(self, s):
+         w = s.writer
+@@ -210,16 +273,22 @@ class Protocol:
+             if len(s.hist) < self.k and not s.broken:
+                 tid = len(s.hist) + 1
+                 for mask in self.masks:
++                  for rset in self.reads:
+                     cross = len(mask) >= 2
+                     num = counter + 1 if cross and not self.m("no-markers") else 0
+                     c2 = num or counter
+                     bad = ("S4", f"marker number {num} reused by t{tid}") if num and num in s.used else None
+-                    yield f"begin t{tid} {list(mask)}", s._replace(
++                    reads = tuple((r, (visible(s, r) or ((0,),))[-1][0]) for r in rset)
++                    label = f"begin t{tid} {list(mask)}" + (f" reads {list(reads)}" if rset else "")
++                    yield label, s._replace(
+                         writer=("c", c2, tid, mask, num, 0, False, False), used=s.used | {num} if num else s.used,
+-                        hist=s.hist + ((tid, mask),), num_hi=max(s.num_hi, c2)), bad
++                        hist=s.hist + ((tid, mask, reads),), num_hi=max(s.num_hi, c2)), bad
+             if not s.broken and any(len(s.db[m]) < s.mx[m] for m in range(self.n)):
+                 yield "checkpoint", s._replace(db=tuple(visible(s, m) for m in range(self.n))), None
+             return
++        if w[0] == "rb":
++            yield from self.discard_steps(s, w)
++            return
+         _, counter, tid, mask, num, step, any_frame, win = w
+         steps = [(op, m) for m in mask for op in "wsp"] + [("2", None)]
+         op, m = steps[step]
+@@ -240,6 +309,10 @@ class Protocol:
+             f = s._replace(writer=("idle", counter))
+             if cross and any_frame:
+                 f = f._replace(broken=1)
++            elif any_frame and self.rule == "fixed" and not self.m("no-rollback-discard"):
++                # discardFailedCommit, before the window closes.
++                yield f"t{tid} sync m{m} fails", f._replace(writer=("rb", counter, win, 0, 0)), None
++                return
+             if win:
+                 f = f._replace(seq=f.seq + 1)
+             yield f"t{tid} sync m{m} fails", f, None
+@@ -249,6 +322,33 @@ class Protocol:
+             yield f"t{tid} phase two", s._replace(seq=s.seq + 1 if win else s.seq, writer=("idle", counter),
+                                                   acked=s.acked | {tid}), None
+ 
++    def discard_steps(self, s, w):
++        """truncateMembers("rollback"): for each member in order, under its
++        WAL write lock, truncate the WAL to mxFrame, then fsync. A failed
++        truncation or fsync marks the set broken (unless no-rollback-broken)
++        and ends the discard. Then the window closes."""
++        _, counter, win, m, sub = w
++        while m < self.n and sub == 0 and len(s.wal[m]) <= s.mx[m]:
++            m += 1
++        def finish(st, broken=False):
++            if broken and not self.m("no-rollback-broken"):
++                st = st._replace(broken=1)
++            return st._replace(writer=("idle", counter), seq=st.seq + 1 if win else st.seq)
++        if m == self.n:
++            yield "rollback: discard done", finish(s), None
++            return
++        if sub == 0:
++            cut = s.wal[m][s.mx[m]:]
++            t = s._replace(wal=setm(s.wal, m, s.wal[m][:s.mx[m]]), synced=setm(s.synced, m, min(s.synced[m], s.mx[m])),
++                           undo=setm(s.undo, m, cut + s.undo[m]))
++            yield f"rollback: truncate m{m}", t._replace(writer=("rb", counter, win, m, 1)), None
++            if self.trunc_fail:
++                yield f"rollback: truncate m{m} fails", finish(s, True), None
++        else:
++            yield f"rollback: fsync m{m}", s._replace(undo=setm(s.undo, m, ()), writer=("rb", counter, win, m + 1, 0)), None
++            if self.trunc_fail:
++                yield f"rollback: fsync m{m} fails", finish(s, True), None
++
+     def reader_steps(self, s):
+         r = s.reader
+         if r is None:
+@@ -285,8 +385,11 @@ class Protocol:
+ 
+     def finish_read(self, s, obs):
+         v = self.consistent(s, obs, self.committed(s))
++        kind = "S1"
++        if v is None and any(r for _, _, r in s.hist):
++            v, kind = self.serializable(s, obs, set()), "SER"
+         yield "read: done " + " ".join(f"m{m}={[f[0] for f in o]}" for m, o in enumerate(obs)), \
+-            s._replace(reader=("idle",)), ("S1", v) if v else None
++            s._replace(reader=("idle",)), (kind, v) if v else None
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -551,6 +654,8 @@ def search(model, trace=False, limit=5_000_000):
+ PROTOCOL_MUTATIONS = ["no-gate", "no-solo-window", "no-seq-check", "no-snapshot-open", "no-markers",
+                       "no-marker-rollback", "no-cross-flag", "no-discard-unpublished", "no-txn-epoch",
+                       "no-ckpt-gate", "no-backfill-check", "no-root-check"]
++SER_MUTATIONS = ["no-rollback-discard", "no-rollback-broken"]
++SER_MASKS = {2: ((0,), (1,), (0, 1)), 3: ((0,), (1,), (2,), (0, 1), (1, 2))}
+ CKPT_MUTATIONS = ["no-ckpt-validate", "no-ckpt-skip", "ckpt-inc-late", "ckpt-dec-early"]
+ OWN_MUTATIONS = ["no-ownership", "no-mgate", "no-identity-check", "own-early"]
+ 
+@@ -569,7 +674,10 @@ def run(name, model, trace):
+ 
+ def main():
+     ap = argparse.ArgumentParser()
+-    ap.add_argument("--model", choices=["protocol", "ckpt", "own", "all"], default="all")
++    ap.add_argument("--model", choices=["protocol", "ckpt", "own", "ser", "all"], default="all")
++    ap.add_argument("--rule", choices=["fixed", "prefix"], default="fixed",
++                    help="protocol: the rollback rule (fixed: I' discards a failed single-member commit; prefix: P and I)")
++    ap.add_argument("--ser-members", type=int, default=2)
+     ap.add_argument("--mutation", default="", help="comma list; default: none, then each in turn")
+     ap.add_argument("--txns", type=int, default=3)
+     ap.add_argument("--trace", action="store_true")
+@@ -577,19 +685,34 @@ def main():
+     bad = 0
+     if a.model in ("protocol", "all"):
+         if a.mutation:
+-            run(f"protocol {a.mutation}", Protocol(set(a.mutation.split(",")), txns=a.txns), a.trace)
++            run(f"protocol {a.mutation}", Protocol(set(a.mutation.split(",")), txns=a.txns, rule=a.rule), a.trace)
+         else:
+-            bad += run("protocol", Protocol(set(), txns=a.txns), a.trace)["violation"] is not None
+-            bad += run("protocol, foreign checkpoints, no power loss", Protocol(set(), txns=a.txns, foreign=True, power=False), a.trace)["violation"] is not None
+-            bad += run("protocol, foreign checkpoints and power loss", Protocol(set(), txns=a.txns, foreign=True), a.trace)["violation"] is not None
++            r = a.rule
++            bad += run(f"protocol [{r}]", Protocol(set(), txns=a.txns, rule=r), a.trace)["violation"] is not None
++            bad += run(f"protocol, foreign checkpoints, no power loss [{r}]", Protocol(set(), txns=a.txns, foreign=True, power=False, rule=r), a.trace)["violation"] is not None
++            bad += run(f"protocol, foreign checkpoints and power loss [{r}]", Protocol(set(), txns=a.txns, foreign=True, rule=r), a.trace)["violation"] is not None
+             for mu in PROTOCOL_MUTATIONS:
+                 kw = {"foreign": True, "power": False} if mu == "no-backfill-check" else {"foreign": True} if mu == "no-root-check" else {}
+                 # The root-page check refuses a reader's checkpoint of a torn
+                 # commit, which hides a missing gate; test the gate without it.
+                 muts = {mu, "no-root-check"} if mu == "no-ckpt-gate" else {mu}
+                 label = f"protocol {mu}" + (" (foreign)" if kw else "") + (" (with no-root-check)" if len(muts) > 1 else "")
+-                r = run(label, Protocol(muts, txns=a.txns, **kw), a.trace)
++                r = run(label, Protocol(muts, txns=a.txns, rule=a.rule, **kw), a.trace)
+                 bad += r["violation"] is None
++    if a.model in ("ser", "all"):
++        # Read dependencies (P1): transactions read members before writing;
++        # recovered states and reads must be serializable.
++        n = a.ser_members
++        kw = dict(members=n, txns=a.txns, masks=SER_MASKS[n], reads=((),) + tuple((m,) for m in range(n)))
++        if a.mutation and a.model == "ser":
++            run(f"ser {a.mutation} [{a.rule}]", Protocol(set(a.mutation.split(",")), rule=a.rule, trunc_fail=True, **kw), a.trace)
++        elif not a.mutation:
++            bad += run(f"ser {n} members [prefix rule: P, I]", Protocol(set(), rule="prefix", **kw), a.trace)["violation"] is None
++            bad += run(f"ser {n} members [prefix rule], a later commit acknowledged", Protocol(set(), rule="prefix", need_ack=True, **kw), a.trace)["violation"] is None
++            bad += run(f"ser {n} members [fixed rule: I']", Protocol(set(), rule="fixed", **kw), a.trace)["violation"] is not None
++            bad += run(f"ser {n} members, discard can fail [fixed rule: I']", Protocol(set(), rule="fixed", trunc_fail=True, **kw), a.trace)["violation"] is not None
++            for mu in SER_MUTATIONS:
++                bad += run(f"ser {n} members {mu}", Protocol({mu}, rule="fixed", trunc_fail=True, **kw), a.trace)["violation"] is None
+     if a.model in ("ckpt", "all"):
+         if a.mutation and a.model == "ckpt":
+             run(f"ckpt {a.mutation}", Ckpt(set(a.mutation.split(","))), a.trace)
+diff --git a/prototypes/cwal/readdep_check.py b/prototypes/cwal/readdep_check.py
+new file mode 100644
+index 0000000..d2de124
+--- /dev/null
++++ b/prototypes/cwal/readdep_check.py
+@@ -0,0 +1,193 @@
++#!/usr/bin/env python3
++"""History oracle with read dependencies for the `readdep` torture section.
++
++A history is one single-writer run: transactions in issue order, each with
++the cells it read (and the values it saw), the cells it wrote (and the
++value it wrote), the members it wrote and its outcome: "ok", "error" or
++"pending" (in progress at the crash). The recovered state S gives every
++cell's value and every member's log (the transaction ids that wrote that
++member, which only grow). Reader observations are full cell states seen
++by snapshot reads while the writer ran.
++
++`check(history)` accepts S if and only if there is a set P of transactions
++and a total order pi of P with:
++  1. P contains every "ok" transaction ("error" and "pending" are optional);
++  2. pi orders the "ok" transactions in issue order;
++  3. applying P in pi order from the initial state (every cell 0), each
++     transaction's recorded reads equal the state just before it, and the
++     final cell state equals S;
++  5. every reader observation equals the state after some prefix of pi.
++Separately (S2, not only through 3), from the member logs:
++  4. a transaction present in one member's log is present in the log of
++     every member it wrote, and in no other member's log; and the set of
++     transactions in the logs is a P that satisfies 1-3 and 5.
++
++The search is exhaustive (depth-first over P and pi, pruned when a read
++does not match); histories have at most 8 transactions, so at most
++sum_k C(8,k) k! = 109,601 orders.
++
++`ioerr_rule(history)` applies the existing `ioerr` section's acceptance
++rule to the same run, for comparison: every acknowledged transaction is
++present, every transaction is all-or-none on its members, a failed one may
++be present or absent. It never looks at reads.
++
++usage: readdep_check.py HISTORY.json   (exit 0 accept, 1 reject)
++"""
++import json
++import sys
++
++DIGEST_PRIMES = (31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101)
++
++
++def digest(values):
++    """The digest a transaction stores with its writes: of the values it read."""
++    return sum((v % 1000003) * DIGEST_PRIMES[i % len(DIGEST_PRIMES)] for i, v in enumerate(values)) % 1000000
++
++
++def written_value(tid, reads):
++    return tid * 1000000 + digest(reads)
++
++
++def _key(c):
++    return f"{c[0]}.{c[1]}"
++
++
++def check(h):
++    """Returns (verdict, detail): verdict "accept" or "reject"."""
++    txns = h["txns"]
++    cells = [tuple(c) for c in h["cells"]]
++    final = {tuple(k.split(".")): v for k, v in h["final"].items()}
++    final = {(int(a), int(b)): v for (a, b), v in final.items()}
++    observed = [tuple(o) for o in h.get("observations", [])]
++    usable = []
++    for t in txns:
++        if t["outcome"] == "ok" and t.get("reads_seen") is None:
++            return "reject", f"t{t['tid']} returned ok without recorded reads (harness)"
++        usable.append(t)
++    ok = [t for t in usable if t["outcome"] == "ok"]
++    opt = [t for t in usable if t["outcome"] != "ok" and t.get("reads_seen") is not None]
++    init = {c: 0 for c in cells}
++    order_cells = cells
++    target = tuple(final[c] for c in order_cells)
++    obs_needed = set(observed)
++    result = {"orders": 0}
++
++    def state_tuple(st):
++        return tuple(st[c] for c in order_cells)
++
++    def apply(st, t):
++        n = dict(st)
++        for c in t["writes"]:
++            n[tuple(c)] = t["value"]
++        return n
++
++    def reads_match(st, t):
++        return [st[tuple(c)] for c in t["reads"]] == t["reads_seen"]
++
++    found = []
++
++    def dfs(st, ok_i, used, path, prefixes):
++        if found:
++            return
++        if ok_i == len(ok):
++            result["orders"] += 1
++            if state_tuple(st) == target and obs_needed <= prefixes:
++                found.append(list(path))
++                return
++        cands = []
++        if ok_i < len(ok):
++            cands.append((ok[ok_i], True))
++        for j, t in enumerate(opt):
++            if not used & (1 << j):
++                cands.append((t, False, j))
++        for cand in cands:
++            t = cand[0]
++            if not reads_match(st, t):
++                continue
++            n = apply(st, t)
++            np = prefixes | {state_tuple(n)}
++            if cand[1]:
++                dfs(n, ok_i + 1, used, path + [t["tid"]], np)
++            else:
++                dfs(n, ok_i, used | (1 << cand[2]), path + [t["tid"]], np)
++
++    dfs(init, 0, 0, [], {state_tuple(init)})
++    if not found:
++        return "reject", f"no serial order explains the recovered state and reads ({result['orders']} complete orders tried)"
++    # S2 from the member logs.
++    logs = {int(m): set(v) for m, v in h["logs"].items()}
++    present = set().union(*logs.values()) if logs else set()
++    by_tid = {t["tid"]: t for t in txns}
++    for tid in present:
++        t = by_tid.get(tid)
++        if t is None:
++            return "reject", f"unknown transaction {tid} in a member log"
++        on = {m for m, v in logs.items() if tid in v}
++        if on != set(t["members"]):
++            return "reject", f"S2: t{tid} wrote members {sorted(t['members'])} but is logged on {sorted(on)}"
++    for t in ok:
++        if t["tid"] not in present:
++            return "reject", f"S3: acknowledged t{t['tid']} is not in the logs"
++    # The log set must itself be an accepted P.
++    ok_p = [t for t in ok]
++    opt_p = [t for t in opt if t["tid"] in present]
++    if any(t["tid"] not in {x["tid"] for x in ok_p + opt_p} for t in [by_tid[x] for x in present]):
++        return "reject", "a logged transaction has no recorded reads"
++    found2 = []
++
++    def dfs2(st, ok_i, used, path, prefixes):
++        if found2:
++            return
++        if ok_i == len(ok_p) and used == (1 << len(opt_p)) - 1:
++            if state_tuple(st) == target and obs_needed <= prefixes:
++                found2.append(list(path))
++            return
++        cands = []
++        if ok_i < len(ok_p):
++            cands.append((ok_p[ok_i], True, -1))
++        for j, t in enumerate(opt_p):
++            if not used & (1 << j):
++                cands.append((t, False, j))
++        for t, is_ok, j in cands:
++            if not reads_match(st, t):
++                continue
++            n = apply(st, t)
++            np = prefixes | {state_tuple(n)}
++            dfs2(n, ok_i + (1 if is_ok else 0), used | ((1 << j) if j >= 0 else 0), path + [t["tid"]], np)
++
++    dfs2(init, 0, 0, [], {state_tuple(init)})
++    if not found2:
++        return "reject", f"the logged set {sorted(present)} is no serial history (cells allow {found[0]})"
++    return "accept", f"pi={found2[0]}"
++
++
++def ioerr_rule(h):
++    """The `ioerr` section's rule on the same run: acknowledged present,
++    all-or-none per transaction, failed ones either way. Reads ignored."""
++    logs = {int(m): set(v) for m, v in h["logs"].items()}
++    present = set().union(*logs.values()) if logs else set()
++    by_tid = {t["tid"]: t for t in h["txns"]}
++    for tid in present:
++        t = by_tid.get(tid)
++        if t is None or {m for m, v in logs.items() if tid in v} != set(t["members"]):
++            return "reject"
++    for t in h["txns"]:
++        if t["outcome"] == "ok" and t["tid"] not in present:
++            return "reject"
++    # Each cell holds the value of its last writer among the present ones.
++    final = {k: v for k, v in h["final"].items()}
++    for c in h["cells"]:
++        writers = [t for t in h["txns"] if t["tid"] in present and list(c) in [list(w) for w in t["writes"]]]
++        v = final[_key(c)]
++        if writers and v not in [t["value"] for t in writers]:
++            return "reject"
++        if not writers and v != 0:
++            return "reject"
++    return "accept"
++
++
++if __name__ == "__main__":
++    h = json.load(open(sys.argv[1]))
++    v, d = check(h)
++    print(v, d, "| ioerr rule:", ioerr_rule(h))
++    sys.exit(0 if v == "accept" else 1)
+diff --git a/prototypes/cwal/repro_solo_sync_failure.py b/prototypes/cwal/repro_solo_sync_failure.py
+index 87ca8aa..576ea45 100644
+--- a/prototypes/cwal/repro_solo_sync_failure.py
++++ b/prototypes/cwal/repro_solo_sync_failure.py
+@@ -20,7 +20,11 @@ of t1 and t2 produces, and a state that differs from what every reader saw
+ before the crash (a=1, b=0).
+ 
+ usage: repro_solo_sync_failure.py [--bin PATH] [--work DIR] [--fail-at N]
+-                                  [--mutate LIST]
++                                  [--mutate LIST] [--end crash|powerloss]
++                                  [--seed N] [--sticky]
++--end powerloss ends the writer with the harness's simulated power cut
++(CWAL_POWERLOSS=1, seed --seed) instead of SIGKILL; --sticky fails every
++WAL sync after the first failing one too (t2 then fails as well).
+ Exit 0: the set ends consistent (a=1, b=0). Exit 1: the defect reproduced.
+ Needs a binary built with test hooks (Zig 0.17):
+   zig build -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks
+@@ -52,6 +56,9 @@ def main():
+     ap.add_argument("--work", default=None)
+     ap.add_argument("--mutate", default="", help="CWAL_MUTATE for the failing writer")
+     ap.add_argument("--fail-at", type=int, default=4, help="which WAL sync fails")
++    ap.add_argument("--end", choices=("crash", "powerloss"), default="crash")
++    ap.add_argument("--seed", type=int, default=1, help="power-loss seed")
++    ap.add_argument("--sticky", action="store_true", help="CWAL_FAIL_STICKY=1")
+     a = ap.parse_args()
+     work = a.work or tempfile.mkdtemp(prefix="cwal-p1-")
+     d = os.path.join(work, "set")
+@@ -80,17 +87,22 @@ def main():
+     env = {"CWAL_FAIL_TAG": "sync-wal", "CWAL_FAIL_AT": a.fail_at, "CWAL_TRACE": 1}
+     if a.mutate:
+         env["CWAL_MUTATE"] = a.mutate
++    if a.sticky:
++        env["CWAL_FAIL_STICKY"] = 1
++    if a.end == "powerloss":
++        env.update(CWAL_POWERLOSS=1, CWAL_SEED=a.seed)
+     rc, out, err = nexec(a.bin, d, [
+         "update m1.b set v = 1 where id = 1 and v = 0 and (select v from main.a where id = 1) = 0",
+         "update main.a set v = 1 where id = 1 and v = 0 and (select v from m1.b where id = 1) = 0",
+         state,
+-        "!crash",
++        "!" + a.end,
+     ], env)
+     fails = [x for x in err.split("\n") if x.startswith("fail ")]
+     print("writer:", [x for x in out if x], "rc", rc, "injected:", fails)
+-    if len([x for x in out if x]) < 3 or not out[0].startswith("err") or out[1] != "ok":
++    expected = len([x for x in out if x]) >= 3 and out[0].startswith("err") and out[1] == "ok"
++    if not expected and not a.sticky:
+         sys.exit("unexpected writer output: t1 must fail and t2 succeed")
+-    seen = out[2]
++    seen = out[2] if len(out) > 2 else "-"
+ 
+     rc, out, err = nexec(a.bin, d, [state])
+     after = next((x for x in out if x.startswith("value") or x.startswith("err")), "")
+@@ -101,7 +113,12 @@ def main():
+     if after == "value 1,0":
+         print("consistent: t1 is absent")
+         sys.exit(0)
+-    sys.exit(f"unexpected state after recovery: {after!r} {err}")
++    if a.sticky and after in ("value 0,0", "value 0,1"):
++        # Both failed: neither, or only t1 (serializable: t1 alone).
++        print("consistent: serializable with both commits failed")
++        sys.exit(0)
++    print(f"unexpected state after recovery: {after!r} {err}")
++    sys.exit(2)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/prototypes/cwal/src/main.zig b/prototypes/cwal/src/main.zig
+index 8ca2db9..31795ee 100644
+--- a/prototypes/cwal/src/main.zig
++++ b/prototypes/cwal/src/main.zig
+@@ -311,7 +311,10 @@ fn nState(conn: *Conn, n: usize) NState {
+ /// first column of the first row ("value <text>"). "!crash" kills the
+ /// process (the page cache keeps every write); "!powerloss" crashes it
+ /// through the power-loss model when CWAL_POWERLOSS=1. "$txn" in a statement becomes
+-/// Conn.nextTxn(). With --hold DIR (and --hold-files N), a CWAL reader
++/// Conn.nextTxn(). "!beginread" calls Conn.beginRead (a snapshot read
++/// transaction; end it with "rollback"), "!sleep <ms>" pauses, "!intxn
++/// <sql>" runs <sql> only inside an open transaction (else "err Sqlite"),
++/// "!vacuum" vacuums main as Database.vacuum does. With --hold DIR (and --hold-files N), a CWAL reader
+ /// handle on that set is opened first and kept open until the end, so both
+ /// handles share one process. With --ready 1, "ready" is printed once the
+ /// handle is open, before stdin is read.
+@@ -364,8 +367,23 @@ fn cmdNExec(dir: []const u8, args: Args) void {
+             }
+             continue;
+         }
++        if (std.mem.startsWith(u8, line, "!sleep ")) {
++            // Pause this many milliseconds (readers spread over a writer's run).
++            _ = c.usleep(@intCast(1000 * (std.fmt.parseInt(u32, line["!sleep ".len..], 10) catch die("bad !sleep", .{}))));
++            continue;
++        }
+         const result = if (std.mem.eql(u8, line, "!commit"))
+             conn.commit()
++        else if (std.mem.eql(u8, line, "!beginread"))
++            conn.beginRead(0)
++        else if (std.mem.eql(u8, line, "!vacuum"))
++            // VACUUM of main as Database.vacuum runs it (beginVacuum, the
++            // statement, endVacuum).
++            vacuumMain(conn)
++        else if (std.mem.startsWith(u8, line, "!intxn "))
++            // Only inside an open transaction: a statement after a failed
++            // one must not autocommit on its own.
++            if (c.sqlite3_get_autocommit(conn.db) != 0) error.Sqlite else conn.exec(expandTxn(&sql_buf, line["!intxn ".len..], 0))
+         else if (std.mem.eql(u8, line, "!rollback"))
+             conn.rollbackOpen()
+         else if (std.mem.eql(u8, line, "!noauth"))
+@@ -381,6 +399,12 @@ fn cmdNExec(dir: []const u8, args: Args) void {
+     cwal.flushPending();
+ }
+ 
++fn vacuumMain(conn: *Conn) cwal.Error!void {
++    try conn.beginVacuum(true);
++    defer conn.endVacuum();
++    try conn.exec("vacuum");
++}
++
+ /// `line` with every "$txn" replaced by `txn`.
+ fn expandTxn(buf: []u8, line: []const u8, txn: u64) [:0]const u8 {
+     var len: usize = 0;
+diff --git a/prototypes/cwal/torture.py b/prototypes/cwal/torture.py
+index 44deeb3..c8e3784 100644
+--- a/prototypes/cwal/torture.py
++++ b/prototypes/cwal/torture.py
+@@ -17,6 +17,7 @@ import sqlite3
+ import subprocess
+ import sys
+ import threading
++import json
+ import time
+ from collections import Counter
+ 
+@@ -1120,6 +1121,257 @@ def solo_matrix(work, jobs, max_at=16):
+     return parallel(sweep, combos, jobs, "solo-commit failures")
+ 
+ 
++# Read dependencies (E2 of the P1 requalification). Each member holds cells
++# rd(1) and rd(2) and a log rdlog(tid). One writer runs 4-8 transactions;
++# each reads a random set of cells (on any member) and writes cells on one
++# member (solo) or 2-3 members (cross), every written cell getting
++# tid * 1000000 + digest(values read), and logs its tid on every member it
++# writes. The run's history (reads, writes, outcomes) and the recovered
++# state go to readdep_check.check: some serial order of the acknowledged
++# transactions and any failed ones must explain every read and the state.
++# The faults are those of solosync, at every WAL write or sync position.
++import readdep_check  # noqa: E402
++
++# E3 adds the window that cannot open (test-only tag "window-open": the
++# commit fails after its WAL sync succeeded).
++RD_CASES = SOLO_CASES + (("window-open", 0, ""),)
++RD_LAYOUTS = (2, 3, 8)
++RD_WORKLOADS = (1, 2, 3)
++RD_REJECTS = os.environ.get("CWAL_RD_REJECTS")
++
++
++def rd_workload(n, wseed):
++    rng = random.Random(1000 * n + wseed)
++    cells = [(m, c) for m in range(n) for c in (1, 2)]
++    txns = []
++    for tid in range(1, rng.randint(4, 8) + 1):
++        members = [rng.randrange(n)] if rng.random() < 0.5 else sorted(rng.sample(range(n), rng.randint(2, min(n, 3))))
++        writes = []
++        for m in members:
++            cs = rng.sample((1, 2), rng.randint(1, 2))
++            writes += [(m, c) for c in sorted(cs)]
++        reads = rng.sample(cells, rng.randint(1, min(4, len(cells))))
++        txns.append(dict(tid=tid, members=members, writes=writes, reads=reads))
++    return cells, txns
++
++
++def rd_state_sql(cells):
++    return "select " + " || ',' || ".join(f"(select v from {_schema(m)}.rd where id = {c})" for m, c in cells)
++
++
++def rd_txn_lines(t):
++    """The script of one transaction and, per line, what it reports."""
++    reads = " || ',' || ".join(f"(select v from {_schema(m)}.rd where id = {c})" for m, c in t["reads"])
++    dig = " + ".join(f"((select v from {_schema(m)}.rd where id = {c}) % 1000003) * {readdep_check.DIGEST_PRIMES[i % 16]}"
++                     for i, (m, c) in enumerate(t["reads"]))
++    lines = [("begin", "begin"), (f"!value select {reads}", "reads"), ("!intxn delete from temp.rdd", "stmt"),
++             (f"!intxn insert into temp.rdd select ({dig}) % 1000000", "stmt")]
++    for m, c in t["writes"]:
++        lines.append((f"!intxn update {_schema(m)}.rd set v = {t['tid']} * 1000000 + (select d from temp.rdd) where id = {c}", "stmt"))
++    for m in t["members"]:
++        lines.append((f"!intxn insert into {_schema(m)}.rdlog values ({t['tid']})", "stmt"))
++    lines += [("!commit", "commit"), ("!rollback", "rollback")]
++    return lines
++
++
++def rd_template(work, n):
++    tpl = os.path.join(work, f"rdtpl-{n}")
++    base = ntemplate(work, n)  # takes _template_lock itself
++    with _template_lock:
++        if not os.path.isdir(tpl):
++            tmp = tpl + ".tmp"
++            rmset(tmp, ignore_errors=True)
++            copyset(base, tmp)
++            setup = []
++            for m in range(n):
++                s = _schema(m)
++                setup += [f"create table {s}.rd(id integer primary key, v integer not null)",
++                          f"create table {s}.rdlog(tid integer primary key)",
++                          f"insert into {s}.rd values (1, 0), (2, 0)"]
++            r = run(["nexec", tmp, "--files", n], input="\n".join(setup) + "\n")
++            if r.stdout.split() != ["ok"] * len(setup):
++                raise RuntimeError(f"readdep setup: {r.stdout} {r.stderr[-200:]}")
++            os.rename(tmp, tpl)
++    return tpl
++
++
++def rd_run(work, n, wseed, case, at, end, seed=0, readers=False, extra=None, rec_crash=0):
++    """`extra`: more writer environment (E3: CWAL_CRASH_TAG and
++    CWAL_CRASH_AT at a discard crash point). `rec_crash`: before the final
++    reopen, one reopen that crashes at that recovery event (power-lost too
++    if `end` is powerloss)."""
++    tags, sticky, also = case
++    cells, txns = rd_workload(n, wseed)
++    xtag = "-".join(f"{v}" for v in (extra or {}).values())
++    d = os.path.join(work, f"rd-{n}-{wseed}-{tags}-{sticky}-{also}-{at}-{end}-{seed}-{int(readers)}-{xtag}-{rec_crash}")
++    rmset(d, ignore_errors=True)
++    copyset(rd_template(work, n), d)
++    script, kinds = ["create temp table rdd(d integer)"], ["stmt"]
++    owner = [None]
++    for i, t in enumerate(txns):
++        for line, kind in rd_txn_lines(t):
++            script.append(line)
++            kinds.append(kind)
++            owner.append(i)
++    if end != "clean":
++        script.append("!" + end)
++        kinds.append("end")
++        owner.append(None)
++    env = {"CWAL_FAIL_TAG": tags, "CWAL_FAIL_AT": at, "CWAL_FAIL_STICKY": sticky, "CWAL_FAIL_ALSO": also, "CWAL_TRACE": 1}
++    if end == "powerloss":
++        env.update(CWAL_POWERLOSS=1, CWAL_SEED=seed)
++    env.update(extra or {})
++    state = rd_state_sql(cells)
++    rp = None
++    if readers:
++        rlines = []
++        for _ in range(60):
++            rlines += ["!beginread", f"!value {state}", "rollback", "!sleep 1"]
++        e = dict(os.environ)
++        for k in list(e):
++            if k.startswith("CWAL_"):
++                e.pop(k)
++        rp = subprocess.Popen([BIN, "nexec", d, "--files", str(n), "--role", "reader"], stdin=subprocess.PIPE,
++                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e)
++        rp.stdin.write("\n".join(rlines) + "\n")
++        rp.stdin.close()
++        time.sleep(0.003)
++    w = run(["nexec", d, "--files", n], env, input="\n".join(script) + "\n")
++    observations, reader_errs = [], Counter()
++    if rp:
++        rout, _ = rp.communicate(timeout=60)
++        rl = [x for x in rout.splitlines() if x]
++        if rl and rl[0].startswith("open-error"):
++            reader_errs[rl[0]] += 1
++            rl = []
++        # Per read: !beginread, !value, rollback. Only a value read inside
++        # a snapshot read transaction that began is an observation (after
++        # a refused begin, the value is a plain read of each member).
++        for k in range(0, len(rl) - 1, 3):
++            if rl[k] != "ok":
++                reader_errs["begin " + rl[k]] += 1
++            elif rl[k + 1].startswith("value "):
++                observations.append([int(v) for v in rl[k + 1][6:].split(",")])
++            else:
++                reader_errs["read " + rl[k + 1]] += 1
++    out = [x for x in w.stdout.splitlines() if x]
++    res = dict(n=n, wseed=wseed, case=case, at=at, end=end, seed=seed, readers=readers)
++    res["injected"] = re.findall(r"^fail (?:\d+|also) (\S+)$", w.stderr, re.M)
++    res["open_error"] = bool(out and out[0].startswith("open-error"))
++    if res["open_error"]:
++        out = []  # the writer never ran a transaction: none may be present
++    hist = []
++    for i, t in enumerate(txns):
++        idx = [k for k in range(len(script)) if owner[k] == i]
++        got = {kinds[k]: (out[k] if k < len(out) else None) for k in idx if kinds[k] in ("begin", "reads", "commit")}
++        stmts = [out[k] if k < len(out) else None for k in idx if kinds[k] == "stmt"]
++        r = got.get("reads")
++        reads_seen = [int(v) for v in r[6:].split(",")] if r and r.startswith("value ") else None
++        cm = got.get("commit")
++        outcome = "ok" if cm == "ok" else ("pending" if cm is None else "error")
++        if outcome == "ok" and any(s != "ok" for s in stmts):
++            res["err"] = f"harness: t{t['tid']} committed after a failed statement"
++        h = dict(t, reads=[list(c) for c in t["reads"]], writes=[list(c) for c in t["writes"]], outcome=outcome, reads_seen=reads_seen,
++                 value=readdep_check.written_value(t["tid"], reads_seen) if reads_seen is not None else None)
++        hist.append(h)
++    res["outcomes"] = "".join(h["outcome"][0] for h in hist)
++    res["broken"] = snap_state(d).get("broken", 0)
++    res["crashed_at_probe"] = bool(extra) and w.returncode == -9
++    if rec_crash:
++        renv = {"CWAL_CRASH_AT": rec_crash}
++        if end == "powerloss":
++            renv.update(CWAL_POWERLOSS=1, CWAL_SEED=seed + 1000)
++        rr = run(["nexec", d, "--files", n], renv, input=f"!value {state}\n")
++        res["rec_crashed"] = rr.returncode == -9
++    q = [f"!value {state}"] + [f"!value select coalesce(group_concat(tid), '') from (select tid from {_schema(m)}.rdlog order by tid)" for m in range(n)]
++    r = run(["nexec", d, "--files", n], input="\n".join(q) + "\n")
++    vals = [x[6:] for x in r.stdout.splitlines() if x.startswith("value ")]
++    rmset(d, ignore_errors=True)
++    if len(vals) != n + 1:
++        res["err"] = f"recovery open: {(r.stdout + r.stderr).strip()[-120:]}"
++        return res
++    final = {f"{m}.{c}": int(v) for (m, c), v in zip(cells, vals[0].split(","))}
++    logs = {m: [int(x) for x in vals[1 + m].split(",") if x] for m in range(n)}
++    history = dict(cells=[list(c) for c in cells], txns=hist, final=final, logs=logs, observations=observations,
++                   run=dict(n=n, wseed=wseed, tags=tags, sticky=sticky, also=also, at=at, end=end, seed=seed, readers=readers,
++                            injected=res["injected"], writer_stdout=out, reader_errors=dict(reader_errs)))
++    verdict, detail = readdep_check.check(history)
++    res["ioerr_rule"] = readdep_check.ioerr_rule(history)
++    res["reader_errs"] = sum(reader_errs.values())
++    res["observations"] = len(observations)
++    if verdict != "accept":
++        res["err"] = detail
++        res["history"] = history
++        if RD_REJECTS:
++            os.makedirs(RD_REJECTS, exist_ok=True)
++            with open(os.path.join(RD_REJECTS, os.path.basename(d) + ".json"), "w") as f:
++                json.dump(history, f, indent=1)
++    return res
++
++
++RD_ENDS = SOLO_ENDS
++
++
++def rd_matrix(work, jobs, files=RD_LAYOUTS, max_at=64):
++    """Every failure position of every case, workload and layout, crashed,
++    power-lost (16 seeds) or clean; then, with a reader process, the crash
++    and clean ends of the one-shot cases. A position past the run's last
++    matching operation injects nothing and ends that sweep."""
++    combos = [(n, ws, case, end, False) for n in files for ws in RD_WORKLOADS for case in RD_CASES for end in RD_ENDS]
++    combos += [(n, ws, case, end, True) for n in files if n >= 3 for ws in RD_WORKLOADS for case in RD_CASES[:2]
++               for end in (("crash", 0), ("clean", 0))]
++
++    def sweep(combo):
++        n, ws, case, (end, seed), readers = combo
++        rs = []
++        for at in range(1, max_at + 1):
++            r = rd_run(work, n, ws, case, at, end, seed, readers)
++            if not r.get("injected") and "err" not in r:
++                break
++            rs.append(r)
++        return combo, rs
++    return parallel(sweep, combos, jobs, "read-dependency histories")
++
++
++# E3: crash points inside the failed-commit discard (probes and events of
++# discardFailedCommit / truncateMembers / truncateDurably, tag "rollback").
++RD_DISCARD_POINTS = ("rollback-begin", "rollback-locked", "rollback-truncate", "rollback-fsync", "rollback-synced",
++                     "rollback-member-done", "rollback-end")
++
++
++def rd_crash_matrix(work, jobs, files=(3, 8), max_at=64, rec=(0, 1, 2, 3, 5, 8)):
++    """E3: each solo-sync failure position of each workload (the failed
++    member's position varies with the workload: first, middle or last),
++    crashed or power-lost (seeds 1-4) at the k-th hit (k = 1, 2, n) of each
++    discard crash point; then the same with a crash during the first
++    recovery (event k of that reopen); then readers at the crash end. A
++    position whose discard never reaches the point ends that sweep."""
++    ends = (("crash", 0),) + tuple(("powerloss", s) for s in range(1, 5))
++    combos = []
++    for n in files:
++        for ws in RD_WORKLOADS:
++            for pt in RD_DISCARD_POINTS:
++                ks = sorted({1, 2, n}) if pt in ("rollback-locked", "rollback-truncate", "rollback-fsync", "rollback-synced",
++                                                 "rollback-member-done") else (1, 2)
++                for k in ks:
++                    for end in ends:
++                        for rc in (rec if end[0] == "crash" else (0, 2)):
++                            combos.append((n, ws, pt, k, end, rc, False))
++                    combos.append((n, ws, pt, k, ("crash", 0), 0, True))
++
++    def sweep(combo):
++        n, ws, pt, k, (end, seed), rc, readers = combo
++        rs = []
++        for at in range(1, max_at + 1):
++            r = rd_run(work, n, ws, ("sync-wal", 0, ""), at, end, seed, readers,
++                       extra={"CWAL_CRASH_TAG": pt, "CWAL_CRASH_AT": k}, rec_crash=rc)
++            if not r.get("injected") and "err" not in r:
++                break
++            rs.append(r)
++        return combo, rs
++    return parallel(sweep, combos, jobs, "discard crash points")
++
++
+ # Metadata operations whose durability the power-loss model tracks: file
+ # creation, deletion and truncation, and the syncs that make them durable.
+ # The matrix runs 30 rounds so that round 29 is a TRUNCATE checkpoint.
+@@ -2227,6 +2479,44 @@ def main():
+                 print(f"    at={e['at']} seed={e['seed']}: {e['err']}")
+             failed |= bool(errs)
+ 
++    if want("readdep"):
++        print("== read dependencies: 4-8 transactions reading any member and writing one (solo) or several (cross); every WAL write/sync failure position, crash, power loss (16 seeds, simulated) or clean exit; serial-history oracle", flush=True)
++        groups = {}
++        for (n, ws, case, (end, _), readers), rs in rd_matrix(a.work, a.jobs, [x for x in a.files if x in RD_LAYOUTS] or RD_LAYOUTS):
++            groups.setdefault((n, case, end, readers), []).extend(rs)
++            failed |= not rs
++        tot = Counter()
++        for (n, case, end, readers), rs in groups.items():
++            errs = [r for r in rs if r.get("err")]
++            weaker = sum(r.get("err") is not None and r.get("ioerr_rule") == "accept" for r in rs)
++            back = sum("e" in r.get("outcomes", "") for r in rs)
++            tot.update(runs=len(rs), failures=len(errs), ioerr_accepts_rejected=weaker)
++            print(f"{n} files {case[0]}{' sticky' if case[1] else ''}{' +' + case[2] if case[2] else ''} {end}{' readers' if readers else ''}: runs={len(rs)} with_failed_txn={back} broken={sum(r.get('broken', 0) > 0 for r in rs)} observations={sum(r.get('observations', 0) for r in rs)} reader_errs={sum(r.get('reader_errs', 0) for r in rs)} failures={len(errs)} rejected_but_ioerr_accepts={weaker}", flush=True)
++            for e in errs[:3]:
++                print(f"    wseed={e['wseed']} at={e['at']} seed={e['seed']} outcomes={e.get('outcomes')}: {e['err']}")
++                if "history" in e:
++                    print("    history " + json.dumps(e["history"]))
++            failed |= bool(errs)
++        print(f"readdep total: {dict(tot)}", flush=True)
++
++    if want("readdepcrash"):
++        print("== failed-commit discard crash points (E3): readdep workloads, solo WAL sync failure at each position, crash or power loss (seeds 1-4, simulated) at the k-th hit of each discard crash point, optionally a crash during the next recovery, optionally a reader; serial-history oracle", flush=True)
++        groups = {}
++        for (n, ws, pt, k, (end, _), rc, readers), rs in rd_crash_matrix(a.work, a.jobs, [x for x in a.files if x in (3, 8)] or (3, 8)):
++            groups.setdefault((n, pt, end, rc > 0, readers), []).extend(rs)
++        tot = Counter()
++        for (n, pt, end, rc, readers), rs in sorted(groups.items()):
++            errs = [r for r in rs if r.get("err")]
++            hit = sum(r.get("crashed_at_probe", False) for r in rs)
++            tot.update(runs=len(rs), crashed_at_point=hit, failures=len(errs))
++            print(f"{n} files {pt} {end}{' +recovery-crash' if rc else ''}{' readers' if readers else ''}: runs={len(rs)} crashed_at_point={hit} rec_crashed={sum(r.get('rec_crashed', False) for r in rs)} broken={sum(r.get('broken', 0) > 0 for r in rs)} observations={sum(r.get('observations', 0) for r in rs)} reader_errs={sum(r.get('reader_errs', 0) for r in rs)} failures={len(errs)}", flush=True)
++            for e in errs[:3]:
++                print(f"    wseed={e['wseed']} at={e['at']} seed={e['seed']} outcomes={e.get('outcomes')}: {e['err']}")
++                if "history" in e:
++                    print("    history " + json.dumps(e["history"]))
++            failed |= bool(errs)
++        print(f"readdepcrash total: {dict(tot)}", flush=True)
++
+     if want("ioerrreaders"):
+         print("== injected I/O errors with 2 reader processes x 2 threads", flush=True)
+         for n in [x for x in a.files if x in (3, 8)]:
+diff --git a/src/cwal/cwal.zig b/src/cwal/cwal.zig
+index b57f678..6470820 100644
+--- a/src/cwal/cwal.zig
++++ b/src/cwal/cwal.zig
+@@ -543,6 +543,7 @@ fn truncateDurably(fd: c_int, path: [:0]const u8, size: i64, comptime tag: []con
+     if (fault.shouldFail(tag ++ "-fsync")) return error.Io;
+     if (syncDurably(fd) != 0) return error.Io;
+     if (fault.powerLoss()) overlay.synced(path, false);
++    if (comptime std.mem.eql(u8, tag, "rollback")) fault.probe("rollback-synced");
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -2600,6 +2601,8 @@ pub const Conn = struct {
+     /// that fails, mark the set broken: nothing commits after the failed
+     /// commit until every handle closes.
+     fn discardFailedCommit(conn: *Conn) void {
++        fault.probe("rollback-begin");
++        defer fault.probe("rollback-end");
+         if (fault.mutated("no-rollback-discard")) return;
+         conn.truncateMembers("rollback") catch |err| {
+             conn.log("rollback discard failed: {s}", .{@errorName(err)});
+@@ -2619,7 +2622,11 @@ pub const Conn = struct {
+                 _ = sys.usleep(100);
+             }
+             defer _ = realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
++            // Test-only crash points of the failed-commit discard (probes,
++            // not events: CWAL_CRASH_AT numbers elsewhere stay the same).
++            if (comptime std.mem.eql(u8, tag, "rollback")) fault.probe("rollback-locked");
+             try conn.truncateUnpublished(m, tag);
++            if (comptime std.mem.eql(u8, tag, "rollback")) fault.probe("rollback-member-done");
+         }
+     }
+ 
+@@ -2719,6 +2726,9 @@ pub const Conn = struct {
+         // pinning members in order could see a later solo commit on one
+         // member but miss an earlier one on another.
+         if (!conn.cross and fault.mutated("no-solo-window")) return true;
++        // Test-only: the window cannot open (as when a member has no
++        // wal-index header), after this member's WAL sync succeeded.
++        if (fault.shouldFail("window-open")) return false;
+         // No member has published yet: their current headers are the last
+         // committed state of the set.
+         const page = conn.snap.?;
+
+# git -C I+h diff 8825083 736ffa8 (I+h = I + harness, no fix)
+diff --git a/prototypes/cwal/repro_solo_sync_failure.py b/prototypes/cwal/repro_solo_sync_failure.py
+new file mode 100644
+index 0000000..87ca8aa
+--- /dev/null
++++ b/prototypes/cwal/repro_solo_sync_failure.py
+@@ -0,0 +1,108 @@
++#!/usr/bin/env python3
++"""Deterministic reproducer: a solo commit whose WAL sync failed comes back
++after a crash, behind a later commit that read its absence (P1 in
++notes/cwal-multiwriter-research.md).
++
++Two-file CWAL set: main.db holds a(id, v), s1.db (schema m1) holds b(id, v),
++both v = 0. The application keeps a + b <= 1: each transaction sets its own
++row to 1 only if both rows are 0.
++
++  t1  update m1.b ... where (select v from main.a) = 0   reads a, writes b
++      its WAL sync fails (injected EIO): the commit returns an error
++  t2  update main.a ... where (select v from m1.b) = 0   reads b = 0, writes a
++      commits
++  crash (SIGKILL, page cache kept), reopen alone (recovery)
++
++Whatever t1's outcome, a serial history ends with a + b = 1: t1 failed (a=1,
++b=0), or t1 committed before t2 (t2 would have read b = 1: a=0, b=1). If t1
++comes back after recovery, the set shows a=1, b=1, a state no serial order
++of t1 and t2 produces, and a state that differs from what every reader saw
++before the crash (a=1, b=0).
++
++usage: repro_solo_sync_failure.py [--bin PATH] [--work DIR] [--fail-at N]
++                                  [--mutate LIST]
++Exit 0: the set ends consistent (a=1, b=0). Exit 1: the defect reproduced.
++Needs a binary built with test hooks (Zig 0.17):
++  zig build -Dimpl=integrated -Dtest-hooks=true -p zig-out-int-hooks
++Before the fix it exits 1; after it, 0, and 1 again with
++--mutate no-rollback-discard. `torture.py --only solosync` sweeps every
++failure position, layouts, power loss and failed truncations.
++"""
++import argparse
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++
++
++def nexec(bin_, d, lines, env=None):
++    e = {k: v for k, v in os.environ.items() if not k.startswith("CWAL_")}
++    e.update({k: str(v) for k, v in (env or {}).items()})
++    p = subprocess.run([bin_, "nexec", d, "--files", "2"], input="\n".join(lines) + "\n",
++                       capture_output=True, text=True, env=e, timeout=60)
++    return p.returncode, p.stdout.split("\n"), p.stderr
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--bin", default=os.path.join(HERE, "zig-out-int-hooks", "bin", "cwal"))
++    ap.add_argument("--work", default=None)
++    ap.add_argument("--mutate", default="", help="CWAL_MUTATE for the failing writer")
++    ap.add_argument("--fail-at", type=int, default=4, help="which WAL sync fails")
++    a = ap.parse_args()
++    work = a.work or tempfile.mkdtemp(prefix="cwal-p1-")
++    d = os.path.join(work, "set")
++    shutil.rmtree(d, ignore_errors=True)
++    os.makedirs(d)
++    subprocess.run([a.bin, "nseed", d, "--files", "2"], check=True, capture_output=True)
++    state = "!value select (select v from main.a) || ',' || (select v from m1.b)"
++
++    rc, out, err = nexec(a.bin, d, [
++        "create table main.a(id integer primary key, v integer not null)",
++        "create table m1.b(id integer primary key, v integer not null)",
++        "insert into main.a values (1, 0)",
++        "insert into m1.b values (1, 0)",
++        state,
++    ])
++    print("setup:", [x for x in out if x])
++    if rc != 0 or "value 0,0" not in out:
++        sys.exit(f"setup failed: rc={rc} {err}")
++
++    # The failing writer's WAL syncs (synchronous=FULL, counted with
++    # CWAL_DEBUG): 1-2 = a commit on main during its open (WAL header, then
++    # commit frame); 3 = t1's WAL header on s1; 4 = t1's commit frame on s1.
++    # Failing 4 leaves t1's frames written but unsynced past the published
++    # end. Failing 3 fails t1 before any frame is written (control case).
++    # CWAL_TRACE prints each injected failure.
++    env = {"CWAL_FAIL_TAG": "sync-wal", "CWAL_FAIL_AT": a.fail_at, "CWAL_TRACE": 1}
++    if a.mutate:
++        env["CWAL_MUTATE"] = a.mutate
++    rc, out, err = nexec(a.bin, d, [
++        "update m1.b set v = 1 where id = 1 and v = 0 and (select v from main.a where id = 1) = 0",
++        "update main.a set v = 1 where id = 1 and v = 0 and (select v from m1.b where id = 1) = 0",
++        state,
++        "!crash",
++    ], env)
++    fails = [x for x in err.split("\n") if x.startswith("fail ")]
++    print("writer:", [x for x in out if x], "rc", rc, "injected:", fails)
++    if len([x for x in out if x]) < 3 or not out[0].startswith("err") or out[1] != "ok":
++        sys.exit("unexpected writer output: t1 must fail and t2 succeed")
++    seen = out[2]
++
++    rc, out, err = nexec(a.bin, d, [state])
++    after = next((x for x in out if x.startswith("value") or x.startswith("err")), "")
++    print("before crash, the writer saw:", seen, "| after recovery:", after, "| open rc", rc)
++    if after == "value 1,1":
++        print("REPRODUCED: the failed t1 came back behind t2, which read its absence")
++        sys.exit(1)
++    if after == "value 1,0":
++        print("consistent: t1 is absent")
++        sys.exit(0)
++    sys.exit(f"unexpected state after recovery: {after!r} {err}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/prototypes/cwal/src/main.zig b/prototypes/cwal/src/main.zig
+index e2499f9..31795ee 100644
+--- a/prototypes/cwal/src/main.zig
++++ b/prototypes/cwal/src/main.zig
+@@ -307,8 +307,14 @@ fn nState(conn: *Conn, n: usize) NState {
+ /// writer or reader) and print "ok" or "err <error>" for each. "!commit"
+ /// calls Conn.commit, "!autocommit <sql>" Conn.autocommit, "!rollback"
+ /// Conn.rollbackOpen, "!noauth" removes the handle's authorizer (as an
+-/// application that installs its own would). "$txn" in a statement becomes
+-/// Conn.nextTxn(). With --hold DIR (and --hold-files N), a CWAL reader
++/// application that installs its own would). "!value <sql>" prints the
++/// first column of the first row ("value <text>"). "!crash" kills the
++/// process (the page cache keeps every write); "!powerloss" crashes it
++/// through the power-loss model when CWAL_POWERLOSS=1. "$txn" in a statement becomes
++/// Conn.nextTxn(). "!beginread" calls Conn.beginRead (a snapshot read
++/// transaction; end it with "rollback"), "!sleep <ms>" pauses, "!intxn
++/// <sql>" runs <sql> only inside an open transaction (else "err Sqlite"),
++/// "!vacuum" vacuums main as Database.vacuum does. With --hold DIR (and --hold-files N), a CWAL reader
+ /// handle on that set is opened first and kept open until the end, so both
+ /// handles share one process. With --ready 1, "ready" is printed once the
+ /// handle is open, before stdin is read.
+@@ -336,8 +342,48 @@ fn cmdNExec(dir: []const u8, args: Args) void {
+     var sql_buf: [4096]u8 = undefined;
+     while (it.next()) |line| {
+         if (line.len == 0) continue;
++        if (std.mem.eql(u8, line, "!crash")) {
++            // A process crash: no close, no checkpoint; the page cache keeps
++            // every write.
++            cwal.flushPending();
++            _ = c.kill(c.getpid(), 9);
++        }
++        // A power loss under CWAL_POWERLOSS=1: unsynced writes and
++        // truncations may be lost, torn or kept (see the overlay model).
++        if (std.mem.eql(u8, line, "!powerloss")) cwal.fault.crash();
++        if (std.mem.startsWith(u8, line, "!value ")) {
++            // The first column of the first row, as text.
++            var stmt: ?*c.sqlite3_stmt = null;
++            const sql = expandTxn(&sql_buf, line["!value ".len..], 0);
++            if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) {
++                out("err prepare\n", .{});
++                continue;
++            }
++            defer _ = c.sqlite3_finalize(stmt);
++            switch (c.sqlite3_step(stmt)) {
++                c.SQLITE_ROW => out("value {s}\n", .{if (c.sqlite3_column_text(stmt, 0)) |t| std.mem.span(t) else "null"}),
++                c.SQLITE_DONE => out("value none\n", .{}),
++                else => out("err step\n", .{}),
++            }
++            continue;
++        }
++        if (std.mem.startsWith(u8, line, "!sleep ")) {
++            // Pause this many milliseconds (readers spread over a writer's run).
++            _ = c.usleep(@intCast(1000 * (std.fmt.parseInt(u32, line["!sleep ".len..], 10) catch die("bad !sleep", .{}))));
++            continue;
++        }
+         const result = if (std.mem.eql(u8, line, "!commit"))
+             conn.commit()
++        else if (std.mem.eql(u8, line, "!beginread"))
++            conn.beginRead(0)
++        else if (std.mem.eql(u8, line, "!vacuum"))
++            // VACUUM of main as Database.vacuum runs it (beginVacuum, the
++            // statement, endVacuum).
++            vacuumMain(conn)
++        else if (std.mem.startsWith(u8, line, "!intxn "))
++            // Only inside an open transaction: a statement after a failed
++            // one must not autocommit on its own.
++            if (c.sqlite3_get_autocommit(conn.db) != 0) error.Sqlite else conn.exec(expandTxn(&sql_buf, line["!intxn ".len..], 0))
+         else if (std.mem.eql(u8, line, "!rollback"))
+             conn.rollbackOpen()
+         else if (std.mem.eql(u8, line, "!noauth"))
+@@ -353,6 +399,12 @@ fn cmdNExec(dir: []const u8, args: Args) void {
+     cwal.flushPending();
+ }
+ 
++fn vacuumMain(conn: *Conn) cwal.Error!void {
++    try conn.beginVacuum(true);
++    defer conn.endVacuum();
++    try conn.exec("vacuum");
++}
++
+ /// `line` with every "$txn" replaced by `txn`.
+ fn expandTxn(buf: []u8, line: []const u8, txn: u64) [:0]const u8 {
+     var len: usize = 0;
+diff --git a/prototypes/cwal/torture.py b/prototypes/cwal/torture.py
+index f30e85b..44deeb3 100644
+--- a/prototypes/cwal/torture.py
++++ b/prototypes/cwal/torture.py
+@@ -1032,6 +1032,94 @@ def ioerr_readers(work, n, case, at):
+     return dict(stats=stats, rc=w.returncode, broken=broken, failed=len(nacks(w.stdout, "fail")), recovery=rec, err=err)
+ 
+ 
++# A failed single-member commit followed by a commit that read its absence
++# (P1 in the multi-writer research). Tables a (member ia) and b (member ib)
++# start at 0; t1 sets b = 1 if a = 0, then t2 sets a = 1 if b = 0. Every
++# serial history keeps a + b <= 1. (tags, sticky, also): the failing
++# operations. A rollback-* tag fails the writer's truncation of its failed
++# commit's frames: sticky, with every later matching operation (a dying
++# disk); in `also` (CWAL_FAIL_ALSO), once, so later commits can succeed.
++SOLO_CASES = (("sync-wal", 0, ""), ("write-wal", 0, ""), ("sync-wal", 0, "rollback-truncate"), ("sync-wal", 0, "rollback-fsync"),
++              ("sync-wal,rollback-truncate", 1, ""), ("sync-wal,rollback-fsync", 1, ""))
++SOLO_LAYOUTS = ((2, 0, 1), (2, 1, 0), (3, 2, 1))
++
++
++def _schema(i):
++    return "main" if i == 0 else f"m{i}"
++
++
++def solo_run(work, layout, case, at, end, seed=0):
++    """One failure point; the writer then ends (crash: SIGKILL, the page
++    cache keeps every write; powerloss: the power-loss model with this
++    seed; clean: close). Returns a dict with the writer's results, what
++    recovery left and the oracle's verdict (err)."""
++    n, ia, ib = layout
++    tags, sticky, also = case
++    sa, sb = _schema(ia), _schema(ib)
++    d = os.path.join(work, f"solo-{n}-{ia}{ib}-{tags}-{sticky}-{also}-{at}-{end}-{seed}")
++    rmset(d, ignore_errors=True)
++    copyset(ntemplate(work, n), d)
++    state = f"!value select (select v from {sa}.a) || ',' || (select v from {sb}.b)"
++    setup = [f"create table {sa}.a(id integer primary key, v integer not null)",
++             f"create table {sb}.b(id integer primary key, v integer not null)",
++             f"insert into {sa}.a values (1, 0)", f"insert into {sb}.b values (1, 0)", state]
++    s = run(["nexec", d, "--files", n], input="\n".join(setup) + "\n")
++    res = dict(at=at, end=end, seed=seed)
++    if "value 0,0" not in s.stdout:
++        res["err"] = f"setup: {s.stdout.split()[-2:]}"
++        rmset(d, ignore_errors=True)
++        return res
++    lines = [f"update {sb}.b set v = 1 where id = 1 and v = 0 and (select v from {sa}.a where id = 1) = 0",
++             f"update {sa}.a set v = 1 where id = 1 and v = 0 and (select v from {sb}.b where id = 1) = 0",
++             state] + ([] if end == "clean" else ["!" + end])
++    env = {"CWAL_FAIL_TAG": tags, "CWAL_FAIL_AT": at, "CWAL_FAIL_STICKY": sticky, "CWAL_FAIL_ALSO": also, "CWAL_TRACE": 1}
++    if end == "powerloss":
++        env.update(CWAL_POWERLOSS=1, CWAL_SEED=seed)
++    w = run(["nexec", d, "--files", n], env, input="\n".join(lines) + "\n")
++    out = [x for x in w.stdout.splitlines() if x]
++    res["injected"] = re.findall(r"^fail \d+ (\S+)$", w.stderr, re.M)
++    res["broken"] = snap_state(d).get("broken", 0)
++    r1, r2 = (out[0], out[1]) if len(out) >= 2 and not out[0].startswith("open-error") else ("-", "-")
++    seen = out[2] if len(out) >= 3 else "-"
++    res.update(r1=r1, r2=r2, seen=seen)
++    r = run(["nexec", d, "--files", n], input=state + "\n")
++    m = re.search(r"^value (\d),(\d)$", r.stdout, re.M)
++    rmset(d, ignore_errors=True)
++    if not m:
++        res["err"] = f"recovery open: {(r.stdout + r.stderr).strip()[-80:]}"
++        return res
++    a, b = int(m.group(1)), int(m.group(2))
++    res["after"] = f"{a},{b}"
++    if a + b > 1:
++        res["err"] = f"a=1 b=1: t1 {r1}, t2 {r2}, writer saw {seen}"
++    elif r1 == "ok" and b != 1:
++        res["err"] = "acknowledged t1 lost"
++    elif r1 != "ok" and r2 == "ok" and a != 1:
++        res["err"] = "acknowledged t2 lost"
++    return res
++
++
++SOLO_ENDS = (("crash", 0), ("clean", 0)) + tuple(("powerloss", s) for s in range(1, 17))
++
++
++def solo_matrix(work, jobs, max_at=16):
++    """Every failure point of every case and layout, crashed, power-lost
++    (16 seeds) and clean. A position past the run's last matching operation
++    injects nothing and ends that sweep."""
++    combos = [(lay, case, end) for lay in SOLO_LAYOUTS for case in SOLO_CASES for end in SOLO_ENDS]
++
++    def sweep(combo):
++        lay, case, (end, seed) = combo
++        rs = []
++        for at in range(1, max_at + 1):
++            r = solo_run(work, lay, case, at, end, seed)
++            if not r.get("injected") and "err" not in r:
++                break
++            rs.append(r)
++        return combo, rs
++    return parallel(sweep, combos, jobs, "solo-commit failures")
++
++
+ # Metadata operations whose durability the power-loss model tracks: file
+ # creation, deletion and truncation, and the syncs that make them durable.
+ # The matrix runs 30 rounds so that round 29 is a TRUNCATE checkpoint.
+@@ -2124,6 +2212,21 @@ def main():
+                     print(f"    {cnt:5d}  {r}")
+                 failed |= mode == "cwal" and bool(errs)
+ 
++    if want("solosync"):
++        print("== a failed single-member commit, then a commit that read its absence; crash, power loss (16 seeds) or clean exit (P1)", flush=True)
++        groups = {}
++        for (lay, case, (end, _)), rs in solo_matrix(a.work, a.jobs):
++            groups.setdefault((lay, case, end), []).extend(rs)
++            failed |= not rs
++        for (lay, case, end), rs in groups.items():
++            errs = [r for r in rs if r.get("err")]
++            dep = sum(r.get("r1") != "ok" and r.get("r2") == "ok" for r in rs)
++            back = sum(r.get("r1") != "ok" and r.get("after", "").endswith(",1") for r in rs)
++            print(f"{lay[0]} files a@{lay[1]} b@{lay[2]} {case[0]}{' sticky' if case[1] else ''}{' +' + case[2] if case[2] else ''} {end}: runs={len(rs)} t1_failed_t2_ok={dep} t1_back={back} broken={sum(r.get('broken', 0) > 0 for r in rs)} failures={len(errs)}", flush=True)
++            for e in errs[:3]:
++                print(f"    at={e['at']} seed={e['seed']}: {e['err']}")
++            failed |= bool(errs)
++
+     if want("ioerrreaders"):
+         print("== injected I/O errors with 2 reader processes x 2 threads", flush=True)
+         for n in [x for x in a.files if x in (3, 8)]:
+diff --git a/src/cwal/cwal.zig b/src/cwal/cwal.zig
+index 1e6e751..a7a165e 100644
+--- a/src/cwal/cwal.zig
++++ b/src/cwal/cwal.zig
+@@ -109,7 +109,11 @@ pub const fault = struct {
+     /// operation fails; with CWAL_FAIL_STICKY=1 every later one fails too
+     /// (a full or dying disk). CWAL_FAIL_KIND=full makes writes fail with
+     /// SQLITE_FULL (ENOSPC) instead of SQLITE_IOERR_WRITE (EIO).
++    /// CWAL_FAIL_ALSO (a comma-separated list of tags) fails the first
++    /// operation with each of those tags as well, independently.
+     var fail_tag: ?[]const u8 = null;
++    var fail_also: ?[]const u8 = null;
++    var also_done: u64 = 0;
+     var fail_at: u64 = 0;
+     var fail_sticky: bool = false;
+     pub var fail_full: bool = false;
+@@ -131,6 +135,7 @@ pub const fault = struct {
+         debug = (envU64("CWAL_DEBUG") orelse 0) != 0;
+         rng ^= (envU64("CWAL_SEED") orelse 1) *% 0x2545f4914f6cdd1d;
+         if (sys.getenv("CWAL_FAIL_TAG")) |tag| fail_tag = std.mem.span(tag);
++        if (sys.getenv("CWAL_FAIL_ALSO")) |tag| fail_also = std.mem.span(tag);
+         fail_at = envU64("CWAL_FAIL_AT") orelse 0;
+         fail_sticky = (envU64("CWAL_FAIL_STICKY") orelse 0) != 0;
+         if (sys.getenv("CWAL_FAIL_KIND")) |kind| fail_full = std.mem.eql(u8, std.mem.span(kind), "full");
+@@ -142,6 +147,18 @@ pub const fault = struct {
+     /// discard-truncate, discard-fsync.
+     pub fn shouldFail(tag: []const u8) bool {
+         if (!hooks) return false;
++        if (fail_also) |also| {
++            var it = std.mem.splitScalar(u8, also, ',');
++            var i: u6 = 0;
++            while (it.next()) |w| : (i += 1) {
++                if (!std.mem.eql(u8, tag, w)) continue;
++                const bit = @as(u64, 1) << i;
++                if (@atomicRmw(u64, &also_done, .Or, bit, .seq_cst) & bit != 0) break;
++                _ = @atomicRmw(u64, &failures, .Add, 1, .seq_cst);
++                if (trace) std.debug.print("fail also {s}\n", .{tag});
++                return true;
++            }
++        }
+         const want = fail_tag orelse return false;
+         var it = std.mem.splitScalar(u8, want, ',');
+         while (it.next()) |w| {
+@@ -2675,6 +2692,9 @@ pub const Conn = struct {
+         // pinning members in order could see a later solo commit on one
+         // member but miss an earlier one on another.
+         if (!conn.cross and fault.mutated("no-solo-window")) return true;
++        // Test-only: the window cannot open (as when a member has no
++        // wal-index header), after this member's WAL sync succeeded.
++        if (fault.shouldFail("window-open")) return false;
+         // No member has published yet: their current headers are the last
+         // committed state of the set.
+         const page = conn.snap.?;

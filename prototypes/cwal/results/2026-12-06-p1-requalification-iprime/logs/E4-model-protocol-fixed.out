@@ -1,0 +1,18 @@
++ python3 -u model.py --model protocol --rule fixed
+protocol [fixed]                           states=  1452622   62.4s  ok
+protocol, foreign checkpoints, no power loss [fixed] states=  3903182  234.2s  ok refused=674
+protocol, foreign checkpoints and power loss [fixed] states=  3929784  262.3s  ok refused=2022
+protocol no-gate                           states=     4634    0.2s  VIOLATION S1: transaction 1 on members [0] of [0, 1]
+protocol no-solo-window                    states=    43188    1.7s  VIOLATION S1: transaction 2 visible without earlier committed 1
+protocol no-seq-check                      states=     5549    0.2s  VIOLATION S1: transaction 1 on members [0] of [0, 1]
+protocol no-snapshot-open                  states=     5906    0.2s  VIOLATION S1: transaction 1 on members [0] of [0, 1]
+protocol no-markers                        states=      166    0.0s  VIOLATION S2/S3: transaction 1 on members [0] of [0, 1]
+protocol no-marker-rollback                states=      166    0.0s  VIOLATION S2/S3: transaction 1 on members [0] of [0, 1]
+protocol no-cross-flag                     states=    10783    0.4s  VIOLATION S2/S3: transaction 1 on members [0] of [0, 1] refused=4
+protocol no-discard-unpublished            states=     3386    0.1s  VIOLATION S2/S3: transaction 1 on members [0] of [0, 1]
+protocol no-txn-epoch                      states=      171    0.0s  VIOLATION S4: marker number 1 reused by t2
+protocol no-ckpt-gate (with no-root-check) states=     1650    0.1s  VIOLATION S2/S3: transaction 1 on members [0] of [0, 1] refused=1
+protocol no-backfill-check (foreign)       states=     1521    0.0s  VIOLATION S2/S3: transaction 1 on members [0] of [0, 1]
+protocol no-root-check (foreign)           states=     1650    0.1s  VIOLATION S2/S3: transaction 1 on members [0] of [0, 1] refused=1
+wall=561.98 s maxrss=1955636 KB
+exit=0

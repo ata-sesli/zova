@@ -1,0 +1,7 @@
+== writer killed holding a checkpoint lock; the next writer clears the counter
+    crash at ckpt-locked#1: active after crash=1 after next writer=1 snapshot_reads=360 ckpt_fallbacks=721 check=ok
+    crash at ckpt-locked#2: active after crash=1 after next writer=1 snapshot_reads=309 ckpt_fallbacks=618 check=ok
+    crash at ckpt-locked#3: active after crash=1 after next writer=1 snapshot_reads=182 ckpt_fallbacks=364 check=ok
+    crash at ckpt-locked#4: active after crash=1 after next writer=1 snapshot_reads=173 ckpt_fallbacks=346 check=ok
+    crash at ckpt-locked#5: active after crash=1 after next writer=1 snapshot_reads=85 ckpt_fallbacks=170 check=ok
+RESULT FAIL

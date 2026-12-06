@@ -1,0 +1,3 @@
+== checkpoint starts during a snapshot open (widened race)
+cwal: {'reads': 263, 'mixed': 0, 'broken': 0, 'reopen': 0, 'ckpt_attempts': 9, 'ckpt_denied': 9, 'snapshot_reads': 170, 'seq_retries': 84, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 39, 'ckpt_fallbacks': 37, 'ckpt_violations': 37, 'ckpt_locks': 0, 'min_reads': 263} check_failures=0
+RESULT FAIL

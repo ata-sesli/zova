@@ -1,0 +1,60 @@
+== run 1: repro_solo_sync_failure.py --bin /home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7-ih/prototypes/cwal/zig-out-integrated-hooks-Debug/bin/cwal --end powerloss --seed 1
+setup: ['ok', 'ok', 'ok', 'ok', 'value 0,0']
+writer: ['err Sqlite', 'ok', 'value 1,0'] rc -9 injected: ['fail 4 sync-wal']
+before crash, the writer saw: value 1,0 | after recovery: value 1,1 | open rc 0
+REPRODUCED: the failed t1 came back behind t2, which read its absence
+exit=1
+== run 2: repro_solo_sync_failure.py --bin /home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7-ih/prototypes/cwal/zig-out-integrated-hooks-Debug/bin/cwal --end powerloss --seed 2
+setup: ['ok', 'ok', 'ok', 'ok', 'value 0,0']
+writer: ['err Sqlite', 'ok', 'value 1,0'] rc -9 injected: ['fail 4 sync-wal']
+before crash, the writer saw: value 1,0 | after recovery: value 1,0 | open rc 0
+consistent: t1 is absent
+exit=0
+== run 3: repro_solo_sync_failure.py --bin /home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7-ih/prototypes/cwal/zig-out-integrated-hooks-Debug/bin/cwal --end powerloss --seed 3
+setup: ['ok', 'ok', 'ok', 'ok', 'value 0,0']
+writer: ['err Sqlite', 'ok', 'value 1,0'] rc -9 injected: ['fail 4 sync-wal']
+before crash, the writer saw: value 1,0 | after recovery: value 1,1 | open rc 0
+REPRODUCED: the failed t1 came back behind t2, which read its absence
+exit=1
+== run 4: repro_solo_sync_failure.py --bin /home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7-ih/prototypes/cwal/zig-out-integrated-hooks-Debug/bin/cwal --end powerloss --seed 4
+setup: ['ok', 'ok', 'ok', 'ok', 'value 0,0']
+writer: ['err Sqlite', 'ok', 'value 1,0'] rc -9 injected: ['fail 4 sync-wal']
+before crash, the writer saw: value 1,0 | after recovery: value 1,0 | open rc 0
+consistent: t1 is absent
+exit=0
+== run 5: repro_solo_sync_failure.py --bin /home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7-ih/prototypes/cwal/zig-out-integrated-hooks-Debug/bin/cwal --end powerloss --seed 5
+setup: ['ok', 'ok', 'ok', 'ok', 'value 0,0']
+writer: ['err Sqlite', 'ok', 'value 1,0'] rc -9 injected: ['fail 4 sync-wal']
+before crash, the writer saw: value 1,0 | after recovery: value 1,0 | open rc 0
+consistent: t1 is absent
+exit=0
+== run 6: repro_solo_sync_failure.py --bin /home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7-ih/prototypes/cwal/zig-out-integrated-hooks-Debug/bin/cwal --end powerloss --seed 6
+setup: ['ok', 'ok', 'ok', 'ok', 'value 0,0']
+writer: ['err Sqlite', 'ok', 'value 1,0'] rc -9 injected: ['fail 4 sync-wal']
+before crash, the writer saw: value 1,0 | after recovery: value 1,0 | open rc 0
+consistent: t1 is absent
+exit=0
+== run 7: repro_solo_sync_failure.py --bin /home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7-ih/prototypes/cwal/zig-out-integrated-hooks-Debug/bin/cwal --end powerloss --seed 7
+setup: ['ok', 'ok', 'ok', 'ok', 'value 0,0']
+writer: ['err Sqlite', 'ok', 'value 1,0'] rc -9 injected: ['fail 4 sync-wal']
+before crash, the writer saw: value 1,0 | after recovery: value 1,0 | open rc 0
+consistent: t1 is absent
+exit=0
+== run 8: repro_solo_sync_failure.py --bin /home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7-ih/prototypes/cwal/zig-out-integrated-hooks-Debug/bin/cwal --end powerloss --seed 8
+setup: ['ok', 'ok', 'ok', 'ok', 'value 0,0']
+writer: ['err Sqlite', 'ok', 'value 1,0'] rc -9 injected: ['fail 4 sync-wal']
+before crash, the writer saw: value 1,0 | after recovery: value 1,0 | open rc 0
+consistent: t1 is absent
+exit=0
+== run 9: repro_solo_sync_failure.py --bin /home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7-ih/prototypes/cwal/zig-out-integrated-hooks-Debug/bin/cwal --end powerloss --seed 9
+setup: ['ok', 'ok', 'ok', 'ok', 'value 0,0']
+writer: ['err Sqlite', 'ok', 'value 1,0'] rc -9 injected: ['fail 4 sync-wal']
+before crash, the writer saw: value 1,0 | after recovery: value 1,1 | open rc 0
+REPRODUCED: the failed t1 came back behind t2, which read its absence
+exit=1
+== run 10: repro_solo_sync_failure.py --bin /home/atawirtz/workspace/zova-17d60d492ccfd32a/laughing-benz-368ee7-ih/prototypes/cwal/zig-out-integrated-hooks-Debug/bin/cwal --end powerloss --seed 10
+setup: ['ok', 'ok', 'ok', 'ok', 'value 0,0']
+writer: ['err Sqlite', 'ok', 'value 1,0'] rc -9 injected: ['fail 4 sync-wal']
+before crash, the writer saw: value 1,0 | after recovery: value 1,0 | open rc 0
+consistent: t1 is absent
+exit=0

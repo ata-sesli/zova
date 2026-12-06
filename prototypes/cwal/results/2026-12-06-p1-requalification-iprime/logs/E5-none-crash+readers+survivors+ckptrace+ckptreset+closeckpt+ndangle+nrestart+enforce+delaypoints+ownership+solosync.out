@@ -1,0 +1,270 @@
+== process crash at every writer event
+  [plain crash] 1/1340 (0s)
+  [plain crash] 967/1340 (5s)
+  [plain crash] 1340/1340 (7s)
+plain: events=1340 runs=1340 failures=135 recoveries={'none': 1205, '-': 135}
+      135  FAIL torn pairs main=# store=#
+  [cwal crash] 1/1678 (0s)
+  [cwal crash] 600/1678 (5s)
+  [cwal crash] 1170/1678 (10s)
+  [cwal crash] 1678/1678 (15s)
+cwal: events=1678 runs=1678 failures=0 recoveries={'none': 1527, 'rollback': 151}
+== concurrent snapshots: writer + 2 reader processes x 2 threads
+plain ckpt=all: {'reads': 603, 'mixed': 21, 'broken': 0, 'reopen': 4, 'ckpt_attempts': 22, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 287} check=ok
+cwal ckpt=all: {'reads': 1109, 'mixed': 0, 'broken': 0, 'reopen': 8, 'ckpt_attempts': 42, 'ckpt_denied': 42, 'snapshot_reads': 20, 'seq_retries': 14, 'snapshot_waits': 0, 'admission_waits': 3, 'ckpt_races': 0, 'ckpt_fallbacks': 2, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 524} check=ok
+plain ckpt=passive: {'reads': 169, 'mixed': 62, 'broken': 0, 'reopen': 0, 'ckpt_attempts': 4, 'ckpt_denied': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 81} check=ok
+cwal ckpt=passive: {'reads': 272, 'mixed': 0, 'broken': 0, 'reopen': 0, 'ckpt_attempts': 9, 'ckpt_denied': 9, 'snapshot_reads': 157, 'seq_retries': 157, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 2, 'ckpt_fallbacks': 9, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 126} check=ok
+== writer killed while reader processes keep running
+  [plain surviving readers] 1/10 (2s)
+  [plain surviving readers] 5/10 (8s)
+  [plain surviving readers] 9/10 (14s)
+  [plain surviving readers] 10/10 (15s)
+plain: trials=10 crashed=10 restarted=10 {'reads': 226966, 'mixed': 65542, 'broken': 0, 'ckpt_denied': 0, 'restart_broken': 0, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_violations': 0} check_failures=3
+     sync#60 FAIL pair ids not a prefix main=21/21 store=20/21
+     sync#34 FAIL pair ids not a prefix main=14/14 store=13/14
+     sync#33 FAIL pair ids not a prefix main=14/14 store=13/14
+  [cwal surviving readers] 1/10 (2s)
+  [cwal surviving readers] 5/10 (8s)
+  [cwal surviving readers] 9/10 (14s)
+  [cwal surviving readers] 10/10 (15s)
+cwal: trials=10 crashed=10 restarted=10 {'reads': 179269, 'mixed': 0, 'broken': 17, 'ckpt_denied': 7151, 'restart_broken': 2, 'snapshot_reads': 1330, 'seq_retries': 558, 'snapshot_waits': 41, 'admission_waits': 73, 'ckpt_races': 0, 'ckpt_violations': 0} check_failures=0
+== checkpoint starts during a snapshot open (widened race)
+cwal: {'reads': 268, 'mixed': 0, 'broken': 0, 'reopen': 0, 'ckpt_attempts': 9, 'ckpt_denied': 9, 'snapshot_reads': 127, 'seq_retries': 62, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 40, 'ckpt_fallbacks': 35, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 268} check_failures=0
+== writer killed holding a checkpoint lock; the next writer clears the counter
+    crash at ckpt-locked#1: active after crash=1 after next writer=0 snapshot_reads=502 ckpt_fallbacks=0 check=ok
+    crash at ckpt-locked#2: active after crash=1 after next writer=0 snapshot_reads=373 ckpt_fallbacks=0 check=ok
+    crash at ckpt-locked#3: active after crash=1 after next writer=0 snapshot_reads=243 ckpt_fallbacks=0 check=ok
+    crash at ckpt-locked#4: active after crash=1 after next writer=0 snapshot_reads=283 ckpt_fallbacks=0 check=ok
+    crash at ckpt-locked#5: active after crash=1 after next writer=0 snapshot_reads=91 ckpt_fallbacks=1 check=ok
+== last reader closes after the writer is killed at each of its first 40 fsyncs
+  [plain close checkpoint] 1/40 (0s)
+  [plain close checkpoint] 14/40 (6s)
+  [plain close checkpoint] 27/40 (11s)
+  [plain close checkpoint] 40/40 (16s)
+plain: runs=40 check_failures=8
+     sync#3 FAIL torn pairs main=1 store=0
+     sync#4 FAIL torn pairs main=1 store=0
+     sync#6 FAIL torn pairs main=2 store=1
+  [cwal close checkpoint] 1/40 (0s)
+  [cwal close checkpoint] 14/40 (6s)
+  [cwal close checkpoint] 27/40 (11s)
+  [cwal close checkpoint] 40/40 (16s)
+cwal: runs=40 check_failures=0
+== N files: writer chain killed and restarted while readers keep the set open
+  [restart chains] 1/4 (5s)
+  [restart chains] 3/4 (14s)
+  [restart chains] 4/4 (18s)
+3 files: chains=2 {'crashed': 23, 'open_broken': 1, 'acked': 191, 'reads': 38503, 'mixed': 0, 'broken': 18, 'snapshot_reads': 15, 'ckpt_violations': 0, 'exit_nonzero': 0} failures=0
+8 files: chains=2 {'crashed': 23, 'open_broken': 0, 'acked': 207, 'reads': 15767, 'mixed': 0, 'broken': 21, 'snapshot_reads': 2, 'ckpt_violations': 0, 'exit_nonzero': 0} failures=0
+== N files: frames a killed writer left unpublished, next writer skips that file
+  [3 files dangling frames] 1/153 (1s)
+  [3 files dangling frames] 50/153 (6s)
+  [3 files dangling frames] 99/153 (11s)
+  [3 files dangling frames] 148/153 (16s)
+  [3 files dangling frames] 153/153 (16s)
+3 files: syncs=51 runs=153 crashed=140 reader_ok=153 mixed=0 failures=0
+  [8 files dangling frames] 1/480 (1s)
+  [8 files dangling frames] 50/480 (6s)
+  [8 files dangling frames] 99/480 (11s)
+  [8 files dangling frames] 146/480 (16s)
+  [8 files dangling frames] 194/480 (21s)
+  [8 files dangling frames] 242/480 (26s)
+  [8 files dangling frames] 291/480 (32s)
+  [8 files dangling frames] 338/480 (37s)
+  [8 files dangling frames] 386/480 (42s)
+  [8 files dangling frames] 433/480 (47s)
+  [8 files dangling frames] 480/480 (52s)
+8 files: syncs=100 runs=480 crashed=480 reader_ok=480 mixed=0 failures=0
+== a failed single-member commit, then a commit that read its absence; crash, power loss (16 seeds) or clean exit (P1)
+  [solo-commit failures] 1/324 (0s)
+  [solo-commit failures] 108/324 (5s)
+  [solo-commit failures] 232/324 (10s)
+  [solo-commit failures] 324/324 (15s)
+2 files a@0 b@1 sync-wal crash: runs=4 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal clean: runs=6 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal powerloss: runs=64 t1_failed_t2_ok=32 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 write-wal crash: runs=6 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 write-wal clean: runs=6 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 write-wal powerloss: runs=96 t1_failed_t2_ok=48 t1_back=0 broken=0 failures=0
+2 files a@0 b@1 sync-wal +rollback-truncate crash: runs=4 t1_failed_t2_ok=1 t1_back=1 broken=2 failures=0
+2 files a@0 b@1 sync-wal +rollback-truncate clean: runs=6 t1_failed_t2_ok=1 t1_back=1 broken=2 failures=0
+2 files a@0 b@1 sync-wal +rollback-truncate powerloss: runs=64 t1_failed_t2_ok=16 t1_back=4 broken=32 failures=0
+2 files a@0 b@1 sync-wal +rollback-fsync crash: runs=4 t1_failed_t2_ok=1 t1_back=0 broken=2 failures=0
+2 files a@0 b@1 sync-wal +rollback-fsync clean: runs=6 t1_failed_t2_ok=1 t1_back=0 broken=2 failures=0
+2 files a@0 b@1 sync-wal +rollback-fsync powerloss: runs=64 t1_failed_t2_ok=16 t1_back=2 broken=32 failures=0
+2 files a@0 b@1 sync-wal,rollback-truncate sticky crash: runs=4 t1_failed_t2_ok=0 t1_back=1 broken=3 failures=0
+2 files a@0 b@1 sync-wal,rollback-truncate sticky clean: runs=6 t1_failed_t2_ok=0 t1_back=1 broken=3 failures=0
+2 files a@0 b@1 sync-wal,rollback-truncate sticky powerloss: runs=64 t1_failed_t2_ok=0 t1_back=4 broken=47 failures=0
+2 files a@0 b@1 sync-wal,rollback-fsync sticky crash: runs=4 t1_failed_t2_ok=0 t1_back=0 broken=3 failures=0
+2 files a@0 b@1 sync-wal,rollback-fsync sticky clean: runs=6 t1_failed_t2_ok=0 t1_back=0 broken=3 failures=0
+2 files a@0 b@1 sync-wal,rollback-fsync sticky powerloss: runs=64 t1_failed_t2_ok=0 t1_back=2 broken=47 failures=0
+2 files a@1 b@0 sync-wal crash: runs=3 t1_failed_t2_ok=1 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal clean: runs=4 t1_failed_t2_ok=1 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal powerloss: runs=48 t1_failed_t2_ok=16 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 write-wal crash: runs=5 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 write-wal clean: runs=5 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 write-wal powerloss: runs=80 t1_failed_t2_ok=32 t1_back=0 broken=0 failures=0
+2 files a@1 b@0 sync-wal +rollback-truncate crash: runs=3 t1_failed_t2_ok=0 t1_back=1 broken=2 failures=0
+2 files a@1 b@0 sync-wal +rollback-truncate clean: runs=4 t1_failed_t2_ok=0 t1_back=1 broken=2 failures=0
+2 files a@1 b@0 sync-wal +rollback-truncate powerloss: runs=48 t1_failed_t2_ok=5 t1_back=4 broken=27 failures=0
+2 files a@1 b@0 sync-wal +rollback-fsync crash: runs=3 t1_failed_t2_ok=0 t1_back=0 broken=2 failures=0
+2 files a@1 b@0 sync-wal +rollback-fsync clean: runs=4 t1_failed_t2_ok=0 t1_back=0 broken=2 failures=0
+2 files a@1 b@0 sync-wal +rollback-fsync powerloss: runs=48 t1_failed_t2_ok=5 t1_back=2 broken=27 failures=0
+2 files a@1 b@0 sync-wal,rollback-truncate sticky crash: runs=3 t1_failed_t2_ok=0 t1_back=1 broken=2 failures=0
+2 files a@1 b@0 sync-wal,rollback-truncate sticky clean: runs=4 t1_failed_t2_ok=0 t1_back=1 broken=2 failures=0
+2 files a@1 b@0 sync-wal,rollback-truncate sticky powerloss: runs=48 t1_failed_t2_ok=0 t1_back=4 broken=27 failures=0
+2 files a@1 b@0 sync-wal,rollback-fsync sticky crash: runs=3 t1_failed_t2_ok=0 t1_back=0 broken=2 failures=0
+2 files a@1 b@0 sync-wal,rollback-fsync sticky clean: runs=4 t1_failed_t2_ok=0 t1_back=0 broken=2 failures=0
+2 files a@1 b@0 sync-wal,rollback-fsync sticky powerloss: runs=48 t1_failed_t2_ok=0 t1_back=2 broken=27 failures=0
+3 files a@2 b@1 sync-wal crash: runs=4 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal clean: runs=6 t1_failed_t2_ok=2 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal powerloss: runs=64 t1_failed_t2_ok=32 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 write-wal crash: runs=6 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 write-wal clean: runs=6 t1_failed_t2_ok=3 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 write-wal powerloss: runs=96 t1_failed_t2_ok=48 t1_back=0 broken=0 failures=0
+3 files a@2 b@1 sync-wal +rollback-truncate crash: runs=4 t1_failed_t2_ok=1 t1_back=1 broken=2 failures=0
+3 files a@2 b@1 sync-wal +rollback-truncate clean: runs=6 t1_failed_t2_ok=1 t1_back=1 broken=2 failures=0
+3 files a@2 b@1 sync-wal +rollback-truncate powerloss: runs=64 t1_failed_t2_ok=16 t1_back=4 broken=32 failures=0
+3 files a@2 b@1 sync-wal +rollback-fsync crash: runs=4 t1_failed_t2_ok=1 t1_back=0 broken=2 failures=0
+3 files a@2 b@1 sync-wal +rollback-fsync clean: runs=6 t1_failed_t2_ok=1 t1_back=0 broken=2 failures=0
+3 files a@2 b@1 sync-wal +rollback-fsync powerloss: runs=64 t1_failed_t2_ok=16 t1_back=2 broken=32 failures=0
+3 files a@2 b@1 sync-wal,rollback-truncate sticky crash: runs=4 t1_failed_t2_ok=0 t1_back=1 broken=2 failures=0
+3 files a@2 b@1 sync-wal,rollback-truncate sticky clean: runs=6 t1_failed_t2_ok=0 t1_back=1 broken=2 failures=0
+3 files a@2 b@1 sync-wal,rollback-truncate sticky powerloss: runs=64 t1_failed_t2_ok=0 t1_back=4 broken=32 failures=0
+3 files a@2 b@1 sync-wal,rollback-fsync sticky crash: runs=4 t1_failed_t2_ok=0 t1_back=0 broken=2 failures=0
+3 files a@2 b@1 sync-wal,rollback-fsync sticky clean: runs=6 t1_failed_t2_ok=0 t1_back=0 broken=2 failures=0
+3 files a@2 b@1 sync-wal,rollback-fsync sticky powerloss: runs=64 t1_failed_t2_ok=0 t1_back=2 broken=32 failures=0
+== T2: deterministic delay points (R3, R6, no-late-alone, no-cross-flag; 3 files)
+pass no-cross-flag: new writer after a dead cross window  | seq=7 cross=1 writer2_exit=3 reader_exit=0 mixed=0 check=ok recovery=rollback
+pass no-late-alone: last holder dies during open          | paused=True reader_exit=0 reads=6288 mixed=0 late_alone_path=True check=ok recovery=none
+pass R3: foreign checkpoint + late alone                  | outsider_ckpt=0/6/6 paused=True opener=open-error ProtocolViolation wal_unchanged=True late_alone_path=True backfill_seen=True
+pass R3: same, opener holds another set                   | outsider_ckpt=0/6/6 paused=True opener=open-error ProtocolViolation wal_unchanged=True late_alone_path=True backfill_seen=True
+pass R6: foreign ckpt during recovery, outsider dies      | outsider_ckpt=0/3/3 paused=True opener=open-error ProtocolViolation wal_unchanged=True wal={'main.db': 12392, 's1.db': 32, 's2.db': 0}->{'main.db': 12392, 's1.db': 32, 's2.db': 0} refusal=checkpointed check=FAIL open ProtocolViolation recovery=-
+pass R6: same, outsider stays open                        | outsider_ckpt=0/3/3 paused=True opener=open-error ProtocolViolation wal_unchanged=True wal={'main.db': 12392, 's1.db': 32, 's2.db': 0}->{'main.db': 12392, 's1.db': 32, 's2.db': 0} refusal=locked-out check=FAIL open ProtocolViolation recovery=-
+pass R6: foreign ckpt attempt before truncation           | outsider_ckpt=err/database_is_locked/- paused=True opener=ready wal_unchanged=False wal={'main.db': 12392, 's1.db': 32, 's2.db': 0}->{'main.db': 4152, 's1.db': 32, 's2.db': 0} refusal=- check=ok recovery=none
+== T3/T7: exclusive member ownership (cross-process, same-process, races, hard links, bind mounts)
+pass B (reader) while A held, other process               | open-error MemberOwned
+pass B (writer) while A held, other process               | open-error MemberOwned
+pass A's main with 2 members while A held, other process  | open-error MemberOwned
+pass A again while A held, other process                  | ready ok
+pass A's WAL files unchanged by the refusals              | {'main.db': 0, 's1.db': 0, 's2.db': 0}
+pass A (writer) while B held, other process               | open-error MemberOwned
+pass B while A held, same process                         | open-error MemberOwned
+pass A while B held, same process                         | open-error MemberOwned
+pass A's main with 2 members while A held, same process   | open-error MemberOwned
+pass A twice in one process                               | ready ok
+pass B after A's holder was killed                        | ready ok
+pass A after B closed                                     | ready ok
+pass set listing one file twice (symlink)                 | open-error ProtocolViolation
+pass dp-own-a intact afterwards                           | check ok
+pass dp-own-b intact afterwards                           | check ok
+pass race: A vs B (shared member via symlink)             | overlaps=0 opened_a=1102 opened_b=1135 refused=1788 errors=0 
+pass race: A vs A's main with 2 members                   | overlaps=0 opened_a=1196 opened_b=1035 refused=1771 errors=0 
+pass hard link: one file twice in one set                 | open-error ProtocolViolation
+pass hard link: B (reader) with A's member while A held   | open-error MemberOwned
+pass hard link: B (writer) with A's member while A held   | open-error MemberOwned
+pass hard link: A again while A held and the link exists  | open-error MemberOwned
+pass hard link: A's WAL files unchanged, no WAL under the link's name | {'main.db': 0, 's1.db': 0, 's2.db': 0}
+pass hard link: A alone while the link exists             | open-error MemberOwned
+pass hard link: A after the link is removed               | ready ok
+pass hard link: A intact afterwards                       | check ok
+pass bind mount: same inode under both paths              | 
+pass bind mount: one file twice in one set                | open-error ProtocolViolation
+pass bind mount: A through M while A held, other process  | open-error MemberOwned
+pass bind mount: B with A's member through M while A held | open-error MemberOwned
+pass bind mount: A's WAL files unchanged by the refusals  | {'main.db': 0, 's1.db': 0, 's2.db': 0}
+pass bind mount: A through M while A held, same process   | open-error MemberOwned
+pass bind mount: B through M while A held, same process   | open-error MemberOwned
+pass bind mount: A through M alone                        | ready ok
+pass bind mount: B alone after A closed                   | ready ok
+pass bind mount: A intact afterwards                      | check ok
+== protocol enforcement: bypass statements, ordinary SQLite connections, journal modes, lost metadata (3 files)
+sqlite: select count(*) from main.cwal_marker: no such table: main.cwal_marker
+pass writer marker update                           | err Sqlite                               | ok      | recovery=none
+pass writer marker delete                           | err Sqlite                               | ok      | recovery=none
+pass writer marker insert                           | err Sqlite                               | ok      | recovery=none
+pass writer marker drop                             | err Sqlite                               | ok      | recovery=none
+pass writer marker alter                            | err Sqlite                               | ok      | recovery=none
+pass writer trigger on marker                       | err Sqlite                               | ok      | recovery=none
+pass writer trigger writes marker                   | ok err Sqlite                            | ok      | recovery=none
+pass writer cross via COMMIT                        | ok ok ok err Sqlite                      | ok      | recovery=none
+pass writer cross via END                           | ok ok ok err Sqlite                      | ok      | recovery=none
+pass writer cross via RELEASE                       | ok ok ok err Sqlite                      | ok      | recovery=none
+pass writer cross via temp trigger                  | ok err Sqlite                            | ok      | recovery=none
+pass writer journal_mode=delete                     | err Sqlite                               | ok      | recovery=none
+pass writer journal_mode=memory                     | err Sqlite                               | ok      | recovery=none
+pass writer journal_mode=off                        | err Sqlite                               | ok      | recovery=none
+pass writer locking_mode=exclusive                  | err Sqlite                               | ok      | recovery=none
+pass writer synchronous=off                         | err Sqlite                               | ok      | recovery=none
+pass writer synchronous=normal                      | err Sqlite                               | ok      | recovery=none
+pass writer writable_schema                         | err Sqlite                               | ok      | recovery=none
+pass writer attach                                  | err Sqlite                               | ok      | recovery=none
+pass writer detach                                  | err Sqlite                               | ok      | recovery=none
+pass writer vacuum                                  | err Sqlite                               | ok      | recovery=none
+pass writer vacuum, authorizer removed              | ok err Sqlite                            | ok      | recovery=none
+pass writer cross via !commit (allowed)             | ok ok ok ok                              | ok      | recovery=none
+pass writer checkpoint truncate (allowed)           | ok                                       | ok      | recovery=none
+pass writer read pragmas (allowed)                  | ok ok ok                                 | ok      | recovery=none
+pass reader marker update                           | err Sqlite                               | ok      | recovery=none
+pass reader marker delete                           | err Sqlite                               | ok      | recovery=none
+pass reader marker insert                           | err Sqlite                               | ok      | recovery=none
+pass reader marker drop                             | err Sqlite                               | ok      | recovery=none
+pass reader marker alter                            | err Sqlite                               | ok      | recovery=none
+pass reader trigger on marker                       | err Sqlite                               | ok      | recovery=none
+pass reader trigger writes marker                   | ok err Sqlite                            | ok      | recovery=none
+pass reader cross via COMMIT                        | ok ok ok err Sqlite                      | ok      | recovery=none
+pass reader cross via END                           | ok ok ok err Sqlite                      | ok      | recovery=none
+pass reader cross via RELEASE                       | ok ok ok err Sqlite                      | ok      | recovery=none
+pass reader cross via temp trigger                  | ok err Sqlite                            | ok      | recovery=none
+pass reader journal_mode=delete                     | err Sqlite                               | ok      | recovery=none
+pass reader journal_mode=memory                     | err Sqlite                               | ok      | recovery=none
+pass reader journal_mode=off                        | err Sqlite                               | ok      | recovery=none
+pass reader locking_mode=exclusive                  | err Sqlite                               | ok      | recovery=none
+pass reader synchronous=off                         | err Sqlite                               | ok      | recovery=none
+pass reader synchronous=normal                      | err Sqlite                               | ok      | recovery=none
+pass reader writable_schema                         | err Sqlite                               | ok      | recovery=none
+pass reader attach                                  | err Sqlite                               | ok      | recovery=none
+pass reader detach                                  | err Sqlite                               | ok      | recovery=none
+pass reader vacuum                                  | err Sqlite                               | ok      | recovery=none
+pass reader vacuum, authorizer removed              | ok err Sqlite                            | ok      | recovery=none
+pass reader cross via !commit (allowed)             | ok ok ok err Sqlite                      | ok      | recovery=none
+pass reader checkpoint truncate (allowed)           | ok                                       | ok      | recovery=none
+pass reader read pragmas (allowed)                  | ok ok ok                                 | ok      | recovery=none
+pass live plain read                                | writer_exit=0 plain={'ok': 78}           | ok      | recovery=none
+pass live plain passive ckpt                        | writer_exit=0 plain={'ok': 78}           | ok      | recovery=none
+pass live plain truncate ckpt                       | writer_exit=0 plain={'ok': 48}           | ok      | recovery=none
+pass live plain write                               | writer_exit=0 plain={'ok': 66}           | ok      | recovery=none
+pass main.db left in delete mode, then opened       | ok                                       | ok      | recovery=none
+pass s1.db left in delete mode, then opened         | ok                                       | ok      | recovery=none
+pass s2.db left in delete mode, then opened         | ok                                       | ok      | recovery=none
+pass s1 held open in delete mode                    | writer_exit=2 while held                 | ok      | recovery=none
+pass plain switches s1 to delete under a reader     | err database is locked                   | ok      | recovery=none
+pass clean set, -cwal-gate deleted                  |                                          | ok      | recovery=none
+pass clean set, -cwal-alive deleted                 |                                          | ok      | recovery=none
+pass clean set, -cwal-writer deleted                |                                          | ok      | recovery=none
+pass clean set, -cwal-live deleted                  |                                          | ok      | recovery=none
+pass clean set, -cwal-snap deleted                  |                                          | ok      | recovery=none
+pass main.db marker row changed by plain conn       | err no such table: cwal_marker           | ok      | recovery=none
+pass main.db marker table dropped by plain conn     | err no such table: cwal_marker           | ok      | recovery=none
+pass s1.db marker row changed by plain conn         | err no such table: cwal_marker           | ok      | recovery=none
+pass s1.db marker table dropped by plain conn       | err no such table: cwal_marker           | ok      | recovery=none
+pass s2.db marker row changed by plain conn         | err no such table: cwal_marker           | ok      | recovery=none
+pass s2.db marker table dropped by plain conn       | err no such table: cwal_marker           | ok      | recovery=none
+crashed sets (k = write-wal events 1..48): outcome counts per outsider
+  none (control)                 {'clean': 27, 'torn': 21}
+  plain open main.db             {'ok clean': 27, 'ok torn': 5, 'refused torn': 16}
+  plain open s1.db               {'ok clean': 27, 'refused torn': 13, 'ok torn': 8}
+  plain open s2.db               {'ok clean': 27, 'ok torn': 21}
+  plain truncate ckpt, closes    {'ok clean': 27, 'refused torn': 21}
+  plain write s1                 {'ok clean': 27, 'refused torn': 13, 'ok torn': 8}
+  plain passive ckpt, dies       {'ok clean': 27, 'refused torn': 21}
+  plain full ckpt, dies          {'ok clean': 27, 'refused torn': 21}
+  plain restart ckpt, dies       {'ok clean': 27, 'refused torn': 21}
+  plain ckpt+write s1, dies      {'ok clean': 27, 'refused torn': 13, 'ok torn': 8}
+  plain ckpt+write s1, no header {'ok clean': 27, 'refused torn': 13, 'ok torn': 8}
+  -cwal-snap deleted             {'ok clean': 27, 'ok torn': 21}
+  snap page junk                 {'ok clean': 27, 'ok torn': 21}
+  main.db-shm deleted            {'ok clean': 27, 'ok torn': 21}
+  s1.db-shm deleted              {'ok clean': 27, 'ok torn': 21}
+  s2.db-shm deleted              {'ok clean': 27, 'ok torn': 21}
+RESULT PASS

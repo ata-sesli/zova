@@ -1,0 +1,5 @@
++ python3 -u model.py --model all --rule fixed
+protocol [fixed]                           states=  1452622   68.3s  ok
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 2:39.73
+	Maximum resident set size (kbytes): 1615184
+exit=143

@@ -1,0 +1,72 @@
+== failed-commit discard crash points (E3): readdep workloads, solo WAL sync failure at each position, crash or power loss (seeds 1-4, simulated) at the k-th hit of each discard crash point, optionally a crash during the next recovery, optionally a reader; serial-history oracle
+  [discard crash points] 1/855 (1s)
+  [discard crash points] 30/855 (7s)
+  [discard crash points] 67/855 (13s)
+  [discard crash points] 98/855 (18s)
+  [discard crash points] 120/855 (23s)
+  [discard crash points] 158/855 (29s)
+  [discard crash points] 180/855 (34s)
+  [discard crash points] 210/855 (39s)
+  [discard crash points] 240/855 (44s)
+  [discard crash points] 270/855 (49s)
+  [discard crash points] 300/855 (55s)
+  [discard crash points] 330/855 (60s)
+  [discard crash points] 368/855 (65s)
+  [discard crash points] 398/855 (71s)
+  [discard crash points] 428/855 (76s)
+  [discard crash points] 458/855 (81s)
+  [discard crash points] 487/855 (86s)
+  [discard crash points] 510/855 (91s)
+  [discard crash points] 540/855 (96s)
+  [discard crash points] 570/855 (101s)
+  [discard crash points] 600/855 (107s)
+  [discard crash points] 630/855 (113s)
+  [discard crash points] 660/855 (118s)
+  [discard crash points] 690/855 (124s)
+  [discard crash points] 720/855 (130s)
+  [discard crash points] 750/855 (136s)
+  [discard crash points] 780/855 (141s)
+  [discard crash points] 810/855 (147s)
+  [discard crash points] 840/855 (153s)
+  [discard crash points] 855/855 (155s)
+3 files rollback-begin crash: runs=86 crashed_at_point=77 rec_crashed=0 broken=52 observations=0 reader_errs=0 failures=0
+3 files rollback-begin crash readers: runs=86 crashed_at_point=77 rec_crashed=0 broken=52 observations=2354 reader_errs=2806 failures=0
+3 files rollback-begin crash +recovery-crash: runs=430 crashed_at_point=385 rec_crashed=430 broken=260 observations=0 reader_errs=0 failures=0
+3 files rollback-begin powerloss: runs=344 crashed_at_point=308 rec_crashed=0 broken=208 observations=0 reader_errs=0 failures=0
+3 files rollback-begin powerloss +recovery-crash: runs=344 crashed_at_point=308 rec_crashed=344 broken=208 observations=0 reader_errs=0 failures=0
+3 files rollback-end crash: runs=86 crashed_at_point=77 rec_crashed=0 broken=52 observations=0 reader_errs=0 failures=0
+3 files rollback-end crash readers: runs=86 crashed_at_point=77 rec_crashed=0 broken=52 observations=2334 reader_errs=2826 failures=0
+3 files rollback-end crash +recovery-crash: runs=430 crashed_at_point=385 rec_crashed=430 broken=260 observations=0 reader_errs=0 failures=0
+3 files rollback-end powerloss: runs=344 crashed_at_point=308 rec_crashed=0 broken=208 observations=0 reader_errs=0 failures=0
+3 files rollback-end powerloss +recovery-crash: runs=344 crashed_at_point=308 rec_crashed=344 broken=208 observations=0 reader_errs=0 failures=0
+3 files rollback-fsync crash: runs=129 crashed_at_point=114 rec_crashed=0 broken=78 observations=0 reader_errs=0 failures=0
+3 files rollback-fsync crash readers: runs=129 crashed_at_point=114 rec_crashed=0 broken=78 observations=3510 reader_errs=4230 failures=0
+3 files rollback-fsync crash +recovery-crash: runs=645 crashed_at_point=570 rec_crashed=645 broken=390 observations=0 reader_errs=0 failures=0
+3 files rollback-fsync powerloss: runs=516 crashed_at_point=456 rec_crashed=0 broken=312 observations=0 reader_errs=0 failures=0
+3 files rollback-fsync powerloss +recovery-crash: runs=516 crashed_at_point=456 rec_crashed=516 broken=312 observations=0 reader_errs=0 failures=0
+3 files rollback-locked crash: runs=129 crashed_at_point=120 rec_crashed=0 broken=78 observations=0 reader_errs=0 failures=0
+3 files rollback-locked crash readers: runs=129 crashed_at_point=120 rec_crashed=0 broken=78 observations=3519 reader_errs=4221 failures=0
+3 files rollback-locked crash +recovery-crash: runs=645 crashed_at_point=600 rec_crashed=645 broken=390 observations=0 reader_errs=0 failures=0
+3 files rollback-locked powerloss: runs=516 crashed_at_point=480 rec_crashed=0 broken=312 observations=0 reader_errs=0 failures=0
+3 files rollback-locked powerloss +recovery-crash: runs=516 crashed_at_point=480 rec_crashed=516 broken=312 observations=0 reader_errs=0 failures=0
+3 files rollback-member-done crash: runs=129 crashed_at_point=120 rec_crashed=0 broken=78 observations=0 reader_errs=0 failures=0
+3 files rollback-member-done crash readers: runs=129 crashed_at_point=120 rec_crashed=0 broken=78 observations=3529 reader_errs=4211 failures=0
+3 files rollback-member-done crash +recovery-crash: runs=645 crashed_at_point=600 rec_crashed=645 broken=390 observations=0 reader_errs=0 failures=0
+3 files rollback-member-done powerloss: runs=516 crashed_at_point=480 rec_crashed=0 broken=312 observations=0 reader_errs=0 failures=0
+3 files rollback-member-done powerloss +recovery-crash: runs=516 crashed_at_point=480 rec_crashed=516 broken=312 observations=0 reader_errs=0 failures=0
+3 files rollback-synced crash: runs=129 crashed_at_point=114 rec_crashed=0 broken=78 observations=0 reader_errs=0 failures=0
+3 files rollback-synced crash readers: runs=129 crashed_at_point=114 rec_crashed=0 broken=78 observations=3540 reader_errs=4200 failures=0
+3 files rollback-synced crash +recovery-crash: runs=645 crashed_at_point=570 rec_crashed=645 broken=390 observations=0 reader_errs=0 failures=0
+3 files rollback-synced powerloss: runs=516 crashed_at_point=456 rec_crashed=0 broken=312 observations=0 reader_errs=0 failures=0
+3 files rollback-synced powerloss +recovery-crash: runs=516 crashed_at_point=456 rec_crashed=516 broken=312 observations=0 reader_errs=0 failures=0
+3 files rollback-truncate crash: runs=129 crashed_at_point=114 rec_crashed=0 broken=78 observations=0 reader_errs=0 failures=0
+3 files rollback-truncate crash readers: runs=129 crashed_at_point=114 rec_crashed=0 broken=78 observations=3541 reader_errs=4199 failures=0
+3 files rollback-truncate crash +recovery-crash: runs=645 crashed_at_point=570 rec_crashed=645 broken=390 observations=0 reader_errs=0 failures=0
+3 files rollback-truncate powerloss: runs=516 crashed_at_point=456 rec_crashed=0 broken=312 observations=0 reader_errs=0 failures=0
+3 files rollback-truncate powerloss +recovery-crash: runs=516 crashed_at_point=456 rec_crashed=516 broken=312 observations=0 reader_errs=0 failures=0
+readdepcrash total: {'runs': 12255, 'crashed_at_point': 11040, 'failures': 0}
+RESULT PASS
+
+real	2m34.734s
+user	4m48.373s
+sys	3m42.789s

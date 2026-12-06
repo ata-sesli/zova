@@ -1,0 +1,34 @@
+mutation,sections,expected,rc,verdict,seconds
+none,crash readers survivors ckptrace ckptreset closeckpt ndangle nrestart enforce delaypoints ownership solosync,pass,0,pass,270
+no-rollback-discard,solosync,detect,1,detected,15
+no-rollback-discard,readdep,detect,1,detected,249
+no-rollback-broken,solosync,detect,1,detected,15
+no-rollback-broken,readdep,detect,1,detected,242
+no-markers,crash,detect,1,detected,21
+no-marker-rollback,powerloss,detect,1,detected,21
+no-cross-flag,survivors,detect,1,detected,30
+no-cross-flag,delaypoints,detect,1,detected,4
+no-gate,readers,detect,1,detected,15
+no-seq-check,readers,detect,1,detected,18
+no-snapshot-open,readers,detect,1,detected,18
+no-solo-window,readers,detect,1,detected,16
+no-rollback-discard,readdepcrash,detect,1,detected,420
+no-lock-gate,closeckpt,detect,1,detected,29
+no-ckpt-gate,closeckpt,detect,1,detected,32
+no-ckpt-validate,ckptrace,detect,1,detected,14
+no-ckpt-skip,ckptrace,pass,0,pass,15
+no-ckpt-reset,ckptreset,detect,1,detected,8
+no-discard-unpublished,ndangle,detect,1,detected,68
+no-late-alone,ndangle,detect,1,detected,67
+no-late-alone,delaypoints,detect,1,detected,3
+no-open-gate,ndangle,detect,0,NOT DETECTED,68
+no-txn-epoch,nrestart,detect,1,detected,18
+no-authorizer,enforce,detect,1,detected,38
+no-frame-guard,enforce,detect,1,detected,37
+no-backfill-check,enforce,detect,1,detected,39
+no-root-check,delaypoints,detect,0,NOT DETECTED,3
+no-repair-lock,delaypoints,detect,1,detected,3
+no-early-heads,delaypoints,detect,0,NOT DETECTED,3
+heads-process-wide,delaypoints,detect,0,NOT DETECTED,4
+no-ownership,ownership,detect,1,detected,4
+path-keyed-ownership,ownership,detect,1,detected,5

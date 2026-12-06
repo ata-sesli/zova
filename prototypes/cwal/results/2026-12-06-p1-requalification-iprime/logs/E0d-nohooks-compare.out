@@ -1,0 +1,40 @@
+== ReleaseFast
+da71b8547976d770c55019a34a2a726197a4540f1dc8013ef81f9eea9c9de625  wt-I/prototypes/cwal/zig-out-integrated-nohooks-ReleaseFast/bin/cwal
+a7d616ed791a7928e57efe9772f66459120a7e5fc9978f034065f1ab1bbefc05  wt-Iprime-c/prototypes/cwal/zig-out-integrated-nohooks-ReleaseFast/bin/cwal
+05b8e2aa05af8ee898f9e3d15e61cc8f375ea9769e823683b9bca12ff3713c26  zig-out-integrated-nohooks-ReleaseFast/bin/cwal
+-- I (8825083) vs I' committed (07597a0)
+functions: A=1826 B=1828 common=1825
+only in A (1): ['cwal.truncateDurably']
+only in B (3): ['cwal.fault.crash', 'kill@plt', 'pause@plt']
+different bodies (3):
+  cwal.Conn.discardUnpublished: 166 vs 172 instructions in 1 vs 1 instances
+  cwal.Conn.rollbackHook: 53 vs 193 instructions in 1 vs 1 instances
+  main.cmdNExec: 906 vs 1214 instructions in 1 vs 1 instances
+-- I' committed (07597a0) vs I' harness (fb2f072)
+functions: A=1828 B=1828 common=1828
+only in A (0): []
+only in B (0): []
+different bodies (3):
+  main.cmdNExec: 1214 vs 1353 instructions in 1 vs 1 instances
+  main.die: 737 vs 743 instructions in 123 vs 124 instances
+  main.out: 27760 vs 27823 instructions in 134 vs 135 instances
+== ReleaseSafe
+38b433a958816b436c8696967c2565701473e11713b76e5d5afc29e60ea4f2b4  wt-I/prototypes/cwal/zig-out-integrated-nohooks-ReleaseSafe/bin/cwal
+940a0879a371c2d57ffebd15406989c604890cb6c1db8cbb0f94583eeb5f767d  wt-Iprime-c/prototypes/cwal/zig-out-integrated-nohooks-ReleaseSafe/bin/cwal
+eafcc58c3ec85033871b18197f3a9795db50b34f38b1e464cfabca042a3d8951  zig-out-integrated-nohooks-ReleaseSafe/bin/cwal
+-- I (8825083) vs I' committed (07597a0)
+functions: A=2286 B=2286 common=2284
+only in A (2): ['cwal.realMethods', 'cwal.truncateDurably']
+only in B (2): ['cwal.fault.crash', 'pause@plt']
+different bodies (3):
+  cwal.Conn.discardUnpublished: 235 vs 239 instructions in 1 vs 1 instances
+  cwal.Conn.rollbackHook: 71 vs 277 instructions in 1 vs 1 instances
+  main.cmdNExec: 757 vs 984 instructions in 1 vs 1 instances
+-- I' committed (07597a0) vs I' harness (fb2f072)
+functions: A=2286 B=2286 common=2286
+only in A (0): []
+only in B (0): []
+different bodies (3):
+  main.cmdNExec: 984 vs 1149 instructions in 1 vs 1 instances
+  main.die: 738 vs 744 instructions in 123 vs 124 instances
+  main.out: 12645 vs 12700 instructions in 134 vs 135 instances
