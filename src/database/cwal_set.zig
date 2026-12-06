@@ -161,7 +161,12 @@ fn readMembers(main_path: [:0]const u8) Error!Members {
         if (slot < 1 or slot > max_bound_store_slot) return error.BoundStoreInvalid;
         const path = stmt.columnText(3);
         if (!paths.isZovaPath(path)) return error.NotZovaPath;
-        try paths.ensurePathExists(path);
+        // The file can lag main's WAL (#356): it still lists a store whose
+        // unbind is not yet checkpointed, and that store's file may be
+        // gone. As in `cwal.Conn.addWalListed`, a missing file holds no
+        // frame and recovery refuses if a marker names it; the open then
+        // requires every store SQL lists to exist (`openCwal`).
+        paths.ensurePathExists(path) catch continue;
         var schema_buffer: [96]u8 = undefined;
         const schema = memberSchemaName(&schema_buffer, stmt.columnText(0), stmt.columnText(1)) orelse return error.BoundStoreInvalid;
         try members.add(path, schema, @intCast(slot));
@@ -996,23 +1001,72 @@ pub fn mutated(name: []const u8) bool {
 }
 
 /// Bind step 4: the lowest slot that the page, main's rows (as SQL sees
-/// them, in `db`'s open read) and main's database file all leave free, or
-/// `BoundStoreLimit`.
-pub fn freeSlot(conn: *Conn, db: *sqlite.Database) Error!u8 {
+/// them, in `db`'s open read) and main's database file (`fileSlots`) all
+/// leave free, or `BoundStoreLimit`.
+pub fn freeSlot(conn: *Conn, db: *sqlite.Database, file_slots: u32) Error!u8 {
     if (!available) unreachable;
-    var taken = conn.pageMembers().present;
+    var taken = conn.pageMembers().present | file_slots;
     {
         var stmt = try db.prepare("select slot from main._zova_bound_stores");
         defer stmt.deinit();
         while (try stmt.step() == .row) taken |= @as(u32, 1) << @intCast(stmt.columnInt64(0));
     }
-    var file = try readMembers(conn.paths[0]);
-    defer file.deinit();
-    for (file.slots[0..file.len]) |slot| taken |= @as(u32, 1) << @intCast(slot);
     for (1..max_bound_store_slot + 1) |slot| {
         if (taken & (@as(u32, 1) << @intCast(slot)) == 0) return @intCast(slot);
     }
     return error.BoundStoreLimit;
+}
+
+/// Bind step 4, for the gate holder outside any transaction: the slots
+/// main's database file lists, rows and pending key, as a mask. A slot the
+/// file lists but SQL no longer does belongs to a store whose removal is
+/// not yet in the file; an opener after a crash would still list that
+/// store there, so the slot must stay free (section 4.7).
+///
+/// A checkpoint that copies only part of main's WAL (another connection
+/// pins an older snapshot) skips every page written again after the
+/// pinned frame, so the file can mix pages of different commits and read
+/// as `Corrupt` until a checkpoint copies the whole WAL (#356). Then this
+/// FULL-checkpoints main: once the file holds the whole WAL it lists what
+/// SQL sees, and no later checkpoint can make it list a removed store again
+/// (it copies only the newest version of a page, and the rows and the key
+/// change only under the gate). `Busy` if a reader keeps the checkpoint
+/// from finishing within the busy timeout.
+pub fn fileSlots(conn: *Conn) Error!u32 {
+    if (!available) unreachable;
+    if (readFileSlots(conn.paths[0])) |slots| return slots else |err| switch (err) {
+        error.Corrupt => {},
+        else => return err,
+    }
+    if (!checkpointMainFull(conn)) return error.Busy;
+    return 0;
+}
+
+/// The slots main's database file lists, read `immutable=1`. Only the
+/// slot numbers: the files a stale row names may be gone. A slot out of
+/// range is a torn page (`Corrupt`).
+fn readFileSlots(main_path: [:0]const u8) Error!u32 {
+    var db = try openImmutable(main_path);
+    defer db.deinit();
+    var slots: u32 = 0;
+    if (try tableExists(&db, "_zova_bound_stores")) {
+        var stmt = try db.prepare("select slot from _zova_bound_stores");
+        defer stmt.deinit();
+        while (try stmt.step() == .row) slots |= try slotBit(stmt.columnInt64(0));
+    }
+    if (try tableExists(&db, "_zova_meta")) {
+        if (try metadataValueAlloc(allocator, &db, pending_bind_key)) |value| {
+            defer allocator.free(value);
+            const pending = PendingBind.parse(value) orelse return error.Corrupt;
+            slots |= try slotBit(pending.slot);
+        }
+    }
+    return slots;
+}
+
+fn slotBit(slot: i64) Error!u32 {
+    if (slot < 1 or slot > max_bound_store_slot) return error.Corrupt;
+    return @as(u32, 1) << @intCast(slot);
 }
 
 /// Bind step 5 (section 4.3): claim the store file at `path` for `slot`
