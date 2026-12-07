@@ -73,6 +73,12 @@ pub fn isProtected(path: []const u8) Error!bool {
     return versionsProtected(&bytes);
 }
 
+/// Whether a file exists at `path`. Through `sys`, not `std.c`: generated C
+/// must not declare `access` twice (`sys.h` already declares it).
+pub fn exists(path: [*:0]const u8) bool {
+    return sys.access(path, sys.F_OK) == 0;
+}
+
 /// `path`'s WAL name in the layout given by `protected`.
 pub fn walPath(buf: []u8, path: []const u8, protected: bool) Error![:0]u8 {
     return std.fmt.bufPrintSentinel(buf, "{s}{s}", .{ path, if (protected) hidden_wal_suffix else "-wal" }, 0) catch error.Io;

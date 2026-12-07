@@ -297,6 +297,8 @@ pub fn openReadOnly(path: [:0]const u8) Error!sqlite.Database {
 }
 
 fn openThroughVfs(name: [:0]const u8, flags: c_int) Error!sqlite.Database {
+    // Only a protected file comes here, and only a CWAL build protects one.
+    if (!available) unreachable;
     ensureRegistered();
     var raw: ?*sqlite.c.sqlite3 = null;
     const rc = sqlite.c.sqlite3_open_v2(name.ptr, &raw, flags, "cwal");
@@ -1572,7 +1574,7 @@ pub fn replicationEnabled(conn: *const Conn) bool {
 fn stateFileExists(main_path: []const u8) Error!bool {
     var buffer: [std.c.PATH_MAX]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&buffer, "{s}" ++ repl_state.dir_suffix ++ "/" ++ repl_state.file_name, .{main_path}, 0) catch return error.CantOpen;
-    return std.c.access(path.ptr, std.c.F_OK) == 0;
+    return protect.exists(path.ptr);
 }
 
 fn mapProtectError(err: anyerror) Error {
