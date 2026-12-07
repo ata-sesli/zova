@@ -206,6 +206,7 @@ test "a cwal-2-repl set opens as a CWAL set, read-only too; the probe reports it
         var raw = try sqlite.Database.open(path);
         defer raw.deinit();
         try raw.exec("update _zova_meta set value = 'cwal-2-repl' where key = 'commit_protocol'");
+        try raw.exec("insert into _zova_meta (key, value) values ('history_id', '00112233445566778899aabbccddeeff')");
         try raw.exec("pragma wal_checkpoint(truncate)");
     }
     try std.testing.expectEqual(zova.CommitProtocolProbe.cwal2_repl, try zova.classifyCommitProtocol(path));

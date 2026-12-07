@@ -1,3 +1,7 @@
 test "replication_format_tests suite" {
     _ = @import("replication_format_tests.zig");
 }
+
+test "database_replication_identity_tests suite" {
+    _ = @import("database_replication_identity_tests.zig");
+}

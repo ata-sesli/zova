@@ -31,6 +31,7 @@ const metadataValueAlloc = @import("metadata.zig").metadataValueAlloc;
 const prepareSchemaSql = @import("metadata.zig").prepareSchemaSql;
 const schemaSqlEqual = @import("metadata.zig").schemaSqlEqual;
 const wasm_opfs = @import("paths.zig").wasm_opfs;
+const replication_identity = @import("replication_identity.zig");
 
 /// First storage format that knows the protocol.
 pub const first_format_version: u32 = 15;
@@ -132,10 +133,19 @@ fn readApplicationId(db: *sqlite.Database) Error!i64 {
 /// a commit protocol this release does not know, such as a later protocol
 /// version, so the file is refused as unsupported rather than as not Zova.
 pub fn mainDeclaresProtocol(db: *sqlite.Database) Error!bool {
-    const value = try metadataValueAlloc(std.heap.c_allocator, db, meta_key) orelse return false;
+    return try declaredProtocol(db) != null;
+}
+
+/// A protocol value this release opens.
+pub const Declared = enum { cwal2, repl };
+
+/// Main's declared protocol, or null without the key; refuses any value
+/// `requireCurrent` refuses.
+pub fn declaredProtocol(db: *sqlite.Database) Error!?Declared {
+    const value = try metadataValueAlloc(std.heap.c_allocator, db, meta_key) orelse return null;
     defer std.heap.c_allocator.free(value);
     try requireCurrent(value);
-    return true;
+    return if (std.mem.eql(u8, value, repl_value)) .repl else .cwal2;
 }
 
 /// Accept `cwal_value` and `repl_value`: a cwal-1 set needs migration
@@ -149,9 +159,11 @@ pub fn requireCurrent(value: []const u8) Error!void {
 
 /// Validate main's protocol key and the marker table of member `schema_name`
 /// (`main` or an attached store). A marker table needs main's key and the
-/// exact definition.
+/// exact definition. For main, also its history id (`replication_identity`).
 pub fn validateMember(db: *sqlite.Database, schema_name: []const u8) Error!void {
-    const declared = try mainDeclaresProtocol(db);
+    const protocol = try declaredProtocol(db);
+    const declared = protocol != null;
+    if (std.mem.eql(u8, schema_name, "main")) try replication_identity.validate(db, protocol == .repl);
     var stmt = try prepareSchemaSql(db, "select sql from {s}.sqlite_schema where name = ?1", .{schema_name});
     defer stmt.deinit();
     try stmt.bindTextBorrowed(1, marker_table);
@@ -166,11 +178,14 @@ pub fn validateMember(db: *sqlite.Database, schema_name: []const u8) Error!void 
 }
 
 /// Validate the marker table of a store file opened alone. Main is not
-/// visible, so only the definition is checked.
+/// visible, so only the definition is checked; a store never carries main's
+/// protocol or history keys.
 pub fn validateStandaloneStore(db: *sqlite.Database) Error!void {
-    if (try metadataValueAlloc(std.heap.c_allocator, db, meta_key)) |value| {
-        std.heap.c_allocator.free(value);
-        return error.NotZovaDatabase;
+    for ([_][]const u8{ meta_key, replication_identity.meta_key }) |main_only_key| {
+        if (try metadataValueAlloc(std.heap.c_allocator, db, main_only_key)) |value| {
+            std.heap.c_allocator.free(value);
+            return error.NotZovaDatabase;
+        }
     }
     var stmt = try db.prepare("select sql from main.sqlite_schema where name = ?1");
     defer stmt.deinit();

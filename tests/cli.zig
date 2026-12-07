@@ -6876,6 +6876,7 @@ test "cli info, doctor, format and migrate report a cwal-2-repl set" {
         var raw = try zova.sqlite.Database.open(db_path);
         defer raw.deinit();
         try raw.exec("update _zova_meta set value = 'cwal-2-repl' where key = 'commit_protocol'");
+        try raw.exec("insert into _zova_meta (key, value) values ('history_id', '00112233445566778899aabbccddeeff')");
         try raw.exec("pragma wal_checkpoint(truncate)");
     }
 
