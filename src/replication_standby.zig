@@ -83,7 +83,7 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
 
     for ([_][]const u8{ "", "-wal", "-shm" }) |suffix| {
         const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ main_path, suffix }, 0) catch return error.Io;
-        if (std.c.access(name.ptr, sys.F_OK) == 0) return error.DestinationExists;
+        if (sys.access(name.ptr, sys.F_OK) == 0) return error.DestinationExists;
     }
     try Sidecar.createDir(main_path);
 
