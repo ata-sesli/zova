@@ -80,8 +80,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    // Zova's SQLite translation unit: the unmodified sqlite3.c plus the
+    // replication page module (src/zova_sqlite.c, #357).
+    sqlite_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
     sqlite_module.addCSourceFile(.{
-        .file = b.path("vendor/sqlite3.53.4/sqlite3.c"),
+        .file = b.path("src/zova_sqlite.c"),
         .flags = sqlite_c_flags,
     });
     if (sqlite_diagnostics) addSqliteDiagnostics(sqlite_module, b);
@@ -751,6 +754,19 @@ pub fn build(b: *std.Build) void {
     const diagnostics_run = b.addRunArtifact(diagnostics);
     b.step("test-sqlite-diagnostics", "Verify SQLite diagnostics or their production exclusion").dependOn(&diagnostics_run.step);
     test_step.dependOn(&diagnostics_run.step);
+    const page_apply = b.addExecutable(.{
+        .name = "sqlite-page-apply",
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    addSqlite(page_apply.root_module, b, sqlite_lib);
+    page_apply.root_module.addIncludePath(b.path("src"));
+    page_apply.root_module.addCSourceFile(.{
+        .file = b.path("tests/sqlite_page_apply.c"),
+        .flags = if (sqlite_invariants) &.{ "-std=c99", "-DZOVA_SQLITE_INVARIANTS" } else &.{"-std=c99"},
+    });
+    const page_apply_run = b.addRunArtifact(page_apply);
+    b.step("test-sqlite-page-apply", "Qualify the SQLite translation unit's page module (#357)").dependOn(&page_apply_run.step);
+    test_step.dependOn(&page_apply_run.step);
     const resolution_scope_100_test_step = addZigTestSuite(
         b,
         "test-resolution-scope-100",
@@ -1259,7 +1275,7 @@ fn addEmbeddedSqlite(module: *std.Build.Module, b: *std.Build, sqlite_c_flags: [
     module.addImport("sqlite_c", b.modules.get("sqlite_c").?);
     module.addIncludePath(b.path("vendor/sqlite3.53.4"));
     module.addCSourceFile(.{
-        .file = b.path("vendor/sqlite3.53.4/sqlite3.c"),
+        .file = b.path("src/zova_sqlite.c"),
         .flags = sqlite_c_flags,
     });
     module.link_libc = true;

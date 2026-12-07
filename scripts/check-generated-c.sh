@@ -12,7 +12,7 @@ require_command() {
 }
 
 symbol_list() {
-    nm -g "$1" |
+    nm -g "$@" |
         sed -n \
             -e 's/^.*[[:space:]]_\(zova_[A-Za-z0-9_]*\)$/zova_\1/p' \
             -e 's/^.*[[:space:]]\(zova_[A-Za-z0-9_]*\)$/\1/p' |
@@ -63,7 +63,7 @@ clang -std=c11 \
     -c "$BUNDLE/zova_c.c" \
     -o "$TMP/zova_c.o"
 
-echo "compiling vendored SQLite"
+echo "compiling the SQLite translation unit (zova_sqlite.c)"
 clang -std=c99 \
     -fno-sanitize=undefined \
     -DSQLITE_THREADSAFE=1 \
@@ -77,7 +77,7 @@ clang -std=c99 \
     -DSQLITE_MAX_ATTACHED=30 \
     -I "$BUNDLE" \
     -O2 \
-    -c "$BUNDLE/sqlite3.c" \
+    -c "$BUNDLE/zova_sqlite.c" \
     -o "$TMP/sqlite3.o"
 
 echo "linking generated-C C ABI smoke binary"
@@ -98,7 +98,7 @@ echo "running generated-C C ABI smoke"
 
 echo "comparing exported C ABI symbols"
 symbol_list zig-out/lib/libzova_c.a >"$TMP/zig-symbols.txt"
-symbol_list "$TMP/zova_c.o" >"$TMP/generated-c-symbols.txt"
+symbol_list "$TMP/zova_c.o" "$TMP/sqlite3.o" >"$TMP/generated-c-symbols.txt"
 diff -u "$TMP/zig-symbols.txt" "$TMP/generated-c-symbols.txt"
 
 if [ "$(uname -s)" = "Linux" ] && command -v gcc >/dev/null 2>&1; then

@@ -76,7 +76,7 @@ def main():
     if SYSTEM == "Windows":
         cc += ["-target", "x86_64-windows-msvc"]
     run([*cc, "-std=c11", "-O2", "-Wno-incompatible-pointer-types", "-I", generated, "-c", generated / "zova_c.c", "-o", out / "zova.o"], env=env)
-    run([*cc, "-std=c99", "-O2", *["-D" + d for d in SQLITE_DEFINES], "-I", generated, "-c", generated / "sqlite3.c", "-o", out / "sqlite.o"], env=env)
+    run([*cc, "-std=c99", "-O2", *["-D" + d for d in SQLITE_DEFINES], "-I", generated, "-c", generated / "zova_sqlite.c", "-o", out / "sqlite.o"], env=env)
     host = out / ("plugin-smoke.exe" if SYSTEM == "Windows" else "plugin-smoke")
     links = ["-lntdll"] if SYSTEM == "Windows" else ["-lpthread", "-lm"] + (["-ldl"] if SYSTEM == "Linux" else [])
     run([*cc, "-std=c11", "-I", generated, ROOT / "tests/plugin_package_smoke.c", out / "zova.o", out / "sqlite.o", *links, "-o", host], env=env)
@@ -177,7 +177,7 @@ def check_consumers(out, env, cases):
         cc = ["zig", "cc", "-target", "x86_64-windows-gnu"]
         zova_object, sqlite_object = generated / "zova.o", generated / "sqlite.o"
         run([*cc, "-std=c11", "-O2", "-Wno-incompatible-pointer-types", "-I", generated, "-c", generated / "zova_c.c", "-o", zova_object], env=env)
-        run([*cc, "-std=c99", "-O2", *["-D" + d for d in SQLITE_DEFINES], "-I", generated, "-c", generated / "sqlite3.c", "-o", sqlite_object], env=env)
+        run([*cc, "-std=c99", "-O2", *["-D" + d for d in SQLITE_DEFINES], "-I", generated, "-c", generated / "zova_sqlite.c", "-o", sqlite_object], env=env)
     libdir = out / "lib"
     libdir.mkdir(exist_ok=True)
     archive = libdir / "libzova_c.a"

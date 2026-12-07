@@ -86,7 +86,7 @@ done
 
 
 
-for generated_file in zova_c.c zig.h zova.h sqlite3.c sqlite3.h sqlite3ext.h; do
+for generated_file in zova_c.c zig.h zova.h sqlite3.c zova_sqlite.c zova_sqlite.h sqlite3.h sqlite3ext.h; do
     if [ ! -f "$DEST/zova-sys/native/generated/$generated_file" ]; then
         echo "missing Python generated C bundle file: $generated_file" >&2
         echo "run bindings/python/tools/sync-rust-source.sh" >&2

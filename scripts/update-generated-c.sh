@@ -112,7 +112,11 @@ chmod u+w "$OUT/zig.h"
 python3 "$ROOT/scripts/fix-generated-c-header.py" "$OUT/zig.h"
 cp "$ROOT/include/zova.h" "$OUT/zova.h"
 cp "$ROOT/include/zova_plugin.h" "$OUT/zova_plugin.h"
+# zova_sqlite.c is the SQLite translation unit of every native build: it
+# includes the unmodified sqlite3.c and adds the page module (#357).
 cp "$SQLITE_DIR/sqlite3.c" "$OUT/sqlite3.c"
+cp "$ROOT/src/zova_sqlite.c" "$OUT/zova_sqlite.c"
+cp "$ROOT/src/zova_sqlite.h" "$OUT/zova_sqlite.h"
 cp "$SQLITE_DIR/sqlite3.h" "$OUT/sqlite3.h"
 cp "$SQLITE_DIR/sqlite3ext.h" "$OUT/sqlite3ext.h"
 

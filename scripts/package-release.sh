@@ -317,7 +317,7 @@ if ! CARGO_TARGET_DIR="$TMP/cargo-target-zova-sys-package-list" cargo package --
 fi
 
 for backend in linux-x64 linux-arm64 darwin-x64 darwin-arm64 windows-x64; do
-    for file in zova_c.c sqlite3.c zig.h zova.h sqlite3.h sqlite3ext.h metadata.json cargo-target.txt version.txt; do
+    for file in zova_c.c sqlite3.c zova_sqlite.c zova_sqlite.h zig.h zova.h sqlite3.h sqlite3ext.h metadata.json cargo-target.txt version.txt; do
         if [ ! -f "$TMP/$PKG/bindings/rust/zova-sys-$backend/native/$file" ]; then
             echo "missing platform source: $backend/$file" >&2
             exit 1

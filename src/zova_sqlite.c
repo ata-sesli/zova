@@ -1,0 +1,333 @@
+/*
+** Zova's SQLite translation unit (#357; notes/zova-2.0-replication-design.md
+** F3 and F13, feasibility B4.1-B4.3).
+**
+** Every native build compiles THIS file instead of sqlite3.c, never both. It
+** includes the unmodified bundled amalgamation, so SQLite's private
+** (SQLITE_PRIVATE, static) functions are visible here, and adds one module:
+** zova_page_apply, a write-only page module that a replication standby uses to
+** apply source page images through SQLite's own pager and WAL writer.
+**
+** This file is the only Zova code allowed to use SQLite internals. Every
+** internal it uses is listed in zova_sqlite_inventory.md (S1-S4), and a
+** comment beside each use names the S4 item it relies on. Upgrading the
+** bundled SQLite requires the qualification in that inventory (Q1-Q5)
+** before the pin below moves.
+**
+** The browser package (bindings/wasm) keeps compiling the stock sqlite3.c
+** (decision O2).
+*/
+#include "sqlite3.c"
+
+/* Q1: the hard version pin. The S1-S4 inventory was taken from 3.53.4. */
+#if SQLITE_VERSION_NUMBER != 3053004
+#error "zova_sqlite.c is qualified for SQLite 3.53.4 only; see zova_sqlite_inventory.md (Q1-Q5)"
+#endif
+
+/* Q1: the qualified amalgamation's source ID. A modified amalgamation that
+** keeps the version number has another source ID, and registration refuses
+** it with SQLITE_MISMATCH. */
+#define ZOVA_SQLITE_QUALIFIED_SOURCE_ID \
+  "2026-07-24 19:02:57 bf7c7f30031888f4e796e429ab3978879485813aaca6f641c7b33e4e09459bcc"
+
+/*
+** zova_page_apply: a write-only copy of SQLite's sqlite_dbpage module.
+**
+**   CREATE TABLE x(schema TEXT, pgno INTEGER, data BLOB)
+**
+** INSERT INTO temp.zova_page_apply(schema, pgno, data) writes `data`, a
+** whole page image, as page `pgno` of attached database `schema`, inside the
+** connection's current transaction. A NULL `data` truncates `schema` to
+** `pgno - 1` pages at commit. Differences from sqlite_dbpage:
+**   - write-only: every scan is empty, and UPDATE and DELETE are refused;
+**   - a write transaction starts on the target b-tree only (dbpage starts one
+**     on every attached database), so the write set is exactly the schemas
+**     written (E2, H4);
+**   - not eponymous: the table exists only in `temp`, created by
+**     zova_page_apply_register. Creating it in any other schema is refused,
+**     so nothing is ever written to a member's sqlite_schema;
+**   - DIRECTONLY, so triggers and views cannot use it;
+**   - refuses `temp`, unknown schemas, page 0, a wrong image size and the
+**     pending-byte page;
+**   - truncations are kept per database and applied in xSync against the
+**     pager's page count (dbpage compares with the b-tree's cached count,
+**     which is stale after writes past the end);
+**   - no SQLITE_Defensive check: only the replication applier registers the
+**     module, on a connection that runs no user SQL.
+**
+** After COMMIT the caller must reset the connection's cache
+** (sqlite3_db_release_memory) before it reads a written schema through the
+** b-tree, and must not read a target schema through the b-tree inside the
+** apply transaction (S4 item 7).
+*/
+
+typedef struct ZovaPageApplyTable {
+  sqlite3_vtab base;
+  sqlite3 *db;
+  /* Pending truncation per database index: the new size, if aHasTrunc. */
+  Pgno aTrunc[SQLITE_MAX_ATTACHED + 2];
+  u8 aHasTrunc[SQLITE_MAX_ATTACHED + 2];
+} ZovaPageApplyTable;
+
+typedef struct ZovaPageApplyCursor {
+  sqlite3_vtab_cursor base;
+} ZovaPageApplyCursor;
+
+static int zovaPageApplyInit(sqlite3 *db, sqlite3_vtab **ppVtab){
+  ZovaPageApplyTable *pTab;
+  int rc;
+  /* S3: public virtual-table API. */
+  sqlite3_vtab_config(db, SQLITE_VTAB_DIRECTONLY);
+  rc = sqlite3_declare_vtab(db, "CREATE TABLE x(schema TEXT, pgno INTEGER, data BLOB)");
+  if( rc!=SQLITE_OK ) return rc;
+  pTab = sqlite3_malloc64(sizeof(*pTab));
+  if( pTab==0 ) return SQLITE_NOMEM;
+  memset(pTab, 0, sizeof(*pTab));
+  pTab->db = db;
+  *ppVtab = &pTab->base;
+  return SQLITE_OK;
+}
+
+/* xCreate differs from xConnect, so the module is not eponymous (S3). It
+** refuses every schema but temp. */
+static int zovaPageApplyCreate(
+  sqlite3 *db, void *pAux, int argc, const char *const *argv,
+  sqlite3_vtab **ppVtab, char **pzErr
+){
+  (void)pAux;
+  if( argc<2 || sqlite3_stricmp(argv[1], "temp")!=0 ){
+    *pzErr = sqlite3_mprintf("zova_page_apply: only temp may hold the table");
+    return SQLITE_ERROR;
+  }
+  return zovaPageApplyInit(db, ppVtab);
+}
+
+static int zovaPageApplyConnect(
+  sqlite3 *db, void *pAux, int argc, const char *const *argv,
+  sqlite3_vtab **ppVtab, char **pzErr
+){
+  (void)pAux; (void)argc; (void)argv; (void)pzErr;
+  return zovaPageApplyInit(db, ppVtab);
+}
+
+static int zovaPageApplyDisconnect(sqlite3_vtab *pVtab){
+  sqlite3_free(pVtab);
+  return SQLITE_OK;
+}
+
+/* Write-only: every scan is empty. */
+static int zovaPageApplyBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
+  (void)pVtab;
+  pInfo->estimatedCost = 1e99;
+  pInfo->estimatedRows = 0;
+  return SQLITE_OK;
+}
+
+static int zovaPageApplyOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
+  ZovaPageApplyCursor *pCsr;
+  (void)pVtab;
+  pCsr = sqlite3_malloc64(sizeof(*pCsr));
+  if( pCsr==0 ) return SQLITE_NOMEM;
+  memset(pCsr, 0, sizeof(*pCsr));
+  *ppCursor = &pCsr->base;
+  return SQLITE_OK;
+}
+
+static int zovaPageApplyClose(sqlite3_vtab_cursor *pCursor){
+  sqlite3_free(pCursor);
+  return SQLITE_OK;
+}
+
+static int zovaPageApplyFilter(
+  sqlite3_vtab_cursor *pCursor, int idxNum, const char *idxStr,
+  int argc, sqlite3_value **argv
+){
+  (void)pCursor; (void)idxNum; (void)idxStr; (void)argc; (void)argv;
+  return SQLITE_OK;
+}
+
+static int zovaPageApplyNext(sqlite3_vtab_cursor *pCursor){
+  (void)pCursor;
+  return SQLITE_OK;
+}
+
+static int zovaPageApplyEof(sqlite3_vtab_cursor *pCursor){
+  (void)pCursor;
+  return 1;
+}
+
+static int zovaPageApplyColumn(sqlite3_vtab_cursor *pCursor, sqlite3_context *ctx, int i){
+  (void)pCursor; (void)ctx; (void)i;
+  return SQLITE_OK;
+}
+
+static int zovaPageApplyRowid(sqlite3_vtab_cursor *pCursor, sqlite_int64 *pRowid){
+  (void)pCursor;
+  *pRowid = 0;
+  return SQLITE_OK;
+}
+
+static int zovaPageApplyFail(ZovaPageApplyTable *pTab, const char *zErr){
+  sqlite3_free(pTab->base.zErrMsg);
+  pTab->base.zErrMsg = sqlite3_mprintf("zova_page_apply: %s", zErr);
+  return SQLITE_ERROR;
+}
+
+/* INSERT INTO temp.zova_page_apply(schema, pgno, data). argv[0] is the old
+** rowid (NULL for an INSERT), argv[1] the new rowid, argv[2..4] the columns. */
+static int zovaPageApplyUpdate(
+  sqlite3_vtab *pVtab, int argc, sqlite3_value **argv, sqlite_int64 *pRowid
+){
+  ZovaPageApplyTable *pTab = (ZovaPageApplyTable *)pVtab;
+  sqlite3 *db = pTab->db;
+  const char *zSchema;
+  sqlite3_int64 iPgno;
+  Pgno pgno;
+  int iDb, szPage, rc;
+  Btree *pBt;
+  Pager *pPager;
+  DbPage *pDbPage = 0;
+
+  (void)pRowid;
+  if( argc==1 ) return zovaPageApplyFail(pTab, "cannot delete");
+  if( sqlite3_value_type(argv[0])!=SQLITE_NULL ){
+    return zovaPageApplyFail(pTab, "cannot update");
+  }
+  zSchema = (const char *)sqlite3_value_text(argv[2]);
+  if( zSchema==0 ) return zovaPageApplyFail(pTab, "schema required");
+  /* S1: sqlite3FindDbName. S2: sqlite3.aDb[].pBt. */
+  iDb = sqlite3FindDbName(db, zSchema);
+  if( iDb<0 ) return zovaPageApplyFail(pTab, "no such schema");
+  if( iDb==1 ) return zovaPageApplyFail(pTab, "temp is not a member");
+  if( iDb>=SQLITE_MAX_ATTACHED+2 ) return zovaPageApplyFail(pTab, "no such schema");
+  pBt = db->aDb[iDb].pBt;
+  if( pBt==0 ) return zovaPageApplyFail(pTab, "no b-tree");
+  if( sqlite3_value_type(argv[3])!=SQLITE_INTEGER ){
+    return zovaPageApplyFail(pTab, "bad page number");
+  }
+  iPgno = sqlite3_value_int64(argv[3]);
+  if( iPgno<1 || iPgno>0xfffffffe ) return zovaPageApplyFail(pTab, "bad page number");
+  pgno = (Pgno)iPgno;
+  szPage = sqlite3BtreeGetPageSize(pBt);
+
+  if( sqlite3_value_type(argv[4])==SQLITE_NULL ){
+    if( pgno<2 ) return zovaPageApplyFail(pTab, "cannot truncate below one page");
+    /* The truncation runs in xSync, inside the write transaction that
+    ** this begins (S4 items 1 and 8). */
+    rc = sqlite3BtreeBeginTrans(pBt, 1, 0);
+    if( rc==SQLITE_OK ){
+      pTab->aTrunc[iDb] = pgno - 1;
+      pTab->aHasTrunc[iDb] = 1;
+    }
+    return rc;
+  }
+  if( sqlite3_value_type(argv[4])!=SQLITE_BLOB || sqlite3_value_bytes(argv[4])!=szPage ){
+    return zovaPageApplyFail(pTab, "bad page value");
+  }
+  /* S2: PENDING_BYTE_PAGE over Btree.pBt (BtShared.pageSize). */
+  if( pgno==PENDING_BYTE_PAGE(pBt->pBt) ){
+    return zovaPageApplyFail(pTab, "pending-byte page");
+  }
+
+  /* S4 item 8: a write transaction, and the WAL write lock, on this b-tree
+  ** only. */
+  rc = sqlite3BtreeBeginTrans(pBt, 1, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  pPager = sqlite3BtreePager(pBt);
+  /* S4 item 3: a page past the end grows the pager's dbSize. */
+  rc = sqlite3PagerGet(pPager, pgno, &pDbPage, 0);
+  if( rc==SQLITE_OK ){
+    rc = sqlite3PagerWrite(pDbPage);
+    if( rc==SQLITE_OK ){
+      memcpy(sqlite3PagerGetData(pDbPage), sqlite3_value_blob(argv[4]), szPage);
+    }
+  }
+  sqlite3PagerUnref(pDbPage);
+  return rc;
+}
+
+static int zovaPageApplyBegin(sqlite3_vtab *pVtab){
+  ZovaPageApplyTable *pTab = (ZovaPageApplyTable *)pVtab;
+  memset(pTab->aHasTrunc, 0, sizeof(pTab->aHasTrunc));
+  return SQLITE_OK;
+}
+
+/* S4 item 1: vdbeCommit calls xSync before it commits the b-trees, so the
+** truncations set the size of each member's commit. */
+static int zovaPageApplySync(sqlite3_vtab *pVtab){
+  ZovaPageApplyTable *pTab = (ZovaPageApplyTable *)pVtab;
+  int i;
+  for(i=0; i<pTab->db->nDb && i<SQLITE_MAX_ATTACHED+2; i++){
+    Btree *pBt;
+    Pager *pPager;
+    int nPage = 0;
+    if( !pTab->aHasTrunc[i] ) continue;
+    pTab->aHasTrunc[i] = 0;
+    pBt = pTab->db->aDb[i].pBt;
+    if( pBt==0 ) continue;
+    pPager = sqlite3BtreePager(pBt);
+    sqlite3BtreeEnter(pBt);
+    sqlite3PagerPagecount(pPager, &nPage);
+    if( pTab->aTrunc[i]<(Pgno)nPage ){
+      sqlite3PagerTruncateImage(pPager, pTab->aTrunc[i]);
+    }
+    sqlite3BtreeLeave(pBt);
+  }
+  return SQLITE_OK;
+}
+
+/* S4 item 9: no xSavepoint; a rollback only clears the pending truncations. */
+static int zovaPageApplyRollbackTo(sqlite3_vtab *pVtab, int iSavepoint){
+  ZovaPageApplyTable *pTab = (ZovaPageApplyTable *)pVtab;
+  (void)iSavepoint;
+  memset(pTab->aHasTrunc, 0, sizeof(pTab->aHasTrunc));
+  return SQLITE_OK;
+}
+
+static int zovaPageApplyRollback(sqlite3_vtab *pVtab){
+  return zovaPageApplyRollbackTo(pVtab, 0);
+}
+
+static sqlite3_module zovaPageApplyModule = {
+  2,                          /* iVersion */
+  zovaPageApplyCreate,        /* xCreate */
+  zovaPageApplyConnect,       /* xConnect */
+  zovaPageApplyBestIndex,     /* xBestIndex */
+  zovaPageApplyDisconnect,    /* xDisconnect */
+  zovaPageApplyDisconnect,    /* xDestroy */
+  zovaPageApplyOpen,          /* xOpen */
+  zovaPageApplyClose,         /* xClose */
+  zovaPageApplyFilter,        /* xFilter */
+  zovaPageApplyNext,          /* xNext */
+  zovaPageApplyEof,           /* xEof */
+  zovaPageApplyColumn,        /* xColumn */
+  zovaPageApplyRowid,         /* xRowid */
+  zovaPageApplyUpdate,        /* xUpdate */
+  zovaPageApplyBegin,         /* xBegin */
+  zovaPageApplySync,          /* xSync */
+  0,                          /* xCommit */
+  zovaPageApplyRollback,      /* xRollback */
+  0,                          /* xFindFunction */
+  0,                          /* xRename */
+  0,                          /* xSavepoint */
+  0,                          /* xRelease */
+  zovaPageApplyRollbackTo,    /* xRollbackTo */
+  0,                          /* xShadowName */
+  0                           /* xIntegrity */
+};
+
+/* Register zova_page_apply on `db` and create its only table,
+** temp.zova_page_apply. Returns SQLITE_MISMATCH, and registers nothing, if
+** the SQLite in this translation unit is not the qualified one (Q1). */
+int zova_page_apply_register(sqlite3 *db){
+  int rc;
+  if( strcmp(sqlite3_sourceid(), ZOVA_SQLITE_QUALIFIED_SOURCE_ID)!=0 ){
+    return SQLITE_MISMATCH;
+  }
+  rc = sqlite3_create_module_v2(db, "zova_page_apply", &zovaPageApplyModule, 0, 0);
+  if( rc==SQLITE_OK ){
+    rc = sqlite3_exec(db,
+        "CREATE VIRTUAL TABLE temp.zova_page_apply USING zova_page_apply", 0, 0, 0);
+  }
+  return rc;
+}

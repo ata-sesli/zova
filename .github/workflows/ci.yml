@@ -157,6 +157,9 @@ jobs:
       - run: python3 -m unittest scripts/tests/test_python_version.py scripts/tests/test_bump_version.py
       - run: python3 -m unittest scripts/tests/test_abi_coverage.py
       - run: python3 scripts/check-abi-coverage.py
+      # Q2 of src/zova_sqlite_inventory.md: the SQLite internals behind the
+      # page module are unchanged.
+      - run: python3 scripts/check-sqlite-internals.py
       - name: Prepare bundled Python sources for repository version checks
         run: sh bindings/python/tools/sync-rust-source.sh
       - run: sh scripts/check-versions.sh

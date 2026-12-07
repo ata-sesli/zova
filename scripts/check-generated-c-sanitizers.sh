@@ -43,7 +43,7 @@ clang -std=c11 \
     -c "$BUNDLE/zova_c.c" \
     -o "$TMP/zova_c.o"
 
-echo "compiling vendored SQLite with ASan and UBSan"
+echo "compiling the SQLite translation unit (zova_sqlite.c) with ASan and UBSan"
 # shellcheck disable=SC2086
 clang -std=c99 \
     $SANITIZE \
@@ -57,7 +57,7 @@ clang -std=c99 \
     -DSQLITE_ENABLE_SNAPSHOT \
     -DSQLITE_MAX_ATTACHED=30 \
     -I "$BUNDLE" \
-    -c "$BUNDLE/sqlite3.c" \
+    -c "$BUNDLE/zova_sqlite.c" \
     -o "$TMP/sqlite3.o"
 
 echo "linking sanitized C ABI smoke binary"
