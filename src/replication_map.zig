@@ -291,6 +291,6 @@ fn rewrite(main_path: []const u8, dir: [:0]const u8, records: []const Record) Er
         if (sidecar_module.syncDurably(fd, .full) != 0) return error.Io;
     }
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    if (std.c.rename(tmp.ptr, (try mapPath(&path_buffer, main_path, "")).ptr) != 0) return error.Io;
+    if (sys.rename(tmp.ptr, (try mapPath(&path_buffer, main_path, "")).ptr) != 0) return error.Io;
     try syncDir(dir);
 }
