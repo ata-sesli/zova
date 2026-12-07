@@ -1905,12 +1905,37 @@ const SnapPage = extern struct {
     /// Per slot, its member file as the last handle left it, written before
     /// `clean` is set. A write outside the protocol changes it. See `recover`.
     stamps: [max_members]FileStamp,
+    /// Replication (#358): volatile state shared by a replicated set's
+    /// handles, zero on any other set. The durable state is the replication
+    /// state file (`repl_state.zig`).
+    repl: ReplShared,
+};
+
+/// The shared page's replication fields. Reset with the page by an opener
+/// that is alone (`recoverAlone`). Reserved by layout 7 so that the source
+/// history (#360) and the copier (#361) add no layout of their own.
+const ReplShared = extern struct {
+    /// Commits published since the page was reset; a waiter for new history
+    /// waits for it to pass the value it last saw.
+    commit_seq: u64,
+    /// Handles waiting for `commit_seq` to change.
+    waiters: u32,
+    reserved: u32,
+    /// Per slot, the last frame of its current generation that a copier has
+    /// seen.
+    seen_frame: [max_members]u32,
+    reserved2: u32,
+    /// Frames and bytes copied since the page was reset (diagnostics).
+    copied_frames: u64,
+    copied_bytes: u64,
 };
 const snap_page_size = 16384;
 /// `SnapPage.layout` of a multi-writer set. 5: `Entry.op` (#295). 6: the
 /// set's handles no longer take SQLite's WAL write lock, only pin it
 /// (`pinWriteLock`); a build that still takes it would wait on every pin.
-pub const snap_layout: u32 = 6;
+/// 7: `repl` (#358), so that a build without replication never shares a
+/// replicated set's page.
+pub const snap_layout: u32 = 7;
 
 comptime {
     std.debug.assert(@sizeOf(Entry) == 32);
@@ -1928,6 +1953,9 @@ comptime {
     std.debug.assert(@offsetOf(Data, "hdr") == 256);
     std.debug.assert(@offsetOf(Data, "commit") == 1744);
     std.debug.assert(@offsetOf(Data, "fenced") == 3792);
+    std.debug.assert(@offsetOf(SnapPage, "stamps") == 9632);
+    std.debug.assert(@offsetOf(SnapPage, "repl") == 11368);
+    std.debug.assert(@sizeOf(ReplShared) == 160);
     std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
 }
 const ckpt_started: u64 = 1 << 32;
@@ -3206,6 +3234,7 @@ pub const Conn = struct {
             @atomicStore(u64, &p.ckpt, 0, .seq_cst);
         }
         p.data = std.mem.zeroes([2]Data);
+        p.repl = std.mem.zeroes(ReplShared);
         @atomicStore(u64, &p.cur, 0, .seq_cst);
         @atomicStore(u64, &p.ctr, @max(@atomicLoad(u64, &p.ctr, .seq_cst), max_txn), .seq_cst);
         // Membership, from the member list this handle read at open.

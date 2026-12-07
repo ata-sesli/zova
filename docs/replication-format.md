@@ -167,6 +167,84 @@ Rules:
   segment file covers, is decided by the source history (#360) and the standby
   (#363). New files follow the directory-sync rule of #302.
 
+## Replication state file
+
+A replication-enabled set keeps the state that decides whether WAL frames may
+be reclaimed in `<main>-repl/state`, next to the main database file.
+`src/cwal/repl_state.zig` implements it. Normal commits never read or write
+it; copies, seals, membership steps and invalidations store it (#360, #361).
+
+The file is exactly 16384 bytes: two slots of 8192 bytes. Each store writes
+the slot that does not hold the current state, with the next sequence number,
+and makes it durable (`fdatasync`; `F_FULLFSYNC` on macOS, falling back to
+`fsync`). A load takes the valid slot with the higher `seq`, so a torn store
+leaves the previous state in force.
+
+Slot (offsets in bytes):
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 8 | `magic` | `ZOVARSTA` |
+| 8 | 4 | `format_version` | 1 |
+| 12 | 4 | `slot_length` | 8192 |
+| 16 | 8 | `seq` | store sequence number, from 1 |
+| 24 | 16 | `history_id` | the set's history |
+| 40 | 4 | `policy` | 0 invalidate, 1 retain, 2 backpressure |
+| 44 | 4 | reserved | 0 |
+| 48 | 8 | `copy_lag_limit_bytes` | 0: none |
+| 56 | 8 | `retention_limit_bytes` | 0: none |
+| 64 | 4 | `invalidated` | 0 or 1 |
+| 68 | 4 | `reason` | 1 copy lag, 2 retention; 0 when not invalidated |
+| 72 | 4 | `slot` | the member slot whose limit was hit, below 31 |
+| 76 | 4 | reserved | 0 |
+| 80 | 8 | `k` | the last valid position |
+| 88 | 8 | `time` | Unix seconds, signed |
+| 96 | 8 | `first_k` | the oldest retained envelope, at least 1 |
+| 104 | 8 | `durable_k` | the last durable envelope; 0 when none |
+| 112 | 16 | reserved | 0 |
+| 128 | 31 × 64 | members | one record per member slot |
+| 2112 | 6076 | reserved | 0 |
+| 8188 | 4 | `crc` | `crc32c` of bytes 0 through 8187 |
+
+Member record:
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 4 | `status` | 0 absent, 1 bootstrapping, 2 streaming |
+| 4 | 4 | `seal` | 0 none, 1 restart, 2 delete |
+| 8 | 8 | `incarnation` | the member file's identity in this history |
+| 16 | 8 | `generation` | the member's current Zova WAL generation |
+| 24 | 4 | `frame` | the last copied frame of `generation` |
+| 28 | 4 | `seal_frame` | the frame `generation` was sealed at; 0 without a seal |
+| 32 | 8 | `cumulative` | frames copied in this incarnation |
+| 40 | 24 | reserved | 0 |
+
+Rules:
+
+- The slot checks follow the envelope order: `magic`, then `format_version`
+  (`UnsupportedZovaVersion`), then `slot_length` and `crc`. A slot that fails
+  any check is invalid; so is one with `seq` 0, an unassigned value, a nonzero
+  reserved field, `first_k` 0 or later than `durable_k + 1`, an absent member
+  with any nonzero field, a present member with `incarnation` 0, or a
+  `seal_frame` without a `seal`.
+- Recovery fails closed with `ReplicationStateCorrupt` when neither slot is
+  valid, when both valid slots have the same `seq`, or when the retained
+  history contradicts the state: another `history_id`, a last retained
+  envelope before `durable_k`, or (when the state retains envelopes) a first
+  retained envelope later than `first_k`. Retained envelopes after
+  `durable_k` are not a contradiction: the owner truncates them.
+- Either slot in another `format_version` refuses the file with
+  `UnsupportedZovaVersion`.
+- Writers hold `flock(LOCK_EX)` on the state file from the load a new state
+  is derived from through its store.
+- A store that advances `durable_k` (and so permits WAL reclamation) first
+  makes every archive file it depends on durable, then writes and syncs the
+  slot.
+- Creation follows #302: the directory `<main>-repl` must not exist; the file
+  is created exclusively, written in full (slot 0 with `seq` 1, slot 1 zero),
+  synced with `fsync`, and then the new directory and its parent directory
+  are synced.
+
 ## Limits
 
 - At most 31 entries per envelope (main and 30 bound stores).
