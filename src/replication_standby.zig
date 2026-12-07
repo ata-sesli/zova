@@ -67,6 +67,85 @@ pub fn memberPath(buffer: []u8, main_path: []const u8, slot: u32, incarnation: u
     return std.fmt.bufPrintSentinel(buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/" ++ members_name ++ "/{d}-{d}.zova", .{ main_path, slot, incarnation }, 0) catch error.Io;
 }
 
+/// Create a standby at `main_path` from the bootstrap in `bootstrap_dir`:
+/// `position` (`encodeBootstrapPosition`: the history, `k` and the cut) and
+/// `<slot>.zova` for each member of the cut, main's being `0.zova`, each
+/// exactly `db_pages` pages of `page_size` bytes.
+///
+/// Neither `main_path` (nor its `-wal` or `-shm`) nor `<main>-standby` may
+/// exist (`DestinationExists`). The files are copied and synced first, the
+/// apply record is written last (#302): a crash before it leaves a standby
+/// that needs a bootstrap, which the caller deletes and creates again.
+pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const position_path = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_position_name, .{bootstrap_dir}, 0) catch return error.Io;
+    const record = try readBootstrapPosition(position_path);
+
+    for ([_][]const u8{ "", "-wal", "-shm" }) |suffix| {
+        const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ main_path, suffix }, 0) catch return error.Io;
+        if (std.c.access(name.ptr, sys.F_OK) == 0) return error.DestinationExists;
+    }
+    try Sidecar.createDir(main_path);
+
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const sidecar_dir = try sidecar_module.dirPath(&dir_buffer, main_path);
+    if (record.cut.len > 1) {
+        var members_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const members_dir = std.fmt.bufPrintSentinel(&members_buffer, "{s}/" ++ members_name, .{sidecar_dir}, 0) catch return error.Io;
+        if (std.c.mkdir(members_dir.ptr, 0o755) != 0) return error.Io;
+        for (record.cut.slice()[1..]) |member| {
+            var to_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            try copyBootstrapMember(bootstrap_dir, member, try memberPath(&to_buffer, main_path, member.slot, member.incarnation));
+        }
+        try syncDir(members_dir);
+    }
+    try syncDir(sidecar_dir);
+    var main_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try copyBootstrapMember(bootstrap_dir, record.cut.members[0], try memberPath(&main_buffer, main_path, 0, record.cut.members[0].incarnation));
+    try syncDir(sidecar_module.parentOf(sidecar_dir));
+    try Sidecar.createRecord(main_path, &record);
+}
+
+fn readBootstrapPosition(path: [:0]const u8) Error!Record {
+    const fd = sidecar_module.libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    if (fd < 0) return error.ReplicationNeedsBootstrap;
+    defer _ = sys.close(fd);
+    if (sidecar_module.fileSize(fd) != sidecar_module.record_slot_len) return error.ReplicationNeedsBootstrap;
+    var bytes: [sidecar_module.record_slot_len]u8 = undefined;
+    try sidecar_module.readExact(fd, &bytes, 0);
+    return sidecar_module.decodeBootstrapPosition(&bytes);
+}
+
+/// Copy `<bootstrap_dir>/<slot>.zova` to the new file `to`, checking its
+/// size and page size against the cut, and sync it.
+fn copyBootstrapMember(bootstrap_dir: []const u8, member: Member, to: [:0]const u8) Error!void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const from = std.fmt.bufPrintSentinel(&buffer, "{s}/{d}.zova", .{ bootstrap_dir, member.slot }, 0) catch return error.Io;
+    const in = sidecar_module.libc.open(from.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    if (in < 0) return error.ReplicationNeedsBootstrap;
+    defer _ = sys.close(in);
+    const len = @as(u64, member.db_pages) * member.page_size;
+    if (sidecar_module.fileSize(in) != len) return error.ReplicationFormatCorrupt;
+    var header: [100]u8 = undefined;
+    try sidecar_module.readExact(in, &header, 0);
+    const stored = std.mem.readInt(u16, header[16..18], .big);
+    if ((if (stored == 1) 65536 else @as(u32, stored)) != member.page_size) return error.ReplicationFormatCorrupt;
+
+    const out = sidecar_module.libc.open(to.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
+    if (out < 0) return if (std.c._errno().* == sys.EEXIST) error.DestinationExists else error.Io;
+    defer _ = sys.close(out);
+    var chunk: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < len) {
+        const n: usize = @intCast(@min(chunk.len, len - offset));
+        try sidecar_module.readExact(in, chunk[0..n], offset);
+        try writeAll(out, chunk[0..n], offset);
+        offset += n;
+    }
+    // A new file: fsync, not fdatasync, so its size reaches the disk.
+    if (sidecar_module.syncDurably(out, .full) != 0) return error.Io;
+}
+
 pub const Applier = struct {
     allocator: std.mem.Allocator,
     main_path: [:0]u8,

@@ -45,6 +45,8 @@ const crc32c = std.hash.crc.@"CRC-32/ISCSI";
 pub const HistoryId = format.HistoryId;
 
 pub const Error = error{
+    /// `create`: the sidecar directory exists already.
+    DestinationExists,
     Io,
     NoMemory,
     /// Another handle has the standby open.
@@ -72,6 +74,10 @@ pub const segment_extension = ".seg";
 pub const segment_digits = 20;
 
 pub const record_magic = "ZOVASAPP";
+/// A bootstrap's `position` file: one slot of the apply record's layout
+/// with this magic and `seq` 1 (`Standby.create`).
+pub const bootstrap_magic = "ZOVABOOT";
+pub const bootstrap_position_name = "position";
 pub const record_version: u32 = 1;
 pub const record_slot_len = 4096;
 pub const record_file_len = 2 * record_slot_len;
@@ -173,9 +179,18 @@ pub const Record = struct {
 };
 
 pub fn encodeRecordSlot(record: *const Record, seq: u64, out: *[record_slot_len]u8) void {
+    encodeSlot(record_magic, record, seq, out);
+}
+
+/// A bootstrap's `position` file.
+pub fn encodeBootstrapPosition(record: *const Record, out: *[record_slot_len]u8) void {
+    encodeSlot(bootstrap_magic, record, 1, out);
+}
+
+fn encodeSlot(magic: *const [8]u8, record: *const Record, seq: u64, out: *[record_slot_len]u8) void {
     std.debug.assert(seq != 0 and record.cut.valid() and record.cut_generation <= record.k);
     @memset(out, 0);
-    @memcpy(out[0..8], record_magic);
+    @memcpy(out[0..8], magic);
     put32(out, 8, record_version);
     put32(out, 12, record_slot_len);
     put64(out, 16, seq);
@@ -202,7 +217,18 @@ pub const DecodedRecord = struct { seq: u64, record: Record };
 /// zero, or failing its CRC or the field rules) is `ReplicationNeedsBootstrap`;
 /// a record of another version is `UnsupportedZovaVersion`.
 pub fn decodeRecordSlot(bytes: *const [record_slot_len]u8) Error!DecodedRecord {
-    if (!std.mem.eql(u8, bytes[0..8], record_magic)) return error.ReplicationNeedsBootstrap;
+    return decodeSlot(record_magic, bytes);
+}
+
+/// A bootstrap's `position` file; invalid is `ReplicationNeedsBootstrap`.
+pub fn decodeBootstrapPosition(bytes: *const [record_slot_len]u8) Error!Record {
+    const decoded = try decodeSlot(bootstrap_magic, bytes);
+    if (decoded.seq != 1) return error.ReplicationNeedsBootstrap;
+    return decoded.record;
+}
+
+fn decodeSlot(magic: *const [8]u8, bytes: *const [record_slot_len]u8) Error!DecodedRecord {
+    if (!std.mem.eql(u8, bytes[0..8], magic)) return error.ReplicationNeedsBootstrap;
     if (get32(bytes, 8) != record_version) return error.UnsupportedZovaVersion;
     if (get32(bytes, 12) != record_slot_len) return error.ReplicationNeedsBootstrap;
     if (crc32c.hash(bytes[0..record_crc_offset]) != get32(bytes, record_crc_offset)) return error.ReplicationNeedsBootstrap;
@@ -337,9 +363,26 @@ pub const Sidecar = struct {
     /// with `initial` as its apply record. The sidecar directory must not
     /// exist yet. Follows #302.
     pub fn create(main_path: []const u8, initial: *const Record) Error!void {
+        try createDir(main_path);
+        try createRecord(main_path, initial);
+    }
+
+    /// The first half of `create`: the sidecar directory, which must not
+    /// exist yet (`DestinationExists`). Until `createRecord` the standby
+    /// needs a bootstrap, so a caller can put files in it first.
+    pub fn createDir(main_path: []const u8) Error!void {
         var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const dir = try dirPath(&dir_buffer, main_path);
-        if (std.c.mkdir(dir.ptr, 0o755) != 0) return error.Io;
+        if (std.c.mkdir(dir.ptr, 0o755) != 0) {
+            return if (std.c._errno().* == sys.EEXIST) error.DestinationExists else error.Io;
+        }
+    }
+
+    /// The second half of `create`: `envelopes/` and the apply record, then
+    /// the directories down to the parent's.
+    pub fn createRecord(main_path: []const u8, initial: *const Record) Error!void {
+        var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const dir = try dirPath(&dir_buffer, main_path);
         var envelopes_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const envelopes_dir = std.fmt.bufPrintSentinel(&envelopes_buffer, "{s}/" ++ envelopes_name, .{dir}, 0) catch return error.Io;
         if (std.c.mkdir(envelopes_dir.ptr, 0o755) != 0) return error.Io;
@@ -694,14 +737,14 @@ pub fn syncDir(path: [:0]const u8) Error!void {
 
 /// `path`'s parent directory, NUL-terminated in place of the last separator,
 /// or "." for a bare name.
-fn parentOf(path: [:0]u8) [:0]const u8 {
+pub fn parentOf(path: [:0]u8) [:0]const u8 {
     const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return ".";
     if (slash == 0) return "/";
     path[slash] = 0;
     return path[0..slash :0];
 }
 
-fn fileSize(fd: c_int) ?u64 {
+pub fn fileSize(fd: c_int) ?u64 {
     const end = sys.lseek(fd, 0, sys.SEEK_END);
     if (end < 0) return null;
     return @intCast(end);
