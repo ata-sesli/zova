@@ -61,13 +61,18 @@ rules.
 Since 2.0, the commit protocol recorded in `_zova_meta.commit_protocol`
 decides how a current-format database opens:
 
-| Format and `commit_protocol` | Open result | `zova format` / `zova doctor` `protocol` |
+| Format and `commit_protocol` | Open result | `zova format` / `zova doctor` / `zova info` `protocol` |
 | --- | --- | --- |
 | 16, `cwal-2` | opens as a CWAL set | `cwal-2` |
+| 16, `cwal-2-repl` | opens as a CWAL set with replication enabled; Zova 1.x and 2.0 development builds that predate replication refuse it with `UnsupportedZovaVersion` | `cwal-2-repl` |
 | 16, absent | opens as plain WAL | `plain WAL (2.0)` |
 | 16, any other value | `UnsupportedZovaVersion` | `unsupported` |
 | 15, `cwal-1` (Zova 1.6.0 experimental CWAL) | `MigrationRequired` | `cwal-1 (migrate required)` |
 | 9 through 15, otherwise | `MigrationRequired` | `1.x (migrate required)` |
+
+The history segments and standby envelopes of a replication-enabled set have
+their own versioned format, specified in
+[Replication envelope and segment format](replication-format.md).
 
 A new native database is format 16 and a one-member `cwal-2` set, unless its
 create options ask for plain WAL; a build without CWAL (Windows) and an

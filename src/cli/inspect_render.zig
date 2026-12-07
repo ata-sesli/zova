@@ -77,6 +77,7 @@ pub fn writeInfoText(stdout: *std.Io.Writer, path: []const u8, summary: Database
         summary.private_table_count,
     });
     try stdout.print("commit_protocol: {s}\n", .{@tagName(summary.commit_protocol)});
+    if (summary.protocol) |protocol| try stdout.print("protocol: {s}\n", .{protocol.label()});
 }
 
 pub fn writeInfoJson(stdout: *std.Io.Writer, summary: DatabaseSummary) !void {
@@ -91,6 +92,11 @@ pub fn writeInfoJson(stdout: *std.Io.Writer, summary: DatabaseSummary) !void {
     try stdout.writeAll(",\n  \"format_version\": ");
     try writeJsonString(stdout, summary.format_version);
     try stdout.print(",\n  \"commit_protocol\": \"{s}\",\n", .{@tagName(summary.commit_protocol)});
+    if (summary.protocol) |protocol| {
+        try stdout.writeAll("  \"protocol\": ");
+        try writeJsonString(stdout, protocol.label());
+        try stdout.writeAll(",\n");
+    }
     try stdout.print(
         \\  "files": {{
         \\    "database_bytes": {d},
