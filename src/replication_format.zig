@@ -101,7 +101,7 @@ pub fn encode(envelope: Envelope, out: []u8) void {
     var off: usize = envelope_header_len;
     for (envelope.entries) |entry| {
         put32(out, off, entry.slot);
-        put32(out, off + 4, @intFromEnum(entry.kind));
+        put32(out, off + 4, @backingInt(entry.kind));
         put32(out, off + 8, entry.page_size);
         put32(out, off + 12, entry.db_pages);
         put64(out, off + 16, entry.incarnation);
@@ -207,11 +207,11 @@ pub fn decode(bytes: []const u8) Error!EnvelopeView {
             if (slot <= p) return error.ReplicationFormatCorrupt;
         } else if (slot != 0) return error.ReplicationFormatCorrupt;
         previous_slot = slot;
-        if (kind != @intFromEnum(EntryKind.delta) and kind != @intFromEnum(EntryKind.bootstrap)) return error.ReplicationFormatCorrupt;
+        if (kind != @backingInt(EntryKind.delta) and kind != @backingInt(EntryKind.bootstrap)) return error.ReplicationFormatCorrupt;
         if (page_size < min_page_size or page_size > max_page_size or !std.math.isPowerOfTwo(page_size)) return error.ReplicationFormatCorrupt;
         if (get64(bytes, off + 16) == 0) return error.ReplicationFormatCorrupt;
         if (get32(bytes, off + 36) != 0 or get32(bytes, off + 52) != 0) return error.ReplicationFormatCorrupt;
-        if (kind == @intFromEnum(EntryKind.bootstrap) and page_count != db_pages) return error.ReplicationFormatCorrupt;
+        if (kind == @backingInt(EntryKind.bootstrap) and page_count != db_pages) return error.ReplicationFormatCorrupt;
         off += entry_header_len;
         const record_len = 4 + @as(usize, page_size);
         if (page_count > (body_len - off) / record_len) return error.ReplicationFormatCorrupt;
@@ -241,7 +241,7 @@ fn readEntry(bytes: []const u8, off: usize) EntryView {
     const start = off + entry_header_len;
     return .{
         .slot = get32(bytes, off),
-        .kind = @enumFromInt(get32(bytes, off + 4)),
+        .kind = @fromBackingInt(@intCast(get32(bytes, off + 4))),
         .page_size = page_size,
         .db_pages = get32(bytes, off + 12),
         .incarnation = get64(bytes, off + 16),
@@ -264,7 +264,7 @@ pub const SegmentHeader = struct {
         @memcpy(out[0..8], segment_magic);
         put32(out, 8, format_version);
         put32(out, 12, segment_header_len);
-        put32(out, 16, @intFromEnum(header.role));
+        put32(out, 16, @backingInt(header.role));
         @memcpy(out[24..40], &header.history_id);
         put64(out, 40, header.first_k);
         put32(out, 60, crc32c.hash(out[0..60]));
@@ -278,11 +278,11 @@ pub const SegmentHeader = struct {
         if (bytes.len < segment_header_len or get32(bytes, 12) != segment_header_len) return error.ReplicationFormatCorrupt;
         if (crc32c.hash(bytes[0..60]) != get32(bytes, 60)) return error.ReplicationFormatCorrupt;
         const role = get32(bytes, 16);
-        if (role != @intFromEnum(SegmentRole.source) and role != @intFromEnum(SegmentRole.standby)) return error.ReplicationFormatCorrupt;
+        if (role != @backingInt(SegmentRole.source) and role != @backingInt(SegmentRole.standby)) return error.ReplicationFormatCorrupt;
         if (get32(bytes, 20) != 0 or !std.mem.allEqual(u8, bytes[48..60], 0)) return error.ReplicationFormatCorrupt;
         const first_k = get64(bytes, 40);
         if (first_k == 0) return error.ReplicationFormatCorrupt;
-        return .{ .role = @enumFromInt(role), .history_id = bytes[24..40].*, .first_k = first_k };
+        return .{ .role = @fromBackingInt(@intCast(role)), .history_id = bytes[24..40].*, .first_k = first_k };
     }
 };
 

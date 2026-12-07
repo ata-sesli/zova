@@ -25,7 +25,7 @@ const q4 = page(1024, 9);
 fn sampleEnvelope(k: u64) format.Envelope {
     const Static = struct {
         const main_pages = [_]format.Page{ .{ .pgno = 1, .image = &p1 }, .{ .pgno = 3, .image = &p3 } };
-        const store_pages = [_]format.Page{ .{ .pgno = 1, .image = &p2 } };
+        const store_pages = [_]format.Page{.{ .pgno = 1, .image = &p2 }};
         const tail_pages = [_]format.Page{ .{ .pgno = 1, .image = &q1 }, .{ .pgno = 4, .image = &q4 } };
         const entries = [_]format.Entry{
             .{ .slot = 0, .kind = .delta, .page_size = 512, .db_pages = 3, .incarnation = 1, .generation = 4, .frame = 17, .cumulative = 120, .pages = &main_pages },
