@@ -844,7 +844,7 @@ pub fn build(b: *std.Build) void {
         "test-replication",
         "Run replication format, identity and state file tests",
         "src/test_replication_root.zig",
-        &.{ "replication_format_tests", "database_replication_identity_tests", "replication_state_tests" },
+        &.{ "replication_format_tests", "database_replication_identity_tests", "replication_state_tests", "replication_sidecar_tests" },
         target,
         optimize,
         zova_build_options,
