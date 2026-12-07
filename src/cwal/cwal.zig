@@ -23,6 +23,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("sqlite_c");
 const sys = @import("cwal_sys");
+/// The source history of a replication-enabled set (#360).
+pub const repl_source = @import("repl_source.zig");
 
 /// The libc functions that Zig's std declares as well, called through
 /// `std.c` instead of `cwal_sys`: generated C must not declare one function
@@ -1224,6 +1226,12 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             if (offset == wal_read_lock0 + 1) cn.stats.mark_skips += 1;
             return c.SQLITE_BUSY;
         }
+        // The retention gate (#360 G1): SQLite takes read slots 1..4
+        // exclusive together only to restart or truncate the WAL.
+        if (cn.repl) |r| if (offset == wal_read_lock0 + 1 and n == 4 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) {
+            const live = liveOf(f) orelse return c.SQLITE_BUSY;
+            if (!r.gate(f.member, live)) return c.SQLITE_BUSY;
+        };
         // A read of a member the open transaction did not declare (#313).
         if (flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_SHARED and n == 1 and
             offset >= wal_read_lock0 and offset < wal_read_lock0 + 5 and cn.outsideFootprint(f.member, false))
@@ -1911,24 +1919,8 @@ const SnapPage = extern struct {
     repl: ReplShared,
 };
 
-/// The shared page's replication fields. Reset with the page by an opener
-/// that is alone (`recoverAlone`). Reserved by layout 7 so that the source
-/// history (#360) and the copier (#361) add no layout of their own.
-const ReplShared = extern struct {
-    /// Commits published since the page was reset; a waiter for new history
-    /// waits for it to pass the value it last saw.
-    commit_seq: u64,
-    /// Handles waiting for `commit_seq` to change.
-    waiters: u32,
-    reserved: u32,
-    /// Per slot, the last frame of its current generation that a copier has
-    /// seen.
-    seen_frame: [max_members]u32,
-    reserved2: u32,
-    /// Frames and bytes copied since the page was reset (diagnostics).
-    copied_frames: u64,
-    copied_bytes: u64,
-};
+/// The shared page's replication fields (layout 7): `repl_source.Shared`.
+const ReplShared = repl_source.Shared;
 const snap_page_size = 16384;
 /// `SnapPage.layout` of a multi-writer set. 5: `Entry.op` (#295). 6: the
 /// set's handles no longer take SQLite's WAL write lock, only pin it
@@ -1955,7 +1947,7 @@ comptime {
     std.debug.assert(@offsetOf(Data, "fenced") == 3792);
     std.debug.assert(@offsetOf(SnapPage, "stamps") == 9632);
     std.debug.assert(@offsetOf(SnapPage, "repl") == 11368);
-    std.debug.assert(@sizeOf(ReplShared) == 160);
+    std.debug.assert(@sizeOf(ReplShared) == 280);
     std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
 }
 const ckpt_started: u64 = 1 << 32;
@@ -2014,6 +2006,19 @@ fn readHeaderCopies(f: *File, out: *[48]u8) ?bool {
     realMethods(f).xShmBarrier.?(f.real);
     for (&second, 0..) |*b, i| b.* = shm[48 + i];
     return hdrValid(out, &second);
+}
+
+/// f's member's live WAL, for the source history (#360); null if the
+/// wal-index header is not mapped or not valid.
+fn liveOf(f: *File) ?repl_source.Live {
+    var h: [48]u8 = undefined;
+    if (!(readHeaderCopies(f, &h) orelse return null)) return null;
+    const psz = std.mem.readInt(u16, h[14..16], native_endian);
+    return .{
+        .salts = h[32..40].*,
+        .mx = hdrMx(&h),
+        .page_size = if (psz == 1) 65536 else psz,
+    };
 }
 
 fn lowestSlot(mask: u32) usize {
@@ -2086,6 +2091,10 @@ pub const Options = struct {
     /// Slots of a bind's candidate (`pending`) at open: an opener that is
     /// alone puts them on the page as pending (#295 section 4.8).
     pending: u32 = 0,
+    /// The set declares `cwal-2-repl`: the handle opens the source history
+    /// (`repl_source.zig`), runs the retention gate and observes commits.
+    /// Read once at open; without it no replication code runs (4.5).
+    replication: bool = false,
 };
 
 /// The members a set lists (#295): per slot, the member's resolved path
@@ -2296,6 +2305,8 @@ pub const Conn = struct {
     /// `holdAlone`: no other handle has the set open; the gates let this
     /// one write and checkpoint without reservations.
     alone_held: bool = false,
+    /// The source history (`Options.replication`), or null.
+    repl: ?*repl_source.Source = null,
 
     // Transaction state.
     txn: Txn = .none,
@@ -2464,6 +2475,7 @@ pub const Conn = struct {
             if (!std.ascii.eqlIgnoreCase(options.synchronous, "FULL") and !std.ascii.eqlIgnoreCase(options.synchronous, "EXTRA")) return error.ProtocolViolation;
             try conn.acquireMembers();
             try conn.openCoordination();
+            if (options.replication) conn.repl = repl_source.Source.open(conn.paths[0], &conn.snap.?.repl) catch return error.Io;
         }
         try conn.openSqlite(options);
         if (options.mode == .cwal and try conn.aloneAfterMapping()) {
@@ -2591,6 +2603,10 @@ pub const Conn = struct {
         }
         // A CWAL handle checkpoints before a write instead (`autoCheckpoint`).
         _ = c.sqlite3_wal_autocheckpoint(db, if (options.mode == .plain) @intCast(options.autocheckpoint) else 0);
+        // The post-commit observation (#360). CWAL turns SQLite's own
+        // autocheckpoint off above, so the WAL hook is free; none on a set
+        // without replication.
+        if (conn.repl != null) _ = c.sqlite3_wal_hook(db, replWalHook, conn);
         if (options.mode == .cwal) {
             // Connection-wide: SQLite's commit and checkpoint syncs on every
             // member become F_FULLFSYNC.
@@ -2704,8 +2720,11 @@ pub const Conn = struct {
         // SQLite rolls back an open transaction here, which may run the
         // rollback hook: the page and the lock file stay until it is done.
         conn.finalizeCached();
+        if (conn.alone_held) conn.replCloseRule();
         if (conn.db) |db| _ = c.sqlite3_close_v2(db);
         conn.db = null;
+        if (conn.repl) |r| r.close();
+        conn.repl = null;
         // The last handle closed with every commit finished: the next
         // opener that is alone may skip reading the markers if no member
         // file changed since (`recover`).
@@ -2741,6 +2760,105 @@ pub const Conn = struct {
             @atomicStore(?*Conn, &registry[conn.id], null, .seq_cst);
         }
         conn.freeMembers();
+    }
+
+    // -----------------------------------------------------------------
+    // Replication (#360): the hooks into `repl_source.Source`.
+    // -----------------------------------------------------------------
+
+    /// Member m's live WAL from its wal-index header; null if the header is
+    /// not mapped or not valid.
+    fn replLive(conn: *Conn, m: usize) ?repl_source.Live {
+        const f = conn.member_db[m] orelse return null;
+        return liveOf(f);
+    }
+
+    /// A reader of member m's WAL file through SQLite's own file object
+    /// for it (`SQLITE_FCNTL_JOURNAL_POINTER`), so the copy needs no WAL
+    /// path and passes through this VFS (power-loss model included).
+    fn replWal(conn: *Conn, m: usize) ?repl_source.WalReader {
+        const db = conn.db orelse return null;
+        var file: ?*c.sqlite3_file = null;
+        if (c.sqlite3_file_control(db, conn.schemas[m].ptr, c.SQLITE_FCNTL_JOURNAL_POINTER, @ptrCast(&file)) != c.SQLITE_OK) return null;
+        const wal = file orelse return null;
+        if (wal.pMethods == null) return null;
+        return .{ .ctx = wal, .read = replWalRead };
+    }
+
+    fn replWalRead(ctx: *anyopaque, buf: []u8, offset: u64) bool {
+        const file: *c.sqlite3_file = @ptrCast(@alignCast(ctx));
+        return file.pMethods.*.xRead.?(file, buf.ptr, @intCast(buf.len), @intCast(offset)) == c.SQLITE_OK;
+    }
+
+    /// The last close checkpoints and deletes every WAL without the
+    /// gate's lock (#360 G1): it may only once every frame is copied. Copy
+    /// first; a member that cannot be copied keeps its WAL.
+    fn replCloseRule(conn: *Conn) void {
+        const r = conn.repl orelse return;
+        const db = conn.db orelse return;
+        var keep = false;
+        for (0..max_members) |m| {
+            if (!conn.has(m)) continue;
+            const live = conn.replLive(m) orelse {
+                keep = true;
+                continue;
+            };
+            const wal = conn.replWal(m) orelse {
+                keep = true;
+                continue;
+            };
+            if (!r.closeAllows(m, live, wal)) keep = true;
+        }
+        if (keep) _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+    }
+
+    /// SQLite's WAL hook, after each commit, once per member that got
+    /// frames: the post-commit observation (#360).
+    fn replWalHook(arg: ?*anyopaque, _: ?*c.sqlite3, schema: [*c]const u8, _: c_int) callconv(.c) c_int {
+        const conn: *Conn = @ptrCast(@alignCast(arg.?));
+        const r = conn.repl orelse return c.SQLITE_OK;
+        const name = std.mem.span(schema);
+        for (0..max_members) |m| {
+            if (!conn.has(m) or !std.mem.eql(u8, conn.schemas[m], name)) continue;
+            if (conn.replLive(m)) |live| r.postCommit(m, live);
+            break;
+        }
+        return c.SQLITE_OK;
+    }
+
+    /// Start the source history of every member that has none: its stream
+    /// begins at its live WAL's committed end (enabling checkpoints main
+    /// first, #359). Needs the set's `-repl` state (`Options.replication`
+    /// and an existing state file).
+    pub fn replStart(conn: *Conn) Error!void {
+        const r = conn.repl orelse return error.ProtocolViolation;
+        _ = r.lock(true) catch return error.Io;
+        defer r.unlock();
+        for (0..max_members) |m| {
+            if (!conn.has(m) or r.member(m).status != .absent) continue;
+            const page_size = try conn.pageSize(m);
+            const live = conn.replLive(m) orelse repl_source.Live{ .salts = @splat(0), .mx = 0, .page_size = page_size };
+            r.startMember(m, live, page_size) catch return error.Io;
+        }
+    }
+
+    fn pageSize(conn: *Conn, m: usize) Error!u32 {
+        var buf: [96]u8 = undefined;
+        const sql = std.fmt.bufPrintSentinel(&buf, "pragma \"{s}\".page_size", .{conn.schemas[m]}, 0) catch return error.Io;
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return error.Io;
+        defer _ = c.sqlite3_finalize(stmt);
+        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.Io;
+        return std.math.cast(u32, c.sqlite3_column_int(stmt, 0)) orelse error.Io;
+    }
+
+    /// Before a RESTART or TRUNCATE checkpoint of member m: copy and seal,
+    /// holding the history lock through the checkpoint. False: refuse it
+    /// now, without calling SQLite (F16).
+    fn replBeforeRestart(conn: *Conn, r: *repl_source.Source, m: usize) bool {
+        const live = conn.replLive(m) orelse return false;
+        const wal = conn.replWal(m) orelse return false;
+        return r.beforeRestart(m, live, wal);
     }
 
     /// Free each member's path and schema name, then the handle.
@@ -4230,6 +4348,15 @@ pub const Conn = struct {
         }
         defer conn.dropR(m);
         test_delay.hitm("ckpt-m", m);
+        // A RESTART or TRUNCATE needs every frame copied (#360): copy now,
+        // and refuse at once if that fails, rather than let the gate make
+        // SQLite wait out its busy timeout (F16).
+        var repl_held: ?*repl_source.Source = null;
+        if (mode >= c.SQLITE_CHECKPOINT_RESTART) if (conn.repl) |r| {
+            if (!conn.replBeforeRestart(r, m)) return out;
+            repl_held = r;
+        };
+        defer if (repl_held) |r| r.afterRestart();
         conn.ckpt_member = @intCast(m);
         defer conn.ckpt_member = null;
         const rc = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, mode, &out.log_frames, &out.checkpointed_frames);

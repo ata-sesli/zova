@@ -1,0 +1,647 @@
+//! The source history of a replication-enabled set (#360, RW4;
+//! notes/zova-2.0-replication-design.md 4.1, notes/replication-source-history-360.md).
+//!
+//! Every committed WAL frame of a streaming member is copied into the
+//! member's archive (`<main>-repl/archive-<slot>`) before SQLite may
+//! overwrite or delete it. The replication state file (`repl_state.zig`)
+//! records, per member, how far the archive goes and in which Zova WAL
+//! generation (F15); the archive is synced before every state store that
+//! records it (P-S1).
+//!
+//! Generations. WAL salts are not an identity (report 3.5): a member's
+//! generation is a counter in the state, advanced when a live WAL with
+//! other salts is adopted. A new generation is continuous (P-S4) only if
+//! - the current one is sealed at its last copied frame and no handle saw
+//!   a frame past the seal (`Shared.seen`), or
+//! - the current one is empty: no frame copied or seen in it, or
+//! - the live WAL is the sealed previous generation again, at or past its
+//!   seal (a rebuilt wal-index drops a restart that wrote no frame yet):
+//!   it is resumed.
+//! Any other generation change is a discontinuity: recorded durably in the
+//! state (reason `discontinuity`) before anything continues, and reported
+//! as `ReplicationHistoryDiscontinuity` until a re-mint (F10).
+//!
+//! The gate (G1, F4, F16). SQLite restarts or truncates a WAL only after it
+//! takes the read-slot range lock (4, 4) EXCLUSIVE. `gate` allows that only
+//! when every frame of the live WAL is copied, and seals the generation at
+//! that frame first; `closeAllows` does the same for the last close, which
+//! deletes the WAL; `beforeRestart` copies before a RESTART or TRUNCATE
+//! checkpoint so that the checkpoint can be refused at once, before SQLite
+//! is called, instead of after its busy timeout. Every error in these
+//! paths refuses, unless the history is already invalidated (report 3.3).
+//!
+//! Normal commits do no durable work here: `postCommit` raises the shared
+//! seen watermark with one atomic operation, and stores the state only for
+//! the first commit of a new generation (its adoption).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const sys = @import("cwal_sys");
+const c = @import("sqlite_c");
+const repl_state = @import("repl_state.zig");
+
+pub const max_members = repl_state.max_members;
+
+pub const Error = error{ Io, UnsupportedZovaVersion, ReplicationStateCorrupt, ReplicationHistoryDiscontinuity };
+
+/// The shared page's replication fields (`cwal.zig` `SnapPage.repl`, layout
+/// 7). Volatile: an opener that is alone resets them with the page.
+pub const Shared = extern struct {
+    /// Commits published since the page was reset; a waiter for new history
+    /// waits for it to pass the value it last saw (#362).
+    commit_seq: u64,
+    /// Handles waiting for `commit_seq` to change (#362).
+    waiters: u32,
+    reserved: u32,
+    /// Per slot, the highest frame any handle has seen in the slot's
+    /// current generation: `seenTag(salts) << 32 | frame`. A handle raises
+    /// it only while its live salts give the same tag; adopting a
+    /// generation resets it. Zero after a page reset.
+    seen: [max_members]u64,
+    /// Frames and bytes copied since the page was reset (diagnostics).
+    copied_frames: u64,
+    copied_bytes: u64,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Shared) == 280);
+}
+
+/// A member's live WAL, from its wal-index header.
+pub const Live = struct {
+    salts: [8]u8,
+    /// mxFrame: the last committed frame.
+    mx: u32,
+    /// 0 when the header does not name one yet.
+    page_size: u32,
+};
+
+/// Reads a member's WAL file, through SQLite's file object for it. False on
+/// any error, including a short read.
+pub const WalReader = struct {
+    ctx: *anyopaque,
+    read: *const fn (ctx: *anyopaque, buf: []u8, offset: u64) bool,
+};
+
+pub const archive_magic = "ZOVAHARC";
+pub const archive_version: u32 = 1;
+pub const archive_header_len = 64;
+pub const record_header_len = 24;
+const wal_header_len = 32;
+const wal_frame_header_len = 24;
+
+const crc32c = std.hash.crc.@"CRC-32/ISCSI";
+
+/// The tag of a generation's salts in `Shared.seen`: 0 for all-zero salts
+/// (an empty WAL, whose mxFrame is 0), never 0 otherwise.
+pub fn seenTag(salts: [8]u8) u32 {
+    const a = std.mem.readInt(u32, salts[0..4], .little);
+    const b = std.mem.readInt(u32, salts[4..8], .little);
+    const t = a ^ std.math.rotl(u32, b, 16);
+    if (t == 0 and (a | b) != 0) return 1;
+    return t;
+}
+
+pub const Source = struct {
+    /// `<main>-repl`, NUL-terminated.
+    dir: [:0]u8,
+    file: repl_state.File,
+    /// The state while `depth > 0`: loaded by the outermost `lock`.
+    state: repl_state.State = undefined,
+    depth: u32 = 0,
+    shared: *Shared,
+    archives: [max_members]c_int = @splat(-1),
+    /// Test fault injection: the next copy fails with `Io` before it
+    /// stores its state.
+    fail_copy: bool = false,
+
+    /// Open the history of the set whose main database is `main_path`.
+    /// The state must load (fails closed).
+    /// Null when the set has no `-repl` directory: the history has not
+    /// been started (enabling creates the directory and the state file),
+    /// so there is nothing to retain. A directory without a readable state
+    /// fails closed.
+    pub fn open(main_path: []const u8, shared: *Shared) Error!?*Source {
+        const a = std.heap.c_allocator;
+        const dir = std.fmt.allocPrintSentinel(a, "{s}" ++ repl_state.dir_suffix, .{main_path}, 0) catch return error.Io;
+        errdefer a.free(dir);
+        const probe = libc.open(dir.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+        if (probe < 0) {
+            if (std.c._errno().* != @backingInt(std.c.E.NOENT)) return error.Io;
+            a.free(dir);
+            return null;
+        }
+        _ = sys.close(probe);
+        var file = try repl_state.File.open(main_path);
+        errdefer file.close();
+        _ = try file.lock(true);
+        const state = file.load();
+        file.unlock();
+        _ = try state;
+        const src = a.create(Source) catch return error.Io;
+        src.* = .{ .dir = dir, .file = file, .shared = shared };
+        return src;
+    }
+
+    pub fn close(src: *Source) void {
+        for (&src.archives) |*fd| if (fd.* >= 0) {
+            _ = sys.close(fd.*);
+            fd.* = -1;
+        };
+        src.file.close();
+        std.heap.c_allocator.free(src.dir);
+        std.heap.c_allocator.destroy(src);
+    }
+
+    /// Take the state lock and load the state. Nests: only the outermost
+    /// call locks and loads. `block = false` (the gate, the post-commit
+    /// observation) returns false while another handle holds it.
+    pub fn lock(src: *Source, block: bool) Error!bool {
+        if (src.depth > 0) {
+            src.depth += 1;
+            return true;
+        }
+        if (src.file.poisoned) try src.reopen();
+        if (!try src.file.lock(block)) return false;
+        src.state = src.file.load() catch |err| {
+            src.file.unlock();
+            return err;
+        };
+        src.depth = 1;
+        return true;
+    }
+
+    pub fn unlock(src: *Source) void {
+        std.debug.assert(src.depth > 0);
+        src.depth -= 1;
+        if (src.depth == 0) src.file.unlock();
+    }
+
+    /// A failed store poisoned the file handle: open a new one.
+    fn reopen(src: *Source) Error!void {
+        const main_len = src.dir.len - repl_state.dir_suffix.len;
+        const file = try repl_state.File.open(src.dir[0..main_len]);
+        src.file.close();
+        src.file = file;
+    }
+
+    fn store(src: *Source, archive: ?c_int) Error!void {
+        const fds: []const c_int = if (archive) |fd| &.{fd} else &.{};
+        return src.file.store(&src.state, fds);
+    }
+
+    /// The state as of the last load (the current one while locked).
+    pub fn member(src: *Source, s: usize) *repl_state.Member {
+        return &src.state.members[s];
+    }
+
+    /// Whether the history is invalidated (any reason), as of the last load.
+    pub fn invalidated(src: *const Source) bool {
+        return src.state.invalidation != null;
+    }
+
+    /// `ReplicationHistoryDiscontinuity` if the history recorded one, as of
+    /// the last load.
+    pub fn check(src: *const Source) Error!void {
+        if (src.state.invalidation) |inval| {
+            if (inval.reason == .discontinuity) return error.ReplicationHistoryDiscontinuity;
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Streams
+    // -----------------------------------------------------------------
+
+    /// Start slot s's stream at its live WAL position: a new incarnation in
+    /// generation 1, nothing copied, with a new empty archive. Frames up to
+    /// `live.mx` are history's origin (the first cut bootstraps the member
+    /// from its pages, #360 part 2). Used by enable (#359) and bind.
+    pub fn startMember(src: *Source, s: usize, live: Live, page_size: u32) Error!void {
+        if (page_size < 512 or page_size > 65536 or !std.math.isPowerOfTwo(page_size)) return error.Io;
+        _ = try src.lock(true);
+        defer src.unlock();
+        var incarnation: u64 = 0;
+        while (incarnation == 0) c.sqlite3_randomness(@sizeOf(u64), &incarnation);
+        const fd = try src.createArchive(s, incarnation, page_size, 0);
+        src.state.members[s] = .{
+            .status = .streaming,
+            .incarnation = incarnation,
+            .generation = 1,
+            .frame = live.mx,
+            .cumulative = 0,
+            .salts = live.salts,
+        };
+        try src.store(fd);
+        @atomicStore(u64, &src.shared.seen[s], @as(u64, seenTag(live.salts)) << 32 | live.mx, .seq_cst);
+    }
+
+    /// End slot s's stream (the member left the set).
+    pub fn endMember(src: *Source, s: usize) Error!void {
+        _ = try src.lock(true);
+        defer src.unlock();
+        src.state.members[s] = .{};
+        try src.store(null);
+        if (src.archives[s] >= 0) _ = sys.close(src.archives[s]);
+        src.archives[s] = -1;
+        @atomicStore(u64, &src.shared.seen[s], 0, .seq_cst);
+    }
+
+    // -----------------------------------------------------------------
+    // Generations
+    // -----------------------------------------------------------------
+
+    /// The frame `Shared.seen` holds for the current generation of slot s,
+    /// or `frame` when it holds another generation's (after a page reset).
+    fn seenFrame(src: *Source, s: usize) u32 {
+        const m = &src.state.members[s];
+        const v = @atomicLoad(u64, &src.shared.seen[s], .seq_cst);
+        if (@as(u32, @intCast(v >> 32)) != seenTag(m.salts)) return m.frame;
+        return @max(@as(u32, @truncate(v)), m.frame);
+    }
+
+    /// Raise `Shared.seen` for slot s to `mx` in the generation with
+    /// `salts`; false if the page holds another generation.
+    fn raiseSeen(src: *Source, s: usize, salts: [8]u8, mx: u32) bool {
+        const tag = seenTag(salts);
+        var cur = @atomicLoad(u64, &src.shared.seen[s], .seq_cst);
+        while (true) {
+            if (@as(u32, @intCast(cur >> 32)) != tag) return false;
+            if (@as(u32, @truncate(cur)) >= mx) return true;
+            cur = @cmpxchgWeak(u64, &src.shared.seen[s], cur, @as(u64, tag) << 32 | mx, .seq_cst, .seq_cst) orelse return true;
+        }
+    }
+
+    /// Reset `Shared.seen` for slot s to the current generation at `frame`
+    /// (adoption, or a page that holds another generation).
+    fn resetSeen(src: *Source, s: usize, at: u32) void {
+        const m = &src.state.members[s];
+        @atomicStore(u64, &src.shared.seen[s], @as(u64, seenTag(m.salts)) << 32 | at, .seq_cst);
+    }
+
+    /// Bring slot s's state to its live WAL. Locked. Adopts a new
+    /// generation (stored durably), clears a seal that frames were appended
+    /// past, and records a discontinuity. `wal`, when given, checks that a
+    /// live WAL with fewer frames than copied still holds them.
+    fn reconcile(src: *Source, s: usize, live: Live, wal: ?WalReader) Error!void {
+        std.debug.assert(src.depth > 0);
+        const m = &src.state.members[s];
+        if (m.status != .streaming or src.state.invalidation != null) return;
+        if (std.mem.eql(u8, &live.salts, &m.salts)) {
+            if (@as(u32, @intCast(@atomicLoad(u64, &src.shared.seen[s], .seq_cst) >> 32)) != seenTag(m.salts)) src.resetSeen(s, m.frame);
+            _ = src.raiseSeen(s, live.salts, live.mx);
+            if (live.mx < m.frame) {
+                // Fewer committed frames than copied: the WAL lost frames,
+                // unless the copied ones are all still in it.
+                if (wal == null or !src.chainIntact(s, wal.?)) return src.discontinuity(s);
+            }
+            if (m.seal != .none and std.mem.eql(u8, &m.seal_salts, &m.salts) and live.mx > m.seal_frame) {
+                // Frames after the seal: the generation did not end there.
+                m.seal = .none;
+                m.seal_frame = 0;
+                m.seal_salts = @splat(0);
+            }
+            return;
+        }
+        const seen = src.seenFrame(s);
+        const sealed = m.seal != .none and std.mem.eql(u8, &m.seal_salts, &m.salts) and m.seal_frame == m.frame and seen <= m.frame;
+        const empty = m.frame == 0 and seen == 0;
+        const resumed = empty and m.seal != .none and !std.mem.eql(u8, &m.seal_salts, &m.salts) and
+            std.mem.eql(u8, &m.seal_salts, &live.salts) and live.mx >= m.seal_frame;
+        if (!sealed and !empty) return src.discontinuity(s);
+        m.generation += 1;
+        m.salts = live.salts;
+        m.checksum = @splat(0);
+        if (resumed) {
+            // The sealed generation again: its frames up to the seal are
+            // the copied ones, and the empty generation in between ends.
+            m.frame = m.seal_frame;
+            m.seal = .none;
+            m.seal_frame = 0;
+            m.seal_salts = @splat(0);
+        } else m.frame = 0;
+        try src.store(null);
+        src.resetSeen(s, m.frame);
+        _ = src.raiseSeen(s, live.salts, live.mx);
+    }
+
+    /// Record a discontinuity of slot s durably, then report it.
+    fn discontinuity(src: *Source, s: usize) Error {
+        src.state.invalidation = .{
+            .reason = .discontinuity,
+            .slot = @intCast(s),
+            .k = src.state.durable_k,
+            .time = unixSeconds(),
+        };
+        try src.store(null);
+        return error.ReplicationHistoryDiscontinuity;
+    }
+
+    /// Frame `frame` of slot s's generation is still in the WAL file, with
+    /// the generation's salts and the recorded cumulative checksum, so the
+    /// frames before it are the copied ones too. True when nothing is
+    /// recorded to compare against.
+    fn chainIntact(src: *Source, s: usize, wal: WalReader) bool {
+        const m = &src.state.members[s];
+        if (m.frame == 0 or std.mem.allEqual(u8, &m.checksum, 0)) return true;
+        const page_size = src.archivePageSize(s) catch return false;
+        var h: [wal_frame_header_len]u8 = undefined;
+        if (!wal.read(wal.ctx, &h, frameOffset(m.frame, page_size))) return false;
+        return std.mem.eql(u8, h[8..16], &m.salts) and std.mem.eql(u8, h[16..24], &m.checksum);
+    }
+
+    // -----------------------------------------------------------------
+    // Copy
+    // -----------------------------------------------------------------
+
+    /// Copy slot s's committed frames up to `live.mx` into its archive and
+    /// store the new position. Locked by the caller. Nothing to do for a
+    /// member that is not streaming or an invalidated history.
+    pub fn copy(src: *Source, s: usize, live: Live, wal: WalReader) Error!void {
+        std.debug.assert(src.depth > 0);
+        try src.reconcile(s, live, wal);
+        const m = &src.state.members[s];
+        if (m.status != .streaming or src.state.invalidation != null) return;
+        if (live.mx <= m.frame) return;
+        const page_size = try src.archivePageSize(s);
+        if (live.page_size != 0 and live.page_size != page_size) return src.discontinuity(s);
+        if (!src.chainIntact(s, wal)) return src.discontinuity(s);
+        const fd = try src.archiveFd(s);
+        const base = try src.archiveBase(s);
+        const rec_len = record_header_len + @as(u64, page_size);
+        var end = archive_header_len + (m.cumulative - base) * rec_len;
+        // Cut a torn tail (records written after the last stored state).
+        if (sys.ftruncate(fd, @intCast(end)) != 0) return error.Io;
+        const frame_len = wal_frame_header_len + @as(usize, page_size);
+        const buf = std.heap.c_allocator.alloc(u8, frame_len) catch return error.Io;
+        defer std.heap.c_allocator.free(buf);
+        const rec = std.heap.c_allocator.alloc(u8, @intCast(rec_len)) catch return error.Io;
+        defer std.heap.c_allocator.free(rec);
+        var checksum: [8]u8 = m.checksum;
+        var f = m.frame + 1;
+        while (f <= live.mx) : (f += 1) {
+            if (!wal.read(wal.ctx, buf[0..frame_len], frameOffset(f, page_size))) return error.Io;
+            // A committed frame of this generation carries its salts.
+            if (!std.mem.eql(u8, buf[8..16], &live.salts)) return src.discontinuity(s);
+            std.mem.writeInt(u64, rec[0..8], m.generation, .little);
+            std.mem.writeInt(u32, rec[8..12], f, .little);
+            @memcpy(rec[12..16], &bigToLittle(buf[0..4].*));
+            @memcpy(rec[16..20], &bigToLittle(buf[4..8].*));
+            @memcpy(rec[record_header_len..], buf[wal_frame_header_len..frame_len]);
+            var crc = crc32c.init();
+            crc.update(rec[0..20]);
+            crc.update(rec[record_header_len..]);
+            std.mem.writeInt(u32, rec[20..24], crc.final(), .little);
+            try writeAll(fd, rec, end);
+            end += rec_len;
+            checksum = buf[16..24].*;
+        }
+        if (src.fail_copy) {
+            src.fail_copy = false;
+            return error.Io;
+        }
+        const copied = live.mx - m.frame;
+        m.cumulative += copied;
+        m.frame = live.mx;
+        m.checksum = checksum;
+        try src.store(fd);
+        _ = src.raiseSeen(s, live.salts, live.mx);
+        _ = @atomicRmw(u64, &src.shared.copied_frames, .Add, copied, .seq_cst);
+        _ = @atomicRmw(u64, &src.shared.copied_bytes, .Add, copied * rec_len, .seq_cst);
+    }
+
+    // -----------------------------------------------------------------
+    // Gate
+    // -----------------------------------------------------------------
+
+    /// The G1 gate: may SQLite take the read-slot range lock (4, 4)
+    /// EXCLUSIVE on slot s, which restarts or truncates its WAL? Allowed,
+    /// after a durable seal, only when every frame of the live WAL is
+    /// copied; also for a member without a stream and for an invalidated
+    /// history. Any error refuses (fail closed), except a discontinuity,
+    /// which is recorded durably first.
+    pub fn gate(src: *Source, s: usize, live: Live) bool {
+        const locked = src.lock(false) catch return false;
+        if (!locked) return false;
+        defer src.unlock();
+        return src.sealIfCopied(s, live, .restart, null);
+    }
+
+    /// The last close checkpoints and deletes every WAL without the gate's
+    /// lock. Copy first; true (after a durable seal) only if every frame
+    /// is copied. False keeps the WAL (`NO_CKPT_ON_CLOSE`).
+    pub fn closeAllows(src: *Source, s: usize, live: Live, wal: WalReader) bool {
+        const locked = src.lock(true) catch return false;
+        if (!locked) return false;
+        defer src.unlock();
+        return src.sealIfCopied(s, live, .delete, wal);
+    }
+
+    /// Before a RESTART or TRUNCATE checkpoint of slot s: take the state
+    /// lock, copy every committed frame and seal. True: the checkpoint may
+    /// run, and the lock stays held until `afterRestart` (the gate inside
+    /// the checkpoint nests). False: refuse the checkpoint now (F16).
+    pub fn beforeRestart(src: *Source, s: usize, live: Live, wal: WalReader) bool {
+        const locked = src.lock(true) catch return false;
+        if (!locked) return false;
+        if (src.sealIfCopied(s, live, .restart, wal)) return true;
+        src.unlock();
+        return false;
+    }
+
+    pub fn afterRestart(src: *Source) void {
+        src.unlock();
+    }
+
+    fn sealIfCopied(src: *Source, s: usize, live: Live, kind: repl_state.SealKind, wal: ?WalReader) bool {
+        if (src.state.invalidation != null) return true;
+        const m = &src.state.members[s];
+        switch (m.status) {
+            .absent => return true,
+            .bootstrapping => return false,
+            .streaming => {},
+        }
+        if (wal) |w| {
+            src.copy(s, live, w) catch |err| return err == error.ReplicationHistoryDiscontinuity;
+        } else {
+            src.reconcile(s, live, null) catch |err| return err == error.ReplicationHistoryDiscontinuity;
+        }
+        if (src.state.invalidation != null) return true;
+        if (!std.mem.eql(u8, &live.salts, &m.salts) or live.mx != m.frame or src.seenFrame(s) > m.frame) return false;
+        if (m.seal == kind and std.mem.eql(u8, &m.seal_salts, &m.salts) and m.seal_frame == m.frame) return true;
+        m.seal = kind;
+        m.seal_frame = m.frame;
+        m.seal_salts = m.salts;
+        src.store(null) catch return false;
+        return true;
+    }
+
+    // -----------------------------------------------------------------
+    // Post-commit observation
+    // -----------------------------------------------------------------
+
+    /// After a commit on slot s: record that frames up to `live.mx` exist in
+    /// its generation. One atomic operation while the shared page holds
+    /// this generation; otherwise the generation is adopted (one durable
+    /// store per generation). Errors are not the commit's: they leave the
+    /// adoption to the next gate or copy.
+    pub fn postCommit(src: *Source, s: usize, live: Live) void {
+        if (src.raiseSeen(s, live.salts, live.mx)) return;
+        const locked = src.lock(false) catch return;
+        if (!locked) return;
+        defer src.unlock();
+        src.reconcile(s, live, null) catch {};
+    }
+
+    // -----------------------------------------------------------------
+    // Archives
+    // -----------------------------------------------------------------
+
+    fn archivePath(src: *Source, s: usize, buf: []u8) Error![:0]u8 {
+        return std.fmt.bufPrintSentinel(buf, "{s}/archive-{d}", .{ src.dir, s }, 0) catch error.Io;
+    }
+
+    /// Create slot s's archive, replacing any old one: written and synced
+    /// under a temporary name, renamed, and the directory synced (#302).
+    fn createArchive(src: *Source, s: usize, incarnation: u64, page_size: u32, base: u64) Error!c_int {
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try src.archivePath(s, &path_buf);
+        var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const tmp = std.fmt.bufPrintSentinel(&tmp_buf, "{s}.new", .{path}, 0) catch return error.Io;
+        if (src.archives[s] >= 0) _ = sys.close(src.archives[s]);
+        src.archives[s] = -1;
+        const fd = libc.open(tmp.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o644);
+        if (fd < 0) return error.Io;
+        errdefer _ = sys.close(fd);
+        var h: [archive_header_len]u8 = @splat(0);
+        @memcpy(h[0..8], archive_magic);
+        std.mem.writeInt(u32, h[8..12], archive_version, .little);
+        std.mem.writeInt(u32, h[12..16], archive_header_len, .little);
+        std.mem.writeInt(u32, h[16..20], @intCast(s), .little);
+        std.mem.writeInt(u32, h[20..24], page_size, .little);
+        std.mem.writeInt(u64, h[24..32], incarnation, .little);
+        @memcpy(h[32..48], &src.state.history_id);
+        std.mem.writeInt(u64, h[48..56], base, .little);
+        std.mem.writeInt(u32, h[60..64], crc32c.hash(h[0..60]), .little);
+        try writeAll(fd, &h, 0);
+        if (syncDurably(fd) != 0) return error.Io;
+        if (sys.rename(tmp.ptr, path.ptr) != 0) return error.Io;
+        try syncDir(src.dir);
+        src.archives[s] = fd;
+        return fd;
+    }
+
+    fn archiveFd(src: *Source, s: usize) Error!c_int {
+        if (src.archives[s] >= 0) return src.archives[s];
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try src.archivePath(s, &path_buf);
+        const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
+        if (fd < 0) return error.Io;
+        src.archives[s] = fd;
+        return fd;
+    }
+
+    /// Slot s's archive header, checked against the member's incarnation
+    /// and the history (fails closed).
+    fn archiveHeader(src: *Source, s: usize) Error![archive_header_len]u8 {
+        const fd = try src.archiveFd(s);
+        var h: [archive_header_len]u8 = undefined;
+        try readAll(fd, &h, 0);
+        if (!std.mem.eql(u8, h[0..8], archive_magic)) return error.ReplicationStateCorrupt;
+        if (std.mem.readInt(u32, h[8..12], .little) != archive_version) return error.UnsupportedZovaVersion;
+        if (std.mem.readInt(u32, h[60..64], .little) != crc32c.hash(h[0..60])) return error.ReplicationStateCorrupt;
+        if (std.mem.readInt(u32, h[12..16], .little) != archive_header_len or
+            std.mem.readInt(u32, h[16..20], .little) != s or
+            std.mem.readInt(u64, h[24..32], .little) != src.state.members[s].incarnation or
+            !std.mem.eql(u8, h[32..48], &src.state.history_id)) return error.ReplicationStateCorrupt;
+        return h;
+    }
+
+    fn archivePageSize(src: *Source, s: usize) Error!u32 {
+        const h = try src.archiveHeader(s);
+        return std.mem.readInt(u32, h[20..24], .little);
+    }
+
+    fn archiveBase(src: *Source, s: usize) Error!u64 {
+        const h = try src.archiveHeader(s);
+        const base = std.mem.readInt(u64, h[48..56], .little);
+        if (base > src.state.members[s].cumulative) return error.ReplicationStateCorrupt;
+        return base;
+    }
+};
+
+/// The byte offset of WAL frame `f` (from 1).
+pub fn frameOffset(f: u32, page_size: u32) u64 {
+    return wal_header_len + @as(u64, f - 1) * (wal_frame_header_len + @as(u64, page_size));
+}
+
+fn bigToLittle(b: [4]u8) [4]u8 {
+    var out: [4]u8 = undefined;
+    std.mem.writeInt(u32, &out, std.mem.readInt(u32, &b, .big), .little);
+    return out;
+}
+
+/// Darwin's fsync does not flush the drive cache; F_FULLFSYNC does, with
+/// fsync as the fallback (as `cwal.zig` and `repl_state.zig`).
+const full_fsync = builtin.os.tag.isDarwin();
+
+fn syncDurably(fd: c_int) c_int {
+    if (full_fsync) {
+        if (sys.fcntl(fd, sys.F_FULLFSYNC, @as(c_int, 0)) == 0) return 0;
+    }
+    return sys.fsync(fd);
+}
+
+fn syncDir(path: [:0]const u8) Error!void {
+    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+    if (fd < 0) return error.Io;
+    defer _ = sys.close(fd);
+    if (syncDurably(fd) != 0) return error.Io;
+}
+
+fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = libc.pwrite(fd, bytes[done..].ptr, bytes.len - done, offset + done);
+        if (n < 0) {
+            if (std.c._errno().* == sys.EINTR) continue;
+            return error.Io;
+        }
+        if (n == 0) return error.Io;
+        done += @intCast(n);
+    }
+}
+
+fn readAll(fd: c_int, bytes: []u8, offset: u64) Error!void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = libc.pread(fd, bytes[done..].ptr, bytes.len - done, offset + done);
+        if (n < 0) {
+            if (std.c._errno().* == sys.EINTR) continue;
+            return error.Io;
+        }
+        if (n == 0) return error.ReplicationStateCorrupt;
+        done += @intCast(n);
+    }
+}
+
+/// The libc functions that Zig's std declares as well go through `std.c`
+/// (generated C must not declare one function twice).
+const libc = struct {
+    fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
+        return std.c.open(path, @bitCast(@as(@Int(.unsigned, @bitSizeOf(std.c.O)), @intCast(flags))), mode);
+    }
+
+    fn pread(fd: c_int, buf: [*]u8, len: usize, offset: u64) isize {
+        return std.c.pread(fd, buf, len, @intCast(offset));
+    }
+
+    fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: u64) isize {
+        return std.c.pwrite(fd, buf, len, @intCast(offset));
+    }
+};
+
+fn unixSeconds() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    return @intCast(ts.sec);
+}
