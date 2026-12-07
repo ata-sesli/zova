@@ -49,7 +49,7 @@ pub const file_name = "state";
 const crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
 pub const Policy = enum(u32) { invalidate = 0, retain = 1, backpressure = 2 };
-pub const InvalidationReason = enum(u32) { none = 0, copy_lag = 1, retention = 2 };
+pub const InvalidationReason = enum(u32) { none = 0, copy_lag = 1, retention = 2, discontinuity = 3 };
 pub const MemberStatus = enum(u32) { absent = 0, bootstrapping = 1, streaming = 2 };
 pub const SealKind = enum(u32) { none = 0, restart = 1, delete = 2 };
 
@@ -67,6 +67,18 @@ pub const Member = struct {
     seal_frame: u32 = 0,
     /// Frames copied in this incarnation, through `frame`.
     cumulative: u64 = 0,
+    /// The WAL salts of `generation` as last observed. Not an identity
+    /// (an empty WAL reads as zero salts): they tell a live WAL that still
+    /// is `generation` from one that is not.
+    salts: [8]u8 = @splat(0),
+    /// The cumulative WAL checksum of frame `frame` (its frame header bytes
+    /// 16-23), zero when unknown: frames 1..`frame` are still the copied
+    /// ones while the WAL holds it.
+    checksum: [8]u8 = @splat(0),
+    /// With `seal`: the salts of the sealed generation. While they differ
+    /// from `salts`, the seal belongs to the previous generation, which a
+    /// rebuilt wal-index may resume.
+    seal_salts: [8]u8 = @splat(0),
 };
 
 pub const Invalidation = struct {
@@ -121,6 +133,9 @@ pub fn encodeSlot(state: *const State, seq: u64, out: *[slot_len]u8) void {
         put32(out, off + 24, member.frame);
         put32(out, off + 28, member.seal_frame);
         put64(out, off + 32, member.cumulative);
+        @memcpy(out[off + 40 ..][0..8], &member.salts);
+        @memcpy(out[off + 48 ..][0..8], &member.checksum);
+        @memcpy(out[off + 56 ..][0..8], &member.seal_salts);
     }
     put32(out, crc_offset, crc32c.hash(out[0..crc_offset]));
     if (std.debug.runtime_safety) {
@@ -173,12 +188,14 @@ pub fn decodeSlot(bytes: *const [slot_len]u8) Error!Decoded {
             .frame = get32(bytes, off + 24),
             .seal_frame = get32(bytes, off + 28),
             .cumulative = get64(bytes, off + 32),
+            .salts = bytes[off + 40 ..][0..8].*,
+            .checksum = bytes[off + 48 ..][0..8].*,
+            .seal_salts = bytes[off + 56 ..][0..8].*,
         };
-        if (!std.mem.allEqual(u8, bytes[off + 40 .. off + member_len], 0)) return error.ReplicationStateCorrupt;
         if (member.status == .absent) {
-            if (!std.mem.allEqual(u8, bytes[off .. off + 40], 0)) return error.ReplicationStateCorrupt;
+            if (!std.mem.allEqual(u8, bytes[off .. off + member_len], 0)) return error.ReplicationStateCorrupt;
         } else if (member.incarnation == 0) return error.ReplicationStateCorrupt;
-        if (member.seal == .none and member.seal_frame != 0) return error.ReplicationStateCorrupt;
+        if (member.seal == .none and (member.seal_frame != 0 or !std.mem.allEqual(u8, &member.seal_salts, 0))) return error.ReplicationStateCorrupt;
     }
     if (!std.mem.allEqual(u8, bytes[header_len + max_members * member_len .. crc_offset], 0)) return error.ReplicationStateCorrupt;
     return .{ .seq = seq, .state = state };
