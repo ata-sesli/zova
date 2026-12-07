@@ -9,3 +9,7 @@ test "database_replication_identity_tests suite" {
 test "replication_state_tests suite" {
     _ = @import("replication_state_tests.zig");
 }
+
+test "database_replication_protection_tests suite" {
+    _ = @import("database_replication_protection_tests.zig");
+}
