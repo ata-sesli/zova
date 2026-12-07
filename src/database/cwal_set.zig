@@ -1633,7 +1633,8 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     }
     const main_path = conn.paths[0];
     protect.removeStateDir(main_path, repl_state.dir_suffix, repl_state.file_name) catch |err| return mapProtectError(err);
-    try syncFully(db);
+    // No `syncFully`: a CWAL handle set fullfsync and checkpoint_fullfsync
+    // at open on Darwin, and its authorizer refuses changing them.
 
     try db.beginImmediate();
     const history_id = blk: {
