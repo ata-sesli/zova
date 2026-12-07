@@ -675,7 +675,7 @@ pub const Sidecar = struct {
 /// fsync as the fallback for a filesystem without it (as `cwal.zig`).
 const full_fsync = builtin.os.tag.isDarwin();
 
-fn syncDurably(fd: c_int, kind: enum { data, full }) c_int {
+pub fn syncDurably(fd: c_int, kind: enum { data, full }) c_int {
     if (full_fsync) {
         if (sys.fcntl(fd, sys.F_FULLFSYNC, @as(c_int, 0)) == 0) return 0;
         return sys.fsync(fd);
@@ -685,7 +685,7 @@ fn syncDurably(fd: c_int, kind: enum { data, full }) c_int {
     };
 }
 
-fn syncDir(path: [:0]const u8) Error!void {
+pub fn syncDir(path: [:0]const u8) Error!void {
     const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     if (fd < 0) return error.Io;
     defer _ = sys.close(fd);
@@ -707,7 +707,7 @@ fn fileSize(fd: c_int) ?u64 {
     return @intCast(end);
 }
 
-fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
+pub fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
     var done: usize = 0;
     while (done < bytes.len) {
         const n = libc.pwrite(fd, bytes[done..].ptr, bytes.len - done, offset + done);
@@ -722,7 +722,7 @@ fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
 
 /// Read exactly `bytes.len` bytes. A short file was not written by this
 /// module: `ReplicationNeedsBootstrap`.
-fn readExact(fd: c_int, bytes: []u8, offset: u64) Error!void {
+pub fn readExact(fd: c_int, bytes: []u8, offset: u64) Error!void {
     var done: usize = 0;
     while (done < bytes.len) {
         const n = libc.pread(fd, bytes[done..].ptr, bytes.len - done, offset + done);
@@ -737,8 +737,8 @@ fn readExact(fd: c_int, bytes: []u8, offset: u64) Error!void {
 
 /// The libc functions that Zig's std declares as well go through `std.c`,
 /// as in `cwal.zig`: generated C must not declare one function twice.
-const libc = struct {
-    fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
+pub const libc = struct {
+    pub fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
         return std.c.open(path, @bitCast(@as(@Int(.unsigned, @bitSizeOf(std.c.O)), @intCast(flags))), mode);
     }
 

@@ -258,6 +258,8 @@ envelopes and the apply record. `src/replication_sidecar.zig` implements it.
 <main>-standby/
   apply                         the apply record
   envelopes/<first_k>.seg       the envelope store: segment files of role 2
+  members/<slot>-<incarnation>.zova
+                                the standby's member files, except main
 ```
 
 `<first_k>` is the segment's `first_k` in decimal, zero-padded to 20 digits.
@@ -337,6 +339,30 @@ there describes it):
   `envelopes/` are created, `apply` is created exclusively, written in full
   (slot 0 with `seq` 1, slot 1 zero) and synced with `fsync`, then
   `envelopes/`, `<main>-standby` and the parent directory are synced.
+
+### Apply and redo
+
+`src/replication_standby.zig` applies stored envelopes in `k` order, each
+atomically (feasibility B8):
+
+1. Each bootstrap entry is written as a new file
+   `members/<slot>-<incarnation>.zova` (any earlier file of that name and its
+   `-wal` and `-shm` are removed first), synced with `fsync`, then its
+   directory. A slot that gets another member gets another file. Main's file
+   is the standby's main path for the whole history: an entry that changes
+   main's incarnation is refused with `ReplicationNeedsBootstrap`.
+2. The applier's CWAL connection, in replica mode, is reopened when the
+   slots or incarnations changed.
+3. One declared transaction on the members with page records or a
+   truncation writes every page through `temp.zova_page_apply`, then a
+   truncation for each member whose `db_pages` is lower than its page
+   count, and commits. Replica mode writes no commit markers.
+4. The apply record is written with the envelope's `k` and cut.
+
+At open, CWAL recovery ignores markers in replica mode, and every stored
+envelope after the record is applied again (redo). Applying an envelope
+twice gives the same files, so a crash at any step, including during redo,
+converges.
 
 ## Limits
 

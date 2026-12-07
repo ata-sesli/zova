@@ -2086,6 +2086,11 @@ pub const Options = struct {
     /// Slots of a bind's candidate (`pending`) at open: an opener that is
     /// alone puts them on the page as pending (#295 section 4.8).
     pending: u32 = 0,
+    /// A replication standby's applier (#363, design 4.2): its commits
+    /// write no markers, since the source's markers arrive inside the page
+    /// images, and recovery ignores markers, since redo from the standby's
+    /// envelope store repairs a torn apply (feasibility B8, report 3.7).
+    replica: bool = false,
 };
 
 /// The members a set lists (#295): per slot, the member's resolved path
@@ -2296,6 +2301,8 @@ pub const Conn = struct {
     /// `holdAlone`: no other handle has the set open; the gates let this
     /// one write and checkpoint without reservations.
     alone_held: bool = false,
+    /// `Options.replica`.
+    replica: bool = false,
 
     // Transaction state.
     txn: Txn = .none,
@@ -2449,6 +2456,7 @@ pub const Conn = struct {
         }
         std.debug.assert(conn.present == present);
         conn.main_id = fileId(conn.paths[0].ptr);
+        conn.replica = options.replica;
         const id = claimSlot(conn) orelse {
             conn.freeMembers();
             return error.Io;
@@ -3305,7 +3313,9 @@ pub const Conn = struct {
         var max_txn: u64 = 0;
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
-            markers[i] = if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i]);
+            // A standby's markers are the source's: recovery must not roll
+            // back an apply by them (report 3.7).
+            markers[i] = if (conn.replica) .{} else if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i]);
             max_txn = @max(max_txn, markers[i].txn);
             conn.log("recover member {d} txn={d} mask={d}", .{ i, markers[i].txn, markers[i].mask });
         }
@@ -5098,7 +5108,7 @@ pub const Conn = struct {
     /// commit hook accepts the next commit. Call `endCommit` once that
     /// statement has run.
     pub fn writeMarkers(conn: *Conn) Error!void {
-        if (conn.mode != .cwal or fault.mutated("no-markers")) return;
+        if (conn.mode != .cwal or conn.replica or fault.mutated("no-markers")) return;
         // A membership commit's markers also go to `marker_extra`, and it
         // writes them on main alone too: under #295's fix B they replace
         // every marker of a present member that named a removed store.
@@ -5208,7 +5218,7 @@ pub const Conn = struct {
         };
         const ro = ro_txn | conn.memberOpRead(w);
         // A cross-file commit without markers could not be recovered.
-        if (@popCount(w) >= 2 and (conn.marker_num == 0 or conn.marker_mask != w) and !fault.mutated("no-markers")) {
+        if (@popCount(w) >= 2 and (conn.marker_num == 0 or conn.marker_mask != w) and !conn.replica and !fault.mutated("no-markers")) {
             conn.violation = true;
             conn.refused = .protocol;
             return 1;

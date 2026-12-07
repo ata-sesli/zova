@@ -257,7 +257,7 @@ pub const openImmutable = @import("filesystem.zig").openImmutable;
 var registered = std.atomic.Value(u8).init(0);
 
 /// Register the `cwal` VFS once per process.
-fn ensureRegistered() void {
+pub fn ensureRegistered() void {
     if (registered.load(.acquire) == 2) return;
     if (registered.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
         cwal.register();
