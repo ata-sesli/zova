@@ -35,6 +35,7 @@ const sys = @import("cwal_sys");
 const format = @import("replication_format.zig");
 const sidecar_module = @import("replication_sidecar.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const map_module = @import("replication_map.zig");
 
 const Sidecar = sidecar_module.Sidecar;
 const syncDir = sidecar_module.syncDir;
@@ -48,7 +49,7 @@ extern fn zova_page_apply_register(db: ?*c.sqlite3) c_int;
 
 pub const Error = sidecar_module.Error || cwal.Error;
 
-pub const members_name = "members";
+pub const members_name = map_module.members_name;
 
 /// Test fault injection: the apply fails with `Io` at this point of
 /// envelope `k`, leaving the files as a crash there would.
@@ -62,10 +63,7 @@ pub const Point = enum {
 };
 
 /// The path of the member in `slot` with `incarnation`.
-pub fn memberPath(buffer: []u8, main_path: []const u8, slot: u32, incarnation: u64) Error![:0]u8 {
-    if (slot == 0) return std.fmt.bufPrintSentinel(buffer, "{s}", .{main_path}, 0) catch error.Io;
-    return std.fmt.bufPrintSentinel(buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/" ++ members_name ++ "/{d}-{d}.zova", .{ main_path, slot, incarnation }, 0) catch error.Io;
-}
+pub const memberPath = map_module.memberPath;
 
 /// Create a standby at `main_path` from the bootstrap in `bootstrap_dir`:
 /// `position` (`encodeBootstrapPosition`: the history, `k` and the cut) and
@@ -150,9 +148,9 @@ pub const Applier = struct {
     allocator: std.mem.Allocator,
     main_path: [:0]u8,
     sidecar: Sidecar,
+    /// The slot-to-file map (R2).
+    map: map_module.Writer,
     conn: ?*cwal.Conn = null,
-    /// The members `conn` is open on.
-    conn_cut: Cut = .{},
     /// The applied position and the cut at it.
     applied: Record,
     /// Test fault injection (`Point`).
@@ -163,6 +161,8 @@ pub const Applier = struct {
     pub const Options = struct {
         /// Test fault injection (`Point`), also during redo.
         fail_at: ?FailAt = null,
+        /// The most stored envelopes redo applies; 0 means all of them.
+        redo_max: usize = 0,
     };
 
     /// Open the standby whose main file is `main_path` and recover it.
@@ -171,15 +171,18 @@ pub const Applier = struct {
         errdefer allocator.free(owned);
         var sidecar = try Sidecar.open(allocator, main_path);
         errdefer sidecar.close();
-        var applier: Applier = .{ .allocator = allocator, .main_path = owned, .sidecar = sidecar, .applied = sidecar.record, .fail_at = options.fail_at };
+        var map = try map_module.Writer.open(allocator, main_path, &sidecar.record);
+        errdefer map.close();
+        var applier: Applier = .{ .allocator = allocator, .main_path = owned, .sidecar = sidecar, .map = map, .applied = sidecar.record, .fail_at = options.fail_at };
         errdefer if (applier.conn) |conn| conn.close();
-        try applier.openConn(&applier.applied.cut);
-        try applier.redo();
+        try applier.openConn();
+        _ = try applier.apply(options.redo_max);
         return applier;
     }
 
     pub fn close(self: *Applier) void {
         if (self.conn) |conn| conn.close();
+        self.map.close();
         self.sidecar.close();
         self.allocator.free(self.main_path);
         self.* = undefined;
@@ -212,11 +215,6 @@ pub const Applier = struct {
         return count;
     }
 
-    /// Redo: apply every stored envelope after the record.
-    fn redo(self: *Applier) Error!void {
-        _ = try self.apply(0);
-    }
-
     fn failAt(self: *const Applier, point: Point, k: u64) Error!void {
         if (self.fail_at) |f| if (f.point == point and f.k == k) return error.Io;
     }
@@ -230,16 +228,16 @@ pub const Applier = struct {
         var entries = view.entries();
         while (entries.next()) |entry| {
             if (entry.kind != .bootstrap) continue;
-            // A member the connection has open is not rewritten under it.
-            if (self.conn_cut.find(entry.slot)) |open_member| if (open_member.incarnation == entry.incarnation) self.closeConn();
+            // A map record names only a complete file; once one does, a
+            // handle may have it attached.
+            if (self.map.records.has(view.k, entry.slot, entry.incarnation)) continue;
             try self.writeMemberFile(entry);
         }
         try self.failAt(.after_bootstrap, view.k);
 
-        const membership_changed = !cut.sameMembership(&self.conn_cut);
-        if (membership_changed) try self.openConn(&cut);
         const conn = self.conn.?;
         const db = conn.db;
+        const membership_changed = !cut.sameMembership(&self.applied.cut);
 
         // Which members this envelope writes, and where each shrinks.
         var wmask: u32 = 0;
@@ -256,6 +254,25 @@ pub const Applier = struct {
             if (entry.db_pages < pages) truncate_at[index] = entry.db_pages + 1;
             if (entry.page_count != 0 or truncate_at[index] != 0) wmask |= @as(u32, 1) << @intCast(entry.slot);
         }
+
+        // A membership change becomes visible with a commit (R1), so an
+        // envelope that writes no page still commits: a truncation of main
+        // to its own size writes nothing but takes main's write lock.
+        var touch_main: ?u64 = null;
+        var change: MembershipChange = .{};
+        if (membership_changed) {
+            if (wmask & 1 == 0) {
+                touch_main = try queryInt(db, "pragma main.page_count");
+                wmask |= 1;
+            }
+            try conn.lockGate();
+            change = self.changeMembership(view.k, &cut) catch |err| {
+                conn.unlockGate();
+                return err;
+            };
+        }
+        defer if (membership_changed) conn.unlockGate();
+        conn.replica_k = view.k;
 
         if (wmask != 0) {
             try conn.beginDeclared(0, wmask);
@@ -286,22 +303,90 @@ pub const Applier = struct {
                     try stepInsert(conn, insert);
                 }
             }
+            if (touch_main) |pages| {
+                _ = c.sqlite3_bind_text(insert, 1, "main", 4, c.SQLITE_STATIC);
+                _ = c.sqlite3_bind_int64(insert, 2, @intCast(pages + 1));
+                _ = c.sqlite3_bind_null(insert, 3);
+                try stepInsert(conn, insert);
+            }
+            if (change.op != .none) conn.setMemberOp(change.op, change.op_slot, null);
             try self.failAt(.before_commit, view.k);
             try conn.commit();
             // Feasibility X5: no decoded page from before the apply may
             // serve a later statement.
             _ = c.sqlite3_db_release_memory(db);
         } else try self.failAt(.before_commit, view.k);
+        // More members leave than the commit's one membership change: they
+        // leave now. Readers resolve them through the map at the commit's
+        // k, which no longer lists them, so nothing routes to them already.
+        if (change.remove_after != 0) conn.changeMembers(.{ .remove = change.remove_after });
         try self.failAt(.after_commit, view.k);
 
         var next: Record = .{
             .history_id = self.applied.history_id,
             .k = view.k,
-            .cut_generation = if (cut.sameMembership(&self.applied.cut)) self.applied.cut_generation else view.k,
+            .cut_generation = if (membership_changed) view.k else self.applied.cut_generation,
             .cut = cut,
         };
         try self.sidecar.writeRecord(&next);
         self.applied = next;
+    }
+
+    const MembershipChange = struct {
+        /// The one change the commit carries (`cwal.Conn.setMemberOp`).
+        op: cwal.MemberOp = .none,
+        op_slot: usize = 0,
+        /// Slots the set drops after the commit.
+        remove_after: u32 = 0,
+    };
+
+    /// With the gate held, before the commit of envelope `k`, whose cut is
+    /// `cut` (R1). The map gets the records of `k`, synced; then members
+    /// the set gains join the page, active: no reader resolves them before
+    /// the commit publishes `k`. This handle attaches the cut's files and
+    /// detaches the rest. The commit carries one membership change, so that
+    /// every handle refreshes its members at its next begin after it.
+    /// Redo finds some of this done already and does the rest.
+    fn changeMembership(self: *Applier, k: u64, cut: *const Cut) Error!MembershipChange {
+        const conn = self.conn.?;
+        const want = map_module.stateOf(cut);
+        const have = self.map.records.stateAt(k);
+        var records: [sidecar_module.max_members]map_module.Record = undefined;
+        var count: usize = 0;
+        for (1..sidecar_module.max_members) |slot| {
+            if (want[slot] == have[slot]) continue;
+            records[count] = .{ .k = k, .slot = @intCast(slot), .incarnation = want[slot] orelse 0, .present = want[slot] != null };
+            count += 1;
+        }
+        try self.map.append(records[0..count]);
+
+        var target: u32 = 0;
+        var changed: u32 = 0;
+        const before = map_module.stateOf(&self.applied.cut);
+        for (1..sidecar_module.max_members) |slot| {
+            const bit = @as(u32, 1) << @intCast(slot);
+            if (want[slot] != null) target |= bit;
+            if (want[slot] != before[slot]) changed |= bit;
+        }
+        const page = conn.pageMembers();
+        const added = target & ~page.present;
+        if (added != 0) conn.changeMembers(.{ .grow = added, .activate = added });
+        conn.replica_k = k;
+        try conn.refreshMembers(true);
+        if (conn.present & target != target) return error.ProtocolViolation;
+
+        var out: MembershipChange = .{};
+        const removed = page.present & ~target & ~@as(u32, 1);
+        if (changed & target != 0) {
+            out.op = .activate;
+            out.op_slot = @ctz(changed & target);
+            out.remove_after = removed;
+        } else if (removed != 0) {
+            out.op = .remove;
+            out.op_slot = @ctz(removed);
+            out.remove_after = removed & ~(@as(u32, 1) << @intCast(out.op_slot));
+        }
+        return out;
     }
 
     /// Write a bootstrap entry's pages as the member file of its slot and
@@ -309,14 +394,7 @@ pub const Applier = struct {
     fn writeMemberFile(self: *Applier, entry: format.EntryView) Error!void {
         if (entry.slot == 0) return error.ReplicationNeedsBootstrap;
         var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const dir = std.fmt.bufPrintSentinel(&dir_buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/" ++ members_name, .{self.main_path}, 0) catch return error.Io;
-        if (std.c.mkdir(dir.ptr, 0o755) == 0) {
-            // #302: a new directory reaches the disk with its parent.
-            try syncDir(dir);
-            var parent_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            try syncDir(std.fmt.bufPrintSentinel(&parent_buffer, "{s}" ++ sidecar_module.dir_suffix, .{self.main_path}, 0) catch return error.Io);
-        } else if (std.c._errno().* != sys.EEXIST) return error.Io;
-
+        const dir = try map_module.membersDir(&dir_buffer, self.main_path);
         var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try memberPath(&path_buffer, self.main_path, entry.slot, entry.incarnation);
         for ([_][]const u8{ "-wal", "-shm", "" }) |suffix| {
@@ -336,16 +414,11 @@ pub const Applier = struct {
         try syncDir(dir);
     }
 
-    fn closeConn(self: *Applier) void {
-        if (self.conn) |conn| conn.close();
-        self.conn = null;
-        self.conn_cut = .{};
-    }
-
-    /// (Re)open the applier's connection on `cut`'s members.
-    fn openConn(self: *Applier, cut: *const Cut) Error!void {
-        self.closeConn();
+    /// Open the applier's connection on the apply record's members, with
+    /// the map at the record's k as its member list (`applierResolver`).
+    fn openConn(self: *Applier) Error!void {
         cwal_set.ensureRegistered();
+        const cut = &self.applied.cut;
         var path_buffers: [sidecar_module.max_members][std.Io.Dir.max_path_bytes]u8 = undefined;
         var paths: [sidecar_module.max_members][]const u8 = undefined;
         var slots: [sidecar_module.max_members]u8 = undefined;
@@ -359,14 +432,101 @@ pub const Applier = struct {
             .slots = slots[0..cut.len],
             .require_markers = true,
             .autocheckpoint = 1000,
+            .resolver = applierResolver,
             .replica = true,
         });
         errdefer conn.close();
+        conn.replica_k = self.applied.k;
+        // Another handle kept the set open across a crash: take the
+        // members its page has at the record's k.
+        try conn.refreshMembers(true);
         if (zova_page_apply_register(conn.db) != c.SQLITE_OK) return error.Sqlite;
         self.conn = conn;
-        self.conn_cut = cut.*;
     }
 };
+
+/// The applier's `cwal.Resolver`: the map at the envelope it applies
+/// (`Conn.replica_k`), under CWAL's default schema names.
+fn applierResolver(conn: *cwal.Conn, out: *cwal.Listing) cwal.Error!void {
+    var records = map_module.load(std.heap.c_allocator, conn.paths[0]) catch |err| return resolveError(err);
+    defer records.deinit(std.heap.c_allocator);
+    const state = records.stateAt(conn.replica_k);
+    for (1..sidecar_module.max_members) |slot| {
+        const incarnation = state[slot] orelse continue;
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = memberPath(&path_buffer, conn.paths[0], @intCast(slot), incarnation) catch return error.Io;
+        var schema_buffer: [16]u8 = undefined;
+        try out.set(slot, path, schemaName(&schema_buffer, @intCast(slot)));
+    }
+}
+
+/// A standby reader's `cwal.Resolver` (R5): each store main's rows list,
+/// under its usual schema name, at the file the map has for its slot at
+/// the applied envelope. That envelope is the page's
+/// (`ReplShared.standby_applied_k`, set by the commit that applied it) or,
+/// after the page was reset, the apply record's. A slot the map has no
+/// file for is not listed; a bind's pending key is not either, since a
+/// cut lists only the source's active members.
+pub fn readerResolver(conn: *cwal.Conn, out: *cwal.Listing) cwal.Error!void {
+    const was_internal = conn.internal;
+    conn.internal = true;
+    defer conn.internal = was_internal;
+    const main_path = conn.paths[0];
+    const record = sidecar_module.readRecord(main_path) catch |err| return resolveError(err);
+    const k = @max(conn.standbyAppliedK(), record.k);
+    var records = map_module.load(std.heap.c_allocator, main_path) catch |err| return resolveError(err);
+    defer records.deinit(std.heap.c_allocator);
+    const state = records.stateAt(k);
+
+    var statement: ?*c.sqlite3_stmt = null;
+    defer _ = c.sqlite3_finalize(statement);
+    if (c.sqlite3_prepare_v2(conn.db, "select slot, role, name from main._zova_bound_stores", -1, &statement, null) != c.SQLITE_OK) {
+        if (std.mem.startsWith(u8, std.mem.span(c.sqlite3_errmsg(conn.db)), "no such table")) return;
+        return error.Sqlite;
+    }
+    while (true) {
+        const rc = c.sqlite3_step(statement);
+        if (rc == c.SQLITE_DONE) break;
+        if (rc != c.SQLITE_ROW) return error.Sqlite;
+        const slot = c.sqlite3_column_int64(statement, 0);
+        if (slot < 1 or slot >= sidecar_module.max_members) return error.ProtocolViolation;
+        const incarnation = state[@intCast(slot)] orelse continue;
+        var schema_buffer: [96]u8 = undefined;
+        const schema = cwal_set.memberSchemaName(&schema_buffer, columnText(statement, 1), columnText(statement, 2)) orelse return error.ProtocolViolation;
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = memberPath(&path_buffer, main_path, @intCast(slot), incarnation) catch return error.Io;
+        try out.set(@intCast(slot), path, schema);
+    }
+}
+
+fn columnText(statement: ?*c.sqlite3_stmt, index: c_int) []const u8 {
+    const text = c.sqlite3_column_text(statement, index) orelse return "";
+    return std.mem.span(text);
+}
+
+fn resolveError(err: Error) cwal.Error {
+    return switch (err) {
+        error.Io, error.NoMemory, error.Busy => error.Io,
+        else => error.ProtocolViolation,
+    };
+}
+
+/// Before a read-only open of a standby (R4): if no applier has the
+/// standby open, recover it as `Applier.open` does (CWAL recovery in
+/// replica mode, then redo), holding the standby's lock, and close again.
+/// Redo applies only the envelope after the record, the one an interrupted
+/// apply may have committed without recording; later received envelopes
+/// wait for the standby's own `apply`. With an applier open, the standby is
+/// consistent at its last commit and nothing is done. Like an ordinary CWAL
+/// handle that finds itself alone, a read-only open can so write to the
+/// standby's files.
+pub fn recoverForReader(main_path: []const u8) Error!void {
+    var applier = Applier.open(std.heap.c_allocator, main_path, .{ .redo_max = 1 }) catch |err| switch (err) {
+        error.Busy => return,
+        else => return err,
+    };
+    applier.close();
+}
 
 /// The applier's schema name for `slot`: CWAL's default (`main`, `m<slot>`).
 fn schemaName(buffer: []u8, slot: u32) [:0]const u8 {

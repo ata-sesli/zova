@@ -1928,6 +1928,11 @@ const ReplShared = extern struct {
     /// Frames and bytes copied since the page was reset (diagnostics).
     copied_frames: u64,
     copied_bytes: u64,
+    /// A standby (#363): the envelope its applier's last commit applied,
+    /// stored in the page update that closes that commit's windows, so a
+    /// handle that sees the commit's membership generation sees it too. 0
+    /// after a reset; readers then take the apply record's.
+    standby_applied_k: u64,
 };
 const snap_page_size = 16384;
 /// `SnapPage.layout` of a multi-writer set. 5: `Entry.op` (#295). 6: the
@@ -1955,7 +1960,8 @@ comptime {
     std.debug.assert(@offsetOf(Data, "fenced") == 3792);
     std.debug.assert(@offsetOf(SnapPage, "stamps") == 9632);
     std.debug.assert(@offsetOf(SnapPage, "repl") == 11368);
-    std.debug.assert(@sizeOf(ReplShared) == 160);
+    std.debug.assert(@offsetOf(ReplShared, "standby_applied_k") == 160);
+    std.debug.assert(@sizeOf(ReplShared) == 168);
     std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
 }
 const ckpt_started: u64 = 1 << 32;
@@ -2303,6 +2309,9 @@ pub const Conn = struct {
     alone_held: bool = false,
     /// `Options.replica`.
     replica: bool = false,
+    /// A replica's applier: the envelope its next commit applies, published
+    /// as `ReplShared.standby_applied_k` when the commit's windows close.
+    replica_k: u64 = 0,
 
     // Transaction state.
     txn: Txn = .none,
@@ -4360,6 +4369,12 @@ pub const Conn = struct {
         }
     }
 
+    /// A standby's applied envelope as the page has it
+    /// (`ReplShared.standby_applied_k`).
+    pub fn standbyAppliedK(conn: *Conn) u64 {
+        return @atomicLoad(u64, &conn.snap.?.repl.standby_applied_k, .seq_cst);
+    }
+
     /// The members this handle routes to: attached and not pending.
     pub fn activeMembers(conn: *const Conn) u32 {
         return conn.present & ~conn.pending;
@@ -5372,6 +5387,9 @@ pub const Conn = struct {
         if (@popCount(conn.hook_w) >= 2) conn.stats.cross_commits += 1;
         if (conn.hook_solo) {
             conn.stats.solo_commits += 1;
+            // A solo commit carries no membership change, so the value
+            // needs no page update of its own.
+            if (conn.replica) @atomicStore(u64, &conn.snap.?.repl.standby_applied_k, conn.replica_k, .seq_cst);
             conn.commitEnded();
         } else conn.closeWindows(true);
         test_delay.hit("closed");
@@ -5391,6 +5409,7 @@ pub const Conn = struct {
         const op = if (bump) conn.member_op else 0;
         const late = fault.mutated("generation-outside-window");
         if (!late) conn.applyMemberOp(op);
+        if (bump and conn.replica) @atomicStore(u64, &conn.snap.?.repl.standby_applied_k, conn.replica_k, .seq_cst);
         d.commit[conn.slot.?] = .{};
         conn.pageCommit(quiet);
         conn.pageUnlock();

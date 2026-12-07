@@ -1469,7 +1469,7 @@ pub const Database = struct {
         if (@popCount(active & ~@as(u32, 1)) != rows.items.len) return error.BoundStoreInvalid;
         for (rows.items) |*row| {
             if (active & (@as(u32, 1) << @intCast(row.slot)) == 0) return error.BoundStoreInvalid;
-            try validateCwalBoundStore(&raw, row);
+            if (cwal_set.isStandby(conn)) try validateStandbyBoundStore(&raw, row) else try validateCwalBoundStore(&raw, row);
         }
         try raw.commit();
         validated = true;
@@ -5194,6 +5194,7 @@ const validateZovaSchema = @import("database/validation.zig").validateZovaSchema
 const commit_protocol = @import("database/commit_protocol.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const validateCwalBoundStore = @import("database/bound_stores.zig").validateCwalBoundStore;
+const validateStandbyBoundStore = @import("database/bound_stores.zig").validateStandbyBoundStore;
 
 const validateExtensionLifecycleCore = @import("database/validation.zig").validateExtensionLifecycleCore;
 

@@ -17,3 +17,7 @@ test "replication_sidecar_tests suite" {
 test "replication_standby_tests suite" {
     _ = @import("replication_standby_tests.zig");
 }
+
+test "replication_map_tests suite" {
+    _ = @import("replication_map_tests.zig");
+}

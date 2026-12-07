@@ -49,6 +49,8 @@ comptime {
 }
 
 const cwal = if (available) @import("../cwal/cwal.zig") else struct {};
+const standby = if (available) @import("../replication_standby.zig") else struct {};
+const replication_sidecar = if (available) @import("../replication_sidecar.zig") else struct {};
 
 /// A CWAL set handle. It owns the SQLite connection that the Zova handle
 /// borrows.
@@ -198,6 +200,52 @@ fn mainOnly(main_path: [:0]const u8) Error!Members {
     return members;
 }
 
+/// A standby's member list before the open (#363, R5): the apply record's
+/// cut, each store under the schema name main's database file gives its
+/// slot (`m<slot>` if the file does not list it yet). The reader resolver
+/// corrects both after the open.
+fn standbyMembers(main_path: [:0]const u8) Error!Members {
+    var members: Members = .{};
+    errdefer members.deinit();
+    const record = replication_sidecar.readRecord(main_path) catch |err| return standbyError(err);
+    try members.add(main_path, "main", 0);
+    var db = try openImmutable(main_path);
+    defer db.deinit();
+    const rows = try tableExists(&db, "_zova_bound_stores");
+    for (record.cut.slice()[1..]) |member| {
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = standby.memberPath(&path_buffer, main_path, member.slot, member.incarnation) catch |err| return standbyError(err);
+        var schema_buffer: [96]u8 = undefined;
+        var schema = std.fmt.bufPrint(&schema_buffer, "m{d}", .{member.slot}) catch unreachable;
+        if (rows) {
+            var stmt = try db.prepare("select role, name from _zova_bound_stores where slot = ?1");
+            defer stmt.deinit();
+            try stmt.bindInt64(1, member.slot);
+            if (try stmt.step() == .row) {
+                var name_buffer: [96]u8 = undefined;
+                if (memberSchemaName(&name_buffer, stmt.columnText(0), stmt.columnText(1))) |name| {
+                    @memcpy(schema_buffer[0..name.len], name);
+                    schema = schema_buffer[0..name.len];
+                }
+            }
+        }
+        try members.add(path, schema, @intCast(member.slot));
+    }
+    return members;
+}
+
+fn standbyError(err: anyerror) Error {
+    return switch (err) {
+        error.ReplicationNeedsBootstrap => error.ReplicationNeedsBootstrap,
+        error.ReplicationHistoryMismatch => error.ReplicationHistoryMismatch,
+        error.ReplicationEnvelopeOutOfOrder => error.ReplicationEnvelopeOutOfOrder,
+        error.ReplicationFormatCorrupt => error.ReplicationFormatCorrupt,
+        error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
+        error.NoMemory => error.NoMemory,
+        else => mapError(err),
+    };
+}
+
 fn columnText(statement: ?*sqlite.c.sqlite3_stmt, index: c_int) []const u8 {
     const text = sqlite.c.sqlite3_column_text(statement, index) orelse return "";
     return std.mem.span(text);
@@ -247,7 +295,7 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
 /// A store's attached schema name (#309): its role (`object_store`,
 /// `vector_store`, `graph_store`) for the `default` store, `<role>_<name>`
 /// otherwise. Null if it does not fit `buffer`.
-fn memberSchemaName(buffer: []u8, role: []const u8, name: []const u8) ?[]const u8 {
+pub fn memberSchemaName(buffer: []u8, role: []const u8, name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "default")) return std.fmt.bufPrint(buffer, "{s}", .{role}) catch null;
     return std.fmt.bufPrint(buffer, "{s}_{s}", .{ role, name }) catch null;
 }
@@ -305,7 +353,11 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
     if (!available) return error.UnsupportedZovaVersion;
     open_detail = null;
     ensureRegistered();
-    var members = readMembers(path) catch |err| switch (err) {
+    // A replication standby (#363): read-only handles follow its applier
+    // (R4, R5). A read-write open was refused before (`ReplicationStandby`).
+    const is_standby = options.read_only and replication_sidecar.exists(path);
+    if (is_standby) standby.recoverForReader(path) catch |err| return standbyError(err);
+    var members = if (is_standby) try standbyMembers(path) else readMembers(path) catch |err| switch (err) {
         // A crash during a checkpoint of main leaves its database file torn
         // until the next checkpoint. Open with main alone: an opener that
         // finds no other handle adds the stores main lists through its WAL
@@ -329,8 +381,9 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         .require_markers = true,
         // SQLite's default, as on a plain set.
         .autocheckpoint = 1000,
-        .resolver = resolveMembers,
+        .resolver = if (is_standby) standby.readerResolver else resolveMembers,
         .pending = members.pending,
+        .replica = is_standby,
     };
     if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
     const conn = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
@@ -374,6 +427,8 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
 /// reconcile under the gate. A bind holding it reconciles itself, so then
 /// this handle only refreshes its attachments.
 fn reconcileOpen(conn: *Conn) Error!void {
+    // A standby's membership is its applier's: only follow it.
+    if (conn.replica) return conn.refreshMembers(true) catch |err| mapError(err);
     if (conn.owned_elsewhere != 0) try checkOwnedElsewhere(conn);
     conn.lockGate() catch |err| {
         if (err != error.Busy) return mapError(err);
@@ -906,6 +961,12 @@ pub fn close(conn: *Conn, db: *sqlite.Database) void {
     if (cleanup) |run| run(state);
     db.extension_sql_state = null;
     db.extension_sql_cleanup = null;
+}
+
+/// A read-only handle of a replication standby (#363).
+pub fn isStandby(conn: *Conn) bool {
+    if (!available) unreachable;
+    return conn.replica;
 }
 
 pub fn isWriter(conn: *Conn) bool {
