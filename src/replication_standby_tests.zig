@@ -11,6 +11,7 @@ const format = @import("replication_format.zig");
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
 const replication = @import("replication.zig");
+const Database = @import("zova.zig").Database;
 const c = @import("sqlite_c");
 
 const history = [16]u8{ 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf };
@@ -466,4 +467,19 @@ test "create: refuses an existing destination and an invalid bootstrap, and fail
     const damaged = try std.fmt.allocPrintSentinel(a, "{s}/damaged.zova", .{fixture.dir}, 0);
     defer a.free(damaged);
     try testing.expectError(error.ReplicationNeedsBootstrap, replication.Standby.create(damaged, fixture.bootstrap));
+}
+
+test "an ordinary read-write open of a standby is refused with ReplicationStandby" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try testing.expectError(error.ReplicationStandby, Database.open(fixture.main));
+    try testing.expectError(error.ReplicationStandby, Database.openWithOptions(fixture.main, .{}));
+    // A read-only open is not refused for being a standby (the fixture's
+    // files are plain SQLite, not Zova databases).
+    if (Database.openWithOptions(fixture.main, .{ .read_only = true })) |opened| {
+        var db = opened;
+        db.deinit();
+    } else |err| try testing.expect(err != error.ReplicationStandby);
 }

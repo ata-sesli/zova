@@ -1211,6 +1211,7 @@ pub const Database = struct {
         try registry.validate();
         if (!isZovaPath(path)) return error.NotZovaPath;
         try ensurePathExists(path);
+        if (!requested.read_only) try refuseWritableStandby(path);
         // Where main lives decides how it opens (#296): never on a network
         // filesystem; read-only, with no status, on read-only media, in a
         // read-only directory, or when main itself is not writable.
@@ -1230,6 +1231,17 @@ pub const Database = struct {
             return openCwal(path, options, registry, extension_mode);
         }
         return openPlain(path, options, load_bound_stores, registry, extension_mode, .detect);
+    }
+
+    /// A replication standby (#363) has a sidecar directory,
+    /// `<main>-standby`. Only its `replication.Standby` handle writes to
+    /// it; ordinary handles open it read-only until promotion (#365).
+    fn refuseWritableStandby(path: []const u8) Error!void {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const dir = std.fmt.bufPrint(&buffer, "{s}-standby", .{path}) catch return;
+        ensurePathExists(dir) catch return;
+        filesystem.setDetail(error.ReplicationStandby, "the database is a replication standby; open it read-only or promote it", .{});
+        return error.ReplicationStandby;
     }
 
     /// `ReadOnly` unless `member`'s `-wal` is absent or empty: `immutable=1`
