@@ -274,7 +274,7 @@ pub fn dirPath(buffer: []u8, main_path: []const u8) Error![:0]u8 {
 pub fn exists(main_path: []const u8) bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = dirPath(&buffer, main_path) catch return false;
-    return std.c.access(dir.ptr, sys.F_OK) == 0;
+    return sys.access(dir.ptr, sys.F_OK) == 0;
 }
 
 /// Read the current apply record without taking the standby's lock.
@@ -557,7 +557,7 @@ pub const Sidecar = struct {
             if (segment.last_k > self.record.k) break;
             if (i == self.segments.items.len - 1) break;
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            if (std.c.unlink((try self.segmentPath(&buffer, segment.first_k)).ptr) != 0) return error.Io;
+            if (sys.unlink((try self.segmentPath(&buffer, segment.first_k)).ptr) != 0) return error.Io;
             try self.reached(.segment_deleted);
             removed += 1;
         }
@@ -600,7 +600,7 @@ pub const Sidecar = struct {
                     // envelope: its header is synced before any append.
                     if (last and size <= format.segment_header_len) {
                         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                        if (std.c.unlink((try self.segmentPath(&buffer, first_k)).ptr) != 0) return error.Io;
+                        if (sys.unlink((try self.segmentPath(&buffer, first_k)).ptr) != 0) return error.Io;
                         continue;
                     }
                     return error.ReplicationNeedsBootstrap;
@@ -642,7 +642,7 @@ pub const Sidecar = struct {
             // deleted: the next receive starts the segment it needs.
             if (last and segment.last_k < segment.first_k) {
                 var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                if (std.c.unlink((try self.segmentPath(&buffer, first_k)).ptr) != 0) return error.Io;
+                if (sys.unlink((try self.segmentPath(&buffer, first_k)).ptr) != 0) return error.Io;
                 continue;
             }
             self.segments.append(self.allocator, segment) catch return error.NoMemory;
@@ -735,8 +735,10 @@ fn readExact(fd: c_int, bytes: []u8, offset: u64) Error!void {
     }
 }
 
-/// The libc functions that Zig's std declares as well go through `std.c`,
-/// as in `cwal.zig`: generated C must not declare one function twice.
+/// `open`, `pread` and `pwrite` go through `std.c`, as in `repl_state.zig`;
+/// every other libc function this file shares with `cwal.zig` (`access`,
+/// `unlink`, `close`, `lseek`) goes through `cwal_sys` as there. Generated
+/// C must not declare one function with two types.
 const libc = struct {
     fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
         return std.c.open(path, @bitCast(@as(@Int(.unsigned, @bitSizeOf(std.c.O)), @intCast(flags))), mode);
