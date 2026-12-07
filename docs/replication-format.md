@@ -194,7 +194,7 @@ Slot (offsets in bytes):
 | 48 | 8 | `copy_lag_limit_bytes` | 0: none |
 | 56 | 8 | `retention_limit_bytes` | 0: none |
 | 64 | 4 | `invalidated` | 0 or 1 |
-| 68 | 4 | `reason` | 1 copy lag, 2 retention; 0 when not invalidated |
+| 68 | 4 | `reason` | 1 copy lag, 2 retention, 3 discontinuity; 0 when not invalidated |
 | 72 | 4 | `slot` | the member slot whose limit was hit, below 31 |
 | 76 | 4 | reserved | 0 |
 | 80 | 8 | `k` | the last valid position |
@@ -217,7 +217,9 @@ Member record:
 | 24 | 4 | `frame` | the last copied frame of `generation` |
 | 28 | 4 | `seal_frame` | the frame `generation` was sealed at; 0 without a seal |
 | 32 | 8 | `cumulative` | frames copied in this incarnation |
-| 40 | 24 | reserved | 0 |
+| 40 | 8 | `salts` | the WAL salts of `generation` as last observed |
+| 48 | 8 | `checksum` | the cumulative WAL checksum of frame `frame` (frame header bytes 16-23); 0 when unknown |
+| 56 | 8 | `seal_salts` | the salts of the sealed generation; 0 without a seal |
 
 Rules:
 
@@ -226,7 +228,11 @@ Rules:
   any check is invalid; so is one with `seq` 0, an unassigned value, a nonzero
   reserved field, `first_k` 0 or later than `durable_k + 1`, an absent member
   with any nonzero field, a present member with `incarnation` 0, or a
-  `seal_frame` without a `seal`.
+  `seal_frame` or `seal_salts` without a `seal`.
+- WAL salts are not a generation identity (an empty WAL reads as zero
+  salts); `generation` is. `salts` and `checksum` only tell whether a live
+  WAL still is `generation` and still holds the copied frames. A seal whose
+  `seal_salts` differ from `salts` belongs to the previous generation.
 - Recovery fails closed with `ReplicationStateCorrupt` when neither slot is
   valid, when both valid slots have the same `seq`, or when the retained
   history contradicts the state: another `history_id`, a last retained
