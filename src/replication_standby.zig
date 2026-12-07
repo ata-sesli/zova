@@ -322,7 +322,7 @@ pub const Applier = struct {
         for ([_][]const u8{ "-wal", "-shm", "" }) |suffix| {
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch return error.Io;
-            if (std.c.unlink(name.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+            if (sys.unlink(name.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
         }
         const fd = sidecar_module.libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
         if (fd < 0) return error.Io;
