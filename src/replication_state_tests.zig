@@ -230,3 +230,58 @@ test "opening a missing or short state file fails closed" {
     defer file.close();
     try testing.expectError(error.ReplicationStateCorrupt, file.load());
 }
+
+test "a failed store poisons the handle: its slot may be visible, but it never stores again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try testingDbPath(&buffer, tmp.sub_path[0..], "main.zova");
+    const initial: repl_state.State = .{ .history_id = history };
+    try repl_state.File.create(main, &initial);
+
+    var file = try repl_state.File.open(main);
+    defer file.close();
+    try testing.expect(try file.lock(true));
+    var state = try file.load();
+    // The slot is written, its sync "fails".
+    file.fail_after = .state_written;
+    state.durable_k = 0;
+    state.policy = .retain;
+    try testing.expectError(error.Io, file.store(&state, &.{}));
+    try testing.expect(file.poisoned);
+    file.fail_after = null;
+    // The written slot can be visible to another handle.
+    var other = try repl_state.File.open(main);
+    defer other.close();
+    const seen = try other.load();
+    try testing.expectEqual(@as(u64, 2), other.seq);
+    try testing.expectEqual(repl_state.Policy.retain, seen.policy);
+    // The poisoned handle refuses to store again, even after a reload.
+    _ = try file.load();
+    try testing.expectError(error.Io, file.store(&state, &.{}));
+    file.unlock();
+
+    // A new handle loads and stores past it.
+    var fresh = try repl_state.File.open(main);
+    defer fresh.close();
+    try testing.expect(try fresh.lock(true));
+    state = try fresh.load();
+    state.policy = .backpressure;
+    try fresh.store(&state, &.{});
+    try testing.expectEqual(@as(u64, 3), fresh.seq);
+    fresh.unlock();
+
+    // A failed archive sync poisons too, before any slot is written.
+    var bad = try repl_state.File.open(main);
+    defer bad.close();
+    try testing.expect(try bad.lock(true));
+    state = try bad.load();
+    try testing.expectError(error.Io, bad.store(&state, &.{-1}));
+    try testing.expect(bad.poisoned);
+    bad.unlock();
+    var check = try repl_state.File.open(main);
+    defer check.close();
+    _ = try check.load();
+    try testing.expectEqual(@as(u64, 3), check.seq);
+}

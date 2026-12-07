@@ -237,8 +237,15 @@ pub const File = struct {
     seq: u64 = 0,
     locked: bool = false,
     loaded: bool = false,
+    /// Set by a failed `store`: the slot it wrote may be visible to other
+    /// handles (in the page cache) without being durable, and after a failed
+    /// sync the kernel may have dropped the error. This handle refuses every
+    /// further store; the caller closes it and opens and loads a new one.
+    poisoned: bool = false,
     /// Test observation of `store`'s sync order.
     trace: ?*const fn (Event) void = null,
+    /// Test fault injection: `store` fails with `Io` right after this event.
+    fail_after: ?Event = null,
 
     pub const Event = enum { archive_synced, state_written, state_synced };
 
@@ -315,21 +322,29 @@ pub const File = struct {
     /// `load` this state was derived from. Every fd in `archives` (history
     /// the new state records as durable) is synced first: a state that
     /// permits WAL reclamation never reaches the disk before its archive.
+    /// Any failure poisons this handle (`poisoned`).
     pub fn store(self: *File, state: *const State, archives: []const c_int) Error!void {
         std.debug.assert(self.locked and self.loaded);
+        if (self.poisoned) return error.Io;
+        errdefer self.poisoned = true;
         for (archives) |archive| {
             if (syncDurably(archive, .data) != 0) return error.Io;
-            if (self.trace) |t| t(.archive_synced);
+            try self.reached(.archive_synced);
         }
         const next: u1 = self.current ^ 1;
         var bytes: [slot_len]u8 = undefined;
         encodeSlot(state, self.seq + 1, &bytes);
         try writeAll(self.fd, &bytes, @as(u64, next) * slot_len);
-        if (self.trace) |t| t(.state_written);
+        try self.reached(.state_written);
         if (syncDurably(self.fd, .data) != 0) return error.Io;
-        if (self.trace) |t| t(.state_synced);
+        try self.reached(.state_synced);
         self.current = next;
         self.seq += 1;
+    }
+
+    fn reached(self: *File, event: Event) Error!void {
+        if (self.trace) |t| t(event);
+        if (self.fail_after == event) return error.Io;
     }
 };
 

@@ -240,6 +240,9 @@ Rules:
 - A store that advances `durable_k` (and so permits WAL reclamation) first
   makes every archive file it depends on durable, then writes and syncs the
   slot.
+- A failed store can leave its slot visible to other readers without being
+  durable. The handle that failed never stores again; its owner reopens the
+  file and loads it before the next store.
 - Creation follows #302: the directory `<main>-repl` must not exist; the file
   is created exclusively, written in full (slot 0 with `seq` 1, slot 1 zero),
   synced with `fsync`, and then the new directory and its parent directory
