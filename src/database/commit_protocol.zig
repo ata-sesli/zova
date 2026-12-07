@@ -41,6 +41,10 @@ pub const meta_key = "commit_protocol";
 pub const cwal_value = "cwal-2";
 /// The value of 1.6.0 `-Dexperimental-cwal` builds: dense member positions.
 pub const cwal1_value = "cwal-1";
+/// A cwal-2 set with replication enabled (format 16,
+/// notes/zova-2.0-replication-design.md F9). Builds that predate it refuse
+/// it with `UnsupportedZovaVersion`.
+pub const repl_value = "cwal-2-repl";
 
 pub const marker_table = "_zova_cwal_marker";
 /// Row 0 holds `(txn, mask)` in every member; row 1 holds main's writer epoch.
@@ -134,10 +138,11 @@ pub fn mainDeclaresProtocol(db: *sqlite.Database) Error!bool {
     return true;
 }
 
-/// Accept only `cwal_value`: a cwal-1 set needs migration (#297), any other
-/// value is a protocol this release does not know.
+/// Accept `cwal_value` and `repl_value`: a cwal-1 set needs migration
+/// (#297), any other value is a protocol this release does not know.
 pub fn requireCurrent(value: []const u8) Error!void {
     if (std.mem.eql(u8, value, cwal_value)) return;
+    if (std.mem.eql(u8, value, repl_value)) return;
     if (std.mem.eql(u8, value, cwal1_value)) return error.MigrationRequired;
     return error.UnsupportedZovaVersion;
 }

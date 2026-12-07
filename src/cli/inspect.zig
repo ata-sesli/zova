@@ -105,11 +105,16 @@ pub fn infoCommand(
     const path = try allocator.dupeSentinel(u8, raw_path, 0);
     defer allocator.free(path);
 
+    // Probed before the open, as `zova doctor` does, so the probe sees the
+    // files as the open found them.
+    const protocol = zova.classifyCommitProtocol(path) catch null;
+
     var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "info", format, err);
     defer db.deinit();
 
     var summary = try loadDatabaseSummary(allocator, &db, path);
     defer summary.deinit(allocator);
+    summary.protocol = protocol;
 
     switch (format) {
         .text => try writeInfoText(stdout, raw_path, summary),

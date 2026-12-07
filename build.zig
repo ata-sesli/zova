@@ -823,6 +823,18 @@ pub fn build(b: *std.Build) void {
         plugin_fixture_options,
         sqlite_lib,
     );
+    const replication_test_step = addZigTestSuite(
+        b,
+        "test-replication",
+        "Run replication format tests",
+        "src/test_replication_root.zig",
+        &.{"replication_format_tests"},
+        target,
+        optimize,
+        zova_build_options,
+        plugin_fixture_options,
+        sqlite_lib,
+    );
     const statement_cache_test_step = addZigTestSuite(
         b,
         "test-statement-cache",
@@ -914,6 +926,7 @@ pub fn build(b: *std.Build) void {
         vector_test_step,
         graph_test_step,
         kv_test_step,
+        replication_test_step,
         statement_cache_test_step,
         graph_walk_scratch_test_step,
         extension_test_step,

@@ -71,6 +71,9 @@ pub const migration_required_message = "this database was created by Zova 1.x; r
 pub const CommitProtocolProbe = enum {
     /// Format 16 with `commit_protocol = 'cwal-2'`.
     cwal2,
+    /// Format 16 with `commit_protocol = 'cwal-2-repl'`: cwal-2 with
+    /// replication enabled.
+    cwal2_repl,
     /// A Zova 1.6.0 experimental CWAL set.
     cwal1,
     /// Format 16 without a commit protocol key.
@@ -83,6 +86,7 @@ pub const CommitProtocolProbe = enum {
     pub fn label(self: CommitProtocolProbe) []const u8 {
         return switch (self) {
             .cwal2 => "cwal-2",
+            .cwal2_repl => "cwal-2-repl",
             .cwal1 => "cwal-1 (migrate required)",
             .plain_wal => "plain WAL (2.0)",
             .legacy => "1.x (migrate required)",
@@ -109,7 +113,9 @@ pub fn classifyCommitProtocol(path: [:0]const u8) Error!CommitProtocolProbe {
         return if (cwal1) .cwal1 else .legacy;
     }
     const bytes = value orelse return .plain_wal;
-    return if (std.mem.eql(u8, bytes, commit_protocol.cwal_value)) .cwal2 else .unsupported;
+    if (std.mem.eql(u8, bytes, commit_protocol.cwal_value)) return .cwal2;
+    if (std.mem.eql(u8, bytes, commit_protocol.repl_value)) return .cwal2_repl;
+    return .unsupported;
 }
 
 pub const migration_steps = [_]MigrationStep{

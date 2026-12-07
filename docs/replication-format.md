@@ -1,0 +1,176 @@
+# Replication envelope and segment format
+
+This document specifies the byte format Zova uses for replication history:
+the **envelope**, which carries one step of a source's history, and the
+**segment file**, which stores consecutive envelopes. Source history segments
+and the standby's envelope store use the same format (decision F11).
+`src/replication_format.zig` implements it, and `zig build test-replication`
+checks the implementation against this document.
+
+Callers treat envelopes as opaque bytes: they ship them from the source to a
+standby and never parse them. Only Zova writes and reads this format.
+
+Status: format version 1, introduced in the 2.0 development series with
+storage format 16. Nothing writes it yet; it is the contract that the source
+history (#360) and the standby (#363) implement.
+
+## Versioning
+
+Every envelope and every segment file header carries `format_version`.
+
+- This release writes version 1 and reads only version 1.
+- A reader refuses any other version with `UnsupportedZovaVersion`, before it
+  interprets any other field after the version. A standby therefore refuses
+  envelopes from a newer source instead of applying them partly.
+- Any change to a field, a rule or a value set below needs a new version.
+  There are no optional fields and no flags that a reader may ignore: every
+  reserved field and every unassigned value must be zero or unused, and a
+  reader refuses bytes that break that rule.
+- The version of this format is independent of the package version, the C ABI
+  version and the storage format (`docs/storage-compatibility.md`).
+
+## Conventions
+
+- All integers are unsigned and little-endian.
+- There is no padding and no alignment beyond what the tables list.
+- `crc32c` is CRC-32C (Castagnoli: polynomial `0x1EDC6F41`, reflected, initial
+  value and final XOR `0xFFFFFFFF`), so `crc32c("123456789") = 0xE3069283`.
+- `history_id` is 16 bytes, chosen at random when a history is minted
+  (decision F10). Status and errors print it as 32 lowercase hexadecimal
+  characters.
+
+## Envelope
+
+Envelope `k` holds, for every member of the set at cut `k`, the final image of
+every page that changed between cut `k - 1` and cut `k`, the member's page
+count at cut `k`, and the member's position. Applying envelope `k` to a
+standby at cut `k - 1` yields cut `k`. Because an envelope holds final page
+images, applying it more than once to a member already at cut `k` or later,
+during redo, also yields cut `k` (see "Exactly once" in the replication design
+note).
+
+An envelope is one record:
+
+| Offset | Size | Field | Rule |
+| --- | --- | --- | --- |
+| 0 | 4 | `magic` | ASCII `ZENV` |
+| 4 | 4 | `format_version` | 1 |
+| 8 | 8 | `length` | Bytes of the whole record, from `magic` through `crc`. At least 52 |
+| 16 | 16 | `history_id` | The history this envelope belongs to |
+| 32 | 8 | `k` | Envelope sequence number, at least 1. Envelope `k` covers cut `k - 1` to cut `k` |
+| 40 | 4 | `entry_count` | Members of the set at cut `k`: 1 through 31 |
+| 44 | 4 | `reserved` | 0 |
+| 48 | ... | entries | `entry_count` entries, ascending by `slot` |
+| `length - 4` | 4 | `crc` | `crc32c` of bytes `0` through `length - 5` |
+
+### Entry
+
+| Offset | Size | Field | Rule |
+| --- | --- | --- | --- |
+| 0 | 4 | `slot` | Member slot: 0 is main, 1 through 30 a bound store's slot. Strictly ascending within an envelope; slot 0 is always present |
+| 4 | 4 | `kind` | 1 = delta, 2 = bootstrap |
+| 8 | 4 | `page_size` | A power of two from 512 through 65536 |
+| 12 | 4 | `db_pages` | The member's page count at cut `k` |
+| 16 | 8 | `incarnation` | Identity of the member that occupies the slot within this history. Nonzero. It changes when the slot gets another member (an unbind followed by a bind) |
+| 24 | 8 | `generation` | The member's Zova WAL generation at cut `k` (decision F15). Salts and `mxFrame` are not generation identities |
+| 32 | 4 | `frame` | The member's last copied frame in `generation` at cut `k`; 0 if the generation has no frame yet |
+| 36 | 4 | `reserved` | 0 |
+| 40 | 8 | `cumulative` | Frames copied for this `incarnation` from the start of the history through cut `k`. Never decreases for one incarnation |
+| 48 | 4 | `page_count` | Number of page records that follow |
+| 52 | 4 | `reserved` | 0 |
+| 56 | ... | pages | `page_count` page records, ascending by `pgno` |
+
+A page record is `pgno` (4 bytes, at least 1 and at most `db_pages`) followed
+by `page_size` bytes of page image. Page numbers are strictly ascending, so a
+page appears at most once.
+
+Kinds:
+
+- **delta**: the member had the same `incarnation` at cut `k - 1`. The page
+  records are the pages whose image changed. A `db_pages` smaller than the
+  member's page count at cut `k - 1` truncates the member; pages past
+  `db_pages` are gone. A larger one grows it, and every new page has a record.
+  A delta may have no page records.
+- **bootstrap**: the slot is new at cut `k`, or now holds another
+  `incarnation`. The page records are every page from 1 through `db_pages`,
+  so `page_count = db_pages`. A bootstrap entry replaces whatever the standby
+  held in that slot.
+
+Membership: a slot that has an entry at cut `k - 1` and none at cut `k` was
+unbound at cut `k`. A membership change is visible to readers only when the
+whole envelope is published.
+
+Page 1 bytes 24-27 (file change counter) and 92-99 (version-valid-for and
+SQLite version number) may differ between a source member and its standby copy
+after apply; every other byte is identical (replication report, P-R7, H7).
+
+### Envelope checks
+
+A reader accepts an envelope only if all of the following hold, in this order;
+otherwise it refuses the whole envelope and uses none of it:
+
+1. At least 8 bytes, `magic` is `ZENV`.
+2. `format_version` is 1; otherwise `UnsupportedZovaVersion`.
+3. `length` equals the number of bytes given and is at least 52, and `crc`
+   matches.
+4. `k` is at least 1, `entry_count` is 1 through 31, every reserved field is
+   0.
+5. Each entry satisfies the entry table, entries ascend by `slot` starting with
+   slot 0, `incarnation` is nonzero, page records ascend by `pgno` within
+   `1..db_pages`, and a bootstrap entry has exactly the pages
+   `1..db_pages`.
+6. The entries end exactly at `length - 4`.
+
+Checks 1 and 3 through 6 fail as a corrupt envelope. Checks that need state,
+such as `history_id` against the standby's history, `k` against the expected
+next envelope, or `cumulative` against the previous envelope, belong to the
+standby and the source, not to this format.
+
+## Segment file
+
+A segment file holds consecutive envelopes of one history. The source writes
+its history as segments; the standby keeps received envelopes in the same
+format.
+
+A segment file is a 64-byte header followed by envelope records back to back:
+
+| Offset | Size | Field | Rule |
+| --- | --- | --- | --- |
+| 0 | 8 | `magic` | ASCII `ZOVAHSEG` |
+| 8 | 4 | `format_version` | 1 |
+| 12 | 4 | `header_length` | 64 |
+| 16 | 4 | `role` | 1 = source history segment, 2 = standby envelope store |
+| 20 | 4 | `reserved` | 0 |
+| 24 | 16 | `history_id` | Every envelope in the file has this `history_id` |
+| 40 | 8 | `first_k` | The `k` of the first envelope, at least 1 |
+| 48 | 12 | `reserved` | 0 |
+| 60 | 4 | `crc` | `crc32c` of bytes 0 through 59 |
+
+Rules:
+
+- The header checks follow the envelope order: `magic`, then
+  `format_version` (`UnsupportedZovaVersion`), then `header_length`, `crc`,
+  `role`, the reserved fields and `first_k`.
+- Envelope `i` (from 0) in the file has `k = first_k + i` and the header's
+  `history_id`.
+- Only the end of a file can be incomplete. A writer appends an envelope, then
+  makes it durable, and only then counts it as written. A reader takes the
+  longest prefix of complete envelopes that pass the envelope checks and have
+  the expected `k` and `history_id`; anything after that prefix is a torn tail
+  that the owner truncates before it appends again. If the first record that
+  fails has a `length` that ends inside the file, and a valid envelope with
+  the next `k` starts there, the failure cannot come from a torn append: the
+  file is refused as corrupt. A record whose `magic` is `ZENV` and whose
+  `format_version` is another version is refused with
+  `UnsupportedZovaVersion`.
+- How files are named, created, made durable and removed, and which envelopes a
+  segment file covers, is decided by the source history (#360) and the standby
+  (#363). New files follow the directory-sync rule of #302.
+
+## Limits
+
+- At most 31 entries per envelope (main and 30 bound stores).
+- An entry with `p` page records of page size `s` occupies `56 + p * (4 + s)`
+  bytes. `length` is a 64-bit field; a reader may refuse an envelope larger
+  than the memory it can give one envelope, and reports that as an
+  out-of-memory error, not as corruption.

@@ -6864,6 +6864,55 @@ fn expectJsonBool(object: std.json.ObjectMap, key: []const u8, expected: bool) !
     try std.testing.expectEqual(expected, value.bool);
 }
 
+test "cli info, doctor, format and migrate report a cwal-2-repl set" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "repl.zova");
+    try createHealthyDatabase(db_path);
+    // Only a CWAL build can make the set.
+    if (try zova.probeCommitProtocol(db_path) != .cwal) return error.SkipZigTest;
+    {
+        var raw = try zova.sqlite.Database.open(db_path);
+        defer raw.deinit();
+        try raw.exec("update _zova_meta set value = 'cwal-2-repl' where key = 'commit_protocol'");
+        try raw.exec("pragma wal_checkpoint(truncate)");
+    }
+
+    var info = try runCli(&.{ "zova", "info", db_path });
+    defer info.deinit();
+    try std.testing.expectEqual(@as(u8, 0), info.code);
+    try expectContains(info.stdout, "commit_protocol: cwal\nprotocol: cwal-2-repl\n");
+    var info_json = try runCli(&.{ "zova", "info", "--json", db_path });
+    defer info_json.deinit();
+    try std.testing.expectEqual(@as(u8, 0), info_json.code);
+    var parsed_info = try parseJson(info_json.stdout);
+    defer parsed_info.deinit();
+    try expectJsonString(parsed_info.value.object, "commit_protocol", "cwal");
+    try expectJsonString(parsed_info.value.object, "protocol", "cwal-2-repl");
+
+    for ([_][]const u8{ "doctor", "format" }) |command| {
+        var text = try runCli(&.{ "zova", command, db_path });
+        defer text.deinit();
+        try std.testing.expectEqual(@as(u8, 0), text.code);
+        try expectContains(text.stdout, "protocol: cwal-2-repl\n");
+        var json = try runCli(&.{ "zova", command, "--json", db_path });
+        defer json.deinit();
+        try std.testing.expectEqual(@as(u8, 0), json.code);
+        var parsed = try parseJson(json.stdout);
+        defer parsed.deinit();
+        try expectJsonString(parsed.value.object, "protocol", "cwal-2-repl");
+    }
+
+    var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dest_path = try testingDbPath(&dest_buffer, tmp.sub_path[0..], "repl-dest.zova");
+    var migrate = try runCli(&.{ "zova", "migrate", db_path, dest_path });
+    defer migrate.deinit();
+    try std.testing.expectEqual(@as(u8, 3), migrate.code);
+    try expectContains(migrate.stderr, "NoMigrationPath: already a Zova 2 database");
+    try expectPathMissing(dest_path);
+}
+
 test "cli info reports the commit protocol and WAL bytes, and no journal fields" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

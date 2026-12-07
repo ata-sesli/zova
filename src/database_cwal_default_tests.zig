@@ -184,6 +184,52 @@ test "the raw protocol probe classifies each kind of database, refused ones too"
     try std.testing.expectEqualStrings("cwal-1 (migrate required)", Probe.cwal1.label());
     try std.testing.expectEqualStrings("plain WAL (2.0)", Probe.plain_wal.label());
     try std.testing.expectEqualStrings("cwal-2", Probe.cwal2.label());
+    try std.testing.expectEqualStrings("cwal-2-repl", Probe.cwal2_repl.label());
+}
+
+test "a cwal-2-repl set opens as a CWAL set, read-only too; the probe reports it and migrate refuses it" {
+    // Only a CWAL build can make the set: a build without CWAL refuses its
+    // `application_id` before SQLite opens the file.
+    if (!cwal_available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "repl.zova");
+    {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try db.kvPut("n", "k", "v");
+    }
+    // What enabling replication will record (#358, design F9). Checkpointed
+    // into the file, so the WAL is empty.
+    {
+        var raw = try sqlite.Database.open(path);
+        defer raw.deinit();
+        try raw.exec("update _zova_meta set value = 'cwal-2-repl' where key = 'commit_protocol'");
+        try raw.exec("pragma wal_checkpoint(truncate)");
+    }
+    try std.testing.expectEqual(zova.CommitProtocolProbe.cwal2_repl, try zova.classifyCommitProtocol(path));
+    {
+        var db = try Database.open(path);
+        defer db.deinit();
+        try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try db.kvPut("n", "k2", "v2");
+    }
+    {
+        var db = try Database.openWithOptions(path, .{ .read_only = true });
+        defer db.deinit();
+        try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        const got = try db.kvGet(std.testing.allocator, "n", "k2");
+        defer got.deinit(std.testing.allocator);
+        try std.testing.expect(got.found);
+        try std.testing.expectEqualStrings("v2", got.value);
+    }
+    // Opening and writing keep the value.
+    try std.testing.expectEqual(zova.CommitProtocolProbe.cwal2_repl, try zova.classifyCommitProtocol(path));
+
+    const destination = try testingDbPath(&buffers[1], tmp.sub_path[0..], "migrated.zova");
+    try std.testing.expectError(error.NoMigrationPath, zova.migrateDatabase(path, destination, .{}));
+    try std.testing.expectEqual(zova.MigrationRefusal.zova2, zova.migrationRefusal(path).?);
 }
 
 fn busyTimeout(db: *Database) !i64 {
