@@ -93,7 +93,7 @@ test "a slot whose CRC matches but whose fields break the rules is corrupt" {
         .{ .off = 128 + 64 + 8, .value = 1 }, // an absent member (1) with an incarnation
         .{ .off = 128 + 8, .value = 0 }, // a streaming member with incarnation 0
         .{ .off = 128 + 28, .value = 5 }, // seal_frame without a seal
-        .{ .off = 128 + 48, .value = 1 }, // member reserved bytes
+        .{ .off = 128 + 56, .value = 1 }, // seal_salts without a seal
     };
     for (mutations, 0..) |m, i| {
         repl_state.encodeSlot(&state, 1, &slot);
