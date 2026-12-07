@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Q2 of src/zova_sqlite_inventory.md: fingerprint the SQLite internals that
+src/zova_sqlite.c depends on.
+
+Hashes the exact text of each S1/S2 item and of the code the S4 behaviour
+items describe, taken from the bundled amalgamation, and compares the hashes
+with the committed list src/zova_sqlite_fingerprints.txt. Any difference
+means the amalgamation changed under the page module: the inventory must be
+reviewed again (Q3) before the list is updated with --update.
+
+    python3 scripts/check-sqlite-internals.py            # check
+    python3 scripts/check-sqlite-internals.py --update   # rewrite the list
+    python3 scripts/check-sqlite-internals.py --sqlite vendor/sqlite3.x/sqlite3.c
+"""
+
+import argparse
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_SQLITE = ROOT / "vendor" / "sqlite3.53.4" / "sqlite3.c"
+FINGERPRINTS = ROOT / "src" / "zova_sqlite_fingerprints.txt"
+
+# (kind, name, inventory item). Functions and structs are hashed from their
+# first definition to their closing brace; macros and typedefs hash every
+# definition line of that name.
+ITEMS = [
+    # S1: internal functions the module calls.
+    ("function", "sqlite3FindDbName", "S1"),
+    ("function", "sqlite3BtreeBeginTrans", "S1, S4.8"),
+    ("function", "sqlite3BtreePager", "S1"),
+    ("function", "sqlite3BtreeGetPageSize", "S1"),
+    ("function", "sqlite3BtreeEnter", "S1"),
+    ("function", "sqlite3BtreeLeave", "S1"),
+    ("function", "sqlite3PagerGet", "S1"),
+    ("function", "sqlite3PagerWrite", "S1, S4.3"),
+    ("function", "sqlite3PagerGetData", "S1"),
+    ("function", "sqlite3PagerUnref", "S1"),
+    ("function", "sqlite3PagerPagecount", "S1"),
+    ("function", "sqlite3PagerTruncateImage", "S1"),
+    ("function", "pageReinit", "S1 (not called; dbpage's cache refresh)"),
+    # S2: structures and macros the module reads.
+    ("typedef", "Pgno", "S2"),
+    ("struct", "Db", "S2: sqlite3.aDb[].pBt"),
+    ("struct", "sqlite3", "S2: sqlite3.aDb, nDb"),
+    ("struct", "Btree", "S2: Btree.pBt"),
+    ("struct", "BtShared", "S2: BtShared.pageSize"),
+    ("struct", "MemPage", "S4.7: decoded page state"),
+    ("macro", "PENDING_BYTE_PAGE", "S2"),
+    ("macro", "PENDING_BYTE", "S2"),
+    ("macro", "SQLITE_NOMEM_BKPT", "S2"),
+    # S4: the commit path the module relies on.
+    ("function", "vdbeCommit", "S4.1, S4.2"),
+    ("function", "sqlite3VtabSync", "S4.1"),
+    ("function", "sqlite3BtreeCommitPhaseOne", "S4.1"),
+    ("function", "autoVacuumCommit", "S4.6"),
+    ("function", "sqlite3PagerCommitPhaseOne", "S4.4"),
+    ("function", "pagerWalFrames", "S4.4"),
+    ("function", "pager_write_changecounter", "S4.5"),
+    ("function", "walFrames", "S4.4"),
+    ("function", "sqlite3WalBeginWriteTransaction", "S4.8"),
+    ("function", "btreeInitPage", "S4.7"),
+    ("function", "sqlite3_db_release_memory", "S4.7"),
+    ("function", "walRestartLog", "G1"),
+    ("function", "walCheckpoint", "G1: checkpoint reset"),
+    ("struct", "WalIndexHdr", "R1: wal-index header"),
+    # The module is a copy of sqlite_dbpage's write path.
+    ("function", "dbpageBeginTrans", "dbpage"),
+    ("function", "dbpageUpdate", "dbpage"),
+    ("function", "dbpageBegin", "dbpage"),
+    ("function", "dbpageSync", "dbpage"),
+    ("function", "dbpageRollbackTo", "dbpage"),
+]
+
+
+def extract_function(lines, name):
+    start = re.compile(r"^(SQLITE_PRIVATE |SQLITE_API |static )[^;(]*\b" + re.escape(name) + r"\(")
+    for i, line in enumerate(lines):
+        if not start.match(line):
+            continue
+        # A prototype ends with ';' before any '{'.
+        j = i
+        while "{" not in lines[j] and not lines[j].rstrip().endswith(";"):
+            j += 1
+        if "{" not in lines[j]:
+            continue
+        while lines[j] != "}":
+            j += 1
+        return lines[i : j + 1]
+    return None
+
+
+def extract_struct(lines, name):
+    head = "struct " + name + " {"
+    for i, line in enumerate(lines):
+        if line.strip() == head and not line.startswith(" "):
+            j = i
+            while not lines[j].startswith("};"):
+                j += 1
+            return lines[i : j + 1]
+    return None
+
+
+def extract_defines(lines, name):
+    pattern = re.compile(r"^#\s*define\s+" + re.escape(name) + r"\b")
+    found = [line for line in lines if pattern.match(line)]
+    return found or None
+
+
+def extract_typedef(lines, name):
+    pattern = re.compile(r"^typedef\s.*\b" + re.escape(name) + r";")
+    found = [line for line in lines if pattern.match(line)]
+    return found or None
+
+
+EXTRACT = {
+    "function": extract_function,
+    "struct": extract_struct,
+    "macro": extract_defines,
+    "typedef": extract_typedef,
+}
+
+
+def fingerprints(sqlite_c):
+    lines = sqlite_c.read_text(encoding="utf-8", errors="surrogateescape").split("\n")
+    out = []
+    missing = []
+    for kind, name, item in ITEMS:
+        text = EXTRACT[kind](lines, name)
+        if text is None:
+            missing.append(f"{kind} {name}")
+            continue
+        digest = hashlib.sha256("\n".join(text).encode("utf-8", "surrogateescape")).hexdigest()
+        out.append((f"{kind} {name}", digest, item))
+    return out, missing
+
+
+def read_list(path):
+    entries = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        kind, name, digest = line.split()[:3]
+        entries[f"{kind} {name}"] = digest
+    return entries
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--sqlite", type=Path, default=DEFAULT_SQLITE)
+    parser.add_argument("--update", action="store_true")
+    args = parser.parse_args()
+
+    current, missing = fingerprints(args.sqlite)
+    if missing:
+        for entry in missing:
+            print(f"not found in {args.sqlite}: {entry}", file=sys.stderr)
+        print("Q2: SQLite internals changed shape; review zova_sqlite_inventory.md (Q3)", file=sys.stderr)
+        return 1
+
+    if args.update:
+        with FINGERPRINTS.open("w", encoding="utf-8") as f:
+            f.write("# Q2 fingerprints of the SQLite internals src/zova_sqlite.c depends on.\n")
+            f.write("# Written by scripts/check-sqlite-internals.py --update after a Q3 review;\n")
+            f.write("# see src/zova_sqlite_inventory.md. Columns: kind, name, sha256, item.\n")
+            for key, digest, item in current:
+                f.write(f"{key} {digest} {item}\n")
+        print(f"wrote {len(current)} fingerprints to {FINGERPRINTS.relative_to(ROOT)}")
+        return 0
+
+    expected = read_list(FINGERPRINTS)
+    changed = [key for key, digest, _ in current if expected.get(key) != digest]
+    stale = sorted(set(expected) - {key for key, _, _ in current})
+    for key in changed:
+        print(f"changed: {key}", file=sys.stderr)
+    for key in stale:
+        print(f"listed but not checked: {key}", file=sys.stderr)
+    if changed or stale:
+        print("Q2: SQLite internals changed; review zova_sqlite_inventory.md (Q3) before --update", file=sys.stderr)
+        return 1
+    print(f"Q2: {len(current)} SQLite internals match {FINGERPRINTS.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

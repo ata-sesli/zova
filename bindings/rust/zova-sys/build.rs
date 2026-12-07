@@ -71,6 +71,8 @@ fn build_generated_c(source: &Path, target: &str) -> PathBuf {
     for file in [
         "zova_c.c",
         "sqlite3.c",
+        "zova_sqlite.c",
+        "zova_sqlite.h",
         "zig.h",
         "zova.h",
         "sqlite3.h",
@@ -95,7 +97,8 @@ fn build_generated_c(source: &Path, target: &str) -> PathBuf {
         .target(target)
         .include(source)
         .file(source.join("zova_c.c"))
-        .file(source.join("sqlite3.c"))
+        // The SQLite translation unit: sqlite3.c plus the page module.
+        .file(source.join("zova_sqlite.c"))
         .opt_level(2)
         .warnings(false)
         .define("SQLITE_THREADSAFE", "1")

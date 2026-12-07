@@ -1,0 +1,150 @@
+# SQLite internals inventory for `zova_sqlite.c`
+
+`src/zova_sqlite.c` is the SQLite translation unit of every native Zova build:
+the Zig library and C ABI (`build.zig`), the generated C bundle of the
+`zova-sys-<platform>` crates (`scripts/update-generated-c.sh`), and through
+them the Python, JavaScript and Go packages. It `#include`s the unmodified
+`vendor/sqlite3.53.4/sqlite3.c` and adds `zova_page_apply`, the write-only page
+module a replication standby uses (#357; design F3 approach (b), F13 and
+feasibility B4.1-B4.3 in `notes/zova-2.0-replication-design.md`). The browser
+package keeps compiling stock `sqlite3.c` (decision O2).
+
+This file lists every SQLite internal the module depends on (S1-S4) and the
+qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
+3.53.4 amalgamation.
+
+## S1: internal functions called
+
+| Function | Line | Use |
+| --- | ---: | --- |
+| `sqlite3FindDbName` | 127473 | schema name to `aDb` index |
+| `sqlite3BtreeBeginTrans(pBt, 1, 0)` | 77030 | write transaction on the target b-tree only |
+| `sqlite3BtreePager` | 83798 | the target's pager |
+| `sqlite3BtreeGetPageSize` | 76334 | the required image size |
+| `sqlite3BtreeEnter` / `sqlite3BtreeLeave` | 72984 / 73056 | b-tree mutex around a truncation in xSync |
+| `sqlite3PagerGet` | 65407 | load or create the page |
+| `sqlite3PagerWrite` | 65915 | journal and mark dirty; grows `dbSize` past the end |
+| `sqlite3PagerGetData` | 66986 | the page buffer |
+| `sqlite3PagerUnref` | 65477 | release the page |
+| `sqlite3PagerPagecount` | 63606 | the pager's size before a truncation |
+| `sqlite3PagerTruncateImage` | 63698 | shrink the image at commit |
+
+`pageReinit` (75707), which `sqlite_dbpage` uses through the pager's reinit
+callback, is not called: the module never refreshes decoded b-tree pages (see
+S4 item 7). `sqlite3BtreeLastPage` is not used either; the pager's count is
+authoritative after writes past the end.
+
+## S2: structures and macros read
+
+| Item | Line | Use |
+| --- | ---: | --- |
+| `typedef u32 Pgno` | 16830 | page numbers, limit `0xfffffffe` |
+| `struct sqlite3` fields `aDb`, `nDb` | 18678 | members of the connection |
+| `struct Db` field `pBt` | 18490 | a member's b-tree (NULL when closed) |
+| `struct Btree` field `pBt` | 72530 | the shared b-tree |
+| `struct BtShared` field `pageSize` | 72610 | read by `PENDING_BYTE_PAGE` |
+| `PENDING_BYTE_PAGE`, `PENDING_BYTE` | 72794 | the page the module refuses |
+| `DbPage`, `Btree`, `Pager` | | opaque handles passed to S1 functions |
+| `SQLITE_MAX_ATTACHED` | | size of the per-database truncation table |
+
+`SQLITE_NOMEM_BKPT` (21656) is not used directly; SQLITE_NOMEM comes back from
+S1 functions.
+
+## S3: public API relied on
+
+- `sqlite3_create_module_v2`, `sqlite3_declare_vtab`,
+  `sqlite3_vtab_config(SQLITE_VTAB_DIRECTONLY)`, the `sqlite3_value_*`
+  accessors, `sqlite3_malloc64`, `sqlite3_free`, `sqlite3_mprintf`,
+  `sqlite3_stricmp`, `sqlite3_exec`, `sqlite3_sourceid`.
+- Eponymous rules: a NULL `xCreate` makes a module eponymous-only, and
+  `xCreate == xConnect` makes it eponymous. `zova_page_apply` has distinct
+  `xCreate` and `xConnect`, so it is not eponymous: its only table is the one
+  `zova_page_apply_register` creates in `temp`, and `xCreate` refuses any
+  other schema.
+- Module version 2 callbacks: `xBegin`, `xSync`, `xRollback`, `xRollbackTo`;
+  no `xCommit`, `xSavepoint` or `xRelease`.
+
+## S4: behaviour relied on
+
+1. `vdbeCommit` (90793) calls `sqlite3VtabSync` (162890), and so the module's
+   `xSync`, before it commits any b-tree, and then runs
+   `sqlite3BtreeCommitPhaseOne` (77538) on every b-tree in
+   `SQLITE_TXN_WRITE`. The truncations applied in `xSync` therefore set the
+   size each member commits.
+2. In WAL mode no super-journal is written, so a multi-member apply commits
+   each member separately (multi-member visibility is the standby's concern,
+   #363).
+3. `sqlite3PagerWrite` on a page past the end grows the pager's `dbSize`; the
+   commit's size is the largest page written, unless truncated.
+4. The commit is an ordinary WAL commit: `sqlite3PagerCommitPhaseOne` (66146)
+   calls `pagerWalFrames` (62860) and `walFrames` (71556), which write the
+   frames, the commit frame's database size and the fsyncs per
+   `synchronous`.
+5. `pager_write_changecounter` (62765) rewrites page 1 bytes 24-27 (change
+   counter) and 92-99 (version-valid-for and SQLite version number) on
+   commit. These are the only bytes in which a standby page may differ from
+   the source page (P-R7, H7).
+6. `autoVacuumCommit` (77427) runs under `auto_vacuum=FULL` and is a no-op
+   only when the freelist is empty. Every source commit under FULL leaves an
+   empty freelist (H6), so applying it does not move pages.
+7. Decoded b-tree state (`MemPage`, 72458; `btreeInitPage`, 75443) is not
+   refreshed by page writes. After `COMMIT` the applier resets the
+   connection's cache with `sqlite3_db_release_memory` (188268) before it
+   reads a written schema through the b-tree, and it never reads a target
+   schema through the b-tree inside the apply transaction (H5).
+8. `sqlite3BtreeBeginTrans(pBt, 1, 0)` takes the WAL write lock through
+   `sqlite3WalBeginWriteTransaction` (71217, `xShmLock`) on that member only,
+   and returns `SQLITE_BUSY_SNAPSHOT` when the read snapshot is stale (H4).
+9. There is no `xSavepoint`; `xRollback` and `xRollbackTo` drop the pending
+   truncations, and the pager rolls back the page writes.
+
+Also relied on by the replication design, outside the module: the wal-index
+header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint
+reset (`walRestartLog` 71393, `walCheckpoint` 69717, G1).
+
+## Qualification of an SQLite upgrade
+
+The bundled SQLite moves only when all of Q1-Q4 pass for the new version.
+
+- **Q1, version pin.** `zova_sqlite.c` fails to compile unless
+  `SQLITE_VERSION_NUMBER == 3053004`, and `zova_page_apply_register` returns
+  `SQLITE_MISMATCH` unless `sqlite3_sourceid()` is the qualified source ID.
+  `tests/sqlite_page_apply.c` checks both. An upgrade changes both pins in
+  the same commit as the Q3 review.
+- **Q2, fingerprints.** `scripts/check-sqlite-internals.py` hashes the text of
+  every S1/S2 item and of the S4 code paths (`vdbeCommit`,
+  `sqlite3VtabSync`, `sqlite3BtreeCommitPhaseOne`, `autoVacuumCommit`,
+  `sqlite3PagerCommitPhaseOne`, `pagerWalFrames`,
+  `pager_write_changecounter`, `sqlite3PagerWrite`,
+  `sqlite3PagerTruncateImage`, `sqlite3BtreeBeginTrans`,
+  `sqlite3WalBeginWriteTransaction`, `walFrames`, `pageReinit`,
+  `btreeInitPage`, `struct MemPage`, `walRestartLog`, `walCheckpoint`,
+  `struct WalIndexHdr`, and the `sqlite_dbpage` write path) and compares them
+  with `src/zova_sqlite_fingerprints.txt`. CI runs it in the repository job.
+  Run it with `--sqlite <new sqlite3.c>` to list what changed.
+- **Q3, review.** For every changed item, a written review that S1-S4 still
+  hold, recorded in the upgrade's pull request. Only then
+  `check-sqlite-internals.py --update` rewrites the fingerprint list.
+- **Q4, behaviour.** `zig build test-sqlite-page-apply`, also with
+  `-Dsqlite-invariants=true` (adds `SQLITE_DEBUG`; Gate A row A5), and
+  `scripts/check-generated-c-sanitizers.sh`:
+  - P-R7 byte replay over E2's corpus (page sizes 4096 and 65536 by
+    `auto_vacuum` none, incremental and full): after each envelope every
+    page equals the source except page 1 bytes 24-27 and 92-99, and
+    `integrity_check` passes;
+  - write-set exactness: an apply to one attached member starts a write
+    transaction and takes the WAL write lock on that member only;
+  - cache coherence after `sqlite3_db_release_memory`;
+  - refusals: wrong image size, pending-byte page, `temp`, unknown schema,
+    page 0, truncation below one page, UPDATE, DELETE, use from a trigger,
+    a table outside `temp`, use without registration;
+  - injected WAL write, fsync and `SQLITE_FULL` errors at the first, a middle
+    and the last write or sync of the commit: the apply fails, nothing is
+    published, and the same envelope then applies with byte identity.
+
+  Crash at the B8 points and multi-member visibility need the standby and
+  are qualified with #363.
+- **Q5, fallback.** If an upgrade fails Q2-Q4 and cannot be qualified, Zova
+  stays on the last qualified SQLite, and the private WAL writer (design F3
+  approach (c)) becomes the plan, which needs its own maintainer decision
+  (O1).
