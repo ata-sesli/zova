@@ -546,7 +546,9 @@ pub fn main(init: std.process.Init) !void {
             check.fail("{s}: commit protocol probe failed ({s})", .{ set.members[0], @errorName(err) });
             continue;
         };
-        check.record(probe == .cwal2, "{s}: commit protocol {s}", .{ set.members[0], probe.label() });
+        // A build without CWAL cannot read the flagged set.
+        const expected_probe: zova.CommitProtocolProbe = if (cwal_set.available) .cwal2 else .unsupported;
+        check.record(probe == expected_probe, "{s}: commit protocol {s}", .{ set.members[0], probe.label() });
         if (!cwal_set.available) {
             const result = zova.Database.open(main_path);
             check.record(result == error.UnsupportedZovaVersion, "{s}: cwal-2 set unsupported without CWAL", .{set.members[0]});
