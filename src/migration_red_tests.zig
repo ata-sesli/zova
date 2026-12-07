@@ -79,6 +79,12 @@ const format_15_cwal_fixtures = [_][]const u8{
     "cwal1-torn.objects.zova-wal",      "cwal1-torn.vectors.zova",         "cwal1-torn.vectors.zova-wal",
 };
 
+/// Zova 2.0 development cwal-2 sets with replication disabled (#358).
+const format_16_fixtures = [_][]const u8{
+    "cwal2-one-format-16.zova",     "cwal2-format-16.zova",        "cwal2-format-16.objects.zova",
+    "cwal2-format-16.vectors.zova", "cwal2-format-16.graphs.zova",
+};
+
 const legacy_fixtures = [_][]const u8{
     "empty-format-7.zova",
     "format-8.zova",
@@ -90,7 +96,7 @@ const legacy_fixtures = [_][]const u8{
 
 /// Every retained fixture, and therefore every entry the pinned manifest must
 /// contain.
-const all_declared_fixtures = format_9_main_fixtures ++ format_9_store_fixtures ++ format_10_main_fixtures ++ format_10_store_fixtures ++ format_11_fixtures ++ format_12_fixtures ++ format_13_fixtures ++ format_14_fixtures ++ format_15_fixtures ++ format_15_cwal_fixtures ++ legacy_fixtures;
+const all_declared_fixtures = format_9_main_fixtures ++ format_9_store_fixtures ++ format_10_main_fixtures ++ format_10_store_fixtures ++ format_11_fixtures ++ format_12_fixtures ++ format_13_fixtures ++ format_14_fixtures ++ format_15_fixtures ++ format_15_cwal_fixtures ++ format_16_fixtures ++ legacy_fixtures;
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();

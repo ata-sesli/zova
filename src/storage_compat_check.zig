@@ -91,6 +91,14 @@ const refused_sets = [_]MigrationSet{
     .{ .format = 15, .members = &.{ "cwal1-torn.zova", "cwal1-torn.zova-wal", "cwal1-torn.objects.zova", "cwal1-torn.objects.zova-wal", "cwal1-torn.vectors.zova", "cwal1-torn.vectors.zova-wal" }, .cwal1 = true },
 };
 
+/// Retained sets in the current format, which must open as they are: Zova
+/// 2.0 development cwal-2 sets with replication disabled (#358). A build
+/// without CWAL refuses them with `UnsupportedZovaVersion`.
+const current_sets = [_]MigrationSet{
+    .{ .format = 16, .members = &.{"cwal2-one-format-16.zova"} },
+    .{ .format = 16, .members = &.{ "cwal2-format-16.zova", "cwal2-format-16.objects.zova", "cwal2-format-16.vectors.zova", "cwal2-format-16.graphs.zova" } },
+};
+
 fn hasMember(set: MigrationSet, suffix: []const u8) bool {
     for (set.members[1..]) |name| {
         if (std.mem.endsWith(u8, name, suffix) and std.mem.endsWith(u8, name[0 .. name.len - suffix.len], ".")) return true;
@@ -522,6 +530,38 @@ pub fn main(init: std.process.Init) !void {
         const source_size = try fileSize(main_path);
         const destination_size = try fileSize(destination);
         check.note("source {d} bytes, destination {d} bytes, {d:.2} ms, verify on", .{ source_size, destination_size, elapsed });
+    }
+
+    check.heading("current sets", .{});
+    for (current_sets, 0..) |set, set_index| {
+        const dir = try pathJoin(allocator, "{s}/current-{d}", .{ scratch_root, set_index });
+        try cwd().createDirPath(io(), dir);
+        for (set.members) |name| {
+            const staged = try pathJoin(allocator, "{s}/{s}", .{ dir, name });
+            try copyFixtureInto(allocator, name, staged);
+        }
+        const main_path = try pathJoin(allocator, "{s}/{s}", .{ dir, set.members[0] });
+        if (set.members.len > 1) try rewriteBoundStorePaths(allocator, main_path, dir, set.members[0]);
+        const probe = zova.classifyCommitProtocol(main_path) catch |err| {
+            check.fail("{s}: commit protocol probe failed ({s})", .{ set.members[0], @errorName(err) });
+            continue;
+        };
+        // A build without CWAL cannot read the flagged set.
+        const expected_probe: zova.CommitProtocolProbe = if (cwal_set.available) .cwal2 else .unsupported;
+        check.record(probe == expected_probe, "{s}: commit protocol {s}", .{ set.members[0], probe.label() });
+        if (!cwal_set.available) {
+            const result = zova.Database.open(main_path);
+            check.record(result == error.UnsupportedZovaVersion, "{s}: cwal-2 set unsupported without CWAL", .{set.members[0]});
+            continue;
+        }
+        var db = zova.Database.open(main_path) catch |err| {
+            check.fail("{s}: does not open ({s})", .{ set.members[0], @errorName(err) });
+            continue;
+        };
+        defer db.deinit();
+        check.record(db.commitProtocol() == .cwal, "{s}: opens as a CWAL set", .{set.members[0]});
+        const mode = try db.kvGet(allocator, "settings", "mode");
+        check.record(mode.found and std.mem.eql(u8, mode.value, "cwal-2"), "{s}: reads its data", .{set.members[0]});
     }
 
     check.heading("refused sets", .{});

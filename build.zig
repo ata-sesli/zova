@@ -842,9 +842,9 @@ pub fn build(b: *std.Build) void {
     const replication_test_step = addZigTestSuite(
         b,
         "test-replication",
-        "Run replication format tests",
+        "Run replication format, identity and state file tests",
         "src/test_replication_root.zig",
-        &.{"replication_format_tests"},
+        &.{ "replication_format_tests", "database_replication_identity_tests", "replication_state_tests" },
         target,
         optimize,
         zova_build_options,

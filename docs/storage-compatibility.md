@@ -643,6 +643,11 @@ format-15 WAL and CWAL fixtures (`format-15-wal`, `bound-wal-format-15.*`,
 `cwal1-one`, `cwal1-clean.*` and the torn `cwal1-torn.*` set with its `-wal`
 files) were written by the unmodified `v1.6.0` tag built with
 `-Dexperimental-cwal`, through `scripts/export-format-15-cwal-fixtures.sh`.
+The format-16 fixtures (`cwal2-one-format-16` and the `cwal2-format-16.*`
+set, cwal-2 with replication disabled) were written by 2.0 development commit
+`27bd701`, through `scripts/export-format-16-fixtures.sh`, because format 16
+is not released yet. A `cwal-2-repl` fixture is not retained yet; it follows
+once replication can be enabled.
 
 `zig build check-storage-compat` is a release gate. It runs in
 `scripts/check-release.sh` and in CI, and it verifies that:
@@ -654,7 +659,8 @@ files) were written by the unmodified `v1.6.0` tag built with
 - a complete chain of adjacent migration steps exists from every promised format
   up to the current format;
 - every promised format migrates to the current format and reopens, with its
-  source left byte-identical; and
+  source left byte-identical;
+- every retained current-format set opens as it is; and
 - every migratable main database is covered by the migration matrix.
 
 The check derives expectations from the declared policy, so removing a
