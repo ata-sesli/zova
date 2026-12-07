@@ -21,3 +21,7 @@ test "cwal pin_tests suite" {
 test "cwal mark_tests suite" {
     _ = @import("cwal/mark_tests.zig");
 }
+
+test "cwal protect_tests suite" {
+    _ = @import("cwal/protect_tests.zig");
+}
