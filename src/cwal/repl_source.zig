@@ -212,6 +212,18 @@ pub const Source = struct {
     // Streams
     // -----------------------------------------------------------------
 
+    /// The history was enabled but never started: not invalidated, no
+    /// envelope yet, and no member has a stream. Only then may an open
+    /// start the streams (finishing an interrupted enable); an absent
+    /// member never starts in the middle of a history.
+    pub fn unstarted(src: *Source) Error!bool {
+        _ = try src.lock(true);
+        defer src.unlock();
+        if (src.state.invalidation != null or src.state.durable_k != 0 or src.state.first_k != 1) return false;
+        for (src.state.members) |m| if (m.status != .absent) return false;
+        return true;
+    }
+
     /// Start slot s's stream at its live WAL position: a new incarnation in
     /// generation 1, nothing copied, with a new empty archive. Frames up to
     /// `live.mx` are history's origin (the first cut bootstraps the member

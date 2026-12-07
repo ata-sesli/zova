@@ -53,9 +53,11 @@ const Set = struct {
             "insert into _zova_meta (key, value) values ('history_id', '00112233445566778899aabbccddeeff'); " ++
             "pragma wal_checkpoint(truncate)");
         try repl_state.File.create(self.main, &.{ .history_id = history });
+        // No `replStart`: the open finishes the enable (every member absent,
+        // no envelope yet).
         var db = try open(self.main);
         defer db.deinit();
-        try db.cwal_conn.?.replStart();
+        try testing.expectEqual(repl_state.MemberStatus.streaming, (try loadState(self.main)).members[0].status);
         // Main's file now holds everything before the history's start.
         try testing.expect(!(try db.checkpoint(.truncate)).members()[0].busy);
         self.base = try readFile(self.main);
@@ -264,6 +266,49 @@ fn sealedNow(m: repl_state.Member) bool {
 
 fn countRows(db: *Database) !i64 {
     return @import("zova_test_support.zig").testingCount(db, "select count(*) from t");
+}
+
+test "an enable interrupted before the streams started is finished by the next open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp);
+    defer set.deinit();
+
+    var db = try open(set.main);
+    defer db.deinit();
+    try insertRows(&db, 0, 1);
+    try testing.expect(!(try db.checkpoint(.truncate)).members()[0].busy);
+    const archive = try readFile(set.archive);
+    defer testing.allocator.free(archive);
+    try testing.expect(archive.len > repl_source.archive_header_len);
+    try set.expectReplayMatches();
+}
+
+test "an open never starts an absent member once the history has begun" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp);
+    defer set.deinit();
+
+    // The history has an envelope; main's stream ended (as a removed
+    // member's would).
+    {
+        var file = try repl_state.File.open(set.main);
+        defer file.close();
+        _ = try file.lock(true);
+        defer file.unlock();
+        var state = try file.load();
+        state.durable_k = 1;
+        state.members[0] = .{};
+        try file.store(&state, &.{});
+    }
+    var db = try open(set.main);
+    defer db.deinit();
+    try testing.expectEqual(repl_state.MemberStatus.absent, (try loadState(set.main)).members[0].status);
 }
 
 test "a set without replication, or not yet started, has no history source" {

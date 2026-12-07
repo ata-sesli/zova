@@ -2509,6 +2509,12 @@ pub const Conn = struct {
                 try conn.exec(bufPrintZ(&sql_buf, "create table if not exists {s}." ++ marker_table ++ "(k integer primary key, txn integer not null, mask integer not null)", .{schema}) catch return error.Io);
                 try conn.exec(bufPrintZ(&sql_buf, "insert or ignore into {s}." ++ marker_table ++ " values (0, 0, 0)", .{schema}) catch return error.Io);
             }
+            // Finish an enable interrupted after its commit point (the
+            // state file) but before the streams started, under the gate so
+            // that no other handle writes meanwhile (#360).
+            if (options.role == .writer) if (conn.repl) |r| {
+                if (r.unstarted() catch return error.Io) try conn.replStart();
+            };
             if (options.role == .writer) conn.resetCheckpointers();
             conn.releaseGate();
             _ = c.sqlite3_set_authorizer(conn.db, &authorize, conn);

@@ -120,7 +120,11 @@ the number of generations, not by commits.
 ## Not in this part
 
 - Starting a history is `Conn.replStart` (each member's stream begins at
-  its live WAL's committed end). Enable and disable, which create the state
-  file and call it, are #359.
+  its live WAL's committed end). Enable and disable are #359; enable's
+  commit point is the state file. A writer open that finds the history
+  never started (not invalidated, no envelope, every member absent) calls
+  `replStart` under the open/close gate, which finishes an enable
+  interrupted between its commit point and the streams' start. In any
+  other state an absent member stays absent.
 - Public errors and their C mapping (O3, #366); policies, limits and
   backpressure (#361); the producer process (#362).
