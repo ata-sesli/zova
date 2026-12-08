@@ -196,14 +196,14 @@ Slot (offsets in bytes):
 | 24 | 16 | `history_id` | the set's history |
 | 40 | 4 | `policy` | 0 invalidate, 1 retain, 2 backpressure |
 | 44 | 4 | reserved | 0 |
-| 48 | 8 | `copy_lag_limit_bytes` | 0: none |
+| 48 | 8 | `copy_lag_limit_bytes` | the effective limit; enabling replication stores the configurable 1 GiB default unless the options give another value; 0: none |
 | 56 | 8 | `retention_limit_bytes` | 0: none |
 | 64 | 4 | `invalidated` | 0 or 1 |
 | 68 | 4 | `reason` | 1 copy lag, 2 retention, 3 discontinuity; 0 when not invalidated |
 | 72 | 4 | `slot` | the member slot whose limit was hit, below 31 |
 | 76 | 4 | reserved | 0 |
 | 80 | 8 | `k` | the last valid position |
-| 88 | 8 | `time` | Unix seconds, signed |
+| 88 | 8 | `time` | Unix seconds, signed; the API reports it in milliseconds with one-second precision |
 | 96 | 8 | `first_k` | the oldest retained envelope, at least 1 |
 | 104 | 8 | `durable_k` | the last durable envelope; 0 when none |
 | 112 | 16 | reserved | 0 |

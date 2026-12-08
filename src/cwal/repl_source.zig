@@ -41,6 +41,7 @@ const c = @import("sqlite_c");
 const repl_state = @import("repl_state.zig");
 
 pub const max_members = repl_state.max_members;
+pub const Policy = repl_state.Policy;
 
 pub const Error = error{ Io, UnsupportedZovaVersion, ReplicationStateCorrupt, ReplicationHistoryDiscontinuity };
 
@@ -66,11 +67,53 @@ pub const Shared = extern struct {
     /// handle that sees the commit's membership generation sees it too. 0
     /// after a reset; readers then take the apply record's.
     standby_applied_k: u64,
+    /// Per slot, its copied position as of the last stored state:
+    /// `seenTag(salts) << 32 | frame` (#361). Read without the state lock
+    /// by the write gate's copy-lag check (`backpressured`).
+    copied: [max_members]u64,
+    /// Slots whose copy lag the write gate checks: streaming members of a
+    /// history that is not invalidated.
+    gated: u32,
+    /// The history's `repl_state.Policy`, as of the last stored state.
+    policy: u32,
+    /// The copy-lag limit in bytes; 0: none.
+    copy_lag_limit: u64,
 };
 
 comptime {
     std.debug.assert(@offsetOf(Shared, "standby_applied_k") == 280);
-    std.debug.assert(@sizeOf(Shared) == 288);
+    std.debug.assert(@offsetOf(Shared, "copied") == 288);
+    std.debug.assert(@offsetOf(Shared, "gated") == 536);
+    std.debug.assert(@offsetOf(Shared, "policy") == 540);
+    std.debug.assert(@offsetOf(Shared, "copy_lag_limit") == 544);
+    std.debug.assert(@sizeOf(Shared) == 552);
+}
+
+/// The bytes a copy lag of `frames` frames stands for: what copying them
+/// adds to the archive.
+pub fn lagBytes(frames: u64, page_size: u32) u64 {
+    return frames * (record_header_len + @as(u64, page_size));
+}
+
+/// Whether the history's policy is backpressure with a limit: the write
+/// gate's cheap check before it reads the live WAL.
+pub fn backpressureArmed(shared: *const Shared) bool {
+    return @atomicLoad(u32, &shared.policy, .seq_cst) == @backingInt(repl_state.Policy.backpressure) and
+        @atomicLoad(u64, &shared.copy_lag_limit, .seq_cst) != 0;
+}
+
+/// The backpressure policy's write gate (#361): whether a write
+/// transaction on slot s must fail with `ReplicationBackpressure`, because
+/// the committed frames of `live` not yet copied reach the copy-lag limit.
+/// Lock-free: reads the shared page only.
+pub fn backpressured(shared: *const Shared, s: usize, live: Live) bool {
+    if (!backpressureArmed(shared)) return false;
+    const limit = @atomicLoad(u64, &shared.copy_lag_limit, .seq_cst);
+    if (@atomicLoad(u32, &shared.gated, .seq_cst) & (@as(u32, 1) << @intCast(s)) == 0) return false;
+    const v = @atomicLoad(u64, &shared.copied[s], .seq_cst);
+    // Another generation than the copied one: every frame of it is new.
+    const frames: u32 = if (@as(u32, @intCast(v >> 32)) == seenTag(live.salts)) live.mx -| @as(u32, @truncate(v)) else live.mx;
+    return lagBytes(frames, live.page_size) >= limit;
 }
 
 /// A member's live WAL, from its wal-index header.
@@ -120,6 +163,9 @@ pub const Source = struct {
     /// Test fault injection: the next copy fails with `Io` before it
     /// stores its state.
     fail_copy: bool = false,
+    /// Test mutation (A6): the invalidate policy releases the gate at its
+    /// limit without recording the invalidation.
+    skip_invalidation_record: bool = false,
 
     /// Open the history of the set whose main database is `main_path`.
     /// The state must load (fails closed).
@@ -143,9 +189,10 @@ pub const Source = struct {
         _ = try file.lock(true);
         const state = file.load();
         file.unlock();
-        _ = try state;
+        const loaded = try state;
         const src = a.create(Source) catch return error.Io;
-        src.* = .{ .dir = dir, .file = file, .shared = shared };
+        src.* = .{ .dir = dir, .file = file, .shared = shared, .state = loaded };
+        src.publish();
         return src;
     }
 
@@ -193,7 +240,99 @@ pub const Source = struct {
 
     fn store(src: *Source, archive: ?c_int) Error!void {
         const fds: []const c_int = if (archive) |fd| &.{fd} else &.{};
-        return src.file.store(&src.state, fds);
+        try src.file.store(&src.state, fds);
+        src.publish();
+    }
+
+    /// Publish the state's copied positions, policy and limit to the shared
+    /// page, for the write gate (`backpressured`). After each store, and at
+    /// open (an opener that is alone resets the page).
+    pub fn publish(src: *Source) void {
+        const sh = src.shared;
+        var gated: u32 = 0;
+        for (src.state.members, 0..) |m, s| {
+            const v: u64 = if (m.status == .streaming) @as(u64, seenTag(m.salts)) << 32 | m.frame else 0;
+            @atomicStore(u64, &sh.copied[s], v, .seq_cst);
+            if (m.status == .streaming and src.state.invalidation == null) gated |= @as(u32, 1) << @intCast(s);
+        }
+        @atomicStore(u32, &sh.policy, @backingInt(src.state.policy), .seq_cst);
+        @atomicStore(u64, &sh.copy_lag_limit, src.state.copy_lag_limit_bytes, .seq_cst);
+        @atomicStore(u32, &sh.gated, gated, .seq_cst);
+    }
+
+    /// Replace the policy and limits (`setReplicationOptions`), durably.
+    pub fn setOptions(src: *Source, policy: repl_state.Policy, copy_lag_limit_bytes: u64, retention_limit_bytes: u64) Error!void {
+        _ = try src.lock(true);
+        defer src.unlock();
+        src.state.policy = policy;
+        src.state.copy_lag_limit_bytes = copy_lag_limit_bytes;
+        src.state.retention_limit_bytes = retention_limit_bytes;
+        try src.store(null);
+    }
+
+    pub const Status = struct {
+        history_id: [16]u8,
+        /// The last envelope durable in the retained history.
+        last_k: u64,
+        /// Every member's committed frames not yet copied, in archive bytes.
+        copy_lag_bytes: u64,
+        /// The archives' record bytes.
+        retained_bytes: u64,
+        invalidation: ?repl_state.Invalidation,
+    };
+
+    /// The history's status; `lives[s]`: slot s's live WAL, null when
+    /// unknown (its lag counts as 0).
+    pub fn status(src: *Source, lives: *const [max_members]?Live) Error!Status {
+        _ = try src.lock(true);
+        defer src.unlock();
+        var out: Status = .{
+            .history_id = src.state.history_id,
+            .last_k = src.state.durable_k,
+            .copy_lag_bytes = 0,
+            .retained_bytes = 0,
+            .invalidation = src.state.invalidation,
+        };
+        for (src.state.members, 0..) |m, s| {
+            if (m.status != .streaming) continue;
+            if (lives[s]) |live| out.copy_lag_bytes += src.copyLag(s, live);
+            const page_size = try src.archivePageSize(s);
+            out.retained_bytes += (m.cumulative - try src.archiveBase(s)) * (record_header_len + @as(u64, page_size));
+        }
+        return out;
+    }
+
+    /// Slot s's committed frames not yet copied, in archive bytes. Locked.
+    pub fn copyLag(src: *Source, s: usize, live: Live) u64 {
+        const m = &src.state.members[s];
+        if (m.status != .streaming) return 0;
+        const page_size = src.archivePageSize(s) catch live.page_size;
+        const frames: u32 = if (std.mem.eql(u8, &live.salts, &m.salts))
+            @max(live.mx, src.seenFrame(s)) -| m.frame
+        else
+            live.mx;
+        return lagBytes(frames, page_size);
+    }
+
+    /// The invalidate policy at its limit (#361): the copy of slot s lags
+    /// by the limit or more, so give the history up rather than keep the
+    /// WAL. The record is durable before the caller lets SQLite overwrite
+    /// the first uncopied frame; false (keep refusing) if it is not.
+    fn giveUp(src: *Source, s: usize, live: Live) bool {
+        if (src.state.policy != .invalidate or src.state.copy_lag_limit_bytes == 0) return false;
+        if (src.copyLag(s, live) < src.state.copy_lag_limit_bytes) return false;
+        if (src.skip_invalidation_record) return true;
+        src.state.invalidation = .{
+            .reason = .copy_lag,
+            .slot = @intCast(s),
+            .k = src.state.durable_k,
+            .time = unixSeconds(),
+        };
+        src.store(null) catch {
+            src.state.invalidation = null;
+            return false;
+        };
+        return true;
     }
 
     /// The state as of the last load (the current one while locked).
@@ -479,12 +618,18 @@ pub const Source = struct {
             .streaming => {},
         }
         if (wal) |w| {
-            src.copy(s, live, w) catch |err| return err == error.ReplicationHistoryDiscontinuity;
+            src.copy(s, live, w) catch |err| {
+                if (err == error.ReplicationHistoryDiscontinuity) return true;
+                return src.giveUp(s, live);
+            };
         } else {
-            src.reconcile(s, live, null) catch |err| return err == error.ReplicationHistoryDiscontinuity;
+            src.reconcile(s, live, null) catch |err| {
+                if (err == error.ReplicationHistoryDiscontinuity) return true;
+                return src.giveUp(s, live);
+            };
         }
         if (src.state.invalidation != null) return true;
-        if (!std.mem.eql(u8, &live.salts, &m.salts) or live.mx != m.frame or src.seenFrame(s) > m.frame) return false;
+        if (!std.mem.eql(u8, &live.salts, &m.salts) or live.mx != m.frame or src.seenFrame(s) > m.frame) return src.giveUp(s, live);
         if (m.seal == kind and std.mem.eql(u8, &m.seal_salts, &m.salts) and m.seal_frame == m.frame) return true;
         m.seal = kind;
         m.seal_frame = m.frame;

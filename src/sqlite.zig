@@ -60,6 +60,9 @@ pub const Error = error{
     /// A Zova call's transaction named a bound store that another handle
     /// unbound meanwhile (#295, zova_error.zig).
     BoundStoreNotFound,
+    /// A replicated CWAL set's backpressure policy refused a write while
+    /// the replication copy lags by its limit (#361, zova_error.zig).
+    ReplicationBackpressure,
 };
 
 pub fn sqlAfterTrivia(sql: []const u8) []const u8 {

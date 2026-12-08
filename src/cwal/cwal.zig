@@ -2138,7 +2138,7 @@ comptime {
     std.debug.assert(@offsetOf(Data, "fenced") == 3792);
     std.debug.assert(@offsetOf(SnapPage, "stamps") == 9632);
     std.debug.assert(@offsetOf(SnapPage, "repl") == 11368);
-    std.debug.assert(@sizeOf(ReplShared) == 288);
+    std.debug.assert(@sizeOf(ReplShared) == 552);
     std.debug.assert(@offsetOf(SnapPage, "repl") + @offsetOf(ReplShared, "standby_applied_k") == 11648);
     std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
 }
@@ -2231,13 +2231,16 @@ pub const Role = enum { writer, reader };
 /// could not open at the cut. `Rebuild`: a member's wal-index needs a
 /// rebuild outside the transaction (the begin restarts, N3). `Stale`: the
 /// set's membership changed since this handle last refreshed it (the begin
-/// restarts, #315).
-pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale };
+/// restarts, #315). `ReplicationBackpressure`: a replicated set's
+/// backpressure policy refused a write while the copy lags by its limit
+/// (#361).
+pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale, ReplicationBackpressure };
 
 /// Why the VFS gate or the commit hook refused SQLite (`Conn.refused`).
 /// `footprint`: a WAL lock on a member outside the open transaction's
-/// declared footprint (`declare`, #313).
-pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint };
+/// declared footprint (`declare`, #313). `backpressure`: a write on a
+/// member whose copy lags by the replication backpressure limit (#361).
+pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint, backpressure };
 
 /// The kind of the transaction this module runs on a handle.
 pub const Txn = enum {
@@ -3051,6 +3054,22 @@ pub const Conn = struct {
         }
     }
 
+    /// The source history's status (#361); null on a set without one.
+    pub fn replStatus(conn: *Conn) Error!?repl_source.Source.Status {
+        const r = conn.repl orelse return null;
+        var lives: [max_members]?repl_source.Live = @splat(null);
+        for (0..max_members) |m| {
+            if (conn.has(m)) lives[m] = conn.replLive(m);
+        }
+        return r.status(&lives) catch error.Io;
+    }
+
+    /// Replace the source history's policy and limits, durably (#361).
+    pub fn replSetOptions(conn: *Conn, policy: repl_source.Policy, copy_lag_limit_bytes: u64, retention_limit_bytes: u64) Error!void {
+        const r = conn.repl orelse return error.ProtocolViolation;
+        r.setOptions(policy, copy_lag_limit_bytes, retention_limit_bytes) catch return error.Io;
+    }
+
     /// Drop the source history (a disable, #359): from here on this handle
     /// neither copies nor gates. The caller holds the set alone.
     pub fn replDrop(conn: *Conn) void {
@@ -3217,6 +3236,7 @@ pub const Conn = struct {
             .fenced => error.Fenced,
             .protocol, .footprint => error.ProtocolViolation,
             .rebuild => error.Rebuild,
+            .backpressure => error.ReplicationBackpressure,
         };
     }
 
@@ -4214,11 +4234,20 @@ pub const Conn = struct {
         // A wal-index rebuild only reads the member.
         if (conn.declared != null and conn.outsideFootprint(m, conn.shmHeaderValid(m))) return false;
         const b = slotBit(m);
-        if (conn.r_ex & b != 0) return true;
         // With an invalid header, SQLite asks for the lock to rebuild the
         // wal-index, not to write (a write after an invalid header ends in
         // SQLITE_BUSY_SNAPSHOT, before any frame).
         const rebuild = !conn.shmHeaderValid(m);
+        // The replication backpressure policy (#361), before any frame: a
+        // checkpoint of m (which copies) and a rebuild write none.
+        if (!rebuild and conn.ckpt_member == null) if (conn.repl) |r| if (repl_source.backpressureArmed(r.shared)) if (conn.member_db[m]) |f| if (liveOf(f)) |live| {
+            if (repl_source.backpressured(r.shared, m, live)) {
+                conn.stats.gate_refusals += 1;
+                conn.refused = .backpressure;
+                return false;
+            }
+        };
+        if (conn.r_ex & b != 0) return true;
         if (!rebuild) {
             switch (conn.txn) {
                 .declared => if (!fault.mutated("no-footprint-gate")) {
@@ -4395,6 +4424,9 @@ pub const Conn = struct {
             // transaction's first write is never retried (it has read).
             .conflict => if (conn.stmt_occ) c.SQLITE_LOCKED else c.SQLITE_BUSY_SNAPSHOT,
             .footprint => c.SQLITE_MISUSE,
+            // Waiting does not clear it before the copy catches up: never
+            // let the busy handler retry it.
+            .backpressure => c.SQLITE_LOCKED,
             else => c.SQLITE_BUSY,
         };
     }

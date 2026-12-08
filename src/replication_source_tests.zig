@@ -511,3 +511,235 @@ test "a sealed generation the WAL returns to resumes from its seal" {
     try testing.expectEqual(@as(u32, 4), state.members[0].frame);
     try testing.expectEqual(@as(u64, 4), state.members[0].cumulative);
 }
+
+// ---------------------------------------------------------------------
+// Copy-lag limit and policies (#361)
+// ---------------------------------------------------------------------
+
+/// The history accounts for main's WAL: either it is invalidated, or its
+/// archive replays to main's file (checkpointed). False when frames were
+/// given up without a record, the A6 mutation's signature.
+fn historyAccounted(set: *Set) !bool {
+    const state = try loadState(set.main);
+    if (state.invalidation != null) return true;
+    const archive = try readFile(set.archive);
+    defer testing.allocator.free(archive);
+    // Only the records the state holds as copied: a failed copy leaves a
+    // torn tail past them, which the next copy cuts.
+    const page_size = std.mem.readInt(u32, archive[20..24], .little);
+    const base = std.mem.readInt(u64, archive[48..56], .little);
+    const end = repl_source.archive_header_len + (state.members[0].cumulative - base) * (repl_source.record_header_len + page_size);
+    const replayed = try replay(set.base, archive[0..@intCast(end)]);
+    defer testing.allocator.free(replayed);
+    const actual = try readFile(set.main);
+    defer testing.allocator.free(actual);
+    if (actual.len != replayed.len) return false;
+    @memset(actual[18..20], 2);
+    @memset(replayed[18..20], 2);
+    return std.mem.eql(u8, actual, replayed);
+}
+
+fn copyLag(db: *Database) !u64 {
+    return (try db.replicationStatus(testing.allocator)).copy_lag_bytes;
+}
+
+test "the default options select the default copy-lag limit and the invalidate policy" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp);
+    defer set.deinit();
+    const state = try loadState(set.main);
+    try testing.expectEqual(repl_state.Policy.invalidate, state.policy);
+    try testing.expectEqual(Database.default_copy_lag_limit_bytes, state.copy_lag_limit_bytes);
+
+    var db = try open(set.main);
+    defer db.deinit();
+    try db.setReplicationOptions(.{ .policy = .retain, .copy_lag_limit_bytes = 12345 });
+    const after = try loadState(set.main);
+    try testing.expectEqual(repl_state.Policy.retain, after.policy);
+    try testing.expectEqual(@as(u64, 12345), after.copy_lag_limit_bytes);
+    const status = try db.replicationStatus(testing.allocator);
+    try testing.expect(status.enabled);
+    try testing.expectEqualSlices(u8, &after.history_id, &status.history_id);
+    try testing.expect(!status.invalidated);
+    try testing.expect(!status.producer_running);
+    try testing.expectEqual(@as(u64, 0), status.copy_lag_bytes);
+    try insertRows(&db, 0, 3);
+    try testing.expect(try copyLag(&db) > 0);
+    try testing.expect(!(try db.checkpoint(.truncate)).members()[0].busy);
+    const copied = try db.replicationStatus(testing.allocator);
+    try testing.expectEqual(@as(u64, 0), copied.copy_lag_bytes);
+    try testing.expect(copied.retained_bytes > 0);
+}
+
+test "a set without replication reports it disabled and refuses replication options" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffer, tmp.sub_path[0..], "plain.zova");
+    var db = try Database.create(path);
+    defer db.deinit();
+    try testing.expect(!(try db.replicationStatus(testing.allocator)).enabled);
+    try testing.expectError(error.Misuse, db.setReplicationOptions(.{}));
+}
+
+test "invalidate: at the copy-lag limit the invalidation is recorded durably, then the WAL is released" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp);
+    defer set.deinit();
+
+    var db = try open(set.main);
+    defer db.deinit();
+    try insertRows(&db, 0, 10);
+    const lag = try copyLag(&db);
+    try testing.expect(lag > 0);
+
+    // One byte under the lag: below the limit, a failed copy refuses.
+    try db.setReplicationOptions(.{ .policy = .invalidate, .copy_lag_limit_bytes = lag + 1 });
+    db.cwal_conn.?.repl.?.fail_copy = true;
+    try testing.expect((try db.checkpoint(.truncate)).members()[0].busy);
+    try testing.expect((try loadState(set.main)).invalidation == null);
+
+    // At the limit: the history is given up, the checkpoint runs.
+    try db.setReplicationOptions(.{ .policy = .invalidate, .copy_lag_limit_bytes = lag });
+    db.cwal_conn.?.repl.?.fail_copy = true;
+    try testing.expect(!(try db.checkpoint(.truncate)).members()[0].busy);
+    const state = try loadState(set.main);
+    const inval = state.invalidation orelse return error.TestExpectedInvalidation;
+    try testing.expectEqual(repl_state.InvalidationReason.copy_lag, inval.reason);
+    try testing.expectEqual(@as(u32, 0), inval.slot);
+    try testing.expectEqual(state.durable_k, inval.k);
+    try testing.expect(inval.time > 0);
+    const status = try db.replicationStatus(testing.allocator);
+    try testing.expect(status.invalidated);
+    try testing.expectEqual(Database.ReplicationInvalidationReason.copy_lag, status.invalidation_reason);
+    try testing.expectEqual(inval.time * 1000, status.invalidation_time_ms);
+    try testing.expect(try historyAccounted(&set));
+
+    // An invalidated history no longer holds writes or checkpoints back.
+    try insertRows(&db, 100, 5);
+    try testing.expect(!(try db.checkpoint(.truncate)).members()[0].busy);
+}
+
+test "invalidate: a failed invalidation write keeps refusing and keeps the frames" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp);
+    defer set.deinit();
+
+    var db = try open(set.main);
+    defer db.deinit();
+    try insertRows(&db, 0, 10);
+    try db.setReplicationOptions(.{ .policy = .invalidate, .copy_lag_limit_bytes = 1 });
+    const source = db.cwal_conn.?.repl.?;
+    source.fail_copy = true;
+    // The record's write reaches the file but not the disk (ENOSPC, EIO at
+    // its sync): never durable, so no frame may be given up.
+    source.file.fail_after = .state_written;
+    try testing.expect((try db.checkpoint(.truncate)).members()[0].busy);
+    source.file.fail_after = null;
+
+    // The frames are still in the WAL: with the fault gone and a limit the
+    // lag does not reach, the next checkpoint copies them all.
+    try db.setReplicationOptions(.{ .policy = .invalidate, .copy_lag_limit_bytes = 0 });
+    const state = try loadState(set.main);
+    if (state.invalidation == null) {
+        try testing.expect(!(try db.checkpoint(.truncate)).members()[0].busy);
+        try set.expectReplayMatches();
+    }
+    try testing.expect(try historyAccounted(&set));
+}
+
+test "A6 mutation: releasing the gate without the invalidation record is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp);
+    defer set.deinit();
+
+    var db = try open(set.main);
+    defer db.deinit();
+    try insertRows(&db, 0, 10);
+    try db.setReplicationOptions(.{ .policy = .invalidate, .copy_lag_limit_bytes = 1 });
+    const source = db.cwal_conn.?.repl.?;
+    source.fail_copy = true;
+    source.skip_invalidation_record = true;
+    try testing.expect(!(try db.checkpoint(.truncate)).members()[0].busy);
+    try testing.expect(!try historyAccounted(&set));
+}
+
+test "retain: at the copy-lag limit the WAL keeps growing and nothing is given up" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp);
+    defer set.deinit();
+
+    var db = try open(set.main);
+    defer db.deinit();
+    try db.setReplicationOptions(.{ .policy = .retain, .copy_lag_limit_bytes = 1 });
+    try insertRows(&db, 0, 10);
+    db.cwal_conn.?.repl.?.fail_copy = true;
+    try testing.expect((try db.checkpoint(.truncate)).members()[0].busy);
+    try testing.expect((try loadState(set.main)).invalidation == null);
+    // Writes go on past the limit.
+    try insertRows(&db, 100, 10);
+    try testing.expect(try copyLag(&db) > 1);
+    try testing.expect(!(try db.checkpoint(.truncate)).members()[0].busy);
+    try testing.expectEqual(@as(u64, 0), try copyLag(&db));
+    try set.expectReplayMatches();
+}
+
+test "backpressure: at the copy-lag limit new writes fail with ReplicationBackpressure until the copy catches up" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp);
+    defer set.deinit();
+
+    var db = try open(set.main);
+    defer db.deinit();
+    var other = try open(set.main);
+    defer other.deinit();
+    try insertRows(&db, 0, 5);
+    const lag = try copyLag(&db);
+    try testing.expect(lag > 0);
+
+    // Under the limit by a byte: the next write runs, and its frames take
+    // the lag past it.
+    try db.setReplicationOptions(.{ .policy = .backpressure, .copy_lag_limit_bytes = lag + 1 });
+    try insertRows(&db, 10, 1);
+    try testing.expect(try copyLag(&db) >= lag + 1);
+    // Every handle of the set refuses, not as a full disk or a busy lock.
+    try testing.expectError(error.ReplicationBackpressure, insertRows(&db, 20, 1));
+    try testing.expectError(error.ReplicationBackpressure, insertRows(&other, 30, 1));
+    try testing.expectError(error.ReplicationBackpressure, db.exec("create table u(x)"));
+    // Reads go on.
+    try testing.expectEqual(@as(i64, 6), try countRows(&other));
+
+    // A truncate checkpoint copies (it writes no frame), and writes resume.
+    try testing.expect(!(try db.checkpoint(.truncate)).members()[0].busy);
+    try testing.expectEqual(@as(u64, 0), try copyLag(&db));
+    try insertRows(&other, 30, 1);
+    try testing.expect((try loadState(set.main)).invalidation == null);
+    try testing.expect(!(try db.checkpoint(.truncate)).members()[0].busy);
+    try set.expectReplayMatches();
+
+    // Leaving the policy releases the writers at once.
+    try insertRows(&db, 40, 5);
+    try db.setReplicationOptions(.{ .policy = .backpressure, .copy_lag_limit_bytes = 1 });
+    try testing.expectError(error.ReplicationBackpressure, insertRows(&other, 50, 1));
+    try db.setReplicationOptions(.{ .policy = .retain, .copy_lag_limit_bytes = 1 });
+    try insertRows(&other, 50, 1);
+}
