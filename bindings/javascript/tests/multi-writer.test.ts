@@ -198,7 +198,13 @@ describe("several writers on a CWAL set", () => {
   test("a pool with several writers runs disjoint writes in parallel", async () => {
     const path = cwalSet();
     if (path === undefined) return;
-    const pool = AsyncPool.open(path, { readerCount: 1, writerCount: 2, busyTimeoutMs: 50 });
+    // The default busy timeout: either writer may take any call, so the two
+    // writers also wait on each other for the same member (two object writes,
+    // or two table writes). A 50 ms timeout failed that wait with ZOVA_BUSY on
+    // slow CI runners (macOS commits use F_FULLFSYNC). Object writes that
+    // needed the main member would still fail, after the timeout, since the
+    // holder keeps it until they finish.
+    const pool = AsyncPool.open(path, { readerCount: 1, writerCount: 2 });
     const holder = Database.open(path);
     try {
       // While another handle holds the main member, object writes, which
