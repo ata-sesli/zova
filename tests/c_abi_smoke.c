@@ -3992,8 +3992,11 @@ int main(int argc, char **argv) {
         strcmp(zova_status_name(ZOVA_COMMIT_SET_NEEDS_REPAIR), "ZOVA_COMMIT_SET_NEEDS_REPAIR") != 0 ||
         strcmp(zova_status_name(ZOVA_MEMBER_OWNED), "ZOVA_MEMBER_OWNED") != 0 ||
         strcmp(zova_status_name(ZOVA_UNSUPPORTED_FILESYSTEM), "ZOVA_UNSUPPORTED_FILESYSTEM") != 0 ||
-        strcmp(zova_status_name(ZOVA_CONFLICT), "ZOVA_CONFLICT") != 0) {
-        fprintf(stderr, "busy-snapshot and CWAL status names: unexpected\n");
+        strcmp(zova_status_name(ZOVA_CONFLICT), "ZOVA_CONFLICT") != 0 ||
+        strcmp(zova_status_name(ZOVA_REPLICATION_BACKPRESSURE), "ZOVA_REPLICATION_BACKPRESSURE") != 0 ||
+        strcmp(zova_status_name(ZOVA_REPLICATION_STANDBY), "ZOVA_REPLICATION_STANDBY") != 0 ||
+        strcmp(zova_status_name(ZOVA_REPLICATION_ENVELOPE_CORRUPT), "ZOVA_REPLICATION_ENVELOPE_CORRUPT") != 0) {
+        fprintf(stderr, "busy-snapshot, CWAL and replication status names: unexpected\n");
         return 1;
     }
     expect_status(zova_database_exec(&(zova_database_exec_request){.db = db, .sql = "pragma journal_mode=delete"}),

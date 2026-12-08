@@ -1,6 +1,7 @@
 import native = require("../index.js");
 
 import { normalizeNativeError, ZovaError } from "./errors.js";
+import type { ReplicationOptions } from "./replication.js";
 import type {
   GraphEdgeInput,
   GraphNodeInput,
@@ -187,6 +188,20 @@ export class AsyncDatabase {
   setCommitProtocol(protocol: CommitProtocolName): Promise<void> {
     return this.#enqueue(async () => {
       await this.#native.asyncSetCommitProtocol(protocol);
+    });
+  }
+
+  /** `Database.enableReplication` on the worker thread pool. */
+  enableReplication(options?: ReplicationOptions): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#native.asyncEnableReplication(options);
+    });
+  }
+
+  /** `Database.disableReplication` on the worker thread pool. */
+  disableReplication(): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#native.asyncDisableReplication();
     });
   }
 

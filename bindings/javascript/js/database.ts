@@ -39,6 +39,7 @@ import {
 } from "./object.js";
 import { sqlFunctionTrampoline } from "./sql-function.js";
 import type { SqlFunction, SqlFunctionOptions } from "./sql-function.js";
+import type { ReplicationOptions } from "./replication.js";
 import { Statement } from "./statement.js";
 import { GraphStoreView, ObjectStoreView, VectorStoreView } from "./store-view.js";
 import type { StoreView } from "./store-view.js";
@@ -396,6 +397,29 @@ export class Database {
    */
   setCommitProtocol(protocol: CommitProtocolName): void {
     callNative(() => this.#native.setCommitProtocol(protocol));
+  }
+
+  /**
+   * Alpha: enable replication on this CWAL set, so its commits are recorded
+   * in a replication history a standby can follow. A set already
+   * replicating is left as it is and keeps its options.
+   *
+   * It needs a CWAL set (`ZOVA_MISUSE` on plain WAL) and reopens the set
+   * through this handle, with the preconditions of `setCommitProtocol`.
+   * Native libraries without CWAL (Windows) throw
+   * `ZOVA_UNSUPPORTED_ZOVA_VERSION`.
+   */
+  enableReplication(options?: ReplicationOptions): void {
+    callNative(() => this.#native.enableReplication(options));
+  }
+
+  /**
+   * Alpha: stop replicating this set; it stays CWAL. A set that is not
+   * replicating is left as it is. The preconditions of `enableReplication`
+   * apply.
+   */
+  disableReplication(): void {
+    callNative(() => this.#native.disableReplication());
   }
 
   /**

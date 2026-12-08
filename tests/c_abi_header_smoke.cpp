@@ -51,6 +51,32 @@ static_assert(ZOVA_COMMIT_SET_BROKEN == 39 && ZOVA_COMMIT_SET_NEEDS_REPAIR == 40
                   ZOVA_UNSUPPORTED_FILESYSTEM == 42 && ZOVA_CONFLICT == 43 && ZOVA_BOUND_STORE_LIMIT == 64,
               "CWAL status values are stable");
 static_assert(ZOVA_COMMIT_PROTOCOL_CWAL == 1 && ZOVA_COMMIT_PROTOCOL_PLAIN_WAL == 2, "commit protocol values are stable");
+static_assert(ZOVA_REPLICATION_BACKPRESSURE == 100 && ZOVA_REPLICATION_HISTORY_INVALIDATED == 101 &&
+                  ZOVA_REPLICATION_HISTORY_UNAVAILABLE == 102 && ZOVA_REPLICATION_HISTORY_DISCONTINUITY == 103 &&
+                  ZOVA_REPLICATION_HISTORY_MISMATCH == 104 && ZOVA_REPLICATION_ENVELOPE_NOT_READY == 105 &&
+                  ZOVA_REPLICATION_ENVELOPE_OUT_OF_ORDER == 106 && ZOVA_REPLICATION_NEEDS_BOOTSTRAP == 107 &&
+                  ZOVA_REPLICATION_STANDBY == 108 && ZOVA_REPLICATION_ENVELOPE_CORRUPT == 109,
+              "replication status values are stable");
+static_assert(ZOVA_REPLICATION_POLICY_INVALIDATE == 1 && ZOVA_REPLICATION_POLICY_RETAIN == 2 &&
+                  ZOVA_REPLICATION_POLICY_BACKPRESSURE == 3,
+              "replication policy values are stable");
+static_assert(sizeof(zova_replication_options) == 24 && offsetof(zova_replication_options, min_cut_interval_ms) == 4 &&
+                  offsetof(zova_replication_options, copy_lag_limit_bytes) == 8 &&
+                  offsetof(zova_replication_options, retention_limit_bytes) == 16,
+              "replication options layout is stable");
+static_assert(sizeof(zova_database_enable_replication_request) == 32 &&
+                  offsetof(zova_database_enable_replication_request, options) == 8,
+              "enable replication request layout is stable");
+static_assert(sizeof(zova_replication_position) == 40 && offsetof(zova_replication_position, k) == 32,
+              "replication position layout is stable");
+static_assert(sizeof(zova_standby_create_request) == 24 && offsetof(zova_standby_create_request, out_error_message) == 16,
+              "standby create request layout is stable");
+static_assert(sizeof(zova_standby_open_request) == 24 && offsetof(zova_standby_open_request, out_standby) == 8,
+              "standby open request layout is stable");
+static_assert(sizeof(zova_standby_receive_request) == 32 && offsetof(zova_standby_receive_request, len) == 16,
+              "standby receive request layout is stable");
+static_assert(sizeof(zova_standby_apply_request) == 32 && offsetof(zova_standby_apply_request, out_applied) == 16,
+              "standby apply request layout is stable");
 static_assert(sizeof(zova_commit_protocol) == 4, "commit protocol is a 32-bit value");
 static_assert(sizeof(zova_database_set_commit_protocol_request) == 16, "set commit protocol request is fixed layout");
 static_assert(offsetof(zova_database_set_commit_protocol_request, protocol) == 8, "set commit protocol request layout is stable");
@@ -148,6 +174,14 @@ int main() {
         zova_database_checkpoint(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_set_commit_protocol(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_commit_protocol(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_enable_replication(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_disable_replication(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_standby_create(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_standby_open(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_standby_close(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_standby_receive(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_standby_apply(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_standby_positions(nullptr, nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_pool_open(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_pool_close(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_pool_reader_count(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||

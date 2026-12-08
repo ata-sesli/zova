@@ -20,6 +20,13 @@ export { AsyncDatabase } from "./async-database.js";
 export { AsyncPool } from "./pool.js";
 export type { PoolOptions } from "./pool.js";
 export { ZovaError } from "./errors.js";
+export { Standby } from "./replication.js";
+export type {
+  ReplicationOptions,
+  ReplicationPolicyName,
+  ReplicationPosition,
+  StandbyPositions,
+} from "./replication.js";
 export {
   LinkedPlugin,
   trustExtensionBundle,

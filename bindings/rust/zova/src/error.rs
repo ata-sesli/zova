@@ -81,6 +81,33 @@ pub enum Status {
     /// another writer. Roll back and retry the whole transaction; Zova never
     /// replays it.
     Conflict,
+    /// Under the backpressure policy, a write transaction while the replication
+    /// copy lag is at its limit. Retry after the producer catches up.
+    ReplicationBackpressure,
+    /// The replication history was invalidated. Standbys must be created again
+    /// from a bootstrap.
+    ReplicationHistoryInvalidated,
+    /// The envelope asked for is no longer retained. The standby must be
+    /// created again from a bootstrap.
+    ReplicationHistoryUnavailable,
+    /// A member of a replication-enabled set was changed outside Zova. The
+    /// history must be minted again.
+    ReplicationHistoryDiscontinuity,
+    /// The envelope or request names another replication history.
+    ReplicationHistoryMismatch,
+    /// The envelope asked for is not cut yet. Retry later.
+    ReplicationEnvelopeNotReady,
+    /// The standby expected the envelope after its received position.
+    ReplicationEnvelopeOutOfOrder,
+    /// The standby's sidecar or the bootstrap is missing or invalid. Delete the
+    /// standby and create it again from a bootstrap.
+    ReplicationNeedsBootstrap,
+    /// A read-write open of a replication standby. Open it read-only, or
+    /// promote it first.
+    ReplicationStandby,
+    /// The envelope or bootstrap bytes are invalid, or the envelope does not
+    /// continue the standby's received position. The standby is unchanged.
+    ReplicationEnvelopeCorrupt,
     Unknown(i32),
 }
 
@@ -144,6 +171,18 @@ impl Status {
             zova_sys::ZOVA_MEMBER_OWNED => Self::MemberOwned,
             zova_sys::ZOVA_UNSUPPORTED_FILESYSTEM => Self::UnsupportedFilesystem,
             zova_sys::ZOVA_CONFLICT => Self::Conflict,
+            zova_sys::ZOVA_REPLICATION_BACKPRESSURE => Self::ReplicationBackpressure,
+            zova_sys::ZOVA_REPLICATION_HISTORY_INVALIDATED => Self::ReplicationHistoryInvalidated,
+            zova_sys::ZOVA_REPLICATION_HISTORY_UNAVAILABLE => Self::ReplicationHistoryUnavailable,
+            zova_sys::ZOVA_REPLICATION_HISTORY_DISCONTINUITY => {
+                Self::ReplicationHistoryDiscontinuity
+            }
+            zova_sys::ZOVA_REPLICATION_HISTORY_MISMATCH => Self::ReplicationHistoryMismatch,
+            zova_sys::ZOVA_REPLICATION_ENVELOPE_NOT_READY => Self::ReplicationEnvelopeNotReady,
+            zova_sys::ZOVA_REPLICATION_ENVELOPE_OUT_OF_ORDER => Self::ReplicationEnvelopeOutOfOrder,
+            zova_sys::ZOVA_REPLICATION_NEEDS_BOOTSTRAP => Self::ReplicationNeedsBootstrap,
+            zova_sys::ZOVA_REPLICATION_STANDBY => Self::ReplicationStandby,
+            zova_sys::ZOVA_REPLICATION_ENVELOPE_CORRUPT => Self::ReplicationEnvelopeCorrupt,
             other => Self::Unknown(other),
         }
     }
@@ -207,6 +246,18 @@ impl Status {
             Self::MemberOwned => zova_sys::ZOVA_MEMBER_OWNED,
             Self::UnsupportedFilesystem => zova_sys::ZOVA_UNSUPPORTED_FILESYSTEM,
             Self::Conflict => zova_sys::ZOVA_CONFLICT,
+            Self::ReplicationBackpressure => zova_sys::ZOVA_REPLICATION_BACKPRESSURE,
+            Self::ReplicationHistoryInvalidated => zova_sys::ZOVA_REPLICATION_HISTORY_INVALIDATED,
+            Self::ReplicationHistoryUnavailable => zova_sys::ZOVA_REPLICATION_HISTORY_UNAVAILABLE,
+            Self::ReplicationHistoryDiscontinuity => {
+                zova_sys::ZOVA_REPLICATION_HISTORY_DISCONTINUITY
+            }
+            Self::ReplicationHistoryMismatch => zova_sys::ZOVA_REPLICATION_HISTORY_MISMATCH,
+            Self::ReplicationEnvelopeNotReady => zova_sys::ZOVA_REPLICATION_ENVELOPE_NOT_READY,
+            Self::ReplicationEnvelopeOutOfOrder => zova_sys::ZOVA_REPLICATION_ENVELOPE_OUT_OF_ORDER,
+            Self::ReplicationNeedsBootstrap => zova_sys::ZOVA_REPLICATION_NEEDS_BOOTSTRAP,
+            Self::ReplicationStandby => zova_sys::ZOVA_REPLICATION_STANDBY,
+            Self::ReplicationEnvelopeCorrupt => zova_sys::ZOVA_REPLICATION_ENVELOPE_CORRUPT,
             Self::Unknown(code) => code,
         }
     }

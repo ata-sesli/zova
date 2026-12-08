@@ -8,6 +8,7 @@ mod notification;
 mod object;
 mod pool;
 mod progress;
+mod replication;
 mod sql_function;
 mod statement;
 mod store_view;
@@ -41,6 +42,7 @@ use object::{
 use pool::PyPool;
 use progress::PyProgress;
 use pyo3::prelude::*;
+use replication::{PyReplicationPosition, PyStandby};
 use statement::PyStatement;
 use vector::{
     encode_f32_le, PyVector, PyVectorCollectionInfo, PyVectorCollectionOptions, PyVectorInput,
@@ -103,6 +105,8 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFreshBuildProfile>()?;
     m.add_class::<PyFreshBuildResult>()?;
     m.add_class::<PyLinkedPlugin>()?;
+    m.add_class::<PyReplicationPosition>()?;
+    m.add_class::<PyStandby>()?;
     m.add_function(wrap_pyfunction!(convert_sqlite_to_zova, m)?)?;
     m.add_function(wrap_pyfunction!(create_store, m)?)?;
     m.add_function(wrap_pyfunction!(restore_backup, m)?)?;

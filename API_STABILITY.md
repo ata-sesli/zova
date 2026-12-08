@@ -75,6 +75,15 @@ Only native libraries for Linux and macOS support it; Windows builds return
 `zova_database_commit_protocol` reports `ZOVA_COMMIT_PROTOCOL_CWAL` or
 `ZOVA_COMMIT_PROTOCOL_PLAIN_WAL` on every native build.
 
+Replication (`zova_database_enable_replication`,
+`zova_database_disable_replication`, the `zova_standby` handle and its
+`create`, `open`, `close`, `receive`, `apply` and `positions` calls, the
+statuses 100–109 and `zova replication`) is an alpha surface in the 2.0
+pre-releases. Names and shapes may still change until 2.0.0-beta.1 freezes
+them. It needs CWAL, so the platform limits above apply, and the browser
+package does not offer it. Every native binding wraps it; in JavaScript,
+`AsyncDatabase` offers enable and disable, and `Standby` is synchronous.
+
 ## Errors and statuses
 
 - C status numbers and their meanings are stable throughout 1.x. New statuses
@@ -124,6 +133,14 @@ Only native libraries for Linux and macOS support it; Windows builds return
     format, such as any 1.x database. Run `zova migrate`.
   - `ZOVA_BOUND_STORE_LIMIT` (64): the database already has 30 bound stores.
     Unbind a store first; retrying the same bind does not help.
+  - Replication statuses (alpha, numbered 100–109):
+    `ZOVA_REPLICATION_BACKPRESSURE` (100), `_HISTORY_INVALIDATED` (101),
+    `_HISTORY_UNAVAILABLE` (102), `_HISTORY_DISCONTINUITY` (103),
+    `_HISTORY_MISMATCH` (104), `_ENVELOPE_NOT_READY` (105),
+    `_ENVELOPE_OUT_OF_ORDER` (106), `_NEEDS_BOOTSTRAP` (107), `_STANDBY` (108:
+    a read-write open of a standby; open it read-only) and
+    `_ENVELOPE_CORRUPT` (109: a damaged envelope; fetch it again). The header
+    documents the reaction to each one.
 
   Each reaches the caller with a message: SQLite's, recorded when the call
   failed, or a fixed Zova message when SQLite reported nothing.

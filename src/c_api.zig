@@ -20,6 +20,7 @@ pub const zova_object_seekable_reader = internal.zova_object_seekable_reader;
 pub const zova_statement = internal.zova_statement;
 pub const zova_subscription = internal.zova_subscription;
 pub const zova_pool = internal.zova_pool;
+pub const zova_standby = internal.zova_standby;
 pub const zova_status = internal.zova_status;
 pub const zova_step_result = internal.zova_step_result;
 pub const zova_column_type = internal.zova_column_type;
@@ -129,8 +130,18 @@ pub const zova_checkpointed_member = internal.zova_checkpointed_member;
 pub const zova_checkpoint_result = internal.zova_checkpoint_result;
 pub const zova_database_checkpoint_request = internal.zova_database_checkpoint_request;
 pub const ZOVA_COMMIT_PROTOCOL_CWAL = internal.ZOVA_COMMIT_PROTOCOL_CWAL;
+pub const ZOVA_REPLICATION_POLICY_INVALIDATE = internal.ZOVA_REPLICATION_POLICY_INVALIDATE;
+pub const ZOVA_REPLICATION_POLICY_RETAIN = internal.ZOVA_REPLICATION_POLICY_RETAIN;
+pub const ZOVA_REPLICATION_POLICY_BACKPRESSURE = internal.ZOVA_REPLICATION_POLICY_BACKPRESSURE;
 pub const ZOVA_COMMIT_PROTOCOL_PLAIN_WAL = internal.ZOVA_COMMIT_PROTOCOL_PLAIN_WAL;
 pub const zova_database_set_commit_protocol_request = internal.zova_database_set_commit_protocol_request;
+pub const zova_replication_options = internal.zova_replication_options;
+pub const zova_replication_position = internal.zova_replication_position;
+pub const zova_database_enable_replication_request = internal.zova_database_enable_replication_request;
+pub const zova_standby_create_request = internal.zova_standby_create_request;
+pub const zova_standby_open_request = internal.zova_standby_open_request;
+pub const zova_standby_receive_request = internal.zova_standby_receive_request;
+pub const zova_standby_apply_request = internal.zova_standby_apply_request;
 pub const zova_database_create_store_request = internal.zova_database_create_store_request;
 pub const zova_database_bind_store_request = internal.zova_database_bind_store_request;
 pub const zova_split_store_result = internal.zova_split_store_result;
@@ -569,6 +580,38 @@ pub fn zova_database_commit_protocol(db: ?*zova_database, out: ?*u32) callconv(.
 
 pub fn zova_database_is_read_only(db: ?*zova_database, out: ?*u8) callconv(.c) zova_status {
     return internal.zova_database_is_read_only(db, out);
+}
+
+pub fn zova_database_enable_replication(request: ?*const zova_database_enable_replication_request) callconv(.c) zova_status {
+    return internal.zova_database_enable_replication(request);
+}
+
+pub fn zova_database_disable_replication(db: ?*zova_database) callconv(.c) zova_status {
+    return internal.zova_database_disable_replication(db);
+}
+
+pub fn zova_standby_create(request: ?*const zova_standby_create_request) callconv(.c) zova_status {
+    return internal.zova_standby_create(request);
+}
+
+pub fn zova_standby_open(request: ?*const zova_standby_open_request) callconv(.c) zova_status {
+    return internal.zova_standby_open(request);
+}
+
+pub fn zova_standby_close(standby: ?*zova_standby) callconv(.c) zova_status {
+    return internal.zova_standby_close(standby);
+}
+
+pub fn zova_standby_receive(request: ?*const zova_standby_receive_request) callconv(.c) zova_status {
+    return internal.zova_standby_receive(request);
+}
+
+pub fn zova_standby_apply(request: ?*const zova_standby_apply_request) callconv(.c) zova_status {
+    return internal.zova_standby_apply(request);
+}
+
+pub fn zova_standby_positions(standby: ?*zova_standby, out_received: ?*zova_replication_position, out_applied: ?*zova_replication_position) callconv(.c) zova_status {
+    return internal.zova_standby_positions(standby, out_received, out_applied);
 }
 
 pub fn zova_database_create_store(request: ?*const zova_database_create_store_request) callconv(.c) zova_status {

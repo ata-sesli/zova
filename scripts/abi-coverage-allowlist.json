@@ -42,6 +42,14 @@
     "zova_pool_register_function": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
     "zova_pool_set_object_compression": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
     "zova_pool_listen": "a browser database runs on one worker with one connection, so there are no reader handles to pool",
-    "zova_database_has_changed": "a browser database is written only through its own worker connection, which already knows when it commits"
+    "zova_database_has_changed": "a browser database is written only through its own worker connection, which already knows when it commits",
+    "zova_database_enable_replication": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_database_disable_replication": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_standby_create": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_standby_open": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_standby_close": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_standby_receive": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_standby_apply": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_standby_positions": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it"
   }
 }

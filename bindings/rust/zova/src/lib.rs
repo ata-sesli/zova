@@ -24,6 +24,7 @@ mod notification;
 mod object;
 mod pool;
 mod progress;
+mod replication;
 mod shared;
 mod sql_function;
 mod statement;
@@ -70,6 +71,9 @@ pub use object::{
 pub use object::{ObjectSeekableReader, OwnedObjectSeekableReader};
 pub use pool::{Pool, PoolOptions, PoolReader, PoolSubscription, PoolWriter};
 pub use progress::{Progress, ProgressMember, ProgressPhase};
+pub use replication::{
+    ReplicationOptions, ReplicationPolicy, ReplicationPosition, Standby, StandbyPositions,
+};
 pub use shared::SharedObjectSeekableReader;
 pub use shared::{
     SharedDatabase, SharedDatabaseGuard, SharedFreshBuild, SharedObjectReader, SharedObjectWriter,

@@ -65,6 +65,7 @@ test "cli version and help are successful" {
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "backup [--json] [--no-verify] [--progress] <source.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "compact [--json] [--no-verify] [--progress] <source.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "reclaim [--json] [--max-pages <n>] <file.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "replication standby status [--json] <standby.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "restore [--json] [--no-verify] <backup.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "split (--objects | --vectors | --graphs) [--json] <main.zova> <store.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "doctor [--json] [--limit <n>] <file.zova>") != null);
@@ -2822,6 +2823,101 @@ fn createDatabaseWithFreedPages(path: [:0]const u8, mib: usize) !void {
     }
     const id = try writer.finish();
     try db.deleteObject(id);
+}
+
+test "cli replication enables and disables replication on a CWAL set" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "replication.zova");
+    {
+        var db = try createPlain(db_path);
+        defer db.deinit();
+        try db.exec("create table t(x); insert into t values (1)");
+    }
+
+    // Replication needs CWAL; a plain WAL set refuses it.
+    var plain = try runCli(&.{ "zova", "replication", "enable", db_path });
+    defer plain.deinit();
+    if (std.mem.indexOf(u8, plain.stderr, "UnsupportedZovaVersion") != null) return error.SkipZigTest;
+    try std.testing.expect(plain.code != 0);
+    try expectContains(plain.stderr, "replication enable: operation failed: Misuse");
+
+    {
+        var db = try zova.Database.open(db_path);
+        defer db.deinit();
+        db.setCommitProtocol(.cwal) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
+    }
+
+    var enabled = try runCli(&.{ "zova", "replication", "enable", "--json", "--policy", "retain", "--copy-lag-limit", "1048576", db_path });
+    defer enabled.deinit();
+    try std.testing.expectEqual(@as(u8, 0), enabled.code);
+    var enabled_json = try parseJson(enabled.stdout);
+    defer enabled_json.deinit();
+    const root = enabled_json.value.object;
+    try expectJsonString(root, "status", "ok");
+    try expectJsonString(root, "command", "replication enable");
+    try expectJsonString(root, "path", db_path);
+    try std.testing.expect(root.get("replication_enabled").?.bool);
+
+    // The set stays writable while it replicates.
+    {
+        var db = try zova.Database.open(db_path);
+        defer db.deinit();
+        try std.testing.expect(db.replicationEnabled());
+        try db.exec("insert into t values (2)");
+    }
+
+    var disabled = try runCli(&.{ "zova", "replication", "disable", db_path });
+    defer disabled.deinit();
+    try std.testing.expectEqual(@as(u8, 0), disabled.code);
+    try expectContains(disabled.stdout, "replication disable: ok");
+    try expectContains(disabled.stdout, "replication: disabled");
+
+    var check = try runCli(&.{ "zova", "check", db_path });
+    defer check.deinit();
+    try std.testing.expectEqual(@as(u8, 0), check.code);
+}
+
+test "cli replication standby commands need a bootstrap and reject bad arguments" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const standby_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "standby.zova");
+    var missing_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const missing = try testingDbPath(&missing_buffer, tmp.sub_path[0..], "missing-bootstrap");
+
+    var create = try runCli(&.{ "zova", "replication", "standby", "create", "--json", standby_path, missing });
+    defer create.deinit();
+    if (std.mem.indexOf(u8, create.stderr, "UnsupportedZovaVersion") != null) return error.SkipZigTest;
+    try std.testing.expect(create.code != 0);
+    try expectContains(create.stderr, "ReplicationNeedsBootstrap");
+
+    var status = try runCli(&.{ "zova", "replication", "standby", "status", standby_path });
+    defer status.deinit();
+    try std.testing.expect(status.code != 0);
+    try expectContains(status.stderr, "ReplicationNeedsBootstrap");
+
+    const bad_args = [_][]const []const u8{
+        &.{ "zova", "replication" },
+        &.{ "zova", "replication", "bogus", standby_path },
+        &.{ "zova", "replication", "enable" },
+        &.{ "zova", "replication", "enable", "--policy", "never", standby_path },
+        &.{ "zova", "replication", "enable", "--copy-lag-limit", "-1", standby_path },
+        &.{ "zova", "replication", "enable", "--policy", "retain", "--policy", "retain", standby_path },
+        &.{ "zova", "replication", "disable", "--policy", "retain", standby_path },
+        &.{ "zova", "replication", "disable", standby_path, standby_path },
+        &.{ "zova", "replication", "standby" },
+        &.{ "zova", "replication", "standby", "create", standby_path },
+        &.{ "zova", "replication", "standby", "status", "--json", "--json", standby_path },
+    };
+    for (bad_args) |args| {
+        var result = try runCli(args);
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u8, 2), result.code);
+    }
 }
 
 test "cli reclaim releases free pages in bounded steps" {

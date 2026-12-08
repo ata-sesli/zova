@@ -11,6 +11,7 @@ mod graph_keyed;
 mod object;
 mod pool;
 mod progress;
+mod replication;
 mod sql_function;
 mod statement;
 mod subscription;
