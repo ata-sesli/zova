@@ -172,6 +172,35 @@ impl Task for CommitProtocolTask {
     }
 }
 
+pub struct ReplicationTask {
+    state: Option<DatabaseTaskState>,
+    /// `Some` enables replication with these options; `None` disables it.
+    options: Option<zova::ReplicationOptions>,
+}
+
+impl Task for ReplicationTask {
+    type Output = ();
+    type JsValue = ();
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let database = &self.state.as_ref().expect("task state").database;
+        match self.options {
+            Some(options) => database.enable_replication(options),
+            None => database.disable_replication(),
+        }
+        .map_err(zova_error)
+    }
+
+    fn resolve(&mut self, _: Env, _: Self::Output) -> Result<Self::JsValue> {
+        Ok(())
+    }
+
+    fn finally(mut self, _: Env) -> Result<()> {
+        self.state.take().expect("task state").finish();
+        Ok(())
+    }
+}
+
 pub struct ReclaimTask {
     state: Option<DatabaseTaskState>,
     options: zova::ReclaimOptions,
@@ -965,6 +994,25 @@ impl NativeDatabase {
     ) -> Result<AsyncTask<CommitProtocolTask>> {
         Ok(AsyncTask::new(CommitProtocolTask {
             protocol: Some(parse_commit_protocol(&protocol)?),
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn async_enable_replication(
+        &self,
+        options: Option<crate::replication::NativeReplicationOptions>,
+    ) -> Result<AsyncTask<ReplicationTask>> {
+        Ok(AsyncTask::new(ReplicationTask {
+            options: Some(crate::replication::replication_options(options)?),
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn async_disable_replication(&self) -> Result<AsyncTask<ReplicationTask>> {
+        Ok(AsyncTask::new(ReplicationTask {
+            options: None,
             state: Some(DatabaseTaskState::new(self)?),
         }))
     }

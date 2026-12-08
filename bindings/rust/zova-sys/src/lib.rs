@@ -173,6 +173,16 @@ pub const ZOVA_FORMAT_UNSUPPORTED_LEGACY: c_int = 2;
 pub const ZOVA_FORMAT_UNSUPPORTED_FUTURE: c_int = 3;
 pub const ZOVA_KV_TOO_LARGE: zova_status = 95;
 pub const ZOVA_KV_CORRUPT: zova_status = 96;
+pub const ZOVA_REPLICATION_BACKPRESSURE: zova_status = 100;
+pub const ZOVA_REPLICATION_HISTORY_INVALIDATED: zova_status = 101;
+pub const ZOVA_REPLICATION_HISTORY_UNAVAILABLE: zova_status = 102;
+pub const ZOVA_REPLICATION_HISTORY_DISCONTINUITY: zova_status = 103;
+pub const ZOVA_REPLICATION_HISTORY_MISMATCH: zova_status = 104;
+pub const ZOVA_REPLICATION_ENVELOPE_NOT_READY: zova_status = 105;
+pub const ZOVA_REPLICATION_ENVELOPE_OUT_OF_ORDER: zova_status = 106;
+pub const ZOVA_REPLICATION_NEEDS_BOOTSTRAP: zova_status = 107;
+pub const ZOVA_REPLICATION_STANDBY: zova_status = 108;
+pub const ZOVA_REPLICATION_ENVELOPE_CORRUPT: zova_status = 109;
 
 #[repr(C)]
 pub struct zova_database {
@@ -211,6 +221,11 @@ pub struct zova_fresh_build {
 
 #[repr(C)]
 pub struct zova_pool {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct zova_standby {
     _private: [u8; 0],
 }
 
@@ -1224,6 +1239,63 @@ pub struct zova_subscription_try_receive_request {
     pub subscription: *mut zova_subscription,
     pub out_notification: *mut zova_notification,
     pub out_has_notification: *mut u8,
+}
+
+pub const ZOVA_REPLICATION_POLICY_INVALIDATE: u32 = 1;
+pub const ZOVA_REPLICATION_POLICY_RETAIN: u32 = 2;
+pub const ZOVA_REPLICATION_POLICY_BACKPRESSURE: u32 = 3;
+pub const ZOVA_REPLICATION_HISTORY_ID_LEN: usize = 32;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct zova_replication_options {
+    pub policy: u32,
+    pub min_cut_interval_ms: u32,
+    pub copy_lag_limit_bytes: u64,
+    pub retention_limit_bytes: u64,
+}
+
+#[repr(C)]
+pub struct zova_database_enable_replication_request {
+    pub db: *mut zova_database,
+    pub options: zova_replication_options,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct zova_replication_position {
+    pub history_id: [c_char; ZOVA_REPLICATION_HISTORY_ID_LEN],
+    pub k: u64,
+}
+
+#[repr(C)]
+pub struct zova_standby_create_request {
+    pub path: *const c_char,
+    pub bootstrap_dir: *const c_char,
+    pub out_error_message: *mut zova_message,
+}
+
+#[repr(C)]
+pub struct zova_standby_open_request {
+    pub path: *const c_char,
+    pub out_standby: *mut *mut zova_standby,
+    pub out_error_message: *mut zova_message,
+}
+
+#[repr(C)]
+pub struct zova_standby_receive_request {
+    pub standby: *mut zova_standby,
+    pub data: *const u8,
+    pub len: usize,
+    pub out_error_message: *mut zova_message,
+}
+
+#[repr(C)]
+pub struct zova_standby_apply_request {
+    pub standby: *mut zova_standby,
+    pub max_envelopes: u64,
+    pub out_applied: *mut u64,
+    pub out_error_message: *mut zova_message,
 }
 
 #[repr(C)]
@@ -2290,6 +2362,20 @@ extern "C" {
     ) -> zova_status;
     pub fn zova_database_commit_protocol(db: *mut zova_database, out: *mut u32) -> zova_status;
     pub fn zova_database_is_read_only(db: *mut zova_database, out: *mut u8) -> zova_status;
+    pub fn zova_database_enable_replication(
+        request: *const zova_database_enable_replication_request,
+    ) -> zova_status;
+    pub fn zova_database_disable_replication(db: *mut zova_database) -> zova_status;
+    pub fn zova_standby_create(request: *const zova_standby_create_request) -> zova_status;
+    pub fn zova_standby_open(request: *const zova_standby_open_request) -> zova_status;
+    pub fn zova_standby_close(standby: *mut zova_standby) -> zova_status;
+    pub fn zova_standby_receive(request: *const zova_standby_receive_request) -> zova_status;
+    pub fn zova_standby_apply(request: *const zova_standby_apply_request) -> zova_status;
+    pub fn zova_standby_positions(
+        standby: *mut zova_standby,
+        out_received: *mut zova_replication_position,
+        out_applied: *mut zova_replication_position,
+    ) -> zova_status;
     pub fn zova_database_create_store(
         request: *const zova_database_create_store_request,
     ) -> zova_status;

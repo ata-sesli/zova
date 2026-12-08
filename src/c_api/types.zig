@@ -18,6 +18,8 @@ pub const zova_fresh_build = opaque {};
 
 pub const zova_pool = opaque {};
 
+pub const zova_standby = opaque {};
+
 pub const zova_status = enum(c_int) {
     OK = 0,
     INVALID_ARGUMENT = 1,
@@ -79,6 +81,16 @@ pub const zova_status = enum(c_int) {
     EXTENSION_UNAVAILABLE = 94,
     KV_TOO_LARGE = 95,
     KV_CORRUPT = 96,
+    REPLICATION_BACKPRESSURE = 100,
+    REPLICATION_HISTORY_INVALIDATED = 101,
+    REPLICATION_HISTORY_UNAVAILABLE = 102,
+    REPLICATION_HISTORY_DISCONTINUITY = 103,
+    REPLICATION_HISTORY_MISMATCH = 104,
+    REPLICATION_ENVELOPE_NOT_READY = 105,
+    REPLICATION_ENVELOPE_OUT_OF_ORDER = 106,
+    REPLICATION_NEEDS_BOOTSTRAP = 107,
+    REPLICATION_STANDBY = 108,
+    REPLICATION_ENVELOPE_CORRUPT = 109,
 };
 
 pub const zova_step_result = enum(c_int) {
@@ -784,6 +796,55 @@ pub const ZOVA_COMMIT_PROTOCOL_PLAIN_WAL: u32 = 2;
 pub const zova_database_set_commit_protocol_request = extern struct {
     db: ?*zova_database = null,
     protocol: u32 = 0,
+};
+
+pub const ZOVA_REPLICATION_POLICY_INVALIDATE: u32 = 1;
+pub const ZOVA_REPLICATION_POLICY_RETAIN: u32 = 2;
+pub const ZOVA_REPLICATION_POLICY_BACKPRESSURE: u32 = 3;
+
+pub const zova_replication_options = extern struct {
+    policy: u32 = 0,
+    min_cut_interval_ms: u32 = 0,
+    copy_lag_limit_bytes: u64 = 0,
+    retention_limit_bytes: u64 = 0,
+};
+
+pub const zova_database_enable_replication_request = extern struct {
+    db: ?*zova_database = null,
+    options: zova_replication_options = .{},
+};
+
+pub const ZOVA_REPLICATION_HISTORY_ID_LEN = 32;
+
+pub const zova_replication_position = extern struct {
+    history_id: [ZOVA_REPLICATION_HISTORY_ID_LEN]u8 = @splat('0'),
+    k: u64 = 0,
+};
+
+pub const zova_standby_create_request = extern struct {
+    path: ?[*:0]const u8 = null,
+    bootstrap_dir: ?[*:0]const u8 = null,
+    out_error_message: ?*zova_message = null,
+};
+
+pub const zova_standby_open_request = extern struct {
+    path: ?[*:0]const u8 = null,
+    out_standby: ?*?*zova_standby = null,
+    out_error_message: ?*zova_message = null,
+};
+
+pub const zova_standby_receive_request = extern struct {
+    standby: ?*zova_standby = null,
+    data: ?[*]const u8 = null,
+    len: usize = 0,
+    out_error_message: ?*zova_message = null,
+};
+
+pub const zova_standby_apply_request = extern struct {
+    standby: ?*zova_standby = null,
+    max_envelopes: u64 = 0,
+    out_applied: ?*u64 = null,
+    out_error_message: ?*zova_message = null,
 };
 
 pub const zova_database_create_store_request = extern struct {

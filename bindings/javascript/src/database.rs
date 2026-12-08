@@ -802,6 +802,26 @@ impl NativeDatabase {
     }
 
     #[napi]
+    pub fn enable_replication(
+        &self,
+        options: Option<crate::replication::NativeReplicationOptions>,
+    ) -> Result<()> {
+        let options = crate::replication::replication_options(options)?;
+        self.state
+            .database()?
+            .enable_replication(options)
+            .map_err(zova_error)
+    }
+
+    #[napi]
+    pub fn disable_replication(&self) -> Result<()> {
+        self.state
+            .database()?
+            .disable_replication()
+            .map_err(zova_error)
+    }
+
+    #[napi]
     pub fn bind_store(&self, role: String, path: String, name: Option<String>) -> Result<()> {
         let role = parse_store_role(&role)?;
         let db = self.state.database()?;

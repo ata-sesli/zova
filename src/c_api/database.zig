@@ -373,24 +373,36 @@ pub fn zova_database_set_commit_protocol(request: ?*const zova_database_set_comm
     // closed one, and SQL functions registered on it would be gone while
     // this handle still lists them.
     if (cwal_available and protocol != handle.db.commitProtocol()) {
-        if (handle.live_statements != 0 or handle.live_writers != 0 or handle.live_readers != 0 or handle.live_subscriptions != 0 or handle.fresh_build_active) {
-            var message_buffer: [208]u8 = undefined;
-            const message = std.fmt.bufPrint(
-                &message_buffer,
-                "cannot change the commit protocol with live child handles: {d} statements, {d} object writers, {d} object readers, {d} subscriptions, fresh build active={}",
-                .{ handle.live_statements, handle.live_writers, handle.live_readers, handle.live_subscriptions, handle.fresh_build_active },
-            ) catch "cannot change the commit protocol with live child handles";
-            return failDbStatusString(handle, .MISUSE, message);
-        }
-        if (handle.sql_functions.items.len != 0) {
-            return failDbStatusString(handle, .MISUSE, "cannot change the commit protocol with registered SQL functions; register them after the change");
-        }
-        if (handle.db.reopen == null) {
-            return failDbStatusString(handle, .MISUSE, "cannot change the commit protocol of an in-memory database or of a handle opened without its bound stores");
-        }
+        if (refuseReopen(handle, "change the commit protocol")) |status| return status;
     }
     handle.db.setCommitProtocol(protocol) catch |err| return failDb(handle, err);
     return okDb(handle);
+}
+
+/// The refusal for a call that reopens this handle's connection (a commit
+/// protocol change, enabling or disabling replication) while something still
+/// refers to the open one, or null when it may proceed.
+pub fn refuseReopen(handle: *DatabaseHandle, action: []const u8) ?zova_status {
+    if (handle.live_statements != 0 or handle.live_writers != 0 or handle.live_readers != 0 or handle.live_subscriptions != 0 or handle.fresh_build_active) {
+        var message_buffer: [256]u8 = undefined;
+        const message = std.fmt.bufPrint(
+            &message_buffer,
+            "cannot {s} with live child handles: {d} statements, {d} object writers, {d} object readers, {d} subscriptions, fresh build active={}",
+            .{ action, handle.live_statements, handle.live_writers, handle.live_readers, handle.live_subscriptions, handle.fresh_build_active },
+        ) catch "cannot reopen the database with live child handles";
+        return failDbStatusString(handle, .MISUSE, message);
+    }
+    if (handle.sql_functions.items.len != 0) {
+        var message_buffer: [160]u8 = undefined;
+        const message = std.fmt.bufPrint(&message_buffer, "cannot {s} with registered SQL functions; register them after the change", .{action}) catch "cannot reopen the database with registered SQL functions";
+        return failDbStatusString(handle, .MISUSE, message);
+    }
+    if (handle.db.reopen == null) {
+        var message_buffer: [192]u8 = undefined;
+        const message = std.fmt.bufPrint(&message_buffer, "cannot {s} of an in-memory database or of a handle opened without its bound stores", .{action}) catch "cannot reopen an in-memory database";
+        return failDbStatusString(handle, .MISUSE, message);
+    }
+    return null;
 }
 
 pub fn zova_database_commit_protocol(db: ?*zova_database, out: ?*u32) callconv(.c) zova_status {

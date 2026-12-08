@@ -108,6 +108,16 @@ mod tests {
             zova::Status::MemberOwned,
             zova::Status::UnsupportedFilesystem,
             zova::Status::Conflict,
+            zova::Status::ReplicationBackpressure,
+            zova::Status::ReplicationHistoryInvalidated,
+            zova::Status::ReplicationHistoryUnavailable,
+            zova::Status::ReplicationHistoryDiscontinuity,
+            zova::Status::ReplicationHistoryMismatch,
+            zova::Status::ReplicationEnvelopeNotReady,
+            zova::Status::ReplicationEnvelopeOutOfOrder,
+            zova::Status::ReplicationNeedsBootstrap,
+            zova::Status::ReplicationStandby,
+            zova::Status::ReplicationEnvelopeCorrupt,
             zova::Status::Unknown(-91),
         ];
 

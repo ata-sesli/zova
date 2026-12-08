@@ -23,7 +23,7 @@ const zova_status = @import("types.zig").zova_status;
 
 // This mode is private to the single-worker Emscripten build. Native callers
 // always retain per-handle serialization.
-const AbiMutex = if (@import("builtin").os.tag == .emscripten) struct {
+pub const AbiMutex = if (@import("builtin").os.tag == .emscripten) struct {
     pub fn lock(_: *@This()) void {}
     pub fn unlock(_: *@This()) void {}
 } else struct {

@@ -236,6 +236,34 @@ fn abi_version_and_status_names_are_available() {
                 std::mem::size_of::<zova_sys::zova_database_list_stores_request>(),
                 16,
             ),
+            (
+                std::mem::size_of::<zova_sys::zova_replication_options>(),
+                24,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_enable_replication_request>(),
+                32,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_replication_position>(),
+                40,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_standby_create_request>(),
+                24,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_standby_open_request>(),
+                24,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_standby_receive_request>(),
+                32,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_standby_apply_request>(),
+                32,
+            ),
         ] {
             assert_eq!(size, expected);
         }
@@ -253,6 +281,46 @@ fn abi_version_and_status_names_are_available() {
             ),
             (zova_sys::ZOVA_CONFLICT, "ZOVA_CONFLICT"),
             (zova_sys::ZOVA_BOUND_STORE_LIMIT, "ZOVA_BOUND_STORE_LIMIT"),
+            (
+                zova_sys::ZOVA_REPLICATION_BACKPRESSURE,
+                "ZOVA_REPLICATION_BACKPRESSURE",
+            ),
+            (
+                zova_sys::ZOVA_REPLICATION_HISTORY_INVALIDATED,
+                "ZOVA_REPLICATION_HISTORY_INVALIDATED",
+            ),
+            (
+                zova_sys::ZOVA_REPLICATION_HISTORY_UNAVAILABLE,
+                "ZOVA_REPLICATION_HISTORY_UNAVAILABLE",
+            ),
+            (
+                zova_sys::ZOVA_REPLICATION_HISTORY_DISCONTINUITY,
+                "ZOVA_REPLICATION_HISTORY_DISCONTINUITY",
+            ),
+            (
+                zova_sys::ZOVA_REPLICATION_HISTORY_MISMATCH,
+                "ZOVA_REPLICATION_HISTORY_MISMATCH",
+            ),
+            (
+                zova_sys::ZOVA_REPLICATION_ENVELOPE_NOT_READY,
+                "ZOVA_REPLICATION_ENVELOPE_NOT_READY",
+            ),
+            (
+                zova_sys::ZOVA_REPLICATION_ENVELOPE_OUT_OF_ORDER,
+                "ZOVA_REPLICATION_ENVELOPE_OUT_OF_ORDER",
+            ),
+            (
+                zova_sys::ZOVA_REPLICATION_NEEDS_BOOTSTRAP,
+                "ZOVA_REPLICATION_NEEDS_BOOTSTRAP",
+            ),
+            (
+                zova_sys::ZOVA_REPLICATION_STANDBY,
+                "ZOVA_REPLICATION_STANDBY",
+            ),
+            (
+                zova_sys::ZOVA_REPLICATION_ENVELOPE_CORRUPT,
+                "ZOVA_REPLICATION_ENVELOPE_CORRUPT",
+            ),
         ] {
             assert_eq!(
                 CStr::from_ptr(zova_sys::zova_status_name(status))

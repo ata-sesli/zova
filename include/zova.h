@@ -87,6 +87,7 @@ typedef struct zova_statement zova_statement;
 typedef struct zova_subscription zova_subscription;
 typedef struct zova_fresh_build zova_fresh_build;
 typedef struct zova_pool zova_pool;
+typedef struct zova_standby zova_standby;
 
 enum {
     ZOVA_FRESH_VALUE_NULL = 0,
@@ -190,6 +191,36 @@ typedef enum zova_status {
     ZOVA_EXTENSION_UNAVAILABLE = 94,
     ZOVA_KV_TOO_LARGE = 95,
     ZOVA_KV_CORRUPT = 96,
+    /* Replication (100-109, #366). Under the backpressure policy, a write
+     * transaction while the copy lag is at its limit. Retry after the
+     * producer catches up. Distinct from a full disk. */
+    ZOVA_REPLICATION_BACKPRESSURE = 100,
+    /* The history was invalidated; the replication status names the reason
+     * and the last valid k. Standbys must be created again from a bootstrap. */
+    ZOVA_REPLICATION_HISTORY_INVALIDATED = 101,
+    /* The envelope asked for is no longer retained. The standby must be
+     * created again from a bootstrap. */
+    ZOVA_REPLICATION_HISTORY_UNAVAILABLE = 102,
+    /* A member of a replication-enabled set was changed outside Zova. Writes
+     * continue; the producer and envelope reads fail until the history is
+     * minted again. */
+    ZOVA_REPLICATION_HISTORY_DISCONTINUITY = 103,
+    /* The envelope or request names another history_id. */
+    ZOVA_REPLICATION_HISTORY_MISMATCH = 104,
+    /* The envelope asked for is not cut yet. Retry later. */
+    ZOVA_REPLICATION_ENVELOPE_NOT_READY = 105,
+    /* The standby received envelope k while it expected received + 1. */
+    ZOVA_REPLICATION_ENVELOPE_OUT_OF_ORDER = 106,
+    /* The standby's sidecar or the bootstrap is missing or invalid. Delete
+     * the standby and create it again from a bootstrap. */
+    ZOVA_REPLICATION_NEEDS_BOOTSTRAP = 107,
+    /* A read-write open of a replication standby through zova_database.
+     * Open it read-only, or promote it first. */
+    ZOVA_REPLICATION_STANDBY = 108,
+    /* The envelope or bootstrap bytes are invalid, or the envelope does not
+     * continue the standby's received position. Ship it again; the standby
+     * is unchanged. */
+    ZOVA_REPLICATION_ENVELOPE_CORRUPT = 109,
 } zova_status;
 
 typedef enum zova_vector_metric {
@@ -1122,6 +1153,114 @@ typedef struct zova_database_set_commit_protocol_request {
     zova_database *db;
     uint32_t protocol;
 } zova_database_set_commit_protocol_request;
+
+/*
+ * Replication (#366, 2.0 alpha surface). CWAL sets only; Zova provides local
+ * primitives and no transport.
+ *
+ * zova_database_enable_replication switches the CWAL set this handle has open
+ * to replication (commit protocol cwal-2-repl) with a new history id: it
+ * checkpoints every member, protects every member file, creates the
+ * replication state, then opens the set again through the same handle. The
+ * preconditions are those of zova_database_set_commit_protocol (read-write
+ * handle on a file, outside a transaction, no other handle on the set, no
+ * live child handles or registered SQL functions). A plain WAL set returns
+ * ZOVA_MISUSE (enable CWAL first). On an enabled set it does nothing.
+ * options.policy is a zova_replication_policy value, 0 meaning
+ * ZOVA_REPLICATION_POLICY_INVALIDATE; any other value is
+ * ZOVA_INVALID_ARGUMENT. copy_lag_limit_bytes and retention_limit_bytes 0
+ * select the default limit. min_cut_interval_ms must be 0 (the default,
+ * 50 ms) until the producer exists; another value is ZOVA_INVALID_ARGUMENT.
+ *
+ * zova_database_disable_replication discards the history, removes the
+ * protection and returns the set to cwal-2, with the same preconditions. On
+ * a CWAL set without replication it does nothing; a plain WAL set returns
+ * ZOVA_MISUSE.
+ *
+ * A standby is a replica of a replication-enabled set, written only through
+ * its own zova_standby handle. zova_standby_create makes one at path from a
+ * bootstrap directory: a position file plus <slot>.zova for each member at
+ * that position. path, its -wal and -shm, and <path>-standby must not exist
+ * (ZOVA_DESTINATION_EXISTS). A missing or invalid bootstrap returns
+ * ZOVA_REPLICATION_NEEDS_BOOTSTRAP or ZOVA_REPLICATION_ENVELOPE_CORRUPT. A
+ * crash during create leaves a standby that open refuses; delete path and
+ * <path>-standby, then create it again.
+ *
+ * zova_standby_open recovers the standby (replica recovery, then the redo of
+ * received envelopes) and returns its handle in *out_standby; close it with
+ * zova_standby_close. One handle per standby (ZOVA_BUSY). A missing or
+ * invalid sidecar returns ZOVA_REPLICATION_NEEDS_BOOTSTRAP.
+ *
+ * zova_standby_receive makes one envelope durable and advances the received
+ * position. Envelopes must arrive in order: a gap returns
+ * ZOVA_REPLICATION_ENVELOPE_OUT_OF_ORDER, another history
+ * ZOVA_REPLICATION_HISTORY_MISMATCH, invalid bytes
+ * ZOVA_REPLICATION_ENVELOPE_CORRUPT. A repeat of a received envelope returns
+ * ZOVA_OK and changes nothing. zova_standby_apply applies up to
+ * max_envelopes received envelopes in order, each atomically (0: all), and
+ * sets *out_applied (optional) to how many it applied. After any other
+ * error from receive or apply, close the handle and open the standby again.
+ *
+ * zova_standby_positions sets the received and applied positions; either
+ * output may be NULL, not both. history_id is 32 lowercase hexadecimal
+ * characters, not NUL-terminated; k is the last envelope number, 0 at the
+ * start of a history.
+ *
+ * Ordinary handles open a standby's main path read-only. A read-write open
+ * returns ZOVA_REPLICATION_STANDBY. Every error sets *out_error_message when
+ * it is not NULL; free it with zova_message_free. Builds without CWAL return
+ * ZOVA_UNSUPPORTED_ZOVA_VERSION.
+ */
+typedef enum zova_replication_policy {
+    ZOVA_REPLICATION_POLICY_INVALIDATE = 1,
+    ZOVA_REPLICATION_POLICY_RETAIN = 2,
+    ZOVA_REPLICATION_POLICY_BACKPRESSURE = 3
+} zova_replication_policy;
+
+typedef struct zova_replication_options {
+    uint32_t policy;
+    uint32_t min_cut_interval_ms;
+    uint64_t copy_lag_limit_bytes;
+    uint64_t retention_limit_bytes;
+} zova_replication_options;
+
+typedef struct zova_database_enable_replication_request {
+    zova_database *db;
+    zova_replication_options options;
+} zova_database_enable_replication_request;
+
+#define ZOVA_REPLICATION_HISTORY_ID_LEN 32
+
+typedef struct zova_replication_position {
+    char history_id[ZOVA_REPLICATION_HISTORY_ID_LEN];
+    uint64_t k;
+} zova_replication_position;
+
+typedef struct zova_standby_create_request {
+    const char *path;
+    const char *bootstrap_dir;
+    zova_message *out_error_message;
+} zova_standby_create_request;
+
+typedef struct zova_standby_open_request {
+    const char *path;
+    zova_standby **out_standby;
+    zova_message *out_error_message;
+} zova_standby_open_request;
+
+typedef struct zova_standby_receive_request {
+    zova_standby *standby;
+    const uint8_t *data;
+    size_t len;
+    zova_message *out_error_message;
+} zova_standby_receive_request;
+
+typedef struct zova_standby_apply_request {
+    zova_standby *standby;
+    uint64_t max_envelopes;
+    uint64_t *out_applied;
+    zova_message *out_error_message;
+} zova_standby_apply_request;
 
 /*
  * Bound stores: a main database can keep its objects, its vectors and its
@@ -2534,6 +2673,14 @@ zova_status zova_database_checkpoint(const zova_database_checkpoint_request *req
 zova_status zova_database_set_commit_protocol(const zova_database_set_commit_protocol_request *request);
 zova_status zova_database_commit_protocol(zova_database *db, zova_commit_protocol *out);
 zova_status zova_database_is_read_only(zova_database *db, uint8_t *out);
+zova_status zova_database_enable_replication(const zova_database_enable_replication_request *request);
+zova_status zova_database_disable_replication(zova_database *db);
+zova_status zova_standby_create(const zova_standby_create_request *request);
+zova_status zova_standby_open(const zova_standby_open_request *request);
+zova_status zova_standby_close(zova_standby *standby);
+zova_status zova_standby_receive(const zova_standby_receive_request *request);
+zova_status zova_standby_apply(const zova_standby_apply_request *request);
+zova_status zova_standby_positions(zova_standby *standby, zova_replication_position *out_received, zova_replication_position *out_applied);
 zova_status zova_database_create_store(const zova_database_create_store_request *request);
 zova_status zova_database_bind_store(const zova_database_bind_store_request *request);
 zova_status zova_database_split_store(const zova_database_split_store_request *request);

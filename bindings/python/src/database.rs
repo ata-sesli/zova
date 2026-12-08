@@ -435,6 +435,43 @@ impl PyDatabase {
             .map_err(zova_error)
     }
 
+    /// Alpha: enable replication on this CWAL set, so its commits are
+    /// recorded in a replication history a standby can follow. `policy` is
+    /// "invalidate" (the default), "retain" or "backpressure"; a byte limit
+    /// of 0 selects the default limit. A set already replicating is left as it is and
+    /// keeps its options.
+    ///
+    /// It needs a read-write CWAL handle (`ZOVA_MISUSE` on a plain WAL set),
+    /// and enabling it reopens the set, with the same rules as
+    /// `set_commit_protocol`: no open statements, object readers or writers,
+    /// subscriptions, or registered SQL functions on this handle
+    /// (`ZOVA_MISUSE`), and no other handle on the set (`ZOVA_BUSY`). Native
+    /// libraries without CWAL (Windows) raise
+    /// `ZOVA_UNSUPPORTED_ZOVA_VERSION`.
+    #[pyo3(signature = (*, policy = "invalidate", copy_lag_limit_bytes = 0, retention_limit_bytes = 0))]
+    pub(crate) fn enable_replication(
+        &mut self,
+        policy: &str,
+        copy_lag_limit_bytes: u64,
+        retention_limit_bytes: u64,
+    ) -> PyResult<()> {
+        let options = zova_rust::ReplicationOptions {
+            policy: crate::replication::parse_replication_policy(policy)?,
+            copy_lag_limit_bytes,
+            retention_limit_bytes,
+        };
+        self.db_mut()?
+            .enable_replication(options)
+            .map_err(zova_error)
+    }
+
+    /// Alpha: stop replicating this CWAL set. The set stays CWAL; a set
+    /// that is not replicating is left as it is. The same handle rules as
+    /// `enable_replication` apply.
+    pub(crate) fn disable_replication(&mut self) -> PyResult<()> {
+        self.db_mut()?.disable_replication().map_err(zova_error)
+    }
+
     /// Bind the store file at `path` as the store `name` (default
     /// "default") of `role` ("object", "vector" or "graph"). The path is
     /// recorded as given. Raises `ZOVA_BOUND_STORE_EXISTS` when that store, or

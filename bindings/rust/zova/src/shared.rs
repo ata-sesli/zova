@@ -615,6 +615,27 @@ impl SharedDatabase {
             .status_locked(unsafe { zova_sys::zova_database_set_commit_protocol(&request) })
     }
 
+    /// [`crate::Database::enable_replication`] for a shared handle.
+    pub fn enable_replication(&self, options: crate::ReplicationOptions) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        let request = zova_sys::zova_database_enable_replication_request {
+            db: self.inner.raw_ptr(),
+            options: options.to_raw(),
+        };
+        // SAFETY: the request outlives the synchronous call.
+        self.inner
+            .status_locked(unsafe { zova_sys::zova_database_enable_replication(&request) })
+    }
+
+    /// [`crate::Database::disable_replication`] for a shared handle.
+    pub fn disable_replication(&self) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        // SAFETY: the handle stays valid for the synchronous call.
+        self.inner.status_locked(unsafe {
+            zova_sys::zova_database_disable_replication(self.inner.raw_ptr())
+        })
+    }
+
     /// [`crate::Database::bind_store`] for a shared handle.
     pub fn bind_store(&self, role: StoreRole, path: impl AsRef<Path>) -> Result<()> {
         let _guard = self.inner.enter()?;
