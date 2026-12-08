@@ -200,14 +200,12 @@ test "a cwal-2-repl set opens as a CWAL set, read-only too; the probe reports it
         defer db.deinit();
         try db.kvPut("n", "k", "v");
     }
-    // What enabling replication will record (#358, design F9). Checkpointed
-    // into the file, so the WAL is empty.
+    // The protocol value and history id alone are an enable a crash stopped
+    // (#359); `enableReplication` writes the whole layout.
     {
-        var raw = try sqlite.Database.open(path);
-        defer raw.deinit();
-        try raw.exec("update _zova_meta set value = 'cwal-2-repl' where key = 'commit_protocol'");
-        try raw.exec("insert into _zova_meta (key, value) values ('history_id', '00112233445566778899aabbccddeeff')");
-        try raw.exec("pragma wal_checkpoint(truncate)");
+        var db = try Database.open(path);
+        defer db.deinit();
+        try db.enableReplication(.{});
     }
     try std.testing.expectEqual(zova.CommitProtocolProbe.cwal2_repl, try zova.classifyCommitProtocol(path));
     {

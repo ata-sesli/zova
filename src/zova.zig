@@ -123,6 +123,24 @@ pub fn probeCommitProtocol(path: [:0]const u8) Error!Database.CommitProtocol {
     return if (try commit_protocol.rawFlagSet(path)) .cwal else .plain_wal;
 }
 
+/// Experimental: the WAL name suffix of a file of a replication-enabled set,
+/// in place of `-wal` (#359). A file copy of such a set must include it.
+pub const replication_wal_suffix = cwal_set.hidden_wal_suffix;
+
+/// Experimental: whether the database file `path` is protected as a file of
+/// a replication-enabled set: SQLite's own openers refuse it as not a
+/// database, and its WAL is `<path>` + `replication_wal_suffix` (#359).
+pub fn isReplicationProtected(path: []const u8) Error!bool {
+    return cwal_set.isProtected(path);
+}
+
+/// Open a Zova file read-only through SQLite, outside any protocol, as a
+/// diagnostic read; a file of a replication-enabled set is read through the
+/// CWAL VFS, which SQLite's own openers cannot (#359).
+pub fn openSqliteReadOnly(path: [:0]const u8) Error!sqlite.Database {
+    return cwal_set.openReadOnly(path);
+}
+
 /// Read and classify `_zova_meta.format_version` using the same strict parsing
 /// as `probeDatabaseFormat`, so open and probe cannot disagree.
 const readFormatClassification = @import("database/format.zig").readFormatClassification;
@@ -1219,7 +1237,15 @@ pub const Database = struct {
         options.read_only = true;
         switch (try filesystem.classifyParent(path)) {
             .network => |name| return filesystem.networkError(std.fs.path.dirname(path) orelse ".", name),
-            .read_only_filesystem => return openPlain(path, options, load_bound_stores, registry, extension_mode, .immutable),
+            .read_only_filesystem => {
+                // `immutable=1` reads every member outside the CWAL VFS,
+                // which a protected file needs (#359).
+                if (try cwal_set.isProtected(path)) {
+                    filesystem.setDetail(error.ReadOnly, "{s} is a replication-enabled set on a read-only filesystem, which Zova does not open; disable replication on writable media first", .{path});
+                    return error.ReadOnly;
+                }
+                return openPlain(path, options, load_bound_stores, registry, extension_mode, .immutable);
+            },
             .read_only_directory => try requireReaderFiles(path),
             .local_writable => if (filesystem.isWritable(path)) {
                 options.read_only = requested.read_only;
@@ -1289,7 +1315,7 @@ pub const Database = struct {
             // the set, and a checkpoint that copies only part of the WAL
             // leaves it torn (#356). A torn file names no member reliably:
             // check main's files alone, and let the open list the members.
-            var db = try filesystem.openImmutable(path);
+            var db = try cwal_set.openImmutable(path);
             defer db.deinit();
             if (loadBoundStoreRows(std.heap.c_allocator, &db)) |loaded| {
                 var rows = loaded;
@@ -1310,7 +1336,10 @@ pub const Database = struct {
                 &.{ "-wal", "-shm", "-cwal-mgate", "-cwal-own", "-cwal-gate", "-cwal-alive", "-cwal-lock", "-cwal-snap" }
             else
                 &.{ "-wal", "-shm", "-cwal-mgate", "-cwal-own" };
-            for (suffixes) |suffix| {
+            // A protected member's WAL has the hidden name (#359).
+            const protected = cwal and try cwal_set.isProtected(member);
+            for (suffixes) |listed| {
+                const suffix = if (protected and std.mem.eql(u8, listed, "-wal")) cwal_set.hidden_wal_suffix else listed;
                 var buffer: [std.c.PATH_MAX]u8 = undefined;
                 const file = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ member, suffix }, 0) catch return error.CantOpen;
                 if (!filesystem.canAccess(file, .{})) {
@@ -1338,7 +1367,18 @@ pub const Database = struct {
         try registry.validate();
         if (!isZovaPath(path)) return error.NotZovaPath;
         try ensurePathExists(path);
+        try refuseProtectedSalvage(path);
         return openPlain(path, .{ .read_only = true }, true, registry, .inspect, .salvage);
+    }
+
+    /// Salvage reads members through plain SQLite, which refuses a file of
+    /// a replication-enabled set as not a database (#359). A set refused
+    /// for an interrupted enable or disable is repaired by a read-write
+    /// open; an enabled set needs replication disabled first.
+    fn refuseProtectedSalvage(member: []const u8) Error!void {
+        if (!try cwal_set.isProtected(member)) return;
+        filesystem.setDetail(error.CommitSetNeedsRepair, "{s} is a file of a replication-enabled set, which salvage does not read; open the set read-write once, with no other handle open, or disable replication, then salvage", .{member});
+        return error.CommitSetNeedsRepair;
     }
 
     const PlainOpenMode = enum {
@@ -1394,6 +1434,7 @@ pub const Database = struct {
             const schema = row.schema();
             raw.detachDatabase(schema.sqliteName()) catch {};
         };
+        if (mode == .salvage) for (rows.items) |*row| try refuseProtectedSalvage(row.path);
         const immutable_cwal = filesystem.opens_immutable and mode == .immutable and try commit_protocol.sqliteFlagSet(&raw);
         // An `immutable=1` member reports no WAL mode; every native 2.0 set
         // is in WAL mode.
@@ -1445,6 +1486,16 @@ pub const Database = struct {
                 cwal_set.close(conn, &raw);
                 return openInternal(path, options, true, registry, extension_mode);
             } else |err| if (err != error.Busy) return err;
+        }
+        // An enable or disable of replication that a crash stopped (#359)
+        // is rolled back by the next writer that has the set alone; a reader
+        // must not write, so the set needs a read-write open first.
+        if (try cwal_set.replicationLayout(conn, &raw) == .interrupted) {
+            if (!cwal_set.isWriter(conn)) {
+                filesystem.setDetail(error.CommitSetNeedsRepair, "an enable or disable of replication was interrupted; open the set read-write once, with no other handle open, to roll it back", .{});
+                return error.CommitSetNeedsRepair;
+            }
+            try cwal_set.finishReplicationTransition(conn, &raw);
         }
 
         try enableForeignKeys(&raw);
@@ -1537,6 +1588,11 @@ pub const Database = struct {
     pub fn setCommitProtocol(self: *Database, protocol: CommitProtocol) Error!void {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         if (protocol == self.commitProtocol()) return;
+        if (self.replicationEnabled()) {
+            // Plain WAL would leave the protected files unreadable (#359).
+            filesystem.setDetail(error.Misuse, "a replication-enabled set stays in CWAL mode; disable replication first", .{});
+            return error.Misuse;
+        }
         const reopen = self.reopen orelse return error.Misuse;
         if (reopen.options.read_only) return error.ReadOnly;
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return error.ObjectTransactionActive;
@@ -1575,6 +1631,13 @@ pub const Database = struct {
             self.sqlite_db.deinit();
             self.sqlite_db = idle;
         }
+        try self.reopenAfterTransition(path, reopen);
+    }
+
+    /// Open the set at `path` again after a transition, as `reopen` opened
+    /// it, and replace this handle with the new one; keep the settings of
+    /// object compression, immediate begin and notifications.
+    fn reopenAfterTransition(self: *Database, path: [:0]const u8, reopen: Reopen) Error!void {
         var next = openInternal(path, reopen.options, true, self.extension_registry, reopen.extension_mode) catch |err| {
             // The set changed protocol, so this handle must not write it.
             self.sqlite_db.setQueryOnly(true) catch {};
@@ -1586,6 +1649,88 @@ pub const Database = struct {
         _ = sqlite.c.sqlite3_db_config(self.sqlite_db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
         self.deinit();
         self.* = next;
+    }
+
+    /// What `enableReplication` writes into the replication state file
+    /// (docs/replication-format.md, "Replication state file").
+    pub const ReplicationPolicy = enum(u32) { invalidate = 0, retain = 1, backpressure = 2 };
+
+    pub const ReplicationOptions = struct {
+        policy: ReplicationPolicy = .invalidate,
+        /// Zero: no limit (docs/replication-format.md).
+        copy_lag_limit_bytes: u64 = 0,
+        /// Zero: no limit.
+        retention_limit_bytes: u64 = 0,
+    };
+
+    /// Enable replication on the CWAL set this handle has open: switch main
+    /// to `commit_protocol = 'cwal-2-repl'` with a new `history_id`,
+    /// checkpoint every member (TRUNCATE), protect every file of the set
+    /// (P3: each WAL under the hidden name `<file>-zwal`, page-1 bytes
+    /// 18/19 = 3 on disk), and create the replication state file
+    /// `<main>-repl/state`; then open the set again through this handle.
+    /// Preconditions as `setCommitProtocol`; a plain WAL set fails with
+    /// `Misuse` (enable CWAL first). Nothing to do on an enabled set. A
+    /// crash at any step is rolled back by the next read-write open
+    /// (database/cwal_set.zig `enableReplication`).
+    pub fn enableReplication(self: *Database, options: ReplicationOptions) Error!void {
+        const reopen = try self.beginReplicationTransition();
+        const path = try self.mainPathAlloc();
+        defer std.heap.c_allocator.free(path);
+        cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, .{
+            .policy = @backingInt(options.policy),
+            .copy_lag_limit_bytes = options.copy_lag_limit_bytes,
+            .retention_limit_bytes = options.retention_limit_bytes,
+        }) catch |err| {
+            if (err != error.Busy) self.sqlite_db.setQueryOnly(true) catch {};
+            return err;
+        };
+        try self.reopenAfterTransition(path, reopen);
+    }
+
+    /// Disable replication on the set this handle has open: discard the
+    /// history (the state file and `history_id`), remove the protection of
+    /// every file, and return main to `commit_protocol = 'cwal-2'`; then
+    /// open the set again through this handle. Preconditions as
+    /// `enableReplication`. Nothing to do on a set without replication.
+    pub fn disableReplication(self: *Database) Error!void {
+        const reopen = try self.beginReplicationTransition();
+        const path = try self.mainPathAlloc();
+        defer std.heap.c_allocator.free(path);
+        cwal_set.disableReplication(self.cwal_conn.?, &self.sqlite_db) catch |err| {
+            if (err != error.Busy) self.sqlite_db.setQueryOnly(true) catch {};
+            return err;
+        };
+        try self.reopenAfterTransition(path, reopen);
+    }
+
+    /// Whether the set this handle has open is replication-enabled.
+    pub fn replicationEnabled(self: *const Database) bool {
+        const conn = self.cwal_conn orelse return false;
+        return cwal_set.replicationEnabled(conn);
+    }
+
+    fn beginReplicationTransition(self: *Database) Error!Reopen {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        const reopen = self.reopen orelse return error.Misuse;
+        if (reopen.options.read_only) return error.ReadOnly;
+        if (self.cwal_conn == null) {
+            filesystem.setDetail(error.Misuse, "replication needs a CWAL set; enable CWAL first", .{});
+            return error.Misuse;
+        }
+        if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return error.ObjectTransactionActive;
+        self.kv_statements.deinit();
+        self.kv_statements = .{};
+        self.idle_statements.deinit();
+        self.idle_statements = .{};
+        cwal_set.releaseStatements(&self.sqlite_db);
+        if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) != null) return error.Misuse;
+        return reopen;
+    }
+
+    fn mainPathAlloc(self: *Database) Error![:0]u8 {
+        const main_path = sqlite.c.sqlite3_db_filename(self.sqlite_db.handle, "main") orelse return error.Misuse;
+        return std.heap.c_allocator.dupeSentinel(u8, std.mem.span(main_path), 0);
     }
 
     /// Close the underlying SQLite connection.
@@ -2931,6 +3076,8 @@ pub const Database = struct {
     fn clearCommitProtocol(copy: *sqlite.Database) Error!void {
         try copy.exec("pragma main.application_id = 0");
         try commit_protocol.removeLeftovers(copy, &.{"main"});
+        // A copy starts no replication history of its own (#359).
+        try copy.exec("delete from main._zova_meta where key = 'history_id'");
     }
 
     fn inlineBoundStoresIntoDestination(self: *Database, destination_path: [:0]const u8, progress: ?ProgressCallback) Error!void {
@@ -3047,6 +3194,9 @@ pub const Database = struct {
     /// Bind the existing store file `path` as the store `name` of `kind`.
     fn bindStore(self: *Database, comptime kind: StoreKind, name: []const u8, path: [:0]const u8) Error!void {
         if (!isValidStoreName(name)) return error.InvalidArgument;
+        // A file of a replication-enabled set is refused before anything
+        // is written, its owner file included (#359).
+        try cwal_set.refuseProtectedBind(path);
         if (self.cwal_conn != null) {
             _ = try self.bindStoreCwal(kind, name, path, .bind);
             return;
@@ -3167,6 +3317,15 @@ pub const Database = struct {
 
     const CwalBind = enum { bind, split };
 
+    /// A replication-enabled set changes no members yet: a store that joins
+    /// or leaves it would have to change its protection (P3) and the
+    /// history's membership together (#361).
+    fn rejectReplicatedMembershipChange(self: *Database) Error!void {
+        if (!cwal_set.replicationEnabled(self.cwal_conn.?)) return;
+        filesystem.setDetail(error.Misuse, "a replication-enabled set cannot bind or unbind stores; disable replication first", .{});
+        return error.Misuse;
+    }
+
     /// Bind (`.bind`) or split out (`.split`) a store of a CWAL set while
     /// other handles keep the set open and writing (#295,
     /// notes/cwal-live-membership.md sections 4.3, 4.4 and 4.6). The named
@@ -3175,6 +3334,7 @@ pub const Database = struct {
         const conn = self.cwal_conn.?;
         const storage = StoreStorage(kind);
         // Step 1.
+        try self.rejectReplicatedMembershipChange();
         try self.rejectBoundStoreManagementInsideMainTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
         if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;
@@ -3295,6 +3455,7 @@ pub const Database = struct {
     fn unbindStoreCwal(self: *Database, comptime kind: StoreKind, name: []const u8) Error!void {
         const conn = self.cwal_conn.?;
         // Step 1.
+        try self.rejectReplicatedMembershipChange();
         try self.rejectBoundStoreManagementInsideMainTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
         if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;

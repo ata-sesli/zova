@@ -74,6 +74,54 @@ The history segments and standby envelopes of a replication-enabled set have
 their own versioned format, specified in
 [Replication envelope and segment format](replication-format.md).
 
+### Files of a replication-enabled set
+
+Every file of a replication-enabled set, main and each bound store, is in a
+protected layout (member-file protection P3) so that no opener outside Zova
+can read or write it:
+
+- Bytes 18 and 19 of the file's header (SQLite's write and read format
+  versions) hold `3` on disk instead of `2`. SQLite refuses such a file as
+  not a database before it writes anything, so the `sqlite3` CLI, Python's
+  `sqlite3` module and Zova builds without replication refuse it, for reads,
+  read-only URIs and writes alike. Zova's CWAL VFS reads the bytes back as
+  `2` and stores them as `3`; WAL frames keep the true value `2`.
+- Each file's WAL is named `<file>-zwal` instead of `<file>-wal`, so an
+  opener outside Zova never finds the WAL or replays frames into the file.
+  The `-shm` and CWAL sidecar files keep their names.
+- A file copy of a replication-enabled set (taken with the set closed) must
+  include every `-zwal` file and the `<main>-repl/` directory. `backupTo`
+  and `compactTo` write ordinary plain files with no history.
+
+Zova detects the layout once when it opens a file, from the raw header bytes.
+A set without replication, plain WAL or CWAL, keeps SQLite's own layout.
+
+`enableReplication` runs on a CWAL writer with the set alone, in this order:
+
+1. Remove any leftover `<main>-repl/` directory.
+2. Commit `commit_protocol = 'cwal-2-repl'` with a new `history_id` in one
+   transaction.
+3. Checkpoint every member with `TRUNCATE`; if a checkpoint cannot complete,
+   the enable is rolled back and fails.
+4. Protect each store, then main: rename a WAL to `-zwal`, sync the
+   directory, write `3` into bytes 18/19 and sync the file.
+5. Create the replication state file `<main>-repl/state`. Its existence is the
+   commit point of the enable.
+
+`disableReplication` removes `<main>-repl/` first (the history ends there),
+checkpoints every member, removes the protection of each store and then
+main, and commits `commit_protocol = 'cwal-2'` without `history_id`.
+
+An open that finds any other combination (a protocol, protection or state
+file out of step) treats it as an enable or disable a crash stopped. A
+read-only open fails with `CommitSetNeedsRepair`; the next read-write open
+that has the set alone rolls it back to a set without replication, history
+discarded, before it opens. A read-write open while another handle has the
+set returns `Busy`. Binding any file of a replication-enabled set to another
+database is refused with `BoundStoreInvalid` before anything is written, and
+an enabled set binds or unbinds no stores and stays in CWAL mode until
+replication is disabled.
+
 A new native database is format 16 and a one-member `cwal-2` set, unless its
 create options ask for plain WAL; a build without CWAL (Windows) and an
 in-memory database create plain WAL. The browser package has no CWAL: it
@@ -81,7 +129,8 @@ creates format-16 databases without the key and refuses formats 9 through 15
 with `MigrationRequired`.
 
 Probing is separate from opening and is always safe: `zova format` and
-`probeDatabaseFormat` open a read-only raw SQLite connection, read only the
+`probeDatabaseFormat` open a read-only raw SQLite connection (through Zova's
+CWAL VFS for a file of a replication-enabled set), read only the
 identity metadata required for classification, and never write. `zova format`
 and `zova doctor` report the `protocol` row above from the same kind of raw
 probe, so a database that open refuses still reports what it is.
