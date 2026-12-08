@@ -1,0 +1,911 @@
+//! Gate A row A1's standby rows (#363) and the replication transitions'
+//! process kills (#359). A forked process runs a standby's create, receive,
+//! apply or recovery through `zova.replication.Standby`, or a set's
+//! `enableReplication` or `disableReplication`, and is killed with SIGKILL
+//! at every CWAL event in turn (`CWAL_CRASH_AT`; the standby's and the
+//! transitions' own steps are events too, see `crashPoint` in
+//! src/replication_sidecar.zig) or at a named point (`CWAL_KILL`).
+//!
+//! After each kill, a recovery in this process (`Standby.open`) must reach
+//! a cut (P-R1) at or after the last one the killed process reported
+//! applied or received (P-R2, P-R4), with every received envelope applied,
+//! the source's bytes except page 1 bytes 24-27 and 92-99 and SQLite's
+//! integrity_check on every member (P-R7), each slot's file holding its own
+//! incarnation's image (P-R8); then the standby continues to later
+//! envelopes. Recovery is itself killed at every event, once and twice in a
+//! row (P-R3). A damaged store or a missing sidecar fails closed (P-R6).
+//!
+//! The envelopes are the standby fixture's (src/replication_standby_tests.zig
+//! `steps`): an ordinary change on main (k 1), a bind (2), growth on two
+//! members (3), a shrink by VACUUM (4), a second bind (5), an unbind (6), a
+//! slot reuse (7) and an ordinary change on three members (8). Built with
+//! CWAL's test hooks (build.zig: test-replication-crash).
+
+const std = @import("std");
+const testing = std.testing;
+const cwal_set = @import("database/cwal_set.zig");
+const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const replication = @import("replication.zig");
+const zova = @import("zova.zig");
+const c = @import("sqlite_c");
+const fixtures = @import("replication_standby_tests.zig");
+const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
+const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
+const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
+const testingUseWal = @import("zova_test_support.zig").testingUseWal;
+
+const Database = zova.Database;
+const Fixture = fixtures.Fixture;
+const n_envelopes: u64 = fixtures.steps.len;
+
+/// No sweep may need more runs than this: a bound on a broken loop, far
+/// above the events of any one run (see `Stats`).
+const max_runs = 5000;
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+// ---------------------------------------------------------------------------
+// Forked jobs
+// ---------------------------------------------------------------------------
+
+const Outcome = enum { finished, failed, killed };
+
+/// What a forked process does. Progress lines go to `progress`: `O<k>`
+/// opened (and recovered) with k applied, `R<k>` received through k, `A<k>`
+/// applied through k. A write survives the kill.
+const Job = struct {
+    kind: enum { apply, recover, ship, create, enable, disable },
+    main: [:0]const u8,
+    progress: [:0]const u8 = "",
+    envelopes: []const []u8 = &.{},
+    bootstrap: [:0]const u8 = "",
+
+    fn run(job: *const Job) !void {
+        const a = std.heap.c_allocator;
+        switch (job.kind) {
+            .apply, .recover => {
+                var handle = try replication.Standby.open(a, job.main);
+                defer handle.close();
+                job.note('O', handle.positions().applied.k);
+                for (job.envelopes) |bytes| {
+                    try handle.receive(bytes);
+                    job.note('R', handle.positions().received.k);
+                }
+                if (job.kind == .apply) {
+                    _ = try handle.apply(0);
+                    job.note('A', handle.positions().applied.k);
+                }
+            },
+            .ship => {
+                // Receive everything, then apply one envelope at a time,
+                // slowly enough for readers to interleave. A reader's
+                // open that recovers the standby holds it briefly (Busy).
+                var tries: usize = 0;
+                var handle = while (true) : (tries += 1) {
+                    break replication.Standby.open(a, job.main) catch |err| {
+                        if (err != error.Busy or tries == 1000) return err;
+                        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+                        continue;
+                    };
+                };
+                defer handle.close();
+                job.note('O', handle.positions().applied.k);
+                for (job.envelopes) |bytes| try handle.receive(bytes);
+                job.note('R', handle.positions().received.k);
+                while (try handle.apply(1) == 1) {
+                    job.note('A', handle.positions().applied.k);
+                    _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 3 * std.time.ns_per_ms }, null);
+                }
+            },
+            .create => try replication.Standby.create(job.main, job.bootstrap),
+            .enable, .disable => {
+                var db = try Database.open(job.main);
+                defer db.deinit();
+                if (job.kind == .enable) try db.enableReplication(.{}) else try db.disableReplication();
+            },
+        }
+    }
+
+    fn note(job: *const Job, what: u8, k: u64) void {
+        const fd = std.c.open(job.progress.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(c_uint, 0o644));
+        if (fd < 0) return;
+        defer _ = std.c.close(fd);
+        var buffer: [32]u8 = undefined;
+        const line = std.fmt.bufPrint(&buffer, "{c}{d}\n", .{ what, k }) catch return;
+        _ = std.c.write(fd, line.ptr, line.len);
+    }
+};
+
+/// Run `job` in a forked process with `env` set and CWAL's hooks reloaded.
+/// No SQLite connection of this process is open across the fork.
+fn runChild(env: []const [2][:0]const u8, job: *const Job) Outcome {
+    const pid = std.c.fork();
+    if (pid < 0) @panic("fork");
+    if (pid == 0) {
+        for (env) |kv| _ = setenv(kv[0], kv[1], 1);
+        cwal.reloadHooks();
+        job.run() catch |err| {
+            std.debug.print("child: {s}\n", .{@errorName(err)});
+            std.c._exit(1);
+        };
+        std.c._exit(0);
+    }
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    if (status & 0x7f != 0) return .killed;
+    return if ((status >> 8) & 0xff == 0) .finished else .failed;
+}
+
+fn crashAtEnv(buffer: []u8, at: u64) ![2][:0]const u8 {
+    return .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(buffer, "{d}", .{at}, 0) };
+}
+
+/// The most a killed process reported (`Job.note`).
+const Reported = struct {
+    received: u64 = 0,
+    applied: u64 = 0,
+
+    fn read(path: [:0]const u8) !Reported {
+        var out: Reported = .{};
+        const bytes = fixtures.readFile(testing.allocator, path) catch return out;
+        defer testing.allocator.free(bytes);
+        var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            const k = try std.fmt.parseInt(u64, line[1..], 10);
+            switch (line[0]) {
+                'R' => out.received = @max(out.received, k),
+                'O', 'A' => {
+                    out.applied = @max(out.applied, k);
+                    out.received = @max(out.received, k);
+                },
+                else => return error.BadProgress,
+            }
+        }
+        return out;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// One standby per run
+// ---------------------------------------------------------------------------
+
+const Cell = struct {
+    tmp: std.testing.TmpDir,
+    buffers: [3][std.Io.Dir.max_path_bytes]u8,
+    main: [:0]const u8,
+    progress: [:0]const u8,
+    dir: []const u8,
+
+    fn init(cell: *Cell) !void {
+        cell.tmp = testing.tmpDir(.{});
+        cell.dir = try std.fmt.bufPrint(&cell.buffers[2], ".zig-cache/tmp/{s}", .{cell.tmp.sub_path});
+        cell.main = try std.fmt.bufPrintSentinel(&cell.buffers[0], "{s}/standby.zova", .{cell.dir}, 0);
+        cell.progress = try std.fmt.bufPrintSentinel(&cell.buffers[1], "{s}/progress", .{cell.dir}, 0);
+    }
+
+    fn deinit(cell: *Cell) void {
+        cell.tmp.cleanup();
+    }
+
+    fn sidecarPath(cell: *const Cell, buffer: []u8, name: []const u8) ![:0]u8 {
+        return std.fmt.bufPrintSentinel(buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/{s}", .{ cell.main, name }, 0);
+    }
+};
+
+/// A standby at `main` that has applied envelopes 1 through `k`.
+fn standbyAt(fx: *Fixture, main: [:0]const u8, k: u64) !void {
+    try fx.createStandby(main);
+    if (k == 0) return;
+    var handle = try replication.Standby.open(testing.allocator, main);
+    defer handle.close();
+    for (fx.envelopes[0..k]) |bytes| try handle.receive(bytes);
+    try testing.expectEqual(@as(usize, k), try handle.apply(0));
+}
+
+/// P-R7 and P-R8 at cut `k`, with every handle closed: each member's file
+/// (its own slot and incarnation) holds the source's image at `k` except
+/// page 1 bytes 24-27 and 92-99, and passes integrity_check.
+fn expectCut(fx: *Fixture, main: [:0]const u8, k: u64) !void {
+    if (k == 0) {
+        try fixtures.expectImage(fx.initial_main, main);
+        try expectIntegrity(main);
+        return;
+    }
+    try fx.expectFilesOf(main, k - 1);
+    for (fx.expected[k - 1], 0..) |maybe, slot| {
+        if (maybe == null) continue;
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try expectIntegrity(try standby.memberPath(&buffer, main, @intCast(slot), fx.incarnations[k - 1][slot]));
+    }
+}
+
+/// SQLite's integrity_check on the file alone (`immutable`: no WAL, no
+/// locks, nothing written).
+fn expectIntegrity(path: [:0]const u8) !void {
+    var uri_buffer: [std.Io.Dir.max_path_bytes + 32]u8 = undefined;
+    const uri = try std.fmt.bufPrintSentinel(&uri_buffer, "file:{s}?immutable=1", .{path}, 0);
+    var db: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(db);
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_open_v2(uri.ptr, &db, c.SQLITE_OPEN_READONLY | c.SQLITE_OPEN_URI, null));
+    var stmt: ?*c.sqlite3_stmt = null;
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(db, "pragma integrity_check", -1, &stmt, null));
+    defer _ = c.sqlite3_finalize(stmt);
+    try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+    try testing.expectEqualStrings("ok", std.mem.span(c.sqlite3_column_text(stmt, 0)));
+}
+
+/// Recover the standby after a killed (or finished) run that started at
+/// `from` and was given envelopes through `to`, and check the cut it
+/// reaches (P-R1 to P-R4, P-R7, P-R8). Returns it.
+fn recoverAndCheck(fx: *Fixture, cell: *const Cell, from: u64, to: u64) !u64 {
+    const reported = try Reported.read(cell.progress);
+    var handle = try replication.Standby.open(testing.allocator, cell.main);
+    const positions = handle.positions();
+    handle.close();
+    const applied = positions.applied.k;
+    // Redo applies every received envelope.
+    try testing.expectEqual(positions.received.k, applied);
+    // No step back, nothing beyond what the run was given.
+    try testing.expect(applied >= from and applied <= to);
+    // Acknowledged positions survive (P-R4).
+    try testing.expect(applied >= reported.applied);
+    try testing.expect(positions.received.k >= reported.received);
+    try expectCut(fx, cell.main, applied);
+    return applied;
+}
+
+/// Continue the recovered standby at `k` through up to three more
+/// envelopes, and check the cut.
+fn continueFrom(fx: *Fixture, cell: *const Cell, k: u64) !void {
+    const to = @min(k + 3, n_envelopes);
+    if (to == k) return;
+    {
+        var handle = try replication.Standby.open(testing.allocator, cell.main);
+        defer handle.close();
+        for (fx.envelopes[k..to]) |bytes| try handle.receive(bytes);
+        try testing.expectEqual(@as(usize, to - k), try handle.apply(0));
+        try testing.expectEqual(to, handle.positions().applied.k);
+    }
+    try expectCut(fx, cell.main, to);
+}
+
+/// What a sweep did, for the summary line.
+const Stats = struct {
+    runs: usize = 0,
+    killed: usize = 0,
+    /// Recoveries that ended at the run's starting cut, and later.
+    at_start: usize = 0,
+    advanced: usize = 0,
+
+    fn add(stats: *Stats, outcome: Outcome, applied: u64, from: u64) void {
+        stats.runs += 1;
+        if (outcome == .killed) stats.killed += 1;
+        if (applied == from) stats.at_start += 1 else stats.advanced += 1;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Standby apply and recovery
+// ---------------------------------------------------------------------------
+
+/// The envelopes a run at class `k` receives: k and, where there is one,
+/// k + 1, so that a recovery redoes two envelopes (across the unbind and
+/// the slot reuse at k = 6).
+fn runEnd(k: u64) u64 {
+    return @min(k + 1, n_envelopes);
+}
+
+/// Kill an apply of envelope `k` (from a standby at k - 1) at every event
+/// until it finishes; recover, check, continue.
+fn sweepApply(fx: *Fixture, k: u64) !Stats {
+    var stats: Stats = .{};
+    const to = runEnd(k);
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var cell: Cell = undefined;
+        try cell.init();
+        defer cell.deinit();
+        try standbyAt(fx, cell.main, k - 1);
+        const job: Job = .{ .kind = .apply, .main = cell.main, .progress = cell.progress, .envelopes = fx.envelopes[k - 1 .. to] };
+        var at_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{try crashAtEnv(&at_buffer, at)}, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        const applied = recoverAndCheck(fx, &cell, k - 1, to) catch |err| {
+            std.debug.print("apply k={d}: crash at event {d}: {s}\n", .{ k, at, @errorName(err) });
+            return err;
+        };
+        if (outcome == .finished) try testing.expectEqual(to, applied);
+        try continueFrom(fx, &cell, applied);
+        stats.add(outcome, applied, k - 1);
+        if (outcome == .finished) return stats;
+    }
+    return error.SweepTooLong;
+}
+
+test "an apply killed at every event of each envelope class recovers to a cut and continues" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    fx.closeSource();
+    var k: u64 = 1;
+    while (k <= n_envelopes) : (k += 1) {
+        const stats = try sweepApply(&fx, k);
+        try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+    }
+}
+
+/// Bring a standby at k - 1 to a crash at the named point `pre` of an
+/// apply that received envelopes k through `to`: the state a recovery
+/// starts from. False if the run finished without reaching `pre`.
+fn preCrash(fx: *Fixture, cell: *const Cell, k: u64, to: u64, pre: [:0]const u8) !bool {
+    try standbyAt(fx, cell.main, k - 1);
+    const job: Job = .{ .kind = .apply, .main = cell.main, .progress = cell.progress, .envelopes = fx.envelopes[k - 1 .. to] };
+    return switch (runChild(&.{.{ "CWAL_KILL", pre }}, &job)) {
+        .killed => true,
+        .finished => false,
+        .failed => error.ChildFailed,
+    };
+}
+
+/// Kill the recovery of the state `pre` leaves at every event in turn
+/// until one finishes. With `first`, every run's recovery is killed at
+/// event `first` before: recovery interrupted twice in a row. Returns the
+/// runs, or null if `pre` is not reached.
+fn sweepRecovery(fx: *Fixture, k: u64, pre: [:0]const u8, first: ?u64) !?Stats {
+    var stats: Stats = .{};
+    const to = @min(k + 2, n_envelopes);
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var cell: Cell = undefined;
+        try cell.init();
+        defer cell.deinit();
+        if (!try preCrash(fx, &cell, k, to, pre)) return null;
+        const job: Job = .{ .kind = .recover, .main = cell.main, .progress = cell.progress };
+        var at_buffer: [24]u8 = undefined;
+        if (first) |f| {
+            // A first recovery that finishes leaves nothing to interrupt.
+            if (runChild(&.{try crashAtEnv(&at_buffer, f)}, &job) != .killed) return stats;
+        }
+        const outcome = runChild(&.{try crashAtEnv(&at_buffer, at)}, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        const applied = recoverAndCheck(fx, &cell, k - 1, to) catch |err| {
+            std.debug.print("recovery k={d} after {s}{s}: crash at event {d}: {s}\n", .{ k, pre, if (first != null) " and one killed recovery" else "", at, @errorName(err) });
+            return err;
+        };
+        if (outcome == .finished) try testing.expectEqual(to, applied);
+        try continueFrom(fx, &cell, applied);
+        stats.add(outcome, applied, k - 1);
+        if (outcome == .finished) return stats;
+    }
+    return error.SweepTooLong;
+}
+
+/// Where a recovery starts: nothing committed with three envelopes stored
+/// (a crash in the redo of each in turn); inside COMMIT (main's frames
+/// synced; a cross-member commit's windows open); committed without the
+/// apply record (a lagging record: redo applies k again).
+const recovery_starts = [_][:0]const u8{ "standby-before_commit", "sync-m0", "hook", "standby-after_commit" };
+
+test "a recovery killed at every event, once and twice in a row, converges" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    fx.closeSource();
+    var k: u64 = 1;
+    while (k <= n_envelopes) : (k += 1) {
+        for (recovery_starts) |pre| {
+            // A pre-point the envelope's apply does not reach (no
+            // cross-member commit) has nothing to recover from.
+            const stats = (try sweepRecovery(&fx, k, pre, null)) orelse continue;
+            try testing.expect(stats.killed > 0);
+        }
+    }
+    // Twice in a row: the second recovery is killed at every event after a
+    // first one killed a quarter, half and three quarters of the way, for
+    // the bind, the shrink, and the unbind with the slot reuse after it,
+    // each from a torn commit and from a lagging record.
+    for ([_]u64{ 2, 4, 6 }) |kk| {
+        for ([_][:0]const u8{ "sync-m0", "standby-after_commit" }) |pre| {
+            const events = ((try sweepRecovery(&fx, kk, pre, null)) orelse return error.NotReached).runs;
+            for ([_]u64{ events / 4, events / 2, events * 3 / 4 }) |first| {
+                const stats = (try sweepRecovery(&fx, kk, pre, first)) orelse return error.NotReached;
+                try testing.expect(stats.killed > 0);
+            }
+        }
+    }
+}
+
+test "a torn apply record falls back to the previous one and redo applies the envelope again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    fx.closeSource();
+    var k: u64 = 1;
+    while (k <= n_envelopes) : (k += 1) {
+        var cell: Cell = undefined;
+        try cell.init();
+        defer cell.deinit();
+        try standbyAt(&fx, cell.main, k - 1);
+        var record_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const record_path = try cell.sidecarPath(&record_buffer, sidecar_module.record_name);
+        const before = try fixtures.readFile(testing.allocator, record_path);
+        defer testing.allocator.free(before);
+        // Killed after the record's slot is written, before its sync.
+        const job: Job = .{ .kind = .apply, .main = cell.main, .progress = cell.progress, .envelopes = fx.envelopes[k - 1 .. k] };
+        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "sidecar-record_written" }}, &job));
+        // Power loss tore it: the new slot's bytes fail their check.
+        const after = try fixtures.readFile(testing.allocator, record_path);
+        defer testing.allocator.free(after);
+        const changed = std.mem.indexOfDiff(u8, before, after) orelse return error.RecordUnchanged;
+        const slot_start = changed - changed % sidecar_module.record_slot_len;
+        after[slot_start + sidecar_module.record_slot_len - 1] ^= 0xff;
+        try fixtures.writeFile(record_path, after);
+        try testing.expectEqual(k - 1, (try sidecar_module.readRecord(cell.main)).k);
+        try testing.expectEqual(k, try recoverAndCheck(&fx, &cell, k - 1, k));
+        try continueFrom(&fx, &cell, k);
+    }
+}
+
+/// Flip a byte in the middle of the stored copy of `envelope`. False if
+/// no segment holds it.
+fn damageStored(cell: *const Cell, envelope: []const u8) !bool {
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const segment_dir = try std.fmt.bufPrint(&dir_buffer, "standby.zova{s}/{s}", .{ sidecar_module.dir_suffix, sidecar_module.envelopes_name });
+    const io = std.testing.io;
+    var dir = try cell.tmp.dir.openDir(io, segment_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    while (try iterator.next(io)) |entry| {
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&path_buffer, "{s}/{s}/{s}", .{ cell.dir, segment_dir, entry.name }, 0);
+        const bytes = try fixtures.readFile(testing.allocator, path);
+        defer testing.allocator.free(bytes);
+        const at = std.mem.indexOf(u8, bytes, envelope) orelse continue;
+        bytes[at + envelope.len / 2] ^= 0x5a;
+        try fixtures.writeFile(path, bytes);
+        return true;
+    }
+    return false;
+}
+
+test "a damaged store or a missing sidecar fails closed after a crash, with the files unchanged" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    fx.closeSource();
+    for ([_]u64{ 1, 2, 6 }) |k| {
+        var cell: Cell = undefined;
+        try cell.init();
+        defer cell.deinit();
+        try standbyAt(&fx, cell.main, k - 1);
+        // Envelopes k and k + 1 are durable, none is applied.
+        const job: Job = .{ .kind = .apply, .main = cell.main, .progress = cell.progress, .envelopes = fx.envelopes[k - 1 .. k + 1] };
+        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "standby-after_bootstrap" }}, &job));
+        // Damage envelope k, which is not the store's last, in the
+        // segment that holds it.
+        try testing.expect(try damageStored(&cell, fx.envelopes[k - 1]));
+        // The same error at every open, and nothing applied.
+        for (0..2) |_| {
+            const err = replication.Standby.open(testing.allocator, cell.main);
+            try testing.expectError(error.ReplicationNeedsBootstrap, err);
+        }
+        try expectCut(&fx, cell.main, k - 1);
+        try testing.expectEqual(k - 1, (try sidecar_module.readRecord(cell.main)).k);
+    }
+    // A sidecar removed after a crash.
+    var cell: Cell = undefined;
+    try cell.init();
+    defer cell.deinit();
+    try standbyAt(&fx, cell.main, 2);
+    const job: Job = .{ .kind = .apply, .main = cell.main, .progress = cell.progress, .envelopes = fx.envelopes[2..3] };
+    try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "standby-before_commit" }}, &job));
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buffer, "standby.zova{s}", .{sidecar_module.dir_suffix});
+    try cell.tmp.dir.deleteTree(std.testing.io, dir);
+    for (0..2) |_| try testing.expectError(error.ReplicationNeedsBootstrap, replication.Standby.open(testing.allocator, cell.main));
+}
+
+test "a standby creation killed at every event needs a bootstrap or is complete" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    fx.closeSource();
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var cell: Cell = undefined;
+        try cell.init();
+        defer cell.deinit();
+        const job: Job = .{ .kind = .create, .main = cell.main, .bootstrap = fx.bootstrap };
+        var at_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{try crashAtEnv(&at_buffer, at)}, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        if (replication.Standby.open(testing.allocator, cell.main)) |opened| {
+            var handle = opened;
+            const k = handle.positions().applied.k;
+            handle.close();
+            try testing.expectEqual(@as(u64, fixtures.bootstrap_k), k);
+            stats.add(outcome, k, 0);
+        } else |err| {
+            try testing.expectEqual(error.ReplicationNeedsBootstrap, err);
+            try testing.expect(outcome == .killed);
+            // As documented: delete the standby, then create it again.
+            if (replication.Standby.create(cell.main, fx.bootstrap)) |_| {} else |create_err| try testing.expectEqual(error.DestinationExists, create_err);
+            var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            try cell.tmp.dir.deleteTree(std.testing.io, try std.fmt.bufPrint(&dir_buffer, "standby.zova{s}", .{sidecar_module.dir_suffix}));
+            cell.tmp.dir.deleteFile(std.testing.io, "standby.zova") catch |delete_err| switch (delete_err) {
+                error.FileNotFound => {},
+                else => return delete_err,
+            };
+            try replication.Standby.create(cell.main, fx.bootstrap);
+            stats.add(outcome, 0, 0);
+        }
+        try expectCut(&fx, cell.main, fixtures.bootstrap_k);
+        try continueFrom(&fx, &cell, fixtures.bootstrap_k);
+        if (outcome == .finished) break;
+    } else return error.SweepTooLong;
+    try testing.expect(stats.at_start > 0 and stats.advanced > 0);
+}
+
+// ---------------------------------------------------------------------------
+// Readers in other processes while the applier is killed (P-R1, P-R2)
+// ---------------------------------------------------------------------------
+
+/// The cuts of the reader test: cut 1 is the bootstrap (main and store
+/// `one`); cut j > 1 inserts j into main's `t` and vector `v<j>` into
+/// `one`; cut 4 binds store `two`, cut 6 unbinds it.
+const reader_cuts = 12;
+
+fn readerEnvelopes(fixture: *fixtures.ZovaStandby, out: *[reader_cuts - 1][]u8) !void {
+    var j: u64 = 2;
+    while (j <= reader_cuts) : (j += 1) {
+        {
+            var db = try Database.open(fixture.source.main);
+            defer db.deinit();
+            if (j == 2) try db.exec("create table t(x)");
+            var sql_buffer: [64]u8 = undefined;
+            try db.exec(try std.fmt.bufPrintSentinel(&sql_buffer, "insert into t values ({d})", .{j}, 0));
+            var id_buffer: [16]u8 = undefined;
+            const one = try (try db.storeView(.vector, "one")).vectors();
+            try one.putVector("one", try std.fmt.bufPrint(&id_buffer, "v{d}", .{j}), .{ .f32 = &.{ 1, 1 } });
+        }
+        if (j == 4) try fixture.source.bind("two");
+        if (j == 6) try fixture.source.unbind("two");
+        out[j - 2] = try fixture.source.cut();
+    }
+}
+
+/// The cut a reader's transaction sees, checked to be one: `t`'s maximum,
+/// `one`'s vectors and the bound stores agree. The transaction is the API's
+/// `begin`, a read of every member at one cut; SQL text `BEGIN` on a
+/// read-only handle starts a plain SQLite transaction, which reads each
+/// member as it is when first read.
+fn readCut(db: *Database) !u64 {
+    try db.begin();
+    defer db.commit() catch {};
+    const has_t = try queryInt(db, "select count(*) from main.sqlite_master where name = 't'") == 1;
+    const m: u64 = if (has_t) @intCast(try queryInt(db, "select max(x) from t")) else 1;
+    const one = try (try db.storeView(.vector, "one")).vectors();
+    var id_buffer: [16]u8 = undefined;
+    if (m > 1 and !try one.hasVector("one", try std.fmt.bufPrint(&id_buffer, "v{d}", .{m}))) return error.NotACutBehind;
+    if (try one.hasVector("one", try std.fmt.bufPrint(&id_buffer, "v{d}", .{m + 1}))) return error.NotACutAhead;
+    const stores = try queryInt(db, "select count(*) from main._zova_bound_stores");
+    if (stores != @as(i64, if (m >= 4 and m < 6) 2 else 1)) return error.NotACutStores;
+    return m;
+}
+
+/// A reader process: reads until it sees the last cut, never one before
+/// one it saw, opening the standby again every 50 reads.
+fn readerLoop(main: [:0]const u8) !void {
+    var reads: usize = 0;
+    var last: u64 = 0;
+    // At least 0.5 ms a read: about 100 s at most.
+    var rounds: usize = 0;
+    while (rounds < 4000) : (rounds += 1) {
+        var db = Database.openWithOptions(main, .{ .read_only = true, .busy_timeout_ms = 5000 }) catch |err| {
+            std.debug.print("reader open after {d} reads at cut {d}: {s}\n", .{ reads, last, @errorName(err) });
+            return err;
+        };
+        defer db.deinit();
+        for (0..50) |_| {
+            const m = readCut(&db) catch |err| {
+                std.debug.print("reader read after {d} reads at cut {d}: {s}\n", .{ reads, last, @errorName(err) });
+                return err;
+            };
+            if (m < last) return error.StepBack;
+            last = m;
+            reads += 1;
+            if (m == reader_cuts) return;
+            _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 500 * std.time.ns_per_us }, null);
+        }
+    }
+    return error.Timeout;
+}
+
+test "readers in other processes see only cuts and never step back while the applier is killed" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: fixtures.ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    var envelopes: [reader_cuts - 1][]u8 = undefined;
+    try readerEnvelopes(&fixture, &envelopes);
+    defer for (envelopes) |bytes| testing.allocator.free(bytes);
+
+    // No SQLite connection is open across these forks.
+    var readers: [2]std.c.pid_t = undefined;
+    for (&readers) |*pid| {
+        pid.* = std.c.fork();
+        try testing.expect(pid.* >= 0);
+        if (pid.* == 0) {
+            readerLoop(fixture.main) catch |err| {
+                std.debug.print("reader: {s}\n", .{@errorName(err)});
+                std.c._exit(1);
+            };
+            std.c._exit(0);
+        }
+    }
+    var progress_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const progress = try std.fmt.bufPrintSentinel(&progress_buffer, "{s}/progress", .{fixture.dir}, 0);
+    const job: Job = .{ .kind = .ship, .main = fixture.main, .progress = progress, .envelopes = &envelopes };
+    var prng = std.Random.DefaultPrng.init(363);
+    var kills: usize = 0;
+    var runs: usize = 0;
+    while (runs < 200) : (runs += 1) {
+        var at_buffer: [24]u8 = undefined;
+        const at = 20 + prng.random().uintLessThan(u64, 400);
+        const outcome = runChild(&.{try crashAtEnv(&at_buffer, at)}, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        if (outcome == .finished) break;
+        kills += 1;
+        // No applier runs for a while: the readers reopen meanwhile, and
+        // one recovers the standby, applying the envelope the dead applier
+        // left (`recoverForReader`), or opens it alone after another did.
+        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 300 * std.time.ns_per_ms }, null);
+    } else return error.NeverFinished;
+    for (readers) |pid| {
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+        try testing.expectEqual(@as(c_int, 0), status);
+    }
+    try testing.expect(kills > 0);
+    var handle = try replication.Standby.open(testing.allocator, fixture.main);
+    defer handle.close();
+    try testing.expectEqual(@as(u64, reader_cuts), handle.positions().applied.k);
+}
+
+/// The reader of the next test: once told to, it opens the standby and
+/// expects both stores.
+fn bindReader(main: [:0]const u8, go: c_int) !void {
+    var byte: [1]u8 = undefined;
+    if (std.c.read(go, &byte, 1) != 1) return error.Pipe;
+    var db = try Database.openWithOptions(main, .{ .read_only = true });
+    defer db.deinit();
+    var list = try db.listStores(std.heap.c_allocator);
+    defer list.deinit(std.heap.c_allocator);
+    if (list.items.len != 2) return error.StoreMissing;
+    if (!try (try (try db.storeView(.vector, "two")).vectors()).hasVectorCollection("two")) return error.StoreMissing;
+}
+
+fn touch(path: [:0]const u8) void {
+    const fd = std.c.open(path.ptr, .{ .CREAT = true, .ACCMODE = .WRONLY }, @as(c_uint, 0o644));
+    if (fd >= 0) _ = std.c.close(fd);
+}
+
+fn waitForFile(path: [:0]const u8) !void {
+    var tries: usize = 0;
+    while (std.c.access(path.ptr, std.c.F_OK) != 0) : (tries += 1) {
+        if (tries == 10_000) return error.Timeout;
+        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+    }
+}
+
+test "a reader whose member list predates an applied bind opens alone with the bound store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const a = testing.allocator;
+    var fixture: fixtures.ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.source.bind("two");
+    const bytes = try fixture.source.cut();
+    defer a.free(bytes);
+    const pause_dir = try a.dupeSentinel(u8, fixture.dir, 0);
+    defer a.free(pause_dir);
+    const reached = try std.fmt.allocPrintSentinel(a, "{s}/r.standby-members.reached", .{fixture.dir}, 0);
+    defer a.free(reached);
+    const go = try std.fmt.allocPrintSentinel(a, "{s}/r.standby-members.go", .{fixture.dir}, 0);
+    defer a.free(go);
+
+    var to_child: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&to_child));
+    // No SQLite connection is open across the fork.
+    const pid = std.c.fork();
+    try testing.expect(pid >= 0);
+    if (pid == 0) {
+        _ = std.c.close(to_child[1]);
+        _ = setenv("CWAL_PAUSE", "standby-members", 1);
+        _ = setenv("CWAL_PAUSE_DIR", pause_dir, 1);
+        _ = setenv("CWAL_LABEL", "r", 1);
+        cwal.reloadHooks();
+        bindReader(fixture.main, to_child[0]) catch |err| {
+            std.debug.print("reader: {s}\n", .{@errorName(err)});
+            std.c._exit(1);
+        };
+        std.c._exit(0);
+    }
+    _ = std.c.close(to_child[0]);
+    var child_done = false;
+    defer if (!child_done) {
+        _ = std.c.close(to_child[1]);
+        touch(go);
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+    };
+
+    // With the applier open, the reader's open recovers nothing (Busy) and
+    // takes its member list from the apply record: store one alone.
+    var handle = try replication.Standby.open(a, fixture.main);
+    var handle_open = true;
+    defer if (handle_open) handle.close();
+    try handle.receive(bytes);
+    try testing.expectEqual(@as(isize, 1), std.c.write(to_child[1], "g", 1));
+    try waitForFile(reached);
+    // The applier applies the bind and closes, the set's last handle.
+    try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+    handle.close();
+    handle_open = false;
+    // The reader opens alone, with its list from before the bind.
+    touch(go);
+    _ = std.c.close(to_child[1]);
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    child_done = true;
+    try testing.expectEqual(@as(c_int, 0), status);
+}
+
+// ---------------------------------------------------------------------------
+// Enable and disable (#359)
+// ---------------------------------------------------------------------------
+
+const SetPaths = struct {
+    buffers: [3][std.fs.max_path_bytes]u8 = undefined,
+    main: [:0]const u8 = undefined,
+    store: [:0]const u8 = undefined,
+    state_dir: [:0]const u8 = undefined,
+
+    fn init(paths: *SetPaths, tmp: *std.testing.TmpDir) !void {
+        paths.main = try testingDbPath(&paths.buffers[0], tmp.sub_path[0..], "main.zova");
+        paths.store = try testingDbPath(&paths.buffers[1], tmp.sub_path[0..], "store.zova");
+        paths.state_dir = try std.fmt.bufPrintSentinel(&paths.buffers[2], "{s}-repl", .{paths.main}, 0);
+    }
+};
+
+/// A CWAL set of main and a vector store with three rows in `t`, closed,
+/// with replication enabled when `enabled`.
+fn createSet(paths: *const SetPaths, enabled: bool) !void {
+    try zova.createVectorStore(paths.store);
+    {
+        var db = try testingCreatePlain(paths.main);
+        defer db.deinit();
+        try db.bindVectorStore(paths.store);
+        _ = try testingUseWal(&db);
+        try db.exec("create table t(x); insert into t values (1), (2), (3)");
+        try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+        try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
+    }
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    try db.setCommitProtocol(.cwal);
+    if (enabled) try db.enableReplication(.{});
+}
+
+fn rawVersions(path: [:0]const u8) ![2]u8 {
+    const fd = std.c.open(path.ptr, .{}, @as(c_uint, 0));
+    if (fd < 0) return error.Open;
+    defer _ = std.c.close(fd);
+    var bytes: [2]u8 = undefined;
+    if (std.c.pread(fd, &bytes, 2, 18) != 2) return error.Read;
+    return bytes;
+}
+
+fn exists(path: [:0]const u8) bool {
+    return std.c.access(path.ptr, std.c.F_OK) == 0;
+}
+
+fn queryInt(db: *Database, sql: [:0]const u8) !i64 {
+    var stmt = try db.sqlite_db.prepare(sql);
+    defer stmt.deinit();
+    try testing.expect(try stmt.step() == .row);
+    return stmt.columnInt64(0);
+}
+
+/// After a killed transition: a reader opens, or is refused while the
+/// transition is unfinished; the next writer finishes or undoes it; the set
+/// is then wholly enabled or wholly disabled, with its data, and the
+/// opposite transition works. Returns whether it was enabled.
+fn checkTransition(paths: *const SetPaths) !bool {
+    if (Database.openWithOptions(paths.main, .{ .read_only = true })) |opened| {
+        var reader = opened;
+        reader.deinit();
+    } else |err| try testing.expectEqual(error.CommitSetNeedsRepair, err);
+    var enabled: bool = undefined;
+    {
+        var db = try Database.open(paths.main);
+        defer db.deinit();
+        enabled = db.replicationEnabled();
+        try testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try testing.expectEqual(@as(i64, 3), try queryInt(&db, "select count(*) from t"));
+        try testing.expect(try db.hasVectorCollection("v"));
+        try db.exec("pragma main.quick_check");
+    }
+    const want: u8 = if (enabled) 3 else 2;
+    for ([_][:0]const u8{ paths.main, paths.store }) |path| try testing.expectEqual([2]u8{ want, want }, try rawVersions(path));
+    try testing.expectEqual(enabled, exists(paths.state_dir));
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    if (enabled) try db.disableReplication() else try db.enableReplication(.{});
+    try db.exec("insert into t values (4)");
+    try testing.expectEqual(!enabled, db.replicationEnabled());
+    return enabled;
+}
+
+fn sweepTransition(enable: bool) !Stats {
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: SetPaths = .{};
+        try paths.init(&tmp);
+        try createSet(&paths, !enable);
+        const job: Job = .{ .kind = if (enable) .enable else .disable, .main = paths.main };
+        var at_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{try crashAtEnv(&at_buffer, at)}, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        const enabled = checkTransition(&paths) catch |err| {
+            std.debug.print("{s} killed at event {d}: {s}\n", .{ if (enable) "enable" else "disable", at, @errorName(err) });
+            return err;
+        };
+        if (outcome == .finished) try testing.expectEqual(enable, enabled);
+        // `at_start`: the transition was undone (enable) or not reached
+        // (disable); `advanced`: it is done.
+        stats.add(outcome, @intFromBool(enabled == enable), 0);
+        if (outcome == .finished) return stats;
+    }
+    return error.SweepTooLong;
+}
+
+test "an enable and a disable killed at every event leave the set wholly enabled or wholly disabled" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |enable| {
+        const stats = try sweepTransition(enable);
+        try testing.expect(stats.at_start > 0 and stats.advanced > 0);
+    }
+}
+
+test "an enable and a disable killed at each named step" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const points = [_]struct { [:0]const u8, bool }{
+        .{ "repl_enable_switch", true },            .{ "repl_enable_checkpoints", true },
+        .{ "repl_enable_protect_store", true },     .{ "repl_enable_protect_main", true },
+        .{ "repl_disable_state", false },           .{ "repl_disable_checkpoints", false },
+        .{ "repl_disable_unprotect_store", false }, .{ "repl_disable_unprotect_main", false },
+    };
+    for (points) |p| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: SetPaths = .{};
+        try paths.init(&tmp);
+        try createSet(&paths, !p[1]);
+        const job: Job = .{ .kind = if (p[1]) .enable else .disable, .main = paths.main };
+        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", p[0] }}, &job));
+        // Before the state file an enable is undone; after the state
+        // file's removal a disable is completed.
+        try testing.expectEqual(false, try checkTransition(&paths));
+    }
+}

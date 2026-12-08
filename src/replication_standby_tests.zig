@@ -15,8 +15,8 @@ const zova = @import("zova.zig");
 const Database = zova.Database;
 const c = @import("sqlite_c");
 
-const history = [16]u8{ 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf };
-const page_size = 4096;
+pub const history = [16]u8{ 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf };
+pub const page_size = 4096;
 const marker_ddl = "create table _zova_cwal_marker(k integer primary key, txn integer not null, mask integer not null); insert into _zova_cwal_marker values (0, 0, 0);";
 
 /// One source member: a plain WAL SQLite file and its image at the last cut.
@@ -190,7 +190,7 @@ fn exec(db: ?*c.sqlite3, sql: [:0]const u8) !void {
     }
 }
 
-fn readFile(allocator: std.mem.Allocator, path: [:0]const u8) ![]u8 {
+pub fn readFile(allocator: std.mem.Allocator, path: [:0]const u8) ![]u8 {
     const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
     if (fd < 0) return error.Io;
     defer _ = std.c.close(fd);
@@ -202,7 +202,7 @@ fn readFile(allocator: std.mem.Allocator, path: [:0]const u8) ![]u8 {
     return bytes;
 }
 
-fn writeFile(path: [:0]const u8, bytes: []const u8) !void {
+pub fn writeFile(path: [:0]const u8, bytes: []const u8) !void {
     const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644));
     if (fd < 0) return error.Io;
     defer _ = std.c.close(fd);
@@ -211,7 +211,7 @@ fn writeFile(path: [:0]const u8, bytes: []const u8) !void {
 
 /// The source's envelope sequence: ordinary changes on main and on several
 /// members, a bind, growth, shrink (VACUUM), an unbind and a slot reuse.
-const steps = [_]Step{
+pub const steps = [_]Step{
     .{ .sql = &.{.{ 0, "insert into t(v) values (randomblob(3000)), (randomblob(100))" }} },
     .{ .bind = .{ 3, 7 }, .sql = &.{ .{ 0, "insert into t(v) values ('bind 3')" }, .{ 3, "insert into t(v) values (randomblob(500))" } } },
     .{ .sql = &.{ .{ 0, "update t set v = randomblob(200) where k = 1" }, .{ 3, "insert into t(v) select randomblob(3000) from (select 1 union all select 2 union all select 3 union all select 4 union all select 5 union all select 6)" } } },
@@ -229,9 +229,9 @@ const Step = struct {
 };
 
 /// The cut the fixture's bootstrap is of: main and slot 3.
-const bootstrap_k = 2;
+pub const bootstrap_k = 2;
 
-const Fixture = struct {
+pub const Fixture = struct {
     tmp: std.testing.TmpDir,
     dir: []u8,
     main: [:0]u8,
@@ -241,8 +241,13 @@ const Fixture = struct {
     envelopes: [steps.len][]u8,
     /// Each step's source images, by slot (null: not a member).
     expected: [steps.len][32]?[]u8,
+    /// Each step's incarnation, by slot.
+    incarnations: [steps.len][32]u64,
+    /// The standby's apply record and main image at k = 0.
+    initial: sidecar_module.Record,
+    initial_main: []u8,
 
-    fn init(fixture: *Fixture) !void {
+    pub fn init(fixture: *Fixture) !void {
         const a = testing.allocator;
         fixture.tmp = testing.tmpDir(.{});
         fixture.dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{fixture.tmp.sub_path});
@@ -251,22 +256,27 @@ const Fixture = struct {
         fixture.source = .{ .allocator = a, .dir = fixture.dir };
         try fixture.source.add(0, 1);
         try fixture.source.run(0, "insert into t(v) values ('initial')");
-        const initial = try fixture.source.initialRecord();
-        try writeFile(fixture.main, fixture.source.memberAt(0).image);
-        try sidecar_module.Sidecar.create(fixture.main, &initial);
+        fixture.initial = try fixture.source.initialRecord();
+        fixture.initial_main = try a.dupe(u8, fixture.source.memberAt(0).image);
+        try fixture.createStandby(fixture.main);
         for (steps, 0..) |step, i| {
             if (step.unbind) |slot| fixture.source.remove(slot);
             if (step.bind) |b| try fixture.source.add(b[0], b[1]);
             for (step.sql) |s| try fixture.source.run(s[0], s[1]);
             fixture.envelopes[i] = try fixture.source.cut();
             fixture.expected[i] = @splat(null);
-            for (fixture.source.members.items) |m| fixture.expected[i][m.slot] = try a.dupe(u8, m.image);
+            fixture.incarnations[i] = @splat(0);
+            for (fixture.source.members.items) |m| {
+                fixture.expected[i][m.slot] = try a.dupe(u8, m.image);
+                fixture.incarnations[i][m.slot] = m.incarnation;
+            }
             if (i + 1 == bootstrap_k) try fixture.source.writeBootstrap(fixture.bootstrap);
         }
     }
 
-    fn deinit(fixture: *Fixture) void {
+    pub fn deinit(fixture: *Fixture) void {
         const a = testing.allocator;
+        a.free(fixture.initial_main);
         for (fixture.envelopes) |bytes| a.free(bytes);
         for (fixture.expected) |images| for (images) |image| if (image) |bytes| a.free(bytes);
         fixture.source.deinit();
@@ -274,6 +284,20 @@ const Fixture = struct {
         a.free(fixture.bootstrap);
         a.free(fixture.dir);
         fixture.tmp.cleanup();
+    }
+
+    /// A standby at `main` at k = 0 (main's initial image).
+    pub fn createStandby(fixture: *Fixture, main: [:0]const u8) !void {
+        try writeFile(main, fixture.initial_main);
+        try sidecar_module.Sidecar.create(main, &fixture.initial);
+    }
+
+    /// Close the source's connections, so that none is open across a fork.
+    pub fn closeSource(fixture: *Fixture) void {
+        for (fixture.source.members.items) |*m| {
+            _ = c.sqlite3_close(m.db);
+            m.db = null;
+        }
     }
 
     fn receiveAll(fixture: *Fixture, applier: *standby.Applier) !void {
@@ -287,28 +311,31 @@ const Fixture = struct {
         try fixture.expectFilesOf(fixture.main, index);
     }
 
-    fn expectFilesOf(fixture: *Fixture, main: [:0]const u8, index: usize) !void {
-        const a = testing.allocator;
+    pub fn expectFilesOf(fixture: *Fixture, main: [:0]const u8, index: usize) !void {
         for (fixture.expected[index], 0..) |maybe, slot| {
             const want = maybe orelse continue;
-            const incarnation = for (fixture.source.members.items) |m| {
-                if (m.slot == slot) break m.incarnation;
-            } else unreachable;
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const path = try standby.memberPath(&buffer, main, @intCast(slot), incarnation);
-            const got = try readFile(a, path);
-            defer a.free(got);
-            try testing.expectEqual(want.len, got.len);
-            const masked = [_][2]usize{ .{ 24, 28 }, .{ 92, 100 } };
-            var start: usize = 0;
-            for (masked) |range| {
-                try testing.expectEqualSlices(u8, want[start..range[0]], got[start..range[0]]);
-                start = range[1];
-            }
-            try testing.expectEqualSlices(u8, want[start..], got[start..]);
+            const path = try standby.memberPath(&buffer, main, @intCast(slot), fixture.incarnations[index][slot]);
+            try expectImage(want, path);
         }
     }
 };
+
+/// The file at `path` holds `want`, except page 1 bytes 24-27 and 92-99
+/// (P-R7).
+pub fn expectImage(want: []const u8, path: [:0]const u8) !void {
+    const a = testing.allocator;
+    const got = try readFile(a, path);
+    defer a.free(got);
+    try testing.expectEqual(want.len, got.len);
+    const masked = [_][2]usize{ .{ 24, 28 }, .{ 92, 100 } };
+    var start: usize = 0;
+    for (masked) |range| {
+        try testing.expectEqualSlices(u8, want[start..range[0]], got[start..range[0]]);
+        start = range[1];
+    }
+    try testing.expectEqualSlices(u8, want[start..], got[start..]);
+}
 
 test "apply: growth, shrink, bind, unbind and slot reuse converge to the source's bytes" {
     if (!cwal_set.available) return error.SkipZigTest;
@@ -496,7 +523,7 @@ test "an ordinary read-write open of a standby is refused with ReplicationStandb
 
 /// A Zova CWAL source: main and its bound stores, cut into envelopes from
 /// their images while no handle has the set open.
-const ZovaSource = struct {
+pub const ZovaSource = struct {
     source: Source,
     main: [:0]u8,
     next_incarnation: u64 = 2,
@@ -521,7 +548,7 @@ const ZovaSource = struct {
 
     /// Create vector store `name`, bind it and give it collection `name`
     /// with one vector.
-    fn bind(source: *ZovaSource, name: []const u8) !void {
+    pub fn bind(source: *ZovaSource, name: []const u8) !void {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try source.storePath(&buffer, name);
         try zova.createVectorStore(path);
@@ -534,7 +561,7 @@ const ZovaSource = struct {
         try source.syncMembers(&db);
     }
 
-    fn unbind(source: *ZovaSource, name: []const u8) !void {
+    pub fn unbind(source: *ZovaSource, name: []const u8) !void {
         var db = try Database.open(source.main);
         defer db.deinit();
         try db.unbindNamedStore(.vector, name);
@@ -569,7 +596,7 @@ const ZovaSource = struct {
 
     /// The next envelope. Every handle is closed, so the files are
     /// checkpointed.
-    fn cut(source: *ZovaSource) ![]u8 {
+    pub fn cut(source: *ZovaSource) ![]u8 {
         for (source.source.members.items) |m| {
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const wal = try std.fmt.bufPrintSentinel(&buffer, "{s}-wal", .{m.path}, 0);
@@ -591,13 +618,13 @@ const ZovaSource = struct {
 
 /// A standby of a Zova source bound to store `one` (and `two` with `two`),
 /// created from a bootstrap of the source's first cut.
-const ZovaStandby = struct {
+pub const ZovaStandby = struct {
     tmp: std.testing.TmpDir,
     dir: []u8,
     main: [:0]u8,
     source: ZovaSource,
 
-    fn init(standby_fixture: *ZovaStandby, two: bool) !void {
+    pub fn init(standby_fixture: *ZovaStandby, two: bool) !void {
         const a = testing.allocator;
         standby_fixture.tmp = testing.tmpDir(.{});
         standby_fixture.dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{standby_fixture.tmp.sub_path});
@@ -612,7 +639,7 @@ const ZovaStandby = struct {
         try replication.Standby.create(standby_fixture.main, bootstrap);
     }
 
-    fn deinit(standby_fixture: *ZovaStandby) void {
+    pub fn deinit(standby_fixture: *ZovaStandby) void {
         const a = testing.allocator;
         standby_fixture.source.deinit();
         a.free(standby_fixture.main);

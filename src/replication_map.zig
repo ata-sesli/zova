@@ -256,7 +256,9 @@ pub const Writer = struct {
         var bytes: [max_members * record_len]u8 = undefined;
         for (records, 0..) |r, i| r.encode(bytes[i * record_len ..][0..record_len]);
         try sidecar_module.writeAll(writer.fd, bytes[0 .. records.len * record_len], writer.len);
+        sidecar_module.crashPoint("map-written");
         if (sidecar_module.syncDurably(writer.fd, .data) != 0) return error.Io;
+        sidecar_module.crashPoint("map-synced");
         writer.records.items.appendSlice(writer.allocator, records) catch return error.NoMemory;
         writer.len += records.len * record_len;
     }
@@ -290,7 +292,9 @@ fn rewrite(main_path: []const u8, dir: [:0]const u8, records: []const Record) Er
         // A new file: fsync, not fdatasync, so its size reaches the disk.
         if (sidecar_module.syncDurably(fd, .full) != 0) return error.Io;
     }
+    sidecar_module.crashPoint("map-rewritten");
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (sys.rename(tmp.ptr, (try mapPath(&path_buffer, main_path, "")).ptr) != 0) return error.Io;
+    sidecar_module.crashPoint("map-renamed");
     try syncDir(dir);
 }

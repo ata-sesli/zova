@@ -206,36 +206,38 @@ fn mainOnly(main_path: [:0]const u8) Error!Members {
 
 /// A standby's member list before the open (#363, R5): the apply record's
 /// cut, each store under the schema name main's database file gives its
-/// slot (`m<slot>` if the file does not list it yet). The reader resolver
-/// corrects both after the open.
+/// slot (`m<slot>` if the file does not list it yet, or cannot be read: a
+/// handle may be checkpointing into it). The reader resolver corrects both
+/// after the open.
 fn standbyMembers(main_path: [:0]const u8) Error!Members {
     var members: Members = .{};
     errdefer members.deinit();
     const record = replication_sidecar.readRecord(main_path) catch |err| return standbyError(err);
     try members.add(main_path, "main", 0);
-    var db = try openImmutable(main_path);
-    defer db.deinit();
-    const rows = try tableExists(&db, "_zova_bound_stores");
+    var db: ?sqlite.Database = openImmutable(main_path) catch null;
+    defer if (db) |*file| file.deinit();
+    const rows = if (db) |*file| tableExists(file, "_zova_bound_stores") catch false else false;
     for (record.cut.slice()[1..]) |member| {
         var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = standby.memberPath(&path_buffer, main_path, member.slot, member.incarnation) catch |err| return standbyError(err);
         var schema_buffer: [96]u8 = undefined;
-        var schema = std.fmt.bufPrint(&schema_buffer, "m{d}", .{member.slot}) catch unreachable;
-        if (rows) {
-            var stmt = try db.prepare("select role, name from _zova_bound_stores where slot = ?1");
-            defer stmt.deinit();
-            try stmt.bindInt64(1, member.slot);
-            if (try stmt.step() == .row) {
-                var name_buffer: [96]u8 = undefined;
-                if (memberSchemaName(&name_buffer, stmt.columnText(0), stmt.columnText(1))) |name| {
-                    @memcpy(schema_buffer[0..name.len], name);
-                    schema = schema_buffer[0..name.len];
-                }
-            }
-        }
+        const schema = (if (rows) fileSchemaName(&db.?, &schema_buffer, member.slot) else null) orelse
+            std.fmt.bufPrint(&schema_buffer, "m{d}", .{member.slot}) catch unreachable;
         try members.add(path, schema, @intCast(member.slot));
     }
     return members;
+}
+
+/// The schema name main's database file gives `slot`, or null.
+fn fileSchemaName(db: *sqlite.Database, buffer: *[96]u8, slot: u32) ?[]const u8 {
+    var stmt = db.prepare("select role, name from _zova_bound_stores where slot = ?1") catch return null;
+    defer stmt.deinit();
+    stmt.bindInt64(1, slot) catch return null;
+    if ((stmt.step() catch return null) != .row) return null;
+    var name_buffer: [96]u8 = undefined;
+    const name = memberSchemaName(&name_buffer, stmt.columnText(0), stmt.columnText(1)) orelse return null;
+    @memcpy(buffer[0..name.len], name);
+    return buffer[0..name.len];
 }
 
 fn standbyError(err: anyerror) Error {
@@ -427,6 +429,9 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         else => return err,
     };
     defer members.deinit();
+    // Test point: a standby reader has its member list, from the apply
+    // record, and has not opened yet.
+    if (is_standby) cwal.test_delay.hit("standby-members");
     var member_paths: [max_set_members][]const u8 = undefined;
     var member_schemas: [max_set_members][:0]const u8 = undefined;
     for (0..members.len) |index| {
@@ -1432,6 +1437,10 @@ pub const Step = enum {
 pub var test_stop: ?Step = null;
 
 fn stopAfter(db: *sqlite.Database, step: Step) Error!void {
+    // A crash point of the process-kill tests (src/replication_crash_tests.zig).
+    if (available) switch (step) {
+        inline else => |s| replication_sidecar.crashPoint(@tagName(s)),
+    };
     if (!builtin.is_test) return;
     if (test_stop != step) return;
     test_stop = null;
