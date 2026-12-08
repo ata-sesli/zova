@@ -1655,12 +1655,51 @@ pub const Database = struct {
     /// (docs/replication-format.md, "Replication state file").
     pub const ReplicationPolicy = enum(u32) { invalidate = 0, retain = 1, backpressure = 2 };
 
+    /// The copy-lag limit a zero `copy_lag_limit_bytes` selects (#361).
+    pub const default_copy_lag_limit_bytes: u64 = 1 << 30;
+
     pub const ReplicationOptions = struct {
+        /// At the copy-lag limit: `invalidate` records the invalidation
+        /// durably, then lets SQLite reuse the WAL; `retain` keeps the WAL
+        /// growing; `backpressure` fails new write transactions with
+        /// `ReplicationBackpressure` until the copy catches up.
         policy: ReplicationPolicy = .invalidate,
-        /// Zero: no limit (docs/replication-format.md).
+        /// The committed WAL bytes not yet copied into the history, counted
+        /// as frames x (page size + 24). Zero: `default_copy_lag_limit_bytes`.
         copy_lag_limit_bytes: u64 = 0,
-        /// Zero: no limit.
+        /// Zero: no limit (#364).
         retention_limit_bytes: u64 = 0,
+
+        fn settings(options: ReplicationOptions) cwal_set.ReplicationSettings {
+            return .{
+                .policy = @backingInt(options.policy),
+                .copy_lag_limit_bytes = if (options.copy_lag_limit_bytes == 0) default_copy_lag_limit_bytes else options.copy_lag_limit_bytes,
+                .retention_limit_bytes = options.retention_limit_bytes,
+            };
+        }
+    };
+
+    /// Why a replication history was invalidated (docs/replication-format.md).
+    pub const ReplicationInvalidationReason = enum(u32) { none = 0, copy_lag = 1, retention = 2, discontinuity = 3, manual = 4 };
+
+    pub const ReplicationStatus = struct {
+        enabled: bool = false,
+        history_id: [16]u8 = @splat(0),
+        /// The last envelope durable in the retained history (0: none yet).
+        last_k: u64 = 0,
+        /// Committed WAL bytes not yet copied into the history, every member.
+        copy_lag_bytes: u64 = 0,
+        /// Bytes the history's archives hold.
+        retained_bytes: u64 = 0,
+        /// Always false until the producer process exists (#362).
+        producer_running: bool = false,
+        invalidated: bool = false,
+        invalidation_reason: ReplicationInvalidationReason = .none,
+        /// With an invalidation: the last valid position k.
+        invalidation_last_valid_k: u64 = 0,
+        /// With an invalidation: when it was recorded, Unix milliseconds
+        /// (the state file keeps seconds).
+        invalidation_time_ms: i64 = 0,
     };
 
     /// Enable replication on the CWAL set this handle has open: switch main
@@ -1677,11 +1716,7 @@ pub const Database = struct {
         const reopen = try self.beginReplicationTransition();
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
-        cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, .{
-            .policy = @backingInt(options.policy),
-            .copy_lag_limit_bytes = options.copy_lag_limit_bytes,
-            .retention_limit_bytes = options.retention_limit_bytes,
-        }) catch |err| {
+        cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings()) catch |err| {
             if (err != error.Busy) self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
@@ -1702,6 +1737,40 @@ pub const Database = struct {
             return err;
         };
         try self.reopenAfterTransition(path, reopen);
+    }
+
+    /// Replace the replication policy and limits of the set this handle has
+    /// open, durably; every handle of the set applies them from its next
+    /// write or checkpoint. `Misuse` on a set without replication.
+    pub fn setReplicationOptions(self: *Database, options: ReplicationOptions) Error!void {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        const reopen = self.reopen orelse return error.Misuse;
+        if (reopen.options.read_only) return error.ReadOnly;
+        const conn = self.cwal_conn orelse return error.Misuse;
+        return cwal_set.setReplicationOptions(conn, options.settings());
+    }
+
+    /// The replication status of the set this handle has open; `enabled`
+    /// is false (and every other field zero) on a set without replication.
+    /// `allocator` is unused for now (O3 reserves it for per-member detail).
+    pub fn replicationStatus(self: *Database, allocator: std.mem.Allocator) Error!ReplicationStatus {
+        _ = allocator;
+        const conn = self.cwal_conn orelse return .{};
+        const st = (try cwal_set.replicationStatus(conn)) orelse return .{};
+        var out: ReplicationStatus = .{
+            .enabled = true,
+            .history_id = st.history_id,
+            .last_k = st.last_k,
+            .copy_lag_bytes = st.copy_lag_bytes,
+            .retained_bytes = st.retained_bytes,
+        };
+        if (st.invalidation) |inval| {
+            out.invalidated = true;
+            out.invalidation_reason = std.enums.fromInt(ReplicationInvalidationReason, @backingInt(inval.reason)) orelse .none;
+            out.invalidation_last_valid_k = inval.k;
+            out.invalidation_time_ms = inval.time * 1000;
+        }
+        return out;
     }
 
     /// Whether the set this handle has open is replication-enabled.

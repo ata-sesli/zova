@@ -383,6 +383,7 @@ fn mapError(err: anyerror) Error {
         error.MemberOwned => error.MemberOwned,
         error.WriterBusy, error.Busy, error.Retry, error.Rebuild, error.Stale => error.Busy,
         error.Conflict => error.Conflict,
+        error.ReplicationBackpressure => error.ReplicationBackpressure,
         else => error.SqliteError,
     };
 }
@@ -664,6 +665,7 @@ fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
         error.Io => error.CantOpen,
         error.Busy, error.WriterBusy, error.Retry, error.Rebuild, error.Stale => error.Busy,
         error.Conflict => error.Conflict,
+        error.ReplicationBackpressure => error.ReplicationBackpressure,
         else => error.SqliteError,
     };
 }
@@ -950,6 +952,7 @@ fn commitRefused(context: *anyopaque) sqlite.Error {
         .conflict => error.Conflict,
         .busy => error.Busy,
         .protocol, .rebuild, .footprint => error.Misuse,
+        .backpressure => error.ReplicationBackpressure,
         .none => if (conn.isBroken()) error.CommitSetBroken else error.Constraint,
     };
 }
@@ -987,7 +990,11 @@ fn setBusyTimeout(context: *anyopaque, milliseconds: u32) void {
 }
 
 fn refusal(context: *anyopaque) ?sqlite.Error {
-    return if (connFrom(context).refused == .conflict) error.Conflict else null;
+    return switch (connFrom(context).refused) {
+        .conflict => error.Conflict,
+        .backpressure => error.ReplicationBackpressure,
+        else => null,
+    };
 }
 
 /// The lock gate refused a member outside the open transaction's declared
@@ -1733,6 +1740,24 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     initial.copy_lag_limit_bytes = settings.copy_lag_limit_bytes;
     initial.retention_limit_bytes = settings.retention_limit_bytes;
     repl_state.File.create(main_path, &initial) catch return error.CantOpen;
+}
+
+/// Replace the policy and limits of the replication-enabled set this handle
+/// has open, durably in its state file (#361). Every handle of the set sees
+/// them at once (the shared page). `Misuse` on a set without replication.
+pub fn setReplicationOptions(conn: *Conn, settings: ReplicationSettings) Error!void {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (conn.repl == null) return error.Misuse;
+    const policy = std.enums.fromInt(repl_state.Policy, settings.policy) orelse return error.InvalidArgument;
+    conn.replSetOptions(policy, settings.copy_lag_limit_bytes, settings.retention_limit_bytes) catch |err| return mapError(err);
+}
+
+pub const ReplicationStatus = if (available) cwal.repl_source.Source.Status else struct {};
+
+/// The source history's status (#361); null on a set without replication.
+pub fn replicationStatus(conn: *Conn) Error!?ReplicationStatus {
+    if (!available) return null;
+    return conn.replStatus() catch |err| mapError(err);
 }
 
 /// Disable replication on the set this writer handle has open, while no

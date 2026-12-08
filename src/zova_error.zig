@@ -93,5 +93,10 @@ pub const Error = sqlite.Error || error{
     /// A read-write open of a replication standby. Open it read-only, or
     /// promote it first.
     ReplicationStandby,
+    /// Replication (#361): the set's policy is `backpressure` and the
+    /// replication copy lags by its copy-lag limit, so new write
+    /// transactions fail until it catches up. Not a full disk: retry after
+    /// the copy advances (a RESTART or TRUNCATE checkpoint copies).
+    ReplicationBackpressure,
     OutOfMemory,
 };
