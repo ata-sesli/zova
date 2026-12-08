@@ -9,6 +9,7 @@ const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const format = @import("replication_format.zig");
+const replication = @import("replication.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
 const Database = zova.Database;
@@ -317,4 +318,35 @@ test "cuts: misuse inside a transaction or without replication; an invalidated h
     defer p.deinit();
     try testing.expectError(error.Misuse, p.historyPosition());
     try testing.expectError(error.Misuse, p.readEnvelope(testing.allocator, position.history_id, 1));
+}
+
+test "disable after cuts removes the segments with the history; a new enable starts a new history" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, false);
+    var old: replication.HistoryId = undefined;
+    {
+        var db = try open(set.main);
+        defer db.deinit();
+        db.cwal_conn.?.repl.?.rotate_bytes = 1;
+        for (0..3) |i| {
+            try db.exec("insert into t values (1, 2)");
+            try testing.expectEqual(@as(u64, i + 1), try cut(&db));
+        }
+        old = (try db.historyPosition()).history_id;
+        try db.disableReplication();
+    }
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, "{s}-repl", .{set.main});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io(), dir, .{}));
+
+    var db = try open(set.main);
+    defer db.deinit();
+    try db.enableReplication(.{});
+    try db.exec("insert into t values (3, 4)");
+    try testing.expectEqual(@as(u64, 1), try cut(&db));
+    const position = try db.historyPosition();
+    try testing.expect(!std.mem.eql(u8, &old, &position.history_id));
 }
