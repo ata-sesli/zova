@@ -1659,6 +1659,11 @@ pub const Database = struct {
     /// `copy_lag_limit_bytes` selects it, any other value replaces it (#361).
     pub const default_copy_lag_limit_bytes: u64 = 1 << 30;
 
+    /// The default minimum time between the producer's cuts, 50 ms
+    /// (provisional until Gate S row S5). A zero `min_cut_interval_ms`
+    /// selects it (#362).
+    pub const default_min_cut_interval_ms: u32 = 50;
+
     pub const ReplicationOptions = struct {
         /// At the copy-lag limit: `invalidate` records the invalidation
         /// durably, then lets SQLite reuse the WAL; `retain` keeps the WAL
@@ -1670,12 +1675,17 @@ pub const Database = struct {
         copy_lag_limit_bytes: u64 = 0,
         /// Zero: no limit (#364).
         retention_limit_bytes: u64 = 0,
+        /// The producer's minimum time between cuts: commits within it
+        /// share one envelope (#362). Zero: `default_min_cut_interval_ms`.
+        /// A producer's own option overrides it for that run.
+        min_cut_interval_ms: u32 = 0,
 
         fn settings(options: ReplicationOptions) cwal_set.ReplicationSettings {
             return .{
                 .policy = @backingInt(options.policy),
                 .copy_lag_limit_bytes = if (options.copy_lag_limit_bytes == 0) default_copy_lag_limit_bytes else options.copy_lag_limit_bytes,
                 .retention_limit_bytes = options.retention_limit_bytes,
+                .min_cut_interval_ms = if (options.min_cut_interval_ms == 0) default_min_cut_interval_ms else options.min_cut_interval_ms,
             };
         }
     };
@@ -1692,7 +1702,7 @@ pub const Database = struct {
         copy_lag_bytes: u64 = 0,
         /// Bytes the history's archives hold.
         retained_bytes: u64 = 0,
-        /// Always false until the producer process exists (#362).
+        /// Whether a producer holds the set's producer lease (#362).
         producer_running: bool = false,
         invalidated: bool = false,
         invalidation_reason: ReplicationInvalidationReason = .none,
@@ -1765,6 +1775,7 @@ pub const Database = struct {
             .last_k = st.last_k,
             .copy_lag_bytes = st.copy_lag_bytes,
             .retained_bytes = st.retained_bytes,
+            .producer_running = cwal_set.producerRunning(conn),
         };
         if (st.invalidation) |inval| {
             out.invalidated = true;

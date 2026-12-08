@@ -131,6 +131,71 @@ pub fn backpressured(shared: *const Shared, s: usize, live: Live) bool {
     return lagBytes(frames, live.page_size) >= limit;
 }
 
+// ---------------------------------------------------------------------
+// Commit wake-up (#362)
+// ---------------------------------------------------------------------
+
+/// The 32-bit word of `commit_seq` a futex waits on: its low half.
+fn seqWord(shared: *Shared) *u32 {
+    const words: *[2]u32 = @ptrCast(&shared.commit_seq);
+    return &words[if (builtin.cpu.arch.endian() == .little) 0 else 1];
+}
+
+/// After a commit (SQLite's WAL hook): bump `commit_seq`, and wake the
+/// producer only when it registered as waiting. One atomic add and one
+/// load otherwise.
+pub fn notifyCommit(shared: *Shared) void {
+    _ = @atomicRmw(u64, &shared.commit_seq, .Add, 1, .seq_cst);
+    if (@atomicLoad(u32, &shared.waiters, .seq_cst) == 0) return;
+    if (@atomicRmw(u32, &shared.waiters, .Xchg, 0, .seq_cst) == 0) return;
+    wakeWord(seqWord(shared));
+}
+
+pub fn commitSeq(shared: *const Shared) u64 {
+    return @atomicLoad(u64, &shared.commit_seq, .seq_cst);
+}
+
+/// Sleep until `commit_seq` passes `seen`, a `notifyCommit` wakes this
+/// waiter, or `timeout_ns` passes; spurious returns are possible. Without
+/// a cross-process wait primitive (every platform but Linux, for now) it
+/// sleeps `poll_ns` at most: bounded polling.
+pub fn waitCommit(shared: *Shared, seen: u64, timeout_ns: u64, poll_ns: u64) void {
+    @atomicStore(u32, &shared.waiters, 1, .seq_cst);
+    if (commitSeq(shared) != seen) return;
+    if (builtin.os.tag == .linux) {
+        waitWord(seqWord(shared), @truncate(seen), timeout_ns);
+    } else sleepNs(@min(timeout_ns, poll_ns));
+}
+
+/// Wake every waiter of `commit_seq` without a commit: a producer's stop.
+/// Bumps the sequence first, so a waiter that has not slept yet does not.
+pub fn wakeCommitWaiters(shared: *Shared) void {
+    _ = @atomicRmw(u64, &shared.commit_seq, .Add, 1, .seq_cst);
+    wakeWord(seqWord(shared));
+}
+
+/// Wake every waiter on `word`, in any process (Linux futex; nothing
+/// elsewhere, where waits poll).
+pub fn wakeWord(word: *u32) void {
+    if (builtin.os.tag != .linux) return;
+    _ = std.os.linux.futex_3arg(word, .{ .cmd = .WAKE, .private = false }, std.math.maxInt(i32));
+}
+
+/// Sleep while `word` holds `expected`, `timeout_ns` at most (Linux futex;
+/// a plain sleep elsewhere).
+pub fn waitWord(word: *u32, expected: u32, timeout_ns: u64) void {
+    if (builtin.os.tag != .linux) return sleepNs(timeout_ns);
+    const ts: std.os.linux.timespec = .{ .sec = @intCast(timeout_ns / std.time.ns_per_s), .nsec = @intCast(timeout_ns % std.time.ns_per_s) };
+    _ = std.os.linux.futex_4arg(word, .{ .cmd = .WAIT, .private = false }, expected, &ts);
+}
+
+fn sleepNs(ns: u64) void {
+    var ts: std.c.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
+    while (std.c.nanosleep(&ts, &ts) != 0) {
+        if (std.c._errno().* != @backingInt(std.c.E.INTR)) return;
+    }
+}
+
 /// A member's live WAL, from its wal-index header.
 pub const Live = struct {
     salts: [8]u8,
@@ -146,6 +211,10 @@ pub const WalReader = struct {
     ctx: *anyopaque,
     read: *const fn (ctx: *anyopaque, buf: []u8, offset: u64) bool,
 };
+
+/// The producer's lease file in `<main>-repl` (#362): a producer holds an
+/// OFD lock on its byte 0. The file holds no data.
+pub const producer_lease_name = "producer";
 
 pub const archive_magic = "ZOVAHARC";
 pub const archive_version: u32 = 1;
@@ -293,12 +362,13 @@ pub const Source = struct {
     }
 
     /// Replace the policy and limits (`setReplicationOptions`), durably.
-    pub fn setOptions(src: *Source, policy: repl_state.Policy, copy_lag_limit_bytes: u64, retention_limit_bytes: u64) Error!void {
+    pub fn setOptions(src: *Source, policy: repl_state.Policy, copy_lag_limit_bytes: u64, retention_limit_bytes: u64, min_cut_interval_ms: u32) Error!void {
         _ = try src.lock(true);
         defer src.unlock();
         src.state.policy = policy;
         src.state.copy_lag_limit_bytes = copy_lag_limit_bytes;
         src.state.retention_limit_bytes = retention_limit_bytes;
+        src.state.min_cut_interval_ms = min_cut_interval_ms;
         try src.store(null);
     }
 
@@ -311,6 +381,8 @@ pub const Source = struct {
         /// The archives' record bytes.
         retained_bytes: u64,
         invalidation: ?repl_state.Invalidation,
+        /// The producer's minimum time between cuts (#362).
+        min_cut_interval_ms: u32,
     };
 
     /// The history's status; `lives[s]`: slot s's live WAL, null when
@@ -324,6 +396,7 @@ pub const Source = struct {
             .copy_lag_bytes = 0,
             .retained_bytes = 0,
             .invalidation = src.state.invalidation,
+            .min_cut_interval_ms = src.state.min_cut_interval_ms,
         };
         for (src.state.members, 0..) |m, s| {
             if (m.status != .streaming) continue;

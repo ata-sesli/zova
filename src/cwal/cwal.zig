@@ -3050,6 +3050,9 @@ pub const Conn = struct {
             if (conn.replLive(m)) |live| r.postCommit(m, live);
             break;
         }
+        // The producer's wake-up (#362). The hook runs after the whole
+        // commit has published, so a cut it wakes sees the commit.
+        repl_source.notifyCommit(r.shared);
         return c.SQLITE_OK;
     }
 
@@ -3155,9 +3158,56 @@ pub const Conn = struct {
     }
 
     /// Replace the source history's policy and limits, durably (#361).
-    pub fn replSetOptions(conn: *Conn, policy: repl_source.Policy, copy_lag_limit_bytes: u64, retention_limit_bytes: u64) Error!void {
+    pub fn replSetOptions(conn: *Conn, policy: repl_source.Policy, copy_lag_limit_bytes: u64, retention_limit_bytes: u64, min_cut_interval_ms: u32) Error!void {
         const r = conn.repl orelse return error.ProtocolViolation;
-        r.setOptions(policy, copy_lag_limit_bytes, retention_limit_bytes) catch return error.Io;
+        r.setOptions(policy, copy_lag_limit_bytes, retention_limit_bytes, min_cut_interval_ms) catch return error.Io;
+    }
+
+    /// Take the source history's producer lease (#362): an OFD lock on
+    /// `<main>-repl/producer`, which the kernel releases when its holder's
+    /// descriptor closes, also at the holder's death. Returns the
+    /// descriptor that holds it; `Busy` while another producer holds it.
+    pub fn replTakeLease(conn: *Conn) ReplError!c_int {
+        const r = conn.repl orelse return error.ProtocolViolation;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&buf, "{s}/" ++ repl_source.producer_lease_name, .{r.dir}, 0) catch return error.Io;
+        const fd = repl_source.openFile(path, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o644);
+        if (fd < 0) return error.Io;
+        if (!ofd.tryLock(fd, 0, .exclusive)) {
+            _ = sys.close(fd);
+            return error.Busy;
+        }
+        return fd;
+    }
+
+    /// Whether a producer holds the source history's lease (a query that
+    /// takes nothing).
+    pub fn replProducerRunning(conn: *Conn) bool {
+        const r = conn.repl orelse return false;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&buf, "{s}/" ++ repl_source.producer_lease_name, .{r.dir}, 0) catch return false;
+        const fd = repl_source.openFile(path, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+        if (fd < 0) return false;
+        defer _ = sys.close(fd);
+        return ofd.heldElsewhere(fd, 0);
+    }
+
+    /// The source history's commit sequence (`repl_source.Shared`).
+    pub fn replCommitSeq(conn: *Conn) u64 {
+        const r = conn.repl orelse return 0;
+        return repl_source.commitSeq(r.shared);
+    }
+
+    /// Sleep until a commit after `seen` (`repl_source.waitCommit`).
+    pub fn replWaitCommit(conn: *Conn, seen: u64, timeout_ns: u64, poll_ns: u64) void {
+        const r = conn.repl orelse return;
+        repl_source.waitCommit(r.shared, seen, timeout_ns, poll_ns);
+    }
+
+    /// Wake the waiters of the commit sequence without a commit.
+    pub fn replWakeCommitWaiters(conn: *Conn) void {
+        const r = conn.repl orelse return;
+        repl_source.wakeCommitWaiters(r.shared);
     }
 
     /// Drop the source history (a disable, #359): from here on this handle

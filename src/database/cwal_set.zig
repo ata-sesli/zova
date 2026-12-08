@@ -1651,6 +1651,7 @@ pub const ReplicationSettings = struct {
     policy: u32 = 0,
     copy_lag_limit_bytes: u64 = 0,
     retention_limit_bytes: u64 = 0,
+    min_cut_interval_ms: u32 = 0,
 };
 
 /// Decide the layout from main's protocol, the protection the CWAL VFS found
@@ -1779,6 +1780,7 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     initial.policy = std.enums.fromInt(repl_state.Policy, settings.policy) orelse return error.InvalidArgument;
     initial.copy_lag_limit_bytes = settings.copy_lag_limit_bytes;
     initial.retention_limit_bytes = settings.retention_limit_bytes;
+    initial.min_cut_interval_ms = settings.min_cut_interval_ms;
     repl_state.File.create(main_path, &initial) catch return error.CantOpen;
 }
 
@@ -1789,7 +1791,7 @@ pub fn setReplicationOptions(conn: *Conn, settings: ReplicationSettings) Error!v
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.repl == null) return error.Misuse;
     const policy = std.enums.fromInt(repl_state.Policy, settings.policy) orelse return error.InvalidArgument;
-    conn.replSetOptions(policy, settings.copy_lag_limit_bytes, settings.retention_limit_bytes) catch |err| return mapError(err);
+    conn.replSetOptions(policy, settings.copy_lag_limit_bytes, settings.retention_limit_bytes, settings.min_cut_interval_ms) catch |err| return mapError(err);
 }
 
 pub const ReplicationStatus = if (available) cwal.repl_source.Source.Status else struct {};
@@ -1809,6 +1811,57 @@ pub fn replicationCut(conn: *Conn) Error!u64 {
     if (conn.repl == null or conn.txn != .none) return error.Misuse;
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.Misuse;
     return conn.replCut() catch |err| mapError(err);
+}
+
+/// Take the source history's producer lease (#362) and return the
+/// descriptor that holds it; `releaseProducerLease` gives it back, and so
+/// does the holder's death. `Busy` while another producer holds it;
+/// `Misuse` on a set without replication.
+pub fn takeProducerLease(conn: *Conn) Error!c_int {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (conn.repl == null) return error.Misuse;
+    return conn.replTakeLease() catch |err| mapError(err);
+}
+
+pub fn releaseProducerLease(fd: c_int) void {
+    _ = std.c.close(fd);
+}
+
+/// Whether a producer holds the lease of the set this handle has open.
+pub fn producerRunning(conn: *Conn) bool {
+    if (!available) return false;
+    return conn.replProducerRunning();
+}
+
+/// The set's commit sequence: it changes after every commit (#362).
+pub fn commitSeq(conn: *Conn) u64 {
+    if (!available) return 0;
+    return conn.replCommitSeq();
+}
+
+/// Sleep until the commit sequence passes `seen`, `timeout_ns` at most;
+/// without a cross-process wait primitive, `poll_ns` at most.
+pub fn waitCommit(conn: *Conn, seen: u64, timeout_ns: u64, poll_ns: u64) void {
+    if (!available) return;
+    conn.replWaitCommit(seen, timeout_ns, poll_ns);
+}
+
+/// Wake `waitCommit` sleepers of the set without a commit.
+pub fn wakeCommitWaiters(conn: *Conn) void {
+    if (!available) return;
+    conn.replWakeCommitWaiters();
+}
+
+/// Sleep while `word` holds `expected`, `timeout_ns` at most; a plain
+/// sleep of `timeout_ns` where there is no futex.
+pub fn waitWord(word: *u32, expected: u32, timeout_ns: u64) void {
+    if (!available) return;
+    cwal.repl_source.waitWord(word, expected, timeout_ns);
+}
+
+pub fn wakeWord(word: *u32) void {
+    if (!available) return;
+    cwal.repl_source.wakeWord(word);
 }
 
 /// Envelope k of the source history (`Database.readEnvelope`).
