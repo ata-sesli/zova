@@ -173,6 +173,11 @@ A replication-enabled set keeps the state that decides whether WAL frames may
 be reclaimed in `<main>-repl/state`, next to the main database file.
 `src/cwal/repl_state.zig` implements it. Normal commits never read or write
 it; copies, seals, membership steps and invalidations store it (#360, #361).
+`enableReplication` creates it, with the policy and limits it is given, as
+the last step and commit point of an enable; `disableReplication` removes the
+directory first. An enable never reuses a leftover directory: it removes it
+while it holds the set alone (`docs/storage-compatibility.md`, "Files of a
+replication-enabled set").
 
 The file is exactly 16384 bytes: two slots of 8192 bytes. Each store writes
 the slot that does not hold the current state, with the next sequence number,

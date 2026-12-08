@@ -1,0 +1,249 @@
+//! Member-file protection P3 of a replication-enabled set (#359,
+//! notes/zova-2.0-replication-design.md F9 and 4.6).
+//!
+//! Every file of a replication-enabled set, main included, is protected:
+//! - its WAL is named `<file>` ++ `hidden_wal_suffix` instead of `<file>-wal`,
+//!   so a foreign SQLite opener finds no WAL to recover, checkpoint or
+//!   delete;
+//! - bytes 18 and 19 of its database file (SQLite's write and read format
+//!   versions) hold `protected_version` (3) instead of 2, so a foreign opener
+//!   refuses the file ("file is not a database") before it reads anything
+//!   else.
+//!
+//! The CWAL VFS keeps both invisible to SQLite (cwal.zig, `vfsOpen`,
+//! `vfsAccess`, `vfsDelete`, `ioRead`, `ioWrite`): it decides once, when it
+//! opens a database file, whether the file is protected, from the raw bytes
+//! 18/19. WAL frames keep the true value 2, because their checksums cover
+//! it; a checkpoint that copies page 1 back writes 3 again.
+//!
+//! This module holds the on-disk layout and the file-level transitions
+//! between the plain and the protected layout. A transition runs only while
+//! the file's WAL holds no frame (after a TRUNCATE checkpoint), under the
+//! set's exclusive access, so the WAL can be renamed while a connection
+//! keeps it open.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const sys = @import("cwal_sys");
+
+pub const Error = error{ Io, ProtocolViolation };
+
+/// The name suffix of a protected file's WAL, in place of `-wal`.
+pub const hidden_wal_suffix = "-zwal";
+/// Bytes 18/19 of a protected database file on disk.
+pub const protected_version: u8 = 3;
+/// Bytes 18/19 of a WAL-mode database file, as SQLite reads and writes them.
+pub const wal_version: u8 = 2;
+/// The range of the database header that the protection rewrites.
+pub const version_offset = 18;
+pub const version_len = 2;
+
+const wal_header_size = 32;
+const max_path = 1100;
+
+/// Whether bytes 18/19 of a database header mark the file protected.
+pub fn versionsProtected(bytes: *const [version_len]u8) bool {
+    return bytes[0] == protected_version and bytes[1] == protected_version;
+}
+
+/// What the raw files of one database path show.
+pub const State = struct {
+    /// Bytes 18/19 hold `protected_version`.
+    protected: bool,
+    /// Sizes of `<path>-wal` and of the hidden WAL; null when absent.
+    wal_size: ?i64,
+    hidden_size: ?i64,
+};
+
+/// Whether the database file at `path` is protected. False for a missing
+/// file or one shorter than its header bytes 18/19.
+pub fn isProtected(path: []const u8) Error!bool {
+    var buf: [max_path]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return error.Io;
+    const fd = libc.open(z.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    if (fd < 0) {
+        if (std.c._errno().* == sys.ENOENT) return false;
+        return error.Io;
+    }
+    defer _ = sys.close(fd);
+    var bytes: [version_len]u8 = undefined;
+    const n = libc.pread(fd, &bytes, bytes.len, version_offset);
+    if (n < 0) return error.Io;
+    if (n != bytes.len) return false;
+    return versionsProtected(&bytes);
+}
+
+/// Whether a file exists at `path`. Through `sys`, not `std.c`: generated C
+/// must not declare `access` twice (`sys.h` already declares it).
+pub fn exists(path: [*:0]const u8) bool {
+    return sys.access(path, sys.F_OK) == 0;
+}
+
+/// `path`'s WAL name in the layout given by `protected`.
+pub fn walPath(buf: []u8, path: []const u8, protected: bool) Error![:0]u8 {
+    return std.fmt.bufPrintSentinel(buf, "{s}{s}", .{ path, if (protected) hidden_wal_suffix else "-wal" }, 0) catch error.Io;
+}
+
+pub fn inspect(path: []const u8) Error!State {
+    var buf: [max_path]u8 = undefined;
+    return .{
+        .protected = try isProtected(path),
+        .wal_size = try sizeOf(try walPath(&buf, path, false)),
+        .hidden_size = try sizeOf(try walPath(&buf, path, true)),
+    };
+}
+
+/// Switch `path` to the protected layout: the WAL is renamed to the hidden
+/// name, then bytes 18/19 are set to 3. Each step is synced before the next
+/// (#302: a renamed entry syncs its directory). Idempotent, so a transition
+/// a crash stopped can be repeated. `ProtocolViolation` if a WAL holds
+/// frames: the caller checkpoints (TRUNCATE) first.
+///
+/// A connection may keep the WAL open across the rename: the WAL in use is
+/// the one the header's layout names (`-wal` for a plain header), so that
+/// one is renamed over a stale other name, never the reverse.
+pub fn protect(path: []const u8) Error!void {
+    const state = try inspect(path);
+    try requireNoFrames(state);
+    var wal_buf: [max_path]u8 = undefined;
+    var hidden_buf: [max_path]u8 = undefined;
+    const wal = try walPath(&wal_buf, path, false);
+    const hidden = try walPath(&hidden_buf, path, true);
+    if (state.wal_size != null) {
+        if (state.protected and state.hidden_size != null) {
+            if (sys.unlink(wal.ptr) != 0) return error.Io;
+        } else if (sys.rename(wal.ptr, hidden.ptr) != 0) return error.Io;
+        try syncParent(path);
+    }
+    if (!state.protected) try writeVersions(path, protected_version);
+}
+
+/// Switch `path` back to the plain layout: bytes 18/19 are set to 2, then
+/// the hidden WAL is renamed to `-wal`. The reverse order of `protect`, so
+/// that every state between the two transitions has an empty hidden WAL
+/// beside a plain header. Idempotent; `ProtocolViolation` if a WAL holds
+/// frames. As in `protect`, the WAL in use (the hidden one for a protected
+/// header) replaces a stale other name.
+pub fn unprotect(path: []const u8) Error!void {
+    const state = try inspect(path);
+    try requireNoFrames(state);
+    if (state.protected) try writeVersions(path, wal_version);
+    if (state.hidden_size != null) {
+        var wal_buf: [max_path]u8 = undefined;
+        var hidden_buf: [max_path]u8 = undefined;
+        const wal = try walPath(&wal_buf, path, false);
+        const hidden = try walPath(&hidden_buf, path, true);
+        if (state.protected or state.wal_size == null) {
+            if (sys.rename(hidden.ptr, wal.ptr) != 0) return error.Io;
+        } else if (sys.unlink(hidden.ptr) != 0) return error.Io;
+        try syncParent(path);
+    }
+}
+
+/// A WAL with no frame: absent, empty, or a header only.
+fn requireNoFrames(state: State) Error!void {
+    if ((state.wal_size orelse 0) > wal_header_size) return error.ProtocolViolation;
+    if ((state.hidden_size orelse 0) > wal_header_size) return error.ProtocolViolation;
+}
+
+/// Overwrite bytes 18/19 of `path`'s database file with `value`, synced.
+fn writeVersions(path: []const u8, value: u8) Error!void {
+    var buf: [max_path]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return error.Io;
+    const fd = libc.open(z.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
+    if (fd < 0) return error.Io;
+    defer _ = sys.close(fd);
+    const bytes = [version_len]u8{ value, value };
+    if (libc.pwrite(fd, &bytes, bytes.len, version_offset) != bytes.len) return error.Io;
+    if (syncDurably(fd) != 0) return error.Io;
+}
+
+fn sizeOf(path: [:0]const u8) Error!?i64 {
+    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    if (fd < 0) {
+        if (std.c._errno().* == sys.ENOENT) return null;
+        return error.Io;
+    }
+    defer _ = sys.close(fd);
+    const size = sys.lseek(fd, 0, sys.SEEK_END);
+    if (size < 0) return error.Io;
+    return size;
+}
+
+/// Sync the directory that holds `path`.
+pub fn syncParent(path: []const u8) Error!void {
+    var buf: [max_path]u8 = undefined;
+    const dir: [:0]const u8 = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash|
+        (std.fmt.bufPrintSentinel(&buf, "{s}", .{if (slash == 0) "/" else path[0..slash]}, 0) catch return error.Io)
+    else
+        ".";
+    const fd = libc.open(dir.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+    if (fd < 0) return error.Io;
+    defer _ = sys.close(fd);
+    if (syncDurably(fd) != 0) return error.Io;
+}
+
+/// Slots that may have an archive in `<main>-repl` (`repl_state.max_members`).
+const archive_slots = 31;
+
+/// Remove the replication state directory `<main>-repl` and the state file
+/// and archives in it, then sync its parent. Nothing to do when it is absent. Any other
+/// entry in it fails with `ProtocolViolation`, leaving it in place.
+pub fn removeStateDir(main_path: []const u8, dir_suffix: []const u8, file_name: []const u8) Error!void {
+    var dir_buf: [max_path]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}{s}", .{ main_path, dir_suffix }, 0) catch return error.Io;
+    var file_buf: [max_path]u8 = undefined;
+    const file = std.fmt.bufPrintSentinel(&file_buf, "{s}/{s}", .{ dir, file_name }, 0) catch return error.Io;
+    if (sys.unlink(file.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+    // The source history's archives (repl_source.zig): `archive-<slot>`,
+    // and `archive-<slot>.new` while one is being created.
+    for (0..archive_slots) |slot| {
+        inline for (.{ "", ".new" }) |suffix| {
+            const archive = std.fmt.bufPrintSentinel(&file_buf, "{s}/archive-{d}" ++ suffix, .{ dir, slot }, 0) catch return error.Io;
+            if (sys.unlink(archive.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+        }
+    }
+    if (sys.rmdir(dir.ptr) != 0) {
+        const errno = std.c._errno().*;
+        if (errno == sys.ENOENT) return;
+        if (errno == sys.ENOTEMPTY or errno == sys.EEXIST) return error.ProtocolViolation;
+        return error.Io;
+    }
+    try syncParent(main_path);
+}
+
+/// Whether `<main>-repl` exists.
+pub fn stateDirExists(main_path: []const u8, dir_suffix: []const u8) Error!bool {
+    var dir_buf: [max_path]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}{s}", .{ main_path, dir_suffix }, 0) catch return error.Io;
+    const fd = libc.open(dir.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+    if (fd < 0) {
+        if (std.c._errno().* == sys.ENOENT) return false;
+        return error.Io;
+    }
+    _ = sys.close(fd);
+    return true;
+}
+
+/// Darwin's fsync does not flush the drive cache; F_FULLFSYNC does (as
+/// cwal.zig).
+fn syncDurably(fd: c_int) c_int {
+    if (builtin.os.tag.isDarwin() and sys.fcntl(fd, sys.F_FULLFSYNC, @as(c_int, 0)) == 0) return 0;
+    return sys.fsync(fd);
+}
+
+/// The libc functions that Zig's std declares as well go through `std.c`,
+/// as in `cwal.zig`: generated C must not declare one function twice.
+const libc = struct {
+    fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
+        return std.c.open(path, @bitCast(@as(@Int(.unsigned, @bitSizeOf(std.c.O)), @intCast(flags))), mode);
+    }
+
+    fn pread(fd: c_int, buf: [*]u8, len: usize, offset: u64) isize {
+        return std.c.pread(fd, buf, len, @intCast(offset));
+    }
+
+    fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: u64) isize {
+        return std.c.pwrite(fd, buf, len, @intCast(offset));
+    }
+};

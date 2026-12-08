@@ -256,7 +256,62 @@ fn memberSchemaName(buffer: []u8, role: []const u8, name: []const u8) ?[]const u
     return std.fmt.bufPrint(buffer, "{s}_{s}", .{ role, name }) catch null;
 }
 
-pub const openImmutable = @import("filesystem.zig").openImmutable;
+const filesystem = @import("filesystem.zig");
+const replication_identity = @import("replication_identity.zig");
+const repl_state = if (available) @import("../cwal/repl_state.zig") else struct {};
+const protect = if (available) cwal.protect else struct {};
+
+/// The WAL name suffix of a file of a replication-enabled set, in place of
+/// `-wal` (P3, src/cwal/protect.zig).
+pub const hidden_wal_suffix = "-zwal";
+comptime {
+    if (available) std.debug.assert(std.mem.eql(u8, hidden_wal_suffix, cwal.protect.hidden_wal_suffix));
+}
+
+/// Whether the database file `path` is in the protected layout (P3) of a
+/// replication-enabled set: its raw bytes 18/19 hold 3. False for a missing
+/// file, and in a build without CWAL.
+pub fn isProtected(path: []const u8) Error!bool {
+    if (!available) return false;
+    return protect.isProtected(path) catch error.CantOpen;
+}
+
+/// `path`'s WAL file name: `-wal`, or the hidden name of a protected file.
+pub fn walPath(buffer: []u8, path: []const u8) Error![:0]u8 {
+    const suffix = if (try isProtected(path)) hidden_wal_suffix else "-wal";
+    return std.fmt.bufPrintSentinel(buffer, "{s}{s}", .{ path, suffix }, 0) catch error.CantOpen;
+}
+
+/// Open `path` read-only with `immutable=1` (filesystem.zig). A protected
+/// file is read through the CWAL VFS, which undoes its page-1 transform;
+/// SQLite's unix VFS would refuse it as not a database.
+pub fn openImmutable(path: [:0]const u8) Error!sqlite.Database {
+    if (!try isProtected(path)) return filesystem.openImmutable(path);
+    const uri = try filesystem.immutableUri(allocator, path);
+    defer allocator.free(uri);
+    return openThroughVfs(uri, sqlite.c.SQLITE_OPEN_READONLY | sqlite.c.SQLITE_OPEN_URI);
+}
+
+/// Open `path` read-only through SQLite, outside any protocol (as
+/// `sqlite.Database.openWithFlags`); a protected file through the CWAL VFS,
+/// which maps its WAL to the hidden name.
+pub fn openReadOnly(path: [:0]const u8) Error!sqlite.Database {
+    if (!try isProtected(path)) return sqlite.Database.openWithFlags(path, .read_only);
+    return openThroughVfs(path, sqlite.c.SQLITE_OPEN_READONLY);
+}
+
+fn openThroughVfs(name: [:0]const u8, flags: c_int) Error!sqlite.Database {
+    // Only a protected file comes here, and only a CWAL build protects one.
+    if (!available) unreachable;
+    ensureRegistered();
+    var raw: ?*sqlite.c.sqlite3 = null;
+    const rc = sqlite.c.sqlite3_open_v2(name.ptr, &raw, flags, "cwal");
+    if (rc != sqlite.c.SQLITE_OK) {
+        if (raw) |handle| _ = sqlite.c.sqlite3_close(handle);
+        return mapSqliteResultCode(rc);
+    }
+    return .{ .handle = raw.? };
+}
 
 var registered = std.atomic.Value(u8).init(0);
 
@@ -1294,6 +1349,15 @@ pub const Step = enum {
     disable_flag_commit,
     disable_flag_checkpoint,
     disable_markers,
+    // Replication (#359, `enableReplication` and `disableReplication`).
+    repl_enable_switch,
+    repl_enable_checkpoints,
+    repl_enable_protect_store,
+    repl_enable_protect_main,
+    repl_disable_state,
+    repl_disable_checkpoints,
+    repl_disable_unprotect_store,
+    repl_disable_unprotect_main,
 };
 
 /// Test builds only: stop the next transition after this step.
@@ -1455,4 +1519,232 @@ pub fn disable(conn: *Conn, db: *sqlite.Database) Error!void {
     }
     try stopAfter(db, .disable_markers);
     try db.exec("delete from main._zova_meta where key = 'commit_protocol'");
+}
+
+// ---------------------------------------------------------------------------
+// Replication: member-file protection and the enable and disable transitions
+// (#359, notes/zova-2.0-replication-design.md F9 and 4.6)
+// ---------------------------------------------------------------------------
+
+/// The durable layout of a set's replication, as an open finds it.
+pub const ReplicationLayout = enum {
+    /// `commit_protocol = 'cwal-2'` and no protected file.
+    disabled,
+    /// `commit_protocol = 'cwal-2-repl'`, every member protected, and the
+    /// replication state file present: the commit point of an enable.
+    enabled,
+    /// Anything else: an enable or a disable a crash stopped, which a writer
+    /// that holds the set alone rolls back (`finishReplicationTransition`).
+    interrupted,
+};
+
+/// Policy and limits written into the state file by `enableReplication`.
+pub const ReplicationSettings = struct {
+    policy: u32 = 0,
+    copy_lag_limit_bytes: u64 = 0,
+    retention_limit_bytes: u64 = 0,
+};
+
+/// Decide the layout from main's protocol, the protection the CWAL VFS found
+/// when it opened each member, and the state file. The VFS decision is made
+/// once per open; this reads one metadata row and, on a replication-enabled
+/// set only, checks that the state file exists.
+pub fn replicationLayout(conn: *Conn, db: *sqlite.Database) Error!ReplicationLayout {
+    if (!available) unreachable;
+    const protocol = try commit_protocol.declaredProtocol(db);
+    // Enable and its rollback each commit the protocol and the history id
+    // together, so a malformed pair is damage, never a transition to undo.
+    try replication_identity.validate(db, protocol == .repl);
+    var any = false;
+    var all = true;
+    for (0..cwal.max_members) |slot| {
+        if (!conn.has(slot)) continue;
+        const protected = cwal.memberProtected(conn, slot);
+        any = any or protected;
+        all = all and protected;
+    }
+    if (protocol != .repl) return if (any) .interrupted else .disabled;
+    if (!all) return .interrupted;
+    return if (try stateFileExists(conn.paths[0])) .enabled else .interrupted;
+}
+
+/// Whether the set this handle has open is replication-enabled. Main is
+/// protected exactly while it is (`ReplicationLayout`; an interrupted layout
+/// never stays open).
+pub fn replicationEnabled(conn: *const Conn) bool {
+    if (!available) return false;
+    return cwal.memberProtected(conn, 0);
+}
+
+fn stateFileExists(main_path: []const u8) Error!bool {
+    var buffer: [std.c.PATH_MAX]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&buffer, "{s}" ++ repl_state.dir_suffix ++ "/" ++ repl_state.file_name, .{main_path}, 0) catch return error.CantOpen;
+    return protect.exists(path.ptr);
+}
+
+fn mapProtectError(err: anyerror) Error {
+    return switch (err) {
+        error.ProtocolViolation => error.CommitSetNeedsRepair,
+        else => error.CantOpen,
+    };
+}
+
+/// The attached members' schemas, main first, as `disable` lists them.
+fn memberSchemas(conn: *Conn, buffer: *[max_set_members][:0]const u8) []const [:0]const u8 {
+    var count: usize = 0;
+    for (0..cwal.max_members) |slot| {
+        if (!conn.has(slot)) continue;
+        buffer[count] = conn.schemas[slot];
+        count += 1;
+    }
+    return buffer[0..count];
+}
+
+fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error!void {
+    const path = conn.paths[slot];
+    if (on) protect.protect(path) catch |err| return mapProtectError(err) else protect.unprotect(path) catch |err| return mapProtectError(err);
+    cwal.setFileProtection(conn, slot, on);
+    _ = db;
+}
+
+/// Enable replication on the CWAL set this writer handle has open, while no
+/// other handle has it open (`Busy` otherwise). Steps, each durable before
+/// the next:
+///
+/// 1. Hold `-alive` exclusively (`Conn.holdAlone`); undo an interrupted
+///    transition (`rollBackReplication`); remove a `<main>-repl/` a crashed
+///    enable or disable left, never reusing it.
+/// 2. One commit in main: `commit_protocol = 'cwal-2-repl'` and a fresh
+///    `history_id` (replication_identity.zig).
+/// 3. A TRUNCATE checkpoint of every member, main included, so the switch
+///    is in main's database file and no WAL holds a frame. If one cannot
+///    complete, the switch is rolled back and enable fails (report 3.1).
+/// 4. Protect each store, then main (protect.zig: hidden WAL name, then
+///    bytes 18/19 = 3).
+/// 5. Create the replication state file (`repl_state.File.create`, #302).
+///    This is the commit point.
+///
+/// An open that finds any state before step 5's end rolls it back
+/// (`ReplicationLayout.interrupted`).
+pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: ReplicationSettings) Error!void {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (conn.role != .writer) return error.ReadOnly;
+    if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
+    defer conn.releaseAlone() catch {};
+    switch (try replicationLayout(conn, db)) {
+        .enabled => return,
+        .interrupted => try rollBackReplication(conn, db),
+        .disabled => {},
+    }
+    const main_path = conn.paths[0];
+    protect.removeStateDir(main_path, repl_state.dir_suffix, repl_state.file_name) catch |err| return mapProtectError(err);
+    // No `syncFully`: a CWAL handle set fullfsync and checkpoint_fullfsync
+    // at open on Darwin, and its authorizer refuses changing them.
+
+    try db.beginImmediate();
+    const history_id = blk: {
+        errdefer db.rollback() catch {};
+        try setAttachedMetadataValue(db, "main", commit_protocol.meta_key, commit_protocol.repl_value);
+        const id = try replication_identity.mint(db);
+        try db.commit();
+        break :blk id;
+    };
+    try stopAfter(db, .repl_enable_switch);
+
+    var schema_buffer: [max_set_members][:0]const u8 = undefined;
+    const schemas = memberSchemas(conn, &schema_buffer);
+    for (schemas) |schema| checkpointTruncate(db, schema) catch |err| {
+        rollBackReplication(conn, db) catch {};
+        return err;
+    };
+    try stopAfter(db, .repl_enable_checkpoints);
+
+    for (1..cwal.max_members) |slot| {
+        if (!conn.has(slot)) continue;
+        try setProtection(conn, db, slot, true);
+        try stopAfter(db, .repl_enable_protect_store);
+    }
+    try setProtection(conn, db, 0, true);
+    try stopAfter(db, .repl_enable_protect_main);
+
+    var initial: repl_state.State = .{ .history_id = history_id };
+    initial.policy = std.enums.fromInt(repl_state.Policy, settings.policy) orelse return error.InvalidArgument;
+    initial.copy_lag_limit_bytes = settings.copy_lag_limit_bytes;
+    initial.retention_limit_bytes = settings.retention_limit_bytes;
+    repl_state.File.create(main_path, &initial) catch return error.CantOpen;
+}
+
+/// Disable replication on the set this writer handle has open, while no
+/// other handle has it open (`Busy` otherwise): `rollBackReplication` under
+/// `-alive` held exclusively. Nothing to do on a disabled set.
+pub fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (conn.role != .writer) return error.ReadOnly;
+    if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
+    defer conn.releaseAlone() catch {};
+    if (try replicationLayout(conn, db) == .disabled) return;
+    try rollBackReplication(conn, db);
+}
+
+/// Roll back the interrupted enable or disable an open found
+/// (`ReplicationLayout.interrupted`), on a writer handle while no other
+/// handle has the set open (`Busy` otherwise; nothing changes then).
+pub fn finishReplicationTransition(conn: *Conn, db: *sqlite.Database) Error!void {
+    if (!available) unreachable;
+    if (conn.role != .writer) return error.CommitSetNeedsRepair;
+    if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
+    defer conn.releaseAlone() catch {};
+    if (try replicationLayout(conn, db) != .interrupted) return;
+    try rollBackReplication(conn, db);
+}
+
+/// Return the set to the disabled layout, in the reverse order of
+/// `enableReplication`; the caller holds the set alone. Steps:
+///
+/// 1. Remove the replication state file and `<main>-repl/` (the commit
+///    point of a disable: the history is gone from here on).
+/// 2. A TRUNCATE checkpoint of every member.
+/// 3. Unprotect each store, then main (protect.zig: bytes 18/19 = 2, then
+///    the hidden WAL back to `-wal`).
+/// 4. One commit in main: `commit_protocol = 'cwal-2'`, `history_id`
+///    deleted.
+///
+/// Every step is idempotent, so an open that finds a state a crash left
+/// anywhere in an enable or a disable runs the whole sequence again.
+fn rollBackReplication(conn: *Conn, db: *sqlite.Database) Error!void {
+    const main_path = conn.paths[0];
+    // The history ends here: this handle's source must not gate the
+    // checkpoints below or copy into the archives being removed (#360).
+    conn.replDrop();
+    protect.removeStateDir(main_path, repl_state.dir_suffix, repl_state.file_name) catch |err| return mapProtectError(err);
+    try stopAfter(db, .repl_disable_state);
+
+    var schema_buffer: [max_set_members][:0]const u8 = undefined;
+    for (memberSchemas(conn, &schema_buffer)) |schema| try checkpointTruncate(db, schema);
+    try stopAfter(db, .repl_disable_checkpoints);
+
+    for (1..cwal.max_members) |slot| {
+        if (!conn.has(slot)) continue;
+        try setProtection(conn, db, slot, false);
+        try stopAfter(db, .repl_disable_unprotect_store);
+    }
+    try setProtection(conn, db, 0, false);
+    try stopAfter(db, .repl_disable_unprotect_main);
+
+    if (try commit_protocol.declaredProtocol(db) == .repl or try replication_identity.read(db) != null) {
+        try db.beginImmediate();
+        errdefer db.rollback() catch {};
+        try setAttachedMetadataValue(db, "main", commit_protocol.meta_key, commit_protocol.cwal_value);
+        try db.exec("delete from main._zova_meta where key = '" ++ replication_identity.meta_key ++ "'");
+        try db.commit();
+    }
+}
+
+/// Refuse to bind `path` if it is a file of a replication-enabled set (F9):
+/// checked before anything is written, the owner file included.
+pub fn refuseProtectedBind(path: []const u8) Error!void {
+    if (try isProtected(path)) {
+        filesystem.setDetail(error.BoundStoreInvalid, "{s} belongs to a replication-enabled set and cannot be bound into another set", .{path});
+        return error.BoundStoreInvalid;
+    }
 }
