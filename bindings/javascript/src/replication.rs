@@ -6,7 +6,7 @@ use napi_derive::napi;
 
 use crate::error::{invalid_argument_error, misuse_error, zova_error};
 
-/// Options for `enableReplication`. Byte limits of 0 or unset mean no limit.
+/// Options for `enableReplication`. A byte limit of 0 or unset selects the default limit.
 #[napi(object)]
 pub struct NativeReplicationOptions {
     /// `"invalidate"` (the default), `"retain"` or `"backpressure"`.

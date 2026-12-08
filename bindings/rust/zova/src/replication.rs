@@ -42,9 +42,9 @@ impl ReplicationPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReplicationOptions {
     pub policy: ReplicationPolicy,
-    /// Copy lag limit in bytes; 0 means no limit.
+    /// Copy lag limit in bytes; 0 selects the default limit.
     pub copy_lag_limit_bytes: u64,
-    /// Retention limit in bytes; 0 means no limit.
+    /// Retention limit in bytes; 0 selects the default limit.
     pub retention_limit_bytes: u64,
 }
 

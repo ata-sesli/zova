@@ -1169,8 +1169,8 @@ typedef struct zova_database_set_commit_protocol_request {
  * options.policy is a zova_replication_policy value, 0 meaning
  * ZOVA_REPLICATION_POLICY_INVALIDATE; any other value is
  * ZOVA_INVALID_ARGUMENT. copy_lag_limit_bytes and retention_limit_bytes 0
- * mean no limit. min_cut_interval_ms must be 0 (the default, 50 ms) until
- * the producer exists; another value is ZOVA_INVALID_ARGUMENT.
+ * select the default limit. min_cut_interval_ms must be 0 (the default,
+ * 50 ms) until the producer exists; another value is ZOVA_INVALID_ARGUMENT.
  *
  * zova_database_disable_replication discards the history, removes the
  * protection and returns the set to cwal-2, with the same preconditions. On

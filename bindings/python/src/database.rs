@@ -438,7 +438,7 @@ impl PyDatabase {
     /// Alpha: enable replication on this CWAL set, so its commits are
     /// recorded in a replication history a standby can follow. `policy` is
     /// "invalidate" (the default), "retain" or "backpressure"; a byte limit
-    /// of 0 means no limit. A set already replicating is left as it is and
+    /// of 0 selects the default limit. A set already replicating is left as it is and
     /// keeps its options.
     ///
     /// It needs a read-write CWAL handle (`ZOVA_MISUSE` on a plain WAL set),

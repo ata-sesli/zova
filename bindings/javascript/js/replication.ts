@@ -5,7 +5,7 @@ import { callNative } from "./errors.js";
 /** What a primary does when a standby falls behind its retention limits. */
 export type ReplicationPolicyName = "invalidate" | "retain" | "backpressure";
 
-/** Options for `enableReplication`. Byte limits of 0 or unset mean no limit. */
+/** Options for `enableReplication`. A byte limit of 0 or unset selects the default limit. */
 export interface ReplicationOptions {
   /** `"invalidate"` (the default), `"retain"` or `"backpressure"`. */
   policy?: ReplicationPolicyName;

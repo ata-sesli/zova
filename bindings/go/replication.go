@@ -28,13 +28,13 @@ const (
 )
 
 // ReplicationOptions are the options of EnableReplication. The zero value
-// selects the invalidate policy and no limits.
+// selects the invalidate policy and the default limits.
 type ReplicationOptions struct {
 	// Policy 0 selects ReplicationPolicyInvalidate.
 	Policy ReplicationPolicy
-	// CopyLagLimitBytes 0 means no limit.
+	// CopyLagLimitBytes 0 selects the default limit.
 	CopyLagLimitBytes uint64
-	// RetentionLimitBytes 0 means no limit.
+	// RetentionLimitBytes 0 selects the default limit.
 	RetentionLimitBytes uint64
 }
 
