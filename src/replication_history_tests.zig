@@ -363,6 +363,12 @@ fn sleepMs(ms: u64) void {
     _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
 }
 
+fn monotonicMs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
+}
+
 fn mainHistoryId(db: *Database) !replication.HistoryId {
     return (try replication_identity.read(&db.sqlite_db)).?;
 }
@@ -572,6 +578,8 @@ test "remintHistory: a valid history is given up; misuse without replication, in
 
 const a3_writers = 3;
 const a3_txns = 40;
+/// How long one writer may keep retrying Busy or Conflict in all.
+const a3_retry_ms = 120_000;
 
 /// One transaction of writer `w`: row `w<w>-<n>` in main's `t` and a vector
 /// with the same id in the store, committed together.
@@ -589,14 +597,21 @@ fn a3Txn(db: *Database, w: usize, n: usize) !void {
 
 /// A writer process: its transactions, retried on Busy or Conflict, and a
 /// TRUNCATE checkpoint every ten (the gate's inline copy, or Busy at once).
+/// Busy is immediate, so a retry costs microseconds while the holder's
+/// commit, checkpoint or copy can take tens of milliseconds (F_FULLFSYNC on
+/// macOS): the retries are bounded by time, with a short sleep, not by count.
 fn a3Writer(path: [:0]const u8, w: usize) noreturn {
     var db = open(path) catch std.c._exit(10);
+    const deadline = monotonicMs() + a3_retry_ms;
     for (0..a3_txns) |n| {
-        var tries: usize = 0;
-        while (true) : (tries += 1) {
+        while (true) {
             a3Txn(&db, w, n) catch |err| switch (err) {
                 error.Busy, error.Conflict => {
-                    if (tries > 10_000) std.c._exit(11);
+                    if (monotonicMs() > deadline) {
+                        std.debug.print("A3 writer {d}, transaction {d}: still {s} after {d} ms\n", .{ w, n, @errorName(err), a3_retry_ms });
+                        std.c._exit(11);
+                    }
+                    sleepMs(1);
                     continue;
                 },
                 else => {
