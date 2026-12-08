@@ -259,6 +259,96 @@ Rules:
   synced with `fsync`, and then the new directory and its parent directory
   are synced.
 
+## Standby sidecar
+
+A standby keeps, next to its main database file, the state that makes its
+apply crash-safe (notes/zova-2.0-replication-design.md 4.2): the received
+envelopes and the apply record. `src/replication_sidecar.zig` implements it.
+
+```
+<main>-standby/
+  apply                         the apply record
+  envelopes/<first_k>.seg       the envelope store: segment files of role 2
+```
+
+`<first_k>` is the segment's `first_k` in decimal, zero-padded to 20 digits.
+Other names in `envelopes/` are ignored.
+
+A missing sidecar, an `apply` file without a valid slot, or an envelope store
+that fails the rules below makes the standby refuse to open with
+`ReplicationNeedsBootstrap`: it must be created again from a bootstrap. A slot
+or segment of another `format_version` is refused with
+`UnsupportedZovaVersion`.
+
+### Apply record
+
+`apply` is exactly 8192 bytes: two slots of 4096 bytes, written and loaded
+like the replication state file's slots (the slot that does not hold the
+current record, the next `seq`, `fdatasync`; the valid slot with the higher
+`seq` wins).
+
+Slot:
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 8 | `magic` | `ZOVASAPP` |
+| 8 | 4 | `format_version` | 1 |
+| 12 | 4 | `slot_length` | 4096 |
+| 16 | 8 | `seq` | write sequence number, from 1 |
+| 24 | 16 | `history_id` | the history the standby follows |
+| 40 | 8 | `k` | the applied cut; 0 is the start of the history |
+| 48 | 8 | `cut_generation` | the `k` whose apply last changed which slots and incarnations exist; at most `k` |
+| 56 | 4 | `member_count` | 1 through 31 |
+| 60 | 68 | reserved | 0 |
+| 128 | 31 × 48 | members | `member_count` records, ascending by slot, slot 0 first; the rest 0 |
+| 4092 | 4 | `crc` | `crc32c` of bytes 0 through 4091 |
+
+Member record (the member at cut `k`, as the envelope entry that brought it
+there describes it):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `slot`, at most 30 |
+| 4 | 4 | `page_size`, a power of two from 512 through 65536 |
+| 8 | 4 | `db_pages` |
+| 12 | 4 | `frame` |
+| 16 | 8 | `incarnation`, nonzero |
+| 24 | 8 | `generation` |
+| 32 | 8 | `cumulative` |
+| 40 | 8 | reserved, 0 |
+
+### Envelope store
+
+- The store holds the received envelopes after the apply record's `k`, in
+  order, in segment files of role 2 with the record's `history_id`.
+  Consecutive segments continue each other's `k`, and the first envelope
+  after the record is `k + 1`; a gap is refused.
+- **Received** is the last stored envelope's `k`, or the record's `k` when the
+  store holds nothing after it.
+- An envelope is stored only if it is `received + 1`, names the record's
+  `history_id`, and continues the cut at `received`: a delta entry needs the
+  same slot, incarnation and page size at `received` and a `cumulative` that
+  does not decrease; a bootstrap entry needs a slot that is new or holds
+  another incarnation. A repeat of an envelope at or before `received` is
+  accepted and changes nothing.
+- An envelope is appended to the last segment and made durable before the
+  standby reports it as received. A new segment starts when the last one
+  would pass the segment size limit (64 MiB), or when it does not end at
+  `received`; its header is made durable with `fsync`, then its directory,
+  before anything is appended.
+- Only the last segment can end in a torn append; it is truncated at open. A
+  last segment with no envelope, or of at most 64 bytes with an invalid
+  header, is left over from a creation a crash cut short and is deleted.
+- A segment is deleted once a durable apply record covers every envelope in
+  it, except the last segment. Segments that a record covers and that a
+  crash left behind are deleted at open.
+- One standby handle owns the sidecar: it holds `flock(LOCK_EX)` on `apply`.
+  Readers read the record without the lock.
+- Creation follows #302: the directory `<main>-standby` must not exist; it and
+  `envelopes/` are created, `apply` is created exclusively, written in full
+  (slot 0 with `seq` 1, slot 1 zero) and synced with `fsync`, then
+  `envelopes/`, `<main>-standby` and the parent directory are synced.
+
 ## Limits
 
 - At most 31 entries per envelope (main and 30 bound stores).

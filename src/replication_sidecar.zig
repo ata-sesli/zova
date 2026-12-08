@@ -1,0 +1,770 @@
+//! The standby's sidecar (#363; notes/zova-2.0-replication-design.md 4.2,
+//! feasibility B8): the envelope store and the apply record, kept in
+//! `<main>-standby/` next to the standby's main file.
+//! docs/replication-format.md ("Standby sidecar") specifies the bytes.
+//!
+//! - `<main>-standby/apply`: the apply record, two fixed slots of
+//!   `record_slot_len` bytes. A write goes to the slot that does not hold the
+//!   current record, with the next sequence number and a CRC-32C, and is
+//!   synced. A torn write leaves the older slot valid; a load takes the
+//!   newest valid slot. The record names the applied position (history_id,
+//!   k), the members at cut k (slot, incarnation, Zova generation position,
+//!   page size and page count) and `cut_generation`, the k whose apply last
+//!   changed which slots and incarnations exist.
+//! - `<main>-standby/envelopes/<first_k>.seg`: the envelope store, segment
+//!   files of role 2 (`replication_format.SegmentRole.standby`) holding the
+//!   received envelopes after the apply record's k, in order.
+//!
+//! Durability:
+//! - Creation follows #302: the directories and the record file are created,
+//!   the file is written in full and synced, then the new directories and
+//!   the parent are synced.
+//! - A received envelope is appended and synced before `receive` returns, so
+//!   the standby may acknowledge it as received. A new segment's header is
+//!   synced, and then its directory, before an envelope is appended to it.
+//! - A segment is deleted only after a durable apply record covers every
+//!   envelope in it.
+//!
+//! Recovery fails closed. A missing sidecar, no valid record slot, a gap
+//! between the record and the stored envelopes, or a damaged segment other
+//! than a torn append at the very end is `ReplicationNeedsBootstrap`. A torn
+//! append at the end was never acknowledged and is truncated.
+//!
+//! One `Sidecar` per standby: `open` takes `flock(LOCK_EX | LOCK_NB)` on the
+//! record file and returns `Busy` while another handle holds it. Readers of
+//! the record (`readRecord`) take no lock.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const sys = @import("cwal_sys");
+const format = @import("replication_format.zig");
+const defaultIo = @import("database/paths.zig").defaultIo;
+
+const crc32c = std.hash.crc.@"CRC-32/ISCSI";
+
+pub const HistoryId = format.HistoryId;
+
+pub const Error = error{
+    Io,
+    NoMemory,
+    /// Another handle has the standby open.
+    Busy,
+    UnsupportedZovaVersion,
+    /// The envelope's bytes are invalid, or it does not continue the
+    /// standby's cut: a delta for a slot or incarnation the previous cut does
+    /// not have, a page size change, a bootstrap of an unchanged
+    /// incarnation, or a cumulative count that goes back.
+    ReplicationFormatCorrupt,
+    /// The sidecar is missing or invalid: create the standby again from a
+    /// bootstrap.
+    ReplicationNeedsBootstrap,
+    /// The envelope names another history.
+    ReplicationHistoryMismatch,
+    /// The envelope is not `received + 1` (or an earlier, repeated one).
+    ReplicationEnvelopeOutOfOrder,
+};
+
+pub const dir_suffix = "-standby";
+pub const record_name = "apply";
+pub const envelopes_name = "envelopes";
+pub const segment_extension = ".seg";
+/// `first_k` in decimal, zero-padded so names sort by k.
+pub const segment_digits = 20;
+
+pub const record_magic = "ZOVASAPP";
+pub const record_version: u32 = 1;
+pub const record_slot_len = 4096;
+pub const record_file_len = 2 * record_slot_len;
+pub const record_header_len = 128;
+pub const record_member_len = 48;
+pub const record_crc_offset = record_slot_len - 4;
+pub const max_members = format.max_entries;
+
+/// A new segment starts once the current one would pass this size. An
+/// envelope larger than the limit gets a segment of its own.
+pub const default_segment_limit: u64 = 64 << 20;
+
+/// A standby position (O3): the history and the cut k.
+pub const Position = struct {
+    history_id: HistoryId,
+    k: u64,
+};
+
+/// A member of the cut: its slot and incarnation, its Zova generation
+/// position at the cut (the envelope entry's fields), its page size and its
+/// page count.
+pub const Member = struct {
+    slot: u8,
+    incarnation: u64,
+    generation: u64 = 0,
+    frame: u32 = 0,
+    cumulative: u64 = 0,
+    page_size: u32,
+    db_pages: u32,
+
+    fn ofEntry(entry: format.EntryView) Member {
+        return .{
+            .slot = @intCast(entry.slot),
+            .incarnation = entry.incarnation,
+            .generation = entry.generation,
+            .frame = entry.frame,
+            .cumulative = entry.cumulative,
+            .page_size = entry.page_size,
+            .db_pages = entry.db_pages,
+        };
+    }
+};
+
+/// The members of one cut, ascending by slot, main first.
+pub const Cut = struct {
+    len: u32 = 0,
+    members: [max_members]Member = undefined,
+
+    pub fn slice(cut: *const Cut) []const Member {
+        return cut.members[0..cut.len];
+    }
+
+    pub fn find(cut: *const Cut, slot: u32) ?Member {
+        for (cut.slice()) |member| if (member.slot == slot) return member;
+        return null;
+    }
+
+    /// The same slots with the same incarnations.
+    pub fn sameMembership(a: *const Cut, b: *const Cut) bool {
+        if (a.len != b.len) return false;
+        for (a.slice(), b.slice()) |x, y| if (x.slot != y.slot or x.incarnation != y.incarnation) return false;
+        return true;
+    }
+
+    /// The cut an envelope ends at.
+    pub fn ofEnvelope(view: format.EnvelopeView) Cut {
+        var cut: Cut = .{};
+        var entries = view.entries();
+        while (entries.next()) |entry| {
+            cut.members[cut.len] = Member.ofEntry(entry);
+            cut.len += 1;
+        }
+        return cut;
+    }
+
+    fn valid(cut: *const Cut) bool {
+        if (cut.len == 0 or cut.len > max_members) return false;
+        var previous: ?u8 = null;
+        for (cut.slice()) |member| {
+            if (previous) |p| {
+                if (member.slot <= p) return false;
+            } else if (member.slot != 0) return false;
+            previous = member.slot;
+            if (member.slot > format.max_slot or member.incarnation == 0) return false;
+            if (member.page_size < format.min_page_size or member.page_size > format.max_page_size or !std.math.isPowerOfTwo(member.page_size)) return false;
+        }
+        return true;
+    }
+};
+
+/// The applied position and the cut at it.
+pub const Record = struct {
+    history_id: HistoryId,
+    k: u64,
+    /// The k whose apply last changed the set of (slot, incarnation) pairs;
+    /// at most `k`.
+    cut_generation: u64,
+    cut: Cut,
+};
+
+pub fn encodeRecordSlot(record: *const Record, seq: u64, out: *[record_slot_len]u8) void {
+    std.debug.assert(seq != 0 and record.cut.valid() and record.cut_generation <= record.k);
+    @memset(out, 0);
+    @memcpy(out[0..8], record_magic);
+    put32(out, 8, record_version);
+    put32(out, 12, record_slot_len);
+    put64(out, 16, seq);
+    @memcpy(out[24..40], &record.history_id);
+    put64(out, 40, record.k);
+    put64(out, 48, record.cut_generation);
+    put32(out, 56, record.cut.len);
+    for (record.cut.slice(), 0..) |member, i| {
+        const off = record_header_len + i * record_member_len;
+        put32(out, off, member.slot);
+        put32(out, off + 4, member.page_size);
+        put32(out, off + 8, member.db_pages);
+        put32(out, off + 12, member.frame);
+        put64(out, off + 16, member.incarnation);
+        put64(out, off + 24, member.generation);
+        put64(out, off + 32, member.cumulative);
+    }
+    put32(out, record_crc_offset, crc32c.hash(out[0..record_crc_offset]));
+}
+
+pub const DecodedRecord = struct { seq: u64, record: Record };
+
+/// Check one record slot. A slot that is not a record of this version (torn,
+/// zero, or failing its CRC or the field rules) is `ReplicationNeedsBootstrap`;
+/// a record of another version is `UnsupportedZovaVersion`.
+pub fn decodeRecordSlot(bytes: *const [record_slot_len]u8) Error!DecodedRecord {
+    if (!std.mem.eql(u8, bytes[0..8], record_magic)) return error.ReplicationNeedsBootstrap;
+    if (get32(bytes, 8) != record_version) return error.UnsupportedZovaVersion;
+    if (get32(bytes, 12) != record_slot_len) return error.ReplicationNeedsBootstrap;
+    if (crc32c.hash(bytes[0..record_crc_offset]) != get32(bytes, record_crc_offset)) return error.ReplicationNeedsBootstrap;
+    const seq = get64(bytes, 16);
+    var record: Record = .{ .history_id = bytes[24..40].*, .k = get64(bytes, 40), .cut_generation = get64(bytes, 48), .cut = .{} };
+    const len = get32(bytes, 56);
+    if (seq == 0 or len == 0 or len > max_members or record.cut_generation > record.k) return error.ReplicationNeedsBootstrap;
+    if (get32(bytes, 60) != 0 or !std.mem.allEqual(u8, bytes[64..record_header_len], 0)) return error.ReplicationNeedsBootstrap;
+    for (0..len) |i| {
+        const off = record_header_len + i * record_member_len;
+        const slot = get32(bytes, off);
+        if (slot > format.max_slot or !std.mem.allEqual(u8, bytes[off + 40 .. off + record_member_len], 0)) return error.ReplicationNeedsBootstrap;
+        record.cut.members[i] = .{
+            .slot = @intCast(slot),
+            .page_size = get32(bytes, off + 4),
+            .db_pages = get32(bytes, off + 8),
+            .frame = get32(bytes, off + 12),
+            .incarnation = get64(bytes, off + 16),
+            .generation = get64(bytes, off + 24),
+            .cumulative = get64(bytes, off + 32),
+        };
+    }
+    record.cut.len = len;
+    if (!record.cut.valid()) return error.ReplicationNeedsBootstrap;
+    if (!std.mem.allEqual(u8, bytes[record_header_len + len * record_member_len .. record_crc_offset], 0)) return error.ReplicationNeedsBootstrap;
+    return .{ .seq = seq, .record = record };
+}
+
+pub const FoundRecord = struct { index: u1, decoded: DecodedRecord };
+
+/// The newest valid slot. Another version in either slot is refused, not
+/// skipped: a newer build wrote it.
+pub fn decodeRecordFile(bytes: *const [record_file_len]u8) Error!FoundRecord {
+    var best: ?FoundRecord = null;
+    for (0..2) |i| {
+        const decoded = decodeRecordSlot(bytes[i * record_slot_len ..][0..record_slot_len]) catch |err| switch (err) {
+            error.ReplicationNeedsBootstrap => continue,
+            else => return err,
+        };
+        if (best == null or decoded.seq > best.?.decoded.seq) best = .{ .index = @intCast(i), .decoded = decoded };
+    }
+    return best orelse error.ReplicationNeedsBootstrap;
+}
+
+/// Check that envelope `view` continues `previous`, the cut at `view.k - 1`.
+pub fn checkContinues(previous: *const Cut, view: format.EnvelopeView) Error!void {
+    var entries = view.entries();
+    while (entries.next()) |entry| {
+        const before = previous.find(entry.slot);
+        switch (entry.kind) {
+            .delta => {
+                const member = before orelse return error.ReplicationFormatCorrupt;
+                if (member.incarnation != entry.incarnation or member.page_size != entry.page_size or entry.cumulative < member.cumulative) return error.ReplicationFormatCorrupt;
+            },
+            .bootstrap => if (before) |member| {
+                if (member.incarnation == entry.incarnation) return error.ReplicationFormatCorrupt;
+            },
+        }
+    }
+}
+
+/// `<main>-standby`, the sidecar directory of the standby whose main file is
+/// `main_path`.
+pub fn dirPath(buffer: []u8, main_path: []const u8) Error![:0]u8 {
+    return std.fmt.bufPrintSentinel(buffer, "{s}" ++ dir_suffix, .{main_path}, 0) catch error.Io;
+}
+
+/// Whether `main_path` has a sidecar directory, valid or not.
+pub fn exists(main_path: []const u8) bool {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dirPath(&buffer, main_path) catch return false;
+    return sys.access(dir.ptr, sys.F_OK) == 0;
+}
+
+/// Read the current apply record without taking the standby's lock.
+pub fn readRecord(main_path: []const u8) Error!Record {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&buffer, "{s}" ++ dir_suffix ++ "/" ++ record_name, .{main_path}, 0) catch return error.Io;
+    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    if (fd < 0) return error.ReplicationNeedsBootstrap;
+    defer _ = sys.close(fd);
+    var bytes: [record_file_len]u8 = undefined;
+    try readExact(fd, &bytes, 0);
+    return (try decodeRecordFile(&bytes)).decoded.record;
+}
+
+const Segment = struct {
+    first_k: u64,
+    /// `first_k - 1` while it holds no envelope.
+    last_k: u64,
+    len: u64,
+};
+
+pub const Sidecar = struct {
+    allocator: std.mem.Allocator,
+    /// `<main>-standby`.
+    dir: [:0]u8,
+    record_fd: c_int,
+    record: Record,
+    record_index: u1,
+    record_seq: u64,
+    /// Segments in k order. Only the last one is appended to.
+    segments: std.ArrayList(Segment) = .empty,
+    /// fd of the last segment, opened for appends; -1 until needed.
+    tail_fd: c_int = -1,
+    /// Every envelope up to here is durable in the store (or applied).
+    received_k: u64,
+    /// The cut at `received_k`.
+    received_cut: Cut,
+    segment_limit: u64 = default_segment_limit,
+    /// Set by a failed write: the bytes it wrote may be visible without being
+    /// durable. Every later write is refused; the caller closes this handle
+    /// and opens the standby again, which recovers.
+    poisoned: bool = false,
+    /// Test observation of the write order.
+    trace: ?*const fn (Event) void = null,
+    /// Test fault injection: the write fails with `Io` right after this
+    /// event, which leaves the files as a crash there would.
+    fail_after: ?Event = null,
+
+    pub const Event = enum {
+        segment_created,
+        segment_dir_synced,
+        envelope_written,
+        envelope_synced,
+        record_written,
+        record_synced,
+        segment_deleted,
+    };
+
+    /// Create the sidecar of the standby whose main file is `main_path`,
+    /// with `initial` as its apply record. The sidecar directory must not
+    /// exist yet. Follows #302.
+    pub fn create(main_path: []const u8, initial: *const Record) Error!void {
+        var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const dir = try dirPath(&dir_buffer, main_path);
+        if (std.c.mkdir(dir.ptr, 0o755) != 0) return error.Io;
+        var envelopes_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const envelopes_dir = std.fmt.bufPrintSentinel(&envelopes_buffer, "{s}/" ++ envelopes_name, .{dir}, 0) catch return error.Io;
+        if (std.c.mkdir(envelopes_dir.ptr, 0o755) != 0) return error.Io;
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/" ++ record_name, .{dir}, 0) catch return error.Io;
+        const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
+        if (fd < 0) return error.Io;
+        defer _ = sys.close(fd);
+        var bytes: [record_file_len]u8 = @splat(0);
+        encodeRecordSlot(initial, 1, bytes[0..record_slot_len]);
+        try writeAll(fd, &bytes, 0);
+        // A new file: fsync, not fdatasync, so its size reaches the disk.
+        if (syncDurably(fd, .full) != 0) return error.Io;
+        try syncDir(envelopes_dir);
+        try syncDir(dir);
+        try syncDir(parentOf(dir));
+    }
+
+    /// Open the sidecar and recover it: load the newest valid record, check
+    /// the stored envelopes after it, truncate a torn append at the end and
+    /// delete segments the record covers.
+    pub fn open(allocator: std.mem.Allocator, main_path: []const u8) Error!Sidecar {
+        var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const dir = allocator.dupeSentinel(u8, try dirPath(&dir_buffer, main_path), 0) catch return error.NoMemory;
+        errdefer allocator.free(dir);
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/" ++ record_name, .{dir}, 0) catch return error.Io;
+        const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
+        if (fd < 0) return error.ReplicationNeedsBootstrap;
+        errdefer _ = sys.close(fd);
+        while (sys.flock(fd, sys.LOCK_EX | sys.LOCK_NB) != 0) {
+            const errno = std.c._errno().*;
+            if (errno == sys.EINTR) continue;
+            if (errno == sys.EWOULDBLOCK) return error.Busy;
+            return error.Io;
+        }
+        var bytes: [record_file_len]u8 = undefined;
+        try readExact(fd, &bytes, 0);
+        const found = try decodeRecordFile(&bytes);
+        var sidecar: Sidecar = .{
+            .allocator = allocator,
+            .dir = dir,
+            .record_fd = fd,
+            .record = found.decoded.record,
+            .record_index = found.index,
+            .record_seq = found.decoded.seq,
+            .received_k = found.decoded.record.k,
+            .received_cut = found.decoded.record.cut,
+        };
+        errdefer sidecar.segments.deinit(allocator);
+        try sidecar.recoverStore();
+        return sidecar;
+    }
+
+    pub fn close(self: *Sidecar) void {
+        if (self.tail_fd >= 0) _ = sys.close(self.tail_fd);
+        _ = sys.close(self.record_fd);
+        self.segments.deinit(self.allocator);
+        self.allocator.free(self.dir);
+        self.* = undefined;
+    }
+
+    pub fn received(self: *const Sidecar) Position {
+        return .{ .history_id = self.record.history_id, .k = self.received_k };
+    }
+
+    /// Make envelope `bytes` durable in the store. True if it was stored;
+    /// false for a repeat of an envelope already received (no change).
+    pub fn receive(self: *Sidecar, bytes: []const u8) Error!bool {
+        const view = try format.decode(bytes);
+        if (!std.mem.eql(u8, &view.history_id, &self.record.history_id)) return error.ReplicationHistoryMismatch;
+        if (view.k <= self.received_k) return false;
+        if (view.k != self.received_k + 1) return error.ReplicationEnvelopeOutOfOrder;
+        try checkContinues(&self.received_cut, view);
+        if (self.poisoned) return error.Io;
+        errdefer self.poisoned = true;
+
+        const needs_segment = if (self.segments.items.len == 0) true else blk: {
+            const tail = self.segments.items[self.segments.items.len - 1];
+            if (tail.last_k + 1 != view.k) break :blk true;
+            break :blk tail.last_k >= tail.first_k and tail.len + bytes.len > self.segment_limit;
+        };
+        if (needs_segment) try self.startSegment(view.k);
+        const tail = &self.segments.items[self.segments.items.len - 1];
+        if (self.tail_fd < 0) self.tail_fd = try self.openSegment(tail.first_k, sys.O_RDWR);
+        try writeAll(self.tail_fd, bytes, tail.len);
+        try self.reached(.envelope_written);
+        if (syncDurably(self.tail_fd, .data) != 0) return error.Io;
+        try self.reached(.envelope_synced);
+        tail.len += bytes.len;
+        tail.last_k = view.k;
+        self.received_k = view.k;
+        self.received_cut = Cut.ofEnvelope(view);
+        return true;
+    }
+
+    /// Store `record` as the apply record, then delete the segments it
+    /// covers. `record.k` must be received, and not behind the current
+    /// record.
+    pub fn writeRecord(self: *Sidecar, record: *const Record) Error!void {
+        std.debug.assert(record.k >= self.record.k and record.k <= self.received_k);
+        std.debug.assert(std.mem.eql(u8, &record.history_id, &self.record.history_id));
+        if (self.poisoned) return error.Io;
+        errdefer self.poisoned = true;
+        const next: u1 = self.record_index ^ 1;
+        var bytes: [record_slot_len]u8 = undefined;
+        encodeRecordSlot(record, self.record_seq + 1, &bytes);
+        try writeAll(self.record_fd, &bytes, @as(u64, next) * record_slot_len);
+        try self.reached(.record_written);
+        if (syncDurably(self.record_fd, .data) != 0) return error.Io;
+        try self.reached(.record_synced);
+        self.record_index = next;
+        self.record_seq += 1;
+        self.record = record.*;
+        try self.prune();
+    }
+
+    /// Read the envelopes after `after_k` in order (for apply and redo).
+    pub fn envelopes(self: *const Sidecar, after_k: u64) Cursor {
+        return .{ .sidecar = self, .next_k = after_k + 1 };
+    }
+
+    pub const Cursor = struct {
+        sidecar: *const Sidecar,
+        next_k: u64,
+        buffer: []u8 = &.{},
+        reader: ?format.SegmentReader = null,
+
+        pub fn deinit(cursor: *Cursor) void {
+            cursor.sidecar.allocator.free(cursor.buffer);
+            cursor.* = undefined;
+        }
+
+        /// The next stored envelope, or null after `received`. The view
+        /// borrows the cursor's buffer until the next call.
+        pub fn next(cursor: *Cursor) Error!?format.EnvelopeView {
+            const sidecar = cursor.sidecar;
+            if (cursor.next_k > sidecar.received_k) return null;
+            var loaded = false;
+            while (true) {
+                if (cursor.reader) |*reader| {
+                    switch (try reader.next()) {
+                        .envelope => |view| {
+                            if (view.k < cursor.next_k) continue;
+                            if (view.k != cursor.next_k) return error.ReplicationNeedsBootstrap;
+                            cursor.next_k += 1;
+                            return view;
+                        },
+                        // The store was checked at open and only grows: a
+                        // segment just read that lacks the envelope was
+                        // changed behind the standby's back.
+                        .end, .torn => if (loaded) return error.ReplicationNeedsBootstrap,
+                    }
+                }
+                const segment = for (sidecar.segments.items) |s| {
+                    if (s.first_k <= cursor.next_k and cursor.next_k <= s.last_k) break s;
+                } else return error.ReplicationNeedsBootstrap;
+                sidecar.allocator.free(cursor.buffer);
+                cursor.buffer = &.{};
+                cursor.reader = null;
+                cursor.buffer = try sidecar.readSegment(segment);
+                cursor.reader = format.SegmentReader.init(cursor.buffer) catch return error.ReplicationNeedsBootstrap;
+                loaded = true;
+            }
+        }
+    };
+
+    fn reached(self: *Sidecar, event: Event) Error!void {
+        if (self.trace) |t| t(event);
+        if (self.fail_after == event) return error.Io;
+    }
+
+    fn segmentPath(self: *const Sidecar, buffer: []u8, first_k: u64) Error![:0]u8 {
+        return std.fmt.bufPrintSentinel(buffer, "{s}/" ++ envelopes_name ++ "/{d:0>20}" ++ segment_extension, .{ self.dir, first_k }, 0) catch error.Io;
+    }
+
+    fn envelopesDir(self: *const Sidecar, buffer: []u8) Error![:0]u8 {
+        return std.fmt.bufPrintSentinel(buffer, "{s}/" ++ envelopes_name, .{self.dir}, 0) catch error.Io;
+    }
+
+    fn openSegment(self: *const Sidecar, first_k: u64, flags: c_int) Error!c_int {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const fd = libc.open((try self.segmentPath(&buffer, first_k)).ptr, flags | sys.O_CLOEXEC, 0);
+        if (fd < 0) return error.Io;
+        return fd;
+    }
+
+    /// Create segment `first_k` with its header, synced with its directory
+    /// before anything is appended.
+    fn startSegment(self: *Sidecar, first_k: u64) Error!void {
+        self.segments.ensureUnusedCapacity(self.allocator, 1) catch return error.NoMemory;
+        if (self.tail_fd >= 0) _ = sys.close(self.tail_fd);
+        self.tail_fd = -1;
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try self.segmentPath(&buffer, first_k);
+        const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
+        if (fd < 0) return error.Io;
+        self.tail_fd = fd;
+        var header: [format.segment_header_len]u8 = undefined;
+        (format.SegmentHeader{ .role = .standby, .history_id = self.record.history_id, .first_k = first_k }).encode(&header);
+        try writeAll(fd, &header, 0);
+        if (syncDurably(fd, .full) != 0) return error.Io;
+        try self.reached(.segment_created);
+        var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try syncDir(try self.envelopesDir(&dir_buffer));
+        try self.reached(.segment_dir_synced);
+        self.segments.appendAssumeCapacity(.{ .first_k = first_k, .last_k = first_k - 1, .len = format.segment_header_len });
+    }
+
+    /// Delete the segments the record covers. The last segment stays while
+    /// it can take the next envelope.
+    fn prune(self: *Sidecar) Error!void {
+        var removed: usize = 0;
+        for (self.segments.items, 0..) |segment, i| {
+            if (segment.last_k > self.record.k) break;
+            if (i == self.segments.items.len - 1) break;
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            if (sys.unlink((try self.segmentPath(&buffer, segment.first_k)).ptr) != 0) return error.Io;
+            try self.reached(.segment_deleted);
+            removed += 1;
+        }
+        if (removed != 0) {
+            const items = self.segments.items;
+            std.mem.copyForwards(Segment, items[0 .. items.len - removed], items[removed..]);
+            self.segments.items.len -= removed;
+        }
+    }
+
+    fn readSegment(self: *const Sidecar, segment: Segment) Error![]u8 {
+        const fd = try self.openSegment(segment.first_k, sys.O_RDONLY);
+        defer _ = sys.close(fd);
+        const len = std.math.cast(usize, segment.len) orelse return error.NoMemory;
+        const bytes = self.allocator.alloc(u8, len) catch return error.NoMemory;
+        errdefer self.allocator.free(bytes);
+        readExact(fd, bytes, 0) catch return error.ReplicationNeedsBootstrap;
+        return bytes;
+    }
+
+    /// Open-time check of the envelope store (see the module comment).
+    fn recoverStore(self: *Sidecar) Error!void {
+        var names: std.ArrayList(u64) = .empty;
+        defer names.deinit(self.allocator);
+        try self.listSegments(&names);
+        std.mem.sort(u64, names.items, {}, std.sort.asc(u64));
+
+        for (names.items, 0..) |first_k, index| {
+            const last = index == names.items.len - 1;
+            const fd = try self.openSegment(first_k, sys.O_RDWR);
+            defer _ = sys.close(fd);
+            const size = fileSize(fd) orelse return error.Io;
+            const bytes = self.allocator.alloc(u8, std.math.cast(usize, size) orelse return error.NoMemory) catch return error.NoMemory;
+            defer self.allocator.free(bytes);
+            try readExact(fd, bytes, 0);
+            var reader = format.SegmentReader.init(bytes) catch |err| switch (err) {
+                error.UnsupportedZovaVersion => return err,
+                error.ReplicationFormatCorrupt => {
+                    // A segment whose creation a crash cut short holds no
+                    // envelope: its header is synced before any append.
+                    if (last and size <= format.segment_header_len) {
+                        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                        if (sys.unlink((try self.segmentPath(&buffer, first_k)).ptr) != 0) return error.Io;
+                        continue;
+                    }
+                    return error.ReplicationNeedsBootstrap;
+                },
+            };
+            if (reader.header.role != .standby or reader.header.first_k != first_k or !std.mem.eql(u8, &reader.header.history_id, &self.record.history_id)) return error.ReplicationNeedsBootstrap;
+            if (self.segments.items.len != 0) {
+                const previous = self.segments.items[self.segments.items.len - 1];
+                if (first_k != previous.last_k + 1) return error.ReplicationNeedsBootstrap;
+            }
+            var segment: Segment = .{ .first_k = first_k, .last_k = first_k - 1, .len = format.segment_header_len };
+            while (true) {
+                const item = reader.next() catch |err| switch (err) {
+                    error.UnsupportedZovaVersion => return err,
+                    error.ReplicationFormatCorrupt => return error.ReplicationNeedsBootstrap,
+                };
+                switch (item) {
+                    .end => break,
+                    .torn => |offset| {
+                        // Only an append to the last segment can be torn; it
+                        // was never acknowledged.
+                        if (!last) return error.ReplicationNeedsBootstrap;
+                        if (sys.ftruncate(fd, @intCast(offset)) != 0) return error.Io;
+                        if (syncDurably(fd, .full) != 0) return error.Io;
+                        break;
+                    },
+                    .envelope => |view| {
+                        segment.last_k = view.k;
+                        segment.len = reader.off;
+                        if (view.k <= self.record.k) continue;
+                        if (view.k != self.received_k + 1) return error.ReplicationNeedsBootstrap;
+                        checkContinues(&self.received_cut, view) catch return error.ReplicationNeedsBootstrap;
+                        self.received_k = view.k;
+                        self.received_cut = Cut.ofEnvelope(view);
+                    },
+                }
+            }
+            // An empty last segment (a crash right after its creation) is
+            // deleted: the next receive starts the segment it needs.
+            if (last and segment.last_k < segment.first_k) {
+                var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                if (sys.unlink((try self.segmentPath(&buffer, first_k)).ptr) != 0) return error.Io;
+                continue;
+            }
+            self.segments.append(self.allocator, segment) catch return error.NoMemory;
+        }
+        // Segments the record covers are left over from a crash between the
+        // record and the deletion.
+        if (!self.poisoned) try self.prune();
+    }
+
+    fn listSegments(self: *Sidecar, names: *std.ArrayList(u64)) Error!void {
+        const io = defaultIo();
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try self.envelopesDir(&buffer);
+        var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return error.ReplicationNeedsBootstrap;
+        defer dir.close(io);
+        var iterator = dir.iterate();
+        while (true) {
+            const entry = (iterator.next(io) catch return error.Io) orelse break;
+            const name = entry.name;
+            // Other names (an editor's or the OS's files) are not the store's.
+            if (name.len != segment_digits + segment_extension.len or !std.mem.endsWith(u8, name, segment_extension)) continue;
+            const first_k = std.fmt.parseInt(u64, name[0..segment_digits], 10) catch continue;
+            if (entry.kind != .file or first_k == 0) return error.ReplicationNeedsBootstrap;
+            names.append(self.allocator, first_k) catch return error.NoMemory;
+        }
+    }
+};
+
+/// Darwin's fsync does not flush the drive cache; F_FULLFSYNC does, with
+/// fsync as the fallback for a filesystem without it (as `cwal.zig`).
+const full_fsync = builtin.os.tag.isDarwin();
+
+fn syncDurably(fd: c_int, kind: enum { data, full }) c_int {
+    if (full_fsync) {
+        if (sys.fcntl(fd, sys.F_FULLFSYNC, @as(c_int, 0)) == 0) return 0;
+        return sys.fsync(fd);
+    } else return switch (kind) {
+        .data => std.c.fdatasync(fd),
+        .full => sys.fsync(fd),
+    };
+}
+
+fn syncDir(path: [:0]const u8) Error!void {
+    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+    if (fd < 0) return error.Io;
+    defer _ = sys.close(fd);
+    if (syncDurably(fd, .full) != 0) return error.Io;
+}
+
+/// `path`'s parent directory, NUL-terminated in place of the last separator,
+/// or "." for a bare name.
+fn parentOf(path: [:0]u8) [:0]const u8 {
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return ".";
+    if (slash == 0) return "/";
+    path[slash] = 0;
+    return path[0..slash :0];
+}
+
+fn fileSize(fd: c_int) ?u64 {
+    const end = sys.lseek(fd, 0, sys.SEEK_END);
+    if (end < 0) return null;
+    return @intCast(end);
+}
+
+fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = libc.pwrite(fd, bytes[done..].ptr, bytes.len - done, offset + done);
+        if (n < 0) {
+            if (std.c._errno().* == sys.EINTR) continue;
+            return error.Io;
+        }
+        if (n == 0) return error.Io;
+        done += @intCast(n);
+    }
+}
+
+/// Read exactly `bytes.len` bytes. A short file was not written by this
+/// module: `ReplicationNeedsBootstrap`.
+fn readExact(fd: c_int, bytes: []u8, offset: u64) Error!void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = libc.pread(fd, bytes[done..].ptr, bytes.len - done, offset + done);
+        if (n < 0) {
+            if (std.c._errno().* == sys.EINTR) continue;
+            return error.Io;
+        }
+        if (n == 0) return error.ReplicationNeedsBootstrap;
+        done += @intCast(n);
+    }
+}
+
+/// `open`, `pread` and `pwrite` go through `std.c`, as in `repl_state.zig`;
+/// every other libc function this file shares with `cwal.zig` (`access`,
+/// `unlink`, `close`, `lseek`) goes through `cwal_sys` as there. Generated
+/// C must not declare one function with two types.
+const libc = struct {
+    fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
+        return std.c.open(path, @bitCast(@as(@Int(.unsigned, @bitSizeOf(std.c.O)), @intCast(flags))), mode);
+    }
+
+    fn pread(fd: c_int, buf: [*]u8, len: usize, offset: u64) isize {
+        return std.c.pread(fd, buf, len, @intCast(offset));
+    }
+
+    fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: u64) isize {
+        return std.c.pwrite(fd, buf, len, @intCast(offset));
+    }
+};
+
+fn get32(bytes: []const u8, off: usize) u32 {
+    return std.mem.readInt(u32, bytes[off..][0..4], .little);
+}
+
+fn get64(bytes: []const u8, off: usize) u64 {
+    return std.mem.readInt(u64, bytes[off..][0..8], .little);
+}
+
+fn put32(bytes: []u8, off: usize, value: u32) void {
+    std.mem.writeInt(u32, bytes[off..][0..4], value, .little);
+}
+
+fn put64(bytes: []u8, off: usize, value: u64) void {
+    std.mem.writeInt(u64, bytes[off..][0..8], value, .little);
+}
