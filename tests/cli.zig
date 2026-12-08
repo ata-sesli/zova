@@ -6873,12 +6873,12 @@ test "cli info, doctor, format and migrate report a cwal-2-repl set" {
     // Only a CWAL build can make the set.
     if (try zova.probeCommitProtocol(db_path) != .cwal) return error.SkipZigTest;
     {
-        var raw = try zova.sqlite.Database.open(db_path);
-        defer raw.deinit();
-        try raw.exec("update _zova_meta set value = 'cwal-2-repl' where key = 'commit_protocol'");
-        try raw.exec("insert into _zova_meta (key, value) values ('history_id', '00112233445566778899aabbccddeeff')");
-        try raw.exec("pragma wal_checkpoint(truncate)");
+        var db = try zova.Database.open(db_path);
+        defer db.deinit();
+        try db.enableReplication(.{});
     }
+    // Every file is protected (#359): the CLI reads it through Zova.
+    try std.testing.expect(try zova.isReplicationProtected(db_path));
 
     var info = try runCli(&.{ "zova", "info", db_path });
     defer info.deinit();

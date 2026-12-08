@@ -54,7 +54,8 @@ pub fn probeDatabaseFormat(path: [:0]const u8) Error!DatabaseFormatInfo {
     if (!isZovaPath(path)) return error.NotZovaPath;
     try ensurePathExists(path);
 
-    var raw = sqlite.Database.openWithFlags(path, .read_only) catch |err| switch (err) {
+    // A file of a replication-enabled set reads through the CWAL VFS (#359).
+    var raw = cwal_set.openReadOnly(path) catch |err| switch (err) {
         error.SqliteError => return error.NotZovaDatabase,
         else => return err,
     };
@@ -611,7 +612,7 @@ pub fn sourceAccess(source_path: [:0]const u8) Error!SourceAccess {
 
 pub fn openMigrationSource(path: [:0]const u8, access: SourceAccess) Error!sqlite.Database {
     return switch (access) {
-        .read_only => sqlite.Database.openWithFlags(path, .read_only),
+        .read_only => cwal_set.openReadOnly(path),
         .immutable => if (comptime cwal_set.available) cwal_set.openImmutable(path) else error.UnsupportedZovaVersion,
     };
 }
@@ -689,7 +690,7 @@ fn commitProtocolValue(path: [:0]const u8, access: SourceAccess) Error!?[]u8 {
             else => return err,
         }
     }
-    var raw = try sqlite.Database.openWithFlags(path, .read_only);
+    var raw = try cwal_set.openReadOnly(path);
     defer raw.deinit();
     return metadataValueAlloc(std.heap.c_allocator, &raw, commit_protocol.meta_key);
 }

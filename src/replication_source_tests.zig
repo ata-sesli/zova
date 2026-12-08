@@ -48,13 +48,12 @@ const Set = struct {
             var db = try Database.create(self.main);
             defer db.deinit();
             try db.exec("create table t(x, y)");
+            // Enabling ends at the state file's creation (#359); no stream
+            // is started yet.
+            try db.enableReplication(.{});
         }
-        try execRaw(self.main, "update _zova_meta set value = 'cwal-2-repl' where key = 'commit_protocol'; " ++
-            "insert into _zova_meta (key, value) values ('history_id', '00112233445566778899aabbccddeeff'); " ++
-            "pragma wal_checkpoint(truncate)");
-        try repl_state.File.create(self.main, &.{ .history_id = history });
-        // No `replStart`: the open finishes the enable (every member absent,
-        // no envelope yet).
+        // The open finishes the enable (every member absent, no envelope
+        // yet): `replStart`.
         var db = try open(self.main);
         defer db.deinit();
         try testing.expectEqual(repl_state.MemberStatus.streaming, (try loadState(self.main)).members[0].status);
@@ -76,6 +75,10 @@ const Set = struct {
         defer testing.allocator.free(replayed);
         const actual = try readFile(self.main);
         defer testing.allocator.free(actual);
+        // P3 (#359) keeps page-1 bytes 18/19 at 3 in main's file (and in
+        // `base`); the WAL frames, and so the archive, hold SQLite's 2.
+        try testing.expectEqualSlices(u8, &.{ 3, 3 }, actual[18..20]);
+        for ([_][]u8{ actual, replayed }) |file| @memset(file[18..20], 2);
         try testing.expectEqual(actual.len, replayed.len);
         try testing.expect(std.mem.eql(u8, actual, replayed));
     }

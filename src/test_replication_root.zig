@@ -25,3 +25,7 @@ test "replication_standby_tests suite" {
 test "replication_map_tests suite" {
     _ = @import("replication_map_tests.zig");
 }
+
+test "database_replication_protection_tests suite" {
+    _ = @import("database_replication_protection_tests.zig");
+}

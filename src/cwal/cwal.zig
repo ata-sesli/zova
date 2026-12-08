@@ -721,7 +721,133 @@ const File = extern struct {
     /// through the unix VFS, from its first write-lock request until it
     /// unmaps the wal-index (`pinWriteLock`).
     pinned: bool,
+    /// A database file in the protected layout of a replication-enabled set
+    /// (P3, protect.zig), decided from its raw bytes 18/19 when it opens and
+    /// changed only by `setFileProtection`.
+    protected: bool,
+    /// The next protected database file open in this process
+    /// (`protected_files`).
+    next_protected: ?*File,
+    /// A protected file's WAL: the hidden name SQLite's unix VFS opened, kept
+    /// for as long as the file is open.
+    wal_name: [wal_name_len]u8,
 };
+
+/// SQLite's unix VFS limits paths to 512 bytes (MAX_PATHNAME); room for the
+/// hidden suffix and two terminators (a `sqlite3_filename` ends with two).
+const wal_name_len = 512 + protect.hidden_wal_suffix.len + 2;
+
+/// Member-file protection P3 of replication-enabled sets.
+pub const protect = @import("protect.zig");
+
+/// The protected database files open through this VFS in this process,
+/// linked through `File.next_protected`. A WAL name maps to the hidden name
+/// while its database file is in this list. A process with no protected
+/// file pays one atomic load per WAL open, access or delete.
+var protected_files: ?*File = null;
+var protected_count = std.atomic.Value(u32).init(0);
+var protected_lock = std.atomic.Value(bool).init(false);
+
+fn lockProtected() void {
+    while (protected_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+}
+
+fn unlockProtected() void {
+    protected_lock.store(false, .release);
+}
+
+fn addProtected(f: *File) void {
+    lockProtected();
+    defer unlockProtected();
+    if (f.protected) return;
+    f.protected = true;
+    f.next_protected = protected_files;
+    protected_files = f;
+    _ = protected_count.fetchAdd(1, .release);
+}
+
+fn removeProtected(f: *File) void {
+    lockProtected();
+    defer unlockProtected();
+    if (!f.protected) return;
+    f.protected = false;
+    var link = &protected_files;
+    while (link.*) |entry| : (link = &entry.next_protected) {
+        if (entry == f) {
+            link.* = f.next_protected;
+            break;
+        }
+    }
+    f.next_protected = null;
+    _ = protected_count.fetchSub(1, .release);
+}
+
+/// Whether the database file `path` is open in this process in the
+/// protected layout.
+fn openProtected(path: []const u8) bool {
+    if (protected_count.load(.acquire) == 0) return false;
+    lockProtected();
+    defer unlockProtected();
+    var it = protected_files;
+    while (it) |f| : (it = f.next_protected) {
+        if (std.mem.eql(u8, std.mem.span(f.path), path)) return true;
+    }
+    return false;
+}
+
+/// The database file of the WAL name `name` if that file is protected (its
+/// WAL then has the hidden name), else null.
+fn protectedWalOf(name: [*c]const u8) ?[]const u8 {
+    if (name == null or protected_count.load(.acquire) == 0) return null;
+    const span = std.mem.span(name);
+    if (!std.mem.endsWith(u8, span, "-wal")) return null;
+    const db = span[0 .. span.len - "-wal".len];
+    return if (openProtected(db)) db else null;
+}
+
+/// The WAL path of the member database file `path` in its current layout:
+/// the protected layout if a file open in this process says so, else as its
+/// raw header says (recovery runs before SQLite opens the member).
+fn memberWalPath(buf: []u8, path: []const u8) Error![:0]u8 {
+    const protected = openProtected(path) or (protect.isProtected(path) catch return error.Io);
+    return protect.walPath(buf, path, protected) catch error.Io;
+}
+
+/// Switch the protection of member `slot`'s database file open on `conn`,
+/// after `protect.protect` or `protect.unprotect` changed it on disk. The
+/// caller holds the set alone (`Conn.holdAlone`), so no other file of the
+/// set is open in this or another process.
+pub fn setFileProtection(conn: *Conn, slot: usize, on: bool) void {
+    const f = conn.member_db[slot] orelse return;
+    if (on) addProtected(f) else removeProtected(f);
+}
+
+/// Whether member `slot`'s database file open on `conn` is protected.
+pub fn memberProtected(conn: *const Conn, slot: usize) bool {
+    const f = conn.member_db[slot] orelse return false;
+    return f.protected;
+}
+
+/// Bytes 18/19 of a database file as stored, without the transform: the
+/// power-loss model's unsynced writes included, no fault injection.
+fn rawVersions(f: *File) ?[protect.version_len]u8 {
+    var bytes: [protect.version_len]u8 = undefined;
+    const rc = realMethods(f).xRead.?(f.real, &bytes, bytes.len, protect.version_offset);
+    if (rc != c.SQLITE_OK) return null;
+    if (fault.powerLoss()) {
+        if (overlay.find(pathSlice(f), false)) |slot| overlay.applyTo(slot, &bytes, protect.version_offset);
+    }
+    return bytes;
+}
+
+/// Overlap of `[offset, offset + len)` with the protected header bytes, as
+/// indexes into the buffer.
+fn versionRange(offset: i64, len: usize) ?struct { lo: usize, hi: usize } {
+    const lo = @max(offset, protect.version_offset);
+    const hi = @min(offset + @as(i64, @intCast(len)), protect.version_offset + protect.version_len);
+    if (lo >= hi) return null;
+    return .{ .lo = @intCast(lo - offset), .hi = @intCast(hi - offset) };
+}
 
 var unix_vfs: [*c]c.sqlite3_vfs = null;
 var cwal_vfs: c.sqlite3_vfs = undefined;
@@ -939,6 +1065,7 @@ pub fn register() void {
     cwal_vfs.szOsFile = @intCast(@sizeOf(File) + @as(usize, @intCast(unix_vfs.*.szOsFile)));
     cwal_vfs.xOpen = &vfsOpen;
     cwal_vfs.xDelete = &vfsDelete;
+    cwal_vfs.xAccess = &vfsAccess;
     _ = c.sqlite3_vfs_register(&cwal_vfs, 0);
 }
 
@@ -966,25 +1093,40 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
     f.shm0 = null;
     f.dir_sync_pending = false;
     f.pinned = false;
+    f.protected = false;
+    f.next_protected = null;
     if (name != null and f.kind != .other) {
         if (c.sqlite3_uri_parameter(name, "cwal")) |id| f.conn_id = std.fmt.parseInt(u32, std.mem.span(id), 10) catch 0;
         if (c.sqlite3_uri_parameter(name, "cwm")) |m| f.member = std.fmt.parseInt(u8, std.mem.span(m), 10) catch 0;
     }
     if (f.kind != .other and fault.shouldFail(if (f.kind == .wal) "open-wal" else "open-db")) return c.SQLITE_CANTOPEN;
-    const creating = name != null and flags & c.SQLITE_OPEN_CREATE != 0 and sys.access(name, sys.F_OK) != 0;
-    const rc = unix_vfs.*.xOpen.?(unix_vfs, name, f.real, flags, out_flags);
+    // A protected file's WAL has the hidden name (P3).
+    var open_name = name;
+    if (f.kind == .wal) {
+        if (protectedWalOf(name)) |db| {
+            @memset(&f.wal_name, 0);
+            _ = std.fmt.bufPrint(f.wal_name[0 .. f.wal_name.len - 2], "{s}" ++ protect.hidden_wal_suffix, .{db}) catch return c.SQLITE_CANTOPEN;
+            open_name = @ptrCast(&f.wal_name);
+            f.path = open_name;
+        }
+    }
+    const creating = open_name != null and flags & c.SQLITE_OPEN_CREATE != 0 and sys.access(open_name, sys.F_OK) != 0;
+    const rc = unix_vfs.*.xOpen.?(unix_vfs, open_name, f.real, flags, out_flags);
     if (rc != c.SQLITE_OK) {
         if (f.real.*.pMethods != null) _ = f.real.*.pMethods.*.xClose.?(f.real);
         return rc;
     }
     f.base.pMethods = &io_methods;
     if (creating) {
-        if (fault.powerLoss()) overlay.created(std.mem.span(name));
+        if (fault.powerLoss()) overlay.created(std.mem.span(open_name));
         fault.event("open-create");
     }
     f.dir_sync_pending = f.kind == .wal and flags & c.SQLITE_OPEN_CREATE != 0;
     if (f.kind == .main_db) {
         if (connFor(f)) |conn| conn.member_db[f.member] = f;
+        if (rawVersions(f)) |bytes| {
+            if (protect.versionsProtected(&bytes)) addProtected(f);
+        }
     }
     return rc;
 }
@@ -992,8 +1134,23 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
 fn vfsDelete(vfs: [*c]c.sqlite3_vfs, name: [*c]const u8, sync_dir: c_int) callconv(.c) c_int {
     _ = vfs;
     fault.event("delete");
-    if (fault.powerLoss()) return overlay.delete(std.mem.span(name), sync_dir);
-    return unix_vfs.*.xDelete.?(unix_vfs, name, sync_dir);
+    var buf: [wal_name_len]u8 = undefined;
+    const target: [*c]const u8 = if (protectedWalOf(name)) |db|
+        (protect.walPath(&buf, db, true) catch return c.SQLITE_IOERR_DELETE).ptr
+    else
+        name;
+    if (fault.powerLoss()) return overlay.delete(std.mem.span(target), sync_dir);
+    return unix_vfs.*.xDelete.?(unix_vfs, target, sync_dir);
+}
+
+fn vfsAccess(vfs: [*c]c.sqlite3_vfs, name: [*c]const u8, flags: c_int, out: [*c]c_int) callconv(.c) c_int {
+    _ = vfs;
+    if (protectedWalOf(name)) |db| {
+        var buf: [wal_name_len]u8 = undefined;
+        const hidden = protect.walPath(&buf, db, true) catch return c.SQLITE_IOERR_ACCESS;
+        return unix_vfs.*.xAccess.?(unix_vfs, hidden.ptr, flags, out);
+    }
+    return unix_vfs.*.xAccess.?(unix_vfs, name, flags, out);
 }
 
 const io_methods = c.sqlite3_io_methods{
@@ -1020,6 +1177,7 @@ const io_methods = c.sqlite3_io_methods{
 
 fn ioClose(file: [*c]c.sqlite3_file) callconv(.c) c_int {
     const f = asFile(file);
+    if (f.protected) removeProtected(f);
     if (f.kind == .main_db) {
         if (connFor(f)) |conn| {
             if (conn.member_db[f.member] == f) conn.member_db[f.member] = null;
@@ -1034,7 +1192,40 @@ fn realSize(f: *File) i64 {
     return size;
 }
 
+/// A protected database file reads back bytes 18/19 as 2 (P3).
 fn ioRead(file: [*c]c.sqlite3_file, buffer: ?*anyopaque, amount: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
+    const rc = readThrough(file, buffer, amount, offset);
+    const f = asFile(file);
+    if (f.protected and (rc == c.SQLITE_OK or rc == c.SQLITE_IOERR_SHORT_READ)) {
+        if (versionRange(offset, @intCast(amount))) |range| {
+            const bytes = @as([*]u8, @ptrCast(buffer.?))[range.lo..range.hi];
+            for (bytes) |*byte| {
+                if (byte.* == protect.protected_version) byte.* = protect.wal_version;
+            }
+        }
+    }
+    return rc;
+}
+
+/// A protected database file stores bytes 18/19 as 3 (P3). The bytes are
+/// changed in a copy, in one write, so no write leaves 2 on disk.
+fn ioWrite(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
+    const f = asFile(file);
+    if (f.protected) {
+        if (versionRange(offset, @intCast(amount))) |range| {
+            const copy = std.heap.c_allocator.alloc(u8, @intCast(amount)) catch return c.SQLITE_IOERR_NOMEM;
+            defer std.heap.c_allocator.free(copy);
+            @memcpy(copy, @as([*]const u8, @ptrCast(buffer.?))[0..copy.len]);
+            for (copy[range.lo..range.hi]) |*byte| {
+                if (byte.* == protect.wal_version) byte.* = protect.protected_version;
+            }
+            return writeThrough(file, copy.ptr, amount, offset);
+        }
+    }
+    return writeThrough(file, buffer, amount, offset);
+}
+
+fn readThrough(file: [*c]c.sqlite3_file, buffer: ?*anyopaque, amount: c_int, offset: c.sqlite3_int64) c_int {
     const f = asFile(file);
     if (f.kind != .other and fault.shouldFail(if (f.kind == .wal) "read-wal" else "read-db")) return c.SQLITE_IOERR_READ;
     if (!fault.powerLoss()) return realMethods(f).xRead.?(f.real, buffer, amount, offset);
@@ -1054,7 +1245,7 @@ fn ioRead(file: [*c]c.sqlite3_file, buffer: ?*anyopaque, amount: c_int, offset: 
     return rc;
 }
 
-fn ioWrite(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
+fn writeThrough(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_int, offset: c.sqlite3_int64) c_int {
     const f = asFile(file);
     const tag = switch (f.kind) {
         .main_db => "write-db",
@@ -2860,6 +3051,13 @@ pub const Conn = struct {
         }
     }
 
+    /// Drop the source history (a disable, #359): from here on this handle
+    /// neither copies nor gates. The caller holds the set alone.
+    pub fn replDrop(conn: *Conn) void {
+        if (conn.repl) |r| r.close();
+        conn.repl = null;
+    }
+
     fn pageSize(conn: *Conn, m: usize) Error!u32 {
         var buf: [96]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(&buf, "pragma \"{s}\".page_size", .{conn.schemas[m]}, 0) catch return error.Io;
@@ -3494,7 +3692,7 @@ pub const Conn = struct {
                         return error.Busy;
                     }
                     var buf: [1100]u8 = undefined;
-                    const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[i]}) catch return error.Io;
+                    const wal = memberWalPath(&buf, conn.paths[i]) catch return error.Io;
                     fds[i] = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
                     if (fds[i] < 0) return conn.refuseRecovery("no WAL", n);
                     const last = walLastCommit(fds[i], markers[i].root) orelse return conn.refuseRecovery("no commit in WAL", n);
@@ -3527,7 +3725,7 @@ pub const Conn = struct {
         for (0..max_members) |i| {
             if (!conn.has(i) or fds[i] < 0) continue;
             var buf: [1100]u8 = undefined;
-            const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[i]}) catch return error.Io;
+            const wal = memberWalPath(&buf, conn.paths[i]) catch return error.Io;
             try truncateDurably(fds[i], wal, keep[i], "recover");
         }
         // A wal-index built before the truncation (by a dead handle, or by
@@ -3585,7 +3783,7 @@ pub const Conn = struct {
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
             var buf: [1100]u8 = undefined;
-            const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[i]}) catch return true;
+            const wal = memberWalPath(&buf, conn.paths[i]) catch return true;
             const fd = libc.open(wal.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
             if (fd < 0) {
                 if (std.c._errno().* == sys.ENOENT) continue;
@@ -3980,7 +4178,7 @@ pub const Conn = struct {
         var hdr: [48]u8 = undefined;
         try conn.liveHeader(m, &hdr, true);
         var buf: [1100]u8 = undefined;
-        const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[m]}) catch return error.Io;
+        const wal = memberWalPath(&buf, conn.paths[m]) catch return error.Io;
         const fd = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
         if (fd < 0) return;
         defer _ = sys.close(fd);
@@ -5829,7 +6027,7 @@ pub const Conn = struct {
         const f = try conn.walWriteLock(s, if (deadline > now) (deadline - now) / std.time.ns_per_ms else 0);
         const shm = shmOf(f) orelse return error.ProtocolViolation;
         var buf: [1100]u8 = undefined;
-        const wal = bufPrintZ(&buf, "{s}-wal", .{conn.paths[s]}) catch return error.Io;
+        const wal = memberWalPath(&buf, conn.paths[s]) catch return error.Io;
         const fd = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
         defer if (fd >= 0) {
             _ = sys.close(fd);
