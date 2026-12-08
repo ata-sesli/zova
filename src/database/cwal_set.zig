@@ -69,6 +69,9 @@ const Members = struct {
     slots: [max_set_members]u8 = undefined,
     /// Slots of a bind's candidate: its pending key, not a row (#295).
     pending: u32 = 0,
+    /// Main declares `cwal-2-repl`: the handle keeps the source history
+    /// (#360).
+    replication: bool = false,
 
     fn deinit(self: *Members) void {
         for (self.paths[0..self.len], self.schemas[0..self.len]) |path, schema| {
@@ -150,6 +153,7 @@ fn readMembers(main_path: [:0]const u8) Error!Members {
         if (try metadataValueAlloc(allocator, &db, commit_protocol.meta_key)) |value| {
             defer allocator.free(value);
             try commit_protocol.requireCurrent(value);
+            members.replication = std.mem.eql(u8, value, commit_protocol.repl_value);
         }
     }
     try members.add(main_path, "main", 0);
@@ -386,6 +390,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         .autocheckpoint = 1000,
         .resolver = resolveMembers,
         .pending = members.pending,
+        .replication = members.replication,
     };
     if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
     const conn = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
@@ -1708,6 +1713,9 @@ pub fn finishReplicationTransition(conn: *Conn, db: *sqlite.Database) Error!void
 /// anywhere in an enable or a disable runs the whole sequence again.
 fn rollBackReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     const main_path = conn.paths[0];
+    // The history ends here: this handle's source must not gate the
+    // checkpoints below or copy into the archives being removed (#360).
+    conn.replDrop();
     protect.removeStateDir(main_path, repl_state.dir_suffix, repl_state.file_name) catch |err| return mapProtectError(err);
     try stopAfter(db, .repl_disable_state);
 

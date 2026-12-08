@@ -183,8 +183,11 @@ pub fn syncParent(path: []const u8) Error!void {
     if (syncDurably(fd) != 0) return error.Io;
 }
 
+/// Slots that may have an archive in `<main>-repl` (`repl_state.max_members`).
+const archive_slots = 31;
+
 /// Remove the replication state directory `<main>-repl` and the state file
-/// in it, then sync its parent. Nothing to do when it is absent. Any other
+/// and archives in it, then sync its parent. Nothing to do when it is absent. Any other
 /// entry in it fails with `ProtocolViolation`, leaving it in place.
 pub fn removeStateDir(main_path: []const u8, dir_suffix: []const u8, file_name: []const u8) Error!void {
     var dir_buf: [max_path]u8 = undefined;
@@ -192,6 +195,14 @@ pub fn removeStateDir(main_path: []const u8, dir_suffix: []const u8, file_name: 
     var file_buf: [max_path]u8 = undefined;
     const file = std.fmt.bufPrintSentinel(&file_buf, "{s}/{s}", .{ dir, file_name }, 0) catch return error.Io;
     if (sys.unlink(file.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+    // The source history's archives (repl_source.zig): `archive-<slot>`,
+    // and `archive-<slot>.new` while one is being created.
+    for (0..archive_slots) |slot| {
+        inline for (.{ "", ".new" }) |suffix| {
+            const archive = std.fmt.bufPrintSentinel(&file_buf, "{s}/archive-{d}" ++ suffix, .{ dir, slot }, 0) catch return error.Io;
+            if (sys.unlink(archive.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+        }
+    }
     if (sys.rmdir(dir.ptr) != 0) {
         const errno = std.c._errno().*;
         if (errno == sys.ENOENT) return;
