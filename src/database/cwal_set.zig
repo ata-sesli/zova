@@ -1462,6 +1462,9 @@ pub const Step = enum {
     repl_disable_checkpoints,
     repl_disable_unprotect_store,
     repl_disable_unprotect_main,
+    // `remintHistory` (#360 part 3).
+    repl_remint_invalidate,
+    repl_remint_mint,
 };
 
 /// Test builds only: stop the next transition after this step.
@@ -1800,6 +1803,54 @@ pub const ReplicationStatus = if (available) cwal.repl_source.Source.Status else
 pub fn replicationStatus(conn: *Conn) Error!?ReplicationStatus {
     if (!available) return null;
     return conn.replStatus() catch |err| mapError(err);
+}
+
+/// Discontinuity detection at a writer's open (F10): main's `history_id`
+/// against the source history's. A mismatch (main changed outside the
+/// history, or a re-mint stopped between its two commits) is recorded as a
+/// discontinuity unless the history is invalidated already. Nothing on a
+/// set without replication.
+pub fn checkHistoryIdentity(conn: *Conn, db: *sqlite.Database) Error!void {
+    if (!available) return;
+    if (conn.repl == null or conn.role != .writer) return;
+    const id = try replication_identity.read(db) orelse return error.NotZovaDatabase;
+    conn.replCheckIdentity(id) catch |err| return mapError(err);
+}
+
+/// Start a new source history on the replication-enabled set this writer
+/// handle has open, while no other handle has it open (`Busy` otherwise),
+/// outside a transaction (F10). Steps, each durable before the next:
+///
+/// 1. Invalidate the history with reason `manual`, unless it is
+///    invalidated already, so nothing extends it from here on.
+/// 2. One commit in main: a fresh `history_id`.
+/// 3. A new state with no envelope and no invalidation (the policy and
+///    limits stay); this is the commit point. Then the old history's
+///    segments are removed and every member's stream starts at its live
+///    WAL; the first cut bootstraps every member.
+///
+/// A crash after step 1 leaves an invalidated history, and one after step
+/// 2 one whose id differs from main's; either way the history stays
+/// invalidated until `remintHistory` runs again. A crash after step 3
+/// leaves an unstarted history, whose streams the next writer open starts.
+pub fn remintHistory(conn: *Conn, db: *sqlite.Database) Error!void {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (conn.role != .writer) return error.ReadOnly;
+    if (conn.repl == null) return error.Misuse;
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.ObjectTransactionActive;
+    if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
+    defer conn.releaseAlone() catch {};
+    conn.replInvalidateManual() catch |err| return mapError(err);
+    try stopAfter(db, .repl_remint_invalidate);
+    try db.beginImmediate();
+    const history_id = blk: {
+        errdefer db.rollback() catch {};
+        const id = try replication_identity.mint(db);
+        try db.commit();
+        break :blk id;
+    };
+    try stopAfter(db, .repl_remint_mint);
+    conn.replRestart(history_id) catch |err| return mapError(err);
 }
 
 /// Take the next cut of the source history and make its envelope durable

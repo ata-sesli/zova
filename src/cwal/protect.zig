@@ -224,7 +224,9 @@ pub fn removeStateDir(main_path: []const u8, dir_suffix: []const u8, file_name: 
     try syncParent(main_path);
 }
 
-fn removeSegments(dir: [:0]const u8) Error!void {
+/// Remove every history segment in `dir` (a disable, or a re-mint's old
+/// history).
+pub fn removeSegments(dir: [:0]const u8) Error!void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return,

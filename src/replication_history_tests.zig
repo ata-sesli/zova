@@ -2,7 +2,8 @@
 //! the archives, `durable_k`, archive reclamation, `readEnvelope` and
 //! `historyPosition`. Each cut is checked by offline replay (E3): every
 //! envelope applied in order to empty images gives each member's file at
-//! the cut.
+//! the cut. Part 3: discontinuity detection at open and `remintHistory`
+//! (F10).
 
 const std = @import("std");
 const testing = std.testing;
@@ -10,6 +11,8 @@ const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const format = @import("replication_format.zig");
 const replication = @import("replication.zig");
+const replication_identity = @import("database/replication_identity.zig");
+const protect = if (cwal_set.available) @import("cwal/protect.zig") else struct {};
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
 const Database = zova.Database;
@@ -349,4 +352,211 @@ test "disable after cuts removes the segments with the history; a new enable sta
     try testing.expectEqual(@as(u64, 1), try cut(&db));
     const position = try db.historyPosition();
     try testing.expect(!std.mem.eql(u8, &old, &position.history_id));
+}
+
+// ---------------------------------------------------------------------
+// Discontinuity at open and re-mint (#360 part 3, F10)
+// ---------------------------------------------------------------------
+
+fn mainHistoryId(db: *Database) !replication.HistoryId {
+    return (try replication_identity.read(&db.sqlite_db)).?;
+}
+
+test "a main whose history id changed outside the history is a discontinuity at the next open; a re-mint starts a new history that bootstraps every member" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, true);
+    const store_slot: usize = 1;
+    var old: replication.HistoryId = undefined;
+    {
+        var db = try open(set.main);
+        defer db.deinit();
+        db.cwal_conn.?.repl.?.rotate_bytes = 1;
+        try db.exec("insert into t values (1, 2)");
+        try testing.expectEqual(@as(u64, 1), try cut(&db));
+        try db.exec("insert into t values (3, 4)");
+        try testing.expectEqual(@as(u64, 2), try cut(&db));
+        old = (try db.historyPosition()).history_id;
+        // Main's history id changes without the history (as a foreign
+        // writer or a restored main would change it).
+        try db.sqlite_db.beginImmediate();
+        _ = try replication_identity.mint(&db.sqlite_db);
+        try db.sqlite_db.commit();
+        try testing.expect(!(try db.replicationStatus(testing.allocator)).invalidated);
+    }
+
+    var db = try open(set.main);
+    defer db.deinit();
+    const broken = try db.replicationStatus(testing.allocator);
+    try testing.expect(broken.invalidated);
+    try testing.expectEqual(Database.ReplicationInvalidationReason.discontinuity, broken.invalidation_reason);
+    try testing.expectEqual(@as(u64, 2), broken.invalidation_last_valid_k);
+    try testing.expectEqualSlices(u8, &old, &broken.history_id);
+    try testing.expectError(error.ReplicationHistoryDiscontinuity, cut(&db));
+    // The envelopes before it stay readable, and writes go on.
+    testing.allocator.free(try db.readEnvelope(testing.allocator, old, 2));
+    try db.exec("insert into t values (5, 6)");
+
+    // Re-minting needs the set alone.
+    {
+        var other = try open(set.main);
+        defer other.deinit();
+        try testing.expectError(error.Busy, db.remintHistory());
+    }
+    try db.remintHistory();
+    const fresh = try db.replicationStatus(testing.allocator);
+    try testing.expect(!fresh.invalidated);
+    try testing.expectEqual(@as(u64, 0), fresh.last_k);
+    try testing.expect(!std.mem.eql(u8, &old, &fresh.history_id));
+    try testing.expectEqualSlices(u8, &(try mainHistoryId(&db)), &fresh.history_id);
+    try testing.expectEqual(@as(usize, 0), try segmentCount(set.main));
+    try testing.expectError(error.ReplicationHistoryMismatch, db.readEnvelope(testing.allocator, old, 1));
+
+    // The first cut bootstraps every member from its pages.
+    try db.exec("insert into t values (7, 8)");
+    try testing.expectEqual(@as(u64, 1), try cut(&db));
+    var images: Images = .{};
+    defer images.deinit();
+    {
+        const bytes = try db.readEnvelope(testing.allocator, fresh.history_id, 1);
+        defer testing.allocator.free(bytes);
+        try testing.expectEqual(@as(usize, 2), try images.apply(bytes, 1));
+    }
+    for ((try db.checkpoint(.truncate)).members()) |m| try testing.expect(!m.busy);
+    try images.expectMatches(0, set.main);
+    try images.expectMatches(store_slot, set.store);
+
+    // A new handle continues the new history.
+    db.deinit();
+    db = try open(set.main);
+    try testing.expect(!(try db.replicationStatus(testing.allocator)).invalidated);
+    try db.exec("insert into t values (9, 10)");
+    try testing.expectEqual(@as(u64, 2), try cut(&db));
+    {
+        const bytes = try db.readEnvelope(testing.allocator, fresh.history_id, 2);
+        defer testing.allocator.free(bytes);
+        try testing.expectEqual(@as(usize, 0), try images.apply(bytes, 2));
+    }
+    for ((try db.checkpoint(.truncate)).members()) |m| try testing.expect(!m.busy);
+    try images.expectMatches(0, set.main);
+}
+
+test "a member WAL removed while no handle had the set open is a discontinuity at the next open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, false);
+
+    // A writer in another process copies frames at a cut, commits more,
+    // and is killed: its WAL keeps frames past the last copy, unsealed (a
+    // clean last close would copy and seal them).
+    var up: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&up));
+    // No SQLite connection is open across the fork.
+    const pid = std.c.fork();
+    try testing.expect(pid >= 0);
+    if (pid == 0) {
+        _ = std.c.close(up[0]);
+        var db = open(set.main) catch std.c._exit(1);
+        db.exec("insert into t values (1, 2)") catch std.c._exit(2);
+        _ = cut(&db) catch std.c._exit(3);
+        db.exec("insert into t values (3, 4)") catch std.c._exit(4);
+        _ = std.c.write(up[1], "r", 1);
+        while (true) _ = std.c.nanosleep(&.{ .sec = 60, .nsec = 0 }, null);
+    }
+    _ = std.c.close(up[1]);
+    defer _ = std.c.close(up[0]);
+    var byte: [1]u8 = undefined;
+    const got = std.c.read(up[0], &byte, 1);
+    _ = std.c.kill(pid, std.c.SIG.KILL);
+    var wait_status: c_int = 0;
+    _ = std.c.waitpid(pid, &wait_status, 0);
+    try testing.expectEqual(@as(isize, 1), got);
+
+    // A foreign change while no handle has the set open.
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const wal = try std.fmt.bufPrint(&buf, "{s}" ++ protect.hidden_wal_suffix, .{set.main});
+    try std.Io.Dir.cwd().deleteFile(io(), wal);
+
+    var db = try open(set.main);
+    defer db.deinit();
+    // Reported by the open itself, before any copy or cut.
+    const status = try db.replicationStatus(testing.allocator);
+    try testing.expect(status.invalidated);
+    try testing.expectEqual(Database.ReplicationInvalidationReason.discontinuity, status.invalidation_reason);
+    try testing.expectEqual(@as(u64, 1), status.invalidation_last_valid_k);
+    try testing.expectError(error.ReplicationHistoryDiscontinuity, cut(&db));
+    try db.remintHistory();
+    try db.exec("insert into t values (5, 6)");
+    try testing.expectEqual(@as(u64, 1), try cut(&db));
+}
+
+test "a re-mint stopped after either commit leaves the history invalidated until it runs again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, false);
+    for ([_]cwal_set.Step{ .repl_remint_invalidate, .repl_remint_mint }) |step| {
+        var before: replication.HistoryId = undefined;
+        {
+            var db = try open(set.main);
+            defer db.deinit();
+            try db.exec("insert into t values (1, 2)");
+            const k = try cut(&db);
+            before = (try db.historyPosition()).history_id;
+            cwal_set.test_stop = step;
+            try testing.expectError(error.Interrupt, db.remintHistory());
+            _ = k;
+        }
+        var db = try open(set.main);
+        defer db.deinit();
+        const status = try db.replicationStatus(testing.allocator);
+        try testing.expect(status.invalidated);
+        try testing.expectEqual(Database.ReplicationInvalidationReason.manual, status.invalidation_reason);
+        try testing.expectEqualSlices(u8, &before, &status.history_id);
+        try testing.expectEqual(step == .repl_remint_mint, !std.mem.eql(u8, &before, &(try mainHistoryId(&db))));
+        try testing.expectError(error.ReplicationHistoryInvalidated, cut(&db));
+        try db.remintHistory();
+        const fresh = try db.replicationStatus(testing.allocator);
+        try testing.expect(!fresh.invalidated);
+        try testing.expectEqualSlices(u8, &(try mainHistoryId(&db)), &fresh.history_id);
+        try db.exec("insert into t values (3, 4)");
+        try testing.expectEqual(@as(u64, 1), try cut(&db));
+    }
+}
+
+test "remintHistory: a valid history is given up; misuse without replication, in a transaction or read-only" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, false);
+    {
+        var db = try open(set.main);
+        defer db.deinit();
+        try db.exec("insert into t values (1, 2)");
+        try testing.expectEqual(@as(u64, 1), try cut(&db));
+        const old = (try db.historyPosition()).history_id;
+        try db.exec("begin");
+        try testing.expectError(error.ObjectTransactionActive, db.remintHistory());
+        try db.exec("commit");
+        try db.remintHistory();
+        const fresh = try db.replicationStatus(testing.allocator);
+        try testing.expect(!fresh.invalidated);
+        try testing.expect(!std.mem.eql(u8, &old, &fresh.history_id));
+        try testing.expectEqual(@as(u64, 0), fresh.last_k);
+    }
+    {
+        var ro = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer ro.deinit();
+        try testing.expectError(error.ReadOnly, ro.remintHistory());
+    }
+    const plain = try testingDbPath(&set.buffers[1], tmp.sub_path[0..], "plain.zova");
+    var p = try Database.create(plain);
+    defer p.deinit();
+    try testing.expectError(error.Misuse, p.remintHistory());
 }

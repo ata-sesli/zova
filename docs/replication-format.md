@@ -203,6 +203,35 @@ interval: commits within it share one envelope. The interval is the
 producer's own option when given, else the state file's
 `min_cut_interval_ms`, else 50 ms.
 
+### Discontinuity at open and re-mint
+
+A read-write open of a replication-enabled set checks the history before
+the handle is returned (F10; best effort for changes made while no handle
+had the set open):
+
+- main's `_zova_meta` `history_id` against the state file's `history_id`;
+- each streaming member's live WAL against its recorded generation, as a
+  copy would (generations and seals, not salts alone).
+
+A mismatch is recorded as an invalidation with reason 3 (discontinuity)
+unless the history is invalidated already; the open still succeeds, writes
+continue, and cuts and later envelopes fail with
+`ReplicationHistoryDiscontinuity`. Read-only opens do not check.
+
+`remintHistory` starts a new history while the handle holds the set alone:
+
+1. it records reason 4 (manual) unless the history is invalidated already;
+2. it commits a fresh `history_id` to main;
+3. it stores a new state (same policy and limits, no envelope, no
+   invalidation), removes the old history's segments, and starts every
+   member's stream at its live WAL with a new incarnation, so the first cut
+   bootstraps every member.
+
+A crash after step 1 or 2 leaves the history invalidated (after step 2 its
+id also differs from main's) until `remintHistory` runs again; a crash
+after step 3 leaves an unstarted history, whose streams the next read-write
+open starts.
+
 ## Replication state file
 
 A replication-enabled set keeps the state that decides whether WAL frames may
@@ -235,7 +264,7 @@ Slot (offsets in bytes):
 | 48 | 8 | `copy_lag_limit_bytes` | the effective limit; enabling replication stores the configurable 1 GiB default unless the options give another value; 0: none |
 | 56 | 8 | `retention_limit_bytes` | 0: none |
 | 64 | 4 | `invalidated` | 0 or 1 |
-| 68 | 4 | `reason` | 1 copy lag, 2 retention, 3 discontinuity; 0 when not invalidated |
+| 68 | 4 | `reason` | 1 copy lag, 2 retention, 3 discontinuity, 4 manual (`remintHistory` gave up a valid history); 0 when not invalidated |
 | 72 | 4 | `slot` | the member slot whose limit was hit, below 31 |
 | 76 | 4 | reserved | 0 |
 | 80 | 8 | `k` | the last valid position |

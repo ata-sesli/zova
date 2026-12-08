@@ -49,7 +49,8 @@ pub const file_name = "state";
 const crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
 pub const Policy = enum(u32) { invalidate = 0, retain = 1, backpressure = 2 };
-pub const InvalidationReason = enum(u32) { none = 0, copy_lag = 1, retention = 2, discontinuity = 3 };
+/// `manual`: `remintHistory` gave up a valid history (#360 part 3).
+pub const InvalidationReason = enum(u32) { none = 0, copy_lag = 1, retention = 2, discontinuity = 3, manual = 4 };
 pub const MemberStatus = enum(u32) { absent = 0, bootstrapping = 1, streaming = 2 };
 pub const SealKind = enum(u32) { none = 0, restart = 1, delete = 2 };
 

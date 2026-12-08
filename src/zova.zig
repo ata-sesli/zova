@@ -1505,6 +1505,8 @@ pub const Database = struct {
         var validated = false;
         defer if (!validated) raw.rollback() catch {};
         try validateZovaSchema(&raw);
+        // A main that changed outside the source history (F10).
+        try cwal_set.checkHistoryIdentity(conn, &raw);
         try @import("vector_maintenance.zig").register(&raw);
         // The binding rows must name exactly the stores the set attached.
         var rows = try loadBoundStoreRows(std.heap.c_allocator, &raw);
@@ -1749,6 +1751,24 @@ pub const Database = struct {
             return err;
         };
         try self.reopenAfterTransition(path, reopen);
+    }
+
+    /// Start a new source history (F10): give up the current one (reason
+    /// `manual` unless it is invalidated already), commit a fresh
+    /// `history_id` to main, and start every member's stream again; the
+    /// first cut bootstraps every member, and standbys of the old history
+    /// must bootstrap again. The way out of `ReplicationHistoryDiscontinuity`
+    /// and of an invalidation. Read-write, outside a transaction
+    /// (`ObjectTransactionActive`), and no other handle may have the set open
+    /// (`Busy`), a producer included. `Misuse` on a set without replication.
+    /// A crash leaves the history invalidated until it runs again
+    /// (database/cwal_set.zig `remintHistory`).
+    pub fn remintHistory(self: *Database) Error!void {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        const reopen = self.reopen orelse return error.Misuse;
+        if (reopen.options.read_only) return error.ReadOnly;
+        const conn = self.cwal_conn orelse return error.Misuse;
+        return cwal_set.remintHistory(conn, &self.sqlite_db);
     }
 
     /// Replace the replication policy and limits of the set this handle has
