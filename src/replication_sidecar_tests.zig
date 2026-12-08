@@ -190,7 +190,7 @@ test "a missing sidecar needs bootstrap, creation never reuses one, and one hand
     try sidecar_module.Sidecar.create(dir.main, &initial);
     try testing.expect(sidecar_module.exists(dir.main));
     // #302: an existing sidecar directory is never reused.
-    try testing.expectError(error.Io, sidecar_module.Sidecar.create(dir.main, &initial));
+    try testing.expectError(error.DestinationExists, sidecar_module.Sidecar.create(dir.main, &initial));
 
     var sidecar = try sidecar_module.Sidecar.open(testing.allocator, dir.main);
     defer sidecar.close();

@@ -10,6 +10,8 @@ const cwal_set = @import("database/cwal_set.zig");
 const format = @import("replication_format.zig");
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
+const replication = @import("replication.zig");
+const Database = @import("zova.zig").Database;
 const c = @import("sqlite_c");
 
 const history = [16]u8{ 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf };
@@ -130,6 +132,31 @@ const Source = struct {
         return bytes;
     }
 
+    /// A bootstrap of the last cut in `dir`: `position` and each member's
+    /// image as `<slot>.zova`.
+    fn writeBootstrap(source: *Source, dir: [:0]const u8) !void {
+        try testing.expectEqual(@as(c_int, 0), std.c.mkdir(dir.ptr, 0o755));
+        var record: sidecar_module.Record = .{ .history_id = history, .k = source.k, .cut_generation = source.k, .cut = .{} };
+        for (source.members.items, 0..) |m, i| {
+            record.cut.members[i] = .{
+                .slot = @intCast(m.slot),
+                .incarnation = m.incarnation,
+                .generation = 1,
+                .frame = @intCast(m.cumulative),
+                .cumulative = m.cumulative,
+                .page_size = page_size,
+                .db_pages = @intCast(m.image.len / page_size),
+            };
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            try writeFile(try std.fmt.bufPrintSentinel(&buffer, "{s}/{d}.zova", .{ dir, m.slot }, 0), m.image);
+        }
+        record.cut.len = @intCast(source.members.items.len);
+        var bytes: [sidecar_module.record_slot_len]u8 = undefined;
+        sidecar_module.encodeBootstrapPosition(&record, &bytes);
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try writeFile(try std.fmt.bufPrintSentinel(&buffer, "{s}/position", .{dir}, 0), &bytes);
+    }
+
     /// The cut at k = 0 for a standby made from main's current image.
     fn initialRecord(source: *Source) !sidecar_module.Record {
         const main = source.memberAt(0);
@@ -191,10 +218,15 @@ const Step = struct {
     sql: []const struct { u32, [:0]const u8 },
 };
 
+/// The cut the fixture's bootstrap is of: main and slot 3.
+const bootstrap_k = 2;
+
 const Fixture = struct {
     tmp: std.testing.TmpDir,
     dir: []u8,
     main: [:0]u8,
+    /// A bootstrap of cut `bootstrap_k` (`Source.writeBootstrap`).
+    bootstrap: [:0]u8,
     source: Source,
     envelopes: [steps.len][]u8,
     /// Each step's source images, by slot (null: not a member).
@@ -205,6 +237,7 @@ const Fixture = struct {
         fixture.tmp = testing.tmpDir(.{});
         fixture.dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{fixture.tmp.sub_path});
         fixture.main = try std.fmt.allocPrintSentinel(a, "{s}/standby.zova", .{fixture.dir}, 0);
+        fixture.bootstrap = try std.fmt.allocPrintSentinel(a, "{s}/bootstrap", .{fixture.dir}, 0);
         fixture.source = .{ .allocator = a, .dir = fixture.dir };
         try fixture.source.add(0, 1);
         try fixture.source.run(0, "insert into t(v) values ('initial')");
@@ -218,6 +251,7 @@ const Fixture = struct {
             fixture.envelopes[i] = try fixture.source.cut();
             fixture.expected[i] = @splat(null);
             for (fixture.source.members.items) |m| fixture.expected[i][m.slot] = try a.dupe(u8, m.image);
+            if (i + 1 == bootstrap_k) try fixture.source.writeBootstrap(fixture.bootstrap);
         }
     }
 
@@ -227,6 +261,7 @@ const Fixture = struct {
         for (fixture.expected) |images| for (images) |image| if (image) |bytes| a.free(bytes);
         fixture.source.deinit();
         a.free(fixture.main);
+        a.free(fixture.bootstrap);
         a.free(fixture.dir);
         fixture.tmp.cleanup();
     }
@@ -239,6 +274,10 @@ const Fixture = struct {
     /// `index`, except page 1 bytes 24-27 and 92-99 (P-R7). The applier is
     /// closed, so every file is checkpointed.
     fn expectFilesAt(fixture: *Fixture, index: usize) !void {
+        try fixture.expectFilesOf(fixture.main, index);
+    }
+
+    fn expectFilesOf(fixture: *Fixture, main: [:0]const u8, index: usize) !void {
         const a = testing.allocator;
         for (fixture.expected[index], 0..) |maybe, slot| {
             const want = maybe orelse continue;
@@ -246,7 +285,7 @@ const Fixture = struct {
                 if (m.slot == slot) break m.incarnation;
             } else unreachable;
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const path = try standby.memberPath(&buffer, fixture.main, @intCast(slot), incarnation);
+            const path = try standby.memberPath(&buffer, main, @intCast(slot), incarnation);
             const got = try readFile(a, path);
             defer a.free(got);
             try testing.expectEqual(want.len, got.len);
@@ -354,4 +393,93 @@ test "apply refuses a bootstrap of main, and the standby stays at its cut" {
     try testing.expect(try applier.receive(bytes));
     try testing.expectError(error.ReplicationNeedsBootstrap, applier.apply(0));
     try testing.expectEqual(@as(u64, 0), applier.appliedPosition().k);
+}
+
+test "create: a standby from a bootstrap receives and applies through zova.replication.Standby" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const main = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/created.zova", .{fixture.dir}, 0);
+    defer testing.allocator.free(main);
+    try replication.Standby.create(main, fixture.bootstrap);
+    try testing.expectError(error.DestinationExists, replication.Standby.create(main, fixture.bootstrap));
+    {
+        var handle = try replication.Standby.open(testing.allocator, main);
+        defer handle.close();
+        // One handle per standby.
+        try testing.expectError(error.Busy, replication.Standby.open(testing.allocator, main));
+        var positions = handle.positions();
+        try testing.expectEqualSlices(u8, &history, &positions.applied.history_id);
+        try testing.expectEqual(@as(u64, bootstrap_k), positions.applied.k);
+        try testing.expectEqual(@as(u64, bootstrap_k), positions.received.k);
+        // A repeat changes nothing; a gap and another history are refused.
+        try handle.receive(fixture.envelopes[bootstrap_k - 1]);
+        try testing.expectError(error.ReplicationEnvelopeOutOfOrder, handle.receive(fixture.envelopes[bootstrap_k + 1]));
+        try testing.expectError(error.ReplicationFormatCorrupt, handle.receive("not an envelope at all"));
+        for (fixture.envelopes[bootstrap_k..]) |bytes| try handle.receive(bytes);
+        try testing.expectEqual(@as(usize, steps.len - bootstrap_k), try handle.apply(0));
+        positions = handle.positions();
+        try testing.expectEqual(@as(u64, steps.len), positions.applied.k);
+        try testing.expectEqual(@as(u64, steps.len), positions.received.k);
+    }
+    try fixture.expectFilesOf(main, steps.len - 1);
+}
+
+test "create: refuses an existing destination and an invalid bootstrap, and fails closed" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = testing.allocator;
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+
+    // The standby fixture's main file exists already.
+    const taken = try std.fmt.allocPrintSentinel(a, "{s}/taken.zova", .{fixture.dir}, 0);
+    defer a.free(taken);
+    try writeFile(taken, "x");
+    try testing.expectError(error.DestinationExists, replication.Standby.create(taken, fixture.bootstrap));
+
+    // No bootstrap at all.
+    const missing = try std.fmt.allocPrintSentinel(a, "{s}/missing.zova", .{fixture.dir}, 0);
+    defer a.free(missing);
+    try testing.expectError(error.ReplicationNeedsBootstrap, replication.Standby.create(missing, fixture.dir));
+
+    // A member image of the wrong size: the creation stops before the
+    // apply record, and the standby needs a bootstrap.
+    const slot3 = try std.fmt.bufPrintSentinel(&buffer, "{s}/3.zova", .{fixture.bootstrap}, 0);
+    const image = try readFile(a, slot3);
+    defer a.free(image);
+    try writeFile(slot3, image[0 .. image.len - page_size]);
+    const short = try std.fmt.allocPrintSentinel(a, "{s}/short.zova", .{fixture.dir}, 0);
+    defer a.free(short);
+    try testing.expectError(error.ReplicationFormatCorrupt, replication.Standby.create(short, fixture.bootstrap));
+    try testing.expectError(error.ReplicationNeedsBootstrap, replication.Standby.open(a, short));
+    try testing.expectError(error.DestinationExists, replication.Standby.create(short, fixture.bootstrap));
+    try writeFile(slot3, image);
+
+    // A damaged position.
+    const position = try std.fmt.bufPrintSentinel(&buffer, "{s}/position", .{fixture.bootstrap}, 0);
+    const bytes = try readFile(a, position);
+    defer a.free(bytes);
+    bytes[40] ^= 1;
+    try writeFile(position, bytes);
+    const damaged = try std.fmt.allocPrintSentinel(a, "{s}/damaged.zova", .{fixture.dir}, 0);
+    defer a.free(damaged);
+    try testing.expectError(error.ReplicationNeedsBootstrap, replication.Standby.create(damaged, fixture.bootstrap));
+}
+
+test "an ordinary read-write open of a standby is refused with ReplicationStandby" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try testing.expectError(error.ReplicationStandby, Database.open(fixture.main));
+    try testing.expectError(error.ReplicationStandby, Database.openWithOptions(fixture.main, .{}));
+    // A read-only open is not refused for being a standby (the fixture's
+    // files are plain SQLite, not Zova databases).
+    if (Database.openWithOptions(fixture.main, .{ .read_only = true })) |opened| {
+        var db = opened;
+        db.deinit();
+    } else |err| try testing.expect(err != error.ReplicationStandby);
 }

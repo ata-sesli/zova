@@ -351,6 +351,38 @@ there describes it):
   (slot 0 with `seq` 1, slot 1 zero) and synced with `fsync`, then
   `envelopes/`, `<main>-standby` and the parent directory are synced.
 
+### Bootstrap directory
+
+`Standby.create(path, bootstrap_dir)` creates a standby from a bootstrap
+that carries its exact position:
+
+```
+<bootstrap_dir>/
+  position                      the history, k and the cut
+  <slot>.zova                   each member's file at that cut; main is 0.zova
+```
+
+`position` is exactly 4096 bytes: one slot in the apply record's layout, with
+magic `ZOVABOOT` and `seq` 1. Each `<slot>.zova` is exactly `db_pages` pages
+of `page_size` bytes, and its SQLite header names that page size. A missing
+or invalid `position`, or a missing member, is `ReplicationNeedsBootstrap`. A
+member of the wrong size or page size is `ReplicationFormatCorrupt`.
+
+`path`, `path-wal`, `path-shm` and `<path>-standby` must not exist
+(`DestinationExists`). Creation then runs in this order (#302):
+
+1. create `<path>-standby/`;
+2. copy each non-main member to `members/<slot>-<incarnation>.zova` and
+   `fsync` it, then sync `members/` and `<path>-standby/`;
+3. copy main to `path` and `fsync` it, then sync the parent directory;
+4. write the apply record as `Sidecar.create` does, with the bootstrap's
+   cut, `k` and `cut_generation`.
+
+The apply record is the commit point. A crash before it leaves a standby
+that `Standby.open` refuses with `ReplicationNeedsBootstrap`, and that
+`create` refuses with `DestinationExists`: delete `path` and
+`<path>-standby`, then create it again.
+
 ### Apply and redo
 
 `src/replication_standby.zig` applies stored envelopes in `k` order, each

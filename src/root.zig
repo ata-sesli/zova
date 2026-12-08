@@ -5,6 +5,8 @@ pub const version = @import("version.zig");
 const zova = @import("zova.zig");
 
 pub const Database = zova.Database;
+/// Replication standbys (#363); see replication.zig.
+pub const replication = @import("replication.zig");
 /// Writers and N read-only readers on one database set; see pool.zig.
 pub const Pool = @import("pool.zig").Pool;
 pub const PoolOptions = @import("pool.zig").PoolOptions;

@@ -80,5 +80,18 @@ pub const Error = sqlite.Error || error{
     /// another writer. Roll back and retry the whole transaction; Zova never
     /// replays it.
     Conflict,
+    /// Replication (#363): an envelope's bytes are invalid, or it does not
+    /// continue the standby's received cut.
+    ReplicationFormatCorrupt,
+    /// The standby's sidecar is missing or invalid. Create the standby again
+    /// from a bootstrap.
+    ReplicationNeedsBootstrap,
+    /// The envelope or request names another replication history.
+    ReplicationHistoryMismatch,
+    /// The standby received envelope `k` while it expected `received + 1`.
+    ReplicationEnvelopeOutOfOrder,
+    /// A read-write open of a replication standby. Open it read-only, or
+    /// promote it first.
+    ReplicationStandby,
     OutOfMemory,
 };
