@@ -891,9 +891,9 @@ test "an enable and a disable killed at every event leave the set wholly enabled
 test "an enable and a disable killed at each named step" {
     if (!cwal_set.available) return error.SkipZigTest;
     const points = [_]struct { [:0]const u8, bool }{
-        .{ "repl_enable_switch", true },        .{ "repl_enable_checkpoints", true },
-        .{ "repl_enable_protect_store", true }, .{ "repl_enable_protect_main", true },
-        .{ "repl_disable_state", false },       .{ "repl_disable_checkpoints", false },
+        .{ "repl_enable_switch", true },            .{ "repl_enable_checkpoints", true },
+        .{ "repl_enable_protect_store", true },     .{ "repl_enable_protect_main", true },
+        .{ "repl_disable_state", false },           .{ "repl_disable_checkpoints", false },
         .{ "repl_disable_unprotect_store", false }, .{ "repl_disable_unprotect_main", false },
     };
     for (points) |p| {
