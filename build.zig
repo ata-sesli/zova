@@ -987,6 +987,28 @@ pub fn build(b: *std.Build) void {
         membership_step.dependOn(&b.addRunArtifact(membership_tests).step);
         cwal_test_step.dependOn(membership_step);
 
+        // Replication process kills (#363, #359): the same hooked sources,
+        // so a forked standby or transition can be killed at every event
+        // (CWAL_CRASH_AT) or at a named point (CWAL_KILL).
+        const repl_crash_module = b.createModule(.{
+            .root_source_file = b.path("src/test_replication_crash_root.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        repl_crash_module.addOptions("zova_build_options", zova_build_options);
+        repl_crash_module.addImport("cwal_sys", cwal.sys);
+        repl_crash_module.addOptions("cwal_options", hooked_options);
+        repl_crash_module.addOptions("plugin_fixture_options", plugin_fixture_options);
+        addSqlite(repl_crash_module, b, sqlite_lib);
+        const repl_crash_tests = b.addTest(.{
+            .name = "test-replication-crash",
+            .root_module = repl_crash_module,
+            .filters = &.{"replication_crash_tests"},
+        });
+        const repl_crash_step = b.step("test-replication-crash", "Run replication standby and transition process-kill tests (#363, #359) with test hooks");
+        repl_crash_step.dependOn(&b.addRunArtifact(repl_crash_tests).step);
+        replication_test_step.dependOn(repl_crash_step);
+
         // The process driver of prototypes/cwal/torture.py's membership
         // sections, with the same test hooks.
         const driver_module = b.createModule(.{

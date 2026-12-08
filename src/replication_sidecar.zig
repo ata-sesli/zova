@@ -37,6 +37,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("cwal_sys");
+const cwal = @import("cwal/cwal.zig");
 const format = @import("replication_format.zig");
 const defaultIo = @import("database/paths.zig").defaultIo;
 
@@ -65,6 +66,16 @@ pub const Error = error{
     /// The envelope is not `received + 1` (or an earlier, repeated one).
     ReplicationEnvelopeOutOfOrder,
 };
+
+/// A crash point of the standby's process-kill tests (#363,
+/// src/replication_crash_tests.zig): a CWAL fault event, which
+/// `CWAL_CRASH_AT` counts, and a point `CWAL_KILL` names. Nothing without
+/// CWAL's test hooks.
+pub fn crashPoint(comptime name: []const u8) void {
+    if (!cwal.hooks) return;
+    cwal.test_delay.point(name);
+    cwal.test_delay.hit(name);
+}
 
 pub const dir_suffix = "-standby";
 pub const record_name = "apply";
@@ -394,6 +405,7 @@ pub const Sidecar = struct {
         var bytes: [record_file_len]u8 = @splat(0);
         encodeRecordSlot(initial, 1, bytes[0..record_slot_len]);
         try writeAll(fd, &bytes, 0);
+        crashPoint("sidecar-record_created");
         // A new file: fsync, not fdatasync, so its size reaches the disk.
         if (syncDurably(fd, .full) != 0) return error.Io;
         try syncDir(envelopes_dir);
@@ -551,6 +563,9 @@ pub const Sidecar = struct {
     };
 
     fn reached(self: *Sidecar, event: Event) Error!void {
+        switch (event) {
+            inline else => |e| crashPoint("sidecar-" ++ @tagName(e)),
+        }
         if (self.trace) |t| t(event);
         if (self.fail_after == event) return error.Io;
     }

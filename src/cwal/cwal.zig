@@ -3625,6 +3625,12 @@ pub const Conn = struct {
         // needs no maximum from the members.
         last_recovery_read_markers = !(clean and !conn.anyWalFrames() and conn.membersUnchanged(&conn.snap.?.stamps));
         if (!last_recovery_read_markers) {
+            // A standby reader's member list is the apply record's cut,
+            // read before this open held `-alive`: an applier may have
+            // applied a membership change and closed since. No applier has
+            // the set open now, so its record is final: resolve again. (An
+            // applier's list is its own record, under the standby's lock.)
+            if (conn.replica and conn.role == .reader) try conn.addWalListed(&owners);
             try conn.resetShms(if (owning) &owners else null);
             return 0;
         }

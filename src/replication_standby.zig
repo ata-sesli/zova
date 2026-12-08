@@ -94,12 +94,14 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
         for (record.cut.slice()[1..]) |member| {
             var to_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             try copyBootstrapMember(bootstrap_dir, member, try memberPath(&to_buffer, main_path, member.slot, member.incarnation));
+            sidecar_module.crashPoint("create-member");
         }
         try syncDir(members_dir);
     }
     try syncDir(sidecar_dir);
     var main_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try copyBootstrapMember(bootstrap_dir, record.cut.members[0], try memberPath(&main_buffer, main_path, 0, record.cut.members[0].incarnation));
+    sidecar_module.crashPoint("create-main");
     try syncDir(sidecar_module.parentOf(sidecar_dir));
     try Sidecar.createRecord(main_path, &record);
 }
@@ -216,6 +218,9 @@ pub const Applier = struct {
     }
 
     fn failAt(self: *const Applier, point: Point, k: u64) Error!void {
+        switch (point) {
+            inline else => |p| sidecar_module.crashPoint("standby-" ++ @tagName(p)),
+        }
         if (self.fail_at) |f| if (f.point == point and f.k == k) return error.Io;
     }
 
@@ -408,6 +413,7 @@ pub const Applier = struct {
         var pages = entry.pages();
         while (pages.next()) |page| {
             try writeAll(fd, page.image, @as(u64, page.pgno - 1) * entry.page_size);
+            sidecar_module.crashPoint("standby-member-page");
         }
         // A new file: fsync, not fdatasync, so its size reaches the disk.
         if (sidecar_module.syncDurably(fd, .full) != 0) return error.Io;
