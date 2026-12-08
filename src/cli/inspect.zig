@@ -502,7 +502,7 @@ pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, pat
     var summary: DatabaseSummary = .{
         .format_version = format_version,
         .database_bytes = fileSize(path),
-        .wal_bytes = try fileSizeWithSuffix(allocator, path, "-wal"),
+        .wal_bytes = try fileSizeWithSuffix(allocator, path, if (try zova.isReplicationProtected(path)) zova.replication_wal_suffix else "-wal"),
         .page_count = try scalarU64(db, "pragma page_count"),
         .page_size = try scalarU64(db, "pragma page_size"),
         .freelist_count = try scalarU64(db, "pragma freelist_count"),

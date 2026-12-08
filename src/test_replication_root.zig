@@ -17,3 +17,7 @@ test "replication_source_tests suite" {
 test "replication_sidecar_tests suite" {
     _ = @import("replication_sidecar_tests.zig");
 }
+
+test "database_replication_protection_tests suite" {
+    _ = @import("database_replication_protection_tests.zig");
+}

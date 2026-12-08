@@ -327,7 +327,8 @@ fn validateOneBoundStore(
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
 
-    var store = sqlite.Database.openWithFlags(path_z, .read_only) catch |err| {
+    // A store of a replication-enabled set reads through the CWAL VFS (#359).
+    var store = zova.openSqliteReadOnly(path_z) catch |err| {
         if (std.mem.eql(u8, expected_role, "object_store")) report.missing_object_store = true;
         if (std.mem.eql(u8, expected_role, "vector_store")) report.missing_vector_store = true;
         if (std.mem.eql(u8, expected_role, "graph_store")) report.missing_graph_store = true;
