@@ -102,7 +102,10 @@ replication; this test reuses its approach of forked processes):
 
 - three writer processes, 40 transactions each; every transaction writes a
   row in main and a vector with the same id in a bound vector store, and is
-  retried on `Busy` or `Conflict`; every tenth is followed by a TRUNCATE
+  retried on `Busy` or `Conflict` with a 1 ms sleep for up to 120 s per
+  writer (a count bound of 10,000 immediate retries ran out on macOS, where
+  the holder's F_FULLFSYNC commit or checkpoint is far slower than a
+  retry); every tenth is followed by a TRUNCATE
   checkpoint (the inline copy and seal, or an immediate `Busy`);
 - a producer process (`min_cut_interval_ms` 5);
 - the test process reads every new envelope as it appears, applies it to
