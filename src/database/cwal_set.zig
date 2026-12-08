@@ -386,6 +386,13 @@ fn mapError(err: anyerror) Error {
         error.WriterBusy, error.Busy, error.Retry, error.Rebuild, error.Stale => error.Busy,
         error.Conflict => error.Conflict,
         error.ReplicationBackpressure => error.ReplicationBackpressure,
+        error.ReplicationHistoryInvalidated => error.ReplicationHistoryInvalidated,
+        error.ReplicationHistoryUnavailable => error.ReplicationHistoryUnavailable,
+        error.ReplicationHistoryDiscontinuity => error.ReplicationHistoryDiscontinuity,
+        error.ReplicationHistoryMismatch => error.ReplicationHistoryMismatch,
+        error.ReplicationEnvelopeNotReady => error.ReplicationEnvelopeNotReady,
+        error.ReplicationStateCorrupt => error.ReplicationFormatCorrupt,
+        error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
         else => error.SqliteError,
     };
 }
@@ -1791,6 +1798,35 @@ pub const ReplicationStatus = if (available) cwal.repl_source.Source.Status else
 pub fn replicationStatus(conn: *Conn) Error!?ReplicationStatus {
     if (!available) return null;
     return conn.replStatus() catch |err| mapError(err);
+}
+
+/// Take the next cut of the source history and make its envelope durable
+/// (#360 part 2; the producer, #362, calls it). Autocommit only (`Misuse`
+/// inside a transaction); `Misuse` on a set without replication. Returns
+/// the envelope's k.
+pub fn replicationCut(conn: *Conn) Error!u64 {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (conn.repl == null or conn.txn != .none) return error.Misuse;
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.Misuse;
+    return conn.replCut() catch |err| mapError(err);
+}
+
+/// Envelope k of the source history (`Database.readEnvelope`).
+pub fn readEnvelope(conn: *Conn, out_allocator: std.mem.Allocator, history_id: [16]u8, k: u64) Error![]u8 {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (conn.repl == null) return error.Misuse;
+    if (k == 0) return error.InvalidArgument;
+    return conn.replReadEnvelope(out_allocator, history_id, k) catch |err| mapError(err);
+}
+
+pub const HistoryPosition = struct { history_id: [16]u8, k: u64 };
+
+/// The source history's id and last durable envelope.
+pub fn historyPosition(conn: *Conn) Error!HistoryPosition {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (conn.repl == null) return error.Misuse;
+    const p = conn.replPosition() catch |err| return mapError(err);
+    return .{ .history_id = p.history_id, .k = p.k };
 }
 
 /// Disable replication on the set this writer handle has open, while no

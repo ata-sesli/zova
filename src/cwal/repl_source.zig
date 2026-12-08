@@ -39,11 +39,26 @@ const builtin = @import("builtin");
 const sys = @import("cwal_sys");
 const c = @import("sqlite_c");
 const repl_state = @import("repl_state.zig");
+const repl_history = @import("repl_history.zig");
 
 pub const max_members = repl_state.max_members;
 pub const Policy = repl_state.Policy;
 
-pub const Error = error{ Io, UnsupportedZovaVersion, ReplicationStateCorrupt, ReplicationHistoryDiscontinuity };
+pub const Error = error{
+    Io,
+    UnsupportedZovaVersion,
+    ReplicationStateCorrupt,
+    ReplicationHistoryDiscontinuity,
+    /// The history was invalidated for another reason than a
+    /// discontinuity: no envelope follows its last valid one.
+    ReplicationHistoryInvalidated,
+    /// The envelope is older than the oldest retained one.
+    ReplicationHistoryUnavailable,
+    /// The request names another history.
+    ReplicationHistoryMismatch,
+    /// The envelope is not cut yet.
+    ReplicationEnvelopeNotReady,
+};
 
 /// The shared page's replication fields (`cwal.zig` `SnapPage.repl`, layout
 /// 7). Volatile: an opener that is alone resets them with the page.
@@ -166,6 +181,14 @@ pub const Source = struct {
     /// Test mutation (A6): the invalidate policy releases the gate at its
     /// limit without recording the invalidation.
     skip_invalidation_record: bool = false,
+    /// Segments and the last envelope's entries (#360 part 2).
+    history: repl_history.Cache = .{},
+    /// A segment takes no further envelope once it reaches this size
+    /// (tests lower it).
+    rotate_bytes: u64 = repl_history.default_rotate_bytes,
+    /// `durable_k` when the archive descriptors were opened: a cut replaces
+    /// the archives, so a handle that sees `durable_k` change drops them.
+    archives_k: u64 = 0,
 
     /// Open the history of the set whose main database is `main_path`.
     /// The state must load (fails closed).
@@ -191,16 +214,14 @@ pub const Source = struct {
         file.unlock();
         const loaded = try state;
         const src = a.create(Source) catch return error.Io;
-        src.* = .{ .dir = dir, .file = file, .shared = shared, .state = loaded };
+        src.* = .{ .dir = dir, .file = file, .shared = shared, .state = loaded, .archives_k = loaded.durable_k };
         src.publish();
         return src;
     }
 
     pub fn close(src: *Source) void {
-        for (&src.archives) |*fd| if (fd.* >= 0) {
-            _ = sys.close(fd.*);
-            fd.* = -1;
-        };
+        src.closeArchives();
+        src.history.close();
         src.file.close();
         std.heap.c_allocator.free(src.dir);
         std.heap.c_allocator.destroy(src);
@@ -221,7 +242,18 @@ pub const Source = struct {
             return err;
         };
         src.depth = 1;
+        if (src.state.durable_k != src.archives_k) {
+            src.closeArchives();
+            src.archives_k = src.state.durable_k;
+        }
         return true;
+    }
+
+    fn closeArchives(src: *Source) void {
+        for (&src.archives) |*fd| if (fd.* >= 0) {
+            _ = sys.close(fd.*);
+            fd.* = -1;
+        };
     }
 
     pub fn unlock(src: *Source) void {
@@ -238,7 +270,7 @@ pub const Source = struct {
         src.file = file;
     }
 
-    fn store(src: *Source, archive: ?c_int) Error!void {
+    pub fn store(src: *Source, archive: ?c_int) Error!void {
         const fds: []const c_int = if (archive) |fd| &.{fd} else &.{};
         try src.file.store(&src.state, fds);
         src.publish();
@@ -665,7 +697,7 @@ pub const Source = struct {
 
     /// Create slot s's archive, replacing any old one: written and synced
     /// under a temporary name, renamed, and the directory synced (#302).
-    fn createArchive(src: *Source, s: usize, incarnation: u64, page_size: u32, base: u64) Error!c_int {
+    pub fn createArchive(src: *Source, s: usize, incarnation: u64, page_size: u32, base: u64) Error!c_int {
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try src.archivePath(s, &path_buf);
         var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -693,7 +725,7 @@ pub const Source = struct {
         return fd;
     }
 
-    fn archiveFd(src: *Source, s: usize) Error!c_int {
+    pub fn archiveFd(src: *Source, s: usize) Error!c_int {
         if (src.archives[s] >= 0) return src.archives[s];
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try src.archivePath(s, &path_buf);
@@ -719,12 +751,12 @@ pub const Source = struct {
         return h;
     }
 
-    fn archivePageSize(src: *Source, s: usize) Error!u32 {
+    pub fn archivePageSize(src: *Source, s: usize) Error!u32 {
         const h = try src.archiveHeader(s);
         return std.mem.readInt(u32, h[20..24], .little);
     }
 
-    fn archiveBase(src: *Source, s: usize) Error!u64 {
+    pub fn archiveBase(src: *Source, s: usize) Error!u64 {
         const h = try src.archiveHeader(s);
         const base = std.mem.readInt(u64, h[48..56], .little);
         if (base > src.state.members[s].cumulative) return error.ReplicationStateCorrupt;
@@ -747,21 +779,21 @@ fn bigToLittle(b: [4]u8) [4]u8 {
 /// fsync as the fallback (as `cwal.zig` and `repl_state.zig`).
 const full_fsync = builtin.os.tag.isDarwin();
 
-fn syncDurably(fd: c_int) c_int {
+pub fn syncDurably(fd: c_int) c_int {
     if (full_fsync) {
         if (sys.fcntl(fd, sys.F_FULLFSYNC, @as(c_int, 0)) == 0) return 0;
     }
     return sys.fsync(fd);
 }
 
-fn syncDir(path: [:0]const u8) Error!void {
+pub fn syncDir(path: [:0]const u8) Error!void {
     const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     if (fd < 0) return error.Io;
     defer _ = sys.close(fd);
     if (syncDurably(fd) != 0) return error.Io;
 }
 
-fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
+pub fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
     var done: usize = 0;
     while (done < bytes.len) {
         const n = libc.pwrite(fd, bytes[done..].ptr, bytes.len - done, offset + done);
@@ -774,7 +806,7 @@ fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
     }
 }
 
-fn readAll(fd: c_int, bytes: []u8, offset: u64) Error!void {
+pub fn readAll(fd: c_int, bytes: []u8, offset: u64) Error!void {
     var done: usize = 0;
     while (done < bytes.len) {
         const n = libc.pread(fd, bytes[done..].ptr, bytes.len - done, offset + done);
@@ -785,6 +817,10 @@ fn readAll(fd: c_int, bytes: []u8, offset: u64) Error!void {
         if (n == 0) return error.ReplicationStateCorrupt;
         done += @intCast(n);
     }
+}
+
+pub fn openFile(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
+    return libc.open(path, flags, mode);
 }
 
 /// The libc functions that Zig's std declares as well go through `std.c`

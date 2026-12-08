@@ -14,6 +14,10 @@ test "replication_source_tests suite" {
     _ = @import("replication_source_tests.zig");
 }
 
+test "replication_history_tests suite" {
+    _ = @import("replication_history_tests.zig");
+}
+
 test "replication_sidecar_tests suite" {
     _ = @import("replication_sidecar_tests.zig");
 }

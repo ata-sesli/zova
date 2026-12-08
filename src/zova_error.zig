@@ -98,5 +98,18 @@ pub const Error = sqlite.Error || error{
     /// transactions fail until it catches up. Not a full disk: retry after
     /// the copy advances (a RESTART or TRUNCATE checkpoint copies).
     ReplicationBackpressure,
+    /// Replication (#360): the history was invalidated (the status names
+    /// the reason and the last valid k). Standbys must bootstrap again; the
+    /// source can mint a new history.
+    ReplicationHistoryInvalidated,
+    /// Replication (#360): the envelope is no longer retained. The standby
+    /// must bootstrap again.
+    ReplicationHistoryUnavailable,
+    /// Replication (#360): a change to a member that bypassed the history
+    /// was detected (F10). Writes continue; cuts and envelope reads fail
+    /// until a new history is minted.
+    ReplicationHistoryDiscontinuity,
+    /// Replication (#360): the envelope is not cut yet. Retry later.
+    ReplicationEnvelopeNotReady,
     OutOfMemory,
 };

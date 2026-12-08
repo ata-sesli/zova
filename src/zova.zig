@@ -1775,6 +1775,26 @@ pub const Database = struct {
         return out;
     }
 
+    /// Envelope `k` of the source history `history_id`, in `allocator`'s
+    /// memory: opaque bytes the caller ships to a standby (#360). Not cut
+    /// yet: `ReplicationEnvelopeNotReady` (`ReplicationHistoryInvalidated`
+    /// or `ReplicationHistoryDiscontinuity` once the history is
+    /// invalidated). No longer retained: `ReplicationHistoryUnavailable`.
+    /// Another history: `ReplicationHistoryMismatch`. `Misuse` on a set
+    /// without replication.
+    pub fn readEnvelope(self: *Database, allocator: std.mem.Allocator, history_id: replication.HistoryId, k: u64) Error![]u8 {
+        const conn = self.cwal_conn orelse return error.Misuse;
+        return cwal_set.readEnvelope(conn, allocator, history_id, k);
+    }
+
+    /// The source history's position: its id and the last cut (`k` 0
+    /// before the first). `Misuse` on a set without replication.
+    pub fn historyPosition(self: *Database) Error!replication.Position {
+        const conn = self.cwal_conn orelse return error.Misuse;
+        const p = try cwal_set.historyPosition(conn);
+        return .{ .history_id = p.history_id, .k = p.k };
+    }
+
     /// Whether the set this handle has open is replication-enabled.
     pub fn replicationEnabled(self: *const Database) bool {
         const conn = self.cwal_conn orelse return false;
@@ -5425,6 +5445,7 @@ const mapSqliteResultCode = @import("database/metadata.zig").mapSqliteResultCode
 const validateZovaSchema = @import("database/validation.zig").validateZovaSchema;
 const commit_protocol = @import("database/commit_protocol.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const replication = @import("replication.zig");
 const validateCwalBoundStore = @import("database/bound_stores.zig").validateCwalBoundStore;
 const validateStandbyBoundStore = @import("database/bound_stores.zig").validateStandbyBoundStore;
 
