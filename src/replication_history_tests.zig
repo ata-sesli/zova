@@ -540,6 +540,38 @@ test "a re-mint stopped after either commit leaves the history invalidated until
     }
 }
 
+test "a discontinuity found at open that cannot be recorded fails the open (fail closed); the next open records it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const Source = @import("cwal/repl_source.zig").Source;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, false);
+    defer Source.fail_invalidation_store = false;
+    {
+        var db = try open(set.main);
+        defer db.deinit();
+        try db.exec("insert into t values (1, 2)");
+        try testing.expectEqual(@as(u64, 1), try cut(&db));
+        // Main's history id changes without the history.
+        try db.sqlite_db.beginImmediate();
+        _ = try replication_identity.mint(&db.sqlite_db);
+        try db.sqlite_db.commit();
+    }
+    // The record of the discontinuity reaches the file but not the disk:
+    // the open fails instead of going on with an unrecorded discontinuity.
+    Source.fail_invalidation_store = true;
+    try testing.expectError(error.CantOpen, open(set.main));
+    Source.fail_invalidation_store = false;
+
+    var db = try open(set.main);
+    defer db.deinit();
+    const status = try db.replicationStatus(testing.allocator);
+    try testing.expect(status.invalidated);
+    try testing.expectEqual(Database.ReplicationInvalidationReason.discontinuity, status.invalidation_reason);
+    try testing.expectError(error.ReplicationHistoryDiscontinuity, cut(&db));
+}
+
 test "remintHistory: a valid history is given up; misuse without replication, in a transaction or read-only" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -555,6 +587,16 @@ test "remintHistory: a valid history is given up; misuse without replication, in
         try db.exec("begin");
         try testing.expectError(error.ObjectTransactionActive, db.remintHistory());
         try db.exec("commit");
+        // A running producer holds the set: Busy, and the history is
+        // left as it was (not invalidated, same id).
+        {
+            var producer = try replication.Producer.open(set.main, .{});
+            defer producer.close();
+            try testing.expectError(error.Busy, db.remintHistory());
+            const kept = try db.replicationStatus(testing.allocator);
+            try testing.expect(!kept.invalidated);
+            try testing.expectEqualSlices(u8, &old, &kept.history_id);
+        }
         try db.remintHistory();
         const fresh = try db.replicationStatus(testing.allocator);
         try testing.expect(!fresh.invalidated);

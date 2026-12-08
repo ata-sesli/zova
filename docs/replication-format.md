@@ -216,9 +216,18 @@ had the set open):
 A mismatch is recorded as an invalidation with reason 3 (discontinuity)
 unless the history is invalidated already; the open still succeeds, writes
 continue, and cuts and later envelopes fail with
-`ReplicationHistoryDiscontinuity`. Read-only opens do not check.
+`ReplicationHistoryDiscontinuity`. Read-only opens do not check. The
+record is durable and `replicationStatus` reports it as invalidated with
+reason discontinuity. If the record cannot be stored, the open fails
+instead of going on with an unrecorded discontinuity.
 
-`remintHistory` starts a new history while the handle holds the set alone:
+`remintHistory` starts a new history while the handle holds the set alone;
+while any other handle or a producer has the set open it returns `Busy` and
+changes nothing. It also gives up a history that is still valid, recording
+reason 4. Standbys of the old history, and the positions they hold, cannot
+continue against the new history: its `history_id` differs and its
+envelopes start at 1, so each standby must bootstrap from the new history
+again.
 
 1. it records reason 4 (manual) unless the history is invalidated already;
 2. it commits a fresh `history_id` to main;

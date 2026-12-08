@@ -1756,9 +1756,12 @@ pub const Database = struct {
     /// Start a new source history (F10): give up the current one (reason
     /// `manual` unless it is invalidated already), commit a fresh
     /// `history_id` to main, and start every member's stream again; the
-    /// first cut bootstraps every member, and standbys of the old history
-    /// must bootstrap again. The way out of `ReplicationHistoryDiscontinuity`
-    /// and of an invalidation. Read-write, outside a transaction
+    /// first cut bootstraps every member. A still-valid history may be
+    /// given up too (reason `manual`). Existing standbys and the positions
+    /// they hold cannot continue against the new history: each must
+    /// bootstrap from it again. The way out of
+    /// `ReplicationHistoryDiscontinuity` and of an invalidation. Read-write,
+    /// outside a transaction
     /// (`ObjectTransactionActive`), and no other handle may have the set open
     /// (`Busy`), a producer included. `Misuse` on a set without replication.
     /// A crash leaves the history invalidated until it runs again

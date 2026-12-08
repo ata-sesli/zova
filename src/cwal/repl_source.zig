@@ -494,8 +494,17 @@ pub const Source = struct {
             .k = src.state.durable_k,
             .time = unixSeconds(),
         };
+        const saved = src.file.fail_after;
+        defer src.file.fail_after = saved;
+        if (fail_invalidation_store) src.file.fail_after = .state_written;
         try src.store(null);
     }
+
+    /// Test fault injection for every handle of the process: the store of
+    /// an invalidation record fails after its write (`File.fail_after`), as
+    /// one made inside an open, which a test cannot reach through a
+    /// handle, would.
+    pub var fail_invalidation_store: bool = false;
 
     /// Replace the history with a new one named `history_id` (re-mint,
     /// F10): no envelope, no stream, no invalidation; the policy and limits
