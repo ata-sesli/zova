@@ -1655,7 +1655,8 @@ pub const Database = struct {
     /// (docs/replication-format.md, "Replication state file").
     pub const ReplicationPolicy = enum(u32) { invalidate = 0, retain = 1, backpressure = 2 };
 
-    /// The copy-lag limit a zero `copy_lag_limit_bytes` selects (#361).
+    /// The default copy-lag limit, 1 GiB. It is configurable: a zero
+    /// `copy_lag_limit_bytes` selects it, any other value replaces it (#361).
     pub const default_copy_lag_limit_bytes: u64 = 1 << 30;
 
     pub const ReplicationOptions = struct {
@@ -1697,8 +1698,9 @@ pub const Database = struct {
         invalidation_reason: ReplicationInvalidationReason = .none,
         /// With an invalidation: the last valid position k.
         invalidation_last_valid_k: u64 = 0,
-        /// With an invalidation: when it was recorded, Unix milliseconds
-        /// (the state file keeps seconds).
+        /// With an invalidation: when it was recorded, in Unix milliseconds
+        /// with one-second precision. The state file keeps whole seconds,
+        /// so the value is always a multiple of 1000.
         invalidation_time_ms: i64 = 0,
     };
 

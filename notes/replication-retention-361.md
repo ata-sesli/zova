@@ -68,12 +68,20 @@ number of bytes copying them would add to the archive.
 - `ReplicationInvalidationReason.manual = 4` is reserved for
   `remintHistory` (#360 part 3); nothing records it yet.
 
-## Decisions for the maintainer
+## Maintainer decisions (2026-12-08)
 
-1. The default copy-lag limit is 1 GiB. O3 left the value to #361.
-2. Before #362's producer exists, copies happen only at RESTART/TRUNCATE
-   checkpoints and at the last close. Under the default `invalidate`
-   policy, a set that writes 1 GiB without one of those is invalidated.
+1. Approved: 1 GiB is the configurable default copy-lag limit.
+2. Accepted: before #362's producer exists, copies happen only at
+   RESTART/TRUNCATE checkpoints and at the last close, so under the default
+   `invalidate` policy a set that writes 1 GiB without one of those is
+   invalidated. No temporary policy semantics and no special case for the
+   missing producer. The first replication alpha still requires #362 and
+   Gate A.
+3. Approved: `invalidation_time_ms` is in milliseconds with one-second
+   precision (state-file seconds x 1000), documented as such.
+
+The fail-closed guarantees stay, and the A1/A2 invalidation fault rows are
+not waived: this PR is part of #361, not its close.
 
 ## Tests (src/replication_source_tests.zig)
 
@@ -86,6 +94,7 @@ number of bytes copying them would add to the archive.
 - A6 mutation: `skip_invalidation_record` releases the gate without a
   record, and the accounting check (invalidated, or the archive replays to
   main) catches it.
-- Not done here: kill and power-loss rows at the invalidation write. They
-  need the A1/A2 subprocess harness, which lane T is building for the #363
-  crash matrix.
+- Not done here: the A1/A2 invalidation rows (process kills, power loss
+  and ENOSPC at the invalidation write). They need the subprocess kill
+  harness from #385 (#363 part 5) and land with the source kill matrix in
+  #360 part 3. #361 stays open until they pass.
