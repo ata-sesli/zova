@@ -3,7 +3,7 @@
 //! `historyPosition`. Each cut is checked by offline replay (E3): every
 //! envelope applied in order to empty images gives each member's file at
 //! the cut. Part 3: discontinuity detection at open and `remintHistory`
-//! (F10).
+//! (F10), and A3: writer processes with a producer process.
 
 const std = @import("std");
 const testing = std.testing;
@@ -13,6 +13,7 @@ const format = @import("replication_format.zig");
 const replication = @import("replication.zig");
 const replication_identity = @import("database/replication_identity.zig");
 const protect = if (cwal_set.available) @import("cwal/protect.zig") else struct {};
+const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
 const Database = zova.Database;
@@ -358,6 +359,10 @@ test "disable after cuts removes the segments with the history; a new enable sta
 // Discontinuity at open and re-mint (#360 part 3, F10)
 // ---------------------------------------------------------------------
 
+fn sleepMs(ms: u64) void {
+    _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
+}
+
 fn mainHistoryId(db: *Database) !replication.HistoryId {
     return (try replication_identity.read(&db.sqlite_db)).?;
 }
@@ -559,4 +564,191 @@ test "remintHistory: a valid history is given up; misuse without replication, in
     var p = try Database.create(plain);
     defer p.deinit();
     try testing.expectError(error.Misuse, p.remintHistory());
+}
+
+// ---------------------------------------------------------------------
+// A3: concurrent writer processes and a producer process (#360 part 3)
+// ---------------------------------------------------------------------
+
+const a3_writers = 3;
+const a3_txns = 40;
+
+/// One transaction of writer `w`: row `w<w>-<n>` in main's `t` and a vector
+/// with the same id in the store, committed together.
+fn a3Txn(db: *Database, w: usize, n: usize) !void {
+    var key_buf: [32]u8 = undefined;
+    const key = try std.fmt.bufPrint(&key_buf, "w{d}-{d}", .{ w, n });
+    var sql_buf: [96]u8 = undefined;
+    try db.begin();
+    errdefer db.rollback() catch {};
+    try db.exec(try std.fmt.bufPrintSentinel(&sql_buf, "insert into t values ('{s}', randomblob(300))", .{key}, 0));
+    const view = try (try db.storeView(.vector, "vec")).vectors();
+    try view.putVector("vec", key, .{ .f32 = &.{ @floatFromInt(w), @floatFromInt(n) } });
+    try db.commit();
+}
+
+/// A writer process: its transactions, retried on Busy or Conflict, and a
+/// TRUNCATE checkpoint every ten (the gate's inline copy, or Busy at once).
+fn a3Writer(path: [:0]const u8, w: usize) noreturn {
+    var db = open(path) catch std.c._exit(10);
+    for (0..a3_txns) |n| {
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            a3Txn(&db, w, n) catch |err| switch (err) {
+                error.Busy, error.Conflict => {
+                    if (tries > 10_000) std.c._exit(11);
+                    continue;
+                },
+                else => {
+                    std.debug.print("A3 writer {d}, transaction {d}: {s}\n", .{ w, n, @errorName(err) });
+                    std.c._exit(12);
+                },
+            };
+            break;
+        }
+        if (n % 10 == 9) _ = db.checkpoint(.truncate) catch |err| if (err != error.Busy) std.c._exit(13);
+    }
+    db.deinit();
+    std.c._exit(0);
+}
+
+/// The cut's images, written out and opened with SQLite: each member
+/// passes `integrity_check`, and main's rows and the store's vectors are
+/// the same transactions (a cut is a state of both members at once).
+/// Returns the number of transactions in the cut.
+fn a3CheckCut(images: *Images, dir: []const u8) !u64 {
+    var paths: [2][std.fs.max_path_bytes]u8 = undefined;
+    const names = [2][]const u8{ "cut-main.db", "cut-vec.db" };
+    var files: [2][:0]const u8 = undefined;
+    for (0..2) |slot| {
+        files[slot] = try testingDbPath(&paths[slot], dir, names[slot]);
+        const bytes = try testing.allocator.dupe(u8, images.files[slot].items);
+        defer testing.allocator.free(bytes);
+        // A rollback-journal header, so SQLite reads the image alone.
+        @memset(bytes[18..20], 1);
+        try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = files[slot], .data = bytes });
+    }
+    var db = try sqlite.Database.openWithFlags(files[0], .read_only);
+    defer db.deinit();
+    var attach_buf: [std.fs.max_path_bytes + 32]u8 = undefined;
+    try db.exec(try std.fmt.bufPrintSentinel(&attach_buf, "attach '{s}' as v", .{files[1]}, 0));
+    try testing.expectEqualStrings("ok", try a3Text(&db, "pragma main.integrity_check"));
+    try testing.expectEqualStrings("ok", try a3Text(&db, "pragma v.integrity_check"));
+    const rows = try a3Int(&db, "select count(*) from t");
+    try testing.expectEqual(rows, try a3Int(&db, "select count(*) from v._zova_vectors"));
+    try testing.expectEqual(@as(u64, 0), try a3Int(&db, "select count(*) from t where x not in (select vector_id from v._zova_vectors)"));
+    return rows;
+}
+
+var a3_text: [64]u8 = undefined;
+
+fn a3Text(db: *sqlite.Database, sql: [:0]const u8) ![]const u8 {
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    try testing.expectEqual(sqlite.Step.row, try stmt.step());
+    const text = stmt.columnText(0);
+    const n = @min(text.len, a3_text.len);
+    @memcpy(a3_text[0..n], text[0..n]);
+    return a3_text[0..n];
+}
+
+fn a3Int(db: *sqlite.Database, sql: [:0]const u8) !u64 {
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    try testing.expectEqual(sqlite.Step.row, try stmt.step());
+    return @intCast(stmt.columnInt64(0));
+}
+
+test "A3: writer processes and a producer process: every cut is an atomic state of both members; the history replays to the files" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, true);
+
+    // No SQLite connection is open across the forks.
+    var pids: [a3_writers + 1]std.c.pid_t = undefined;
+    var started: usize = 0;
+    defer for (pids[0..started]) |pid| {
+        _ = std.c.kill(pid, std.c.SIG.KILL);
+        var st: c_int = 0;
+        _ = std.c.waitpid(pid, &st, 0);
+    };
+    {
+        const pid = std.c.fork();
+        try testing.expect(pid >= 0);
+        if (pid == 0) {
+            var p = replication.Producer.open(set.main, .{ .min_cut_interval_ms = 5 }) catch std.c._exit(20);
+            p.run() catch std.c._exit(21);
+            std.c._exit(0);
+        }
+        pids[0] = pid;
+        started = 1;
+    }
+    for (0..a3_writers) |w| {
+        const pid = std.c.fork();
+        try testing.expect(pid >= 0);
+        if (pid == 0) a3Writer(set.main, w);
+        pids[1 + w] = pid;
+        started += 1;
+    }
+
+    var db = try open(set.main);
+    defer db.deinit();
+    const history_id = (try db.historyPosition()).history_id;
+    var images: Images = .{};
+    defer images.deinit();
+    var applied: u64 = 0;
+    var rows: u64 = 0;
+    var running: usize = a3_writers;
+    var exited: [a3_writers]bool = @splat(false);
+    while (true) {
+        // No gate, copy or cut ever breaks the history.
+        try testing.expect(!(try db.replicationStatus(testing.allocator)).invalidated);
+        const position = try db.historyPosition();
+        try testing.expectEqualSlices(u8, &history_id, &position.history_id);
+        while (applied < position.k) {
+            applied += 1;
+            const bytes = try db.readEnvelope(testing.allocator, history_id, applied);
+            defer testing.allocator.free(bytes);
+            _ = try images.apply(bytes, applied);
+            const at = try a3CheckCut(&images, tmp.sub_path[0..]);
+            // A later cut never loses a transaction.
+            try testing.expect(at >= rows);
+            rows = at;
+        }
+        if (running == 0) break;
+        for (0..a3_writers) |w| {
+            if (exited[w]) continue;
+            var st: c_int = 0;
+            if (std.c.waitpid(pids[1 + w], &st, std.c.W.NOHANG) != pids[1 + w]) continue;
+            const status: u32 = @bitCast(st);
+            try testing.expect(std.c.W.IFEXITED(status));
+            try testing.expectEqual(@as(u8, 0), std.c.W.EXITSTATUS(status));
+            exited[w] = true;
+            running -= 1;
+        }
+        sleepMs(2);
+    }
+    try testing.expect(applied > 3);
+
+    // Stop the producer anywhere (a torn envelope past durable_k is
+    // recovered), then one cut takes every committed transaction.
+    _ = std.c.kill(pids[0], std.c.SIG.KILL);
+    var st: c_int = 0;
+    _ = std.c.waitpid(pids[0], &st, 0);
+    started = 0;
+    const last = try cut(&db);
+    while (applied < last) {
+        applied += 1;
+        const bytes = try db.readEnvelope(testing.allocator, history_id, applied);
+        defer testing.allocator.free(bytes);
+        _ = try images.apply(bytes, applied);
+        rows = try a3CheckCut(&images, tmp.sub_path[0..]);
+    }
+    try testing.expectEqual(@as(u64, a3_writers * a3_txns), rows);
+    try testing.expect(!(try db.replicationStatus(testing.allocator)).invalidated);
+    for ((try db.checkpoint(.truncate)).members()) |m| try testing.expect(!m.busy);
+    try images.expectMatches(0, set.main);
+    try images.expectMatches(1, set.store);
 }

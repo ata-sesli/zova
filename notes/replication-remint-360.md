@@ -1,4 +1,4 @@
-# Discontinuity at open and re-mint (#360, part 3a)
+# Discontinuity at open, re-mint and A3 (#360, part 3a)
 
 Part of the source history (#360, RW4; plan in
 `notes/replication-source-history-360.md`). Decision F10: a detected
@@ -93,8 +93,37 @@ No state-file layout change (reason 4 was reserved), ReplShared unchanged.
 Mutations, each caught by exactly one of these tests: no `replCheckOpen`
 at open; no identity check; no `manual` invalidation before the mint.
 
+## A3: writer processes with a producer process
+
+`A3: writer processes and a producer process ...` in
+`src/replication_history_tests.zig`, through the public API (the raw-CWAL
+multi-writer harness of #314/#316, `src/cwal/mw_process_tests.zig`, has no
+replication; this test reuses its approach of forked processes):
+
+- three writer processes, 40 transactions each; every transaction writes a
+  row in main and a vector with the same id in a bound vector store, and is
+  retried on `Busy` or `Conflict`; every tenth is followed by a TRUNCATE
+  checkpoint (the inline copy and seal, or an immediate `Busy`);
+- a producer process (`min_cut_interval_ms` 5);
+- the test process reads every new envelope as it appears, applies it to
+  images built only from envelopes, and checks each cut: `integrity_check`
+  on both images, the same transactions in main and the store (P-S2), never
+  fewer than at the previous cut, the history never invalidated (P-S3,
+  P-S4);
+- then the producer is killed anywhere, one more cut takes every committed
+  transaction (all 120 are in the images, P-S1), and after a TRUNCATE
+  checkpoint both images equal the files.
+
+About 25 cuts per run; 5 consecutive runs passed. Mutations: removing
+either the checkpoint's copy (`beforeRestart`) or the `ioShmLock` gate alone
+is not caught, since each covers for the other (defense in depth, already
+covered one at a time by `replication_source_tests.zig`); removing both
+is caught (the history is invalidated mid-run).
+
+Not covered by A3: membership operations (refused on a replicated set),
+reader processes other than the test process, and kills of writers.
+
 ## Not in this part
 
 - A1 source kill rows (copy, cut, invalidation write) and the A1/A2
   invalidation rows of #361: they need #385's subprocess kill harness.
-- A3 multi-writer matrix.
