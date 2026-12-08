@@ -192,9 +192,9 @@ the next producer to open takes the lease over. `replicationStatus` reports
 Every handle of a replication-enabled set bumps the shared page's
 `commit_seq` in SQLite's WAL hook, which runs after the whole commit has
 published, and wakes waiters only when the shared `waiters` word says one
-is registered. A set without replication registers no hook. On Linux the
-producer waits on the low 32 bits of `commit_seq` with a process-shared
-futex; other platforms poll at the minimum cut interval for now. An idle
+is registered. A set without replication registers no hook. The producer
+waits on the low 32 bits of `commit_seq` with a process-shared futex on
+Linux and a shared compare-and-wait ulock on macOS. An idle
 producer also checks the history once a second without a wake-up.
 
 The producer cuts only while there is something to cut (copy lag or

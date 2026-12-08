@@ -40,9 +40,13 @@ Stacked on #360 part 2 (PR #387). Engine and Zig only; the C ABI and the
   registered, an exchange and a futex wake. SQLite runs the WAL hook after
   the whole commit (every phase two), so a cut the wake starts sees it.
 - `waitCommit`: store `waiters = 1`, re-check `commit_seq`, then a
-  process-shared futex wait on its low 32 bits (Linux). Elsewhere it sleeps
-  for the minimum cut interval (bounded polling) until a macOS primitive
-  lands (before beta) and the Windows one (#304).
+  process-shared wait on its low 32 bits: a futex on Linux,
+  `__ulock_wait2`/`__ulock_wake` with `COMPARE_AND_WAIT_SHARED` on macOS
+  (the private Darwin calls `std.Io.Threaded` uses, there with the
+  process-private op). A target without a primitive would sleep for the
+  minimum cut interval (bounded polling); CWAL runs on none today (Windows
+  is #304). The first macOS CI run of #388 (ce6a478) polled there and failed
+  the stop-latency check, which is what added the macOS primitive.
 - `stop` sets a flag, wakes the producer's own sleep, and bumps `commit_seq`
   and wakes, so a producer that has not slept yet does not.
 

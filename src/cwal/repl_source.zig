@@ -157,12 +157,12 @@ pub fn commitSeq(shared: *const Shared) u64 {
 
 /// Sleep until `commit_seq` passes `seen`, a `notifyCommit` wakes this
 /// waiter, or `timeout_ns` passes; spurious returns are possible. Without
-/// a cross-process wait primitive (every platform but Linux, for now) it
-/// sleeps `poll_ns` at most: bounded polling.
+/// a cross-process wait primitive (no CWAL target today: CWAL runs on
+/// Linux and macOS) it sleeps `poll_ns` at most: bounded polling.
 pub fn waitCommit(shared: *Shared, seen: u64, timeout_ns: u64, poll_ns: u64) void {
     @atomicStore(u32, &shared.waiters, 1, .seq_cst);
     if (commitSeq(shared) != seen) return;
-    if (builtin.os.tag == .linux) {
+    if (has_wait_primitive) {
         waitWord(seqWord(shared), @truncate(seen), timeout_ns);
     } else sleepNs(@min(timeout_ns, poll_ns));
 }
@@ -174,19 +174,44 @@ pub fn wakeCommitWaiters(shared: *Shared) void {
     wakeWord(seqWord(shared));
 }
 
-/// Wake every waiter on `word`, in any process (Linux futex; nothing
-/// elsewhere, where waits poll).
+/// A wait on a shared-memory word that a wake from another process ends:
+/// a futex on Linux, a shared ulock on macOS.
+const has_wait_primitive = builtin.os.tag == .linux or builtin.os.tag == .macos;
+
+/// Darwin's shared compare-and-wait, as `std.Io.Threaded` uses the private
+/// variant for its futex. `__ulock_wait2` (64-bit ns timeout) exists from
+/// macOS 11.
+const darwin_shared_ulock: std.c.UL = .{ .op = .COMPARE_AND_WAIT_SHARED, .NO_ERRNO = true };
+
+/// Wake every waiter on `word`, in any process (Linux futex, macOS shared
+/// ulock; nothing elsewhere, where waits poll).
 pub fn wakeWord(word: *u32) void {
-    if (builtin.os.tag != .linux) return;
-    _ = std.os.linux.futex_3arg(word, .{ .cmd = .WAKE, .private = false }, std.math.maxInt(i32));
+    switch (builtin.os.tag) {
+        .linux => _ = std.os.linux.futex_3arg(word, .{ .cmd = .WAKE, .private = false }, std.math.maxInt(i32)),
+        .macos => {
+            var flags = darwin_shared_ulock;
+            flags.WAKE_ALL = true;
+            // NO_ERRNO: a negative errno. ENOENT means nobody waited;
+            // EINTR is a spurious failure, so retry it.
+            while (std.c.__ulock_wake(flags, word, 0) == -@as(c_int, @backingInt(std.c.E.INTR))) {}
+        },
+        else => {},
+    }
 }
 
-/// Sleep while `word` holds `expected`, `timeout_ns` at most (Linux futex;
-/// a plain sleep elsewhere).
+/// Sleep while `word` holds `expected`, `timeout_ns` at most (Linux futex,
+/// macOS shared ulock; a plain sleep elsewhere). Spurious returns are
+/// possible.
 pub fn waitWord(word: *u32, expected: u32, timeout_ns: u64) void {
-    if (builtin.os.tag != .linux) return sleepNs(timeout_ns);
-    const ts: std.os.linux.timespec = .{ .sec = @intCast(timeout_ns / std.time.ns_per_s), .nsec = @intCast(timeout_ns % std.time.ns_per_s) };
-    _ = std.os.linux.futex_4arg(word, .{ .cmd = .WAIT, .private = false }, expected, &ts);
+    switch (builtin.os.tag) {
+        .linux => {
+            const ts: std.os.linux.timespec = .{ .sec = @intCast(timeout_ns / std.time.ns_per_s), .nsec = @intCast(timeout_ns % std.time.ns_per_s) };
+            _ = std.os.linux.futex_4arg(word, .{ .cmd = .WAIT, .private = false }, expected, &ts);
+        },
+        // A zero timeout means forever to the kernel: wait 1 ns instead.
+        .macos => _ = std.c.__ulock_wait2(darwin_shared_ulock, word, expected, @max(timeout_ns, 1), 0),
+        else => sleepNs(timeout_ns),
+    }
 }
 
 fn sleepNs(ns: u64) void {

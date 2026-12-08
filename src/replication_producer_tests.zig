@@ -3,7 +3,6 @@
 //! history.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
@@ -171,7 +170,7 @@ test "producer: stop before run returns at once; an invalidated history ends the
 }
 
 test "commit wake-up: a commit on another handle wakes a waiter of the commit sequence" {
-    if (!cwal_set.available or builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
