@@ -61,10 +61,16 @@ pub const Shared = extern struct {
     /// Frames and bytes copied since the page was reset (diagnostics).
     copied_frames: u64,
     copied_bytes: u64,
+    /// A standby (#363): the envelope its applier's last commit applied,
+    /// stored in the page update that closes that commit's windows, so a
+    /// handle that sees the commit's membership generation sees it too. 0
+    /// after a reset; readers then take the apply record's.
+    standby_applied_k: u64,
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Shared) == 280);
+    std.debug.assert(@offsetOf(Shared, "standby_applied_k") == 280);
+    std.debug.assert(@sizeOf(Shared) == 288);
 }
 
 /// A member's live WAL, from its wal-index header.

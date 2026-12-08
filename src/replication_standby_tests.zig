@@ -11,7 +11,8 @@ const format = @import("replication_format.zig");
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
 const replication = @import("replication.zig");
-const Database = @import("zova.zig").Database;
+const zova = @import("zova.zig");
+const Database = zova.Database;
 const c = @import("sqlite_c");
 
 const history = [16]u8{ 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf };
@@ -57,6 +58,15 @@ const Source = struct {
         try source.members.insert(source.allocator, index, member);
     }
 
+    /// A member that is a file another handle writes (a Zova source): the
+    /// cut reads its image without a connection of its own.
+    fn addFile(source: *Source, slot: u32, incarnation: u64, path: []const u8) !void {
+        const owned = try std.fmt.allocPrintSentinel(source.allocator, "{s}", .{path}, 0);
+        var index: usize = 0;
+        while (index < source.members.items.len and source.members.items[index].slot < slot) index += 1;
+        try source.members.insert(source.allocator, index, .{ .slot = slot, .incarnation = incarnation, .path = owned });
+    }
+
     fn remove(source: *Source, slot: u32) void {
         for (source.members.items, 0..) |*member, i| {
             if (member.slot != slot) continue;
@@ -94,7 +104,7 @@ const Source = struct {
             images.deinit(a);
         }
         for (source.members.items) |*m| {
-            try exec(m.db, "pragma wal_checkpoint(TRUNCATE)");
+            if (m.db != null) try exec(m.db, "pragma wal_checkpoint(TRUNCATE)");
             const image = try readFile(a, m.path);
             try images.append(a, image);
             const db_pages: u32 = @intCast(image.len / page_size);
@@ -482,4 +492,343 @@ test "an ordinary read-write open of a standby is refused with ReplicationStandb
         var db = opened;
         db.deinit();
     } else |err| try testing.expect(err != error.ReplicationStandby);
+}
+
+/// A Zova CWAL source: main and its bound stores, cut into envelopes from
+/// their images while no handle has the set open.
+const ZovaSource = struct {
+    source: Source,
+    main: [:0]u8,
+    next_incarnation: u64 = 2,
+
+    fn init(source: *ZovaSource, dir: []const u8) !void {
+        const a = testing.allocator;
+        source.* = .{ .source = .{ .allocator = a, .dir = dir }, .main = try std.fmt.allocPrintSentinel(a, "{s}/source.zova", .{dir}, 0) };
+        var db = try Database.create(source.main);
+        defer db.deinit();
+        try testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try source.source.addFile(0, 1, source.main);
+    }
+
+    fn deinit(source: *ZovaSource) void {
+        source.source.deinit();
+        testing.allocator.free(source.main);
+    }
+
+    fn storePath(source: *ZovaSource, buffer: []u8, name: []const u8) ![:0]u8 {
+        return std.fmt.bufPrintSentinel(buffer, "{s}/{s}.zova", .{ source.source.dir, name }, 0);
+    }
+
+    /// Create vector store `name`, bind it and give it collection `name`
+    /// with one vector.
+    fn bind(source: *ZovaSource, name: []const u8) !void {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try source.storePath(&buffer, name);
+        try zova.createVectorStore(path);
+        var db = try Database.open(source.main);
+        defer db.deinit();
+        try db.bindNamedStore(.vector, name, path);
+        const view = try (try db.storeView(.vector, name)).vectors();
+        try view.createVectorCollection(name, .{ .dimensions = 2, .metric = .l2 });
+        try view.putVector(name, "a", .{ .f32 = &.{ 1, 2 } });
+        try source.syncMembers(&db);
+    }
+
+    fn unbind(source: *ZovaSource, name: []const u8) !void {
+        var db = try Database.open(source.main);
+        defer db.deinit();
+        try db.unbindNamedStore(.vector, name);
+        try source.syncMembers(&db);
+    }
+
+    /// Make the source's members the bound rows: a new row (or a slot with
+    /// another path) gets a new incarnation.
+    fn syncMembers(source: *ZovaSource, db: *Database) !void {
+        var paths: [32]?[]u8 = @splat(null);
+        defer for (paths) |p| if (p) |bytes| testing.allocator.free(bytes);
+        {
+            var stmt = try db.sqlite_db.prepare("select slot, path from main._zova_bound_stores");
+            defer stmt.deinit();
+            while (try stmt.step() == .row) paths[@intCast(stmt.columnInt64(0))] = try testing.allocator.dupe(u8, stmt.columnText(1));
+        }
+        var slot: u32 = 1;
+        while (slot < paths.len) : (slot += 1) {
+            const current = for (source.source.members.items) |m| {
+                if (m.slot == slot) break m.path;
+            } else null;
+            if (current) |path| {
+                if (paths[slot]) |want| if (std.mem.eql(u8, path, want)) continue;
+                source.source.remove(slot);
+            }
+            if (paths[slot]) |want| {
+                try source.source.addFile(slot, source.next_incarnation, want);
+                source.next_incarnation += 1;
+            }
+        }
+    }
+
+    /// The next envelope. Every handle is closed, so the files are
+    /// checkpointed.
+    fn cut(source: *ZovaSource) ![]u8 {
+        for (source.source.members.items) |m| {
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const wal = try std.fmt.bufPrintSentinel(&buffer, "{s}-wal", .{m.path}, 0);
+            const bytes = readFile(testing.allocator, wal) catch |err| switch (err) {
+                error.Io => continue,
+                else => return err,
+            };
+            defer testing.allocator.free(bytes);
+            try testing.expectEqual(@as(usize, 0), bytes.len);
+        }
+        const bytes = try source.source.cut();
+        for (source.source.members.items) |m| {
+            // The fixture cuts 4096-byte pages: Zova's page size.
+            try testing.expectEqual(@as(u16, page_size), std.mem.readInt(u16, m.image[16..18], .big));
+        }
+        return bytes;
+    }
+};
+
+/// A standby of a Zova source bound to store `one` (and `two` with `two`),
+/// created from a bootstrap of the source's first cut.
+const ZovaStandby = struct {
+    tmp: std.testing.TmpDir,
+    dir: []u8,
+    main: [:0]u8,
+    source: ZovaSource,
+
+    fn init(standby_fixture: *ZovaStandby, two: bool) !void {
+        const a = testing.allocator;
+        standby_fixture.tmp = testing.tmpDir(.{});
+        standby_fixture.dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{standby_fixture.tmp.sub_path});
+        standby_fixture.main = try std.fmt.allocPrintSentinel(a, "{s}/standby.zova", .{standby_fixture.dir}, 0);
+        try standby_fixture.source.init(standby_fixture.dir);
+        try standby_fixture.source.bind("one");
+        if (two) try standby_fixture.source.bind("two");
+        a.free(try standby_fixture.source.cut());
+        const bootstrap = try std.fmt.allocPrintSentinel(a, "{s}/bootstrap", .{standby_fixture.dir}, 0);
+        defer a.free(bootstrap);
+        try standby_fixture.source.source.writeBootstrap(bootstrap);
+        try replication.Standby.create(standby_fixture.main, bootstrap);
+    }
+
+    fn deinit(standby_fixture: *ZovaStandby) void {
+        const a = testing.allocator;
+        standby_fixture.source.deinit();
+        a.free(standby_fixture.main);
+        a.free(standby_fixture.dir);
+        standby_fixture.tmp.cleanup();
+    }
+
+    /// Cut the source's next envelope and apply it on the standby.
+    fn ship(standby_fixture: *ZovaStandby) !void {
+        const bytes = try standby_fixture.source.cut();
+        defer testing.allocator.free(bytes);
+        var handle = try replication.Standby.open(testing.allocator, standby_fixture.main);
+        defer handle.close();
+        try handle.receive(bytes);
+        try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+    }
+};
+
+fn storeCount(db: *Database) !usize {
+    var list = try db.listStores(testing.allocator);
+    defer list.deinit(testing.allocator);
+    return list.items.len;
+}
+
+fn queryInt(db: *Database, sql: [:0]const u8) !i64 {
+    var stmt = try db.sqlite_db.prepare(sql);
+    defer stmt.deinit();
+    try testing.expect(try stmt.step() == .row);
+    return stmt.columnInt64(0);
+}
+
+/// How many attached files are standby member files; every attached file
+/// is the standby's main or one of them.
+fn memberFiles(db: *Database, main: []const u8) !i64 {
+    var stmt = try db.sqlite_db.prepare("select name, file from pragma_database_list where name <> 'temp'");
+    defer stmt.deinit();
+    var count: i64 = 0;
+    while (try stmt.step() == .row) {
+        const file = stmt.columnText(1);
+        if (std.mem.eql(u8, stmt.columnText(0), "main")) {
+            try testing.expect(std.mem.endsWith(u8, file, main[std.mem.lastIndexOfScalar(u8, main, '/').? + 1 ..]));
+            continue;
+        }
+        try testing.expect(std.mem.indexOf(u8, file, sidecar_module.dir_suffix ++ "/" ++ standby.members_name ++ "/") != null);
+        count += 1;
+    }
+    return count;
+}
+
+fn hasCollection(db: *Database, store: []const u8) !bool {
+    return (try (try db.storeView(.vector, store)).vectors()).hasVectorCollection(store);
+}
+
+test "a read-only open of a Zova standby reads its stores and follows a bind, an unbind and a slot reuse" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+
+    var reader = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    defer reader.deinit();
+    try testing.expectEqual(@as(usize, 1), try storeCount(&reader));
+    try testing.expect(try hasCollection(&reader, "one"));
+    try testing.expectEqual(@as(i64, 1), try memberFiles(&reader, fixture.main));
+
+    // A bind: the open reader sees the new store at its next transaction.
+    try fixture.source.bind("two");
+    try fixture.ship();
+    try testing.expectEqual(@as(usize, 2), try storeCount(&reader));
+    try testing.expect(try hasCollection(&reader, "two"));
+    try testing.expectEqual(@as(i64, 2), try memberFiles(&reader, fixture.main));
+    const two_slot = try queryInt(&reader, "select slot from main._zova_bound_stores where name = 'two'");
+
+    // An unbind.
+    try fixture.source.unbind("two");
+    try fixture.ship();
+    try testing.expectEqual(@as(usize, 1), try storeCount(&reader));
+    try testing.expectError(error.BoundStoreNotFound, reader.storeView(.vector, "two"));
+    try testing.expectEqual(@as(i64, 1), try memberFiles(&reader, fixture.main));
+
+    // A new store in the freed slot: a new incarnation, a new file.
+    try fixture.source.bind("three");
+    try testing.expectEqual(two_slot, try queryInt(&reader, "select max(slot) from main._zova_bound_stores") + 1);
+    try fixture.ship();
+    try testing.expectEqual(two_slot, try queryInt(&reader, "select slot from main._zova_bound_stores where name = 'three'"));
+    try testing.expect(try hasCollection(&reader, "three"));
+    try testing.expect(try hasCollection(&reader, "one"));
+    try testing.expectEqual(@as(i64, 2), try memberFiles(&reader, fixture.main));
+
+    // A second read-only open sees the same set.
+    var second = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    defer second.deinit();
+    try testing.expectEqual(@as(usize, 2), try storeCount(&second));
+    try testing.expect(try hasCollection(&second, "three"));
+}
+
+/// The cross-process reader: it holds a transaction across the parent's
+/// apply of an unbind, then sees it at its next one.
+fn readerChild(main: [:0]const u8, go: c_int, done: c_int) !void {
+    var byte: [1]u8 = undefined;
+    if (std.c.read(go, &byte, 1) != 1) return error.Pipe;
+    var reader = try Database.openWithOptions(main, .{ .read_only = true });
+    defer reader.deinit();
+    if (try storeCount(&reader) != 2) return error.Before;
+    var schema_buffer: [64]u8 = undefined;
+    var sql_buffer: [256]u8 = undefined;
+    const two = try std.fmt.bufPrintSentinel(&sql_buffer, "select count(*) from \"{s}\".sqlite_master", .{try schemaOf(&reader, &schema_buffer, "two")}, 0);
+    try reader.exec("begin");
+    if (try queryInt(&reader, "select count(*) from main._zova_bound_stores") != 2) return error.Before;
+    if (try memberFiles(&reader, main) != 2) return error.Before;
+    if (std.c.write(done, "1", 1) != 1) return error.Pipe;
+    if (std.c.read(go, &byte, 1) != 1) return error.Pipe;
+    // The envelope is applied: inside its transaction the reader keeps
+    // both members and their data.
+    if (try queryInt(&reader, "select count(*) from main._zova_bound_stores") != 2) return error.During;
+    if (try memberFiles(&reader, main) != 2) return error.During;
+    if (try queryInt(&reader, two) == 0) return error.During;
+    try reader.exec("commit");
+    // Its next transaction has the new membership.
+    if (try queryInt(&reader, "select count(*) from main._zova_bound_stores") != 1) return error.After;
+    if (try storeCount(&reader) != 1) return error.After;
+    if (try memberFiles(&reader, main) != 1) return error.After;
+    if (!try hasCollection(&reader, "one")) return error.After;
+}
+
+fn schemaOf(db: *Database, buffer: []u8, name: []const u8) ![]const u8 {
+    var list = try db.listStores(testing.allocator);
+    defer list.deinit(testing.allocator);
+    for (list.items) |*info| {
+        if (std.mem.eql(u8, info.name, name)) return std.fmt.bufPrint(buffer, "{s}", .{info.schema().sqliteName()});
+    }
+    return error.NotFound;
+}
+
+test "a reader in another process keeps its members across an applied unbind until its next transaction" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    try fixture.source.unbind("two");
+
+    var to_child: [2]c_int = undefined;
+    var to_parent: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&to_child));
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&to_parent));
+    // No SQLite connection is open across the fork.
+    const pid = std.c.fork();
+    try testing.expect(pid >= 0);
+    if (pid == 0) {
+        _ = std.c.close(to_child[1]);
+        _ = std.c.close(to_parent[0]);
+        readerChild(fixture.main, to_child[0], to_parent[1]) catch |err| {
+            std.debug.print("reader child: {s}\n", .{@errorName(err)});
+            std.c._exit(1);
+        };
+        std.c._exit(0);
+    }
+    _ = std.c.close(to_child[0]);
+    _ = std.c.close(to_parent[1]);
+    defer _ = std.c.close(to_parent[0]);
+    var child_done = false;
+    defer if (!child_done) {
+        _ = std.c.close(to_child[1]);
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+    };
+
+    try testing.expectEqual(@as(isize, 1), std.c.write(to_child[1], "g", 1));
+    var byte: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 1), std.c.read(to_parent[0], &byte, 1));
+    // The child is inside its transaction: apply the unbind.
+    try fixture.ship();
+    try testing.expectEqual(@as(isize, 1), std.c.write(to_child[1], "g", 1));
+    _ = std.c.close(to_child[1]);
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    child_done = true;
+    try testing.expectEqual(@as(c_int, 0), status);
+
+    // In this process too, a new reader has the new membership.
+    var reader = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    defer reader.deinit();
+    try testing.expectEqual(@as(usize, 1), try storeCount(&reader));
+}
+
+test "a read-only open completes an interrupted apply and leaves later received envelopes unapplied" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    const a = testing.allocator;
+    try fixture.source.bind("two");
+    const bind = try fixture.source.cut();
+    defer a.free(bind);
+    try fixture.source.unbind("two");
+    const unbind = try fixture.source.cut();
+    defer a.free(unbind);
+    {
+        // The bind is committed, its apply record is not written.
+        var applier = try standby.Applier.open(a, fixture.main, .{});
+        defer applier.close();
+        _ = try applier.receive(bind);
+        _ = try applier.receive(unbind);
+        applier.fail_at = .{ .point = .after_commit, .k = 2 };
+        try testing.expectError(error.Io, applier.apply(0));
+    }
+    {
+        var reader = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+        defer reader.deinit();
+        try testing.expectEqual(@as(usize, 2), try storeCount(&reader));
+        try testing.expect(try hasCollection(&reader, "two"));
+    }
+    // The reader applied only the bind; the standby's own open applies the
+    // rest.
+    try testing.expectEqual(@as(u64, 2), (try sidecar_module.readRecord(fixture.main)).k);
+    var handle = try replication.Standby.open(a, fixture.main);
+    defer handle.close();
+    try testing.expectEqual(@as(u64, 3), handle.positions().applied.k);
 }

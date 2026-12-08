@@ -285,6 +285,14 @@ pub fn validateCwalBoundStore(db: *sqlite.Database, row: *const BoundStoreRow) E
     // and main's binding-row column is not kept (#310).
 }
 
+/// `validateCwalBoundStore` on a replication standby (#363): the row names
+/// the source's file, and the standby attaches its own copy of it
+/// (`replication_map.memberPath`), so only the store's identity is
+/// compared.
+pub fn validateStandbyBoundStore(db: *sqlite.Database, row: *const BoundStoreRow) Error!void {
+    try validateAttachedIdentity(db, row, row.schema().sqliteName());
+}
+
 /// Check that the attached store is the one the binding row names.
 fn validateAttachedIdentity(db: *sqlite.Database, row: *const BoundStoreRow, schema_name: []const u8) Error!void {
     const actual_store_id = try row.kind.validateAttachedAlloc(std.heap.c_allocator, db, schema_name);

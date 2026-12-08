@@ -94,3 +94,47 @@ test "replica: the applier commits two members without writing markers" {
         try std.testing.expectEqual(@as(i64, 0), try queryInt(conn, sql));
     }
 }
+
+/// A commit of main on a set of main alone: CWAL's solo path.
+fn soloCommit(set: *Set, replica: bool, k: u64) !u64 {
+    const conn = try cwal.Conn.open(set.list[0..1], .{ .mode = .cwal, .role = .writer, .busy_timeout_ms = 0, .replica = replica });
+    defer conn.close();
+    conn.replica_k = k;
+    const before = conn.stats.solo_commits;
+    try conn.exec("insert into main.t(v) values ('s')");
+    try std.testing.expectEqual(before + 1, conn.stats.solo_commits);
+    return conn.standbyAppliedK();
+}
+
+/// A commit of both members: closes its windows.
+fn crossCommit(set: *Set, replica: bool, k: u64) !u64 {
+    const conn = try cwal.Conn.open(&set.list, .{ .mode = .cwal, .role = .writer, .busy_timeout_ms = 0, .replica = replica });
+    defer conn.close();
+    conn.replica_k = k;
+    const before = conn.stats.cross_commits;
+    try conn.beginDeclared(0, 0b11);
+    try conn.exec("insert into main.t(v) values ('a')");
+    try conn.exec("insert into m1.t(v) values ('b')");
+    try conn.commit();
+    try std.testing.expectEqual(before + 1, conn.stats.cross_commits);
+    return conn.standbyAppliedK();
+}
+
+test "replica: an ordinary handle never publishes standby_applied_k" {
+    registerOnce();
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    // Even with the field set, a non-replica commit leaves the page value.
+    try std.testing.expectEqual(@as(u64, 0), try soloCommit(&set, false, 7));
+    try std.testing.expectEqual(@as(u64, 0), try crossCommit(&set, false, 7));
+}
+
+test "replica: the applier publishes standby_applied_k at solo and cross commits" {
+    registerOnce();
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    try std.testing.expectEqual(@as(u64, 5), try soloCommit(&set, true, 5));
+    try std.testing.expectEqual(@as(u64, 6), try crossCommit(&set, true, 6));
+}
