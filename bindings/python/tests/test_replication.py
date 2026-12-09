@@ -1,4 +1,6 @@
 import os
+import threading
+import time
 
 import pytest
 
@@ -58,3 +60,67 @@ def test_a_standby_without_a_bootstrap_needs_one(tmp_path):
         "ZOVA_REPLICATION_NEEDS_BOOTSTRAP",
     )
     assert error.status == 107
+
+
+def test_producer_cuts_envelopes_and_remint_starts_a_new_history(tmp_path):
+    path = str(tmp_path / "producer.zova")
+    with zova.Database.create(path, commit_protocol="plain_wal") as db:
+        # Any handle reports a status; a set without replication is not enabled.
+        status = db.replication_status()
+        assert not status.enabled and status.history_id == ""
+        try:
+            db.set_commit_protocol("cwal")
+        except zova.ZovaError as error:
+            if error.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION":
+                _fail_if_cwal_required()
+                return
+            raise
+        db.exec("create table rows(x); insert into rows values (1)")
+        _expect_status(db.set_replication_options, "ZOVA_MISUSE")
+        db.enable_replication(min_cut_interval_ms=5)
+        db.set_replication_options(policy="retain", min_cut_interval_ms=5)
+        status = db.replication_status()
+        assert status.enabled and not status.producer_running and not status.invalidated
+        assert status.invalidation_reason is None
+        start = db.history_position()
+        assert start.history_id == status.history_id and start.k == 0
+        _expect_status(
+            lambda: db.read_envelope(start.history_id, 1),
+            "ZOVA_REPLICATION_ENVELOPE_NOT_READY",
+        )
+        _expect_status(lambda: db.read_envelope("short", 1), "ZOVA_INVALID_ARGUMENT")
+
+        with zova.Producer.open(path, min_cut_interval_ms=5) as producer:
+            _expect_status(lambda: zova.Producer.open(path), "ZOVA_BUSY")
+            assert db.replication_status().producer_running
+            errors = []
+            runner = threading.Thread(
+                target=lambda: _record(errors, producer.run), daemon=True
+            )
+            runner.start()
+            db.exec("insert into rows values (2)")
+            deadline = time.monotonic() + 5
+            while db.history_position().k == 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            producer.stop()
+            runner.join(5)
+            assert not runner.is_alive() and errors == []
+        cut = db.history_position()
+        assert cut.k >= 1
+        for k in range(1, cut.k + 1):
+            assert len(db.read_envelope(cut.history_id, k)) > 0
+
+        db.remint_history()
+        status = db.replication_status()
+        assert status.history_id != start.history_id and status.last_k == 0
+        _expect_status(
+            lambda: db.read_envelope(start.history_id, 1),
+            "ZOVA_REPLICATION_HISTORY_MISMATCH",
+        )
+
+
+def _record(errors, run):
+    try:
+        run()
+    except Exception as error:  # noqa: BLE001 - reported by the test
+        errors.append(error)
