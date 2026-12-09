@@ -276,7 +276,8 @@ pub const Applier = struct {
     /// 3. One commit in main, the promotion's commit point: every
     ///    `_zova_bound_stores` row names its member's file under
     ///    `<main>-stores/members/`, a bind's pending key is dropped (it names
-    ///    the source's file), and `promotedHistory` sets the history.
+    ///    the source's file), and `promotedHistory` ends the history:
+    ///    replication is off afterwards.
     /// 4. The page's marker counter passes every marker in the members
     ///    (`raiseMarkerCounter`); the connection closes.
     /// 5. `<main>-standby` is renamed `<main>-stores`, which ends the replica
@@ -700,15 +701,15 @@ pub fn recoverForReader(main_path: []const u8) Error!?Applier {
     };
 }
 
-/// The promoted set's replication history (#365). OPEN MAINTAINER DECISION:
-/// mint a new history or continue the standby's (`from`) — see the PR and
-/// notes/zova-2.0-replication-design.md F10/F12. This is the one place that
-/// decides it; it runs inside the promotion's commit, on main.
-///
-/// Until it is decided, the promotion ends the history: main declares
-/// `cwal-2` and has no `history_id`, so the promoted set is an ordinary,
-/// replication-disabled CWAL set (its files are not protected: a standby's
-/// never are). `enableReplication` on it then starts a new history.
+/// The promoted set's replication history (#365). Maintainer decision
+/// (2026-12-09): a promoted set does not continue the history it followed
+/// and promotion mints none. It ends it: main declares `cwal-2` and has no
+/// `history_id`, so the promoted set is an ordinary CWAL set with
+/// replication off (a standby's files are never protected). The caller
+/// replicates again with `Database.enableReplication`, which mints the new
+/// history. `from`, the promoted cut, is what `promote` returns. This is
+/// the one place that sets the history; it runs inside the promotion's
+/// commit, on main.
 fn promotedHistory(conn: *cwal.Conn, from: Position) Error!void {
     _ = from;
     try conn.exec("update main._zova_meta set value = '" ++ commit_protocol.cwal_value ++ "' where key = '" ++

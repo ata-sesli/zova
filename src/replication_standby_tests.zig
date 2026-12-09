@@ -14,6 +14,9 @@ const replication = @import("replication.zig");
 const zova = @import("zova.zig");
 const Database = zova.Database;
 const c = @import("sqlite_c");
+const sqlite = @import("sqlite.zig");
+const commit_protocol = @import("database/commit_protocol.zig");
+const replication_identity = @import("database/replication_identity.zig");
 
 pub const history = [16]u8{ 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf };
 pub const page_size = 4096;
@@ -1070,4 +1073,47 @@ test "promotion: a fenced standby takes no envelope and opens no reader until pr
     var db = try Database.open(fixture.main);
     defer db.deinit();
     try testing.expect(!try hasVector(&db, "one", "b"));
+}
+
+test "promotion: a standby of a replicating source comes out with replication off and no history id; an enable mints a new one" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    const a = testing.allocator;
+    // The source's main declares replication and the history the envelopes
+    // carry, as a replicating source's main does; the standby applies it.
+    {
+        var raw = try sqlite.Database.open(fixture.source.main);
+        defer raw.deinit();
+        const id = replication_identity.format(&history);
+        var stmt = try raw.prepare("insert or replace into _zova_meta(key, value) values ('" ++ replication_identity.meta_key ++ "', ?1), ('" ++
+            commit_protocol.meta_key ++ "', '" ++ commit_protocol.repl_value ++ "')");
+        defer stmt.deinit();
+        try stmt.bindText(1, &id);
+        try testing.expect(try stmt.step() == .done);
+    }
+    try fixture.ship();
+    try testing.expectEqual(zova.CommitProtocolProbe.cwal2_repl, try zova.classifyCommitProtocol(fixture.main));
+
+    var handle = try replication.Standby.open(a, fixture.main);
+    const promoted = try handle.promote();
+    // The last applied position of the old history.
+    try testing.expectEqualSlices(u8, &history, &promoted.history_id);
+
+    // Promotion neither enables replication nor mints a history.
+    try testing.expectEqual(zova.CommitProtocolProbe.cwal2, try zova.classifyCommitProtocol(fixture.main));
+    var state_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try testing.expect(!pathExists(try suffixed(&state_buffer, fixture.main, "-repl")));
+    try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" } });
+    var db = try Database.open(fixture.main);
+    defer db.deinit();
+    try testing.expect(try replication_identity.read(&db.sqlite_db) == null);
+
+    // The caller's explicit enable mints the new history.
+    try db.enableReplication(.{});
+    try testing.expect(db.replicationEnabled());
+    const minted = (try replication_identity.read(&db.sqlite_db)).?;
+    try testing.expect(!std.mem.eql(u8, &history, &minted));
+    try writePromoted(&db);
 }

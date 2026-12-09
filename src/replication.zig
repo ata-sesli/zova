@@ -196,9 +196,9 @@ pub const Standby = struct {
     /// followed, whose contents the set has (`positions().applied` after
     /// the final apply).
     ///
-    /// The promoted set does not replicate: replication is disabled on it,
-    /// and `Database.enableReplication` starts a new history (the history
-    /// after a promotion is an open decision, #365).
+    /// The promoted set does not replicate: it does not continue the
+    /// standby's history, and promotion mints none. To replicate again,
+    /// call `Database.enableReplication` on it, which mints a new history.
     ///
     /// `Busy` while a reader has the standby open; nothing changes then.
     /// `DestinationExists` if `<path>-stores` exists. Promotion fences the

@@ -520,11 +520,11 @@ A crash before step 5 leaves a standby: `Standby.open` followed by
 on receiving and applying. After step 5, `Standby.open` fails with
 `ReplicationNeedsBootstrap` because the set is already promoted.
 
-The promoted set's replication history is an open decision (#365): mint a
-new history or continue the standby's. `promotedHistory` is the only place
-that decides it. Until the decision is made, promotion ends the history:
-main declares `cwal-2` and has no `history_id`, so the set does not
-replicate until `Database.enableReplication` starts a new history.
+A promoted set does not continue the history the standby followed, and
+promotion mints no new one. Promotion ends the history: main declares
+`cwal-2` and has no `history_id`, so the set does not replicate.
+`Database.enableReplication` on the promoted set mints a new history.
+`promotedHistory` is the one place that sets this.
 
 ## Limits
 
