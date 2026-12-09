@@ -2291,6 +2291,12 @@ pub const Options = struct {
     /// images, and recovery ignores markers, since redo from the standby's
     /// envelope store repairs a torn apply (feasibility B8, report 3.7).
     replica: bool = false,
+    /// Keep the gate after the open, as `lockGate` takes it, until
+    /// `unlockGate`. A standby's applier (#363) holds it until its redo has
+    /// applied the envelope an interrupted apply may have committed: its
+    /// recovery keeps that commit, which the apply record does not name yet,
+    /// and an opener waits for the gate.
+    hold_gate: bool = false,
     /// The set declares `cwal-2-repl`: the handle opens the source history
     /// (`repl_source.zig`), runs the retention gate and observes commits.
     /// Read once at open; without it no replication code runs (4.5).
@@ -2722,7 +2728,10 @@ pub const Conn = struct {
                 if (r.unstarted() catch return error.Io) try conn.replStart();
             };
             if (options.role == .writer) conn.resetCheckpointers();
-            conn.releaseGate();
+            if (options.hold_gate) {
+                conn.gate_saved_alone = conn.opened_alone;
+                conn.opened_alone = false;
+            } else conn.releaseGate();
             _ = c.sqlite3_set_authorizer(conn.db, &authorize, conn);
         }
         return conn;
@@ -4139,7 +4148,11 @@ pub const Conn = struct {
                 conn.pageCommit(false);
                 continue;
             }
-            const solo = @popCount(e.wmask) == 1 and e.wmask & b != 0;
+            // A dead commit of a standby's applier (#363) is not finished:
+            // only its windows' close publishes the envelope it applies, and
+            // redo applies that envelope again. It is fenced, and
+            // `recoverFence` rolls it back.
+            const solo = @popCount(e.wmask) == 1 and e.wmask & b != 0 and !conn.replica;
             if (solo) {
                 var live: [48]u8 = undefined;
                 try conn.liveHeader(m, &live, true);
@@ -6012,7 +6025,12 @@ pub const Conn = struct {
                 // was being published.
                 if (valid and !publishedSince(&live, &cur.hdr[s])) complete = false;
             }
-            if (complete and !fault.mutated("fence-always-drop")) {
+            // A standby's commit is always rolled back (see `deathCheck`):
+            // finished here, it would show the envelope's pages, and its
+            // membership change, while `ReplShared.standby_applied_k`,
+            // through which readers resolve the members, still names the
+            // envelope before it.
+            if (complete and !conn.replica and !fault.mutated("fence-always-drop")) {
                 // 4. One page update makes the commit visible everywhere.
                 const d = conn.pageBegin();
                 for (0..max_members) |s| {

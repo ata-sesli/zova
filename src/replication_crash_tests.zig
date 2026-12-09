@@ -485,7 +485,7 @@ test "a damaged store or a missing sidecar fails closed after a crash, with the 
         try standbyAt(&fx, cell.main, k - 1);
         // Envelopes k and k + 1 are durable, none is applied.
         const job: Job = .{ .kind = .apply, .main = cell.main, .progress = cell.progress, .envelopes = fx.envelopes[k - 1 .. k + 1] };
-        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "standby-after_bootstrap" }}, &job));
+        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "standby-before_commit" }}, &job));
         // Damage envelope k, which is not the store's last, in the
         // segment that holds it.
         try testing.expect(try damageStored(&cell, fx.envelopes[k - 1]));
@@ -766,6 +766,189 @@ test "a reader whose member list predates an applied bind opens alone with the b
     _ = std.c.waitpid(pid, &status, 0);
     child_done = true;
     try testing.expectEqual(@as(c_int, 0), status);
+}
+
+/// A forked child of the next test: waits for `go`, sets `env` (name,
+/// value pairs) and opens the standby, applying what it received.
+fn standbyChild(main: [:0]const u8, go: c_int, env: []const [2][:0]const u8) noreturn {
+    var byte: [1]u8 = undefined;
+    if (std.c.read(go, &byte, 1) != 1) std.c._exit(2);
+    for (env) |pair| _ = setenv(pair[0], pair[1], 1);
+    cwal.reloadHooks();
+    var handle = replication.Standby.open(std.heap.c_allocator, main) catch |err| {
+        std.debug.print("standby child: {s}\n", .{@errorName(err)});
+        std.c._exit(1);
+    };
+    handle.close();
+    std.c._exit(0);
+}
+
+/// Fork one `standbyChild` per entry of `envs`, the `i`th waiting for a
+/// byte on `pipes[i]`; keeps only the write ends here. Call it before any
+/// connection opens here: none is open across a fork.
+fn forkStandbyChildren(main: [:0]const u8, envs: []const []const [2][:0]const u8, pipes: [][2]c_int, pids: []std.c.pid_t) !void {
+    for (pipes) |*pipe| try testing.expectEqual(@as(c_int, 0), std.c.pipe(pipe));
+    for (pids, 0..) |*pid, index| {
+        pid.* = std.c.fork();
+        try testing.expect(pid.* >= 0);
+        if (pid.* == 0) {
+            // Only the parent writes: a child's read sees the end of input
+            // once the parent closes its end.
+            for (pipes, 0..) |pipe, other| {
+                _ = std.c.close(pipe[1]);
+                if (other != index) _ = std.c.close(pipe[0]);
+            }
+            standbyChild(main, pipes[index][0], envs[index]);
+        }
+    }
+    for (pipes) |pipe| _ = std.c.close(pipe[0]);
+}
+
+/// The bound stores `db` sees, in one read of every member at a cut.
+fn boundStores(db: *Database) !i64 {
+    try db.begin();
+    defer db.commit() catch {};
+    return queryInt(db, "select count(*) from main._zova_bound_stores");
+}
+
+test "a dead applier's published commit is not finished: readers see the applied cut until redo applies it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const a = testing.allocator;
+    var fixture: fixtures.ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.source.bind("two");
+    const bytes = try fixture.source.cut();
+    defer a.free(bytes);
+
+    // Each child opens the standby, which applies the received bind:
+    // 0. killed in its commit after it published, before its window closes;
+    // 1. finds that dead commit when its own transaction begins, and is
+    //    killed before it commits the envelope again.
+    var pipes: [2][2]c_int = undefined;
+    var pids: [2]std.c.pid_t = undefined;
+    const envs = [2][]const [2][:0]const u8{
+        &.{.{ "CWAL_KILL", "phase2" }},
+        &.{.{ "CWAL_KILL", "standby-before_commit" }},
+    };
+    try forkStandbyChildren(fixture.main, &envs, &pipes, &pids);
+    var waited = [2]bool{ false, false };
+    defer for (pids, pipes, waited) |pid, pipe, done| if (!done) {
+        _ = std.c.close(pipe[1]);
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+    };
+
+    // A reader holds the set, so no child recovers it alone. It opens
+    // before the standby receives the bind: a reader's open applies a
+    // received envelope when no applier holds the standby.
+    var holder = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    defer holder.deinit();
+    {
+        var handle = try replication.Standby.open(a, fixture.main);
+        defer handle.close();
+        try handle.receive(bytes);
+    }
+    try testing.expectEqual(@as(i64, 1), try boundStores(&holder));
+    var status: c_int = 0;
+    for (0..2) |index| {
+        try testing.expectEqual(@as(isize, 1), std.c.write(pipes[index][1], "g", 1));
+        _ = std.c.waitpid(pids[index], &status, 0);
+        waited[index] = true;
+        _ = std.c.close(pipes[index][1]);
+        try testing.expectEqual(@as(c_int, 9), status & 0x7f);
+    }
+    // The dead commit is rolled back, not finished: the reader still sees
+    // the applied cut, whose envelope `ReplShared.standby_applied_k` names.
+    try testing.expectEqual(@as(i64, 1), try boundStores(&holder));
+
+    // A reader's open redoes the envelope, with no applier holding the
+    // standby: every reader then sees the bind.
+    var reader = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    defer reader.deinit();
+    try testing.expectEqual(@as(i64, 2), try boundStores(&reader));
+    try testing.expectEqual(@as(i64, 2), try boundStores(&holder));
+}
+
+/// `boundStores` on a new read-only handle of `main`, from a thread.
+fn openAndCount(main: [:0]const u8, out: *anyerror!i64) void {
+    var reader = Database.openWithOptions(main, .{ .read_only = true }) catch |err| {
+        out.* = err;
+        return;
+    };
+    defer reader.deinit();
+    out.* = boundStores(&reader);
+}
+
+test "an applier that recovers alone keeps the gate through its redo: readers open after the redo" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const a = testing.allocator;
+    var fixture: fixtures.ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.source.bind("two");
+    const bytes = try fixture.source.cut();
+    defer a.free(bytes);
+    const pause_dir = try a.dupeSentinel(u8, fixture.dir, 0);
+    defer a.free(pause_dir);
+    const reached = try std.fmt.allocPrintSentinel(a, "{s}/r.standby-after_bootstrap.reached", .{fixture.dir}, 0);
+    defer a.free(reached);
+    const go = try std.fmt.allocPrintSentinel(a, "{s}/r.standby-after_bootstrap.go", .{fixture.dir}, 0);
+    defer a.free(go);
+
+    // Each child opens the standby, which applies the received bind:
+    // 0. killed in its commit after it published, before its window closes;
+    // 1. alone, so its recovery keeps that commit, which the apply record
+    //    does not name; pauses in redo before it applies the bind again.
+    var pipes: [2][2]c_int = undefined;
+    var pids: [2]std.c.pid_t = undefined;
+    const envs = [2][]const [2][:0]const u8{
+        &.{.{ "CWAL_KILL", "phase2" }},
+        &.{ .{ "CWAL_PAUSE", "standby-after_bootstrap" }, .{ "CWAL_PAUSE_DIR", pause_dir }, .{ "CWAL_LABEL", "r" } },
+    };
+    try forkStandbyChildren(fixture.main, &envs, &pipes, &pids);
+    var waited = [2]bool{ false, false };
+    defer for (pids, pipes, waited) |pid, pipe, done| if (!done) {
+        _ = std.c.close(pipe[1]);
+        touch(go);
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+    };
+    {
+        var handle = try replication.Standby.open(a, fixture.main);
+        defer handle.close();
+        try handle.receive(bytes);
+    }
+    var status: c_int = 0;
+    try testing.expectEqual(@as(isize, 1), std.c.write(pipes[0][1], "g", 1));
+    _ = std.c.waitpid(pids[0], &status, 0);
+    waited[0] = true;
+    _ = std.c.close(pipes[0][1]);
+    try testing.expectEqual(@as(c_int, 9), status & 0x7f);
+
+    // A reader's open while the redo is paused waits for the gate, and
+    // opens with the bind applied and recorded. (Without the gate it opened
+    // at the record, without `two`, while main listed it.)
+    try testing.expectEqual(@as(isize, 1), std.c.write(pipes[1][1], "g", 1));
+    try waitForFile(reached);
+    var result: anyerror!i64 = error.Unexpected;
+    const thread = std.Thread.spawn(.{}, openAndCount, .{ fixture.main, &result }) catch |err| {
+        touch(go);
+        return err;
+    };
+    // Time for the reader to reach the gate, or, without it, to open.
+    _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 300 * std.time.ns_per_ms }, null);
+    touch(go);
+    thread.join();
+    _ = std.c.waitpid(pids[1], &status, 0);
+    waited[1] = true;
+    _ = std.c.close(pipes[1][1]);
+    try testing.expectEqual(@as(i64, 2), try result);
+    try testing.expectEqual(@as(c_int, 0), status);
+
+    var reader = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    defer reader.deinit();
+    try testing.expectEqual(@as(i64, 2), try boundStores(&reader));
 }
 
 // ---------------------------------------------------------------------------
