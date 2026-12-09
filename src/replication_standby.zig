@@ -363,15 +363,18 @@ pub const Applier = struct {
             conn.rollbackOpen();
             conn.endCommit();
         }
+        // Bound with SQLITE_STATIC: the buffer outlives the statement.
+        // (SQLITE_TRANSIENT, -1 as a function pointer, does not compile on
+        // aarch64.)
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var update: ?*c.sqlite3_stmt = null;
         if (c.sqlite3_prepare_v2(db, "update main._zova_bound_stores set path = ?1 where slot = ?2", -1, &update, null) != c.SQLITE_OK) return error.Sqlite;
         defer _ = c.sqlite3_finalize(update);
         for (slots[0..count]) |slot| {
             // A row names a member of the cut: an activation adds both.
             const member = self.applied.cut.find(slot) orelse return error.ProtocolViolation;
-            var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const path = std.fmt.bufPrint(&path_buffer, "{s}/" ++ members_name ++ "/{d}-{d}.zova", .{ stores_dir, slot, member.incarnation }) catch return error.Io;
-            _ = c.sqlite3_bind_text(update, 1, path.ptr, @intCast(path.len), c.SQLITE_TRANSIENT);
+            _ = c.sqlite3_bind_text(update, 1, path.ptr, @intCast(path.len), c.SQLITE_STATIC);
             _ = c.sqlite3_bind_int64(update, 2, slot);
             try stepInsert(conn, update);
         }
