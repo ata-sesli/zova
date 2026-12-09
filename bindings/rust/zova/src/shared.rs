@@ -636,6 +636,46 @@ impl SharedDatabase {
         })
     }
 
+    /// [`crate::Database::set_replication_options`] for a shared handle.
+    pub fn set_replication_options(&self, options: crate::ReplicationOptions) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        crate::replication::raw_set_replication_options(self.inner.raw_ptr(), options, |status| {
+            self.inner.status_locked(status)
+        })
+    }
+
+    /// [`crate::Database::replication_status`] for a shared handle.
+    pub fn replication_status(&self) -> Result<crate::ReplicationStatus> {
+        let _guard = self.inner.enter()?;
+        crate::replication::raw_replication_status(self.inner.raw_ptr(), |status| {
+            self.inner.status_locked(status)
+        })
+    }
+
+    /// [`crate::Database::remint_history`] for a shared handle.
+    pub fn remint_history(&self) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        // SAFETY: the handle stays valid for the synchronous call.
+        self.inner
+            .status_locked(unsafe { zova_sys::zova_database_remint_history(self.inner.raw_ptr()) })
+    }
+
+    /// [`crate::Database::history_position`] for a shared handle.
+    pub fn history_position(&self) -> Result<crate::ReplicationPosition> {
+        let _guard = self.inner.enter()?;
+        crate::replication::raw_history_position(self.inner.raw_ptr(), |status| {
+            self.inner.status_locked(status)
+        })
+    }
+
+    /// [`crate::Database::read_envelope`] for a shared handle.
+    pub fn read_envelope(&self, history_id: &str, k: u64) -> Result<Vec<u8>> {
+        let _guard = self.inner.enter()?;
+        crate::replication::raw_read_envelope(self.inner.raw_ptr(), history_id, k, |status| {
+            self.inner.status_locked(status)
+        })
+    }
+
     /// [`crate::Database::bind_store`] for a shared handle.
     pub fn bind_store(&self, role: StoreRole, path: impl AsRef<Path>) -> Result<()> {
         let _guard = self.inner.enter()?;

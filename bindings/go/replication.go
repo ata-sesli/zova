@@ -27,8 +27,9 @@ const (
 	ReplicationPolicyBackpressure ReplicationPolicy = C.ZOVA_REPLICATION_POLICY_BACKPRESSURE
 )
 
-// ReplicationOptions are the options of EnableReplication. The zero value
-// selects the invalidate policy and the default limits.
+// ReplicationOptions are the options of EnableReplication and
+// SetReplicationOptions. The zero value selects the invalidate policy and the
+// default limits.
 type ReplicationOptions struct {
 	// Policy 0 selects ReplicationPolicyInvalidate.
 	Policy ReplicationPolicy
@@ -36,6 +37,59 @@ type ReplicationOptions struct {
 	CopyLagLimitBytes uint64
 	// RetentionLimitBytes 0 selects the default limit.
 	RetentionLimitBytes uint64
+	// MinCutIntervalMs is the producer's minimum time between cuts in
+	// milliseconds; commits within it share one envelope. 0 selects the
+	// default (50 ms).
+	MinCutIntervalMs uint32
+}
+
+func (options ReplicationOptions) toC() C.zova_replication_options {
+	return C.zova_replication_options{
+		policy:                C.uint32_t(options.Policy),
+		min_cut_interval_ms:   C.uint32_t(options.MinCutIntervalMs),
+		copy_lag_limit_bytes:  C.uint64_t(options.CopyLagLimitBytes),
+		retention_limit_bytes: C.uint64_t(options.RetentionLimitBytes),
+	}
+}
+
+// InvalidationReason says why a replication history was invalidated.
+type InvalidationReason uint32
+
+const (
+	// InvalidationReasonNone: the history is not invalidated.
+	InvalidationReasonNone InvalidationReason = C.ZOVA_REPLICATION_REASON_NONE
+	// InvalidationReasonCopyLag: the copy lag reached its limit under
+	// ReplicationPolicyInvalidate.
+	InvalidationReasonCopyLag InvalidationReason = C.ZOVA_REPLICATION_REASON_COPY_LAG
+	// InvalidationReasonRetention: the retained history reached its limit.
+	InvalidationReasonRetention InvalidationReason = C.ZOVA_REPLICATION_REASON_RETENTION
+	// InvalidationReasonDiscontinuity: a member file changed outside Zova.
+	InvalidationReasonDiscontinuity InvalidationReason = C.ZOVA_REPLICATION_REASON_DISCONTINUITY
+	// InvalidationReasonManual: RemintHistory gave up a valid history.
+	InvalidationReasonManual InvalidationReason = C.ZOVA_REPLICATION_REASON_MANUAL
+)
+
+// ReplicationStatus is the replication status of a set. On a set without
+// replication Enabled is false and every other field is zero.
+type ReplicationStatus struct {
+	Enabled bool
+	// HistoryID is 32 lowercase hexadecimal characters ("" when not enabled).
+	HistoryID string
+	// LastK is the last envelope durable in the history; 0 before the first
+	// cut.
+	LastK uint64
+	// CopyLagBytes are committed bytes not yet copied into the history.
+	CopyLagBytes uint64
+	// RetainedBytes are the bytes the history retains.
+	RetainedBytes uint64
+	// ProducerRunning: a producer holds the set's producer lease.
+	ProducerRunning bool
+	// Invalidated, with the reason, the last valid envelope and the time of
+	// the invalidation in Unix milliseconds (one-second precision).
+	Invalidated            bool
+	InvalidationReason     InvalidationReason
+	InvalidationLastValidK uint64
+	InvalidationTimeMs     int64
 }
 
 // ReplicationPosition is envelope K of a replication history.
@@ -63,12 +117,8 @@ type StandbyPositions struct {
 func (db *DB) EnableReplication(options ReplicationOptions) error {
 	return db.withLock(func() error {
 		request := C.zova_database_enable_replication_request{
-			db: db.ptr,
-			options: C.zova_replication_options{
-				policy:                C.uint32_t(options.Policy),
-				copy_lag_limit_bytes:  C.uint64_t(options.CopyLagLimitBytes),
-				retention_limit_bytes: C.uint64_t(options.RetentionLimitBytes),
-			},
+			db:      db.ptr,
+			options: options.toC(),
 		}
 		return statusFromDB(db, C.zova_database_enable_replication(&request))
 	})
@@ -81,6 +131,201 @@ func (db *DB) DisableReplication() error {
 	return db.withLock(func() error {
 		return statusFromDB(db, C.zova_database_disable_replication(db.ptr))
 	})
+}
+
+// SetReplicationOptions replaces the policy and limits of the
+// replication-enabled set this handle has open, durably; every handle of the
+// set applies them from its next write or checkpoint. A set without
+// replication fails with StatusMisuse.
+func (db *DB) SetReplicationOptions(options ReplicationOptions) error {
+	return db.withLock(func() error {
+		request := C.zova_database_set_replication_options_request{db: db.ptr, options: options.toC()}
+		return statusFromDB(db, C.zova_database_set_replication_options(&request))
+	})
+}
+
+// ReplicationStatus returns the replication status of the set this handle has
+// open.
+func (db *DB) ReplicationStatus() (ReplicationStatus, error) {
+	var status ReplicationStatus
+	err := db.withLock(func() error {
+		out := (*C.zova_replication_status)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_replication_status{}))))
+		defer C.free(unsafe.Pointer(out))
+		request := C.zova_database_replication_status_request{db: db.ptr, out_status: out}
+		if err := statusFromDB(db, C.zova_database_replication_status(&request)); err != nil {
+			return err
+		}
+		if out.enabled == 0 {
+			return nil
+		}
+		status = ReplicationStatus{
+			Enabled:                true,
+			HistoryID:              C.GoStringN(&out.history_id[0], C.ZOVA_REPLICATION_HISTORY_ID_LEN),
+			LastK:                  uint64(out.last_k),
+			CopyLagBytes:           uint64(out.copy_lag_bytes),
+			RetainedBytes:          uint64(out.retained_bytes),
+			ProducerRunning:        out.producer_running != 0,
+			Invalidated:            out.invalidated != 0,
+			InvalidationReason:     InvalidationReason(out.invalidation_reason),
+			InvalidationLastValidK: uint64(out.invalidation_last_valid_k),
+			InvalidationTimeMs:     int64(out.invalidation_time_ms),
+		}
+		return nil
+	})
+	return status, err
+}
+
+// RemintHistory gives up the current history and starts a new one with a new
+// history id. It is the way out of StatusReplicationHistoryDiscontinuity and
+// of an invalidation; a valid history is given up too (reason
+// InvalidationReasonManual). Existing standbys cannot continue against the new
+// history and must be created again from a bootstrap. It needs a read-write
+// handle outside a transaction, and no other handle or producer on the set
+// (StatusBusy).
+func (db *DB) RemintHistory() error {
+	return db.withLock(func() error {
+		return statusFromDB(db, C.zova_database_remint_history(db.ptr))
+	})
+}
+
+// HistoryPosition returns the history id and the last cut (K 0 before the
+// first). A set without replication fails with StatusMisuse.
+func (db *DB) HistoryPosition() (ReplicationPosition, error) {
+	var position ReplicationPosition
+	err := db.withLock(func() error {
+		out := (*C.zova_replication_position)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_replication_position{}))))
+		defer C.free(unsafe.Pointer(out))
+		if err := statusFromDB(db, C.zova_database_history_position(db.ptr, out)); err != nil {
+			return err
+		}
+		position = positionFromC(out)
+		return nil
+	})
+	return position, err
+}
+
+// ReadEnvelope returns envelope k of history historyID: opaque bytes to ship
+// to a standby. Not cut yet: StatusReplicationEnvelopeNotReady; no longer
+// retained: StatusReplicationHistoryUnavailable; another history:
+// StatusReplicationHistoryMismatch; an invalidated history:
+// StatusReplicationHistoryInvalidated or StatusReplicationHistoryDiscontinuity.
+// historyID must be 32 hexadecimal characters (StatusInvalidArgument).
+func (db *DB) ReadEnvelope(historyID string, k uint64) ([]byte, error) {
+	if len(historyID) != C.ZOVA_REPLICATION_HISTORY_ID_LEN {
+		return nil, statusWithMessage(C.ZOVA_INVALID_ARGUMENT, "history id must be 32 hexadecimal characters")
+	}
+	var envelope []byte
+	err := db.withLock(func() error {
+		buffer := newCBuffer()
+		defer freeCBuffer(buffer)
+		request := C.zova_database_read_envelope_request{db: db.ptr, k: C.uint64_t(k), out_buffer: buffer}
+		for i := 0; i < len(historyID); i++ {
+			request.history_id[i] = C.char(historyID[i])
+		}
+		if err := statusFromDB(db, C.zova_database_read_envelope(&request)); err != nil {
+			return err
+		}
+		envelope = C.GoBytes(unsafe.Pointer(buffer.data), C.int(buffer.len))
+		return nil
+	})
+	return envelope, err
+}
+
+// ProducerOptions are the options of OpenProducer.
+type ProducerOptions struct {
+	// MinCutIntervalMs overrides the set's minimum time between cuts for this
+	// producer; 0 uses the set's.
+	MinCutIntervalMs uint32
+}
+
+// Producer is the producer of a replication-enabled set: it cuts every new
+// commit into envelopes of the set's history, which ReadEnvelope returns. One
+// producer per set (StatusBusy); the lease of a producer that died is taken
+// over by the next OpenProducer. Run blocks until Stop; Stop and Close are
+// safe from other goroutines. The producer keeps the set open, so enabling,
+// disabling or reminting waits until it is closed.
+type Producer struct {
+	// Run holds mu shared for its whole call, like Stop; Close takes it
+	// exclusively, after stopping Run.
+	mu  sync.RWMutex
+	ptr *C.zova_producer
+}
+
+// OpenProducer opens the replication-enabled set at path as its producer, with
+// a read-write handle of its own. A set without replication fails with
+// StatusMisuse.
+func OpenProducer(path string, options ProducerOptions) (*Producer, error) {
+	cPath, err := cString("database path", path)
+	if err != nil {
+		return nil, err
+	}
+	defer freeCString(cPath)
+	message := newCMessage()
+	defer freeCMessage(message)
+	out := (**C.zova_producer)(C.calloc(1, C.size_t(unsafe.Sizeof((*C.zova_producer)(nil)))))
+	defer C.free(unsafe.Pointer(out))
+	request := C.zova_producer_open_request{
+		path:                cPath,
+		min_cut_interval_ms: C.uint32_t(options.MinCutIntervalMs),
+		out_producer:        out,
+		out_error_message:   message,
+	}
+	if status := C.zova_producer_open(&request); status != C.ZOVA_OK {
+		return nil, statusWithMessage(status, takeMessage(message))
+	}
+	return &Producer{ptr: *out}, nil
+}
+
+// Run cuts commits into envelopes until Stop or Close, then returns nil. It
+// fails with StatusReplicationHistoryInvalidated or
+// StatusReplicationHistoryDiscontinuity once the history is invalidated, or
+// with the error of a failed cut. A second concurrent Run fails with
+// StatusMisuse.
+func (p *Producer) Run() error {
+	if p == nil {
+		return closedError("producer")
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.ptr == nil {
+		return closedError("producer")
+	}
+	if status := C.zova_producer_run(p.ptr); status != C.ZOVA_OK {
+		return statusWithMessage(status, "")
+	}
+	return nil
+}
+
+// Stop makes Run return; also before it starts.
+func (p *Producer) Stop() {
+	if p == nil {
+		return
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.ptr != nil {
+		C.zova_producer_stop(p.ptr)
+	}
+}
+
+// Close stops Run, waits for it to return, then releases the producer lease
+// and closes the handle. Closing it again returns nil.
+func (p *Producer) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.Stop()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ptr == nil {
+		return nil
+	}
+	status := C.zova_producer_close(p.ptr)
+	p.ptr = nil
+	if status != C.ZOVA_OK {
+		return statusWithMessage(status, "")
+	}
+	return nil
 }
 
 // Standby is a replication standby: a replica of a replication-enabled set,
