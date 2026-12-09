@@ -23,8 +23,8 @@ under the history's state lock (the flock on `<main>-repl/state`):
    state (as `replicationStatus` does).
 3. Compute the archived-but-uncut frames: each streaming member's copied
    count (`members[s].cumulative`) against its count in envelope
-   `durable_k` (the history cache's `prev`, read from that envelope's entry
-   headers). A stream that no envelope has yet counts from its archive's
+   `durable_k` (that envelope's entry headers, from the history cache or
+   read-only from the segment). A stream that no envelope has yet counts from its archive's
    base, which no cut has moved.
 4. If both are 0 the token is `(history_id, durable_k)`, otherwise
    `(history_id, durable_k + 1)`.
@@ -120,9 +120,11 @@ token comes from or goes.
   whoever made it. The approved proposal says `Misuse` outside a committed
   transaction; with option C that restriction is not needed for
   correctness. Decided: `Misuse` only inside an open transaction (a token
-  taken there would not cover its uncommitted writes). The token needs a
-  read-write handle (`ReadOnly` otherwise), because reading the last
-  envelope may repair a torn segment tail, as every cut does.
+  taken there would not cover its uncommitted writes); any read-write or
+  read-only source handle may ask otherwise. The token writes nothing: it
+  reads envelope `durable_k`'s entry headers from the history cache, or
+  read-only from its segment (`repl_history.lastCut`), not through the
+  cache load that cuts use, which repairs a torn segment tail.
 - **Invalidated or discontinuous history.** No further cut is coming, so
   `commitToken` fails with the history's stable error
   (`ReplicationHistoryInvalidated` or `ReplicationHistoryDiscontinuity`)

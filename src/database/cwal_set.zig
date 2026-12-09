@@ -1934,12 +1934,11 @@ pub fn historyPosition(conn: *Conn) Error!HistoryPosition {
 }
 
 /// The cut a commit token names (#364): one that contains every commit
-/// finished on the set before the call. A writer handle with no
-/// transaction open; `Misuse` on a set without replication.
+/// finished on the set before the call. Any handle with no transaction
+/// open; `Misuse` on a set without replication.
 pub fn commitToken(conn: *Conn) Error!HistoryPosition {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.repl == null or conn.txn != .none) return error.Misuse;
-    if (conn.role != .writer) return error.ReadOnly;
     const p = conn.replToken() catch |err| return mapError(err);
     return .{ .history_id = p.history_id, .k = p.k };
 }

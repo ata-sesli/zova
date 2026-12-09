@@ -81,7 +81,7 @@ test "token encoding: version, little-endian k and history id, the rest zero; an
     }
 }
 
-test "commit token: durable_k with nothing to cut, the next cut while frames are uncopied or archived but uncut, on any handle's commits" {
+test "commit token: durable_k with nothing to cut, the next cut while frames are uncopied or archived but uncut, on any handle's commits, read-only handles too" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -134,11 +134,20 @@ test "commit token: durable_k with nothing to cut, the next cut while frames are
     try db.exec("rollback");
     try testing.expectEqual(@as(u64, 3), (try db.commitToken()).k);
 
-    // A read-only handle.
+    // A read-only handle, which has no history cache, reads the last
+    // envelope without writing and gives the same tokens.
     {
         var reader = try Database.openWithOptions(set.main, .{ .read_only = true });
         defer reader.deinit();
-        try testing.expectError(error.ReadOnly, reader.commitToken());
+        try testing.expectEqual(@as(u64, 3), (try reader.commitToken()).k);
+        try db.exec("with recursive s(v) as (select 1 union all select v + 1 from s where v < 30) insert into t select v, randomblob(500) from s");
+        try testing.expect(!(try db.checkpoint(.truncate)).members()[0].busy);
+        try testing.expectEqual(@as(u64, 4), (try reader.commitToken()).k);
+        try testing.expectEqual(@as(u64, 4), try cut(&db));
+        try testing.expectEqual(@as(u64, 4), (try reader.commitToken()).k);
+        try reader.exec("begin");
+        try testing.expectError(error.Misuse, reader.commitToken());
+        try reader.exec("rollback");
     }
 
     // A set without replication.

@@ -1836,7 +1836,7 @@ pub const Database = struct {
     /// history's state lock; nothing is recorded per commit. `k` 0 means
     /// no replication envelope is needed yet. `Misuse` inside an open
     /// transaction (its writes are not committed) and on a set without
-    /// replication; `ReadOnly` on a read-only handle; once the history is
+    /// replication. A read-only handle may ask too. Once the history is
     /// invalidated, `ReplicationHistoryInvalidated` or
     /// `ReplicationHistoryDiscontinuity`, since no further cut comes.
     pub fn commitToken(self: *Database) Error!replication.Token {
