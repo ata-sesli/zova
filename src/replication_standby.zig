@@ -178,7 +178,12 @@ pub const Applier = struct {
         var applier: Applier = .{ .allocator = allocator, .main_path = owned, .sidecar = sidecar, .map = map, .applied = sidecar.record, .fail_at = options.fail_at };
         errdefer if (applier.conn) |conn| conn.close();
         try applier.openConn();
-        _ = try applier.apply(options.redo_max);
+        // Under the gate `openConn` kept: the envelope after the record,
+        // which an interrupted apply may have committed (recovery keeps it),
+        // so that no reader opens at the record with that commit in place.
+        const redone = try applier.apply(1);
+        applier.conn.?.unlockGate();
+        if (redone == 1 and options.redo_max != 1) _ = try applier.apply(if (options.redo_max == 0) 0 else options.redo_max - 1);
         return applier;
     }
 
@@ -265,18 +270,20 @@ pub const Applier = struct {
         // to its own size writes nothing but takes main's write lock.
         var touch_main: ?u64 = null;
         var change: MembershipChange = .{};
+        // Redo in `open` runs under the gate already.
+        const take_gate = membership_changed and !conn.gate_held;
         if (membership_changed) {
             if (wmask & 1 == 0) {
                 touch_main = try queryInt(db, "pragma main.page_count");
                 wmask |= 1;
             }
-            try conn.lockGate();
+            if (take_gate) try conn.lockGate();
             change = self.changeMembership(view.k, &cut) catch |err| {
-                conn.unlockGate();
+                if (take_gate) conn.unlockGate();
                 return err;
             };
         }
-        defer if (membership_changed) conn.unlockGate();
+        defer if (take_gate) conn.unlockGate();
         conn.replica_k = view.k;
 
         if (wmask != 0) {
@@ -440,6 +447,7 @@ pub const Applier = struct {
             .autocheckpoint = 1000,
             .resolver = applierResolver,
             .replica = true,
+            .hold_gate = true,
         });
         errdefer conn.close();
         conn.replica_k = self.applied.k;
@@ -519,19 +527,20 @@ fn resolveError(err: Error) cwal.Error {
 
 /// Before a read-only open of a standby (R4): if no applier has the
 /// standby open, recover it as `Applier.open` does (CWAL recovery in
-/// replica mode, then redo), holding the standby's lock, and close again.
-/// Redo applies only the envelope after the record, the one an interrupted
-/// apply may have committed without recording; later received envelopes
-/// wait for the standby's own `apply`. With an applier open, the standby is
-/// consistent at its last commit and nothing is done. Like an ordinary CWAL
-/// handle that finds itself alone, a read-only open can so write to the
-/// standby's files.
-pub fn recoverForReader(main_path: []const u8) Error!void {
-    var applier = Applier.open(std.heap.c_allocator, main_path, .{ .redo_max = 1 }) catch |err| switch (err) {
-        error.Busy => return,
+/// replica mode, then redo), holding the standby's lock. Redo applies only
+/// the envelope after the record, the one an interrupted apply may have
+/// committed without recording; later received envelopes wait for the
+/// standby's own `apply`. Returns that applier, which the caller closes once
+/// its own handle has the set open: until then no other applier can open,
+/// and so none can die and leave the reader alone with an apply nobody
+/// redid (#363). With an applier open, the standby is consistent at its last
+/// commit and nothing is done (null). Like an ordinary CWAL handle that
+/// finds itself alone, a read-only open can so write to the standby's files.
+pub fn recoverForReader(main_path: []const u8) Error!?Applier {
+    return Applier.open(std.heap.c_allocator, main_path, .{ .redo_max = 1 }) catch |err| switch (err) {
+        error.Busy => return null,
         else => return err,
     };
-    applier.close();
 }
 
 /// The applier's schema name for `slot`: CWAL's default (`main`, `m<slot>`).
