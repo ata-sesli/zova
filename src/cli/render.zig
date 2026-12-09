@@ -49,6 +49,9 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  zova replication remint [--json] <main.zova>
         \\  zova replication token [--json] <main.zova>
         \\  zova replication produce [--json] [--min-cut-interval <ms>] <main.zova>
+        \\  zova replication export [--json] [--standby <name>] <main.zova> <bootstrap-dir>
+        \\  zova replication ack [--json] <main.zova> <standby-name> <history-id> <received-k> <applied-k>
+        \\  zova replication forget [--json] <main.zova> <standby-name>
         \\  zova replication standby create [--json] <standby.zova> <bootstrap-dir>
         \\  zova replication standby status [--json] <standby.zova>
         \\  zova replication standby promote [--json] <standby.zova>
