@@ -1383,6 +1383,22 @@ pub struct zova_standby_promote_request {
 }
 
 #[repr(C)]
+pub struct zova_database_export_bootstrap_request {
+    pub db: *mut zova_database,
+    pub dest_dir: *const c_char,
+    pub standby_name: *const c_char,
+    pub out_position: *mut zova_replication_position,
+}
+
+#[repr(C)]
+pub struct zova_database_acknowledge_request {
+    pub db: *mut zova_database,
+    pub standby_name: *const c_char,
+    pub received: zova_replication_position,
+    pub applied: zova_replication_position,
+}
+
+#[repr(C)]
 pub struct zova_pool_open_request {
     pub path: *const c_char,
     pub flags: u32,
@@ -2487,6 +2503,16 @@ extern "C" {
     pub fn zova_replication_token_position(
         token: *const zova_replication_token,
         out_position: *mut zova_replication_position,
+    ) -> zova_status;
+    pub fn zova_database_export_bootstrap(
+        request: *const zova_database_export_bootstrap_request,
+    ) -> zova_status;
+    pub fn zova_database_acknowledge(
+        request: *const zova_database_acknowledge_request,
+    ) -> zova_status;
+    pub fn zova_database_forget_standby(
+        db: *mut zova_database,
+        standby_name: *const c_char,
     ) -> zova_status;
     pub fn zova_database_create_store(
         request: *const zova_database_create_store_request,

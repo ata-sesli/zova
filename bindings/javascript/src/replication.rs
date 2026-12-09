@@ -105,6 +105,17 @@ impl From<zova::ReplicationStatus> for NativeReplicationStatus {
     }
 }
 
+impl TryFrom<NativeReplicationPosition> for zova::ReplicationPosition {
+    type Error = napi::Error;
+
+    fn try_from(position: NativeReplicationPosition) -> Result<Self> {
+        Ok(Self {
+            k: envelope_k(position.k)?,
+            history_id: position.history_id,
+        })
+    }
+}
+
 pub(crate) fn envelope_k(value: f64) -> Result<u64> {
     if value >= 0.0 && value.fract() == 0.0 && value <= 9_007_199_254_740_991.0 {
         Ok(value as u64)

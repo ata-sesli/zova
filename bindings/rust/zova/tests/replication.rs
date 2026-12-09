@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zova::{
     CommitProtocol, CommitToken, CreateOptions, Database, Producer, ProducerOptions,
-    ReplicationOptions, ReplicationPolicy, Standby, Status,
+    ReplicationOptions, ReplicationPolicy, Standby, StandbyPosition, Status,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -298,4 +298,146 @@ fn commit_tokens_round_trip_and_name_the_history() {
 fn a_standby_is_shared_between_threads() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Standby>();
+}
+
+#[test]
+fn export_ship_wait_acknowledge_and_promote() {
+    let path = temp_path("source");
+    let bootstrap = temp_path("bootstrap");
+    let standby_path = temp_path("standby");
+    let mut db = Database::create_with_options(
+        &path,
+        CreateOptions {
+            commit_protocol: CommitProtocol::PlainWal,
+            ..CreateOptions::default()
+        },
+    )
+    .unwrap();
+    match db.set_commit_protocol(CommitProtocol::Cwal) {
+        Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
+            fail_if_cwal_required();
+            return;
+        }
+        other => other.unwrap(),
+    }
+    db.exec("create table rows(x); insert into rows values (1)")
+        .unwrap();
+    assert_eq!(
+        db.export_bootstrap(&bootstrap, None).unwrap_err().status(),
+        Some(Status::Misuse)
+    );
+    db.enable_replication(ReplicationOptions {
+        min_cut_interval_ms: 5,
+        ..ReplicationOptions::default()
+    })
+    .unwrap();
+    assert_eq!(
+        db.export_bootstrap(&bootstrap, Some("a\0b"))
+            .unwrap_err()
+            .status(),
+        None
+    );
+    let exported = db.export_bootstrap(&bootstrap, Some("s1")).unwrap();
+    assert_eq!(exported, db.history_position().unwrap());
+    Standby::create(&standby_path, &bootstrap).unwrap();
+    let standby = Standby::open(&standby_path).unwrap();
+
+    // A commit after the export, its token, and the producer's cut of it.
+    db.exec("insert into rows values (2)").unwrap();
+    let token = db.commit_token().unwrap();
+    assert_eq!(token.position().unwrap().k, exported.k + 1);
+    assert!(!standby
+        .wait(&token, StandbyPosition::Received, Some(Duration::ZERO))
+        .unwrap());
+    let producer = Arc::new(
+        Producer::open(
+            &path,
+            ProducerOptions {
+                min_cut_interval_ms: 5,
+            },
+        )
+        .unwrap(),
+    );
+    let runner = {
+        let producer = Arc::clone(&producer);
+        std::thread::spawn(move || producer.run())
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db.history_position().unwrap().k < exported.k + 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    producer.stop();
+    runner.join().unwrap().unwrap();
+    drop(producer);
+    let last = db.history_position().unwrap();
+    assert!(last.k > exported.k);
+
+    // Another thread waits for the apply while this one ships.
+    let standby = Arc::new(standby);
+    let waiter = {
+        let standby = Arc::clone(&standby);
+        std::thread::spawn(move || {
+            standby.wait(
+                &token,
+                StandbyPosition::Applied,
+                Some(Duration::from_secs(10)),
+            )
+        })
+    };
+    for k in exported.k + 1..=last.k {
+        standby
+            .receive(&db.read_envelope(&last.history_id, k).unwrap())
+            .unwrap();
+    }
+    assert!(standby
+        .wait(&token, StandbyPosition::Received, None)
+        .unwrap());
+    standby.apply(0).unwrap();
+    assert!(waiter.join().unwrap().unwrap());
+
+    let positions = standby.positions().unwrap();
+    assert_eq!(positions.applied, last);
+    assert_eq!(
+        db.acknowledge("s1", &positions.received, &positions.applied)
+            .map_err(|e| e.status()),
+        Ok(())
+    );
+    let mut behind = positions.received.clone();
+    behind.k -= 1;
+    assert_eq!(
+        db.acknowledge("s1", &behind, &positions.applied)
+            .unwrap_err()
+            .status(),
+        Some(Status::InvalidArgument)
+    );
+    let mut other = positions.received.clone();
+    other.history_id.replace_range(
+        0..1,
+        if other.history_id.starts_with('a') {
+            "b"
+        } else {
+            "a"
+        },
+    );
+    assert_eq!(
+        db.acknowledge("s1", &other, &other).unwrap_err().status(),
+        Some(Status::ReplicationHistoryMismatch)
+    );
+    let short_id = zova::ReplicationPosition {
+        history_id: "short".into(),
+        k: 1,
+    };
+    assert_eq!(
+        db.acknowledge("s1", &short_id, &positions.applied)
+            .unwrap_err()
+            .status(),
+        Some(Status::InvalidArgument)
+    );
+    db.forget_standby("s1").unwrap();
+    db.forget_standby("never-registered").unwrap();
+
+    let standby = Arc::try_unwrap(standby).ok().unwrap();
+    assert_eq!(standby.promote().unwrap(), last);
+    let mut promoted = Database::open(&standby_path).unwrap();
+    promoted.exec("insert into rows values (3)").unwrap();
 }

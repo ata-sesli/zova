@@ -229,3 +229,119 @@ func TestCommitTokensRoundTripAndNameTheHistory(t *testing.T) {
 	wantStatus(t, err, StatusMisuse, "a token inside a transaction")
 	must(t, db.Exec("commit"))
 }
+
+func TestExportShipWaitAcknowledgeAndPromote(t *testing.T) {
+	path := tempZovaPath(t, "source")
+	bootstrap := tempZovaPath(t, "bootstrap")
+	standbyPath := tempZovaPath(t, "standby")
+	db, err := CreateWithOptions(path, CreateOptions{CommitProtocol: CommitProtocolPlainWAL})
+	must(t, err)
+	defer db.Close()
+	err = db.SetCommitProtocol(CommitProtocolCWAL)
+	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
+		failIfCWALRequired(t)
+		return
+	}
+	must(t, err)
+	must(t, db.Exec("create table rows(x); insert into rows values (1)"))
+	_, err = db.ExportBootstrap(bootstrap, "")
+	wantStatus(t, err, StatusMisuse, "an export without replication")
+	must(t, db.EnableReplication(ReplicationOptions{MinCutIntervalMs: 5}))
+	exported, err := db.ExportBootstrap(bootstrap, "s1")
+	must(t, err)
+	must(t, CreateStandby(standbyPath, bootstrap))
+	standby, err := OpenStandby(standbyPath)
+	must(t, err)
+
+	// A commit after the export, its token, and the producer's cut of it.
+	must(t, db.Exec("insert into rows values (2)"))
+	token, err := db.CommitToken()
+	must(t, err)
+	reached, err := standby.Wait(token, StandbyReceived, 0)
+	must(t, err)
+	if reached {
+		t.Fatal("a standby reached a token before receiving anything")
+	}
+	producer, err := OpenProducer(path, ProducerOptions{MinCutIntervalMs: 5})
+	must(t, err)
+	done := make(chan error, 1)
+	go func() { done <- producer.Run() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		position, err := db.HistoryPosition()
+		must(t, err)
+		if position.K > exported.K || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	producer.Stop()
+	must(t, <-done)
+	must(t, producer.Close())
+	last, err := db.HistoryPosition()
+	must(t, err)
+	if last.K <= exported.K {
+		t.Fatal("the producer cut nothing after the export")
+	}
+
+	// Another goroutine waits for the apply while this one ships.
+	type result struct {
+		reached bool
+		err     error
+	}
+	applied := make(chan result, 1)
+	go func() {
+		reached, err := standby.Wait(token, StandbyApplied, 10*time.Second)
+		applied <- result{reached, err}
+	}()
+	for k := exported.K + 1; k <= last.K; k++ {
+		envelope, err := db.ReadEnvelope(last.HistoryID, k)
+		must(t, err)
+		must(t, standby.Receive(envelope))
+	}
+	_, err = standby.Apply(0)
+	must(t, err)
+	if r := <-applied; r.err != nil || !r.reached {
+		t.Fatalf("wait for the apply: %v %v", r.reached, r.err)
+	}
+
+	positions, err := standby.Positions()
+	must(t, err)
+	if positions.Applied != last {
+		t.Fatalf("applied %+v, want %+v", positions.Applied, last)
+	}
+	must(t, db.Acknowledge("s1", positions.Received, positions.Applied))
+	behind := positions.Received
+	behind.K--
+	wantStatus(t, db.Acknowledge("s1", behind, positions.Applied), StatusInvalidArgument, "applied past received")
+	wantStatus(t, db.Acknowledge("s1", ReplicationPosition{HistoryID: "short", K: 1}, positions.Applied), StatusInvalidArgument, "a short history id")
+	must(t, db.ForgetStandby("s1"))
+	must(t, db.ForgetStandby("never-registered"))
+
+	// A wait blocked when the standby closes ends with StatusMisuse.
+	must(t, db.Exec("insert into rows values (3)"))
+	later, err := db.CommitToken()
+	must(t, err)
+	closed := make(chan result, 1)
+	go func() {
+		reached, err := standby.Wait(later, StandbyApplied, -1)
+		closed <- result{reached, err}
+	}()
+	time.Sleep(20 * time.Millisecond)
+	must(t, standby.Close())
+	if r := <-closed; r.reached || !errorStatusIs(r.err, StatusMisuse) {
+		t.Fatalf("wait across close: %v %v", r.reached, r.err)
+	}
+
+	standby, err = OpenStandby(standbyPath)
+	must(t, err)
+	promoted, err := standby.Promote()
+	must(t, err)
+	if promoted != last {
+		t.Fatalf("promoted at %+v, want %+v", promoted, last)
+	}
+	writer, err := Open(standbyPath)
+	must(t, err)
+	defer writer.Close()
+	must(t, writer.Exec("insert into rows values (4)"))
+}

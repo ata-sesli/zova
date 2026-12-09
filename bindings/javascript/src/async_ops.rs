@@ -281,6 +281,87 @@ impl Task for HistoryPositionTask {
     }
 }
 
+pub struct ExportBootstrapTask {
+    state: Option<DatabaseTaskState>,
+    dest_dir: String,
+    standby_name: Option<String>,
+}
+
+impl Task for ExportBootstrapTask {
+    type Output = zova::ReplicationPosition;
+    type JsValue = NativeReplicationPosition;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let database = &self.state.as_ref().expect("task state").database;
+        database
+            .export_bootstrap(&self.dest_dir, self.standby_name.as_deref())
+            .map_err(zova_error)
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output.into())
+    }
+
+    fn finally(mut self, _: Env) -> Result<()> {
+        self.state.take().expect("task state").finish();
+        Ok(())
+    }
+}
+
+pub struct AcknowledgeTask {
+    state: Option<DatabaseTaskState>,
+    standby_name: String,
+    received: zova::ReplicationPosition,
+    applied: zova::ReplicationPosition,
+}
+
+impl Task for AcknowledgeTask {
+    type Output = ();
+    type JsValue = ();
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let database = &self.state.as_ref().expect("task state").database;
+        database
+            .acknowledge(&self.standby_name, &self.received, &self.applied)
+            .map_err(zova_error)
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+
+    fn finally(mut self, _: Env) -> Result<()> {
+        self.state.take().expect("task state").finish();
+        Ok(())
+    }
+}
+
+pub struct ForgetStandbyTask {
+    state: Option<DatabaseTaskState>,
+    standby_name: String,
+}
+
+impl Task for ForgetStandbyTask {
+    type Output = ();
+    type JsValue = ();
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let database = &self.state.as_ref().expect("task state").database;
+        database
+            .forget_standby(&self.standby_name)
+            .map_err(zova_error)
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+
+    fn finally(mut self, _: Env) -> Result<()> {
+        self.state.take().expect("task state").finish();
+        Ok(())
+    }
+}
+
 pub struct ReadEnvelopeTask {
     state: Option<DatabaseTaskState>,
     history_id: String,
@@ -1173,6 +1254,45 @@ impl NativeDatabase {
         Ok(AsyncTask::new(ReadEnvelopeTask {
             k: crate::replication::envelope_k(k)?,
             history_id,
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<NativeReplicationPosition>")]
+    pub fn async_export_bootstrap(
+        &self,
+        dest_dir: String,
+        standby_name: Option<String>,
+    ) -> Result<AsyncTask<ExportBootstrapTask>> {
+        Ok(AsyncTask::new(ExportBootstrapTask {
+            dest_dir,
+            standby_name,
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn async_acknowledge(
+        &self,
+        standby_name: String,
+        received: NativeReplicationPosition,
+        applied: NativeReplicationPosition,
+    ) -> Result<AsyncTask<AcknowledgeTask>> {
+        Ok(AsyncTask::new(AcknowledgeTask {
+            standby_name,
+            received: received.try_into()?,
+            applied: applied.try_into()?,
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn async_forget_standby(
+        &self,
+        standby_name: String,
+    ) -> Result<AsyncTask<ForgetStandbyTask>> {
+        Ok(AsyncTask::new(ForgetStandbyTask {
+            standby_name,
             state: Some(DatabaseTaskState::new(self)?),
         }))
     }

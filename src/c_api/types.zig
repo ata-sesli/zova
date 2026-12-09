@@ -917,6 +917,21 @@ pub const zova_standby_promote_request = extern struct {
     out_error_message: ?*zova_message = null,
 };
 
+pub const zova_database_export_bootstrap_request = extern struct {
+    db: ?*zova_database = null,
+    dest_dir: ?[*:0]const u8 = null,
+    /// Null: register no standby.
+    standby_name: ?[*:0]const u8 = null,
+    out_position: ?*zova_replication_position = null,
+};
+
+pub const zova_database_acknowledge_request = extern struct {
+    db: ?*zova_database = null,
+    standby_name: ?[*:0]const u8 = null,
+    received: zova_replication_position = .{},
+    applied: zova_replication_position = .{},
+};
+
 pub const zova_database_create_store_request = extern struct {
     path: ?[*:0]const u8 = null,
     member: u32 = 0,

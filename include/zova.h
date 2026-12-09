@@ -1210,6 +1210,47 @@ typedef struct zova_database_set_commit_protocol_request {
  * hexadecimal characters, not NUL-terminated. Both return ZOVA_MISUSE on a
  * set without replication.
  *
+ * zova_database_export_bootstrap writes a bootstrap of the live set to
+ * dest_dir, a directory that must not exist yet: the files a standby starts
+ * from with zova_standby_create, at cut k of the current history, which it
+ * sets in *out_position. Other handles keep committing meanwhile. With a
+ * non-NULL standby_name (1 to 64 bytes), the export also registers that
+ * standby for retention at k, in the same durable step as the cut, so the
+ * history keeps every envelope after k until the standby acknowledges or is
+ * forgotten. A registration is a retention floor, not an acknowledgement
+ * of receipt. With a NULL name, register the standby with
+ * zova_database_acknowledge before a later cut starts a new segment. After
+ * an error the files it wrote are removed; a crash leaves dest_dir without
+ * its position file, which zova_standby_create refuses
+ * (ZOVA_REPLICATION_NEEDS_BOOTSTRAP): delete it and export again.
+ *
+ * zova_database_acknowledge reports that standby standby_name received
+ * every envelope through received and applied every one through applied.
+ * The history keeps every envelope after the lowest received position (or
+ * export registration) of its registered standbys, up to
+ * retention_limit_bytes under the set's policy. Positions only advance: a
+ * lower one than recorded changes nothing. The first acknowledgement of a
+ * new name registers it, up to 32 names. Another history:
+ * ZOVA_REPLICATION_HISTORY_MISMATCH. A standby that retention expired, or a
+ * position whose next envelope is no longer retained:
+ * ZOVA_REPLICATION_HISTORY_UNAVAILABLE (bootstrap it again or forget it).
+ * A position past the last cut, applied past received, a name of 0 or more
+ * than 64 bytes, or a 33rd name: ZOVA_INVALID_ARGUMENT.
+ *
+ * zova_database_forget_standby stops retaining history for standby_name;
+ * segments only it held are reclaimed. An unknown name is not an error.
+ *
+ * Export, acknowledge and forget need a read-write handle (ZOVA_READ_ONLY)
+ * outside a transaction (ZOVA_MISUSE) on a set with replication
+ * (ZOVA_MISUSE). Retention is bounded by retention_limit_bytes (0: 4 GiB)
+ * and reclaims whole 64 MiB segments: under the invalidate policy the
+ * history keeps at most the limit or the segment holding the last cut,
+ * whichever is more, and expires the standbys that still need older
+ * segments; retain keeps every segment a standby needs; backpressure fails
+ * new write transactions with ZOVA_REPLICATION_BACKPRESSURE until an
+ * acknowledgement or forget relieves it, and may exceed the limit by the
+ * cuts of commits made before the gate closed.
+ *
  * zova_producer_open opens the replication-enabled set at path as its
  * producer: a read-write handle of its own plus the set's producer lease.
  * Another live producer returns ZOVA_BUSY; the lease of a producer that died
@@ -1355,6 +1396,20 @@ typedef struct zova_database_read_envelope_request {
     uint64_t k;
     zova_buffer *out_buffer;
 } zova_database_read_envelope_request;
+
+typedef struct zova_database_export_bootstrap_request {
+    zova_database *db;
+    const char *dest_dir;
+    const char *standby_name; /* NULL: register no standby */
+    zova_replication_position *out_position;
+} zova_database_export_bootstrap_request;
+
+typedef struct zova_database_acknowledge_request {
+    zova_database *db;
+    const char *standby_name;
+    zova_replication_position received;
+    zova_replication_position applied;
+} zova_database_acknowledge_request;
 
 typedef struct zova_producer_open_request {
     const char *path;
@@ -2832,6 +2887,9 @@ zova_status zova_database_replication_status(const zova_database_replication_sta
 zova_status zova_database_remint_history(zova_database *db);
 zova_status zova_database_history_position(zova_database *db, zova_replication_position *out_position);
 zova_status zova_database_read_envelope(const zova_database_read_envelope_request *request);
+zova_status zova_database_export_bootstrap(const zova_database_export_bootstrap_request *request);
+zova_status zova_database_acknowledge(const zova_database_acknowledge_request *request);
+zova_status zova_database_forget_standby(zova_database *db, const char *standby_name);
 zova_status zova_producer_open(const zova_producer_open_request *request);
 zova_status zova_producer_run(zova_producer *producer);
 zova_status zova_producer_stop(zova_producer *producer);

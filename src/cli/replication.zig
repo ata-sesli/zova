@@ -1,6 +1,7 @@
 //! `zova replication`: enable, configure, inspect and remint replication on a
-//! CWAL set, take a commit token, run its producer, and create, inspect or
-//! promote a standby. Envelope transport stays with the caller.
+//! CWAL set, take a commit token, run its producer, export a bootstrap,
+//! acknowledge or forget a standby, and create, inspect or promote a standby.
+//! Envelope transport stays with the caller.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -17,9 +18,9 @@ const operationalErrorFormat = @import("render.zig").operationalErrorFormat;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const writeJsonString = @import("render.zig").writeJsonString;
 
-const usage_message = "replication accepts enable|set [--policy invalidate|retain|backpressure] [--copy-lag-limit <bytes>] [--retention-limit <bytes>] [--min-cut-interval <ms>] <main.zova>, disable <main.zova>, status <main.zova>, remint <main.zova>, token <main.zova>, produce [--min-cut-interval <ms>] <main.zova>, standby create <standby.zova> <bootstrap-dir>, standby status <standby.zova>, or standby promote <standby.zova>";
+const usage_message = "replication accepts enable|set [--policy invalidate|retain|backpressure] [--copy-lag-limit <bytes>] [--retention-limit <bytes>] [--min-cut-interval <ms>] <main.zova>, disable <main.zova>, status <main.zova>, remint <main.zova>, token <main.zova>, produce [--min-cut-interval <ms>] <main.zova>, export [--standby <name>] <main.zova> <bootstrap-dir>, ack <main.zova> <standby-name> <history-id> <received-k> <applied-k>, forget <main.zova> <standby-name>, standby create <standby.zova> <bootstrap-dir>, standby status <standby.zova>, or standby promote <standby.zova>";
 
-const Action = enum { enable, disable, set, status, remint, token, produce, standby_create, standby_status, standby_promote };
+const Action = enum { enable, disable, set, status, remint, token, produce, @"export", ack, forget, standby_create, standby_status, standby_promote };
 
 const ReplicationCommandArgs = struct {
     action: Action,
@@ -27,6 +28,11 @@ const ReplicationCommandArgs = struct {
     options: zova.Database.ReplicationOptions = .{},
     path: []const u8,
     bootstrap_dir: []const u8 = "",
+    /// `export --standby`, `ack` and `forget`.
+    standby_name: ?[]const u8 = null,
+    /// `ack`.
+    received: zova.replication.Position = .{ .history_id = @splat(0), .k = 0 },
+    applied: zova.replication.Position = .{ .history_id = @splat(0), .k = 0 },
 };
 
 const ParseError = error{
@@ -38,6 +44,8 @@ const ParseError = error{
     InvalidPolicy,
     InvalidBytes,
     InvalidInterval,
+    InvalidHistoryId,
+    InvalidK,
     UnknownFlag,
     MissingPath,
     ExtraArgs,
@@ -60,6 +68,12 @@ fn parseArgs(args: []const []const u8) ParseError!ReplicationCommandArgs {
         .token
     else if (std.mem.eql(u8, args[0], "produce"))
         .produce
+    else if (std.mem.eql(u8, args[0], "export"))
+        .@"export"
+    else if (std.mem.eql(u8, args[0], "ack"))
+        .ack
+    else if (std.mem.eql(u8, args[0], "forget"))
+        .forget
     else if (std.mem.eql(u8, args[0], "standby")) blk: {
         if (rest.len == 0) return error.MissingSubcommand;
         const sub = rest[0];
@@ -75,8 +89,9 @@ fn parseArgs(args: []const []const u8) ParseError!ReplicationCommandArgs {
     var copy_lag: ?u64 = null;
     var retention: ?u64 = null;
     var min_cut: ?u32 = null;
+    var standby_name: ?[]const u8 = null;
     const takes_options = action == .enable or action == .set;
-    var positional: [2][]const u8 = undefined;
+    var positional: [5][]const u8 = undefined;
     var positional_len: usize = 0;
     var index: usize = 0;
     while (index < rest.len) : (index += 1) {
@@ -104,6 +119,11 @@ fn parseArgs(args: []const []const u8) ParseError!ReplicationCommandArgs {
             index += 1;
             if (index == rest.len) return error.MissingValue;
             min_cut = std.fmt.parseInt(u32, rest[index], 10) catch return error.InvalidInterval;
+        } else if (action == .@"export" and std.mem.eql(u8, arg, "--standby")) {
+            if (standby_name != null) return error.DuplicateFlag;
+            index += 1;
+            if (index == rest.len) return error.MissingValue;
+            standby_name = rest[index];
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownFlag;
         } else {
@@ -112,9 +132,25 @@ fn parseArgs(args: []const []const u8) ParseError!ReplicationCommandArgs {
             positional_len += 1;
         }
     }
-    const wanted: usize = if (action == .standby_create) 2 else 1;
+    const wanted: usize = switch (action) {
+        .standby_create, .@"export", .forget => 2,
+        .ack => 5,
+        else => 1,
+    };
     if (positional_len < wanted) return error.MissingPath;
     if (positional_len > wanted) return error.ExtraArgs;
+    var received: zova.replication.Position = .{ .history_id = @splat(0), .k = 0 };
+    var applied = received;
+    if (action == .ack) {
+        standby_name = positional[1];
+        if (positional[2].len != 2 * received.history_id.len) return error.InvalidHistoryId;
+        _ = std.fmt.hexToBytes(&received.history_id, positional[2]) catch return error.InvalidHistoryId;
+        applied.history_id = received.history_id;
+        received.k = std.fmt.parseInt(u64, positional[3], 10) catch return error.InvalidK;
+        applied.k = std.fmt.parseInt(u64, positional[4], 10) catch return error.InvalidK;
+    } else if (action == .forget) {
+        standby_name = positional[1];
+    }
     return .{
         .action = action,
         .format = format,
@@ -125,7 +161,10 @@ fn parseArgs(args: []const []const u8) ParseError!ReplicationCommandArgs {
             .min_cut_interval_ms = min_cut orelse 0,
         },
         .path = positional[0],
-        .bootstrap_dir = if (wanted == 2) positional[1] else "",
+        .bootstrap_dir = if (action == .standby_create or action == .@"export") positional[1] else "",
+        .standby_name = standby_name,
+        .received = received,
+        .applied = applied,
     };
 }
 
@@ -138,6 +177,8 @@ fn parseUsageMessage(err: ParseError) []const u8 {
         error.InvalidPolicy => "--policy requires invalidate, retain or backpressure",
         error.InvalidBytes => "byte limits require a non-negative integer",
         error.InvalidInterval => "--min-cut-interval requires a non-negative 32-bit integer of milliseconds",
+        error.InvalidHistoryId => "history id must be 32 hexadecimal characters",
+        error.InvalidK => "received and applied k must be non-negative 64-bit integers",
         error.UnknownFlag => "unknown flag",
         error.MissingPath => usage_message,
     };
@@ -152,6 +193,9 @@ fn commandName(action: Action) []const u8 {
         .remint => "replication remint",
         .token => "replication token",
         .produce => "replication produce",
+        .@"export" => "replication export",
+        .ack => "replication ack",
+        .forget => "replication forget",
         .standby_create => "replication standby create",
         .standby_status => "replication standby status",
         .standby_promote => "replication standby promote",
@@ -216,6 +260,24 @@ pub fn replicationCommand(
             producer.run() catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
             const position = producer.db.historyPosition() catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
             try writePositionSuccess(stdout, parsed.format, command, parsed.path, position);
+        },
+        .@"export" => {
+            const path = try allocator.dupeSentinel(u8, parsed.path, 0);
+            defer allocator.free(path);
+            var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+            defer db.deinit();
+            const position = db.exportBootstrap(parsed.bootstrap_dir, parsed.standby_name) catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            try writePositionSuccess(stdout, parsed.format, command, parsed.path, position);
+        },
+        .ack, .forget => {
+            const path = try allocator.dupeSentinel(u8, parsed.path, 0);
+            defer allocator.free(path);
+            var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+            defer db.deinit();
+            const name = parsed.standby_name.?;
+            const result = if (parsed.action == .ack) db.acknowledge(name, parsed.received, parsed.applied) else db.forgetStandby(name);
+            result catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            try writeToggleSuccess(stdout, parsed.format, command, parsed.path, null);
         },
         .standby_create => {
             zova.replication.Standby.create(parsed.path, parsed.bootstrap_dir) catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);

@@ -684,6 +684,46 @@ impl SharedDatabase {
         })
     }
 
+    /// [`crate::Database::export_bootstrap`] for a shared handle.
+    pub fn export_bootstrap(
+        &self,
+        dest_dir: impl AsRef<Path>,
+        standby_name: Option<&str>,
+    ) -> Result<crate::ReplicationPosition> {
+        let _guard = self.inner.enter()?;
+        crate::replication::raw_export_bootstrap(
+            self.inner.raw_ptr(),
+            dest_dir.as_ref(),
+            standby_name,
+            |status| self.inner.status_locked(status),
+        )
+    }
+
+    /// [`crate::Database::acknowledge`] for a shared handle.
+    pub fn acknowledge(
+        &self,
+        standby_name: &str,
+        received: &crate::ReplicationPosition,
+        applied: &crate::ReplicationPosition,
+    ) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        crate::replication::raw_acknowledge(
+            self.inner.raw_ptr(),
+            standby_name,
+            received,
+            applied,
+            |status| self.inner.status_locked(status),
+        )
+    }
+
+    /// [`crate::Database::forget_standby`] for a shared handle.
+    pub fn forget_standby(&self, standby_name: &str) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        crate::replication::raw_forget_standby(self.inner.raw_ptr(), standby_name, |status| {
+            self.inner.status_locked(status)
+        })
+    }
+
     /// [`crate::Database::bind_store`] for a shared handle.
     pub fn bind_store(&self, role: StoreRole, path: impl AsRef<Path>) -> Result<()> {
         let _guard = self.inner.enter()?;

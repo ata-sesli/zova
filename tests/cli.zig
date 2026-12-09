@@ -3028,6 +3028,16 @@ test "cli replication standby commands need a bootstrap and reject bad arguments
         &.{ "zova", "replication", "token", "--policy", "retain", standby_path },
         &.{ "zova", "replication", "standby", "promote" },
         &.{ "zova", "replication", "standby", "promote", standby_path, standby_path },
+        &.{ "zova", "replication", "export", standby_path },
+        &.{ "zova", "replication", "export", "--standby", standby_path, standby_path },
+        &.{ "zova", "replication", "export", "--standby", "a", "--standby", "b", standby_path, standby_path },
+        &.{ "zova", "replication", "forget", standby_path },
+        &.{ "zova", "replication", "forget", "--standby", "a", standby_path, "a" },
+        &.{ "zova", "replication", "ack", standby_path, "s1", "00112233445566778899aabbccddeeff", "1" },
+        &.{ "zova", "replication", "ack", standby_path, "s1", "short", "1", "1" },
+        &.{ "zova", "replication", "ack", standby_path, "s1", "zz112233445566778899aabbccddeeff", "1", "1" },
+        &.{ "zova", "replication", "ack", standby_path, "s1", "00112233445566778899aabbccddeeff", "-1", "1" },
+        &.{ "zova", "replication", "ack", standby_path, "s1", "00112233445566778899aabbccddeeff", "1", "x" },
     };
     for (bad_args) |args| {
         var result = try runCli(args);
@@ -3081,12 +3091,38 @@ test "cli replication token and standby promote (#366)" {
     try expectContains(text.stdout, "replication token: ok");
     try expectContains(text.stdout, encoded);
 
-    // Promote a standby made from a bootstrap of the source.
-    const exported = blk: {
-        var db = try zova.Database.open(db_path);
-        defer db.deinit();
-        break :blk try db.exportBootstrap(bootstrap);
-    };
+    // Export a bootstrap registered for standby s1, acknowledge and forget it.
+    var exported_run = try runCli(&.{ "zova", "replication", "export", "--json", "--standby", "s1", db_path, bootstrap });
+    defer exported_run.deinit();
+    try std.testing.expectEqual(@as(u8, 0), exported_run.code);
+    var exported_json = try parseJson(exported_run.stdout);
+    defer exported_json.deinit();
+    try expectJsonString(exported_json.value.object, "command", "replication export");
+    const exported_history = exported_json.value.object.get("history").?.object;
+    var exported: zova.replication.Position = .{ .history_id = undefined, .k = @intCast(exported_history.get("k").?.integer) };
+    _ = try std.fmt.hexToBytes(&exported.history_id, exported_history.get("history_id").?.string);
+    var exported_again = try runCli(&.{ "zova", "replication", "export", db_path, bootstrap });
+    defer exported_again.deinit();
+    try std.testing.expect(exported_again.code != 0);
+    const exported_hex = std.fmt.bytesToHex(exported.history_id, .lower);
+    var k_buffer: [20]u8 = undefined;
+    const k_text = try std.fmt.bufPrint(&k_buffer, "{d}", .{exported.k});
+    var acked = try runCli(&.{ "zova", "replication", "ack", db_path, "s1", &exported_hex, k_text, k_text });
+    defer acked.deinit();
+    try std.testing.expectEqual(@as(u8, 0), acked.code);
+    try expectContains(acked.stdout, "replication ack: ok");
+    var ahead = try runCli(&.{ "zova", "replication", "ack", "--json", db_path, "s1", &exported_hex, "99", "0" });
+    defer ahead.deinit();
+    try std.testing.expect(ahead.code != 0);
+    try expectContains(ahead.stderr, "InvalidArgument");
+    var forgotten = try runCli(&.{ "zova", "replication", "forget", "--json", db_path, "s1" });
+    defer forgotten.deinit();
+    try std.testing.expectEqual(@as(u8, 0), forgotten.code);
+    var forgotten_json = try parseJson(forgotten.stdout);
+    defer forgotten_json.deinit();
+    try expectJsonString(forgotten_json.value.object, "command", "replication forget");
+
+    // Promote a standby made from the bootstrap.
     var create = try runCli(&.{ "zova", "replication", "standby", "create", standby_path, bootstrap });
     defer create.deinit();
     try std.testing.expectEqual(@as(u8, 0), create.code);

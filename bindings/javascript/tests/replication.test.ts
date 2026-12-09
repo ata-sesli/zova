@@ -220,4 +220,106 @@ describe("replication", () => {
       await asyncDb.close();
     }
   });
+
+  test("export, ship, wait, acknowledge and promote", async () => {
+    const dir = directory();
+    const file = join(dir, "source.zova");
+    const bootstrap = join(dir, "bootstrap");
+    const standbyFile = join(dir, "standby.zova");
+    const db = Database.createWithOptions(file, { commitProtocol: "plain_wal" });
+    let last;
+    try {
+      try {
+        db.setCommitProtocol("cwal");
+      } catch (error) {
+        if ((error as ZovaError).code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") {
+          cwalUnsupported();
+          return;
+        }
+        throw error;
+      }
+      db.exec("create table rows(x); insert into rows values (1)");
+      expect(caught(() => db.exportBootstrap(bootstrap)).code).toBe("ZOVA_MISUSE");
+      db.enableReplication({ minCutIntervalMs: 5 });
+      const exported = db.exportBootstrap(bootstrap, "s1");
+      expect(exported).toEqual(db.historyPosition());
+      Standby.create(standbyFile, bootstrap);
+      const standby = Standby.open(standbyFile);
+
+      // A commit after the export, its token, and the producer's cut of it.
+      db.exec("insert into rows values (2)");
+      const token = db.commitToken();
+      expect(await standby.wait(token, "received", 0)).toBe(false);
+      const producer = Producer.open(file, { minCutIntervalMs: 5 });
+      try {
+        const running = producer.run();
+        const deadline = Date.now() + 5000;
+        while (db.historyPosition().k <= exported.k && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        producer.stop();
+        await running;
+      } finally {
+        producer.close();
+      }
+      last = db.historyPosition();
+      expect(last.k).toBeGreaterThan(exported.k);
+
+      // A wait on the worker pool resolves once this thread applies.
+      const applied = standby.wait(token, "applied", 10000);
+      for (let k = exported.k + 1; k <= last.k; k += 1) {
+        standby.receive(db.readEnvelope(last.historyId, k));
+      }
+      standby.apply();
+      expect(await applied).toBe(true);
+
+      const positions = standby.positions();
+      expect(positions.applied).toEqual(last);
+      db.acknowledge("s1", positions.received, positions.applied);
+      const behind = { historyId: positions.received.historyId, k: positions.received.k - 1 };
+      expect(caught(() => db.acknowledge("s1", behind, positions.applied)).code).toBe(
+        "ZOVA_INVALID_ARGUMENT",
+      );
+      expect(
+        caught(() => db.acknowledge("s1", { historyId: "short", k: 1 }, positions.applied)).code,
+      ).toBe("ZOVA_INVALID_ARGUMENT");
+      expect(
+        caught(() => db.acknowledge("s1", { ...positions.received, k: -1 }, positions.applied))
+          .code,
+      ).toBe("ZOVA_INVALID_ARGUMENT");
+      db.forgetStandby("s1");
+      db.forgetStandby("never-registered");
+
+      // The same calls on the worker thread pool.
+      const asyncDb = AsyncDatabase.open(file);
+      try {
+        await asyncDb.acknowledge("s2", positions.received, positions.applied);
+        await asyncDb.forgetStandby("s2");
+        const again = await asyncDb.exportBootstrap(join(dir, "bootstrap-2"), "s3");
+        expect(again.historyId).toBe(last.historyId);
+        await asyncDb.forgetStandby("s3");
+        await expect(asyncDb.acknowledge("", positions.received, positions.applied)).rejects
+          .toMatchObject({ code: "ZOVA_INVALID_ARGUMENT" });
+      } finally {
+        await asyncDb.close();
+      }
+
+      // A wait pending when the standby closes rejects with ZOVA_MISUSE.
+      db.exec("insert into rows values (3)");
+      const pending = standby.wait(db.commitToken());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      standby.close();
+      await expect(pending).rejects.toMatchObject({ code: "ZOVA_MISUSE" });
+    } finally {
+      db.close();
+    }
+
+    expect(Standby.open(standbyFile).promote()).toEqual(last);
+    const writer = Database.open(standbyFile);
+    try {
+      writer.exec("insert into rows values (4)");
+    } finally {
+      writer.close();
+    }
+  });
 });
