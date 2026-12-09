@@ -152,6 +152,7 @@ pub struct NativeStandbyPositions {
 
 /// The history and cut a commit token names; throws `ZOVA_INVALID_ARGUMENT`
 /// for anything but a valid token.
+#[cfg_attr(test, allow(dead_code))]
 #[napi]
 pub fn commit_token_position(token: Uint8Array) -> Result<NativeReplicationPosition> {
     Ok(parse_token(&token)?.position().map_err(zova_error)?.into())
