@@ -255,7 +255,7 @@ impl NativeStandby {
             }
         };
         Ok(AsyncTask::new(StandbyWaitTask {
-            standby: self.standby()?,
+            standby: Some(self.standby()?),
             closed: Arc::clone(&self.closed),
             token: parse_token(&token)?,
             which,
@@ -311,7 +311,9 @@ impl NativeStandby {
 }
 
 pub struct StandbyWaitTask {
-    standby: Arc<zova::Standby>,
+    /// Taken by `compute`, so the handle is let go on the worker thread: a
+    /// finished task is dropped on the JS thread, which `close` blocks.
+    standby: Option<Arc<zova::Standby>>,
     closed: Arc<AtomicBool>,
     token: zova::CommitToken,
     which: zova::StandbyPosition,
@@ -323,6 +325,10 @@ impl Task for StandbyWaitTask {
     type JsValue = bool;
 
     fn compute(&mut self) -> Result<Self::Output> {
+        let standby = self
+            .standby
+            .take()
+            .ok_or_else(|| misuse_error("standby is closed"))?;
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return Err(misuse_error("standby is closed"));
@@ -331,8 +337,7 @@ impl Task for StandbyWaitTask {
                 None => WAIT_SLICE,
                 Some(d) => WAIT_SLICE.min(d.saturating_duration_since(Instant::now())),
             };
-            if self
-                .standby
+            if standby
                 .wait(&self.token, self.which, Some(slice))
                 .map_err(zova_error)?
             {
