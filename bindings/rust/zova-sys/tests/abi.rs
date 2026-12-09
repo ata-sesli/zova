@@ -264,6 +264,23 @@ fn abi_version_and_status_names_are_available() {
                 std::mem::size_of::<zova_sys::zova_standby_apply_request>(),
                 32,
             ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_set_replication_options_request>(),
+                32,
+            ),
+            (std::mem::size_of::<zova_sys::zova_replication_status>(), 80),
+            (
+                std::mem::size_of::<zova_sys::zova_database_replication_status_request>(),
+                16,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_read_envelope_request>(),
+                56,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_producer_open_request>(),
+                32,
+            ),
         ] {
             assert_eq!(size, expected);
         }

@@ -76,13 +76,17 @@ Only native libraries for Linux and macOS support it; Windows builds return
 `ZOVA_COMMIT_PROTOCOL_PLAIN_WAL` on every native build.
 
 Replication (`zova_database_enable_replication`,
-`zova_database_disable_replication`, the `zova_standby` handle and its
-`create`, `open`, `close`, `receive`, `apply` and `positions` calls, the
-statuses 100–109 and `zova replication`) is an alpha surface in the 2.0
-pre-releases. Names and shapes may still change until 2.0.0-beta.1 freezes
-them. It needs CWAL, so the platform limits above apply, and the browser
-package does not offer it. Every native binding wraps it; in JavaScript,
-`AsyncDatabase` offers enable and disable, and `Standby` is synchronous.
+`zova_database_disable_replication`, `_set_replication_options`,
+`_replication_status`, `_remint_history`, `_history_position` and
+`_read_envelope`, the `zova_producer` handle and its `open`, `run`, `stop` and
+`close` calls, the `zova_standby` handle and its `create`, `open`, `close`,
+`receive`, `apply` and `positions` calls, the statuses 100–109 and
+`zova replication`) is an alpha surface in the 2.0 pre-releases. Names and
+shapes may still change until 2.0.0-beta.1 freezes them. It needs CWAL, so the
+platform limits above apply, and the browser package does not offer it. Every
+native binding wraps it; in JavaScript, `AsyncDatabase` offers every database
+call, `Producer.run` works on the worker thread pool, and `Standby` is
+synchronous.
 
 ## Errors and statuses
 

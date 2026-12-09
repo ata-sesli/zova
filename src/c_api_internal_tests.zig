@@ -4670,8 +4670,6 @@ test "c api enables and disables replication and validates the request (#366)" {
     // Option validation comes first, on any set.
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_enable_replication(&.{ .db = db, .options = .{ .policy = 4 } }));
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(db)), "unknown replication policy") != null);
-    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_enable_replication(&.{ .db = db, .options = .{ .min_cut_interval_ms = 10 } }));
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(db)), "min_cut_interval_ms") != null);
 
     if (!@import("database/cwal_set.zig").available) {
         try std.testing.expectEqual(zova_status.UNSUPPORTED_ZOVA_VERSION, c_api_internal.zova_database_enable_replication(&.{ .db = db }));
@@ -4807,6 +4805,161 @@ test "c api standby handle: create, open, receive, apply, positions and the stan
     var stmt: ?*zova_statement = null;
     try std.testing.expectEqual(zova_status.OK, zova_database_prepare(&.{ .db = reader, .sql = "select count(*) from rows", .out_statement = &stmt }));
     try std.testing.expectEqual(zova_status.OK, zova_statement_finalize(stmt));
+}
+
+const ProducerRunner = struct {
+    producer: ?*c_api_internal.zova_producer,
+    status: zova_status = .OK,
+
+    fn run(self: *ProducerRunner) void {
+        self.status = c_api_internal.zova_producer_run(self.producer);
+    }
+};
+
+fn historyPositionK(db: ?*zova_database) !u64 {
+    var position: c_api_internal.zova_replication_position = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_history_position(db, &position));
+    return position.k;
+}
+
+test "c api replication options, status, producer, envelopes, invalidation and remint (#366)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer a.free(dir);
+    const source_path = try std.fmt.allocPrintSentinel(a, "{s}/source.zova", .{dir}, 0);
+    defer a.free(source_path);
+
+    var message: zova_message = .{ .data = null, .len = 0 };
+    defer zova_message_free(&message);
+    var producer: ?*c_api_internal.zova_producer = null;
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_producer_open(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_producer_open(&.{ .path = source_path, .out_producer = null }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_producer_run(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_producer_stop(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_producer_close(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_replication_status(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_set_replication_options(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_read_envelope(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_remint_history(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_history_position(null, null));
+
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, createPlainC(source_path, &db));
+    defer _ = zova_database_close(db);
+    var status: c_api_internal.zova_replication_status = .{ .enabled = 9 };
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_replication_status(&.{ .db = db, .out_status = null }));
+    // Any handle reports a status: a set without replication is not enabled.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_replication_status(&.{ .db = db, .out_status = &status }));
+    try std.testing.expectEqual(@as(u8, 0), status.enabled);
+    try std.testing.expectEqualStrings("00000000000000000000000000000000", &status.history_id);
+    if (!@import("database/cwal_set.zig").available) {
+        try std.testing.expectEqual(zova_status.UNSUPPORTED_ZOVA_VERSION, c_api_internal.zova_producer_open(&.{ .path = source_path, .out_producer = &producer }));
+        return;
+    }
+    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_set_replication_options(&.{ .db = db }));
+    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_remint_history(db));
+    var position: c_api_internal.zova_replication_position = .{};
+    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_history_position(db, &position));
+    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_producer_open(&.{ .path = source_path, .out_producer = &producer, .out_error_message = &message }));
+    try std.testing.expect(producer == null);
+
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_commit_protocol(&.{ .db = db, .protocol = c_api_internal.ZOVA_COMMIT_PROTOCOL_CWAL }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "create table rows(x); insert into rows values(1)" }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_enable_replication(&.{ .db = db, .options = .{ .min_cut_interval_ms = 5 } }));
+
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_replication_status(&.{ .db = db, .out_status = &status }));
+    try std.testing.expectEqual(@as(u8, 1), status.enabled);
+    try std.testing.expectEqual(@as(u8, 0), status.producer_running);
+    try std.testing.expectEqual(@as(u8, 0), status.invalidated);
+    try std.testing.expectEqual(c_api_internal.ZOVA_REPLICATION_REASON_NONE, status.invalidation_reason);
+    try std.testing.expectEqual(@as(u64, 0), status.last_k);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_history_position(db, &position));
+    try std.testing.expectEqualStrings(&status.history_id, &position.history_id);
+    try std.testing.expectEqual(@as(u64, 0), position.k);
+    const first_history = position.history_id;
+
+    // Options: an unknown policy is refused; the cut interval is accepted.
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_set_replication_options(&.{ .db = db, .options = .{ .policy = 7 } }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_replication_options(&.{ .db = db, .options = .{ .policy = c_api_internal.ZOVA_REPLICATION_POLICY_RETAIN, .min_cut_interval_ms = 5 } }));
+
+    // Envelope reads before the first cut and with bad ids.
+    var buffer: zova_buffer = .{ .data = null, .len = 0 };
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_read_envelope(&.{ .db = db, .history_id = first_history, .k = 1, .out_buffer = null }));
+    try std.testing.expectEqual(zova_status.REPLICATION_ENVELOPE_NOT_READY, c_api_internal.zova_database_read_envelope(&.{ .db = db, .history_id = first_history, .k = 1, .out_buffer = &buffer }));
+    try std.testing.expect(buffer.data == null);
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_read_envelope(&.{ .db = db, .history_id = "not hexadecimal at all, 32 chars"[0..32].*, .k = 1, .out_buffer = &buffer }));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(db)), "32 hexadecimal") != null);
+    try std.testing.expectEqual(zova_status.REPLICATION_HISTORY_MISMATCH, c_api_internal.zova_database_read_envelope(&.{ .db = db, .history_id = @splat('0'), .k = 1, .out_buffer = &buffer }));
+
+    // The producer: one per set; it cuts commits into envelopes.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_producer_open(&.{ .path = source_path, .min_cut_interval_ms = 5, .out_producer = &producer, .out_error_message = &message }));
+    var second: ?*c_api_internal.zova_producer = null;
+    try std.testing.expectEqual(zova_status.BUSY, c_api_internal.zova_producer_open(&.{ .path = source_path, .out_producer = &second, .out_error_message = &message }));
+    try std.testing.expect(second == null);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_replication_status(&.{ .db = db, .out_status = &status }));
+    try std.testing.expectEqual(@as(u8, 1), status.producer_running);
+    // Remint needs the set to itself: the producer holds it open.
+    try std.testing.expectEqual(zova_status.BUSY, c_api_internal.zova_database_remint_history(db));
+    {
+        var runner: ProducerRunner = .{ .producer = producer };
+        const thread = try std.Thread.spawn(.{}, ProducerRunner.run, .{&runner});
+        try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(2)" }));
+        var waited: usize = 0;
+        while (try historyPositionK(db) == 0 and waited < 500) : (waited += 1) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+        // A producer that runs refuses a second run and a close.
+        try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_producer_close(producer));
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_producer_stop(producer));
+        thread.join();
+        try std.testing.expectEqual(zova_status.OK, runner.status);
+    }
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_producer_close(producer));
+    const cut_k = try historyPositionK(db);
+    try std.testing.expect(cut_k >= 1);
+
+    // Every cut is readable as an envelope. (No standby follows it here: the
+    // first cut bootstraps main, so a standby needs a bootstrap the source
+    // exports at a cut, which the engine does not offer yet.)
+    {
+        var k: u64 = 1;
+        while (k <= cut_k) : (k += 1) {
+            try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_read_envelope(&.{ .db = db, .history_id = first_history, .k = k, .out_buffer = &buffer }));
+            defer zova_buffer_free(&buffer);
+            try std.testing.expect(buffer.len > 0);
+        }
+        try std.testing.expectEqual(zova_status.REPLICATION_ENVELOPE_NOT_READY, c_api_internal.zova_database_read_envelope(&.{ .db = db, .history_id = first_history, .k = cut_k + 1, .out_buffer = &buffer }));
+    }
+
+    // An invalidation: the status names it, a producer run ends with it, and
+    // remint starts a new history.
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(3)" }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_replication_options(&.{ .db = db, .options = .{ .policy = c_api_internal.ZOVA_REPLICATION_POLICY_INVALIDATE, .copy_lag_limit_bytes = 1 } }));
+    databaseHandleRaw(db).?.db.cwal_conn.?.repl.?.fail_copy = true;
+    var checkpoint: c_api_internal.zova_checkpoint_result = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_checkpoint(&.{ .db = db, .mode = c_api_internal.ZOVA_CHECKPOINT_TRUNCATE, .out_result = &checkpoint }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_replication_status(&.{ .db = db, .out_status = &status }));
+    try std.testing.expectEqual(@as(u8, 1), status.invalidated);
+    try std.testing.expectEqual(c_api_internal.ZOVA_REPLICATION_REASON_COPY_LAG, status.invalidation_reason);
+    try std.testing.expectEqual(cut_k, status.invalidation_last_valid_k);
+    try std.testing.expect(status.invalidation_time_ms > 0 and @rem(status.invalidation_time_ms, 1000) == 0);
+    try std.testing.expectEqual(zova_status.REPLICATION_HISTORY_INVALIDATED, c_api_internal.zova_database_read_envelope(&.{ .db = db, .history_id = first_history, .k = cut_k + 1, .out_buffer = &buffer }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_producer_open(&.{ .path = source_path, .out_producer = &producer, .out_error_message = &message }));
+    try std.testing.expectEqual(zova_status.REPLICATION_HISTORY_INVALIDATED, c_api_internal.zova_producer_run(producer));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_producer_close(producer));
+
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_remint_history(db));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_replication_status(&.{ .db = db, .out_status = &status }));
+    try std.testing.expectEqual(@as(u8, 0), status.invalidated);
+    try std.testing.expect(!std.mem.eql(u8, &first_history, &status.history_id));
+    try std.testing.expectEqual(@as(u64, 0), status.last_k);
+    try std.testing.expectEqual(zova_status.REPLICATION_HISTORY_MISMATCH, c_api_internal.zova_database_read_envelope(&.{ .db = db, .history_id = first_history, .k = 1, .out_buffer = &buffer }));
+
+    // A stop before run makes run return at once.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_producer_open(&.{ .path = source_path, .out_producer = &producer, .out_error_message = &message }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_producer_stop(producer));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_producer_run(producer));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_producer_close(producer));
 }
 
 test "c api names every replication status (#366)" {

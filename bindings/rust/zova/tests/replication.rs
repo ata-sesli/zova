@@ -1,6 +1,9 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use zova::{
-    CommitProtocol, CreateOptions, Database, ReplicationOptions, ReplicationPolicy, Standby, Status,
+    CommitProtocol, CreateOptions, Database, Producer, ProducerOptions, ReplicationOptions,
+    ReplicationPolicy, Standby, Status,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -107,7 +110,7 @@ fn enable_and_disable_replication_on_a_cwal_set() {
     db.enable_replication(ReplicationOptions {
         policy: ReplicationPolicy::Retain,
         copy_lag_limit_bytes: 1 << 20,
-        retention_limit_bytes: 0,
+        ..ReplicationOptions::default()
     })
     .unwrap();
     // An enabled set is left as it is, and stays writable.
@@ -135,5 +138,99 @@ fn a_standby_without_a_bootstrap_needs_one() {
     assert_eq!(err.status(), Some(Status::ReplicationNeedsBootstrap));
     assert!(
         matches!(err, zova::Error::Zova { message: Some(ref m), .. } if m.contains("bootstrap"))
+    );
+}
+
+#[test]
+fn producer_cuts_envelopes_and_remint_starts_a_new_history() {
+    let path = temp_path("producer");
+    let mut db = Database::create_with_options(
+        &path,
+        CreateOptions {
+            commit_protocol: CommitProtocol::PlainWal,
+            ..CreateOptions::default()
+        },
+    )
+    .unwrap();
+    // Any handle reports a status; a set without replication is not enabled.
+    let status = db.replication_status().unwrap();
+    assert!(!status.enabled);
+    assert_eq!(status.history_id, "");
+    match db.set_commit_protocol(CommitProtocol::Cwal) {
+        Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
+            fail_if_cwal_required();
+            return;
+        }
+        other => other.unwrap(),
+    }
+    db.exec("create table rows(x); insert into rows values (1)")
+        .unwrap();
+    db.enable_replication(ReplicationOptions {
+        min_cut_interval_ms: 5,
+        ..ReplicationOptions::default()
+    })
+    .unwrap();
+    db.set_replication_options(ReplicationOptions {
+        policy: ReplicationPolicy::Retain,
+        min_cut_interval_ms: 5,
+        ..ReplicationOptions::default()
+    })
+    .unwrap();
+    let status = db.replication_status().unwrap();
+    assert!(status.enabled && !status.producer_running && status.invalidation.is_none());
+    let start = db.history_position().unwrap();
+    assert_eq!(start.history_id, status.history_id);
+    assert_eq!(start.k, 0);
+    assert_eq!(
+        db.read_envelope(&start.history_id, 1).unwrap_err().status(),
+        Some(Status::ReplicationEnvelopeNotReady)
+    );
+    assert_eq!(
+        db.read_envelope("short", 1).unwrap_err().status(),
+        Some(Status::InvalidArgument)
+    );
+
+    let producer = Arc::new(
+        Producer::open(
+            &path,
+            ProducerOptions {
+                min_cut_interval_ms: 5,
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        Producer::open(&path, ProducerOptions::default())
+            .err()
+            .and_then(|e| e.status()),
+        Some(Status::Busy)
+    );
+    assert!(db.replication_status().unwrap().producer_running);
+    let runner = {
+        let producer = Arc::clone(&producer);
+        std::thread::spawn(move || producer.run())
+    };
+    db.exec("insert into rows values (2)").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db.history_position().unwrap().k == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    producer.stop();
+    runner.join().unwrap().unwrap();
+    drop(producer);
+    let cut = db.history_position().unwrap();
+    assert!(cut.k >= 1);
+    for k in 1..=cut.k {
+        assert!(!db.read_envelope(&cut.history_id, k).unwrap().is_empty());
+    }
+
+    db.remint_history().unwrap();
+    let status = db.replication_status().unwrap();
+    assert_ne!(status.history_id, start.history_id);
+    assert_eq!(status.last_k, 0);
+    assert!(status.invalidation.is_none());
+    assert_eq!(
+        db.read_envelope(&start.history_id, 1).unwrap_err().status(),
+        Some(Status::ReplicationHistoryMismatch)
     );
 }

@@ -66,6 +66,7 @@ test "cli version and help are successful" {
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "compact [--json] [--no-verify] [--progress] <source.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "reclaim [--json] [--max-pages <n>] <file.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "replication standby status [--json] <standby.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "replication produce [--json] [--min-cut-interval <ms>] <main.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "restore [--json] [--no-verify] <backup.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "split (--objects | --vectors | --graphs) [--json] <main.zova> <store.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "doctor [--json] [--limit <n>] <file.zova>") != null);
@@ -2880,6 +2881,111 @@ test "cli replication enables and disables replication on a CWAL set" {
     try std.testing.expectEqual(@as(u8, 0), check.code);
 }
 
+const CliProduceRun = struct {
+    path: []const u8,
+    result: ?CliResult = null,
+    err: ?anyerror = null,
+
+    fn run(self: *CliProduceRun) void {
+        self.result = runCli(&.{ "zova", "replication", "produce", "--json", "--min-cut-interval", "5", self.path }) catch |err| blk: {
+            self.err = err;
+            break :blk null;
+        };
+    }
+};
+
+test "cli replication set, status, produce and remint (#366)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "produce.zova");
+    {
+        var db = try createPlain(db_path);
+        defer db.deinit();
+        try db.exec("create table t(x); insert into t values (1)");
+        db.setCommitProtocol(.cwal) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
+    }
+
+    // A set without replication reports it and refuses the rest.
+    var plain = try runCli(&.{ "zova", "replication", "status", db_path });
+    defer plain.deinit();
+    try std.testing.expectEqual(@as(u8, 0), plain.code);
+    try expectContains(plain.stdout, "replication: disabled");
+    var refused = try runCli(&.{ "zova", "replication", "set", "--policy", "retain", db_path });
+    defer refused.deinit();
+    try std.testing.expect(refused.code != 0);
+    try expectContains(refused.stderr, "Misuse");
+
+    var enabled = try runCli(&.{ "zova", "replication", "enable", "--min-cut-interval", "5", db_path });
+    defer enabled.deinit();
+    try std.testing.expectEqual(@as(u8, 0), enabled.code);
+    var set = try runCli(&.{ "zova", "replication", "set", "--json", "--policy", "retain", "--min-cut-interval", "5", db_path });
+    defer set.deinit();
+    try std.testing.expectEqual(@as(u8, 0), set.code);
+    var set_json = try parseJson(set.stdout);
+    defer set_json.deinit();
+    try expectJsonString(set_json.value.object, "command", "replication set");
+    const start = set_json.value.object.get("history").?.object;
+    const start_id = start.get("history_id").?.string;
+    try std.testing.expectEqual(@as(usize, 32), start_id.len);
+    try std.testing.expectEqual(@as(i64, 0), start.get("k").?.integer);
+
+    {
+        // `produce` runs until SIGINT; its handler stops the producer.
+        var db = try zova.Database.open(db_path);
+        defer db.deinit();
+        var produce: CliProduceRun = .{ .path = db_path };
+        const thread = try std.Thread.spawn(.{}, CliProduceRun.run, .{&produce});
+        var cut = false;
+        var attempt: usize = 0;
+        while (attempt < 500 and !cut) : (attempt += 1) {
+            if ((try db.replicationStatus(std.testing.allocator)).producer_running) {
+                try db.exec("insert into t values (2)");
+                cut = (try db.historyPosition()).k > 0;
+            }
+            if (!cut) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+        }
+        // The first cut means `run` started, after the handler was installed.
+        try std.posix.raise(.INT);
+        thread.join();
+        try std.testing.expect(cut);
+        if (produce.err) |err| return err;
+        var produced = produce.result.?;
+        defer produced.deinit();
+        try std.testing.expectEqual(@as(u8, 0), produced.code);
+        var produced_json = try parseJson(produced.stdout);
+        defer produced_json.deinit();
+        try expectJsonString(produced_json.value.object, "command", "replication produce");
+        try std.testing.expect(produced_json.value.object.get("history").?.object.get("k").?.integer >= 1);
+
+        var status = try runCli(&.{ "zova", "replication", "status", "--json", db_path });
+        defer status.deinit();
+        try std.testing.expectEqual(@as(u8, 0), status.code);
+        var status_json = try parseJson(status.stdout);
+        defer status_json.deinit();
+        const root = status_json.value.object;
+        try std.testing.expect(root.get("replication_enabled").?.bool);
+        try std.testing.expect(!root.get("producer_running").?.bool);
+        try std.testing.expect(root.get("last_k").?.integer >= 1);
+        try std.testing.expect(root.get("invalidation").? == .null);
+        try expectJsonString(root, "history_id", start_id);
+
+        // Remint needs no other handle on the set.
+        var busy = try runCli(&.{ "zova", "replication", "remint", db_path });
+        defer busy.deinit();
+        try std.testing.expect(busy.code != 0);
+        try expectContains(busy.stderr, "Busy");
+    }
+    var reminted = try runCli(&.{ "zova", "replication", "remint", db_path });
+    defer reminted.deinit();
+    try std.testing.expectEqual(@as(u8, 0), reminted.code);
+    try expectContains(reminted.stdout, "replication remint: ok");
+    try std.testing.expect(std.mem.indexOf(u8, reminted.stdout, start_id) == null);
+    try expectContains(reminted.stdout, " 0\n");
+}
+
 test "cli replication standby commands need a bootstrap and reject bad arguments" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2912,6 +3018,12 @@ test "cli replication standby commands need a bootstrap and reject bad arguments
         &.{ "zova", "replication", "standby" },
         &.{ "zova", "replication", "standby", "create", standby_path },
         &.{ "zova", "replication", "standby", "status", "--json", "--json", standby_path },
+        &.{ "zova", "replication", "set", "--min-cut-interval", "-5", standby_path },
+        &.{ "zova", "replication", "set", "--min-cut-interval", "4294967296", standby_path },
+        &.{ "zova", "replication", "status", "--policy", "retain", standby_path },
+        &.{ "zova", "replication", "remint" },
+        &.{ "zova", "replication", "produce", "--policy", "retain", standby_path },
+        &.{ "zova", "replication", "produce", "--min-cut-interval", "5", "--min-cut-interval", "5", standby_path },
     };
     for (bad_args) |args| {
         var result = try runCli(args);

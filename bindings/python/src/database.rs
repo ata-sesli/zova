@@ -448,21 +448,99 @@ impl PyDatabase {
     /// (`ZOVA_MISUSE`), and no other handle on the set (`ZOVA_BUSY`). Native
     /// libraries without CWAL (Windows) raise
     /// `ZOVA_UNSUPPORTED_ZOVA_VERSION`.
-    #[pyo3(signature = (*, policy = "invalidate", copy_lag_limit_bytes = 0, retention_limit_bytes = 0))]
+    ///
+    /// `min_cut_interval_ms` is the producer's minimum time between cuts
+    /// (0: the default, 50 ms); commits within it share one envelope.
+    #[pyo3(signature = (*, policy = "invalidate", copy_lag_limit_bytes = 0, retention_limit_bytes = 0, min_cut_interval_ms = 0))]
     pub(crate) fn enable_replication(
         &mut self,
         policy: &str,
         copy_lag_limit_bytes: u64,
         retention_limit_bytes: u64,
+        min_cut_interval_ms: u32,
     ) -> PyResult<()> {
-        let options = zova_rust::ReplicationOptions {
-            policy: crate::replication::parse_replication_policy(policy)?,
+        let options = crate::replication::replication_options(
+            policy,
             copy_lag_limit_bytes,
             retention_limit_bytes,
-        };
+            min_cut_interval_ms,
+        )?;
         self.db_mut()?
             .enable_replication(options)
             .map_err(zova_error)
+    }
+
+    /// Alpha: replace the policy and limits of this replication-enabled set,
+    /// with the arguments of `enable_replication`. Every handle of the set
+    /// applies them from its next write or checkpoint. A set without
+    /// replication raises `ZOVA_MISUSE`.
+    #[pyo3(signature = (*, policy = "invalidate", copy_lag_limit_bytes = 0, retention_limit_bytes = 0, min_cut_interval_ms = 0))]
+    pub(crate) fn set_replication_options(
+        &mut self,
+        policy: &str,
+        copy_lag_limit_bytes: u64,
+        retention_limit_bytes: u64,
+        min_cut_interval_ms: u32,
+    ) -> PyResult<()> {
+        let options = crate::replication::replication_options(
+            policy,
+            copy_lag_limit_bytes,
+            retention_limit_bytes,
+            min_cut_interval_ms,
+        )?;
+        self.db_mut()?
+            .set_replication_options(options)
+            .map_err(zova_error)
+    }
+
+    /// Alpha: the replication status of this set as a `ReplicationStatus`;
+    /// `enabled` is False on a set without replication.
+    pub(crate) fn replication_status(
+        &mut self,
+    ) -> PyResult<crate::replication::PyReplicationStatus> {
+        Ok(self
+            .db_mut()?
+            .replication_status()
+            .map_err(zova_error)?
+            .into())
+    }
+
+    /// Alpha: give up the current history and start a new one with a new
+    /// history id. The way out of `ZOVA_REPLICATION_HISTORY_DISCONTINUITY`
+    /// and of an invalidation. Existing standbys must be created again from
+    /// a bootstrap. Needs no other handle or producer on the set
+    /// (`ZOVA_BUSY`).
+    pub(crate) fn remint_history(&mut self) -> PyResult<()> {
+        self.db_mut()?.remint_history().map_err(zova_error)
+    }
+
+    /// Alpha: the history id and the last cut as a `ReplicationPosition`
+    /// (`k` 0 before the first cut).
+    pub(crate) fn history_position(
+        &mut self,
+    ) -> PyResult<crate::replication::PyReplicationPosition> {
+        Ok(self
+            .db_mut()?
+            .history_position()
+            .map_err(zova_error)?
+            .into())
+    }
+
+    /// Alpha: envelope `k` of history `history_id` as bytes, to ship to a
+    /// standby. Raises `ZOVA_REPLICATION_ENVELOPE_NOT_READY` before it is
+    /// cut, `ZOVA_REPLICATION_HISTORY_UNAVAILABLE` once it is no longer
+    /// retained and `ZOVA_REPLICATION_HISTORY_MISMATCH` for another history.
+    pub(crate) fn read_envelope<'py>(
+        &mut self,
+        py: Python<'py>,
+        history_id: &str,
+        k: u64,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let data = self
+            .db_mut()?
+            .read_envelope(history_id, k)
+            .map_err(zova_error)?;
+        Ok(PyBytes::new(py, &data))
     }
 
     /// Alpha: stop replicating this CWAL set. The set stays CWAL; a set

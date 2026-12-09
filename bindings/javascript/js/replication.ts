@@ -1,16 +1,59 @@
 import native = require("../index.js");
 
-import { callNative } from "./errors.js";
+import { callNative, normalizeNativeError } from "./errors.js";
 
 /** What a primary does when a standby falls behind its retention limits. */
 export type ReplicationPolicyName = "invalidate" | "retain" | "backpressure";
 
-/** Options for `enableReplication`. A byte limit of 0 or unset selects the default limit. */
+/**
+ * Options for `enableReplication` and `setReplicationOptions`. A byte limit of
+ * 0 or unset selects the default limit.
+ */
 export interface ReplicationOptions {
   /** `"invalidate"` (the default), `"retain"` or `"backpressure"`. */
   policy?: ReplicationPolicyName;
   copyLagLimitBytes?: number;
   retentionLimitBytes?: number;
+  /**
+   * The producer's minimum time between cuts in milliseconds; commits within
+   * it share one envelope. 0 or unset selects the default (50 ms).
+   */
+  minCutIntervalMs?: number;
+}
+
+/** Why a replication history was invalidated. */
+export type InvalidationReasonName =
+  | "copy_lag"
+  | "retention"
+  | "discontinuity"
+  | "manual"
+  | "unknown";
+
+export interface ReplicationInvalidation {
+  reason: InvalidationReasonName;
+  /** The last envelope of the history that stays valid. */
+  lastValidK: number;
+  /** Unix milliseconds, one-second precision. */
+  timeMs: number;
+}
+
+/**
+ * The replication status of a set. On a set without replication `enabled` is
+ * false, `historyId` is empty and the numbers are 0.
+ */
+export interface ReplicationStatus {
+  enabled: boolean;
+  historyId: string;
+  /** The last envelope cut; 0 before the first cut. */
+  lastK: number;
+  /** Committed bytes not yet copied into the history. */
+  copyLagBytes: number;
+  /** Bytes the history retains. */
+  retainedBytes: number;
+  /** A producer holds the set's producer lease. */
+  producerRunning: boolean;
+  /** Set once the history is invalidated; `remintHistory` starts a new one. */
+  invalidation?: ReplicationInvalidation;
 }
 
 /**
@@ -71,6 +114,52 @@ export class Standby {
     return callNative(() => this.#native.positions());
   }
 
+  close(): void {
+    this.#native.close();
+  }
+}
+
+/** Options for `Producer.open`. */
+export interface ProducerOptions {
+  /** Overrides the set's minimum time between cuts; 0 or unset uses the set's. */
+  minCutIntervalMs?: number;
+}
+
+/**
+ * Alpha: the producer of a replication-enabled set. It cuts every new commit
+ * into envelopes, which `Database.readEnvelope` returns. One producer per set
+ * (`ZOVA_BUSY`). `run()` works on the worker thread pool until `stop()` or
+ * `close()`; it rejects with `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
+ * `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` once the history is invalidated.
+ */
+export class Producer {
+  readonly #native: native.NativeProducer;
+
+  private constructor(producer: native.NativeProducer) {
+    this.#native = producer;
+  }
+
+  static open(path: string, options: ProducerOptions = {}): Producer {
+    return new Producer(
+      callNative(() => native.NativeProducer.open(path, options.minCutIntervalMs)),
+    );
+  }
+
+  /** Cut commits into envelopes until `stop()` or `close()`. */
+  async run(): Promise<void> {
+    try {
+      await this.#native.run();
+    } catch (error) {
+      throw normalizeNativeError(error);
+    }
+  }
+
+  /** Make `run()` resolve; also before it starts. */
+  stop(): void {
+    callNative(() => this.#native.stop());
+  }
+
+  /** Stop `run()`; the producer is released once it returns. */
   close(): void {
     this.#native.close();
   }

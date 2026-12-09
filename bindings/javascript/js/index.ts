@@ -20,11 +20,15 @@ export { AsyncDatabase } from "./async-database.js";
 export { AsyncPool } from "./pool.js";
 export type { PoolOptions } from "./pool.js";
 export { ZovaError } from "./errors.js";
-export { Standby } from "./replication.js";
+export { Producer, Standby } from "./replication.js";
 export type {
+  InvalidationReasonName,
+  ProducerOptions,
+  ReplicationInvalidation,
   ReplicationOptions,
   ReplicationPolicyName,
   ReplicationPosition,
+  ReplicationStatus,
   StandbyPositions,
 } from "./replication.js";
 export {

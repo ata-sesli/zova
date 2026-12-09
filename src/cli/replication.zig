@@ -1,6 +1,8 @@
-//! `zova replication`: enable and disable replication on a CWAL set, and
-//! create or inspect a standby. Envelope transport stays with the caller.
+//! `zova replication`: enable, configure, inspect and remint replication on a
+//! CWAL set, run its producer, and create or inspect a standby. Envelope
+//! transport stays with the caller.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const zova = @import("zova");
 
@@ -15,9 +17,9 @@ const operationalErrorFormat = @import("render.zig").operationalErrorFormat;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const writeJsonString = @import("render.zig").writeJsonString;
 
-const usage_message = "replication accepts enable [--policy invalidate|retain|backpressure] [--copy-lag-limit <bytes>] [--retention-limit <bytes>] <main.zova>, disable <main.zova>, standby create <standby.zova> <bootstrap-dir>, or standby status <standby.zova>";
+const usage_message = "replication accepts enable|set [--policy invalidate|retain|backpressure] [--copy-lag-limit <bytes>] [--retention-limit <bytes>] [--min-cut-interval <ms>] <main.zova>, disable <main.zova>, status <main.zova>, remint <main.zova>, produce [--min-cut-interval <ms>] <main.zova>, standby create <standby.zova> <bootstrap-dir>, or standby status <standby.zova>";
 
-const Action = enum { enable, disable, standby_create, standby_status };
+const Action = enum { enable, disable, set, status, remint, produce, standby_create, standby_status };
 
 const ReplicationCommandArgs = struct {
     action: Action,
@@ -35,6 +37,7 @@ const ParseError = error{
     MissingValue,
     InvalidPolicy,
     InvalidBytes,
+    InvalidInterval,
     UnknownFlag,
     MissingPath,
     ExtraArgs,
@@ -47,6 +50,14 @@ fn parseArgs(args: []const []const u8) ParseError!ReplicationCommandArgs {
         .enable
     else if (std.mem.eql(u8, args[0], "disable"))
         .disable
+    else if (std.mem.eql(u8, args[0], "set"))
+        .set
+    else if (std.mem.eql(u8, args[0], "status"))
+        .status
+    else if (std.mem.eql(u8, args[0], "remint"))
+        .remint
+    else if (std.mem.eql(u8, args[0], "produce"))
+        .produce
     else if (std.mem.eql(u8, args[0], "standby")) blk: {
         if (rest.len == 0) return error.MissingSubcommand;
         const sub = rest[0];
@@ -60,6 +71,8 @@ fn parseArgs(args: []const []const u8) ParseError!ReplicationCommandArgs {
     var policy: ?zova.Database.ReplicationPolicy = null;
     var copy_lag: ?u64 = null;
     var retention: ?u64 = null;
+    var min_cut: ?u32 = null;
+    const takes_options = action == .enable or action == .set;
     var positional: [2][]const u8 = undefined;
     var positional_len: usize = 0;
     var index: usize = 0;
@@ -68,21 +81,26 @@ fn parseArgs(args: []const []const u8) ParseError!ReplicationCommandArgs {
         if (std.mem.eql(u8, arg, "--json")) {
             if (format == .json) return error.DuplicateJson;
             format = .json;
-        } else if (action == .enable and std.mem.eql(u8, arg, "--policy")) {
+        } else if (takes_options and std.mem.eql(u8, arg, "--policy")) {
             if (policy != null) return error.DuplicateFlag;
             index += 1;
             if (index == rest.len) return error.MissingValue;
             policy = std.meta.stringToEnum(zova.Database.ReplicationPolicy, rest[index]) orelse return error.InvalidPolicy;
-        } else if (action == .enable and std.mem.eql(u8, arg, "--copy-lag-limit")) {
+        } else if (takes_options and std.mem.eql(u8, arg, "--copy-lag-limit")) {
             if (copy_lag != null) return error.DuplicateFlag;
             index += 1;
             if (index == rest.len) return error.MissingValue;
             copy_lag = std.fmt.parseInt(u64, rest[index], 10) catch return error.InvalidBytes;
-        } else if (action == .enable and std.mem.eql(u8, arg, "--retention-limit")) {
+        } else if (takes_options and std.mem.eql(u8, arg, "--retention-limit")) {
             if (retention != null) return error.DuplicateFlag;
             index += 1;
             if (index == rest.len) return error.MissingValue;
             retention = std.fmt.parseInt(u64, rest[index], 10) catch return error.InvalidBytes;
+        } else if ((takes_options or action == .produce) and std.mem.eql(u8, arg, "--min-cut-interval")) {
+            if (min_cut != null) return error.DuplicateFlag;
+            index += 1;
+            if (index == rest.len) return error.MissingValue;
+            min_cut = std.fmt.parseInt(u32, rest[index], 10) catch return error.InvalidInterval;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownFlag;
         } else {
@@ -101,6 +119,7 @@ fn parseArgs(args: []const []const u8) ParseError!ReplicationCommandArgs {
             .policy = policy orelse .invalidate,
             .copy_lag_limit_bytes = copy_lag orelse 0,
             .retention_limit_bytes = retention orelse 0,
+            .min_cut_interval_ms = min_cut orelse 0,
         },
         .path = positional[0],
         .bootstrap_dir = if (wanted == 2) positional[1] else "",
@@ -115,6 +134,7 @@ fn parseUsageMessage(err: ParseError) []const u8 {
         error.MissingValue => "flag requires a value",
         error.InvalidPolicy => "--policy requires invalidate, retain or backpressure",
         error.InvalidBytes => "byte limits require a non-negative integer",
+        error.InvalidInterval => "--min-cut-interval requires a non-negative 32-bit integer of milliseconds",
         error.UnknownFlag => "unknown flag",
         error.MissingPath => usage_message,
     };
@@ -124,6 +144,10 @@ fn commandName(action: Action) []const u8 {
     return switch (action) {
         .enable => "replication enable",
         .disable => "replication disable",
+        .set => "replication set",
+        .status => "replication status",
+        .remint => "replication remint",
+        .produce => "replication produce",
         .standby_create => "replication standby create",
         .standby_status => "replication standby status",
     };
@@ -150,6 +174,35 @@ pub fn replicationCommand(
             const result = if (parsed.action == .enable) db.enableReplication(parsed.options) else db.disableReplication();
             result catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
             try writeToggleSuccess(stdout, parsed.format, command, parsed.path, db.replicationEnabled());
+        },
+        .set, .remint => {
+            const path = try allocator.dupeSentinel(u8, parsed.path, 0);
+            defer allocator.free(path);
+            var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+            defer db.deinit();
+            const result = if (parsed.action == .set) db.setReplicationOptions(parsed.options) else db.remintHistory();
+            result catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            const position = db.historyPosition() catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            try writePositionSuccess(stdout, parsed.format, command, parsed.path, position);
+        },
+        .status => {
+            const path = try allocator.dupeSentinel(u8, parsed.path, 0);
+            defer allocator.free(path);
+            var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+            defer db.deinit();
+            const status = db.replicationStatus(allocator) catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            try writeReplicationStatus(stdout, parsed.format, parsed.path, status);
+        },
+        .produce => {
+            const path = try allocator.dupeSentinel(u8, parsed.path, 0);
+            defer allocator.free(path);
+            var producer = zova.replication.Producer.open(path, .{ .min_cut_interval_ms = parsed.options.min_cut_interval_ms }) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+            defer producer.close();
+            const restore = installStopSignals(&producer);
+            defer restore.uninstall();
+            producer.run() catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            const position = producer.db.historyPosition() catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            try writePositionSuccess(stdout, parsed.format, command, parsed.path, position);
         },
         .standby_create => {
             zova.replication.Standby.create(parsed.path, parsed.bootstrap_dir) catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
@@ -203,6 +256,102 @@ fn writeStandbyStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []cons
             try writeJsonString(stdout, path);
             try stdout.print(",\n  \"received\": {{\"history_id\": \"{s}\", \"k\": {d}}}", .{ &received, positions.received.k });
             try stdout.print(",\n  \"applied\": {{\"history_id\": \"{s}\", \"k\": {d}}}\n}}\n", .{ &applied, positions.applied.k });
+        },
+    }
+}
+
+/// The producer `zova replication produce` runs; SIGINT and SIGTERM stop it.
+/// `Producer.stop` is an atomic store and futex wakes, safe in a handler.
+var signal_producer = std.atomic.Value(?*zova.replication.Producer).init(null);
+
+fn stopSignalProducer(_: std.posix.SIG) callconv(.c) void {
+    if (signal_producer.load(.seq_cst)) |producer| producer.stop();
+}
+
+const StopSignals = struct {
+    previous_int: if (builtin.os.tag == .windows) void else std.posix.Sigaction = if (builtin.os.tag == .windows) {} else undefined,
+    previous_term: if (builtin.os.tag == .windows) void else std.posix.Sigaction = if (builtin.os.tag == .windows) {} else undefined,
+
+    fn uninstall(self: *const StopSignals) void {
+        if (builtin.os.tag != .windows) {
+            std.posix.sigaction(.INT, &self.previous_int, null);
+            std.posix.sigaction(.TERM, &self.previous_term, null);
+        }
+        signal_producer.store(null, .seq_cst);
+    }
+};
+
+fn installStopSignals(producer: *zova.replication.Producer) StopSignals {
+    signal_producer.store(producer, .seq_cst);
+    var signals: StopSignals = .{};
+    if (builtin.os.tag != .windows) {
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = stopSignalProducer },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(.INT, &action, &signals.previous_int);
+        std.posix.sigaction(.TERM, &action, &signals.previous_term);
+    }
+    return signals;
+}
+
+fn writePositionSuccess(stdout: *std.Io.Writer, format: OutputFormat, command: []const u8, path: []const u8, position: zova.replication.Position) !void {
+    const history_id = std.fmt.bytesToHex(position.history_id, .lower);
+    switch (format) {
+        .text => {
+            try stdout.print("{s}: ok\n", .{command});
+            try stdout.print("path: {s}\n", .{path});
+            try stdout.print("history: {s} {d}\n", .{ &history_id, position.k });
+        },
+        .json => {
+            try stdout.writeAll("{\n");
+            try stdout.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
+            try stdout.writeAll("  \"status\": \"ok\",\n");
+            try stdout.print("  \"command\": \"{s}\",\n", .{command});
+            try stdout.writeAll("  \"path\": ");
+            try writeJsonString(stdout, path);
+            try stdout.print(",\n  \"history\": {{\"history_id\": \"{s}\", \"k\": {d}}}\n}}\n", .{ &history_id, position.k });
+        },
+    }
+}
+
+fn writeReplicationStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []const u8, status: zova.Database.ReplicationStatus) !void {
+    const history_id = std.fmt.bytesToHex(status.history_id, .lower);
+    const id: []const u8 = if (status.enabled) &history_id else "";
+    const reason = @tagName(status.invalidation_reason);
+    switch (format) {
+        .text => {
+            try stdout.writeAll("replication status: ok\n");
+            try stdout.print("path: {s}\n", .{path});
+            try stdout.print("replication: {s}\n", .{if (status.enabled) "enabled" else "disabled"});
+            if (!status.enabled) return;
+            try stdout.print("history: {s} {d}\n", .{ id, status.last_k });
+            try stdout.print("copy lag bytes: {d}\n", .{status.copy_lag_bytes});
+            try stdout.print("retained bytes: {d}\n", .{status.retained_bytes});
+            try stdout.print("producer: {s}\n", .{if (status.producer_running) "running" else "stopped"});
+            if (status.invalidated) {
+                try stdout.print("invalidated: {s} (last valid {d}, at {d} ms)\n", .{ reason, status.invalidation_last_valid_k, status.invalidation_time_ms });
+            } else {
+                try stdout.writeAll("invalidated: no\n");
+            }
+        },
+        .json => {
+            try stdout.writeAll("{\n");
+            try stdout.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
+            try stdout.writeAll("  \"status\": \"ok\",\n");
+            try stdout.writeAll("  \"command\": \"replication status\",\n");
+            try stdout.writeAll("  \"path\": ");
+            try writeJsonString(stdout, path);
+            try stdout.print(",\n  \"replication_enabled\": {}", .{status.enabled});
+            try stdout.print(",\n  \"history_id\": \"{s}\",\n  \"last_k\": {d}", .{ id, status.last_k });
+            try stdout.print(",\n  \"copy_lag_bytes\": {d},\n  \"retained_bytes\": {d}", .{ status.copy_lag_bytes, status.retained_bytes });
+            try stdout.print(",\n  \"producer_running\": {}", .{status.producer_running});
+            if (status.invalidated) {
+                try stdout.print(",\n  \"invalidation\": {{\"reason\": \"{s}\", \"last_valid_k\": {d}, \"time_ms\": {d}}}\n}}\n", .{ reason, status.invalidation_last_valid_k, status.invalidation_time_ms });
+            } else {
+                try stdout.writeAll(",\n  \"invalidation\": null\n}\n");
+            }
         },
     }
 }

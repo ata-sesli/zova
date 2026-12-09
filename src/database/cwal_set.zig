@@ -158,6 +158,11 @@ fn readMembers(main_path: [:0]const u8) Error!Members {
             members.replication = std.mem.eql(u8, value, commit_protocol.repl_value);
         }
     }
+    // A torn file can hide the protocol row, so a protected main (P3:
+    // raw bytes 18/19, which no checkpoint of a protected file rewrites)
+    // attaches the source history too. Without the history's directory
+    // nothing attaches either way (`repl_source.Source.open`).
+    if (!members.replication) members.replication = try isProtected(main_path);
     try members.add(main_path, "main", 0);
     if (!try tableExists(&db, "_zova_bound_stores")) return members;
     var stmt = try db.prepare("select role, name, slot, path from _zova_bound_stores order by slot");
@@ -200,6 +205,8 @@ fn readMembers(main_path: [:0]const u8) Error!Members {
 fn mainOnly(main_path: [:0]const u8) Error!Members {
     var members: Members = .{};
     errdefer members.deinit();
+    // The protocol row is unreadable; main's protection tells (`readMembers`).
+    members.replication = try isProtected(main_path);
     try members.add(main_path, "main", 0);
     return members;
 }
@@ -1938,6 +1945,16 @@ pub fn historyPosition(conn: *Conn) Error!HistoryPosition {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.repl == null) return error.Misuse;
     const p = conn.replPosition() catch |err| return mapError(err);
+    return .{ .history_id = p.history_id, .k = p.k };
+}
+
+/// The cut a commit token names (#364): one that contains every commit
+/// finished on the set before the call. Any handle with no transaction
+/// open; `Misuse` on a set without replication.
+pub fn commitToken(conn: *Conn) Error!HistoryPosition {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (conn.repl == null or conn.txn != .none) return error.Misuse;
+    const p = conn.replToken() catch |err| return mapError(err);
     return .{ .history_id = p.history_id, .k = p.k };
 }
 

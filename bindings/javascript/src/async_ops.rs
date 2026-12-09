@@ -18,6 +18,9 @@ use crate::graph::{
     NativeGraphWalkOptions,
 };
 use crate::progress::{NativeCancelToken, ProgressFunction, TaskProgress};
+use crate::replication::{
+    NativeReplicationOptions, NativeReplicationPosition, NativeReplicationStatus,
+};
 use crate::subscription::NativeSubscription;
 use crate::vector::{native_search_results, NativeVectorInput, NativeVectorSearchResult};
 
@@ -174,8 +177,14 @@ impl Task for CommitProtocolTask {
 
 pub struct ReplicationTask {
     state: Option<DatabaseTaskState>,
-    /// `Some` enables replication with these options; `None` disables it.
-    options: Option<zova::ReplicationOptions>,
+    op: ReplicationOp,
+}
+
+enum ReplicationOp {
+    Enable(zova::ReplicationOptions),
+    Disable,
+    SetOptions(zova::ReplicationOptions),
+    Remint,
 }
 
 impl Task for ReplicationTask {
@@ -184,15 +193,90 @@ impl Task for ReplicationTask {
 
     fn compute(&mut self) -> Result<Self::Output> {
         let database = &self.state.as_ref().expect("task state").database;
-        match self.options {
-            Some(options) => database.enable_replication(options),
-            None => database.disable_replication(),
+        match self.op {
+            ReplicationOp::Enable(options) => database.enable_replication(options),
+            ReplicationOp::Disable => database.disable_replication(),
+            ReplicationOp::SetOptions(options) => database.set_replication_options(options),
+            ReplicationOp::Remint => database.remint_history(),
         }
         .map_err(zova_error)
     }
 
     fn resolve(&mut self, _: Env, _: Self::Output) -> Result<Self::JsValue> {
         Ok(())
+    }
+
+    fn finally(mut self, _: Env) -> Result<()> {
+        self.state.take().expect("task state").finish();
+        Ok(())
+    }
+}
+
+pub struct ReplicationStatusTask {
+    state: Option<DatabaseTaskState>,
+}
+
+impl Task for ReplicationStatusTask {
+    type Output = zova::ReplicationStatus;
+    type JsValue = NativeReplicationStatus;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let database = &self.state.as_ref().expect("task state").database;
+        database.replication_status().map_err(zova_error)
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output.into())
+    }
+
+    fn finally(mut self, _: Env) -> Result<()> {
+        self.state.take().expect("task state").finish();
+        Ok(())
+    }
+}
+
+pub struct HistoryPositionTask {
+    state: Option<DatabaseTaskState>,
+}
+
+impl Task for HistoryPositionTask {
+    type Output = zova::ReplicationPosition;
+    type JsValue = NativeReplicationPosition;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let database = &self.state.as_ref().expect("task state").database;
+        database.history_position().map_err(zova_error)
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output.into())
+    }
+
+    fn finally(mut self, _: Env) -> Result<()> {
+        self.state.take().expect("task state").finish();
+        Ok(())
+    }
+}
+
+pub struct ReadEnvelopeTask {
+    state: Option<DatabaseTaskState>,
+    history_id: String,
+    k: u64,
+}
+
+impl Task for ReadEnvelopeTask {
+    type Output = Vec<u8>;
+    type JsValue = Uint8Array;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let database = &self.state.as_ref().expect("task state").database;
+        database
+            .read_envelope(&self.history_id, self.k)
+            .map_err(zova_error)
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(Uint8Array::new(output))
     }
 
     fn finally(mut self, _: Env) -> Result<()> {
@@ -1004,7 +1088,7 @@ impl NativeDatabase {
         options: Option<crate::replication::NativeReplicationOptions>,
     ) -> Result<AsyncTask<ReplicationTask>> {
         Ok(AsyncTask::new(ReplicationTask {
-            options: Some(crate::replication::replication_options(options)?),
+            op: ReplicationOp::Enable(crate::replication::replication_options(options)?),
             state: Some(DatabaseTaskState::new(self)?),
         }))
     }
@@ -1012,7 +1096,53 @@ impl NativeDatabase {
     #[napi(ts_return_type = "Promise<void>")]
     pub fn async_disable_replication(&self) -> Result<AsyncTask<ReplicationTask>> {
         Ok(AsyncTask::new(ReplicationTask {
-            options: None,
+            op: ReplicationOp::Disable,
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn async_set_replication_options(
+        &self,
+        options: Option<NativeReplicationOptions>,
+    ) -> Result<AsyncTask<ReplicationTask>> {
+        Ok(AsyncTask::new(ReplicationTask {
+            op: ReplicationOp::SetOptions(crate::replication::replication_options(options)?),
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn async_remint_history(&self) -> Result<AsyncTask<ReplicationTask>> {
+        Ok(AsyncTask::new(ReplicationTask {
+            op: ReplicationOp::Remint,
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<NativeReplicationStatus>")]
+    pub fn async_replication_status(&self) -> Result<AsyncTask<ReplicationStatusTask>> {
+        Ok(AsyncTask::new(ReplicationStatusTask {
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<NativeReplicationPosition>")]
+    pub fn async_history_position(&self) -> Result<AsyncTask<HistoryPositionTask>> {
+        Ok(AsyncTask::new(HistoryPositionTask {
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<Uint8Array>")]
+    pub fn async_read_envelope(
+        &self,
+        history_id: String,
+        k: f64,
+    ) -> Result<AsyncTask<ReadEnvelopeTask>> {
+        Ok(AsyncTask::new(ReadEnvelopeTask {
+            k: crate::replication::envelope_k(k)?,
+            history_id,
             state: Some(DatabaseTaskState::new(self)?),
         }))
     }
