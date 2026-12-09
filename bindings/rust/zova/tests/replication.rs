@@ -147,7 +147,7 @@ fn producer_cuts_envelopes_and_remint_starts_a_new_history() {
     let mut db = Database::create_with_options(
         &path,
         CreateOptions {
-            commit_protocol: CommitProtocol::Cwal,
+            commit_protocol: CommitProtocol::PlainWal,
             ..CreateOptions::default()
         },
     )
@@ -156,18 +156,20 @@ fn producer_cuts_envelopes_and_remint_starts_a_new_history() {
     let status = db.replication_status().unwrap();
     assert!(!status.enabled);
     assert_eq!(status.history_id, "");
-    db.exec("create table rows(x); insert into rows values (1)")
-        .unwrap();
-    match db.enable_replication(ReplicationOptions {
-        min_cut_interval_ms: 5,
-        ..ReplicationOptions::default()
-    }) {
+    match db.set_commit_protocol(CommitProtocol::Cwal) {
         Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
             fail_if_cwal_required();
             return;
         }
         other => other.unwrap(),
     }
+    db.exec("create table rows(x); insert into rows values (1)")
+        .unwrap();
+    db.enable_replication(ReplicationOptions {
+        min_cut_interval_ms: 5,
+        ..ReplicationOptions::default()
+    })
+    .unwrap();
     db.set_replication_options(ReplicationOptions {
         policy: ReplicationPolicy::Retain,
         min_cut_interval_ms: 5,
