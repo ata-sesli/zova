@@ -1,7 +1,8 @@
 //! Gate A row A1's standby rows (#363) and the replication transitions'
 //! process kills (#359). A forked process runs a standby's create, receive,
-//! apply or recovery through `zova.replication.Standby`, or a set's
-//! `enableReplication` or `disableReplication`, and is killed with SIGKILL
+//! apply or recovery through `zova.replication.Standby`, a set's
+//! `enableReplication` or `disableReplication`, or a source's
+//! `exportBootstrap` (#363), and is killed with SIGKILL
 //! at every CWAL event in turn (`CWAL_CRASH_AT`; the standby's and the
 //! transitions' own steps are events too, see `crashPoint` in
 //! src/replication_sidecar.zig) or at a named point (`CWAL_KILL`).
@@ -29,6 +30,7 @@ const replication = @import("replication.zig");
 const zova = @import("zova.zig");
 const c = @import("sqlite_c");
 const fixtures = @import("replication_standby_tests.zig");
+const export_tests = @import("replication_export_tests.zig");
 const history_fx = @import("replication_history_tests.zig");
 const source_fx = @import("replication_source_tests.zig");
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
@@ -59,7 +61,7 @@ const Outcome = enum { finished, failed, killed };
 /// the WAL after an invalidation, `F<n>` n injected failures. A write
 /// survives the kill.
 const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable, source_cut, source_invalidate, promote },
+    kind: enum { apply, recover, ship, create, enable, disable, source_cut, source_invalidate, promote, export_bootstrap },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
@@ -103,6 +105,11 @@ const Job = struct {
                 }
             },
             .create => try replication.Standby.create(job.main, job.bootstrap),
+            .export_bootstrap => {
+                var db = try Database.open(job.main);
+                defer db.deinit();
+                _ = try db.exportBootstrap(job.bootstrap);
+            },
             .promote => {
                 var handle = try replication.Standby.open(a, job.main);
                 for (job.envelopes) |bytes| handle.receive(bytes) catch |err| {
@@ -604,6 +611,55 @@ test "a standby creation killed at every event needs a bootstrap or is complete"
         try continueFrom(&fx, &cell, fixtures.bootstrap_k);
         if (outcome == .finished) break;
     } else return error.SweepTooLong;
+    try testing.expect(stats.at_start > 0 and stats.advanced > 0);
+}
+
+test "an export killed at every event leaves no bootstrap or a complete one, and the source exports again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var cell: Cell = undefined;
+        try cell.init();
+        defer cell.deinit();
+        var set: export_tests.Set = .{};
+        try set.create(cell.tmp.sub_path[0..]);
+        {
+            var db = try export_tests.open(set.main);
+            defer db.deinit();
+            try export_tests.write(&db, 0);
+            _ = try export_tests.cut(&db);
+            // Not cut yet: the export's own cut takes it.
+            try export_tests.write(&db, 1);
+        }
+        const job: Job = .{ .kind = .export_bootstrap, .main = set.main, .bootstrap = set.bootstrap };
+        var at_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{try crashAtEnv(&at_buffer, at)}, &job);
+        if (outcome == .failed) return error.ChildFailed;
+
+        var db = try export_tests.open(set.main);
+        defer db.deinit();
+        if (replication.Standby.create(set.standby, set.bootstrap)) |_| {
+            stats.add(outcome, 1, 0);
+        } else |err| {
+            try testing.expectEqual(error.ReplicationNeedsBootstrap, err);
+            try testing.expect(outcome == .killed);
+            // As documented: delete the directory and export again.
+            try cell.tmp.dir.deleteTree(std.testing.io, "bootstrap");
+            _ = try db.exportBootstrap(set.bootstrap);
+            try replication.Standby.create(set.standby, set.bootstrap);
+            stats.add(outcome, 0, 0);
+        }
+        var handle = try replication.Standby.open(testing.allocator, set.standby);
+        defer handle.close();
+        try export_tests.expectSame(&db, set.standby, 2);
+        try export_tests.write(&db, 2);
+        _ = try export_tests.cut(&db);
+        try export_tests.follow(&db, &handle);
+        try export_tests.expectSame(&db, set.standby, 3);
+        if (outcome == .finished) break;
+    } else return error.SweepTooLong;
+    std.debug.print("export: {d} runs, {d} killed, {d} exported again, {d} complete\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
     try testing.expect(stats.at_start > 0 and stats.advanced > 0);
 }
 

@@ -6,7 +6,9 @@
 ** includes the unmodified bundled amalgamation, so SQLite's private
 ** (SQLITE_PRIVATE, static) functions are visible here, and adds one module:
 ** zova_page_apply, a write-only page module that a replication standby uses to
-** apply source page images through SQLite's own pager and WAL writer.
+** apply source page images through SQLite's own pager and WAL writer. It also
+** adds zova_page_read, which a source's bootstrap export uses to read page
+** images at a read snapshot (#363).
 **
 ** This file is the only Zova code allowed to use SQLite internals. Every
 ** internal it uses is listed in zova_sqlite_inventory.md (S1-S4), and a
@@ -315,6 +317,62 @@ static sqlite3_module zovaPageApplyModule = {
   0,                          /* xShadowName */
   0                           /* xIntegrity */
 };
+
+/*
+** zova_page_read: page `pgno` of attached database `zSchema`, as the
+** connection's open transaction on that b-tree sees it, copied into `pOut`
+** (`nOut` bytes, exactly the page size). A replication source's bootstrap
+** export (#363) reads every member's pages this way inside the read snapshot
+** of the cut it exports, so each image is the member exactly at that cut,
+** WAL frames included.
+**
+** The pending-byte page holds no data and the pager refuses it; it reads as
+** zeros. Returns SQLITE_MISUSE without an open transaction on the b-tree,
+** SQLITE_RANGE for a page past the pager's page count or a wrong `nOut`,
+** SQLITE_ERROR for `temp` or an unknown schema, and SQLITE_MISMATCH if the
+** SQLite in this translation unit is not the qualified one (Q1).
+*/
+int zova_page_read(
+  sqlite3 *db, const char *zSchema, unsigned int pgno, void *pOut, int nOut
+){
+  int iDb, rc, nPage;
+  Btree *pBt;
+  Pager *pPager;
+  DbPage *pDbPage = 0;
+
+  if( strcmp(sqlite3_sourceid(), ZOVA_SQLITE_QUALIFIED_SOURCE_ID)!=0 ){
+    return SQLITE_MISMATCH;
+  }
+  if( db==0 || zSchema==0 || pOut==0 ) return SQLITE_MISUSE;
+  sqlite3_mutex_enter(db->mutex);
+  /* S1: sqlite3FindDbName. S2: sqlite3.aDb[].pBt. */
+  iDb = sqlite3FindDbName(db, zSchema);
+  if( iDb<0 || iDb==1 || iDb>=db->nDb || (pBt = db->aDb[iDb].pBt)==0 ){
+    rc = SQLITE_ERROR;
+  }else if( sqlite3BtreeTxnState(pBt)==SQLITE_TXN_NONE ){
+    /* S1: sqlite3BtreeTxnState. Without a transaction the pager holds no
+    ** snapshot (S4 item 10). */
+    rc = SQLITE_MISUSE;
+  }else if( nOut!=sqlite3BtreeGetPageSize(pBt) ){
+    rc = SQLITE_RANGE;
+  }else{
+    pPager = sqlite3BtreePager(pBt);
+    sqlite3PagerPagecount(pPager, &nPage);
+    if( pgno<1 || pgno>(unsigned int)nPage ){
+      rc = SQLITE_RANGE;
+    }else if( pgno==PENDING_BYTE_PAGE(pBt->pBt) ){
+      memset(pOut, 0, nOut);
+      rc = SQLITE_OK;
+    }else{
+      /* S4 item 10: the page as of the transaction's snapshot. */
+      rc = sqlite3PagerGet(pPager, (Pgno)pgno, &pDbPage, 0);
+      if( rc==SQLITE_OK ) memcpy(pOut, sqlite3PagerGetData(pDbPage), nOut);
+      sqlite3PagerUnref(pDbPage);
+    }
+  }
+  sqlite3_mutex_leave(db->mutex);
+  return rc;
+}
 
 /* Register zova_page_apply on `db` and create its only table,
 ** temp.zova_page_apply. Returns SQLITE_MISMATCH, and registers nothing, if

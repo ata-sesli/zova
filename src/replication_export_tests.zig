@@ -1,0 +1,399 @@
+//! The bootstrap export (src/replication_export.zig, #363): a standby made
+//! from `Database.exportBootstrap` follows the source through the envelopes
+//! after the export's cut, with a producer cutting during the copy too; an
+//! invalidated history fails the export (no producer running); a re-mint,
+//! a bind and an unbind during the copy are refused; and the refusals.
+
+const std = @import("std");
+const testing = std.testing;
+const zova = @import("zova.zig");
+const cwal_set = @import("database/cwal_set.zig");
+const replication = @import("replication.zig");
+const replication_export = if (cwal_set.available) @import("replication_export.zig") else struct {};
+const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const c = @import("sqlite_c");
+
+const Database = zova.Database;
+
+extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, out: ?*anyopaque, out_len: c_int) c_int;
+
+pub fn open(path: [:0]const u8) !Database {
+    return Database.openWithOptions(path, .{ .busy_timeout_ms = 5000 });
+}
+
+pub fn cut(db: *Database) !u64 {
+    return cwal_set.replicationCut(db.cwal_conn.?);
+}
+
+fn monotonicNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn sleepMs(ms: u64) void {
+    _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
+}
+
+/// A replication-enabled source (main with table `t`, vector store `vec`
+/// with collection `vec`), plus the paths of a bootstrap and a standby.
+pub const Set = struct {
+    buffers: [4][std.fs.max_path_bytes]u8 = undefined,
+    main: [:0]const u8 = undefined,
+    store: [:0]const u8 = undefined,
+    bootstrap: [:0]const u8 = undefined,
+    standby: [:0]const u8 = undefined,
+
+    pub fn create(self: *Set, sub_path: []const u8) !void {
+        self.main = try testingDbPath(&self.buffers[0], sub_path, "main.zova");
+        self.store = try testingDbPath(&self.buffers[1], sub_path, "vec.zova");
+        self.bootstrap = try testingDbPath(&self.buffers[2], sub_path, "bootstrap");
+        self.standby = try testingDbPath(&self.buffers[3], sub_path, "standby.zova");
+        {
+            var db = try Database.create(self.main);
+            defer db.deinit();
+            try db.exec("create table t(x, y)");
+            try zova.createVectorStore(self.store);
+            try db.bindNamedStore(.vector, "vec", self.store);
+            const view = try (try db.storeView(.vector, "vec")).vectors();
+            try view.createVectorCollection("vec", .{ .dimensions = 2, .metric = .l2 });
+            try db.enableReplication(.{});
+        }
+        // The first read-write open starts every member's stream.
+        var db = try open(self.main);
+        db.deinit();
+    }
+};
+
+/// Commit round `round` on the source: rows in `t` and one vector.
+pub fn write(db: *Database, round: usize) !void {
+    var sql: [160]u8 = undefined;
+    try db.exec(try std.fmt.bufPrintSentinel(&sql, "with recursive s(v) as (select 1 union all select v + 1 from s where v < 40) insert into t select {d}, randomblob(600) from s", .{round}, 0));
+    const view = try (try db.storeView(.vector, "vec")).vectors();
+    var key: [16]u8 = undefined;
+    try view.putVector("vec", try std.fmt.bufPrint(&key, "r{d}", .{round}), .{ .f32 = &.{ @floatFromInt(round), 1 } });
+}
+
+/// Receive and apply every envelope after the standby's received position
+/// up to the source's last cut.
+pub fn follow(source: *Database, standby: *replication.Standby) !void {
+    const last = (try source.historyPosition()).k;
+    var k = standby.positions().received.k;
+    while (k < last) {
+        k += 1;
+        const bytes = try source.readEnvelope(testing.allocator, standby.positions().received.history_id, k);
+        defer testing.allocator.free(bytes);
+        try standby.receive(bytes);
+    }
+    _ = try standby.apply(0);
+    try testing.expectEqual(last, standby.positions().applied.k);
+}
+
+fn queryText(db: *Database, buffer: []u8, sql: [:0]const u8) ![]const u8 {
+    var stmt = try db.sqlite_db.prepare(sql);
+    defer stmt.deinit();
+    try testing.expect(try stmt.step() == .row);
+    const text = stmt.columnText(0);
+    @memcpy(buffer[0..text.len], text);
+    return buffer[0..text.len];
+}
+
+/// The standby reads what the source reads: the rows of `t` and the
+/// vectors of rounds 0..rounds.
+pub fn expectSame(source: *Database, standby_path: [:0]const u8, rounds: usize) !void {
+    var reader = try Database.openWithOptions(standby_path, .{ .read_only = true });
+    defer reader.deinit();
+    const sql = "select count(*) || ':' || total(x) || ':' || (select group_concat(h, '') from (select hex(substr(y, 1, 4)) as h from t order by rowid)) from t";
+    var want: [8192]u8 = undefined;
+    var got: [8192]u8 = undefined;
+    try testing.expectEqualStrings(try queryText(source, &want, sql), try queryText(&reader, &got, sql));
+    const view = try (try reader.storeView(.vector, "vec")).vectors();
+    var key: [16]u8 = undefined;
+    for (0..rounds) |round| try testing.expect(try view.hasVector("vec", try std.fmt.bufPrint(&key, "r{d}", .{round})));
+    try testing.expect(!try view.hasVector("vec", try std.fmt.bufPrint(&key, "r{d}", .{rounds})));
+}
+
+fn exists(path: [:0]const u8) bool {
+    return std.c.access(path.ptr, std.c.F_OK) == 0;
+}
+
+test "export: a standby created from an exported bootstrap starts at its cut and follows the source" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(tmp.sub_path[0..]);
+
+    var db = try open(set.main);
+    defer db.deinit();
+    try write(&db, 0);
+    try testing.expectEqual(@as(u64, 1), try cut(&db));
+    // Commits after the last cut, still in the WALs: the export's own cut
+    // and its page copy include them.
+    try write(&db, 1);
+    try write(&db, 2);
+
+    const position = try db.exportBootstrap(set.bootstrap);
+    try testing.expectEqual(@as(u64, 2), position.k);
+    try testing.expectEqualSlices(u8, &(try db.historyPosition()).history_id, &position.history_id);
+
+    try replication.Standby.create(set.standby, set.bootstrap);
+    var standby = try replication.Standby.open(testing.allocator, set.standby);
+    defer standby.close();
+    try testing.expectEqual(position, standby.positions().applied);
+    try expectSame(&db, set.standby, 3);
+
+    // Later commits ship through the history's envelopes.
+    for (3..7) |round| {
+        try write(&db, round);
+        if (round % 2 == 0) _ = try cut(&db);
+    }
+    _ = try cut(&db);
+    _ = try db.checkpoint(.truncate);
+    try write(&db, 7);
+    _ = try cut(&db);
+    try follow(&db, &standby);
+    try expectSame(&db, set.standby, 8);
+}
+
+test "export: a set whose WALs are empty (every handle closed) exports at its files" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(tmp.sub_path[0..]);
+    {
+        var db = try open(set.main);
+        defer db.deinit();
+        try write(&db, 0);
+        _ = try cut(&db);
+        try write(&db, 1);
+    }
+    // The last close checkpointed and removed every WAL.
+    var db = try open(set.main);
+    defer db.deinit();
+    const position = try db.exportBootstrap(set.bootstrap);
+    try testing.expectEqual(@as(u64, 2), position.k);
+    try replication.Standby.create(set.standby, set.bootstrap);
+    var standby = try replication.Standby.open(testing.allocator, set.standby);
+    defer standby.close();
+    try expectSame(&db, set.standby, 2);
+    try write(&db, 2);
+    _ = try cut(&db);
+    try follow(&db, &standby);
+    try expectSame(&db, set.standby, 3);
+}
+
+test "export: refusals; a failed export leaves nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(tmp.sub_path[0..]);
+
+    var db = try open(set.main);
+    defer db.deinit();
+    try write(&db, 0);
+    _ = try db.exportBootstrap(set.bootstrap);
+    // The destination exists.
+    try testing.expectError(error.DestinationExists, db.exportBootstrap(set.bootstrap));
+    // Inside a transaction.
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const other = try testingDbPath(&buffer, tmp.sub_path[0..], "other");
+    try db.exec("begin");
+    try testing.expectError(error.Misuse, db.exportBootstrap(other));
+    try db.exec("rollback");
+    try testing.expect(!exists(other));
+    // A read-only handle.
+    {
+        var reader = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer reader.deinit();
+        try testing.expectError(error.ReadOnly, reader.exportBootstrap(other));
+    }
+    try testing.expect(!exists(other));
+
+    // A set without replication.
+    var plain_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const plain = try testingDbPath(&plain_buffer, tmp.sub_path[0..], "plain.zova");
+    var plain_db = try Database.create(plain);
+    defer plain_db.deinit();
+    try testing.expectError(error.Misuse, plain_db.exportBootstrap(other));
+    try testing.expect(!exists(other));
+}
+
+const Runner = struct {
+    producer: *replication.Producer,
+    result: ?anyerror = null,
+    thread: std.Thread = undefined,
+
+    fn main(self: *Runner) void {
+        self.producer.run() catch |err| {
+            self.result = err;
+        };
+    }
+};
+
+/// The source path the copy hooks below open another handle of.
+var hook_main: [:0]const u8 = undefined;
+var hook_k: u64 = 0;
+
+/// During the copy: commit on another handle and wait until the producer
+/// has cut it.
+fn commitAndWaitForProducer() anyerror!void {
+    var other = try open(hook_main);
+    defer other.deinit();
+    const before = (try other.historyPosition()).k;
+    try write(&other, 50);
+    const start = monotonicNs();
+    while ((try other.historyPosition()).k <= before) {
+        if (monotonicNs() - start > 10 * std.time.ns_per_s) return error.Timeout;
+        sleepMs(5);
+    }
+    hook_k = before + 1;
+}
+
+test "export: a producer cuts k+1 while the export copies; the standby receives k+1 onward" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(tmp.sub_path[0..]);
+
+    var producer = try replication.Producer.open(set.main, .{ .min_cut_interval_ms = 1 });
+    defer producer.close();
+    var runner: Runner = .{ .producer = &producer };
+    runner.thread = try std.Thread.spawn(.{}, Runner.main, .{&runner});
+    var joined = false;
+    defer if (!joined) {
+        producer.stop();
+        runner.thread.join();
+    };
+
+    var db = try open(set.main);
+    defer db.deinit();
+    for (0..3) |round| try write(&db, round);
+
+    hook_main = set.main;
+    replication_export.test_during_copy = commitAndWaitForProducer;
+    defer replication_export.test_during_copy = null;
+    const position = try db.exportBootstrap(set.bootstrap);
+    replication_export.test_during_copy = null;
+    // The producer cut the hook's commit after the export's cut.
+    try testing.expectEqual(position.k + 1, hook_k);
+
+    try replication.Standby.create(set.standby, set.bootstrap);
+    var standby = try replication.Standby.open(testing.allocator, set.standby);
+    defer standby.close();
+    try testing.expectEqual(position, standby.positions().applied);
+
+    for (3..6) |round| try write(&db, round);
+    producer.stop();
+    runner.thread.join();
+    joined = true;
+    try testing.expectEqual(@as(?anyerror, null), runner.result);
+    _ = try cut(&db);
+    try follow(&db, &standby);
+    try expectSame(&db, set.standby, 6);
+    // Round 50 came through envelope k+1.
+    var reader = try Database.openWithOptions(set.standby, .{ .read_only = true });
+    defer reader.deinit();
+    try testing.expect(try (try (try reader.storeView(.vector, "vec")).vectors()).hasVector("vec", "r50"));
+}
+
+/// During the copy: invalidate the history from another handle, as the
+/// invalidate policy does when a restart cannot copy every frame.
+fn invalidateHistory() anyerror!void {
+    var other = try open(hook_main);
+    defer other.deinit();
+    try other.setReplicationOptions(.{ .copy_lag_limit_bytes = 1 });
+    try write(&other, 60);
+    other.cwal_conn.?.repl.?.fail_copy = true;
+    _ = try other.checkpoint(.truncate);
+    try testing.expect((try other.replicationStatus(testing.allocator)).invalidated);
+}
+
+test "export: a history invalidated during the copy fails the export, and no bootstrap is left" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(tmp.sub_path[0..]);
+
+    var db = try open(set.main);
+    defer db.deinit();
+    try write(&db, 0);
+    hook_main = set.main;
+    replication_export.test_during_copy = invalidateHistory;
+    defer replication_export.test_during_copy = null;
+    try testing.expectError(error.ReplicationHistoryInvalidated, db.exportBootstrap(set.bootstrap));
+    replication_export.test_during_copy = null;
+    try testing.expect(!exists(set.bootstrap));
+
+    // An invalidated history exports nothing either.
+    try testing.expectError(error.ReplicationHistoryInvalidated, db.exportBootstrap(set.bootstrap));
+    try testing.expect(!exists(set.bootstrap));
+}
+
+/// During the copy: a re-mint, a bind and an unbind on another handle are
+/// refused, so the history and the members stay those of the export's cut.
+fn changeHistoryOrMembers() anyerror!void {
+    var other = try open(hook_main);
+    defer other.deinit();
+    try testing.expectError(error.Busy, other.remintHistory());
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buffer, "{s}-two.zova", .{hook_main}, 0);
+    try zova.createVectorStore(path);
+    try testing.expectError(error.Misuse, other.bindNamedStore(.vector, "two", path));
+    try testing.expectError(error.Misuse, other.unbindNamedStore(.vector, "vec"));
+    try write(&other, 70);
+}
+
+test "export: a re-mint, a bind and an unbind during the copy are refused; the export completes on its cut's members" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(tmp.sub_path[0..]);
+
+    var db = try open(set.main);
+    defer db.deinit();
+    for (0..2) |round| try write(&db, round);
+    const before = try db.historyPosition();
+    hook_main = set.main;
+    replication_export.test_during_copy = changeHistoryOrMembers;
+    defer replication_export.test_during_copy = null;
+    const position = try db.exportBootstrap(set.bootstrap);
+    replication_export.test_during_copy = null;
+    try testing.expectEqualSlices(u8, &before.history_id, &position.history_id);
+
+    try replication.Standby.create(set.standby, set.bootstrap);
+    var standby = try replication.Standby.open(testing.allocator, set.standby);
+    defer standby.close();
+    // Round 70, committed during the copy, is after the cut.
+    try write(&db, 2);
+    _ = try cut(&db);
+    try follow(&db, &standby);
+    try expectSame(&db, set.standby, 3);
+    var reader = try Database.openWithOptions(set.standby, .{ .read_only = true });
+    defer reader.deinit();
+    try testing.expect(try (try (try reader.storeView(.vector, "vec")).vectors()).hasVector("vec", "r70"));
+}
+
+test "zova_page_read: refuses a b-tree without a transaction, a wrong size, temp and a page past the end" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var db: ?*c.sqlite3 = null;
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &db));
+    defer _ = c.sqlite3_close(db);
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db, "pragma page_size=4096; create table t(x); insert into t values (1)", null, null, null));
+    var page: [4096]u8 = undefined;
+    try testing.expectEqual(c.SQLITE_MISUSE, zova_page_read(db, "main", 1, &page, page.len));
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db, "begin; select count(*) from t", null, null, null));
+    try testing.expectEqual(c.SQLITE_OK, zova_page_read(db, "main", 1, &page, page.len));
+    try testing.expectEqualStrings("SQLite format 3\x00", page[0..16]);
+    try testing.expectEqual(c.SQLITE_RANGE, zova_page_read(db, "main", 1, &page, 1024));
+    try testing.expectEqual(c.SQLITE_RANGE, zova_page_read(db, "main", 3, &page, page.len));
+    try testing.expectEqual(c.SQLITE_RANGE, zova_page_read(db, "main", 0, &page, page.len));
+    try testing.expectEqual(c.SQLITE_ERROR, zova_page_read(db, "temp", 1, &page, page.len));
+    try testing.expectEqual(c.SQLITE_ERROR, zova_page_read(db, "nope", 1, &page, page.len));
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db, "commit", null, null, null));
+}

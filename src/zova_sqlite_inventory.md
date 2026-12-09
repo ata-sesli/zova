@@ -5,7 +5,8 @@ the Zig library and C ABI (`build.zig`), the generated C bundle of the
 `zova-sys-<platform>` crates (`scripts/update-generated-c.sh`), and through
 them the Python, JavaScript and Go packages. It `#include`s the unmodified
 `vendor/sqlite3.53.4/sqlite3.c` and adds `zova_page_apply`, the write-only page
-module a replication standby uses (#357; design F3 approach (b), F13 and
+module a replication standby uses, and `zova_page_read`, which a source's
+bootstrap export uses (#357, #363; design F3 approach (b), F13 and
 feasibility B4.1-B4.3 in `notes/zova-2.0-replication-design.md`). The browser
 package keeps compiling stock `sqlite3.c` (decision O2).
 
@@ -28,6 +29,7 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3PagerUnref` | 65477 | release the page |
 | `sqlite3PagerPagecount` | 63606 | the pager's size before a truncation |
 | `sqlite3PagerTruncateImage` | 63698 | shrink the image at commit |
+| `sqlite3BtreeTxnState` | 84552 | `zova_page_read`: refuse a b-tree without a transaction |
 
 `pageReinit` (75707), which `sqlite_dbpage` uses through the pager's reinit
 callback, is not called: the module never refreshes decoded b-tree pages (see
@@ -97,6 +99,13 @@ S1 functions.
    and returns `SQLITE_BUSY_SNAPSHOT` when the read snapshot is stale (H4).
 9. There is no `xSavepoint`; `xRollback` and `xRollbackTo` drop the pending
    truncations, and the pager rolls back the page writes.
+10. `zova_page_read` (#363): inside a read or write transaction,
+    `sqlite3PagerGet` (65407) returns the page as of the transaction's
+    snapshot, from the page cache, the WAL (`sqlite3WalFindFrame` up to the
+    snapshot's `mxFrame`) or the database file, and
+    `sqlite3PagerPagecount` (63606) is the snapshot's page count. The pager
+    refuses the pending-byte page (`getPageNormal`, 65216), so
+    `zova_page_read` returns zeros for it without calling the pager.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint

@@ -34,6 +34,10 @@ test "replication_token_tests suite" {
     _ = @import("replication_token_tests.zig");
 }
 
+test "replication_export_tests suite" {
+    _ = @import("replication_export_tests.zig");
+}
+
 test "replication_map_tests suite" {
     _ = @import("replication_map_tests.zig");
 }

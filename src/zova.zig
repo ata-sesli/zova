@@ -1490,8 +1490,11 @@ pub const Database = struct {
         }
         // An enable or disable of replication that a crash stopped (#359)
         // is rolled back by the next writer that has the set alone; a reader
-        // must not write, so the set needs a read-write open first.
-        if (try cwal_set.replicationLayout(conn, &raw) == .interrupted) {
+        // must not write, so the set needs a read-write open first. A
+        // standby's main declares replication when its source replicates,
+        // but its files are never protected and its replication state is
+        // the sidecar's (#363): the layout does not apply to it.
+        if (!cwal_set.isStandby(conn) and try cwal_set.replicationLayout(conn, &raw) == .interrupted) {
             if (!cwal_set.isWriter(conn)) {
                 filesystem.setDetail(error.CommitSetNeedsRepair, "an enable or disable of replication was interrupted; open the set read-write once, with no other handle open, to roll it back", .{});
                 return error.CommitSetNeedsRepair;
@@ -1822,6 +1825,33 @@ pub const Database = struct {
     pub fn readEnvelope(self: *Database, allocator: std.mem.Allocator, history_id: replication.HistoryId, k: u64) Error![]u8 {
         const conn = self.cwal_conn orelse return error.Misuse;
         return cwal_set.readEnvelope(conn, allocator, history_id, k);
+    }
+
+    /// Write a bootstrap of the source history to `dest_dir`, which must
+    /// not exist (`DestinationExists`), and return its position (#363): a
+    /// new cut k, `<slot>.zova` for each member exactly at cut k, and
+    /// `position`, written last. `replication.Standby.create` makes a
+    /// standby from it, which then receives envelopes k+1 onward
+    /// (`readEnvelope`). A producer may run meanwhile: the history lock is
+    /// held only for the cut. The copy's read snapshot pins a read mark on
+    /// every member until it ends, so the WALs grow and a RESTART or
+    /// TRUNCATE checkpoint returns busy meanwhile; copy lag does not grow
+    /// from the export while a producer runs. A history invalidated during
+    /// the export fails it with `ReplicationHistoryInvalidated` or
+    /// `ReplicationHistoryDiscontinuity`. Once retention limits are
+    /// enforced (#364), acknowledge k for the new standby right after the
+    /// export, or envelopes after k may be dropped before it reads them. After an error the files it wrote
+    /// are removed; a crash leaves `dest_dir` without `position`, which
+    /// `Standby.create` refuses (`ReplicationNeedsBootstrap`): delete it
+    /// and export again. Autocommit only (`Misuse` inside a transaction);
+    /// `ReadOnly` on a read-only handle; `Misuse` on a set without
+    /// replication.
+    pub fn exportBootstrap(self: *Database, dest_dir: []const u8) Error!replication.Position {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        if (self.reopen) |reopen| if (reopen.options.read_only) return error.ReadOnly;
+        const conn = self.cwal_conn orelse return error.Misuse;
+        const p = try cwal_set.exportBootstrap(conn, dest_dir);
+        return .{ .history_id = p.history_id, .k = p.k };
     }
 
     /// The source history's position: its id and the last cut (`k` 0
