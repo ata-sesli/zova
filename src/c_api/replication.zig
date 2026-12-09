@@ -1,6 +1,7 @@
-//! Replication entrypoints (#366, O3 alpha surface): enabling and disabling
-//! replication on a CWAL set, and the standby handle that receives and
-//! applies envelopes (replication.zig).
+//! Replication entrypoints (#366, O3 alpha surface): enabling, disabling and
+//! configuring replication on a CWAL set, its status and history, the
+//! producer handle that cuts envelopes, and the standby handle that receives
+//! and applies them (replication.zig).
 
 const std = @import("std");
 const zova = @import("../zova.zig");
@@ -18,9 +19,16 @@ const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
 const lockFailure = @import("handles.zig").lockFailure;
 const okDb = @import("errors.zig").okDb;
 const refuseReopen = @import("database.zig").refuseReopen;
+const emptyBuffer = @import("results.zig").emptyBuffer;
 const types = @import("types.zig");
 const zova_database = types.zova_database;
 const zova_database_enable_replication_request = types.zova_database_enable_replication_request;
+const zova_database_read_envelope_request = types.zova_database_read_envelope_request;
+const zova_database_replication_status_request = types.zova_database_replication_status_request;
+const zova_database_set_replication_options_request = types.zova_database_set_replication_options_request;
+const zova_producer = types.zova_producer;
+const zova_producer_open_request = types.zova_producer_open_request;
+const zova_replication_status = types.zova_replication_status;
 const zova_replication_options = types.zova_replication_options;
 const zova_replication_position = types.zova_replication_position;
 const zova_standby = types.zova_standby;
@@ -63,6 +71,129 @@ pub fn zova_database_disable_replication(db: ?*zova_database) callconv(.c) zova_
     return okDb(handle);
 }
 
+pub fn zova_database_set_replication_options(request: ?*const zova_database_set_replication_options_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
+    defer handle.mutex.unlock();
+    const options = optionsFromAbi(handle, req.options) catch return .INVALID_ARGUMENT;
+    handle.db.setReplicationOptions(options) catch |err| return failDb(handle, err);
+    return okDb(handle);
+}
+
+pub fn zova_database_replication_status(request: ?*const zova_database_replication_status_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
+    defer handle.mutex.unlock();
+    const out = req.out_status orelse return failDb(handle, error.InvalidArgument);
+    out.* = .{};
+    const st = handle.db.replicationStatus(allocator) catch |err| return failDb(handle, err);
+    out.* = statusToAbi(st);
+    return okDb(handle);
+}
+
+pub fn statusToAbi(st: zova.Database.ReplicationStatus) zova_replication_status {
+    return .{
+        .enabled = @intFromBool(st.enabled),
+        .producer_running = @intFromBool(st.producer_running),
+        .invalidated = @intFromBool(st.invalidated),
+        .invalidation_reason = @backingInt(st.invalidation_reason),
+        .history_id = if (st.enabled) std.fmt.bytesToHex(st.history_id, .lower) else @splat('0'),
+        .last_k = st.last_k,
+        .copy_lag_bytes = st.copy_lag_bytes,
+        .retained_bytes = st.retained_bytes,
+        .invalidation_last_valid_k = st.invalidation_last_valid_k,
+        .invalidation_time_ms = st.invalidation_time_ms,
+    };
+}
+
+pub fn zova_database_remint_history(db: ?*zova_database) callconv(.c) zova_status {
+    const handle = lockDatabaseHandle(db) orelse return lockFailure(db);
+    defer handle.mutex.unlock();
+    handle.db.remintHistory() catch |err| return failDb(handle, err);
+    return okDb(handle);
+}
+
+pub fn zova_database_read_envelope(request: ?*const zova_database_read_envelope_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
+    defer handle.mutex.unlock();
+    const out = req.out_buffer orelse return failDb(handle, error.InvalidArgument);
+    out.* = emptyBuffer();
+    const history_id = historyIdFromAbi(req.history_id) orelse
+        return failDbStatusString(handle, .INVALID_ARGUMENT, "history_id must be 32 hexadecimal characters");
+    const bytes = handle.db.readEnvelope(allocator, history_id, req.k) catch |err| return failDb(handle, err);
+    out.* = .{ .data = bytes.ptr, .len = bytes.len };
+    return okDb(handle);
+}
+
+pub fn zova_database_history_position(db: ?*zova_database, out_position: ?*zova_replication_position) callconv(.c) zova_status {
+    const handle = lockDatabaseHandle(db) orelse return lockFailure(db);
+    defer handle.mutex.unlock();
+    const out = out_position orelse return failDb(handle, error.InvalidArgument);
+    const position = handle.db.historyPosition() catch |err| return failDb(handle, err);
+    out.* = positionToAbi(position);
+    return okDb(handle);
+}
+
+pub fn historyIdFromAbi(hex: [types.ZOVA_REPLICATION_HISTORY_ID_LEN]u8) ?replication.HistoryId {
+    var id: replication.HistoryId = undefined;
+    const decoded = std.fmt.hexToBytes(&id, &hex) catch return null;
+    if (decoded.len != id.len) return null;
+    return id;
+}
+
+/// A `zova_producer`: `run` blocks on one thread while `stop` may come from
+/// another, so the handle has no mutex; `running` refuses a `close` during
+/// `run`.
+pub const ProducerHandle = struct {
+    producer: replication.Producer,
+    running: std.atomic.Value(bool) = .init(false),
+};
+
+fn producerHandle(producer: ?*zova_producer) ?*ProducerHandle {
+    const ptr = producer orelse return null;
+    return @ptrCast(@alignCast(ptr));
+}
+
+pub fn zova_producer_open(request: ?*const zova_producer_open_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    clearMessage(req.out_error_message);
+    const out = req.out_producer orelse return failMessage(req.out_error_message, error.InvalidArgument);
+    out.* = null;
+    const path = req.path orelse return failMessage(req.out_error_message, error.InvalidArgument);
+    const handle = allocator.create(ProducerHandle) catch |err| return failMessage(req.out_error_message, err);
+    handle.* = .{
+        .producer = replication.Producer.open(std.mem.span(path), .{ .min_cut_interval_ms = req.min_cut_interval_ms }) catch |err| {
+            allocator.destroy(handle);
+            return failMessage(req.out_error_message, err);
+        },
+    };
+    out.* = @ptrCast(handle);
+    return .OK;
+}
+
+pub fn zova_producer_run(producer: ?*zova_producer) callconv(.c) zova_status {
+    const handle = producerHandle(producer) orelse return .INVALID_ARGUMENT;
+    if (handle.running.swap(true, .acq_rel)) return .MISUSE;
+    defer handle.running.store(false, .release);
+    handle.producer.run() catch |err| return failMessage(null, err);
+    return .OK;
+}
+
+pub fn zova_producer_stop(producer: ?*zova_producer) callconv(.c) zova_status {
+    const handle = producerHandle(producer) orelse return .INVALID_ARGUMENT;
+    handle.producer.stop();
+    return .OK;
+}
+
+pub fn zova_producer_close(producer: ?*zova_producer) callconv(.c) zova_status {
+    const handle = producerHandle(producer) orelse return .INVALID_ARGUMENT;
+    if (handle.running.load(.acquire)) return .MISUSE;
+    handle.producer.close();
+    allocator.destroy(handle);
+    return .OK;
+}
+
 fn optionsFromAbi(handle: *DatabaseHandle, options: zova_replication_options) error{Refused}!zova.Database.ReplicationOptions {
     const policy: zova.Database.ReplicationPolicy = switch (options.policy) {
         0, types.ZOVA_REPLICATION_POLICY_INVALIDATE => .invalidate,
@@ -73,16 +204,11 @@ fn optionsFromAbi(handle: *DatabaseHandle, options: zova_replication_options) er
             return error.Refused;
         },
     };
-    // The producer (#362) reads the cut interval; until it exists no value
-    // other than the default can take effect.
-    if (options.min_cut_interval_ms != 0) {
-        _ = failDbStatusString(handle, .INVALID_ARGUMENT, "min_cut_interval_ms is not supported yet; pass 0 for the default");
-        return error.Refused;
-    }
     return .{
         .policy = policy,
         .copy_lag_limit_bytes = options.copy_lag_limit_bytes,
         .retention_limit_bytes = options.retention_limit_bytes,
+        .min_cut_interval_ms = options.min_cut_interval_ms,
     };
 }
 

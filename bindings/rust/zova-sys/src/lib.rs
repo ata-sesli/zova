@@ -230,6 +230,11 @@ pub struct zova_standby {
 }
 
 #[repr(C)]
+pub struct zova_producer {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct zova_object_id {
     pub bytes: [u8; 32],
@@ -1266,6 +1271,56 @@ pub struct zova_database_enable_replication_request {
 pub struct zova_replication_position {
     pub history_id: [c_char; ZOVA_REPLICATION_HISTORY_ID_LEN],
     pub k: u64,
+}
+
+#[repr(C)]
+pub struct zova_database_set_replication_options_request {
+    pub db: *mut zova_database,
+    pub options: zova_replication_options,
+}
+
+pub const ZOVA_REPLICATION_REASON_NONE: u32 = 0;
+pub const ZOVA_REPLICATION_REASON_COPY_LAG: u32 = 1;
+pub const ZOVA_REPLICATION_REASON_RETENTION: u32 = 2;
+pub const ZOVA_REPLICATION_REASON_DISCONTINUITY: u32 = 3;
+pub const ZOVA_REPLICATION_REASON_MANUAL: u32 = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct zova_replication_status {
+    pub enabled: u8,
+    pub producer_running: u8,
+    pub invalidated: u8,
+    pub reserved0: u8,
+    pub invalidation_reason: u32,
+    pub history_id: [c_char; ZOVA_REPLICATION_HISTORY_ID_LEN],
+    pub last_k: u64,
+    pub copy_lag_bytes: u64,
+    pub retained_bytes: u64,
+    pub invalidation_last_valid_k: u64,
+    pub invalidation_time_ms: i64,
+}
+
+#[repr(C)]
+pub struct zova_database_replication_status_request {
+    pub db: *mut zova_database,
+    pub out_status: *mut zova_replication_status,
+}
+
+#[repr(C)]
+pub struct zova_database_read_envelope_request {
+    pub db: *mut zova_database,
+    pub history_id: [c_char; ZOVA_REPLICATION_HISTORY_ID_LEN],
+    pub k: u64,
+    pub out_buffer: *mut zova_buffer,
+}
+
+#[repr(C)]
+pub struct zova_producer_open_request {
+    pub path: *const c_char,
+    pub min_cut_interval_ms: u32,
+    pub out_producer: *mut *mut zova_producer,
+    pub out_error_message: *mut zova_message,
 }
 
 #[repr(C)]
@@ -2366,6 +2421,24 @@ extern "C" {
         request: *const zova_database_enable_replication_request,
     ) -> zova_status;
     pub fn zova_database_disable_replication(db: *mut zova_database) -> zova_status;
+    pub fn zova_database_set_replication_options(
+        request: *const zova_database_set_replication_options_request,
+    ) -> zova_status;
+    pub fn zova_database_replication_status(
+        request: *const zova_database_replication_status_request,
+    ) -> zova_status;
+    pub fn zova_database_remint_history(db: *mut zova_database) -> zova_status;
+    pub fn zova_database_history_position(
+        db: *mut zova_database,
+        out_position: *mut zova_replication_position,
+    ) -> zova_status;
+    pub fn zova_database_read_envelope(
+        request: *const zova_database_read_envelope_request,
+    ) -> zova_status;
+    pub fn zova_producer_open(request: *const zova_producer_open_request) -> zova_status;
+    pub fn zova_producer_run(producer: *mut zova_producer) -> zova_status;
+    pub fn zova_producer_stop(producer: *mut zova_producer) -> zova_status;
+    pub fn zova_producer_close(producer: *mut zova_producer) -> zova_status;
     pub fn zova_standby_create(request: *const zova_standby_create_request) -> zova_status;
     pub fn zova_standby_open(request: *const zova_standby_open_request) -> zova_status;
     pub fn zova_standby_close(standby: *mut zova_standby) -> zova_status;

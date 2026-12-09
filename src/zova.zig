@@ -1790,6 +1790,8 @@ pub const Database = struct {
     /// `allocator` is unused for now (O3 reserves it for per-member detail).
     pub fn replicationStatus(self: *Database, allocator: std.mem.Allocator) Error!ReplicationStatus {
         _ = allocator;
+        // Without CWAL compiled in, no set replicates.
+        if (!cwal_set.available) return .{};
         const conn = self.cwal_conn orelse return .{};
         const st = (try cwal_set.replicationStatus(conn)) orelse return .{};
         var out: ReplicationStatus = .{

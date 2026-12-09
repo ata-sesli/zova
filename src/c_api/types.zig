@@ -19,6 +19,7 @@ pub const zova_fresh_build = opaque {};
 pub const zova_pool = opaque {};
 
 pub const zova_standby = opaque {};
+pub const zova_producer = opaque {};
 
 pub const zova_status = enum(c_int) {
     OK = 0,
@@ -819,6 +820,50 @@ pub const ZOVA_REPLICATION_HISTORY_ID_LEN = 32;
 pub const zova_replication_position = extern struct {
     history_id: [ZOVA_REPLICATION_HISTORY_ID_LEN]u8 = @splat('0'),
     k: u64 = 0,
+};
+
+pub const zova_database_set_replication_options_request = extern struct {
+    db: ?*zova_database = null,
+    options: zova_replication_options = .{},
+};
+
+pub const ZOVA_REPLICATION_REASON_NONE: u32 = 0;
+pub const ZOVA_REPLICATION_REASON_COPY_LAG: u32 = 1;
+pub const ZOVA_REPLICATION_REASON_RETENTION: u32 = 2;
+pub const ZOVA_REPLICATION_REASON_DISCONTINUITY: u32 = 3;
+pub const ZOVA_REPLICATION_REASON_MANUAL: u32 = 4;
+
+pub const zova_replication_status = extern struct {
+    enabled: u8 = 0,
+    producer_running: u8 = 0,
+    invalidated: u8 = 0,
+    reserved0: u8 = 0,
+    invalidation_reason: u32 = 0,
+    history_id: [ZOVA_REPLICATION_HISTORY_ID_LEN]u8 = @splat('0'),
+    last_k: u64 = 0,
+    copy_lag_bytes: u64 = 0,
+    retained_bytes: u64 = 0,
+    invalidation_last_valid_k: u64 = 0,
+    invalidation_time_ms: i64 = 0,
+};
+
+pub const zova_database_replication_status_request = extern struct {
+    db: ?*zova_database = null,
+    out_status: ?*zova_replication_status = null,
+};
+
+pub const zova_database_read_envelope_request = extern struct {
+    db: ?*zova_database = null,
+    history_id: [ZOVA_REPLICATION_HISTORY_ID_LEN]u8 = @splat('0'),
+    k: u64 = 0,
+    out_buffer: ?*zova_buffer = null,
+};
+
+pub const zova_producer_open_request = extern struct {
+    path: ?[*:0]const u8 = null,
+    min_cut_interval_ms: u32 = 0,
+    out_producer: ?*?*zova_producer = null,
+    out_error_message: ?*zova_message = null,
 };
 
 pub const zova_standby_create_request = extern struct {
