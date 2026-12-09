@@ -1,7 +1,11 @@
 import native = require("../index.js");
 
 import { normalizeNativeError, ZovaError } from "./errors.js";
-import type { ReplicationOptions } from "./replication.js";
+import type {
+  ReplicationOptions,
+  ReplicationPosition,
+  ReplicationStatus,
+} from "./replication.js";
 import type {
   GraphEdgeInput,
   GraphNodeInput,
@@ -203,6 +207,37 @@ export class AsyncDatabase {
     return this.#enqueue(async () => {
       await this.#native.asyncDisableReplication();
     });
+  }
+
+  /** `Database.setReplicationOptions` on the worker thread pool. */
+  setReplicationOptions(options?: ReplicationOptions): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#native.asyncSetReplicationOptions(options);
+    });
+  }
+
+  /** `Database.replicationStatus` on the worker thread pool. */
+  replicationStatus(): Promise<ReplicationStatus> {
+    return this.#enqueue(
+      async () => (await this.#native.asyncReplicationStatus()) as ReplicationStatus,
+    );
+  }
+
+  /** `Database.remintHistory` on the worker thread pool. */
+  remintHistory(): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#native.asyncRemintHistory();
+    });
+  }
+
+  /** `Database.historyPosition` on the worker thread pool. */
+  historyPosition(): Promise<ReplicationPosition> {
+    return this.#enqueue(() => this.#native.asyncHistoryPosition());
+  }
+
+  /** `Database.readEnvelope` on the worker thread pool. */
+  readEnvelope(historyId: string, k: number): Promise<Uint8Array> {
+    return this.#enqueue(() => this.#native.asyncReadEnvelope(historyId, k));
   }
 
   /** `Database.checkpoint` on the worker thread pool. */

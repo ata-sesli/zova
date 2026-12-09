@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { AsyncDatabase, Database, Standby, ZovaError } from "../js/index.js";
+import { AsyncDatabase, Database, Producer, Standby, ZovaError } from "../js/index.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -89,5 +89,80 @@ describe("replication", () => {
     const error = caught(() => Standby.create(file, join(dir, "missing")));
     expect(error.code).toBe("ZOVA_REPLICATION_NEEDS_BOOTSTRAP");
     expect(error.status).toBe(107);
+  });
+  test("a producer cuts envelopes and remint starts a new history", async () => {
+    const file = join(directory(), "producer.zova");
+    const db = Database.createWithOptions(file, { commitProtocol: "plain_wal" });
+    try {
+      // Any handle reports a status; a set without replication is not enabled.
+      const plain = db.replicationStatus();
+      expect(plain.enabled).toBe(false);
+      expect(plain.historyId).toBe("");
+      try {
+        db.setCommitProtocol("cwal");
+      } catch (error) {
+        if (error instanceof ZovaError && error.code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") {
+          cwalUnsupported();
+          return;
+        }
+        throw error;
+      }
+      db.exec("create table rows(x); insert into rows values (1)");
+      expect(caught(() => db.setReplicationOptions()).code).toBe("ZOVA_MISUSE");
+      expect(caught(() => db.enableReplication({ minCutIntervalMs: -1 })).code).toBe(
+        "ZOVA_INVALID_ARGUMENT",
+      );
+      db.enableReplication({ minCutIntervalMs: 5 });
+      db.setReplicationOptions({ policy: "retain", minCutIntervalMs: 5 });
+      const status = db.replicationStatus();
+      expect(status.enabled).toBe(true);
+      expect(status.producerRunning).toBe(false);
+      expect(status.invalidation).toBeUndefined();
+      const start = db.historyPosition();
+      expect(start).toEqual({ historyId: status.historyId, k: 0 });
+      expect(caught(() => db.readEnvelope(start.historyId, 1)).code).toBe(
+        "ZOVA_REPLICATION_ENVELOPE_NOT_READY",
+      );
+      expect(caught(() => db.readEnvelope("short", 1)).code).toBe("ZOVA_INVALID_ARGUMENT");
+
+      const producer = Producer.open(file, { minCutIntervalMs: 5 });
+      try {
+        expect(caught(() => Producer.open(file)).code).toBe("ZOVA_BUSY");
+        expect(db.replicationStatus().producerRunning).toBe(true);
+        const running = producer.run();
+        db.exec("insert into rows values (2)");
+        const deadline = Date.now() + 5000;
+        while (db.historyPosition().k === 0 && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        producer.stop();
+        await running;
+      } finally {
+        producer.close();
+      }
+      const cut = db.historyPosition();
+      expect(cut.k).toBeGreaterThanOrEqual(1);
+      for (let k = 1; k <= cut.k; k += 1) {
+        expect(db.readEnvelope(cut.historyId, k).length).toBeGreaterThan(0);
+      }
+    } finally {
+      db.close();
+    }
+
+    const asyncDb = AsyncDatabase.open(file);
+    try {
+      const before = await asyncDb.historyPosition();
+      expect((await asyncDb.readEnvelope(before.historyId, 1)).length).toBeGreaterThan(0);
+      await asyncDb.setReplicationOptions({ policy: "invalidate" });
+      await asyncDb.remintHistory();
+      const status = await asyncDb.replicationStatus();
+      expect(status.historyId).not.toBe(before.historyId);
+      expect(status.lastK).toBe(0);
+      await expect(asyncDb.readEnvelope(before.historyId, 1)).rejects.toMatchObject({
+        code: "ZOVA_REPLICATION_HISTORY_MISMATCH",
+      });
+    } finally {
+      await asyncDb.close();
+    }
   });
 });

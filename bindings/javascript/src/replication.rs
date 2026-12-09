@@ -1,7 +1,8 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use napi::bindgen_prelude::AsyncTask;
 use napi::bindgen_prelude::Uint8Array;
-use napi::Result;
+use napi::{Env, Result, Task};
 use napi_derive::napi;
 
 use crate::error::{invalid_argument_error, misuse_error, zova_error};
@@ -14,6 +15,9 @@ pub struct NativeReplicationOptions {
     pub policy: Option<String>,
     pub copy_lag_limit_bytes: Option<f64>,
     pub retention_limit_bytes: Option<f64>,
+    /// The producer's minimum time between cuts in milliseconds; 0 or unset
+    /// selects the default (50 ms).
+    pub min_cut_interval_ms: Option<f64>,
 }
 
 pub(crate) fn replication_options(
@@ -35,7 +39,78 @@ pub(crate) fn replication_options(
         },
         copy_lag_limit_bytes: byte_limit(options.copy_lag_limit_bytes, "copyLagLimitBytes")?,
         retention_limit_bytes: byte_limit(options.retention_limit_bytes, "retentionLimitBytes")?,
+        min_cut_interval_ms: interval_ms(options.min_cut_interval_ms)?,
     })
+}
+
+fn interval_ms(value: Option<f64>) -> Result<u32> {
+    match value {
+        None => Ok(0),
+        Some(value) if value >= 0.0 && value.fract() == 0.0 && value <= u32::MAX as f64 => {
+            Ok(value as u32)
+        }
+        Some(_) => Err(invalid_argument_error(
+            "minCutIntervalMs must be a non-negative 32-bit integer",
+        )),
+    }
+}
+
+/// Why a replication history was invalidated.
+#[napi(object)]
+pub struct NativeReplicationInvalidation {
+    #[napi(
+        ts_type = "\"copy_lag\" | \"retention\" | \"discontinuity\" | \"manual\" | \"unknown\""
+    )]
+    pub reason: String,
+    pub last_valid_k: f64,
+    /// Unix milliseconds, one-second precision.
+    pub time_ms: f64,
+}
+
+#[napi(object)]
+pub struct NativeReplicationStatus {
+    pub enabled: bool,
+    pub history_id: String,
+    pub last_k: f64,
+    pub copy_lag_bytes: f64,
+    pub retained_bytes: f64,
+    pub producer_running: bool,
+    pub invalidation: Option<NativeReplicationInvalidation>,
+}
+
+impl From<zova::ReplicationStatus> for NativeReplicationStatus {
+    fn from(status: zova::ReplicationStatus) -> Self {
+        Self {
+            enabled: status.enabled,
+            history_id: status.history_id,
+            last_k: status.last_k as f64,
+            copy_lag_bytes: status.copy_lag_bytes as f64,
+            retained_bytes: status.retained_bytes as f64,
+            producer_running: status.producer_running,
+            invalidation: status.invalidation.map(|i| NativeReplicationInvalidation {
+                reason: match i.reason {
+                    Some(zova::InvalidationReason::CopyLag) => "copy_lag",
+                    Some(zova::InvalidationReason::Retention) => "retention",
+                    Some(zova::InvalidationReason::Discontinuity) => "discontinuity",
+                    Some(zova::InvalidationReason::Manual) => "manual",
+                    _ => "unknown",
+                }
+                .to_owned(),
+                last_valid_k: i.last_valid_k as f64,
+                time_ms: i.time_ms as f64,
+            }),
+        }
+    }
+}
+
+pub(crate) fn envelope_k(value: f64) -> Result<u64> {
+    if value >= 0.0 && value.fract() == 0.0 && value <= 9_007_199_254_740_991.0 {
+        Ok(value as u64)
+    } else {
+        Err(invalid_argument_error(
+            "k must be a non-negative safe integer",
+        ))
+    }
 }
 
 fn byte_limit(value: Option<f64>, name: &str) -> Result<u64> {
@@ -143,5 +218,79 @@ impl NativeStandby {
             .as_mut()
             .ok_or_else(|| misuse_error("standby is closed"))?;
         run(standby).map_err(zova_error)
+    }
+}
+
+#[napi(js_name = "NativeProducer")]
+pub struct NativeProducer {
+    producer: Mutex<Option<Arc<zova::Producer>>>,
+}
+
+#[napi]
+impl NativeProducer {
+    #[napi(factory)]
+    pub fn open(path: String, min_cut_interval_ms: Option<f64>) -> Result<Self> {
+        let producer = zova::Producer::open(
+            path,
+            zova::ProducerOptions {
+                min_cut_interval_ms: interval_ms(min_cut_interval_ms)?,
+            },
+        )
+        .map_err(zova_error)?;
+        Ok(Self {
+            producer: Mutex::new(Some(Arc::new(producer))),
+        })
+    }
+
+    /// Runs the producer on the worker thread pool until `stop` or `close`.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn run(&self) -> Result<AsyncTask<ProducerRunTask>> {
+        Ok(AsyncTask::new(ProducerRunTask {
+            producer: self.producer()?,
+        }))
+    }
+
+    #[napi]
+    pub fn stop(&self) -> Result<()> {
+        self.producer()?.stop();
+        Ok(())
+    }
+
+    #[napi]
+    pub fn close(&self) {
+        let producer = match self.producer.lock() {
+            Ok(mut producer) => producer.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(producer) = producer {
+            producer.stop();
+        }
+    }
+}
+
+impl NativeProducer {
+    fn producer(&self) -> Result<Arc<zova::Producer>> {
+        self.producer
+            .lock()
+            .map_err(|_| misuse_error("producer lock is poisoned"))?
+            .clone()
+            .ok_or_else(|| misuse_error("producer is closed"))
+    }
+}
+
+pub struct ProducerRunTask {
+    producer: Arc<zova::Producer>,
+}
+
+impl Task for ProducerRunTask {
+    type Output = ();
+    type JsValue = ();
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        self.producer.run().map_err(zova_error)
+    }
+
+    fn resolve(&mut self, _: Env, _: Self::Output) -> Result<Self::JsValue> {
+        Ok(())
     }
 }
