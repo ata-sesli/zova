@@ -25,6 +25,7 @@ const std = @import("std");
 const sys = @import("cwal_sys");
 const format = @import("../replication_format.zig");
 const repl_source = @import("repl_source.zig");
+const repl_state = @import("repl_state.zig");
 
 const Source = repl_source.Source;
 const Error = repl_source.Error;
@@ -140,11 +141,13 @@ pub fn cut(src: *Source, members: *const [max_members]?Member) Error!u64 {
     std.mem.writeInt(u32, &crc_bytes, out.crc.final(), .little);
     try out.writeRaw(&crc_bytes);
     try out.flush();
+    repl_state.crashPoint("repl-cut-appended");
     std.debug.assert(out.off - cache.end == len);
     // Bytes of an earlier torn append past this envelope.
     if (sys.ftruncate(cache.fd, @intCast(out.off)) != 0) return error.Io;
     if (repl_source.syncDurably(cache.fd) != 0) return error.Io;
     if (fresh) try repl_source.syncDir(src.dir);
+    repl_state.crashPoint("repl-cut-synced");
 
     // The envelope is durable: count it.
     src.state.durable_k = k;
@@ -158,6 +161,7 @@ pub fn cut(src: *Source, members: *const [max_members]?Member) Error!u64 {
         prev.* = if (maybe != null) .{ .incarnation = p.?.incarnation, .cumulative = p.?.cumulative, .db_pages = p.?.db_pages } else null;
     }
     src.archives_k = k;
+    repl_state.crashPoint("repl-cut-counted");
 
     // Every archive record is in a durable envelope now: start each
     // archive again at the cut. A failure keeps the old archive, which

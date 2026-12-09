@@ -29,6 +29,8 @@ const replication = @import("replication.zig");
 const zova = @import("zova.zig");
 const c = @import("sqlite_c");
 const fixtures = @import("replication_standby_tests.zig");
+const history_fx = @import("replication_history_tests.zig");
+const source_fx = @import("replication_source_tests.zig");
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
@@ -53,9 +55,11 @@ const Outcome = enum { finished, failed, killed };
 
 /// What a forked process does. Progress lines go to `progress`: `O<k>`
 /// opened (and recovered) with k applied, `R<k>` received through k, `A<k>`
-/// applied through k. A write survives the kill.
+/// applied through k; at a source, `C<k>` cut k, `I1` the gate released
+/// the WAL after an invalidation, `F<n>` n injected failures. A write
+/// survives the kill.
 const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable },
+    kind: enum { apply, recover, ship, create, enable, disable, source_cut, source_invalidate },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
@@ -104,7 +108,41 @@ const Job = struct {
                 defer db.deinit();
                 if (job.kind == .enable) try db.enableReplication(.{}) else try db.disableReplication();
             },
+            .source_cut => {
+                // Cross-member transactions, each followed by a TRUNCATE
+                // checkpoint (the copy and seal) and a cut.
+                var db = try history_fx.open(job.main);
+                defer db.deinit();
+                for (1..source_rounds + 1) |n| {
+                    try history_fx.a3Txn(&db, 0, n);
+                    _ = try db.checkpoint(.truncate);
+                    job.note('C', try history_fx.cut(&db));
+                }
+            },
+            .source_invalidate => job.invalidate() catch |err| {
+                // An injected failure (CWAL_FAIL_TAG) may fail any state
+                // store, the open's too: fail closed is a pass, so long as
+                // the parent's checks hold.
+                if (cwal.fault.failureCount() == 0) return err;
+                job.note('F', cwal.fault.failureCount());
+            },
         }
+    }
+
+    /// Ten rows in the WAL, the invalidate policy's limit at their copy
+    /// lag, then a copy that fails: the history is given up (recorded,
+    /// then the WAL released). The connection stays open, so the WAL is not
+    /// sealed before the copy.
+    fn invalidate(job: *const Job) !void {
+        var db = try source_fx.open(job.main);
+        defer db.deinit();
+        try source_fx.insertRows(&db, 0, 10);
+        try db.setReplicationOptions(.{ .policy = .invalidate, .copy_lag_limit_bytes = try source_fx.copyLag(&db) });
+        db.cwal_conn.?.repl.?.fail_copy = true;
+        if (!(try db.checkpoint(.truncate)).members()[0].busy) job.note('I', 1);
+        try source_fx.insertRows(&db, 100, 5);
+        _ = try db.checkpoint(.truncate);
+        job.note('F', cwal.fault.failureCount());
     }
 
     fn note(job: *const Job, what: u8, k: u64) void {
@@ -129,6 +167,8 @@ fn runChild(env: []const [2][:0]const u8, job: *const Job) Outcome {
             std.debug.print("child: {s}\n", .{@errorName(err)});
             std.c._exit(1);
         };
+        // Writes the power-loss model still holds (CWAL_POWERLOSS).
+        cwal.flushPending();
         std.c._exit(0);
     }
     var status: c_int = 0;
@@ -145,6 +185,9 @@ fn crashAtEnv(buffer: []u8, at: u64) ![2][:0]const u8 {
 const Reported = struct {
     received: u64 = 0,
     applied: u64 = 0,
+    cut: u64 = 0,
+    invalidated: bool = false,
+    failures: u64 = 0,
 
     fn read(path: [:0]const u8) !Reported {
         var out: Reported = .{};
@@ -159,6 +202,9 @@ const Reported = struct {
                     out.applied = @max(out.applied, k);
                     out.received = @max(out.received, k);
                 },
+                'C' => out.cut = @max(out.cut, k),
+                'I' => out.invalidated = true,
+                'F' => out.failures = k,
                 else => return error.BadProgress,
             }
         }
@@ -1163,5 +1209,267 @@ test "an enable and a disable killed at each named step" {
         // Before the state file an enable is undone; after the state
         // file's removal a disable is completed.
         try testing.expectEqual(false, try checkTransition(&paths));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Source copy, cut and invalidation (Gate A A1 and A2: #360, #361)
+// ---------------------------------------------------------------------------
+
+/// Transactions (each with a TRUNCATE checkpoint and a cut) of a
+/// `source_cut` run.
+const source_rounds = 3;
+
+/// The named steps of the source (src/cwal/repl_state.zig `crashPoint`).
+/// Every one is also a `CWAL_CRASH_AT` event.
+const copy_cut_points = [_][:0]const u8{
+    "repl-copy-appended", "repl-archive_synced", "repl-state-write", "repl-state_written",
+    "repl-state_synced",  "repl-cut-appended",   "repl-cut-synced",  "repl-cut-counted",
+};
+const invalidation_points = [_][:0]const u8{ "repl-invalidate", "repl-state-write", "repl-state_written", "repl-state_synced" };
+
+/// A source of main and vector store `vec`, with one cut (k 1) taken.
+const CutRun = struct {
+    tmp: testing.TmpDir,
+    set: history_fx.Set = .{},
+    progress_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    progress: [:0]const u8 = undefined,
+
+    fn init(run: *CutRun) !void {
+        run.* = .{ .tmp = testing.tmpDir(.{}) };
+        errdefer run.tmp.cleanup();
+        try run.set.create(&run.tmp, true);
+        run.progress = try testingDbPath(&run.progress_buffer, run.tmp.sub_path[0..], "progress");
+        var db = try history_fx.open(run.set.main);
+        defer db.deinit();
+        try history_fx.a3Txn(&db, 2, 0);
+        try testing.expectEqual(@as(u64, 1), try history_fx.cut(&db));
+    }
+
+    fn deinit(run: *CutRun) void {
+        run.tmp.cleanup();
+    }
+
+    fn job(run: *const CutRun) Job {
+        return .{ .kind = .source_cut, .main = run.set.main, .progress = run.progress };
+    }
+
+    /// After a killed (or finished) run: the history is never invalidated
+    /// by a kill; every envelope the run reported cut is durable (P-S1);
+    /// one more cut continues it; each envelope from 1 is an atomic state
+    /// of both members (integrity_check, every row with its vector); and
+    /// the replayed images are the checkpointed files. Returns the
+    /// recovered `durable_k`.
+    fn check(run: *CutRun) !u64 {
+        const reported = try Reported.read(run.progress);
+        var db = try history_fx.open(run.set.main);
+        defer db.deinit();
+        try testing.expect(!(try db.replicationStatus(testing.allocator)).invalidated);
+        const position = try db.historyPosition();
+        try testing.expect(position.k >= @max(reported.cut, 1));
+        try testing.expect(position.k <= 1 + source_rounds);
+        try history_fx.a3Txn(&db, 1, 0);
+        const last = try history_fx.cut(&db);
+        try testing.expectEqual(position.k + 1, last);
+        var images: history_fx.Images = .{};
+        defer images.deinit();
+        var rows: u64 = 0;
+        var k: u64 = 1;
+        while (k <= last) : (k += 1) {
+            const bytes = try db.readEnvelope(testing.allocator, position.history_id, k);
+            defer testing.allocator.free(bytes);
+            _ = try images.apply(bytes, k);
+            const at = try history_fx.a3CheckCut(&images, run.tmp.sub_path[0..]);
+            try testing.expect(at >= rows);
+            rows = at;
+        }
+        try testing.expectEqual(@as(i64, @intCast(rows)), try queryInt(&db, "select count(*) from t"));
+        for ((try db.checkpoint(.truncate)).members()) |m| try testing.expect(!m.busy);
+        try images.expectMatches(0, run.set.main);
+        try images.expectMatches(1, run.set.store);
+        return position.k;
+    }
+};
+
+test "a source copy and cut killed at every event keeps every counted envelope, never invalidates, and continues" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var run: CutRun = undefined;
+        try run.init();
+        defer run.deinit();
+        const job = run.job();
+        var at_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{try crashAtEnv(&at_buffer, at)}, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        const k = run.check() catch |err| {
+            std.debug.print("source cut: crash at event {d}: {s}\n", .{ at, @errorName(err) });
+            return err;
+        };
+        if (outcome == .finished) try testing.expectEqual(@as(u64, 1 + source_rounds), k);
+        stats.add(outcome, k, 1);
+        if (outcome == .finished) break;
+    } else return error.SweepTooLong;
+    std.debug.print("source copy and cut: {d} runs, {d} killed, {d} at k 1, {d} later\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+}
+
+/// A source of main alone (an archive, no store); the child does the rest
+/// (`Job.invalidate`).
+const InvalidationRun = struct {
+    tmp: testing.TmpDir,
+    set: source_fx.Set = .{},
+    progress_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    progress: [:0]const u8 = undefined,
+
+    fn init(run: *InvalidationRun) !void {
+        run.* = .{ .tmp = testing.tmpDir(.{}) };
+        errdefer run.tmp.cleanup();
+        try run.set.create(&run.tmp);
+        errdefer run.set.deinit();
+        run.progress = try testingDbPath(&run.progress_buffer, run.tmp.sub_path[0..], "progress");
+    }
+
+    fn deinit(run: *InvalidationRun) void {
+        run.set.deinit();
+        run.tmp.cleanup();
+    }
+
+    fn job(run: *const InvalidationRun) Job {
+        return .{ .kind = .source_invalidate, .main = run.set.main, .progress = run.progress };
+    }
+
+    /// After a killed, power-lost or failed run: an invalidation the run
+    /// acted on (the WAL released) is durable; the history accounts for
+    /// main's WAL (invalidated with reason copy_lag, or its archive
+    /// replays to main's file, so no frame was given up without a
+    /// record); status reports what the state holds; and the set goes on.
+    /// Returns whether the history is invalidated.
+    fn check(run: *InvalidationRun) !bool {
+        const reported = try Reported.read(run.progress);
+        var db = try source_fx.open(run.set.main);
+        defer db.deinit();
+        if (reported.invalidated) try testing.expect((try source_fx.loadState(run.set.main)).invalidation != null);
+        try testing.expect(!(try db.checkpoint(.truncate)).members()[0].busy);
+        try testing.expect(try source_fx.historyAccounted(&run.set));
+        const state = try source_fx.loadState(run.set.main);
+        const status = try db.replicationStatus(testing.allocator);
+        try testing.expectEqual(state.invalidation != null, status.invalidated);
+        if (state.invalidation) |inval| {
+            try testing.expectEqual(@import("cwal/repl_state.zig").InvalidationReason.copy_lag, inval.reason);
+            try testing.expectEqual(Database.ReplicationInvalidationReason.copy_lag, status.invalidation_reason);
+        }
+        try source_fx.insertRows(&db, 200, 2);
+        try testing.expect(!(try db.checkpoint(.truncate)).members()[0].busy);
+        try testing.expect(try source_fx.historyAccounted(&run.set));
+        return state.invalidation != null;
+    }
+};
+
+/// Kill an invalidation run at every event in turn until one finishes,
+/// with the power-loss model on when `power_loss`. Returns the runs.
+fn sweepInvalidation(comptime label: []const u8, power_loss: bool) !Stats {
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var run: InvalidationRun = undefined;
+        try run.init();
+        defer run.deinit();
+        const job = run.job();
+        var at_buffer: [24]u8 = undefined;
+        var seed_buffer: [24]u8 = undefined;
+        const seed = try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0);
+        const env: []const [2][:0]const u8 = if (power_loss)
+            &.{ try crashAtEnv(&at_buffer, at), .{ "CWAL_POWERLOSS", "1" }, .{ "CWAL_SEED", seed } }
+        else
+            &.{try crashAtEnv(&at_buffer, at)};
+        const outcome = runChild(env, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        const invalidated = run.check() catch |err| {
+            std.debug.print(label ++ ": crash at event {d}: {s}\n", .{ at, @errorName(err) });
+            return err;
+        };
+        if (outcome == .finished) try testing.expect(invalidated);
+        // `at_start`: not invalidated; `advanced`: invalidated.
+        stats.add(outcome, @intFromBool(invalidated), 0);
+        if (outcome == .finished) return stats;
+    }
+    return error.SweepTooLong;
+}
+
+test "an invalidation killed at every event is durable before the WAL is released, or nothing is given up" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const stats = try sweepInvalidation("invalidation", false);
+    std.debug.print("invalidation: {d} runs, {d} killed, {d} not invalidated, {d} invalidated\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+}
+
+fn expectKilledAt(point: []const u8, outcome: Outcome) !void {
+    if (outcome == .killed) return;
+    std.debug.print("{s}: not reached ({s})\n", .{ point, @tagName(outcome) });
+    return error.PointNotReached;
+}
+
+test "the source killed at each named step of the copy, cut and invalidation" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (copy_cut_points) |point| {
+        var run: CutRun = undefined;
+        try run.init();
+        defer run.deinit();
+        const job = run.job();
+        expectKilledAt(point, runChild(&.{.{ "CWAL_KILL", point }}, &job)) catch |err| return err;
+        _ = run.check() catch |err| {
+            std.debug.print("source cut: killed at {s}: {s}\n", .{ point, @errorName(err) });
+            return err;
+        };
+    }
+    for (invalidation_points) |point| {
+        var run: InvalidationRun = undefined;
+        try run.init();
+        defer run.deinit();
+        const job = run.job();
+        expectKilledAt(point, runChild(&.{.{ "CWAL_KILL", point }}, &job)) catch |err| return err;
+        _ = run.check() catch |err| {
+            std.debug.print("invalidation: killed at {s}: {s}\n", .{ point, @errorName(err) });
+            return err;
+        };
+    }
+}
+
+test "A2: power loss at every event of an invalidation leaves it durable before the WAL is released, or nothing given up" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const stats = try sweepInvalidation("invalidation, power loss", true);
+    std.debug.print("invalidation, power loss: {d} runs, {d} killed, {d} not invalidated, {d} invalidated\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+}
+
+test "A2: ENOSPC or EIO at each state write or sync of an invalidation keeps the frames until a durable record" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{ "repl-state-write", "repl-state-sync" }) |tag| {
+        var faults: usize = 0;
+        var n: u64 = 1;
+        while (n <= max_runs) : (n += 1) {
+            var run: InvalidationRun = undefined;
+            try run.init();
+            defer run.deinit();
+            const job = run.job();
+            var n_buffer: [24]u8 = undefined;
+            const env = [_][2][:0]const u8{
+                .{ "CWAL_FAIL_TAG", tag },
+                .{ "CWAL_FAIL_AT", try std.fmt.bufPrintSentinel(&n_buffer, "{d}", .{n}, 0) },
+                .{ "CWAL_FAIL_KIND", "full" },
+            };
+            try testing.expectEqual(Outcome.finished, runChild(&env, &job));
+            const reported = try Reported.read(run.progress);
+            _ = run.check() catch |err| {
+                std.debug.print("{s} failed at {d}: {s}\n", .{ tag, n, @errorName(err) });
+                return err;
+            };
+            if (reported.failures == 0) break;
+            faults += 1;
+        } else return error.SweepTooLong;
+        std.debug.print("{s}: {d} failed stores\n", .{ tag, faults });
+        try testing.expect(faults > 0);
     }
 }
