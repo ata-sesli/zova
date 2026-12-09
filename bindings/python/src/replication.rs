@@ -354,8 +354,13 @@ impl PyStandby {
         let standby = self.standby()?;
         let token = token.inner;
         py.detach(|| loop {
+            // As when the native close ends a blocked wait: ZOVA_MISUSE.
             if self.closed.load(Ordering::Acquire) {
-                return Err(closed_error("standby"));
+                return Err(zova_error(zova_rust::Error::Zova {
+                    status: zova_rust::Status::Misuse,
+                    status_name: zova_rust::Status::Misuse.name(),
+                    message: Some("standby is closed".into()),
+                }));
             }
             let slice = match deadline {
                 None => WAIT_SLICE,
