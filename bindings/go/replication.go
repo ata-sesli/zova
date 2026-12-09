@@ -296,6 +296,72 @@ func (db *DB) ReadEnvelope(historyID string, k uint64) ([]byte, error) {
 	return envelope, err
 }
 
+// ExportBootstrap writes a bootstrap of the live set to destDir, a directory
+// that must not exist yet: the files CreateStandby starts a standby from, at
+// the returned cut of the current history. Other handles keep committing
+// meanwhile. A non-empty standbyName (1 to 64 bytes) also registers that
+// standby for retention at the cut, so the history keeps every envelope after
+// it until the standby acknowledges or is forgotten; with an empty name,
+// register it with Acknowledge before a later cut starts a new segment. After
+// an error the files it wrote are removed. It needs a read-write handle
+// (StatusReadOnly) outside a transaction, on a set with replication
+// (StatusMisuse).
+func (db *DB) ExportBootstrap(destDir, standbyName string) (ReplicationPosition, error) {
+	var position ReplicationPosition
+	err := db.withLock(func() error {
+		dir := C.CString(destDir)
+		defer C.free(unsafe.Pointer(dir))
+		out := (*C.zova_replication_position)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_replication_position{}))))
+		defer C.free(unsafe.Pointer(out))
+		request := C.zova_database_export_bootstrap_request{db: db.ptr, dest_dir: dir, out_position: out}
+		if standbyName != "" {
+			name := C.CString(standbyName)
+			defer C.free(unsafe.Pointer(name))
+			request.standby_name = name
+		}
+		if err := statusFromDB(db, C.zova_database_export_bootstrap(&request)); err != nil {
+			return err
+		}
+		position = positionFromC(out)
+		return nil
+	})
+	return position, err
+}
+
+// Acknowledge reports that standby standbyName (1 to 64 bytes) received every
+// envelope through received and applied every one through applied. The
+// history keeps every envelope after the lowest received position (or export
+// registration) of its registered standbys, up to the retention limit under
+// the set's policy. Positions only advance; the first acknowledgement of a new
+// name registers it (at most 32). Another history:
+// StatusReplicationHistoryMismatch; a standby that retention expired, or a
+// position whose next envelope is gone: StatusReplicationHistoryUnavailable
+// (bootstrap it again, or ForgetStandby); a position past the last cut,
+// applied past received, a bad name or a 33rd name: StatusInvalidArgument. It
+// needs a read-write handle outside a transaction.
+func (db *DB) Acknowledge(standbyName string, received, applied ReplicationPosition) error {
+	if len(received.HistoryID) != C.ZOVA_REPLICATION_HISTORY_ID_LEN || len(applied.HistoryID) != C.ZOVA_REPLICATION_HISTORY_ID_LEN {
+		return statusWithMessage(C.ZOVA_INVALID_ARGUMENT, "history id must be 32 hexadecimal characters")
+	}
+	return db.withLock(func() error {
+		name := C.CString(standbyName)
+		defer C.free(unsafe.Pointer(name))
+		request := C.zova_database_acknowledge_request{db: db.ptr, standby_name: name, received: positionToC(received), applied: positionToC(applied)}
+		return statusFromDB(db, C.zova_database_acknowledge(&request))
+	})
+}
+
+// ForgetStandby stops retaining history for standby standbyName; segments
+// only it held are reclaimed. An unknown name is not an error. It needs a
+// read-write handle outside a transaction.
+func (db *DB) ForgetStandby(standbyName string) error {
+	return db.withLock(func() error {
+		name := C.CString(standbyName)
+		defer C.free(unsafe.Pointer(name))
+		return statusFromDB(db, C.zova_database_forget_standby(db.ptr, name))
+	})
+}
+
 // ProducerOptions are the options of OpenProducer.
 type ProducerOptions struct {
 	// MinCutIntervalMs overrides the set's minimum time between cuts for this
@@ -688,4 +754,13 @@ func positionFromC(position *C.zova_replication_position) ReplicationPosition {
 		HistoryID: C.GoStringN(&position.history_id[0], C.ZOVA_REPLICATION_HISTORY_ID_LEN),
 		K:         uint64(position.k),
 	}
+}
+
+// positionToC converts a position whose HistoryID has the ABI's length.
+func positionToC(position ReplicationPosition) C.zova_replication_position {
+	raw := C.zova_replication_position{k: C.uint64_t(position.K)}
+	for i := 0; i < len(position.HistoryID); i++ {
+		raw.history_id[i] = C.char(position.HistoryID[i])
+	}
+	return raw
 }
