@@ -747,8 +747,13 @@ fn raiseMarkerCounter(conn: *cwal.Conn) Error!void {
             else => return error.Sqlite,
         }
     }
+    // A compare-and-swap loop, not `@atomicRmw(.Max)`: GCC has no
+    // `__atomic_fetch_max` for the generated C to call.
     const page = conn.snap.?;
-    _ = @atomicRmw(u64, &page.ctr, .Max, newest, .seq_cst);
+    var current = @atomicLoad(u64, &page.ctr, .seq_cst);
+    while (current < newest) {
+        current = @cmpxchgWeak(u64, &page.ctr, current, newest, .seq_cst, .seq_cst) orelse return;
+    }
 }
 
 /// `<main>-stores` for `main_path`, absolute, so that the bound-store rows
