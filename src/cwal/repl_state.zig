@@ -27,7 +27,8 @@
 //! contradicts the state (`checkHistory`), is `ReplicationStateCorrupt`.
 //!
 //! Normal commits never call this module: only copies, seals, membership
-//! steps and invalidations store the state (#360, #361).
+//! steps, invalidations, cuts and the retention steps (acknowledgements,
+//! `forgetStandby`, option changes) store the state (#360, #361, #364).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -54,6 +55,14 @@ pub const max_members = 31;
 pub const member_len = 64;
 pub const header_len = 128;
 pub const crc_offset = slot_len - 4;
+/// Registered standbys of the history's retention (#364).
+pub const max_standbys = 32;
+pub const standby_len = 128;
+pub const max_standby_name = 64;
+pub const standbys_offset = header_len + max_members * member_len;
+comptime {
+    std.debug.assert(standbys_offset + max_standbys * standby_len <= crc_offset);
+}
 pub const dir_suffix = "-repl";
 pub const file_name = "state";
 
@@ -103,6 +112,40 @@ pub const Invalidation = struct {
     time: i64,
 };
 
+/// A standby the history retains envelopes for (#364): named by the
+/// caller. `registered_k` is where a bootstrap export registered it, a
+/// retention floor only: it says nothing about what the standby received
+/// or applied. `received_k`/`applied_k` are what the caller acknowledged;
+/// 0 when nothing was.
+pub const Standby = struct {
+    /// 0: a free record.
+    name_len: u32 = 0,
+    name: [max_standby_name]u8 = @splat(0),
+    registered_k: u64 = 0,
+    received_k: u64 = 0,
+    applied_k: u64 = 0,
+    /// Nonzero: retention reclaimed envelopes this standby still needed;
+    /// the history holds nothing before this k. The standby must bootstrap
+    /// again (or be forgotten).
+    expired_k: u64 = 0,
+    /// Unix seconds of the last registration or acknowledgement.
+    time: i64 = 0,
+
+    pub fn used(self: *const Standby) bool {
+        return self.name_len != 0;
+    }
+
+    pub fn nameSlice(self: *const Standby) []const u8 {
+        return self.name[0..self.name_len];
+    }
+
+    /// The last envelope this standby no longer needs from the history:
+    /// it holds everything up to it.
+    pub fn floor(self: *const Standby) u64 {
+        return @max(self.registered_k, self.received_k);
+    }
+};
+
 pub const State = struct {
     history_id: [16]u8,
     policy: Policy = .invalidate,
@@ -116,6 +159,23 @@ pub const State = struct {
     /// The last envelope durable in the retained history (0: none yet).
     durable_k: u64 = 0,
     members: [max_members]Member = @splat(.{}),
+    /// Bytes of the retained history's segment files, as of the last cut
+    /// or retention step (#364).
+    history_bytes: u64 = 0,
+    /// The backpressure policy's retention gate (#364): the retained
+    /// history is over the retention limit with segments that registered
+    /// standbys still need. New write transactions fail with
+    /// `ReplicationBackpressure` while it is set.
+    retention_full: bool = false,
+    standbys: [max_standbys]Standby = @splat(.{}),
+
+    /// The record named `name`, if any.
+    pub fn findStandby(state: *State, name: []const u8) ?*Standby {
+        for (&state.standbys) |*sb| {
+            if (sb.used() and std.mem.eql(u8, sb.nameSlice(), name)) return sb;
+        }
+        return null;
+    }
 };
 
 /// Encode `state` as a slot with sequence number `seq`.
@@ -139,6 +199,8 @@ pub fn encodeSlot(state: *const State, seq: u64, out: *[slot_len]u8) void {
     }
     put64(out, 96, state.first_k);
     put64(out, 104, state.durable_k);
+    put64(out, 112, state.history_bytes);
+    put32(out, 120, @intFromBool(state.retention_full));
     for (state.members, 0..) |member, index| {
         const off = header_len + index * member_len;
         put32(out, off, @backingInt(member.status));
@@ -151,6 +213,17 @@ pub fn encodeSlot(state: *const State, seq: u64, out: *[slot_len]u8) void {
         @memcpy(out[off + 40 ..][0..8], &member.salts);
         @memcpy(out[off + 48 ..][0..8], &member.checksum);
         @memcpy(out[off + 56 ..][0..8], &member.seal_salts);
+    }
+    for (state.standbys, 0..) |sb, index| {
+        if (!sb.used()) continue;
+        const off = standbys_offset + index * standby_len;
+        put32(out, off, sb.name_len);
+        put64(out, off + 8, sb.registered_k);
+        put64(out, off + 16, sb.received_k);
+        put64(out, off + 24, sb.applied_k);
+        put64(out, off + 32, sb.expired_k);
+        put64(out, off + 40, @bitCast(sb.time));
+        @memcpy(out[off + 64 ..][0..max_standby_name], &sb.name);
     }
     put32(out, crc_offset, crc32c.hash(out[0..crc_offset]));
     if (std.debug.runtime_safety) {
@@ -193,7 +266,13 @@ pub fn decodeSlot(bytes: *const [slot_len]u8) Error!Decoded {
     state.first_k = get64(bytes, 96);
     state.durable_k = get64(bytes, 104);
     if (state.first_k == 0 or state.durable_k + 1 < state.first_k) return error.ReplicationStateCorrupt;
-    if (!std.mem.allEqual(u8, bytes[112..header_len], 0)) return error.ReplicationStateCorrupt;
+    state.history_bytes = get64(bytes, 112);
+    state.retention_full = switch (get32(bytes, 120)) {
+        0 => false,
+        1 => true,
+        else => return error.ReplicationStateCorrupt,
+    };
+    if (get32(bytes, 124) != 0) return error.ReplicationStateCorrupt;
     for (&state.members, 0..) |*member, index| {
         const off = header_len + index * member_len;
         member.* = .{
@@ -213,7 +292,33 @@ pub fn decodeSlot(bytes: *const [slot_len]u8) Error!Decoded {
         } else if (member.incarnation == 0) return error.ReplicationStateCorrupt;
         if (member.seal == .none and (member.seal_frame != 0 or !std.mem.allEqual(u8, &member.seal_salts, 0))) return error.ReplicationStateCorrupt;
     }
-    if (!std.mem.allEqual(u8, bytes[header_len + max_members * member_len .. crc_offset], 0)) return error.ReplicationStateCorrupt;
+    for (&state.standbys, 0..) |*sb, index| {
+        const off = standbys_offset + index * standby_len;
+        const record = bytes[off .. off + standby_len];
+        const name_len = get32(bytes, off);
+        if (name_len == 0) {
+            if (!std.mem.allEqual(u8, record, 0)) return error.ReplicationStateCorrupt;
+            continue;
+        }
+        if (name_len > max_standby_name) return error.ReplicationStateCorrupt;
+        sb.* = .{
+            .name_len = name_len,
+            .name = bytes[off + 64 ..][0..max_standby_name].*,
+            .registered_k = get64(bytes, off + 8),
+            .received_k = get64(bytes, off + 16),
+            .applied_k = get64(bytes, off + 24),
+            .expired_k = get64(bytes, off + 32),
+            .time = @bitCast(get64(bytes, off + 40)),
+        };
+        if (get32(bytes, off + 4) != 0 or !std.mem.allEqual(u8, record[48..64], 0)) return error.ReplicationStateCorrupt;
+        if (!std.mem.allEqual(u8, sb.name[name_len..], 0)) return error.ReplicationStateCorrupt;
+        if (sb.applied_k > sb.received_k or sb.received_k > state.durable_k or sb.registered_k > state.durable_k) return error.ReplicationStateCorrupt;
+        if (sb.expired_k > state.durable_k + 1) return error.ReplicationStateCorrupt;
+        for (state.standbys[0..index]) |other| {
+            if (other.used() and std.mem.eql(u8, other.nameSlice(), sb.nameSlice())) return error.ReplicationStateCorrupt;
+        }
+    }
+    if (!std.mem.allEqual(u8, bytes[standbys_offset + max_standbys * standby_len .. crc_offset], 0)) return error.ReplicationStateCorrupt;
     return .{ .seq = seq, .state = state };
 }
 

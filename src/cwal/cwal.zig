@@ -2176,7 +2176,7 @@ comptime {
     std.debug.assert(@offsetOf(Data, "fenced") == 3792);
     std.debug.assert(@offsetOf(SnapPage, "stamps") == 9632);
     std.debug.assert(@offsetOf(SnapPage, "repl") == 11368);
-    std.debug.assert(@sizeOf(ReplShared) == 552);
+    std.debug.assert(@sizeOf(ReplShared) == 560);
     std.debug.assert(@offsetOf(SnapPage, "repl") + @offsetOf(ReplShared, "standby_applied_k") == 11648);
     std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
 }
@@ -3204,7 +3204,7 @@ pub const Conn = struct {
         _ = try r.lock(true);
         defer r.unlock();
         var members: [max_members]?repl_history.Member = @splat(null);
-        const k = try conn.replCutOpen(r, &members);
+        const k = try conn.replCutOpen(r, &members, null);
         conn.rollbackOpen();
         return k;
     }
@@ -3213,7 +3213,7 @@ pub const Conn = struct {
     /// snapshot of every member), collect `members` at it and take cut k.
     /// On success the read transaction stays open for the caller to end
     /// (`rollbackOpen`); on an error it is rolled back.
-    fn replCutOpen(conn: *Conn, r: *repl_source.Source, members: *[max_members]?repl_history.Member) ReplError!u64 {
+    fn replCutOpen(conn: *Conn, r: *repl_source.Source, members: *[max_members]?repl_history.Member, standby_name: ?[]const u8) ReplError!u64 {
         conn.full_cut = true;
         const begun = conn.beginRead(0);
         conn.full_cut = false;
@@ -3230,7 +3230,7 @@ pub const Conn = struct {
                 .db = conn.replDb(m) orelse return error.Io,
             };
         }
-        return repl_history.cut(r, members);
+        return repl_history.cut(r, members, standby_name);
     }
 
     /// A member of the cut `replExport` exports: its slot, its schema on
@@ -3244,15 +3244,16 @@ pub const Conn = struct {
     /// k, while other handles may cut k+1 and later. `history_id` is read
     /// under the lock. The read transaction ends when `copy` returns or
     /// fails. Preconditions as `replCut`; `copy` runs no SQL on this
-    /// connection. Returns k.
-    pub fn replExport(conn: *Conn, context: anytype) !u64 {
+    /// connection. `standby_name`: a standby name the cut's state store
+    /// registers at k for retention (#364). Returns k.
+    pub fn replExport(conn: *Conn, context: anytype, standby_name: ?[]const u8) !u64 {
         const r = conn.repl orelse return error.ProtocolViolation;
         if (conn.mode != .cwal or conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         _ = try r.lock(true);
         var locked = true;
         defer if (locked) r.unlock();
         var members: [max_members]?repl_history.Member = @splat(null);
-        const k = try conn.replCutOpen(r, &members);
+        const k = try conn.replCutOpen(r, &members, standby_name);
         defer conn.rollbackOpen();
         const history_id = r.state.history_id;
         // The page size the cut wrote (its archive's): an empty WAL's
@@ -3302,6 +3303,20 @@ pub const Conn = struct {
             if (conn.has(m)) lives[m] = conn.replLive(m);
         }
         return repl_history.tokenPosition(r, &lives);
+    }
+
+    /// Record a standby's acknowledged positions (#364):
+    /// `repl_history.acknowledge`.
+    pub fn replAcknowledge(conn: *Conn, name: []const u8, received: repl_history.Position, applied: repl_history.Position) ReplError!void {
+        const r = conn.repl orelse return error.ProtocolViolation;
+        return repl_history.acknowledge(r, name, received, applied);
+    }
+
+    /// Stop retaining history for a standby (#364):
+    /// `repl_history.forgetStandby`.
+    pub fn replForgetStandby(conn: *Conn, name: []const u8) ReplError!void {
+        const r = conn.repl orelse return error.ProtocolViolation;
+        return repl_history.forgetStandby(r, name);
     }
 
     /// Replace the source history's policy and limits, durably (#361).
