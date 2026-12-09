@@ -25,6 +25,7 @@ const c = @import("sqlite_c");
 const sys = @import("cwal_sys");
 /// The source history of a replication-enabled set (#360).
 pub const repl_source = @import("repl_source.zig");
+pub const repl_history = @import("repl_history.zig");
 
 /// The libc functions that Zig's std declares as well, called through
 /// `std.c` instead of `cwal_sys`: generated C must not declare one function
@@ -2521,6 +2522,8 @@ pub const Conn = struct {
     replica_k: u64 = 0,
     /// The source history (`Options.replication`), or null.
     repl: ?*repl_source.Source = null,
+    /// `replCut`: the next read takes a cut with every member's header.
+    full_cut: bool = false,
 
     // Transaction state.
     txn: Txn = .none,
@@ -3064,6 +3067,81 @@ pub const Conn = struct {
             const live = conn.replLive(m) orelse repl_source.Live{ .salts = @splat(0), .mx = 0, .page_size = page_size };
             r.startMember(m, live, page_size) catch return error.Io;
         }
+    }
+
+    /// A reader of member m's database file through SQLite's own file
+    /// object for it; a read past the file's end gives zeros, as SQLite
+    /// reads it.
+    fn replDb(conn: *Conn, m: usize) ?repl_source.WalReader {
+        const db = conn.db orelse return null;
+        var file: ?*c.sqlite3_file = null;
+        if (c.sqlite3_file_control(db, conn.schemas[m].ptr, c.SQLITE_FCNTL_FILE_POINTER, @ptrCast(&file)) != c.SQLITE_OK) return null;
+        const f = file orelse return null;
+        if (f.pMethods == null) return null;
+        return .{ .ctx = f, .read = replDbRead };
+    }
+
+    fn replDbRead(ctx: *anyopaque, buf: []u8, offset: u64) bool {
+        const file: *c.sqlite3_file = @ptrCast(@alignCast(ctx));
+        const rc = file.pMethods.*.xRead.?(file, buf.ptr, @intCast(buf.len), @intCast(offset));
+        return rc == c.SQLITE_OK or rc == c.SQLITE_IOERR_SHORT_READ;
+    }
+
+    /// Member m's page count in the open read transaction.
+    fn pageCount(conn: *Conn, m: usize) Error!u32 {
+        var buf: [96]u8 = undefined;
+        const sql = std.fmt.bufPrintSentinel(&buf, "pragma \"{s}\".page_count", .{conn.schemas[m]}, 0) catch return error.Io;
+        conn.internal = true;
+        defer conn.internal = false;
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return error.Io;
+        defer _ = c.sqlite3_finalize(stmt);
+        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.Io;
+        return std.math.cast(u32, c.sqlite3_column_int64(stmt, 0)) orelse error.Io;
+    }
+
+    pub const ReplError = Error || repl_source.Error;
+
+    /// Take the next cut of the source history and make its envelope
+    /// durable (#360 part 2): under the history's state lock, a read
+    /// transaction at a cut with every member's header, each member copied
+    /// to its header there, then `repl_history.cut`. Autocommit only.
+    /// Returns the envelope's k.
+    pub fn replCut(conn: *Conn) ReplError!u64 {
+        const r = conn.repl orelse return error.ProtocolViolation;
+        if (conn.mode != .cwal or conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
+        _ = try r.lock(true);
+        defer r.unlock();
+        conn.full_cut = true;
+        const begun = conn.beginRead(0);
+        conn.full_cut = false;
+        try begun;
+        defer conn.rollbackOpen();
+        var members: [max_members]?repl_history.Member = @splat(null);
+        for (0..max_members) |m| {
+            if (!conn.has(m) or conn.pending & slotBit(m) != 0) continue;
+            const h = &conn.cut[m];
+            const psz = std.mem.readInt(u16, h[14..16], native_endian);
+            members[m] = .{
+                .live = .{ .salts = h[32..40].*, .mx = hdrMx(h), .page_size = if (psz == 1) 65536 else psz },
+                .db_pages = try conn.pageCount(m),
+                .wal = conn.replWal(m) orelse return error.Io,
+                .db = conn.replDb(m) orelse return error.Io,
+            };
+        }
+        return repl_history.cut(r, &members);
+    }
+
+    /// Envelope k of the source history, in `allocator`'s memory.
+    pub fn replReadEnvelope(conn: *Conn, a: std.mem.Allocator, history_id: [16]u8, k: u64) ReplError![]u8 {
+        const r = conn.repl orelse return error.ProtocolViolation;
+        return repl_history.readEnvelope(r, a, history_id, k);
+    }
+
+    /// The source history's id and last durable envelope.
+    pub fn replPosition(conn: *Conn) ReplError!repl_history.Position {
+        const r = conn.repl orelse return error.ProtocolViolation;
+        return repl_history.position(r);
     }
 
     /// The source history's status (#361); null on a set without one.
@@ -5250,7 +5328,7 @@ pub const Conn = struct {
     fn readOnce(conn: *Conn, gap_us: u32, start: [:0]const u8, full: bool) Error!void {
         conn.resetTxn();
         errdefer conn.abandonBegin();
-        const headers = try conn.takeCut(full);
+        const headers = try conn.takeCut(full or conn.full_cut);
         if (conn.membershipStale(conn.cut_generation)) return error.Stale;
         try conn.execStart(start);
         conn.txn = .read;

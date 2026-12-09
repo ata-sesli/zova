@@ -186,9 +186,15 @@ pub fn syncParent(path: []const u8) Error!void {
 /// Slots that may have an archive in `<main>-repl` (`repl_state.max_members`).
 const archive_slots = 31;
 
-/// Remove the replication state directory `<main>-repl` and the state file
-/// and archives in it, then sync its parent. Nothing to do when it is absent. Any other
-/// entry in it fails with `ProtocolViolation`, leaving it in place.
+/// The source history's segments (repl_history.zig): `segment-` and 20
+/// digits.
+const segment_prefix = "segment-";
+const segment_digits = 20;
+
+/// Remove the replication state directory `<main>-repl` and the state file,
+/// archives and segments in it, then sync its parent. Nothing to do when it
+/// is absent. Any other entry in it fails with `ProtocolViolation`, leaving
+/// it in place.
 pub fn removeStateDir(main_path: []const u8, dir_suffix: []const u8, file_name: []const u8) Error!void {
     var dir_buf: [max_path]u8 = undefined;
     const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}{s}", .{ main_path, dir_suffix }, 0) catch return error.Io;
@@ -203,6 +209,7 @@ pub fn removeStateDir(main_path: []const u8, dir_suffix: []const u8, file_name: 
             if (sys.unlink(archive.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
         }
     }
+    try removeSegments(dir);
     if (sys.rmdir(dir.ptr) != 0) {
         const errno = std.c._errno().*;
         if (errno == sys.ENOENT) return;
@@ -210,6 +217,24 @@ pub fn removeStateDir(main_path: []const u8, dir_suffix: []const u8, file_name: 
         return error.Io;
     }
     try syncParent(main_path);
+}
+
+fn removeSegments(dir: [:0]const u8) Error!void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return error.Io,
+    };
+    defer handle.close(io);
+    var iterator = handle.iterate();
+    var buf: [max_path]u8 = undefined;
+    while (iterator.next(io) catch return error.Io) |entry| {
+        const name = entry.name;
+        if (name.len != segment_prefix.len + segment_digits or !std.mem.startsWith(u8, name, segment_prefix)) continue;
+        _ = std.fmt.parseUnsigned(u64, name[segment_prefix.len..], 10) catch continue;
+        const path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, name }, 0) catch return error.Io;
+        if (sys.unlink(path.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+    }
 }
 
 /// Whether `<main>-repl` exists.

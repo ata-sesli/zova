@@ -11,8 +11,8 @@ Callers treat envelopes as opaque bytes: they ship them from the source to a
 standby and never parse them. Only Zova writes and reads this format.
 
 Status: format version 1, introduced in the 2.0 development series with
-storage format 16. Nothing writes it yet; it is the contract that the source
-history (#360) and the standby (#363) implement.
+storage format 16. The source history (#360) writes it, and the standby
+(#363) reads and stores it.
 
 ## Versioning
 
@@ -166,6 +166,18 @@ Rules:
 - How files are named, created, made durable and removed, and which envelopes a
   segment file covers, is decided by the source history (#360) and the standby
   (#363). New files follow the directory-sync rule of #302.
+
+### Source history segments
+
+The source keeps its history as `<main>-repl/segment-<first_k>`, where
+`<first_k>` is the segment's `first_k` in 20 decimal digits with leading
+zeros. A cut appends envelope `durable_k + 1` to the newest segment, or
+starts a new segment for it once the newest one holds 64 MiB or more, makes
+the file durable (and, for a new segment, the directory), and only then
+stores the new `durable_k` in the state file. Bytes after envelope
+`durable_k`, and a segment whose `first_k` is later than `durable_k`, are
+left by a cut that did not finish: the next cut truncates or removes them.
+Segments are not removed otherwise yet (retention, #364).
 
 ## Replication state file
 

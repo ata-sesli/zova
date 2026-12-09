@@ -1,0 +1,626 @@
+//! Cuts, envelopes and history segments (#360 part 2;
+//! notes/replication-cuts-360.md, docs/replication-format.md).
+//!
+//! A cut copies every member's committed frames up to the member's header
+//! at the cut (`takeCut(full)` under one unchanged seq), then writes
+//! envelope k = durable_k + 1 into the history's current segment, makes it
+//! durable, and only then stores `durable_k = k` (P-S1). A member's entry
+//! is a delta when the previous envelope had the same incarnation in its
+//! slot: the last archive record of every page copied after the previous
+//! cut's cumulative count. Otherwise it is a bootstrap: every page at the
+//! cut, read from the newest WAL frame at or before the cut's frame, or
+//! else from the database file, both through SQLite's own file objects
+//! while the cut's read transaction holds them.
+//!
+//! After `durable_k` is stored, every record of a member's archive is in a
+//! durable envelope, so the archive is replaced by an empty one whose base
+//! is the cut's cumulative count. Handles that cached the old archive's
+//! descriptor drop it when they see `durable_k` change (`Source.lock`).
+//!
+//! Segments are `<main>-repl/segment-<first_k>`, 20 digits. Envelopes past
+//! `durable_k` are a torn append: the next cut truncates them, and removes
+//! a segment whose first envelope is past `durable_k`.
+
+const std = @import("std");
+const sys = @import("cwal_sys");
+const format = @import("../replication_format.zig");
+const repl_source = @import("repl_source.zig");
+
+const Source = repl_source.Source;
+const Error = repl_source.Error;
+const max_members = repl_source.max_members;
+const crc32c = std.hash.crc.@"CRC-32/ISCSI";
+
+pub const segment_prefix = "segment-";
+pub const segment_digits = 20;
+/// A segment takes no further envelope once it reaches this size.
+pub const default_rotate_bytes: u64 = 64 << 20;
+
+/// What a cut needs of one member, from the handle that took it.
+pub const Member = struct {
+    /// The member's wal-index header at the cut.
+    live: repl_source.Live,
+    /// The member's page count at the cut.
+    db_pages: u32,
+    wal: repl_source.WalReader,
+    /// Reads the member's database file; a read past its end gives zeros.
+    db: repl_source.WalReader,
+};
+
+/// A slot's entry in the last durable envelope.
+const Prev = struct {
+    incarnation: u64,
+    cumulative: u64,
+    db_pages: u32,
+};
+
+/// What a `Source` keeps of its history between cuts. Valid while
+/// `k == durable_k` of the same history.
+pub const Cache = struct {
+    valid: bool = false,
+    k: u64 = 0,
+    history_id: [16]u8 = @splat(0),
+    prev: [max_members]?Prev = @splat(null),
+    /// The segment that holds envelope k; -1 when k is 0.
+    fd: c_int = -1,
+    first_k: u64 = 0,
+    /// Where envelope k + 1 goes in it.
+    end: u64 = 0,
+
+    pub fn close(cache: *Cache) void {
+        if (cache.fd >= 0) _ = sys.close(cache.fd);
+        cache.* = .{};
+    }
+};
+
+/// Refuse to extend or read past an invalidated history.
+fn refuseInvalidated(src: *const Source) Error!void {
+    if (src.state.invalidation) |inval| {
+        if (inval.reason == .discontinuity) return error.ReplicationHistoryDiscontinuity;
+        return error.ReplicationHistoryInvalidated;
+    }
+}
+
+/// Take cut k = durable_k + 1 of `members` (null: not a member of the set
+/// at the cut) and make envelope k durable. The caller holds the state
+/// lock and the cut's read transaction. Returns k.
+pub fn cut(src: *Source, members: *const [max_members]?Member) Error!u64 {
+    std.debug.assert(src.depth > 0);
+    try refuseInvalidated(src);
+    if (members[0] == null) return error.ReplicationStateCorrupt;
+    for (src.state.members, 0..) |st, s| {
+        // Membership does not change on a replicated set yet: every member
+        // of the cut streams, and every stream is a member.
+        if ((st.status == .streaming) != (members[s] != null)) return error.ReplicationStateCorrupt;
+    }
+    for (members, 0..) |maybe, s| {
+        const m = maybe orelse continue;
+        try src.copy(s, m.live, m.wal);
+        try refuseInvalidated(src);
+        const st = &src.state.members[s];
+        if (!std.mem.eql(u8, &st.salts, &m.live.salts) or st.frame != m.live.mx) return error.Io;
+    }
+    try loadCache(src);
+    const k = src.state.durable_k + 1;
+
+    const a = std.heap.c_allocator;
+    var plans: [max_members]?Plan = @splat(null);
+    defer for (&plans) |*p| if (p.*) |*each| each.deinit(a);
+    var len: u64 = format.envelope_header_len + format.crc_len;
+    var entry_count: u32 = 0;
+    for (members, 0..) |maybe, s| {
+        const m = maybe orelse continue;
+        plans[s] = try plan(src, s, m);
+        const p = &plans[s].?;
+        len += format.entry_header_len + @as(u64, p.page_count) * (4 + @as(u64, p.page_size));
+        entry_count += 1;
+    }
+
+    const cache = &src.history;
+    errdefer cache.close();
+    var fresh = false;
+    if (cache.fd < 0 or cache.end >= src.rotate_bytes) {
+        try openSegment(src, k);
+        fresh = true;
+    }
+    var out: Out = try .init(cache.fd, cache.end);
+    defer out.deinit();
+    var head: [format.envelope_header_len]u8 = @splat(0);
+    @memcpy(head[0..4], format.envelope_magic);
+    put32(&head, 4, format.format_version);
+    put64(&head, 8, len);
+    @memcpy(head[16..32], &src.state.history_id);
+    put64(&head, 32, k);
+    put32(&head, 40, entry_count);
+    try out.write(&head);
+    for (members, 0..) |maybe, s| {
+        if (maybe) |m| try writeEntry(src, &out, s, m, &plans[s].?);
+    }
+    var crc_bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &crc_bytes, out.crc.final(), .little);
+    try out.writeRaw(&crc_bytes);
+    try out.flush();
+    std.debug.assert(out.off - cache.end == len);
+    // Bytes of an earlier torn append past this envelope.
+    if (sys.ftruncate(cache.fd, @intCast(out.off)) != 0) return error.Io;
+    if (repl_source.syncDurably(cache.fd) != 0) return error.Io;
+    if (fresh) try repl_source.syncDir(src.dir);
+
+    // The envelope is durable: count it.
+    src.state.durable_k = k;
+    src.store(null) catch |err| {
+        src.state.durable_k = k - 1;
+        return err;
+    };
+    cache.k = k;
+    cache.end += len;
+    for (&cache.prev, members, &plans) |*prev, maybe, p| {
+        prev.* = if (maybe != null) .{ .incarnation = p.?.incarnation, .cumulative = p.?.cumulative, .db_pages = p.?.db_pages } else null;
+    }
+    src.archives_k = k;
+
+    // Every archive record is in a durable envelope now: start each
+    // archive again at the cut. A failure keeps the old archive, which
+    // the next cut reads past.
+    for (members, &plans, 0..) |maybe, p, s| {
+        if (maybe == null) continue;
+        if ((src.archiveBase(s) catch continue) == p.?.cumulative) continue;
+        _ = src.createArchive(s, p.?.incarnation, p.?.page_size, p.?.cumulative) catch {};
+    }
+    return k;
+}
+
+/// One member's entry: header fields and where each page comes from.
+const Plan = struct {
+    kind: format.EntryKind,
+    page_size: u32,
+    db_pages: u32,
+    incarnation: u64,
+    generation: u64,
+    frame: u32,
+    cumulative: u64,
+    page_count: u32,
+    /// Delta: ascending pages, each an archive record index or `zero`.
+    /// Bootstrap: indexed by pgno - 1, a WAL frame or `zero` (the
+    /// database file).
+    sources: []u64,
+
+    const zero = std.math.maxInt(u64);
+
+    fn deinit(p: *Plan, a: std.mem.Allocator) void {
+        a.free(p.sources);
+    }
+};
+
+const DeltaPage = struct { pgno: u32, source: u64 };
+
+fn plan(src: *Source, s: usize, m: Member) Error!Plan {
+    const st = &src.state.members[s];
+    const page_size = try src.archivePageSize(s);
+    var p: Plan = .{
+        .kind = .delta,
+        .page_size = page_size,
+        .db_pages = m.db_pages,
+        .incarnation = st.incarnation,
+        .generation = st.generation,
+        .frame = st.frame,
+        .cumulative = st.cumulative,
+        .page_count = 0,
+        .sources = &.{},
+    };
+    const prev = src.history.prev[s];
+    if (prev == null or prev.?.incarnation != st.incarnation) {
+        p.kind = .bootstrap;
+        p.sources = try bootstrapSources(m, page_size);
+        p.page_count = m.db_pages;
+    } else {
+        p.sources = try deltaSources(src, s, prev.?, st.cumulative, m.db_pages, page_size);
+        p.page_count = @intCast(p.sources.len / 2);
+    }
+    return p;
+}
+
+/// The pages a delta carries, as (pgno, source) pairs flattened into one
+/// slice: the last archive record of each page among the records after
+/// `prev`'s cumulative count, without the pages a later commit cut off;
+/// a page past the smallest size since `prev` that no later record wrote
+/// is zero.
+fn deltaSources(src: *Source, s: usize, prev: Prev, c: u64, db_pages: u32, page_size: u32) Error![]u64 {
+    const a = std.heap.c_allocator;
+    const base = try src.archiveBase(s);
+    if (prev.cumulative < base or prev.cumulative > c) return error.ReplicationStateCorrupt;
+    var latest: std.AutoHashMapUnmanaged(u32, u64) = .empty;
+    defer latest.deinit(a);
+    var min_size = prev.db_pages;
+    var hi: u32 = 0;
+    const fd = try src.archiveFd(s);
+    const rec_len = repl_source.record_header_len + @as(u64, page_size);
+    const batch: u64 = @max(1, (1 << 20) / rec_len);
+    const buf = a.alloc(u8, @intCast(batch * rec_len)) catch return error.Io;
+    defer a.free(buf);
+    var j = prev.cumulative - base;
+    const stop = c - base;
+    while (j < stop) {
+        const n = @min(batch, stop - j);
+        try repl_source.readAll(fd, buf[0..@intCast(n * rec_len)], repl_source.archive_header_len + j * rec_len);
+        for (0..@intCast(n)) |i| {
+            const rec = buf[@intCast(i * rec_len)..][0..repl_source.record_header_len];
+            const pgno = std.mem.readInt(u32, rec[12..16], .little);
+            const size = std.mem.readInt(u32, rec[16..20], .little);
+            if (pgno == 0) return error.ReplicationStateCorrupt;
+            latest.put(a, pgno, j + i) catch return error.Io;
+            hi = @max(hi, pgno);
+            if (size != 0) {
+                min_size = @min(min_size, size);
+                if (size < hi) {
+                    try dropAbove(&latest, size);
+                    hi = size;
+                }
+            }
+        }
+        j += n;
+    }
+    var pages: std.ArrayList(DeltaPage) = .empty;
+    defer pages.deinit(a);
+    var it = latest.iterator();
+    while (it.next()) |e| {
+        if (e.key_ptr.* <= db_pages) pages.append(a, .{ .pgno = e.key_ptr.*, .source = e.value_ptr.* }) catch return error.Io;
+    }
+    var pgno = min_size + 1;
+    while (pgno <= db_pages) : (pgno += 1) {
+        if (!latest.contains(pgno)) pages.append(a, .{ .pgno = pgno, .source = Plan.zero }) catch return error.Io;
+    }
+    std.mem.sort(DeltaPage, pages.items, {}, struct {
+        fn less(_: void, x: DeltaPage, y: DeltaPage) bool {
+            return x.pgno < y.pgno;
+        }
+    }.less);
+    const out = a.alloc(u64, pages.items.len * 2) catch return error.Io;
+    for (pages.items, 0..) |pg, i| {
+        out[2 * i] = pg.pgno;
+        out[2 * i + 1] = pg.source;
+    }
+    return out;
+}
+
+fn dropAbove(map: *std.AutoHashMapUnmanaged(u32, u64), size: u32) Error!void {
+    const a = std.heap.c_allocator;
+    var victims: std.ArrayList(u32) = .empty;
+    defer victims.deinit(a);
+    var it = map.keyIterator();
+    while (it.next()) |key| {
+        if (key.* > size) victims.append(a, key.*) catch return error.Io;
+    }
+    for (victims.items) |key| _ = map.remove(key);
+}
+
+/// Where each page 1..db_pages at the cut comes from: the newest WAL frame
+/// at or before the cut's frame that wrote it (and that no later commit
+/// cut off), else the database file, else (past the smallest size a commit
+/// set) zero.
+fn bootstrapSources(m: Member, page_size: u32) Error![]u64 {
+    const a = std.heap.c_allocator;
+    const out = a.alloc(u64, m.db_pages) catch return error.Io;
+    errdefer a.free(out);
+    // `zero` stands for the database file here; `zero - 1` for a zero page.
+    @memset(out, Plan.zero);
+    // The smallest size a commit set, and the highest page written since
+    // the last commit that cut pages off.
+    var min_size: u32 = std.math.maxInt(u32);
+    var hi: u32 = 0;
+    var h: [24]u8 = undefined;
+    var f: u32 = 1;
+    while (f <= m.live.mx) : (f += 1) {
+        if (!m.wal.read(m.wal.ctx, &h, repl_source.frameOffset(f, page_size))) return error.Io;
+        if (!std.mem.eql(u8, h[8..16], &m.live.salts)) return error.Io;
+        const pgno = std.mem.readInt(u32, h[0..4], .big);
+        const size = std.mem.readInt(u32, h[4..8], .big);
+        if (pgno == 0) return error.Io;
+        if (pgno <= m.db_pages) out[pgno - 1] = f;
+        hi = @max(hi, pgno);
+        if (size == 0) continue;
+        // Pages past `size` are cut off: the file's (below the smallest
+        // size) and the frames' (below `hi`).
+        const top = if (size < min_size) m.db_pages else @min(hi, m.db_pages);
+        min_size = @min(min_size, size);
+        if (size < top) @memset(out[size..top], zero_page);
+        hi = @min(hi, size);
+    }
+    return out;
+}
+
+const zero_page = Plan.zero - 1;
+
+fn writeEntry(src: *Source, out: *Out, s: usize, m: Member, p: *const Plan) Error!void {
+    var h: [format.entry_header_len]u8 = @splat(0);
+    put32(&h, 0, @intCast(s));
+    put32(&h, 4, @backingInt(p.kind));
+    put32(&h, 8, p.page_size);
+    put32(&h, 12, p.db_pages);
+    put64(&h, 16, p.incarnation);
+    put64(&h, 24, p.generation);
+    put32(&h, 32, p.frame);
+    put64(&h, 40, p.cumulative);
+    put32(&h, 48, p.page_count);
+    try out.write(&h);
+    const a = std.heap.c_allocator;
+    const rec_len = repl_source.record_header_len + @as(usize, p.page_size);
+    const buf = a.alloc(u8, rec_len) catch return error.Io;
+    defer a.free(buf);
+    const image = buf[repl_source.record_header_len..];
+    var pgno_bytes: [4]u8 = undefined;
+    switch (p.kind) {
+        .delta => {
+            const fd = if (p.page_count != 0) try src.archiveFd(s) else -1;
+            var i: usize = 0;
+            while (i < p.sources.len) : (i += 2) {
+                const pgno: u32 = @intCast(p.sources[i]);
+                const source = p.sources[i + 1];
+                if (source == Plan.zero) {
+                    @memset(image, 0);
+                } else {
+                    try repl_source.readAll(fd, buf, repl_source.archive_header_len + source * rec_len);
+                    var crc = crc32c.init();
+                    crc.update(buf[0..20]);
+                    crc.update(image);
+                    if (crc.final() != std.mem.readInt(u32, buf[20..24], .little) or
+                        std.mem.readInt(u32, buf[12..16], .little) != pgno) return error.ReplicationStateCorrupt;
+                }
+                std.mem.writeInt(u32, &pgno_bytes, pgno, .little);
+                try out.write(&pgno_bytes);
+                try out.write(image);
+            }
+        },
+        .bootstrap => {
+            for (p.sources, 1..) |source, pgno| {
+                if (source == zero_page) {
+                    @memset(image, 0);
+                } else if (source == Plan.zero) {
+                    if (!m.db.read(m.db.ctx, image, (pgno - 1) * @as(u64, p.page_size))) return error.Io;
+                } else {
+                    if (!m.wal.read(m.wal.ctx, image, repl_source.frameOffset(@intCast(source), p.page_size) + 24)) return error.Io;
+                }
+                std.mem.writeInt(u32, &pgno_bytes, @intCast(pgno), .little);
+                try out.write(&pgno_bytes);
+                try out.write(image);
+            }
+        },
+    }
+}
+
+/// Buffered writes at increasing offsets, with the envelope's running CRC.
+const Out = struct {
+    fd: c_int,
+    off: u64,
+    buf: []u8,
+    len: usize = 0,
+    crc: crc32c = crc32c.init(),
+
+    fn init(fd: c_int, off: u64) Error!Out {
+        const buf = std.heap.c_allocator.alloc(u8, 1 << 20) catch return error.Io;
+        return .{ .fd = fd, .off = off, .buf = buf };
+    }
+
+    fn deinit(o: *Out) void {
+        std.heap.c_allocator.free(o.buf);
+    }
+
+    fn write(o: *Out, bytes: []const u8) Error!void {
+        o.crc.update(bytes);
+        try o.writeRaw(bytes);
+    }
+
+    fn writeRaw(o: *Out, bytes: []const u8) Error!void {
+        var rest = bytes;
+        while (rest.len != 0) {
+            if (o.len == o.buf.len) try o.flush();
+            const n = @min(rest.len, o.buf.len - o.len);
+            @memcpy(o.buf[o.len..][0..n], rest[0..n]);
+            o.len += n;
+            rest = rest[n..];
+        }
+    }
+
+    fn flush(o: *Out) Error!void {
+        try repl_source.writeAll(o.fd, o.buf[0..o.len], o.off);
+        o.off += o.len;
+        o.len = 0;
+    }
+};
+
+// ---------------------------------------------------------------------
+// Segments
+// ---------------------------------------------------------------------
+
+fn segmentPath(src: *const Source, first_k: u64, buf: []u8) Error![:0]u8 {
+    return std.fmt.bufPrintSentinel(buf, "{s}/" ++ segment_prefix ++ "{d:0>20}", .{ src.dir, first_k }, 0) catch error.Io;
+}
+
+/// The first k of every segment file, ascending.
+fn listSegments(src: *const Source, a: std.mem.Allocator) Error![]u64 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = std.Io.Dir.cwd().openDir(io, src.dir, .{ .iterate = true }) catch return error.Io;
+    defer dir.close(io);
+    var list: std.ArrayList(u64) = .empty;
+    errdefer list.deinit(a);
+    var iterator = dir.iterate();
+    while (iterator.next(io) catch return error.Io) |entry| {
+        const name = entry.name;
+        if (name.len != segment_prefix.len + segment_digits or !std.mem.startsWith(u8, name, segment_prefix)) continue;
+        const first_k = std.fmt.parseInt(u64, name[segment_prefix.len..], 10) catch continue;
+        if (first_k == 0) return error.ReplicationStateCorrupt;
+        list.append(a, first_k) catch return error.Io;
+    }
+    std.mem.sort(u64, list.items, {}, std.sort.asc(u64));
+    return list.toOwnedSlice(a) catch error.Io;
+}
+
+/// Check segment `fd`'s header: a source segment of this history starting
+/// at `first_k`.
+fn checkHeader(src: *const Source, fd: c_int, first_k: u64) Error!void {
+    var h: [format.segment_header_len]u8 = undefined;
+    try repl_source.readAll(fd, &h, 0);
+    const header = format.SegmentHeader.decode(&h) catch |err| switch (err) {
+        error.UnsupportedZovaVersion => return error.UnsupportedZovaVersion,
+        error.ReplicationFormatCorrupt => return error.ReplicationStateCorrupt,
+    };
+    if (header.role != .source or header.first_k != first_k or !std.mem.eql(u8, &header.history_id, &src.state.history_id)) return error.ReplicationStateCorrupt;
+}
+
+/// The offset of envelope `k` in segment `fd` that starts at `first_k`,
+/// and its length, walking the envelope headers.
+fn seek(src: *const Source, fd: c_int, first_k: u64, k: u64) Error!struct { off: u64, len: u64 } {
+    var off: u64 = format.segment_header_len;
+    var at = first_k;
+    while (true) : (at += 1) {
+        var h: [format.envelope_header_len]u8 = undefined;
+        try repl_source.readAll(fd, &h, off);
+        if (!std.mem.eql(u8, h[0..4], format.envelope_magic)) return error.ReplicationStateCorrupt;
+        if (get32(&h, 4) != format.format_version) return error.UnsupportedZovaVersion;
+        const len = get64(&h, 8);
+        if (len < format.min_envelope_len or get64(&h, 32) != at or !std.mem.eql(u8, h[16..32], &src.state.history_id)) return error.ReplicationStateCorrupt;
+        if (at == k) return .{ .off = off, .len = len };
+        off += len;
+    }
+}
+
+/// Bring `src.history` to `durable_k`: find the segment that holds it,
+/// read its last envelope's entries, cut a torn tail, and remove
+/// segments that start past it.
+fn loadCache(src: *Source) Error!void {
+    const cache = &src.history;
+    if (cache.valid and cache.k == src.state.durable_k and std.mem.eql(u8, &cache.history_id, &src.state.history_id)) return;
+    cache.close();
+    const a = std.heap.c_allocator;
+    const k = src.state.durable_k;
+    const firsts = try listSegments(src, a);
+    defer a.free(firsts);
+    var removed = false;
+    var holder: ?u64 = null;
+    for (firsts) |first_k| {
+        if (first_k > k) {
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const path = try segmentPath(src, first_k, &buf);
+            if (std.c.unlink(path.ptr) != 0) return error.Io;
+            removed = true;
+        } else holder = first_k;
+    }
+    if (removed) try repl_source.syncDir(src.dir);
+    var next: Cache = .{ .valid = true, .k = k, .history_id = src.state.history_id };
+    if (k != 0) {
+        const first_k = holder orelse return error.ReplicationStateCorrupt;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try segmentPath(src, first_k, &buf);
+        const fd = repl_source.openFile(path, sys.O_RDWR | sys.O_CLOEXEC, 0);
+        if (fd < 0) return error.ReplicationStateCorrupt;
+        errdefer _ = sys.close(fd);
+        try checkHeader(src, fd, first_k);
+        const last = try seek(src, fd, first_k, k);
+        var h: [format.envelope_header_len]u8 = undefined;
+        try repl_source.readAll(fd, &h, last.off);
+        var off = last.off + format.envelope_header_len;
+        for (0..get32(&h, 40)) |_| {
+            var e: [format.entry_header_len]u8 = undefined;
+            try repl_source.readAll(fd, &e, off);
+            const slot = get32(&e, 0);
+            if (slot >= max_members) return error.ReplicationStateCorrupt;
+            const page_size = get32(&e, 8);
+            next.prev[slot] = .{ .incarnation = get64(&e, 16), .cumulative = get64(&e, 40), .db_pages = get32(&e, 12) };
+            off += format.entry_header_len + @as(u64, get32(&e, 48)) * (4 + @as(u64, page_size));
+        }
+        if (off + format.crc_len != last.off + last.len) return error.ReplicationStateCorrupt;
+        next.fd = fd;
+        next.first_k = first_k;
+        next.end = last.off + last.len;
+        // A torn append after envelope k.
+        if (sys.ftruncate(fd, @intCast(next.end)) != 0) return error.Io;
+    }
+    cache.* = next;
+}
+
+/// Start segment `first_k` for envelope `first_k`. Made durable with the
+/// envelope (`cut`).
+fn openSegment(src: *Source, first_k: u64) Error!void {
+    const cache = &src.history;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try segmentPath(src, first_k, &buf);
+    const fd = repl_source.openFile(path, sys.O_RDWR | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o644);
+    if (fd < 0) return error.Io;
+    errdefer _ = sys.close(fd);
+    var h: [format.segment_header_len]u8 = undefined;
+    (format.SegmentHeader{ .role = .source, .history_id = src.state.history_id, .first_k = first_k }).encode(&h);
+    try repl_source.writeAll(fd, &h, 0);
+    if (cache.fd >= 0) _ = sys.close(cache.fd);
+    cache.fd = fd;
+    cache.first_k = first_k;
+    cache.end = format.segment_header_len;
+}
+
+// ---------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------
+
+/// Envelope `k` of history `history_id`, in `allocator`'s memory. Takes
+/// the state lock.
+pub fn readEnvelope(src: *Source, allocator: std.mem.Allocator, history_id: [16]u8, k: u64) Error![]u8 {
+    _ = try src.lock(true);
+    defer src.unlock();
+    if (!std.mem.eql(u8, &history_id, &src.state.history_id)) return error.ReplicationHistoryMismatch;
+    if (k > src.state.durable_k) {
+        try refuseInvalidated(src);
+        return error.ReplicationEnvelopeNotReady;
+    }
+    if (k < src.state.first_k) return error.ReplicationHistoryUnavailable;
+    const a = std.heap.c_allocator;
+    const firsts = try listSegments(src, a);
+    defer a.free(firsts);
+    var holder: ?u64 = null;
+    for (firsts) |first_k| {
+        if (first_k <= k) holder = first_k;
+    }
+    const first_k = holder orelse return error.ReplicationStateCorrupt;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try segmentPath(src, first_k, &buf);
+    const fd = repl_source.openFile(path, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    if (fd < 0) return error.ReplicationStateCorrupt;
+    defer _ = sys.close(fd);
+    try checkHeader(src, fd, first_k);
+    const at = try seek(src, fd, first_k, k);
+    const bytes = allocator.alloc(u8, std.math.cast(usize, at.len) orelse return error.Io) catch return error.Io;
+    errdefer allocator.free(bytes);
+    try repl_source.readAll(fd, bytes, at.off);
+    _ = format.decode(bytes) catch |err| switch (err) {
+        error.UnsupportedZovaVersion => return error.UnsupportedZovaVersion,
+        error.ReplicationFormatCorrupt => return error.ReplicationStateCorrupt,
+    };
+    return bytes;
+}
+
+pub const Position = struct {
+    history_id: [16]u8,
+    /// The last durable envelope; 0 before the first cut.
+    k: u64,
+};
+
+/// The history's position: its id and the last durable envelope.
+pub fn position(src: *Source) Error!Position {
+    _ = try src.lock(true);
+    defer src.unlock();
+    return .{ .history_id = src.state.history_id, .k = src.state.durable_k };
+}
+
+fn get32(bytes: []const u8, off: usize) u32 {
+    return std.mem.readInt(u32, bytes[off..][0..4], .little);
+}
+
+fn get64(bytes: []const u8, off: usize) u64 {
+    return std.mem.readInt(u64, bytes[off..][0..8], .little);
+}
+
+fn put32(bytes: []u8, off: usize, value: u32) void {
+    std.mem.writeInt(u32, bytes[off..][0..4], value, .little);
+}
+
+fn put64(bytes: []u8, off: usize, value: u64) void {
+    std.mem.writeInt(u64, bytes[off..][0..8], value, .little);
+}
