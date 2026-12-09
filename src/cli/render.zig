@@ -42,8 +42,12 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  zova backup [--json] [--no-verify] [--progress] <source.zova> <destination.zova>
         \\  zova compact [--json] [--no-verify] [--progress] <source.zova> <destination.zova>
         \\  zova reclaim [--json] [--max-pages <n>] <file.zova>
-        \\  zova replication enable [--json] [--policy invalidate|retain|backpressure] [--copy-lag-limit <bytes>] [--retention-limit <bytes>] <main.zova>
+        \\  zova replication enable [--json] [--policy invalidate|retain|backpressure] [--copy-lag-limit <bytes>] [--retention-limit <bytes>] [--min-cut-interval <ms>] <main.zova>
+        \\  zova replication set [--json] [--policy invalidate|retain|backpressure] [--copy-lag-limit <bytes>] [--retention-limit <bytes>] [--min-cut-interval <ms>] <main.zova>
         \\  zova replication disable [--json] <main.zova>
+        \\  zova replication status [--json] <main.zova>
+        \\  zova replication remint [--json] <main.zova>
+        \\  zova replication produce [--json] [--min-cut-interval <ms>] <main.zova>
         \\  zova replication standby create [--json] <standby.zova> <bootstrap-dir>
         \\  zova replication standby status [--json] <standby.zova>
         \\  zova restore [--json] [--no-verify] <backup.zova> <destination.zova>
