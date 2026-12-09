@@ -12,6 +12,7 @@ use crate::object::{empty_buffer, take_buffer};
 use crate::Database;
 use std::path::Path;
 use std::ptr::{self, NonNull};
+use std::time::Duration;
 
 /// What a replication-enabled source does when a standby falls behind its
 /// limits.
@@ -159,6 +160,69 @@ impl ReplicationPosition {
     }
 }
 
+/// A commit token: the cut of a source history that holds every commit
+/// finished on the set before [`Database::commit_token`] returned it, on any
+/// handle. Its [`CommitToken::to_bytes`] form is portable: store it or send
+/// it to another process or machine, and wait on it with
+/// [`Standby::wait`] on any standby of the same history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CommitToken {
+    bytes: [u8; zova_sys::ZOVA_REPLICATION_TOKEN_LEN],
+}
+
+impl CommitToken {
+    /// The length of [`CommitToken::to_bytes`].
+    pub const LEN: usize = zova_sys::ZOVA_REPLICATION_TOKEN_LEN;
+
+    /// The token's portable bytes.
+    pub fn to_bytes(&self) -> [u8; Self::LEN] {
+        self.bytes
+    }
+
+    /// A token from its portable bytes. An unknown version or nonzero
+    /// reserved bytes fail with [`crate::Status::InvalidArgument`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let bytes: [u8; Self::LEN] = bytes.try_into().map_err(|_| {
+            Error::from_status(
+                zova_sys::ZOVA_INVALID_ARGUMENT,
+                Some(format!("a commit token is {} bytes", Self::LEN)),
+            )
+        })?;
+        let token = Self { bytes };
+        token.position()?;
+        Ok(token)
+    }
+
+    /// The history and cut the token names. `k` 0 means no replication
+    /// envelope is needed yet.
+    pub fn position(&self) -> Result<ReplicationPosition> {
+        let mut raw = empty_position();
+        // SAFETY: the token and output outlive the synchronous call.
+        let token = self.raw();
+        let status = unsafe { zova_sys::zova_replication_token_position(&token, &mut raw) };
+        if status != zova_sys::ZOVA_OK {
+            return Err(Error::from_status(
+                status,
+                Some("not a valid commit token".into()),
+            ));
+        }
+        Ok(ReplicationPosition::from_raw(&raw))
+    }
+
+    fn raw(&self) -> zova_sys::zova_replication_token {
+        zova_sys::zova_replication_token { bytes: self.bytes }
+    }
+}
+
+/// Which position of a [`Standby`] [`Standby::wait`] waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StandbyPosition {
+    /// The envelope is durable in the standby's store.
+    Received,
+    /// The envelope is applied: readers of the standby see it.
+    Applied,
+}
+
 /// The received and applied positions of a [`Standby`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StandbyPositions {
@@ -243,6 +307,17 @@ impl Database {
         raw_history_position(db, |status| self.status(status))
     }
 
+    /// A [`CommitToken`] for every commit finished on the set so far, on any
+    /// handle. Adds no work to commits; a read-only handle may take one.
+    /// Inside an open transaction, or on a set without replication, fails
+    /// with [`crate::Status::Misuse`]; on an invalidated history with
+    /// [`crate::Status::ReplicationHistoryInvalidated`] or
+    /// [`crate::Status::ReplicationHistoryDiscontinuity`].
+    pub fn commit_token(&mut self) -> Result<CommitToken> {
+        let db = self.raw_ptr();
+        raw_commit_token(db, |status| self.status(status))
+    }
+
     /// Envelope `k` of history `history_id`: opaque bytes to ship to a
     /// standby. Not cut yet: [`crate::Status::ReplicationEnvelopeNotReady`];
     /// no longer retained: [`crate::Status::ReplicationHistoryUnavailable`];
@@ -306,6 +381,18 @@ pub(crate) fn raw_history_position(
     // SAFETY: the output outlives the synchronous call.
     check(unsafe { zova_sys::zova_database_history_position(db, &mut raw) })?;
     Ok(ReplicationPosition::from_raw(&raw))
+}
+
+pub(crate) fn raw_commit_token(
+    db: *mut zova_sys::zova_database,
+    check: impl FnOnce(i32) -> Result<()>,
+) -> Result<CommitToken> {
+    let mut raw = zova_sys::zova_replication_token {
+        bytes: [0; zova_sys::ZOVA_REPLICATION_TOKEN_LEN],
+    };
+    // SAFETY: the output outlives the synchronous call.
+    check(unsafe { zova_sys::zova_database_commit_token(db, &mut raw) })?;
+    Ok(CommitToken { bytes: raw.bytes })
 }
 
 pub(crate) fn raw_read_envelope(
@@ -427,12 +514,18 @@ impl Drop for Producer {
 /// One handle per standby ([`crate::Status::Busy`]). After an error from
 /// [`Standby::receive`] or [`Standby::apply`] other than the replication
 /// statuses they document, drop the handle and open the standby again.
+///
+/// The handle may be shared between threads: [`Standby::wait`] runs while
+/// another thread receives and applies.
 pub struct Standby {
     raw: NonNull<zova_sys::zova_standby>,
 }
 
-// SAFETY: the native handle serializes its calls with its own mutex.
+// SAFETY: the native handle serializes receive, apply and positions with
+// its own mutex, and waits use a separate lock; it is closed only by drop
+// or `promote`, which take the handle by value.
 unsafe impl Send for Standby {}
+unsafe impl Sync for Standby {}
 
 impl Standby {
     /// Create a standby at `path` from a bootstrap directory: a `position`
@@ -485,7 +578,7 @@ impl Standby {
     /// [`crate::Status::ReplicationHistoryMismatch`], invalid bytes with
     /// [`crate::Status::ReplicationEnvelopeCorrupt`]. A repeat of a received
     /// envelope changes nothing.
-    pub fn receive(&mut self, envelope: &[u8]) -> Result<()> {
+    pub fn receive(&self, envelope: &[u8]) -> Result<()> {
         let mut message = empty_message();
         let request = zova_sys::zova_standby_receive_request {
             standby: self.raw.as_ptr(),
@@ -501,7 +594,7 @@ impl Standby {
     /// Apply up to `max_envelopes` received envelopes in order, each
     /// atomically; 0 applies every received envelope. Returns how many it
     /// applied.
-    pub fn apply(&mut self, max_envelopes: u64) -> Result<u64> {
+    pub fn apply(&self, max_envelopes: u64) -> Result<u64> {
         let mut message = empty_message();
         let mut applied = 0u64;
         let request = zova_sys::zova_standby_apply_request {
@@ -517,7 +610,7 @@ impl Standby {
     }
 
     /// The received and applied positions.
-    pub fn positions(&mut self) -> Result<StandbyPositions> {
+    pub fn positions(&self) -> Result<StandbyPositions> {
         let mut received = empty_position();
         let mut applied = empty_position();
         // SAFETY: both outputs outlive the synchronous call.
@@ -529,6 +622,75 @@ impl Standby {
             received: ReplicationPosition::from_raw(&received),
             applied: ReplicationPosition::from_raw(&applied),
         })
+    }
+
+    /// Wait until the standby's `which` position reaches `token`, or
+    /// `timeout` passes (`None` waits without limit; zero checks once).
+    /// Returns whether it was reached. A token of another history fails
+    /// with [`crate::Status::ReplicationHistoryMismatch`]. Timeouts above
+    /// `u32::MAX - 1` milliseconds are clamped.
+    pub fn wait(
+        &self,
+        token: &CommitToken,
+        which: StandbyPosition,
+        timeout: Option<Duration>,
+    ) -> Result<bool> {
+        let timeout_ms = match timeout {
+            None => zova_sys::ZOVA_STANDBY_WAIT_FOREVER,
+            Some(t) => {
+                t.as_millis()
+                    .min(u128::from(zova_sys::ZOVA_STANDBY_WAIT_FOREVER - 1)) as u32
+            }
+        };
+        let token = token.raw();
+        let mut message = empty_message();
+        let mut reached: std::os::raw::c_int = 0;
+        let request = zova_sys::zova_standby_wait_request {
+            standby: self.raw.as_ptr(),
+            token: &token,
+            which: match which {
+                StandbyPosition::Received => zova_sys::ZOVA_STANDBY_RECEIVED,
+                StandbyPosition::Applied => zova_sys::ZOVA_STANDBY_APPLIED,
+            },
+            timeout_ms,
+            out_reached: &mut reached,
+            out_error_message: &mut message,
+        };
+        // SAFETY: the request, token, output and message outlive the call,
+        // and the handle cannot be closed while `self` is borrowed.
+        let status = unsafe { zova_sys::zova_standby_wait(&request) };
+        check(status, &mut message)?;
+        Ok(reached != 0)
+    }
+
+    /// Promote the standby: apply every received envelope, then turn it
+    /// into an ordinary writable CWAL set at its path. Returns the last
+    /// applied position of the history it followed. The promoted set does
+    /// not replicate; [`Database::enable_replication`] on it mints a new
+    /// history. Consumes the handle whatever the result.
+    ///
+    /// [`crate::Status::Busy`] while a reader has the standby open (nothing
+    /// changes); [`crate::Status::DestinationExists`] if `<path>-stores`
+    /// exists. After a crash or another error, [`Standby::open`] and promote
+    /// again; if open fails with
+    /// [`crate::Status::ReplicationNeedsBootstrap`], the set is already
+    /// promoted.
+    pub fn promote(self) -> Result<ReplicationPosition> {
+        let raw = self.raw.as_ptr();
+        // The native call closes and frees the handle.
+        std::mem::forget(self);
+        let mut message = empty_message();
+        let mut position = empty_position();
+        let request = zova_sys::zova_standby_promote_request {
+            standby: raw,
+            out_position: &mut position,
+            out_error_message: &mut message,
+        };
+        // SAFETY: the request, output and message outlive the synchronous
+        // call; the handle is not used again.
+        let status = unsafe { zova_sys::zova_standby_promote(&request) };
+        check(status, &mut message)?;
+        Ok(ReplicationPosition::from_raw(&position))
     }
 }
 

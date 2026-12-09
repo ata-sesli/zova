@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zova::{
-    CommitProtocol, CreateOptions, Database, Producer, ProducerOptions, ReplicationOptions,
-    ReplicationPolicy, Standby, Status,
+    CommitProtocol, CommitToken, CreateOptions, Database, Producer, ProducerOptions,
+    ReplicationOptions, ReplicationPolicy, Standby, Status,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -233,4 +233,69 @@ fn producer_cuts_envelopes_and_remint_starts_a_new_history() {
         db.read_envelope(&start.history_id, 1).unwrap_err().status(),
         Some(Status::ReplicationHistoryMismatch)
     );
+}
+
+#[test]
+fn commit_tokens_round_trip_and_name_the_history() {
+    assert_eq!(
+        CommitToken::from_bytes(&[0; CommitToken::LEN])
+            .unwrap_err()
+            .status(),
+        Some(Status::InvalidArgument)
+    );
+    assert_eq!(
+        CommitToken::from_bytes(&[1; 3]).unwrap_err().status(),
+        Some(Status::InvalidArgument)
+    );
+    let path = temp_path("token");
+    let mut db = Database::create_with_options(
+        &path,
+        CreateOptions {
+            commit_protocol: CommitProtocol::PlainWal,
+            ..CreateOptions::default()
+        },
+    )
+    .unwrap();
+    match db.set_commit_protocol(CommitProtocol::Cwal) {
+        Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
+            fail_if_cwal_required();
+            return;
+        }
+        other => other.unwrap(),
+    }
+    db.exec("create table rows(x)").unwrap();
+    assert_eq!(
+        db.commit_token().unwrap_err().status(),
+        Some(Status::Misuse)
+    );
+    db.enable_replication(ReplicationOptions::default())
+        .unwrap();
+    let token = db.commit_token().unwrap();
+    let position = token.position().unwrap();
+    assert_eq!(position, db.history_position().unwrap());
+    assert_eq!(position.k, 0);
+    let bytes = token.to_bytes();
+    assert_eq!(bytes.len(), CommitToken::LEN);
+    assert_eq!(CommitToken::from_bytes(&bytes).unwrap(), token);
+    let mut reserved = bytes;
+    reserved[CommitToken::LEN - 1] = 1;
+    assert_eq!(
+        CommitToken::from_bytes(&reserved).unwrap_err().status(),
+        Some(Status::InvalidArgument)
+    );
+    // A commit the producer has not cut yet needs the next envelope.
+    db.exec("insert into rows values (1)").unwrap();
+    assert_eq!(db.commit_token().unwrap().position().unwrap().k, 1);
+    db.exec("begin; insert into rows values (2)").unwrap();
+    assert_eq!(
+        db.commit_token().unwrap_err().status(),
+        Some(Status::Misuse)
+    );
+    db.exec("commit").unwrap();
+}
+
+#[test]
+fn a_standby_is_shared_between_threads() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Standby>();
 }

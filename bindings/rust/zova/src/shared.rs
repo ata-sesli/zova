@@ -668,6 +668,14 @@ impl SharedDatabase {
         })
     }
 
+    /// [`crate::Database::commit_token`] for a shared handle.
+    pub fn commit_token(&self) -> Result<crate::CommitToken> {
+        let _guard = self.inner.enter()?;
+        crate::replication::raw_commit_token(self.inner.raw_ptr(), |status| {
+            self.inner.status_locked(status)
+        })
+    }
+
     /// [`crate::Database::read_envelope`] for a shared handle.
     pub fn read_envelope(&self, history_id: &str, k: u64) -> Result<Vec<u8>> {
         let _guard = self.inner.enter()?;
