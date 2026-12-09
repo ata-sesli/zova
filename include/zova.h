@@ -1252,6 +1252,41 @@ typedef struct zova_database_set_commit_protocol_request {
  * characters, not NUL-terminated; k is the last envelope number, 0 at the
  * start of a history.
  *
+ * A commit token names the cut of a source history that holds every commit
+ * finished on the set before zova_database_commit_token, on any handle.
+ * It is ZOVA_REPLICATION_TOKEN_LEN opaque, portable bytes: a token taken in
+ * one process can be stored or sent to another process or machine and
+ * waited on by any standby of the same history. Taking a token adds no
+ * work to commits. A read-only handle may take one; inside an open
+ * transaction, or on a set without replication, the call returns
+ * ZOVA_MISUSE. On an invalidated history it returns
+ * ZOVA_REPLICATION_HISTORY_INVALIDATED or
+ * ZOVA_REPLICATION_HISTORY_DISCONTINUITY. k 0 means no replication envelope
+ * is needed yet. zova_replication_token_position decodes a token into its
+ * history and k, so a process without a standby handle can compare it with
+ * the positions it reads; an unknown version or nonzero reserved bytes
+ * return ZOVA_INVALID_ARGUMENT.
+ *
+ * zova_standby_wait waits until the standby's received
+ * (ZOVA_STANDBY_RECEIVED) or applied (ZOVA_STANDBY_APPLIED) position reaches
+ * the token, or timeout_ms passes (0 checks once; ZOVA_STANDBY_WAIT_FOREVER
+ * waits without limit). It sets *out_reached (optional) to 1 or 0 and
+ * returns ZOVA_OK either way. A token of another history returns
+ * ZOVA_REPLICATION_HISTORY_MISMATCH. Any thread may wait while the handle's
+ * caller receives and applies. A wait blocked when the handle is closed or
+ * promoted returns ZOVA_MISUSE, and close and promote return after it has;
+ * starting a wait on a closed handle is not allowed.
+ *
+ * zova_standby_promote turns the standby into an ordinary writable CWAL set
+ * and sets *out_position (optional) to the last applied position of the
+ * old history. The promoted set does not replicate: call
+ * zova_database_enable_replication on it to mint a new history. The call
+ * closes and frees the handle whatever its result; do not close it again.
+ * ZOVA_BUSY while a reader has the standby open (nothing changes);
+ * ZOVA_DESTINATION_EXISTS if <path>-stores exists. After a crash or another
+ * error, open the standby and promote again; if open returns
+ * ZOVA_REPLICATION_NEEDS_BOOTSTRAP, the set is already promoted.
+ *
  * Ordinary handles open a standby's main path read-only. A read-write open
  * returns ZOVA_REPLICATION_STANDBY. Every error sets *out_error_message when
  * it is not NULL; free it with zova_message_free. Builds without CWAL return
@@ -1353,6 +1388,31 @@ typedef struct zova_standby_apply_request {
     uint64_t *out_applied;
     zova_message *out_error_message;
 } zova_standby_apply_request;
+
+#define ZOVA_REPLICATION_TOKEN_LEN 64
+
+typedef struct zova_replication_token {
+    uint8_t bytes[ZOVA_REPLICATION_TOKEN_LEN];
+} zova_replication_token;
+
+#define ZOVA_STANDBY_RECEIVED 0u
+#define ZOVA_STANDBY_APPLIED 1u
+#define ZOVA_STANDBY_WAIT_FOREVER UINT32_MAX
+
+typedef struct zova_standby_wait_request {
+    zova_standby *standby;
+    const zova_replication_token *token;
+    uint32_t which;
+    uint32_t timeout_ms;
+    int *out_reached;
+    zova_message *out_error_message;
+} zova_standby_wait_request;
+
+typedef struct zova_standby_promote_request {
+    zova_standby *standby;
+    zova_replication_position *out_position;
+    zova_message *out_error_message;
+} zova_standby_promote_request;
 
 /*
  * Bound stores: a main database can keep its objects, its vectors and its
@@ -2782,6 +2842,10 @@ zova_status zova_standby_close(zova_standby *standby);
 zova_status zova_standby_receive(const zova_standby_receive_request *request);
 zova_status zova_standby_apply(const zova_standby_apply_request *request);
 zova_status zova_standby_positions(zova_standby *standby, zova_replication_position *out_received, zova_replication_position *out_applied);
+zova_status zova_standby_wait(const zova_standby_wait_request *request);
+zova_status zova_standby_promote(const zova_standby_promote_request *request);
+zova_status zova_database_commit_token(zova_database *db, zova_replication_token *out_token);
+zova_status zova_replication_token_position(const zova_replication_token *token, zova_replication_position *out_position);
 zova_status zova_database_create_store(const zova_database_create_store_request *request);
 zova_status zova_database_bind_store(const zova_database_bind_store_request *request);
 zova_status zova_database_split_store(const zova_database_split_store_request *request);

@@ -59,6 +59,10 @@
     "zova_producer_open": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_producer_run": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_producer_stop": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
-    "zova_producer_close": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it"
+    "zova_producer_close": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_standby_wait": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_standby_promote": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_database_commit_token": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_replication_token_position": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it"
   }
 }

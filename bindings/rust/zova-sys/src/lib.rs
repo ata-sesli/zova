@@ -1353,6 +1353,35 @@ pub struct zova_standby_apply_request {
     pub out_error_message: *mut zova_message,
 }
 
+pub const ZOVA_REPLICATION_TOKEN_LEN: usize = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct zova_replication_token {
+    pub bytes: [u8; ZOVA_REPLICATION_TOKEN_LEN],
+}
+
+pub const ZOVA_STANDBY_RECEIVED: u32 = 0;
+pub const ZOVA_STANDBY_APPLIED: u32 = 1;
+pub const ZOVA_STANDBY_WAIT_FOREVER: u32 = u32::MAX;
+
+#[repr(C)]
+pub struct zova_standby_wait_request {
+    pub standby: *mut zova_standby,
+    pub token: *const zova_replication_token,
+    pub which: u32,
+    pub timeout_ms: u32,
+    pub out_reached: *mut c_int,
+    pub out_error_message: *mut zova_message,
+}
+
+#[repr(C)]
+pub struct zova_standby_promote_request {
+    pub standby: *mut zova_standby,
+    pub out_position: *mut zova_replication_position,
+    pub out_error_message: *mut zova_message,
+}
+
 #[repr(C)]
 pub struct zova_pool_open_request {
     pub path: *const c_char,
@@ -2448,6 +2477,16 @@ extern "C" {
         standby: *mut zova_standby,
         out_received: *mut zova_replication_position,
         out_applied: *mut zova_replication_position,
+    ) -> zova_status;
+    pub fn zova_standby_wait(request: *const zova_standby_wait_request) -> zova_status;
+    pub fn zova_standby_promote(request: *const zova_standby_promote_request) -> zova_status;
+    pub fn zova_database_commit_token(
+        db: *mut zova_database,
+        out_token: *mut zova_replication_token,
+    ) -> zova_status;
+    pub fn zova_replication_token_position(
+        token: *const zova_replication_token,
+        out_position: *mut zova_replication_position,
     ) -> zova_status;
     pub fn zova_database_create_store(
         request: *const zova_database_create_store_request,

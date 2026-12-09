@@ -368,7 +368,8 @@ pub const Applier = struct {
         // aarch64.)
         var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var update: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v2(db, "update main._zova_bound_stores set path = ?1 where slot = ?2", -1, &update, null) != c.SQLITE_OK) return error.Sqlite;
+        // A set that never bound a store has no `_zova_bound_stores`.
+        if (count > 0 and c.sqlite3_prepare_v2(db, "update main._zova_bound_stores set path = ?1 where slot = ?2", -1, &update, null) != c.SQLITE_OK) return error.Sqlite;
         defer _ = c.sqlite3_finalize(update);
         for (slots[0..count]) |slot| {
             // A row names a member of the cut: an activation adds both.
