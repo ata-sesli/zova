@@ -55,7 +55,7 @@ const Outcome = enum { finished, failed, killed };
 /// opened (and recovered) with k applied, `R<k>` received through k, `A<k>`
 /// applied through k. A write survives the kill.
 const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable },
+    kind: enum { apply, recover, ship, create, enable, disable, promote },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
@@ -99,6 +99,14 @@ const Job = struct {
                 }
             },
             .create => try replication.Standby.create(job.main, job.bootstrap),
+            .promote => {
+                var handle = try replication.Standby.open(a, job.main);
+                for (job.envelopes) |bytes| handle.receive(bytes) catch |err| {
+                    handle.close();
+                    return err;
+                };
+                try handle.promote();
+            },
             .enable, .disable => {
                 var db = try Database.open(job.main);
                 defer db.deinit();
@@ -1163,5 +1171,100 @@ test "an enable and a disable killed at each named step" {
         // Before the state file an enable is undone; after the state
         // file's removal a disable is completed.
         try testing.expectEqual(false, try checkTransition(&paths));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Promotion (#365)
+// ---------------------------------------------------------------------------
+
+/// A two-store standby with one more envelope cut on the source (store
+/// one's vector `b`), not yet received.
+fn promotionFixture(fixture: *fixtures.ZovaStandby) ![]u8 {
+    try fixture.init(true);
+    errdefer fixture.deinit();
+    try fixtures.sourcePut(fixture, "one", "b");
+    return fixture.source.cut();
+}
+
+/// After a killed promotion: the standby is still a standby or wholly
+/// promoted. A standby takes readers unless it is fenced, is refused
+/// read-write, and finishes the promotion with `open` and `promote`. The
+/// promoted set has every vector of the source's last cut, is writable,
+/// and its cross-file commits take marker numbers above the source's.
+/// Returns whether it was still a standby.
+fn checkPromotion(fixture: *fixtures.ZovaStandby, envelope: []const u8) !bool {
+    const a = testing.allocator;
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const was_standby = exists(try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ sidecar_module.dir_suffix, .{fixture.main}, 0));
+    if (was_standby) {
+        const fenced = standby.promoting(fixture.main);
+        if (Database.openWithOptions(fixture.main, .{ .read_only = true })) |opened| {
+            var reader = opened;
+            defer reader.deinit();
+            try testing.expect(!fenced);
+            try testing.expectEqual(@as(i64, 2), try queryInt(&reader, "select count(*) from main._zova_bound_stores"));
+        } else |err| {
+            try testing.expect(fenced);
+            try testing.expectEqual(error.Busy, err);
+        }
+        try testing.expectError(error.ReplicationStandby, Database.open(fixture.main));
+        var handle = try replication.Standby.open(a, fixture.main);
+        // A fence is created after the final apply, which had the envelope.
+        if (!fenced) handle.receive(envelope) catch |err| {
+            handle.close();
+            return err;
+        };
+        try handle.promote();
+    }
+    try fixtures.expectPromoted(fixture, &.{ .{ "one", "a" }, .{ "one", "b" }, .{ "two", "a" } });
+    var db = try Database.open(fixture.main);
+    defer db.deinit();
+    const before = try fixtures.markerTxn(&db, "two");
+    try fixtures.writePromoted(&db);
+    try testing.expect(try fixtures.markerTxn(&db, "main") > before);
+    return was_standby;
+}
+
+test "a promotion killed at every event leaves a standby that promotes again, or the promoted set" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var fixture: fixtures.ZovaStandby = undefined;
+        const envelope = try promotionFixture(&fixture);
+        defer fixture.deinit();
+        defer testing.allocator.free(envelope);
+        const job: Job = .{ .kind = .promote, .main = fixture.main, .envelopes = &.{envelope} };
+        var at_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{try crashAtEnv(&at_buffer, at)}, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        const was_standby = checkPromotion(&fixture, envelope) catch |err| {
+            std.debug.print("promotion killed at event {d}: {s}\n", .{ at, @errorName(err) });
+            return err;
+        };
+        if (outcome == .finished) try testing.expect(!was_standby);
+        // `at_start`: still a standby; `advanced`: promoted.
+        stats.add(outcome, @intFromBool(!was_standby), 0);
+        if (outcome == .finished) break;
+    } else return error.SweepTooLong;
+    std.debug.print("promotion: {d} runs, {d} killed, {d} still a standby, {d} promoted\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.at_start > 0 and stats.advanced > 0);
+}
+
+test "a promotion killed at each named step" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const points = [_]struct { [:0]const u8, bool }{
+        .{ "promote-fence", true }, .{ "promote-commit", true }, .{ "promote-retire", false },
+    };
+    for (points) |p| {
+        var fixture: fixtures.ZovaStandby = undefined;
+        const envelope = try promotionFixture(&fixture);
+        defer fixture.deinit();
+        defer testing.allocator.free(envelope);
+        const job: Job = .{ .kind = .promote, .main = fixture.main, .envelopes = &.{envelope} };
+        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", p[0] }}, &job));
+        try testing.expect(standby.promoting(fixture.main) == p[1]);
+        try testing.expectEqual(p[1], try checkPromotion(&fixture, envelope));
     }
 }

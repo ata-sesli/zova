@@ -27,6 +27,9 @@
 //! after the record is applied again in order (redo). A crash anywhere
 //! leaves invariant I of B8 intact, so redo converges, also when it is
 //! itself interrupted.
+//!
+//! Promotion (`Applier.promote`, #365, design F12) turns the standby into an
+//! ordinary set that opens read-write; see `promote` for its steps.
 
 const std = @import("std");
 const c = @import("sqlite_c");
@@ -36,6 +39,8 @@ const format = @import("replication_format.zig");
 const sidecar_module = @import("replication_sidecar.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const map_module = @import("replication_map.zig");
+const commit_protocol = @import("database/commit_protocol.zig");
+const replication_identity = @import("database/replication_identity.zig");
 
 const Sidecar = sidecar_module.Sidecar;
 const syncDir = sidecar_module.syncDir;
@@ -47,9 +52,33 @@ pub const Record = sidecar_module.Record;
 
 extern fn zova_page_apply_register(db: ?*c.sqlite3) c_int;
 
-pub const Error = sidecar_module.Error || cwal.Error;
+pub const Error = sidecar_module.Error || cwal.Error || error{
+    /// `receive` or `apply` on a standby whose promotion started: call
+    /// `promote` again to finish it.
+    Promoting,
+};
 
 pub const members_name = map_module.members_name;
+
+/// A promoted standby's sidecar directory is renamed `<main>-stores`
+/// (#365); its member files stay in `members/` there.
+pub const promoted_dir_suffix = "-stores";
+
+/// The promotion's fence (#365): `<main>-standby/promote`, created before
+/// the promotion's commit. While it exists the standby takes no envelope,
+/// applies none and opens no reader; `promote` finishes the promotion.
+pub const fence_name = "promote";
+
+/// Whether the standby whose main file is `main_path` is being promoted.
+pub fn promoting(main_path: []const u8) bool {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = fencePath(&buffer, main_path) catch return false;
+    return sys.access(path.ptr, sys.F_OK) == 0;
+}
+
+fn fencePath(buffer: []u8, main_path: []const u8) Error![:0]u8 {
+    return std.fmt.bufPrintSentinel(buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/" ++ fence_name, .{main_path}, 0) catch error.Io;
+}
 
 /// Test fault injection: the apply fails with `Io` at this point of
 /// envelope `k`, leaving the files as a crash there would.
@@ -157,6 +186,8 @@ pub const Applier = struct {
     applied: Record,
     /// Test fault injection (`Point`).
     fail_at: ?FailAt = null,
+    /// The promotion's fence exists (`fence_name`).
+    promoting: bool = false,
 
     pub const FailAt = struct { point: Point, k: u64 };
 
@@ -175,15 +206,17 @@ pub const Applier = struct {
         errdefer sidecar.close();
         var map = try map_module.Writer.open(allocator, main_path, &sidecar.record);
         errdefer map.close();
-        var applier: Applier = .{ .allocator = allocator, .main_path = owned, .sidecar = sidecar, .map = map, .applied = sidecar.record, .fail_at = options.fail_at };
+        var applier: Applier = .{ .allocator = allocator, .main_path = owned, .sidecar = sidecar, .map = map, .applied = sidecar.record, .fail_at = options.fail_at, .promoting = promoting(main_path) };
         errdefer if (applier.conn) |conn| conn.close();
         try applier.openConn();
         // Under the gate `openConn` kept: the envelope after the record,
         // which an interrupted apply may have committed (recovery keeps it),
         // so that no reader opens at the record with that commit in place.
-        const redone = try applier.apply(1);
+        // A promotion's fence is created after its final apply, so redo
+        // finds nothing then.
+        const redone = try applier.applyStored(1);
         applier.conn.?.unlockGate();
-        if (redone == 1 and options.redo_max != 1) _ = try applier.apply(if (options.redo_max == 0) 0 else options.redo_max - 1);
+        if (redone == 1 and options.redo_max != 1) _ = try applier.applyStored(if (options.redo_max == 0) 0 else options.redo_max - 1);
         return applier;
     }
 
@@ -205,12 +238,18 @@ pub const Applier = struct {
 
     /// Make an envelope durable in the envelope store (`Sidecar.receive`).
     pub fn receive(self: *Applier, bytes: []const u8) Error!bool {
+        if (self.promoting) return error.Promoting;
         return self.sidecar.receive(bytes);
     }
 
     /// Apply up to `max` received envelopes in order, each atomically; 0
     /// means every received envelope. Returns how many it applied.
     pub fn apply(self: *Applier, max: usize) Error!usize {
+        if (self.promoting) return error.Promoting;
+        return self.applyStored(max);
+    }
+
+    fn applyStored(self: *Applier, max: usize) Error!usize {
         var cursor = self.sidecar.envelopes(self.applied.k);
         defer cursor.deinit();
         var count: usize = 0;
@@ -220,6 +259,119 @@ pub const Applier = struct {
             count += 1;
         }
         return count;
+    }
+
+    /// Promote the standby (#365, design F12): from here on its main path is
+    /// an ordinary set that opens read-write, whose bound stores are the
+    /// standby's member files. Every received envelope is applied first.
+    /// `Busy` while a reader has the standby open (nothing changes then);
+    /// `DestinationExists` if `<main>-stores` exists. The connection is
+    /// closed afterwards; close the applier.
+    ///
+    /// Steps, each durable before the next:
+    /// 1. Apply every received envelope; hold the set alone
+    ///    (`cwal.Conn.holdAlone`).
+    /// 2. The fence: `<main>-standby/promote`. From here on the standby
+    ///    takes and applies no envelope and opens no reader.
+    /// 3. One commit in main, the promotion's commit point: every
+    ///    `_zova_bound_stores` row names its member's file under
+    ///    `<main>-stores/members/`, a bind's pending key is dropped (it names
+    ///    the source's file), and `promotedHistory` sets the history.
+    /// 4. The page's marker counter passes every marker in the members
+    ///    (`raiseMarkerCounter`); the connection closes.
+    /// 5. `<main>-standby` is renamed `<main>-stores`, which ends the replica
+    ///    role, and the parent directory is synced.
+    /// 6. The sidecar's own files (`apply`, the fence, the envelope store,
+    ///    the map) are removed from `<main>-stores`. A crash here leaves
+    ///    them; nothing reads them.
+    ///
+    /// A crash before step 5 leaves a standby: `promote` (after `open`)
+    /// finishes the promotion, and before the fence the standby can also
+    /// go on applying. A crash after it leaves the promoted set.
+    pub fn promote(self: *Applier) Error!void {
+        if (!self.promoting) _ = try self.applyStored(0);
+        const conn = self.conn.?;
+        if (!try conn.holdAlone()) return error.Busy;
+        var alone = true;
+        defer if (alone) conn.releaseAlone() catch {};
+
+        var stores_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const stores_dir = try promotedDir(&stores_buffer, self.main_path);
+        if (sys.access(stores_dir.ptr, sys.F_OK) == 0) return error.DestinationExists;
+        if (!self.promoting) {
+            try self.writeFence();
+            self.promoting = true;
+        }
+        sidecar_module.crashPoint("promote-fence");
+
+        try self.commitPromotion(stores_dir);
+        sidecar_module.crashPoint("promote-commit");
+        try raiseMarkerCounter(conn);
+        alone = false;
+        try conn.releaseAlone();
+        conn.close();
+        self.conn = null;
+
+        var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const sidecar_dir = try sidecar_module.dirPath(&dir_buffer, self.main_path);
+        if (sys.rename(sidecar_dir.ptr, stores_dir.ptr) != 0) return error.Io;
+        try syncDir(sidecar_module.parentOf(sidecar_dir));
+        sidecar_module.crashPoint("promote-retire");
+        removeSidecarFiles(stores_dir);
+    }
+
+    fn writeFence(self: *Applier) Error!void {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try fencePath(&buffer, self.main_path);
+        const fd = sidecar_module.libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o644);
+        if (fd < 0) return error.Io;
+        defer _ = sys.close(fd);
+        if (sidecar_module.syncDurably(fd, .full) != 0) return error.Io;
+        try syncDir(sidecar_module.parentOf(path));
+    }
+
+    /// Step 3 of `promote`: one commit in main.
+    fn commitPromotion(self: *Applier, stores_dir: [:0]const u8) Error!void {
+        const conn = self.conn.?;
+        const db = conn.db;
+        var slots: [sidecar_module.max_members]u8 = undefined;
+        var count: usize = 0;
+        {
+            var statement: ?*c.sqlite3_stmt = null;
+            defer _ = c.sqlite3_finalize(statement);
+            if (c.sqlite3_prepare_v2(db, "select slot from main._zova_bound_stores", -1, &statement, null) == c.SQLITE_OK) {
+                while (true) {
+                    const rc = c.sqlite3_step(statement);
+                    if (rc == c.SQLITE_DONE) break;
+                    if (rc != c.SQLITE_ROW) return error.Sqlite;
+                    const slot = c.sqlite3_column_int64(statement, 0);
+                    if (slot < 1 or slot >= sidecar_module.max_members) return error.ProtocolViolation;
+                    slots[count] = @intCast(slot);
+                    count += 1;
+                }
+            } else if (!std.mem.startsWith(u8, std.mem.span(c.sqlite3_errmsg(db)), "no such table")) return error.Sqlite;
+        }
+
+        try conn.beginDeclared(0, 1);
+        errdefer {
+            conn.rollbackOpen();
+            conn.endCommit();
+        }
+        var update: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(db, "update main._zova_bound_stores set path = ?1 where slot = ?2", -1, &update, null) != c.SQLITE_OK) return error.Sqlite;
+        defer _ = c.sqlite3_finalize(update);
+        for (slots[0..count]) |slot| {
+            // A row names a member of the cut: an activation adds both.
+            const member = self.applied.cut.find(slot) orelse return error.ProtocolViolation;
+            var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const path = std.fmt.bufPrint(&path_buffer, "{s}/" ++ members_name ++ "/{d}-{d}.zova", .{ stores_dir, slot, member.incarnation }) catch return error.Io;
+            _ = c.sqlite3_bind_text(update, 1, path.ptr, @intCast(path.len), c.SQLITE_TRANSIENT);
+            _ = c.sqlite3_bind_int64(update, 2, slot);
+            try stepInsert(conn, update);
+        }
+        try conn.exec("delete from main._zova_meta where key = '" ++ cwal_set.pending_bind_key ++ "'");
+        try promotedHistory(conn, self.appliedPosition());
+        try conn.commit();
     }
 
     fn failAt(self: *const Applier, point: Point, k: u64) Error!void {
@@ -541,6 +693,92 @@ pub fn recoverForReader(main_path: []const u8) Error!?Applier {
         error.Busy => return null,
         else => return err,
     };
+}
+
+/// The promoted set's replication history (#365). OPEN MAINTAINER DECISION:
+/// mint a new history or continue the standby's (`from`) — see the PR and
+/// notes/zova-2.0-replication-design.md F10/F12. This is the one place that
+/// decides it; it runs inside the promotion's commit, on main.
+///
+/// Until it is decided, the promotion ends the history: main declares
+/// `cwal-2` and has no `history_id`, so the promoted set is an ordinary,
+/// replication-disabled CWAL set (its files are not protected: a standby's
+/// never are). `enableReplication` on it then starts a new history.
+fn promotedHistory(conn: *cwal.Conn, from: Position) Error!void {
+    _ = from;
+    try conn.exec("update main._zova_meta set value = '" ++ commit_protocol.cwal_value ++ "' where key = '" ++
+        commit_protocol.meta_key ++ "' and value = '" ++ commit_protocol.repl_value ++ "'");
+    try conn.exec("delete from main._zova_meta where key = '" ++ replication_identity.meta_key ++ "'");
+}
+
+/// Step 4 of `promote`, with the set held alone: put the page's marker
+/// counter past every marker number in the members. Those are the source's,
+/// which applies copied in with the pages; a replica takes no marker
+/// number, and an open after a clean close does not read the markers. A
+/// cross-file commit of the promoted set must take a number above them all,
+/// or recovery, which handles numbers newest first, would take a member's
+/// old source marker for a torn commit.
+fn raiseMarkerCounter(conn: *cwal.Conn) Error!void {
+    var newest: u64 = 0;
+    const was_internal = conn.internal;
+    conn.internal = true;
+    defer conn.internal = was_internal;
+    for (0..sidecar_module.max_members) |slot| {
+        if (!conn.has(slot)) continue;
+        var sql_buffer: [128]u8 = undefined;
+        const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select txn from \"{s}\"." ++ cwal.marker_table ++ " where k = 0", .{conn.schemas[slot]}, 0) catch return error.Io;
+        var statement: ?*c.sqlite3_stmt = null;
+        defer _ = c.sqlite3_finalize(statement);
+        // No marker table: no cross-file commit reached this member.
+        if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) continue;
+        switch (c.sqlite3_step(statement)) {
+            c.SQLITE_ROW => newest = @max(newest, std.math.cast(u64, c.sqlite3_column_int64(statement, 0)) orelse return error.ProtocolViolation),
+            c.SQLITE_DONE => {},
+            else => return error.Sqlite,
+        }
+    }
+    const page = conn.snap.?;
+    _ = @atomicRmw(u64, &page.ctr, .Max, newest, .seq_cst);
+}
+
+/// `<main>-stores` for `main_path`, absolute, so that the bound-store rows
+/// that name its files do not depend on the working directory.
+fn promotedDir(buffer: []u8, main_path: []const u8) Error![:0]u8 {
+    var copy_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const copy = std.fmt.bufPrintSentinel(&copy_buffer, "{s}", .{main_path}, 0) catch return error.Io;
+    const base = std.fs.path.basename(main_path);
+    const parent = sidecar_module.parentOf(copy);
+    var resolved: [std.c.PATH_MAX]u8 = undefined;
+    const dir = std.c.realpath(parent.ptr, &resolved) orelse return error.Io;
+    const sep: []const u8 = if (std.mem.endsWith(u8, std.mem.span(dir), "/")) "" else "/";
+    return std.fmt.bufPrintSentinel(buffer, "{s}{s}{s}" ++ promoted_dir_suffix, .{ std.mem.span(dir), sep, base }, 0) catch error.Io;
+}
+
+/// Step 6 of `promote`: what is left of the sidecar in `<main>-stores`.
+/// Best effort: nothing reads these files any more.
+fn removeSidecarFiles(stores_dir: [:0]const u8) void {
+    for ([_][]const u8{ sidecar_module.record_name, fence_name, members_name ++ "/" ++ map_module.file_name }) |name| {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ stores_dir, name }, 0) catch continue;
+        _ = sys.unlink(path.ptr);
+    }
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const envelopes = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.envelopes_name, .{stores_dir}, 0) catch return;
+    removeEnvelopeStore(envelopes);
+    syncDir(stores_dir) catch {};
+}
+
+fn removeEnvelopeStore(dir: [:0]const u8) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return;
+    defer handle.close(io);
+    var iterator = handle.iterate();
+    while (iterator.next(io) catch return) |entry| {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ dir, entry.name }, 0) catch continue;
+        _ = sys.unlink(path.ptr);
+    }
+    _ = sys.rmdir(dir.ptr);
 }
 
 /// The applier's schema name for `slot`: CWAL's default (`main`, `m<slot>`).

@@ -1261,7 +1261,8 @@ pub const Database = struct {
 
     /// A replication standby (#363) has a sidecar directory,
     /// `<main>-standby`. Only its `replication.Standby` handle writes to
-    /// it; ordinary handles open it read-only until promotion (#365).
+    /// it; ordinary handles open it read-only until `Standby.promote`
+    /// (#365) renames the directory.
     fn refuseWritableStandby(path: []const u8) Error!void {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const dir = std.fmt.bufPrint(&buffer, "{s}-standby", .{path}) catch return;
