@@ -158,6 +158,11 @@ fn readMembers(main_path: [:0]const u8) Error!Members {
             members.replication = std.mem.eql(u8, value, commit_protocol.repl_value);
         }
     }
+    // A torn file can hide the protocol row, so a protected main (P3:
+    // raw bytes 18/19, which no checkpoint of a protected file rewrites)
+    // attaches the source history too. Without the history's directory
+    // nothing attaches either way (`repl_source.Source.open`).
+    if (!members.replication) members.replication = try isProtected(main_path);
     try members.add(main_path, "main", 0);
     if (!try tableExists(&db, "_zova_bound_stores")) return members;
     var stmt = try db.prepare("select role, name, slot, path from _zova_bound_stores order by slot");
@@ -200,6 +205,8 @@ fn readMembers(main_path: [:0]const u8) Error!Members {
 fn mainOnly(main_path: [:0]const u8) Error!Members {
     var members: Members = .{};
     errdefer members.deinit();
+    // The protocol row is unreadable; main's protection tells (`readMembers`).
+    members.replication = try isProtected(main_path);
     try members.add(main_path, "main", 0);
     return members;
 }

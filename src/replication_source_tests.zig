@@ -35,13 +35,13 @@ fn readFile(path: []const u8) ![]u8 {
 /// A replication-enabled set: main with table `t`, `cwal-2-repl`, a
 /// history id and the state file, then main's database file as the
 /// history starts (`base`, owned by the caller).
-const Set = struct {
+pub const Set = struct {
     buffers: [2][std.fs.max_path_bytes]u8 = undefined,
     main: [:0]const u8 = undefined,
     archive: []const u8 = undefined,
     base: []u8 = &.{},
 
-    fn create(self: *Set, tmp: *std.testing.TmpDir) !void {
+    pub fn create(self: *Set, tmp: *std.testing.TmpDir) !void {
         self.main = try testingDbPath(&self.buffers[0], tmp.sub_path[0..], "main.zova");
         self.archive = try std.fmt.bufPrint(&self.buffers[1], "{s}-repl/archive-0", .{self.main});
         {
@@ -62,7 +62,7 @@ const Set = struct {
         self.base = try readFile(self.main);
     }
 
-    fn deinit(self: *Set) void {
+    pub fn deinit(self: *Set) void {
         testing.allocator.free(self.base);
     }
 
@@ -84,7 +84,7 @@ const Set = struct {
     }
 };
 
-fn open(path: [:0]const u8) !Database {
+pub fn open(path: [:0]const u8) !Database {
     return Database.openWithOptions(path, .{ .busy_timeout_ms = 5000 });
 }
 
@@ -119,7 +119,7 @@ fn replay(base: []const u8, archive: []const u8) ![]u8 {
     return out.toOwnedSlice(testing.allocator);
 }
 
-fn loadState(path: [:0]const u8) !repl_state.State {
+pub fn loadState(path: [:0]const u8) !repl_state.State {
     var file = try repl_state.File.open(path);
     defer file.close();
     _ = try file.lock(true);
@@ -127,7 +127,7 @@ fn loadState(path: [:0]const u8) !repl_state.State {
     return file.load();
 }
 
-fn insertRows(db: *Database, first: usize, n: usize) !void {
+pub fn insertRows(db: *Database, first: usize, n: usize) !void {
     var buf: [128]u8 = undefined;
     for (first..first + n) |i| {
         const sql = try std.fmt.bufPrintSentinel(&buf, "insert into t values ({d}, zeroblob(3000))", .{i}, 0);
@@ -519,7 +519,7 @@ test "a sealed generation the WAL returns to resumes from its seal" {
 /// The history accounts for main's WAL: either it is invalidated, or its
 /// archive replays to main's file (checkpointed). False when frames were
 /// given up without a record, the A6 mutation's signature.
-fn historyAccounted(set: *Set) !bool {
+pub fn historyAccounted(set: *Set) !bool {
     const state = try loadState(set.main);
     if (state.invalidation != null) return true;
     const archive = try readFile(set.archive);
@@ -539,7 +539,7 @@ fn historyAccounted(set: *Set) !bool {
     return std.mem.eql(u8, actual, replayed);
 }
 
-fn copyLag(db: *Database) !u64 {
+pub fn copyLag(db: *Database) !u64 {
     return (try db.replicationStatus(testing.allocator)).copy_lag_bytes;
 }
 

@@ -681,6 +681,43 @@ const overlay = struct {
     }
 };
 
+/// Test builds only: the fault model for a file this process writes
+/// through its own descriptor, not through SQLite (the replication state
+/// file, #361 A2). Callers reach it only when `hooks` is set.
+pub const raw_file = struct {
+    /// Before writing `bytes` at `offset`: true when the power-loss model
+    /// holds them until the next sync (the caller writes nothing).
+    pub fn held(path: []const u8, offset: u64, bytes: []const u8) bool {
+        if (!fault.powerLoss()) return false;
+        overlay.add(path, @intCast(offset), bytes);
+        return true;
+    }
+
+    /// An injected write failure (ENOSPC, EIO): a prefix of whole sectors
+    /// reaches the file, or the power-loss model.
+    pub fn writeFailed(path: [:0]const u8, offset: u64, bytes: []const u8) void {
+        const sectors = (bytes.len + 511) / 512;
+        const keep = @min(bytes.len, (fault.random() % (sectors + 1)) * 512);
+        if (keep == 0) return;
+        if (fault.powerLoss()) overlay.add(path, @intCast(offset), bytes[0..keep]) else overlay.writeRaw(path, @intCast(offset), bytes[0..keep]);
+    }
+
+    /// Before the file's sync: the held writes reach the file.
+    pub fn syncing(path: []const u8) void {
+        if (fault.powerLoss()) overlay.flush(path);
+    }
+
+    /// An injected sync failure: some held writes reach the disk, the rest
+    /// never do.
+    pub fn syncFailed(path: []const u8) void {
+        if (fault.powerLoss()) overlay.failSync(path);
+    }
+
+    pub fn synced(path: []const u8) void {
+        if (fault.powerLoss()) overlay.synced(path, false);
+    }
+};
+
 /// Persist writes held by the power-loss model. Call before a normal exit.
 pub fn flushPending() void {
     if (fault.powerLoss()) overlay.flushAll();

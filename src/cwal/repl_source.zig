@@ -458,6 +458,7 @@ pub const Source = struct {
             .k = src.state.durable_k,
             .time = unixSeconds(),
         };
+        repl_state.crashPoint("repl-invalidate");
         src.store(null) catch {
             src.state.invalidation = null;
             return false;
@@ -497,6 +498,7 @@ pub const Source = struct {
         const saved = src.file.fail_after;
         defer src.file.fail_after = saved;
         if (fail_invalidation_store) src.file.fail_after = .state_written;
+        repl_state.crashPoint("repl-invalidate");
         try src.store(null);
     }
 
@@ -742,6 +744,7 @@ pub const Source = struct {
             end += rec_len;
             checksum = buf[16..24].*;
         }
+        repl_state.crashPoint("repl-copy-appended");
         if (src.fail_copy) {
             src.fail_copy = false;
             return error.Io;
