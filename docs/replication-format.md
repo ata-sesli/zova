@@ -457,6 +457,48 @@ that `Standby.open` refuses with `ReplicationNeedsBootstrap`, and that
 `create` refuses with `DestinationExists`: delete `path` and
 `<path>-standby`, then create it again.
 
+### Bootstrap export
+
+`Database.exportBootstrap(dest_dir)` on a replication-enabled source writes a
+bootstrap directory at a new cut of its own history and returns its position
+{history_id, k}. `dest_dir` must not exist (`DestinationExists`). The export
+runs in this order (#363):
+
+1. create `dest_dir`;
+2. take cut k as the producer does, under the history lock and in a read
+   transaction that sees every member at one snapshot, and make envelope k
+   durable; then release the history lock;
+3. still in that read transaction, write each member of the cut as
+   `<slot>.zova`: pages 1 to its page count at cut k, read through SQLite's
+   pager at the snapshot (WAL frames included; the pending-byte page reads
+   as zeros), then `fsync` it;
+4. end the read transaction; fail with `ReplicationHistoryInvalidated` or
+   `ReplicationHistoryDiscontinuity` if the history was invalidated or
+   re-minted meanwhile;
+5. sync `dest_dir`, write `position` with the history, k, `cut_generation`
+   k and the members of envelope k's entries, `fsync` it, then sync
+   `dest_dir` and its parent.
+
+`position` is the commit point. After an error the export removes what it
+wrote; a crash leaves `dest_dir` without `position`, which `Standby.create`
+refuses with `ReplicationNeedsBootstrap`: delete it and export again. The
+standby made from the bootstrap receives envelopes k+1 onward.
+
+Because the history lock is released before the copy, a producer may cut
+k+1, k+2, ... while the export copies. The read transaction holds a read
+mark on every member until the copy ends, so no member's WAL restarts
+meanwhile: the WALs grow with the commits made during the export, and a
+RESTART or TRUNCATE checkpoint returns busy. Copy lag does not grow from
+the export while a producer runs, which keeps copying; the copy-lag
+policies apply as they do without an export. A history invalidated during
+the export fails it in step 4. A re-mint needs the set alone and returns
+`Busy` while the export's handle is open; a set with replication enabled
+binds and unbinds no stores, so the cut's members stay the members.
+
+Once retention limits are enforced (#364), the caller acknowledges k for
+the new standby right after the export; otherwise envelopes after k may be
+dropped before the standby reads them.
+
 ### Apply and redo
 
 `src/replication_standby.zig` applies stored envelopes in `k` order, each

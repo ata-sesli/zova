@@ -3166,12 +3166,22 @@ pub const Conn = struct {
         if (conn.mode != .cwal or conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         _ = try r.lock(true);
         defer r.unlock();
+        var members: [max_members]?repl_history.Member = @splat(null);
+        const k = try conn.replCutOpen(r, &members);
+        conn.rollbackOpen();
+        return k;
+    }
+
+    /// Under the history lock: begin the cut's read transaction (one
+    /// snapshot of every member), collect `members` at it and take cut k.
+    /// On success the read transaction stays open for the caller to end
+    /// (`rollbackOpen`); on an error it is rolled back.
+    fn replCutOpen(conn: *Conn, r: *repl_source.Source, members: *[max_members]?repl_history.Member) ReplError!u64 {
         conn.full_cut = true;
         const begun = conn.beginRead(0);
         conn.full_cut = false;
         try begun;
-        defer conn.rollbackOpen();
-        var members: [max_members]?repl_history.Member = @splat(null);
+        errdefer conn.rollbackOpen();
         for (0..max_members) |m| {
             if (!conn.has(m) or conn.pending & slotBit(m) != 0) continue;
             const h = &conn.cut[m];
@@ -3183,7 +3193,45 @@ pub const Conn = struct {
                 .db = conn.replDb(m) orelse return error.Io,
             };
         }
-        return repl_history.cut(r, &members);
+        return repl_history.cut(r, members);
+    }
+
+    /// A member of the cut `replExport` exports: its slot, its schema on
+    /// this connection, and its page size and page count at the cut.
+    pub const ExportMember = struct { slot: u8, schema: [:0]const u8, page_size: u32, db_pages: u32 };
+
+    /// Take the history's next cut k as `replCut` does, release the
+    /// history lock once envelope k is durable, and then, in the SAME read
+    /// transaction, call `context.copy(conn.db, history_id, k, members)`
+    /// (#363, the bootstrap export): every member reads exactly as at cut
+    /// k, while other handles may cut k+1 and later. `history_id` is read
+    /// under the lock. The read transaction ends when `copy` returns or
+    /// fails. Preconditions as `replCut`; `copy` runs no SQL on this
+    /// connection. Returns k.
+    pub fn replExport(conn: *Conn, context: anytype) !u64 {
+        const r = conn.repl orelse return error.ProtocolViolation;
+        if (conn.mode != .cwal or conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
+        _ = try r.lock(true);
+        var locked = true;
+        defer if (locked) r.unlock();
+        var members: [max_members]?repl_history.Member = @splat(null);
+        const k = try conn.replCutOpen(r, &members);
+        defer conn.rollbackOpen();
+        const history_id = r.state.history_id;
+        // The page size the cut wrote (its archive's): an empty WAL's
+        // wal-index header carries none.
+        var list: [max_members]ExportMember = undefined;
+        var n: usize = 0;
+        for (members, 0..) |maybe, m| {
+            const member = maybe orelse continue;
+            list[n] = .{ .slot = @intCast(m), .schema = conn.schemas[m], .page_size = try r.archivePageSize(m), .db_pages = member.db_pages };
+            n += 1;
+        }
+        r.unlock();
+        locked = false;
+
+        try context.copy(conn.db, history_id, k, list[0..n]);
+        return k;
     }
 
     /// Envelope k of the source history, in `allocator`'s memory.
