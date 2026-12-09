@@ -345,7 +345,10 @@ envelopes and the apply record. `src/replication_sidecar.zig` implements it.
   envelopes/<first_k>.seg       the envelope store: segment files of role 2
   members/<slot>-<incarnation>.zova
                                 the standby's member files, except main
+  promote                       the promotion fence, while promoting
 ```
+
+Promotion renames the directory `<main>-stores` (see "Promotion" below).
 
 `<first_k>` is the segment's `first_k` in decimal, zero-padded to 20 digits.
 Other names in `envelopes/` are ignored.
@@ -480,6 +483,48 @@ At open, CWAL recovery ignores markers in replica mode, and every stored
 envelope after the record is applied again (redo). Applying an envelope
 twice gives the same files, so a crash at any step, including during redo,
 converges.
+
+### Promotion
+
+`Standby.promote` (`Applier.promote` in `src/replication_standby.zig`, #365)
+turns the standby into an ordinary CWAL set at the same main path. Each step
+is durable before the next:
+
+1. Every received envelope is applied, and the applier holds the set alone.
+   While a reader has the standby open, promotion fails with `Busy` and
+   changes nothing. If `<main>-stores` exists, it fails with
+   `DestinationExists`.
+2. The fence `<main>-standby/promote` is created and synced with its
+   directory. While it exists the standby receives and applies nothing,
+   ordinary read-only opens fail with `Busy`, and only `promote` continues.
+3. One commit on main rewrites every `_zova_bound_stores.path` to the
+   member's absolute path under `<main>-stores/members/`. It also removes a
+   pending bind's `cwal_pending_bind` key, which names a file of the source,
+   and sets the history (see below).
+4. CWAL's marker counter is raised above every `_zova_cwal_marker.txn` in
+   the members. Those numbers are the source's: a replica takes none, and
+   an open after a clean close does not read them. Without the raise, the
+   promoted set's first cross-file commits would get lower numbers, and a
+   later crash recovery would take a member's source marker for a torn
+   commit.
+5. `<main>-standby` is renamed `<main>-stores`, and the parent directory is
+   synced. From here on, main opens read-write.
+6. `apply`, the fence, `envelopes/` and `members/map` are removed from
+   `<main>-stores`. A crash can leave them behind, and nothing reads them.
+
+`promote` returns the promoted cut: the standby's applied position, in the
+history it followed, after the final apply.
+
+A crash before step 5 leaves a standby: `Standby.open` followed by
+`promote` finishes the promotion. Before the fence, the standby can also go
+on receiving and applying. After step 5, `Standby.open` fails with
+`ReplicationNeedsBootstrap` because the set is already promoted.
+
+A promoted set does not continue the history the standby followed, and
+promotion mints no new one. Promotion ends the history: main declares
+`cwal-2` and has no `history_id`, so the set does not replicate.
+`Database.enableReplication` on the promoted set mints a new history.
+`promotedHistory` is the one place that sets this.
 
 ## Limits
 

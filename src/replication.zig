@@ -11,7 +11,8 @@
 //! "Standby sidecar"). `Standby` is its only writer: it receives envelopes,
 //! makes them durable, and applies them in order. Readers open the standby's
 //! main path with the ordinary open calls, read-only; a read-write open is
-//! refused with `ReplicationStandby` until promotion (#365).
+//! refused with `ReplicationStandby` until `Standby.promote` (#365) turns
+//! the standby into an ordinary set.
 
 const std = @import("std");
 const cwal_set = @import("database/cwal_set.zig");
@@ -298,6 +299,34 @@ pub const Standby = struct {
         return self.applier.apply(max_envelopes) catch |err| return mapError(err);
     }
 
+    /// Promote the standby (#365): apply every received envelope, then
+    /// turn it into an ordinary set that opens read-write at `path`. Its
+    /// bound stores become the standby's own files, in `<path>-stores/`
+    /// (`<path>-standby` is renamed). Closes the handle, also on an error.
+    /// Returns the promoted cut: the position, in the history the standby
+    /// followed, whose contents the set has (`positions().applied` after
+    /// the final apply).
+    ///
+    /// The promoted set does not replicate: it does not continue the
+    /// standby's history, and promotion mints none. To replicate again,
+    /// call `Database.enableReplication` on it, which mints a new history.
+    ///
+    /// `Busy` while a reader has the standby open; nothing changes then.
+    /// `DestinationExists` if `<path>-stores` exists. Promotion fences the
+    /// standby before it changes the set: from then on `receive` and
+    /// `apply` fail with `Misuse` and readers with `Busy`. After a crash or
+    /// an error, `open` the standby and `promote` again; if `open` finds
+    /// no standby (`ReplicationNeedsBootstrap`), the set at `path` is
+    /// already promoted.
+    pub fn promote(self: *Standby) Error!Position {
+        if (!cwal_set.available) unreachable;
+        // Release waits blocked in other threads before the fence.
+        self.waits.shut();
+        defer self.close();
+        const promoted = self.applier.promote() catch |err| return mapError(err);
+        return .{ .history_id = promoted.history_id, .k = promoted.k };
+    }
+
     pub fn positions(self: *const Standby) Positions {
         if (!cwal_set.available) unreachable;
         return positionsOf(&self.applier);
@@ -327,6 +356,7 @@ fn mapError(err: anyerror) Error {
         error.MemberOwned => error.MemberOwned,
         error.WriterBusy, error.Busy, error.Retry, error.Rebuild, error.Stale => error.Busy,
         error.Conflict => error.Conflict,
+        error.Promoting => error.Misuse,
         else => error.SqliteError,
     };
 }

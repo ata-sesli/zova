@@ -436,6 +436,8 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
     // A replication standby (#363): read-only handles follow its applier
     // (R4, R5). A read-write open was refused before (`ReplicationStandby`).
     const is_standby = options.read_only and replication_sidecar.exists(path);
+    // A standby being promoted (#365) opens no reader until it is a set.
+    if (is_standby and standby.promoting(path)) return error.Busy;
     var attempts: usize = 0;
     const conn = while (true) : (attempts += 1) {
         // A standby reader keeps the applier that recovered the standby
@@ -490,6 +492,12 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
             opened.close();
             if (attempts == max_standby_open_attempts) return error.Busy;
             continue;
+        }
+        // A promotion fenced the standby while this handle waited for the
+        // gate (#365): it renames the member files next.
+        if (standby.promoting(path)) {
+            opened.close();
+            return error.Busy;
         }
         opened.unlockGate();
         break opened;
