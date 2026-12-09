@@ -609,6 +609,35 @@ pub fn position(src: *Source) Error!Position {
     return .{ .history_id = src.state.history_id, .k = src.state.durable_k };
 }
 
+/// The cut a commit token names (#364, notes/replication-tokens-364.md):
+/// a cut that contains every commit finished on the set before the call.
+/// `durable_k` when no streaming member has committed frames left to copy
+/// (`lives[s]`: slot s's live WAL) and none has copied frames past its
+/// count in envelope `durable_k` (archived but uncut), else `durable_k + 1`:
+/// the next cut takes this lock before the read it cuts at, and is the cut
+/// a producer takes next, since it cuts while either is nonzero. 0 means
+/// no envelope is needed yet. Takes the state lock; the history's stable
+/// error once it is invalidated.
+pub fn tokenPosition(src: *Source, lives: *const [max_members]?repl_source.Live) Error!Position {
+    _ = try src.lock(true);
+    defer src.unlock();
+    try refuseInvalidated(src);
+    const k = src.state.durable_k;
+    for (src.state.members, 0..) |m, s| {
+        if (m.status != .streaming) continue;
+        if (lives[s]) |live| if (src.copyLag(s, live) != 0) return .{ .history_id = src.state.history_id, .k = k + 1 };
+    }
+    try loadCache(src);
+    for (src.state.members, src.history.prev, 0..) |m, prev, s| {
+        if (m.status != .streaming) continue;
+        // A stream no envelope has yet counts from its archive's start,
+        // which no cut has moved.
+        const cut_at = if (prev != null and prev.?.incarnation == m.incarnation) prev.?.cumulative else try src.archiveBase(s);
+        if (m.cumulative != cut_at) return .{ .history_id = src.state.history_id, .k = k + 1 };
+    }
+    return .{ .history_id = src.state.history_id, .k = k };
+}
+
 fn get32(bytes: []const u8, off: usize) u32 {
     return std.mem.readInt(u32, bytes[off..][0..4], .little);
 }
