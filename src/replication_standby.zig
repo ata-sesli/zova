@@ -288,8 +288,12 @@ pub const Applier = struct {
     /// A crash before step 5 leaves a standby: `promote` (after `open`)
     /// finishes the promotion, and before the fence the standby can also
     /// go on applying. A crash after it leaves the promoted set.
-    pub fn promote(self: *Applier) Error!void {
+    ///
+    /// Returns the promoted cut: the standby's applied position, in the
+    /// history it followed, that the set's contents are.
+    pub fn promote(self: *Applier) Error!Position {
         if (!self.promoting) _ = try self.applyStored(0);
+        const promoted = self.appliedPosition();
         const conn = self.conn.?;
         if (!try conn.holdAlone()) return error.Busy;
         var alone = true;
@@ -318,6 +322,7 @@ pub const Applier = struct {
         try syncDir(sidecar_module.parentOf(sidecar_dir));
         sidecar_module.crashPoint("promote-retire");
         removeSidecarFiles(stores_dir);
+        return promoted;
     }
 
     fn writeFence(self: *Applier) Error!void {

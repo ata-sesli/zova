@@ -512,6 +512,9 @@ is durable before the next:
 6. `apply`, the fence, `envelopes/` and `members/map` are removed from
    `<main>-stores`. A crash can leave them behind, and nothing reads them.
 
+`promote` returns the promoted cut: the standby's applied position, in the
+history it followed, after the final apply.
+
 A crash before step 5 leaves a standby: `Standby.open` followed by
 `promote` finishes the promotion. Before the fence, the standby can also go
 on receiving and applying. After step 5, `Standby.open` fails with

@@ -105,7 +105,7 @@ const Job = struct {
                     handle.close();
                     return err;
                 };
-                try handle.promote();
+                _ = try handle.promote();
             },
             .enable, .disable => {
                 var db = try Database.open(job.main);
@@ -1215,7 +1215,8 @@ fn checkPromotion(fixture: *fixtures.ZovaStandby, envelope: []const u8) !bool {
             handle.close();
             return err;
         };
-        try handle.promote();
+        const received = handle.positions().received;
+        try testing.expectEqual(received, try handle.promote());
     }
     try fixtures.expectPromoted(fixture, &.{ .{ "one", "a" }, .{ "one", "b" }, .{ "two", "a" } });
     var db = try Database.open(fixture.main);

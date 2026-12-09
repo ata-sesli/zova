@@ -963,7 +963,10 @@ test "promotion: a standby with a received envelope applies it and becomes a wri
     {
         var handle = try replication.Standby.open(a, fixture.main);
         try handle.receive(bytes);
-        try handle.promote();
+        const received = handle.positions().received;
+        try testing.expect(handle.positions().applied.k < received.k);
+        // The promoted cut is the last received one, applied.
+        try testing.expectEqual(received, try handle.promote());
     }
     try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "one", "b" }, .{ "two", "a" } });
 
@@ -989,7 +992,7 @@ test "promotion: a cross-file commit of the promoted set takes a marker number a
     defer fixture.deinit();
     {
         var handle = try replication.Standby.open(testing.allocator, fixture.main);
-        try handle.promote();
+        _ = try handle.promote();
     }
     var db = try Database.open(fixture.main);
     defer db.deinit();
@@ -1022,7 +1025,7 @@ test "promotion waits for readers: Busy while one has the standby open, and noth
     try sourcePut(&fixture, "two", "b");
     try fixture.ship();
     var handle = try replication.Standby.open(a, fixture.main);
-    try handle.promote();
+    _ = try handle.promote();
     try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" }, .{ "two", "b" } });
 }
 
@@ -1050,16 +1053,18 @@ test "promotion: a fenced standby takes no envelope and opens no reader until pr
     defer a.free(bytes);
     var fence_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try writeFile(try std.fmt.bufPrintSentinel(&fence_buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/" ++ standby.fence_name, .{fixture.main}, 0), "");
+    var applied: replication.Position = undefined;
     {
         var handle = try replication.Standby.open(a, fixture.main);
         defer handle.close();
         try testing.expectError(error.Misuse, handle.receive(bytes));
         try testing.expectError(error.Misuse, handle.apply(0));
+        applied = handle.positions().applied;
     }
     try testing.expectError(error.Busy, Database.openWithOptions(fixture.main, .{ .read_only = true }));
     try testing.expectError(error.ReplicationStandby, Database.open(fixture.main));
     var handle = try replication.Standby.open(a, fixture.main);
-    try handle.promote();
+    try testing.expectEqual(applied, try handle.promote());
     // The envelope the fence refused is not in the promoted set.
     try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" } });
     var db = try Database.open(fixture.main);

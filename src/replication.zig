@@ -192,6 +192,9 @@ pub const Standby = struct {
     /// turn it into an ordinary set that opens read-write at `path`. Its
     /// bound stores become the standby's own files, in `<path>-stores/`
     /// (`<path>-standby` is renamed). Closes the handle, also on an error.
+    /// Returns the promoted cut: the position, in the history the standby
+    /// followed, whose contents the set has (`positions().applied` after
+    /// the final apply).
     ///
     /// The promoted set does not replicate: replication is disabled on it,
     /// and `Database.enableReplication` starts a new history (the history
@@ -204,10 +207,11 @@ pub const Standby = struct {
     /// an error, `open` the standby and `promote` again; if `open` finds
     /// no standby (`ReplicationNeedsBootstrap`), the set at `path` is
     /// already promoted.
-    pub fn promote(self: *Standby) Error!void {
+    pub fn promote(self: *Standby) Error!Position {
         if (!cwal_set.available) unreachable;
         defer self.close();
-        self.applier.promote() catch |err| return mapError(err);
+        const promoted = self.applier.promote() catch |err| return mapError(err);
+        return .{ .history_id = promoted.history_id, .k = promoted.k };
     }
 
     pub fn positions(self: *const Standby) Positions {
