@@ -406,6 +406,10 @@ pub fn takeOpenDetail(err: anyerror) ?[]const u8 {
     return if (detail.err == err) detail.text else null;
 }
 
+/// How often a standby reader recovers again after finding itself alone
+/// (`open`) before it gives up with `Busy`.
+const max_standby_open_attempts = 100;
+
 /// Open the CWAL set whose main file is `path`: member ownership, the open
 /// gate, recovery, then SQLite, with the bound stores attached under their
 /// usual schema names. A read-write open takes one of the set's
@@ -418,43 +422,63 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
     // A replication standby (#363): read-only handles follow its applier
     // (R4, R5). A read-write open was refused before (`ReplicationStandby`).
     const is_standby = options.read_only and replication_sidecar.exists(path);
-    if (is_standby) standby.recoverForReader(path) catch |err| return standbyError(err);
-    var members = if (is_standby) try standbyMembers(path) else readMembers(path) catch |err| switch (err) {
-        // A crash during a checkpoint of main leaves its database file torn
-        // until the next checkpoint. Open with main alone: an opener that
-        // finds no other handle adds the stores main lists through its WAL
-        // before recovery (`cwal.Conn.addWalListed`); another opener attaches
-        // the page's members after the open (`reconcileOpen`).
-        error.Corrupt => try mainOnly(path),
-        else => return err,
-    };
-    defer members.deinit();
-    // Test point: a standby reader has its member list, from the apply
-    // record, and has not opened yet.
-    if (is_standby) cwal.test_delay.hit("standby-members");
-    var member_paths: [max_set_members][]const u8 = undefined;
-    var member_schemas: [max_set_members][:0]const u8 = undefined;
-    for (0..members.len) |index| {
-        member_paths[index] = members.paths[index];
-        member_schemas[index] = members.schemas[index];
-    }
-    var cwal_options: cwal.Options = .{
-        .mode = .cwal,
-        .role = if (options.read_only) .reader else .writer,
-        .schemas = member_schemas[0..members.len],
-        .slots = members.slots[0..members.len],
-        .require_markers = true,
-        // SQLite's default, as on a plain set.
-        .autocheckpoint = 1000,
-        .resolver = if (is_standby) standby.readerResolver else resolveMembers,
-        .pending = members.pending,
-        .replica = is_standby,
-        .replication = members.replication,
-    };
-    if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
-    const conn = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
-        if (err == error.WriterBusy) open_detail = .{ .err = error.Busy, .text = writer_limit_message };
-        return mapError(err);
+    var attempts: usize = 0;
+    const conn = while (true) : (attempts += 1) {
+        // A standby reader keeps the applier that recovered the standby
+        // until its own handle has the set open (`recoverForReader`).
+        var recovery = if (is_standby) standby.recoverForReader(path) catch |err| return standbyError(err) else null;
+        defer if (recovery) |*applier| applier.close();
+        var members = if (is_standby) try standbyMembers(path) else readMembers(path) catch |err| switch (err) {
+            // A crash during a checkpoint of main leaves its database file torn
+            // until the next checkpoint. Open with main alone: an opener that
+            // finds no other handle adds the stores main lists through its WAL
+            // before recovery (`cwal.Conn.addWalListed`); another opener attaches
+            // the page's members after the open (`reconcileOpen`).
+            error.Corrupt => try mainOnly(path),
+            else => return err,
+        };
+        defer members.deinit();
+        // Test point: a standby reader has its member list, from the apply
+        // record, and has not opened yet.
+        if (is_standby) cwal.test_delay.hit("standby-members");
+        var member_paths: [max_set_members][]const u8 = undefined;
+        var member_schemas: [max_set_members][:0]const u8 = undefined;
+        for (0..members.len) |index| {
+            member_paths[index] = members.paths[index];
+            member_schemas[index] = members.schemas[index];
+        }
+        var cwal_options: cwal.Options = .{
+            .mode = .cwal,
+            .role = if (options.read_only) .reader else .writer,
+            .schemas = member_schemas[0..members.len],
+            .slots = members.slots[0..members.len],
+            .require_markers = true,
+            // SQLite's default, as on a plain set.
+            .autocheckpoint = 1000,
+            .resolver = if (is_standby) standby.readerResolver else resolveMembers,
+            .pending = members.pending,
+            .replica = is_standby,
+            .replication = members.replication,
+            .hold_gate = is_standby,
+        };
+        if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
+        const opened = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
+            if (err == error.WriterBusy) open_detail = .{ .err = error.Busy, .text = writer_limit_message };
+            return mapError(err);
+        };
+        if (!is_standby) break opened;
+        // The standby was busy at `recoverForReader`, and this handle
+        // recovered the set alone: the applier closed or died since. A dead
+        // one may have left an apply its record does not name, which only
+        // redo repairs (#363). Close under the gate kept since the `-alive`
+        // check, so that no handle opens on that state, and recover again.
+        if (recovery == null and opened.recovered_alone) {
+            opened.close();
+            if (attempts == max_standby_open_attempts) return error.Busy;
+            continue;
+        }
+        opened.unlockGate();
+        break opened;
     };
     errdefer conn.close();
     const coordination = try allocator.create(Coordination);

@@ -873,6 +873,7 @@ test "a dead applier's published commit is not finished: readers see the applied
 /// `boundStores` on a new read-only handle of `main`, from a thread.
 fn openAndCount(main: [:0]const u8, out: *anyerror!i64) void {
     var reader = Database.openWithOptions(main, .{ .read_only = true }) catch |err| {
+        std.debug.print("reader open: {s}\n", .{@errorName(err)});
         out.* = err;
         return;
     };
@@ -945,6 +946,78 @@ test "an applier that recovers alone keeps the gate through its redo: readers op
     _ = std.c.close(pipes[1][1]);
     try testing.expectEqual(@as(i64, 2), try result);
     try testing.expectEqual(@as(c_int, 0), status);
+
+    var reader = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    defer reader.deinit();
+    try testing.expectEqual(@as(i64, 2), try boundStores(&reader));
+}
+
+test "a reader that finds itself alone after its recovery was busy recovers again: the applier died" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const a = testing.allocator;
+    var fixture: fixtures.ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.source.bind("two");
+    const bytes = try fixture.source.cut();
+    defer a.free(bytes);
+    const pause_dir = try a.dupeSentinel(u8, fixture.dir, 0);
+    defer a.free(pause_dir);
+    const reached = try std.fmt.allocPrintSentinel(a, "{s}/r.standby-after_bootstrap.reached", .{fixture.dir}, 0);
+    defer a.free(reached);
+    const go = try std.fmt.allocPrintSentinel(a, "{s}/r.standby-after_bootstrap.go", .{fixture.dir}, 0);
+    defer a.free(go);
+
+    // Each child opens the standby, which applies the received bind:
+    // 0. killed in its commit after it published, before its window closes;
+    // 1. alone, so its recovery keeps that commit; pauses in redo, holding
+    //    the standby and the gate, and is killed there.
+    var pipes: [2][2]c_int = undefined;
+    var pids: [2]std.c.pid_t = undefined;
+    const envs = [2][]const [2][:0]const u8{
+        &.{.{ "CWAL_KILL", "phase2" }},
+        &.{ .{ "CWAL_PAUSE", "standby-after_bootstrap" }, .{ "CWAL_PAUSE_DIR", pause_dir }, .{ "CWAL_LABEL", "r" } },
+    };
+    try forkStandbyChildren(fixture.main, &envs, &pipes, &pids);
+    var waited = [2]bool{ false, false };
+    defer for (pids, pipes, waited) |pid, pipe, done| if (!done) {
+        _ = std.c.close(pipe[1]);
+        touch(go);
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+    };
+    {
+        var handle = try replication.Standby.open(a, fixture.main);
+        defer handle.close();
+        try handle.receive(bytes);
+    }
+    var status: c_int = 0;
+    try testing.expectEqual(@as(isize, 1), std.c.write(pipes[0][1], "g", 1));
+    _ = std.c.waitpid(pids[0], &status, 0);
+    waited[0] = true;
+    _ = std.c.close(pipes[0][1]);
+    try testing.expectEqual(@as(c_int, 9), status & 0x7f);
+
+    // The reader's recovery finds the standby busy, and its open waits for
+    // the gate. The applier dies: the reader is the only handle, and the
+    // set holds the bind, which the apply record does not name. (It opened
+    // there, without `two`, while main listed it.)
+    try testing.expectEqual(@as(isize, 1), std.c.write(pipes[1][1], "g", 1));
+    try waitForFile(reached);
+    var result: anyerror!i64 = error.Unexpected;
+    const thread = std.Thread.spawn(.{}, openAndCount, .{ fixture.main, &result }) catch |err| {
+        touch(go);
+        return err;
+    };
+    // Time for the reader to find the standby busy and reach the gate.
+    _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 300 * std.time.ns_per_ms }, null);
+    _ = std.c.kill(pids[1], std.c.SIG.KILL);
+    _ = std.c.waitpid(pids[1], &status, 0);
+    waited[1] = true;
+    _ = std.c.close(pipes[1][1]);
+    thread.join();
+    try testing.expectEqual(@as(c_int, 9), status & 0x7f);
+    try testing.expectEqual(@as(i64, 2), try result);
 
     var reader = try Database.openWithOptions(fixture.main, .{ .read_only = true });
     defer reader.deinit();

@@ -527,19 +527,20 @@ fn resolveError(err: Error) cwal.Error {
 
 /// Before a read-only open of a standby (R4): if no applier has the
 /// standby open, recover it as `Applier.open` does (CWAL recovery in
-/// replica mode, then redo), holding the standby's lock, and close again.
-/// Redo applies only the envelope after the record, the one an interrupted
-/// apply may have committed without recording; later received envelopes
-/// wait for the standby's own `apply`. With an applier open, the standby is
-/// consistent at its last commit and nothing is done. Like an ordinary CWAL
-/// handle that finds itself alone, a read-only open can so write to the
-/// standby's files.
-pub fn recoverForReader(main_path: []const u8) Error!void {
-    var applier = Applier.open(std.heap.c_allocator, main_path, .{ .redo_max = 1 }) catch |err| switch (err) {
-        error.Busy => return,
+/// replica mode, then redo), holding the standby's lock. Redo applies only
+/// the envelope after the record, the one an interrupted apply may have
+/// committed without recording; later received envelopes wait for the
+/// standby's own `apply`. Returns that applier, which the caller closes once
+/// its own handle has the set open: until then no other applier can open,
+/// and so none can die and leave the reader alone with an apply nobody
+/// redid (#363). With an applier open, the standby is consistent at its last
+/// commit and nothing is done (null). Like an ordinary CWAL handle that
+/// finds itself alone, a read-only open can so write to the standby's files.
+pub fn recoverForReader(main_path: []const u8) Error!?Applier {
+    return Applier.open(std.heap.c_allocator, main_path, .{ .redo_max = 1 }) catch |err| switch (err) {
+        error.Busy => return null,
         else => return err,
     };
-    applier.close();
 }
 
 /// The applier's schema name for `slot`: CWAL's default (`main`, `m<slot>`).

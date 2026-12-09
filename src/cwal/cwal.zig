@@ -2480,6 +2480,9 @@ pub const Conn = struct {
     gate_held: bool = false,
     /// This handle found `-alive` free at its open-time check.
     opened_alone: bool = false,
+    /// This handle's open recovered the set as its only handle
+    /// (`recoverAlone`), at the `-alive` check or after mapping.
+    recovered_alone: bool = false,
     /// Each member's wal-index head, read before SQLite mapped it (see
     /// `readShmHeads`).
     shm_heads: [max_members]?ShmHead = @splat(null),
@@ -3584,6 +3587,7 @@ pub const Conn = struct {
     /// the shared page, then share `-alive`.
     fn recoverAlone(conn: *Conn) Error!void {
         conn.log("alone", .{});
+        conn.recovered_alone = true;
         const p = conn.snap.?;
         // Read and clear the clean-close flag before recovery: from here
         // until this handle's last close, a death leaves it clear.
