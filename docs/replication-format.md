@@ -177,7 +177,31 @@ the file durable (and, for a new segment, the directory), and only then
 stores the new `durable_k` in the state file. Bytes after envelope
 `durable_k`, and a segment whose `first_k` is later than `durable_k`, are
 left by a cut that did not finish: the next cut truncates or removes them.
-Segments are not removed otherwise yet (retention, #364).
+Segments are not removed otherwise yet (retention, #364); `disableReplication`
+removes them with the directory.
+
+### Producer lease and commit wake-up
+
+The producer (#362, `zova.replication.Producer`) takes the cuts. One process
+at a time holds the set's producer lease: an open-file-description lock on
+byte 0 of `<main>-repl/producer`, a file that holds no data. The kernel
+releases the lock when its descriptor closes, also when the process dies, so
+the next producer to open takes the lease over. `replicationStatus` reports
+`producer_running` by querying the lock without taking it.
+
+Every handle of a replication-enabled set bumps the shared page's
+`commit_seq` in SQLite's WAL hook, which runs after the whole commit has
+published, and wakes waiters only when the shared `waiters` word says one
+is registered. A set without replication registers no hook. The producer
+waits on the low 32 bits of `commit_seq` with a process-shared futex on
+Linux and a shared compare-and-wait ulock on macOS. An idle
+producer also checks the history once a second without a wake-up.
+
+The producer cuts only while there is something to cut (copy lag or
+archived frames past the last cut), and at most once per minimum cut
+interval: commits within it share one envelope. The interval is the
+producer's own option when given, else the state file's
+`min_cut_interval_ms`, else 50 ms.
 
 ## Replication state file
 
@@ -207,7 +231,7 @@ Slot (offsets in bytes):
 | 16 | 8 | `seq` | store sequence number, from 1 |
 | 24 | 16 | `history_id` | the set's history |
 | 40 | 4 | `policy` | 0 invalidate, 1 retain, 2 backpressure |
-| 44 | 4 | reserved | 0 |
+| 44 | 4 | `min_cut_interval_ms` | the producer's minimum time between cuts, in milliseconds (#362); enabling stores the effective value, 50 by default |
 | 48 | 8 | `copy_lag_limit_bytes` | the effective limit; enabling replication stores the configurable 1 GiB default unless the options give another value; 0: none |
 | 56 | 8 | `retention_limit_bytes` | 0: none |
 | 64 | 4 | `invalidated` | 0 or 1 |

@@ -18,6 +18,10 @@ test "replication_history_tests suite" {
     _ = @import("replication_history_tests.zig");
 }
 
+test "replication_producer_tests suite" {
+    _ = @import("replication_producer_tests.zig");
+}
+
 test "replication_sidecar_tests suite" {
     _ = @import("replication_sidecar_tests.zig");
 }

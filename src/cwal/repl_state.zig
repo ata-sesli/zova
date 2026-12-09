@@ -96,6 +96,8 @@ pub const State = struct {
     policy: Policy = .invalidate,
     copy_lag_limit_bytes: u64 = 0,
     retention_limit_bytes: u64 = 0,
+    /// The producer's minimum time between cuts, in milliseconds (#362).
+    min_cut_interval_ms: u32 = 0,
     invalidation: ?Invalidation = null,
     /// The oldest retained envelope; `durable_k + 1` when none is retained.
     first_k: u64 = 1,
@@ -113,6 +115,7 @@ pub fn encodeSlot(state: *const State, seq: u64, out: *[slot_len]u8) void {
     put64(out, 16, seq);
     @memcpy(out[24..40], &state.history_id);
     put32(out, 40, @backingInt(state.policy));
+    put32(out, 44, state.min_cut_interval_ms);
     put64(out, 48, state.copy_lag_limit_bytes);
     put64(out, 56, state.retention_limit_bytes);
     if (state.invalidation) |inval| {
@@ -160,6 +163,7 @@ pub fn decodeSlot(bytes: *const [slot_len]u8) Error!Decoded {
     if (seq == 0) return error.ReplicationStateCorrupt;
     var state: State = .{ .history_id = bytes[24..40].* };
     state.policy = enumFrom(Policy, get32(bytes, 40)) orelse return error.ReplicationStateCorrupt;
+    state.min_cut_interval_ms = get32(bytes, 44);
     state.copy_lag_limit_bytes = get64(bytes, 48);
     state.retention_limit_bytes = get64(bytes, 56);
     switch (get32(bytes, 64)) {
@@ -173,7 +177,7 @@ pub fn decodeSlot(bytes: *const [slot_len]u8) Error!Decoded {
         },
         else => return error.ReplicationStateCorrupt,
     }
-    if (get32(bytes, 44) != 0 or get32(bytes, 76) != 0) return error.ReplicationStateCorrupt;
+    if (get32(bytes, 76) != 0) return error.ReplicationStateCorrupt;
     state.first_k = get64(bytes, 96);
     state.durable_k = get64(bytes, 104);
     if (state.first_k == 0 or state.durable_k + 1 < state.first_k) return error.ReplicationStateCorrupt;

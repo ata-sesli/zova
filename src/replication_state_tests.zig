@@ -17,6 +17,7 @@ fn sample() repl_state.State {
         .policy = .retain,
         .copy_lag_limit_bytes = 1 << 30,
         .retention_limit_bytes = 1 << 34,
+        .min_cut_interval_ms = 75,
         .invalidation = .{ .reason = .copy_lag, .slot = 2, .k = 77, .time = 1_800_000_000 },
         .first_k = 10,
         .durable_k = 42,
@@ -86,7 +87,7 @@ test "a slot whose CRC matches but whose fields break the rules is corrupt" {
     const mutations = [_]Mutation{
         .{ .off = 16, .value = 0 }, // seq 0 (low word; high word is 0)
         .{ .off = 40, .value = 9 }, // unknown policy
-        .{ .off = 44, .value = 1 }, // reserved
+        .{ .off = 76, .value = 1 }, // reserved
         .{ .off = 68, .value = 0 }, // invalidation without a reason
         .{ .off = 96, .value = 0 }, // first_k 0
         .{ .off = 96, .value = 50 }, // first_k past durable_k + 1

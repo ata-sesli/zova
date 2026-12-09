@@ -191,8 +191,11 @@ const archive_slots = 31;
 const segment_prefix = "segment-";
 const segment_digits = 20;
 
+/// The producer's lease file (repl_source.zig `producer_lease_name`).
+const producer_lease_name = "producer";
+
 /// Remove the replication state directory `<main>-repl` and the state file,
-/// archives and segments in it, then sync its parent. Nothing to do when it
+/// archives, segments and producer lease file in it, then sync its parent. Nothing to do when it
 /// is absent. Any other entry in it fails with `ProtocolViolation`, leaving
 /// it in place.
 pub fn removeStateDir(main_path: []const u8, dir_suffix: []const u8, file_name: []const u8) Error!void {
@@ -210,6 +213,8 @@ pub fn removeStateDir(main_path: []const u8, dir_suffix: []const u8, file_name: 
         }
     }
     try removeSegments(dir);
+    const lease = std.fmt.bufPrintSentinel(&file_buf, "{s}/" ++ producer_lease_name, .{dir}, 0) catch return error.Io;
+    if (sys.unlink(lease.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
     if (sys.rmdir(dir.ptr) != 0) {
         const errno = std.c._errno().*;
         if (errno == sys.ENOENT) return;
