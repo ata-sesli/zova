@@ -822,6 +822,53 @@ impl NativeDatabase {
     }
 
     #[napi]
+    pub fn set_replication_options(
+        &self,
+        options: Option<crate::replication::NativeReplicationOptions>,
+    ) -> Result<()> {
+        let options = crate::replication::replication_options(options)?;
+        self.state
+            .database()?
+            .set_replication_options(options)
+            .map_err(zova_error)
+    }
+
+    #[napi]
+    pub fn replication_status(&self) -> Result<crate::replication::NativeReplicationStatus> {
+        Ok(self
+            .state
+            .database()?
+            .replication_status()
+            .map_err(zova_error)?
+            .into())
+    }
+
+    #[napi]
+    pub fn remint_history(&self) -> Result<()> {
+        self.state.database()?.remint_history().map_err(zova_error)
+    }
+
+    #[napi]
+    pub fn history_position(&self) -> Result<crate::replication::NativeReplicationPosition> {
+        Ok(self
+            .state
+            .database()?
+            .history_position()
+            .map_err(zova_error)?
+            .into())
+    }
+
+    #[napi]
+    pub fn read_envelope(&self, history_id: String, k: f64) -> Result<Uint8Array> {
+        let k = crate::replication::envelope_k(k)?;
+        self.state
+            .database()?
+            .read_envelope(&history_id, k)
+            .map(Uint8Array::new)
+            .map_err(zova_error)
+    }
+
+    #[napi]
     pub fn bind_store(&self, role: String, path: String, name: Option<String>) -> Result<()> {
         let role = parse_store_role(&role)?;
         let db = self.state.database()?;

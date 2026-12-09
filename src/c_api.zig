@@ -21,6 +21,7 @@ pub const zova_statement = internal.zova_statement;
 pub const zova_subscription = internal.zova_subscription;
 pub const zova_pool = internal.zova_pool;
 pub const zova_standby = internal.zova_standby;
+pub const zova_producer = internal.zova_producer;
 pub const zova_status = internal.zova_status;
 pub const zova_step_result = internal.zova_step_result;
 pub const zova_column_type = internal.zova_column_type;
@@ -138,6 +139,16 @@ pub const zova_database_set_commit_protocol_request = internal.zova_database_set
 pub const zova_replication_options = internal.zova_replication_options;
 pub const zova_replication_position = internal.zova_replication_position;
 pub const zova_database_enable_replication_request = internal.zova_database_enable_replication_request;
+pub const zova_database_set_replication_options_request = internal.zova_database_set_replication_options_request;
+pub const zova_replication_status = internal.zova_replication_status;
+pub const zova_database_replication_status_request = internal.zova_database_replication_status_request;
+pub const zova_database_read_envelope_request = internal.zova_database_read_envelope_request;
+pub const zova_producer_open_request = internal.zova_producer_open_request;
+pub const ZOVA_REPLICATION_REASON_NONE = internal.ZOVA_REPLICATION_REASON_NONE;
+pub const ZOVA_REPLICATION_REASON_COPY_LAG = internal.ZOVA_REPLICATION_REASON_COPY_LAG;
+pub const ZOVA_REPLICATION_REASON_RETENTION = internal.ZOVA_REPLICATION_REASON_RETENTION;
+pub const ZOVA_REPLICATION_REASON_DISCONTINUITY = internal.ZOVA_REPLICATION_REASON_DISCONTINUITY;
+pub const ZOVA_REPLICATION_REASON_MANUAL = internal.ZOVA_REPLICATION_REASON_MANUAL;
 pub const zova_standby_create_request = internal.zova_standby_create_request;
 pub const zova_standby_open_request = internal.zova_standby_open_request;
 pub const zova_standby_receive_request = internal.zova_standby_receive_request;
@@ -588,6 +599,42 @@ pub fn zova_database_enable_replication(request: ?*const zova_database_enable_re
 
 pub fn zova_database_disable_replication(db: ?*zova_database) callconv(.c) zova_status {
     return internal.zova_database_disable_replication(db);
+}
+
+pub fn zova_database_set_replication_options(request: ?*const zova_database_set_replication_options_request) callconv(.c) zova_status {
+    return internal.zova_database_set_replication_options(request);
+}
+
+pub fn zova_database_replication_status(request: ?*const zova_database_replication_status_request) callconv(.c) zova_status {
+    return internal.zova_database_replication_status(request);
+}
+
+pub fn zova_database_remint_history(db: ?*zova_database) callconv(.c) zova_status {
+    return internal.zova_database_remint_history(db);
+}
+
+pub fn zova_database_read_envelope(request: ?*const zova_database_read_envelope_request) callconv(.c) zova_status {
+    return internal.zova_database_read_envelope(request);
+}
+
+pub fn zova_database_history_position(db: ?*zova_database, out_position: ?*zova_replication_position) callconv(.c) zova_status {
+    return internal.zova_database_history_position(db, out_position);
+}
+
+pub fn zova_producer_open(request: ?*const zova_producer_open_request) callconv(.c) zova_status {
+    return internal.zova_producer_open(request);
+}
+
+pub fn zova_producer_run(producer: ?*zova_producer) callconv(.c) zova_status {
+    return internal.zova_producer_run(producer);
+}
+
+pub fn zova_producer_stop(producer: ?*zova_producer) callconv(.c) zova_status {
+    return internal.zova_producer_stop(producer);
+}
+
+pub fn zova_producer_close(producer: ?*zova_producer) callconv(.c) zova_status {
+    return internal.zova_producer_close(producer);
 }
 
 pub fn zova_standby_create(request: ?*const zova_standby_create_request) callconv(.c) zova_status {

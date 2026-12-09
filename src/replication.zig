@@ -11,7 +11,8 @@
 //! "Standby sidecar"). `Standby` is its only writer: it receives envelopes,
 //! makes them durable, and applies them in order. Readers open the standby's
 //! main path with the ordinary open calls, read-only; a read-write open is
-//! refused with `ReplicationStandby` until promotion (#365).
+//! refused with `ReplicationStandby` until `Standby.promote` (#365) turns
+//! the standby into an ordinary set.
 
 const std = @import("std");
 const cwal_set = @import("database/cwal_set.zig");
@@ -28,6 +29,37 @@ pub const HistoryId = format.HistoryId;
 pub const Position = struct {
     history_id: HistoryId,
     k: u64,
+};
+
+/// A commit token (#364, `Database.commitToken`): cut `k` of `history_id`,
+/// which contains the commits the token was taken after. Portable: its
+/// 64-byte encoding names no process, handle or host, so a token taken on
+/// any source handle of a history can be stored, sent anywhere, and waited
+/// on by any standby of that history.
+pub const Token = struct {
+    history_id: HistoryId,
+    k: u64,
+
+    pub const encoded_len = 64;
+    pub const version: u8 = 1;
+
+    /// Byte 0 the version, 1-7 zero, 8-15 `k` (little-endian), 16-31
+    /// `history_id`, 32-63 zero.
+    pub fn encode(token: Token) [encoded_len]u8 {
+        var out: [encoded_len]u8 = @splat(0);
+        out[0] = version;
+        std.mem.writeInt(u64, out[8..16], token.k, .little);
+        @memcpy(out[16..32], &token.history_id);
+        return out;
+    }
+
+    /// `InvalidArgument` for another version or nonzero reserved bytes.
+    pub fn decode(bytes: *const [encoded_len]u8) Error!Token {
+        if (bytes[0] != version) return error.InvalidArgument;
+        for (bytes[1..8]) |b| if (b != 0) return error.InvalidArgument;
+        for (bytes[32..]) |b| if (b != 0) return error.InvalidArgument;
+        return .{ .history_id = bytes[16..32].*, .k = std.mem.readInt(u64, bytes[8..16], .little) };
+    }
 };
 
 pub const Positions = struct {
@@ -140,6 +172,45 @@ pub const Producer = struct {
 
 pub const Standby = struct {
     applier: if (cwal_set.available) standby.Applier else void,
+    /// The positions `wait` reads from other threads, and its wake-up.
+    waits: Waits,
+
+    /// Which position `wait` waits for.
+    pub const Which = enum { received, applied };
+
+    /// The handle's positions as other threads see them, published after
+    /// each `receive` and `apply`, and the wake-up of blocked `wait` calls.
+    /// `shut` ends every wait with `Misuse`: close, and promotion's fence
+    /// (#365).
+    pub const Waits = struct {
+        mutex: std.Io.Mutex = .init,
+        condition: std.Io.Condition = .init,
+        positions: Positions,
+        shut_down: bool = false,
+        /// `wait` calls inside.
+        waiters: u32 = 0,
+
+        fn io() std.Io {
+            return std.Io.Threaded.global_single_threaded.io();
+        }
+
+        fn publish(self: *Waits, next: Positions) void {
+            self.mutex.lockUncancelable(io());
+            defer self.mutex.unlock(io());
+            self.positions = next;
+            self.condition.broadcast(io());
+        }
+
+        /// End every wait, blocked or later, with `Misuse`, and return once
+        /// no `wait` call is inside.
+        pub fn shut(self: *Waits) void {
+            self.mutex.lockUncancelable(io());
+            defer self.mutex.unlock(io());
+            self.shut_down = true;
+            self.condition.broadcast(io());
+            while (self.waiters != 0) self.condition.waitUncancelable(io(), &self.mutex);
+        }
+    };
 
     /// Create a standby at `path` from a bootstrap directory: `position`
     /// (the history, `k` and the cut) and `<slot>.zova` for each member at
@@ -159,12 +230,51 @@ pub const Standby = struct {
     /// `ReplicationNeedsBootstrap`.
     pub fn open(allocator: std.mem.Allocator, path: []const u8) Error!Standby {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
-        return .{ .applier = standby.Applier.open(allocator, path, .{}) catch |err| return mapError(err) };
+        const applier = standby.Applier.open(allocator, path, .{}) catch |err| return mapError(err);
+        return .{ .applier = applier, .waits = .{ .positions = positionsOf(&applier) } };
     }
 
+    /// Close the handle. A `wait` blocked in another thread returns
+    /// `Misuse` at once, and `close` returns after it has.
     pub fn close(self: *Standby) void {
+        self.waits.shut();
         if (cwal_set.available) self.applier.close();
         self.* = undefined;
+    }
+
+    /// Wait until the `which` position reaches `token`: true once it is in
+    /// the token's history at the token's `k` or later; false when
+    /// `timeout_ms` passes first (null waits without limit, 0 checks
+    /// once). `ReplicationHistoryMismatch` when the standby follows another
+    /// history; `Misuse` at once on a closed or fenced handle, also for a
+    /// wait blocked in another thread when the handle closes or is fenced.
+    /// Any thread may wait while the handle's own thread receives and
+    /// applies; a process that has no handle on the standby checks a token
+    /// against the positions it reads instead.
+    pub fn wait(self: *Standby, token: Token, which: Which, timeout_ms: ?u32) Error!bool {
+        const w = &self.waits;
+        const io = Waits.io();
+        w.mutex.lockUncancelable(io);
+        defer w.mutex.unlock(io);
+        if (w.shut_down) return error.Misuse;
+        w.waiters += 1;
+        defer {
+            w.waiters -= 1;
+            if (w.shut_down) w.condition.broadcast(io);
+        }
+        const deadline: ?std.Io.Clock.Timestamp = if (timeout_ms) |ms| std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(ms), .clock = .awake }) else null;
+        while (true) {
+            if (w.shut_down) return error.Misuse;
+            const at = switch (which) {
+                .received => w.positions.received,
+                .applied => w.positions.applied,
+            };
+            if (!std.mem.eql(u8, &at.history_id, &token.history_id)) return error.ReplicationHistoryMismatch;
+            if (at.k >= token.k) return true;
+            if (timeout_ms == 0) return false;
+            const timeout: std.Io.Timeout = if (deadline) |d| .{ .deadline = d } else .none;
+            w.condition.waitTimeout(io, &w.mutex, timeout) catch return false;
+        }
     }
 
     /// Make envelope `bytes` durable and advance `received`. Envelopes must
@@ -175,6 +285,7 @@ pub const Standby = struct {
     /// other than these, close the handle and open the standby again.
     pub fn receive(self: *Standby, bytes: []const u8) Error!void {
         if (!cwal_set.available) unreachable;
+        defer self.waits.publish(positionsOf(&self.applier));
         _ = self.applier.receive(bytes) catch |err| return mapError(err);
     }
 
@@ -184,13 +295,46 @@ pub const Standby = struct {
     /// again, which redoes what the failed apply left.
     pub fn apply(self: *Standby, max_envelopes: usize) Error!usize {
         if (!cwal_set.available) unreachable;
+        defer self.waits.publish(positionsOf(&self.applier));
         return self.applier.apply(max_envelopes) catch |err| return mapError(err);
+    }
+
+    /// Promote the standby (#365): apply every received envelope, then
+    /// turn it into an ordinary set that opens read-write at `path`. Its
+    /// bound stores become the standby's own files, in `<path>-stores/`
+    /// (`<path>-standby` is renamed). Closes the handle, also on an error.
+    /// Returns the promoted cut: the position, in the history the standby
+    /// followed, whose contents the set has (`positions().applied` after
+    /// the final apply).
+    ///
+    /// The promoted set does not replicate: it does not continue the
+    /// standby's history, and promotion mints none. To replicate again,
+    /// call `Database.enableReplication` on it, which mints a new history.
+    ///
+    /// `Busy` while a reader has the standby open; nothing changes then.
+    /// `DestinationExists` if `<path>-stores` exists. Promotion fences the
+    /// standby before it changes the set: from then on `receive` and
+    /// `apply` fail with `Misuse` and readers with `Busy`. After a crash or
+    /// an error, `open` the standby and `promote` again; if `open` finds
+    /// no standby (`ReplicationNeedsBootstrap`), the set at `path` is
+    /// already promoted.
+    pub fn promote(self: *Standby) Error!Position {
+        if (!cwal_set.available) unreachable;
+        // Release waits blocked in other threads before the fence.
+        self.waits.shut();
+        defer self.close();
+        const promoted = self.applier.promote() catch |err| return mapError(err);
+        return .{ .history_id = promoted.history_id, .k = promoted.k };
     }
 
     pub fn positions(self: *const Standby) Positions {
         if (!cwal_set.available) unreachable;
-        const received = self.applier.receivedPosition();
-        const applied = self.applier.appliedPosition();
+        return positionsOf(&self.applier);
+    }
+
+    fn positionsOf(applier: anytype) Positions {
+        const received = applier.receivedPosition();
+        const applied = applier.appliedPosition();
         return .{
             .received = .{ .history_id = received.history_id, .k = received.k },
             .applied = .{ .history_id = applied.history_id, .k = applied.k },
@@ -212,6 +356,7 @@ fn mapError(err: anyerror) Error {
         error.MemberOwned => error.MemberOwned,
         error.WriterBusy, error.Busy, error.Retry, error.Rebuild, error.Stale => error.Busy,
         error.Conflict => error.Conflict,
+        error.Promoting => error.Misuse,
         else => error.SqliteError,
     };
 }

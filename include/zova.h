@@ -88,6 +88,7 @@ typedef struct zova_subscription zova_subscription;
 typedef struct zova_fresh_build zova_fresh_build;
 typedef struct zova_pool zova_pool;
 typedef struct zova_standby zova_standby;
+typedef struct zova_producer zova_producer;
 
 enum {
     ZOVA_FRESH_VALUE_NULL = 0,
@@ -1169,13 +1170,58 @@ typedef struct zova_database_set_commit_protocol_request {
  * options.policy is a zova_replication_policy value, 0 meaning
  * ZOVA_REPLICATION_POLICY_INVALIDATE; any other value is
  * ZOVA_INVALID_ARGUMENT. copy_lag_limit_bytes and retention_limit_bytes 0
- * select the default limit. min_cut_interval_ms must be 0 (the default,
- * 50 ms) until the producer exists; another value is ZOVA_INVALID_ARGUMENT.
+ * select the default limit. min_cut_interval_ms is the producer's minimum
+ * time between cuts (0: the default, 50 ms); commits within it share one
+ * envelope.
  *
  * zova_database_disable_replication discards the history, removes the
  * protection and returns the set to cwal-2, with the same preconditions. On
  * a CWAL set without replication it does nothing; a plain WAL set returns
  * ZOVA_MISUSE.
+ *
+ * zova_database_set_replication_options replaces the policy and limits of an
+ * enabled set durably; every handle of the set applies them from its next
+ * write or checkpoint. It needs a read-write handle (ZOVA_READ_ONLY) and an
+ * enabled set (ZOVA_MISUSE).
+ *
+ * zova_database_replication_status fills *out_status on any handle. On a set
+ * without replication enabled is 0 and every other field is zero, with
+ * history_id all '0'. invalidation_reason is a
+ * zova_replication_invalidation_reason value, ZOVA_REPLICATION_REASON_NONE
+ * unless invalidated is 1. invalidation_time_ms is Unix milliseconds with
+ * one-second precision.
+ *
+ * zova_database_remint_history gives up the current history (recording the
+ * invalidation reason MANUAL unless it is invalidated already) and starts a
+ * new one with a new history id. Existing standbys cannot continue against
+ * the new history and must bootstrap again. It is the way out of
+ * ZOVA_REPLICATION_HISTORY_DISCONTINUITY and of an invalidation. It needs a
+ * read-write handle outside a transaction, and no other handle or producer
+ * may have the set open (ZOVA_BUSY).
+ *
+ * zova_database_history_position sets the history id and the last cut k (0
+ * before the first). zova_database_read_envelope returns envelope k of
+ * history history_id in *out_buffer (free it with zova_buffer_free): opaque
+ * bytes the caller ships to a standby. Not cut yet:
+ * ZOVA_REPLICATION_ENVELOPE_NOT_READY; no longer retained:
+ * ZOVA_REPLICATION_HISTORY_UNAVAILABLE; another history:
+ * ZOVA_REPLICATION_HISTORY_MISMATCH; an invalidated history:
+ * ZOVA_REPLICATION_HISTORY_INVALIDATED or _DISCONTINUITY. history_id is 32
+ * hexadecimal characters, not NUL-terminated. Both return ZOVA_MISUSE on a
+ * set without replication.
+ *
+ * zova_producer_open opens the replication-enabled set at path as its
+ * producer: a read-write handle of its own plus the set's producer lease.
+ * Another live producer returns ZOVA_BUSY; the lease of a producer that died
+ * is taken over. min_cut_interval_ms overrides the set's value for this
+ * producer (0: the set's). zova_producer_run cuts every new commit into
+ * envelopes and blocks until zova_producer_stop, then returns ZOVA_OK; it
+ * returns ZOVA_REPLICATION_HISTORY_INVALIDATED or
+ * ZOVA_REPLICATION_HISTORY_DISCONTINUITY once the history is invalidated,
+ * or the status of the failed cut. zova_producer_stop may be called from any
+ * thread, also before run. Calling run while it runs, or close while it
+ * runs, returns ZOVA_MISUSE. The producer keeps the set open, so enabling,
+ * disabling or reminting waits for zova_producer_close.
  *
  * A standby is a replica of a replication-enabled set, written only through
  * its own zova_standby handle. zova_standby_create makes one at path from a
@@ -1235,6 +1281,52 @@ typedef struct zova_replication_position {
     char history_id[ZOVA_REPLICATION_HISTORY_ID_LEN];
     uint64_t k;
 } zova_replication_position;
+
+typedef struct zova_database_set_replication_options_request {
+    zova_database *db;
+    zova_replication_options options;
+} zova_database_set_replication_options_request;
+
+typedef enum zova_replication_invalidation_reason {
+    ZOVA_REPLICATION_REASON_NONE = 0,
+    ZOVA_REPLICATION_REASON_COPY_LAG = 1,
+    ZOVA_REPLICATION_REASON_RETENTION = 2,
+    ZOVA_REPLICATION_REASON_DISCONTINUITY = 3,
+    ZOVA_REPLICATION_REASON_MANUAL = 4
+} zova_replication_invalidation_reason;
+
+typedef struct zova_replication_status {
+    uint8_t enabled;
+    uint8_t producer_running;
+    uint8_t invalidated;
+    uint8_t reserved0;
+    uint32_t invalidation_reason;
+    char history_id[ZOVA_REPLICATION_HISTORY_ID_LEN];
+    uint64_t last_k;
+    uint64_t copy_lag_bytes;
+    uint64_t retained_bytes;
+    uint64_t invalidation_last_valid_k;
+    int64_t invalidation_time_ms;
+} zova_replication_status;
+
+typedef struct zova_database_replication_status_request {
+    zova_database *db;
+    zova_replication_status *out_status;
+} zova_database_replication_status_request;
+
+typedef struct zova_database_read_envelope_request {
+    zova_database *db;
+    char history_id[ZOVA_REPLICATION_HISTORY_ID_LEN];
+    uint64_t k;
+    zova_buffer *out_buffer;
+} zova_database_read_envelope_request;
+
+typedef struct zova_producer_open_request {
+    const char *path;
+    uint32_t min_cut_interval_ms;
+    zova_producer **out_producer;
+    zova_message *out_error_message;
+} zova_producer_open_request;
 
 typedef struct zova_standby_create_request {
     const char *path;
@@ -2675,6 +2767,15 @@ zova_status zova_database_commit_protocol(zova_database *db, zova_commit_protoco
 zova_status zova_database_is_read_only(zova_database *db, uint8_t *out);
 zova_status zova_database_enable_replication(const zova_database_enable_replication_request *request);
 zova_status zova_database_disable_replication(zova_database *db);
+zova_status zova_database_set_replication_options(const zova_database_set_replication_options_request *request);
+zova_status zova_database_replication_status(const zova_database_replication_status_request *request);
+zova_status zova_database_remint_history(zova_database *db);
+zova_status zova_database_history_position(zova_database *db, zova_replication_position *out_position);
+zova_status zova_database_read_envelope(const zova_database_read_envelope_request *request);
+zova_status zova_producer_open(const zova_producer_open_request *request);
+zova_status zova_producer_run(zova_producer *producer);
+zova_status zova_producer_stop(zova_producer *producer);
+zova_status zova_producer_close(zova_producer *producer);
 zova_status zova_standby_create(const zova_standby_create_request *request);
 zova_status zova_standby_open(const zova_standby_open_request *request);
 zova_status zova_standby_close(zova_standby *standby);

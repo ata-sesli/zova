@@ -32,6 +32,17 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("cwal_sys");
+const cwal = @import("cwal.zig");
+
+/// A crash point of the source's process-kill tests (Gate A row A1,
+/// src/replication_crash_tests.zig): a CWAL fault event, which
+/// `CWAL_CRASH_AT` counts, and a point `CWAL_KILL` names. Nothing without
+/// CWAL's test hooks.
+pub fn crashPoint(comptime name: []const u8) void {
+    if (!cwal.hooks) return;
+    cwal.test_delay.point(name);
+    cwal.test_delay.hit(name);
+}
 
 pub const Error = error{ Io, UnsupportedZovaVersion, ReplicationStateCorrupt };
 
@@ -268,6 +279,8 @@ pub const File = struct {
     trace: ?*const fn (Event) void = null,
     /// Test fault injection: `store` fails with `Io` right after this event.
     fail_after: ?Event = null,
+    /// Test builds: the file's path, for CWAL's fault model (`writeSlot`).
+    path: if (cwal.hooks) ?[:0]u8 else void = if (cwal.hooks) null else {},
 
     pub const Event = enum { archive_synced, state_written, state_synced };
 
@@ -297,13 +310,19 @@ pub const File = struct {
         const path = std.fmt.bufPrintSentinel(&path_buf, "{s}" ++ dir_suffix ++ "/" ++ file_name, .{main_path}, 0) catch return error.Io;
         const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
         if (fd < 0) return error.Io;
-        return .{ .fd = fd };
+        var file: File = .{ .fd = fd };
+        if (cwal.hooks) file.path = std.heap.c_allocator.dupeSentinel(u8, path, 0) catch null;
+        return file;
     }
 
     pub fn close(self: *File) void {
         if (self.locked) self.unlock();
         _ = sys.close(self.fd);
         self.fd = -1;
+        if (cwal.hooks) if (self.path) |p| {
+            std.heap.c_allocator.free(p);
+            self.path = null;
+        };
     }
 
     /// Take the state lock. `block = false` for a caller that must not wait
@@ -356,17 +375,50 @@ pub const File = struct {
         const next: u1 = self.current ^ 1;
         var bytes: [slot_len]u8 = undefined;
         encodeSlot(state, self.seq + 1, &bytes);
-        try writeAll(self.fd, &bytes, @as(u64, next) * slot_len);
+        crashPoint("repl-state-write");
+        try self.writeSlot(&bytes, @as(u64, next) * slot_len);
         try self.reached(.state_written);
-        if (syncDurably(self.fd, .data) != 0) return error.Io;
+        try self.syncSlot();
         try self.reached(.state_synced);
         self.current = next;
         self.seq += 1;
     }
 
     fn reached(self: *File, event: Event) Error!void {
+        switch (event) {
+            inline else => |e| crashPoint("repl-" ++ @tagName(e)),
+        }
         if (self.trace) |t| t(event);
         if (self.fail_after == event) return error.Io;
+    }
+
+    /// Write a slot. Test builds: `CWAL_FAIL_TAG=repl-state-write` fails it
+    /// after a torn prefix, and the power-loss model holds it until the
+    /// sync (#361 A2).
+    fn writeSlot(self: *File, bytes: []const u8, offset: u64) Error!void {
+        if (cwal.hooks) if (self.path) |p| {
+            if (cwal.fault.shouldFail("repl-state-write")) {
+                cwal.raw_file.writeFailed(p, offset, bytes);
+                return error.Io;
+            }
+            if (cwal.raw_file.held(p, offset, bytes)) return;
+        };
+        try writeAll(self.fd, bytes, offset);
+    }
+
+    /// Sync the written slot. Test builds: `CWAL_FAIL_TAG=repl-state-sync`
+    /// fails it, and the power-loss model counts the slot durable only
+    /// after it.
+    fn syncSlot(self: *File) Error!void {
+        if (cwal.hooks) if (self.path) |p| {
+            if (cwal.fault.shouldFail("repl-state-sync")) {
+                cwal.raw_file.syncFailed(p);
+                return error.Io;
+            }
+            cwal.raw_file.syncing(p);
+        };
+        if (syncDurably(self.fd, .data) != 0) return error.Io;
+        if (cwal.hooks) if (self.path) |p| cwal.raw_file.synced(p);
     }
 };
 

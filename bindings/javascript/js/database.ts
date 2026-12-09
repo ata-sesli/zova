@@ -39,7 +39,11 @@ import {
 } from "./object.js";
 import { sqlFunctionTrampoline } from "./sql-function.js";
 import type { SqlFunction, SqlFunctionOptions } from "./sql-function.js";
-import type { ReplicationOptions } from "./replication.js";
+import type {
+  ReplicationOptions,
+  ReplicationPosition,
+  ReplicationStatus,
+} from "./replication.js";
 import { Statement } from "./statement.js";
 import { GraphStoreView, ObjectStoreView, VectorStoreView } from "./store-view.js";
 import type { StoreView } from "./store-view.js";
@@ -420,6 +424,45 @@ export class Database {
    */
   disableReplication(): void {
     callNative(() => this.#native.disableReplication());
+  }
+
+  /**
+   * Alpha: replace the policy and limits of this replication-enabled set.
+   * Every handle of the set applies them from its next write or checkpoint.
+   * A set without replication throws `ZOVA_MISUSE`.
+   */
+  setReplicationOptions(options?: ReplicationOptions): void {
+    callNative(() => this.#native.setReplicationOptions(options));
+  }
+
+  /** Alpha: the replication status of this set; `enabled` is false without replication. */
+  replicationStatus(): ReplicationStatus {
+    return callNative(() => this.#native.replicationStatus()) as ReplicationStatus;
+  }
+
+  /**
+   * Alpha: give up the current history and start a new one with a new
+   * history id: the way out of `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` and
+   * of an invalidation. Existing standbys must be created again from a
+   * bootstrap. Needs no other handle or producer on the set (`ZOVA_BUSY`).
+   */
+  remintHistory(): void {
+    callNative(() => this.#native.remintHistory());
+  }
+
+  /** Alpha: the history id and the last cut (`k` 0 before the first cut). */
+  historyPosition(): ReplicationPosition {
+    return callNative(() => this.#native.historyPosition());
+  }
+
+  /**
+   * Alpha: envelope `k` of history `historyId`, to ship to a standby. Throws
+   * `ZOVA_REPLICATION_ENVELOPE_NOT_READY` before it is cut,
+   * `ZOVA_REPLICATION_HISTORY_UNAVAILABLE` once it is no longer retained and
+   * `ZOVA_REPLICATION_HISTORY_MISMATCH` for another history.
+   */
+  readEnvelope(historyId: string, k: number): Uint8Array {
+    return callNative(() => this.#native.readEnvelope(historyId, k));
   }
 
   /**

@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReplicationStatusesHaveTheirStableValuesAndNames(t *testing.T) {
@@ -84,4 +85,87 @@ func TestAStandbyWithoutABootstrapNeedsOne(t *testing.T) {
 	if err := closed.Receive([]byte("x")); !errorStatusIs(err, StatusMisuse) {
 		t.Fatalf("receive on a nil standby: %v", err)
 	}
+}
+
+func TestProducerCutsEnvelopesAndRemintStartsANewHistory(t *testing.T) {
+	path := tempZovaPath(t, "producer")
+	db, err := CreateWithOptions(path, CreateOptions{CommitProtocol: CommitProtocolPlainWAL})
+	must(t, err)
+	defer db.Close()
+	// Any handle reports a status; a set without replication is not enabled.
+	status, err := db.ReplicationStatus()
+	must(t, err)
+	if status.Enabled || status.HistoryID != "" {
+		t.Fatalf("status of a plain set: %+v", status)
+	}
+	err = db.SetCommitProtocol(CommitProtocolCWAL)
+	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
+		failIfCWALRequired(t)
+		return
+	}
+	must(t, err)
+	must(t, db.Exec("create table rows(x); insert into rows values (1)"))
+	wantStatus(t, db.SetReplicationOptions(ReplicationOptions{}), StatusMisuse, "options without replication")
+	must(t, db.EnableReplication(ReplicationOptions{MinCutIntervalMs: 5}))
+	must(t, db.SetReplicationOptions(ReplicationOptions{Policy: ReplicationPolicyRetain, MinCutIntervalMs: 5}))
+	status, err = db.ReplicationStatus()
+	must(t, err)
+	if !status.Enabled || status.ProducerRunning || status.Invalidated || len(status.HistoryID) != 32 {
+		t.Fatalf("status after enable: %+v", status)
+	}
+	start, err := db.HistoryPosition()
+	must(t, err)
+	if start.HistoryID != status.HistoryID || start.K != 0 {
+		t.Fatalf("position after enable: %+v", start)
+	}
+	_, err = db.ReadEnvelope(start.HistoryID, 1)
+	wantStatus(t, err, StatusReplicationEnvelopeNotReady, "an envelope not cut yet")
+	_, err = db.ReadEnvelope("short", 1)
+	wantStatus(t, err, StatusInvalidArgument, "a short history id")
+
+	producer, err := OpenProducer(path, ProducerOptions{MinCutIntervalMs: 5})
+	must(t, err)
+	defer producer.Close()
+	_, err = OpenProducer(path, ProducerOptions{})
+	wantStatus(t, err, StatusBusy, "a second producer")
+	status, err = db.ReplicationStatus()
+	must(t, err)
+	if !status.ProducerRunning {
+		t.Fatalf("status with a producer: %+v", status)
+	}
+	done := make(chan error, 1)
+	go func() { done <- producer.Run() }()
+	must(t, db.Exec("insert into rows values (2)"))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		position, err := db.HistoryPosition()
+		must(t, err)
+		if position.K > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	must(t, producer.Close())
+	must(t, <-done)
+	cut, err := db.HistoryPosition()
+	must(t, err)
+	if cut.K == 0 {
+		t.Fatal("the producer cut nothing")
+	}
+	for k := uint64(1); k <= cut.K; k++ {
+		envelope, err := db.ReadEnvelope(cut.HistoryID, k)
+		must(t, err)
+		if len(envelope) == 0 {
+			t.Fatalf("envelope %d is empty", k)
+		}
+	}
+
+	must(t, db.RemintHistory())
+	status, err = db.ReplicationStatus()
+	must(t, err)
+	if status.HistoryID == start.HistoryID || status.LastK != 0 || status.Invalidated {
+		t.Fatalf("status after remint: %+v", status)
+	}
+	_, err = db.ReadEnvelope(start.HistoryID, 1)
+	wantStatus(t, err, StatusReplicationHistoryMismatch, "the old history")
 }

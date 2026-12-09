@@ -25,6 +25,7 @@ const std = @import("std");
 const sys = @import("cwal_sys");
 const format = @import("../replication_format.zig");
 const repl_source = @import("repl_source.zig");
+const repl_state = @import("repl_state.zig");
 
 const Source = repl_source.Source;
 const Error = repl_source.Error;
@@ -140,11 +141,13 @@ pub fn cut(src: *Source, members: *const [max_members]?Member) Error!u64 {
     std.mem.writeInt(u32, &crc_bytes, out.crc.final(), .little);
     try out.writeRaw(&crc_bytes);
     try out.flush();
+    repl_state.crashPoint("repl-cut-appended");
     std.debug.assert(out.off - cache.end == len);
     // Bytes of an earlier torn append past this envelope.
     if (sys.ftruncate(cache.fd, @intCast(out.off)) != 0) return error.Io;
     if (repl_source.syncDurably(cache.fd) != 0) return error.Io;
     if (fresh) try repl_source.syncDir(src.dir);
+    repl_state.crashPoint("repl-cut-synced");
 
     // The envelope is durable: count it.
     src.state.durable_k = k;
@@ -158,6 +161,7 @@ pub fn cut(src: *Source, members: *const [max_members]?Member) Error!u64 {
         prev.* = if (maybe != null) .{ .incarnation = p.?.incarnation, .cumulative = p.?.cumulative, .db_pages = p.?.db_pages } else null;
     }
     src.archives_k = k;
+    repl_state.crashPoint("repl-cut-counted");
 
     // Every archive record is in a durable envelope now: start each
     // archive again at the cut. A failure keeps the old archive, which
@@ -514,21 +518,7 @@ fn loadCache(src: *Source) Error!void {
         const fd = repl_source.openFile(path, sys.O_RDWR | sys.O_CLOEXEC, 0);
         if (fd < 0) return error.ReplicationStateCorrupt;
         errdefer _ = sys.close(fd);
-        try checkHeader(src, fd, first_k);
-        const last = try seek(src, fd, first_k, k);
-        var h: [format.envelope_header_len]u8 = undefined;
-        try repl_source.readAll(fd, &h, last.off);
-        var off = last.off + format.envelope_header_len;
-        for (0..get32(&h, 40)) |_| {
-            var e: [format.entry_header_len]u8 = undefined;
-            try repl_source.readAll(fd, &e, off);
-            const slot = get32(&e, 0);
-            if (slot >= max_members) return error.ReplicationStateCorrupt;
-            const page_size = get32(&e, 8);
-            next.prev[slot] = .{ .incarnation = get64(&e, 16), .cumulative = get64(&e, 40), .db_pages = get32(&e, 12) };
-            off += format.entry_header_len + @as(u64, get32(&e, 48)) * (4 + @as(u64, page_size));
-        }
-        if (off + format.crc_len != last.off + last.len) return error.ReplicationStateCorrupt;
+        const last = try readEntries(src, fd, first_k, k, &next.prev);
         next.fd = fd;
         next.first_k = first_k;
         next.end = last.off + last.len;
@@ -536,6 +526,56 @@ fn loadCache(src: *Source) Error!void {
         if (sys.ftruncate(fd, @intCast(next.end)) != 0) return error.Io;
     }
     cache.* = next;
+}
+
+/// Read envelope `k`'s entry headers from segment `fd` that starts at
+/// `first_k` into `prev`; returns where the envelope is.
+fn readEntries(src: *const Source, fd: c_int, first_k: u64, k: u64, prev: *[max_members]?Prev) Error!struct { off: u64, len: u64 } {
+    try checkHeader(src, fd, first_k);
+    const last = try seek(src, fd, first_k, k);
+    var h: [format.envelope_header_len]u8 = undefined;
+    try repl_source.readAll(fd, &h, last.off);
+    var off = last.off + format.envelope_header_len;
+    for (0..get32(&h, 40)) |_| {
+        var e: [format.entry_header_len]u8 = undefined;
+        try repl_source.readAll(fd, &e, off);
+        const slot = get32(&e, 0);
+        if (slot >= max_members) return error.ReplicationStateCorrupt;
+        const page_size = get32(&e, 8);
+        prev[slot] = .{ .incarnation = get64(&e, 16), .cumulative = get64(&e, 40), .db_pages = get32(&e, 12) };
+        off += format.entry_header_len + @as(u64, get32(&e, 48)) * (4 + @as(u64, page_size));
+    }
+    if (off + format.crc_len != last.off + last.len) return error.ReplicationStateCorrupt;
+    return .{ .off = last.off, .len = last.len };
+}
+
+/// Every slot's entry in envelope `durable_k`, read without writing: the
+/// cache's when it holds `durable_k`, else from the segment, read-only
+/// (what a torn tail after it holds does not matter). The state lock is
+/// held.
+fn lastCut(src: *Source, prev: *[max_members]?Prev) Error!void {
+    const cache = &src.history;
+    const k = src.state.durable_k;
+    prev.* = @splat(null);
+    if (cache.valid and cache.k == k and std.mem.eql(u8, &cache.history_id, &src.state.history_id)) {
+        prev.* = cache.prev;
+        return;
+    }
+    if (k == 0) return;
+    const a = std.heap.c_allocator;
+    const firsts = try listSegments(src, a);
+    defer a.free(firsts);
+    var holder: ?u64 = null;
+    for (firsts) |first_k| {
+        if (first_k <= k) holder = first_k;
+    }
+    const first_k = holder orelse return error.ReplicationStateCorrupt;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try segmentPath(src, first_k, &buf);
+    const fd = repl_source.openFile(path, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    if (fd < 0) return error.ReplicationStateCorrupt;
+    defer _ = sys.close(fd);
+    _ = try readEntries(src, fd, first_k, k, prev);
 }
 
 /// Start segment `first_k` for envelope `first_k`. Made durable with the
@@ -607,6 +647,36 @@ pub fn position(src: *Source) Error!Position {
     _ = try src.lock(true);
     defer src.unlock();
     return .{ .history_id = src.state.history_id, .k = src.state.durable_k };
+}
+
+/// The cut a commit token names (#364, notes/replication-tokens-364.md):
+/// a cut that contains every commit finished on the set before the call.
+/// `durable_k` when no streaming member has committed frames left to copy
+/// (`lives[s]`: slot s's live WAL) and none has copied frames past its
+/// count in envelope `durable_k` (archived but uncut), else `durable_k + 1`:
+/// the next cut takes this lock before the read it cuts at, and is the cut
+/// a producer takes next, since it cuts while either is nonzero. 0 means
+/// no envelope is needed yet. Takes the state lock and writes nothing, so
+/// any handle may ask; the history's stable error once it is invalidated.
+pub fn tokenPosition(src: *Source, lives: *const [max_members]?repl_source.Live) Error!Position {
+    _ = try src.lock(true);
+    defer src.unlock();
+    try refuseInvalidated(src);
+    const k = src.state.durable_k;
+    for (src.state.members, 0..) |m, s| {
+        if (m.status != .streaming) continue;
+        if (lives[s]) |live| if (src.copyLag(s, live) != 0) return .{ .history_id = src.state.history_id, .k = k + 1 };
+    }
+    var last: [max_members]?Prev = undefined;
+    try lastCut(src, &last);
+    for (src.state.members, last, 0..) |m, prev, s| {
+        if (m.status != .streaming) continue;
+        // A stream no envelope has yet counts from its archive's start,
+        // which no cut has moved.
+        const cut_at = if (prev != null and prev.?.incarnation == m.incarnation) prev.?.cumulative else try src.archiveBase(s);
+        if (m.cumulative != cut_at) return .{ .history_id = src.state.history_id, .k = k + 1 };
+    }
+    return .{ .history_id = src.state.history_id, .k = k };
 }
 
 fn get32(bytes: []const u8, off: usize) u32 {

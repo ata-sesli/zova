@@ -14,6 +14,9 @@ const replication = @import("replication.zig");
 const zova = @import("zova.zig");
 const Database = zova.Database;
 const c = @import("sqlite_c");
+const sqlite = @import("sqlite.zig");
+const commit_protocol = @import("database/commit_protocol.zig");
+const replication_identity = @import("database/replication_identity.zig");
 
 pub const history = [16]u8{ 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf };
 pub const page_size = 4096;
@@ -858,4 +861,259 @@ test "a read-only open completes an interrupted apply and leaves later received 
     var handle = try replication.Standby.open(a, fixture.main);
     defer handle.close();
     try testing.expectEqual(@as(u64, 3), handle.positions().applied.k);
+}
+
+// ---------------------------------------------------------------------------
+// Promotion (#365)
+// ---------------------------------------------------------------------------
+
+/// Put vector `key` into store `name`'s collection on the source.
+pub fn sourcePut(fixture: *ZovaStandby, name: []const u8, key: []const u8) !void {
+    var db = try Database.open(fixture.source.main);
+    defer db.deinit();
+    const view = try (try db.storeView(.vector, name)).vectors();
+    try view.putVector(name, key, .{ .f32 = &.{ 3, 4 } });
+}
+
+fn hasVector(db: *Database, store: []const u8, key: []const u8) !bool {
+    const view = try (try db.storeView(.vector, store)).vectors();
+    return view.hasVector(store, key);
+}
+
+fn suffixed(buffer: []u8, main: []const u8, suffix: []const u8) ![:0]u8 {
+    return std.fmt.bufPrintSentinel(buffer, "{s}{s}", .{ main, suffix }, 0);
+}
+
+fn pathExists(path: [:0]const u8) bool {
+    return std.c.access(path.ptr, std.c.F_OK) == 0;
+}
+
+/// The marker number in store `name`'s marker row (`main` for main).
+pub fn markerTxn(db: *Database, name: []const u8) !i64 {
+    var schema_buffer: [64]u8 = undefined;
+    const schema = if (std.mem.eql(u8, name, "main")) "main" else try schemaOf(db, &schema_buffer, name);
+    var sql_buffer: [128]u8 = undefined;
+    const sql = try std.fmt.bufPrintSentinel(&sql_buffer, "select txn from \"{s}\"._zova_cwal_marker where k = 0", .{schema}, 0);
+    return queryInt(db, sql);
+}
+
+/// The path main's binding row gives store `name`.
+pub fn storeRowPath(db: *Database, buffer: []u8, name: []const u8) ![]const u8 {
+    var stmt = try db.sqlite_db.prepare("select path from main._zova_bound_stores where name = ?1");
+    defer stmt.deinit();
+    try stmt.bindText(1, name);
+    try testing.expect(try stmt.step() == .row);
+    return std.fmt.bufPrint(buffer, "{s}", .{stmt.columnText(0)});
+}
+
+/// Check a promoted standby of `ZovaStandby.init(true)`: an ordinary
+/// read-write set whose stores are its own files, with every vector the
+/// source had at its last cut.
+pub fn expectPromoted(fixture: *ZovaStandby, vectors: []const [2][]const u8) !void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try testing.expect(!pathExists(try suffixed(&buffer, fixture.main, sidecar_module.dir_suffix)));
+    try testing.expect(pathExists(try suffixed(&buffer, fixture.main, standby.promoted_dir_suffix)));
+    try testing.expectError(error.ReplicationNeedsBootstrap, replication.Standby.open(testing.allocator, fixture.main));
+
+    var db = try Database.open(fixture.main);
+    defer db.deinit();
+    try testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+    try testing.expect(!db.replicationEnabled());
+    try testing.expectEqual(@as(usize, 2), try storeCount(&db));
+    for (vectors) |v| try testing.expect(try hasVector(&db, v[0], v[1]));
+    // Every attached store is a file in `<main>-stores/members/`, and its
+    // row names it.
+    var resolved: [std.c.PATH_MAX]u8 = undefined;
+    const real_main = std.mem.span(std.c.realpath(fixture.main.ptr, &resolved).?);
+    const prefix = try std.fmt.bufPrint(&buffer, "{s}" ++ standby.promoted_dir_suffix ++ "/" ++ standby.members_name ++ "/", .{real_main});
+    var stmt = try db.sqlite_db.prepare("select name, file from pragma_database_list where name not in ('main', 'temp')");
+    defer stmt.deinit();
+    var attached: usize = 0;
+    while (try stmt.step() == .row) {
+        try testing.expect(std.mem.startsWith(u8, stmt.columnText(1), prefix));
+        attached += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), attached);
+    for ([_][]const u8{ "one", "two" }) |name| {
+        var row_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try testing.expect(std.mem.startsWith(u8, try storeRowPath(&db, &row_buffer, name), prefix));
+    }
+    try db.exec("pragma main.quick_check");
+}
+
+/// A cross-file commit on the promoted set (main and store `one`), then a
+/// commit on store `two` alone.
+pub fn writePromoted(db: *Database) !void {
+    try db.exec("create table if not exists promoted(x)");
+    try db.begin();
+    try db.sqlite_db.exec("insert into promoted values (1)");
+    const one = try (try db.storeView(.vector, "one")).vectors();
+    try one.putVector("one", "after", .{ .f32 = &.{ 5, 6 } });
+    try db.commit();
+    const two = try (try db.storeView(.vector, "two")).vectors();
+    try two.putVector("two", "after", .{ .f32 = &.{ 7, 8 } });
+}
+
+test "promotion: a standby with a received envelope applies it and becomes a writable set on its own files" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    const a = testing.allocator;
+    try sourcePut(&fixture, "one", "b");
+    const bytes = try fixture.source.cut();
+    defer a.free(bytes);
+    {
+        var handle = try replication.Standby.open(a, fixture.main);
+        try handle.receive(bytes);
+        const received = handle.positions().received;
+        try testing.expect(handle.positions().applied.k < received.k);
+        // The promoted cut is the last received one, applied.
+        try testing.expectEqual(received, try handle.promote());
+    }
+    try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "one", "b" }, .{ "two", "a" } });
+
+    // The set is writable, and its stores are not the source's.
+    {
+        var db = try Database.open(fixture.main);
+        defer db.deinit();
+        try writePromoted(&db);
+    }
+    var db = try Database.open(fixture.main);
+    defer db.deinit();
+    try testing.expect(try hasVector(&db, "one", "after"));
+    try testing.expect(try hasVector(&db, "two", "after"));
+    var source = try Database.open(fixture.source.main);
+    defer source.deinit();
+    try testing.expect(!try hasVector(&source, "one", "after"));
+}
+
+test "promotion: a cross-file commit of the promoted set takes a marker number above every source marker" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    {
+        var handle = try replication.Standby.open(testing.allocator, fixture.main);
+        _ = try handle.promote();
+    }
+    var db = try Database.open(fixture.main);
+    defer db.deinit();
+    const before = try markerTxn(&db, "two");
+    try testing.expect(before > 0);
+    try writePromoted(&db);
+    // Store two's marker is the source's bind of two; main's is the
+    // promoted set's cross-file commit, which must be newer.
+    try testing.expectEqual(before, try markerTxn(&db, "two"));
+    try testing.expect(try markerTxn(&db, "main") > before);
+}
+
+test "promotion waits for readers: Busy while one has the standby open, and nothing changes" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    const a = testing.allocator;
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    {
+        var reader = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+        defer reader.deinit();
+        var handle = try replication.Standby.open(a, fixture.main);
+        try testing.expectError(error.Busy, handle.promote());
+        try testing.expect(!standby.promoting(fixture.main));
+        try testing.expect(!pathExists(try suffixed(&buffer, fixture.main, standby.promoted_dir_suffix)));
+        try testing.expectEqual(@as(usize, 2), try storeCount(&reader));
+    }
+    // Still a standby that applies envelopes.
+    try sourcePut(&fixture, "two", "b");
+    try fixture.ship();
+    var handle = try replication.Standby.open(a, fixture.main);
+    _ = try handle.promote();
+    try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" }, .{ "two", "b" } });
+}
+
+test "promotion: a fenced standby takes no envelope and opens no reader until promote finishes; an existing -stores is refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    const a = testing.allocator;
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+
+    // `<main>-stores` exists: refused before anything changes.
+    const stores = try suffixed(&buffer, fixture.main, standby.promoted_dir_suffix);
+    try testing.expectEqual(@as(c_int, 0), std.c.mkdir(stores.ptr, 0o755));
+    {
+        var handle = try replication.Standby.open(a, fixture.main);
+        try testing.expectError(error.DestinationExists, handle.promote());
+    }
+    try testing.expect(!standby.promoting(fixture.main));
+    try testing.expectEqual(@as(c_int, 0), std.c.rmdir(stores.ptr));
+
+    // A promotion that fenced the standby and stopped (as a crash would).
+    try sourcePut(&fixture, "one", "b");
+    const bytes = try fixture.source.cut();
+    defer a.free(bytes);
+    var fence_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try writeFile(try std.fmt.bufPrintSentinel(&fence_buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/" ++ standby.fence_name, .{fixture.main}, 0), "");
+    var applied: replication.Position = undefined;
+    {
+        var handle = try replication.Standby.open(a, fixture.main);
+        defer handle.close();
+        try testing.expectError(error.Misuse, handle.receive(bytes));
+        try testing.expectError(error.Misuse, handle.apply(0));
+        applied = handle.positions().applied;
+    }
+    try testing.expectError(error.Busy, Database.openWithOptions(fixture.main, .{ .read_only = true }));
+    try testing.expectError(error.ReplicationStandby, Database.open(fixture.main));
+    var handle = try replication.Standby.open(a, fixture.main);
+    try testing.expectEqual(applied, try handle.promote());
+    // The envelope the fence refused is not in the promoted set.
+    try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" } });
+    var db = try Database.open(fixture.main);
+    defer db.deinit();
+    try testing.expect(!try hasVector(&db, "one", "b"));
+}
+
+test "promotion: a standby of a replicating source comes out with replication off and no history id; an enable mints a new one" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    const a = testing.allocator;
+    // The source's main declares replication and the history the envelopes
+    // carry, as a replicating source's main does; the standby applies it.
+    {
+        var raw = try sqlite.Database.open(fixture.source.main);
+        defer raw.deinit();
+        const id = replication_identity.format(&history);
+        var stmt = try raw.prepare("insert or replace into _zova_meta(key, value) values ('" ++ replication_identity.meta_key ++ "', ?1), ('" ++
+            commit_protocol.meta_key ++ "', '" ++ commit_protocol.repl_value ++ "')");
+        defer stmt.deinit();
+        try stmt.bindText(1, &id);
+        try testing.expect(try stmt.step() == .done);
+    }
+    try fixture.ship();
+    try testing.expectEqual(zova.CommitProtocolProbe.cwal2_repl, try zova.classifyCommitProtocol(fixture.main));
+
+    var handle = try replication.Standby.open(a, fixture.main);
+    const promoted = try handle.promote();
+    // The last applied position of the old history.
+    try testing.expectEqualSlices(u8, &history, &promoted.history_id);
+
+    // Promotion neither enables replication nor mints a history.
+    try testing.expectEqual(zova.CommitProtocolProbe.cwal2, try zova.classifyCommitProtocol(fixture.main));
+    var state_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try testing.expect(!pathExists(try suffixed(&state_buffer, fixture.main, "-repl")));
+    try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" } });
+    var db = try Database.open(fixture.main);
+    defer db.deinit();
+    try testing.expect(try replication_identity.read(&db.sqlite_db) == null);
+
+    // The caller's explicit enable mints the new history.
+    try db.enableReplication(.{});
+    try testing.expect(db.replicationEnabled());
+    const minted = (try replication_identity.read(&db.sqlite_db)).?;
+    try testing.expect(!std.mem.eql(u8, &history, &minted));
+    try writePromoted(&db);
 }

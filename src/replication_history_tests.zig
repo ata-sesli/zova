@@ -27,22 +27,22 @@ fn readFile(path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io(), path, testing.allocator, .unlimited);
 }
 
-fn open(path: [:0]const u8) !Database {
+pub fn open(path: [:0]const u8) !Database {
     return Database.openWithOptions(path, .{ .busy_timeout_ms = 5000 });
 }
 
-fn cut(db: *Database) !u64 {
+pub fn cut(db: *Database) !u64 {
     return cwal_set.replicationCut(db.cwal_conn.?);
 }
 
 /// A replication-enabled set: main with table `t`, and vector store `vec`
 /// bound before replication was enabled (a replicated set binds nothing).
-const Set = struct {
+pub const Set = struct {
     buffers: [2][std.fs.max_path_bytes]u8 = undefined,
     main: [:0]const u8 = undefined,
     store: [:0]const u8 = undefined,
 
-    fn create(self: *Set, tmp: *std.testing.TmpDir, with_store: bool) !void {
+    pub fn create(self: *Set, tmp: *std.testing.TmpDir, with_store: bool) !void {
         self.main = try testingDbPath(&self.buffers[0], tmp.sub_path[0..], "main.zova");
         self.store = try testingDbPath(&self.buffers[1], tmp.sub_path[0..], "vec.zova");
         {
@@ -64,17 +64,17 @@ const Set = struct {
 };
 
 /// The standby side of E3: one image per slot, built from envelopes only.
-const Images = struct {
+pub const Images = struct {
     files: [max_slots]std.ArrayList(u8) = @splat(.empty),
     present: [max_slots]bool = @splat(false),
     page_size: [max_slots]u32 = @splat(0),
 
-    fn deinit(self: *Images) void {
+    pub fn deinit(self: *Images) void {
         for (&self.files) |*f| f.deinit(testing.allocator);
     }
 
     /// Apply one envelope; returns how many entries were bootstraps.
-    fn apply(self: *Images, bytes: []const u8, k: u64) !usize {
+    pub fn apply(self: *Images, bytes: []const u8, k: u64) !usize {
         const view = try format.decode(bytes);
         try testing.expectEqual(k, view.k);
         var bootstraps: usize = 0;
@@ -100,7 +100,7 @@ const Images = struct {
 
     /// Slot `slot`'s image is the file at `path` (checkpointed), except
     /// page-1 bytes 18/19 (P3), 24-27 and 92-99 (format doc).
-    fn expectMatches(self: *Images, slot: usize, path: []const u8) !void {
+    pub fn expectMatches(self: *Images, slot: usize, path: []const u8) !void {
         const actual = try readFile(path);
         defer testing.allocator.free(actual);
         const img = self.files[slot].items;
@@ -625,7 +625,7 @@ const a3_retry_ms = 120_000;
 
 /// One transaction of writer `w`: row `w<w>-<n>` in main's `t` and a vector
 /// with the same id in the store, committed together.
-fn a3Txn(db: *Database, w: usize, n: usize) !void {
+pub fn a3Txn(db: *Database, w: usize, n: usize) !void {
     var key_buf: [32]u8 = undefined;
     const key = try std.fmt.bufPrint(&key_buf, "w{d}-{d}", .{ w, n });
     var sql_buf: [96]u8 = undefined;
@@ -673,7 +673,7 @@ fn a3Writer(path: [:0]const u8, w: usize) noreturn {
 /// passes `integrity_check`, and main's rows and the store's vectors are
 /// the same transactions (a cut is a state of both members at once).
 /// Returns the number of transactions in the cut.
-fn a3CheckCut(images: *Images, dir: []const u8) !u64 {
+pub fn a3CheckCut(images: *Images, dir: []const u8) !u64 {
     var paths: [2][std.fs.max_path_bytes]u8 = undefined;
     const names = [2][]const u8{ "cut-main.db", "cut-vec.db" };
     var files: [2][:0]const u8 = undefined;
