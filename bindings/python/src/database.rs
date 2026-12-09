@@ -552,6 +552,56 @@ impl PyDatabase {
         Ok(PyBytes::new(py, &data))
     }
 
+    /// Alpha: write a bootstrap of the live set to `dest_dir`, a directory
+    /// that must not exist yet, and return its cut as a
+    /// `ReplicationPosition`; `Standby.create` starts a standby from it.
+    /// Other handles keep committing meanwhile. `standby_name` (1 to 64
+    /// bytes) also registers that standby for retention at the cut;
+    /// without one, register it with `acknowledge` before a later cut starts
+    /// a new segment. Needs a read-write handle (`ZOVA_READ_ONLY`) outside a
+    /// transaction, on a set with replication (`ZOVA_MISUSE`).
+    #[pyo3(signature = (dest_dir, standby_name = None))]
+    pub(crate) fn export_bootstrap(
+        &mut self,
+        dest_dir: &str,
+        standby_name: Option<&str>,
+    ) -> PyResult<crate::replication::PyReplicationPosition> {
+        Ok(self
+            .db_mut()?
+            .export_bootstrap(dest_dir, standby_name)
+            .map_err(zova_error)?
+            .into())
+    }
+
+    /// Alpha: report that standby `standby_name` received every envelope
+    /// through `received` and applied every one through `applied`, both
+    /// `ReplicationPosition`s. The history keeps every envelope after the
+    /// lowest received position (or export registration) of its registered
+    /// standbys, up to the retention limit under the set's policy. Positions
+    /// only advance; the first acknowledgement of a new name registers it
+    /// (at most 32). Raises `ZOVA_REPLICATION_HISTORY_MISMATCH` for another
+    /// history, `ZOVA_REPLICATION_HISTORY_UNAVAILABLE` for a standby that
+    /// retention expired, and `ZOVA_INVALID_ARGUMENT` for a position past
+    /// the last cut, `applied` past `received`, a bad name or a 33rd name.
+    pub(crate) fn acknowledge(
+        &mut self,
+        standby_name: &str,
+        received: PyRef<'_, crate::replication::PyReplicationPosition>,
+        applied: PyRef<'_, crate::replication::PyReplicationPosition>,
+    ) -> PyResult<()> {
+        self.db_mut()?
+            .acknowledge(standby_name, &(&*received).into(), &(&*applied).into())
+            .map_err(zova_error)
+    }
+
+    /// Alpha: stop retaining history for standby `standby_name`; segments
+    /// only it held are reclaimed. An unknown name is not an error.
+    pub(crate) fn forget_standby(&mut self, standby_name: &str) -> PyResult<()> {
+        self.db_mut()?
+            .forget_standby(standby_name)
+            .map_err(zova_error)
+    }
+
     /// Alpha: stop replicating this CWAL set. The set stays CWAL; a set
     /// that is not replicating is left as it is. The same handle rules as
     /// `enable_replication` apply.

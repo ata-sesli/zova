@@ -2507,8 +2507,9 @@ extern "C" {
     pub fn zova_database_export_bootstrap(
         request: *const zova_database_export_bootstrap_request,
     ) -> zova_status;
-    pub fn zova_database_acknowledge(request: *const zova_database_acknowledge_request)
-        -> zova_status;
+    pub fn zova_database_acknowledge(
+        request: *const zova_database_acknowledge_request,
+    ) -> zova_status;
     pub fn zova_database_forget_standby(
         db: *mut zova_database,
         standby_name: *const c_char,

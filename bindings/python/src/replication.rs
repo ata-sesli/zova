@@ -187,6 +187,13 @@ pub(crate) struct PyReplicationPosition {
 
 #[pymethods]
 impl PyReplicationPosition {
+    /// A position from its parts, such as a standby's positions sent from
+    /// another process for `Database.acknowledge`.
+    #[new]
+    fn new(history_id: String, k: u64) -> Self {
+        Self { history_id, k }
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "ReplicationPosition(history_id='{}', k={})",
@@ -196,6 +203,15 @@ impl PyReplicationPosition {
 
     fn __eq__(&self, other: &Self) -> bool {
         self.history_id == other.history_id && self.k == other.k
+    }
+}
+
+impl From<&PyReplicationPosition> for zova_rust::ReplicationPosition {
+    fn from(position: &PyReplicationPosition) -> Self {
+        Self {
+            history_id: position.history_id.clone(),
+            k: position.k,
+        }
     }
 }
 

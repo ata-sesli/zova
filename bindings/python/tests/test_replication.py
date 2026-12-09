@@ -160,3 +160,82 @@ def test_commit_tokens_round_trip_and_name_the_history(tmp_path):
         db.exec("begin; insert into rows values (2)")
         _expect_status(db.commit_token, "ZOVA_MISUSE")
         db.exec("commit")
+
+
+def test_export_ship_wait_acknowledge_and_promote(tmp_path):
+    path = str(tmp_path / "source.zova")
+    bootstrap = str(tmp_path / "bootstrap")
+    standby_path = str(tmp_path / "standby.zova")
+    with zova.Database.create(path, commit_protocol="plain_wal") as db:
+        try:
+            db.set_commit_protocol("cwal")
+        except zova.ZovaError as error:
+            if error.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION":
+                _fail_if_cwal_required()
+                return
+            raise
+        db.exec("create table rows(x); insert into rows values (1)")
+        _expect_status(lambda: db.export_bootstrap(bootstrap), "ZOVA_MISUSE")
+        db.enable_replication(min_cut_interval_ms=5)
+        exported = db.export_bootstrap(bootstrap, "s1")
+        assert exported == db.history_position()
+        zova.Standby.create(standby_path, bootstrap)
+        standby = zova.Standby.open(standby_path)
+
+        # A commit after the export, its token, and the producer's cut of it.
+        db.exec("insert into rows values (2)")
+        token = db.commit_token()
+        assert not standby.wait(token, "received", timeout=0)
+        with zova.Producer.open(path, min_cut_interval_ms=5) as producer:
+            errors = []
+            runner = threading.Thread(target=lambda: _record(errors, producer.run), daemon=True)
+            runner.start()
+            deadline = time.monotonic() + 5
+            while db.history_position().k <= exported.k and time.monotonic() < deadline:
+                time.sleep(0.01)
+            producer.stop()
+            runner.join(5)
+            assert not runner.is_alive() and errors == []
+        last = db.history_position()
+        assert last.k > exported.k
+
+        # Another thread waits for the apply while this one ships.
+        results = []
+        waiter = threading.Thread(
+            target=lambda: results.append(standby.wait(token, "applied", timeout=10)), daemon=True
+        )
+        waiter.start()
+        for k in range(exported.k + 1, last.k + 1):
+            standby.receive(db.read_envelope(last.history_id, k))
+        standby.apply(0)
+        waiter.join(10)
+        assert results == [True]
+
+        received, applied = standby.positions()
+        assert applied == last
+        db.acknowledge("s1", received, applied)
+        behind = zova.ReplicationPosition(received.history_id, received.k - 1)
+        _expect_status(lambda: db.acknowledge("s1", behind, applied), "ZOVA_INVALID_ARGUMENT")
+        _expect_status(
+            lambda: db.acknowledge("s1", zova.ReplicationPosition("short", 1), applied),
+            "ZOVA_INVALID_ARGUMENT",
+        )
+        db.forget_standby("s1")
+        db.forget_standby("never-registered")
+
+        # A wait blocked when the standby closes raises ZOVA_MISUSE.
+        db.exec("insert into rows values (3)")
+        later = db.commit_token()
+        errors = []
+        blocked = threading.Thread(target=lambda: _record(errors, lambda: standby.wait(later)), daemon=True)
+        blocked.start()
+        time.sleep(0.02)
+        standby.close()
+        blocked.join(5)
+        assert not blocked.is_alive()
+        assert [e.status_name for e in errors] == ["ZOVA_MISUSE"]
+
+        promoted = zova.Standby.open(standby_path).promote()
+        assert promoted == last
+    with zova.Database.open(standby_path) as writer:
+        writer.exec("insert into rows values (4)")
