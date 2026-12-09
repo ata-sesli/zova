@@ -6,7 +6,7 @@
 //! Only native libraries for Linux and macOS support replication; others
 //! fail with [`crate::Status::UnsupportedZovaVersion`].
 
-use crate::database::{empty_message, path_to_cstring, take_message};
+use crate::database::{cstring, empty_message, path_to_cstring, take_message};
 use crate::error::{Error, Result};
 use crate::object::{empty_buffer, take_buffer};
 use crate::Database;
@@ -158,6 +158,31 @@ impl ReplicationPosition {
             k: raw.k,
         }
     }
+
+    fn to_raw(&self) -> Result<zova_sys::zova_replication_position> {
+        Ok(zova_sys::zova_replication_position {
+            history_id: history_id_raw(&self.history_id)?,
+            k: self.k,
+        })
+    }
+}
+
+/// `history_id` as the ABI's 32 characters; [`crate::Status::InvalidArgument`]
+/// for any other length (the native call checks that they are hexadecimal).
+fn history_id_raw(
+    history_id: &str,
+) -> Result<[std::os::raw::c_char; zova_sys::ZOVA_REPLICATION_HISTORY_ID_LEN]> {
+    let mut id = [0 as std::os::raw::c_char; zova_sys::ZOVA_REPLICATION_HISTORY_ID_LEN];
+    if history_id.len() != id.len() {
+        return Err(Error::from_status(
+            zova_sys::ZOVA_INVALID_ARGUMENT,
+            Some("history_id must be 32 hexadecimal characters".into()),
+        ));
+    }
+    for (dst, src) in id.iter_mut().zip(history_id.bytes()) {
+        *dst = src as std::os::raw::c_char;
+    }
+    Ok(id)
 }
 
 /// A commit token: the cut of a source history that holds every commit
@@ -329,6 +354,61 @@ impl Database {
         let db = self.raw_ptr();
         raw_read_envelope(db, history_id, k, |status| self.status(status))
     }
+
+    /// Write a bootstrap of the live set to `dest_dir`, a directory that
+    /// must not exist yet: the files [`Standby::create`] starts a standby
+    /// from, at the returned cut of the current history. Other handles keep
+    /// committing meanwhile. With `standby_name` (1 to 64 bytes) the export
+    /// also registers that standby for retention at the cut, so the history
+    /// keeps every envelope after it until the standby acknowledges or is
+    /// forgotten; without one, register it with [`Database::acknowledge`]
+    /// before a later cut starts a new segment. After an error the files it
+    /// wrote are removed. Needs a read-write handle
+    /// ([`crate::Status::ReadOnly`]) outside a transaction, on a set with
+    /// replication ([`crate::Status::Misuse`]).
+    pub fn export_bootstrap(
+        &mut self,
+        dest_dir: impl AsRef<Path>,
+        standby_name: Option<&str>,
+    ) -> Result<ReplicationPosition> {
+        let db = self.raw_ptr();
+        raw_export_bootstrap(db, dest_dir.as_ref(), standby_name, |status| {
+            self.status(status)
+        })
+    }
+
+    /// Report that standby `standby_name` (1 to 64 bytes) received every
+    /// envelope through `received` and applied every one through `applied`.
+    /// The history keeps every envelope after the lowest received position
+    /// (or export registration) of its registered standbys, up to the
+    /// retention limit under the set's policy. Positions only advance; the
+    /// first acknowledgement of a new name registers it (at most 32).
+    /// Another history: [`crate::Status::ReplicationHistoryMismatch`]; a
+    /// standby that retention expired, or a position whose next envelope is
+    /// gone: [`crate::Status::ReplicationHistoryUnavailable`] (bootstrap it
+    /// again, or [`Database::forget_standby`]); a position past the last
+    /// cut, `applied` past `received`, a bad name or a 33rd name:
+    /// [`crate::Status::InvalidArgument`]. Needs a read-write handle outside
+    /// a transaction.
+    pub fn acknowledge(
+        &mut self,
+        standby_name: &str,
+        received: &ReplicationPosition,
+        applied: &ReplicationPosition,
+    ) -> Result<()> {
+        let db = self.raw_ptr();
+        raw_acknowledge(db, standby_name, received, applied, |status| {
+            self.status(status)
+        })
+    }
+
+    /// Stop retaining history for standby `standby_name`; segments only it
+    /// held are reclaimed. An unknown name is not an error. Needs a
+    /// read-write handle outside a transaction.
+    pub fn forget_standby(&mut self, standby_name: &str) -> Result<()> {
+        let db = self.raw_ptr();
+        raw_forget_standby(db, standby_name, |status| self.status(status))
+    }
 }
 
 // The calls behind the `Database` and `SharedDatabase` methods: `check`
@@ -395,22 +475,63 @@ pub(crate) fn raw_commit_token(
     Ok(CommitToken { bytes: raw.bytes })
 }
 
+pub(crate) fn raw_export_bootstrap(
+    db: *mut zova_sys::zova_database,
+    dest_dir: &Path,
+    standby_name: Option<&str>,
+    check: impl FnOnce(i32) -> Result<()>,
+) -> Result<ReplicationPosition> {
+    let dest_dir = path_to_cstring(dest_dir)?;
+    let name = standby_name
+        .map(|name| cstring(name, "standby name"))
+        .transpose()?;
+    let mut raw = empty_position();
+    let request = zova_sys::zova_database_export_bootstrap_request {
+        db,
+        dest_dir: dest_dir.as_ptr(),
+        standby_name: name.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
+        out_position: &mut raw,
+    };
+    // SAFETY: the request, strings and output outlive the synchronous call.
+    check(unsafe { zova_sys::zova_database_export_bootstrap(&request) })?;
+    Ok(ReplicationPosition::from_raw(&raw))
+}
+
+pub(crate) fn raw_acknowledge(
+    db: *mut zova_sys::zova_database,
+    standby_name: &str,
+    received: &ReplicationPosition,
+    applied: &ReplicationPosition,
+    check: impl FnOnce(i32) -> Result<()>,
+) -> Result<()> {
+    let name = cstring(standby_name, "standby name")?;
+    let request = zova_sys::zova_database_acknowledge_request {
+        db,
+        standby_name: name.as_ptr(),
+        received: received.to_raw()?,
+        applied: applied.to_raw()?,
+    };
+    // SAFETY: the request and name outlive the synchronous call.
+    check(unsafe { zova_sys::zova_database_acknowledge(&request) })
+}
+
+pub(crate) fn raw_forget_standby(
+    db: *mut zova_sys::zova_database,
+    standby_name: &str,
+    check: impl FnOnce(i32) -> Result<()>,
+) -> Result<()> {
+    let name = cstring(standby_name, "standby name")?;
+    // SAFETY: the name outlives the synchronous call.
+    check(unsafe { zova_sys::zova_database_forget_standby(db, name.as_ptr()) })
+}
+
 pub(crate) fn raw_read_envelope(
     db: *mut zova_sys::zova_database,
     history_id: &str,
     k: u64,
     check: impl FnOnce(i32) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    let mut id = [0 as std::os::raw::c_char; zova_sys::ZOVA_REPLICATION_HISTORY_ID_LEN];
-    if history_id.len() != id.len() {
-        return Err(Error::from_status(
-            zova_sys::ZOVA_INVALID_ARGUMENT,
-            Some("history_id must be 32 hexadecimal characters".into()),
-        ));
-    }
-    for (dst, src) in id.iter_mut().zip(history_id.bytes()) {
-        *dst = src as std::os::raw::c_char;
-    }
+    let id = history_id_raw(history_id)?;
     let mut buffer = empty_buffer();
     let request = zova_sys::zova_database_read_envelope_request {
         db,
