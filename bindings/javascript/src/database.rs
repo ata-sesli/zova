@@ -875,6 +875,43 @@ impl NativeDatabase {
     }
 
     #[napi]
+    pub fn export_bootstrap(
+        &self,
+        dest_dir: String,
+        standby_name: Option<String>,
+    ) -> Result<crate::replication::NativeReplicationPosition> {
+        Ok(self
+            .state
+            .database()?
+            .export_bootstrap(&dest_dir, standby_name.as_deref())
+            .map_err(zova_error)?
+            .into())
+    }
+
+    #[napi]
+    pub fn acknowledge(
+        &self,
+        standby_name: String,
+        received: crate::replication::NativeReplicationPosition,
+        applied: crate::replication::NativeReplicationPosition,
+    ) -> Result<()> {
+        let received = received.try_into()?;
+        let applied = applied.try_into()?;
+        self.state
+            .database()?
+            .acknowledge(&standby_name, &received, &applied)
+            .map_err(zova_error)
+    }
+
+    #[napi]
+    pub fn forget_standby(&self, standby_name: String) -> Result<()> {
+        self.state
+            .database()?
+            .forget_standby(&standby_name)
+            .map_err(zova_error)
+    }
+
+    #[napi]
     pub fn bind_store(&self, role: String, path: String, name: Option<String>) -> Result<()> {
         let role = parse_store_role(&role)?;
         let db = self.state.database()?;

@@ -478,6 +478,47 @@ export class Database {
   }
 
   /**
+   * Alpha: write a bootstrap of the live set to `destDir`, a directory that
+   * must not exist yet, and return its cut; `Standby.create` starts a standby
+   * from it. Other handles keep committing meanwhile. `standbyName` (1 to 64
+   * bytes) also registers that standby for retention at the cut; without
+   * one, register it with `acknowledge` before a later cut starts a new
+   * segment. Needs a read-write handle (`ZOVA_READ_ONLY`) outside a
+   * transaction, on a set with replication (`ZOVA_MISUSE`).
+   */
+  exportBootstrap(destDir: string, standbyName?: string): ReplicationPosition {
+    return callNative(() => this.#native.exportBootstrap(destDir, standbyName));
+  }
+
+  /**
+   * Alpha: report that standby `standbyName` received every envelope through
+   * `received` and applied every one through `applied`. The history keeps
+   * every envelope after the lowest received position (or export
+   * registration) of its registered standbys, up to the retention limit
+   * under the set's policy. Positions only advance; the first
+   * acknowledgement of a new name registers it (at most 32). Throws
+   * `ZOVA_REPLICATION_HISTORY_MISMATCH` for another history,
+   * `ZOVA_REPLICATION_HISTORY_UNAVAILABLE` for a standby that retention
+   * expired, and `ZOVA_INVALID_ARGUMENT` for a position past the last cut,
+   * `applied` past `received`, a bad name or a 33rd name.
+   */
+  acknowledge(
+    standbyName: string,
+    received: ReplicationPosition,
+    applied: ReplicationPosition,
+  ): void {
+    callNative(() => this.#native.acknowledge(standbyName, received, applied));
+  }
+
+  /**
+   * Alpha: stop retaining history for standby `standbyName`; segments only it
+   * held are reclaimed. An unknown name is not an error.
+   */
+  forgetStandby(standbyName: string): void {
+    callNative(() => this.#native.forgetStandby(standbyName));
+  }
+
+  /**
    * Bind the store file at `path` as the store `name` (default "default") of
    * `role`. A database binds up to 30 stores, several of each role; names
    * match `[a-z][a-z0-9_]{0,31}` (`ZOVA_INVALID_ARGUMENT`). The path is

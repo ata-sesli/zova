@@ -247,6 +247,29 @@ export class AsyncDatabase {
     return this.#enqueue(() => this.#native.asyncReadEnvelope(historyId, k));
   }
 
+  /** `Database.exportBootstrap` on the worker thread pool. */
+  exportBootstrap(destDir: string, standbyName?: string): Promise<ReplicationPosition> {
+    return this.#enqueue(() => this.#native.asyncExportBootstrap(destDir, standbyName));
+  }
+
+  /** `Database.acknowledge` on the worker thread pool. */
+  acknowledge(
+    standbyName: string,
+    received: ReplicationPosition,
+    applied: ReplicationPosition,
+  ): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#native.asyncAcknowledge(standbyName, received, applied);
+    });
+  }
+
+  /** `Database.forgetStandby` on the worker thread pool. */
+  forgetStandby(standbyName: string): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#native.asyncForgetStandby(standbyName);
+    });
+  }
+
   /** `Database.checkpoint` on the worker thread pool. */
   checkpoint(mode: CheckpointModeName = "passive"): Promise<CheckpointedMember[]> {
     return this.#enqueue(async () =>
