@@ -91,6 +91,9 @@ static_assert(sizeof(zova_replication_status) == 80 && offsetof(zova_replication
 static_assert(sizeof(zova_database_replication_status_request) == 16 &&
                   offsetof(zova_database_replication_status_request, out_status) == 8,
               "replication status request layout is stable");
+static_assert(sizeof(zova_database_export_bootstrap_request) == 32 && sizeof(zova_database_acknowledge_request) == 96 &&
+                  offsetof(zova_database_acknowledge_request, received) == 16 && offsetof(zova_database_acknowledge_request, applied) == 56,
+              "replication export and acknowledgement layouts");
 static_assert(sizeof(zova_database_read_envelope_request) == 56 && offsetof(zova_database_read_envelope_request, k) == 40 &&
                   offsetof(zova_database_read_envelope_request, out_buffer) == 48,
               "read envelope request layout is stable");
@@ -205,6 +208,9 @@ int main() {
         zova_standby_wait(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_standby_promote(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_commit_token(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_export_bootstrap(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_acknowledge(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_forget_standby(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_replication_token_position(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_set_replication_options(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_replication_status(nullptr) != ZOVA_INVALID_ARGUMENT ||

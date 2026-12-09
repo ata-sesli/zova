@@ -22,7 +22,9 @@ const refuseReopen = @import("database.zig").refuseReopen;
 const emptyBuffer = @import("results.zig").emptyBuffer;
 const types = @import("types.zig");
 const zova_database = types.zova_database;
+const zova_database_acknowledge_request = types.zova_database_acknowledge_request;
 const zova_database_enable_replication_request = types.zova_database_enable_replication_request;
+const zova_database_export_bootstrap_request = types.zova_database_export_bootstrap_request;
 const zova_database_read_envelope_request = types.zova_database_read_envelope_request;
 const zova_database_replication_status_request = types.zova_database_replication_status_request;
 const zova_database_set_replication_options_request = types.zova_database_set_replication_options_request;
@@ -154,6 +156,39 @@ pub fn zova_replication_token_position(token: ?*const zova_replication_token, ou
     const decoded = replication.Token.decode(&in.bytes) catch return .INVALID_ARGUMENT;
     out.* = positionToAbi(.{ .history_id = decoded.history_id, .k = decoded.k });
     return .OK;
+}
+
+pub fn zova_database_export_bootstrap(request: ?*const zova_database_export_bootstrap_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
+    defer handle.mutex.unlock();
+    const dest_dir = req.dest_dir orelse return failDb(handle, error.InvalidArgument);
+    const out = req.out_position orelse return failDb(handle, error.InvalidArgument);
+    const name: ?[]const u8 = if (req.standby_name) |n| std.mem.span(n) else null;
+    const position = handle.db.exportBootstrap(std.mem.span(dest_dir), name) catch |err| return failDb(handle, err);
+    out.* = positionToAbi(position);
+    return okDb(handle);
+}
+
+pub fn zova_database_acknowledge(request: ?*const zova_database_acknowledge_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
+    defer handle.mutex.unlock();
+    const name = req.standby_name orelse return failDb(handle, error.InvalidArgument);
+    const received = historyIdFromAbi(req.received.history_id) orelse
+        return failDbStatusString(handle, .INVALID_ARGUMENT, "history_id must be 32 hexadecimal characters");
+    const applied = historyIdFromAbi(req.applied.history_id) orelse
+        return failDbStatusString(handle, .INVALID_ARGUMENT, "history_id must be 32 hexadecimal characters");
+    handle.db.acknowledge(std.mem.span(name), .{ .history_id = received, .k = req.received.k }, .{ .history_id = applied, .k = req.applied.k }) catch |err| return failDb(handle, err);
+    return okDb(handle);
+}
+
+pub fn zova_database_forget_standby(db: ?*zova_database, standby_name: ?[*:0]const u8) callconv(.c) zova_status {
+    const handle = lockDatabaseHandle(db) orelse return lockFailure(db);
+    defer handle.mutex.unlock();
+    const name = standby_name orelse return failDb(handle, error.InvalidArgument);
+    handle.db.forgetStandby(std.mem.span(name)) catch |err| return failDb(handle, err);
+    return okDb(handle);
 }
 
 pub fn historyIdFromAbi(hex: [types.ZOVA_REPLICATION_HISTORY_ID_LEN]u8) ?replication.HistoryId {

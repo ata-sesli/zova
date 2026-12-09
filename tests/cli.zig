@@ -3085,7 +3085,7 @@ test "cli replication token and standby promote (#366)" {
     const exported = blk: {
         var db = try zova.Database.open(db_path);
         defer db.deinit();
-        break :blk try db.exportBootstrap(bootstrap);
+        break :blk try db.exportBootstrap(bootstrap, null);
     };
     var create = try runCli(&.{ "zova", "replication", "standby", "create", standby_path, bootstrap });
     defer create.deinit();

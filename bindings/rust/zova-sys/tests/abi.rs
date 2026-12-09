@@ -290,6 +290,14 @@ fn abi_version_and_status_names_are_available() {
                 std::mem::size_of::<zova_sys::zova_standby_promote_request>(),
                 24,
             ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_export_bootstrap_request>(),
+                32,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_acknowledge_request>(),
+                96,
+            ),
         ] {
             assert_eq!(size, expected);
         }

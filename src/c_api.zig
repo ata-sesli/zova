@@ -160,6 +160,8 @@ pub const zova_standby_receive_request = internal.zova_standby_receive_request;
 pub const zova_standby_apply_request = internal.zova_standby_apply_request;
 pub const zova_standby_wait_request = internal.zova_standby_wait_request;
 pub const zova_standby_promote_request = internal.zova_standby_promote_request;
+pub const zova_database_export_bootstrap_request = internal.zova_database_export_bootstrap_request;
+pub const zova_database_acknowledge_request = internal.zova_database_acknowledge_request;
 pub const zova_replication_token = internal.zova_replication_token;
 pub const zova_database_create_store_request = internal.zova_database_create_store_request;
 pub const zova_database_bind_store_request = internal.zova_database_bind_store_request;
@@ -683,6 +685,18 @@ pub fn zova_database_commit_token(db: ?*zova_database, out_token: ?*zova_replica
 
 pub fn zova_replication_token_position(token: ?*const zova_replication_token, out_position: ?*zova_replication_position) callconv(.c) zova_status {
     return internal.zova_replication_token_position(token, out_position);
+}
+
+pub fn zova_database_export_bootstrap(request: ?*const zova_database_export_bootstrap_request) callconv(.c) zova_status {
+    return internal.zova_database_export_bootstrap(request);
+}
+
+pub fn zova_database_acknowledge(request: ?*const zova_database_acknowledge_request) callconv(.c) zova_status {
+    return internal.zova_database_acknowledge(request);
+}
+
+pub fn zova_database_forget_standby(db: ?*zova_database, standby_name: ?[*:0]const u8) callconv(.c) zova_status {
+    return internal.zova_database_forget_standby(db, standby_name);
 }
 
 pub fn zova_database_create_store(request: ?*const zova_database_create_store_request) callconv(.c) zova_status {
