@@ -526,6 +526,15 @@ impl PyDatabase {
             .into())
     }
 
+    /// Alpha: a `CommitToken` for every commit finished on the set so far,
+    /// on any handle. Adds no work to commits; a read-only handle may take
+    /// one. Raises `ZOVA_MISUSE` inside an open transaction or on a set
+    /// without replication, and `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
+    /// `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` on an invalidated history.
+    pub(crate) fn commit_token(&mut self) -> PyResult<crate::replication::PyCommitToken> {
+        Ok(self.db_mut()?.commit_token().map_err(zova_error)?.into())
+    }
+
     /// Alpha: envelope `k` of history `history_id` as bytes, to ship to a
     /// standby. Raises `ZOVA_REPLICATION_ENVELOPE_NOT_READY` before it is
     /// cut, `ZOVA_REPLICATION_HISTORY_UNAVAILABLE` once it is no longer

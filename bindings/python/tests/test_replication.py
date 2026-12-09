@@ -124,3 +124,39 @@ def _record(errors, run):
         run()
     except Exception as error:  # noqa: BLE001 - reported by the test
         errors.append(error)
+
+
+def test_commit_tokens_round_trip_and_name_the_history(tmp_path):
+    with pytest.raises(zova.ZovaError) as exc:
+        zova.CommitToken.from_bytes(bytes(64))
+    assert exc.value.status_name == "ZOVA_INVALID_ARGUMENT"
+    with pytest.raises(zova.ZovaError):
+        zova.CommitToken.from_bytes(b"short")
+    path = str(tmp_path / "token.zova")
+    with zova.Database.create(path, commit_protocol="plain_wal") as db:
+        try:
+            db.set_commit_protocol("cwal")
+        except zova.ZovaError as error:
+            if error.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION":
+                _fail_if_cwal_required()
+                return
+            raise
+        db.exec("create table rows(x)")
+        _expect_status(db.commit_token, "ZOVA_MISUSE")
+        db.enable_replication()
+        token = db.commit_token()
+        assert token.position() == db.history_position()
+        assert token.position().k == 0
+        data = bytes(token)
+        assert len(data) == 64
+        assert zova.CommitToken.from_bytes(data) == token
+        assert "k=0" in repr(token)
+        reserved = bytearray(data)
+        reserved[-1] = 1
+        _expect_status(lambda: zova.CommitToken.from_bytes(bytes(reserved)), "ZOVA_INVALID_ARGUMENT")
+        # A commit the producer has not cut yet needs the next envelope.
+        db.exec("insert into rows values (1)")
+        assert db.commit_token().position().k == 1
+        db.exec("begin; insert into rows values (2)")
+        _expect_status(db.commit_token, "ZOVA_MISUSE")
+        db.exec("commit")

@@ -42,7 +42,9 @@ use object::{
 use pool::PyPool;
 use progress::PyProgress;
 use pyo3::prelude::*;
-use replication::{PyProducer, PyReplicationPosition, PyReplicationStatus, PyStandby};
+use replication::{
+    PyCommitToken, PyProducer, PyReplicationPosition, PyReplicationStatus, PyStandby,
+};
 use statement::PyStatement;
 use vector::{
     encode_f32_le, PyVector, PyVectorCollectionInfo, PyVectorCollectionOptions, PyVectorInput,
@@ -106,6 +108,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFreshBuildResult>()?;
     m.add_class::<PyLinkedPlugin>()?;
     m.add_class::<PyReplicationPosition>()?;
+    m.add_class::<PyCommitToken>()?;
     m.add_class::<PyStandby>()?;
     m.add_class::<PyProducer>()?;
     m.add_class::<PyReplicationStatus>()?;
