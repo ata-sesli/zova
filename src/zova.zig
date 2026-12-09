@@ -1831,6 +1831,23 @@ pub const Database = struct {
         return .{ .history_id = p.history_id, .k = p.k };
     }
 
+    /// A commit token (#364): a cut of the source history that contains
+    /// every commit finished on the set before the call, on any handle. A
+    /// standby whose received (applied) position reaches it holds (serves)
+    /// those commits (`replication.Standby.wait`). A pure read under the
+    /// history's state lock; nothing is recorded per commit. `k` 0 means
+    /// no replication envelope is needed yet. `Misuse` inside an open
+    /// transaction (its writes are not committed) and on a set without
+    /// replication. A read-only handle may ask too. Once the history is
+    /// invalidated, `ReplicationHistoryInvalidated` or
+    /// `ReplicationHistoryDiscontinuity`, since no further cut comes.
+    pub fn commitToken(self: *Database) Error!replication.Token {
+        const conn = self.cwal_conn orelse return error.Misuse;
+        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        const p = try cwal_set.commitToken(conn);
+        return .{ .history_id = p.history_id, .k = p.k };
+    }
+
     /// Whether the set this handle has open is replication-enabled.
     pub fn replicationEnabled(self: *const Database) bool {
         const conn = self.cwal_conn orelse return false;

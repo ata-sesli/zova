@@ -1940,6 +1940,16 @@ pub fn historyPosition(conn: *Conn) Error!HistoryPosition {
     return .{ .history_id = p.history_id, .k = p.k };
 }
 
+/// The cut a commit token names (#364): one that contains every commit
+/// finished on the set before the call. Any handle with no transaction
+/// open; `Misuse` on a set without replication.
+pub fn commitToken(conn: *Conn) Error!HistoryPosition {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (conn.repl == null or conn.txn != .none) return error.Misuse;
+    const p = conn.replToken() catch |err| return mapError(err);
+    return .{ .history_id = p.history_id, .k = p.k };
+}
+
 /// Disable replication on the set this writer handle has open, while no
 /// other handle has it open (`Busy` otherwise): `rollBackReplication` under
 /// `-alive` held exclusively. Nothing to do on a disabled set.

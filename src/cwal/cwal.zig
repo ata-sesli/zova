@@ -3245,6 +3245,17 @@ pub const Conn = struct {
         return r.status(&lives) catch error.Io;
     }
 
+    /// The cut a commit token names (#364): `repl_history.tokenPosition`
+    /// with this handle's view of every member's live WAL.
+    pub fn replToken(conn: *Conn) ReplError!repl_history.Position {
+        const r = conn.repl orelse return error.ProtocolViolation;
+        var lives: [max_members]?repl_source.Live = @splat(null);
+        for (0..max_members) |m| {
+            if (conn.has(m)) lives[m] = conn.replLive(m);
+        }
+        return repl_history.tokenPosition(r, &lives);
+    }
+
     /// Replace the source history's policy and limits, durably (#361).
     pub fn replSetOptions(conn: *Conn, policy: repl_source.Policy, copy_lag_limit_bytes: u64, retention_limit_bytes: u64, min_cut_interval_ms: u32) Error!void {
         const r = conn.repl orelse return error.ProtocolViolation;
