@@ -133,7 +133,7 @@ test "export: a standby created from an exported bootstrap starts at its cut and
     try write(&db, 1);
     try write(&db, 2);
 
-    const position = try db.exportBootstrap(set.bootstrap);
+    const position = try db.exportBootstrap(set.bootstrap, null);
     try testing.expectEqual(@as(u64, 2), position.k);
     try testing.expectEqualSlices(u8, &(try db.historyPosition()).history_id, &position.history_id);
 
@@ -172,7 +172,7 @@ test "export: a set whose WALs are empty (every handle closed) exports at its fi
     // The last close checkpointed and removed every WAL.
     var db = try open(set.main);
     defer db.deinit();
-    const position = try db.exportBootstrap(set.bootstrap);
+    const position = try db.exportBootstrap(set.bootstrap, null);
     try testing.expectEqual(@as(u64, 2), position.k);
     try replication.Standby.create(set.standby, set.bootstrap);
     var standby = try replication.Standby.open(testing.allocator, set.standby);
@@ -194,21 +194,21 @@ test "export: refusals; a failed export leaves nothing" {
     var db = try open(set.main);
     defer db.deinit();
     try write(&db, 0);
-    _ = try db.exportBootstrap(set.bootstrap);
+    _ = try db.exportBootstrap(set.bootstrap, null);
     // The destination exists.
-    try testing.expectError(error.DestinationExists, db.exportBootstrap(set.bootstrap));
+    try testing.expectError(error.DestinationExists, db.exportBootstrap(set.bootstrap, null));
     // Inside a transaction.
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const other = try testingDbPath(&buffer, tmp.sub_path[0..], "other");
     try db.exec("begin");
-    try testing.expectError(error.Misuse, db.exportBootstrap(other));
+    try testing.expectError(error.Misuse, db.exportBootstrap(other, null));
     try db.exec("rollback");
     try testing.expect(!exists(other));
     // A read-only handle.
     {
         var reader = try Database.openWithOptions(set.main, .{ .read_only = true });
         defer reader.deinit();
-        try testing.expectError(error.ReadOnly, reader.exportBootstrap(other));
+        try testing.expectError(error.ReadOnly, reader.exportBootstrap(other, null));
     }
     try testing.expect(!exists(other));
 
@@ -217,7 +217,7 @@ test "export: refusals; a failed export leaves nothing" {
     const plain = try testingDbPath(&plain_buffer, tmp.sub_path[0..], "plain.zova");
     var plain_db = try Database.create(plain);
     defer plain_db.deinit();
-    try testing.expectError(error.Misuse, plain_db.exportBootstrap(other));
+    try testing.expectError(error.Misuse, plain_db.exportBootstrap(other, null));
     try testing.expect(!exists(other));
 }
 
@@ -276,7 +276,7 @@ test "export: a producer cuts k+1 while the export copies; the standby receives 
     hook_main = set.main;
     replication_export.test_during_copy = commitAndWaitForProducer;
     defer replication_export.test_during_copy = null;
-    const position = try db.exportBootstrap(set.bootstrap);
+    const position = try db.exportBootstrap(set.bootstrap, null);
     replication_export.test_during_copy = null;
     // The producer cut the hook's commit after the export's cut.
     try testing.expectEqual(position.k + 1, hook_k);
@@ -325,12 +325,12 @@ test "export: a history invalidated during the copy fails the export, and no boo
     hook_main = set.main;
     replication_export.test_during_copy = invalidateHistory;
     defer replication_export.test_during_copy = null;
-    try testing.expectError(error.ReplicationHistoryInvalidated, db.exportBootstrap(set.bootstrap));
+    try testing.expectError(error.ReplicationHistoryInvalidated, db.exportBootstrap(set.bootstrap, null));
     replication_export.test_during_copy = null;
     try testing.expect(!exists(set.bootstrap));
 
     // An invalidated history exports nothing either.
-    try testing.expectError(error.ReplicationHistoryInvalidated, db.exportBootstrap(set.bootstrap));
+    try testing.expectError(error.ReplicationHistoryInvalidated, db.exportBootstrap(set.bootstrap, null));
     try testing.expect(!exists(set.bootstrap));
 }
 
@@ -362,7 +362,7 @@ test "export: a re-mint, a bind and an unbind during the copy are refused; the e
     hook_main = set.main;
     replication_export.test_during_copy = changeHistoryOrMembers;
     defer replication_export.test_during_copy = null;
-    const position = try db.exportBootstrap(set.bootstrap);
+    const position = try db.exportBootstrap(set.bootstrap, null);
     replication_export.test_during_copy = null;
     try testing.expectEqualSlices(u8, &before.history_id, &position.history_id);
 

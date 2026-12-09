@@ -46,15 +46,19 @@ pub var test_during_copy: if (builtin.is_test) ?*const fn () anyerror!void else 
 /// Write a bootstrap of the source history at a new cut k to `dest_dir`,
 /// which must not exist (`DestinationExists`), and return {history_id, k}.
 /// On an error, the files it created are removed; a crash leaves
-/// `dest_dir` without `position`.
-pub fn exportBootstrap(conn: *Conn, dest_dir: []const u8) Error!Position {
+/// `dest_dir` without `position`. `standby_name`: register it for
+/// retention at k in the cut's own state store (#364); an error after the
+/// cut forgets it again, best effort.
+pub fn exportBootstrap(conn: *Conn, dest_dir: []const u8, standby_name: ?[]const u8) Error!Position {
     var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = std.fmt.bufPrintSentinel(&dir_buffer, "{s}", .{dest_dir}, 0) catch return error.Io;
     if (std.c.mkdir(dir.ptr, 0o755) != 0) return if (std.c._errno().* == sys.EEXIST) error.DestinationExists else error.Io;
     var copier: Copier = .{ .dir = dir };
     errdefer copier.removeFiles();
+    // `copy` runs only after the cut, and its registration, is stored.
+    errdefer if (standby_name) |name| if (copier.cut_stored) conn.replForgetStandby(name) catch {};
 
-    const k = try conn.replExport(&copier);
+    const k = try conn.replExport(&copier, standby_name);
     sidecar_module.crashPoint("export-copied");
 
     // A history given up while the pages were copied: no bootstrap.
@@ -100,12 +104,14 @@ const Copier = struct {
     files: [sidecar_module.max_members]File = undefined,
     count: usize = 0,
     position_written: bool = false,
+    cut_stored: bool = false,
 
     const File = struct { slot: u8, page_size: u32, db_pages: u32 };
 
     /// Called by `Conn.replExport` with every member of cut k, main first.
     pub fn copy(self: *Copier, db: ?*c.sqlite3, history_id: format.HistoryId, k: u64, members: []const Conn.ExportMember) Error!void {
         _ = k;
+        self.cut_stored = true;
         self.history_id = history_id;
         const buffer = std.heap.c_allocator.alloc(u8, format.max_page_size) catch return error.NoMemory;
         defer std.heap.c_allocator.free(buffer);

@@ -33,6 +33,7 @@ const fixtures = @import("replication_standby_tests.zig");
 const export_tests = @import("replication_export_tests.zig");
 const history_fx = @import("replication_history_tests.zig");
 const source_fx = @import("replication_source_tests.zig");
+const retention_fx = @import("replication_retention_tests.zig");
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
@@ -61,7 +62,7 @@ const Outcome = enum { finished, failed, killed };
 /// the WAL after an invalidation, `F<n>` n injected failures. A write
 /// survives the kill.
 const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable, source_cut, source_invalidate, promote, export_bootstrap },
+    kind: enum { apply, recover, ship, create, enable, disable, source_cut, source_invalidate, source_retain, promote, export_bootstrap },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
@@ -108,7 +109,7 @@ const Job = struct {
             .export_bootstrap => {
                 var db = try Database.open(job.main);
                 defer db.deinit();
-                _ = try db.exportBootstrap(job.bootstrap);
+                _ = try db.exportBootstrap(job.bootstrap, null);
             },
             .promote => {
                 var handle = try replication.Standby.open(a, job.main);
@@ -134,6 +135,7 @@ const Job = struct {
                     job.note('C', try history_fx.cut(&db));
                 }
             },
+            .source_retain => try job.retain(),
             .source_invalidate => job.invalidate() catch |err| {
                 // An injected failure (CWAL_FAIL_TAG) may fail any state
                 // store, the open's too: fail closed is a pass, so long as
@@ -158,6 +160,36 @@ const Job = struct {
         try source_fx.insertRows(&db, 100, 5);
         _ = try db.checkpoint(.truncate);
         job.note('F', cwal.fault.failureCount());
+    }
+
+    /// Retention steps (#364): cuts in a segment each while standby "b"
+    /// acknowledges them and "a" holds envelope 1 (`B<k>`, `C<k>`); then
+    /// `forgetStandby("a")` (`G1`); then "c" registers, falls behind, and
+    /// a small invalidate limit expires it (`X1`).
+    fn retain(job: *const Job) !void {
+        var db = try history_fx.open(job.main);
+        defer db.deinit();
+        db.cwal_conn.?.repl.?.rotate_bytes = 1;
+        const id = (try db.historyPosition()).history_id;
+        for (0..retain_rounds) |i| {
+            try history_fx.a3Txn(&db, 0, 1 + i);
+            const k = try history_fx.cut(&db);
+            job.note('C', k);
+            try db.acknowledge("b", .{ .history_id = id, .k = k }, .{ .history_id = id, .k = k });
+            job.note('B', k);
+        }
+        try db.forgetStandby("a");
+        job.note('G', 1);
+        const k = (try db.historyPosition()).k;
+        try db.acknowledge("c", .{ .history_id = id, .k = k }, .{ .history_id = id, .k = k });
+        for (0..2) |i| {
+            try history_fx.a3Txn(&db, 0, 10 + i);
+            const next = try history_fx.cut(&db);
+            try db.acknowledge("b", .{ .history_id = id, .k = next }, .{ .history_id = id, .k = next });
+            job.note('B', next);
+        }
+        try db.setReplicationOptions(.{ .policy = .invalidate, .retention_limit_bytes = 1 });
+        job.note('X', 1);
     }
 
     fn note(job: *const Job, what: u8, k: u64) void {
@@ -203,6 +235,9 @@ const Reported = struct {
     cut: u64 = 0,
     invalidated: bool = false,
     failures: u64 = 0,
+    acknowledged: u64 = 0,
+    forgot: bool = false,
+    expired: bool = false,
 
     fn read(path: [:0]const u8) !Reported {
         var out: Reported = .{};
@@ -220,6 +255,9 @@ const Reported = struct {
                 'C' => out.cut = @max(out.cut, k),
                 'I' => out.invalidated = true,
                 'F' => out.failures = k,
+                'B' => out.acknowledged = @max(out.acknowledged, k),
+                'G' => out.forgot = true,
+                'X' => out.expired = true,
                 else => return error.BadProgress,
             }
         }
@@ -646,7 +684,7 @@ test "an export killed at every event leaves no bootstrap or a complete one, and
             try testing.expect(outcome == .killed);
             // As documented: delete the directory and export again.
             try cell.tmp.dir.deleteTree(std.testing.io, "bootstrap");
-            _ = try db.exportBootstrap(set.bootstrap);
+            _ = try db.exportBootstrap(set.bootstrap, null);
             try replication.Standby.create(set.standby, set.bootstrap);
             stats.add(outcome, 0, 0);
         }
@@ -1460,6 +1498,117 @@ fn sweepInvalidation(comptime label: []const u8, power_loss: bool) !Stats {
         if (outcome == .finished) return stats;
     }
     return error.SweepTooLong;
+}
+
+const retain_rounds = 3;
+const retention_points = [_][:0]const u8{ "repl-cut-counted", "repl-retain-stored", "repl-retain-unlinked" };
+
+/// A source of main and vector store `vec` with cut 1 taken, which
+/// standbys "a" and "b" acknowledged; the child does the rest
+/// (`Job.retain`).
+const RetainRun = struct {
+    tmp: testing.TmpDir,
+    set: history_fx.Set = .{},
+    progress_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    progress: [:0]const u8 = undefined,
+
+    fn init(run: *RetainRun) !void {
+        run.* = .{ .tmp = testing.tmpDir(.{}) };
+        errdefer run.tmp.cleanup();
+        try run.set.create(&run.tmp, true);
+        run.progress = try testingDbPath(&run.progress_buffer, run.tmp.sub_path[0..], "progress");
+        var db = try history_fx.open(run.set.main);
+        defer db.deinit();
+        try history_fx.a3Txn(&db, 2, 0);
+        try testing.expectEqual(@as(u64, 1), try history_fx.cut(&db));
+        const one: replication.Position = .{ .history_id = (try db.historyPosition()).history_id, .k = 1 };
+        try db.acknowledge("a", one, one);
+        try db.acknowledge("b", one, one);
+    }
+
+    fn deinit(run: *RetainRun) void {
+        run.tmp.cleanup();
+    }
+
+    fn job(run: *const RetainRun) Job {
+        return .{ .kind = .source_retain, .main = run.set.main, .progress = run.progress };
+    }
+
+    /// After a killed (or finished) run: the history is valid; every
+    /// acknowledgement the run reported is durable, and so is a forget or
+    /// expiry it reported; no unexpired standby needs an envelope before
+    /// `first_k` (nothing it needs was reclaimed); every envelope from
+    /// `first_k` reads back and the one before does not; and after one more
+    /// cut, no segment before `first_k` is left. Returns whether the run
+    /// reached the expiry.
+    fn check(run: *RetainRun) !bool {
+        const reported = try Reported.read(run.progress);
+        var db = try history_fx.open(run.set.main);
+        defer db.deinit();
+        try testing.expect(!(try db.replicationStatus(testing.allocator)).invalidated);
+        var state = try source_fx.loadState(run.set.main);
+        const b = state.findStandby("b").?;
+        try testing.expect(b.received_k >= reported.acknowledged);
+        if (reported.forgot) try testing.expect(state.findStandby("a") == null);
+        if (reported.expired) try testing.expect(state.findStandby("c").?.expired_k != 0);
+        for (state.standbys) |sb| {
+            if (sb.used() and sb.expired_k == 0) try testing.expect(sb.floor() + 1 >= state.first_k);
+        }
+        const position = try db.historyPosition();
+        if (state.first_k > 1) try testing.expectError(error.ReplicationHistoryUnavailable, db.readEnvelope(testing.allocator, position.history_id, state.first_k - 1));
+        var k = state.first_k;
+        while (k <= position.k) : (k += 1) {
+            const bytes = try db.readEnvelope(testing.allocator, position.history_id, k);
+            testing.allocator.free(bytes);
+        }
+        // One more cut and its retention step leave no segment before
+        // `first_k`.
+        try history_fx.a3Txn(&db, 1, 0);
+        _ = try history_fx.cut(&db);
+        state = try source_fx.loadState(run.set.main);
+        var firsts: [64]u64 = undefined;
+        for (try retention_fx.segments(run.set.main, &firsts)) |first_k| try testing.expect(first_k >= state.first_k);
+        return reported.expired;
+    }
+};
+
+test "retention killed at every event: acknowledgements, forgets and expiries are durable before any segment goes, and no segment a standby needs is lost" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var run: RetainRun = undefined;
+        try run.init();
+        defer run.deinit();
+        const job = run.job();
+        var at_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{try crashAtEnv(&at_buffer, at)}, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        const expired = run.check() catch |err| {
+            std.debug.print("retention: crash at event {d}: {s}\n", .{ at, @errorName(err) });
+            return err;
+        };
+        if (outcome == .finished) try testing.expect(expired);
+        stats.add(outcome, @intFromBool(expired), 0);
+        if (outcome == .finished) break;
+    } else return error.SweepTooLong;
+    std.debug.print("retention: {d} runs, {d} killed, {d} before the expiry, {d} after\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0);
+}
+
+test "retention killed at each named step: after the cut's store, after its own store, and between segment removals" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (retention_points) |point| {
+        var run: RetainRun = undefined;
+        try run.init();
+        defer run.deinit();
+        const job = run.job();
+        expectKilledAt(point, runChild(&.{.{ "CWAL_KILL", point }}, &job)) catch |err| return err;
+        _ = run.check() catch |err| {
+            std.debug.print("retention: killed at {s}: {s}\n", .{ point, @errorName(err) });
+            return err;
+        };
+    }
 }
 
 test "an invalidation killed at every event is durable before the WAL is released, or nothing is given up" {

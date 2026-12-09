@@ -241,6 +241,9 @@ test "segments: rotation, a torn tail and a segment past durable_k are recovered
 
     var db = try open(set.main);
     defer db.deinit();
+    // A standby at 0 keeps every envelope (#364 retention).
+    const zero: replication.Position = .{ .history_id = (try db.historyPosition()).history_id, .k = 0 };
+    try db.acknowledge("all", zero, zero);
     // Every cut starts a new segment, then three cuts share one.
     db.cwal_conn.?.repl.?.rotate_bytes = 1;
     for (0..3) |i| {

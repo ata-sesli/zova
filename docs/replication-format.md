@@ -177,8 +177,72 @@ the file durable (and, for a new segment, the directory), and only then
 stores the new `durable_k` in the state file. Bytes after envelope
 `durable_k`, and a segment whose `first_k` is later than `durable_k`, are
 left by a cut that did not finish: the next cut truncates or removes them.
-Segments are not removed otherwise yet (retention, #364); `disableReplication`
-removes them with the directory.
+Retention removes whole segments before `first_k` (see "Retention" below);
+`disableReplication` removes them with the directory.
+
+### Retention
+
+The source keeps history for **registered standbys** (#364), named by the
+caller (1 to 64 bytes, at most 32 per history) in the state file's standby
+table:
+
+- `Database.acknowledge(name, received, applied)` records that the standby
+  received every envelope through `received.k` and applied every one
+  through `applied.k`. Both positions name the history
+  (`ReplicationHistoryMismatch` otherwise), `applied.k <= received.k <=
+  durable_k` (`InvalidArgument` otherwise), and they only advance: a lower
+  value than the recorded one changes nothing. A new name is registered by
+  its first acknowledgement, unless the history no longer holds envelope
+  `received.k + 1` (`ReplicationHistoryUnavailable`, nothing recorded).
+- `Database.exportBootstrap(dest_dir, name)` registers the name at the
+  export's cut k, in the same state store as the cut. A registration is a
+  retention floor (`registered_k`), not an acknowledgement: `received_k` and
+  `applied_k` stay 0 until the standby acknowledges. An export that fails
+  after its cut forgets the name again (best effort).
+- `Database.forgetStandby(name)` removes the record.
+
+A standby's **floor** is the larger of `registered_k` and `received_k`: it
+holds every envelope through it. The history keeps every envelope after
+the lowest floor of its unexpired standbys, and with none registered, the
+segment that holds `durable_k` only. Retention works in whole segments: a
+segment whose last envelope is at or before the lowest floor is
+reclaimed, and the segment that holds `durable_k` is never reclaimed.
+
+The retention limit (`retention_limit_bytes`, 4 GiB by default) counts the
+bytes of the retained segment files. When they exceed it and an older
+segment than the one that holds `durable_k` is still needed:
+
+- `invalidate` (the default) reclaims the oldest segments until the bytes
+  are within the limit or only the segment that holds `durable_k` is left,
+  and marks every standby whose floor is before the new `first_k` as
+  expired (`expired_k`). An expired standby's acknowledgements, and reads
+  of envelopes before `first_k`, fail with `ReplicationHistoryUnavailable`;
+  it must bootstrap again (an export under its name registers it anew) or
+  be forgotten. The history stays valid for every other standby, and no
+  invalidation is recorded.
+- `retain` keeps the segments.
+- `backpressure` sets `retention_full`: new write transactions on every
+  handle fail with `ReplicationBackpressure` until an acknowledgement,
+  `forgetStandby` or an option change brings the needed segments within the
+  limit. The write gate reads the shared page's `retention_full` without a
+  lock; `publish` sets it from the state after every store, and when an
+  opener that is alone rebuilds the page.
+
+Bounds, after each retention step: under `invalidate` the retained bytes
+are at most the larger of the limit and the segment that holds `durable_k`
+(64 MiB plus its last envelope), so they exceed the limit by at most one
+segment. Under `backpressure` the gate closes at the first step over the
+limit, but commits made before it closed are still cut: the retained bytes
+can pass the limit by what those cuts add (at most the copy lag at that
+moment, plus the segment they start). `retain` has no bound.
+
+The retention step runs under the state lock after each cut (in the cut's
+own state store), acknowledgement, `forgetStandby` and option change, and
+adds no work to commits. It is crash-safe: the state that moves `first_k`,
+sets `history_bytes` and `retention_full` and marks expiries is durable
+before any segment file is removed. A segment before `first_k` that a crash
+left is removed by the next retention step or cache load; nothing reads
+before `first_k`.
 
 ### Producer lease and commit wake-up
 
@@ -246,7 +310,8 @@ open starts.
 A replication-enabled set keeps the state that decides whether WAL frames may
 be reclaimed in `<main>-repl/state`, next to the main database file.
 `src/cwal/repl_state.zig` implements it. Normal commits never read or write
-it; copies, seals, membership steps and invalidations store it (#360, #361).
+it; copies, seals, membership steps, invalidations, cuts and retention steps
+store it (#360, #361, #364).
 `enableReplication` creates it, with the policy and limits it is given, as
 the last step and commit point of an enable; `disableReplication` removes the
 directory first. An enable never reuses a leftover directory: it removes it
@@ -271,7 +336,7 @@ Slot (offsets in bytes):
 | 40 | 4 | `policy` | 0 invalidate, 1 retain, 2 backpressure |
 | 44 | 4 | `min_cut_interval_ms` | the producer's minimum time between cuts, in milliseconds (#362); enabling stores the effective value, 50 by default |
 | 48 | 8 | `copy_lag_limit_bytes` | the effective limit; enabling replication stores the configurable 1 GiB default unless the options give another value; 0: none |
-| 56 | 8 | `retention_limit_bytes` | 0: none |
+| 56 | 8 | `retention_limit_bytes` | segment bytes retained for registered standbys (#364); enabling replication stores the 4 GiB default unless the options give another value; 0: none |
 | 64 | 4 | `invalidated` | 0 or 1 |
 | 68 | 4 | `reason` | 1 copy lag, 2 retention, 3 discontinuity, 4 manual (`remintHistory` gave up a valid history); 0 when not invalidated |
 | 72 | 4 | `slot` | the member slot whose limit was hit, below 31 |
@@ -280,9 +345,12 @@ Slot (offsets in bytes):
 | 88 | 8 | `time` | Unix seconds, signed; the API reports it in milliseconds with one-second precision |
 | 96 | 8 | `first_k` | the oldest retained envelope, at least 1 |
 | 104 | 8 | `durable_k` | the last durable envelope; 0 when none |
-| 112 | 16 | reserved | 0 |
+| 112 | 8 | `history_bytes` | bytes of the retained segment files, as of the last cut or retention step (#364) |
+| 120 | 4 | `retention_full` | 0 or 1: the backpressure policy refuses new writes for retention (#364) |
+| 124 | 4 | reserved | 0 |
 | 128 | 31 × 64 | members | one record per member slot |
-| 2112 | 6076 | reserved | 0 |
+| 2112 | 32 × 128 | standbys | one record per registered standby (#364); all zero when free |
+| 6208 | 1980 | reserved | 0 |
 | 8188 | 4 | `crc` | `crc32c` of bytes 0 through 8187 |
 
 Member record:
@@ -300,14 +368,36 @@ Member record:
 | 48 | 8 | `checksum` | the cumulative WAL checksum of frame `frame` (frame header bytes 16-23); 0 when unknown |
 | 56 | 8 | `seal_salts` | the salts of the sealed generation; 0 without a seal |
 
+Standby record (#364):
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 4 | `name_length` | 1 through 64; 0 marks a free record, all of whose bytes are 0 |
+| 4 | 4 | reserved | 0 |
+| 8 | 8 | `registered_k` | the cut a bootstrap export registered the standby at; a retention floor, not a receipt; 0 when none |
+| 16 | 8 | `received_k` | the acknowledged received position; 0 when none |
+| 24 | 8 | `applied_k` | the acknowledged applied position, at most `received_k` |
+| 32 | 8 | `expired_k` | nonzero: retention reclaimed envelopes the standby needed; the history holds nothing before it |
+| 40 | 8 | `time` | Unix seconds of the last registration or acknowledgement, signed |
+| 48 | 16 | reserved | 0 |
+| 64 | 64 | `name` | `name_length` bytes, then zeros |
+
+The standby table and the fields at 112-123 were reserved and zero before
+#364, so a state written before it reads as a history with no registered
+standby. The storage format stays 16.
+
 Rules:
 
 - The slot checks follow the envelope order: `magic`, then `format_version`
   (`UnsupportedZovaVersion`), then `slot_length` and `crc`. A slot that fails
   any check is invalid; so is one with `seq` 0, an unassigned value, a nonzero
   reserved field, `first_k` 0 or later than `durable_k + 1`, an absent member
-  with any nonzero field, a present member with `incarnation` 0, or a
-  `seal_frame` or `seal_salts` without a `seal`.
+  with any nonzero field, a present member with `incarnation` 0, a
+  `seal_frame` or `seal_salts` without a `seal`, a `retention_full` other
+  than 0 or 1, or a standby record that is free with a nonzero byte, has a
+  `name_length` over 64 or name bytes past it, repeats another record's
+  name, has `applied_k > received_k`, `received_k` or `registered_k` past
+  `durable_k`, or `expired_k` past `durable_k + 1`.
 - WAL salts are not a generation identity (an empty WAL reads as zero
   salts); `generation` is. `salts` and `checksum` only tell whether a live
   WAL still is `generation` and still holds the copied frames. A seal whose
@@ -462,7 +552,7 @@ that `Standby.open` refuses with `ReplicationNeedsBootstrap`, and that
 
 ### Bootstrap export
 
-`Database.exportBootstrap(dest_dir)` on a replication-enabled source writes a
+`Database.exportBootstrap(dest_dir, standby_name)` on a replication-enabled source writes a
 bootstrap directory at a new cut of its own history and returns its position
 {history_id, k}. `dest_dir` must not exist (`DestinationExists`). The export
 runs in this order (#363):
@@ -498,9 +588,10 @@ the export fails it in step 4. A re-mint needs the set alone and returns
 `Busy` while the export's handle is open; a set with replication enabled
 binds and unbinds no stores, so the cut's members stay the members.
 
-Once retention limits are enforced (#364), the caller acknowledges k for
-the new standby right after the export; otherwise envelopes after k may be
-dropped before the standby reads them.
+An export given a standby name registers it at k in the cut's own state
+store, so no later cut reclaims envelope k+1 onward before the standby
+reads them (see "Retention"). Without a name, the caller acknowledges k
+for the new standby before a later cut starts a new segment.
 
 ### Apply and redo
 

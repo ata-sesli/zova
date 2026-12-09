@@ -58,6 +58,11 @@ pub const Error = error{
     ReplicationHistoryMismatch,
     /// The envelope is not cut yet.
     ReplicationEnvelopeNotReady,
+    /// A retention request out of range (#364): an acknowledgement past the
+    /// last cut or with applied past received, a standby name of 0 or more
+    /// than `repl_state.max_standby_name` bytes, or a new name when
+    /// `repl_state.max_standbys` are registered.
+    InvalidArgument,
 };
 
 /// The shared page's replication fields (`cwal.zig` `SnapPage.repl`, layout
@@ -93,6 +98,11 @@ pub const Shared = extern struct {
     policy: u32,
     /// The copy-lag limit in bytes; 0: none.
     copy_lag_limit: u64,
+    /// 1 while the backpressure policy holds new write transactions for
+    /// retention (#364): `repl_state.State.retention_full` of the last
+    /// stored state, rebuilt from it by `publish` when the page is reset.
+    retention_full: u32,
+    reserved2: u32,
 };
 
 comptime {
@@ -101,7 +111,8 @@ comptime {
     std.debug.assert(@offsetOf(Shared, "gated") == 536);
     std.debug.assert(@offsetOf(Shared, "policy") == 540);
     std.debug.assert(@offsetOf(Shared, "copy_lag_limit") == 544);
-    std.debug.assert(@sizeOf(Shared) == 552);
+    std.debug.assert(@offsetOf(Shared, "retention_full") == 552);
+    std.debug.assert(@sizeOf(Shared) == 560);
 }
 
 /// The bytes a copy lag of `frames` frames stands for: what copying them
@@ -110,21 +121,25 @@ pub fn lagBytes(frames: u64, page_size: u32) u64 {
     return frames * (record_header_len + @as(u64, page_size));
 }
 
-/// Whether the history's policy is backpressure with a limit: the write
-/// gate's cheap check before it reads the live WAL.
+/// Whether the history's policy is backpressure with a copy-lag limit or
+/// a full retention: the write gate's cheap check before it reads the
+/// live WAL.
 pub fn backpressureArmed(shared: *const Shared) bool {
     return @atomicLoad(u32, &shared.policy, .seq_cst) == @backingInt(repl_state.Policy.backpressure) and
-        @atomicLoad(u64, &shared.copy_lag_limit, .seq_cst) != 0;
+        (@atomicLoad(u64, &shared.copy_lag_limit, .seq_cst) != 0 or @atomicLoad(u32, &shared.retention_full, .seq_cst) != 0);
 }
 
-/// The backpressure policy's write gate (#361): whether a write
+/// The backpressure policy's write gate (#361, #364): whether a write
 /// transaction on slot s must fail with `ReplicationBackpressure`, because
-/// the committed frames of `live` not yet copied reach the copy-lag limit.
-/// Lock-free: reads the shared page only.
+/// the retained history is full (`retention_full`) or the committed frames
+/// of `live` not yet copied reach the copy-lag limit. Lock-free: reads the
+/// shared page only.
 pub fn backpressured(shared: *const Shared, s: usize, live: Live) bool {
     if (!backpressureArmed(shared)) return false;
-    const limit = @atomicLoad(u64, &shared.copy_lag_limit, .seq_cst);
     if (@atomicLoad(u32, &shared.gated, .seq_cst) & (@as(u32, 1) << @intCast(s)) == 0) return false;
+    if (@atomicLoad(u32, &shared.retention_full, .seq_cst) != 0) return true;
+    const limit = @atomicLoad(u64, &shared.copy_lag_limit, .seq_cst);
+    if (limit == 0) return false;
     const v = @atomicLoad(u64, &shared.copied[s], .seq_cst);
     // Another generation than the copied one: every frame of it is new.
     const frames: u32 = if (@as(u32, @intCast(v >> 32)) == seenTag(live.salts)) live.mx -| @as(u32, @truncate(v)) else live.mx;
@@ -383,6 +398,7 @@ pub const Source = struct {
         }
         @atomicStore(u32, &sh.policy, @backingInt(src.state.policy), .seq_cst);
         @atomicStore(u64, &sh.copy_lag_limit, src.state.copy_lag_limit_bytes, .seq_cst);
+        @atomicStore(u32, &sh.retention_full, @intFromBool(src.state.retention_full and src.state.invalidation == null), .seq_cst);
         @atomicStore(u32, &sh.gated, gated, .seq_cst);
     }
 
@@ -390,11 +406,14 @@ pub const Source = struct {
     pub fn setOptions(src: *Source, policy: repl_state.Policy, copy_lag_limit_bytes: u64, retention_limit_bytes: u64, min_cut_interval_ms: u32) Error!void {
         _ = try src.lock(true);
         defer src.unlock();
+        const before = src.state;
         src.state.policy = policy;
         src.state.copy_lag_limit_bytes = copy_lag_limit_bytes;
         src.state.retention_limit_bytes = retention_limit_bytes;
         src.state.min_cut_interval_ms = min_cut_interval_ms;
-        try src.store(null);
+        // A new policy or retention limit applies at once (#364).
+        try repl_history.retainAfterOptions(src, &before);
+        if (std.meta.eql(src.state, before)) try src.store(null);
     }
 
     pub const Status = struct {
@@ -1000,7 +1019,7 @@ const libc = struct {
     }
 };
 
-fn unixSeconds() i64 {
+pub fn unixSeconds() i64 {
     var ts: std.c.timespec = undefined;
     if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
     return @intCast(ts.sec);

@@ -1665,6 +1665,11 @@ pub const Database = struct {
     /// `copy_lag_limit_bytes` selects it, any other value replaces it (#361).
     pub const default_copy_lag_limit_bytes: u64 = 1 << 30;
 
+    /// The default retention limit, 4 GiB of history segment bytes. A zero
+    /// `retention_limit_bytes` selects it, any other value replaces it
+    /// (#364).
+    pub const default_retention_limit_bytes: u64 = 4 << 30;
+
     /// The default minimum time between the producer's cuts, 50 ms
     /// (provisional until Gate S row S5). A zero `min_cut_interval_ms`
     /// selects it (#362).
@@ -1679,7 +1684,18 @@ pub const Database = struct {
         /// The committed WAL bytes not yet copied into the history, counted
         /// as frames x (page size + 24). Zero: `default_copy_lag_limit_bytes`.
         copy_lag_limit_bytes: u64 = 0,
-        /// Zero: no limit (#364).
+        /// The history's segment bytes retained for registered standbys
+        /// (#364). Segments are reclaimed whole: under `invalidate` the
+        /// retained bytes exceed the limit by at most the segment that holds
+        /// the last cut (64 MiB plus that segment's last envelope); under
+        /// `backpressure` also by the cuts of commits made before the gate
+        /// closed (docs/replication-format.md, "Retention"). At the limit,
+        /// `invalidate` expires the standbys that still need the oldest
+        /// segments (`ReplicationHistoryUnavailable` for them; the history
+        /// stays valid), `retain` keeps them, `backpressure` fails new write
+        /// transactions with `ReplicationBackpressure` until an
+        /// acknowledgement or `forgetStandby` lets them go. Zero:
+        /// `default_retention_limit_bytes`.
         retention_limit_bytes: u64 = 0,
         /// The producer's minimum time between cuts: commits within it
         /// share one envelope (#362). Zero: `default_min_cut_interval_ms`.
@@ -1690,7 +1706,7 @@ pub const Database = struct {
             return .{
                 .policy = @backingInt(options.policy),
                 .copy_lag_limit_bytes = if (options.copy_lag_limit_bytes == 0) default_copy_lag_limit_bytes else options.copy_lag_limit_bytes,
-                .retention_limit_bytes = options.retention_limit_bytes,
+                .retention_limit_bytes = if (options.retention_limit_bytes == 0) default_retention_limit_bytes else options.retention_limit_bytes,
                 .min_cut_interval_ms = if (options.min_cut_interval_ms == 0) default_min_cut_interval_ms else options.min_cut_interval_ms,
             };
         }
@@ -1838,20 +1854,59 @@ pub const Database = struct {
     /// TRUNCATE checkpoint returns busy meanwhile; copy lag does not grow
     /// from the export while a producer runs. A history invalidated during
     /// the export fails it with `ReplicationHistoryInvalidated` or
-    /// `ReplicationHistoryDiscontinuity`. Once retention limits are
-    /// enforced (#364), acknowledge k for the new standby right after the
-    /// export, or envelopes after k may be dropped before it reads them. After an error the files it wrote
-    /// are removed; a crash leaves `dest_dir` without `position`, which
+    /// `ReplicationHistoryDiscontinuity`. `standby_name` registers the new standby for retention at k in the
+    /// same state store as the cut, so no later cut reclaims the envelopes
+    /// after k before it reads them; a registration is a retention floor,
+    /// not an acknowledgement of receipt (#364). Without a name, register
+    /// the standby with `acknowledge` before a later cut starts a new
+    /// segment. After an error the files it wrote are removed; a crash leaves `dest_dir` without `position`, which
     /// `Standby.create` refuses (`ReplicationNeedsBootstrap`): delete it
     /// and export again. Autocommit only (`Misuse` inside a transaction);
     /// `ReadOnly` on a read-only handle; `Misuse` on a set without
     /// replication.
-    pub fn exportBootstrap(self: *Database, dest_dir: []const u8) Error!replication.Position {
+    pub fn exportBootstrap(self: *Database, dest_dir: []const u8, standby_name: ?[]const u8) Error!replication.Position {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         if (self.reopen) |reopen| if (reopen.options.read_only) return error.ReadOnly;
         const conn = self.cwal_conn orelse return error.Misuse;
-        const p = try cwal_set.exportBootstrap(conn, dest_dir);
+        const p = try cwal_set.exportBootstrap(conn, dest_dir, standby_name);
         return .{ .history_id = p.history_id, .k = p.k };
+    }
+
+    /// Report a standby's positions to the source history's retention
+    /// (#364): standby `standby_name` (caller-chosen, 1 to 64 bytes)
+    /// received every envelope through `received` and applied every one
+    /// through `applied`. The history keeps every envelope after the lowest
+    /// received position (or export registration) of its registered
+    /// standbys, up to `retention_limit_bytes` under the policy; with none
+    /// registered, only from the segment that holds the last cut. Positions
+    /// only advance: a lower one than recorded changes nothing. The first
+    /// acknowledgement of a new name registers it (at most 32). Errors:
+    /// `ReplicationHistoryMismatch` for another history; the history's
+    /// stable error once it is invalidated; `ReplicationHistoryUnavailable`
+    /// when retention expired the standby or the history no longer holds
+    /// the envelope after `received` (bootstrap it again, or
+    /// `forgetStandby`); `InvalidArgument` for a position past the last cut,
+    /// `applied` past `received`, a bad name, or a 33rd name. `Misuse`
+    /// inside a transaction or on a set without replication; `ReadOnly` on
+    /// a read-only handle.
+    pub fn acknowledge(self: *Database, standby_name: []const u8, received: replication.Position, applied: replication.Position) Error!void {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        if (self.reopen) |reopen| if (reopen.options.read_only) return error.ReadOnly;
+        const conn = self.cwal_conn orelse return error.Misuse;
+        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        try cwal_set.acknowledge(conn, standby_name, .{ .history_id = received.history_id, .k = received.k }, .{ .history_id = applied.history_id, .k = applied.k });
+    }
+
+    /// Stop retaining history for standby `standby_name` (#364); the
+    /// segments only it held are reclaimed. An unknown name changes
+    /// nothing. `Misuse` inside a transaction or on a set without
+    /// replication; `ReadOnly` on a read-only handle.
+    pub fn forgetStandby(self: *Database, standby_name: []const u8) Error!void {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        if (self.reopen) |reopen| if (reopen.options.read_only) return error.ReadOnly;
+        const conn = self.cwal_conn orelse return error.Misuse;
+        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        try cwal_set.forgetStandby(conn, standby_name);
     }
 
     /// The source history's position: its id and the last cut (`k` 0

@@ -399,6 +399,7 @@ fn mapError(err: anyerror) Error {
         error.ReplicationHistoryDiscontinuity => error.ReplicationHistoryDiscontinuity,
         error.ReplicationHistoryMismatch => error.ReplicationHistoryMismatch,
         error.ReplicationEnvelopeNotReady => error.ReplicationEnvelopeNotReady,
+        error.InvalidArgument => error.InvalidArgument,
         error.ReplicationStateCorrupt => error.ReplicationFormatCorrupt,
         error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
         else => error.SqliteError,
@@ -1943,17 +1944,36 @@ pub const HistoryPosition = struct { history_id: [16]u8, k: u64 };
 
 /// Write a bootstrap of the source history at a new cut to `dest_dir`
 /// (`Database.exportBootstrap`, #363). Autocommit only (`Misuse` inside a
-/// transaction); `Misuse` on a set without replication.
-pub fn exportBootstrap(conn: *Conn, dest_dir: []const u8) Error!HistoryPosition {
+/// transaction); `Misuse` on a set without replication. `standby_name`:
+/// registered for retention at the export's cut (#364).
+pub fn exportBootstrap(conn: *Conn, dest_dir: []const u8, standby_name: ?[]const u8) Error!HistoryPosition {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.repl == null or conn.txn != .none) return error.Misuse;
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.Misuse;
-    const p = replication_export.exportBootstrap(conn, dest_dir) catch |err| return switch (err) {
+    const p = replication_export.exportBootstrap(conn, dest_dir, standby_name) catch |err| return switch (err) {
         error.DestinationExists => error.DestinationExists,
         error.NoMemory => error.NoMemory,
         else => mapError(err),
     };
     return .{ .history_id = p.history_id, .k = p.k };
+}
+
+/// Record a standby's acknowledged positions (`Database.acknowledge`,
+/// #364). Any handle with no transaction open; `Misuse` on a set without
+/// replication.
+pub fn acknowledge(conn: *Conn, standby_name: []const u8, received: HistoryPosition, applied: HistoryPosition) Error!void {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (conn.repl == null or conn.txn != .none) return error.Misuse;
+    conn.replAcknowledge(standby_name, .{ .history_id = received.history_id, .k = received.k }, .{ .history_id = applied.history_id, .k = applied.k }) catch |err| return mapError(err);
+}
+
+/// Stop retaining history for a standby (`Database.forgetStandby`, #364).
+/// Any handle with no transaction open; `Misuse` on a set without
+/// replication.
+pub fn forgetStandby(conn: *Conn, standby_name: []const u8) Error!void {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (conn.repl == null or conn.txn != .none) return error.Misuse;
+    conn.replForgetStandby(standby_name) catch |err| return mapError(err);
 }
 
 /// The source history's id and last durable envelope.

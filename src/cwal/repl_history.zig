@@ -20,6 +20,12 @@
 //! Segments are `<main>-repl/segment-<first_k>`, 20 digits. Envelopes past
 //! `durable_k` are a torn append: the next cut truncates them, and removes
 //! a segment whose first envelope is past `durable_k`.
+//!
+//! Retention (#364, notes/replication-retention-364.md) removes whole
+//! segments before `first_k`: the state that moves `first_k` (and marks the
+//! standbys it expires) is stored before any segment is removed, and a
+//! segment left before `first_k` by a crash is removed by the next
+//! retention step or cache load.
 
 const std = @import("std");
 const sys = @import("cwal_sys");
@@ -85,9 +91,13 @@ fn refuseInvalidated(src: *const Source) Error!void {
 /// Take cut k = durable_k + 1 of `members` (null: not a member of the set
 /// at the cut) and make envelope k durable. The caller holds the state
 /// lock and the cut's read transaction. Returns k.
-pub fn cut(src: *Source, members: *const [max_members]?Member) Error!u64 {
+///
+/// `register`: a standby name to register at k in the same state store
+/// (the bootstrap export, #364), a retention floor only.
+pub fn cut(src: *Source, members: *const [max_members]?Member, register: ?[]const u8) Error!u64 {
     std.debug.assert(src.depth > 0);
     try refuseInvalidated(src);
+    if (register) |name| try checkRegistration(&src.state, name);
     if (members[0] == null) return error.ReplicationStateCorrupt;
     for (src.state.members, 0..) |st, s| {
         // Membership does not change on a replicated set yet: every member
@@ -149,10 +159,16 @@ pub fn cut(src: *Source, members: *const [max_members]?Member) Error!u64 {
     if (fresh) try repl_source.syncDir(src.dir);
     repl_state.crashPoint("repl-cut-synced");
 
-    // The envelope is durable: count it.
+    // The envelope is durable: count it, with the retention it allows.
+    const before = src.state;
     src.state.durable_k = k;
+    if (register) |name| registerStandby(&src.state, name, k);
+    planRetention(src) catch |err| {
+        src.state = before;
+        return err;
+    };
     src.store(null) catch |err| {
-        src.state.durable_k = k - 1;
+        src.state = before;
         return err;
     };
     cache.k = k;
@@ -162,6 +178,7 @@ pub fn cut(src: *Source, members: *const [max_members]?Member) Error!u64 {
     }
     src.archives_k = k;
     repl_state.crashPoint("repl-cut-counted");
+    removeReclaimed(src);
 
     // Every archive record is in a durable envelope now: start each
     // archive again at the cut. A failure keeps the old archive, which
@@ -502,7 +519,9 @@ fn loadCache(src: *Source) Error!void {
     var removed = false;
     var holder: ?u64 = null;
     for (firsts) |first_k| {
-        if (first_k > k) {
+        // Past `durable_k`: a torn append. Before `first_k`: reclaimed by
+        // retention, which a crash kept from removing it.
+        if (first_k > k or first_k < src.state.first_k) {
             var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const path = try segmentPath(src, first_k, &buf);
             if (std.c.unlink(path.ptr) != 0) return error.Io;
@@ -594,6 +613,187 @@ fn openSegment(src: *Source, first_k: u64) Error!void {
     cache.fd = fd;
     cache.first_k = first_k;
     cache.end = format.segment_header_len;
+}
+
+// ---------------------------------------------------------------------
+// Retention (#364)
+// ---------------------------------------------------------------------
+
+/// Refuse a registration of `name`: its length, or a new name when every
+/// record is taken.
+fn checkRegistration(state: *repl_state.State, name: []const u8) Error!void {
+    if (name.len == 0 or name.len > repl_state.max_standby_name) return error.InvalidArgument;
+    if (state.findStandby(name) != null) return;
+    for (state.standbys) |sb| if (!sb.used()) return;
+    return error.InvalidArgument;
+}
+
+/// Register `name` at `k` (checked by `checkRegistration`): a retention
+/// floor, not an acknowledgement. A registered name starts again: no
+/// acknowledgement, no expiry.
+fn registerStandby(state: *repl_state.State, name: []const u8, k: u64) void {
+    const sb = state.findStandby(name) orelse for (&state.standbys) |*free| {
+        if (!free.used()) break free;
+    } else unreachable;
+    sb.* = .{ .name_len = @intCast(name.len), .registered_k = k, .time = repl_source.unixSeconds() };
+    @memcpy(sb.name[0..name.len], name);
+}
+
+/// The retention limit in force; 0: none.
+fn retentionLimit(state: *const repl_state.State) u64 {
+    return state.retention_limit_bytes;
+}
+
+/// Apply the retention rules to `src.state`, which the caller stores next
+/// (locked). The history keeps every envelope after the lowest floor of
+/// its unexpired standbys, or with none, from the segment that holds
+/// `durable_k`; whole segments only, and never the one that holds
+/// `durable_k`. Over the retention limit with older segments still needed:
+/// `invalidate` reclaims the oldest until under the limit (or only the
+/// last remains) and expires the standbys that needed them; `retain` keeps
+/// them; `backpressure` sets `retention_full`. Sets `first_k`,
+/// `history_bytes` and `retention_full`. Nothing changes on an
+/// invalidated history or before the first cut.
+fn planRetention(src: *Source) Error!void {
+    const state = &src.state;
+    if (state.invalidation != null or state.durable_k == 0) return;
+    const a = std.heap.c_allocator;
+    const all = try listSegments(src, a);
+    defer a.free(all);
+    var firsts: std.ArrayList(u64) = .empty;
+    defer firsts.deinit(a);
+    var sizes: std.ArrayList(u64) = .empty;
+    defer sizes.deinit(a);
+    for (all) |first_k| {
+        if (first_k < state.first_k or first_k > state.durable_k) continue;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try segmentPath(src, first_k, &buf);
+        const fd = repl_source.openFile(path, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+        if (fd < 0) return error.Io;
+        defer _ = sys.close(fd);
+        const end = sys.lseek(fd, 0, sys.SEEK_END);
+        if (end < 0) return error.Io;
+        firsts.append(a, first_k) catch return error.Io;
+        sizes.append(a, @intCast(end)) catch return error.Io;
+    }
+    const n = firsts.items.len;
+    if (n == 0 or firsts.items[0] != state.first_k) return error.ReplicationStateCorrupt;
+    const last = n - 1;
+
+    var floor = state.durable_k;
+    for (state.standbys) |sb| {
+        if (sb.used() and sb.expired_k == 0) floor = @min(floor, sb.floor());
+    }
+    // Segment i holds envelopes firsts[i] through firsts[i + 1] - 1.
+    var start: usize = 0;
+    while (start < last and firsts.items[start + 1] - 1 <= floor) start += 1;
+    var total: u64 = 0;
+    for (sizes.items[start..]) |bytes| total += bytes;
+
+    var full = false;
+    const limit = retentionLimit(state);
+    if (limit != 0 and total > limit and start < last) switch (state.policy) {
+        .invalidate => while (total > limit and start < last) {
+            total -= sizes.items[start];
+            start += 1;
+        },
+        .retain => {},
+        .backpressure => full = true,
+    };
+    const first_k = firsts.items[start];
+    for (&state.standbys) |*sb| {
+        if (sb.used() and sb.expired_k == 0 and sb.floor() + 1 < first_k) sb.expired_k = first_k;
+    }
+    state.first_k = first_k;
+    state.history_bytes = total;
+    state.retention_full = full;
+}
+
+/// Remove the segment files before the stored `first_k`. Best effort: a
+/// segment left behind is removed by the next retention step or cache
+/// load, and nothing reads before `first_k`.
+fn removeReclaimed(src: *Source) void {
+    const a = std.heap.c_allocator;
+    const firsts = listSegments(src, a) catch return;
+    defer a.free(firsts);
+    var removed = false;
+    for (firsts) |first_k| {
+        if (first_k >= src.state.first_k) break;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = segmentPath(src, first_k, &buf) catch return;
+        if (std.c.unlink(path.ptr) != 0) break;
+        removed = true;
+        repl_state.crashPoint("repl-retain-unlinked");
+    }
+    if (removed) repl_source.syncDir(src.dir) catch {};
+}
+
+/// Plan retention on the loaded state, store it if anything changed since
+/// `before`, then remove what it reclaims. Locked.
+fn storeRetention(src: *Source, before: *const repl_state.State) Error!void {
+    planRetention(src) catch |err| {
+        src.state = before.*;
+        return err;
+    };
+    if (std.meta.eql(src.state, before.*)) return;
+    src.store(null) catch |err| {
+        src.state = before.*;
+        return err;
+    };
+    repl_state.crashPoint("repl-retain-stored");
+    removeReclaimed(src);
+}
+
+/// Record standby `name`'s positions (`Database.acknowledge`, #364): it
+/// received every envelope through `received.k` and applied every one
+/// through `applied.k`. Acknowledgements only advance: a lower value than
+/// the recorded one is kept as recorded. A name the history does not hold
+/// is registered by its first acknowledgement, unless the history no
+/// longer holds the envelope after `received.k`. Then the retention
+/// step runs. Errors: another history (`ReplicationHistoryMismatch`); the
+/// history's stable error once it is invalidated;
+/// `ReplicationHistoryUnavailable` for an expired standby or one the
+/// history no longer reaches; `InvalidArgument` for positions past the
+/// last cut, `applied.k > received.k`, a name of 0 or more than 64 bytes,
+/// or a new name when 32 are registered.
+pub fn acknowledge(src: *Source, name: []const u8, received: Position, applied: Position) Error!void {
+    _ = try src.lock(true);
+    defer src.unlock();
+    if (!std.mem.eql(u8, &received.history_id, &src.state.history_id) or !std.mem.eql(u8, &applied.history_id, &src.state.history_id)) return error.ReplicationHistoryMismatch;
+    try refuseInvalidated(src);
+    if (applied.k > received.k or received.k > src.state.durable_k) return error.InvalidArgument;
+    try checkRegistration(&src.state, name);
+    const before = src.state;
+    const now = repl_source.unixSeconds();
+    if (src.state.findStandby(name)) |sb| {
+        if (sb.expired_k != 0) return error.ReplicationHistoryUnavailable;
+        sb.received_k = @max(sb.received_k, received.k);
+        sb.applied_k = @max(sb.applied_k, applied.k);
+        sb.time = now;
+    } else {
+        if (received.k + 1 < src.state.first_k) return error.ReplicationHistoryUnavailable;
+        registerStandby(&src.state, name, 0);
+        const sb = src.state.findStandby(name).?;
+        sb.received_k = received.k;
+        sb.applied_k = applied.k;
+    }
+    try storeRetention(src, &before);
+}
+
+/// Stop retaining history for standby `name` (`Database.forgetStandby`,
+/// #364), then run the retention step. An unknown name changes nothing.
+pub fn forgetStandby(src: *Source, name: []const u8) Error!void {
+    _ = try src.lock(true);
+    defer src.unlock();
+    const before = src.state;
+    if (src.state.findStandby(name)) |sb| sb.* = .{};
+    try storeRetention(src, &before);
+}
+
+/// The retention step after an option change (`Source.setOptions`).
+/// Locked; `before` is the state before the change.
+pub fn retainAfterOptions(src: *Source, before: *const repl_state.State) Error!void {
+    try storeRetention(src, before);
 }
 
 // ---------------------------------------------------------------------
