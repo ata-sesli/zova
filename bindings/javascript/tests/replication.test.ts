@@ -3,7 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { AsyncDatabase, Database, Producer, Standby, ZovaError } from "../js/index.js";
+import {
+  AsyncDatabase,
+  CommitToken,
+  Database,
+  Producer,
+  Standby,
+  ZovaError,
+} from "../js/index.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -161,6 +168,54 @@ describe("replication", () => {
       await expect(asyncDb.readEnvelope(before.historyId, 1)).rejects.toMatchObject({
         code: "ZOVA_REPLICATION_HISTORY_MISMATCH",
       });
+    } finally {
+      await asyncDb.close();
+    }
+  });
+
+  test("commit tokens round-trip and name the history", async () => {
+    expect(caught(() => CommitToken.fromBytes(new Uint8Array(64))).code).toBe(
+      "ZOVA_INVALID_ARGUMENT",
+    );
+    expect(caught(() => CommitToken.fromBytes(new Uint8Array(3))).code).toBe(
+      "ZOVA_INVALID_ARGUMENT",
+    );
+    const file = join(directory(), "token.zova");
+    const db = Database.createWithOptions(file, { commitProtocol: "plain_wal" });
+    try {
+      try {
+        db.setCommitProtocol("cwal");
+      } catch (error) {
+        if ((error as ZovaError).code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") {
+          cwalUnsupported();
+          return;
+        }
+        throw error;
+      }
+      db.exec("create table rows(x)");
+      expect(caught(() => db.commitToken()).code).toBe("ZOVA_MISUSE");
+      db.enableReplication();
+      const token = db.commitToken();
+      expect(token.position()).toEqual(db.historyPosition());
+      expect(token.position().k).toBe(0);
+      const bytes = token.toBytes();
+      expect(bytes.length).toBe(64);
+      expect(CommitToken.fromBytes(bytes).toBytes()).toEqual(bytes);
+      const reserved = Uint8Array.from(bytes);
+      reserved[63] = 1;
+      expect(caught(() => CommitToken.fromBytes(reserved)).code).toBe("ZOVA_INVALID_ARGUMENT");
+      // A commit the producer has not cut yet needs the next envelope.
+      db.exec("insert into rows values (1)");
+      expect(db.commitToken().position().k).toBe(1);
+      db.exec("begin; insert into rows values (2)");
+      expect(caught(() => db.commitToken()).code).toBe("ZOVA_MISUSE");
+      db.exec("commit");
+    } finally {
+      db.close();
+    }
+    const asyncDb = AsyncDatabase.open(file);
+    try {
+      expect((await asyncDb.commitToken()).position().k).toBe(1);
     } finally {
       await asyncDb.close();
     }

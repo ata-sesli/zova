@@ -281,6 +281,15 @@ fn abi_version_and_status_names_are_available() {
                 std::mem::size_of::<zova_sys::zova_producer_open_request>(),
                 32,
             ),
+            (std::mem::size_of::<zova_sys::zova_replication_token>(), 64),
+            (
+                std::mem::size_of::<zova_sys::zova_standby_wait_request>(),
+                40,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_standby_promote_request>(),
+                24,
+            ),
         ] {
             assert_eq!(size, expected);
         }

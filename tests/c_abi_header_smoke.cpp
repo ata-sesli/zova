@@ -202,6 +202,10 @@ int main() {
         zova_standby_receive(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_standby_apply(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_standby_positions(nullptr, nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_standby_wait(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_standby_promote(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_commit_token(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_replication_token_position(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_set_replication_options(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_replication_status(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_remint_history(nullptr) != ZOVA_INVALID_ARGUMENT ||

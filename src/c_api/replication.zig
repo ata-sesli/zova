@@ -36,9 +36,13 @@ const zova_standby_apply_request = types.zova_standby_apply_request;
 const zova_standby_create_request = types.zova_standby_create_request;
 const zova_standby_open_request = types.zova_standby_open_request;
 const zova_standby_receive_request = types.zova_standby_receive_request;
+const zova_standby_wait_request = types.zova_standby_wait_request;
+const zova_standby_promote_request = types.zova_standby_promote_request;
+const zova_replication_token = types.zova_replication_token;
 const zova_status = types.zova_status;
 
-/// A `zova_standby`: one applier, used by one caller at a time.
+/// A `zova_standby`: one applier, used by one caller at a time. `wait`
+/// does not take `mutex`: any thread may wait while that caller works.
 pub const StandbyHandle = struct {
     mutex: AbiMutex = .{},
     standby: replication.Standby,
@@ -133,6 +137,23 @@ pub fn zova_database_history_position(db: ?*zova_database, out_position: ?*zova_
     const position = handle.db.historyPosition() catch |err| return failDb(handle, err);
     out.* = positionToAbi(position);
     return okDb(handle);
+}
+
+pub fn zova_database_commit_token(db: ?*zova_database, out_token: ?*zova_replication_token) callconv(.c) zova_status {
+    const handle = lockDatabaseHandle(db) orelse return lockFailure(db);
+    defer handle.mutex.unlock();
+    const out = out_token orelse return failDb(handle, error.InvalidArgument);
+    const token = handle.db.commitToken() catch |err| return failDb(handle, err);
+    out.* = .{ .bytes = token.encode() };
+    return okDb(handle);
+}
+
+pub fn zova_replication_token_position(token: ?*const zova_replication_token, out_position: ?*zova_replication_position) callconv(.c) zova_status {
+    const in = token orelse return .INVALID_ARGUMENT;
+    const out = out_position orelse return .INVALID_ARGUMENT;
+    const decoded = replication.Token.decode(&in.bytes) catch return .INVALID_ARGUMENT;
+    out.* = positionToAbi(.{ .history_id = decoded.history_id, .k = decoded.k });
+    return .OK;
 }
 
 pub fn historyIdFromAbi(hex: [types.ZOVA_REPLICATION_HISTORY_ID_LEN]u8) ?replication.HistoryId {
@@ -267,6 +288,42 @@ pub fn zova_standby_apply(request: ?*const zova_standby_apply_request) callconv(
     defer handle.mutex.unlock();
     const applied = handle.standby.apply(max) catch |err| return failMessage(req.out_error_message, err);
     if (req.out_applied) |out| out.* = applied;
+    return .OK;
+}
+
+pub fn zova_standby_wait(request: ?*const zova_standby_wait_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    clearMessage(req.out_error_message);
+    if (req.out_reached) |out| out.* = 0;
+    const handle = standbyHandle(req.standby) orelse return failMessage(req.out_error_message, error.InvalidArgument);
+    const token_bytes = req.token orelse return failMessage(req.out_error_message, error.InvalidArgument);
+    const token = replication.Token.decode(&token_bytes.bytes) catch |err| return failMessage(req.out_error_message, err);
+    const which: replication.Standby.Which = switch (req.which) {
+        types.ZOVA_STANDBY_RECEIVED => .received,
+        types.ZOVA_STANDBY_APPLIED => .applied,
+        else => return failMessage(req.out_error_message, error.InvalidArgument),
+    };
+    const timeout: ?u32 = if (req.timeout_ms == types.ZOVA_STANDBY_WAIT_FOREVER) null else req.timeout_ms;
+    // No `handle.mutex`: the wait must not block the receiving caller, and
+    // after it returns it touches only the caller's outputs.
+    const reached = handle.standby.wait(token, which, timeout) catch |err| return failMessage(req.out_error_message, err);
+    if (req.out_reached) |out| out.* = @intFromBool(reached);
+    return .OK;
+}
+
+pub fn zova_standby_promote(request: ?*const zova_standby_promote_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    clearMessage(req.out_error_message);
+    if (req.out_position) |out| out.* = .{};
+    const handle = standbyHandle(req.standby) orelse return failMessage(req.out_error_message, error.InvalidArgument);
+    // Promotion closes the standby whatever its result, so the handle is
+    // freed here too.
+    handle.mutex.lock();
+    const result = handle.standby.promote();
+    handle.mutex.unlock();
+    allocator.destroy(handle);
+    const position = result catch |err| return failMessage(req.out_error_message, err);
+    if (req.out_position) |out| out.* = positionToAbi(position);
     return .OK;
 }
 

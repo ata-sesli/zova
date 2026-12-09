@@ -9,6 +9,7 @@ import "C"
 
 import (
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -204,6 +205,70 @@ func (db *DB) HistoryPosition() (ReplicationPosition, error) {
 	return position, err
 }
 
+// CommitToken is the cut of a source history that holds every commit
+// finished on the set before DB.CommitToken returned it, on any handle. Its
+// bytes are portable: store them or send them to another process or
+// machine, and wait on them with Standby.Wait on any standby of the same
+// history.
+type CommitToken [CommitTokenLen]byte
+
+// CommitTokenLen is the length of a CommitToken.
+const CommitTokenLen = C.ZOVA_REPLICATION_TOKEN_LEN
+
+// CommitTokenFromBytes returns the token in b. A wrong length, an unknown
+// version or nonzero reserved bytes fail with StatusInvalidArgument.
+func CommitTokenFromBytes(b []byte) (CommitToken, error) {
+	var token CommitToken
+	if len(b) != CommitTokenLen {
+		return token, newError(StatusInvalidArgument, "a commit token is 64 bytes")
+	}
+	copy(token[:], b)
+	if _, err := token.Position(); err != nil {
+		return CommitToken{}, err
+	}
+	return token, nil
+}
+
+// Position returns the history and cut the token names. K 0 means no
+// replication envelope is needed yet.
+func (t CommitToken) Position() (ReplicationPosition, error) {
+	raw := t.toC()
+	defer C.free(unsafe.Pointer(raw))
+	out := (*C.zova_replication_position)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_replication_position{}))))
+	defer C.free(unsafe.Pointer(out))
+	if status := C.zova_replication_token_position(raw, out); status != C.ZOVA_OK {
+		return ReplicationPosition{}, statusWithMessage(status, "not a valid commit token")
+	}
+	return positionFromC(out), nil
+}
+
+// toC copies the token into C memory, which the caller frees.
+func (t CommitToken) toC() *C.zova_replication_token {
+	raw := (*C.zova_replication_token)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_replication_token{}))))
+	C.memcpy(unsafe.Pointer(&raw.bytes[0]), unsafe.Pointer(&t[0]), CommitTokenLen)
+	return raw
+}
+
+// CommitToken returns a token for every commit finished on the set so far,
+// on any handle. It adds no work to commits, and a read-only handle may take
+// one. Inside an open transaction, or on a set without replication, it fails
+// with StatusMisuse; on an invalidated history with
+// StatusReplicationHistoryInvalidated or
+// StatusReplicationHistoryDiscontinuity.
+func (db *DB) CommitToken() (CommitToken, error) {
+	var token CommitToken
+	err := db.withLock(func() error {
+		out := (*C.zova_replication_token)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_replication_token{}))))
+		defer C.free(unsafe.Pointer(out))
+		if err := statusFromDB(db, C.zova_database_commit_token(db.ptr, out)); err != nil {
+			return err
+		}
+		C.memcpy(unsafe.Pointer(&token[0]), unsafe.Pointer(&out.bytes[0]), CommitTokenLen)
+		return nil
+	})
+	return token, err
+}
+
 // ReadEnvelope returns envelope k of history historyID: opaque bytes to ship
 // to a standby. Not cut yet: StatusReplicationEnvelopeNotReady; no longer
 // retained: StatusReplicationHistoryUnavailable; another history:
@@ -333,11 +398,31 @@ func (p *Producer) Close() error {
 // read-only; a read-write open fails with StatusReplicationStandby. One
 // handle per standby (StatusBusy). After an error from Receive or Apply other
 // than the replication statuses they document, close the handle and open the
-// standby again. A Standby is safe for concurrent use.
+// standby again. A Standby is safe for concurrent use: Wait runs while
+// another goroutine receives and applies.
 type Standby struct {
 	mu  sync.Mutex
 	ptr *C.zova_standby
+	// Waits in native code; Close and Promote wait for them to leave, and
+	// they leave within one wait slice once closing is set.
+	waiters int
+	closing bool
+	idle    *sync.Cond
 }
+
+// StandbyPosition selects the position Standby.Wait waits for.
+type StandbyPosition uint32
+
+const (
+	// StandbyReceived: the envelope is durable in the standby's store.
+	StandbyReceived StandbyPosition = C.ZOVA_STANDBY_RECEIVED
+	// StandbyApplied: the envelope is applied, and readers see it.
+	StandbyApplied StandbyPosition = C.ZOVA_STANDBY_APPLIED
+)
+
+// waitSlice bounds each native wait, so that Close and Promote never wait
+// longer than this for a blocked Wait.
+const waitSlice = 50 * time.Millisecond
 
 // CreateStandby creates a standby at path from a bootstrap directory: a
 // position file and <slot>.zova for each member at that position. path, its
@@ -389,25 +474,42 @@ func OpenStandby(path string) (*Standby, error) {
 	if status := C.zova_standby_open(&request); status != C.ZOVA_OK {
 		return nil, statusWithMessage(status, takeMessage(message))
 	}
-	return &Standby{ptr: *out}, nil
+	standby := &Standby{ptr: *out}
+	standby.idle = sync.NewCond(&standby.mu)
+	return standby, nil
 }
 
-// Close closes the standby handle. Closing it again returns nil.
+// Close closes the standby handle; a blocked Wait returns an error with
+// StatusMisuse. Closing it again returns nil.
 func (s *Standby) Close() error {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ptr == nil {
+	ptr := s.release()
+	if ptr == nil {
 		return nil
 	}
-	status := C.zova_standby_close(s.ptr)
-	s.ptr = nil
-	if status != C.ZOVA_OK {
+	if status := C.zova_standby_close(ptr); status != C.ZOVA_OK {
 		return statusWithMessage(status, "")
 	}
 	return nil
+}
+
+// release, with s.mu held, refuses new calls, waits for the waits in native
+// code to leave, and returns the handle to close (nil if closed).
+func (s *Standby) release() *C.zova_standby {
+	if s.ptr == nil || s.closing {
+		return nil
+	}
+	s.closing = true
+	for s.waiters > 0 {
+		s.idle.Wait()
+	}
+	ptr := s.ptr
+	s.ptr = nil
+	return ptr
 }
 
 func (s *Standby) withLock(fn func() error) error {
@@ -416,10 +518,101 @@ func (s *Standby) withLock(fn func() error) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ptr == nil {
+	if s.ptr == nil || s.closing {
 		return closedError("standby")
 	}
 	return fn()
+}
+
+// Wait waits until the standby's which position reaches token, or timeout
+// passes (a negative timeout waits without limit; zero checks once), and
+// returns whether it was reached. A token of another history fails with
+// StatusReplicationHistoryMismatch. A Wait blocked when the standby is
+// closed or promoted returns an error with StatusMisuse.
+func (s *Standby) Wait(token CommitToken, which StandbyPosition, timeout time.Duration) (bool, error) {
+	if s == nil {
+		return false, closedError("standby")
+	}
+	raw := token.toC()
+	defer C.free(unsafe.Pointer(raw))
+	reached := (*C.int)(C.calloc(1, C.size_t(unsafe.Sizeof(C.int(0)))))
+	defer C.free(unsafe.Pointer(reached))
+	message := newCMessage()
+	defer freeCMessage(message)
+	deadline := time.Now().Add(timeout)
+	for {
+		slice := waitSlice
+		if timeout >= 0 {
+			slice = min(slice, max(time.Until(deadline), 0))
+		}
+		s.mu.Lock()
+		if s.ptr == nil || s.closing {
+			s.mu.Unlock()
+			return false, closedError("standby")
+		}
+		ptr := s.ptr
+		s.waiters++
+		s.mu.Unlock()
+		request := C.zova_standby_wait_request{
+			standby:           ptr,
+			token:             raw,
+			which:             C.uint32_t(which),
+			timeout_ms:        C.uint32_t(slice.Milliseconds()),
+			out_reached:       reached,
+			out_error_message: message,
+		}
+		status := C.zova_standby_wait(&request)
+		s.mu.Lock()
+		s.waiters--
+		if s.waiters == 0 {
+			s.idle.Broadcast()
+		}
+		s.mu.Unlock()
+		if status != C.ZOVA_OK {
+			return false, statusWithMessage(status, takeMessage(message))
+		}
+		if *reached != 0 {
+			return true, nil
+		}
+		if timeout >= 0 && !time.Now().Before(deadline) {
+			return false, nil
+		}
+	}
+}
+
+// Promote applies every received envelope, then turns the standby into an
+// ordinary writable CWAL set at its path, and returns the last applied
+// position of the history it followed. The promoted set does not replicate:
+// EnableReplication on it mints a new history. Promote closes the handle
+// whatever the result; a blocked Wait returns an error with StatusMisuse.
+//
+// StatusBusy while a reader has the standby open (nothing changes);
+// StatusDestinationExists if <path>-stores exists. After a crash or another
+// error, open the standby and promote again; if OpenStandby fails with
+// StatusReplicationNeedsBootstrap, the set is already promoted.
+func (s *Standby) Promote() (ReplicationPosition, error) {
+	if s == nil {
+		return ReplicationPosition{}, closedError("standby")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ptr := s.release()
+	if ptr == nil {
+		return ReplicationPosition{}, closedError("standby")
+	}
+	message := newCMessage()
+	defer freeCMessage(message)
+	out := (*C.zova_replication_position)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_replication_position{}))))
+	defer C.free(unsafe.Pointer(out))
+	request := C.zova_standby_promote_request{
+		standby:           ptr,
+		out_position:      out,
+		out_error_message: message,
+	}
+	if status := C.zova_standby_promote(&request); status != C.ZOVA_OK {
+		return ReplicationPosition{}, statusWithMessage(status, takeMessage(message))
+	}
+	return positionFromC(out), nil
 }
 
 // Receive makes one envelope durable and advances the received position.

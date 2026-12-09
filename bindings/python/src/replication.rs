@@ -1,7 +1,10 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 
 use crate::error::{closed_error, zova_error};
 
@@ -205,13 +208,69 @@ impl From<zova_rust::ReplicationPosition> for PyReplicationPosition {
     }
 }
 
+/// Alpha: a commit token: the cut of a source history that holds every
+/// commit finished on the set before `Database.commit_token()` returned it,
+/// on any handle. `bytes(token)` is portable: store it or send it to another
+/// process or machine, rebuild it with `CommitToken.from_bytes`, and wait on
+/// it with `Standby.wait` on any standby of the same history.
+#[pyclass(name = "CommitToken", frozen, skip_from_py_object)]
+pub(crate) struct PyCommitToken {
+    inner: zova_rust::CommitToken,
+}
+
+#[pymethods]
+impl PyCommitToken {
+    /// A token from its 64 portable bytes. Raises `ZOVA_INVALID_ARGUMENT`
+    /// for a wrong length, an unknown version or nonzero reserved bytes.
+    #[staticmethod]
+    fn from_bytes(data: &[u8]) -> PyResult<Self> {
+        Ok(Self {
+            inner: zova_rust::CommitToken::from_bytes(data).map_err(zova_error)?,
+        })
+    }
+
+    /// The history and cut the token names as a `ReplicationPosition`;
+    /// `k` 0 means no replication envelope is needed yet.
+    fn position(&self) -> PyResult<PyReplicationPosition> {
+        Ok(self.inner.position().map_err(zova_error)?.into())
+    }
+
+    fn __bytes__<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.to_bytes())
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        match self.inner.position() {
+            Ok(p) => format!("CommitToken(history_id='{}', k={})", p.history_id, p.k),
+            Err(_) => "CommitToken(<invalid>)".into(),
+        }
+    }
+}
+
+impl From<zova_rust::CommitToken> for PyCommitToken {
+    fn from(inner: zova_rust::CommitToken) -> Self {
+        Self { inner }
+    }
+}
+
+/// How long one native wait runs before `wait()` checks whether the
+/// standby was closed, so `close()` and `promote()` never wait longer than
+/// this for a blocked `wait()`.
+const WAIT_SLICE: Duration = Duration::from_millis(50);
+
 /// Alpha: a replication standby. It receives envelopes from a primary and
 /// applies them in order. Open the standby database itself read-only with
 /// `Database.open(path, read_only=True)`; a read-write open raises
-/// `ZOVA_REPLICATION_STANDBY`.
-#[pyclass(name = "Standby", unsendable)]
+/// `ZOVA_REPLICATION_STANDBY`. Any thread may call `wait()` while another
+/// receives and applies; each call releases the GIL.
+#[pyclass(name = "Standby", frozen)]
 pub(crate) struct PyStandby {
-    inner: Option<zova_rust::Standby>,
+    inner: Mutex<Option<Arc<zova_rust::Standby>>>,
+    closed: AtomicBool,
 }
 
 #[pymethods]
@@ -229,31 +288,114 @@ impl PyStandby {
     #[staticmethod]
     fn open(path: &str) -> PyResult<Self> {
         Ok(Self {
-            inner: Some(zova_rust::Standby::open(path).map_err(zova_error)?),
+            inner: Mutex::new(Some(Arc::new(
+                zova_rust::Standby::open(path).map_err(zova_error)?,
+            ))),
+            closed: AtomicBool::new(false),
         })
     }
 
     /// Store one envelope received from the primary. A damaged envelope
     /// raises `ZOVA_REPLICATION_ENVELOPE_CORRUPT`.
-    fn receive(&mut self, envelope: &[u8]) -> PyResult<()> {
-        self.standby()?.receive(envelope).map_err(zova_error)
+    fn receive(&self, py: Python<'_>, envelope: &[u8]) -> PyResult<()> {
+        let standby = self.standby()?;
+        py.detach(|| standby.receive(envelope)).map_err(zova_error)
     }
 
     /// Apply up to `max_envelopes` received envelopes (0 for all) and
     /// return how many were applied.
     #[pyo3(signature = (max_envelopes = 0))]
-    fn apply(&mut self, max_envelopes: u64) -> PyResult<u64> {
-        self.standby()?.apply(max_envelopes).map_err(zova_error)
+    fn apply(&self, py: Python<'_>, max_envelopes: u64) -> PyResult<u64> {
+        let standby = self.standby()?;
+        py.detach(|| standby.apply(max_envelopes))
+            .map_err(zova_error)
     }
 
     /// The `(received, applied)` positions as `ReplicationPosition`s.
-    fn positions(&mut self) -> PyResult<(PyReplicationPosition, PyReplicationPosition)> {
+    fn positions(&self) -> PyResult<(PyReplicationPosition, PyReplicationPosition)> {
         let positions = self.standby()?.positions().map_err(zova_error)?;
         Ok((positions.received.into(), positions.applied.into()))
     }
 
-    fn close(&mut self) {
-        self.inner.take();
+    /// Wait until the standby's `which` position (`"received"` or
+    /// `"applied"`) reaches `token`, or `timeout` seconds pass (None waits
+    /// without limit; 0 checks once). Returns whether it was reached.
+    /// Raises `ZOVA_REPLICATION_HISTORY_MISMATCH` for a token of another
+    /// history, and `ZOVA_MISUSE` when the standby is closed or promoted
+    /// while it waits.
+    #[pyo3(signature = (token, which = "applied", timeout = None))]
+    fn wait(
+        &self,
+        py: Python<'_>,
+        token: &PyCommitToken,
+        which: &str,
+        timeout: Option<f64>,
+    ) -> PyResult<bool> {
+        let which = match which {
+            "received" => zova_rust::StandbyPosition::Received,
+            "applied" => zova_rust::StandbyPosition::Applied,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "which must be 'received' or 'applied'",
+                ))
+            }
+        };
+        let deadline = match timeout {
+            None => None,
+            Some(t) if t.is_finite() && t >= 0.0 => {
+                Some(Instant::now() + Duration::from_secs_f64(t.min(1e9)))
+            }
+            Some(_) => {
+                return Err(PyValueError::new_err(
+                    "timeout must be a non-negative number",
+                ))
+            }
+        };
+        let standby = self.standby()?;
+        let token = token.inner;
+        py.detach(|| loop {
+            // As when the native close ends a blocked wait: ZOVA_MISUSE.
+            if self.closed.load(Ordering::Acquire) {
+                return Err(zova_error(zova_rust::Error::Zova {
+                    status: zova_rust::Status::Misuse,
+                    status_name: zova_rust::Status::Misuse.name(),
+                    message: Some("standby is closed".into()),
+                }));
+            }
+            let slice = match deadline {
+                None => WAIT_SLICE,
+                Some(d) => WAIT_SLICE.min(d.saturating_duration_since(Instant::now())),
+            };
+            if standby
+                .wait(&token, which, Some(slice))
+                .map_err(zova_error)?
+            {
+                return Ok(true);
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(false);
+            }
+        })
+    }
+
+    /// Apply every received envelope, then turn the standby into an
+    /// ordinary writable CWAL set at its path, and return the last applied
+    /// position of the history it followed as a `ReplicationPosition`. The
+    /// promoted set does not replicate: `Database.enable_replication()` on
+    /// it mints a new history. Closes the standby whatever the result.
+    /// Raises `ZOVA_BUSY` while a reader has the standby open (nothing
+    /// changes) and `ZOVA_DESTINATION_EXISTS` if `<path>-stores` exists.
+    /// After a crash or another error, open the standby and promote again;
+    /// if `open` raises `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, the set is
+    /// already promoted.
+    fn promote(&self, py: Python<'_>) -> PyResult<PyReplicationPosition> {
+        let standby = self.release(py).ok_or_else(|| closed_error("standby"))?;
+        Ok(py.detach(|| standby.promote()).map_err(zova_error)?.into())
+    }
+
+    /// Close the standby; a blocked `wait()` raises `ZOVA_MISUSE`.
+    fn close(&self, py: Python<'_>) {
+        drop(self.release(py));
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -261,18 +403,46 @@ impl PyStandby {
     }
 
     fn __exit__(
-        &mut self,
+        &self,
+        py: Python<'_>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
     ) -> bool {
-        self.close();
+        self.close(py);
         false
     }
 }
 
 impl PyStandby {
-    fn standby(&mut self) -> PyResult<&mut zova_rust::Standby> {
-        self.inner.as_mut().ok_or_else(|| closed_error("standby"))
+    fn standby(&self) -> PyResult<Arc<zova_rust::Standby>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(closed_error("standby"));
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| closed_error("standby"))
+    }
+
+    /// Refuse new calls and return the handle once no other call holds it:
+    /// receive and apply finish, and waits leave within one slice.
+    fn release(&self, py: Python<'_>) -> Option<zova_rust::Standby> {
+        self.closed.store(true, Ordering::Release);
+        let mut standby = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        py.detach(|| loop {
+            match Arc::try_unwrap(standby) {
+                Ok(standby) => return Some(standby),
+                Err(shared) => {
+                    standby = shared;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        })
     }
 }

@@ -892,6 +892,31 @@ pub const zova_standby_apply_request = extern struct {
     out_error_message: ?*zova_message = null,
 };
 
+pub const ZOVA_REPLICATION_TOKEN_LEN = 64;
+
+pub const zova_replication_token = extern struct {
+    bytes: [ZOVA_REPLICATION_TOKEN_LEN]u8 = @splat(0),
+};
+
+pub const ZOVA_STANDBY_RECEIVED: u32 = 0;
+pub const ZOVA_STANDBY_APPLIED: u32 = 1;
+pub const ZOVA_STANDBY_WAIT_FOREVER: u32 = std.math.maxInt(u32);
+
+pub const zova_standby_wait_request = extern struct {
+    standby: ?*zova_standby = null,
+    token: ?*const zova_replication_token = null,
+    which: u32 = ZOVA_STANDBY_RECEIVED,
+    timeout_ms: u32 = 0,
+    out_reached: ?*c_int = null,
+    out_error_message: ?*zova_message = null,
+};
+
+pub const zova_standby_promote_request = extern struct {
+    standby: ?*zova_standby = null,
+    out_position: ?*zova_replication_position = null,
+    out_error_message: ?*zova_message = null,
+};
+
 pub const zova_database_create_store_request = extern struct {
     path: ?[*:0]const u8 = null,
     member: u32 = 0,

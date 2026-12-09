@@ -849,6 +849,12 @@ impl NativeDatabase {
     }
 
     #[napi]
+    pub fn commit_token(&self) -> Result<Uint8Array> {
+        let token = self.state.database()?.commit_token().map_err(zova_error)?;
+        Ok(Uint8Array::new(token.to_bytes().to_vec()))
+    }
+
+    #[napi]
     pub fn history_position(&self) -> Result<crate::replication::NativeReplicationPosition> {
         Ok(self
             .state

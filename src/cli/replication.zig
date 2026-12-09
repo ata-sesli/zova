@@ -1,6 +1,6 @@
 //! `zova replication`: enable, configure, inspect and remint replication on a
-//! CWAL set, run its producer, and create or inspect a standby. Envelope
-//! transport stays with the caller.
+//! CWAL set, take a commit token, run its producer, and create, inspect or
+//! promote a standby. Envelope transport stays with the caller.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -17,9 +17,9 @@ const operationalErrorFormat = @import("render.zig").operationalErrorFormat;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const writeJsonString = @import("render.zig").writeJsonString;
 
-const usage_message = "replication accepts enable|set [--policy invalidate|retain|backpressure] [--copy-lag-limit <bytes>] [--retention-limit <bytes>] [--min-cut-interval <ms>] <main.zova>, disable <main.zova>, status <main.zova>, remint <main.zova>, produce [--min-cut-interval <ms>] <main.zova>, standby create <standby.zova> <bootstrap-dir>, or standby status <standby.zova>";
+const usage_message = "replication accepts enable|set [--policy invalidate|retain|backpressure] [--copy-lag-limit <bytes>] [--retention-limit <bytes>] [--min-cut-interval <ms>] <main.zova>, disable <main.zova>, status <main.zova>, remint <main.zova>, token <main.zova>, produce [--min-cut-interval <ms>] <main.zova>, standby create <standby.zova> <bootstrap-dir>, standby status <standby.zova>, or standby promote <standby.zova>";
 
-const Action = enum { enable, disable, set, status, remint, produce, standby_create, standby_status };
+const Action = enum { enable, disable, set, status, remint, token, produce, standby_create, standby_status, standby_promote };
 
 const ReplicationCommandArgs = struct {
     action: Action,
@@ -56,6 +56,8 @@ fn parseArgs(args: []const []const u8) ParseError!ReplicationCommandArgs {
         .status
     else if (std.mem.eql(u8, args[0], "remint"))
         .remint
+    else if (std.mem.eql(u8, args[0], "token"))
+        .token
     else if (std.mem.eql(u8, args[0], "produce"))
         .produce
     else if (std.mem.eql(u8, args[0], "standby")) blk: {
@@ -64,6 +66,7 @@ fn parseArgs(args: []const []const u8) ParseError!ReplicationCommandArgs {
         rest = rest[1..];
         if (std.mem.eql(u8, sub, "create")) break :blk .standby_create;
         if (std.mem.eql(u8, sub, "status")) break :blk .standby_status;
+        if (std.mem.eql(u8, sub, "promote")) break :blk .standby_promote;
         return error.UnknownSubcommand;
     } else return error.UnknownSubcommand;
 
@@ -147,9 +150,11 @@ fn commandName(action: Action) []const u8 {
         .set => "replication set",
         .status => "replication status",
         .remint => "replication remint",
+        .token => "replication token",
         .produce => "replication produce",
         .standby_create => "replication standby create",
         .standby_status => "replication standby status",
+        .standby_promote => "replication standby promote",
     };
 }
 
@@ -193,6 +198,14 @@ pub fn replicationCommand(
             const status = db.replicationStatus(allocator) catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
             try writeReplicationStatus(stdout, parsed.format, parsed.path, status);
         },
+        .token => {
+            const path = try allocator.dupeSentinel(u8, parsed.path, 0);
+            defer allocator.free(path);
+            var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+            defer db.deinit();
+            const token = db.commitToken() catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            try writeToken(stdout, parsed.format, parsed.path, token);
+        },
         .produce => {
             const path = try allocator.dupeSentinel(u8, parsed.path, 0);
             defer allocator.free(path);
@@ -212,6 +225,12 @@ pub fn replicationCommand(
             var standby = zova.replication.Standby.open(allocator, parsed.path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
             defer standby.close();
             try writeStandbyStatus(stdout, parsed.format, parsed.path, standby.positions());
+        },
+        .standby_promote => {
+            var standby = zova.replication.Standby.open(allocator, parsed.path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+            // Promotion closes the standby whatever its result.
+            const position = standby.promote() catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            try writePositionSuccess(stdout, parsed.format, command, parsed.path, position);
         },
     }
     return ExitCode.ok;
@@ -312,6 +331,29 @@ fn writePositionSuccess(stdout: *std.Io.Writer, format: OutputFormat, command: [
             try stdout.writeAll("  \"path\": ");
             try writeJsonString(stdout, path);
             try stdout.print(",\n  \"history\": {{\"history_id\": \"{s}\", \"k\": {d}}}\n}}\n", .{ &history_id, position.k });
+        },
+    }
+}
+
+fn writeToken(stdout: *std.Io.Writer, format: OutputFormat, path: []const u8, token: zova.replication.Token) !void {
+    const encoded = std.fmt.bytesToHex(token.encode(), .lower);
+    const history_id = std.fmt.bytesToHex(token.history_id, .lower);
+    switch (format) {
+        .text => {
+            try stdout.writeAll("replication token: ok\n");
+            try stdout.print("path: {s}\n", .{path});
+            try stdout.print("token: {s}\n", .{&encoded});
+            try stdout.print("history: {s} {d}\n", .{ &history_id, token.k });
+        },
+        .json => {
+            try stdout.writeAll("{\n");
+            try stdout.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
+            try stdout.writeAll("  \"status\": \"ok\",\n");
+            try stdout.writeAll("  \"command\": \"replication token\",\n");
+            try stdout.writeAll("  \"path\": ");
+            try writeJsonString(stdout, path);
+            try stdout.print(",\n  \"token\": \"{s}\"", .{&encoded});
+            try stdout.print(",\n  \"history\": {{\"history_id\": \"{s}\", \"k\": {d}}}\n}}\n", .{ &history_id, token.k });
         },
     }
 }

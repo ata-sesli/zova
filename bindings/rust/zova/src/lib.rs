@@ -72,8 +72,9 @@ pub use object::{ObjectSeekableReader, OwnedObjectSeekableReader};
 pub use pool::{Pool, PoolOptions, PoolReader, PoolSubscription, PoolWriter};
 pub use progress::{Progress, ProgressMember, ProgressPhase};
 pub use replication::{
-    Invalidation, InvalidationReason, Producer, ProducerOptions, ReplicationOptions,
-    ReplicationPolicy, ReplicationPosition, ReplicationStatus, Standby, StandbyPositions,
+    CommitToken, Invalidation, InvalidationReason, Producer, ProducerOptions, ReplicationOptions,
+    ReplicationPolicy, ReplicationPosition, ReplicationStatus, Standby, StandbyPosition,
+    StandbyPositions,
 };
 pub use shared::SharedObjectSeekableReader;
 pub use shared::{

@@ -1,6 +1,7 @@
 import native = require("../index.js");
 
 import { normalizeNativeError, ZovaError } from "./errors.js";
+import { CommitToken } from "./replication.js";
 import type {
   ReplicationOptions,
   ReplicationPosition,
@@ -228,6 +229,12 @@ export class AsyncDatabase {
     return this.#enqueue(async () => {
       await this.#native.asyncRemintHistory();
     });
+  }
+
+  /** `Database.commitToken` on the worker thread pool. */
+  async commitToken(): Promise<CommitToken> {
+    const bytes = await this.#enqueue(() => this.#native.asyncCommitToken());
+    return CommitToken.fromBytes(bytes);
   }
 
   /** `Database.historyPosition` on the worker thread pool. */

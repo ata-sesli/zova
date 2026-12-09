@@ -169,3 +169,63 @@ func TestProducerCutsEnvelopesAndRemintStartsANewHistory(t *testing.T) {
 	_, err = db.ReadEnvelope(start.HistoryID, 1)
 	wantStatus(t, err, StatusReplicationHistoryMismatch, "the old history")
 }
+
+func TestCommitTokensRoundTripAndNameTheHistory(t *testing.T) {
+	_, err := CommitTokenFromBytes(make([]byte, CommitTokenLen))
+	wantStatus(t, err, StatusInvalidArgument, "an all-zero token")
+	_, err = CommitTokenFromBytes([]byte{1, 2, 3})
+	wantStatus(t, err, StatusInvalidArgument, "a short token")
+	var closed *Standby
+	if _, err := closed.Wait(CommitToken{}, StandbyApplied, 0); !errorStatusIs(err, StatusMisuse) {
+		t.Fatalf("wait on a nil standby: %v", err)
+	}
+	if _, err := closed.Promote(); !errorStatusIs(err, StatusMisuse) {
+		t.Fatalf("promote a nil standby: %v", err)
+	}
+
+	path := tempZovaPath(t, "token")
+	db, err := CreateWithOptions(path, CreateOptions{CommitProtocol: CommitProtocolPlainWAL})
+	must(t, err)
+	defer db.Close()
+	err = db.SetCommitProtocol(CommitProtocolCWAL)
+	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
+		failIfCWALRequired(t)
+		return
+	}
+	must(t, err)
+	must(t, db.Exec("create table rows(x)"))
+	_, err = db.CommitToken()
+	wantStatus(t, err, StatusMisuse, "a token without replication")
+	must(t, db.EnableReplication(ReplicationOptions{}))
+	token, err := db.CommitToken()
+	must(t, err)
+	position, err := token.Position()
+	must(t, err)
+	history, err := db.HistoryPosition()
+	must(t, err)
+	if position != history || position.K != 0 {
+		t.Fatalf("token position %+v, history %+v", position, history)
+	}
+	again, err := CommitTokenFromBytes(token[:])
+	must(t, err)
+	if again != token {
+		t.Fatal("a token does not round-trip through its bytes")
+	}
+	reserved := token
+	reserved[CommitTokenLen-1] = 1
+	_, err = CommitTokenFromBytes(reserved[:])
+	wantStatus(t, err, StatusInvalidArgument, "nonzero reserved bytes")
+	// A commit the producer has not cut yet needs the next envelope.
+	must(t, db.Exec("insert into rows values (1)"))
+	token, err = db.CommitToken()
+	must(t, err)
+	position, err = token.Position()
+	must(t, err)
+	if position.K != 1 {
+		t.Fatalf("token after a commit: %+v", position)
+	}
+	must(t, db.Exec("begin; insert into rows values (2)"))
+	_, err = db.CommitToken()
+	wantStatus(t, err, StatusMisuse, "a token inside a transaction")
+	must(t, db.Exec("commit"))
+}

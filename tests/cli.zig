@@ -3024,12 +3024,92 @@ test "cli replication standby commands need a bootstrap and reject bad arguments
         &.{ "zova", "replication", "remint" },
         &.{ "zova", "replication", "produce", "--policy", "retain", standby_path },
         &.{ "zova", "replication", "produce", "--min-cut-interval", "5", "--min-cut-interval", "5", standby_path },
+        &.{ "zova", "replication", "token" },
+        &.{ "zova", "replication", "token", "--policy", "retain", standby_path },
+        &.{ "zova", "replication", "standby", "promote" },
+        &.{ "zova", "replication", "standby", "promote", standby_path, standby_path },
     };
     for (bad_args) |args| {
         var result = try runCli(args);
         defer result.deinit();
         try std.testing.expectEqual(@as(u8, 2), result.code);
     }
+}
+
+test "cli replication token and standby promote (#366)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "source.zova");
+    var bootstrap_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const bootstrap = try testingDbPath(&bootstrap_buffer, tmp.sub_path[0..], "bootstrap");
+    var standby_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const standby_path = try testingDbPath(&standby_buffer, tmp.sub_path[0..], "standby.zova");
+    {
+        var db = try createPlain(db_path);
+        defer db.deinit();
+        try db.exec("create table t(x); insert into t values (1)");
+        db.setCommitProtocol(.cwal) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
+    }
+
+    // A set without replication has no tokens.
+    var refused = try runCli(&.{ "zova", "replication", "token", db_path });
+    defer refused.deinit();
+    try std.testing.expect(refused.code != 0);
+    try expectContains(refused.stderr, "replication token: operation failed: Misuse");
+
+    var enabled = try runCli(&.{ "zova", "replication", "enable", db_path });
+    defer enabled.deinit();
+    try std.testing.expectEqual(@as(u8, 0), enabled.code);
+    var token = try runCli(&.{ "zova", "replication", "token", "--json", db_path });
+    defer token.deinit();
+    try std.testing.expectEqual(@as(u8, 0), token.code);
+    var token_json = try parseJson(token.stdout);
+    defer token_json.deinit();
+    try expectJsonString(token_json.value.object, "command", "replication token");
+    const encoded = token_json.value.object.get("token").?.string;
+    try std.testing.expectEqual(@as(usize, 2 * zova.replication.Token.encoded_len), encoded.len);
+    var bytes: [zova.replication.Token.encoded_len]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&bytes, encoded);
+    const decoded = try zova.replication.Token.decode(&bytes);
+    const history = token_json.value.object.get("history").?.object;
+    try std.testing.expectEqual(@as(i64, 0), history.get("k").?.integer);
+    try std.testing.expectEqual(@as(u64, 0), decoded.k);
+    var text = try runCli(&.{ "zova", "replication", "token", db_path });
+    defer text.deinit();
+    try expectContains(text.stdout, "replication token: ok");
+    try expectContains(text.stdout, encoded);
+
+    // Promote a standby made from a bootstrap of the source.
+    const exported = blk: {
+        var db = try zova.Database.open(db_path);
+        defer db.deinit();
+        break :blk try db.exportBootstrap(bootstrap);
+    };
+    var create = try runCli(&.{ "zova", "replication", "standby", "create", standby_path, bootstrap });
+    defer create.deinit();
+    try std.testing.expectEqual(@as(u8, 0), create.code);
+    var promoted = try runCli(&.{ "zova", "replication", "standby", "promote", "--json", standby_path });
+    defer promoted.deinit();
+    try std.testing.expectEqual(@as(u8, 0), promoted.code);
+    var promoted_json = try parseJson(promoted.stdout);
+    defer promoted_json.deinit();
+    try expectJsonString(promoted_json.value.object, "command", "replication standby promote");
+    const position = promoted_json.value.object.get("history").?.object;
+    try std.testing.expectEqual(@as(i64, @intCast(exported.k)), position.get("k").?.integer);
+    const exported_id = std.fmt.bytesToHex(exported.history_id, .lower);
+    try expectJsonString(position, "history_id", &exported_id);
+    // The promoted set is writable and no longer a standby.
+    {
+        var db = try zova.Database.open(standby_path);
+        defer db.deinit();
+        try db.exec("insert into t values (2)");
+    }
+    var again = try runCli(&.{ "zova", "replication", "standby", "promote", standby_path });
+    defer again.deinit();
+    try std.testing.expect(again.code != 0);
+    try expectContains(again.stderr, "ReplicationNeedsBootstrap");
 }
 
 test "cli reclaim releases free pages in bounded steps" {

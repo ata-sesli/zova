@@ -4807,6 +4807,146 @@ test "c api standby handle: create, open, receive, apply, positions and the stan
     try std.testing.expectEqual(zova_status.OK, zova_statement_finalize(stmt));
 }
 
+const StandbyWaiter = struct {
+    standby: ?*c_api_internal.zova_standby,
+    token: c_api_internal.zova_replication_token,
+    status: zova_status = .OK,
+    reached: c_int = 7,
+
+    fn run(self: *StandbyWaiter) void {
+        self.status = c_api_internal.zova_standby_wait(&.{ .standby = self.standby, .token = &self.token, .which = c_api_internal.ZOVA_STANDBY_APPLIED, .timeout_ms = c_api_internal.ZOVA_STANDBY_WAIT_FOREVER, .out_reached = &self.reached });
+    }
+};
+
+fn shipEnvelopes(db: ?*zova_database, standby: ?*c_api_internal.zova_standby, history_id: [c_api_internal.ZOVA_REPLICATION_HISTORY_ID_LEN]u8, from: u64, through: u64) !void {
+    var k = from;
+    while (k <= through) : (k += 1) {
+        var buffer: zova_buffer = .{ .data = null, .len = 0 };
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_read_envelope(&.{ .db = db, .history_id = history_id, .k = k, .out_buffer = &buffer }));
+        defer zova_buffer_free(&buffer);
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_receive(&.{ .standby = standby, .data = buffer.data, .len = buffer.len }));
+    }
+}
+
+test "c api commit tokens, standby waits and promotion (#364, #365, #366)" {
+    var message: zova_message = .{ .data = null, .len = 0 };
+    defer zova_message_free(&message);
+    var token: c_api_internal.zova_replication_token = .{};
+    var position: c_api_internal.zova_replication_position = .{};
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_commit_token(null, &token));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_replication_token_position(null, &position));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_replication_token_position(&token, null));
+    // An all-zero token has no version.
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_replication_token_position(&token, &position));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_standby_wait(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_standby_wait(&.{ .standby = null, .token = &token }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_standby_promote(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_standby_promote(&.{ .standby = null }));
+    if (!@import("database/cwal_set.zig").available) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer a.free(dir);
+    const source_path = try std.fmt.allocPrintSentinel(a, "{s}/source.zova", .{dir}, 0);
+    defer a.free(source_path);
+    const bootstrap = try std.fmt.allocPrintSentinel(a, "{s}/bootstrap", .{dir}, 0);
+    defer a.free(bootstrap);
+    const standby_path = try std.fmt.allocPrintSentinel(a, "{s}/standby.zova", .{dir}, 0);
+    defer a.free(standby_path);
+
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_create_with_options(&.{ .path = source_path, .page_size = 0, .out_db = &db, .out_error_message = null, .commit_protocol = c_api_internal.ZOVA_COMMIT_PROTOCOL_CWAL }));
+    defer _ = zova_database_close(db);
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "create table rows(x); insert into rows values(1)" }));
+    // A set without replication has no tokens.
+    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_commit_token(db, &token));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_enable_replication(&.{ .db = db }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_commit_token(db, null));
+    // Nothing needs an envelope yet: k 0.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_commit_token(db, &token));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_replication_token_position(&token, &position));
+    try std.testing.expectEqual(@as(u64, 0), position.k);
+    try std.testing.expectEqual(@as(u8, 1), token.bytes[0]);
+    var source_position: c_api_internal.zova_replication_position = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_history_position(db, &source_position));
+    try std.testing.expectEqualStrings(&source_position.history_id, &position.history_id);
+    // Inside an open transaction a token would not cover its writes.
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "begin; insert into rows values(2)" }));
+    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_commit_token(db, &token));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "commit" }));
+
+    // The bootstrap: a second handle exports a cut of the live source.
+    var exporter = try zova.Database.open(source_path);
+    defer exporter.deinit();
+    const exported = try exporter.exportBootstrap(bootstrap);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_create(&.{ .path = standby_path, .bootstrap_dir = bootstrap, .out_error_message = &message }));
+
+    // A commit after the export, its token, and the cut that holds it.
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(3)" }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_commit_token(db, &token));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_replication_token_position(&token, &position));
+    try std.testing.expectEqual(exported.k + 1, position.k);
+    const last = try @import("database/cwal_set.zig").replicationCut(exporter.cwal_conn.?);
+    try std.testing.expect(last >= position.k);
+
+    var standby: ?*c_api_internal.zova_standby = null;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_open(&.{ .path = standby_path, .out_standby = &standby, .out_error_message = &message }));
+    var reached: c_int = 7;
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_standby_wait(&.{ .standby = standby, .token = &token, .which = 2 }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_wait(&.{ .standby = standby, .token = &token, .which = c_api_internal.ZOVA_STANDBY_RECEIVED, .timeout_ms = 0, .out_reached = &reached }));
+    try std.testing.expectEqual(@as(c_int, 0), reached);
+    // A token of another history.
+    var foreign = token;
+    foreign.bytes[16] ^= 0xff;
+    try std.testing.expectEqual(zova_status.REPLICATION_HISTORY_MISMATCH, c_api_internal.zova_standby_wait(&.{ .standby = standby, .token = &foreign, .timeout_ms = 0, .out_error_message = &message }));
+    var bad_version = token;
+    bad_version.bytes[0] = 2;
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_standby_wait(&.{ .standby = standby, .token = &bad_version, .timeout_ms = 0 }));
+
+    try shipEnvelopes(db, standby, source_position.history_id, exported.k + 1, last);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_wait(&.{ .standby = standby, .token = &token, .which = c_api_internal.ZOVA_STANDBY_RECEIVED, .timeout_ms = 1000, .out_reached = &reached }));
+    try std.testing.expectEqual(@as(c_int, 1), reached);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_wait(&.{ .standby = standby, .token = &token, .which = c_api_internal.ZOVA_STANDBY_APPLIED, .timeout_ms = 10, .out_reached = &reached }));
+    try std.testing.expectEqual(@as(c_int, 0), reached);
+    // A waiting thread sees the apply.
+    {
+        var waiter: StandbyWaiter = .{ .standby = standby, .token = token };
+        const thread = try std.Thread.spawn(.{}, StandbyWaiter.run, .{&waiter});
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_apply(&.{ .standby = standby }));
+        thread.join();
+        try std.testing.expectEqual(zova_status.OK, waiter.status);
+        try std.testing.expectEqual(@as(c_int, 1), waiter.reached);
+    }
+    // A wait blocked when the handle closes returns ZOVA_MISUSE.
+    {
+        try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(4)" }));
+        var later: c_api_internal.zova_replication_token = .{};
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_commit_token(db, &later));
+        var waiter: StandbyWaiter = .{ .standby = standby, .token = later };
+        const thread = try std.Thread.spawn(.{}, StandbyWaiter.run, .{&waiter});
+        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_close(standby));
+        thread.join();
+        try std.testing.expectEqual(zova_status.MISUSE, waiter.status);
+        try std.testing.expectEqual(@as(c_int, 0), waiter.reached);
+    }
+
+    // Promotion returns the old history's last applied position, frees the
+    // handle, and leaves a writable set without replication.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_open(&.{ .path = standby_path, .out_standby = &standby, .out_error_message = &message }));
+    var promoted: c_api_internal.zova_replication_position = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_promote(&.{ .standby = standby, .out_position = &promoted, .out_error_message = &message }));
+    try std.testing.expectEqualStrings(&source_position.history_id, &promoted.history_id);
+    try std.testing.expectEqual(last, promoted.k);
+    var writer: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = standby_path, .out_db = &writer, .out_error_message = &message }));
+    defer _ = zova_database_close(writer);
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = writer, .sql = "insert into rows values(5)" }));
+    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_commit_token(writer, &token));
+}
+
 const ProducerRunner = struct {
     producer: ?*c_api_internal.zova_producer,
     status: zova_status = .OK,
