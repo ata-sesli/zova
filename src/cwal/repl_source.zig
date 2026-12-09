@@ -483,6 +483,72 @@ pub const Source = struct {
         }
     }
 
+    /// Record an invalidation of the history durably, at slot s. Locked.
+    /// An invalidation recorded already stays.
+    pub fn invalidate(src: *Source, reason: repl_state.InvalidationReason, s: usize) Error!void {
+        std.debug.assert(src.depth > 0);
+        if (src.state.invalidation != null) return;
+        src.state.invalidation = .{
+            .reason = reason,
+            .slot = @intCast(s),
+            .k = src.state.durable_k,
+            .time = unixSeconds(),
+        };
+        const saved = src.file.fail_after;
+        defer src.file.fail_after = saved;
+        if (fail_invalidation_store) src.file.fail_after = .state_written;
+        try src.store(null);
+    }
+
+    /// Test fault injection for every handle of the process: the store of
+    /// an invalidation record fails after its write (`File.fail_after`), as
+    /// one made inside an open, which a test cannot reach through a
+    /// handle, would.
+    pub var fail_invalidation_store: bool = false;
+
+    /// Replace the history with a new one named `history_id` (re-mint,
+    /// F10): no envelope, no stream, no invalidation; the policy and limits
+    /// stay. Locked; the caller holds the set alone and starts the streams
+    /// next (`unstarted`). The old history's archives and segments are no
+    /// longer referenced: a new stream replaces its archive, and a load
+    /// removes segments past `durable_k`.
+    pub fn restart(src: *Source, history_id: [16]u8) Error!void {
+        std.debug.assert(src.depth > 0);
+        const old = src.state;
+        src.state = .{
+            .history_id = history_id,
+            .policy = old.policy,
+            .copy_lag_limit_bytes = old.copy_lag_limit_bytes,
+            .retention_limit_bytes = old.retention_limit_bytes,
+            .min_cut_interval_ms = old.min_cut_interval_ms,
+        };
+        src.store(null) catch |err| {
+            src.state = old;
+            return err;
+        };
+        src.closeArchives();
+        src.history.close();
+        src.archives_k = 0;
+        for (&src.shared.seen) |*v| @atomicStore(u64, v, 0, .seq_cst);
+    }
+
+    /// At a writer's open: bring each streaming member's state to its live
+    /// WAL, so that a change made while no handle had the set open is
+    /// reported now rather than at the next copy (F10; best effort).
+    /// `lives[s]`/`wals[s]`: slot s's live WAL and a reader of it, null when
+    /// unknown. A discontinuity is recorded, not returned.
+    pub fn checkOpen(src: *Source, lives: *const [max_members]?Live, wals: *const [max_members]?WalReader) Error!void {
+        _ = try src.lock(true);
+        defer src.unlock();
+        for (lives, 0..) |live, s| {
+            const l = live orelse continue;
+            src.reconcile(s, l, wals[s]) catch |err| {
+                if (err != error.ReplicationHistoryDiscontinuity) return err;
+                return;
+            };
+        }
+    }
+
     // -----------------------------------------------------------------
     // Streams
     // -----------------------------------------------------------------
@@ -613,13 +679,7 @@ pub const Source = struct {
 
     /// Record a discontinuity of slot s durably, then report it.
     fn discontinuity(src: *Source, s: usize) Error {
-        src.state.invalidation = .{
-            .reason = .discontinuity,
-            .slot = @intCast(s),
-            .k = src.state.durable_k,
-            .time = unixSeconds(),
-        };
-        try src.store(null);
+        try src.invalidate(.discontinuity, s);
         return error.ReplicationHistoryDiscontinuity;
     }
 

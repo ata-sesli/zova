@@ -2730,8 +2730,9 @@ pub const Conn = struct {
             // Finish an enable interrupted after its commit point (the
             // state file) but before the streams started, under the gate so
             // that no other handle writes meanwhile (#360).
+            // Otherwise check each stream against its live WAL (F10).
             if (options.role == .writer) if (conn.repl) |r| {
-                if (r.unstarted() catch return error.Io) try conn.replStart();
+                if (r.unstarted() catch return error.Io) try conn.replStart() else try conn.replCheckOpen();
             };
             if (options.role == .writer) conn.resetCheckpointers();
             if (options.hold_gate) {
@@ -3070,6 +3071,56 @@ pub const Conn = struct {
             const live = conn.replLive(m) orelse repl_source.Live{ .salts = @splat(0), .mx = 0, .page_size = page_size };
             r.startMember(m, live, page_size) catch return error.Io;
         }
+    }
+
+    /// Discontinuity detection at a writer's open (F10,
+    /// `Source.checkOpen`): a discontinuity is recorded, not returned.
+    fn replCheckOpen(conn: *Conn) Error!void {
+        const r = conn.repl orelse return;
+        var lives: [max_members]?repl_source.Live = @splat(null);
+        var wals: [max_members]?repl_source.WalReader = @splat(null);
+        for (0..max_members) |m| {
+            if (!conn.has(m) or conn.pending & slotBit(m) != 0) continue;
+            lives[m] = conn.replLive(m);
+            wals[m] = conn.replWal(m);
+        }
+        r.checkOpen(&lives, &wals) catch return error.Io;
+    }
+
+    /// Compare main's `history_id` with the source history's (F10): a
+    /// mismatch means main changed outside this history, and is recorded
+    /// as a discontinuity at slot 0 unless the history is invalidated
+    /// already.
+    pub fn replCheckIdentity(conn: *Conn, main_history_id: [16]u8) ReplError!void {
+        const r = conn.repl orelse return;
+        _ = try r.lock(true);
+        defer r.unlock();
+        if (std.mem.eql(u8, &r.state.history_id, &main_history_id)) return;
+        try r.invalidate(.discontinuity, 0);
+    }
+
+    /// Give up the source history unless it is invalidated already
+    /// (`remintHistory`'s first step): reason `manual`.
+    pub fn replInvalidateManual(conn: *Conn) ReplError!void {
+        const r = conn.repl orelse return error.ProtocolViolation;
+        _ = try r.lock(true);
+        defer r.unlock();
+        try r.invalidate(.manual, 0);
+    }
+
+    /// Start a new source history named `history_id` (re-mint, F10): a
+    /// new state, the old history's segments removed, and every member's
+    /// stream started at its live WAL. The caller holds the set alone and
+    /// committed `history_id` to main.
+    pub fn replRestart(conn: *Conn, history_id: [16]u8) ReplError!void {
+        const r = conn.repl orelse return error.ProtocolViolation;
+        {
+            _ = try r.lock(true);
+            defer r.unlock();
+            try r.restart(history_id);
+        }
+        protect.removeSegments(r.dir) catch return error.Io;
+        try conn.replStart();
     }
 
     /// A reader of member m's database file through SQLite's own file

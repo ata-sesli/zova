@@ -291,6 +291,13 @@ fn resetInPlace(set: *Set) anyerror!void {
         if (c.sqlite3_exec(plain, "insert into t(v) values ('plain')", null, null, null) != c.SQLITE_OK) return error.Sqlite;
     }
     const before = inode(set.shm) orelse return error.NoShm;
+    // Keep the old -shm's inode allocated until the check: if it were
+    // unlinked and freed, the file SQLite creates next could be given the
+    // same inode number, and a replacement would look like a reset in
+    // place. Declared before `w`, so it closes after `w`.
+    const keep = std.c.open(set.shm.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (keep < 0) return error.NoShm;
+    defer _ = std.c.close(keep);
     const w = try cwal.Conn.open(set.slice(), writer);
     defer w.close();
     if (inode(set.shm) != before) return error.ShmReplaced;
