@@ -39,6 +39,7 @@ import {
 } from "./object.js";
 import { sqlFunctionTrampoline } from "./sql-function.js";
 import type { SqlFunction, SqlFunctionOptions } from "./sql-function.js";
+import { CommitToken } from "./replication.js";
 import type {
   ReplicationOptions,
   ReplicationPosition,
@@ -448,6 +449,17 @@ export class Database {
    */
   remintHistory(): void {
     callNative(() => this.#native.remintHistory());
+  }
+
+  /**
+   * Alpha: a `CommitToken` for every commit finished on the set so far, on
+   * any handle. Adds no work to commits; a read-only handle may take one.
+   * Throws `ZOVA_MISUSE` inside an open transaction or on a set without
+   * replication, and `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
+   * `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` on an invalidated history.
+   */
+  commitToken(): CommitToken {
+    return CommitToken.fromBytes(callNative(() => this.#native.commitToken()));
   }
 
   /** Alpha: the history id and the last cut (`k` 0 before the first cut). */

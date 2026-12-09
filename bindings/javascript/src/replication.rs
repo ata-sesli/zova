@@ -1,4 +1,6 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use napi::bindgen_prelude::AsyncTask;
 use napi::bindgen_prelude::Uint8Array;
@@ -148,9 +150,25 @@ pub struct NativeStandbyPositions {
     pub applied: NativeReplicationPosition,
 }
 
+/// The history and cut a commit token names; throws `ZOVA_INVALID_ARGUMENT`
+/// for anything but a valid token.
+#[napi]
+pub fn commit_token_position(token: Uint8Array) -> Result<NativeReplicationPosition> {
+    Ok(parse_token(&token)?.position().map_err(zova_error)?.into())
+}
+
+fn parse_token(token: &[u8]) -> Result<zova::CommitToken> {
+    zova::CommitToken::from_bytes(token).map_err(zova_error)
+}
+
+/// How long one native wait runs before a wait checks whether the standby
+/// was closed, so `close` and `promote` never wait longer than this.
+const WAIT_SLICE: Duration = Duration::from_millis(50);
+
 #[napi(js_name = "NativeStandby")]
 pub struct NativeStandby {
-    standby: Mutex<Option<zova::Standby>>,
+    standby: Mutex<Option<Arc<zova::Standby>>>,
+    closed: Arc<AtomicBool>,
 }
 
 #[napi]
@@ -163,13 +181,16 @@ impl NativeStandby {
     #[napi(factory)]
     pub fn open(path: String) -> Result<Self> {
         Ok(Self {
-            standby: Mutex::new(Some(zova::Standby::open(path).map_err(zova_error)?)),
+            standby: Mutex::new(Some(Arc::new(
+                zova::Standby::open(path).map_err(zova_error)?,
+            ))),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
     #[napi]
     pub fn receive(&self, envelope: Uint8Array) -> Result<()> {
-        self.with(|standby| standby.receive(&envelope))
+        self.standby()?.receive(&envelope).map_err(zova_error)
     }
 
     #[napi]
@@ -187,37 +208,143 @@ impl NativeStandby {
                 ))
             }
         };
-        self.with(|standby| standby.apply(max_envelopes))
+        self.standby()?
+            .apply(max_envelopes)
             .map(|applied| applied as f64)
+            .map_err(zova_error)
     }
 
     #[napi]
     pub fn positions(&self) -> Result<NativeStandbyPositions> {
-        let positions = self.with(|standby| standby.positions())?;
+        let positions = self.standby()?.positions().map_err(zova_error)?;
         Ok(NativeStandbyPositions {
             received: positions.received.into(),
             applied: positions.applied.into(),
         })
     }
 
+    /// Waits on the worker thread pool until `which` (`"received"` or
+    /// `"applied"`) reaches the token, or `timeoutMs` passes (unset waits
+    /// without limit); resolves to whether it was reached.
+    #[napi(ts_return_type = "Promise<boolean>")]
+    pub fn wait(
+        &self,
+        token: Uint8Array,
+        which: String,
+        timeout_ms: Option<f64>,
+    ) -> Result<AsyncTask<StandbyWaitTask>> {
+        let which = match which.as_str() {
+            "received" => zova::StandbyPosition::Received,
+            "applied" => zova::StandbyPosition::Applied,
+            _ => {
+                return Err(invalid_argument_error(
+                    "which must be \"received\" or \"applied\"",
+                ))
+            }
+        };
+        let deadline = match timeout_ms {
+            None => None,
+            Some(ms) if ms.is_finite() && ms >= 0.0 => {
+                Some(Instant::now() + Duration::from_secs_f64(ms.min(1e12) / 1000.0))
+            }
+            Some(_) => {
+                return Err(invalid_argument_error(
+                    "timeoutMs must be a non-negative number",
+                ))
+            }
+        };
+        Ok(AsyncTask::new(StandbyWaitTask {
+            standby: self.standby()?,
+            closed: Arc::clone(&self.closed),
+            token: parse_token(&token)?,
+            which,
+            deadline,
+        }))
+    }
+
+    /// Promotes the standby and closes it whatever the result.
+    #[napi]
+    pub fn promote(&self) -> Result<NativeReplicationPosition> {
+        let standby = self
+            .release()
+            .ok_or_else(|| misuse_error("standby is closed"))?;
+        Ok(standby.promote().map_err(zova_error)?.into())
+    }
+
     #[napi]
     pub fn close(&self) {
-        if let Ok(mut standby) = self.standby.lock() {
-            standby.take();
-        }
+        drop(self.release());
     }
 }
 
 impl NativeStandby {
-    fn with<T>(&self, run: impl FnOnce(&mut zova::Standby) -> zova::Result<T>) -> Result<T> {
-        let mut standby = self
-            .standby
+    fn standby(&self) -> Result<Arc<zova::Standby>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(misuse_error("standby is closed"));
+        }
+        self.standby
             .lock()
-            .map_err(|_| misuse_error("standby lock is poisoned"))?;
-        let standby = standby
-            .as_mut()
-            .ok_or_else(|| misuse_error("standby is closed"))?;
-        run(standby).map_err(zova_error)
+            .map_err(|_| misuse_error("standby lock is poisoned"))?
+            .clone()
+            .ok_or_else(|| misuse_error("standby is closed"))
+    }
+
+    /// Refuse new calls and return the handle once no wait holds it; waits
+    /// leave within one slice.
+    fn release(&self) -> Option<zova::Standby> {
+        self.closed.store(true, Ordering::Release);
+        let mut standby = match self.standby.lock() {
+            Ok(mut standby) => standby.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        }?;
+        loop {
+            match Arc::try_unwrap(standby) {
+                Ok(standby) => return Some(standby),
+                Err(shared) => {
+                    standby = shared;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+}
+
+pub struct StandbyWaitTask {
+    standby: Arc<zova::Standby>,
+    closed: Arc<AtomicBool>,
+    token: zova::CommitToken,
+    which: zova::StandbyPosition,
+    deadline: Option<Instant>,
+}
+
+impl Task for StandbyWaitTask {
+    type Output = bool;
+    type JsValue = bool;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(misuse_error("standby is closed"));
+            }
+            let slice = match self.deadline {
+                None => WAIT_SLICE,
+                Some(d) => WAIT_SLICE.min(d.saturating_duration_since(Instant::now())),
+            };
+            if self
+                .standby
+                .wait(&self.token, self.which, Some(slice))
+                .map_err(zova_error)?
+            {
+                return Ok(true);
+            }
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(false);
+            }
+        }
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
     }
 }
 

@@ -70,6 +70,44 @@ export interface StandbyPositions {
   applied: ReplicationPosition;
 }
 
+/** The standby position `Standby.wait` waits for. */
+export type StandbyPositionName = "received" | "applied";
+
+/**
+ * Alpha: a commit token: the cut of a source history that holds every commit
+ * finished on the set before `Database.commitToken()` returned it, on any
+ * handle. `toBytes()` is portable: store it or send it to another process or
+ * machine, rebuild it with `CommitToken.fromBytes`, and wait on it with
+ * `Standby.wait` on any standby of the same history.
+ */
+export class CommitToken {
+  readonly #bytes: Uint8Array;
+
+  private constructor(bytes: Uint8Array) {
+    this.#bytes = bytes;
+  }
+
+  /**
+   * A token from its 64 portable bytes. Throws `ZOVA_INVALID_ARGUMENT` for a
+   * wrong length, an unknown version or nonzero reserved bytes.
+   */
+  static fromBytes(bytes: Uint8Array): CommitToken {
+    const copy = Uint8Array.from(bytes);
+    callNative(() => native.commitTokenPosition(copy));
+    return new CommitToken(copy);
+  }
+
+  /** The token's 64 portable bytes. */
+  toBytes(): Uint8Array {
+    return Uint8Array.from(this.#bytes);
+  }
+
+  /** The history and cut the token names; `k` 0 means no replication envelope is needed yet. */
+  position(): ReplicationPosition {
+    return callNative(() => native.commitTokenPosition(this.#bytes));
+  }
+}
+
 /**
  * Alpha: a replication standby. It receives envelopes from a primary and
  * applies them in order. Open the standby database itself with
@@ -114,6 +152,42 @@ export class Standby {
     return callNative(() => this.#native.positions());
   }
 
+  /**
+   * Wait on the worker thread pool until the standby's `which` position
+   * reaches `token`, or `timeoutMs` passes (unset waits without limit; 0
+   * checks once); resolves to whether it was reached. Rejects with
+   * `ZOVA_REPLICATION_HISTORY_MISMATCH` for a token of another history, and
+   * with `ZOVA_MISUSE` when the standby is closed or promoted while it
+   * waits. Each pending wait occupies a worker thread.
+   */
+  async wait(
+    token: CommitToken,
+    which: StandbyPositionName = "applied",
+    timeoutMs?: number,
+  ): Promise<boolean> {
+    try {
+      return await this.#native.wait(token.toBytes(), which, timeoutMs);
+    } catch (error) {
+      throw normalizeNativeError(error);
+    }
+  }
+
+  /**
+   * Apply every received envelope, then turn the standby into an ordinary
+   * writable CWAL set at its path; returns the last applied position of the
+   * history it followed. The promoted set does not replicate:
+   * `enableReplication` on it mints a new history. Closes the standby
+   * whatever the result. Throws `ZOVA_BUSY` while a reader has the standby
+   * open (nothing changes) and `ZOVA_DESTINATION_EXISTS` if `<path>-stores`
+   * exists. After a crash or another error, open the standby and promote
+   * again; if `open` throws `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, the set is
+   * already promoted.
+   */
+  promote(): ReplicationPosition {
+    return callNative(() => this.#native.promote());
+  }
+
+  /** Close the standby; a pending `wait` rejects with `ZOVA_MISUSE`. */
   close(): void {
     this.#native.close();
   }

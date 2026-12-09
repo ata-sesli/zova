@@ -235,6 +235,29 @@ impl Task for ReplicationStatusTask {
     }
 }
 
+pub struct CommitTokenTask {
+    state: Option<DatabaseTaskState>,
+}
+
+impl Task for CommitTokenTask {
+    type Output = zova::CommitToken;
+    type JsValue = Uint8Array;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let database = &self.state.as_ref().expect("task state").database;
+        database.commit_token().map_err(zova_error)
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(Uint8Array::new(output.to_bytes().to_vec()))
+    }
+
+    fn finally(mut self, _: Env) -> Result<()> {
+        self.state.take().expect("task state").finish();
+        Ok(())
+    }
+}
+
 pub struct HistoryPositionTask {
     state: Option<DatabaseTaskState>,
 }
@@ -1123,6 +1146,13 @@ impl NativeDatabase {
     #[napi(ts_return_type = "Promise<NativeReplicationStatus>")]
     pub fn async_replication_status(&self) -> Result<AsyncTask<ReplicationStatusTask>> {
         Ok(AsyncTask::new(ReplicationStatusTask {
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<Uint8Array>")]
+    pub fn async_commit_token(&self) -> Result<AsyncTask<CommitTokenTask>> {
+        Ok(AsyncTask::new(CommitTokenTask {
             state: Some(DatabaseTaskState::new(self)?),
         }))
     }
