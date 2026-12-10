@@ -5401,9 +5401,14 @@ pub const Conn = struct {
                         if (!hdrSaltsEqual(&live, &conn.cut[m])) {
                             // The window's commit restarted the WAL (only
                             // after a full checkpoint): the state before it
-                            // is the database file alone.
+                            // is the database file alone. Seal the edited
+                            // header: with a stale checksum it differs from
+                            // the live one while that WAL is still empty,
+                            // and SQLite's snapshot open then reads with
+                            // read lock 0, which its assertions forbid.
                             std.mem.writeInt(u32, conn.cut[m][16..20], 0, native_endian);
                             @memcpy(conn.cut[m][32..40], live[32..40]);
+                            hdrSeal(&conn.cut[m]);
                         }
                     } else {
                         try conn.liveHeader(m, &conn.cut[m], held);
