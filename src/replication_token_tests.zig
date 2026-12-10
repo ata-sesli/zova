@@ -373,9 +373,9 @@ test "standby wait: close and fence end a blocked wait with Misuse at once; clos
         var waiter: Waiter = .{ .handle = &handle, .token = token, .which = .applied };
         try waiter.start();
         try waiter.expectBlocked();
+        // Close returns only once the wait has left the handle; the waiter
+        // thread records that after `wait` returns, so it may not have yet.
         handle.close();
-        // The wait left before close returned.
-        try testing.expect(waiter.done.load(.seq_cst));
         waiter.thread.join();
         try testing.expectError(error.Misuse, waiter.result);
     }
@@ -385,9 +385,9 @@ test "standby wait: close and fence end a blocked wait with Misuse at once; clos
         var waiter: Waiter = .{ .handle = &handle, .token = token, .which = .received, .timeout_ms = 10_000 };
         try waiter.start();
         try waiter.expectBlocked();
-        // Promotion's fence (#365).
+        // Promotion's fence (#365). It returns once no wait is inside.
         handle.waits.shut();
-        try testing.expect(waiter.done.load(.seq_cst));
+        try testing.expectEqual(@as(u32, 0), handle.waits.waiters);
         waiter.thread.join();
         try testing.expectError(error.Misuse, waiter.result);
         try testing.expectError(error.Misuse, handle.wait(.{ .history_id = standby_fx.history, .k = 0 }, .received, 0));

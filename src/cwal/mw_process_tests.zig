@@ -1420,11 +1420,16 @@ fn n3bDeclared(s: *Scenario) !void {
 // X6: OCC progress under declared contention (#315 section 5)
 // ---------------------------------------------------------------------------
 
-/// The most failed attempts per OCC commit X6 may need on average. Set from
-/// the first measurement, 0.10 to 0.28 in three runs on Linux x86-64 (#312's
-/// prototype, which never waited: 112); `occ-no-first-wait` needs 9 to 10
-/// (notes/cwal-multiwriter-engine.md, section 5).
-const x6_mean_failed_bound: f64 = 3.0;
+/// The most failed attempts per OCC commit X6 may need on average. Correct
+/// runs need 0.10 to 0.28 on Linux x86-64 (#312's prototype, which never
+/// waited: 112). `occ-no-first-wait` now averages about 3 to 4, and 2.98 on
+/// one CI runner, so the earlier bound of 3.0 let it through; the worst
+/// single commit separates the two far better.
+const x6_mean_failed_bound: f64 = 1.5;
+
+/// The most failed attempts any one OCC commit in X6 may need. Correct runs
+/// need at most 8; `occ-no-first-wait`'s worst commit needs 57 to 79.
+const x6_worst_failed_bound: u64 = 25;
 
 fn x6Next(p: *Proc, worker: usize, n: u64) void {
     const tid = 10_000 * (worker + 1) + n;
@@ -1478,6 +1483,7 @@ fn x6(s: *Scenario) !void {
     if (std.c.getenv("MW_X6") != null) std.debug.print("\nX6 [{s}]: occ failed attempts {d} for 40 commits (mean {d:.2}, worst {d}), refused {d}, {d} ms\n", .{ s.mutate, failed_attempts, mean, worst, refused, (now() - start) / std.time.ns_per_ms });
     if (refused > 0) s.violation("X6 {d} transactions did not commit within the busy timeout", .{refused});
     if (mean > x6_mean_failed_bound) s.violation("X6 occ needed {d:.2} failed attempts per commit, bound {d:.2}", .{ mean, x6_mean_failed_bound });
+    if (worst > x6_worst_failed_bound) s.violation("X6 an occ commit needed {d} failed attempts, bound {d}", .{ worst, x6_worst_failed_bound });
 }
 
 // ---------------------------------------------------------------------------
