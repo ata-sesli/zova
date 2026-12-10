@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+    # ready_for_review runs the full pull-request tier once a draft is ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - main
@@ -11,10 +13,15 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Pull requests run a reduced matrix: no macOS Intel, packaging checks on Linux
-# and Windows only, fewer Node and Python versions, and only the jobs that the
-# changed paths need (scripts/ci-changed-areas.py). Pushes to main and
-# release/** run everything, as does the Release Artifacts workflow.
+# Three tiers, each running only the jobs that the changed paths need
+# (scripts/ci-changed-areas.py):
+# - Draft pull requests: Linux x86-64 only, one Zig test pass, no Windows
+#   extension job. For fast iteration; mark the PR ready for the next tier.
+# - Ready pull requests: a reduced matrix. No macOS Intel, no macOS Zig job,
+#   one Zig test pass (Debug), packaging checks on Linux and Windows only, and
+#   fewer Node and Python versions.
+# - Pushes to main and release/** run everything, including the ReleaseSafe
+#   Zig pass and macOS, as does the Release Artifacts workflow.
 jobs:
   changes:
     name: Changed areas
@@ -66,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -86,7 +93,9 @@ jobs:
       - run: zig build c-abi-test
       - run: zig build bench-notifications-c
       - run: zig build cli-test
+      # The same suite again under ReleaseSafe; pull requests run it once.
       - run: zig build test -Doptimize=ReleaseSafe
+        if: github.event_name != 'pull_request'
       # CWAL is qualified only on Linux and macOS (x86_64, aarch64); a build
       # for any other target except Windows must fail to compile.
       - name: Reject a target outside the CWAL allowlist
@@ -101,7 +110,7 @@ jobs:
   windows-extensions:
     name: Windows dynamic extensions
     needs: changes
-    if: needs.changes.outputs.native == 'true'
+    if: needs.changes.outputs.native == 'true' && !github.event.pull_request.draft
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -172,7 +181,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: ${{ fromJSON(github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -205,7 +214,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: ${{ fromJSON(github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]') }}
     env:
       # Every runner here builds CWAL; its tests must not skip.
       ZOVA_REQUIRE_CWAL: "1"
@@ -237,7 +246,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "macos-15-intel", "windows-latest"]') }}
+        os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "macos-15-intel", "windows-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]') }}
     env:
       # CWAL tests must not skip where CWAL is built (not Windows until #304).
       ZOVA_REQUIRE_CWAL: ${{ matrix.os != 'windows-latest' && '1' || '0' }}
@@ -283,7 +292,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]') }}
         python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.14"]' || '["3.13", "3.14"]') }}
         # Pull requests still test the 3.13 stable-ABI floor once; on pushes
         # this entry is already in the matrix.
@@ -324,7 +333,7 @@ jobs:
       fail-fast: false
       matrix:
         node-version: ${{ fromJSON(github.event_name == 'pull_request' && '["24"]' || '["22", "24"]') }}
-        target: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]' || '["linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64", "windows-x86_64"]') }}
+        target: ${{ fromJSON(github.event_name != 'pull_request' && '["linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64", "windows-x86_64"]' || github.event.pull_request.draft && '["linux-x86_64"]' || '["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]') }}
         # Pull requests still test Node 22 once; on pushes this entry is
         # already in the matrix.
         include:
