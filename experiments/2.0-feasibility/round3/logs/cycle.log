@@ -1,0 +1,40 @@
+== control: CWAL_MUTATE=prep-read-held-ok (round-2 behaviour)
+  B read X=0; B prepare: void
+  A resolve commit: committed recorded=true
+  C read X=1 Y=0
+  B resolve commit: committed recorded=true
+cycle B->A->C->B: ALLOWED
+PASS a prepare sharing only read member 0 with a held prepare succeeds (void)
+PASS write to read-held member 0 refused (error.Busy)
+PASS a reader sees the committed state, not the held one
+PASS 73 commits (got committed recorded=true)
+PASS 74 commits (got committed recorded=true)
+PASS integrity ok
+cycle: 1 failures
+exit 1
+== with the prepare-time check
+  B read X=0; B prepare: error.Busy
+  A resolve commit: committed recorded=true
+  C read X=1 Y=0
+cycle B->A->C->B: prevented
+PASS B's prepare over a read of write-held X refused with Busy (error.Busy)
+PASS B's retry reads X=1
+PASS B's retry commits (got committed recorded=true)
+PASS a prepare sharing only read member 0 with a held prepare succeeds (void)
+PASS write to read-held member 0 refused (error.Busy)
+PASS a reader sees the committed state, not the held one
+PASS 73 commits (got committed recorded=true)
+PASS 74 commits (got committed recorded=true)
+PASS integrity ok
+cycle: 0 failures
+exit 0
+== outcomes
+outcomes: 0 failures
+exit 0
+== scenario
+scenario: 0 failures; refusals counted 15
+== oracle basic
+error oracle Sqlite
+PASS oracle basic: member 2 file byte-identical after TRUNCATE checkpoint
+PASS oracle big: member 2 file byte-identical after TRUNCATE checkpoint
+PASS oracle savepoint: member 2 file byte-identical after TRUNCATE checkpoint

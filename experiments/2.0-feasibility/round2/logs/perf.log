@@ -1,0 +1,336 @@
+perf mech=none    pre_build=0 n=20000 batch=1 uniq=1
+  insert p50/txn=     21.5 us  mean/row=  24.25 us
+  update p50/txn=     16.3 us  mean/row=  16.93 us
+  delete p50/txn=     21.1 us  mean/row=  23.29 us
+perf mech=nonepre pre_build=1 n=20000 batch=1 uniq=1
+  insert p50/txn=     21.3 us  mean/row=  24.06 us
+  update p50/txn=     16.2 us  mean/row=  16.69 us
+  delete p50/txn=     20.9 us  mean/row=  23.11 us
+perf mech=other   pre_build=1 n=20000 batch=1 uniq=1
+  insert p50/txn=     21.4 us  mean/row=  23.95 us
+  update p50/txn=     16.3 us  mean/row=  16.97 us
+  delete p50/txn=     21.1 us  mean/row=  23.38 us
+perf mech=base    pre_build=0 n=20000 batch=1 uniq=1
+  insert p50/txn=     36.0 us  mean/row=  40.32 us
+  update p50/txn=     36.3 us  mean/row=  38.63 us
+  delete p50/txn=     40.5 us  mean/row=  44.60 us
+perf mech=rec     pre_build=0 n=20000 batch=1 uniq=1
+  insert p50/txn=     35.7 us  mean/row=  39.75 us
+  update p50/txn=     36.0 us  mean/row=  38.16 us
+  delete p50/txn=     40.2 us  mean/row=  44.04 us
+perf mech=before  pre_build=0 n=20000 batch=1 uniq=1
+  insert p50/txn=     37.8 us  mean/row=  42.47 us
+  update p50/txn=     38.7 us  mean/row=  40.87 us
+  delete p50/txn=     40.5 us  mean/row=  44.96 us
+perf mech=pre     pre_build=1 n=20000 batch=1 uniq=1
+  insert p50/txn=     37.3 us  mean/row=  41.83 us
+  update p50/txn=     37.3 us  mean/row=  39.60 us
+  delete p50/txn=     43.2 us  mean/row=  47.64 us
+perf mech=none    pre_build=0 n=20000 batch=1000 uniq=1
+  insert p50/txn=   2012.9 us  mean/row=   2.21 us
+  update p50/txn=    856.6 us  mean/row=   0.88 us
+  delete p50/txn=   1424.1 us  mean/row=   1.55 us
+perf mech=nonepre pre_build=1 n=20000 batch=1000 uniq=1
+  insert p50/txn=   2031.7 us  mean/row=   2.24 us
+  update p50/txn=    875.6 us  mean/row=   0.88 us
+  delete p50/txn=   1449.4 us  mean/row=   1.60 us
+perf mech=other   pre_build=1 n=20000 batch=1000 uniq=1
+  insert p50/txn=   2118.5 us  mean/row=   2.58 us
+  update p50/txn=    872.0 us  mean/row=   0.87 us
+  delete p50/txn=   1418.3 us  mean/row=   1.54 us
+perf mech=base    pre_build=0 n=20000 batch=1000 uniq=1
+  insert p50/txn=   5142.8 us  mean/row=   5.32 us
+  update p50/txn=   4936.2 us  mean/row=   5.51 us
+  delete p50/txn=   5528.7 us  mean/row=   5.85 us
+perf mech=rec     pre_build=0 n=20000 batch=1000 uniq=1
+  insert p50/txn=   5135.1 us  mean/row=   5.42 us
+  update p50/txn=   4907.2 us  mean/row=   5.53 us
+  delete p50/txn=   5316.2 us  mean/row=   5.50 us
+perf mech=before  pre_build=0 n=20000 batch=1000 uniq=1
+  insert p50/txn=   6912.3 us  mean/row=   7.10 us
+  update p50/txn=   7131.4 us  mean/row=   7.51 us
+  delete p50/txn=   5433.8 us  mean/row=   5.63 us
+perf mech=pre     pre_build=1 n=20000 batch=1000 uniq=1
+  insert p50/txn=   6189.9 us  mean/row=   6.65 us
+  update p50/txn=   5906.4 us  mean/row=   6.08 us
+  delete p50/txn=   7583.7 us  mean/row=   7.82 us
+perf mech=none    pre_build=0 n=20000 batch=1 uniq=0
+  insert p50/txn=     17.0 us  mean/row=  18.14 us
+  update p50/txn=     16.5 us  mean/row=  17.13 us
+  delete p50/txn=     16.6 us  mean/row=  18.07 us
+perf mech=nonepre pre_build=1 n=20000 batch=1 uniq=0
+  insert p50/txn=     16.7 us  mean/row=  17.78 us
+  update p50/txn=     16.3 us  mean/row=  16.99 us
+  delete p50/txn=     16.4 us  mean/row=  18.00 us
+perf mech=other   pre_build=1 n=20000 batch=1 uniq=0
+  insert p50/txn=     16.6 us  mean/row=  17.52 us
+  update p50/txn=     16.1 us  mean/row=  16.85 us
+  delete p50/txn=     16.2 us  mean/row=  17.69 us
+perf mech=base    pre_build=0 n=20000 batch=1 uniq=0
+  insert p50/txn=     31.2 us  mean/row=  34.12 us
+  update p50/txn=     36.1 us  mean/row=  37.82 us
+  delete p50/txn=     35.4 us  mean/row=  38.49 us
+perf mech=rec     pre_build=0 n=20000 batch=1 uniq=0
+  insert p50/txn=     31.3 us  mean/row=  34.02 us
+  update p50/txn=     36.2 us  mean/row=  38.30 us
+  delete p50/txn=     35.5 us  mean/row=  38.62 us
+perf mech=before  pre_build=0 n=20000 batch=1 uniq=0
+  insert p50/txn=     31.4 us  mean/row=  34.71 us
+  update p50/txn=     36.2 us  mean/row=  38.45 us
+  delete p50/txn=     35.6 us  mean/row=  39.09 us
+perf mech=pre     pre_build=1 n=20000 batch=1 uniq=0
+  insert p50/txn=     33.1 us  mean/row=  35.67 us
+  update p50/txn=     37.7 us  mean/row=  39.68 us
+  delete p50/txn=     39.0 us  mean/row=  42.55 us
+perf mech=none    pre_build=0 n=20000 batch=1000 uniq=0
+  insert p50/txn=   1272.2 us  mean/row=   1.27 us
+  update p50/txn=    880.6 us  mean/row=   1.02 us
+  delete p50/txn=    727.4 us  mean/row=   0.74 us
+perf mech=nonepre pre_build=1 n=20000 batch=1000 uniq=0
+  insert p50/txn=   1255.4 us  mean/row=   1.25 us
+  update p50/txn=    885.2 us  mean/row=   1.04 us
+  delete p50/txn=    784.5 us  mean/row=   0.77 us
+perf mech=other   pre_build=1 n=20000 batch=1000 uniq=0
+  insert p50/txn=   1291.5 us  mean/row=   1.29 us
+  update p50/txn=    898.6 us  mean/row=   1.04 us
+  delete p50/txn=    764.9 us  mean/row=   0.77 us
+perf mech=base    pre_build=0 n=20000 batch=1000 uniq=0
+  insert p50/txn=   4047.9 us  mean/row=   4.02 us
+  update p50/txn=   4807.3 us  mean/row=   4.97 us
+  delete p50/txn=   4375.5 us  mean/row=   4.97 us
+perf mech=rec     pre_build=0 n=20000 batch=1000 uniq=0
+  insert p50/txn=   4031.3 us  mean/row=   4.09 us
+  update p50/txn=   4807.0 us  mean/row=   4.97 us
+  delete p50/txn=   4381.9 us  mean/row=   4.53 us
+perf mech=before  pre_build=0 n=20000 batch=1000 uniq=0
+  insert p50/txn=   4090.6 us  mean/row=   4.14 us
+  update p50/txn=   4671.3 us  mean/row=   4.83 us
+  delete p50/txn=   4335.3 us  mean/row=   4.47 us
+perf mech=pre     pre_build=1 n=20000 batch=1000 uniq=0
+  insert p50/txn=   5316.9 us  mean/row=   5.35 us
+  update p50/txn=   6391.6 us  mean/row=   6.91 us
+  delete p50/txn=   7170.3 us  mean/row=   7.67 us
+perf mech=none    pre_build=0 n=20000 batch=1 uniq=1
+  insert p50/txn=     21.6 us  mean/row=  24.29 us
+  update p50/txn=     16.5 us  mean/row=  17.22 us
+  delete p50/txn=     21.4 us  mean/row=  23.88 us
+perf mech=nonepre pre_build=1 n=20000 batch=1 uniq=1
+  insert p50/txn=     21.2 us  mean/row=  23.72 us
+  update p50/txn=     16.2 us  mean/row=  16.82 us
+  delete p50/txn=     20.8 us  mean/row=  23.02 us
+perf mech=other   pre_build=1 n=20000 batch=1 uniq=1
+  insert p50/txn=     21.4 us  mean/row=  23.97 us
+  update p50/txn=     16.2 us  mean/row=  16.66 us
+  delete p50/txn=     20.9 us  mean/row=  23.00 us
+perf mech=base    pre_build=0 n=20000 batch=1 uniq=1
+  insert p50/txn=     36.4 us  mean/row=  40.23 us
+  update p50/txn=     36.4 us  mean/row=  38.55 us
+  delete p50/txn=     40.6 us  mean/row=  44.43 us
+perf mech=rec     pre_build=0 n=20000 batch=1 uniq=1
+  insert p50/txn=     35.9 us  mean/row=  40.00 us
+  update p50/txn=     36.0 us  mean/row=  37.88 us
+  delete p50/txn=     40.2 us  mean/row=  44.20 us
+perf mech=before  pre_build=0 n=20000 batch=1 uniq=1
+  insert p50/txn=     38.3 us  mean/row=  42.56 us
+  update p50/txn=     39.0 us  mean/row=  41.49 us
+  delete p50/txn=     41.0 us  mean/row=  45.12 us
+perf mech=pre     pre_build=1 n=20000 batch=1 uniq=1
+  insert p50/txn=     37.6 us  mean/row=  41.92 us
+  update p50/txn=     37.5 us  mean/row=  39.37 us
+  delete p50/txn=     43.2 us  mean/row=  47.25 us
+perf mech=none    pre_build=0 n=20000 batch=1000 uniq=1
+  insert p50/txn=   1995.4 us  mean/row=   2.21 us
+  update p50/txn=    858.8 us  mean/row=   0.88 us
+  delete p50/txn=   1380.8 us  mean/row=   1.58 us
+perf mech=nonepre pre_build=1 n=20000 batch=1000 uniq=1
+  insert p50/txn=   2069.8 us  mean/row=   2.25 us
+  update p50/txn=    868.4 us  mean/row=   0.88 us
+  delete p50/txn=   1373.1 us  mean/row=   1.53 us
+perf mech=other   pre_build=1 n=20000 batch=1000 uniq=1
+  insert p50/txn=   2050.3 us  mean/row=   2.24 us
+  update p50/txn=    879.3 us  mean/row=   0.88 us
+  delete p50/txn=   1469.8 us  mean/row=   1.59 us
+perf mech=base    pre_build=0 n=20000 batch=1000 uniq=1
+  insert p50/txn=   5063.2 us  mean/row=   5.23 us
+  update p50/txn=   4702.3 us  mean/row=   4.97 us
+  delete p50/txn=   5379.6 us  mean/row=   5.54 us
+perf mech=rec     pre_build=0 n=20000 batch=1000 uniq=1
+  insert p50/txn=   5119.8 us  mean/row=   5.28 us
+  update p50/txn=   4805.9 us  mean/row=   4.96 us
+  delete p50/txn=   5315.0 us  mean/row=   5.46 us
+perf mech=before  pre_build=0 n=20000 batch=1000 uniq=1
+  insert p50/txn=   6975.9 us  mean/row=   7.72 us
+  update p50/txn=   7319.8 us  mean/row=   7.43 us
+  delete p50/txn=   5629.3 us  mean/row=   6.07 us
+perf mech=pre     pre_build=1 n=20000 batch=1000 uniq=1
+  insert p50/txn=   6295.1 us  mean/row=   6.53 us
+  update p50/txn=   6069.2 us  mean/row=   6.32 us
+  delete p50/txn=   7806.1 us  mean/row=   8.05 us
+perf mech=none    pre_build=0 n=20000 batch=1 uniq=0
+  insert p50/txn=     16.8 us  mean/row=  18.03 us
+  update p50/txn=     16.3 us  mean/row=  16.79 us
+  delete p50/txn=     16.4 us  mean/row=  17.91 us
+perf mech=nonepre pre_build=1 n=20000 batch=1 uniq=0
+  insert p50/txn=     16.8 us  mean/row=  18.10 us
+  update p50/txn=     16.4 us  mean/row=  17.07 us
+  delete p50/txn=     16.5 us  mean/row=  18.06 us
+perf mech=other   pre_build=1 n=20000 batch=1 uniq=0
+  insert p50/txn=     16.6 us  mean/row=  17.72 us
+  update p50/txn=     16.3 us  mean/row=  16.64 us
+  delete p50/txn=     16.4 us  mean/row=  17.82 us
+perf mech=base    pre_build=0 n=20000 batch=1 uniq=0
+  insert p50/txn=     31.3 us  mean/row=  33.63 us
+  update p50/txn=     36.4 us  mean/row=  38.68 us
+  delete p50/txn=     35.6 us  mean/row=  38.83 us
+perf mech=rec     pre_build=0 n=20000 batch=1 uniq=0
+  insert p50/txn=     31.3 us  mean/row=  33.73 us
+  update p50/txn=     36.2 us  mean/row=  38.07 us
+  delete p50/txn=     35.6 us  mean/row=  38.74 us
+perf mech=before  pre_build=0 n=20000 batch=1 uniq=0
+  insert p50/txn=     31.6 us  mean/row=  34.39 us
+  update p50/txn=     36.5 us  mean/row=  38.46 us
+  delete p50/txn=     35.9 us  mean/row=  39.55 us
+perf mech=pre     pre_build=1 n=20000 batch=1 uniq=0
+  insert p50/txn=     33.1 us  mean/row=  35.64 us
+  update p50/txn=     37.7 us  mean/row=  40.06 us
+  delete p50/txn=     38.9 us  mean/row=  42.32 us
+perf mech=none    pre_build=0 n=20000 batch=1000 uniq=0
+  insert p50/txn=   1289.0 us  mean/row=   1.30 us
+  update p50/txn=    886.5 us  mean/row=   1.03 us
+  delete p50/txn=    743.3 us  mean/row=   0.76 us
+perf mech=nonepre pre_build=1 n=20000 batch=1000 uniq=0
+  insert p50/txn=   1298.9 us  mean/row=   1.31 us
+  update p50/txn=    894.6 us  mean/row=   1.03 us
+  delete p50/txn=    760.3 us  mean/row=   0.77 us
+perf mech=other   pre_build=1 n=20000 batch=1000 uniq=0
+  insert p50/txn=   1300.0 us  mean/row=   1.30 us
+  update p50/txn=    903.1 us  mean/row=   1.05 us
+  delete p50/txn=    762.2 us  mean/row=   0.77 us
+perf mech=base    pre_build=0 n=20000 batch=1000 uniq=0
+  insert p50/txn=   3975.7 us  mean/row=   3.96 us
+  update p50/txn=   4680.2 us  mean/row=   4.90 us
+  delete p50/txn=   4425.2 us  mean/row=   4.71 us
+perf mech=rec     pre_build=0 n=20000 batch=1000 uniq=0
+  insert p50/txn=   3976.5 us  mean/row=   3.99 us
+  update p50/txn=   4703.8 us  mean/row=   5.11 us
+  delete p50/txn=   4417.1 us  mean/row=   4.56 us
+perf mech=before  pre_build=0 n=20000 batch=1000 uniq=0
+  insert p50/txn=   3998.8 us  mean/row=   4.01 us
+  update p50/txn=   4668.6 us  mean/row=   5.08 us
+  delete p50/txn=   4339.4 us  mean/row=   4.46 us
+perf mech=pre     pre_build=1 n=20000 batch=1000 uniq=0
+  insert p50/txn=   5396.7 us  mean/row=   5.42 us
+  update p50/txn=   6247.5 us  mean/row=   6.44 us
+  delete p50/txn=   6778.0 us  mean/row=   6.92 us
+perf mech=none    pre_build=0 n=20000 batch=1 uniq=1
+  insert p50/txn=     21.5 us  mean/row=  24.13 us
+  update p50/txn=     16.4 us  mean/row=  17.18 us
+  delete p50/txn=     21.1 us  mean/row=  23.32 us
+perf mech=nonepre pre_build=1 n=20000 batch=1 uniq=1
+  insert p50/txn=     21.3 us  mean/row=  24.55 us
+  update p50/txn=     16.1 us  mean/row=  16.69 us
+  delete p50/txn=     20.8 us  mean/row=  23.14 us
+perf mech=other   pre_build=1 n=20000 batch=1 uniq=1
+  insert p50/txn=     21.4 us  mean/row=  23.89 us
+  update p50/txn=     16.4 us  mean/row=  17.33 us
+  delete p50/txn=     20.9 us  mean/row=  23.25 us
+perf mech=base    pre_build=0 n=20000 batch=1 uniq=1
+  insert p50/txn=     36.0 us  mean/row=  40.18 us
+  update p50/txn=     36.3 us  mean/row=  38.20 us
+  delete p50/txn=     40.6 us  mean/row=  44.73 us
+perf mech=rec     pre_build=0 n=20000 batch=1 uniq=1
+  insert p50/txn=     36.1 us  mean/row=  40.37 us
+  update p50/txn=     36.3 us  mean/row=  38.12 us
+  delete p50/txn=     40.5 us  mean/row=  44.13 us
+perf mech=before  pre_build=0 n=20000 batch=1 uniq=1
+  insert p50/txn=     38.1 us  mean/row=  42.36 us
+  update p50/txn=     38.8 us  mean/row=  40.84 us
+  delete p50/txn=     40.6 us  mean/row=  44.44 us
+perf mech=pre     pre_build=1 n=20000 batch=1 uniq=1
+  insert p50/txn=     37.5 us  mean/row=  42.18 us
+  update p50/txn=     37.5 us  mean/row=  39.67 us
+  delete p50/txn=     43.1 us  mean/row=  46.81 us
+perf mech=none    pre_build=0 n=20000 batch=1000 uniq=1
+  insert p50/txn=   2017.9 us  mean/row=   2.23 us
+  update p50/txn=    855.8 us  mean/row=   0.86 us
+  delete p50/txn=   1389.1 us  mean/row=   1.54 us
+perf mech=nonepre pre_build=1 n=20000 batch=1000 uniq=1
+  insert p50/txn=   2008.6 us  mean/row=   2.24 us
+  update p50/txn=    848.1 us  mean/row=   0.91 us
+  delete p50/txn=   1379.8 us  mean/row=   1.61 us
+perf mech=other   pre_build=1 n=20000 batch=1000 uniq=1
+  insert p50/txn=   2032.7 us  mean/row=   2.31 us
+  update p50/txn=    876.0 us  mean/row=   0.88 us
+  delete p50/txn=   1398.3 us  mean/row=   1.54 us
+perf mech=base    pre_build=0 n=20000 batch=1000 uniq=1
+  insert p50/txn=   5146.4 us  mean/row=   5.43 us
+  update p50/txn=   4827.6 us  mean/row=   5.30 us
+  delete p50/txn=   5387.2 us  mean/row=   5.66 us
+perf mech=rec     pre_build=0 n=20000 batch=1000 uniq=1
+  insert p50/txn=   5078.2 us  mean/row=   5.22 us
+  update p50/txn=   4824.2 us  mean/row=   5.03 us
+  delete p50/txn=   5400.4 us  mean/row=   5.57 us
+perf mech=before  pre_build=0 n=20000 batch=1000 uniq=1
+  insert p50/txn=   6818.6 us  mean/row=   7.19 us
+  update p50/txn=   7338.1 us  mean/row=   7.57 us
+  delete p50/txn=   5628.7 us  mean/row=   5.80 us
+perf mech=pre     pre_build=1 n=20000 batch=1000 uniq=1
+  insert p50/txn=   6544.8 us  mean/row=   6.89 us
+  update p50/txn=   6049.5 us  mean/row=   6.37 us
+  delete p50/txn=   7775.5 us  mean/row=   8.02 us
+perf mech=none    pre_build=0 n=20000 batch=1 uniq=0
+  insert p50/txn=     17.0 us  mean/row=  18.29 us
+  update p50/txn=     16.4 us  mean/row=  17.33 us
+  delete p50/txn=     16.5 us  mean/row=  18.07 us
+perf mech=nonepre pre_build=1 n=20000 batch=1 uniq=0
+  insert p50/txn=     16.6 us  mean/row=  17.59 us
+  update p50/txn=     16.1 us  mean/row=  16.77 us
+  delete p50/txn=     16.3 us  mean/row=  17.73 us
+perf mech=other   pre_build=1 n=20000 batch=1 uniq=0
+  insert p50/txn=     16.5 us  mean/row=  17.49 us
+  update p50/txn=     16.2 us  mean/row=  16.79 us
+  delete p50/txn=     16.3 us  mean/row=  17.90 us
+perf mech=base    pre_build=0 n=20000 batch=1 uniq=0
+  insert p50/txn=     31.3 us  mean/row=  33.89 us
+  update p50/txn=     36.3 us  mean/row=  38.31 us
+  delete p50/txn=     35.7 us  mean/row=  38.85 us
+perf mech=rec     pre_build=0 n=20000 batch=1 uniq=0
+  insert p50/txn=     31.3 us  mean/row=  34.13 us
+  update p50/txn=     36.2 us  mean/row=  38.32 us
+  delete p50/txn=     35.5 us  mean/row=  38.35 us
+perf mech=before  pre_build=0 n=20000 batch=1 uniq=0
+  insert p50/txn=     31.5 us  mean/row=  34.04 us
+  update p50/txn=     36.5 us  mean/row=  38.47 us
+  delete p50/txn=     36.0 us  mean/row=  39.19 us
+perf mech=pre     pre_build=1 n=20000 batch=1 uniq=0
+  insert p50/txn=     32.8 us  mean/row=  35.58 us
+  update p50/txn=     37.6 us  mean/row=  39.74 us
+  delete p50/txn=     38.7 us  mean/row=  41.88 us
+perf mech=none    pre_build=0 n=20000 batch=1000 uniq=0
+  insert p50/txn=   1287.8 us  mean/row=   1.31 us
+  update p50/txn=    886.6 us  mean/row=   1.02 us
+  delete p50/txn=    738.2 us  mean/row=   0.75 us
+perf mech=nonepre pre_build=1 n=20000 batch=1000 uniq=0
+  insert p50/txn=   1269.8 us  mean/row=   1.28 us
+  update p50/txn=    880.8 us  mean/row=   1.03 us
+  delete p50/txn=    747.8 us  mean/row=   0.76 us
+perf mech=other   pre_build=1 n=20000 batch=1000 uniq=0
+  insert p50/txn=   1314.1 us  mean/row=   1.32 us
+  update p50/txn=    929.7 us  mean/row=   1.08 us
+  delete p50/txn=    776.8 us  mean/row=   0.80 us
+perf mech=base    pre_build=0 n=20000 batch=1000 uniq=0
+  insert p50/txn=   3954.5 us  mean/row=   3.94 us
+  update p50/txn=   4701.2 us  mean/row=   5.38 us
+  delete p50/txn=   4383.7 us  mean/row=   4.52 us
+perf mech=rec     pre_build=0 n=20000 batch=1000 uniq=0
+  insert p50/txn=   3846.0 us  mean/row=   3.88 us
+  update p50/txn=   4632.0 us  mean/row=   4.81 us
+  delete p50/txn=   4293.8 us  mean/row=   4.43 us
+perf mech=before  pre_build=0 n=20000 batch=1000 uniq=0
+  insert p50/txn=   4137.5 us  mean/row=   4.16 us
+  update p50/txn=   4672.3 us  mean/row=   4.86 us
+  delete p50/txn=   4374.4 us  mean/row=   4.59 us
+perf mech=pre     pre_build=1 n=20000 batch=1000 uniq=0
+  insert p50/txn=   5130.6 us  mean/row=   5.15 us
+  update p50/txn=   6115.9 us  mean/row=   6.35 us
+  delete p50/txn=   6694.5 us  mean/row=   7.28 us

@@ -1,0 +1,12 @@
+rep1 commit outcome: prepperf mask=11 rows/member=10 n=300: commit p50=114 us; prepare p50=297 p99=423 us; resolve p50=230 p99=335 us; sidecar avg 44387 bytes
+rep1 commit legacy: prepperf mask=11 rows/member=10 n=300: commit p50=112 us; prepare p50=263 p99=375 us; resolve p50=219 p99=324 us; sidecar avg 40287 bytes
+rep1 abort outcome: prepperf mask=11 rows/member=10 n=300: commit p50=99 us; prepare p50=303 p99=440 us; resolve p50=120 p99=186 us; sidecar avg 46464 bytes
+rep1 abort legacy: prepperf mask=11 rows/member=10 n=300: commit p50=100 us; prepare p50=276 p99=371 us; resolve p50=87 p99=108 us; sidecar avg 42364 bytes
+rep2 commit outcome: prepperf mask=11 rows/member=10 n=300: commit p50=113 us; prepare p50=296 p99=411 us; resolve p50=226 p99=338 us; sidecar avg 44387 bytes
+rep2 commit legacy: prepperf mask=11 rows/member=10 n=300: commit p50=113 us; prepare p50=260 p99=376 us; resolve p50=210 p99=302 us; sidecar avg 40287 bytes
+rep2 abort outcome: prepperf mask=11 rows/member=10 n=300: commit p50=97 us; prepare p50=300 p99=391 us; resolve p50=118 p99=148 us; sidecar avg 46464 bytes
+rep2 abort legacy: prepperf mask=11 rows/member=10 n=300: commit p50=102 us; prepare p50=278 p99=390 us; resolve p50=89 p99=125 us; sidecar avg 42364 bytes
+rep3 commit outcome: prepperf mask=11 rows/member=10 n=300: commit p50=115 us; prepare p50=305 p99=480 us; resolve p50=230 p99=360 us; sidecar avg 44387 bytes
+rep3 commit legacy: prepperf mask=11 rows/member=10 n=300: commit p50=113 us; prepare p50=258 p99=385 us; resolve p50=211 p99=306 us; sidecar avg 40287 bytes
+rep3 abort outcome: prepperf mask=11 rows/member=10 n=300: commit p50=98 us; prepare p50=301 p99=404 us; resolve p50=119 p99=149 us; sidecar avg 46464 bytes
+rep3 abort legacy: prepperf mask=11 rows/member=10 n=300: commit p50=101 us; prepare p50=278 p99=393 us; resolve p50=88 p99=117 us; sidecar avg 42364 bytes

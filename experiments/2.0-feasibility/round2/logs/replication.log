@@ -1,0 +1,254 @@
+##### replprep commit
+PASS stream 0 starts at frame 0 (origin = database file)
+PASS stream 1 starts at frame 0 (origin = database file)
+PASS stream 2 starts at frame 0 (origin = database file)
+  [after commit + cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after prepare (hidden commit rolled back)] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  cut k=2
+  TRUNCATE checkpoint of member 0 while prepared: ran=true
+  resolve commit: committed
+  [after resolve] m0: seen=1625 copied=0 live=1625; m1: seen=1627 copied=3 live=1627; m2: seen=3 copied=3 live=3; copy_lag=13385880 B
+  [after a later commit + cut] m0: seen=1869 copied=1869 live=1869; m1: seen=1871 copied=1871 live=1871; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  TRUNCATE checkpoints at the end: { true, true, true }
+PASS history not invalidated (null)
+  envelope page records replayed per member: { 1744, 1743, 119 }
+PASS the outcome row replicated: replica says 1, expected 1
+PASS replayed origin + archives: integrity ok
+PASS replayed archives equal the live set (72ad325ac00a1ae9 vs 72ad325ac00a1ae9)
+replprep commit: 0 failures
+##### replprep abort
+PASS stream 0 starts at frame 0 (origin = database file)
+PASS stream 1 starts at frame 0 (origin = database file)
+PASS stream 2 starts at frame 0 (origin = database file)
+  [after commit + cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after prepare (hidden commit rolled back)] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  cut k=2
+  TRUNCATE checkpoint of member 0 while prepared: ran=true
+  resolve abort: aborted
+  [after resolve] m0: seen=1 copied=0 live=1; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=4120 B
+  [after a later commit + cut] m0: seen=114 copied=114 live=114; m1: seen=116 copied=116 live=116; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  TRUNCATE checkpoints at the end: { true, true, true }
+PASS history not invalidated (null)
+  envelope page records replayed per member: { 233, 232, 119 }
+PASS the outcome row replicated: replica says 2, expected 2
+PASS replayed origin + archives: integrity ok
+PASS replayed archives equal the live set (f5ec36a3deae215a vs f5ec36a3deae215a)
+replprep abort: 0 failures
+##### control REPLAY_DROP
+PASS the outcome row replicated: replica says 1, expected 1
+FAIL replayed origin + archives: integrity ok
+FAIL replayed archives equal the live set (2dd838f4d950dc0 vs 72ad325ac00a1ae9)
+replprep commit: 2 failures
+##### window (fixed replLive): commit, B open
+--- B while A is paused inside its prepare window
+  [second handle after open] m0: seen=3 copied=3 live=1628; m1: seen=3 copied=3 live=1627; m2: seen=3 copied=3 live=3; copy_lag=0 B
+A exit 0
+--- A
+PASS stream 0 starts at frame 0 (origin = database file)
+PASS stream 1 starts at frame 0 (origin = database file)
+PASS stream 2 starts at frame 0 (origin = database file)
+  [after commit + cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after prepare (hidden commit rolled back)] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  cut k=2
+  TRUNCATE checkpoint of member 0 while prepared: ran=true
+  resolve commit: committed
+  [after resolve] m0: seen=1625 copied=0 live=1625; m1: seen=1627 copied=3 live=1627; m2: seen=3 copied=3 live=3; copy_lag=13385880 B
+  [after a later commit + cut] m0: seen=1869 copied=1869 live=1869; m1: seen=1871 copied=1871 live=1871; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  TRUNCATE checkpoints at the end: { true, true, true }
+PASS history not invalidated (null)
+  envelope page records replayed per member: { 1744, 1743, 119 }
+PASS the outcome row replicated: replica says 1, expected 1
+PASS replayed origin + archives: integrity ok
+PASS replayed archives equal the live set (72ad325ac00a1ae9 vs 72ad325ac00a1ae9)
+replprep commit: 0 failures
+##### window (fixed replLive): abort, B open
+--- B while A is paused inside its prepare window
+  [second handle after open] m0: seen=3 copied=3 live=1628; m1: seen=3 copied=3 live=1627; m2: seen=3 copied=3 live=3; copy_lag=0 B
+A exit 0
+--- A
+PASS stream 0 starts at frame 0 (origin = database file)
+PASS stream 1 starts at frame 0 (origin = database file)
+PASS stream 2 starts at frame 0 (origin = database file)
+  [after commit + cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after prepare (hidden commit rolled back)] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  cut k=2
+  TRUNCATE checkpoint of member 0 while prepared: ran=true
+  resolve abort: aborted
+  [after resolve] m0: seen=1 copied=0 live=1; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=4120 B
+  [after a later commit + cut] m0: seen=114 copied=114 live=114; m1: seen=116 copied=116 live=116; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  TRUNCATE checkpoints at the end: { true, true, true }
+PASS history not invalidated (null)
+  envelope page records replayed per member: { 233, 232, 119 }
+PASS the outcome row replicated: replica says 2, expected 2
+PASS replayed origin + archives: integrity ok
+PASS replayed archives equal the live set (f5ec36a3deae215a vs f5ec36a3deae215a)
+replprep abort: 0 failures
+##### window (fixed replLive): abort, B cut
+--- B while A is paused inside its prepare window
+  [second handle after its cut] m0: seen=3 copied=3 live=1628; m1: seen=3 copied=3 live=1627; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  second handle cut k=2
+A exit 0
+--- A
+PASS stream 0 starts at frame 0 (origin = database file)
+PASS stream 1 starts at frame 0 (origin = database file)
+PASS stream 2 starts at frame 0 (origin = database file)
+  [after commit + cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after prepare (hidden commit rolled back)] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  cut k=3
+  TRUNCATE checkpoint of member 0 while prepared: ran=true
+  resolve abort: aborted
+  [after resolve] m0: seen=1 copied=0 live=1; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=4120 B
+  [after a later commit + cut] m0: seen=114 copied=114 live=114; m1: seen=116 copied=116 live=116; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  TRUNCATE checkpoints at the end: { true, true, true }
+PASS history not invalidated (null)
+  envelope page records replayed per member: { 233, 232, 119 }
+PASS the outcome row replicated: replica says 2, expected 2
+PASS replayed origin + archives: integrity ok
+PASS replayed archives equal the live set (f5ec36a3deae215a vs f5ec36a3deae215a)
+replprep abort: 0 failures
+##### window, lag limit 1 MiB (fixed)
+--- B while A is paused inside its prepare window
+  [second handle after open] m0: seen=3 copied=3 live=1628; m1: seen=3 copied=3 live=1627; m2: seen=3 copied=3 live=3; copy_lag=0 B
+A exit 0
+--- A
+PASS stream 0 starts at frame 0 (origin = database file)
+PASS stream 1 starts at frame 0 (origin = database file)
+PASS stream 2 starts at frame 0 (origin = database file)
+  [after commit + cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after prepare (hidden commit rolled back)] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  cut k=2
+  TRUNCATE checkpoint of member 0 while prepared: ran=true
+  resolve abort: aborted
+  [after resolve] m0: seen=1 copied=0 live=1; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=4120 B
+  [after a later commit + cut] m0: seen=114 copied=114 live=114; m1: seen=116 copied=116 live=116; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  TRUNCATE checkpoints at the end: { true, true, true }
+PASS history not invalidated (null)
+  envelope page records replayed per member: { 233, 232, 119 }
+PASS the outcome row replicated: replica says 2, expected 2
+PASS replayed origin + archives: integrity ok
+PASS replayed archives equal the live set (f5ec36a3deae215a vs f5ec36a3deae215a)
+replprep abort: 0 failures
+##### control repl-live-raw in B (= baseline behaviour): abort open
+--- B while A is paused inside its prepare window
+  [second handle after open] m0: seen=1628 copied=3 live=1628; m1: seen=1627 copied=3 live=1627; m2: seen=3 copied=3 live=3; copy_lag=13385880 B
+A exit 0
+--- A
+PASS stream 0 starts at frame 0 (origin = database file)
+PASS stream 1 starts at frame 0 (origin = database file)
+PASS stream 2 starts at frame 0 (origin = database file)
+  [after commit + cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after prepare (hidden commit rolled back)] m0: seen=1628 copied=3 live=3; m1: seen=1627 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=13385880 B
+  [after cut] m0: seen=1628 copied=3 live=3; m1: seen=1627 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=13385880 B
+  cut k=2
+  TRUNCATE checkpoint of member 0 while prepared: ran=false
+  resolve abort: aborted
+  [after resolve] m0: seen=1628 copied=3 live=4; m1: seen=1627 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=13385880 B
+  [after a later commit + cut] m0: seen=1628 copied=117 live=117; m1: seen=1627 copied=116 live=116; m2: seen=3 copied=3 live=3; copy_lag=12450640 B
+  TRUNCATE checkpoints at the end: { false, false, true }
+PASS history not invalidated (null)
+  envelope page records replayed per member: { 233, 232, 119 }
+PASS the outcome row replicated: replica says 2, expected 2
+PASS replayed origin + archives: integrity ok
+PASS replayed archives equal the live set (f5ec36a3deae215a vs f5ec36a3deae215a)
+replprep abort: 0 failures
+##### control repl-live-raw in B, lag limit 1 MiB
+--- B while A is paused inside its prepare window
+  [second handle after open] m0: seen=1628 copied=3 live=1628; m1: seen=1627 copied=3 live=1627; m2: seen=3 copied=3 live=3; copy_lag=13385880 B
+A exit 1
+--- A
+PASS stream 0 starts at frame 0 (origin = database file)
+PASS stream 1 starts at frame 0 (origin = database file)
+PASS stream 2 starts at frame 0 (origin = database file)
+  [after commit + cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after prepare (hidden commit rolled back)] m0: seen=1628 copied=3 live=3; m1: seen=1627 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=13385880 B
+  [after cut] m0: seen=1628 copied=3 live=3; m1: seen=1627 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=13385880 B
+  cut k=2
+  TRUNCATE checkpoint of member 0 while prepared: ran=true
+  resolve abort: aborted
+  [after resolve] m0: seen=1628 copied=3 live=1; m1: seen=1627 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=6695000 B
+error replprep ReplicationHistoryInvalidated
+##### control no-window-cut in B's cut: abort
+--- B while A is paused inside its prepare window
+error replcut ReplicationHistoryDiscontinuity
+A exit 1
+--- A
+PASS stream 0 starts at frame 0 (origin = database file)
+PASS stream 1 starts at frame 0 (origin = database file)
+PASS stream 2 starts at frame 0 (origin = database file)
+  [after commit + cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after prepare (hidden commit rolled back)] m0: seen=1628 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=6695000 B
+error replprep ReplicationHistoryDiscontinuity
+##### promosim W=011 promotion member 0 alloc=0
+PASS T rebuilt the hold from the sidecar
+  T resolve: committed recorded=true
+  T member 0: rows 2834, prepared rows (k>200000) 1500, promotion-updated rows 0
+  S member 0: rows 2834, prepared rows (k>200000) 1500
+  W=011 promotion writes member 0
+PASS T integrity after resolution: ok
+PASS W member 1: T equals S after COMMIT
+PASS T keeps the promotion write (rows 2/2)
+promosim: 0 failures
+##### promosim W=011 promotion member 2 alloc=0
+PASS T rebuilt the hold from the sidecar
+  T resolve: committed recorded=true
+  T member 2: rows 2000, prepared rows (k>200000) 0, promotion-updated rows 60
+  S member 2: rows 2000, prepared rows (k>200000) 0
+  W=011 promotion writes member 2
+PASS T integrity after resolution: ok
+PASS W member 0: T equals S after COMMIT
+PASS W member 1: T equals S after COMMIT
+PASS T keeps the promotion write (rows 2/2)
+PASS member 2 on T is exactly its promotion state
+promosim: 0 failures
+##### promosim W=110 promotion member 0 alloc=0
+PASS T rebuilt the hold from the sidecar
+  T resolve: committed recorded=true
+  T member 0: rows 2000, prepared rows (k>200000) 0, promotion-updated rows 60
+  S member 0: rows 2000, prepared rows (k>200000) 0
+  W=110 promotion writes member 0
+PASS T integrity after resolution: ok
+PASS W member 1: T equals S after COMMIT
+PASS W member 2: T equals S after COMMIT
+PASS T keeps the promotion write (rows 2/2)
+PASS member 0 on T is exactly its promotion state
+promosim: 0 failures
+##### promosim W=011 promotion member 0 alloc=1
+PASS T rebuilt the hold from the sidecar
+  T resolve: committed recorded=true
+  T member 0: rows 2834, prepared rows (k>200000) 1500, promotion-updated rows 0
+  S member 0: rows 2834, prepared rows (k>200000) 1500
+  W=011 promotion writes member 0
+FAIL T integrity after resolution: BAD
+PASS W member 1: T equals S after COMMIT
+PASS T keeps the promotion write (rows 2/2)
+promosim: 1 failures
+##### promosim W=011 promotion member 2 alloc=1
+PASS T rebuilt the hold from the sidecar
+  T resolve: committed recorded=true
+  T member 2: rows 2000, prepared rows (k>200000) 0, promotion-updated rows 60
+  S member 2: rows 2000, prepared rows (k>200000) 0
+  W=011 promotion writes member 2
+PASS T integrity after resolution: ok
+PASS W member 0: T equals S after COMMIT
+PASS W member 1: T equals S after COMMIT
+PASS T keeps the promotion write (rows 2/2)
+PASS member 2 on T is exactly its promotion state
+promosim: 0 failures
+##### promosim W=110 promotion member 0 alloc=1
+PASS T rebuilt the hold from the sidecar
+  T resolve: committed recorded=true
+  T member 0: rows 2000, prepared rows (k>200000) 0, promotion-updated rows 60
+  S member 0: rows 2000, prepared rows (k>200000) 0
+  W=110 promotion writes member 0
+PASS T integrity after resolution: ok
+PASS W member 1: T equals S after COMMIT
+PASS W member 2: T equals S after COMMIT
+PASS T keeps the promotion write (rows 2/2)
+PASS member 0 on T is exactly its promotion state
+promosim: 0 failures

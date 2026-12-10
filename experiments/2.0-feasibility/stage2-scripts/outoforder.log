@@ -1,0 +1,70 @@
+[offline resolve num<newest, killed at sync-m0]
+  before: hold 0: state 2 xid 5 w 1 r 0 num 1
+  before: markers 0 4 4 ctr 4
+  resolve exit=137
+  commit on 110 exit=1
+  after: hold 0: state 2 xid 5 w 1 r 0 num 1
+  after: counts 2200 2003 2003 integrity ok
+  after: markers 1 4 4 ctr 4
+  after: member 0 write: error.Busy
+  retry: resolve 5 commit: done
+  final: counts 2200 2003 2003 integrity ok
+  final: markers 1 4 4 ctr 4
+[offline resolve num<newest, killed at phase2]
+  before: hold 0: state 2 xid 5 w 1 r 0 num 1
+  before: markers 0 4 4 ctr 4
+  resolve exit=137
+  commit on 110 exit=1
+  after: hold 0: state 2 xid 5 w 1 r 0 num 1
+  after: counts 2200 2003 2003 integrity ok
+  after: markers 1 4 4 ctr 4
+  after: member 0 write: error.Busy
+  retry: resolve 5 commit: done
+  final: counts 2200 2003 2003 integrity ok
+  final: markers 1 4 4 ctr 4
+[offline resolve num<newest, killed at none]
+  before: hold 0: state 2 xid 5 w 1 r 0 num 1
+  before: markers 0 4 4 ctr 4
+  resolve exit=0
+  commit on 110 exit=1
+  after: counts 2200 2003 2003 integrity ok
+  after: markers 1 4 4 ctr 4
+  after: member 0 writable
+  retry: resolve 5 commit: nothing to do
+  final: counts 2200 2003 2003 integrity ok
+  final: markers 1 4 4 ctr 4
+[online resolve num<newest, killed at sync-m0]
+  before: hold 0: state 2 xid 5 w 1 r 0 num 1
+  before: markers 0 4 4 ctr 4
+  resolve exit=137
+  commit on 110 exit=1
+  after: hold 0: state 2 xid 5 w 1 r 0 num 1
+  after: counts 2000 2003 2003 integrity ok
+  after: markers 0 4 4 ctr 4
+  after: member 0 write: error.Busy
+  retry: resolve 5 commit: done
+  final: counts 2200 2003 2003 integrity ok
+  final: markers 1 4 4 ctr 4
+[online resolve num<newest, killed at phase2]
+  before: hold 0: state 2 xid 5 w 1 r 0 num 1
+  before: markers 0 4 4 ctr 4
+  resolve exit=137
+  commit on 110 exit=1
+  after: hold 0: state 2 xid 5 w 1 r 0 num 1
+  after: counts 2000 2003 2003 integrity ok
+  after: markers 0 4 4 ctr 4
+  after: member 0 write: error.Busy
+  retry: resolve 5 commit: done
+  final: counts 2200 2003 2003 integrity ok
+  final: markers 1 4 4 ctr 4
+[online resolve num<newest, killed at none]
+  before: hold 0: state 2 xid 5 w 1 r 0 num 1
+  before: markers 0 4 4 ctr 4
+  resolve exit=0
+  commit on 110 exit=1
+  after: counts 2200 2003 2003 integrity ok
+  after: markers 1 4 4 ctr 4
+  after: member 0 writable
+  retry: resolve 5 commit: nothing to do
+  final: counts 2200 2003 2003 integrity ok
+  final: markers 1 4 4 ctr 4

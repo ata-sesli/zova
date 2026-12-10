@@ -1024,6 +1024,18 @@ pub fn build(b: *std.Build) void {
         const driver = b.addExecutable(.{ .name = "zova-cwal-membership", .root_module = driver_module });
         const driver_step = b.step("cwal-membership-driver", "Build the CWAL membership torture driver (#295) with test hooks");
         driver_step.dependOn(&b.addInstallArtifact(driver, .{}).step);
+
+        // EXPERIMENT (2.0 feasibility, stage 2): prepared-transaction driver.
+        const exp_prepare_module = b.createModule(.{
+            .root_source_file = b.path("src/exp_prepare_driver.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        exp_prepare_module.addImport("cwal_sys", cwal.sys);
+        exp_prepare_module.addOptions("cwal_options", hooked_options);
+        addSqlite(exp_prepare_module, b, sqlite_lib);
+        const exp_prepare = b.addExecutable(.{ .name = "zova-exp-prepare", .root_module = exp_prepare_module });
+        b.step("exp-prepare", "EXPERIMENT: build the stage 2 prepared-transaction driver").dependOn(&b.addInstallArtifact(exp_prepare, .{}).step);
     }
     test_step.dependOn(cwal_test_step);
 

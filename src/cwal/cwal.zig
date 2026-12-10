@@ -80,6 +80,12 @@ fn slotRun(mask: u32) ?struct { lo: usize, len: usize } {
 /// Every member's marker table, in Zova's private `_zova_` namespace. Row 0
 /// holds `(txn, mask)` in every member; row 1 holds main's writer epoch.
 pub const marker_table = "_zova_cwal_marker";
+/// EXPERIMENT (round 2): every member's prepared-transaction outcomes,
+/// `(xid, outcome)`: 1 committed, 2 aborted. A prepare inserts its own
+/// committed row into its lowest write member, so the captured images carry
+/// it and applying them records the commit atomically; an abort inserts
+/// an aborted row on the same member in a commit of its own.
+pub const outcome_table = "_zova_cwal_outcome";
 const shm_region_size = 32768;
 /// The -shm byte every connection that maps the file holds shared and its
 /// first user holds exclusively while it reinitialises it (sqlite3.c
@@ -1291,10 +1297,20 @@ fn writeThrough(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_i
         .other => "write-other",
     };
     fault.event(tag);
-    const bytes = @as([*]const u8, @ptrCast(buffer.?))[0..@intCast(amount)];
+    var bytes = @as([*]const u8, @ptrCast(buffer.?))[0..@intCast(amount)];
+    var buffer_out = buffer;
+    // EXPERIMENT (stage 2): a prepare's commit frame reaches the disk with
+    // a wrong salt-1, so no WAL recovery ever accepts the prepare's frames.
+    var prep_header: [wal_frame_header_size]u8 = undefined;
     if (f.kind == .wal) {
         if (connFor(f)) |conn| {
             if (!conn.observeWalWrite(f.member, bytes)) return c.SQLITE_IOERR_WRITE;
+            if (conn.prep_xid != 0 and conn.in_commit and bytes.len == wal_frame_header_size and std.mem.readInt(u32, bytes[4..8], .big) != 0 and !fault.mutated("prep-valid-commit-frame")) {
+                prep_header = bytes[0..wal_frame_header_size].*;
+                prep_header[8] ^= 0xff;
+                bytes = &prep_header;
+                buffer_out = &prep_header;
+            }
         }
     }
     if (fault.shouldFail(tag)) {
@@ -1310,7 +1326,7 @@ fn writeThrough(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_i
         overlay.add(pathSlice(f), offset, bytes);
         return c.SQLITE_OK;
     }
-    return realMethods(f).xWrite.?(f.real, buffer, amount, offset);
+    return realMethods(f).xWrite.?(f.real, buffer_out, amount, offset);
 }
 
 fn ioTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_int {
@@ -2104,7 +2120,31 @@ pub const Data = extern struct {
     /// Fenced commits, each at its lowest write slot. Fenced footprints are
     /// disjoint: a fenced slot admits no reservation.
     fenced: [max_members]Entry,
+    /// EXPERIMENT (2.0 feasibility, stage 2): prepared transactions'
+    /// holds. Their write members admit no R EX but the resolver's; their
+    /// read members admit no R EX but a resolver's whose write set holds
+    /// them. `hold_mask`: every active hold's members, for the lock-free
+    /// check in `deathCheckNeeded`.
+    hold_mask: u32,
+    hold_pad: u32,
+    holds: [max_holds]Hold,
 };
+
+/// EXPERIMENT (stage 2): a prepared transaction's hold, at the index of
+/// its sidecar file (`<main>-cwal-prep-<i>`). `state` 1: reserved by a
+/// prepare whose sidecar may not exist yet; 2: prepared (sidecar durable).
+pub const Hold = extern struct {
+    state: u32 = 0,
+    wmask: u32 = 0,
+    rmask: u32 = 0,
+    pad: u32 = 0,
+    num: u64 = 0,
+    xid: u64 = 0,
+};
+pub const max_holds = 8;
+/// EXPERIMENT (stage 2): `Entry.op` bit of a prepare's commit entry. A dead
+/// or failed one is always rolled back, never finished.
+const prep_flag: u32 = 1 << 31;
 
 /// Page shared by every handle of a set (`main.db-cwal-snap`). Updated only
 /// under the page lock: `seq` turns odd, the next version is written into
@@ -2156,7 +2196,7 @@ const snap_page_size = 16384;
 /// (`pinWriteLock`); a build that still takes it would wait on every pin.
 /// 7: `repl` (#358), so that a build without replication never shares a
 /// replicated set's page.
-pub const snap_layout: u32 = 7;
+pub const snap_layout: u32 = 8; // EXPERIMENT: 8 adds Data.holds
 
 comptime {
     std.debug.assert(@sizeOf(Entry) == 32);
@@ -2174,10 +2214,8 @@ comptime {
     std.debug.assert(@offsetOf(Data, "hdr") == 256);
     std.debug.assert(@offsetOf(Data, "commit") == 1744);
     std.debug.assert(@offsetOf(Data, "fenced") == 3792);
-    std.debug.assert(@offsetOf(SnapPage, "stamps") == 9632);
-    std.debug.assert(@offsetOf(SnapPage, "repl") == 11368);
-    std.debug.assert(@sizeOf(ReplShared) == 560);
-    std.debug.assert(@offsetOf(SnapPage, "repl") + @offsetOf(ReplShared, "standby_applied_k") == 11648);
+    std.debug.assert(@offsetOf(Data, "holds") == 4792);
+    std.debug.assert(@sizeOf(Hold) == 32);
     std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
 }
 const ckpt_started: u64 = 1 << 32;
@@ -2238,6 +2276,12 @@ fn readHeaderCopies(f: *File, out: *[48]u8) ?bool {
     return hdrValid(out, &second);
 }
 
+/// EXPERIMENT (round 2): f's live wal-index header's last committed frame.
+pub fn walMx(f: *File) u32 {
+    const l = liveOf(f) orelse return 0;
+    return l.mx;
+}
+
 /// f's member's live WAL, for the source history (#360); null if the
 /// wal-index header is not mapped or not valid.
 fn liveOf(f: *File) ?repl_source.Live {
@@ -2296,6 +2340,9 @@ pub const Txn = enum {
 pub const Options = struct {
     mode: Mode,
     role: Role,
+    /// EXPERIMENT (round 2): create every member's outcome table at a
+    /// writer's open (prepared transactions need it).
+    prepared_outcomes: bool = false,
     synchronous: [:0]const u8 = "FULL",
     cache_pages: i32 = 0,
     /// SQLite's busy timeout, and how long a reservation, a read retry or
@@ -2466,6 +2513,22 @@ pub const Stats = struct {
     fence_recoveries: u64 = 0,
     fence_completed: u64 = 0,
     fence_dropped: u64 = 0,
+    /// EXPERIMENT (stage 2).
+    prep_refusals: u64 = 0,
+    prepared: u64 = 0,
+    resolved: u64 = 0,
+};
+
+/// EXPERIMENT (stage 2): where a prepare's phase two spent its time (ns)
+/// and what it wrote.
+pub const PrepTiming = struct {
+    capture_ns: u64 = 0,
+    sidecar_ns: u64 = 0,
+    rollback_ns: u64 = 0,
+    install_ns: u64 = 0,
+    sidecar_bytes: u64 = 0,
+    pages: u64 = 0,
+    frames_read: u64 = 0,
 };
 
 pub const Conn = struct {
@@ -2598,6 +2661,17 @@ pub const Conn = struct {
     refused: Refusal = .none,
     /// The member this handle checkpoints now (`checkpointMember`).
     ckpt_member: ?u8 = null,
+    /// EXPERIMENT (stage 2). `prep_xid`: nonzero while `prepare` commits;
+    /// `prep_index`: the hold it reserved; `prep_err`: how phase two
+    /// ended. `resolve_xid`: nonzero while `resolvePrepared` holds its
+    /// write members. `hold_exempt`: a checkpoint's reservation.
+    prep_xid: u64 = 0,
+    prep_index: ?usize = null,
+    prep_err: ?Error = null,
+    resolve_xid: u64 = 0,
+    page_apply_registered: bool = false,
+    hold_exempt: bool = false,
+    prep_timing: PrepTiming = .{},
 
     /// A statement of this handle's own is running: the authorizer lets it
     /// write the marker tables.
@@ -2764,6 +2838,13 @@ pub const Conn = struct {
                 try conn.exec(bufPrintZ(&sql_buf, "create table if not exists {s}." ++ marker_table ++ "(k integer primary key, txn integer not null, mask integer not null)", .{schema}) catch return error.Io);
                 try conn.exec(bufPrintZ(&sql_buf, "insert or ignore into {s}." ++ marker_table ++ " values (0, 0, 0)", .{schema}) catch return error.Io);
             }
+            if (options.prepared_outcomes and options.role == .writer) for (0..max_members) |i| {
+                if (!conn.has(i)) continue;
+                var sql_buf: [200]u8 = undefined;
+                const q = bufPrintZ(&sql_buf, "select count(*) from {s}.sqlite_schema where type = 'table' and name = '" ++ outcome_table ++ "'", .{conn.schemas[i]}) catch return error.Io;
+                if (try conn.queryU64(q) != 0) continue;
+                try conn.execInternal(bufPrintZ(&sql_buf, "create table if not exists {s}." ++ outcome_table ++ "(xid integer primary key, outcome integer not null)", .{conn.schemas[i]}) catch return error.Io);
+            };
             // Finish an enable interrupted after its commit point (the
             // state file) but before the streams started, under the gate so
             // that no other handle writes meanwhile (#360).
@@ -2826,7 +2907,7 @@ pub const Conn = struct {
     }
 
     fn isMarker(name: [*c]const u8) bool {
-        return isName(name, marker_table);
+        return isName(name, marker_table) or isName(name, outcome_table);
     }
 
     /// After openSqlite, while the gate is held: whether no other handle has
@@ -3035,7 +3116,27 @@ pub const Conn = struct {
     /// not mapped or not valid.
     fn replLive(conn: *Conn, m: usize) ?repl_source.Live {
         const f = conn.member_db[m] orelse return null;
-        return liveOf(f);
+        // EXPERIMENT (round 2, X1 fix): while a commit window is open on m
+        // its frames are not yet published (a prepare rolls them back), so
+        // report the window's saved header, as a cut does (`takeCut`).
+        const p = conn.snap orelse return liveOf(f);
+        if (fault.mutated("repl-live-raw")) return liveOf(f);
+        while (true) {
+            const s1 = conn.evenSeq();
+            const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
+            const win = d.win;
+            var h: [48]u8 = undefined;
+            if (win & slotBit(m) != 0) for (&h, 0..) |*byte, i| {
+                byte.* = d.hdr[m][i];
+            };
+            var out = liveOf(f) orelse return null;
+            if (win & slotBit(m) != 0) {
+                // A window whose commit restarted the WAL: before it, the
+                // database file alone.
+                out.mx = if (std.mem.eql(u8, h[32..40], &out.salts)) hdrMx(&h) else 0;
+            }
+            if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) == s1) return out;
+        }
     }
 
     /// A reader of member m's WAL file through SQLite's own file object
@@ -3893,7 +3994,11 @@ pub const Conn = struct {
         p.data = std.mem.zeroes([2]Data);
         p.repl = std.mem.zeroes(ReplShared);
         @atomicStore(u64, &p.cur, 0, .seq_cst);
-        @atomicStore(u64, &p.ctr, @max(@atomicLoad(u64, &p.ctr, .seq_cst), max_txn), .seq_cst);
+        // EXPERIMENT (stage 2): prepared transactions' holds, from their
+        // sidecars; their marker numbers are on no member yet.
+        const prep_max = conn.rebuildHolds(&p.data[0]);
+        const ctr_floor = if (fault.mutated("prep-no-ctr")) max_txn else @max(max_txn, prep_max);
+        @atomicStore(u64, &p.ctr, @max(@atomicLoad(u64, &p.ctr, .seq_cst), ctr_floor), .seq_cst);
         // Membership, from the member list this handle read at open.
         @atomicStore(u32, &p.present, conn.present, .seq_cst);
         conn.pending &= conn.present;
@@ -4376,6 +4481,12 @@ pub const Conn = struct {
                 if (err == error.Fenced) conn.fenced_member = @intCast(m);
                 return err;
             };
+            if (ex and conn.heldByPrepare(m)) {
+                conn.pageUnlock();
+                ofd.unlock(conn.lock_fd, rByte(m));
+                conn.stats.prep_refusals += 1;
+                return error.Busy;
+            }
             conn.pageUnlock();
         }
         if (ex) conn.r_ex |= slotBit(m) else conn.r_sh |= slotBit(m);
@@ -4392,7 +4503,7 @@ pub const Conn = struct {
         while (true) {
             const s1 = conn.evenSeq();
             const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
-            var need = d.fence & b != 0;
+            var need = d.fence & b != 0 or (ex and d.hold_mask & b != 0);
             if (!need) {
                 for (0..max_writers) |w| {
                     if (d.commit[w].active != 0 and (d.commit[w].wmask & b != 0 or (ex and d.commit[w].rmask & b != 0))) {
@@ -4446,7 +4557,7 @@ pub const Conn = struct {
             // only its windows' close publishes the envelope it applies, and
             // redo applies that envelope again. It is fenced, and
             // `recoverFence` rolls it back.
-            const solo = @popCount(e.wmask) == 1 and e.wmask & b != 0 and !conn.replica;
+            const solo = @popCount(e.wmask) == 1 and e.wmask & b != 0 and !conn.replica and e.op & prep_flag == 0;
             if (solo) {
                 var live: [48]u8 = undefined;
                 try conn.liveHeader(m, &live, true);
@@ -4584,6 +4695,11 @@ pub const Conn = struct {
             }
             return false;
         }
+        // EXPERIMENT (stage 2): a wal-index rebuild writes no file, so a
+        // prepare's hold does not refuse it.
+        const exempt_was = conn.hold_exempt;
+        conn.hold_exempt = true;
+        defer conn.hold_exempt = exempt_was;
         conn.acquireR(m, true, false) catch |err| switch (err) {
             // A fenced member stays readable, and its wal-index may need
             // rebuilding (every process that had its -shm open is gone).
@@ -4892,6 +5008,8 @@ pub const Conn = struct {
         if (conn.mode != .cwal) return error.ProtocolViolation;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return error.ProtocolViolation;
         var tries: u32 = 0;
+        conn.hold_exempt = true;
+        defer conn.hold_exempt = false;
         while (true) : (tries += 1) {
             conn.acquireR(m, true, false) catch |err| switch (err) {
                 error.Busy, error.Rebuild => return out,
@@ -5799,7 +5917,9 @@ pub const Conn = struct {
         // writes them on main alone too: under #295's fix B they replace
         // every marker of a present member that named a removed store.
         const mask = (conn.write_locked | conn.marker_extra) & ~conn.temp_r & conn.present;
-        if (@popCount(mask) < 2 and (conn.member_op == 0 or mask == 0)) return;
+        // EXPERIMENT: a prepare's markers go to one member too: its marker
+        // number is how resolution tells an applied commit (stage 2).
+        if (@popCount(mask) < 2 and (conn.member_op == 0 or mask == 0) and (conn.prep_xid == 0 or mask == 0)) return;
         const n = @atomicRmw(u64, &conn.snap.?.ctr, .Add, 1, .seq_cst) + 1;
         {
             conn.internal = true;
@@ -5909,7 +6029,7 @@ pub const Conn = struct {
             conn.refused = .protocol;
             return 1;
         }
-        if (conn.soloCommit(w, ro, optimistic)) return conn.hooked(w, 0, true);
+        if (conn.prep_xid == 0 and conn.soloCommit(w, ro, optimistic)) return conn.hooked(w, 0, true);
         if (optimistic and !fault.mutated("occ-no-read-validation")) {
             // A read-only member that a dead writer's commit still names
             // (window open, or fenced) would fail validation until some
@@ -5992,7 +6112,7 @@ pub const Conn = struct {
             conn.liveHeader(m, &d.hdr[m], true) catch {};
         }
         const read_intent = conn.txn != .none and !fault.mutated("no-read-intent");
-        d.commit[conn.slot.?] = .{ .active = 1, .wmask = w, .rmask = if (read_intent) ro else 0, .op = conn.member_op, .tid = conn.tid, .num = conn.marker_num };
+        d.commit[conn.slot.?] = .{ .active = 1, .wmask = w, .rmask = if (read_intent) ro else 0, .op = conn.member_op | conn.prepFlag(), .tid = conn.tid, .num = conn.marker_num };
         conn.pageCommit(solo_quiet);
         conn.pageUnlock();
         return conn.hooked(w, ro, false);
@@ -6062,7 +6182,7 @@ pub const Conn = struct {
             // needs no page update of its own.
             if (conn.replica) @atomicStore(u64, &conn.snap.?.repl.standby_applied_k, conn.replica_k, .seq_cst);
             conn.commitEnded();
-        } else conn.closeWindows(true);
+        } else if (conn.prep_xid != 0) conn.preparePhaseTwo() else conn.closeWindows(true);
         test_delay.hit("closed");
     }
 
@@ -6118,7 +6238,7 @@ pub const Conn = struct {
         conn.in_commit = false;
         const w = conn.hook_w;
         const foot = if (fault.mutated("fence-wset-only")) w else w | conn.hook_ro;
-        const entry: Entry = .{ .active = 1, .wmask = w, .rmask = conn.hook_ro, .op = conn.member_op, .tid = conn.tid, .num = conn.marker_num };
+        const entry: Entry = .{ .active = 1, .wmask = w, .rmask = conn.hook_ro, .op = conn.member_op | conn.prepFlag(), .tid = conn.tid, .num = conn.marker_num };
         if (conn.hook_solo) return conn.failedSolo(entry);
         conn.pageLock();
         defer conn.pageUnlock();
@@ -6244,6 +6364,684 @@ pub const Conn = struct {
         }
     }
 
+    // -- EXPERIMENT (2.0 feasibility, stage 2): local prepared transactions ----------
+    //
+    // A prepare is a declared transaction's commit that never becomes
+    // visible: its markers are forced (one member too), it opens windows
+    // (no solo path), its entry carries `prep_flag`, and its commit frames
+    // reach the disk with a wrong salt, so no WAL recovery accepts them. In
+    // phase two the frames between each window's saved header and the live
+    // one are read back (last image per page, the commit frame's database
+    // size), written to the sidecar `<main>-cwal-prep-<i>` (temp, fsync,
+    // rename, directory fsync), every member is rolled back to its saved
+    // header (`rollBackMember`), and one page update installs the hold and
+    // closes the windows without a version bump, while this handle still
+    // holds the reservations. A dead or failed prepare's entry is always
+    // rolled back; its reserved hold survives only if its sidecar does.
+
+    fn prepFlag(conn: *const Conn) u32 {
+        if (conn.prep_xid == 0 or fault.mutated("prep-no-flag")) return 0;
+        return prep_flag;
+    }
+
+    fn recomputeHoldMask(d: *Data) void {
+        var mask: u32 = 0;
+        for (d.holds) |h| {
+            if (h.state == 2) mask |= h.wmask | h.rmask;
+        }
+        d.hold_mask = mask;
+    }
+
+    /// Under the page lock: whether R[m] EX is refused by a hold.
+    fn heldByPrepare(conn: *Conn, m: usize) bool {
+        if (conn.hold_exempt) return false;
+        const b = slotBit(m);
+        const v = conn.view();
+        if (v.hold_mask & b == 0) return false;
+        var held = false;
+        for (v.holds) |h| {
+            if (h.state != 2 or (h.wmask | h.rmask) & b == 0) continue;
+            // A resolver writes its own write members, which only other
+            // prepares' read holds can name.
+            if (conn.resolve_xid != 0 and h.xid == conn.resolve_xid) return false;
+            held = true;
+        }
+        if (held and conn.resolve_xid != 0) {
+            for (v.holds) |h| {
+                if (h.state == 2 and h.xid == conn.resolve_xid and h.wmask & b != 0) return false;
+            }
+        }
+        return held;
+    }
+
+    fn sidecarPath(buf: []u8, main_path: []const u8, i: usize, tmp: bool) Error![:0]u8 {
+        return bufPrintZ(buf, "{s}-cwal-prep-{d}{s}", .{ main_path, i, if (tmp) ".tmp" else "" }) catch error.Io;
+    }
+
+    fn syncParentDir(path: []const u8) Error!void {
+        var buf: [1100]u8 = undefined;
+        const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+        const dir = if (slash) |s| bufPrintZ(&buf, "{s}", .{path[0..@max(s, 1)]}) catch return error.Io else bufPrintZ(&buf, ".", .{}) catch return error.Io;
+        const fd = libc.open(dir.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+        if (fd < 0) return error.Io;
+        defer _ = sys.close(fd);
+        if (syncDurably(fd) != 0) return error.Io;
+    }
+
+    const sidecar_magic = "ZPREP001";
+
+    /// A parsed sidecar: header fields and, per member, its pages.
+    pub const Sidecar = struct {
+        xid: u64,
+        num: u64,
+        wmask: u32,
+        rmask: u32,
+        bytes: []u8,
+        members: [max_members]SidecarMember = undefined,
+        nmembers: usize = 0,
+
+        pub fn deinit(sc: *Sidecar) void {
+            std.heap.c_allocator.free(sc.bytes);
+        }
+    };
+    pub const SidecarMember = struct { slot: u32, page_size: u32, ntrunc: u32, npages: u32, offset: usize };
+
+    /// Read and validate sidecar `i` (its hash covers every byte). Null if
+    /// it does not exist or is not valid.
+    pub fn readSidecar(main_path: []const u8, i: usize) ?Sidecar {
+        var buf: [1100]u8 = undefined;
+        const path = sidecarPath(&buf, main_path, i, false) catch return null;
+        const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+        if (fd < 0) return null;
+        defer _ = sys.close(fd);
+        const size = fileSize(fd) orelse return null;
+        if (size < 48) return null;
+        const bytes = std.heap.c_allocator.alloc(u8, @intCast(size)) catch return null;
+        var ok = false;
+        defer if (!ok) std.heap.c_allocator.free(bytes);
+        if (libc.pread(fd, bytes.ptr, bytes.len, 0) != bytes.len) return null;
+        const body = bytes[0 .. bytes.len - 8];
+        if (std.hash.Wyhash.hash(0, body) != std.mem.readInt(u64, bytes[bytes.len - 8 ..][0..8], .little)) return null;
+        if (!std.mem.eql(u8, body[0..8], sidecar_magic)) return null;
+        var sc: Sidecar = .{
+            .xid = std.mem.readInt(u64, body[8..16], .little),
+            .num = std.mem.readInt(u64, body[16..24], .little),
+            .wmask = std.mem.readInt(u32, body[24..28], .little),
+            .rmask = std.mem.readInt(u32, body[28..32], .little),
+            .bytes = bytes,
+        };
+        const n = std.mem.readInt(u32, body[32..36], .little);
+        var off: usize = 40;
+        for (0..n) |k| {
+            if (off + 16 > body.len) return null;
+            var m: SidecarMember = .{
+                .slot = std.mem.readInt(u32, body[off..][0..4], .little),
+                .page_size = std.mem.readInt(u32, body[off + 4 ..][0..4], .little),
+                .ntrunc = std.mem.readInt(u32, body[off + 8 ..][0..4], .little),
+                .npages = std.mem.readInt(u32, body[off + 12 ..][0..4], .little),
+                .offset = off + 16,
+            };
+            off = m.offset + @as(usize, m.npages) * (4 + @as(usize, m.page_size));
+            if (off > body.len or m.slot >= max_members) return null;
+            sc.members[k] = m;
+            m = undefined;
+        }
+        sc.nmembers = n;
+        if (off != body.len) return null;
+        ok = true;
+        return sc;
+    }
+
+    /// Under a page update: the hold a dead prepare with marker `num`
+    /// reserved becomes a hold if its sidecar is durable, else goes.
+    fn settleReserved(conn: *Conn, d: *Data, num: u64) void {
+        for (&d.holds, 0..) |*h, i| {
+            if (h.state != 1 or h.num != num) continue;
+            if (readSidecar(conn.paths[0], i)) |sc_const| {
+                var sc = sc_const;
+                defer sc.deinit();
+                if (sc.num == num and sc.xid == h.xid) {
+                    h.state = 2;
+                    conn.log("prepare {d}: hold {d} kept after its owner died", .{ h.xid, i });
+                    continue;
+                }
+            }
+            var buf: [1100]u8 = undefined;
+            if (sidecarPath(&buf, conn.paths[0], i, true)) |tmp| _ = sys.unlink(tmp.ptr) else |_| {}
+            h.* = .{};
+        }
+        recomputeHoldMask(d);
+    }
+
+    /// `recoverAlone`: the holds from the sidecars; returns the highest
+    /// marker number they carry.
+    fn rebuildHolds(conn: *Conn, d: *Data) u64 {
+        var max_num: u64 = 0;
+        for (&d.holds, 0..) |*h, i| {
+            h.* = .{};
+            var buf: [1100]u8 = undefined;
+            if (sidecarPath(&buf, conn.paths[0], i, true)) |tmp| _ = sys.unlink(tmp.ptr) else |_| {}
+            var sc = readSidecar(conn.paths[0], i) orelse continue;
+            defer sc.deinit();
+            h.* = .{ .state = 2, .wmask = sc.wmask, .rmask = sc.rmask, .num = sc.num, .xid = sc.xid };
+            max_num = @max(max_num, sc.num);
+            conn.log("recovery: hold {d} for prepare {d} rebuilt", .{ i, sc.xid });
+        }
+        recomputeHoldMask(d);
+        return max_num;
+    }
+
+    /// Read back member m's frames of the commit in progress and append
+    /// them to `out` as the sidecar's member record.
+    fn captureMember(conn: *Conn, m: usize, saved: *const [48]u8, out: *std.ArrayList(u8)) Error!void {
+        const gpa = std.heap.c_allocator;
+        var live: [48]u8 = undefined;
+        try conn.liveHeader(m, &live, true);
+        const sz: u32 = std.mem.readInt(u16, live[14..16], native_endian);
+        const page_size: u32 = (sz & 0xfe00) + ((sz & 1) << 16);
+        const first: u32 = if (hdrSaltsEqual(&live, saved)) hdrMx(saved) + 1 else 1;
+        const last = hdrMx(&live);
+        if (last < first) return error.ProtocolViolation;
+        var buf: [1100]u8 = undefined;
+        const wal = memberWalPath(&buf, conn.paths[m]) catch return error.Io;
+        const fd = libc.open(wal.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+        if (fd < 0) return error.Io;
+        defer _ = sys.close(fd);
+        var latest = std.AutoHashMap(u32, u32).init(gpa);
+        defer latest.deinit();
+        var ntrunc: u32 = 0;
+        var fh: [wal_frame_header_size]u8 = undefined;
+        var i = first;
+        while (i <= last) : (i += 1) {
+            const off: i64 = wal_header_size + @as(i64, i - 1) * (wal_frame_header_size + page_size);
+            if (libc.pread(fd, &fh, fh.len, off) != fh.len) return error.Io;
+            const pgno = std.mem.readInt(u32, fh[0..4], .big);
+            const db_size = std.mem.readInt(u32, fh[4..8], .big);
+            latest.put(pgno, i) catch return error.Io;
+            if (db_size != 0) ntrunc = db_size;
+            conn.prep_timing.frames_read += 1;
+        }
+        if (ntrunc == 0) return error.ProtocolViolation;
+        // Pages in ascending order, only those inside the final size.
+        var pgnos: std.ArrayList(u32) = .empty;
+        defer pgnos.deinit(gpa);
+        var it = latest.iterator();
+        while (it.next()) |e| {
+            if (e.key_ptr.* <= ntrunc) pgnos.append(gpa, e.key_ptr.*) catch return error.Io;
+        }
+        std.mem.sort(u32, pgnos.items, {}, std.sort.asc(u32));
+        var rec: [16]u8 = undefined;
+        std.mem.writeInt(u32, rec[0..4], @intCast(m), .little);
+        std.mem.writeInt(u32, rec[4..8], page_size, .little);
+        std.mem.writeInt(u32, rec[8..12], ntrunc, .little);
+        std.mem.writeInt(u32, rec[12..16], @intCast(pgnos.items.len), .little);
+        out.appendSlice(gpa, &rec) catch return error.Io;
+        for (pgnos.items) |pgno| {
+            const frame = latest.get(pgno).?;
+            const off: i64 = wal_header_size + @as(i64, frame - 1) * (wal_frame_header_size + page_size) + wal_frame_header_size;
+            var pg: [4]u8 = undefined;
+            std.mem.writeInt(u32, &pg, pgno, .little);
+            out.appendSlice(gpa, &pg) catch return error.Io;
+            const at = out.items.len;
+            out.resize(gpa, at + page_size) catch return error.Io;
+            if (libc.pread(fd, out.items[at..].ptr, page_size, off) != page_size) return error.Io;
+        }
+        conn.prep_timing.pages += pgnos.items.len;
+    }
+
+    fn writeSidecar(conn: *Conn, i: usize, bytes: []const u8) Error!void {
+        var tbuf: [1100]u8 = undefined;
+        var fbuf: [1100]u8 = undefined;
+        const tmp = try sidecarPath(&tbuf, conn.paths[0], i, true);
+        const final = try sidecarPath(&fbuf, conn.paths[0], i, false);
+        const fd = libc.open(tmp.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, @as(c_uint, 0o644));
+        if (fd < 0) return error.Io;
+        {
+            defer _ = sys.close(fd);
+            var off: usize = 0;
+            while (off < bytes.len) {
+                const n = libc.pwrite(fd, bytes[off..].ptr, bytes.len - off, off);
+                if (n <= 0) return error.Io;
+                off += @intCast(n);
+            }
+            fault.event("prep-sidecar-fsync");
+            if (syncDurably(fd) != 0) return error.Io;
+        }
+        test_delay.hit("prep-before-rename");
+        if (sys.rename(tmp.ptr, final.ptr) != 0) return error.Io;
+        try syncParentDir(conn.paths[0]);
+        fault.event("prep-sidecar-durable");
+        test_delay.hit("prep-sidecar-durable");
+    }
+
+    /// Phase two of a prepare (see the section comment).
+    fn preparePhaseTwo(conn: *Conn) void {
+        const w = conn.hook_w;
+        const foot = w | conn.hook_ro;
+        const gpa = std.heap.c_allocator;
+        var saved: [max_members][48]u8 = undefined;
+        var idx: ?usize = null;
+        conn.pageLock();
+        {
+            const v = conn.view();
+            for (0..max_members) |m| {
+                if (w & slotBit(m) != 0) saved[m] = v.hdr[m];
+            }
+            for (v.holds, 0..) |h, i| {
+                if (h.state != 0) continue;
+                var buf: [1100]u8 = undefined;
+                const path = sidecarPath(&buf, conn.paths[0], i, false) catch continue;
+                if (sys.access(path.ptr, sys.F_OK) == 0) continue;
+                idx = i;
+                break;
+            }
+            if (idx) |i| {
+                const d = conn.pageBegin();
+                d.holds[i] = .{ .state = 1, .wmask = w, .rmask = conn.hook_ro, .num = conn.marker_num, .xid = conn.prep_xid };
+                conn.pageCommit(false);
+            }
+        }
+        conn.pageUnlock();
+        conn.prep_index = idx;
+        var err: ?Error = if (idx == null) error.Busy else null;
+        var t = monotonicNs();
+        if (err == null) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            var head: [40]u8 = @splat(0);
+            @memcpy(head[0..8], sidecar_magic);
+            std.mem.writeInt(u64, head[8..16], conn.prep_xid, .little);
+            std.mem.writeInt(u64, head[16..24], conn.marker_num, .little);
+            std.mem.writeInt(u32, head[24..28], w, .little);
+            std.mem.writeInt(u32, head[28..32], conn.hook_ro, .little);
+            std.mem.writeInt(u32, head[32..36], @popCount(w), .little);
+            out.appendSlice(gpa, &head) catch {
+                err = error.Io;
+            };
+            for (0..max_members) |m| {
+                if (err != null) break;
+                if (w & slotBit(m) == 0) continue;
+                conn.captureMember(m, &saved[m], &out) catch |e| {
+                    err = e;
+                };
+            }
+            const t1 = monotonicNs();
+            conn.prep_timing.capture_ns += t1 - t;
+            t = t1;
+            if (err == null) {
+                var hash: [8]u8 = undefined;
+                std.mem.writeInt(u64, &hash, std.hash.Wyhash.hash(0, out.items), .little);
+                out.appendSlice(gpa, &hash) catch {
+                    err = error.Io;
+                };
+            }
+            if (err == null) {
+                conn.writeSidecar(idx.?, out.items) catch |e| {
+                    err = e;
+                };
+                conn.prep_timing.sidecar_bytes += out.items.len;
+            }
+            const t2 = monotonicNs();
+            conn.prep_timing.sidecar_ns += t2 - t;
+            t = t2;
+        }
+        test_delay.hit("prep-before-rollback");
+        // Every member back at its saved header, under the reservations.
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        var rolled = true;
+        if (!fault.mutated("prep-no-rollback")) {
+            for (0..max_members) |m| {
+                if (w & slotBit(m) == 0) continue;
+                conn.rollBackMember(m, &saved[m], deadline) catch {
+                    rolled = false;
+                };
+            }
+        }
+        const t3 = monotonicNs();
+        conn.prep_timing.rollback_ns += t3 - t;
+        t = t3;
+        test_delay.hit("prep-before-install");
+        conn.pageLock();
+        const d = conn.pageBegin();
+        if (!rolled) {
+            // Fence recovery rolls it back; the hold settles by its sidecar.
+            recordFence(d, .{ .active = 1, .wmask = w, .rmask = conn.hook_ro, .op = prep_flag, .tid = conn.tid, .num = conn.marker_num }, foot);
+            err = error.Io;
+        } else {
+            d.win &= ~w;
+            if (idx) |i| {
+                if (err == null) d.holds[i].state = 2 else d.holds[i] = .{};
+            }
+            recomputeHoldMask(d);
+        }
+        d.commit[conn.slot.?] = .{};
+        conn.pageCommit(false);
+        conn.pageUnlock();
+        conn.prep_timing.install_ns += monotonicNs() - t;
+        if (err != null and rolled) if (idx) |i| {
+            var buf: [1100]u8 = undefined;
+            if (sidecarPath(&buf, conn.paths[0], i, false)) |path| _ = sys.unlink(path.ptr) else |_| {}
+        };
+        conn.prep_err = err;
+        conn.log("prepare {d}: hold {?d} err={?}", .{ conn.prep_xid, idx, err });
+        conn.commitEnded();
+    }
+
+    /// Prepare the open declared transaction as `xid` (nonzero): on
+    /// success it is durable in its sidecar, invisible, and its members
+    /// are held until `resolvePrepared`.
+    pub fn prepare(conn: *Conn, xid: u64) Error!void {
+        if (conn.mode != .cwal or conn.txn != .declared or xid == 0 or c.sqlite3_get_autocommit(conn.db) != 0) return error.ProtocolViolation;
+        // The commit record travels with the prepared images (round 2). A
+        // row already there means the xid was used on this member: refused.
+        const written = conn.write_locked & ~conn.temp_r & conn.present;
+        if (written == 0) return error.ProtocolViolation;
+        // EXPERIMENT (round 3): no prepare over a read of a member another
+        // prepared transaction write-holds. That read saw the member before
+        // the other's commit, so this transaction serializes first; the
+        // other may still commit first, and a reader between the two would
+        // see it without this one (a cycle). Holding R SH on its read
+        // members, no new write hold can appear on them meanwhile.
+        if (!fault.mutated("prep-read-held-ok")) {
+            for (conn.holdsNow()) |h| {
+                if (h.state != 0 and h.xid != xid and h.wmask & conn.decl_r != 0) {
+                    conn.rollbackOpen();
+                    conn.endCommit();
+                    conn.stats.prep_refusals += 1;
+                    return error.Busy;
+                }
+            }
+        }
+        if (!fault.mutated("prep-no-outcome")) {
+            var dup = false;
+            for (conn.holdsNow()) |h| dup = dup or (h.state != 0 and h.xid == xid);
+            var buf: [200]u8 = undefined;
+            const sql = bufPrintZ(&buf, "insert into \"{s}\"." ++ outcome_table ++ "(xid, outcome) values ({d}, 1)", .{ conn.schemas[@ctz(written)], @as(i64, @bitCast(xid)) }) catch return error.Io;
+            if (!dup) conn.execInternal(sql) catch |err| {
+                if (err != error.Sqlite) return err;
+                dup = true;
+            };
+            if (dup) {
+                conn.rollbackOpen();
+                conn.endCommit();
+                return error.ProtocolViolation;
+            }
+        }
+        conn.prep_xid = xid;
+        conn.prep_err = null;
+        conn.prep_index = null;
+        defer conn.prep_xid = 0;
+        conn.writeMarkers() catch |err| {
+            conn.rollbackOpen();
+            conn.endCommit();
+            return err;
+        };
+        defer conn.endCommit();
+        try conn.exec("commit");
+        if (conn.prep_err) |err| return err;
+        if (conn.prep_index == null) return error.ProtocolViolation;
+        conn.stats.prepared += 1;
+    }
+
+    /// The marker number member m's marker row holds, read in autocommit.
+    fn markerNum(conn: *Conn, m: usize) Error!u64 {
+        var buf: [160]u8 = undefined;
+        const sql = bufPrintZ(&buf, "select txn from \"{s}\"." ++ marker_table ++ " where k = 0", .{conn.schemas[m]}) catch return error.Io;
+        conn.internal = true;
+        defer conn.internal = false;
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return error.Sqlite;
+        defer _ = c.sqlite3_finalize(stmt);
+        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return 0;
+        return @bitCast(c.sqlite3_column_int64(stmt, 0));
+    }
+
+    /// The hold index of prepared transaction `xid`, if any.
+    pub fn findHold(conn: *Conn, xid: u64) ?usize {
+        conn.pageLock();
+        defer conn.pageUnlock();
+        for (conn.view().holds, 0..) |h, i| {
+            if (h.state == 2 and h.xid == xid) return i;
+        }
+        return null;
+    }
+
+    pub fn holdsNow(conn: *Conn) [max_holds]Hold {
+        conn.pageLock();
+        defer conn.pageUnlock();
+        return conn.view().holds;
+    }
+
+    pub const ResolveTiming = struct { apply_ns: u64 = 0, release_ns: u64 = 0, applied: bool = false };
+
+    /// EXPERIMENT (round 2): a prepared transaction's recorded outcome.
+    /// `prepared`: held and no outcome visible at the lookup's cut: in
+    /// doubt (a resolver may have died past its commit point, which fence
+    /// recovery completes); only `resolveOutcome` settles it.
+    pub const Outcome = enum(u8) { unknown = 0, committed = 1, aborted = 2, prepared = 3 };
+    pub const Resolution = struct {
+        /// The outcome recorded after the call. It differs from the request
+        /// when the other decision was recorded first (a conflict), and is
+        /// `unknown` for an xid with neither a hold nor a record (never
+        /// prepared, or forgotten).
+        outcome: Outcome,
+        /// This call recorded the outcome (applied a commit or recorded an
+        /// abort).
+        recorded: bool,
+    };
+
+    /// Outcome row of `xid` on member m, read in the open transaction or
+    /// in autocommit.
+    fn outcomeOn(conn: *Conn, m: usize, xid: u64) Error!Outcome {
+        var buf: [200]u8 = undefined;
+        const sql = bufPrintZ(&buf, "select outcome from \"{s}\"." ++ outcome_table ++ " where xid = ?1", .{conn.schemas[m]}) catch return error.Io;
+        conn.internal = true;
+        defer conn.internal = false;
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return error.Sqlite;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_int64(stmt, 1, @bitCast(xid));
+        return switch (c.sqlite3_step(stmt)) {
+            c.SQLITE_DONE => .unknown,
+            c.SQLITE_ROW => switch (c.sqlite3_column_int64(stmt, 0)) {
+                1 => .committed,
+                2 => .aborted,
+                else => error.ProtocolViolation,
+            },
+            else => conn.statementError(),
+        };
+    }
+
+    /// `xid`'s outcome on any present member, outside a transaction, and
+    /// the member that records it. Read at one cut (`beginRead`), so an
+    /// unpublished resolution commit is not seen.
+    fn lookupOutcomeAt(conn: *Conn, xid: u64) Error!struct { Outcome, usize } {
+        if (c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
+        if (fault.mutated("outcome-raw-read")) {
+            for (0..max_members) |m| {
+                if (!conn.has(m)) continue;
+                const o = try conn.outcomeOn(m, xid);
+                if (o != .unknown) return .{ o, m };
+            }
+            return .{ .unknown, 0 };
+        }
+        try conn.beginRead(0);
+        defer conn.rollbackOpen();
+        for (0..max_members) |m| {
+            if (!conn.has(m)) continue;
+            const o = try conn.outcomeOn(m, xid);
+            if (o != .unknown) return .{ o, m };
+        }
+        return .{ .unknown, 0 };
+    }
+
+    pub fn lookupOutcome(conn: *Conn, xid: u64) Error!Outcome {
+        const o = (try conn.lookupOutcomeAt(xid))[0];
+        return if (o == .unknown and conn.findHold(xid) != null) .prepared else o;
+    }
+
+    /// Delete `xid`'s outcome record once the coordinator no longer needs
+    /// it. Refused while `xid` is still held. False if there was none.
+    pub fn forgetOutcome(conn: *Conn, xid: u64) Error!bool {
+        if (c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
+        if (conn.findHold(xid) != null) return error.Busy;
+        const found = try conn.lookupOutcomeAt(xid);
+        if (found[0] == .unknown) return false;
+        const m = found[1];
+        try conn.beginDeclared(0, slotBit(m));
+        errdefer conn.rollbackOpen();
+        if (try conn.outcomeOn(m, xid) == .unknown) {
+            conn.rollbackOpen();
+            return false;
+        }
+        var buf: [200]u8 = undefined;
+        try conn.execInternal(bufPrintZ(&buf, "delete from \"{s}\"." ++ outcome_table ++ " where xid = {d}", .{ conn.schemas[m], @as(i64, @bitCast(xid)) }) catch return error.Io);
+        try conn.commit();
+        return true;
+    }
+
+    /// Compatibility wrapper: whether this call resolved `xid` as asked.
+    pub fn resolvePrepared(conn: *Conn, xid: u64, do_commit: bool, timing: ?*ResolveTiming) Error!bool {
+        const r = try conn.resolveOutcome(xid, do_commit, timing);
+        return r.recorded;
+    }
+
+    /// Commit (`do_commit`) or abort prepared transaction `xid`, from any
+    /// writer handle of the set. The decision is recorded durably on the
+    /// prepare's lowest write member before the sidecar and the hold go:
+    /// a commit by applying the images (which carry the committed row), an
+    /// abort by an aborted row. A retry returns the recorded outcome; a
+    /// request for the other decision changes nothing and returns it too.
+    pub fn resolveOutcome(conn: *Conn, xid: u64, do_commit: bool, timing: ?*ResolveTiming) Error!Resolution {
+        if (conn.mode != .cwal or conn.role != .writer or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
+        const idx = conn.findHold(xid) orelse return .{ .outcome = try conn.lookupOutcome(xid), .recorded = false };
+        var t = monotonicNs();
+        // A hold without a sidecar: a resolver died between the unlink and
+        // the release, after recording the outcome.
+        var sc = readSidecar(conn.paths[0], idx) orelse {
+            const o = try conn.lookupOutcome(xid);
+            _ = try conn.releaseHold(idx, xid);
+            return .{ .outcome = o, .recorded = false };
+        };
+        defer sc.deinit();
+        if (sc.xid != xid) return error.ProtocolViolation;
+        const lowest: usize = @ctz(sc.wmask);
+        conn.resolve_xid = xid;
+        defer conn.resolve_xid = 0;
+        const legacy = fault.mutated("prep-no-outcome");
+        // An abort writes only its record on the lowest write member.
+        try conn.beginDeclared(0, if (do_commit or legacy) sc.wmask else slotBit(lowest));
+        var recorded = false;
+        var outcome: Outcome = undefined;
+        {
+            errdefer {
+                conn.rollbackOpen();
+                conn.endCommit();
+            }
+            // Under the reservations: still held, so nothing else wrote the
+            // members since the images were taken. The record on the lowest
+            // write member says whether an earlier resolver decided.
+            if (conn.findHold(xid) != idx) {
+                conn.rollbackOpen();
+                conn.endCommit();
+                return .{ .outcome = try conn.lookupOutcome(xid), .recorded = false };
+            }
+            const before: Outcome = if (legacy)
+                (if (try conn.markerNum(lowest) == sc.num) .committed else .unknown)
+            else
+                try conn.outcomeOn(lowest, xid);
+            const ignore_record = fault.mutated("prep-always-apply") or (!do_commit and fault.mutated("prep-no-abort-guard"));
+            if (before != .unknown and !ignore_record) {
+                conn.rollbackOpen();
+                conn.endCommit();
+                outcome = before;
+            } else if (!do_commit) {
+                if (!legacy) {
+                    var buf: [200]u8 = undefined;
+                    const sql = bufPrintZ(&buf, "insert or replace into \"{s}\"." ++ outcome_table ++ "(xid, outcome) values ({d}, 2)", .{ conn.schemas[lowest], @as(i64, @bitCast(xid)) }) catch return error.Io;
+                    try conn.execInternal(sql);
+                    test_delay.hit("resolve-before-commit");
+                    try conn.commit();
+                } else {
+                    conn.rollbackOpen();
+                    conn.endCommit();
+                }
+                outcome = .aborted;
+                recorded = true;
+            } else {
+                var pages: [max_members]u32 = @splat(0);
+                for (sc.members[0..sc.nmembers]) |m| pages[m.slot] = try conn.pageCount(m.slot);
+                if (!conn.page_apply_registered) {
+                    if (zova_page_apply_register(conn.db) != c.SQLITE_OK) return error.Sqlite;
+                    conn.page_apply_registered = true;
+                }
+                var insert: ?*c.sqlite3_stmt = null;
+                if (c.sqlite3_prepare_v2(conn.db, "insert into temp.zova_page_apply(schema, pgno, data) values (?1, ?2, ?3)", -1, &insert, null) != c.SQLITE_OK) return error.Sqlite;
+                defer _ = c.sqlite3_finalize(insert);
+                for (sc.members[0..sc.nmembers]) |m| {
+                    const schema = conn.schemas[m.slot];
+                    var off = m.offset;
+                    for (0..m.npages) |_| {
+                        const pgno = std.mem.readInt(u32, sc.bytes[off..][0..4], .little);
+                        _ = c.sqlite3_bind_text(insert, 1, schema.ptr, @intCast(schema.len), c.SQLITE_STATIC);
+                        _ = c.sqlite3_bind_int64(insert, 2, pgno);
+                        _ = c.sqlite3_bind_blob(insert, 3, sc.bytes[off + 4 ..].ptr, @intCast(m.page_size), c.SQLITE_STATIC);
+                        if (c.sqlite3_step(insert) != c.SQLITE_DONE) return error.Sqlite;
+                        _ = c.sqlite3_reset(insert);
+                        off += 4 + m.page_size;
+                    }
+                    if (m.ntrunc < pages[m.slot]) {
+                        _ = c.sqlite3_bind_text(insert, 1, schema.ptr, @intCast(schema.len), c.SQLITE_STATIC);
+                        _ = c.sqlite3_bind_int64(insert, 2, m.ntrunc + 1);
+                        _ = c.sqlite3_bind_null(insert, 3);
+                        if (c.sqlite3_step(insert) != c.SQLITE_DONE) return error.Sqlite;
+                        _ = c.sqlite3_reset(insert);
+                    }
+                }
+                // The images carry the prepare's markers and its committed
+                // outcome row: its number, not a new one.
+                conn.marker_num = sc.num;
+                conn.marker_mask = sc.wmask;
+                test_delay.hit("resolve-before-commit");
+                try conn.exec("commit");
+                conn.endCommit();
+                _ = c.sqlite3_db_release_memory(conn.db);
+                if (timing) |tm| tm.applied = true;
+                outcome = .committed;
+                recorded = true;
+            }
+        }
+        const t1 = monotonicNs();
+        if (timing) |tm| tm.apply_ns = t1 - t;
+        t = t1;
+        test_delay.hit("resolve-before-unlink");
+        // The sidecar goes first: a hold without one is resolved; a sidecar
+        // without its hold would come back as a hold after a restart. Both
+        // go only after the outcome is durable.
+        var buf: [1100]u8 = undefined;
+        const path = try sidecarPath(&buf, conn.paths[0], idx, false);
+        _ = sys.unlink(path.ptr);
+        try syncParentDir(conn.paths[0]);
+        test_delay.hit("resolve-before-release");
+        _ = try conn.releaseHold(idx, xid);
+        if (timing) |tm| tm.release_ns = monotonicNs() - t;
+        if (recorded) conn.stats.resolved += 1;
+        return .{ .outcome = outcome, .recorded = recorded };
+    }
+
+    fn releaseHold(conn: *Conn, idx: usize, xid: u64) Error!bool {
+        conn.pageLock();
+        defer conn.pageUnlock();
+        const v = conn.view();
+        if (v.holds[idx].state == 2 and v.holds[idx].xid == xid) {
+            const d = conn.pageBegin();
+            d.holds[idx] = .{};
+            recomputeHoldMask(d);
+            conn.pageCommit(false);
+        }
+        return true;
+    }
+
     // -- Online fence recovery -------------------------------------------------------
 
     /// Finish or roll back the fenced commit whose footprint holds member m,
@@ -6324,7 +7122,7 @@ pub const Conn = struct {
             // membership change, while `ReplShared.standby_applied_k`,
             // through which readers resolve the members, still names the
             // envelope before it.
-            if (complete and !conn.replica and !fault.mutated("fence-always-drop")) {
+            if (complete and !conn.replica and rec.op & prep_flag == 0 and !fault.mutated("fence-always-drop")) {
                 // 4. One page update makes the commit visible everywhere.
                 const d = conn.pageBegin();
                 for (0..max_members) |s| {
@@ -6358,6 +7156,8 @@ pub const Conn = struct {
                 d.win &= ~rec.wmask;
                 d.fence &= ~foot;
                 d.fenced[i] = .{};
+                // EXPERIMENT: a dead prepare's hold, by its sidecar.
+                if (rec.op & prep_flag != 0) conn.settleReserved(d, rec.num);
                 conn.pageCommit(false);
             }
         }
@@ -6461,6 +7261,9 @@ pub const Conn = struct {
         return false;
     }
 };
+
+/// EXPERIMENT (stage 2): the page module of the SQLite translation unit.
+extern fn zova_page_apply_register(db: ?*c.sqlite3) c_int;
 
 /// Outcome of the last recovery this process ran: "none", "rollback" or
 /// "refused".

@@ -1,0 +1,118 @@
+[online resolve-commit killed at resolve-before-commit] exit=137 sidecar=1
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  retry: resolve 5 commit: done
+  final: counts 2200 2200 2000 integrity ok
+  final: markers 1 1 0 ctr 1
+[online resolve-commit killed at sync-m1] exit=137 sidecar=1
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  retry: resolve 5 commit: done
+  final: counts 2200 2200 2000 integrity ok
+  final: markers 1 1 0 ctr 1
+[online resolve-commit killed at phase2] exit=137 sidecar=1
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  retry: resolve 5 commit: done
+  final: counts 2200 2200 2000 integrity ok
+  final: markers 1 1 0 ctr 1
+[online resolve-commit killed at resolve-before-unlink] exit=137 sidecar=1
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2200 2200 2000 integrity ok
+  after kill: markers 1 1 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  retry: resolve 5 commit: done
+  final: counts 2200 2200 2000 integrity ok
+  final: markers 1 1 0 ctr 1
+[online resolve-commit killed at resolve-before-release] exit=137 sidecar=0
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2200 2200 2000 integrity ok
+  after kill: markers 1 1 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  retry: resolve 5 commit: done
+  final: counts 2200 2200 2000 integrity ok
+  final: markers 1 1 0 ctr 1
+[online resolve-abort killed at resolve-before-release] exit=137 sidecar=0
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  retry: resolve 5 abort: done
+  final: counts 2000 2000 2000 integrity ok
+  final: markers 0 0 0 ctr 1
+[offline resolve-commit killed at resolve-before-commit] exit=137 sidecar=1
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  retry: resolve 5 commit: done
+  final: counts 2200 2200 2000 integrity ok
+  final: markers 1 1 0 ctr 1
+[offline resolve-commit killed at sync-m1] exit=137 sidecar=1
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2200 2200 2000 integrity ok
+  after kill: markers 1 1 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  retry: resolve 5 commit: done
+  final: counts 2200 2200 2000 integrity ok
+  final: markers 1 1 0 ctr 1
+[offline resolve-commit killed at phase2] exit=137 sidecar=1
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2200 2200 2000 integrity ok
+  after kill: markers 1 1 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  retry: resolve 5 commit: done
+  final: counts 2200 2200 2000 integrity ok
+  final: markers 1 1 0 ctr 1
+[offline resolve-commit killed at resolve-before-unlink] exit=137 sidecar=1
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2200 2200 2000 integrity ok
+  after kill: markers 1 1 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  retry: resolve 5 commit: done
+  final: counts 2200 2200 2000 integrity ok
+  final: markers 1 1 0 ctr 1
+[offline resolve-commit killed at resolve-before-release] exit=137 sidecar=0
+  after kill: counts 2200 2200 2000 integrity ok
+  after kill: markers 1 1 0 ctr 1
+  after kill: member 0 writable
+  after kill: member 1 writable
+  after kill: member 2 writable
+  retry: resolve 5 commit: nothing to do
+  final: counts 2200 2200 2000 integrity ok
+  final: markers 1 1 0 ctr 1
+[offline resolve-abort killed at resolve-before-release] exit=137 sidecar=0
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 writable
+  after kill: member 1 writable
+  after kill: member 2 writable
+  retry: resolve 5 abort: nothing to do
+  final: counts 2000 2000 2000 integrity ok
+  final: markers 0 0 0 ctr 1

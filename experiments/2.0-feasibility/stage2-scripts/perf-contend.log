@@ -1,0 +1,8 @@
+## contention tmpfs
+contend held=false: unrelated member 2 commits/s=26647; member-0 write attempts refused=0 (avg 0 us)
+contend held=true: unrelated member 2 commits/s=26701; member-0 write attempts refused=590 (avg 15 us)
+contend held=false: unrelated member 2 commits/s=26567; member-0 write attempts refused=0 (avg 0 us)
+contend held=true: unrelated member 2 commits/s=26400; member-0 write attempts refused=589 (avg 16 us)
+## contention btrfs
+contend held=false: unrelated member 2 commits/s=204; member-0 write attempts refused=0 (avg 0 us)
+contend held=true: unrelated member 2 commits/s=183; member-0 write attempts refused=584 (avg 35 us)

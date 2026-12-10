@@ -1,0 +1,72 @@
+$SCRATCH/r2/rkill2.sh: line 9: 2144607 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online commit@resolve-before-commit exit=137 after=[unknown held=true] retry-commit=[commit: outcome=committed recorded=true] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2144642 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online commit@resolve-before-commit exit=137 after=[unknown held=true] retry-abort=[abort: outcome=aborted recorded=true] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2144680 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online commit@sync-m1 exit=137 after=[committed held=true] retry-commit=[commit: outcome=committed recorded=true] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2144714 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+BAD online commit@sync-m1 exit=137 after=[committed held=true] retry-abort=[abort: outcome=aborted recorded=true] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2144751 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online commit@phase2 exit=137 after=[committed held=true] retry-commit=[commit: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2144786 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online commit@phase2 exit=137 after=[committed held=true] retry-abort=[abort: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2144820 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online commit@resolve-before-unlink exit=137 after=[committed held=true] retry-commit=[commit: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2144863 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online commit@resolve-before-unlink exit=137 after=[committed held=true] retry-abort=[abort: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2144935 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online commit@resolve-before-release exit=137 after=[committed held=true] retry-commit=[commit: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2144977 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online commit@resolve-before-release exit=137 after=[committed held=true] retry-abort=[abort: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145011 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online abort@resolve-before-commit exit=137 after=[unknown held=true] retry-abort=[abort: outcome=aborted recorded=true] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145046 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online abort@resolve-before-commit exit=137 after=[unknown held=true] retry-commit=[commit: outcome=committed recorded=true] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145106 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online abort@sync-m0 exit=137 after=[unknown held=true] retry-abort=[abort: outcome=aborted recorded=true] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145151 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online abort@sync-m0 exit=137 after=[unknown held=true] retry-commit=[commit: outcome=committed recorded=true] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145189 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online abort@resolve-before-unlink exit=137 after=[aborted held=true] retry-abort=[abort: outcome=aborted recorded=false] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145230 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online abort@resolve-before-unlink exit=137 after=[aborted held=true] retry-commit=[commit: outcome=aborted recorded=false] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145265 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online abort@resolve-before-release exit=137 after=[aborted held=true] retry-abort=[abort: outcome=aborted recorded=false] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145308 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK online abort@resolve-before-release exit=137 after=[aborted held=true] retry-commit=[commit: outcome=aborted recorded=false] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145340 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline commit@resolve-before-commit exit=137 after=[unknown held=true] retry-commit=[commit: outcome=committed recorded=true] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145373 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline commit@resolve-before-commit exit=137 after=[unknown held=true] retry-abort=[abort: outcome=aborted recorded=true] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145406 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline commit@sync-m1 exit=137 after=[committed held=true] retry-commit=[commit: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145438 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline commit@sync-m1 exit=137 after=[committed held=true] retry-abort=[abort: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145490 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline commit@phase2 exit=137 after=[committed held=true] retry-commit=[commit: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145534 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline commit@phase2 exit=137 after=[committed held=true] retry-abort=[abort: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145566 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline commit@resolve-before-unlink exit=137 after=[committed held=true] retry-commit=[commit: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145601 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline commit@resolve-before-unlink exit=137 after=[committed held=true] retry-abort=[abort: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145633 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline commit@resolve-before-release exit=137 after=[committed held=false] retry-commit=[commit: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145665 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline commit@resolve-before-release exit=137 after=[committed held=false] retry-abort=[abort: outcome=committed recorded=false] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145697 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline abort@resolve-before-commit exit=137 after=[unknown held=true] retry-abort=[abort: outcome=aborted recorded=true] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145730 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline abort@resolve-before-commit exit=137 after=[unknown held=true] retry-commit=[commit: outcome=committed recorded=true] final=committed counts=[2200 2200 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145763 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline abort@sync-m0 exit=137 after=[aborted held=true] retry-abort=[abort: outcome=aborted recorded=false] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145795 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline abort@sync-m0 exit=137 after=[aborted held=true] retry-commit=[commit: outcome=aborted recorded=false] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145827 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline abort@resolve-before-unlink exit=137 after=[aborted held=true] retry-abort=[abort: outcome=aborted recorded=false] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145859 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline abort@resolve-before-unlink exit=137 after=[aborted held=true] retry-commit=[commit: outcome=aborted recorded=false] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145891 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline abort@resolve-before-release exit=137 after=[aborted held=false] retry-abort=[abort: outcome=aborted recorded=false] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0
+$SCRATCH/r2/rkill2.sh: line 9: 2145940 Killed                     CWAL_KILL=$POINT $D resolve $DIR 5 $HOW > /dev/null 2>&1
+OK offline abort@resolve-before-release exit=137 after=[aborted held=false] retry-commit=[commit: outcome=aborted recorded=false] final=aborted counts=[2000 2000 2000 integrity ok] holds=0 busy=0 sidecars=0

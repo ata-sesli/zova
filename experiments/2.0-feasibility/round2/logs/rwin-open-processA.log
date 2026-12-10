@@ -1,0 +1,17 @@
+PASS stream 0 starts at frame 0 (origin = database file)
+PASS stream 1 starts at frame 0 (origin = database file)
+PASS stream 2 starts at frame 0 (origin = database file)
+  [after commit + cut] m0: seen=3 copied=3 live=3; m1: seen=3 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  [after prepare (hidden commit rolled back)] m0: seen=1628 copied=3 live=3; m1: seen=1627 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=13385880 B
+  [after cut] m0: seen=1628 copied=3 live=3; m1: seen=1627 copied=3 live=3; m2: seen=3 copied=3 live=3; copy_lag=13385880 B
+  cut k=2
+  TRUNCATE checkpoint of member 0 while prepared: ran=false
+  resolve commit: committed
+  [after resolve] m0: seen=1628 copied=3 live=1628; m1: seen=1627 copied=3 live=1627; m2: seen=3 copied=3 live=3; copy_lag=13385880 B
+  [after a later commit + cut] m0: seen=1872 copied=1872 live=1872; m1: seen=1871 copied=1871 live=1871; m2: seen=3 copied=3 live=3; copy_lag=0 B
+  TRUNCATE checkpoints at the end: { true, true, true }
+PASS history not invalidated (null)
+  envelope page records replayed per member: { 1744, 1743, 119 }
+PASS replayed origin + archives: integrity ok
+PASS replayed archives equal the live set (72ad325ac00a1ae9 vs 72ad325ac00a1ae9)
+replprep commit: 0 failures

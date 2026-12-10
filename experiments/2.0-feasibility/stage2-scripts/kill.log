@@ -1,0 +1,183 @@
+$SCRATCH/s2/kill.sh: line 9: 2022508 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[online write-m1 ] prep exit=137 0 prepared
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 writable
+  after kill: member 1 writable
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=1 dropped=1 completed=0 fenced_dead=1 finished_dead=0
+  resolve 5 commit: nothing to do
+  after resolve: counts 2000 2000 2000 integrity ok
+  after resolve: markers 0 0 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+$SCRATCH/s2/kill.sh: line 9: 2022527 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[online sync-m1 ] prep exit=137 0 prepared
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 writable
+  after kill: member 1 writable
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=1 dropped=1 completed=0 fenced_dead=1 finished_dead=0
+  resolve 5 commit: nothing to do
+  after resolve: counts 2000 2000 2000 integrity ok
+  after resolve: markers 0 0 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+$SCRATCH/s2/kill.sh: line 9: 2022552 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[online phase2 ] prep exit=137 0 prepared
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 writable
+  after kill: member 1 writable
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=1 dropped=1 completed=0 fenced_dead=1 finished_dead=0
+  resolve 5 commit: nothing to do
+  after resolve: counts 2000 2000 2000 integrity ok
+  after resolve: markers 0 0 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+$SCRATCH/s2/kill.sh: line 9: 2022571 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[online prep-before-rename ] prep exit=137 0 prepared
+  sidecar: main.db-cwal-prep-0.tmp
+  after kill: hold 0: state 1 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 writable
+  after kill: member 1 writable
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=1 dropped=1 completed=0 fenced_dead=1 finished_dead=0
+  resolve 5 commit: nothing to do
+  after resolve: counts 2000 2000 2000 integrity ok
+  after resolve: markers 0 0 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+$SCRATCH/s2/kill.sh: line 9: 2022593 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[online prep-sidecar-durable ] prep exit=137 0 prepared
+  sidecar: main.db-cwal-prep-0
+  after kill: hold 0: state 1 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=1 dropped=1 completed=0 fenced_dead=1 finished_dead=0
+  resolve 5 commit: done
+  after resolve: counts 2200 2200 2000 integrity ok
+  after resolve: markers 1 1 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+$SCRATCH/s2/kill.sh: line 9: 2022650 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[online prep-before-rollback ] prep exit=137 0 prepared
+  sidecar: main.db-cwal-prep-0
+  after kill: hold 0: state 1 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=1 dropped=1 completed=0 fenced_dead=1 finished_dead=0
+  resolve 5 commit: done
+  after resolve: counts 2200 2200 2000 integrity ok
+  after resolve: markers 1 1 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+$SCRATCH/s2/kill.sh: line 9: 2022672 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[online prep-before-install ] prep exit=137 0 prepared
+  sidecar: main.db-cwal-prep-0
+  after kill: hold 0: state 1 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=1 dropped=1 completed=0 fenced_dead=1 finished_dead=0
+  resolve 5 commit: done
+  after resolve: counts 2200 2200 2000 integrity ok
+  after resolve: markers 1 1 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+$SCRATCH/s2/kill.sh: line 9: 2022692 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[offline write-m1 ] prep exit=137 0 prepared
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 writable
+  after kill: member 1 writable
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+  resolve 5 commit: nothing to do
+  after resolve: counts 2000 2000 2000 integrity ok
+  after resolve: markers 0 0 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+$SCRATCH/s2/kill.sh: line 9: 2022709 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[offline sync-m1 ] prep exit=137 0 prepared
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 writable
+  after kill: member 1 writable
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+  resolve 5 commit: nothing to do
+  after resolve: counts 2000 2000 2000 integrity ok
+  after resolve: markers 0 0 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+$SCRATCH/s2/kill.sh: line 9: 2022726 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[offline phase2 ] prep exit=137 0 prepared
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 writable
+  after kill: member 1 writable
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+  resolve 5 commit: nothing to do
+  after resolve: counts 2000 2000 2000 integrity ok
+  after resolve: markers 0 0 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+$SCRATCH/s2/kill.sh: line 9: 2022743 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[offline prep-before-rename ] prep exit=137 0 prepared
+  sidecar: main.db-cwal-prep-0.tmp
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 writable
+  after kill: member 1 writable
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+  resolve 5 commit: nothing to do
+  after resolve: counts 2000 2000 2000 integrity ok
+  after resolve: markers 0 0 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+$SCRATCH/s2/kill.sh: line 9: 2022766 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[offline prep-sidecar-durable ] prep exit=137 0 prepared
+  sidecar: main.db-cwal-prep-0
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+  resolve 5 commit: done
+  after resolve: counts 2200 2200 2000 integrity ok
+  after resolve: markers 1 1 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+$SCRATCH/s2/kill.sh: line 9: 2022805 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[offline prep-before-rollback ] prep exit=137 0 prepared
+  sidecar: main.db-cwal-prep-0
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+  resolve 5 commit: done
+  after resolve: counts 2200 2200 2000 integrity ok
+  after resolve: markers 1 1 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+$SCRATCH/s2/kill.sh: line 9: 2022838 Killed                     CWAL_KILL=$POINT CWAL_MUTATE=$MUT $D prep $DIR 5 basic > $DIR.prep.out 2>&1
+[offline prep-before-install ] prep exit=137 0 prepared
+  sidecar: main.db-cwal-prep-0
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+  resolve 5 commit: done
+  after resolve: counts 2200 2200 2000 integrity ok
+  after resolve: markers 1 1 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0

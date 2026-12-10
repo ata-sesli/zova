@@ -1,0 +1,26 @@
+## unused overhead: declared commits, tmpfs, n=3000
+base commits mask=1 n=3000 rate=27454/s p50=34 us p99=60 us
+exp  commits mask=1 n=3000 rate=27013/s p50=34 us p99=65 us
+base commits mask=111 n=3000 rate=9598/s p50=98 us p99=188 us
+exp  commits mask=111 n=3000 rate=9520/s p50=98 us p99=194 us
+base commits mask=1 n=3000 rate=27460/s p50=34 us p99=62 us
+exp  commits mask=1 n=3000 rate=27743/s p50=34 us p99=61 us
+base commits mask=111 n=3000 rate=9724/s p50=97 us p99=184 us
+exp  commits mask=111 n=3000 rate=9640/s p50=97 us p99=176 us
+base commits mask=1 n=3000 rate=27566/s p50=34 us p99=59 us
+exp  commits mask=1 n=3000 rate=27545/s p50=34 us p99=60 us
+base commits mask=111 n=3000 rate=9661/s p50=98 us p99=181 us
+exp  commits mask=111 n=3000 rate=9631/s p50=97 us p99=182 us
+## unused overhead: declared commits, btrfs (fsync), n=300
+base commits mask=1 n=300 rate=222/s p50=4507 us p99=5742 us
+exp  commits mask=1 n=300 rate=208/s p50=4550 us p99=6119 us
+base commits mask=111 n=300 rate=64/s p50=15761 us p99=18783 us
+exp  commits mask=111 n=300 rate=62/s p50=16038 us p99=19850 us
+base commits mask=1 n=300 rate=201/s p50=4829 us p99=6080 us
+exp  commits mask=1 n=300 rate=132/s p50=4827 us p99=48405 us
+base commits mask=111 n=300 rate=45/s p50=16014 us p99=124006 us
+exp  commits mask=111 n=300 rate=62/s p50=15869 us p99=39515 us
+base commits mask=1 n=300 rate=175/s p50=5563 us p99=9658 us
+exp  commits mask=1 n=300 rate=187/s p50=5444 us p99=6559 us
+base commits mask=111 n=300 rate=61/s p50=15954 us p99=34805 us
+exp  commits mask=111 n=300 rate=63/s p50=15831 us p99=19044 us

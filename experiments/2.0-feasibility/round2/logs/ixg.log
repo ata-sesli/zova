@@ -1,0 +1,192 @@
+layout comp: b COLLATE NOCASE DESC a COLLATE BINARY c COLLATE BINARY DESC +rowid COLLATE BINARY
+  content+order: index=16770 rows=16770 EQUAL
+check comp rows=20000 batch=200 seed=1 inject=0: batches=80 build=2278 ms max_batch_txn=9.6 ms writer_ops=9441 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(b COLLATE NOCASE DESC, a, c DESC)
+layout comp: b COLLATE NOCASE DESC a COLLATE BINARY c COLLATE BINARY DESC +rowid COLLATE BINARY
+  content+order: index=16614 rows=16614 EQUAL
+check comp rows=20000 batch=200 seed=2 inject=0: batches=79 build=2198 ms max_batch_txn=5.2 ms writer_ops=9286 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(b COLLATE NOCASE DESC, a, c DESC)
+layout comp: b COLLATE NOCASE DESC a COLLATE BINARY c COLLATE BINARY DESC +rowid COLLATE BINARY
+  content+order: index=16705 rows=16705 EQUAL
+check comp rows=20000 batch=200 seed=3 inject=0: batches=80 build=2126 ms max_batch_txn=9.6 ms writer_ops=8853 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(b COLLATE NOCASE DESC, a, c DESC)
+layout expr: (lower(b)) COLLATE BINARY (a % 7) COLLATE BINARY DESC (substr(b,1,2)) COLLATE NOCASE +rowid COLLATE BINARY
+  content+order: index=17256 rows=17256 EQUAL
+check expr rows=20000 batch=200 seed=1 inject=0: batches=80 build=4211 ms max_batch_txn=5.7 ms writer_ops=14624 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(lower(b), a % 7 DESC, substr(b,1,2) COLLATE NOCASE)
+layout expr: (lower(b)) COLLATE BINARY (a % 7) COLLATE BINARY DESC (substr(b,1,2)) COLLATE NOCASE +rowid COLLATE BINARY
+  content+order: index=16975 rows=16975 EQUAL
+check expr rows=20000 batch=200 seed=2 inject=0: batches=79 build=3671 ms max_batch_txn=5.0 ms writer_ops=12732 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(lower(b), a % 7 DESC, substr(b,1,2) COLLATE NOCASE)
+layout expr: (lower(b)) COLLATE BINARY (a % 7) COLLATE BINARY DESC (substr(b,1,2)) COLLATE NOCASE +rowid COLLATE BINARY
+  content+order: index=17213 rows=17213 EQUAL
+check expr rows=20000 batch=200 seed=3 inject=0: batches=80 build=4028 ms max_batch_txn=4.6 ms writer_ops=13925 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(lower(b), a % 7 DESC, substr(b,1,2) COLLATE NOCASE)
+layout partial: a COLLATE BINARY b COLLATE BINARY +rowid COLLATE BINARY WHERE c > 0.5
+  content+order: index=8329 rows=8329 EQUAL
+check partial rows=20000 batch=200 seed=1 inject=0: batches=41 build=990 ms max_batch_txn=4.2 ms writer_ops=4678 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a, b) WHERE c > 0.5
+layout partial: a COLLATE BINARY b COLLATE BINARY +rowid COLLATE BINARY WHERE c > 0.5
+  content+order: index=8292 rows=8292 EQUAL
+check partial rows=20000 batch=200 seed=2 inject=0: batches=41 build=1007 ms max_batch_txn=4.2 ms writer_ops=4491 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a, b) WHERE c > 0.5
+layout partial: a COLLATE BINARY b COLLATE BINARY +rowid COLLATE BINARY WHERE c > 0.5
+  content+order: index=8330 rows=8330 EQUAL
+check partial rows=20000 batch=200 seed=3 inject=0: batches=41 build=1124 ms max_batch_txn=9.7 ms writer_ops=5004 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a, b) WHERE c > 0.5
+layout real: c COLLATE BINARY DESC a COLLATE BINARY +rowid COLLATE BINARY
+  content+order: index=16856 rows=16856 EQUAL
+check real rows=20000 batch=200 seed=1 inject=0: batches=80 build=2389 ms max_batch_txn=10.1 ms writer_ops=10373 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(c DESC, a)
+layout real: c COLLATE BINARY DESC a COLLATE BINARY +rowid COLLATE BINARY
+  content+order: index=16590 rows=16590 EQUAL
+check real rows=20000 batch=200 seed=2 inject=0: batches=79 build=2066 ms max_batch_txn=19.8 ms writer_ops=8917 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(c DESC, a)
+layout real: c COLLATE BINARY DESC a COLLATE BINARY +rowid COLLATE BINARY
+  content+order: index=16764 rows=16764 EQUAL
+check real rows=20000 batch=200 seed=3 inject=0: batches=80 build=2139 ms max_batch_txn=4.2 ms writer_ops=9369 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(c DESC, a)
+layout wr: a COLLATE BINARY DESC b COLLATE NOCASE +k1 COLLATE NOCASE +k2 COLLATE BINARY DESC
+  content+order: index=16907 rows=16907 EQUAL
+check wr rows=20000 batch=200 seed=1 inject=0: batches=80 build=2736 ms max_batch_txn=10.3 ms writer_ops=11198 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a DESC, b COLLATE NOCASE)
+layout wr: a COLLATE BINARY DESC b COLLATE NOCASE +k1 COLLATE NOCASE +k2 COLLATE BINARY DESC
+  content+order: index=16923 rows=16923 EQUAL
+check wr rows=20000 batch=200 seed=2 inject=0: batches=80 build=2692 ms max_batch_txn=5.5 ms writer_ops=10822 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a DESC, b COLLATE NOCASE)
+layout wr: a COLLATE BINARY DESC b COLLATE NOCASE +k1 COLLATE NOCASE +k2 COLLATE BINARY DESC
+  content+order: index=16996 rows=16996 EQUAL
+check wr rows=20000 batch=200 seed=3 inject=0: batches=80 build=2793 ms max_batch_txn=10.8 ms writer_ops=11427 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a DESC, b COLLATE NOCASE)
+layout wrkey: k2 COLLATE BINARY a COLLATE BINARY +k1 COLLATE NOCASE
+  content+order: index=16758 rows=16758 EQUAL
+check wrkey rows=20000 batch=200 seed=1 inject=0: batches=80 build=2232 ms max_batch_txn=4.9 ms writer_ops=9619 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(k2, a)
+layout wrkey: k2 COLLATE BINARY a COLLATE BINARY +k1 COLLATE NOCASE
+  content+order: index=16795 rows=16795 EQUAL
+check wrkey rows=20000 batch=200 seed=2 inject=0: batches=80 build=2256 ms max_batch_txn=10.2 ms writer_ops=9485 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(k2, a)
+layout wrkey: k2 COLLATE BINARY a COLLATE BINARY +k1 COLLATE NOCASE
+  content+order: index=16820 rows=16820 EQUAL
+check wrkey rows=20000 batch=200 seed=3 inject=0: batches=80 build=2160 ms max_batch_txn=5.0 ms writer_ops=9369 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(k2, a)
+layout uab: a COLLATE BINARY b COLLATE NOCASE +rowid COLLATE BINARY
+  unique: scan_dups=47 late_dups=0 oracle_dups=47 -> REFUSED (agrees)
+  content+order: index=16667 rows=16667 EQUAL
+check uab rows=20000 batch=200 seed=1 inject=0: batches=80 build=2418 ms max_batch_txn=3.1 ms writer_ops=10181 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a, b COLLATE NOCASE)
+layout uab: a COLLATE BINARY b COLLATE NOCASE +rowid COLLATE BINARY
+  unique: scan_dups=39 late_dups=0 oracle_dups=39 -> REFUSED (agrees)
+  content+order: index=16517 rows=16517 EQUAL
+check uab rows=20000 batch=200 seed=2 inject=0: batches=79 build=2006 ms max_batch_txn=10.1 ms writer_ops=8850 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a, b COLLATE NOCASE)
+layout uab: a COLLATE BINARY b COLLATE NOCASE +rowid COLLATE BINARY
+  unique: scan_dups=42 late_dups=0 oracle_dups=42 -> REFUSED (agrees)
+  content+order: index=16574 rows=16574 EQUAL
+check uab rows=20000 batch=200 seed=1 inject=1: batches=80 build=2048 ms max_batch_txn=9.9 ms writer_ops=8985 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a, b COLLATE NOCASE)
+layout uab: a COLLATE BINARY b COLLATE NOCASE +rowid COLLATE BINARY
+  unique: scan_dups=40 late_dups=0 oracle_dups=40 -> REFUSED (agrees)
+  content+order: index=16448 rows=16448 EQUAL
+check uab rows=20000 batch=200 seed=2 inject=1: batches=79 build=1774 ms max_batch_txn=4.4 ms writer_ops=7987 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a, b COLLATE NOCASE)
+layout uab: a COLLATE BINARY b COLLATE NOCASE +rowid COLLATE BINARY
+  unique: scan_dups=39 late_dups=0 oracle_dups=40 -> REFUSED (agrees)
+  content+order: index=16510 rows=16510 EQUAL
+check uab rows=20000 batch=200 seed=1 inject=2: batches=80 build=1957 ms max_batch_txn=3.2 ms writer_ops=8410 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a, b COLLATE NOCASE)
+layout uab: a COLLATE BINARY b COLLATE NOCASE +rowid COLLATE BINARY
+  unique: scan_dups=39 late_dups=0 oracle_dups=40 -> REFUSED (agrees)
+  content+order: index=16450 rows=16450 EQUAL
+check uab rows=20000 batch=200 seed=2 inject=2: batches=79 build=1785 ms max_batch_txn=9.5 ms writer_ops=8060 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a, b COLLATE NOCASE)
+layout uab: a COLLATE BINARY b COLLATE NOCASE +rowid COLLATE BINARY
+  unique: scan_dups=39 late_dups=0 oracle_dups=39 -> REFUSED (agrees)
+  content+order: index=16493 rows=16493 EQUAL
+check uab rows=20000 batch=200 seed=1 inject=3: batches=80 build=1887 ms max_batch_txn=5.2 ms writer_ops=8336 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a, b COLLATE NOCASE)
+layout uab: a COLLATE BINARY b COLLATE NOCASE +rowid COLLATE BINARY
+  unique: scan_dups=39 late_dups=0 oracle_dups=39 -> REFUSED (agrees)
+  content+order: index=16514 rows=16514 EQUAL
+check uab rows=20000 batch=200 seed=2 inject=3: batches=79 build=2011 ms max_batch_txn=10.0 ms writer_ops=8801 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a, b COLLATE NOCASE)
+layout upart: a COLLATE BINARY +rowid COLLATE BINARY WHERE c > 0.5
+  unique: scan_dups=5 late_dups=0 oracle_dups=5 -> REFUSED (agrees)
+  content+order: index=8174 rows=8174 EQUAL
+check upart rows=20000 batch=200 seed=1 inject=0: batches=41 build=822 ms max_batch_txn=4.3 ms writer_ops=3977 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a) WHERE c > 0.5
+layout upart: a COLLATE BINARY +rowid COLLATE BINARY WHERE c > 0.5
+  unique: scan_dups=1 late_dups=0 oracle_dups=1 -> REFUSED (agrees)
+  content+order: index=8287 rows=8287 EQUAL
+check upart rows=20000 batch=200 seed=2 inject=0: batches=41 build=910 ms max_batch_txn=9.4 ms writer_ops=4290 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a) WHERE c > 0.5
+layout upart: a COLLATE BINARY +rowid COLLATE BINARY WHERE c > 0.5
+  unique: scan_dups=6 late_dups=0 oracle_dups=6 -> REFUSED (agrees)
+  content+order: index=8167 rows=8167 EQUAL
+check upart rows=20000 batch=200 seed=1 inject=1: batches=41 build=753 ms max_batch_txn=9.3 ms writer_ops=3838 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a) WHERE c > 0.5
+layout upart: a COLLATE BINARY +rowid COLLATE BINARY WHERE c > 0.5
+  unique: scan_dups=2 late_dups=0 oracle_dups=2 -> REFUSED (agrees)
+  content+order: index=8286 rows=8286 EQUAL
+check upart rows=20000 batch=200 seed=2 inject=1: batches=41 build=842 ms max_batch_txn=9.3 ms writer_ops=4278 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a) WHERE c > 0.5
+layout upart: a COLLATE BINARY +rowid COLLATE BINARY WHERE c > 0.5
+  unique: scan_dups=5 late_dups=0 oracle_dups=6 -> REFUSED (agrees)
+  content+order: index=8164 rows=8164 EQUAL
+check upart rows=20000 batch=200 seed=1 inject=2: batches=41 build=751 ms max_batch_txn=4.0 ms writer_ops=3789 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a) WHERE c > 0.5
+layout upart: a COLLATE BINARY +rowid COLLATE BINARY WHERE c > 0.5
+  unique: scan_dups=1 late_dups=0 oracle_dups=2 -> REFUSED (agrees)
+  content+order: index=8291 rows=8291 EQUAL
+check upart rows=20000 batch=200 seed=2 inject=2: batches=41 build=834 ms max_batch_txn=9.3 ms writer_ops=4333 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a) WHERE c > 0.5
+layout upart: a COLLATE BINARY +rowid COLLATE BINARY WHERE c > 0.5
+  unique: scan_dups=8 late_dups=0 oracle_dups=8 -> REFUSED (agrees)
+  content+order: index=8217 rows=8217 EQUAL
+check upart rows=20000 batch=200 seed=1 inject=3: batches=41 build=1152 ms max_batch_txn=4.4 ms writer_ops=5368 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a) WHERE c > 0.5
+layout upart: a COLLATE BINARY +rowid COLLATE BINARY WHERE c > 0.5
+  unique: scan_dups=1 late_dups=0 oracle_dups=1 -> REFUSED (agrees)
+  content+order: index=8261 rows=8261 EQUAL
+check upart rows=20000 batch=200 seed=2 inject=3: batches=41 build=730 ms max_batch_txn=4.1 ms writer_ops=3760 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(a) WHERE c > 0.5
+layout uexpr: (lower(b)) COLLATE BINARY +k1 COLLATE NOCASE +k2 COLLATE BINARY DESC
+  unique: scan_dups=124 late_dups=0 oracle_dups=124 -> REFUSED (agrees)
+  content+order: index=17297 rows=17297 EQUAL
+check uexpr rows=20000 batch=200 seed=1 inject=0: batches=80 build=3645 ms max_batch_txn=5.7 ms writer_ops=13810 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(lower(b))
+layout uexpr: (lower(b)) COLLATE BINARY +k1 COLLATE NOCASE +k2 COLLATE BINARY DESC
+  unique: scan_dups=136 late_dups=0 oracle_dups=136 -> REFUSED (agrees)
+  content+order: index=17114 rows=17114 EQUAL
+check uexpr rows=20000 batch=200 seed=2 inject=0: batches=80 build=3704 ms max_batch_txn=21.1 ms writer_ops=14043 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(lower(b))
+layout uexpr: (lower(b)) COLLATE BINARY +k1 COLLATE NOCASE +k2 COLLATE BINARY DESC
+  unique: scan_dups=124 late_dups=0 oracle_dups=124 -> REFUSED (agrees)
+  content+order: index=17298 rows=17298 EQUAL
+check uexpr rows=20000 batch=200 seed=1 inject=1: batches=80 build=3541 ms max_batch_txn=20.5 ms writer_ops=13810 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(lower(b))
+layout uexpr: (lower(b)) COLLATE BINARY +k1 COLLATE NOCASE +k2 COLLATE BINARY DESC
+  unique: scan_dups=134 late_dups=0 oracle_dups=133 -> REFUSED (agrees)
+  content+order: index=17022 rows=17022 EQUAL
+check uexpr rows=20000 batch=200 seed=2 inject=1: batches=80 build=3476 ms max_batch_txn=6.9 ms writer_ops=13326 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(lower(b))
+layout uexpr: (lower(b)) COLLATE BINARY +k1 COLLATE NOCASE +k2 COLLATE BINARY DESC
+  unique: scan_dups=126 late_dups=0 oracle_dups=126 -> REFUSED (agrees)
+  content+order: index=17324 rows=17324 EQUAL
+check uexpr rows=20000 batch=200 seed=1 inject=2: batches=80 build=3685 ms max_batch_txn=20.9 ms writer_ops=14040 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(lower(b))
+layout uexpr: (lower(b)) COLLATE BINARY +k1 COLLATE NOCASE +k2 COLLATE BINARY DESC
+  unique: scan_dups=137 late_dups=0 oracle_dups=139 -> REFUSED (agrees)
+  content+order: index=17026 rows=17026 EQUAL
+check uexpr rows=20000 batch=200 seed=2 inject=2: batches=80 build=3482 ms max_batch_txn=9.9 ms writer_ops=13303 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(lower(b))
+layout uexpr: (lower(b)) COLLATE BINARY +k1 COLLATE NOCASE +k2 COLLATE BINARY DESC
+  unique: scan_dups=122 late_dups=0 oracle_dups=122 -> REFUSED (agrees)
+  content+order: index=17289 rows=17289 EQUAL
+check uexpr rows=20000 batch=200 seed=1 inject=3: batches=80 build=3596 ms max_batch_txn=21.1 ms writer_ops=13691 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(lower(b))
+layout uexpr: (lower(b)) COLLATE BINARY +k1 COLLATE NOCASE +k2 COLLATE BINARY DESC
+  unique: scan_dups=135 late_dups=0 oracle_dups=135 -> REFUSED (agrees)
+  content+order: index=17030 rows=17030 EQUAL
+check uexpr rows=20000 batch=200 seed=2 inject=3: batches=80 build=3522 ms max_batch_txn=6.0 ms writer_ops=13425 errors=0 BAD=0
+  final: CREATE INDEX ix ON t(lower(b))

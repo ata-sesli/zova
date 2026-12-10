@@ -1,0 +1,23 @@
+## prepare/resolve vs commit() only, tmpfs, n=200
+prepperf mask=1 rows/member=1 n=200: commit p50=30 us; prepare p50=142 p99=235 us; resolve(commit) p50=128 p99=195 us; sidecar avg 13512 bytes
+prepperf mask=11 rows/member=1 n=200: commit p50=63 us; prepare p50=213 p99=321 us; resolve(commit) p50=172 p99=285 us; sidecar avg 26976 bytes
+prepperf mask=1 rows/member=100 n=200: commit p50=86 us; prepare p50=258 p99=572 us; resolve(commit) p50=207 p99=547 us; sidecar avg 46086 bytes
+prepperf mask=11 rows/member=100 n=200: commit p50=175 us; prepare p50=409 p99=562 us; resolve(commit) p50=317 p99=384 us; sidecar avg 92125 bytes
+prepperf mask=1 rows/member=1000 n=200: commit p50=247 us; prepare p50=666 p99=870 us; resolve(commit) p50=458 p99=635 us; sidecar avg 162854 bytes
+prepperf mask=11 rows/member=1000 n=200: commit p50=496 us; prepare p50=1174 p99=1595 us; resolve(commit) p50=805 p99=1121 us; sidecar avg 325661 bytes
+## btrfs, n=40
+prepperf mask=1 rows/member=1 n=40: commit p50=4551 us; prepare p50=18465 p99=23075 us; resolve(commit) p50=9245 p99=10595 us; sidecar avg 13491 bytes
+prepperf mask=11 rows/member=1 n=40: commit p50=9360 us; prepare p50=28834 p99=34805 us; resolve(commit) p50=13919 p99=34772 us; sidecar avg 26935 bytes
+prepperf mask=1 rows/member=100 n=40: commit p50=5289 us; prepare p50=20956 p99=36550 us; resolve(commit) p50=9969 p99=11802 us; sidecar avg 45471 bytes
+prepperf mask=11 rows/member=100 n=40: commit p50=12263 us; prepare p50=34408 p99=38622 us; resolve(commit) p50=15847 p99=18341 us; sidecar avg 90895 bytes
+prepperf mask=1 rows/member=1000 n=40: commit p50=6587 us; prepare p50=20802 p99=26291 us; resolve(commit) p50=11623 p99=101070 us; sidecar avg 160579 bytes
+prepperf mask=11 rows/member=1000 n=40: commit p50=12913 us; prepare p50=32148 p99=38207 us; resolve(commit) p50=17251 p99=21145 us; sidecar avg 321110 bytes
+## fsync counts, btrfs, 2 members, 100 rows: prepperf n=20 (20 commits + 20 prepare + 20 resolve) vs commits n=20 (+ create in both)
+ 67.58    0.223458         775       288           fsync
+ 24.83    0.082114          19      4314           pwrite64
+  1.62    0.005347         267        20           rename
+  1.15    0.003786          59        64           ftruncate
+ 64.94    0.065786         609       108           fsync
+ 27.93    0.028298          19      1460           pwrite64
+  0.59    0.000602          25        24           ftruncate
+100.00    0.034048         567        60           fsync

@@ -1,0 +1,22 @@
+probes mech=base
+  blob autocommit: open rc=0 (authorizer calls=0, SQLITE_UPDATE on b=0) write rc=0 close rc=0 (not an error); row changed=1 revisions logged=0
+  blob in txn: write rc=0 commit rc=0 (not an error); row changed=0
+  user self-updating trigger: final v=2 (recursive_triggers=0)
+probes mech=rec
+  blob autocommit: open rc=0 (authorizer calls=0, SQLITE_UPDATE on b=0) write rc=0 close rc=0 (not an error); row changed=1 revisions logged=0
+  blob in txn: write rc=0 commit rc=0 (not an error); row changed=0
+  user self-updating trigger: final v=5 (recursive_triggers=1)
+probes mech=before
+  blob autocommit: open rc=0 (authorizer calls=0, SQLITE_UPDATE on b=0) write rc=0 close rc=0 (not an error); row changed=1 revisions logged=0
+  blob in txn: write rc=0 commit rc=0 (not an error); row changed=0
+  user self-updating trigger: final v=2 (recursive_triggers=0)
+probes mech=pre
+  blob autocommit: open rc=0 (authorizer calls=0, SQLITE_UPDATE on b=0) write rc=0 close rc=19 (constraint failed); row changed=0 revisions logged=0
+  blob in txn: write rc=0 commit rc=19 (constraint failed); row changed=0
+  user self-updating trigger: final v=2 (recursive_triggers=0)
+  blob in txn: write rc=0 commit rc=0 (not an error); row changed=1
+  blob in txn: write rc=0 commit rc=19 (constraint failed); row changed=0
+probes mech=pre2
+  blob autocommit: open rc=0 (authorizer calls=0, SQLITE_UPDATE on b=0) write rc=0 close rc=19 (constraint failed); row changed=0 revisions logged=0
+  blob in txn: write rc=0 commit rc=19 (constraint failed); row changed=0
+  user self-updating trigger: final v=2 (recursive_triggers=0)

@@ -1,0 +1,68 @@
+### N1 no salt invalidation
+[offline prep-before-rollback prep-valid-commit-frame] prep exit=137 0 prepared
+  sidecar: main.db-cwal-prep-0
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2200 2200 2000 integrity ok
+  after kill: markers 1 1 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  resolve 5 commit: done
+  after resolve: counts 2200 2200 2000 integrity ok
+  after resolve: markers 1 1 0 ctr 1
+[online prep-before-rollback prep-valid-commit-frame] prep exit=137 0 prepared
+  sidecar: main.db-cwal-prep-0
+  after kill: hold 0: state 1 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  resolve 5 commit: done
+  after resolve: counts 2200 2200 2000 integrity ok
+  after resolve: markers 1 1 0 ctr 1
+### N2 no prepare flag
+[online prep-before-rollback prep-no-flag] prep exit=137 0 prepared
+  sidecar: main.db-cwal-prep-0
+  after kill: hold 0: state 1 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 writable
+  after kill: member 1 writable
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=1 dropped=0 completed=1 fenced_dead=1 finished_dead=0
+  resolve 5 commit: nothing to do
+  after resolve: hold 0: state 1 xid 5 w 11 r 0 num 1
+  after resolve: counts 2200 2200 2000 integrity ok
+  after resolve: markers 1 1 0 ctr 1
+[offline prep-before-rollback prep-no-flag] prep exit=137 0 prepared
+  sidecar: main.db-cwal-prep-0
+  after kill: hold 0: state 2 xid 5 w 11 r 0 num 1
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 write: error.Busy
+  after kill: member 1 write: error.Busy
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+  resolve 5 commit: done
+  after resolve: counts 2200 2200 2000 integrity ok
+  after resolve: markers 1 1 0 ctr 1
+### N2b no prepare flag, kill before sidecar
+[online phase2 prep-no-flag] prep exit=137 0 prepared
+  after kill: counts 2000 2000 2000 integrity ok
+  after kill: markers 0 0 0 ctr 1
+  after kill: member 0 writable
+  after kill: member 1 writable
+  after kill: member 2 writable
+  after kill: stats fence_recoveries=1 dropped=0 completed=1 fenced_dead=1 finished_dead=0
+  resolve 5 commit: nothing to do
+  after resolve: counts 2200 2200 2000 integrity ok
+  after resolve: markers 1 1 0 ctr 1
+  after resolve: stats fence_recoveries=0 dropped=0 completed=0 fenced_dead=0 finished_dead=0
+### N3 counter floor
+[mutate=none]
+  hold 0: state 2 xid 5 w 11 r 0 num 1
+  markers 0 0 0 ctr 1
+[mutate=prep-no-ctr]
+  hold 0: state 2 xid 5 w 11 r 0 num 1
+  markers 0 0 0 ctr 0

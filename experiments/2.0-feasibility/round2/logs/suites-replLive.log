@@ -1,0 +1,44 @@
+
+test-replication
++- test-replication-crash
+   +- run test test-replication-crash w
+export: 207 runs, 206 killed, 193 exported again, 14 complete
+source copy and cut: 623 runs, 622 killed, 317 at k 1, 306 later
+retention: 618 runs, 617 killed, 587 before the expiry, 31 after
+invalidation: 498 runs, 497 killed, 318 not invalidated, 180 invalidated
+invalidation, power loss: 498 runs, 497 killed, 318 not invalidated, 180 invalidated
+repl-state-write: 4 failed stores
+repl-state-sync: 4 failed stores
+promotion: 225 runs, 224 killed, 223 still a standby, 2 promoted
+failed command: ./.zig-cache/o/2aa91998c0ef76a791a511c849fdc636/test-replication-crash --cache-dir=./.zig-cache --seed=0x2f53a946 --listen=-
+
+Build Summary: 35/35 steps succeeded; 344/378 tests passed (34 skipped)
+test-replication success
++- run test test-replication 129 pass (129 total) 1m MaxRSS:23M
+|  +- compile test test-replication debug native success 5s MaxRSS:240M
+|     +- compile lib zova_sqlite debug native success 4s MaxRSS:340M
+|     +- compile lib zova_sqlite debug native (reused)
++- test-replication-crash success
+   +- run test test-replication-crash 23 pass (23 total) 12m MaxRSS:20M
+      +- compile test test-replication-crash debug native success 5s MaxRSS:228M
+         +- compile lib zova_sqlite debug native (reused)
+         +- compile lib zova_sqlite debug native (reused)
+test-cwal success
++- run test test-cwal 66 pass, 34 skip (100 total) 970ms MaxRSS:16M
+|  +- compile test test-cwal debug native success 3s MaxRSS:176M
+|     +- compile lib zova_sqlite debug native (reused)
+|     +- compile lib zova_sqlite debug native (reused)
++- run test test-cwal-hooks 100 pass (100 total) 1m MaxRSS:18M
+|  +- compile test test-cwal-hooks debug native success 4s MaxRSS:193M
+|     +- compile lib zova_sqlite debug native (reused)
+|     +- compile lib zova_sqlite debug native (reused)
++- test-cwal-membership success
+   +- run test test-cwal-membership 26 pass (26 total) 6m MaxRSS:33M
+      +- compile test test-cwal-membership debug native success 5s MaxRSS:229M
+         +- compile lib zova_sqlite debug native (reused)
+         +- compile lib zova_sqlite debug native (reused)
+
+
+real	12m39.540s
+user	11m56.914s
+sys	6m1.515s
