@@ -8,6 +8,7 @@ const ChunkList = @import("types.zig").ChunkList;
 const ChunkReference = @import("types.zig").ChunkReference;
 const CommandContext = @import("types.zig").CommandContext;
 const DatabaseSummary = @import("types.zig").DatabaseSummary;
+const ReplicationSummary = @import("types.zig").ReplicationSummary;
 const ExitCode = @import("common.zig").ExitCode;
 const ManifestRow = @import("types.zig").ManifestRow;
 const NumericStats = @import("types.zig").NumericStats;
@@ -496,6 +497,13 @@ pub fn tablesCommand(
     return ExitCode.ok;
 }
 
+/// A standby's positions, read without its lock, or a source's status.
+fn loadReplicationSummary(allocator: std.mem.Allocator, db: *zova.Database, path: [:0]const u8) !?ReplicationSummary {
+    if (try zova.replication.Standby.readPositions(allocator, path)) |positions| return .{ .standby = positions };
+    const status = try db.replicationStatus(allocator);
+    return if (status.enabled) .{ .source = status } else null;
+}
+
 pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, path: [:0]const u8) !DatabaseSummary {
     const format_version = try scalarTextAlloc(allocator, db, "select value from _zova_meta where key = 'format_version'");
     errdefer allocator.free(format_version);
@@ -537,6 +545,7 @@ pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, pat
         ),
         .commit_protocol = db.commitProtocol(),
     };
+    summary.replication = try loadReplicationSummary(allocator, db, path);
 
     // Objects and vectors of each bound store live in its attached schema;
     // main keeps them only while no store of their kind is bound.

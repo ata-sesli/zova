@@ -21,6 +21,7 @@ const Error = @import("zova_error.zig").Error;
 const zova = @import("zova.zig");
 
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
+const sidecar = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 
 pub const HistoryId = format.HistoryId;
 
@@ -330,6 +331,24 @@ pub const Standby = struct {
     pub fn positions(self: *const Standby) Positions {
         if (!cwal_set.available) unreachable;
         return positionsOf(&self.applier);
+    }
+
+    /// The positions of the standby at `path`, read without taking its
+    /// handle's lock and without recovery, so they can be read while a
+    /// `Standby` handle has it open; null when `path` has no standby
+    /// sidecar (not a standby, or one already promoted). For diagnostics
+    /// (`zova info`, `zova doctor`): a snapshot that counts every envelope
+    /// stored in order after the applied position, including one whose
+    /// `receive` has not returned yet. An unreadable sidecar is
+    /// `ReplicationNeedsBootstrap`.
+    pub fn readPositions(allocator: std.mem.Allocator, path: []const u8) Error!?Positions {
+        if (!cwal_set.available) return null;
+        if (!sidecar.exists(path)) return null;
+        const read = sidecar.readPositions(allocator, path) catch |err| return mapError(err);
+        return .{
+            .received = .{ .history_id = read.received.history_id, .k = read.received.k },
+            .applied = .{ .history_id = read.applied.history_id, .k = read.applied.k },
+        };
     }
 
     fn positionsOf(applier: anytype) Positions {

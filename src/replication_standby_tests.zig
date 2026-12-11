@@ -466,6 +466,39 @@ test "create: a standby from a bootstrap receives and applies through zova.repli
     try fixture.expectFilesOf(main, steps.len - 1);
 }
 
+test "readPositions: a standby's positions read while its handle has it open, and null for a set that is not a standby" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const main = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/read.zova", .{fixture.dir}, 0);
+    defer testing.allocator.free(main);
+    try testing.expectEqual(@as(?replication.Positions, null), try replication.Standby.readPositions(testing.allocator, main));
+    try replication.Standby.create(main, fixture.bootstrap);
+    var read = (try replication.Standby.readPositions(testing.allocator, main)).?;
+    try testing.expectEqualSlices(u8, &history, &read.received.history_id);
+    try testing.expectEqualSlices(u8, &history, &read.applied.history_id);
+    try testing.expectEqual(@as(u64, bootstrap_k), read.received.k);
+    try testing.expectEqual(@as(u64, bootstrap_k), read.applied.k);
+    {
+        var handle = try replication.Standby.open(testing.allocator, main);
+        defer handle.close();
+        for (fixture.envelopes[bootstrap_k..]) |bytes| try handle.receive(bytes);
+        // Received but not applied, while the handle holds the standby.
+        read = (try replication.Standby.readPositions(testing.allocator, main)).?;
+        try testing.expectEqual(@as(u64, steps.len), read.received.k);
+        try testing.expectEqual(@as(u64, bootstrap_k), read.applied.k);
+        try testing.expectEqual(@as(usize, 1), try handle.apply(1));
+        read = (try replication.Standby.readPositions(testing.allocator, main)).?;
+        try testing.expectEqual(@as(u64, steps.len), read.received.k);
+        try testing.expectEqual(@as(u64, bootstrap_k + 1), read.applied.k);
+        _ = try handle.apply(0);
+    }
+    read = (try replication.Standby.readPositions(testing.allocator, main)).?;
+    try testing.expectEqual(@as(u64, steps.len), read.received.k);
+    try testing.expectEqual(@as(u64, steps.len), read.applied.k);
+}
+
 test "create: refuses an existing destination and an invalid bootstrap, and fails closed" {
     if (!cwal_set.available) return error.SkipZigTest;
     var fixture: Fixture = undefined;
