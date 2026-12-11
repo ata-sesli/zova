@@ -422,6 +422,10 @@ fn sweepApply(fx: *Fixture, k: u64) !Stats {
     return error.SweepTooLong;
 }
 
+test "under repl-live-raw, a writer's open during another handle's commit window raises seen (#399 mutation)" {
+    try history_fx.expectOpenInWindow(true);
+}
+
 test "an apply killed at every event of each envelope class recovers to a cut and continues" {
     if (!cwal_set.available) return error.SkipZigTest;
     var fx: Fixture = undefined;
