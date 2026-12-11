@@ -73,11 +73,15 @@ pub fn build(b: *std.Build) void {
         };
     }
 
-    _ = b.addTranslateC(.{
+    const sqlite_c = b.addTranslateC(.{
         .root_source_file = b.path("vendor/sqlite3.53.4/sqlite3.h"),
         .target = target,
         .optimize = optimize,
-    }).addModule("sqlite_c");
+    });
+    // sqlite3.h declares sqlite3_preupdate_* only with the build flag (#400);
+    // change capture (src/change_capture.zig, #404) calls them.
+    sqlite_c.defineCMacro("SQLITE_ENABLE_PREUPDATE_HOOK", null);
+    _ = sqlite_c.addModule("sqlite_c");
 
     const sqlite_module = b.createModule(.{
         .target = target,
@@ -722,6 +726,16 @@ pub fn build(b: *std.Build) void {
     maintenance_cmd.addPassthruArgs();
     b.step("bench-vector-maintenance", "Run bounded transactional vector-journal and reconciliation measurements").dependOn(&maintenance_cmd.step);
 
+    const change_capture_benchmark = b.addExecutable(.{
+        .name = "zova_change_capture_benchmark",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/change_capture_benchmark.zig"), .target = target, .optimize = optimize }),
+    });
+    addZovaBuildOptions(change_capture_benchmark.root_module, zova_build_options);
+    addSqlite(change_capture_benchmark.root_module, b, sqlite_lib);
+    const change_capture_cmd = b.addRunArtifact(change_capture_benchmark);
+    change_capture_cmd.addPassthruArgs();
+    b.step("bench-change-capture", "Run bounded change-capture overhead measurements (#404 G2/G3)").dependOn(&change_capture_cmd.step);
+
     const storage_compat_check = b.addExecutable(.{
         .name = "zova_storage_compat_check",
         .root_module = b.createModule(.{
@@ -843,6 +857,18 @@ pub fn build(b: *std.Build) void {
         plugin_fixture_options,
         sqlite_lib,
     );
+    const change_capture_test_step = addZigTestSuite(
+        b,
+        "test-change-capture",
+        "Run change-capture tests",
+        "src/test_change_capture_root.zig",
+        &.{ "change_capture_tests", "change_capture.test." },
+        target,
+        optimize,
+        zova_build_options,
+        plugin_fixture_options,
+        sqlite_lib,
+    );
     const replication_test_step = addZigTestSuite(
         b,
         "test-replication",
@@ -946,6 +972,7 @@ pub fn build(b: *std.Build) void {
         vector_test_step,
         graph_test_step,
         kv_test_step,
+        change_capture_test_step,
         replication_test_step,
         statement_cache_test_step,
         graph_walk_scratch_test_step,

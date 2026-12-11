@@ -33,3 +33,7 @@ test "cwal protect_tests suite" {
 test "cwal prepare_tests suite" {
     _ = @import("cwal/prepare_tests.zig");
 }
+
+test "cwal tracking_tests suite" {
+    _ = @import("cwal/tracking_tests.zig");
+}
