@@ -7,6 +7,9 @@
 
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
+const zova = @import("zova.zig");
+const cwal_set = @import("database/cwal_set.zig");
+const test_support = @import("zova_test_support.zig");
 const capture_mod = @import("change_capture.zig");
 
 const c = sqlite.c;
@@ -57,16 +60,58 @@ const schema_sql =
     \\create trigger user_r_fail after update on r when new.v = 98 begin select raise(fail, 'stop'); end;
 ;
 
-const Db = struct {
-    db: sqlite.Database,
-    capture: *Capture,
+/// Where an oracle database lives: in memory with the capture's own
+/// hooks, or in a one-member CWAL Zova database, chained onto CWAL's.
+const Backing = enum { memory, cwal };
 
-    /// In place: the capture keeps a pointer to `self.db`.
+const Db = struct {
+    db: *sqlite.Database,
+    capture: *Capture,
+    backing: Backing,
+    memory: sqlite.Database = undefined,
+    zova_db: zova.Database = undefined,
+    tmp: std.testing.TmpDir = undefined,
+
     fn init(self: *Db, allocator: std.mem.Allocator) !void {
-        self.db = try sqlite.Database.open(":memory:");
-        errdefer self.db.deinit();
+        return self.initOn(allocator, .memory);
+    }
+
+    /// In place: the capture keeps a pointer to the connection.
+    fn initOn(self: *Db, allocator: std.mem.Allocator, backing: Backing) !void {
+        self.* = .{ .db = undefined, .capture = undefined, .backing = backing };
+        switch (backing) {
+            .memory => {
+                self.memory = try sqlite.Database.open(":memory:");
+                self.db = &self.memory;
+            },
+            .cwal => {
+                self.tmp = std.testing.tmpDir(.{});
+                errdefer self.tmp.cleanup();
+                var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const path = try test_support.testingDbPath(&path_buffer, self.tmp.sub_path[0..], "oracle.zova");
+                self.zova_db = try zova.Database.createWithOptions(path, .{ .commit_protocol = .cwal });
+                errdefer self.zova_db.deinit();
+                try testing.expectEqual(zova.Database.CommitProtocol.cwal, self.zova_db.commitProtocol());
+                self.db = &self.zova_db.sqlite_db;
+            },
+        }
+        errdefer self.close();
         try self.db.exec(schema_sql);
-        self.capture = try Capture.attach(allocator, &self.db, .own);
+        self.capture = switch (backing) {
+            .memory => try Capture.attach(allocator, self.db, .own),
+            .cwal => try Capture.attachDatabase(allocator, &self.zova_db),
+        };
+        try testing.expectEqual(std.meta.Tag(Capture.Hooks).cwal == std.meta.activeTag(self.capture.hooks), backing == .cwal);
+    }
+
+    fn close(self: *Db) void {
+        switch (self.backing) {
+            .memory => self.memory.deinit(),
+            .cwal => {
+                self.zova_db.deinit();
+                self.tmp.cleanup();
+            },
+        }
     }
 
     /// Track every oracle table, with a plain sink per table.
@@ -79,14 +124,14 @@ const Db = struct {
             try self.db.exec(create);
             var ins_buf: [128]u8 = undefined;
             const insert = try std.fmt.bufPrint(&ins_buf, "insert into sink_{s}({s})", .{ name, key_columns });
-            try capture_mod.installTriggers(testing.allocator, &self.db, "main", name, .{ .insert = insert });
+            try capture_mod.installTriggers(testing.allocator, self.db, "main", name, .{ .insert = insert });
             try self.capture.track("main", name);
         }
     }
 
     fn deinit(self: *Db) void {
         self.capture.deinit();
-        self.db.deinit();
+        self.close();
     }
 
     fn count(self: *Db, comptime fmt: []const u8, args: anytype) !i64 {
@@ -105,8 +150,8 @@ const Db = struct {
     /// Copy every tracked table and empty the sinks.
     fn snapshot(self: *Db) !void {
         for (tracked) |t| {
-            try self.execf("drop table if exists snap.{s}", .{t.name});
-            try self.execf("create table snap.{s} as select {s} from main.{s}", .{ t.name, t.rows, t.name });
+            try self.execf("drop table if exists temp.snap_{s}", .{t.name});
+            try self.execf("create table temp.snap_{s} as select {s} from main.{s}", .{ t.name, t.rows, t.name });
             try self.execf("delete from sink_{s}", .{t.name});
         }
     }
@@ -127,14 +172,14 @@ const Db = struct {
                 t.keys[0];
             const n = t.name;
             changed.* += try self.count(
-                "with d as (select * from (select {s} from main.{s} except select * from snap.{s})" ++
-                    " union all select * from (select * from snap.{s} except select {s} from main.{s}))" ++
+                "with d as (select * from (select {s} from main.{s} except select * from temp.snap_{s})" ++
+                    " union all select * from (select * from temp.snap_{s} except select {s} from main.{s}))" ++
                     " select count(*) from (select distinct {s} from d)",
                 .{ t.rows, n, n, n, t.rows, n, cols },
             );
             miss += try self.count(
-                "with d as (select * from (select {s} from main.{s} except select * from snap.{s})" ++
-                    " union all select * from (select * from snap.{s} except select {s} from main.{s}))," ++
+                "with d as (select * from (select {s} from main.{s} except select * from temp.snap_{s})" ++
+                    " union all select * from (select * from temp.snap_{s} except select {s} from main.{s}))," ++
                     " k as (select distinct {s} from d)" ++
                     " select count(*) from k where not exists(select 1 from sink_{s} s where {s})",
                 .{ t.rows, n, n, n, t.rows, n, cols, n, match },
@@ -156,13 +201,12 @@ const base_rows =
 
 /// One statement script against the base rows: the keys it changes must
 /// all reach the sinks. Returns the number of missing keys.
-fn caseMissing(mutation: capture_mod.Mutation, case: Case) !i64 {
+fn caseMissing(backing: Backing, mutation: capture_mod.Mutation, case: Case) !i64 {
     var db: Db = undefined;
-    try db.init(testing.allocator);
+    try db.initOn(testing.allocator, backing);
     defer db.deinit();
     try db.track();
     try db.db.exec(base_rows);
-    try db.db.exec("attach ':memory:' as snap");
     try db.snapshot();
     db.capture.mutation = mutation;
     db.db.exec(case.script) catch {};
@@ -214,16 +258,25 @@ const cases = [_]Case{
     .{ .label = "failed statement, then commit", .script = "begin; insert into a values(40,'u40',40,40,'s40',0); insert or fail into a values(41,'u40',41,41,'s41',0); replace into r(s, v) values('r2', 9); commit" },
 };
 
-test "every targeted case reaches the sinks" {
+fn targetedCases(backing: Backing) !void {
     var failures: usize = 0;
     for (cases) |case| {
-        const miss = try caseMissing(.none, case);
+        const miss = try caseMissing(backing, .none, case);
         if (miss != 0) {
-            std.debug.print("case '{s}': {d} keys missing\n", .{ case.label, miss });
+            std.debug.print("{s}: case '{s}': {d} keys missing\n", .{ @tagName(backing), case.label, miss });
             failures += 1;
         }
     }
     try testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "every targeted case reaches the sinks" {
+    try targetedCases(.memory);
+}
+
+test "under CWAL, every targeted case reaches the sinks" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try targetedCases(.cwal);
 }
 
 // ------------------------------------------------------------ randomized
@@ -275,12 +328,11 @@ fn randomOp(r: std.Random, buf: []u8) ![:0]const u8 {
 
 const OracleResult = struct { statements: u64 = 0, failed: u64 = 0, changed: i64 = 0, missing: i64 = 0 };
 
-fn oracle(mutation: capture_mod.Mutation, seed: u64, rounds: usize) !OracleResult {
+fn oracle(backing: Backing, mutation: capture_mod.Mutation, seed: u64, rounds: usize) !OracleResult {
     var db: Db = undefined;
-    try db.init(testing.allocator);
+    try db.initOn(testing.allocator, backing);
     defer db.deinit();
     try db.track();
-    try db.db.exec("attach ':memory:' as snap");
     db.capture.mutation = mutation;
     var prng = Rng.init(seed);
     const r = prng.random();
@@ -325,15 +377,24 @@ fn oracle(mutation: capture_mod.Mutation, seed: u64, rounds: usize) !OracleResul
     return result;
 }
 
-test "randomized oracle: no changed key is missing" {
-    for ([_]u64{ 1, 2, 3 }) |seed| {
-        const result = try oracle(.none, seed, 300);
-        if (result.missing != 0) std.debug.print("seed {d}: {any}\n", .{ seed, result });
+fn randomOracle(backing: Backing, seeds: []const u64) !void {
+    for (seeds) |seed| {
+        const result = try oracle(backing, .none, seed, 300);
+        if (result.missing != 0) std.debug.print("{s} seed {d}: {any}\n", .{ @tagName(backing), seed, result });
         try testing.expectEqual(@as(i64, 0), result.missing);
         // The run exercised changes and failing statements.
         try testing.expect(result.changed > 1000);
         try testing.expect(result.failed > 100);
     }
+}
+
+test "randomized oracle: no changed key is missing" {
+    try randomOracle(.memory, &.{ 1, 2, 3 });
+}
+
+test "under CWAL, randomized oracle: no changed key is missing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try randomOracle(.cwal, &.{ 4, 5 });
 }
 
 // ------------------------------------------------------- blob writes
@@ -351,9 +412,9 @@ fn blobValue(db: *Db) !i64 {
     return db.count("select b = x'5859' from bl where id = 1", .{});
 }
 
-test "an incremental blob write on a tracked table refuses the commit" {
+fn blobVeto(backing: Backing) !void {
     var db: Db = undefined;
-    try db.init(testing.allocator);
+    try db.initOn(testing.allocator, backing);
     defer db.deinit();
     try db.track();
     try db.db.exec("insert into bl values(1, x'0000'); create table blu(id integer primary key, b blob); insert into blu values(1, x'0000')");
@@ -383,6 +444,15 @@ test "an incremental blob write on a tracked table refuses the commit" {
     // Ordinary writes to the tracked table go on.
     try db.db.exec("update bl set b = x'5859' where id = 1");
     try testing.expectEqual(@as(i64, 1), try blobValue(&db));
+}
+
+test "an incremental blob write on a tracked table refuses the commit" {
+    try blobVeto(.memory);
+}
+
+test "under CWAL, an incremental blob write on a tracked table refuses the commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try blobVeto(.cwal);
 }
 
 test "blob-veto mutation: the blob write commits and no sink reports it" {
@@ -427,7 +497,7 @@ test "a capture on an attached schema" {
         \\create table aux.sink_t(k0);
         \\insert into aux.t values(1, 'a'), (2, 'b');
     );
-    try capture_mod.installTriggers(testing.allocator, &db.db, "aux", "t", .{ .insert = "insert into sink_t(k0)" });
+    try capture_mod.installTriggers(testing.allocator, db.db, "aux", "t", .{ .insert = "insert into sink_t(k0)" });
     // Names are case-insensitive: the hook reports `aux` and `t`.
     try db.capture.track("AUX", "T");
     try db.db.exec("replace into aux.t values(3, 'a')");
@@ -504,15 +574,15 @@ test "lost-veto mutation: the delete commits and no sink reports it" {
 test "pre2-guard mutation: REPLACE deletions are missed" {
     var missed: usize = 0;
     for (cases) |case| {
-        if (try caseMissing(.pre2_guard, case) != 0) missed += 1;
+        if (try caseMissing(.memory, .pre2_guard, case) != 0) missed += 1;
     }
     try testing.expect(missed >= 5);
-    try testing.expect((try oracle(.pre2_guard, 1, 100)).missing > 0);
+    try testing.expect((try oracle(.memory, .pre2_guard, 1, 100)).missing > 0);
 }
 
 test "pre-delete mutation: deletions are missed" {
-    try testing.expect(try caseMissing(.pre_delete, .{ .label = "DELETE all", .script = "delete from ch" }) != 0);
-    try testing.expect((try oracle(.pre_delete, 1, 100)).missing > 0);
+    try testing.expect(try caseMissing(.memory, .pre_delete, .{ .label = "DELETE all", .script = "delete from ch" }) != 0);
+    try testing.expect((try oracle(.memory, .pre_delete, 1, 100)).missing > 0);
 }
 
 test "keys left by a failed statement are cleared at commit" {
@@ -568,8 +638,6 @@ test "a table with more key columns than the drain carries is refused" {
 }
 
 test "two plain-WAL Zova connections share the capture triggers" {
-    const zova = @import("zova.zig");
-    const test_support = @import("zova_test_support.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -616,7 +684,6 @@ fn lateUserTrigger(mutation: capture_mod.Mutation) !i64 {
     defer db.deinit();
     try db.track();
     try db.db.exec(base_rows);
-    try db.db.exec("attach ':memory:' as snap");
     db.capture.untrack("main", "a");
     try db.db.exec("create trigger user_a_late after insert on a when new.v = 99 begin select raise(ignore); end");
     db.capture.mutation = mutation;
@@ -646,7 +713,7 @@ test "track refuses capture triggers that do not fire first" {
     // Re-installing makes the capture triggers the newest again.
     try db.db.exec("create trigger user_a_late after insert on a when new.v = 99 begin select raise(ignore); end");
     try testing.expectError(error.CaptureTriggers, db.capture.track("main", "a"));
-    try capture_mod.installTriggers(testing.allocator, &db.db, "main", "a", .{ .insert = "insert into sink_a(k0)" });
+    try capture_mod.installTriggers(testing.allocator, db.db, "main", "a", .{ .insert = "insert into sink_a(k0)" });
     try db.capture.track("main", "a");
     try db.db.exec(base_rows);
     try db.db.exec("delete from sink_a; replace into a values(50, 'u1', 2, 50, 's50', 99)");
@@ -655,4 +722,73 @@ test "track refuses capture triggers that do not fire first" {
 
 test "trigger-order mutation: a newer user trigger's RAISE(IGNORE) hides changes" {
     try testing.expect(try lateUserTrigger(.trigger_order) > 0);
+}
+
+test "under CWAL, a refused two-member commit publishes nothing in either member" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try test_support.testingDbPath(&main_buffer, tmp.sub_path[0..], "main.zova");
+    const store_path = try test_support.testingDbPath(&store_buffer, tmp.sub_path[0..], "store.zova");
+    try zova.createVectorStore(store_path);
+    {
+        var setup = try test_support.testingCreatePlain(main_path);
+        defer setup.deinit();
+        try setup.bindVectorStore(store_path);
+        _ = try test_support.testingUseWal(&setup);
+        try setup.exec("create table t(id integer primary key, b blob); create table sink(k0)");
+        try capture_mod.installTriggers(testing.allocator, &setup.sqlite_db, "main", "t", .{ .insert = "insert into sink(k0)" });
+    }
+    {
+        var setup = try zova.Database.open(main_path);
+        defer setup.deinit();
+        try setup.setCommitProtocol(.cwal);
+    }
+    {
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try testing.expectEqual(zova.Database.CommitProtocol.cwal, db.commitProtocol());
+        const capture = try Capture.attachDatabase(testing.allocator, &db);
+        defer capture.deinit();
+        try capture.track("main", "t");
+        try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+        try db.exec("insert into t values(1, x'0000')");
+
+        // One transaction over both members, with a blob write on the
+        // tracked table: the veto refuses it before CWAL publishes anything.
+        try db.begin();
+        try db.exec("insert into t values(2, x'0000')");
+        try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
+        var blob: ?*c.sqlite3_blob = null;
+        try testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_blob_open(db.sqlite_db.handle, "main", "t", "b", 1, 1, &blob));
+        try testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_blob_write(blob, "XY", 2, 0));
+        try testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_blob_close(blob));
+        try testing.expectError(error.Constraint, db.commit());
+        try testing.expectEqual(@as(c_int, c.SQLITE_CONSTRAINT_COMMITHOOK), c.sqlite3_extended_errcode(db.sqlite_db.handle));
+        try testing.expect(c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
+        try testing.expectEqual(@as(u64, 1), capture.stats.vetoed);
+
+        // Reads end read transactions, which runs the rollback callback:
+        // nothing changes.
+        try testing.expect(!try db.hasVector("v", "a"));
+        try testing.expectEqual(@as(i64, 1), try test_support.testingCount(&db, "select count(*) from t"));
+        try testing.expectEqual(@as(i64, 1), try test_support.testingCount(&db, "select count(*) from t where b = x'0000'"));
+        try testing.expectEqual(@as(i64, 1), try test_support.testingCount(&db, "select count(*) from sink"));
+        try testing.expectEqual(@as(u64, 0), capture.stats.discarded);
+
+        // The next two-member transaction commits, captured.
+        try db.begin();
+        try db.exec("update t set id = 3 where id = 1");
+        try db.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
+        try db.commit();
+        try testing.expectEqual(@as(i64, 2), try test_support.testingCount(&db, "select count(distinct k0) from sink where k0 in (1, 3)"));
+    }
+    // A fresh opener finds the committed transaction only.
+    var db = try zova.Database.open(main_path);
+    defer db.deinit();
+    try testing.expect(!try db.hasVector("v", "a"));
+    try testing.expect(try db.hasVector("v", "b"));
+    try testing.expectEqual(@as(i64, 1), try test_support.testingCount(&db, "select count(*) from t where id = 3"));
 }
