@@ -2469,6 +2469,19 @@ pub const Stats = struct {
     fence_dropped: u64 = 0,
 };
 
+/// Callbacks a caller chains onto a CWAL handle's SQLite commit and
+/// rollback hooks (`Conn.setTrackingHooks`), which this module owns (#404).
+pub const TrackingHooks = struct {
+    ctx: *anyopaque,
+    /// Runs first in every commit, before this module's commit work.
+    /// Nonzero refuses the commit: SQLite rolls the transaction back and
+    /// runs `rollback`.
+    commit: *const fn (ctx: *anyopaque) c_int,
+    /// Runs first in every rollback, a refused commit's included. SQLite
+    /// also runs it when a read transaction ends.
+    rollback: *const fn (ctx: *anyopaque) void,
+};
+
 pub const Conn = struct {
     id: u32,
     mode: Mode,
@@ -2599,6 +2612,8 @@ pub const Conn = struct {
     refused: Refusal = .none,
     /// The member this handle checkpoints now (`checkpointMember`).
     ckpt_member: ?u8 = null,
+    /// The caller's hooks (`setTrackingHooks`, #404).
+    tracking: ?*const TrackingHooks = null,
 
     /// A statement of this handle's own is running: the authorizer lets it
     /// write the marker tables.
@@ -5918,8 +5933,22 @@ pub const Conn = struct {
         return .{ .read = conn.read_touched, .write = conn.write_locked & ~conn.temp_r & conn.present };
     }
 
+    /// Chain `tracking` onto this handle's commit and rollback hooks, or
+    /// remove them (null). Only a CWAL-mode handle runs them. The caller
+    /// keeps `tracking` alive until it removes them or closes the handle; they
+    /// run on the handle's thread, inside SQLite's callbacks.
+    pub fn setTrackingHooks(conn: *Conn, tracking: ?*const TrackingHooks) void {
+        conn.tracking = tracking;
+    }
+
     fn commitHook(arg: ?*anyopaque) callconv(.c) c_int {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
+        // The caller's veto comes before any work of this module's: a
+        // refused commit published nothing, and `failedCommit` has nothing
+        // to undo (#404).
+        if (conn.tracking) |t| {
+            if (t.commit(t.ctx) != 0) return 1;
+        }
         const w = conn.write_locked & ~conn.temp_r & conn.present;
         // A reader commits only what touches no member: TEMP tables.
         if (conn.role != .writer) return @intFromBool(w != 0);
@@ -6142,6 +6171,7 @@ pub const Conn = struct {
 
     fn rollbackHook(arg: ?*anyopaque) callconv(.c) void {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
+        if (conn.tracking) |t| t.rollback(t.ctx);
         conn.failedCommit();
     }
 
