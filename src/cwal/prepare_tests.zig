@@ -1,0 +1,565 @@
+//! Prepared transactions (#401, roadmap P1): `prepare`, `resolveOutcome`,
+//! `lookupOutcome` and `forgetOutcome` on a raw two-member CWAL set.
+//!
+//! A prepared transaction is invisible and durable in its sidecar, and its
+//! members are held: no other R EX until it is resolved. A commit applies
+//! its images and an abort records its row, on the prepare's lowest write
+//! member, before the sidecar and the hold go. The kill matrix forks a
+//! child that resolves and dies at a named point; the parent then retries
+//! with the same or the opposite decision, with another handle open (the
+//! death check and fence recovery) or with none (recovery by the next
+//! opener alone), and checks that the outcome, the data and the files
+//! agree.
+const std = @import("std");
+const cwal = @import("cwal.zig");
+const c = @import("sqlite_c");
+
+var registered = false;
+
+fn registerOnce() void {
+    if (registered) return;
+    cwal.register();
+    registered = true;
+}
+
+const Set = struct {
+    tmp: std.testing.TmpDir,
+    buf: [2][256]u8 = undefined,
+    paths: [2][:0]const u8 = undefined,
+    list: [2][]const u8 = undefined,
+
+    /// In place: `paths` point into `buf`. Each member has `t` with
+    /// `base` rows.
+    fn init(set: *Set, base: usize) !void {
+        set.* = .{ .tmp = std.testing.tmpDir(.{}) };
+        for (0..2) |i| {
+            set.paths[i] = try std.fmt.bufPrintSentinel(&set.buf[i], ".zig-cache/tmp/{s}/{s}", .{ &set.tmp.sub_path, if (i == 0) "main.db" else "s1.db" }, 0);
+            set.list[i] = set.paths[i];
+            var db: ?*c.sqlite3 = null;
+            defer _ = c.sqlite3_close(db);
+            if (c.sqlite3_open_v2(set.paths[i].ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE, null) != c.SQLITE_OK) return error.Sqlite;
+            if (c.sqlite3_exec(db, "pragma journal_mode=wal; create table t(k integer primary key, v blob)", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+            for (0..base) |_| {
+                if (c.sqlite3_exec(db, "insert into t(v) values (randomblob(300))", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+            }
+        }
+    }
+
+    fn slice(set: *const Set) []const []const u8 {
+        return &set.list;
+    }
+
+    fn deinit(set: *Set) void {
+        set.tmp.cleanup();
+    }
+
+    /// The number of live sidecars (and leftover temp files) of the set.
+    fn sidecars(set: *const Set) !usize {
+        var ids: [16]cwal.Xid = undefined;
+        return cwal.Conn.liveSidecars(set.paths[0], &ids, false);
+    }
+};
+
+const writer: cwal.Options = .{ .mode = .cwal, .role = .writer, .busy_timeout_ms = 0 };
+const base_rows = 2000;
+const added = 200;
+
+fn xidOf(n: u8) cwal.Xid {
+    var x: cwal.Xid = @splat(0xa5);
+    x[15] = n;
+    return x;
+}
+
+/// The first column of `sql`'s first row. Outside a transaction, read at
+/// one cut, as Zova's statements do (database/cwal_set.zig): a raw
+/// autocommit read sees each member's live wal-index, a dead commit's
+/// published frames included.
+fn count(conn: *cwal.Conn, comptime sql: [:0]const u8) !i64 {
+    const own = c.sqlite3_get_autocommit(conn.db) != 0;
+    if (own) try conn.beginRead(0);
+    defer if (own) conn.rollbackOpen();
+    var stmt: ?*c.sqlite3_stmt = null;
+    if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return error.Sqlite;
+    defer _ = c.sqlite3_finalize(stmt);
+    if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.Sqlite;
+    return c.sqlite3_column_int64(stmt, 0);
+}
+
+fn rows(conn: *cwal.Conn) ![2]i64 {
+    return .{ try count(conn, "select count(*) from main.t"), try count(conn, "select count(*) from m1.t") };
+}
+
+fn integrityOk(conn: *cwal.Conn) !bool {
+    try conn.beginRead(0);
+    defer conn.rollbackOpen();
+    inline for (.{ "main", "m1" }) |schema| {
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(conn.db, "pragma " ++ schema ++ ".integrity_check", -1, &stmt, null) != c.SQLITE_OK) return error.Sqlite;
+        defer _ = c.sqlite3_finalize(stmt);
+        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.Sqlite;
+        if (!std.mem.eql(u8, std.mem.span(c.sqlite3_column_text(stmt, 0)), "ok")) return false;
+    }
+    return true;
+}
+
+fn holdCount(conn: *cwal.Conn) usize {
+    var n: usize = 0;
+    for (conn.holdsNow()) |h| {
+        if (h.state != 0) n += 1;
+    }
+    return n;
+}
+
+/// Prepare `xid`: add `added` rows to each member, deleting a few, in one
+/// declared transaction.
+fn prepareRows(conn: *cwal.Conn, xid: cwal.Xid) cwal.Conn.PrepareError!void {
+    try conn.beginDeclared(0b11, 0b11);
+    for (0..added) |_| {
+        try conn.exec("insert into main.t(v) values (randomblob(300))");
+        try conn.exec("insert into m1.t(v) values (randomblob(300))");
+    }
+    try conn.exec("delete from main.t where k in (1, 2)");
+    try conn.exec("insert into main.t(v) values (randomblob(300)), (randomblob(300))");
+    try conn.prepare(xid);
+}
+
+fn expectRows(conn: *cwal.Conn, outcome: cwal.Conn.Outcome) !void {
+    const want: i64 = if (outcome == .committed) base_rows + added else base_rows;
+    const got = try rows(conn);
+    try std.testing.expectEqual(want, got[0]);
+    try std.testing.expectEqual(want, got[1]);
+}
+
+fn scenarioCommit() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    const other = try cwal.Conn.open(set.slice(), writer);
+    defer other.close();
+
+    try prepareRows(w, xidOf(1));
+    try std.testing.expectEqual(@as(usize, 1), try set.sidecars());
+    try std.testing.expectEqual(@as(usize, 1), holdCount(other));
+    try expectRows(other, .aborted);
+    try std.testing.expectEqual(cwal.Conn.Outcome.prepared, try other.lookupOutcome(xidOf(1)));
+    // Held: no other writer of either member, from either handle.
+    try std.testing.expectError(error.Busy, other.autocommit("insert into main.t(v) values (1)"));
+    try std.testing.expectError(error.Busy, w.autocommit("insert into m1.t(v) values (1)"));
+    try expectRows(w, .aborted);
+    try std.testing.expectEqual(@as(usize, 1), try w.preparedOutstanding());
+
+    const r = try other.resolveOutcome(xidOf(1), true);
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, r.outcome);
+    try std.testing.expect(r.recorded);
+    try expectRows(w, .committed);
+    try expectRows(other, .committed);
+    try std.testing.expect(try integrityOk(w));
+    try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
+    try std.testing.expectEqual(@as(usize, 0), holdCount(w));
+    try std.testing.expectEqual(@as(usize, 0), try w.preparedOutstanding());
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, try w.lookupOutcome(xidOf(1)));
+    // A retry, either way, returns the recorded outcome.
+    try std.testing.expectEqual(cwal.Conn.Resolution{ .outcome = .committed, .recorded = false }, try w.resolveOutcome(xidOf(1), false));
+    // SQL cannot write the outcome table.
+    if (w.autocommit("delete from main._zova_cwal_outcome")) |_| return error.TestUnexpectedResult else |_| {}
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, try w.lookupOutcome(xidOf(1)));
+    try w.autocommit("insert into main.t(v) values (1)");
+    // The writes after it keep the marker protocol consistent.
+    try w.beginDeclared(0b11, 0b11);
+    try w.exec("insert into main.t(v) values (2)");
+    try w.exec("insert into m1.t(v) values (2)");
+    try w.commit();
+}
+
+fn scenarioAbort() !void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+
+    try prepareRows(w, xidOf(2));
+    const r = try w.resolveOutcome(xidOf(2), false);
+    try std.testing.expectEqual(cwal.Conn.Resolution{ .outcome = .aborted, .recorded = true }, r);
+    try expectRows(w, .aborted);
+    try std.testing.expect(try integrityOk(w));
+    try std.testing.expectEqual(cwal.Conn.Outcome.aborted, try w.lookupOutcome(xidOf(2)));
+    try std.testing.expectEqual(cwal.Conn.Resolution{ .outcome = .aborted, .recorded = false }, try w.resolveOutcome(xidOf(2), true));
+    try expectRows(w, .aborted);
+    try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
+}
+
+fn scenarioDuplicates() anyerror!void {
+    var set: Set = undefined;
+    try set.init(10);
+    defer set.deinit();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+
+    // Unknown ids, a zero id, and no write: refused or nothing.
+    try std.testing.expectEqual(cwal.Conn.Outcome.unknown, try w.lookupOutcome(xidOf(9)));
+    try std.testing.expectEqual(cwal.Conn.Resolution{ .outcome = .unknown, .recorded = false }, try w.resolveOutcome(xidOf(9), true));
+    try w.beginDeclared(0b01, 0b01);
+    try w.exec("insert into main.t(v) values (1)");
+    try std.testing.expectError(error.Misuse, w.prepare(@splat(0)));
+    try std.testing.expectEqual(@as(i64, 10), try count(w, "select count(*) from main.t"));
+
+    // Held: a second prepare of the id is refused, and rolled back.
+    try w.beginDeclared(0b01, 0b01);
+    try w.exec("insert into main.t(v) values (1)");
+    try w.prepare(xidOf(3));
+    try std.testing.expectError(error.Busy, w.forgetOutcome(xidOf(3)));
+    const other = try cwal.Conn.open(set.slice(), writer);
+    defer other.close();
+    // The hold refuses main's writes, so the duplicate is on m1.
+    try other.beginDeclared(0b10, 0b10);
+    try other.exec("insert into m1.t(v) values (1)");
+    try std.testing.expectError(error.Duplicate, other.prepare(xidOf(3)));
+    try std.testing.expectEqual(@as(i64, 10), try count(other, "select count(*) from m1.t"));
+    _ = try w.resolveOutcome(xidOf(3), true);
+    try std.testing.expectEqual(@as(i64, 11), try count(other, "select count(*) from main.t"));
+
+    // Recorded: refused on the member that records it.
+    try w.beginDeclared(0b01, 0b01);
+    try w.exec("insert into main.t(v) values (1)");
+    try std.testing.expectError(error.Duplicate, w.prepare(xidOf(3)));
+    try std.testing.expectEqual(@as(i64, 11), try count(w, "select count(*) from main.t"));
+
+    // Forgotten: unknown, and a lookup no longer finds it.
+    try std.testing.expect(try w.forgetOutcome(xidOf(3)));
+    try std.testing.expectEqual(cwal.Conn.Outcome.unknown, try w.lookupOutcome(xidOf(3)));
+    try std.testing.expect(!try w.forgetOutcome(xidOf(3)));
+}
+
+fn scenarioReopen() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    {
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        try prepareRows(w, xidOf(4));
+    }
+    // Without its shared page (a new one starts its marker counter at
+    // zero), the next opener rebuilds the counter from the markers and
+    // the sidecars.
+    var snap_buf: [300]u8 = undefined;
+    const snap = try std.fmt.bufPrintSentinel(&snap_buf, "{s}-cwal-snap", .{set.paths[0]}, 0);
+    _ = std.c.unlink(snap.ptr);
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    try std.testing.expectEqual(@as(usize, 1), holdCount(w));
+    try std.testing.expectEqual(cwal.Conn.Outcome.prepared, try w.lookupOutcome(xidOf(4)));
+    try expectRows(w, .aborted);
+    try std.testing.expectError(error.Busy, w.autocommit("insert into main.t(v) values (1)"));
+    var sc = cwal.Conn.readSidecar(set.paths[0], &xidOf(4)) orelse return error.TestUnexpectedResult;
+    const num = sc.num;
+    sc.deinit();
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(4), true)).outcome);
+    try expectRows(w, .committed);
+    try std.testing.expect(try integrityOk(w));
+    // The marker counter stayed above the prepare's number.
+    try w.beginDeclared(0b11, 0b11);
+    try w.exec("insert into main.t(v) values (2)");
+    try w.exec("insert into m1.t(v) values (2)");
+    try w.commit();
+    try std.testing.expectEqual(@as(i64, base_rows + added + 1), try count(w, "select count(*) from m1.t"));
+    // Marker numbers only grow: the next commit's is above the prepare's.
+    try std.testing.expect(try count(w, "select txn from main._zova_cwal_marker where k = 0") > num);
+}
+
+fn scenarioCheckpoint() !void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    try prepareRows(w, xidOf(5));
+    _ = try w.checkpointMember(0);
+    _ = try w.checkpointMember(1);
+    try expectRows(w, .aborted);
+    try std.testing.expect(try integrityOk(w));
+    _ = try w.resolveOutcome(xidOf(5), true);
+    try expectRows(w, .committed);
+    _ = try w.checkpointMember(0);
+    _ = try w.checkpointMember(1);
+    try std.testing.expect(try integrityOk(w));
+}
+
+test "prepare: a prepared transaction is invisible, held, and its commit applies it" {
+    registerOnce();
+    try scenarioCommit();
+}
+
+test "prepare: an abort records its outcome and leaves the data as it was" {
+    registerOnce();
+    try scenarioAbort();
+}
+
+test "prepare: an id is refused while held or recorded, and forget makes it unknown" {
+    registerOnce();
+    try scenarioDuplicates();
+}
+
+test "prepare: holds come back from the sidecars after every handle closed" {
+    registerOnce();
+    try scenarioReopen();
+}
+
+test "prepare: a checkpoint of a held member copies only committed frames" {
+    registerOnce();
+    try scenarioCheckpoint();
+}
+
+// -- Kill matrix --------------------------------------------------------------
+
+var kill_point: []const u8 = "";
+
+fn killAt(name: []const u8) void {
+    if (std.mem.eql(u8, name, kill_point)) std.c._exit(0);
+}
+
+const Case = struct { commit: bool, point: []const u8 };
+const kill_cases = [_]Case{
+    .{ .commit = true, .point = "resolve-before-commit" },
+    .{ .commit = true, .point = "sync-m1" },
+    .{ .commit = true, .point = "phase2" },
+    .{ .commit = true, .point = "resolve-before-unlink" },
+    .{ .commit = true, .point = "resolve-before-release" },
+    .{ .commit = false, .point = "resolve-before-commit" },
+    .{ .commit = false, .point = "sync-m0" },
+    .{ .commit = false, .point = "resolve-before-unlink" },
+    .{ .commit = false, .point = "resolve-before-release" },
+};
+
+/// Once the child's resolution reaches its commit point, the outcome is
+/// decided; a retry, either way, must return it.
+fn decidedAt(case: Case) bool {
+    return std.mem.eql(u8, case.point, "resolve-before-unlink") or std.mem.eql(u8, case.point, "resolve-before-release");
+}
+
+fn runChild(set: *Set, case: Case, go: c_int) noreturn {
+    var byte: u8 = 0;
+    if (std.c.read(go, @ptrCast(&byte), 1) != 1) std.c._exit(2);
+    const w = cwal.Conn.open(set.slice(), writer) catch std.c._exit(3);
+    prepareRows(w, xidOf(7)) catch std.c._exit(4);
+    kill_point = case.point;
+    cwal.test_delay.point_hook = killAt;
+    _ = w.resolveOutcome(xidOf(7), case.commit) catch std.c._exit(5);
+    // The point was never reached.
+    std.c._exit(6);
+}
+
+fn killCase(case: Case, online: bool, same: bool) !void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    var fds: [2]c_int = undefined;
+    if (std.c.pipe(&fds) != 0) return error.Unexpected;
+    const pid = std.c.fork();
+    if (pid == 0) {
+        _ = std.c.close(fds[1]);
+        runChild(&set, case, fds[0]);
+    }
+    _ = std.c.close(fds[0]);
+    const keeper: ?*cwal.Conn = if (online) try cwal.Conn.open(set.slice(), writer) else null;
+    defer if (keeper) |k| k.close();
+    const byte: u8 = 1;
+    _ = std.c.write(fds[1], @ptrCast(&byte), 1);
+    _ = std.c.close(fds[1]);
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    // Exit 0: died at the point (a clean _exit leaves no handle behind but
+    // releases nothing in the shared page, as a crash).
+    if (status != 0) {
+        std.debug.print("kill case {s} commit={} online={}: child status {d}\n", .{ case.point, case.commit, online, status });
+        return error.TestUnexpectedResult;
+    }
+
+    const w = keeper orelse try cwal.Conn.open(set.slice(), writer);
+    var w_open = keeper == null;
+    defer if (w_open) w.close();
+    const decision = if (same) case.commit else !case.commit;
+    const r = try w.resolveOutcome(xidOf(7), decision);
+    const first: cwal.Conn.Outcome = if (case.commit) .committed else .aborted;
+    if (decidedAt(case)) try std.testing.expectEqual(first, r.outcome);
+    try std.testing.expect(r.outcome == .committed or r.outcome == .aborted);
+    try std.testing.expectEqual(r.outcome, try w.lookupOutcome(xidOf(7)));
+    try expectRows(w, r.outcome);
+    try std.testing.expect(try integrityOk(w));
+    try std.testing.expectEqual(@as(usize, 0), holdCount(w));
+    try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
+    // Nothing is held or fenced: both members take a write.
+    try w.beginDeclared(0b11, 0b11);
+    try w.exec("insert into main.t(v) values (1)");
+    try w.exec("insert into m1.t(v) values (1)");
+    try w.commit();
+    // And a fresh opener alone agrees.
+    if (w_open) {
+        w_open = false;
+        w.close();
+        const again = try cwal.Conn.open(set.slice(), writer);
+        defer again.close();
+        try std.testing.expectEqual(r.outcome, try again.lookupOutcome(xidOf(7)));
+        try std.testing.expect(try integrityOk(again));
+        try std.testing.expectEqual(@as(usize, 0), holdCount(again));
+    }
+}
+
+fn killMatrix() anyerror!void {
+    for (kill_cases) |case| {
+        for ([_]bool{ true, false }) |online| {
+            for ([_]bool{ true, false }) |same| {
+                killCase(case, online, same) catch |err| {
+                    std.debug.print("kill case {s} commit={} online={} same={}: {s}\n", .{ case.point, case.commit, online, same, @errorName(err) });
+                    return err;
+                };
+            }
+        }
+    }
+}
+
+test "prepare: a resolver killed at any point is finished by a retry (36 cases)" {
+    registerOnce();
+    try killMatrix();
+}
+
+/// A prepare killed in its phase two: before its sidecar is durable it is
+/// rolled back and unknown; after, it is held and resolves as any other.
+const prepare_points = [_][]const u8{ "prep-before-rename", "prep-sidecar-durable", "prep-before-rollback", "prep-before-install" };
+
+fn prepareKillCase(point: []const u8, online: bool) !void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    var fds: [2]c_int = undefined;
+    if (std.c.pipe(&fds) != 0) return error.Unexpected;
+    const pid = std.c.fork();
+    if (pid == 0) {
+        _ = std.c.close(fds[1]);
+        var byte: u8 = 0;
+        if (std.c.read(fds[0], @ptrCast(&byte), 1) != 1) std.c._exit(2);
+        const w = cwal.Conn.open(set.slice(), writer) catch std.c._exit(3);
+        kill_point = point;
+        cwal.test_delay.point_hook = killAt;
+        prepareRows(w, xidOf(8)) catch std.c._exit(4);
+        std.c._exit(6);
+    }
+    _ = std.c.close(fds[0]);
+    const keeper: ?*cwal.Conn = if (online) try cwal.Conn.open(set.slice(), writer) else null;
+    defer if (keeper) |k| k.close();
+    const byte: u8 = 1;
+    _ = std.c.write(fds[1], @ptrCast(&byte), 1);
+    _ = std.c.close(fds[1]);
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    if (status != 0) return error.TestUnexpectedResult;
+
+    const w = keeper orelse try cwal.Conn.open(set.slice(), writer);
+    defer if (keeper == null) w.close();
+    const durable = !std.mem.eql(u8, point, "prep-before-rename");
+    // Never visible before its resolution.
+    try expectRows(w, .aborted);
+    try std.testing.expect(try integrityOk(w));
+    // Durable: held. Not durable: in doubt (its reserved hold) until a
+    // resolver settles it.
+    const before = try w.lookupOutcome(xidOf(8));
+    if (durable or before != .unknown) try std.testing.expectEqual(cwal.Conn.Outcome.prepared, before);
+    const r = try w.resolveOutcome(xidOf(8), true);
+    try std.testing.expectEqual(r.outcome, try w.lookupOutcome(xidOf(8)));
+    try std.testing.expectEqual(if (durable) cwal.Conn.Outcome.committed else .unknown, r.outcome);
+    try expectRows(w, if (durable) .committed else .aborted);
+    try std.testing.expect(try integrityOk(w));
+    try std.testing.expectEqual(@as(usize, 0), holdCount(w));
+    try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
+    try w.beginDeclared(0b11, 0b11);
+    try w.exec("insert into main.t(v) values (1)");
+    try w.exec("insert into m1.t(v) values (1)");
+    try w.commit();
+}
+
+fn prepareKills() anyerror!void {
+    for (prepare_points) |point| {
+        for ([_]bool{ true, false }) |online| {
+            prepareKillCase(point, online) catch |err| {
+                std.debug.print("prepare kill {s} online={}: {s}\n", .{ point, online, @errorName(err) });
+                return err;
+            };
+        }
+    }
+}
+
+test "prepare: a prepare killed in its phase two is rolled back or held, never visible (8 cases)" {
+    registerOnce();
+    try prepareKills();
+}
+
+// A lookup during a resolution's commit window reads at a cut: it sees
+// the prepare as prepared (or is refused), never the commit half done.
+var window_reader: ?*cwal.Conn = null;
+var window_seen: ?anyerror!cwal.Conn.Outcome = null;
+
+fn lookupInWindow(name: []const u8) void {
+    if (!std.mem.eql(u8, name, "phase2")) return;
+    const r = window_reader orelse return;
+    window_reader = null;
+    window_seen = r.lookupOutcome(xidOf(6));
+}
+
+fn scenarioWindowLookup() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    const other = try cwal.Conn.open(set.slice(), writer);
+    defer other.close();
+    try prepareRows(w, xidOf(6));
+    window_reader = other;
+    window_seen = null;
+    cwal.test_delay.point_hook = lookupInWindow;
+    const r = w.resolveOutcome(xidOf(6), true);
+    cwal.test_delay.point_hook = null;
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try r).outcome);
+    const seen = window_seen orelse return error.TestUnexpectedResult;
+    if (seen) |o| try std.testing.expectEqual(cwal.Conn.Outcome.prepared, o) else |err| try std.testing.expectEqual(error.Busy, err);
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, try other.lookupOutcome(xidOf(6)));
+}
+
+test "prepare: a lookup during a resolution's commit window reads at a cut" {
+    registerOnce();
+    try scenarioWindowLookup();
+}
+
+// -- Mutations ----------------------------------------------------------------
+
+/// Each mutation breaks one rule; a scenario that checks the rule must fail.
+const mutations = [_]struct { name: []const u8, scenario: *const fn () anyerror!void }{
+    .{ .name = "prep-valid-commit-frame", .scenario = prepareKills },
+    .{ .name = "prep-no-flag", .scenario = prepareKills },
+    .{ .name = "prep-no-rollback", .scenario = scenarioCommit },
+    .{ .name = "prep-no-ctr", .scenario = scenarioReopen },
+    .{ .name = "prep-no-hold", .scenario = scenarioCommit },
+    .{ .name = "prep-no-outcome", .scenario = scenarioCommit },
+    .{ .name = "prep-always-apply", .scenario = killMatrix },
+    .{ .name = "prep-no-abort-guard", .scenario = killMatrix },
+    .{ .name = "prep-no-duplicate-check", .scenario = scenarioDuplicates },
+    .{ .name = "outcome-raw-read", .scenario = scenarioWindowLookup },
+    .{ .name = "outcome-unprotected", .scenario = scenarioCommit },
+};
+
+test "prepare: every prepared-transaction mutation is caught" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    for (mutations) |m| {
+        cwal.fault.mutate = m.name;
+        if (m.scenario()) |_| {
+            std.debug.print("mutation {s} was not caught\n", .{m.name});
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+}

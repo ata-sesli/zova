@@ -1276,6 +1276,7 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8) Error!void {
         errdefer store.exec("rollback") catch {};
         try store.exec("create table if not exists _zova_cwal_marker(k integer primary key, txn integer not null, mask integer not null)");
         try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");
+        try store.exec("create table if not exists _zova_cwal_outcome(xid blob primary key, outcome integer not null) without rowid");
         try store.exec("commit");
     }
     try checkpointTruncate(&store, "main");
@@ -1487,6 +1488,17 @@ pub const Step = enum {
 /// Test builds only: stop the next transition after this step.
 pub var test_stop: ?Step = null;
 
+/// `Misuse`, with a detail naming how many, while the set has a prepared
+/// transaction outstanding: a hold or a live sidecar (#401).
+pub fn refuseOutstandingPrepares(conn: *Conn, comptime what: []const u8) Error!void {
+    // Only CWAL prepares.
+    if (!available) return;
+    const count = conn.preparedOutstanding() catch |err| return mapError(err);
+    if (count == 0) return;
+    filesystem.setDetail(error.Misuse, what ++ " while {d} prepared transaction(s) are outstanding; resolve them first", .{count});
+    return error.Misuse;
+}
+
 fn stopAfter(db: *sqlite.Database, step: Step) Error!void {
     // A crash point of the process-kill tests (src/replication_crash_tests.zig).
     if (available) switch (step) {
@@ -1528,8 +1540,9 @@ fn execPrint(db: *sqlite.Database, comptime fmt: []const u8, args: anytype) Erro
 /// 1. Exclusive locking mode and one write transaction on every member: it
 ///    fails with `Busy` while any other connection has a member open. The
 ///    locks stay until the end, so no plain connection opens meanwhile.
-/// 2. `commit_protocol` in main, then each member's marker table, each its
-///    own synchronous commit: a marker table never exists without the key.
+/// 2. `commit_protocol` in main, then each member's marker and outcome
+///    tables (#401), each member its own synchronous commit: neither table
+///    exists without the key.
 /// 3. A full TRUNCATE checkpoint of every member.
 /// 4. `application_id` in main (one commit), then a TRUNCATE checkpoint of
 ///    main, so the raw header shows the flag. This is the commit point.
@@ -1576,6 +1589,7 @@ pub fn enable(db: *sqlite.Database, schemas: []const [:0]const u8) Error!void {
         try execPrint(db, "create table if not exists {s}._zova_cwal_marker(k integer primary key, txn integer not null, mask integer not null)", .{schema});
         try execPrint(db, "insert or ignore into {s}._zova_cwal_marker values (0, 0, 0)", .{schema});
         if (std.mem.eql(u8, schema, "main")) try db.exec("insert or ignore into main._zova_cwal_marker values (1, 0, 0)");
+        try execPrint(db, "create table if not exists {s}._zova_cwal_outcome(xid blob primary key, outcome integer not null) without rowid", .{schema});
         try db.exec("commit");
     }
     try stopAfter(db, .enable_markers);
@@ -1607,13 +1621,20 @@ pub fn finishEnable(db: *sqlite.Database) Error!void {
 ///    holds the writer lock, so no other handle can leave a torn commit.
 /// 2. Clear `application_id` (one commit), then checkpoint main: the raw
 ///    flag is clear. This is the commit point.
-/// 3. Drop every marker table, then clear `commit_protocol`.
+/// 3. Drop every marker and outcome table, then clear `commit_protocol`.
+///
+/// Refused (`Misuse`) while a prepared transaction is outstanding (#401):
+/// its hold and outcomes would be lost.
 ///
 /// A crash before step 2's checkpoint leaves a CWAL set; the next writer
 /// open that finds the SQLite flag clear finishes the disable.
 pub fn disable(conn: *Conn, db: *sqlite.Database) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.role != .writer) return error.ReadOnly;
+    // Before the commit point only: a disable that cleared the flag was
+    // refused nothing, and no prepare runs on the set since. Checked before
+    // `holdAlone`, which a prepared transaction's hold refuses with Busy.
+    if (try commit_protocol.sqliteFlagSet(db)) try refuseOutstandingPrepares(conn, "CWAL cannot be disabled");
     if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
     if (try commit_protocol.sqliteFlagSet(db)) {
@@ -1641,9 +1662,11 @@ pub fn disable(conn: *Conn, db: *sqlite.Database) Error!void {
     try stopAfter(db, .disable_flag_checkpoint);
 
     for (schemas) |schema| {
-        var buffer: [128]u8 = undefined;
-        const sql = std.fmt.bufPrintSentinel(&buffer, "drop table if exists {s}._zova_cwal_marker", .{schema}, 0) catch return error.Misuse;
-        conn.execInternal(sql) catch |err| return mapError(err);
+        for (commit_protocol.member_tables) |table| {
+            var buffer: [128]u8 = undefined;
+            const sql = std.fmt.bufPrintSentinel(&buffer, "drop table if exists {s}.{s}", .{ schema, table.name }, 0) catch return error.Misuse;
+            conn.execInternal(sql) catch |err| return mapError(err);
+        }
     }
     try stopAfter(db, .disable_markers);
     try db.exec("delete from main._zova_meta where key = 'commit_protocol'");
@@ -1765,6 +1788,9 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
         .interrupted => try rollBackReplication(conn, db),
         .disabled => {},
     }
+    // Until roadmap item R5, replication carries no prepared transaction
+    // (#401, decisions 7.6).
+    try refuseOutstandingPrepares(conn, "replication cannot be enabled");
     const main_path = conn.paths[0];
     protect.removeStateDir(main_path, repl_state.dir_suffix, repl_state.file_name) catch |err| return mapProtectError(err);
     // No `syncFully`: a CWAL handle set fullfsync and checkpoint_fullfsync

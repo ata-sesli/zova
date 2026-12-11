@@ -663,6 +663,62 @@ Open validation accepts `commit_protocol` absent or exactly `cwal-2`.
   `UnsupportedZovaVersion`. A 1.6.0 experimental CWAL build is not supported
   against a 2.0 set.
 
+#### Prepared-transaction outcomes and sidecars
+
+A `cwal-2` set can prepare a transaction under a coordinator's 128-bit id and
+commit or abort it later (an internal 2.0 development interface until it is
+exposed; #401). Format 16 records that state in two places:
+
+| Marker | Where | Value |
+| --- | --- | --- |
+| `_zova_cwal_outcome` table | every member, created with its marker table | `create table _zova_cwal_outcome(xid blob primary key, outcome integer not null) without rowid` |
+| `<main>-prep/<xid>.zprep` | next to main, one file per outstanding prepare | ZPREP v1 sidecar (below) |
+
+- An outcome row records a resolved id: `outcome` is `1` (committed) or `2`
+  (aborted). A prepare inserts its committed row on its lowest write member
+  as part of the prepared images, so a commit records it atomically; an
+  abort inserts its aborted row on the same member. Ids are never reused,
+  even after a row is deleted ("forgotten").
+- The outcome table follows the marker table's rules: it requires main's
+  `commit_protocol` key, must have exactly the definition above, and is
+  dropped with the marker tables when CWAL is disabled. A member without it
+  is valid (sets written before it existed, including the retained format-16
+  fixtures); such a member cannot take part in a prepare.
+- A sidecar exists from the moment a prepare is durable until its outcome is
+  recorded. `<xid>` is the id as 32 lowercase hexadecimal digits. A file
+  ending in `.zprep.tmp` is a prepare that failed before its commit point and
+  is removed by the next opener that has the set alone. A copy of a set taken
+  with the set closed must include `<main>-prep/`.
+- CWAL cannot be disabled and replication cannot be enabled while a prepared
+  transaction is outstanding (`Misuse`, with a detail naming how many).
+
+A ZPREP v1 sidecar is little endian and immutable once renamed into place:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | magic `ZOVAPREP` |
+| 8 | 4 | version, `1` |
+| 12 | 4 | header size, `96` |
+| 16 | 16 | prepared-transaction id |
+| 32 | 8 | marker transaction number |
+| 40 | 4 | write-member mask (bit `s` = slot `s`) |
+| 44 | 4 | read-member mask |
+| 48 | 4 | number of member records (one per write member) |
+| 52 | 4 | flags, `0` |
+| 56 | 8 | main's device number when prepared |
+| 64 | 8 | main's inode number when prepared |
+| 72 | 24 | reserved, zero |
+
+Then one 64-byte record per write member in ascending slot order: slot (4),
+page size (4), the member's page count after the transaction (4), image count
+(4), store identity (16), base page count (4), base freelist trunk (4), base
+freelist count (4), base schema cookie (4) and base hash (16). The store and
+base identity fields are reserved and zero in this version. Each record is
+followed by its images, each a page number (4) and the page's bytes, in
+ascending page order. The file ends with a CRC-32C (Castagnoli) of every
+byte before it. An opener that finds a sidecar it cannot read refuses the
+set.
+
 ## What a migration preserves
 
 A migration preserves the logical database. User SQLite schema and rows are

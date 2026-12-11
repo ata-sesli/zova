@@ -1743,11 +1743,16 @@ pub const Database = struct {
     /// 18/19 = 3 on disk), and create the replication state file
     /// `<main>-repl/state`; then open the set again through this handle.
     /// Preconditions as `setCommitProtocol`; a plain WAL set fails with
-    /// `Misuse` (enable CWAL first). Nothing to do on an enabled set. A
-    /// crash at any step is rolled back by the next read-write open
-    /// (database/cwal_set.zig `enableReplication`).
+    /// `Misuse` (enable CWAL first), and so does a set with a prepared
+    /// transaction outstanding, with a detail naming how many. Nothing to
+    /// do on an enabled set. A crash at any step is rolled back by the
+    /// next read-write open (database/cwal_set.zig `enableReplication`).
     pub fn enableReplication(self: *Database, options: ReplicationOptions) Error!void {
         const reopen = try self.beginReplicationTransition();
+        // Refused while a prepared transaction is outstanding (#401). The
+        // transition checks again with the set alone; this check leaves
+        // the handle writable.
+        try cwal_set.refuseOutstandingPrepares(self.cwal_conn.?, "replication cannot be enabled");
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
         cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings()) catch |err| {
