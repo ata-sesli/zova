@@ -251,13 +251,95 @@ test "prepare isolation: an OCC writer that read a held member serializes before
     try bump(w, 2);
     try w.commit();
     try std.testing.expectEqual([members]i64{ 0, 1, 1 }, try cut(w));
-    // Nor can an OCC writer write the held member: the refused
-    // reservation ends its transaction (`Conflict`, start again).
-    try w.beginOcc();
-    try std.testing.expectError(error.Conflict, bump(w, 1));
-    w.rollbackOpen();
     try expectCommitted(try a.resolveOutcome(xidOf(92), true));
     try std.testing.expectEqual([members]i64{ 0, 2, 1 }, try cut(w));
+}
+
+fn monoMs() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
+}
+
+/// W, optimistic with a long busy timeout, writes Y, then X while A's
+/// prepare holds X. Fails with what that write returned, after checking
+/// it did not wait on the hold.
+fn occWriteHeld(a: *cwal.Conn, w: *cwal.Conn, xid: cwal.Xid) !void {
+    try a.beginDeclared(0, x_bit);
+    try bump(a, 1);
+    try a.prepare(xid);
+    try w.beginOcc();
+    try bump(w, 2);
+    const start = monoMs();
+    bump(w, 1) catch |err| {
+        try std.testing.expect(monoMs() - start < 1000);
+        return err;
+    };
+    return error.TestUnexpectedResult;
+}
+
+test "prepare isolation: an OCC write to a held member gets Busy at once, and the transaction stays open" {
+    registerOnce();
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    const a = try cwal.Conn.open(set.slice(), writer);
+    defer a.close();
+    var patient = writer;
+    patient.busy_timeout_ms = 5000;
+    const w = try cwal.Conn.open(set.slice(), patient);
+    defer w.close();
+
+    // Busy, with no wait on the hold.
+    try std.testing.expectError(error.Busy, occWriteHeld(a, w, xidOf(101)));
+    try std.testing.expectEqual(cwal.Refusal.held, w.refused);
+    // The transaction stays open with its write to Y: a later statement
+    // runs, a write to X gets Busy again, and the commit commits Y.
+    try std.testing.expect(c.sqlite3_get_autocommit(w.db) == 0);
+    try std.testing.expectEqual(cwal.Txn.occ, w.txn);
+    try std.testing.expectEqual(@as(i64, 1), try val(w, 2));
+    try std.testing.expectError(error.Busy, bump(w, 1));
+    try w.commit();
+    try std.testing.expectEqual([members]i64{ 0, 0, 1 }, try cut(w));
+    try expectCommitted(try a.resolveOutcome(xidOf(101), true));
+    try std.testing.expectEqual([members]i64{ 0, 1, 1 }, try cut(w));
+
+    // A retry in the same transaction after the hold is resolved: either
+    // resolution writes X (the prepare's rows, or the abort's outcome
+    // row), past W's cut, so the write conflicts, as any stale write.
+    try std.testing.expectError(error.Busy, occWriteHeld(a, w, xidOf(102)));
+    try expectCommitted(try a.resolveOutcome(xidOf(102), true));
+    try std.testing.expectError(error.Conflict, bump(w, 1));
+    w.rollbackOpen();
+    try std.testing.expectEqual([members]i64{ 0, 2, 1 }, try cut(w));
+    try std.testing.expectError(error.Busy, occWriteHeld(a, w, xidOf(103)));
+    _ = try a.resolveOutcome(xidOf(103), false);
+    try std.testing.expectError(error.Conflict, bump(w, 1));
+    w.rollbackOpen();
+    // A new transaction writes it.
+    try w.beginOcc();
+    try bump(w, 1);
+    try w.commit();
+    try std.testing.expectEqual([members]i64{ 0, 3, 1 }, try cut(w));
+    try std.testing.expect(try integrityOk(w));
+}
+
+test "prepare isolation: under prep-occ-held-conflict an OCC write to a held member gets Conflict" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "prep-occ-held-conflict";
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    const a = try cwal.Conn.open(set.slice(), writer);
+    defer a.close();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    try std.testing.expectError(error.Conflict, occWriteHeld(a, w, xidOf(111)));
+    w.rollbackOpen();
+    try expectCommitted(try a.resolveOutcome(xidOf(111), true));
 }
 
 test "prepare isolation: a declared writer that read a held member commits before the resolution" {

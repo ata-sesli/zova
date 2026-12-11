@@ -287,7 +287,9 @@ pub const fault = struct {
     /// may read a member another prepare write-holds, and a resolver may
     /// write over other prepares' read holds: round two's rule, #403),
     /// "prep-read-check-off" (only the prepare-time read-hold check is
-    /// skipped, so a resolver meets the overlap it reports).
+    /// skipped, so a resolver meets the overlap it reports),
+    /// "prep-occ-held-conflict" (an optimistic write to a held member is
+    /// refused as contention, `Conflict`, not `Busy`).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -2346,7 +2348,10 @@ pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, Memb
 /// `footprint`: a WAL lock on a member outside the open transaction's
 /// declared footprint (`declare`, #313). `backpressure`: a write on a
 /// member whose copy lags by the replication backpressure limit (#361).
-pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint, backpressure };
+/// `held`: a write to a member a prepared transaction holds (#401): `Busy`
+/// at once, with no wait on the hold, even in an optimistic transaction
+/// (#403).
+pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint, backpressure, held };
 
 /// The kind of the transaction this module runs on a handle.
 pub const Txn = enum {
@@ -3667,7 +3672,7 @@ pub const Conn = struct {
     pub fn refusalError(conn: *const Conn) ?Error {
         return switch (conn.refused) {
             .none => null,
-            .busy => error.Busy,
+            .busy, .held => error.Busy,
             .conflict => error.Conflict,
             .fenced => error.Fenced,
             .protocol, .footprint => error.ProtocolViolation,
@@ -4523,6 +4528,8 @@ pub const Conn = struct {
                     conn.pageUnlock();
                     ofd.unlock(conn.lock_fd, rByte(m));
                     conn.stats.prep_refusals += 1;
+                    // Told apart from contention by the write's refusal.
+                    if (!fault.mutated("prep-occ-held-conflict")) conn.refused = .held;
                     return error.Busy;
                 },
                 // A resolver's write member that another prepare read
@@ -4801,14 +4808,17 @@ pub const Conn = struct {
             conn.stats.gate_refusals += 1;
             conn.refused = switch (err) {
                 error.Fenced => .fenced,
+                // A prepared transaction's hold: `Busy`, and the
+                // transaction stays open (#403).
+                error.Busy => if (conn.refused == .held) .held else
                 // An optimistic transaction never waits holding a
                 // reservation, and its first one waited the busy timeout:
                 // the transaction must start again.
-                error.Busy => .conflict,
+                .conflict,
                 error.Rebuild => .rebuild,
                 else => .protocol,
             };
-            if (err == error.Busy) conn.occ_fails[m] +|= 1;
+            if (conn.refused == .conflict) conn.occ_fails[m] +|= 1;
             return false;
         };
         var changed = conn.cut_win & b != 0;
@@ -4840,7 +4850,7 @@ pub const Conn = struct {
             conn.stats.gate_refusals += 1;
             conn.refused = switch (err) {
                 error.Fenced => .fenced,
-                error.Busy => if (first) .busy else .conflict,
+                error.Busy => if (conn.refused == .held) .held else if (first) .busy else .conflict,
                 error.Rebuild => .rebuild,
                 else => .protocol,
             };
@@ -4907,6 +4917,8 @@ pub const Conn = struct {
             // Waiting does not clear it before the copy catches up: never
             // let the busy handler retry it.
             .backpressure => c.SQLITE_LOCKED,
+            // Nor a prepared transaction's hold (#403): `Busy` at once.
+            .held => c.SQLITE_LOCKED,
             else => c.SQLITE_BUSY,
         };
     }
@@ -6984,7 +6996,12 @@ pub const Conn = struct {
     /// error it is rolled back, and nothing of it stays. `Busy` at once
     /// when a member it read is write-held by another prepared transaction
     /// (the read-hold rule, #403): a no vote, which a retry after that
-    /// transaction resolves can turn into a prepare.
+    /// transaction resolves can turn into a prepare. While prepared, a
+    /// write to a member it holds gets `Busy` at once, with no wait on the
+    /// hold, in any transaction (`Refusal.held`); an optimistic
+    /// transaction stays open, its other work kept, but either resolution
+    /// writes the member past its cut, so it can only write it again in a
+    /// new transaction.
     pub fn prepare(conn: *Conn, xid: Xid) PrepareError!void {
         if (c.sqlite3_get_autocommit(conn.db) != 0) return error.Misuse;
         errdefer if (c.sqlite3_get_autocommit(conn.db) == 0) {
