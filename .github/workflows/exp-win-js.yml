@@ -1,0 +1,55 @@
+# Temporary experiment (never merged): Windows JavaScript test durations
+# under three runner setups, to find what makes the suite slow and flaky.
+name: exp-win-js
+on:
+  push:
+    branches: [exp/win-js-temp]
+jobs:
+  js:
+    name: win js ${{ matrix.variant }} ${{ matrix.rep }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, dtemp, nodefender]
+        rep: [1, 2, 3]
+    env:
+      ZOVA_REQUIRE_CWAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+        working-directory: bindings/javascript
+      - run: python scripts/generate-rust-platforms.py --host
+      - run: bun run build:native:debug
+        working-directory: bindings/javascript
+      - run: bun run build:typescript
+        working-directory: bindings/javascript
+      - name: temp on the work drive
+        if: matrix.variant == 'dtemp'
+        shell: bash
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Defender real-time scanning off
+        if: matrix.variant == 'nodefender'
+        shell: pwsh
+        run: Set-MpPreference -DisableRealtimeMonitoring $true
+      - name: runner facts
+        shell: pwsh
+        run: |
+          node -e "console.log('tmpdir', require('os').tmpdir())"
+          Get-MpPreference | Select-Object DisableRealtimeMonitoring, ExclusionPath | Format-List
+          Get-PSDrive C, D | Format-Table Name, Used, Free
+      - run: bun test --timeout 300000
+        working-directory: bindings/javascript
