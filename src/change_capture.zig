@@ -37,13 +37,20 @@
 //! function`); with one that does not track the table, `_zova_ct_pending`
 //! and `_zova_ct_drain` fail, so a write is refused rather than missed.
 //!
-//! Commit and rollback: on a plain connection `attach(.own)` installs
-//! SQLite's commit and rollback hooks. A connection whose commit protocol
-//! already owns them (CWAL) attaches with `.external` and forwards
-//! `onCommit` and `onRollback` from its own hooks.
+//! Commit and rollback: on a plain-WAL connection `attach(.own)` installs
+//! SQLite's commit and rollback hooks. Under CWAL the CWAL module owns them,
+//! and `attach(.{ .cwal = conn })` chains the capture's veto and cleanup
+//! onto them (`cwal.Conn.setTrackingHooks`): the veto runs before any CWAL
+//! commit work, so a refused commit publishes nothing in any member.
+//! `attachDatabase` picks the mode from the Zova handle.
 
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
+const zova = @import("zova.zig");
+const cwal_set = @import("database/cwal_set.zig");
+const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {
+    const TrackingHooks = void;
+};
 
 const c = sqlite.c;
 
@@ -168,7 +175,9 @@ pub const Capture = struct {
     allocator: std.mem.Allocator,
     db: *sqlite.Database,
     slot: *Slot,
-    own_hooks: bool,
+    hooks: Hooks,
+    /// The callbacks chained onto a CWAL handle (`hooks == .cwal`).
+    tracking: cwal.TrackingHooks = undefined,
     tables: std.ArrayList(*Table) = .empty,
     /// An incremental blob write touched a tracked table in this
     /// transaction (sticky until commit or rollback, ROLLBACK TO included).
@@ -185,15 +194,22 @@ pub const Capture = struct {
         discarded: u64 = 0,
     };
 
-    pub const Hooks = enum {
+    pub const Hooks = union(enum) {
         /// Install SQLite's commit and rollback hooks. Only for a
         /// connection that has none (plain WAL): SQLite keeps one of each,
         /// and replacing CWAL's breaks its commits.
         own,
-        /// The caller's commit and rollback hooks call `onCommit` and
-        /// `onRollback`.
-        external,
+        /// Chain onto the hooks of this CWAL handle, whose SQLite
+        /// connection is the one attached.
+        cwal: *cwal_set.Conn,
     };
+
+    /// Attach to a Zova handle's connection, chaining onto CWAL's hooks
+    /// under CWAL. Switching the commit protocol reopens the connection: the
+    /// caller attaches again.
+    pub fn attachDatabase(allocator: std.mem.Allocator, db: *zova.Database) Error!*Capture {
+        return attach(allocator, &db.sqlite_db, if (db.cwal_conn) |conn| .{ .cwal = conn } else .own);
+    }
 
     /// Register the capture functions and the preupdate hook on `db`. The
     /// caller keeps `db` open while the capture is attached. At most one
@@ -211,12 +227,18 @@ pub const Capture = struct {
         if (rc != c.SQLITE_OK) return mapRc(rc);
 
         const self = try allocator.create(Capture);
-        self.* = .{ .allocator = allocator, .db = db, .slot = slot, .own_hooks = hooks == .own };
+        self.* = .{ .allocator = allocator, .db = db, .slot = slot, .hooks = hooks };
         slot.capture = self;
         _ = c.sqlite3_preupdate_hook(db.handle, preupdate, self);
-        if (self.own_hooks) {
-            _ = c.sqlite3_commit_hook(db.handle, commitHook, self);
-            _ = c.sqlite3_rollback_hook(db.handle, rollbackHook, self);
+        switch (hooks) {
+            .own => {
+                _ = c.sqlite3_commit_hook(db.handle, commitHook, self);
+                _ = c.sqlite3_rollback_hook(db.handle, rollbackHook, self);
+            },
+            .cwal => |conn| if (cwal_set.available) {
+                self.tracking = .{ .ctx = self, .commit = &trackingCommit, .rollback = &trackingRollback };
+                conn.setTrackingHooks(&self.tracking);
+            } else unreachable,
         }
         return self;
     }
@@ -225,9 +247,12 @@ pub const Capture = struct {
     /// fail from now on, so tracked tables refuse writes on it.
     pub fn deinit(self: *Capture) void {
         _ = c.sqlite3_preupdate_hook(self.db.handle, null, null);
-        if (self.own_hooks) {
-            _ = c.sqlite3_commit_hook(self.db.handle, null, null);
-            _ = c.sqlite3_rollback_hook(self.db.handle, null, null);
+        switch (self.hooks) {
+            .own => {
+                _ = c.sqlite3_commit_hook(self.db.handle, null, null);
+                _ = c.sqlite3_rollback_hook(self.db.handle, null, null);
+            },
+            .cwal => |conn| if (cwal_set.available) conn.setTrackingHooks(null) else unreachable,
         }
         self.slot.capture = null;
         for (self.tables.items) |t| t.deinit(self.allocator);
@@ -281,7 +306,7 @@ pub const Capture = struct {
 
     /// The commit hook: nonzero refuses the commit, and SQLite rolls the
     /// transaction back.
-    pub fn onCommit(self: *Capture) c_int {
+    fn onCommit(self: *Capture) c_int {
         const veto = (self.blob_write and self.mutation != .blob_veto) or
             (self.lost and self.mutation != .lost_veto);
         self.stats.discarded += self.clear();
@@ -289,7 +314,7 @@ pub const Capture = struct {
         return @intFromBool(veto);
     }
 
-    pub fn onRollback(self: *Capture) void {
+    fn onRollback(self: *Capture) void {
         _ = self.clear();
     }
 
@@ -334,6 +359,17 @@ fn preupdate(
     self.buffer(t, db.?, key1) catch {
         self.lost = true;
     };
+}
+
+fn trackingCommit(ctx: *anyopaque) c_int {
+    const self: *Capture = @ptrCast(@alignCast(ctx));
+    return self.onCommit();
+}
+
+/// Also runs when a read transaction ends: nothing is buffered then.
+fn trackingRollback(ctx: *anyopaque) void {
+    const self: *Capture = @ptrCast(@alignCast(ctx));
+    self.onRollback();
 }
 
 fn commitHook(arg: ?*anyopaque) callconv(.c) c_int {
