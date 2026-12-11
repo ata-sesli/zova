@@ -43,6 +43,9 @@ for databases opened through an unrelated system SQLite build.
 Native builds also enable SQLite's snapshot interface
 (`SQLITE_ENABLE_SNAPSHOT`), for an experimental commit protocol that is off
 by default; it adds no Zova API and is not enabled in WASM builds. Native
+and WASM builds enable SQLite's preupdate hook
+(`SQLITE_ENABLE_PREUPDATE_HOOK`) for change tracking; it adds no Zova API and
+costs nothing while no table is tracked. Native
 builds allow 30 attached databases per connection (`SQLITE_MAX_ATTACHED=30`,
 SQLite's default is 10); WASM builds keep the default.
 
