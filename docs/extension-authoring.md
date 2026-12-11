@@ -173,7 +173,7 @@ that author's responsibility, not Zova's core API promise.
 | Native target | Native and generated-C loader | Packaged consumer CI |
 | --- | --- | --- |
 | Linux x86_64 / arm64 | Yes | Rust, Go, Python wheel, Node/Bun tarball |
-| macOS x86_64 / arm64 | Yes | Rust, Go, Python wheel, Node/Bun tarball |
+| macOS arm64 | Yes | Rust, Go, Python wheel, Node/Bun tarball |
 | Windows x86_64 | Yes | Rust, Go, Python wheel, Node/Bun tarball |
 
 A bundle binary must match OS, CPU, deployment target and runtime ABI.

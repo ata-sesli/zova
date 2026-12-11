@@ -109,8 +109,8 @@ The safe `zova` crate covers every function in the C ABI:
 
 Registry builds use target-specific generated-C packages selected automatically
 by Cargo. Install Rust and Clang (clang-cl/MSVC tools on Windows); Zig is not
-needed. Supported release targets are Linux GNU x86_64/arm64, macOS x86_64/arm64,
-and Windows MSVC x86_64. Unsupported automatic targets fail explicitly.
+needed. Supported release targets are Linux GNU x86_64/arm64, macOS arm64, and
+Windows MSVC x86_64. Unsupported automatic targets fail explicitly.
 
 `ZOVA_LIB_DIR` selects a caller-provided native library. `ZOVA_SOURCE_DIR`
 selects an explicit Zig source tree and requires Zig 0.17.0. `ZOVA_INCLUDE_DIR`
@@ -119,10 +119,10 @@ overrides header metadata. See [zova-sys build requirements](zova-sys/README.md#
 The CWAL tests return early, and pass, on a library without CWAL (Windows).
 CI sets `ZOVA_REQUIRE_CWAL=1` on Linux and macOS so that they fail instead.
 
-Maintainers generate all five source packages with
+Maintainers generate all four source packages with
 `python3 scripts/generate-rust-platforms.py`. Each package records target and
-version metadata and hashes. CI verifies the same seven-crate artifact set on
-all five platforms before ordered publication.
+version metadata and hashes. CI verifies the same six-crate artifact set on
+all four platforms before ordered publication.
 
 ## Handle Policy
 

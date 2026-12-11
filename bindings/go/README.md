@@ -77,7 +77,7 @@ prebuilt static `libzova_c.a` for each supported platform under `native/`, so
 | GOOS/GOARCH | Library |
 |---|---|
 | `linux/amd64`, `linux/arm64` | release C ABI archive |
-| `darwin/amd64`, `darwin/arm64` | release C ABI archive |
+| `darwin/arm64` | release C ABI archive |
 | `windows/amd64` | MinGW build for cgo's GCC (the C ABI archive's `zova_c.lib` is MSVC) |
 
 cgo still needs a C compiler: GCC or Clang on Linux and macOS, MinGW GCC on

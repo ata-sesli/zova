@@ -27,7 +27,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PLATFORMS = {"darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64", "windows_amd64"}
+PLATFORMS = {"darwin_arm64", "linux_amd64", "linux_arm64", "windows_amd64"}
 CHECKOUT_CONSTRAINT = "//go:build !zova_prebuilt && !zova_external\n"
 PREBUILT_CONSTRAINT = "//go:build zova_prebuilt && !zova_external\n"
 

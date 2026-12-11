@@ -46,7 +46,7 @@ rm -rf "$TMP/zova-sys/native"
 copy_tree "$DEST/zova-sys" "$TMP/zova-sys-bundled"
 rm -rf "$TMP/zova-sys-bundled/native"
 
-for backend in linux-x64 linux-arm64 darwin-x64 darwin-arm64 windows-x64; do
+for backend in linux-x64 linux-arm64 darwin-arm64 windows-x64; do
     copy_tree "$ROOT/bindings/rust/zova-sys-$backend" "$TMP/zova-sys-$backend"
 done
 
@@ -80,7 +80,7 @@ PY
 
 check_path "$TMP/zova" "$DEST/zova"
 check_path "$TMP/zova-sys" "$TMP/zova-sys-bundled"
-for backend in linux-x64 linux-arm64 darwin-x64 darwin-arm64 windows-x64; do
+for backend in linux-x64 linux-arm64 darwin-arm64 windows-x64; do
     check_path "$TMP/zova-sys-$backend" "$DEST/zova-sys-$backend"
 done
 

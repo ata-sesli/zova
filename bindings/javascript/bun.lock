@@ -10,7 +10,6 @@
       },
       "optionalDependencies": {
         "zova-db-darwin-arm64": "2.0.0-alpha.1",
-        "zova-db-darwin-x64": "2.0.0-alpha.1",
         "zova-db-linux-arm64-gnu": "2.0.0-alpha.1",
         "zova-db-linux-x64-gnu": "2.0.0-alpha.1",
         "zova-db-windows-x64": "2.0.0-alpha.1",

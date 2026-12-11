@@ -36,8 +36,6 @@ jobs:
             artifact-id: linux-x86_64
           - os: ubuntu-24.04-arm
             artifact-id: linux-arm64
-          - os: macos-15-intel
-            artifact-id: macos-x86_64
           - os: macos-latest
             artifact-id: macos-arm64
           - os: windows-latest
@@ -88,10 +86,6 @@ jobs:
             platform: linux-arm64
             target: aarch64-unknown-linux-gnu
             container: quay.io/pypa/manylinux_2_28_aarch64:latest
-          - os: macos-15-intel
-            platform: macos-x86_64
-            target: x86_64-apple-darwin
-            container: "off"
           - os: macos-latest
             platform: macos-arm64
             target: aarch64-apple-darwin
@@ -213,8 +207,6 @@ jobs:
             platform: linux-x86_64
           - os: ubuntu-24.04-arm
             platform: linux-arm64
-          - os: macos-15-intel
-            platform: macos-x86_64
           - os: macos-latest
             platform: macos-arm64
           - os: windows-latest

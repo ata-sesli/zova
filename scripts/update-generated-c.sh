@@ -19,7 +19,6 @@ CARGO_TARGET="${2:-}"
 if [ -z "$CARGO_TARGET" ]; then
     case "$(uname -s):$(uname -m)" in
         Darwin:arm64) CARGO_TARGET=aarch64-apple-darwin ;;
-        Darwin:x86_64) CARGO_TARGET=x86_64-apple-darwin ;;
         Linux:x86_64) CARGO_TARGET=x86_64-unknown-linux-gnu ;;
         Linux:aarch64) CARGO_TARGET=aarch64-unknown-linux-gnu ;;
         MINGW*:x86_64 | MSYS*:x86_64) CARGO_TARGET=x86_64-pc-windows-msvc ;;
@@ -29,7 +28,6 @@ fi
 case "$CARGO_TARGET" in
     x86_64-unknown-linux-gnu) ZIG_TARGET=x86_64-linux-gnu ;;
     aarch64-unknown-linux-gnu) ZIG_TARGET=aarch64-linux-gnu ;;
-    x86_64-apple-darwin) ZIG_TARGET=x86_64-macos ;;
     aarch64-apple-darwin) ZIG_TARGET=aarch64-macos ;;
     x86_64-pc-windows-msvc) ZIG_TARGET=x86_64-windows-msvc ;;
     # Go/cgo's Windows compiler is MinGW; native Rust packages remain MSVC.

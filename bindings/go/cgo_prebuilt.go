@@ -12,7 +12,6 @@ package zova
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/native/include
-#cgo darwin,amd64 LDFLAGS: -L${SRCDIR}/native/darwin_amd64
 #cgo darwin,arm64 LDFLAGS: -L${SRCDIR}/native/darwin_arm64
 #cgo linux,amd64 LDFLAGS: -L${SRCDIR}/native/linux_amd64
 #cgo linux,arm64 LDFLAGS: -L${SRCDIR}/native/linux_arm64

@@ -238,7 +238,7 @@ remain experimental references.
 
 Each release carries one archive per platform, named
 `zova-extension-<name>-v<version>-<platform>.tar.gz`, for `linux-x86_64`,
-`linux-arm64`, `macos-x86_64`, `macos-arm64` and `windows-x86_64`, each with a
+`linux-arm64`, `macos-arm64` and `windows-x86_64`, each with a
 `.sha256` file. Download the archive matching your host, verify it, extract it
 and trust the bundle:
 
