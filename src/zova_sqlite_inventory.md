@@ -7,7 +7,10 @@ them the Python, JavaScript and Go packages. It `#include`s the unmodified
 `vendor/sqlite3.53.4/sqlite3.c` and adds `zova_page_apply`, the write-only page
 module a replication standby uses, and `zova_page_read`, which a source's
 bootstrap export uses (#357, #363; design F3 approach (b), F13 and
-feasibility B4.1-B4.3 in `notes/zova-2.0-replication-design.md`). The browser
+feasibility B4.1-B4.3 in `notes/zova-2.0-replication-design.md`), and
+read-only views of the parsed schema for change capture (#408:
+`zova_schema_cookies`, `zova_trigger_table`, `zova_triggers_first`,
+`zova_table_key`). The browser
 package keeps compiling stock `sqlite3.c` (decision O2).
 
 This file lists every SQLite internal the module depends on (S1-S4) and the
@@ -30,6 +33,9 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3PagerPagecount` | 63606 | the pager's size before a truncation |
 | `sqlite3PagerTruncateImage` | 63698 | shrink the image at commit |
 | `sqlite3BtreeTxnState` | 84552 | `zova_page_read`: refuse a b-tree without a transaction |
+| `sqlite3HashFind` | 38868 | change capture (#408): a schema's table or trigger by name |
+| `sqlite3PrimaryKeyIndex` | 127611 | change capture: a WITHOUT ROWID table's key |
+| `sqlite3StrICmp` | 36804 | change capture: table names, as `sqlite3TriggerList` compares them |
 
 `pageReinit` (75707), which `sqlite_dbpage` uses through the pager's reinit
 callback, is not called: the module never refreshes decoded b-tree pages (see
@@ -48,6 +54,12 @@ authoritative after writes past the end.
 | `PENDING_BYTE_PAGE`, `PENDING_BYTE` | 72794 | the page the module refuses |
 | `DbPage`, `Btree`, `Pager` | | opaque handles passed to S1 functions |
 | `SQLITE_MAX_ATTACHED` | | size of the per-database truncation table |
+| `struct Schema` fields `schema_cookie`, `tblHash`, `trigHash` | 18515 | change capture: the parsed schema (S4 items 11-14) |
+| `struct Hash`, `HashElem`; `sqliteHashFirst`, `sqliteHashNext`, `sqliteHashData` | 15420 | change capture: iterate TEMP triggers |
+| `struct Table` fields `zName`, `pTrigger`, `pIndex`, `iPKey`, `eTabType`, `tabFlags` | 19441 | change capture: trigger order and key |
+| `IsOrdinaryTable`, `HasRowid` | 19525 | change capture: table kind |
+| `struct Trigger` fields `zName`, `table`, `pTabSchema`, `bReturning`, `pNext` | 21110 | change capture: trigger order |
+| `struct Index` fields `aiColumn`, `nKeyCol`, `idxType`, `pNext`; `IsPrimaryKeyIndex` | 19806 | change capture: key columns |
 
 `SQLITE_NOMEM_BKPT` (21656) is not used directly; SQLITE_NOMEM comes back from
 S1 functions.
@@ -106,6 +118,26 @@ S1 functions.
     `sqlite3PagerPagecount` (63606) is the snapshot's page count. The pager
     refuses the pending-byte page (`getPageNormal`, 65216), so
     `zova_page_read` returns zeros for it without calling the pager.
+
+11. Change capture (#408) reads the parsed schema only when a connection's
+    schema cookies differ from the ones it last saw. `OP_SetCookie` (100855)
+    stores a schema change's new cookie in `pSchema->schema_cookie` in the
+    statement that makes the change, and a connection that reloads a schema
+    another connection changed reads the file's cookie with it. So a cookie
+    unchanged since the last check means the parsed schema is unchanged.
+12. `sqlite3FinishTrigger` (158505) prepends a new trigger to its table's
+    `pTrigger` list (158597), and `sqlite3CodeRowTrigger` (159650) codes the
+    triggers in list order: the newest trigger fires first. Capture triggers
+    fire before every user trigger exactly when they lead the list.
+13. `sqlite3TriggerList` (158232) prepends the TEMP triggers on a table to
+    that list, comparing names with `sqlite3StrICmp`, so they fire before
+    every trigger of the table's own schema. `zova_triggers_first` refuses a
+    table with any.
+14. A rowid table with `iPKey >= 0` is keyed by the rowid (INTEGER PRIMARY
+    KEY); otherwise its key is the index with `idxType` PRIMARYKEY, or the
+    rowid if there is none. A WITHOUT ROWID table's key is
+    `sqlite3PrimaryKeyIndex` (127611). `aiColumn[0..nKeyCol]` are table
+    column indexes, which `sqlite3_preupdate_old` takes.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint

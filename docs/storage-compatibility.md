@@ -719,6 +719,50 @@ ascending page order. The file ends with a CRC-32C (Castagnoli) of every
 byte before it. An opener that finds a sidecar it cannot read refuses the
 set.
 
+### Change tracking objects (format 16, internal)
+
+Change tracking (#408) keeps a net-change log per tracked table in private
+objects of main. It is internal in this release: no public API creates
+them. They are part of format 16, not a format change, and open validation
+checks them:
+
+- `_zova_ct_state` and `_zova_ct_consumers` must both be absent or both have
+  their exact definitions. `_zova_ct_state.id` (an `AUTOINCREMENT` key, so an
+  id is never reused) is the table's tracking identity; the object names use
+  it, not the table name.
+- For every `_zova_ct_state` row `<id>`: the log `_zova_ct_log_<id>`, its
+  index `_zova_ct_log_<id>_rev`, the summary table `_zova_ct_rev_<id>` and the
+  triggers `_zova_ct_<id>_li`, `_lu`, `_ld` and `_e` must exist.
+- No other `_zova_ct_*` table or index, or trigger named `_zova_ct_<digits>*`,
+  may exist; every consumer row must name a registered id; counters must be
+  non-negative, the floor at most the head revision, and no enforcement may
+  be left half done.
+
+A database failing any rule is refused with `NotZovaDatabase`: a tracking
+object is never dropped or recreated on open.
+
+Lifecycle:
+
+- Renaming a tracked table keeps its id and history; capture follows the
+  table through its capture triggers (`_zova_ct_<id>_*` on the table), which
+  SQLite moves with it. Dropping or adding a non-key column keeps tracking.
+- Dropping a tracked table drops its capture triggers with it. The registry
+  row, log and consumers stay, as an orphan: status reports no table, and
+  reads and registration fail with `Orphaned` until the orphan is untracked,
+  which removes every object of the id. A new table of the same name is
+  another table: it is untracked until tracked, under a new id. Rebuilding a
+  table (create, copy, drop, rename) therefore orphans its history.
+- Resetting a table's history starts a new incarnation: every consumer must
+  register again.
+- Backups and file copies carry the objects; the copy keeps tracking.
+  `zova salvage` copies no `_zova_` object, so salvaged tables come out
+  untracked, without history.
+- Migration from formats 9 through 15 never meets them (they did not exist).
+- A connection must attach a tracker before writing a tracked table. Without
+  one the capture triggers refuse the write (their functions are missing or
+  refuse), so writes are never accepted unlogged; attaching again is needed
+  after a commit-protocol switch reopens the connection.
+
 ## What a migration preserves
 
 A migration preserves the logical database. User SQLite schema and rows are

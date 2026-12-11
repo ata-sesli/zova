@@ -1,3 +1,7 @@
 test "change_capture_tests suite" {
     _ = @import("change_capture_tests.zig");
 }
+
+test "change_tracking_tests suite" {
+    _ = @import("change_tracking_tests.zig");
+}
