@@ -78,7 +78,7 @@ zig translate-c -target "$ZIG_TARGET" -O ReleaseSafe -lc \
 CWAL_OPTIONS=
 set --
 case "$ZIG_TARGET" in
-    x86_64-linux-gnu | aarch64-linux-gnu | aarch64-macos)
+    x86_64-linux-gnu | aarch64-linux-gnu | x86_64-macos | aarch64-macos)
         CWAL_OPTIONS="$TMP/cwal_options.zig"
         printf '%s\n' 'pub const test_hooks = false;' >"$CWAL_OPTIONS"
         zig translate-c -target "$ZIG_TARGET" -O ReleaseSafe -lc \
