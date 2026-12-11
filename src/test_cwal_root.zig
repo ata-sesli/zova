@@ -29,3 +29,7 @@ test "cwal replica_tests suite" {
 test "cwal protect_tests suite" {
     _ = @import("cwal/protect_tests.zig");
 }
+
+test "cwal tracking_tests suite" {
+    _ = @import("cwal/tracking_tests.zig");
+}
