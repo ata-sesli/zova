@@ -77,11 +77,14 @@ Only native libraries for Linux and macOS support it; Windows builds return
 
 Replication (`zova_database_enable_replication`,
 `zova_database_disable_replication`, `_set_replication_options`,
-`_replication_status`, `_remint_history`, `_history_position` and
-`_read_envelope`, the `zova_producer` handle and its `open`, `run`, `stop` and
-`close` calls, the `zova_standby` handle and its `create`, `open`, `close`,
-`receive`, `apply` and `positions` calls, the statuses 100–109 and
-`zova replication`) is an alpha surface in the 2.0 pre-releases. Names and
+`_replication_status`, `_remint_history`, `_history_position`,
+`_read_envelope`, `_export_bootstrap`, `_acknowledge`, `_forget_standby` and
+`_commit_token`, `zova_replication_token_position`, the `zova_producer` handle
+and its `open`, `run`, `stop` and `close` calls, the `zova_standby` handle and
+its `create`, `open`, `close`, `receive`, `apply`, `positions`, `wait` and
+`promote` calls, the statuses 100–109 and `zova replication`) is an alpha
+surface in the 2.0 pre-releases; [Replication](docs/replication.md) describes
+it. Names and
 shapes may still change until 2.0.0-beta.1 freezes them. It needs CWAL, so the
 platform limits above apply, and the browser package does not offer it. Every
 native binding wraps it; in JavaScript, `AsyncDatabase` offers every database
