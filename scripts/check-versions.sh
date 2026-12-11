@@ -153,12 +153,10 @@ expect_contains "$ROOT/bindings/javascript/package.json" "\"name\": \"zova-js\""
 expect_contains "$ROOT/bindings/javascript/package.json" "\"url\": \"git+https://github.com/ata-sesli/zova.git\""
 expect_contains "$ROOT/bindings/javascript/bun.lock" "\"name\": \"zova-js\""
 expect_contains "$ROOT/bindings/javascript/package.json" "\"zova-db-darwin-arm64\": \"${package_version}\""
-expect_contains "$ROOT/bindings/javascript/package.json" "\"zova-db-darwin-x64\": \"${package_version}\""
 expect_contains "$ROOT/bindings/javascript/package.json" "\"zova-db-linux-arm64-gnu\": \"${package_version}\""
 expect_contains "$ROOT/bindings/javascript/package.json" "\"zova-db-linux-x64-gnu\": \"${package_version}\""
 expect_contains "$ROOT/bindings/javascript/package.json" "\"zova-db-windows-x64\": \"${package_version}\""
 expect_contains "$ROOT/bindings/javascript/bun.lock" "\"zova-db-darwin-arm64\": \"${package_version}\""
-expect_contains "$ROOT/bindings/javascript/bun.lock" "\"zova-db-darwin-x64\": \"${package_version}\""
 expect_contains "$ROOT/bindings/javascript/bun.lock" "\"zova-db-linux-arm64-gnu\": \"${package_version}\""
 expect_contains "$ROOT/bindings/javascript/bun.lock" "\"zova-db-linux-x64-gnu\": \"${package_version}\""
 expect_contains "$ROOT/bindings/javascript/bun.lock" "\"zova-db-windows-x64\": \"${package_version}\""
@@ -181,7 +179,7 @@ expect_contains "$ROOT/.github/workflows/release-artifacts.yml" 'manylinux: 2_28
 expect_contains "$ROOT/.github/workflows/release-artifacts.yml" 'maturin-version: v1.15.0'
 expect_contains "$ROOT/.github/workflows/release-artifacts.yml" 'quay.io/pypa/manylinux_2_28_aarch64:latest'
 expect_not_contains "$ROOT/.github/workflows/publish-release.yml" 'zova-${python_version}.tar.gz'
-expect_contains "$ROOT/.github/workflows/publish-release.yml" 'expected_wheel_count=5'
+expect_contains "$ROOT/.github/workflows/publish-release.yml" 'expected_wheel_count=4'
 expect_not_contains "$ROOT/scripts/check-release.sh" 'maturin build --sdist'
 expect_not_contains "$ROOT/scripts/distribute-release.sh" 'maturin build --sdist'
 expect_not_contains "$ROOT/scripts/distribute-release.sh" 'release_python_package'
@@ -199,7 +197,7 @@ expect_contains "$ROOT/bindings/wasm/bun.lock" '"name": "zova-wasm"'
 expect_contains "$ROOT/.github/workflows/ci.yml" 'uses: ./.github/workflows/wasm.yml'
 expect_contains "$ROOT/.github/workflows/release-artifacts.yml" 'uses: ./.github/workflows/wasm.yml'
 
-for backend in linux-x64 linux-arm64 darwin-x64 darwin-arm64 windows-x64; do
+for backend in linux-x64 linux-arm64 darwin-arm64 windows-x64; do
     expect_contains "$ROOT/bindings/rust/zova-sys/Cargo.toml" "zova-sys-$backend = { version = \"=$package_version\""
     expect_contains "$ROOT/bindings/rust/zova-sys-$backend/Cargo.toml" "name = \"zova-sys-$backend\""
     expect_contains "$ROOT/bindings/rust/zova-sys-$backend/Cargo.toml" 'version.workspace = true'

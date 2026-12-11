@@ -37,7 +37,6 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "cc",
  "zova-sys-darwin-arm64",
- "zova-sys-darwin-x64",
  "zova-sys-linux-arm64",
  "zova-sys-linux-x64",
  "zova-sys-windows-x64",
@@ -45,10 +44,6 @@ dependencies = [
 
 [[package]]
 name = "zova-sys-darwin-arm64"
-version = "2.0.0-alpha.1"
-
-[[package]]
-name = "zova-sys-darwin-x64"
 version = "2.0.0-alpha.1"
 
 [[package]]

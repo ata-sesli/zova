@@ -10,10 +10,10 @@ functions from `include/zova.h`.
 
 Default registry builds require Rust and Clang (clang-cl with the Visual Studio
 C++ tools on Windows). Zig is not required. Cargo selects an exact-version source
-package for the consumer target: Linux GNU x86_64/arm64, macOS x86_64/arm64,
-or Windows MSVC x86_64. Cross builds require a suitable target compiler/linker/SDK.
+package for the consumer target: Linux GNU x86_64/arm64, macOS arm64, or
+Windows MSVC x86_64. Cross builds require a suitable target compiler/linker/SDK.
 
-The five `zova-sys-{linux-x64,linux-arm64,darwin-x64,darwin-arm64,windows-x64}`
+The four `zova-sys-{linux-x64,linux-arm64,darwin-arm64,windows-x64}`
 crates carry explicitly targeted generated C, SQLite, headers, license and hashed
 provenance metadata. This crate contains only the dispatcher and FFI. No native
 sources are downloaded by build scripts and no host-target fallback is used.
@@ -30,7 +30,7 @@ Build order:
 Other automatic targets fail explicitly; custom native libraries remain possible.
 Each platform's `native/metadata.json` records the Cargo target, Zova/SQLite/Zig
 versions, source revision and file hashes. The release pipeline packages all
-seven crates once, tests the same immutable set on five native runners, then
+six crates once, tests the same immutable set on four native runners, then
 publishes platform crates before this dispatcher and the safe crate.
 
 The current release uses `.zova` format 14, and the earliest

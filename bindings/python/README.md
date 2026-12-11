@@ -62,7 +62,7 @@ wheels do not require Rust, Cargo, Zig, or a local C compiler. Zova does not
 publish a Python source distribution, so an unsupported platform or
 interpreter fails without attempting a native build.
 
-The release workflow builds Linux/macOS x86_64/arm64 and Windows x86_64
+The release workflow builds Linux x86_64/arm64, macOS arm64 and Windows x86_64
 stable-ABI wheels.
 
 The current `.zova` format is 14, and Zova does not migrate older

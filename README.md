@@ -156,8 +156,8 @@ Zova vendors SQLite. You do not need a system SQLite installation.
 |---|---|---:|---:|---:|---|
 | JavaScript / TypeScript | `bun add zova-js` / `npm install zova-js` | no | no | no | prebuilt Node-API 8 packages for Node 22/24 and Bun |
 | Rust | `cargo add zova` | no | yes | yes | `zova-sys` compiles the matching generated-C platform package with Clang |
-| Python | `uv add zova` / `pip install zova` | no | no | no | stable-ABI wheels are published for Linux/macOS x86_64/arm64 and Windows x86_64, and tested on CPython 3.13/3.14; PyPI source builds are not supported |
-| Go | `go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.1` | no | no | yes, cgo | 1.5.0 and later carry prebuilt `libzova_c.a` for Linux/macOS x86_64/arm64 and Windows x86_64 (MinGW); 1.4.0 and earlier need a release C ABI archive |
+| Python | `uv add zova` / `pip install zova` | no | no | no | stable-ABI wheels are published for Linux x86_64/arm64, macOS arm64 and Windows x86_64, and tested on CPython 3.13/3.14; PyPI source builds are not supported |
+| Go | `go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.1` | no | no | yes, cgo | 1.5.0 and later carry prebuilt `libzova_c.a` for Linux x86_64/arm64, macOS arm64 and Windows x86_64 (MinGW), and 1.5.0 to 1.6.0 also for macOS x86_64; 1.4.0 and earlier need a release C ABI archive |
 | C ABI | release archive or `zig build c-abi` | no, if using a release archive | no | no, if using a release archive | static C ABI library and `zova.h` |
 | Zig | package source | yes | no | yes | native API |
 | CLI | release archive or `zig build` | no, if using a release archive | no | no, if using a release archive | source-built or prebuilt command line tool |
@@ -1094,7 +1094,7 @@ row values.
 ### JavaScript and TypeScript
 
 The Node-API 8 package under `bindings/javascript` supports Node.js 22/24 and
-Bun on Linux glibc and macOS x86_64/arm64 plus Windows x86_64. Prebuilt installs
+Bun on Linux glibc x86_64/arm64, macOS arm64 and Windows x86_64. Prebuilt installs
 need no Zig, Rust, compiler, or install-time binary download.
 
 It exposes synchronous SQL/transactions, objects, vectors, public graph CRUD,
@@ -1195,8 +1195,8 @@ import zova "github.com/ata-sesli/zova/bindings/go/v2"
 
 The Go package uses cgo over `include/zova.h` and links `libzova_c.a`.
 Release versions 1.5.0 and later include `zova.h` and a prebuilt `libzova_c.a` for
-Linux and macOS x86_64/arm64 and Windows x86_64, so `go get` is enough to build
-on those platforms; cgo still needs a C compiler (MinGW GCC on Windows).
+Linux x86_64/arm64, macOS arm64 and Windows x86_64 (1.5.0 to 1.6.0 also for
+macOS x86_64), so `go get` is enough to build on those platforms; cgo still needs a C compiler (MinGW GCC on Windows).
 
 Version 1.4.0 and earlier need a prebuilt C ABI archive from the GitHub Release.
 Point cgo at an unpacked archive:
@@ -1384,8 +1384,8 @@ Published Zova `2.0.0-alpha.1` does not include:
 - automatic bound-store path repair
 - C ABI, Rust, Go, or Python store-management APIs
 - remote sync, S3 compatibility, NATS integration, or Redis-like behavior
-- Python wheels outside the current Linux/macOS x86_64/arm64 and Windows x86_64 CPython 3.13/3.14
-  matrix, including free-threaded CPython builds
+- Python wheels outside the current Linux x86_64/arm64, macOS arm64 and Windows x86_64 CPython
+  3.13/3.14 matrix, including free-threaded CPython builds
 
 Diagnostics and salvage are CLI-first in this release. Bindings should not parse
 human text output as a stable library contract.
@@ -1450,8 +1450,8 @@ use production builds for all performance gates and before/after comparisons.
 
 Zova publishes several release artifact types:
 
-- GitHub Release CLI archives for Linux x86_64, Linux arm64, macOS x86_64,
-  macOS arm64, and Windows x86_64.
+- GitHub Release CLI archives for Linux x86_64, Linux arm64, macOS arm64, and
+  Windows x86_64. Releases up to 1.6.0 also carried macOS x86_64; 2.0 drops it.
 - GitHub Release C ABI archives for the same platform set.
 - GitHub Release generated-C source archives, used to prove the no-Zig native
   build path.
@@ -1486,7 +1486,7 @@ The source archive does not include compiled CLI binaries, compiled C ABI
 libraries, Rust `target` directories, Go build outputs, Python wheels, Python
 native extensions, or cache directories.
 
-The `zova-sys` crate is a small dispatcher. Five exact-version platform crates
+The `zova-sys` crate is a small dispatcher. Four exact-version platform crates
 carry generated C, headers, SQLite, license and provenance hashes. Consumers need
 Clang and a platform linker/SDK; only explicit `ZOVA_SOURCE_DIR` builds need Zig.
 

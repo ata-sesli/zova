@@ -6,7 +6,6 @@ fn maps_all_release_targets_explicitly() {
     for (cargo, zig) in [
         ("x86_64-unknown-linux-gnu", "x86_64-linux-gnu"),
         ("aarch64-unknown-linux-gnu", "aarch64-linux-gnu"),
-        ("x86_64-apple-darwin", "x86_64-macos"),
         ("aarch64-apple-darwin", "aarch64-macos"),
         ("x86_64-pc-windows-msvc", "x86_64-windows-msvc"),
     ] {
@@ -21,6 +20,7 @@ fn unsupported_targets_never_fall_back_to_host() {
         "x86_64-unknown-linux-musl",
         "",
         "aarch64-pc-windows-msvc",
+        "x86_64-apple-darwin",
     ] {
         assert_eq!(build_target::zig_target(target), None);
     }
@@ -41,4 +41,5 @@ fn platform_metadata_is_selected_by_consumer_target() {
         Some("DEP_ZOVA_SOURCE_WINDOWS_X64_SOURCE")
     );
     assert_eq!(build_target::metadata_key("wasm32-unknown-unknown"), None);
+    assert_eq!(build_target::metadata_key("x86_64-apple-darwin"), None);
 }

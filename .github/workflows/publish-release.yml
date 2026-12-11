@@ -74,7 +74,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACTS_RUN_ID" > "$RUNNER_TEMP/artifact-run.json"
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACTS_RUN_ID/jobs?per_page=100" > "$RUNNER_TEMP/artifact-jobs.json"
           node bindings/wasm/tools/verify-artifact-run.mjs "$RUNNER_TEMP/artifact-run.json" "$RUNNER_TEMP/artifact-jobs.json" "$(git rev-parse HEAD)"
-          python3 -c 'import json, os; pages=json.load(open(os.environ["RUNNER_TEMP"]+"/artifact-jobs.json")); jobs=[j for p in pages for j in p["jobs"] if j["name"].startswith("rust-artifact / verify")]; assert len(jobs)==5 and all(j["conclusion"]=="success" for j in jobs), "all five immutable Rust artifact jobs must pass"'
+          python3 -c 'import json, os; pages=json.load(open(os.environ["RUNNER_TEMP"]+"/artifact-jobs.json")); jobs=[j for p in pages for j in p["jobs"] if j["name"].startswith("rust-artifact / verify")]; assert len(jobs)==4 and all(j["conclusion"]=="success" for j in jobs), "all four immutable Rust artifact jobs must pass"'
 
       - name: Download release artifacts
         env:
@@ -147,7 +147,6 @@ jobs:
           python3 scripts/prepare-go-module.py "$RUNNER_TEMP/go-release/bindings/go" \
             --lib "linux_amd64=$(archive linux-x86_64 c-abi)" \
             --lib "linux_arm64=$(archive linux-arm64 c-abi)" \
-            --lib "darwin_amd64=$(archive macos-x86_64 c-abi)" \
             --lib "darwin_arm64=$(archive macos-arm64 c-abi)" \
             --lib "windows_amd64=$(archive windows-x86_64 go-c-abi)" \
             --check
@@ -233,13 +232,13 @@ jobs:
             cargo info "$1@$version" >/dev/null 2>&1
           }
 
-          for backend in linux-x64 linux-arm64 darwin-x64 darwin-arm64 windows-x64; do
+          for backend in linux-x64 linux-arm64 darwin-arm64 windows-x64; do
             crate="zova-sys-$backend"
             if ! crate_published "$crate"; then
               python3 scripts/check-rust-artifact.py publish "$artifact" "$crate"
             fi
           done
-          for backend in linux-x64 linux-arm64 darwin-x64 darwin-arm64 windows-x64; do
+          for backend in linux-x64 linux-arm64 darwin-arm64 windows-x64; do
             attempt=1
             until crate_published "zova-sys-$backend"; do
               if [ "$attempt" -gt 20 ]; then
@@ -281,7 +280,7 @@ jobs:
             echo "no Python ABI3 wheels found to publish" >&2
             exit 1
           fi
-          expected_wheel_count=5
+          expected_wheel_count=4
           wheel_count="$#"
           if [ "$wheel_count" -ne "$expected_wheel_count" ]; then
             echo "expected $expected_wheel_count Python ABI3 wheels, found $wheel_count" >&2
@@ -321,7 +320,6 @@ jobs:
           }
 
           publish_package zova-db-darwin-arm64
-          publish_package zova-db-darwin-x64
           publish_package zova-db-linux-arm64-gnu
           publish_package zova-db-linux-x64-gnu
           publish_package zova-db-windows-x64

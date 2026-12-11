@@ -37,9 +37,6 @@ zova-sys-linux-x64 = { version = "=2.0.0-alpha.1", path = "../zova-sys-linux-x64
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))'.dependencies]
 zova-sys-linux-arm64 = { version = "=2.0.0-alpha.1", path = "../zova-sys-linux-arm64" }
 
-[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
-zova-sys-darwin-x64 = { version = "=2.0.0-alpha.1", path = "../zova-sys-darwin-x64" }
-
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 zova-sys-darwin-arm64 = { version = "=2.0.0-alpha.1", path = "../zova-sys-darwin-arm64" }
 

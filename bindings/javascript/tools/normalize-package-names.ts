@@ -9,12 +9,6 @@ const PACKAGE_NAMES = [
     aliases: [],
   },
   {
-    directory: "darwin-x64",
-    generated: "zova-js-darwin-x64",
-    published: "zova-db-darwin-x64",
-    aliases: [],
-  },
-  {
     directory: "linux-arm64-gnu",
     generated: "zova-js-linux-arm64-gnu",
     published: "zova-db-linux-arm64-gnu",

@@ -22,7 +22,7 @@ copy_tree "$ROOT/bindings/rust/zova" "$DEST/zova"
 copy_tree "$ROOT/bindings/rust/zova-sys" "$DEST/zova-sys"
 rm -rf "$DEST/zova-sys/native"
 
-for backend in linux-x64 linux-arm64 darwin-x64 darwin-arm64 windows-x64; do
+for backend in linux-x64 linux-arm64 darwin-arm64 windows-x64; do
     copy_tree "$ROOT/bindings/rust/zova-sys-$backend" "$DEST/zova-sys-$backend"
 done
 
