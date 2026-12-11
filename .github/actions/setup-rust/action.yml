@@ -1,0 +1,31 @@
+name: Set up Rust
+description: >
+  Stable Rust via actions-rust-lang/setup-rust-toolchain, except on Intel
+  macOS. That action's first macOS step is `brew install bash`; Homebrew has
+  no bottles for Intel macOS, so there it builds bash and readline from
+  source and fails whenever gnu.org times out. On Intel macOS this does what
+  the action does without it: the same toolchain, environment and cache.
+
+runs:
+  using: composite
+  steps:
+    - if: runner.os != 'macOS' || runner.arch != 'X64'
+      uses: actions-rust-lang/setup-rust-toolchain@v1
+      with:
+        toolchain: stable
+    - if: runner.os == 'macOS' && runner.arch == 'X64'
+      shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal --no-self-update
+        rustup override set stable
+        {
+          echo "CARGO_INCREMENTAL=0"
+          echo "CARGO_PROFILE_DEV_DEBUG=0"
+          echo "CARGO_TERM_COLOR=always"
+          echo "RUST_BACKTRACE=short"
+          echo "RUSTFLAGS=-D warnings"
+        } >> "$GITHUB_ENV"
+    - if: runner.os == 'macOS' && runner.arch == 'X64'
+      uses: Swatinem/rust-cache@v2
+      with:
+        cache-on-failure: true
