@@ -3112,8 +3112,16 @@ pub const Conn = struct {
 
     /// Discontinuity detection at a writer's open (F10,
     /// `Source.checkOpen`): a discontinuity is recorded, not returned.
+    /// The open holds no reservation, so the live headers are read under
+    /// the history lock (`checkOpen` nests it), where no WAL restarts (the
+    /// gate takes the lock). A header read before it may be a generation
+    /// behind the state another handle has moved on since: a false
+    /// discontinuity.
     fn replCheckOpen(conn: *Conn) Error!void {
         const r = conn.repl orelse return;
+        test_delay.hit("repl-check-open");
+        _ = r.lock(true) catch return error.Io;
+        defer r.unlock();
         var lives: [max_members]?repl_source.Live = @splat(null);
         var wals: [max_members]?repl_source.WalReader = @splat(null);
         for (0..max_members) |m| {
