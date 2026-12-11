@@ -70,6 +70,22 @@ def rmset(d, ignore_errors=True):
     shutil.rmtree(d, ignore_errors=ignore_errors)
 
 
+_marker_table = None
+
+
+def marker_table():
+    """The commit-marker table of the binary under test: the prototype's
+    `cwal_marker` or the integrated `_zova_cwal_marker`."""
+    global _marker_table
+    if _marker_table is None:
+        r = run(["marker-table"])
+        name = r.stdout.strip()
+        if r.returncode != 0 or not re.fullmatch(r"\w+", name):
+            raise SystemExit(f"{BIN} marker-table: exit {r.returncode}: {(r.stdout + r.stderr).strip()}")
+        _marker_table = name
+    return _marker_table
+
+
 def run(args, env=None, timeout=60, input=None):
     e = dict(os.environ)
     for k in ("CWAL_CRASH_AT", "CWAL_POWERLOSS", "CWAL_SEED", "CWAL_TRACE"):
@@ -1317,16 +1333,18 @@ def recovery_chain(work, n, snaps, jobs, chains=3, length=5):
 # Statements an application may run on a CWAL handle, and the index of the
 # line that must fail (None: nothing must fail). Bypasses either write the
 # marker tables, take a member out of WAL/FULL sync, change the attached
-# set, or commit across members without markers.
+# set, or commit across members without markers. {marker} stands for the
+# binary's marker table; a "no such table" error is never a refusal, so a
+# statement against a table the binary does not have cannot pass.
 ENF_CROSS = "begin\ninsert into main.x values (1)\ninsert into m1.x values (1)\n"
 ENFORCE_CASES = [
-    ("marker update", "update m1.cwal_marker set txn = 99999999999, mask = 3 where k = 0", 0),
-    ("marker delete", "delete from main.cwal_marker", 0),
-    ("marker insert", "insert into main.cwal_marker values (1, 5, 5)", 0),
-    ("marker drop", "drop table m2.cwal_marker", 0),
-    ("marker alter", "alter table m1.cwal_marker add column z", 0),
-    ("trigger on marker", "create temp trigger tm after update on m1.cwal_marker begin insert into m2.x values (9); end", 0),
-    ("trigger writes marker", "create temp trigger tw after insert on main.x begin update m1.cwal_marker set txn = 1; end\ninsert into main.x values (8)", 1),
+    ("marker update", "update m1.{marker} set txn = 99999999999, mask = 3 where k = 0", 0),
+    ("marker delete", "delete from main.{marker}", 0),
+    ("marker insert", "insert into main.{marker} values (1, 5, 5)", 0),
+    ("marker drop", "drop table m2.{marker}", 0),
+    ("marker alter", "alter table m1.{marker} add column z", 0),
+    ("trigger on marker", "create temp trigger tm after update on m1.{marker} begin insert into m2.x values (9); end", 0),
+    ("trigger writes marker", "create temp trigger tw after insert on main.x begin update m1.{marker} set txn = 1; end\ninsert into main.x values (8)", 1),
     ("cross via COMMIT", ENF_CROSS + "commit", 3),
     ("cross via END", ENF_CROSS + "end", 3),
     ("cross via RELEASE", "savepoint a\ninsert into main.x values (2)\ninsert into m1.x values (2)\nrelease a", 3),
@@ -1373,9 +1391,11 @@ def enforce_statements(work, role):
     out = []
     for name, sql, must_fail in ENFORCE_CASES:
         d, acked = enforce_set(work, f"{role}-{name}")
-        r = run(["nexec", d, "--files", 3, "--role", role], input=sql + "\n")
+        r = run(["nexec", d, "--files", 3, "--role", role], input=sql.replace("{marker}", marker_table()) + "\n")
         res = r.stdout.split("\n")
-        refused = must_fail is None or (must_fail < len(res) and res[must_fail].startswith("err"))
+        refused = must_fail is None or (must_fail < len(res) and res[must_fail].startswith("err") and "no such table" not in res[must_fail])
+        if "no such table" in r.stdout:
+            refused = False
         if role == "reader" and must_fail is None and name.startswith("cross"):
             refused = True  # a reader's commit fails anyway
         outcome, detail = enforce_reopen(d, acked)
@@ -1516,7 +1536,7 @@ def enforce_journal_and_meta(work):
     out.append(("s1 held open in delete mode", w.returncode != 0 and outcome == "ok", f"writer_exit={w.returncode} while held", outcome, detail))
     d, acked = enforce_set(work, "jm-live")
     rd = subprocess.Popen([BIN, "nexec", d, "--files", "3", "--role", "reader"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    rd.stdin.write("select count(*) from main.cwal_marker\n")
+    rd.stdin.write(f"select count(*) from main.{marker_table()}\n")
     rd.stdin.flush()
     time.sleep(0.3)
     r = plain_sql(os.path.join(d, "s1.db"), "pragma journal_mode=delete")
@@ -1524,17 +1544,25 @@ def enforce_journal_and_meta(work):
     rd.wait()
     outcome, detail = enforce_reopen(d, acked)
     out.append(("plain switches s1 to delete under a reader", r.startswith("err") and outcome == "ok", r, outcome, detail))
-    for suffix in ("-cwal-gate", "-cwal-alive", "-cwal-writer", "-cwal-live", "-cwal-snap"):
+    # Every metadata file the binary under test keeps beside main (the
+    # prototype's and the integrated build's differ).
+    probe, _ = enforce_set(work, "rm-probe")
+    suffixes = sorted(f[len("main.db"):] for f in os.listdir(probe) if f.startswith("main.db-cwal-"))
+    rmset(probe, ignore_errors=True)
+    if not suffixes:
+        out.append(("clean set, metadata files found", False, "", "none", "no main.db-cwal-* file"))
+    for suffix in suffixes:
         d, acked = enforce_set(work, f"rm{suffix}")
         os.remove(os.path.join(d, "main.db" + suffix))
         outcome, detail = enforce_reopen(d, acked)
         out.append((f"clean set, {suffix} deleted", outcome == "ok", "", outcome, detail))
     for m in ENF_MEMBERS:
-        for what, sql in (("marker row changed", "update cwal_marker set txn = txn + 1000 where k = 0"), ("marker table dropped", "drop table cwal_marker")):
+        mk = marker_table()
+        for what, sql in (("marker row changed", f"update {mk} set txn = txn + 1000 where k = 0"), ("marker table dropped", f"drop table {mk}")):
             d, acked = enforce_set(work, f"mk-{m}-{what}")
             r = plain_sql(os.path.join(d, m), sql)
             outcome, detail = enforce_reopen(d, acked)
-            out.append((f"{m} {what} by plain conn", outcome != "TORN", r, outcome, detail))
+            out.append((f"{m} {what} by plain conn", outcome != "TORN" and "no such table" not in r, r, outcome, detail))
     return out
 
 
