@@ -3148,6 +3148,90 @@ test "cli replication token and standby promote (#366)" {
     try expectContains(again.stderr, "ReplicationNeedsBootstrap");
 }
 
+test "cli info and doctor report a replication source and a standby (#366)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "source.zova");
+    var bootstrap_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const bootstrap = try testingDbPath(&bootstrap_buffer, tmp.sub_path[0..], "bootstrap");
+    var standby_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const standby_path = try testingDbPath(&standby_buffer, tmp.sub_path[0..], "standby.zova");
+    {
+        var db = try createPlain(db_path);
+        defer db.deinit();
+        try db.exec("create table t(x); insert into t values (1)");
+        db.setCommitProtocol(.cwal) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
+    }
+
+    // Without replication: no replication section.
+    for ([_][]const u8{ "info", "doctor" }) |command| {
+        var plain = try runCli(&.{ "zova", command, db_path });
+        defer plain.deinit();
+        try std.testing.expectEqual(@as(u8, 0), plain.code);
+        try std.testing.expect(std.mem.indexOf(u8, plain.stdout, "replication") == null);
+    }
+
+    var enabled = try runCli(&.{ "zova", "replication", "enable", db_path });
+    defer enabled.deinit();
+    try std.testing.expectEqual(@as(u8, 0), enabled.code);
+    var exported_run = try runCli(&.{ "zova", "replication", "export", "--json", db_path, bootstrap });
+    defer exported_run.deinit();
+    try std.testing.expectEqual(@as(u8, 0), exported_run.code);
+    var exported_json = try parseJson(exported_run.stdout);
+    defer exported_json.deinit();
+    const exported = exported_json.value.object.get("history").?.object;
+    const history_id = exported.get("history_id").?.string;
+    const k = exported.get("k").?.integer;
+    var create = try runCli(&.{ "zova", "replication", "standby", "create", standby_path, bootstrap });
+    defer create.deinit();
+    try std.testing.expectEqual(@as(u8, 0), create.code);
+
+    for ([_][]const u8{ "info", "doctor" }) |command| {
+        var source_text = try runCli(&.{ "zova", command, db_path });
+        defer source_text.deinit();
+        try std.testing.expectEqual(@as(u8, 0), source_text.code);
+        try expectContains(source_text.stdout, "protocol: cwal-2-repl\n");
+        try expectContains(source_text.stdout, "replication: source\n");
+        try expectContains(source_text.stdout, history_id);
+        try expectContains(source_text.stdout, "replication_copy_lag_bytes: ");
+        try expectContains(source_text.stdout, "replication_invalidated: no\n");
+
+        var source_json_run = try runCli(&.{ "zova", command, "--json", db_path });
+        defer source_json_run.deinit();
+        try std.testing.expectEqual(@as(u8, 0), source_json_run.code);
+        var source_json = try parseJson(source_json_run.stdout);
+        defer source_json.deinit();
+        const source = source_json.value.object.get("replication").?.object;
+        try expectJsonString(source, "role", "source");
+        try expectJsonString(source, "history_id", history_id);
+        try expectJsonInt(source, "last_k", k);
+        try std.testing.expect(source.get("copy_lag_bytes").? == .integer);
+        try std.testing.expect(source.get("invalidation").? == .null);
+
+        var standby_text = try runCli(&.{ "zova", command, standby_path });
+        defer standby_text.deinit();
+        try std.testing.expectEqual(@as(u8, 0), standby_text.code);
+        try expectContains(standby_text.stdout, "replication: standby\n");
+        try expectContains(standby_text.stdout, "replication_received: ");
+        try expectContains(standby_text.stdout, "replication_applied: ");
+
+        var standby_json_run = try runCli(&.{ "zova", command, "--json", standby_path });
+        defer standby_json_run.deinit();
+        try std.testing.expectEqual(@as(u8, 0), standby_json_run.code);
+        var standby_json = try parseJson(standby_json_run.stdout);
+        defer standby_json.deinit();
+        const standby = standby_json.value.object.get("replication").?.object;
+        try expectJsonString(standby, "role", "standby");
+        for ([_][]const u8{ "received", "applied" }) |which| {
+            const position = standby.get(which).?.object;
+            try expectJsonString(position, "history_id", history_id);
+            try expectJsonInt(position, "k", k);
+        }
+    }
+}
+
 test "cli reclaim releases free pages in bounded steps" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

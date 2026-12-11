@@ -5,7 +5,8 @@
 
 /* Shared by native and browser smoke tests; no public Zova API. */
 static int zova_sqlite_capabilities(void) {
-    const char *options[] = {"ENABLE_RTREE", "ENABLE_GEOPOLY", "ENABLE_CARRAY", "ENABLE_MATH_FUNCTIONS"};
+    const char *options[] = {"ENABLE_RTREE", "ENABLE_GEOPOLY", "ENABLE_CARRAY", "ENABLE_MATH_FUNCTIONS",
+                             "ENABLE_PREUPDATE_HOOK"};
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
     int values[] = {3, 7, 11};

@@ -18,6 +18,10 @@ const sqlite_production_c_flags = &.{
     // sqlite3_snapshot_* for the cross-file commit protocol (CWAL).
     // Adds API only; set on every native build so generated C does not fork.
     "-DSQLITE_ENABLE_SNAPSHOT",
+    // sqlite3_preupdate_* for change tracking (2.0, #400). Unused until a
+    // table is tracked; set on every native build so generated C does not
+    // fork.
+    "-DSQLITE_ENABLE_PREUPDATE_HOOK",
     // Up to 30 attached stores, so a set can hold 31 files. 30 is the largest
     // value that keeps SQLite's attached-database mask a single 32-bit word.
     "-DSQLITE_MAX_ATTACHED=30",

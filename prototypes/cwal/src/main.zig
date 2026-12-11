@@ -401,7 +401,12 @@ fn cmdNExec(dir: []const u8, args: Args) void {
             conn.autocommit(expandTxn(&sql_buf, line["!autocommit ".len..], conn.nextTxn()))
         else
             conn.exec(expandTxn(&sql_buf, line, conn.nextTxn()));
-        if (result) |_| out("ok\n", .{}) else |err| out("err {s}\n", .{@errorName(err)});
+        // A SQLite error carries SQLite's message, so a harness can tell a
+        // refusal from "no such table".
+        if (result) |_| out("ok\n", .{}) else |err| if (err == error.Sqlite)
+            out("err {s}: {s}\n", .{ @errorName(err), c.sqlite3_errmsg(conn.db) })
+        else
+            out("err {s}\n", .{@errorName(err)});
     }
     conn.close();
     if (hold) |h| h.close();
@@ -1710,6 +1715,12 @@ fn cmdWCheck(dir: []const u8, args: Args) void {
 pub fn main(init: std.process.Init.Minimal) void {
     cwal.register();
     const list = init.args.toSlice(std.heap.c_allocator) catch die("args", .{});
+    // marker-table: print the commit-marker table's name, so a harness
+    // writes its statements against the table this build uses.
+    if (list.len == 2 and std.mem.eql(u8, list[1], "marker-table")) {
+        out("{s}\n", .{marker_table});
+        return;
+    }
     if (list.len < 3) die("usage: cwal <seed|writer|reader|check|recover|state|bench|benchrw|nseed|nwriter|nreader|ncheck|nexec|nown|wseed|wrun|wcheck> <dir> [options]", .{});
     const args: Args = .{ .list = list };
     const cmd = list[1];
