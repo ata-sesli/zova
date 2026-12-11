@@ -10,6 +10,7 @@ const ChunkDetail = @import("types.zig").ChunkDetail;
 const ChunkList = @import("types.zig").ChunkList;
 const ChunkReference = @import("types.zig").ChunkReference;
 const DatabaseSummary = @import("types.zig").DatabaseSummary;
+const ReplicationSummary = @import("types.zig").ReplicationSummary;
 const ManifestRow = @import("types.zig").ManifestRow;
 const ObjectDetail = @import("types.zig").ObjectDetail;
 const ObjectList = @import("types.zig").ObjectList;
@@ -78,6 +79,55 @@ pub fn writeInfoText(stdout: *std.Io.Writer, path: []const u8, summary: Database
     });
     try stdout.print("commit_protocol: {s}\n", .{@tagName(summary.commit_protocol)});
     if (summary.protocol) |protocol| try stdout.print("protocol: {s}\n", .{protocol.label()});
+    try writeReplicationText(stdout, summary.replication);
+}
+
+/// `zova info` and `zova doctor`: a replication source's history, copy lag
+/// and invalidation, or a standby's two positions (#366).
+pub fn writeReplicationText(writer: *std.Io.Writer, replication: ?ReplicationSummary) !void {
+    switch (replication orelse return) {
+        .source => |status| {
+            const id = std.fmt.bytesToHex(status.history_id, .lower);
+            try writer.writeAll("replication: source\n");
+            try writer.print("replication_history: {s} {d}\n", .{ &id, status.last_k });
+            try writer.print("replication_copy_lag_bytes: {d}\n", .{status.copy_lag_bytes});
+            try writer.print("replication_retained_bytes: {d}\n", .{status.retained_bytes});
+            try writer.print("replication_producer: {s}\n", .{if (status.producer_running) "running" else "stopped"});
+            if (status.invalidated) {
+                try writer.print("replication_invalidated: {s} (last valid {d}, at {d} ms)\n", .{ @tagName(status.invalidation_reason), status.invalidation_last_valid_k, status.invalidation_time_ms });
+            } else {
+                try writer.writeAll("replication_invalidated: no\n");
+            }
+        },
+        .standby => |positions| {
+            const received = std.fmt.bytesToHex(positions.received.history_id, .lower);
+            const applied = std.fmt.bytesToHex(positions.applied.history_id, .lower);
+            try writer.writeAll("replication: standby\n");
+            try writer.print("replication_received: {s} {d}\n", .{ &received, positions.received.k });
+            try writer.print("replication_applied: {s} {d}\n", .{ &applied, positions.applied.k });
+        },
+    }
+}
+
+/// The JSON value of `writeReplicationText`, with the field names of
+/// `zova replication status` and `zova replication standby status`.
+pub fn writeReplicationJson(writer: *std.Io.Writer, replication: ReplicationSummary) !void {
+    switch (replication) {
+        .source => |status| {
+            const id = std.fmt.bytesToHex(status.history_id, .lower);
+            try writer.print("{{\"role\": \"source\", \"history_id\": \"{s}\", \"last_k\": {d}, \"copy_lag_bytes\": {d}, \"retained_bytes\": {d}, \"producer_running\": {}, \"invalidation\": ", .{ &id, status.last_k, status.copy_lag_bytes, status.retained_bytes, status.producer_running });
+            if (status.invalidated) {
+                try writer.print("{{\"reason\": \"{s}\", \"last_valid_k\": {d}, \"time_ms\": {d}}}}}", .{ @tagName(status.invalidation_reason), status.invalidation_last_valid_k, status.invalidation_time_ms });
+            } else {
+                try writer.writeAll("null}");
+            }
+        },
+        .standby => |positions| {
+            const received = std.fmt.bytesToHex(positions.received.history_id, .lower);
+            const applied = std.fmt.bytesToHex(positions.applied.history_id, .lower);
+            try writer.print("{{\"role\": \"standby\", \"received\": {{\"history_id\": \"{s}\", \"k\": {d}}}, \"applied\": {{\"history_id\": \"{s}\", \"k\": {d}}}}}", .{ &received, positions.received.k, &applied, positions.applied.k });
+        },
+    }
 }
 
 pub fn writeInfoJson(stdout: *std.Io.Writer, summary: DatabaseSummary) !void {
@@ -95,6 +145,11 @@ pub fn writeInfoJson(stdout: *std.Io.Writer, summary: DatabaseSummary) !void {
     if (summary.protocol) |protocol| {
         try stdout.writeAll("  \"protocol\": ");
         try writeJsonString(stdout, protocol.label());
+        try stdout.writeAll(",\n");
+    }
+    if (summary.replication) |replication| {
+        try stdout.writeAll("  \"replication\": ");
+        try writeReplicationJson(stdout, replication);
         try stdout.writeAll(",\n");
     }
     try stdout.print(

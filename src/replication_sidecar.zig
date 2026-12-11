@@ -326,6 +326,67 @@ pub fn readRecord(main_path: []const u8) Error!Record {
     return (try decodeRecordFile(&bytes)).decoded.record;
 }
 
+pub const Positions = struct { received: Position, applied: Position };
+
+/// The standby's received and applied positions, read without its lock and
+/// without recovery, for diagnostics: the applied position is the current
+/// record's, the received one the last stored envelope after it in k order.
+/// The scan stops at a gap, a torn append or a segment it cannot read, and
+/// changes nothing. A handle may append, apply and delete segments
+/// meanwhile, so the result is a snapshot: an envelope whose `receive` has
+/// not returned yet may count.
+pub fn readPositions(allocator: std.mem.Allocator, main_path: []const u8) Error!Positions {
+    const record = try readRecord(main_path);
+    var received_k = record.k;
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const envelopes = std.fmt.bufPrintSentinel(&dir_buffer, "{s}" ++ dir_suffix ++ "/" ++ envelopes_name, .{main_path}, 0) catch return error.Io;
+    var names: std.ArrayList(u64) = .empty;
+    defer names.deinit(allocator);
+    {
+        const io = defaultIo();
+        var dir = std.Io.Dir.cwd().openDir(io, envelopes, .{ .iterate = true }) catch return error.ReplicationNeedsBootstrap;
+        defer dir.close(io);
+        var iterator = dir.iterate();
+        while (iterator.next(io) catch return error.Io) |entry| {
+            const name = entry.name;
+            if (entry.kind != .file or name.len != segment_digits + segment_extension.len or !std.mem.endsWith(u8, name, segment_extension)) continue;
+            const first_k = std.fmt.parseInt(u64, name[0..segment_digits], 10) catch continue;
+            names.append(allocator, first_k) catch return error.NoMemory;
+        }
+    }
+    std.mem.sort(u64, names.items, {}, std.sort.asc(u64));
+    scan: for (names.items) |first_k| {
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/{d:0>20}" ++ segment_extension, .{ envelopes, first_k }, 0) catch return error.Io;
+        const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+        // Deleted under the scan: the record covers it now.
+        if (fd < 0) continue;
+        defer _ = sys.close(fd);
+        const size = fileSize(fd) orelse break;
+        const bytes = allocator.alloc(u8, std.math.cast(usize, size) orelse return error.NoMemory) catch return error.NoMemory;
+        defer allocator.free(bytes);
+        readExact(fd, bytes, 0) catch break;
+        var reader = format.SegmentReader.init(bytes) catch break;
+        if (reader.header.role != .standby or !std.mem.eql(u8, &reader.header.history_id, &record.history_id)) break;
+        while (true) {
+            const item = reader.next() catch break :scan;
+            switch (item) {
+                .end => break,
+                .torn => break :scan,
+                .envelope => |view| {
+                    if (view.k <= received_k) continue;
+                    if (view.k != received_k + 1) break :scan;
+                    received_k = view.k;
+                },
+            }
+        }
+    }
+    return .{
+        .received = .{ .history_id = record.history_id, .k = received_k },
+        .applied = .{ .history_id = record.history_id, .k = record.k },
+    };
+}
+
 const Segment = struct {
     first_k: u64,
     /// `first_k - 1` while it holds no envelope.

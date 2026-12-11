@@ -210,6 +210,11 @@ pub const SplitCommandParseError = error{
     ExtraArgs,
 };
 
+pub const ReplicationSummary = union(enum) {
+    source: zova.Database.ReplicationStatus,
+    standby: zova.replication.Positions,
+};
+
 pub const DatabaseSummary = struct {
     format_version: []u8,
     database_bytes: u64,
@@ -236,6 +241,9 @@ pub const DatabaseSummary = struct {
     /// What a raw probe read of the main file's commit protocol (`zova
     /// doctor`); null when not probed.
     protocol: ?zova.CommitProtocolProbe = null,
+    /// A replication source's status or a standby's positions; null on a
+    /// set without replication.
+    replication: ?ReplicationSummary = null,
 
     pub fn deinit(self: *DatabaseSummary, allocator: std.mem.Allocator) void {
         allocator.free(self.format_version);

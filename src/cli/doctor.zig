@@ -33,6 +33,8 @@ const writeDiagnosticIssuesJson = @import("render.zig").writeDiagnosticIssuesJso
 const writeDiagnosticSeverityCountsJson = @import("render.zig").writeDiagnosticSeverityCountsJson;
 const writeExtensionSuggestedActionsText = @import("render.zig").writeExtensionSuggestedActionsText;
 const writeJsonString = @import("render.zig").writeJsonString;
+const writeReplicationJson = @import("inspect_render.zig").writeReplicationJson;
+const writeReplicationText = @import("inspect_render.zig").writeReplicationText;
 const writeSuggestedActionsJson = @import("render.zig").writeSuggestedActionsJson;
 const writeSuggestedActionsJsonForIssues = @import("render.zig").writeSuggestedActionsJsonForIssues;
 const writeSuggestedActionsText = @import("render.zig").writeSuggestedActionsText;
@@ -526,6 +528,7 @@ fn writeDoctorText(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
         \\
     , .{ source_path, if (has_issues) "needs_attention" else "ok" });
     if (summary.protocol) |protocol| try writer.print("protocol: {s}\n", .{protocol.label()});
+    try writeReplicationText(writer, summary.replication);
     try writer.print(
         \\quick_check: ok
         \\schema: ok
@@ -647,6 +650,10 @@ fn writeDoctorJson(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
     if (summary.protocol) |protocol| {
         try writer.writeAll(",\n  \"protocol\": ");
         try writeJsonString(writer, protocol.label());
+    }
+    if (summary.replication) |replication| {
+        try writer.writeAll(",\n  \"replication\": ");
+        try writeReplicationJson(writer, replication);
     }
     try writer.print(
         \\,
