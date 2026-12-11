@@ -1491,6 +1491,8 @@ pub var test_stop: ?Step = null;
 /// `Misuse`, with a detail naming how many, while the set has a prepared
 /// transaction outstanding: a hold or a live sidecar (#401).
 pub fn refuseOutstandingPrepares(conn: *Conn, comptime what: []const u8) Error!void {
+    // Only CWAL prepares.
+    if (!available) return;
     const count = conn.preparedOutstanding() catch |err| return mapError(err);
     if (count == 0) return;
     filesystem.setDetail(error.Misuse, what ++ " while {d} prepared transaction(s) are outstanding; resolve them first", .{count});
