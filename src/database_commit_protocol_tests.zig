@@ -124,6 +124,60 @@ test "a standalone store accepts only the exact marker table" {
     }
 }
 
+test "the outcome table needs the protocol key and its exact definition, in main, a store, and a standalone store (#401)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "store.zova");
+    try createBoundSet(main_path, store_path);
+    const outcome_sql = commit_protocol.outcome_schema_sql;
+    const wrong_sql = "create table _zova_cwal_outcome(xid blob primary key, outcome integer)";
+
+    // Without the key, in main or in a store.
+    try execRaw(store_path, outcome_sql);
+    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+    try execRaw(store_path, "drop table _zova_cwal_outcome");
+    try execRaw(main_path, outcome_sql);
+    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+
+    // With the key: the exact definition opens, another does not, and a
+    // member without the table (a set written before it) opens too. An
+    // open finishes the interrupted transition these raw edits look like
+    // and removes the key, so each case declares the set again.
+    const redeclare_main = "delete from _zova_meta where key = 'commit_protocol'; " ++ declare_sql ++ "; drop table if exists _zova_cwal_marker; drop table if exists _zova_cwal_outcome; " ++ marker_sql;
+    const redeclare_store = "drop table if exists _zova_cwal_marker; drop table if exists _zova_cwal_outcome; " ++ marker_sql;
+    try execRaw(main_path, redeclare_main);
+    try execRaw(store_path, redeclare_store);
+    {
+        var db = try Database.open(main_path);
+        db.deinit();
+    }
+    try execRaw(main_path, redeclare_main);
+    try execRaw(store_path, redeclare_store ++ "; " ++ wrong_sql);
+    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+    try execRaw(main_path, redeclare_main ++ "; " ++ wrong_sql);
+    try execRaw(store_path, redeclare_store);
+    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+    try execRaw(main_path, redeclare_main ++ "; " ++ outcome_sql);
+    try execRaw(store_path, redeclare_store ++ "; " ++ outcome_sql);
+    {
+        var db = try Database.open(main_path);
+        db.deinit();
+    }
+
+    // A standalone store: only the definition is checked.
+    const validation = @import("database/validation.zig");
+    const format = @import("version.zig").format_version;
+    try execRaw(store_path, "drop table if exists _zova_cwal_outcome; " ++ outcome_sql);
+    var raw = try sqlite.Database.open(store_path);
+    defer raw.deinit();
+    try validation.validateVectorStoreDatabaseExpected(&raw, format);
+    try raw.exec("drop table _zova_cwal_outcome; " ++ wrong_sql);
+    try std.testing.expectError(error.NotZovaDatabase, validation.validateVectorStoreDatabaseExpected(&raw, format));
+}
+
 test "the raw header flag check reads only SQLite headers with the CWAL application_id" {
     var header: [100]u8 = @splat(0);
     @memcpy(header[0..16], "SQLite format 3\x00");

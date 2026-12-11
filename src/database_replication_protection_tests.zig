@@ -597,3 +597,44 @@ test "Zova's own paths read a replication-enabled set and keep its protection" {
     try std.testing.expect(db.replicationEnabled());
     try std.testing.expectEqual(@as(i64, 3), try queryCount(&db, "select count(*) from t"));
 }
+
+test "replication cannot be enabled, nor CWAL disabled, while a prepared transaction is outstanding" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const filesystem = @import("database/filesystem.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+    var xid: [16]u8 = @splat(0x5c);
+    xid[0] = 1;
+    {
+        var db = try Database.open(paths.main);
+        defer db.deinit();
+        // Prepare through the CWAL connection: internal until P6 (#401).
+        const conn = db.cwal_conn.?;
+        try conn.beginDeclared(1, 1);
+        try conn.exec("insert into main.t values (4)");
+        try conn.prepare(xid);
+        try std.testing.expectError(error.Misuse, db.enableReplication(.{}));
+        const detail = filesystem.takeDetail(error.Misuse).?;
+        try std.testing.expect(std.mem.indexOf(u8, detail, "replication cannot be enabled while 1 prepared transaction(s) are outstanding") != null);
+        try std.testing.expect(!db.replicationEnabled());
+        try std.testing.expect(!exists(paths.state_dir));
+    }
+    // The sidecar alone keeps it outstanding: a fresh handle rebuilds the
+    // hold, and a disable of CWAL is refused too.
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    try std.testing.expectError(error.Misuse, db.enableReplication(.{}));
+    try std.testing.expectError(error.Misuse, db.setCommitProtocol(.plain_wal));
+    try std.testing.expect(std.mem.indexOf(u8, filesystem.takeDetail(error.Misuse).?, "CWAL cannot be disabled") != null);
+    const conn = db.cwal_conn.?;
+    try std.testing.expect((try conn.resolveOutcome(xid, true)).recorded);
+    try db.enableReplication(.{});
+    try std.testing.expect(db.replicationEnabled());
+    var stmt = try db.prepare("select count(*) from t");
+    defer stmt.deinit();
+    try std.testing.expectEqual(.row, try stmt.step());
+    try std.testing.expectEqual(@as(i64, 4), stmt.columnInt64(0));
+}

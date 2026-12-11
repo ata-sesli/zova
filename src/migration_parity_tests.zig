@@ -81,6 +81,7 @@ fn captureMigratedSnapshot(allocator: std.mem.Allocator, path: [:0]const u8) !Sn
         var raw = try sqlite.Database.open(copy);
         defer raw.deinit();
         try raw.exec("drop table if exists _zova_cwal_marker");
+        try raw.exec("drop table if exists _zova_cwal_outcome");
         try raw.exec("delete from _zova_meta where key = 'commit_protocol'");
         try raw.exec("pragma application_id = 0");
     }

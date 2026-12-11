@@ -51,6 +51,18 @@ pub const marker_table = "_zova_cwal_marker";
 /// Row 0 holds `(txn, mask)` in every member; row 1 holds main's writer epoch.
 pub const marker_schema_sql = "create table _zova_cwal_marker(k integer primary key, txn integer not null, mask integer not null)";
 
+/// Every member's prepared-transaction outcomes (#401): `(xid, outcome)`,
+/// keyed by the coordinator's 128-bit id; 1 committed, 2 aborted. Created
+/// with the marker table, and under the same rules.
+pub const outcome_table = "_zova_cwal_outcome";
+pub const outcome_schema_sql = "create table _zova_cwal_outcome(xid blob primary key, outcome integer not null) without rowid";
+
+/// The CWAL tables every member carries, with their exact definitions.
+pub const member_tables = [_]struct { name: []const u8, sql: []const u8 }{
+    .{ .name = marker_table, .sql = marker_schema_sql },
+    .{ .name = outcome_table, .sql = outcome_schema_sql },
+};
+
 /// SQLite `application_id` of a CWAL set's main file: ASCII "ZCW1".
 pub const application_id: i32 = 0x5A435731;
 
@@ -110,14 +122,16 @@ pub fn sqliteFlagSet(db: *sqlite.Database) Error!bool {
 }
 
 /// Remove what an enable that never committed its flag, or a disable that
-/// committed it, left on a plain set: every member's marker table, then
-/// main's key (decision 9 keeps "no marker table without the key").
-/// `schemas` are the attached members, main first.
+/// committed it, left on a plain set: every member's marker and outcome
+/// tables, then main's key (decision 9 keeps "no marker table without the
+/// key"). `schemas` are the attached members, main first.
 pub fn removeLeftovers(db: *sqlite.Database, schemas: []const [:0]const u8) Error!void {
     for (schemas) |schema| {
-        var buffer: [96]u8 = undefined;
-        const sql = std.fmt.bufPrintSentinel(&buffer, "drop table if exists {s}." ++ marker_table, .{schema}, 0) catch return error.Misuse;
-        try db.exec(sql);
+        for (member_tables) |table| {
+            var buffer: [96]u8 = undefined;
+            const sql = std.fmt.bufPrintSentinel(&buffer, "drop table if exists {s}.{s}", .{ schema, table.name }, 0) catch return error.Misuse;
+            try db.exec(sql);
+        }
     }
     try db.exec("delete from main._zova_meta where key = '" ++ meta_key ++ "'");
 }
@@ -157,29 +171,32 @@ pub fn requireCurrent(value: []const u8) Error!void {
     return error.UnsupportedZovaVersion;
 }
 
-/// Validate main's protocol key and the marker table of member `schema_name`
-/// (`main` or an attached store). A marker table needs main's key and the
-/// exact definition. For main, also its history id (`replication_identity`).
+/// Validate main's protocol key and the marker and outcome tables of
+/// member `schema_name` (`main` or an attached store). Each table needs
+/// main's key and its exact definition. For main, also its history id
+/// (`replication_identity`).
 pub fn validateMember(db: *sqlite.Database, schema_name: []const u8) Error!void {
     const protocol = try declaredProtocol(db);
     const declared = protocol != null;
     if (std.mem.eql(u8, schema_name, "main")) try replication_identity.validate(db, protocol == .repl);
-    var stmt = try prepareSchemaSql(db, "select sql from {s}.sqlite_schema where name = ?1", .{schema_name});
-    defer stmt.deinit();
-    try stmt.bindTextBorrowed(1, marker_table);
-    switch (try stmt.step()) {
-        .done => {},
-        .row => {
-            if (!declared) return error.NotZovaDatabase;
-            if (!schemaSqlEqual(stmt.columnText(0), marker_schema_sql)) return error.NotZovaDatabase;
-            if (try stmt.step() != .done) return error.NotZovaDatabase;
-        },
+    for (member_tables) |table| {
+        var stmt = try prepareSchemaSql(db, "select sql from {s}.sqlite_schema where name = ?1", .{schema_name});
+        defer stmt.deinit();
+        try stmt.bindTextBorrowed(1, table.name);
+        switch (try stmt.step()) {
+            .done => {},
+            .row => {
+                if (!declared) return error.NotZovaDatabase;
+                if (!schemaSqlEqual(stmt.columnText(0), table.sql)) return error.NotZovaDatabase;
+                if (try stmt.step() != .done) return error.NotZovaDatabase;
+            },
+        }
     }
 }
 
-/// Validate the marker table of a store file opened alone. Main is not
-/// visible, so only the definition is checked; a store never carries main's
-/// protocol or history keys.
+/// Validate the marker and outcome tables of a store file opened alone.
+/// Main is not visible, so only the definitions are checked; a store never
+/// carries main's protocol or history keys.
 pub fn validateStandaloneStore(db: *sqlite.Database) Error!void {
     for ([_][]const u8{ meta_key, replication_identity.meta_key }) |main_only_key| {
         if (try metadataValueAlloc(std.heap.c_allocator, db, main_only_key)) |value| {
@@ -187,11 +204,13 @@ pub fn validateStandaloneStore(db: *sqlite.Database) Error!void {
             return error.NotZovaDatabase;
         }
     }
-    var stmt = try db.prepare("select sql from main.sqlite_schema where name = ?1");
-    defer stmt.deinit();
-    try stmt.bindTextBorrowed(1, marker_table);
-    switch (try stmt.step()) {
-        .done => {},
-        .row => if (!schemaSqlEqual(stmt.columnText(0), marker_schema_sql)) return error.NotZovaDatabase,
+    for (member_tables) |table| {
+        var stmt = try db.prepare("select sql from main.sqlite_schema where name = ?1");
+        defer stmt.deinit();
+        try stmt.bindTextBorrowed(1, table.name);
+        switch (try stmt.step()) {
+            .done => {},
+            .row => if (!schemaSqlEqual(stmt.columnText(0), table.sql)) return error.NotZovaDatabase,
+        }
     }
 }
