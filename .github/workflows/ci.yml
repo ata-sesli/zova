@@ -344,6 +344,16 @@ jobs:
       ZOVA_REQUIRE_CWAL: ${{ matrix.target != 'windows-x86_64' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
+      # The tests' temporary databases on the runner's work drive: on the
+      # default C: temp directory the suite takes 100-300 s instead of 6-15 s,
+      # and its slowest tests pass bun's timeout (measured on windows-latest,
+      # 2026-12-11).
+      - name: Temporary files on the work drive
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
