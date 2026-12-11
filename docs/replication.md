@@ -1,0 +1,322 @@
+# Replication
+
+Replication keeps one or more read-only copies of a Zova database, called
+**standbys**, up to date with the database that is written to, called the
+**source**. The source records every commit in a **history**: a numbered
+series of **envelopes**, each an opaque byte string. A standby receives the
+envelopes in order and applies them, so its contents follow the source's.
+
+Replication is part of the 2.0 pre-releases as an **alpha surface**: names
+and shapes may still change until 2.0.0-beta.1 freezes them (see
+[API stability](../API_STABILITY.md)). It works only on a CWAL set, so only
+native Linux and macOS builds offer it; Windows builds return
+`ZOVA_UNSUPPORTED_ZOVA_VERSION`, and the browser package does not include it.
+
+## What Zova does and does not do
+
+Zova provides the local pieces: recording the history on the source, reading
+envelopes from it, making and updating a standby, and turning a standby into
+a writable database. It does **not** provide:
+
+- **Transport.** Your program carries envelopes from the source to each
+  standby: over a network, through a queue, by copying files, or any other
+  way. Zova never opens a connection.
+- **Orchestration.** Nothing starts producers, ships envelopes or applies
+  them on a schedule; your program decides when.
+- **Failover and fencing.** Zova does not detect that a source is gone, does
+  not choose which standby takes over, and does not stop an old source from
+  accepting writes. Promoting a standby is an explicit call, and making sure
+  the old source no longer writes is your responsibility.
+
+## Overview
+
+On the source:
+
+1. **Enable** replication on a CWAL set. This starts a history with a new
+   history id.
+2. Run a **producer**. It cuts new commits into envelopes, numbered
+   1, 2, 3, ... within the history.
+3. **Export a bootstrap** for each new standby: a copy of the set at some
+   envelope number k.
+4. **Read envelopes** after k and ship them to the standby.
+5. Let the source know what each standby has received and applied, with an
+   **acknowledgement**, so it knows which envelopes it can delete.
+
+On each standby:
+
+1. **Create** the standby from the bootstrap.
+2. **Receive** each envelope (this makes it durable on the standby), then
+   **apply** received envelopes.
+3. Read it at any time through ordinary read-only handles.
+4. If the source is lost, **promote** the standby into an ordinary writable
+   set.
+
+The examples below use the CLI. Each command has a C ABI function and a Zig
+method, listed in [API names](#api-names); every native binding wraps the
+same calls with its usual naming.
+
+## Enabling and disabling
+
+```bash
+zova replication enable main.zova
+zova replication enable --policy backpressure --retention-limit 8589934592 main.zova
+zova replication disable main.zova
+```
+
+`enable` needs a CWAL set (a plain WAL set returns `ZOVA_MISUSE`; switch it to
+CWAL first) and a handle that has the set alone: no other handle, no producer,
+outside a transaction. It checkpoints every member, protects every member file
+(see [Member-file protection](#member-file-protection)), creates the
+replication state and opens the set again. Enabling an enabled set does
+nothing.
+
+`disable` discards the history, removes the protection and returns the set to
+ordinary CWAL, with the same preconditions. Existing standbys cannot follow
+the set after that.
+
+While replication is enabled, the set stays in CWAL mode and binds or unbinds
+no stores. Binding one of its files to another database is refused with
+`ZOVA_BOUND_STORE_INVALID`.
+
+`zova replication set` changes the policy and limits of an enabled set; every
+handle applies them from its next write or checkpoint. `zova replication
+status` reports the history id, the last envelope number, the copy lag, the
+retained bytes, whether a producer is running and whether the history is
+invalidated. `zova info` and `zova doctor` include the same section.
+
+## Running the producer
+
+```bash
+zova replication produce main.zova
+```
+
+The producer opens the set with a handle of its own and takes the set's
+producer lease; a second live producer returns `ZOVA_BUSY`, and the lease of a
+producer that died is taken over. It runs until stopped (`SIGINT` or
+`SIGTERM` for the CLI, `zova_producer_stop` from any thread in the C ABI), and
+stops by itself with `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
+`ZOVA_REPLICATION_HISTORY_DISCONTINUITY` when the history ends.
+
+Commits made within the **minimum cut interval** (`--min-cut-interval`,
+50 ms by default) share one envelope. A shorter interval makes envelopes
+appear sooner and makes more of them.
+
+The producer keeps the set open, so `enable`, `disable` and `remint` wait for
+it to close.
+
+## Creating a standby
+
+On the source, export a bootstrap into a directory that does not exist yet:
+
+```bash
+zova replication export --standby replica-1 main.zova /srv/bootstrap/replica-1
+```
+
+The export copies the live set while other handles keep committing, and
+reports the envelope number k it corresponds to. With `--standby`, it also
+registers that name for retention at k, so the source keeps every envelope
+after k until the standby acknowledges or is forgotten. Without it, register
+the standby with an acknowledgement before the source starts a new 64 MiB
+segment, or the envelopes it needs may be deleted.
+
+Move the bootstrap directory to the standby's machine, then:
+
+```bash
+zova replication standby create /srv/replica/main.zova /srv/bootstrap/replica-1
+```
+
+The standby path, its `-wal` and `-shm`, and `<path>-standby` must not exist.
+If an export or create is interrupted by a crash, delete what it left and run
+it again: `create` refuses an incomplete bootstrap with
+`ZOVA_REPLICATION_NEEDS_BOOTSTRAP`.
+
+## Shipping and applying envelopes
+
+The CLI has no receive or apply command, because transport belongs to your
+program. Through the API:
+
+- On the source, `zova_database_read_envelope` returns envelope k of a
+  history. `ZOVA_REPLICATION_ENVELOPE_NOT_READY` means it is not cut yet; try
+  again later. `zova_database_history_position` returns the history id and the
+  last envelope number.
+- On the standby, open one `zova_standby` handle (a second one returns
+  `ZOVA_BUSY`). `zova_standby_receive` makes one envelope durable. Envelopes
+  must arrive in order: a gap returns
+  `ZOVA_REPLICATION_ENVELOPE_OUT_OF_ORDER`, and a repeat of one already
+  received changes nothing. `zova_standby_apply` applies received envelopes
+  in order, each atomically.
+
+Receiving and applying are separate so that a standby can confirm durability
+quickly and apply later. After any other error from receive or apply, close
+the handle and open the standby again; opening runs recovery.
+
+Ordinary handles open a standby's path read-only and see the last applied
+envelope. A read-write open returns `ZOVA_REPLICATION_STANDBY`.
+
+## Positions and acknowledgements
+
+A **position** is a history id (32 lowercase hexadecimal characters) plus an
+envelope number k; k is 0 at the start of a history. A standby has two:
+**received** and **applied**. `zova replication standby status` prints both,
+and so do `zova info` and `zova doctor` on a standby.
+
+Report a standby's positions to the source:
+
+```bash
+zova replication ack main.zova replica-1 <history-id> <received-k> <applied-k>
+```
+
+The source keeps every envelope after the lowest received position (or export
+registration) of its registered standbys, up to the retention limit.
+Positions only move forward. Up to 32 standby names can be registered.
+`zova replication forget main.zova replica-1` stops keeping envelopes for a
+standby that is gone.
+
+## Commit tokens and waiting
+
+A **commit token** lets a reader wait until a standby has caught up with a
+write it knows about. Take one on the source after the write commits:
+
+```bash
+zova replication token main.zova
+```
+
+The token is 64 opaque bytes. It names an envelope that contains every commit
+finished on the set before it was taken, on any handle. It is portable: store
+it or send it to another process or machine. Taking one adds no work to
+commits.
+
+On the standby, `zova_standby_wait` waits until the received or applied
+position reaches the token, or until a timeout. Any thread can wait while
+another thread receives and applies on the same handle.
+`zova_replication_token_position` decodes a token, so a process without a
+standby handle can compare it with positions it reads.
+
+## Limits and policies
+
+Two limits protect the source's disk:
+
+- **Copy lag** (`--copy-lag-limit`, 1 GiB by default): committed WAL bytes the
+  producer has not copied into the history yet. It grows when no producer
+  runs or the producer falls behind.
+- **Retention** (`--retention-limit`, 4 GiB by default): history bytes kept
+  for registered standbys. Envelopes are deleted in whole 64 MiB segments, so
+  the history can exceed the limit by about one segment.
+
+The **policy** decides what happens at a limit:
+
+| Policy | At the copy-lag limit | At the retention limit |
+|---|---|---|
+| `invalidate` (default) | The history is invalidated; writes continue. Every standby must be created again. | Standbys that still need the oldest segments expire (`ZOVA_REPLICATION_HISTORY_UNAVAILABLE` for them); the history stays valid. |
+| `retain` | The WAL keeps growing. | Every segment a standby needs is kept. |
+| `backpressure` | New write transactions fail with `ZOVA_REPLICATION_BACKPRESSURE` until the producer catches up. | New write transactions fail with `ZOVA_REPLICATION_BACKPRESSURE` until an acknowledgement or forget frees space. |
+
+`retain` has no bound on disk use. `backpressure` turns a stalled producer or
+standby into failed writes on the source.
+
+## When a history ends
+
+A history is **invalidated** by the copy-lag limit under `invalidate`, by a
+change made to a member outside Zova (a **discontinuity**, see below), or by
+`zova replication remint`. The status reports the reason, the last valid
+envelope number and the time. Writes on the source continue, but the
+producer and envelope reads fail, and no standby can continue.
+
+`zova replication remint main.zova` starts a new history with a new id; it
+needs the set alone. Every standby must then be created again from a new
+bootstrap.
+
+## Promoting a standby
+
+```bash
+zova replication standby promote /srv/replica/main.zova
+```
+
+Promotion turns the standby into an ordinary writable CWAL set and reports the
+last applied position of the old history. The promoted set does **not**
+replicate: enable replication on it to start a new history, then create its
+standbys from new bootstraps. Promotion returns `ZOVA_BUSY`, changing nothing,
+while a reader has the standby open. After a crash, open the standby and
+promote again; if opening returns `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, the set
+is already promoted.
+
+Promotion does not stop the old source. Before you promote, make sure the old
+source no longer accepts writes; otherwise both sets accept writes and their
+contents diverge.
+
+## Member-file protection
+
+While replication is enabled, every file of the set (main and each bound
+store) is kept in a protected layout, so that programs other than Zova cannot
+open it and change it without the history noticing:
+
+- Two header bytes are changed on disk, so the `sqlite3` shell, Python's
+  `sqlite3` module and Zova builds without replication refuse the file as not
+  a database, for reads and writes alike.
+- Each file's WAL is named `<file>-zwal` instead of `<file>-wal`.
+
+To copy a replication-enabled set as files, close every handle first and copy
+every file, including each `-zwal` file and the `<main>-repl/` directory.
+`zova backup` and `zova compact` write an ordinary set with no history.
+[Storage compatibility](storage-compatibility.md) describes the layout and the
+enable and disable steps in detail.
+
+## Unsupported cases
+
+- **Foreign SQLite tools.** Opening a member file with anything but a Zova
+  build with replication is refused by design. Do not remove the protection
+  by hand.
+- **Writes from outside Zova while no handle is open.** Replacing or editing a
+  member file, or its WAL, while the set is closed is not supported. The next
+  read-write open checks for it on a best-effort basis: when it finds a
+  mismatch it records a discontinuity, the open succeeds and writes continue,
+  but the producer and envelope reads fail with
+  `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` until you remint. Because the check
+  is best effort, it may not catch every such change.
+- **Restoring an old file copy** over a replication-enabled set is a write from
+  outside Zova. Remint afterwards and recreate the standbys.
+
+## Costs
+
+Measured costs are not available yet. Commit throughput and latency with
+replication enabled, envelope latency, and producer CPU use are measured in
+Gate S row S5 (#370), which also confirms or changes the 50 ms default
+minimum cut interval. This section will give those numbers.
+
+The costs that follow from the design are:
+
+- **Disk:** the history keeps envelopes up to the retention limit (4 GiB by
+  default, plus about one 64 MiB segment), and the WAL can hold up to the
+  copy-lag limit (1 GiB by default) not yet copied.
+- **Latency to standbys:** a commit reaches an envelope after up to the
+  minimum cut interval, plus the producer's copy, plus your transport.
+- **Source restrictions:** enable, disable and remint need the set alone; the
+  set cannot bind or unbind stores or leave CWAL while replication is enabled.
+
+## API names
+
+| Operation | C ABI | Zig | CLI (`zova replication ...`) |
+|---|---|---|---|
+| Enable | `zova_database_enable_replication` | `Database.enableReplication` | `enable` |
+| Disable | `zova_database_disable_replication` | `Database.disableReplication` | `disable` |
+| Change policy and limits | `zova_database_set_replication_options` | `Database.setReplicationOptions` | `set` |
+| Status | `zova_database_replication_status` | `Database.replicationStatus` | `status` |
+| New history | `zova_database_remint_history` | `Database.remintHistory` | `remint` |
+| Last position | `zova_database_history_position` | `Database.historyPosition` | — |
+| Read an envelope | `zova_database_read_envelope` | `Database.readEnvelope` | — |
+| Export a bootstrap | `zova_database_export_bootstrap` | `Database.exportBootstrap` | `export` |
+| Acknowledge | `zova_database_acknowledge` | `Database.acknowledge` | `ack` |
+| Forget a standby | `zova_database_forget_standby` | `Database.forgetStandby` | `forget` |
+| Commit token | `zova_database_commit_token` | `Database.commitToken` | `token` |
+| Decode a token | `zova_replication_token_position` | `replication.Token.decode` | — |
+| Producer | `zova_producer_open`, `_run`, `_stop`, `_close` | `replication.Producer` | `produce` |
+| Create a standby | `zova_standby_create` | `replication.Standby.create` | `standby create` |
+| Open or close a standby | `zova_standby_open`, `zova_standby_close` | `replication.Standby.open`, `.close` | — |
+| Receive, apply | `zova_standby_receive`, `zova_standby_apply` | `Standby.receive`, `Standby.apply` | — |
+| Standby positions | `zova_standby_positions` | `Standby.positions` | `standby status` |
+| Wait for a token | `zova_standby_wait` | `Standby.wait` | — |
+| Promote | `zova_standby_promote` | `Standby.promote` | `standby promote` |
+
+The comments in `include/zova.h` give every call's preconditions and
+statuses. [Replication envelope and segment format](replication-format.md)
+specifies the bytes Zova writes; callers do not need it.

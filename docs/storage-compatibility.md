@@ -73,6 +73,7 @@ decides how a current-format database opens:
 The history segments and standby envelopes of a replication-enabled set have
 their own versioned format, specified in
 [Replication envelope and segment format](replication-format.md).
+[Replication](replication.md) explains how to use replication.
 
 ### Files of a replication-enabled set
 
