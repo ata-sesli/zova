@@ -260,7 +260,8 @@ pub const fault = struct {
     /// once), "no-prepare-truncate" (a bind's prepare leaves the store's WAL
     /// and marker as they were), "solo-skip-any" (a single-member commit
     /// skips its page updates (`soloCommit`) in a set of any size, not only
-    /// in a one-member set).
+    /// in a one-member set), "repl-live-raw" (replication reads a member's
+    /// live WAL header during another handle's commit window, #399).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -3032,10 +3033,32 @@ pub const Conn = struct {
     // -----------------------------------------------------------------
 
     /// Member m's live WAL from its wal-index header; null if the header is
-    /// not mapped or not valid.
+    /// not mapped or not valid. While a commit window is open on m (another
+    /// handle's commit, between its phase one and the close of its
+    /// windows), the window's frames are not published yet: a failed or
+    /// fenced commit takes them back. So report the window's saved header,
+    /// as a cut does (`takeCut`), or a window whose commit restarted the
+    /// WAL as the database file alone (#399, X1). Otherwise an open during
+    /// the window raises `seen` past what is published: phantom copy lag,
+    /// refused checkpoints and, under a copy-lag limit, an invalidation.
+    /// The mutation "repl-live-raw" reads the live header.
     fn replLive(conn: *Conn, m: usize) ?repl_source.Live {
         const f = conn.member_db[m] orelse return null;
-        return liveOf(f);
+        const p = conn.snap orelse return liveOf(f);
+        if (fault.mutated("repl-live-raw")) return liveOf(f);
+        while (true) {
+            const s1 = conn.evenSeq();
+            const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
+            const windowed = d.win & slotBit(m) != 0;
+            var saved: [48]u8 = undefined;
+            if (windowed) for (&saved, 0..) |*byte, i| {
+                byte.* = d.hdr[m][i];
+            };
+            var out = liveOf(f) orelse return null;
+            if (windowed) out.mx = if (std.mem.eql(u8, saved[32..40], &out.salts)) hdrMx(&saved) else 0;
+            if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) == s1) return out;
+            conn.stats.seq_retries += 1;
+        }
     }
 
     /// A reader of member m's WAL file through SQLite's own file object

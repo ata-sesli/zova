@@ -518,6 +518,85 @@ test "a writer's open while another handle restarts the WAL and commits past it 
     try testing.expect(!(try a.replicationStatus(testing.allocator)).invalidated);
 }
 
+/// `openInWindow`'s state, set while armed: the path to open, the handle
+/// it opened, `seen` of main's slot right after that open, and what went
+/// wrong.
+var window_path: [:0]const u8 = "";
+var window_handle: ?Database = null;
+var window_seen: u64 = 0;
+var window_failed: ?anyerror = null;
+var window_armed = false;
+var window_seen_at: ?*const u64 = null;
+
+/// At another handle's phase two, while its commit window is open: open a
+/// writer handle, whose discontinuity check reads every member's WAL.
+/// Runs once.
+fn openInWindow(name: []const u8) void {
+    if (!window_armed or !std.mem.eql(u8, name, "phase2")) return;
+    window_armed = false;
+    window_handle = open(window_path) catch |err| {
+        window_failed = err;
+        return;
+    };
+    window_seen = @atomicLoad(u64, window_seen_at.?, .seq_cst) & 0xffff_ffff;
+}
+
+/// #399 (X1): a writer handle that opens while another handle's commit
+/// window is open on main must not raise main's `seen` past the frames
+/// published before that commit: the window's commit may still fail or be
+/// fenced and taken back. `raw`: under the mutation "repl-live-raw" (test
+/// hooks only), which must raise it.
+pub fn expectOpenInWindow(raw: bool) !void {
+    if (!cwal_set.available) return error.SkipZigTest;
+    if (raw and !cwal.hooks) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    // A store, so that a commit on main has a window (a one-member set's
+    // commit has none).
+    try set.create(&tmp, true);
+    var a = try open(set.main);
+    defer a.deinit();
+    try a.exec("insert into t values (1, 2)");
+    const shared = a.cwal_conn.?.repl.?.shared;
+    const before = @atomicLoad(u64, &shared.seen[0], .seq_cst) & 0xffff_ffff;
+    try testing.expect(before != 0);
+
+    const saved_mutate = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved_mutate;
+    if (raw) cwal.fault.mutate = "repl-live-raw";
+    window_path = set.main;
+    window_handle = null;
+    window_failed = null;
+    window_seen_at = &shared.seen[0];
+    window_armed = true;
+    cwal.test_delay.point_hook = openInWindow;
+    const committed = a.exec("insert into t values (3, 4)");
+    cwal.test_delay.point_hook = null;
+    const hooked = !window_armed;
+    window_armed = false;
+    defer if (window_handle) |*b| b.deinit();
+    try committed;
+    try testing.expect(hooked);
+    if (window_failed) |err| {
+        std.debug.print("the open in the window: {s}\n", .{@errorName(err)});
+        return err;
+    }
+    if (raw) {
+        try testing.expect(window_seen > before);
+        return;
+    }
+    try testing.expectEqual(before, window_seen);
+    // The commit's own observation raises it once the window closed.
+    const after = @atomicLoad(u64, &shared.seen[0], .seq_cst) & 0xffff_ffff;
+    try testing.expect(after > before);
+    try testing.expect(!(try a.replicationStatus(testing.allocator)).invalidated);
+}
+
+test "a writer's open during another handle's commit window does not raise seen past the published frames (#399)" {
+    try expectOpenInWindow(false);
+}
+
 test "a member WAL removed while no handle had the set open is a discontinuity at the next open" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
