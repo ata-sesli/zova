@@ -13,6 +13,7 @@ const format = @import("replication_format.zig");
 const replication = @import("replication.zig");
 const replication_identity = @import("database/replication_identity.zig");
 const protect = if (cwal_set.available) @import("cwal/protect.zig") else struct {};
+const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
@@ -457,6 +458,66 @@ test "a main whose history id changed outside the history is a discontinuity at 
     try images.expectMatches(0, set.main);
 }
 
+/// `restartAndCommit`'s handle and what went wrong, set while armed.
+var other_handle: ?*Database = null;
+var other_failed: ?anyerror = null;
+var other_armed = false;
+
+/// At a writer's open, before its discontinuity check takes the history
+/// lock: another handle restarts main's WAL (a TRUNCATE checkpoint, which
+/// copies and seals the generation) and commits the first transaction of
+/// the next one. Runs once.
+fn restartAndCommit(name: []const u8) void {
+    if (!other_armed or !std.mem.eql(u8, name, "repl-check-open")) return;
+    other_armed = false;
+    const other = other_handle.?;
+    const ckpt = other.checkpoint(.truncate) catch |err| {
+        other_failed = err;
+        return;
+    };
+    if (ckpt.members()[0].busy) {
+        other_failed = error.CheckpointBusy;
+        return;
+    }
+    other.exec("insert into t values (3, 4)") catch |err| {
+        other_failed = err;
+    };
+}
+
+test "a writer's open while another handle restarts the WAL and commits past it is no discontinuity" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, false);
+    var b = try open(set.main);
+    defer b.deinit();
+    try b.exec("insert into t values (1, 2)");
+
+    // The open's check runs while b moves main's WAL to its next
+    // generation: the generation the open saw was copied and sealed, so
+    // nothing broke the history.
+    other_handle = &b;
+    other_failed = null;
+    other_armed = true;
+    cwal.test_delay.point_hook = restartAndCommit;
+    const opened = open(set.main);
+    cwal.test_delay.point_hook = null;
+    const hooked = !other_armed;
+    other_armed = false;
+    var a = try opened;
+    defer a.deinit();
+    try testing.expect(hooked);
+    if (other_failed) |err| {
+        std.debug.print("the other handle at the open: {s}\n", .{@errorName(err)});
+        return err;
+    }
+    try testing.expect(!(try a.replicationStatus(testing.allocator)).invalidated);
+    try a.exec("insert into t values (4, 5)");
+    _ = try cut(&a);
+    try testing.expect(!(try a.replicationStatus(testing.allocator)).invalidated);
+}
+
 test "a member WAL removed while no handle had the set open is a discontinuity at the next open" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -640,14 +701,24 @@ pub fn a3Txn(db: *Database, w: usize, n: usize) !void {
     try db.commit();
 }
 
-/// A writer process: its transactions, retried on Busy or Conflict, and a
-/// TRUNCATE checkpoint every ten (the gate's inline copy, or Busy at once).
-/// Busy is immediate, so a retry costs microseconds while the holder's
-/// commit, checkpoint or copy can take tens of milliseconds (F_FULLFSYNC on
-/// macOS): the retries are bounded by time, with a short sleep, not by count.
+/// A writer process: its open (retried on Busy), its transactions (retried
+/// on Busy or Conflict), and a TRUNCATE checkpoint every ten (the gate's
+/// inline copy, or Busy at once). Busy is immediate, so a retry costs
+/// microseconds while the holder's commit, checkpoint or copy can take tens
+/// of milliseconds (F_FULLFSYNC on macOS): the retries are bounded by time,
+/// with a short sleep, not by count.
 fn a3Writer(path: [:0]const u8, w: usize) noreturn {
-    var db = open(path) catch std.c._exit(10);
     const deadline = monotonicMs() + a3_retry_ms;
+    var db = while (true) {
+        break open(path) catch |err| {
+            if (err == error.Busy and monotonicMs() <= deadline) {
+                sleepMs(1);
+                continue;
+            }
+            std.debug.print("A3 writer {d}: open: {s}\n", .{ w, @errorName(err) });
+            std.c._exit(10);
+        };
+    };
     for (0..a3_txns) |n| {
         while (true) {
             a3Txn(&db, w, n) catch |err| switch (err) {
