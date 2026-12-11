@@ -333,7 +333,7 @@ jobs:
       fail-fast: false
       matrix:
         node-version: ${{ fromJSON(github.event_name == 'pull_request' && '["24"]' || '["22", "24"]') }}
-        target: ${{ fromJSON(github.event_name != 'pull_request' && '["linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64", "windows-x86_64"]' || github.event.pull_request.draft && '["linux-x86_64"]' || '["linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64", "windows-x86_64"]') }}
+        target: ${{ fromJSON(github.event_name != 'pull_request' && '["linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64", "windows-x86_64"]' || github.event.pull_request.draft && '["linux-x86_64"]' || '["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]') }}
         # Pull requests still test Node 22 once; on pushes this entry is
         # already in the matrix.
         include:
