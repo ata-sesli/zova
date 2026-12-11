@@ -33,7 +33,7 @@ jobs:
         # Pull requests from CI verify on Linux and Windows; pushes and the
         # Release Artifacts workflow, which Publish Release checks for all
         # five, verify on every platform.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest", "macos-15-intel"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-15-intel", "macos-latest", "windows-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-15-intel", "macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     env:
       # CWAL tests must not skip where CWAL is built (not Windows until #304).
