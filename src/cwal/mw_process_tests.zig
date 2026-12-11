@@ -191,6 +191,28 @@ const Child = struct {
         return std.fmt.bufPrint(reply, "ok{s}", .{buf[0..n]}) catch "err reply";
     }
 
+    /// Leave free pages in member m: one transaction that adds a table of
+    /// 50 pages and drops it.
+    fn pad(ch: *Child, m: u64) cwal.Error!void {
+        var sb: [8]u8 = undefined;
+        var buf: [300]u8 = undefined;
+        const s = schema(&sb, m);
+        try ch.conn.beginDeclared(0, @as(u32, 1) << @intCast(m));
+        errdefer ch.conn.rollbackOpen();
+        try ch.conn.exec(std.fmt.bufPrintSentinel(&buf, "create table {s}.pad(x); with recursive n(i) as (select 1 union all select i + 1 from n where i < 50)" ++
+            " insert into {s}.pad select randomblob(3000) from n; drop table {s}.pad", .{ s, s, s }, 0) catch unreachable);
+        try ch.conn.commit();
+    }
+
+    /// `VACUUM` of member m, as `Database.vacuum` runs it (#372).
+    fn vacuum(ch: *Child, m: u64) cwal.Error!void {
+        var sb: [8]u8 = undefined;
+        var buf: [64]u8 = undefined;
+        try ch.conn.beginVacuum(true);
+        defer ch.conn.endVacuum();
+        try ch.conn.exec(std.fmt.bufPrintSentinel(&buf, "vacuum {s}", .{schema(&sb, m)}, 0) catch unreachable);
+    }
+
     /// A reader's view: each member's log length and last writer.
     fn read(ch: *Child) void {
         ch.conn.beginRead(0) catch |err| return ch.fail(err);
@@ -255,6 +277,18 @@ const Child = struct {
             ch.read();
         } else if (std.mem.eql(u8, cmd, "ckpt")) {
             if (ch.conn.checkpointMember(word(&it))) |ran| ch.out("ok {s}", .{if (ran) "ran" else "skipped"}) else |err| ch.fail(err);
+        } else if (std.mem.eql(u8, cmd, "pad")) {
+            if (ch.pad(word(&it))) ch.out("ok", .{}) else |err| ch.fail(err);
+        } else if (std.mem.eql(u8, cmd, "vacuum")) {
+            if (ch.vacuum(word(&it))) ch.out("ok", .{}) else |err| ch.fail(err);
+        } else if (std.mem.eql(u8, cmd, "freelist")) {
+            var sb: [8]u8 = undefined;
+            var qb: [64]u8 = undefined;
+            const sql = std.fmt.bufPrintSentinel(&qb, "pragma {s}.freelist_count", .{schema(&sb, word(&it))}, 0) catch unreachable;
+            var v: [1]i64 = undefined;
+            if (ch.row(sql, &v)) |got| {
+                if (got == null) ch.fail(error.Sqlite) else ch.out("ok {d}", .{v[0]});
+            } else |err| ch.fail(err);
         } else if (std.mem.eql(u8, cmd, "close")) {
             ch.conn.close();
             ch.out("ok", .{});
@@ -1663,6 +1697,59 @@ fn o3FailedSync(comptime tags: [:0]const u8) fn (*Scenario) anyerror!void {
     }.run;
 }
 
+/// #372: a `VACUUM` of the last member whose commit fails at the
+/// `fail_at`th WAL sync (`tags`: also its truncation, which fences the
+/// member) must be absent after a later commit on m0 (none in a
+/// one-member crash run) and a crash. The
+/// member has free pages before it, so a `VACUUM` that came back shows as
+/// another free-page count. The pad's close deletes the WALs, so the
+/// `VACUUM`'s first WAL sync is the new header's and its second its commit
+/// frame's. `kill`: the later commit is the same process's, killed at its
+/// m0 sync (`CWAL_KILL`, with `CWAL_POWERLOSS` a power loss: a single
+/// writer process), and only the one sync fails; otherwise every later one
+/// fails too, another process commits and then both are killed.
+fn vacuumFailed(comptime tags: [:0]const u8, comptime fail_at: [:0]const u8, comptime kill: ?[:0]const u8, comptime seed: [:0]const u8) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const vm = s.members - 1;
+            const p = try s.proc("pad", .{});
+            s.note("pad: {?s}", .{p.call("pad {d}", .{vm})});
+            _ = p.call("close", .{});
+            p.kill();
+            const fail_env = .{ .{ "CWAL_FAIL_TAG", tags }, .{ "CWAL_FAIL_AT", fail_at }, .{ "CWAL_FAIL_STICKY", if (kill == null) "1" else "0" } };
+            const a = try s.proc("a", .{ .env = if (kill) |point| &(fail_env ++ .{ .{ "CWAL_KILL", point }, .{ "CWAL_POWERLOSS", "1" }, .{ "CWAL_SEED", seed } }) else &fail_env });
+            var before_buf: [64]u8 = undefined;
+            const before_reply = a.call("freelist {d}", .{vm}) orelse "";
+            const before = before_buf[0..@min(before_reply.len, before_buf.len)];
+            @memcpy(before, before_reply[0..before.len]);
+            const free = if (std.mem.startsWith(u8, before, "ok ")) std.fmt.parseInt(u64, before[3..], 10) catch 0 else 0;
+            s.note("m{d} free pages before: {d}", .{ vm, free });
+            if (free == 0) s.violation("HARNESS m{d} has no free page before the VACUUM", .{vm});
+            const res = a.call("vacuum {d}", .{vm});
+            const vacuum_ok = isOk(res);
+            s.note("vacuum: {?s}", .{res});
+            // A later commit on the VACUUM's own member would overwrite its
+            // frames: a one-member crash run has none.
+            if (kill != null or s.members > 1) {
+                const w = if (kill == null) try s.proc("b", .{}) else a;
+                _ = w.begin(2, 0, 1, null);
+                _ = w.put(0, 0);
+                const t2 = w.commit(15_000);
+                s.note("t2 commit: {?s}", .{t2});
+                if (kill != null and t2 != null) s.violation("HARNESS the power-loss run was not killed", .{});
+                w.kill();
+            }
+            a.kill();
+            const r = try s.proc("after", .{});
+            const after = r.call("freelist {d}", .{vm}) orelse "";
+            s.note("m{d} free pages after the crash: {s}", .{ vm, after });
+            if (vacuum_ok) s.violation("HARNESS the VACUUM did not fail", .{}) else if (!std.mem.eql(u8, after, before))
+                s.violation("VACUUM a failed VACUUM of m{d} came back: free pages {s} -> {s}", .{ vm, before, after });
+            r.kill();
+        }
+    }.run;
+}
+
 // ---------------------------------------------------------------------------
 // Runs
 // ---------------------------------------------------------------------------
@@ -1817,6 +1904,23 @@ test "mw O2 one member: a dead commit is overwritten or kept (#294)" {
 test "mw O3 one member: a failed commit is truncated or fenced (#294)" {
     try directed("O3 one-member failed sync", 1, o3FailedSync("sync-wal"), all_modes, &.{});
     try directed("O3 one-member failed sync and truncation", 1, o3FailedSync("sync-wal,rollback-truncate"), all_modes, &.{});
+}
+
+test "mw V1 a failed VACUUM is absent after a crash or power loss (#372)" {
+    // The second WAL sync is the VACUUM's commit frame's: without the
+    // discard of its frames the VACUUM comes back after a crash. After a
+    // power loss its unsynced frames are usually lost anyway, so those
+    // rows check only that it is absent, under several seeds.
+    const no_truncate: []const Run = &.{.{ .mode = .declared, .mutate = "no-truncate-on-failure" }};
+    const declared: []const Strategy = &.{.declared};
+    try directed("V1 VACUUM, header sync failed", 2, vacuumFailed("sync-wal", "1", null, ""), declared, &.{});
+    try directed("V1 VACUUM, commit sync failed", 2, vacuumFailed("sync-wal", "2", null, ""), declared, no_truncate);
+    try directed("V1 VACUUM, commit sync and truncation failed", 2, vacuumFailed("sync-wal,rollback-truncate", "2", null, ""), declared, &.{});
+    try directed("V1 one-member VACUUM, commit sync failed", 1, vacuumFailed("sync-wal", "2", null, ""), declared, no_truncate);
+    inline for (.{ "1", "2", "3" }) |seed| {
+        try directed("V1 VACUUM, commit sync failed, power loss", 2, vacuumFailed("sync-wal", "2", "sync-m0", seed), declared, &.{});
+        try directed("V1 one-member VACUUM, commit sync failed, power loss", 1, vacuumFailed("sync-wal", "2", "sync-m0", seed), declared, &.{});
+    }
 }
 
 test "mw C9 markers" {
