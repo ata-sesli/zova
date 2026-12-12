@@ -1003,7 +1003,7 @@ fn commitRefused(context: *anyopaque) sqlite.Error {
     return switch (conn.refused) {
         .fenced => error.CommitSetBroken,
         .conflict => error.Conflict,
-        .busy => error.Busy,
+        .busy, .held => error.Busy,
         .protocol, .rebuild, .footprint => error.Misuse,
         .backpressure => error.ReplicationBackpressure,
         .none => if (conn.isBroken()) error.CommitSetBroken else error.Constraint,
@@ -1046,6 +1046,9 @@ fn refusal(context: *anyopaque) ?sqlite.Error {
     return switch (connFrom(context).refused) {
         .conflict => error.Conflict,
         .backpressure => error.ReplicationBackpressure,
+        // A prepared transaction holds the member (#403): the transaction
+        // stays open.
+        .held => error.Busy,
         else => null,
     };
 }

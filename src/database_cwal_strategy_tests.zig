@@ -269,6 +269,47 @@ test "beginImmediate reserves every member: a second writer waits, then gets Bus
     try std.testing.expectEqual(@as(i64, 1), try rows(&b));
 }
 
+test "an optimistic write to a member a prepared transaction holds returns Busy at once and keeps the transaction" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.create(&tmp);
+
+    var a = try Database.open(paths.main);
+    defer a.deinit();
+    var b = try Database.open(paths.main);
+    defer b.deinit();
+    try b.setBusyTimeout(5000);
+
+    // Prepare through the CWAL connection: internal until P6 (#401).
+    var xid: [16]u8 = @splat(0x6d);
+    xid[0] = 1;
+    const conn = a.cwal_conn.?;
+    try conn.beginDeclared(1, 1);
+    try conn.exec("insert into main.t values (1)");
+    try conn.prepare(xid);
+
+    try b.begin();
+    try std.testing.expectEqualStrings("occ", strategy(&b));
+    try b.putVector("v", "b", .{ .f32 = &.{ 1, 2 } });
+    // Busy (#403), with no wait on the hold, not Conflict.
+    const start = std.Io.Clock.awake.now(io());
+    try std.testing.expectError(error.Busy, b.exec("insert into t values (2)"));
+    try std.testing.expect(elapsedMs(start) < 1000);
+    // The transaction stays open: a later statement runs, a write to the
+    // held member gets Busy again, and the commit commits the rest.
+    try std.testing.expect(sqlite.c.sqlite3_get_autocommit(b.sqlite_db.handle) == 0);
+    try std.testing.expectEqualStrings("occ", strategy(&b));
+    try std.testing.expectEqual(@as(i64, 0), try rows(&b));
+    try std.testing.expectError(error.Busy, b.exec("insert into t values (3)"));
+    try b.commit();
+
+    try std.testing.expect((try conn.resolveOutcome(xid, true)).recorded);
+    try std.testing.expectEqual(@as(i64, 1), try rows(&b));
+    try std.testing.expect(try b.hasVector("v", "b"));
+}
+
 test "a strategy never changes within a transaction" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
