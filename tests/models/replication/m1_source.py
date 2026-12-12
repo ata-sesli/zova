@@ -66,6 +66,7 @@ MUTATIONS = {
     "no-post-commit": "no post-commit observation",
     "no-gen-advance": "adopting a generation does not advance the generation counter",
     "no-window": "a cut ignores open multi-member windows",
+    "overwrite-empty-seal": "an empty generation's seal overwrites the previous generation's seal (#442)",
 }
 
 
@@ -110,7 +111,7 @@ class St:
 
 class Model:
     def __init__(self, mutation=None, members=2, commits=4, salts=6, limit=3,
-                 h10=False, h10_closed=True, io_faults=0, crash=True, crash_in_window=True, crash_before_observe=True, empty_keeps_seal=False,
+                 h10=False, h10_closed=True, io_faults=0, crash=True, crash_in_window=True, crash_before_observe=True,
                  reader_blocks=False):
         self.mut = mutation
         self.n = members
@@ -121,7 +122,6 @@ class Model:
         self.h10_closed = h10_closed
         self.io_faults = io_faults
         self.crash = crash
-        self.empty_keeps_seal = empty_keeps_seal
         # A reader on a WAL read mark makes walRestartLog append instead
         # of restarting (its (4, 4) lock is busy, so the gate never runs).
         self.reader_blocks = reader_blocks
@@ -266,9 +266,10 @@ class Model:
                 return self.give_up(s, m, live)
         if sk == kind and ss == salts and sf == frame:
             return True
-        if self.empty_keeps_seal and frame == 0 and self.seen_frame(s, m) == 0 and sk and ss != salts:
-            # Candidate fix (not shipped): an empty generation needs no
-            # seal; keep the previous generation's for the resume rule.
+        if (frame == 0 and self.seen_frame(s, m) == 0 and sk and ss != salts
+                and self.mut != "overwrite-empty-seal"):
+            # An empty generation needs no seal: keep the previous
+            # generation's for the resume rule (#442).
             return True
         s.slot[m] = [gen, salts, frame, ck, kind, salts, frame]
         return True
@@ -623,6 +624,7 @@ MUTATION_CASES = {
     # The lag must reach the limit: one more commit than the limit.
     "skip-invalidation-record": dict(limit=2, commits=3),
     "no-resume": dict(io_faults=1),
+    "overwrite-empty-seal": dict(io_faults=2, commits=2),
     "gate-error-allows": dict(io_faults=1),
     "stale-seal": dict(H10_CAUGHT, reader_blocks=True, commits=3),
     "no-seen-in-empty": dict(H10_CAUGHT),
@@ -641,6 +643,7 @@ def cases(s2=False, quick=False):
         ("none", dict(b), False),
         ("none +io", dict(b, io_faults=1), False),
         ("none, copy-lag limit 2", dict(b, limit=2, commits=3), False),
+        ("none +2io", dict(b, io_faults=2, commits=2), False),
         ("h10 outside the residual window", dict(b, **H10_CAUGHT), False),
         ("h10 +io outside the residual window", dict(b, **H10_CAUGHT, io_faults=1), False),
         ("h10 +reader outside the residual window",
@@ -652,9 +655,12 @@ def cases(s2=False, quick=False):
     for m in MUTATIONS:
         kw = dict(b, mutation=m)
         kw.update(MUTATION_CASES.get(m, {}))
-        # sealIfCopied overwrites the seal at every gated restart, so a seal
-        # that survives an append is replaced before any rule reads it: no
-        # reachable state tells the two apart. Reported, not required.
+        # sealIfCopied overwrites the seal at every gated restart that has
+        # frames, so a seal that survives an append is replaced before any
+        # rule reads it. The seal an empty generation keeps (#442) names
+        # another generation's salts, which the append rule never matches,
+        # and a resume clears it. No reachable state tells the two apart.
+        # Reported, not required.
         out.append((m, kw, None if m == "seal-survives-append" else True))
     return out
 

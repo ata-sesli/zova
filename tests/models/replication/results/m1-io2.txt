@@ -1,7 +1,7 @@
 # Finding 1: M1 with two I/O faults (2026-12-12).
 # Model(io_faults=2, commits=C [, empty_keeps_seal=True]).run()
 
-shipped rule, commits 2:         states=15363     VIOLATION: S3 archive of member 0 (1, 1) is not a prefix of its commits (1,)
+rule before #442, commits 2:      states=15363     VIOLATION: S3 archive of member 0 (1, 1) is not a prefix of its commits (1,)
     trace: solo0 -> observe -> restart0 -> producer-dies -> inject-io -> solo0-write-fails -> solo1 -> observe -> last-close -> reopen -> restart0
 empty-generation seal rule, commits 2: states=504355    35 s  ok
 empty-generation seal rule, commits 3: states=14970027 1546 s ok

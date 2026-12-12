@@ -17,11 +17,13 @@ Each mutation removes one rule. A mutation counts as caught only in a case
 where the unmutated protocol passes at the same bounds.
 
 M1 has one mutation that no reachable state catches: `seal-survives-append`.
-`sealIfCopied` overwrites the seal at every gated restart, so a seal that an
-append should have cleared is replaced before any rule reads it. The script
-reports it without requiring it. That argument relies on seals being
-overwritten, so it must be rechecked once the fix for finding 1 below keeps
-an earlier seal across an empty generation.
+`sealIfCopied` overwrites the seal at every gated restart of a generation
+with frames, so a seal that an append should have cleared is replaced before
+any rule reads it. The seal an empty generation keeps (finding 1, #442) names
+another generation's salts, which the append rule never matches, and a
+resume clears it. Rechecked after #442: still not found with two I/O faults
+(2 commits), one I/O fault (3 commits, 5.3M states), and H10 with a reader
+blocking a restart. The script reports it without requiring it.
 
 M1 also reports the H10 residual (`h10 residual window`): an ungated delete of
 a WAL whose frames were not all copied, followed by a reset of the shared
@@ -52,28 +54,23 @@ caught. CI runs the quick bounds in the repository checks job.
 - Power loss and `ENOSPC` as such; an I/O failure is a copy or WAL write
   that fails.
 
-## Open findings
+## Findings
 
-Neither is fixed in this directory.
-
-1. **Duplicate archive records after two I/O failures.** With `io_faults=2`,
-   M1 finds: `solo0 -> observe -> restart0 -> producer-dies -> inject-io ->
+1. **Duplicate archive records after two I/O failures (fixed in #442).**
+   With `io_faults=2`, the shipped rule failed:
+   `solo0 -> observe -> restart0 -> producer-dies -> inject-io ->
    solo0-write-fails -> solo1 -> observe -> last-close -> reopen -> restart0`.
-   The close rule's seal on member 0, whose generation is empty after the
-   failed write, overwrites the earlier generation's restart seal. Member 1's
-   copy fails, so every WAL is kept. The reopen rebuilds member 0's header
-   from the old generation, the resume rule no longer matches, and commit 1 is
-   copied again (S3). Candidate fix, as the model option `empty_keeps_seal`:
-   an empty generation keeps the earlier generation's seal. With it, M1
-   passes with `io_faults=2` at 2 commits (504,355 states) and 3 commits
-   (14,970,027 states). Decided 2026-12-12: the engine fix, its regression
-   test and a named mutation for it are lane S's work; finding 1 is resolved
-   only with those and CI, not by the model alone.
-2. **The H10 residual window is wider than documented.** The seen watermarks
-   live on the shared page, so after every handle closes or crashes, an
-   ungated delete of a WAL with uncopied frames is not detected at the next
-   open (`h10 residual window`). A durable "this generation has a frame" bit
-   set at the post-commit observation does not close it in the model.
-   Decided 2026-12-12: documented as a residual limitation
-   (`docs/replication.md`, Unsupported cases); a structural fix is a
-   separate decision.
+   The close rule's seal on member 0, whose generation was empty after the
+   failed write, overwrote the earlier generation's restart seal; member 1's
+   copy failed, so every WAL was kept; the reopen rebuilt member 0's header
+   from the old generation, the resume rule no longer matched, and commit 1
+   was copied again (S3). The protocol now keeps the earlier seal across an
+   empty generation, and the mutation `overwrite-empty-seal` restores the old
+   rule. `results/m1-io2.txt` holds the two-fault runs.
+2. **The H10 residual window is wider than first documented.** The seen
+   watermarks live on the shared page, so after every handle closes or
+   crashes, an ungated delete of a WAL with uncopied frames is not detected
+   at the next open (`h10 residual window`). A durable "this generation has
+   a frame" bit set at the post-commit observation does not close it in the
+   model. Documented as a residual limitation (`docs/replication.md`,
+   Unsupported cases); a structural fix is a separate decision.
