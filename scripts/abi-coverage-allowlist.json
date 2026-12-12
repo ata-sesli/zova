@@ -72,6 +72,19 @@
     "zova_database_resolve_prepared": "prepared transactions need CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_database_prepared_outcome": "prepared transactions need CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_database_forget_prepared": "prepared transactions need CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
-    "zova_database_prepared_list": "prepared transactions need CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it"
+    "zova_database_prepared_list": "prepared transactions need CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_database_track_table": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
+    "zova_database_untrack_table": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
+    "zova_database_set_tracking_budgets": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
+    "zova_database_register_tracking_consumer": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
+    "zova_database_unregister_tracking_consumer": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
+    "zova_database_tracking_consumer_expiry": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
+    "zova_database_read_tracking_page": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
+    "zova_tracking_page_free": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
+    "zova_database_acknowledge_tracking": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
+    "zova_database_maintain_tracking": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
+    "zova_database_reset_tracking": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
+    "zova_database_tracking_status": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
+    "zova_tracking_status_free": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile"
   }
 }

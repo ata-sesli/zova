@@ -102,6 +102,19 @@ apply, and the browser package does not offer them. Every native binding
 wraps them; in JavaScript, `AsyncDatabase` offers the calls that need no
 transaction (resolve, outcome, forget and list).
 
+Change tracking (`zova_database_track_table`, `_untrack_table`,
+`_set_tracking_budgets`, `_register_tracking_consumer`,
+`_unregister_tracking_consumer`, `_tracking_consumer_expiry`,
+`_read_tracking_page`, `_acknowledge_tracking`, `_maintain_tracking`,
+`_reset_tracking` and `_tracking_status`, `zova_tracking_page_free`,
+`zova_tracking_status_free`, the statuses 113–119 and
+`zova tracking status`) is an alpha surface in the 2.0 pre-releases;
+[Change tracking](docs/change-tracking.md) describes it. Names and shapes may
+still change until 2.0.0-beta.1 freezes them. Every native build offers it,
+on plain WAL and CWAL; the browser package does not. Every native binding
+wraps it; in JavaScript, `AsyncDatabase` offers every call. Cursors are
+opaque bytes: their contents are not part of the contract.
+
 ## Errors and statuses
 
 - C status numbers and their meanings are stable throughout 1.x. New statuses
@@ -165,6 +178,13 @@ transaction (resolve, outcome, forget and list).
     store it writes changed since the prepare; an invariant violation, not a
     retryable conflict, and the transaction stays prepared) and
     `ZOVA_PREPARE_REPLICATED` (112: the set has replication enabled).
+  - Change-tracking statuses (alpha, numbered 113–119):
+    `ZOVA_TRACKING_BACKPRESSURE` (113: a write passed a hard limit; the
+    statement was undone, the transaction stays open), `_EXPIRED` (114),
+    `_INCARNATION_CHANGED` (115: a stale cursor or consumer), `_NOT_TRACKED`
+    (116), `_ALREADY_TRACKED` (117), `_CONSUMER_NOT_FOUND` (118) and
+    `_ORPHANED` (119: the table was dropped). `docs/change-tracking.md`
+    documents the reaction to each one.
 
   Each reaches the caller with a message: SQLite's, recorded when the call
   failed, or a fixed Zova message when SQLite reported nothing.

@@ -1100,6 +1100,12 @@ pub const Database = struct {
     /// A CWAL set opened with `immutable=1` on read-only media, outside the
     /// CWAL engine (#296). `cwal_conn` is null on such a handle.
     immutable_cwal: bool = false,
+    /// The change tracker this handle attached at open (#413): a
+    /// connection that writes a tracked table needs one. Null on a standby,
+    /// in a build without tracking, after `detachTracker`, or when the
+    /// attach failed (`tracker_error`); tracked writes are refused then.
+    tracker: ?*change_tracking.Tracker = null,
+    tracker_error: ?Error = null,
 
     const Reopen = struct { options: OpenOptions, extension_mode: ExtensionOpenMode };
 
@@ -1190,6 +1196,7 @@ pub const Database = struct {
                 return err;
             };
         }
+        db.attachTracker();
         return db;
     }
 
@@ -1539,6 +1546,7 @@ pub const Database = struct {
         };
         errdefer db.removeBoundStores();
         for (rows.items) |*row| try db.addBoundStore(row.kind, row.name, row.slot);
+        db.attachTracker();
         return db;
     }
 
@@ -1622,6 +1630,7 @@ pub const Database = struct {
         };
         errdefer db.removeBoundStores();
         try db.syncStores();
+        db.attachTracker();
         return db;
     }
 
@@ -1677,6 +1686,10 @@ pub const Database = struct {
         self.idle_statements.deinit();
         self.idle_statements = .{};
         cwal_set.releaseStatements(&self.sqlite_db);
+        // The tracker's cached statements go with it; the reopened handle
+        // attaches its own.
+        self.detachTracker();
+        errdefer self.attachTracker();
         if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) != null) return error.Misuse;
         const main_path = sqlite.c.sqlite3_db_filename(self.sqlite_db.handle, "main") orelse return error.Misuse;
         const path = try std.heap.c_allocator.dupeSentinel(u8, std.mem.span(main_path), 0);
@@ -2015,6 +2028,136 @@ pub const Database = struct {
         return cwal_set.replicationEnabled(conn);
     }
 
+    // ---------------------------------------------------------- tracking
+
+    /// Change tracking (#413, docs/change-tracking.md): track a table of
+    /// `main` by its current name. Budgets bound its retained history.
+    pub const TrackingBudgets = change_tracking.Budgets;
+    pub const TrackingConsumerOptions = change_tracking.ConsumerOptions;
+    pub const TrackingExpiryReason = change_tracking.ExpiryReason;
+    pub const TrackingStatus = change_tracking.Status;
+    pub const TrackingConsumer = change_tracking.Consumer;
+    pub const TrackingPage = change_tracking.ReadPage;
+    pub const TrackingEntry = change_tracking.Entry;
+    pub const TrackingValue = change_tracking.Value;
+    pub const TrackingReadOptions = change_tracking.Tracker.ReadOptions;
+    pub const TrackingStatusOptions = struct {
+        /// Count the history's pages too: a page walk of the log.
+        physical_pages: bool = false,
+    };
+
+    fn trackerFor(self: *Database) Error!*change_tracking.Tracker {
+        if (comptime !change_tracking.available) return error.UnsupportedZovaVersion;
+        if (self.tracker) |t| return t;
+        if (self.tracker_error) |err| return err;
+        filesystem.setDetail(error.Misuse, "change tracking is detached from this handle", .{});
+        return error.Misuse;
+    }
+
+    fn trackedId(self: *Database, t: *change_tracking.Tracker, table: []const u8) Error!change_tracking.Id {
+        _ = self;
+        return t.idOf(table) catch |err| tracking_api.mapError(err);
+    }
+
+    /// Start tracking `table` in `main`: every committed change to it from
+    /// now on is logged by key. Runs its own transaction.
+    pub fn trackTable(self: *Database, table: []const u8, budgets: TrackingBudgets) Error!void {
+        const t = try self.trackerFor();
+        _ = t.track(table, budgets) catch |err| return tracking_api.mapError(err);
+    }
+
+    /// Stop tracking `table`, removing its history and consumers. Also
+    /// removes an orphan's history, named by the name it was tracked under.
+    pub fn untrackTable(self: *Database, table: []const u8) Error!void {
+        const t = try self.trackerFor();
+        const id = try self.trackedId(t, table);
+        t.untrack(id) catch |err| return tracking_api.mapError(err);
+    }
+
+    /// Replace `table`'s budgets; they are enforced at once, within the
+    /// bounded cleanup, and by every later transaction.
+    pub fn setTrackingBudgets(self: *Database, table: []const u8, budgets: TrackingBudgets) Error!void {
+        const t = try self.trackerFor();
+        const id = try self.trackedId(t, table);
+        t.setBudgets(id, budgets, tracking_api.nowMs()) catch |err| return tracking_api.mapError(err);
+    }
+
+    /// Register `consumer` of `table` at the head revision, which it
+    /// returns: the consumer reads every change committed after it.
+    /// Registering again replaces the options, clears an expiry, moves the
+    /// consumer to the head and invalidates its cursors.
+    pub fn registerTrackingConsumer(self: *Database, table: []const u8, consumer: []const u8, options: TrackingConsumerOptions) Error!i64 {
+        try tracking_api.checkConsumer(consumer);
+        const t = try self.trackerFor();
+        const id = try self.trackedId(t, table);
+        return t.register(id, consumer, options, tracking_api.nowMs()) catch |err| tracking_api.mapError(err);
+    }
+
+    pub fn unregisterTrackingConsumer(self: *Database, table: []const u8, consumer: []const u8) Error!void {
+        try tracking_api.checkConsumer(consumer);
+        const t = try self.trackerFor();
+        const id = try self.trackedId(t, table);
+        t.unregister(id, consumer) catch |err| return tracking_api.mapError(err);
+    }
+
+    /// Why `consumer` expired, or null while it is live.
+    pub fn trackingConsumerExpiry(self: *Database, table: []const u8, consumer: []const u8) Error!?TrackingExpiryReason {
+        try tracking_api.checkConsumer(consumer);
+        const t = try self.trackerFor();
+        const id = try self.trackedId(t, table);
+        return t.expiry(id, consumer) catch |err| tracking_api.mapError(err);
+    }
+
+    /// Read up to `options.limit` changes after `cursor` (null: after the
+    /// consumer's acknowledged position), with the rows they name, in one
+    /// snapshot: the open transaction's, or a read transaction of its own.
+    /// The caller frees the page (`deinit`).
+    pub fn readTrackingPage(self: *Database, allocator: std.mem.Allocator, table: []const u8, consumer: []const u8, cursor: ?[]const u8, options: TrackingReadOptions) Error!TrackingPage {
+        try tracking_api.checkConsumer(consumer);
+        const t = try self.trackerFor();
+        const id = try self.trackedId(t, table);
+        return t.read(allocator, id, consumer, cursor, options) catch |err| tracking_api.mapError(err);
+    }
+
+    /// `consumer` applied every change of `table` through `revision` (a
+    /// page's `ack_revision`). Also expires consumers past their lag limit
+    /// or lease and reclaims history no consumer needs, within bounds.
+    pub fn acknowledgeTracking(self: *Database, table: []const u8, consumer: []const u8, revision: i64) Error!void {
+        try tracking_api.checkConsumer(consumer);
+        const t = try self.trackerFor();
+        const id = try self.trackedId(t, table);
+        t.ack(id, consumer, revision, tracking_api.nowMs()) catch |err| return tracking_api.mapError(err);
+    }
+
+    /// One bounded maintenance transaction for `table`: lease and lag
+    /// expiry, budget enforcement and reclamation. Returns whether more
+    /// work remains.
+    pub fn maintainTracking(self: *Database, table: []const u8) Error!bool {
+        const t = try self.trackerFor();
+        const id = try self.trackedId(t, table);
+        const progress = t.maintain(id, tracking_api.nowMs()) catch |err| return tracking_api.mapError(err);
+        return progress.more;
+    }
+
+    /// Discard `table`'s history: a new incarnation; every consumer must
+    /// register again (`TrackingIncarnationChanged`).
+    pub fn resetTracking(self: *Database, table: []const u8) Error!void {
+        const t = try self.trackerFor();
+        const id = try self.trackedId(t, table);
+        t.reset(id) catch |err| return tracking_api.mapError(err);
+    }
+
+    /// `table`'s tracking status, read in one transaction. The caller
+    /// frees it (`deinit`).
+    pub fn trackingStatus(self: *Database, allocator: std.mem.Allocator, table: []const u8, options: TrackingStatusOptions) Error!TrackingStatus {
+        const t = try self.trackerFor();
+        const id = try self.trackedId(t, table);
+        var st = t.status(allocator, id) catch |err| return tracking_api.mapError(err);
+        errdefer st.deinit(allocator);
+        if (options.physical_pages) st.physical_pages = t.physicalPages(id) catch |err| return tracking_api.mapError(err);
+        return st;
+    }
+
     fn beginReplicationTransition(self: *Database) Error!Reopen {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const reopen = self.reopen orelse return error.Misuse;
@@ -2029,7 +2172,11 @@ pub const Database = struct {
         self.idle_statements.deinit();
         self.idle_statements = .{};
         cwal_set.releaseStatements(&self.sqlite_db);
-        if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) != null) return error.Misuse;
+        self.detachTracker();
+        if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) != null) {
+            self.attachTracker();
+            return error.Misuse;
+        }
         return reopen;
     }
 
@@ -2038,8 +2185,33 @@ pub const Database = struct {
         return std.heap.c_allocator.dupeSentinel(u8, std.mem.span(main_path), 0);
     }
 
+    /// Attach this handle's change tracker (`tracker`), unless attached.
+    /// A failure does not fail the open: tracked writes are refused on the
+    /// handle, and tracking calls return the error.
+    fn attachTracker(self: *Database) void {
+        if (comptime !change_tracking.available) return;
+        if (self.tracker != null) return;
+        if (self.cwal_conn) |conn| if (cwal_set.isStandby(conn)) return;
+        const hooks: change_tracking.Tracker.Hooks = if (self.cwal_conn) |conn| .{ .cwal = conn } else .own;
+        self.tracker = change_tracking.Tracker.attachOwned(std.heap.c_allocator, self.sqlite_db, hooks) catch |err| {
+            self.tracker_error = tracking_api.mapError(err);
+            return;
+        };
+        self.tracker_error = null;
+    }
+
+    /// Internal, for tests, benchmarks and a caller-owned tracker
+    /// (`Tracker.attachDatabase`): detach the tracker this handle attached.
+    /// Tracked writes are refused on the handle until a tracker attaches.
+    pub fn detachTracker(self: *Database) void {
+        if (comptime !change_tracking.available) return;
+        if (self.tracker) |t| t.deinit();
+        self.tracker = null;
+    }
+
     /// Close the underlying SQLite connection.
     pub fn deinit(self: *Database) void {
+        self.detachTracker();
         self.main_graph_edge_types.deinit();
         self.removeBoundStores();
         for (self.retired_stores.items) |store| {
@@ -5829,6 +6001,8 @@ const validateZovaSchema = @import("database/validation.zig").validateZovaSchema
 const commit_protocol = @import("database/commit_protocol.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const replication = @import("replication.zig");
+const change_tracking = @import("change_tracking.zig");
+const tracking_api = @import("database/tracking.zig");
 const validateCwalBoundStore = @import("database/bound_stores.zig").validateCwalBoundStore;
 const validateStandbyBoundStore = @import("database/bound_stores.zig").validateStandbyBoundStore;
 

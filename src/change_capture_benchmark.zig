@@ -4,7 +4,12 @@
 //!
 //! Variants, on fresh Zova databases (plain WAL, or CWAL with the
 //! optional `cwal` argument; compare each with its own protocol's `none`):
-//! - none: no capture;
+//! - none: no capture (the tracker the handle attaches at open, #413, is
+//!   detached);
+//! - attached: the tracker the handle attaches at open, no table tracked:
+//!   every handle's cost on untracked writes (#413, G2);
+//! - adopted: as attached, then another handle tracks `t`, so this
+//!   handle's first write to it adopts it (#413): compare with logged.
 //! - untracked: a capture attached and another table tracked; the measured
 //!   table is not tracked (C2, G2);
 //! - tracked: the measured table tracked, writing keys to a one-column sink
@@ -26,6 +31,8 @@
 //!   compare multiN_logged with multiN_none. One-row transactions are
 //!   explicit (BEGIN, the row, the other tables' rows, COMMIT).
 //! Tracker variants run maintenance, untimed, before each timed phase.
+//! `attached` and `adopted` print an `ADOPT` line: how many times a lookup
+//! miss reloaded the tracked tables; untracked writes never do.
 //! Passes run the variants interleaved, in rotating order. Each metric
 //! reports the median over passes, then its spread (max - min). Optional
 //! arguments select variants (comma-separated; `none` always runs) and the
@@ -88,7 +95,19 @@ const Variant = enum {
     multi4_logged,
     multi8_none,
     multi8_logged,
+    attached,
+    adopted,
 };
+
+/// Counts `Capture.adopt` runs on the handle's own tracker (`attached`,
+/// `adopted`), then runs the tracker's reload.
+var adopt_inner: ?capture_mod.Capture.Adopt = null;
+var adopt_runs: usize = 0;
+
+fn countAdopt(ctx: *anyopaque) void {
+    adopt_runs += 1;
+    adopt_inner.?.run(ctx);
+}
 
 fn tracksLog(variant: Variant) bool {
     return switch (variant) {
@@ -218,6 +237,10 @@ fn sample(dir: []const u8, protocol: Protocol, variant: Variant, pass: usize, ou
     cwal_mode = protocol == .cwal;
     var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = if (protocol == .cwal) .cwal else .plain_wal });
     defer db.deinit();
+    // Every handle attaches a tracker at open (#413). Only `attached` and
+    // `adopted` keep it; the others run without one or attach their own.
+    const own_tracker = variant == .attached or variant == .adopted;
+    if (!own_tracker) db.detachTracker();
     const raw = &db.sqlite_db;
     pc_db = raw.handle;
     errdefer std.debug.print("{s}: {s} (extended code {d})\n", .{ @tagName(variant), raw.errorMessage(), sqlite.c.sqlite3_extended_errcode(raw.handle) });
@@ -252,6 +275,15 @@ fn sample(dir: []const u8, protocol: Protocol, variant: Variant, pass: usize, ou
             tracked[o] = try tracker.?.track(try std.fmt.bufPrint(&name_buf, "o{d}", .{o}), .{ .keys = keys, .bytes = 1 << 50 });
             tracked_count = o + 1;
         }
+    } else if (variant == .adopted) {
+        // Another handle tracks `t` after this one attached its tracker.
+        var other = try zova.Database.open(path);
+        defer other.deinit();
+        try other.trackTable("t", .{ .keys = 1 << 40, .bytes = 1 << 50 });
+        var st = try other.trackingStatus(std.heap.c_allocator, "t", .{});
+        defer st.deinit(std.heap.c_allocator);
+        tracked[0] = st.id;
+        tracked_count = 1;
     } else if (variant == .untracked or variant == .tracked or variant == .keyed_tracked) {
         const name = if (variant == .tracked or variant == .keyed_tracked) "t" else "other";
         try capture_mod.installTriggers(std.heap.c_allocator, raw, "main", name, .{ .insert = if (keyed) "insert into sink(k0, k1)" else "insert into sink(k0)" });
@@ -272,6 +304,14 @@ fn sample(dir: []const u8, protocol: Protocol, variant: Variant, pass: usize, ou
     defer replace.deinit();
     const ops = [_]*sqlite.Statement{ &insert, &update, &delete, &replace };
     const ids = tracked[0..tracked_count];
+    if (own_tracker) {
+        const cap = db.tracker.?.capture;
+        adopt_inner = cap.adopt.?;
+        adopt_runs = 0;
+        cap.adopt = .{ .ctx = adopt_inner.?.ctx, .run = countAdopt };
+    }
+    // `adopted` maintains through the handle's own tracker.
+    const maint: ?*tracking.Tracker = tracker orelse if (variant == .adopted) db.tracker else null;
     const others = if (multiTables(variant) == 0) 0 else multiTables(variant) - 1;
     const multi = multiTables(variant) != 0;
     var touch_storage: [max_others]sqlite.Statement = undefined;
@@ -286,10 +326,10 @@ fn sample(dir: []const u8, protocol: Protocol, variant: Variant, pass: usize, ou
     // Each phase after the inserts starts from `single` (or `batch`) rows.
     for (ops, 0..) |stmt, i| {
         if (stmt != &insert) {
-            try clear(raw, variant, tracker, ids);
+            try clear(raw, variant, maint, ids);
             for (0..single) |k| try run(&insert, @intCast(k), 0);
         }
-        try maintain(raw, variant, tracker, ids);
+        try maintain(raw, variant, maint, ids);
         const spc0 = pcRead();
         const start = now();
         for (0..single) |k| {
@@ -305,16 +345,16 @@ fn sample(dir: []const u8, protocol: Protocol, variant: Variant, pass: usize, ou
             const spc1 = pcRead();
             std.debug.print("PC {s} single op{d} cyc {d} ins {d} pages/1k {d}\n", .{ @tagName(variant), i, (spc1[0] - spc0[0]) / single, (spc1[1] - spc0[1]) / single, (spc1[2] - spc0[2]) * 1000 / single });
         }
-        try clear(raw, variant, tracker, ids);
+        try clear(raw, variant, maint, ids);
     }
     for (ops, 0..) |stmt, i| {
         if (stmt != &insert) {
-            try clear(raw, variant, tracker, ids);
+            try clear(raw, variant, maint, ids);
             try txBegin(raw);
             for (0..batch) |k| try run(&insert, @intCast(k), 0);
             try txCommit(raw);
         }
-        try maintain(raw, variant, tracker, ids);
+        try maintain(raw, variant, maint, ids);
         const pc0 = pcRead();
         try txBegin(raw);
         const start = now();
@@ -326,9 +366,10 @@ fn sample(dir: []const u8, protocol: Protocol, variant: Variant, pass: usize, ou
         const pc1 = pcRead();
         std.debug.print("PC {s} batch op{d} cyc {d} ins {d} pages/1k {d}\n", .{ @tagName(variant), i, (pc1[0] - pc0[0]) / batch, (pc1[1] - pc0[1]) / batch, (pc1[2] - pc0[2]) * 1000 / batch });
         out[ops.len + i] = perOp(start, batch);
-        if (stmt == &insert) try clear(raw, variant, tracker, ids);
+        if (stmt == &insert) try clear(raw, variant, maint, ids);
     }
     if ((variant == .tracked or variant == .keyed_tracked) and capture.?.stats.discarded != 0) return error.UnexpectedDiscard;
+    if (own_tracker) std.debug.print("ADOPT {s} runs {d}\n", .{ @tagName(variant), adopt_runs });
 }
 
 fn median(values: []f64) f64 {
@@ -665,6 +706,7 @@ fn reclaimSample(dir: []const u8, protocol: Protocol, keyed: bool, tracked: bool
     var tracker_opt: ?*tracking.Tracker = null;
     defer if (tracker_opt) |tr| tr.deinit();
     var id: tracking.Id = 0;
+    if (!tracked) db.detachTracker();
     if (tracked) {
         tracker_opt = try tracking.Tracker.attachDatabase(std.heap.c_allocator, &db);
         id = try tracker_opt.?.track("t", .{ .keys = 1 << 40, .bytes = 1 << 50 });

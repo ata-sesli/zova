@@ -5244,3 +5244,173 @@ test "c api names every replication status (#366)" {
         try std.testing.expectEqualStrings(entry[1], std.mem.span(c_api_internal.zova_status_name(@backingInt(entry[0]))));
     }
 }
+
+test "c api names every change-tracking status (#413)" {
+    const names = [_]struct { zova_status, []const u8 }{
+        .{ .TRACKING_BACKPRESSURE, "ZOVA_TRACKING_BACKPRESSURE" },
+        .{ .TRACKING_EXPIRED, "ZOVA_TRACKING_EXPIRED" },
+        .{ .TRACKING_INCARNATION_CHANGED, "ZOVA_TRACKING_INCARNATION_CHANGED" },
+        .{ .TRACKING_NOT_TRACKED, "ZOVA_TRACKING_NOT_TRACKED" },
+        .{ .TRACKING_ALREADY_TRACKED, "ZOVA_TRACKING_ALREADY_TRACKED" },
+        .{ .TRACKING_CONSUMER_NOT_FOUND, "ZOVA_TRACKING_CONSUMER_NOT_FOUND" },
+        .{ .TRACKING_ORPHANED, "ZOVA_TRACKING_ORPHANED" },
+    };
+    for (names, 113..) |entry, value| {
+        try std.testing.expectEqual(@as(c_int, @intCast(value)), @backingInt(entry[0]));
+        try std.testing.expectEqualStrings(entry[1], std.mem.span(c_api_internal.zova_status_name(@backingInt(entry[0]))));
+    }
+}
+
+fn trackingText(value: c_api_internal.zova_sql_value) []const u8 {
+    const data: [*]const u8 = @ptrCast(value.data.?);
+    return data[0..value.data_len];
+}
+
+test "c api tracks a table, reads pages, acknowledges and reports status (#413)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/tracked.zova", .{tmp.sub_path[0..]}, 0);
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, createPlainC(db_path, &db));
+    defer _ = zova_database_close(db);
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "create table t(id integer primary key, v text); create table u(id integer primary key)" }));
+
+    // Request validation.
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_track_table(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_track_table(&.{ .db = db, .table = null }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_read_tracking_page(&.{ .db = db, .table = "t", .consumer = "c", .out_page = null }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_tracking_status(&.{ .db = db, .table = "t", .out_status = null }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_untrack_table(null, "t"));
+
+    const budgets = c_api_internal.zova_tracking_budgets{ .keys = 1000, .bytes = 1 << 20 };
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_track_table(&.{ .db = db, .table = "t", .budgets = budgets }));
+    try std.testing.expectEqual(zova_status.TRACKING_ALREADY_TRACKED, c_api_internal.zova_database_track_table(&.{ .db = db, .table = "t", .budgets = budgets }));
+    try std.testing.expectEqualStrings("the table is already tracked", std.mem.span(zova_database_last_error_message(db)));
+    try std.testing.expectEqual(zova_status.TRACKING_NOT_TRACKED, c_api_internal.zova_database_untrack_table(db, "u"));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_track_table(&.{ .db = db, .table = "u", .budgets = .{ .keys = 0, .bytes = 1 } }));
+
+    var revision: i64 = -1;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_register_tracking_consumer(&.{ .db = db, .table = "t", .consumer = "c", .out_revision = &revision }));
+    try std.testing.expectEqual(@as(i64, 0), revision);
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_register_tracking_consumer(&.{ .db = db, .table = "t", .consumer = "n", .options = .{ .lag_limit = -1 } }));
+    try std.testing.expectEqual(zova_status.TRACKING_CONSUMER_NOT_FOUND, c_api_internal.zova_database_unregister_tracking_consumer(&.{ .db = db, .table = "t", .consumer = "nobody" }));
+
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into t values (1, 'one'), (2, 'two')" }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "delete from t where id = 2" }));
+
+    var page: c_api_internal.zova_tracking_page = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_read_tracking_page(&.{ .db = db, .table = "t", .consumer = "c", .out_page = &page }));
+    {
+        defer c_api_internal.zova_tracking_page_free(&page);
+        try std.testing.expectEqual(@as(usize, 2), page.len);
+        try std.testing.expectEqual(@as(usize, 2), page.column_count);
+        try std.testing.expectEqualStrings("id", std.mem.span(page.columns.?[0]));
+        try std.testing.expectEqualStrings("v", std.mem.span(page.columns.?[1]));
+        try std.testing.expectEqual(@as(i64, 2), page.head);
+        try std.testing.expectEqual(@as(i64, 2), page.ack_revision);
+        try std.testing.expectEqual(@as(u8, 1), page.reached_head);
+        const first = page.entries.?[0];
+        try std.testing.expectEqual(@as(i64, 1), first.revision);
+        try std.testing.expectEqual(@as(usize, 1), first.key_len);
+        try std.testing.expectEqual(@as(i64, 1), first.key.?[0].int64_value);
+        try std.testing.expectEqual(c_api_internal.ZOVA_TRACKING_ROW_PRESENT, first.row_state);
+        try std.testing.expectEqualStrings("one", trackingText(first.row.?[1]));
+        const second = page.entries.?[1];
+        try std.testing.expectEqual(@as(i64, 2), second.revision);
+        try std.testing.expectEqual(@as(i64, 2), second.key.?[0].int64_value);
+        try std.testing.expectEqual(c_api_internal.ZOVA_TRACKING_ROW_DELETED, second.row_state);
+        try std.testing.expect(second.row == null);
+        try std.testing.expect(page.cursor_len > 0);
+
+        // The cursor resumes after the page.
+        var next: c_api_internal.zova_tracking_page = .{};
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_read_tracking_page(&.{ .db = db, .table = "t", .consumer = "c", .cursor = page.cursor, .cursor_len = page.cursor_len, .out_page = &next }));
+        defer c_api_internal.zova_tracking_page_free(&next);
+        try std.testing.expectEqual(@as(usize, 0), next.len);
+        try std.testing.expectEqual(@as(u8, 1), next.reached_head);
+
+        try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_acknowledge_tracking(&.{ .db = db, .table = "t", .consumer = "c", .revision = 3 }));
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_acknowledge_tracking(&.{ .db = db, .table = "t", .consumer = "c", .revision = page.ack_revision }));
+
+        // keys_only reads no rows; a reset makes the cursor stale.
+        var keys: c_api_internal.zova_tracking_page = .{};
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_register_tracking_consumer(&.{ .db = db, .table = "t", .consumer = "k" }));
+        try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into t values (3, 'three')" }));
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_read_tracking_page(&.{ .db = db, .table = "t", .consumer = "k", .keys_only = 1, .limit = 10, .out_page = &keys }));
+        defer c_api_internal.zova_tracking_page_free(&keys);
+        try std.testing.expectEqual(@as(usize, 1), keys.len);
+        try std.testing.expectEqual(c_api_internal.ZOVA_TRACKING_ROW_NOT_READ, keys.entries.?[0].row_state);
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_reset_tracking(db, "t"));
+        try std.testing.expectEqual(zova_status.TRACKING_INCARNATION_CHANGED, c_api_internal.zova_database_read_tracking_page(&.{ .db = db, .table = "t", .consumer = "k", .cursor = keys.cursor, .cursor_len = keys.cursor_len, .out_page = &next }));
+        try std.testing.expectEqual(@as(usize, 0), next.len);
+        try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_read_tracking_page(&.{ .db = db, .table = "t", .consumer = "k", .cursor = null, .cursor_len = 1, .out_page = &next }));
+    }
+
+    // Lag-limit expiry, named by the expiry call and in status.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_register_tracking_consumer(&.{ .db = db, .table = "t", .consumer = "c", .options = .{ .lag_limit = 1 } }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into t values (4, 'x')" }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into t values (5, 'x')" }));
+    var more: u8 = 1;
+    while (more != 0) try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_maintain_tracking(&.{ .db = db, .table = "t", .out_more = &more }));
+    var expiry: u32 = 99;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_tracking_consumer_expiry(&.{ .db = db, .table = "t", .consumer = "c", .out_expiry = &expiry }));
+    try std.testing.expectEqual(c_api_internal.ZOVA_TRACKING_EXPIRY_LAG_LIMIT, expiry);
+    try std.testing.expectEqual(zova_status.TRACKING_EXPIRED, c_api_internal.zova_database_read_tracking_page(&.{ .db = db, .table = "t", .consumer = "c", .out_page = &page }));
+
+    var status: c_api_internal.zova_tracking_status = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_tracking_status(&.{ .db = db, .table = "t", .out_status = &status }));
+    {
+        defer c_api_internal.zova_tracking_status_free(&status);
+        try std.testing.expectEqualStrings("t", std.mem.span(status.table.?));
+        try std.testing.expect(status.id > 0);
+        try std.testing.expectEqual(@as(i64, -1), status.physical_pages);
+        try std.testing.expectEqual(@as(u64, 1000), status.budgets.keys);
+        try std.testing.expectEqual(@as(u32, 2), status.budgets.retained_multiplier);
+        try std.testing.expectEqual(@as(usize, 2), status.consumer_count);
+        var found = false;
+        for (status.consumers.?[0..status.consumer_count]) |consumer| {
+            if (std.mem.eql(u8, std.mem.span(consumer.name.?), "c")) {
+                try std.testing.expectEqual(c_api_internal.ZOVA_TRACKING_EXPIRY_LAG_LIMIT, consumer.expiry);
+                found = true;
+            }
+        }
+        try std.testing.expect(found);
+    }
+    try std.testing.expectEqual(status.consumers, null);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_tracking_status(&.{ .db = db, .table = "t", .physical_pages = 1, .out_status = &status }));
+    try std.testing.expect(status.physical_pages > 0);
+    c_api_internal.zova_tracking_status_free(&status);
+
+    // New budgets; backpressure from exec and from a stepped statement.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_tracking_budgets(&.{ .db = db, .table = "t", .budgets = .{ .keys = 10, .bytes = 1 << 20 } }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_unregister_tracking_consumer(&.{ .db = db, .table = "t", .consumer = "c" }));
+    databaseHandleRaw(db).?.db.tracker.?.capture.allowance[1] = 0;
+    var refused = false;
+    for (0..100) |i| {
+        var buf: [64]u8 = undefined;
+        const status_code = zova_database_exec(&.{ .db = db, .sql = try std.fmt.bufPrintSentinel(&buf, "insert into t values ({d}, 0)", .{i + 100}, 0) });
+        if (status_code == .OK) continue;
+        try std.testing.expectEqual(zova_status.TRACKING_BACKPRESSURE, status_code);
+        refused = true;
+        break;
+    }
+    try std.testing.expect(refused);
+    var stmt: ?*zova_statement = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_prepare(&.{ .db = db, .sql = "insert into t values (1000, 0)", .out_statement = &stmt }));
+    var step: zova_step_result = .DONE;
+    try std.testing.expectEqual(zova_status.TRACKING_BACKPRESSURE, zova_statement_step(&.{ .statement = stmt, .out_result = &step }));
+    try std.testing.expectEqual(zova_status.OK, zova_statement_finalize(stmt));
+
+    // A dropped table is orphaned until untracked by its old name. (An
+    // expired consumer, like k past the key budget, reports its expiry first.)
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_register_tracking_consumer(&.{ .db = db, .table = "t", .consumer = "o" }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "drop table t" }));
+    try std.testing.expectEqual(zova_status.TRACKING_ORPHANED, c_api_internal.zova_database_read_tracking_page(&.{ .db = db, .table = "t", .consumer = "o", .out_page = &page }));
+    try std.testing.expectEqual(zova_status.TRACKING_ORPHANED, c_api_internal.zova_database_register_tracking_consumer(&.{ .db = db, .table = "t", .consumer = "p" }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_tracking_status(&.{ .db = db, .table = "t", .out_status = &status }));
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), status.table);
+    c_api_internal.zova_tracking_status_free(&status);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_untrack_table(db, "t"));
+    try std.testing.expectEqual(zova_status.TRACKING_NOT_TRACKED, c_api_internal.zova_database_tracking_status(&.{ .db = db, .table = "t", .out_status = &status }));
+}

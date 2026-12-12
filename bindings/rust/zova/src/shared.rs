@@ -652,6 +652,128 @@ impl SharedDatabase {
         })
     }
 
+    /// [`crate::Database::track_table`] for a shared handle.
+    pub fn track_table(&self, table: &str, budgets: crate::TrackingBudgets) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        crate::tracking::raw_track_table(self.inner.raw_ptr(), table, budgets, false, &mut |s| {
+            self.inner.status_locked(s)
+        })
+    }
+
+    /// [`crate::Database::untrack_table`] for a shared handle.
+    pub fn untrack_table(&self, table: &str) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        crate::tracking::raw_table_call(
+            self.inner.raw_ptr(),
+            table,
+            zova_sys::zova_database_untrack_table,
+            &mut |s| self.inner.status_locked(s),
+        )
+    }
+
+    /// [`crate::Database::set_tracking_budgets`] for a shared handle.
+    pub fn set_tracking_budgets(&self, table: &str, budgets: crate::TrackingBudgets) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        crate::tracking::raw_track_table(self.inner.raw_ptr(), table, budgets, true, &mut |s| {
+            self.inner.status_locked(s)
+        })
+    }
+
+    /// [`crate::Database::register_tracking_consumer`] for a shared handle.
+    pub fn register_tracking_consumer(
+        &self,
+        table: &str,
+        consumer: &str,
+        options: crate::TrackingConsumerOptions,
+    ) -> Result<i64> {
+        let _guard = self.inner.enter()?;
+        crate::tracking::raw_register(self.inner.raw_ptr(), table, consumer, options, &mut |s| {
+            self.inner.status_locked(s)
+        })
+    }
+
+    /// [`crate::Database::unregister_tracking_consumer`] for a shared handle.
+    pub fn unregister_tracking_consumer(&self, table: &str, consumer: &str) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        crate::tracking::raw_unregister(self.inner.raw_ptr(), table, consumer, &mut |s| {
+            self.inner.status_locked(s)
+        })
+    }
+
+    /// [`crate::Database::tracking_consumer_expiry`] for a shared handle.
+    pub fn tracking_consumer_expiry(
+        &self,
+        table: &str,
+        consumer: &str,
+    ) -> Result<Option<crate::TrackingExpiry>> {
+        let _guard = self.inner.enter()?;
+        crate::tracking::raw_expiry(self.inner.raw_ptr(), table, consumer, &mut |s| {
+            self.inner.status_locked(s)
+        })
+    }
+
+    /// [`crate::Database::read_tracking_page`] for a shared handle.
+    pub fn read_tracking_page(
+        &self,
+        table: &str,
+        consumer: &str,
+        cursor: Option<&[u8]>,
+        options: crate::TrackingReadOptions,
+    ) -> Result<crate::TrackingPage> {
+        let _guard = self.inner.enter()?;
+        crate::tracking::raw_read_page(
+            self.inner.raw_ptr(),
+            table,
+            consumer,
+            cursor,
+            options,
+            &mut |s| self.inner.status_locked(s),
+        )
+    }
+
+    /// [`crate::Database::acknowledge_tracking`] for a shared handle.
+    pub fn acknowledge_tracking(&self, table: &str, consumer: &str, revision: i64) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        crate::tracking::raw_acknowledge(
+            self.inner.raw_ptr(),
+            table,
+            consumer,
+            revision,
+            &mut |s| self.inner.status_locked(s),
+        )
+    }
+
+    /// [`crate::Database::maintain_tracking`] for a shared handle.
+    pub fn maintain_tracking(&self, table: &str) -> Result<bool> {
+        let _guard = self.inner.enter()?;
+        crate::tracking::raw_maintain(self.inner.raw_ptr(), table, &mut |s| {
+            self.inner.status_locked(s)
+        })
+    }
+
+    /// [`crate::Database::reset_tracking`] for a shared handle.
+    pub fn reset_tracking(&self, table: &str) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        crate::tracking::raw_table_call(
+            self.inner.raw_ptr(),
+            table,
+            zova_sys::zova_database_reset_tracking,
+            &mut |s| self.inner.status_locked(s),
+        )
+    }
+
+    /// [`crate::Database::tracking_status`] for a shared handle.
+    pub fn tracking_status(
+        &self,
+        table: &str,
+        physical_pages: bool,
+    ) -> Result<crate::TrackingStatus> {
+        let _guard = self.inner.enter()?;
+        crate::tracking::raw_status(self.inner.raw_ptr(), table, physical_pages, &mut |s| {
+            self.inner.status_locked(s)
+        })
+    }
+
     /// [`crate::Database::remint_history`] for a shared handle.
     pub fn remint_history(&self) -> Result<()> {
         let _guard = self.inner.enter()?;

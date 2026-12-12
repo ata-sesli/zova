@@ -873,7 +873,7 @@ pub fn build(b: *std.Build) void {
         "test-change-capture",
         "Run change-capture and change-tracking tests",
         "src/test_change_capture_root.zig",
-        &.{ "change_capture_tests", "change_capture.test.", "change_tracking_tests", "change_tracking.test.", "change_tracking_prepare_tests", "change_tracking_acc_tests", "change_tracking_acc.test." },
+        &.{ "change_capture_tests", "change_capture.test.", "change_tracking_tests", "change_tracking.test.", "change_tracking_prepare_tests", "change_tracking_acc_tests", "change_tracking_acc.test.", "change_tracking_api_tests" },
         target,
         optimize,
         zova_build_options,

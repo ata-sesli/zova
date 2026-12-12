@@ -650,12 +650,16 @@ test "two plain-WAL Zova connections share the capture triggers" {
     try testing.expectEqual(zova.Database.CommitProtocol.plain_wal, first.commitProtocol());
     try first.sqlite_db.exec("create table t(id integer primary key, u text unique, v); create table sink(k0)");
     try capture_mod.installTriggers(testing.allocator, &first.sqlite_db, "main", "t", .{ .insert = "insert into sink(k0)" });
+    // At most one capture per connection: not the handle's tracker too.
+    first.detachTracker();
     const first_capture = try Capture.attach(testing.allocator, &first.sqlite_db, .own);
     defer first_capture.deinit();
     try first_capture.track("main", "t");
 
     var second = try zova.Database.open(db_path);
     defer second.deinit();
+    // At most one capture per connection: not the handle's tracker too.
+    second.detachTracker();
     const second_capture = try Capture.attach(testing.allocator, &second.sqlite_db, .own);
     defer second_capture.deinit();
     try second_capture.track("main", "t");

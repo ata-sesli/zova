@@ -69,7 +69,10 @@ mkdir -p "$TMP" "$OUT"
 BUILD_OPTIONS="$TMP/zova_build_options.zig"
 printf '%s\n' 'pub const enable_dynamic_extensions = true;' >"$BUILD_OPTIONS"
 
+# sqlite3.h declares sqlite3_preupdate_* only with the build flag, as in
+# build.zig: change tracking (#404, #413) calls them.
 zig translate-c -target "$ZIG_TARGET" -O ReleaseSafe -lc \
+    -DSQLITE_ENABLE_PREUPDATE_HOOK \
     -I "$SQLITE_DIR" "$SQLITE_DIR/sqlite3.h" >"$TMP/sqlite_c.zig"
 
 # CWAL's POSIX bindings and production options (no test hooks), for the

@@ -1,5 +1,7 @@
 //! Change tracking: the net-change log, its consumers and retention budgets
-//! (2.0 roadmap section 7, C3, #408). Internal: no public API or C ABI.
+//! (2.0 roadmap section 7, C3, #408). The public surface (#413) is the
+//! `zova.Database` tracking methods, the C ABI and the bindings;
+//! `docs/change-tracking.md` documents it.
 //! Change capture (`change_capture.zig`, C2) finds every changed key; this
 //! module writes the keys to a durable per-table log and keeps its history
 //! bounded.
@@ -98,10 +100,13 @@
 //!   table again gives it a new id.
 //! - Every connection that writes a tracked table needs an attached
 //!   `Tracker`: without one the capture triggers fail (`no such
-//!   function`), and with one that has not loaded the table,
-//!   `_zova_ct_guard` or the key buffer fails. A commit-protocol switch
-//!   reopens the connection: attach again. Detaching a tracker with tracked
-//!   writes buffered leaves that transaction unable to commit.
+//!   function`). Every `zova.Database` handle attaches one at open (#413),
+//!   again after a commit-protocol switch. A table tracked from another
+//!   handle or process after a tracker attached is adopted at the
+//!   connection's next write to it: the first SQL function that misses its
+//!   tag reloads the tracked tables from `_zova_ct_state` (`Capture.adopt`),
+//!   only on that miss. Detaching a tracker with tracked writes buffered
+//!   leaves that transaction unable to commit.
 
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
@@ -123,6 +128,13 @@ pub const reclaim_rows: u32 = 1024;
 pub const row_overhead = acc_mod.row_overhead;
 
 const capture_triggers = capture_mod.guarded_trigger_count;
+
+/// Tracking is compiled in: not in the browser build, which has no Zova
+/// SQLite helpers (`zova_sqlite.c`).
+pub const available = !@import("database/paths.zig").wasm_opfs;
+
+/// The most key columns a tracked table may have.
+pub const max_key_columns = capture_mod.max_key_columns;
 
 pub const Error = capture_mod.Error || error{
     /// A tracked write found retained or reclaimable history above a hard
@@ -153,6 +165,9 @@ pub const Mutation = enum {
     /// `declared-type`: the log's key columns copy the declared type text,
     /// not its affinity.
     declared_type,
+    /// `cursor-unbound`: a cursor from another tracking of the table,
+    /// history incarnation or consumer registration resumes a read.
+    cursor_unbound,
 };
 
 pub const Id = i64;
@@ -205,6 +220,9 @@ pub const Consumer = struct {
 };
 
 pub const Status = struct {
+    /// The table's stable tracking id (diagnostics): a new one after an
+    /// untrack and track.
+    id: Id = 0,
     /// The table's current name; null when it was dropped (orphaned).
     name: ?[]u8,
     incarnation: i64,
@@ -223,6 +241,9 @@ pub const Status = struct {
     /// Writes refused by backpressure on this connection.
     refused: u64,
     consumers: []Consumer,
+    /// Pages of the log, its index and the summary (a page walk), when
+    /// requested (`Tracker.physicalPages`).
+    physical_pages: ?i64 = null,
 
     pub fn deinit(s: *Status, allocator: std.mem.Allocator) void {
         if (s.name) |n| allocator.free(n);
@@ -321,6 +342,7 @@ pub const consumers_schema_sql =
     \\  lag_limit integer not null,
     \\  lease_ms integer not null,
     \\  last_ack_ms integer not null,
+    \\  registration integer not null,
     \\  primary key(id, name)
     \\) without rowid, strict
 ;
@@ -332,12 +354,31 @@ pub const Tracker = struct {
     /// The tracked tables' key buffers (`change_tracking_acc.zig`).
     acc: *acc_mod.Registry,
     mutation: Mutation = .none,
+    /// The copy of the connection's handle `db` points to, when the tracker
+    /// owns it (`attachOwned`).
+    owned_db: ?*sqlite.Database = null,
+
+    pub const Hooks = Capture.Hooks;
 
     /// Attach to a Zova handle's connection (see `Capture.attachDatabase`)
-    /// and load every tracked table. Attach again after the connection is
-    /// reopened, such as by a commit-protocol switch.
+    /// and load every tracked table, in place of the tracker the handle
+    /// attached at open (`zova.Database.detachTracker`): the caller owns
+    /// this one. Attach again after the connection is reopened, such as by
+    /// a commit-protocol switch.
     pub fn attachDatabase(allocator: std.mem.Allocator, db: *zova.Database) Error!*Tracker {
+        db.detachTracker();
         return attach(allocator, &db.sqlite_db, if (db.cwal_conn) |conn| .{ .cwal = conn } else .own);
+    }
+
+    /// `attach` through a copy of the connection's handle that the tracker
+    /// owns: for a `zova.Database`, a value that moves after it attaches.
+    pub fn attachOwned(allocator: std.mem.Allocator, db: sqlite.Database, hooks: Capture.Hooks) Error!*Tracker {
+        const copy = try allocator.create(sqlite.Database);
+        errdefer allocator.destroy(copy);
+        copy.* = db;
+        const self = try attach(allocator, copy, hooks);
+        self.owned_db = copy;
+        return self;
     }
 
     pub fn attach(allocator: std.mem.Allocator, db: *sqlite.Database, hooks: Capture.Hooks) Error!*Tracker {
@@ -354,6 +395,7 @@ pub const Tracker = struct {
         errdefer allocator.destroy(self);
         self.* = .{ .allocator = allocator, .db = db, .capture = capture, .acc = registry };
         try self.load();
+        capture.adopt = .{ .ctx = self, .run = adoptRun };
         return self;
     }
 
@@ -362,7 +404,10 @@ pub const Tracker = struct {
     pub fn deinit(self: *Tracker) void {
         self.acc.deinit();
         self.capture.deinit();
-        self.allocator.destroy(self);
+        const allocator = self.allocator;
+        const owned = self.owned_db;
+        allocator.destroy(self);
+        if (owned) |o| allocator.destroy(o);
     }
 
     /// Write the open transaction's buffered keys to the log, so reads in
@@ -390,18 +435,72 @@ pub const Tracker = struct {
     fn load(self: *Tracker) Error!void {
         try self.db.beginDeclared(Footprint.readOf(0));
         errdefer self.db.rollback() catch {};
-        if (try objectExists(self.db, state_table)) {
-            var stmt = try self.db.prepare("select id from main._zova_ct_state order by id");
-            defer stmt.deinit();
-            while (try stmt.step() == .row) {
-                const id = stmt.columnInt64(0);
-                try self.trackId(id);
-                // Without its log the table refuses writes on this
-                // connection (validation reports it).
-                self.loadAcc(id) catch |err| if (err != error.Corrupt) return err;
-            }
-        }
+        try self.loadIds();
         try self.db.commit();
+    }
+
+    /// Track the tables registered in `_zova_ct_state` that this
+    /// connection has not loaded, in the running transaction.
+    fn loadIds(self: *Tracker) Error!void {
+        if (!try objectExists(self.db, state_table)) return;
+        var stmt = try self.db.prepare("select id from main._zova_ct_state order by id");
+        defer stmt.deinit();
+        while (try stmt.step() == .row) {
+            const id = stmt.columnInt64(0);
+            if (self.acc.find(id) != null) continue;
+            try self.trackId(id);
+            // Without its log the table refuses writes on this connection
+            // (validation reports it).
+            self.loadAcc(id) catch |err| if (err != error.Corrupt) return err;
+        }
+    }
+
+    /// `Capture.adopt`: a capture trigger named a table this connection has
+    /// not loaded, tracked since it attached. Runs inside the writing
+    /// statement, whose transaction reads the state rows; a failure leaves
+    /// the miss, which refuses the write.
+    fn adoptRun(ctx: *anyopaque) void {
+        const self: *Tracker = @ptrCast(@alignCast(ctx));
+        self.adopt() catch {};
+    }
+
+    /// `loadIds` inside a running statement: through SQLite directly, since
+    /// a wrapped statement may begin and end a statement read of its own
+    /// under a commit protocol, which would end the writing statement's
+    /// transaction. Reads `main` only.
+    fn adopt(self: *Tracker) Error!void {
+        const h = self.db.handle;
+        var ids: std.ArrayList(Id) = .empty;
+        defer ids.deinit(self.allocator);
+        {
+            var st: ?*c.sqlite3_stmt = null;
+            if (c.sqlite3_prepare_v2(h, "select id from main._zova_ct_state order by id", -1, &st, null) != c.SQLITE_OK) return error.SqliteError;
+            defer _ = c.sqlite3_finalize(st);
+            while (true) switch (c.sqlite3_step(st)) {
+                c.SQLITE_ROW => {
+                    const id = c.sqlite3_column_int64(st, 0);
+                    if (self.acc.find(id) == null) try ids.append(self.allocator, id);
+                },
+                c.SQLITE_DONE => break,
+                else => return error.SqliteError,
+            };
+        }
+        for (ids.items) |id| {
+            try self.trackId(id);
+            // The log's shape, as `loadAcc` reads it.
+            var buf: [256]u8 = undefined;
+            const sql = std.fmt.bufPrintSentinel(&buf, "select (select count(*) from pragma_table_xinfo('_zova_ct_log_{d}', 'main') where name glob 'k[0-9]')," ++
+                " (select instr(lower(sql), 'without rowid') = 0 from main.sqlite_schema where type = 'table' and name = '_zova_ct_log_{d}')", .{ id, id }, 0) catch unreachable;
+            var st: ?*c.sqlite3_stmt = null;
+            if (c.sqlite3_prepare_v2(h, sql.ptr, -1, &st, null) != c.SQLITE_OK) return error.SqliteError;
+            defer _ = c.sqlite3_finalize(st);
+            if (c.sqlite3_step(st) != c.SQLITE_ROW) return error.SqliteError;
+            const key_len = c.sqlite3_column_int64(st, 0);
+            // Without its log the table refuses writes on this connection
+            // (validation reports it).
+            if (c.sqlite3_column_type(st, 1) == c.SQLITE_NULL or key_len < 1 or key_len > capture_mod.max_key_columns) continue;
+            try self.acc.add(id, c.sqlite3_column_int64(st, 1) != 0, @intCast(key_len));
+        }
     }
 
     fn trackId(self: *Tracker, id: Id) Error!void {
@@ -750,8 +849,8 @@ pub const Tracker = struct {
         try self.requireState(id);
         if (try self.currentName(id)) |n| self.allocator.free(n) else return error.Orphaned;
         var stmt = try self.db.prepare(
-            \\insert or replace into main._zova_ct_consumers(id, name, incarnation, pos, expired, lag_limit, lease_ms, last_ack_ms)
-            \\select id, ?2, incarnation, rev, null, ?3, ?4, ?5 from main._zova_ct_state where id = ?1
+            \\insert or replace into main._zova_ct_consumers(id, name, incarnation, pos, expired, lag_limit, lease_ms, last_ack_ms, registration)
+            \\select id, ?2, incarnation, rev, null, ?3, ?4, ?5, ?6 from main._zova_ct_state where id = ?1
             \\returning pos
         );
         defer stmt.deinit();
@@ -760,6 +859,7 @@ pub const Tracker = struct {
         try stmt.bindInt64(3, options.lag_limit);
         try stmt.bindInt64(4, options.lease_ms);
         try stmt.bindInt64(5, now_ms);
+        try stmt.bindInt64(6, nonce());
         if (try stmt.step() != .row) return error.NotTracked;
         const pos = stmt.columnInt64(0);
         _ = try stmt.step();
@@ -780,14 +880,14 @@ pub const Tracker = struct {
         try self.db.commit();
     }
 
-    const Live = struct { pos: i64, head: i64 };
+    const Live = struct { pos: i64, head: i64, incarnation: i64, registration: i64 };
 
     /// The consumer's position, or why it cannot read; in the caller's
     /// transaction.
     fn live(self: *Tracker, id: Id, name: []const u8) Error!Live {
         if (!try objectExists(self.db, state_table)) return error.NotTracked;
         var stmt = try self.db.prepare(
-            \\select c.pos, c.expired, c.incarnation = s.incarnation, s.floor, s.rev
+            \\select c.pos, c.expired, c.incarnation = s.incarnation, s.floor, s.rev, s.incarnation, c.registration
             \\from main._zova_ct_state s left join main._zova_ct_consumers c on c.id = s.id and c.name = ?2
             \\where s.id = ?1
         );
@@ -801,7 +901,7 @@ pub const Tracker = struct {
         const pos = stmt.columnInt64(0);
         // Defensive: a live consumer is never below the floor.
         if (pos < stmt.columnInt64(3)) return error.Expired;
-        return .{ .pos = pos, .head = stmt.columnInt64(4) };
+        return .{ .pos = pos, .head = stmt.columnInt64(4), .incarnation = stmt.columnInt64(5), .registration = stmt.columnInt64(6) };
     }
 
     /// Why consumer `name` expired, if it did.
@@ -856,6 +956,197 @@ pub const Tracker = struct {
         }
         try w.writeAll(" order by rev, ");
         try keyList(w, key_len, "");
+        try w.writeAll(" limit ?2");
+    }
+
+    /// The tracking id of `main.table`, by its current name: the table its
+    /// capture triggers are on. A dropped table's history (an orphan) is
+    /// found by the name it was tracked under, when no tracked table has
+    /// that name now.
+    pub fn idOf(self: *Tracker, table: []const u8) Error!Id {
+        if (!try objectExists(self.db, state_table)) return error.NotTracked;
+        var stmt = try self.db.prepare(
+            \\select coalesce(
+            \\  (select cast(substr(name, 10, length(name) - 11) as integer) from main.sqlite_schema
+            \\    where type = 'trigger' and tbl_name = ?1 collate nocase and name glob '_zova_ct_[0-9]*_i'),
+            \\  (select s.id from main._zova_ct_state s where s.name = ?1 collate nocase
+            \\    and not exists (select 1 from main.sqlite_schema where type = 'trigger' and name = '_zova_ct_' || s.id || '_i')
+            \\    order by s.id desc limit 1))
+        );
+        defer stmt.deinit();
+        try stmt.bindText(1, table);
+        if (try stmt.step() != .row or stmt.columnType(0) == .null) return error.NotTracked;
+        return stmt.columnInt64(0);
+    }
+
+    /// Replace the table's budgets and hard-limit multipliers, then run the
+    /// bounded cleanup (`maintain`), which enforces them.
+    pub fn setBudgets(self: *Tracker, id: Id, budgets: Budgets, now_ms: i64) Error!void {
+        try budgets.check();
+        try self.db.beginDeclared(Footprint.main);
+        errdefer self.db.rollback() catch {};
+        try self.requireState(id);
+        {
+            var stmt = try self.db.prepare(
+                \\update main._zova_ct_state set key_budget = ?2, byte_budget = ?3,
+                \\  retained_multiplier = ?4, reclaimable_multiplier = ?5 where id = ?1
+            );
+            defer stmt.deinit();
+            try stmt.bindInt64(1, id);
+            try stmt.bindInt64(2, @intCast(budgets.keys));
+            try stmt.bindInt64(3, @intCast(budgets.bytes));
+            try stmt.bindInt64(4, budgets.retained_multiplier);
+            try stmt.bindInt64(5, budgets.reclaimable_multiplier);
+            try stmt.expectDone();
+        }
+        _ = try self.cleanup(id, now_ms);
+        try self.db.commit();
+    }
+
+    /// `read`: up to `limit` entries after `cursor` (null: after the
+    /// consumer's position), with the current rows when `rows`.
+    pub const ReadOptions = struct {
+        limit: u32 = 1000,
+        rows: bool = true,
+    };
+
+    /// Read a page of consumer `name`'s changes, and the rows they name, in
+    /// one snapshot: the caller's transaction when one is open (after its
+    /// buffered keys are flushed), else a read transaction of its own.
+    pub fn read(self: *Tracker, allocator: std.mem.Allocator, id: Id, name: []const u8, cursor: ?[]const u8, options: ReadOptions) Error!ReadPage {
+        if (options.limit == 0) return error.InvalidArgument;
+        var decoded: ?CursorToken = null;
+        if (cursor) |bytes| decoded = try CursorToken.decode(bytes);
+        const own = c.sqlite3_get_autocommit(self.db.handle) != 0;
+        if (own) {
+            try self.db.beginDeclared(Footprint.readOf(0));
+        } else {
+            try self.flushPending();
+        }
+        defer if (own) self.db.commit() catch {};
+        errdefer if (own) self.db.rollback() catch {};
+        return self.readIn(allocator, id, name, if (decoded) |*d| d else null, options);
+    }
+
+    fn readIn(self: *Tracker, allocator: std.mem.Allocator, id: Id, name: []const u8, cursor: ?*const CursorToken, options: ReadOptions) Error!ReadPage {
+        // A cursor names one tracking, history incarnation and registration
+        // of its consumer: after an untrack and track, a reset, or a
+        // registration since, it no longer resumes. An earlier tracking's
+        // cursor is refused before its consumer is looked up.
+        const bound = self.mutation != .cursor_unbound;
+        if (cursor) |cur| if (bound and cur.id != id) return error.IncarnationChanged;
+        const l = try self.live(id, name);
+        if (cursor) |cur| if (bound and (cur.incarnation != l.incarnation or cur.registration != l.registration)) return error.IncarnationChanged;
+        const table = try self.currentName(id) orelse return error.Orphaned;
+        defer self.allocator.free(table);
+        const key_len = try self.logKeyLen(id);
+        if (cursor) |cur| if (cur.len != 0 and cur.len != key_len) return error.InvalidArgument;
+        const columns = try self.keyColumns(table, try capture_mod.Key.read(self.db, "main", table));
+        defer freeColumns(self.allocator, columns);
+
+        var result: ReadPage = .{ .arena = .init(allocator), .head = l.head };
+        errdefer result.deinit();
+        const arena = result.arena.allocator();
+
+        const use_cursor = if (cursor) |cur| cur.rev >= l.pos else false;
+        var sql: std.Io.Writer.Allocating = .init(self.allocator);
+        defer sql.deinit();
+        writeReadSql(&sql.writer, id, table, columns, key_len, options.rows, if (use_cursor) cursor.?.len else null) catch return error.OutOfMemory;
+        sql.writer.writeByte(0) catch return error.OutOfMemory;
+        const text = sql.written();
+        var stmt = try self.db.prepare(text[0 .. text.len - 1 :0]);
+        defer stmt.deinit();
+        try stmt.bindInt64(1, l.pos);
+        try stmt.bindInt64(2, @as(i64, options.limit) + 1);
+        if (use_cursor) {
+            const cur = cursor.?;
+            try stmt.bindInt64(3, cur.rev);
+            for (cur.keys[0..cur.len], 4..) |v, i| try bindValue(&stmt, @intCast(i), v);
+        }
+
+        const row_start: usize = 1 + key_len + 1;
+        const column_count: usize = @intCast(c.sqlite3_column_count(stmt.handle));
+        if (options.rows) {
+            const names = try arena.alloc([]const u8, column_count - row_start);
+            for (names, row_start..) |*n, i| n.* = try arena.dupe(u8, std.mem.span(c.sqlite3_column_name(stmt.handle, @intCast(i)) orelse return error.OutOfMemory));
+            result.columns = names;
+        }
+        var entries: std.ArrayList(Entry) = .empty;
+        var extra_rev: ?i64 = null;
+        while (try stmt.step() == .row) {
+            const rev = stmt.columnInt64(0);
+            if (entries.items.len == options.limit) {
+                extra_rev = rev;
+                break;
+            }
+            const key = try arena.alloc(Value, key_len);
+            for (key, 1..) |*v, i| v.* = try columnValue(arena, &stmt, i);
+            var entry: Entry = .{ .rev = rev, .key = key, .row = .not_read };
+            if (options.rows) {
+                if (stmt.columnInt64(@intCast(1 + key_len)) != 0) {
+                    const values = try arena.alloc(Value, column_count - row_start);
+                    for (values, row_start..) |*v, i| v.* = try columnValue(arena, &stmt, i);
+                    entry.row = .{ .present = values };
+                } else entry.row = .deleted;
+            }
+            try entries.append(arena, entry);
+        }
+        result.entries = entries.items;
+        // Revisions are complete through `ack_revision`: every entry at or
+        // below it is in this page or an earlier one. Keys only move to
+        // later revisions, so resuming from the cursor misses none.
+        if (extra_rev) |next| {
+            const last = result.entries[result.entries.len - 1];
+            result.ack_revision = if (next > last.rev) last.rev else last.rev - 1;
+            result.cursor = try (CursorToken{ .id = id, .incarnation = l.incarnation, .registration = l.registration, .rev = last.rev, .len = key_len, .keys = keysOf(last.key) }).encode(arena);
+        } else {
+            result.reached_head = true;
+            result.ack_revision = l.head;
+            result.cursor = try (CursorToken{ .id = id, .incarnation = l.incarnation, .registration = l.registration, .rev = l.head }).encode(arena);
+        }
+        return result;
+    }
+
+    fn writeReadSql(w: *std.Io.Writer, id: Id, table: []const u8, columns: []const Column, key_len: u8, rows: bool, cursor_len: ?u8) !void {
+        try w.writeAll("select l.rev, ");
+        try keyList(w, key_len, "l.");
+        if (rows) {
+            if (columns.len == 0) {
+                try w.writeAll(", t.rowid is not null, t.*");
+            } else {
+                try w.writeAll(", t.");
+                try writeIdent(w, columns[0].name);
+                try w.writeAll(" is not null, t.*");
+            }
+        }
+        try w.print(" from main._zova_ct_log_{d} l", .{id});
+        if (rows) {
+            try w.writeAll(" left join main.");
+            try writeIdent(w, table);
+            try w.writeAll(" t on ");
+            if (columns.len == 0) {
+                try w.writeAll("t.rowid = l.k0");
+            } else for (columns, 0..) |col, i| {
+                if (i != 0) try w.writeAll(" and ");
+                try w.writeAll("t.");
+                try writeIdent(w, col.name);
+                try w.print(" = l.k{d}", .{i});
+            }
+        }
+        try w.writeAll(" where l.rev > ?1");
+        if (cursor_len) |len| {
+            if (len == 0) {
+                try w.writeAll(" and l.rev > ?3");
+            } else {
+                try w.writeAll(" and (l.rev, ");
+                try keyList(w, key_len, "l.");
+                try w.writeAll(") > (?3");
+                for (0..key_len) |i| try w.print(", ?{d}", .{i + 4});
+                try w.writeAll(")");
+            }
+        }
+        try w.writeAll(" order by l.rev, ");
+        try keyList(w, key_len, "l.");
         try w.writeAll(" limit ?2");
     }
 
@@ -1022,6 +1313,7 @@ pub const Tracker = struct {
             try stmt.bindInt64(1, id);
             if (try stmt.step() != .row) return error.NotTracked;
             st = .{
+                .id = id,
                 .name = null,
                 .incarnation = stmt.columnInt64(0),
                 .head = stmt.columnInt64(1),
@@ -1138,6 +1430,168 @@ pub const Tracker = struct {
         return err;
     }
 };
+
+/// A SQL value read by `Tracker.read`, owned by its page.
+pub const Value = union(enum) {
+    null,
+    integer: i64,
+    real: f64,
+    text: []const u8,
+    blob: []const u8,
+};
+
+/// A log entry: the key changed at revision `rev` (its latest change), and
+/// the row as of the page's snapshot.
+pub const Entry = struct {
+    rev: i64,
+    /// The key values, in key order; a rowid key is one integer.
+    key: []const Value,
+    row: Row,
+
+    pub const Row = union(enum) {
+        /// Rows were not requested.
+        not_read,
+        /// The row exists: its values, in `ReadPage.columns` order.
+        present: []const Value,
+        /// No row has the key: it was deleted, or its key changed.
+        deleted,
+    };
+};
+
+pub const ReadPage = struct {
+    arena: std.heap.ArenaAllocator,
+    entries: []const Entry = &.{},
+    /// The row columns' names, when rows were requested.
+    columns: []const []const u8 = &.{},
+    /// Resumes after this page (`CursorToken`, opaque to callers).
+    cursor: []const u8 = &.{},
+    /// Every change through this revision is in this page or an earlier
+    /// one: acknowledge it once they are applied.
+    ack_revision: i64 = 0,
+    /// The page ends at the snapshot's head: no entry after it.
+    reached_head: bool = false,
+    /// The head revision in the page's snapshot.
+    head: i64,
+
+    pub fn deinit(p: *ReadPage) void {
+        p.arena.deinit();
+    }
+};
+
+/// A read position: `rev` and the last key read at it, or no key (`len`
+/// 0) when every entry at or below `rev` was read. Bound to one tracking
+/// id, history incarnation and consumer registration. Encoded as opaque,
+/// versioned bytes: "ZCT" then version 1, then id, incarnation,
+/// registration and rev (i64, little-endian), the key count, and per key a
+/// type byte (0 null, 1 integer, 2 real, 3 text, 4 blob) with 8 bytes, or a
+/// u32 length and the bytes.
+pub const CursorToken = struct {
+    id: Id,
+    incarnation: i64,
+    registration: i64,
+    rev: i64,
+    len: u8 = 0,
+    keys: [capture_mod.max_key_columns]Value = @splat(.null),
+
+    const magic = "ZCT\x01";
+
+    pub fn encode(t: CursorToken, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+        var a: std.Io.Writer.Allocating = .init(allocator);
+        errdefer a.deinit();
+        const w = &a.writer;
+        (struct {
+            fn write(wr: *std.Io.Writer, tok: CursorToken) !void {
+                try wr.writeAll(magic);
+                for ([_]i64{ tok.id, tok.incarnation, tok.registration, tok.rev }) |n| try wr.writeInt(i64, n, .little);
+                try wr.writeByte(tok.len);
+                for (tok.keys[0..tok.len]) |v| switch (v) {
+                    .null => try wr.writeByte(0),
+                    .integer => |n| {
+                        try wr.writeByte(1);
+                        try wr.writeInt(i64, n, .little);
+                    },
+                    .real => |f| {
+                        try wr.writeByte(2);
+                        try wr.writeInt(u64, @bitCast(f), .little);
+                    },
+                    .text, .blob => |bytes| {
+                        try wr.writeByte(if (v == .text) 3 else 4);
+                        try wr.writeInt(u32, @intCast(bytes.len), .little);
+                        try wr.writeAll(bytes);
+                    },
+                };
+            }
+        }).write(w, t) catch return error.OutOfMemory;
+        return a.toOwnedSlice();
+    }
+
+    /// Text and blob keys point into `bytes`.
+    pub fn decode(bytes: []const u8) Error!CursorToken {
+        var r: std.Io.Reader = .fixed(bytes);
+        const head = r.take(magic.len) catch return error.InvalidArgument;
+        if (!std.mem.eql(u8, head, magic)) return error.InvalidArgument;
+        var t: CursorToken = .{
+            .id = r.takeInt(i64, .little) catch return error.InvalidArgument,
+            .incarnation = r.takeInt(i64, .little) catch return error.InvalidArgument,
+            .registration = r.takeInt(i64, .little) catch return error.InvalidArgument,
+            .rev = r.takeInt(i64, .little) catch return error.InvalidArgument,
+        };
+        t.len = r.takeByte() catch return error.InvalidArgument;
+        if (t.len > capture_mod.max_key_columns) return error.InvalidArgument;
+        for (t.keys[0..t.len]) |*v| {
+            const tag = r.takeByte() catch return error.InvalidArgument;
+            v.* = switch (tag) {
+                0 => .null,
+                1 => .{ .integer = r.takeInt(i64, .little) catch return error.InvalidArgument },
+                2 => .{ .real = @bitCast(r.takeInt(u64, .little) catch return error.InvalidArgument) },
+                3, 4 => blk: {
+                    const n = r.takeInt(u32, .little) catch return error.InvalidArgument;
+                    const data = r.take(n) catch return error.InvalidArgument;
+                    break :blk if (tag == 3) .{ .text = data } else .{ .blob = data };
+                },
+                else => return error.InvalidArgument,
+            };
+        }
+        if (r.seek != bytes.len) return error.InvalidArgument;
+        return t;
+    }
+};
+
+fn keysOf(key: []const Value) [capture_mod.max_key_columns]Value {
+    var keys: [capture_mod.max_key_columns]Value = @splat(.null);
+    @memcpy(keys[0..key.len], key);
+    return keys;
+}
+
+fn columnValue(arena: std.mem.Allocator, stmt: *sqlite.Statement, i: usize) error{OutOfMemory}!Value {
+    const col: c_int = @intCast(i);
+    return switch (c.sqlite3_column_type(stmt.handle, col)) {
+        c.SQLITE_INTEGER => .{ .integer = c.sqlite3_column_int64(stmt.handle, col) },
+        c.SQLITE_FLOAT => .{ .real = c.sqlite3_column_double(stmt.handle, col) },
+        c.SQLITE_TEXT => blk: {
+            const p = c.sqlite3_column_text(stmt.handle, col);
+            const n: usize = @intCast(c.sqlite3_column_bytes(stmt.handle, col));
+            break :blk .{ .text = if (p) |ptr| try arena.dupe(u8, ptr[0..n]) else "" };
+        },
+        c.SQLITE_BLOB => blk: {
+            const p: ?[*]const u8 = @ptrCast(c.sqlite3_column_blob(stmt.handle, col));
+            const n: usize = @intCast(c.sqlite3_column_bytes(stmt.handle, col));
+            break :blk .{ .blob = if (p) |ptr| try arena.dupe(u8, ptr[0..n]) else "" };
+        },
+        else => .null,
+    };
+}
+
+fn bindValue(stmt: *sqlite.Statement, i: c_int, v: Value) Error!void {
+    const rc = switch (v) {
+        .null => c.sqlite3_bind_null(stmt.handle, i),
+        .integer => |n| c.sqlite3_bind_int64(stmt.handle, i, n),
+        .real => |f| c.sqlite3_bind_double(stmt.handle, i, f),
+        .text => |t| c.sqlite3_bind_text64(stmt.handle, i, t.ptr, t.len, c.SQLITE_STATIC, c.SQLITE_UTF8),
+        .blob => |b| c.sqlite3_bind_blob64(stmt.handle, i, b.ptr, b.len, c.SQLITE_STATIC),
+    };
+    if (rc != c.SQLITE_OK) return error.SqliteError;
+}
 
 fn tagOf(buf: *[24]u8, id: Id) []const u8 {
     return std.fmt.bufPrint(buf, "{d}", .{id}) catch unreachable;

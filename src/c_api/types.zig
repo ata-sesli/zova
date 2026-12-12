@@ -95,6 +95,13 @@ pub const zova_status = enum(c_int) {
     PREPARED_ID_IN_USE = 110,
     PREPARED_MEMBER_CHANGED = 111,
     PREPARE_REPLICATED = 112,
+    TRACKING_BACKPRESSURE = 113,
+    TRACKING_EXPIRED = 114,
+    TRACKING_INCARNATION_CHANGED = 115,
+    TRACKING_NOT_TRACKED = 116,
+    TRACKING_ALREADY_TRACKED = 117,
+    TRACKING_CONSUMER_NOT_FOUND = 118,
+    TRACKING_ORPHANED = 119,
 };
 
 pub const zova_step_result = enum(c_int) {
@@ -848,6 +855,138 @@ pub const zova_replication_status = extern struct {
     retained_bytes: u64 = 0,
     invalidation_last_valid_k: u64 = 0,
     invalidation_time_ms: i64 = 0,
+};
+
+pub const zova_tracking_budgets = extern struct {
+    keys: u64 = 0,
+    bytes: u64 = 0,
+    retained_multiplier: u32 = 0,
+    reclaimable_multiplier: u32 = 0,
+};
+
+pub const zova_database_tracking_budgets_request = extern struct {
+    db: ?*zova_database = null,
+    table: ?[*:0]const u8 = null,
+    budgets: zova_tracking_budgets = .{},
+};
+
+pub const zova_tracking_consumer_options = extern struct {
+    lag_limit: i64 = 0,
+    lease_ms: i64 = 0,
+};
+
+pub const zova_database_register_tracking_consumer_request = extern struct {
+    db: ?*zova_database = null,
+    table: ?[*:0]const u8 = null,
+    consumer: ?[*:0]const u8 = null,
+    options: zova_tracking_consumer_options = .{},
+    out_revision: ?*i64 = null,
+};
+
+pub const zova_database_tracking_consumer_request = extern struct {
+    db: ?*zova_database = null,
+    table: ?[*:0]const u8 = null,
+    consumer: ?[*:0]const u8 = null,
+};
+
+pub const ZOVA_TRACKING_EXPIRY_NONE: u32 = 0;
+pub const ZOVA_TRACKING_EXPIRY_KEY_BUDGET: u32 = 1;
+pub const ZOVA_TRACKING_EXPIRY_BYTE_BUDGET: u32 = 2;
+pub const ZOVA_TRACKING_EXPIRY_LAG_LIMIT: u32 = 3;
+pub const ZOVA_TRACKING_EXPIRY_LEASE: u32 = 4;
+
+pub const zova_database_tracking_consumer_expiry_request = extern struct {
+    db: ?*zova_database = null,
+    table: ?[*:0]const u8 = null,
+    consumer: ?[*:0]const u8 = null,
+    out_expiry: ?*u32 = null,
+};
+
+pub const ZOVA_TRACKING_ROW_NOT_READ: u32 = 0;
+pub const ZOVA_TRACKING_ROW_PRESENT: u32 = 1;
+pub const ZOVA_TRACKING_ROW_DELETED: u32 = 2;
+
+pub const zova_tracking_entry = extern struct {
+    revision: i64 = 0,
+    key: ?[*]const zova_sql_value = null,
+    key_len: usize = 0,
+    row_state: u32 = ZOVA_TRACKING_ROW_NOT_READ,
+    reserved0: u32 = 0,
+    row: ?[*]const zova_sql_value = null,
+};
+
+/// Owned page. Free with `zova_tracking_page_free`.
+pub const zova_tracking_page = extern struct {
+    entries: ?[*]const zova_tracking_entry = null,
+    len: usize = 0,
+    columns: ?[*]const [*:0]const u8 = null,
+    column_count: usize = 0,
+    cursor: ?[*]const u8 = null,
+    cursor_len: usize = 0,
+    ack_revision: i64 = 0,
+    head: i64 = 0,
+    reached_head: u8 = 0,
+    internal: ?*anyopaque = null,
+};
+
+pub const zova_database_read_tracking_page_request = extern struct {
+    db: ?*zova_database = null,
+    table: ?[*:0]const u8 = null,
+    consumer: ?[*:0]const u8 = null,
+    cursor: ?[*]const u8 = null,
+    cursor_len: usize = 0,
+    limit: u32 = 0,
+    keys_only: u8 = 0,
+    out_page: ?*zova_tracking_page = null,
+};
+
+pub const zova_database_acknowledge_tracking_request = extern struct {
+    db: ?*zova_database = null,
+    table: ?[*:0]const u8 = null,
+    consumer: ?[*:0]const u8 = null,
+    revision: i64 = 0,
+};
+
+pub const zova_database_maintain_tracking_request = extern struct {
+    db: ?*zova_database = null,
+    table: ?[*:0]const u8 = null,
+    out_more: ?*u8 = null,
+};
+
+pub const zova_tracking_consumer_status = extern struct {
+    name: ?[*:0]const u8 = null,
+    revision: i64 = 0,
+    lag: i64 = 0,
+    expiry: u32 = ZOVA_TRACKING_EXPIRY_NONE,
+    stale: u8 = 0,
+};
+
+/// Owned status. Free with `zova_tracking_status_free`.
+pub const zova_tracking_status = extern struct {
+    id: i64 = 0,
+    table: ?[*:0]const u8 = null,
+    incarnation: i64 = 0,
+    head: i64 = 0,
+    floor: i64 = 0,
+    rows_retained: i64 = 0,
+    bytes_retained: i64 = 0,
+    rows_reclaimable: i64 = 0,
+    bytes_reclaimable: i64 = 0,
+    budgets: zova_tracking_budgets = .{},
+    enforcement_behind: u8 = 0,
+    oversized_revision: u8 = 0,
+    refused: u64 = 0,
+    physical_pages: i64 = -1,
+    consumers: ?[*]const zova_tracking_consumer_status = null,
+    consumer_count: usize = 0,
+    internal: ?*anyopaque = null,
+};
+
+pub const zova_database_tracking_status_request = extern struct {
+    db: ?*zova_database = null,
+    table: ?[*:0]const u8 = null,
+    physical_pages: u8 = 0,
+    out_status: ?*zova_tracking_status = null,
 };
 
 pub const zova_database_replication_status_request = extern struct {

@@ -31,6 +31,17 @@ export type {
   PreparedTransaction,
 } from "./prepared.js";
 export type {
+  TrackingBudgets,
+  TrackingConsumerOptions,
+  TrackingConsumerStatus,
+  TrackingEntry,
+  TrackingExpiryName,
+  TrackingPage,
+  TrackingReadOptions,
+  TrackingStatus,
+  TrackingValue,
+} from "./tracking.js";
+export type {
   InvalidationReasonName,
   ProducerOptions,
   ReplicationInvalidation,

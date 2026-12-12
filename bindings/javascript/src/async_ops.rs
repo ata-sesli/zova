@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use napi::bindgen_prelude::{
-    AsyncTask, BigInt, Either3, Either4, Float32Array, Int8Array, Uint16Array, Uint8Array,
+    AsyncTask, BigInt, Either3, Either4, Float32Array, Int8Array, ToNapiValue, TypeName,
+    Uint16Array, Uint8Array,
 };
 use napi::{Env, Result, Task};
 use napi_derive::napi;
@@ -23,6 +24,10 @@ use crate::replication::{
     NativeReplicationOptions, NativeReplicationPosition, NativeReplicationStatus,
 };
 use crate::subscription::NativeSubscription;
+use crate::tracking::{
+    NativeTrackingBudgets, NativeTrackingConsumerOptions, NativeTrackingPage,
+    NativeTrackingReadOptions, NativeTrackingStatus,
+};
 use crate::vector::{native_search_results, NativeVectorInput, NativeVectorSearchResult};
 
 #[cfg_attr(test, allow(dead_code))]
@@ -95,6 +100,53 @@ impl DatabaseTaskState {
     fn finish(self) {
         self.state.child_closed();
     }
+}
+
+type TrackingCall<O> = Box<dyn FnOnce(&zova::SharedDatabase) -> zova::Result<O> + Send>;
+
+/// One change-tracking call on the worker thread pool; `convert` makes its
+/// result a JavaScript value on the main thread.
+pub struct TrackingTask<O: Send + 'static, J> {
+    state: Option<DatabaseTaskState>,
+    call: Option<TrackingCall<O>>,
+    convert: fn(O) -> J,
+}
+
+impl<O: Send + 'static, J: ToNapiValue + TypeName> TrackingTask<O, J> {
+    fn new(
+        database: &NativeDatabase,
+        call: impl FnOnce(&zova::SharedDatabase) -> zova::Result<O> + Send + 'static,
+        convert: fn(O) -> J,
+    ) -> Result<AsyncTask<Self>> {
+        Ok(AsyncTask::new(Self {
+            state: Some(DatabaseTaskState::new(database)?),
+            call: Some(Box::new(call)),
+            convert,
+        }))
+    }
+}
+
+impl<O: Send + 'static, J: ToNapiValue + TypeName> Task for TrackingTask<O, J> {
+    type Output = O;
+    type JsValue = J;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let database = &self.state.as_ref().expect("task state").database;
+        (self.call.take().expect("task call"))(database).map_err(zova_error)
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok((self.convert)(output))
+    }
+
+    fn finally(mut self, _: Env) -> Result<()> {
+        self.state.take().expect("task state").finish();
+        Ok(())
+    }
+}
+
+fn unit(value: ()) {
+    value
 }
 
 pub struct ExecTask {
@@ -1281,6 +1333,137 @@ impl NativeDatabase {
             op: ReplicationOp::Remint,
             state: Some(DatabaseTaskState::new(self)?),
         }))
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn async_track_table(
+        &self,
+        table: String,
+        budgets: NativeTrackingBudgets,
+    ) -> Result<AsyncTask<TrackingTask<(), ()>>> {
+        let budgets = crate::tracking::budgets(budgets)?;
+        TrackingTask::new(self, move |db| db.track_table(&table, budgets), unit)
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn async_untrack_table(&self, table: String) -> Result<AsyncTask<TrackingTask<(), ()>>> {
+        TrackingTask::new(self, move |db| db.untrack_table(&table), unit)
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn async_set_tracking_budgets(
+        &self,
+        table: String,
+        budgets: NativeTrackingBudgets,
+    ) -> Result<AsyncTask<TrackingTask<(), ()>>> {
+        let budgets = crate::tracking::budgets(budgets)?;
+        TrackingTask::new(
+            self,
+            move |db| db.set_tracking_budgets(&table, budgets),
+            unit,
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<number>")]
+    pub fn async_register_tracking_consumer(
+        &self,
+        table: String,
+        consumer: String,
+        options: Option<NativeTrackingConsumerOptions>,
+    ) -> Result<AsyncTask<TrackingTask<i64, f64>>> {
+        let options = crate::tracking::consumer_options(options)?;
+        TrackingTask::new(
+            self,
+            move |db| db.register_tracking_consumer(&table, &consumer, options),
+            |revision| revision as f64,
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn async_unregister_tracking_consumer(
+        &self,
+        table: String,
+        consumer: String,
+    ) -> Result<AsyncTask<TrackingTask<(), ()>>> {
+        TrackingTask::new(
+            self,
+            move |db| db.unregister_tracking_consumer(&table, &consumer),
+            unit,
+        )
+    }
+
+    #[napi(
+        ts_return_type = "Promise<\"key_budget\" | \"byte_budget\" | \"lag_limit\" | \"lease\" | null>"
+    )]
+    pub fn async_tracking_consumer_expiry(
+        &self,
+        table: String,
+        consumer: String,
+    ) -> Result<AsyncTask<TrackingTask<Option<zova::TrackingExpiry>, Option<String>>>> {
+        TrackingTask::new(
+            self,
+            move |db| db.tracking_consumer_expiry(&table, &consumer),
+            crate::tracking::expiry_name,
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<NativeTrackingPage>")]
+    pub fn async_read_tracking_page(
+        &self,
+        table: String,
+        consumer: String,
+        cursor: Option<Uint8Array>,
+        options: Option<NativeTrackingReadOptions>,
+    ) -> Result<AsyncTask<TrackingTask<zova::TrackingPage, NativeTrackingPage>>> {
+        let cursor = cursor.map(|c| c.to_vec());
+        let options = crate::tracking::read_options(options);
+        TrackingTask::new(
+            self,
+            move |db| db.read_tracking_page(&table, &consumer, cursor.as_deref(), options),
+            NativeTrackingPage::from,
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn async_acknowledge_tracking(
+        &self,
+        table: String,
+        consumer: String,
+        revision: f64,
+    ) -> Result<AsyncTask<TrackingTask<(), ()>>> {
+        let revision = crate::tracking::revision(revision)?;
+        TrackingTask::new(
+            self,
+            move |db| db.acknowledge_tracking(&table, &consumer, revision),
+            unit,
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<boolean>")]
+    pub fn async_maintain_tracking(
+        &self,
+        table: String,
+    ) -> Result<AsyncTask<TrackingTask<bool, bool>>> {
+        TrackingTask::new(self, move |db| db.maintain_tracking(&table), |more| more)
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn async_reset_tracking(&self, table: String) -> Result<AsyncTask<TrackingTask<(), ()>>> {
+        TrackingTask::new(self, move |db| db.reset_tracking(&table), unit)
+    }
+
+    #[napi(ts_return_type = "Promise<NativeTrackingStatus>")]
+    pub fn async_tracking_status(
+        &self,
+        table: String,
+        physical_pages: Option<bool>,
+    ) -> Result<AsyncTask<TrackingTask<zova::TrackingStatus, NativeTrackingStatus>>> {
+        let physical_pages = physical_pages.unwrap_or(false);
+        TrackingTask::new(
+            self,
+            move |db| db.tracking_status(&table, physical_pages),
+            NativeTrackingStatus::from,
+        )
     }
 
     #[napi(ts_return_type = "Promise<NativeReplicationStatus>")]

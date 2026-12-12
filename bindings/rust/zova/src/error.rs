@@ -118,6 +118,24 @@ pub enum Status {
     /// Prepared transactions are not available on a replication-enabled
     /// set. Nothing was prepared.
     PrepareReplicated,
+    /// A write to a tracked table while its change history is over a hard
+    /// limit. The statement changed nothing; retry after an acknowledgement or
+    /// maintenance makes progress.
+    TrackingBackpressure,
+    /// The tracking consumer expired; register it again.
+    TrackingExpired,
+    /// The table's tracking history was reset, retracked, or the consumer was
+    /// registered again since the cursor was issued.
+    TrackingIncarnationChanged,
+    /// The table is not tracked.
+    TrackingNotTracked,
+    /// The table is already tracked.
+    TrackingAlreadyTracked,
+    /// No tracking consumer of that name is registered for the table.
+    TrackingConsumerNotFound,
+    /// The tracked table was dropped; untrack it by the name it was tracked
+    /// under.
+    TrackingOrphaned,
     Unknown(i32),
 }
 
@@ -196,6 +214,13 @@ impl Status {
             zova_sys::ZOVA_PREPARED_ID_IN_USE => Self::PreparedIdInUse,
             zova_sys::ZOVA_PREPARED_MEMBER_CHANGED => Self::PreparedMemberChanged,
             zova_sys::ZOVA_PREPARE_REPLICATED => Self::PrepareReplicated,
+            zova_sys::ZOVA_TRACKING_BACKPRESSURE => Self::TrackingBackpressure,
+            zova_sys::ZOVA_TRACKING_EXPIRED => Self::TrackingExpired,
+            zova_sys::ZOVA_TRACKING_INCARNATION_CHANGED => Self::TrackingIncarnationChanged,
+            zova_sys::ZOVA_TRACKING_NOT_TRACKED => Self::TrackingNotTracked,
+            zova_sys::ZOVA_TRACKING_ALREADY_TRACKED => Self::TrackingAlreadyTracked,
+            zova_sys::ZOVA_TRACKING_CONSUMER_NOT_FOUND => Self::TrackingConsumerNotFound,
+            zova_sys::ZOVA_TRACKING_ORPHANED => Self::TrackingOrphaned,
             other => Self::Unknown(other),
         }
     }
@@ -274,6 +299,13 @@ impl Status {
             Self::PreparedIdInUse => zova_sys::ZOVA_PREPARED_ID_IN_USE,
             Self::PreparedMemberChanged => zova_sys::ZOVA_PREPARED_MEMBER_CHANGED,
             Self::PrepareReplicated => zova_sys::ZOVA_PREPARE_REPLICATED,
+            Self::TrackingBackpressure => zova_sys::ZOVA_TRACKING_BACKPRESSURE,
+            Self::TrackingExpired => zova_sys::ZOVA_TRACKING_EXPIRED,
+            Self::TrackingIncarnationChanged => zova_sys::ZOVA_TRACKING_INCARNATION_CHANGED,
+            Self::TrackingNotTracked => zova_sys::ZOVA_TRACKING_NOT_TRACKED,
+            Self::TrackingAlreadyTracked => zova_sys::ZOVA_TRACKING_ALREADY_TRACKED,
+            Self::TrackingConsumerNotFound => zova_sys::ZOVA_TRACKING_CONSUMER_NOT_FOUND,
+            Self::TrackingOrphaned => zova_sys::ZOVA_TRACKING_ORPHANED,
             Self::Unknown(code) => code,
         }
     }

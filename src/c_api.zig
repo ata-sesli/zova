@@ -142,6 +142,28 @@ pub const zova_database_enable_replication_request = internal.zova_database_enab
 pub const zova_database_set_replication_options_request = internal.zova_database_set_replication_options_request;
 pub const zova_replication_status = internal.zova_replication_status;
 pub const zova_database_replication_status_request = internal.zova_database_replication_status_request;
+pub const zova_tracking_budgets = internal.zova_tracking_budgets;
+pub const zova_database_tracking_budgets_request = internal.zova_database_tracking_budgets_request;
+pub const zova_tracking_consumer_options = internal.zova_tracking_consumer_options;
+pub const zova_database_register_tracking_consumer_request = internal.zova_database_register_tracking_consumer_request;
+pub const zova_database_tracking_consumer_request = internal.zova_database_tracking_consumer_request;
+pub const zova_database_tracking_consumer_expiry_request = internal.zova_database_tracking_consumer_expiry_request;
+pub const zova_tracking_entry = internal.zova_tracking_entry;
+pub const zova_tracking_page = internal.zova_tracking_page;
+pub const zova_database_read_tracking_page_request = internal.zova_database_read_tracking_page_request;
+pub const zova_database_acknowledge_tracking_request = internal.zova_database_acknowledge_tracking_request;
+pub const zova_database_maintain_tracking_request = internal.zova_database_maintain_tracking_request;
+pub const zova_tracking_consumer_status = internal.zova_tracking_consumer_status;
+pub const zova_tracking_status = internal.zova_tracking_status;
+pub const zova_database_tracking_status_request = internal.zova_database_tracking_status_request;
+pub const ZOVA_TRACKING_EXPIRY_NONE = internal.ZOVA_TRACKING_EXPIRY_NONE;
+pub const ZOVA_TRACKING_EXPIRY_KEY_BUDGET = internal.ZOVA_TRACKING_EXPIRY_KEY_BUDGET;
+pub const ZOVA_TRACKING_EXPIRY_BYTE_BUDGET = internal.ZOVA_TRACKING_EXPIRY_BYTE_BUDGET;
+pub const ZOVA_TRACKING_EXPIRY_LAG_LIMIT = internal.ZOVA_TRACKING_EXPIRY_LAG_LIMIT;
+pub const ZOVA_TRACKING_EXPIRY_LEASE = internal.ZOVA_TRACKING_EXPIRY_LEASE;
+pub const ZOVA_TRACKING_ROW_NOT_READ = internal.ZOVA_TRACKING_ROW_NOT_READ;
+pub const ZOVA_TRACKING_ROW_PRESENT = internal.ZOVA_TRACKING_ROW_PRESENT;
+pub const ZOVA_TRACKING_ROW_DELETED = internal.ZOVA_TRACKING_ROW_DELETED;
 pub const zova_database_read_envelope_request = internal.zova_database_read_envelope_request;
 pub const zova_producer_open_request = internal.zova_producer_open_request;
 pub const ZOVA_REPLICATION_REASON_NONE = internal.ZOVA_REPLICATION_REASON_NONE;
@@ -721,6 +743,58 @@ pub fn zova_database_commit_token(db: ?*zova_database, out_token: ?*zova_replica
 
 pub fn zova_replication_token_position(token: ?*const zova_replication_token, out_position: ?*zova_replication_position) callconv(.c) zova_status {
     return internal.zova_replication_token_position(token, out_position);
+}
+
+pub fn zova_database_track_table(request: ?*const zova_database_tracking_budgets_request) callconv(.c) zova_status {
+    return internal.zova_database_track_table(request);
+}
+
+pub fn zova_database_untrack_table(db: ?*zova_database, table: ?[*:0]const u8) callconv(.c) zova_status {
+    return internal.zova_database_untrack_table(db, table);
+}
+
+pub fn zova_database_set_tracking_budgets(request: ?*const zova_database_tracking_budgets_request) callconv(.c) zova_status {
+    return internal.zova_database_set_tracking_budgets(request);
+}
+
+pub fn zova_database_register_tracking_consumer(request: ?*const zova_database_register_tracking_consumer_request) callconv(.c) zova_status {
+    return internal.zova_database_register_tracking_consumer(request);
+}
+
+pub fn zova_database_unregister_tracking_consumer(request: ?*const zova_database_tracking_consumer_request) callconv(.c) zova_status {
+    return internal.zova_database_unregister_tracking_consumer(request);
+}
+
+pub fn zova_database_tracking_consumer_expiry(request: ?*const zova_database_tracking_consumer_expiry_request) callconv(.c) zova_status {
+    return internal.zova_database_tracking_consumer_expiry(request);
+}
+
+pub fn zova_database_read_tracking_page(request: ?*const zova_database_read_tracking_page_request) callconv(.c) zova_status {
+    return internal.zova_database_read_tracking_page(request);
+}
+
+pub fn zova_tracking_page_free(page: ?*zova_tracking_page) callconv(.c) void {
+    return internal.zova_tracking_page_free(page);
+}
+
+pub fn zova_database_acknowledge_tracking(request: ?*const zova_database_acknowledge_tracking_request) callconv(.c) zova_status {
+    return internal.zova_database_acknowledge_tracking(request);
+}
+
+pub fn zova_database_maintain_tracking(request: ?*const zova_database_maintain_tracking_request) callconv(.c) zova_status {
+    return internal.zova_database_maintain_tracking(request);
+}
+
+pub fn zova_database_reset_tracking(db: ?*zova_database, table: ?[*:0]const u8) callconv(.c) zova_status {
+    return internal.zova_database_reset_tracking(db, table);
+}
+
+pub fn zova_database_tracking_status(request: ?*const zova_database_tracking_status_request) callconv(.c) zova_status {
+    return internal.zova_database_tracking_status(request);
+}
+
+pub fn zova_tracking_status_free(status: ?*zova_tracking_status) callconv(.c) void {
+    return internal.zova_tracking_status_free(status);
 }
 
 pub fn zova_database_export_bootstrap(request: ?*const zova_database_export_bootstrap_request) callconv(.c) zova_status {

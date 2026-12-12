@@ -180,6 +180,13 @@ fn fixedMessage(err: anyerror) ?[]const u8 {
         error.PreparedMemberChanged => "a store the prepared transaction writes changed since its prepare; nothing was applied and the transaction stays prepared",
         error.PrepareReplicated => "prepared transactions are not available on a replication-enabled set",
         error.BoundStoreLimit => "every bound-store slot is taken: a database binds at most 30 stores; unbind a store first",
+        error.TrackingBackpressure => "the tracked table's history is over a hard limit; retry the write after an acknowledgement or maintenance makes progress",
+        error.TrackingExpired => "the tracking consumer expired; its expiry names the reason; register it again",
+        error.TrackingIncarnationChanged => "the table's tracking history or the consumer's registration changed since the cursor was issued; register again or read without the cursor",
+        error.TrackingNotTracked => "the table is not tracked",
+        error.TrackingAlreadyTracked => "the table is already tracked",
+        error.TrackingConsumerNotFound => "no tracking consumer of that name is registered for the table",
+        error.TrackingOrphaned => "the tracked table was dropped; untrack it by the name it was tracked under",
         else => null,
     };
 }
@@ -260,6 +267,13 @@ fn statusFromError(err: anyerror) zova_status {
         error.PreparedIdInUse => .PREPARED_ID_IN_USE,
         error.PreparedMemberChanged => .PREPARED_MEMBER_CHANGED,
         error.PrepareReplicated => .PREPARE_REPLICATED,
+        error.TrackingBackpressure => .TRACKING_BACKPRESSURE,
+        error.TrackingExpired => .TRACKING_EXPIRED,
+        error.TrackingIncarnationChanged => .TRACKING_INCARNATION_CHANGED,
+        error.TrackingNotTracked => .TRACKING_NOT_TRACKED,
+        error.TrackingAlreadyTracked => .TRACKING_ALREADY_TRACKED,
+        error.TrackingConsumerNotFound => .TRACKING_CONSUMER_NOT_FOUND,
+        error.TrackingOrphaned => .TRACKING_ORPHANED,
         error.InvalidArgument => .INVALID_ARGUMENT,
         else => .SQLITE_ERROR,
     };
@@ -355,6 +369,13 @@ fn statusName(status: c_int) [*:0]const u8 {
         @backingInt(zova_status.PREPARED_ID_IN_USE) => "ZOVA_PREPARED_ID_IN_USE",
         @backingInt(zova_status.PREPARED_MEMBER_CHANGED) => "ZOVA_PREPARED_MEMBER_CHANGED",
         @backingInt(zova_status.PREPARE_REPLICATED) => "ZOVA_PREPARE_REPLICATED",
+        @backingInt(zova_status.TRACKING_BACKPRESSURE) => "ZOVA_TRACKING_BACKPRESSURE",
+        @backingInt(zova_status.TRACKING_EXPIRED) => "ZOVA_TRACKING_EXPIRED",
+        @backingInt(zova_status.TRACKING_INCARNATION_CHANGED) => "ZOVA_TRACKING_INCARNATION_CHANGED",
+        @backingInt(zova_status.TRACKING_NOT_TRACKED) => "ZOVA_TRACKING_NOT_TRACKED",
+        @backingInt(zova_status.TRACKING_ALREADY_TRACKED) => "ZOVA_TRACKING_ALREADY_TRACKED",
+        @backingInt(zova_status.TRACKING_CONSUMER_NOT_FOUND) => "ZOVA_TRACKING_CONSUMER_NOT_FOUND",
+        @backingInt(zova_status.TRACKING_ORPHANED) => "ZOVA_TRACKING_ORPHANED",
         else => "ZOVA_UNKNOWN_STATUS",
     };
 }

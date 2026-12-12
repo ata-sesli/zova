@@ -100,7 +100,14 @@ const (
 	StatusPreparedMemberChanged Status = C.ZOVA_PREPARED_MEMBER_CHANGED
 	// StatusPrepareReplicated: prepared transactions are not available on a
 	// replication-enabled set. Nothing was prepared.
-	StatusPrepareReplicated Status = C.ZOVA_PREPARE_REPLICATED
+	StatusPrepareReplicated          Status = C.ZOVA_PREPARE_REPLICATED
+	StatusTrackingBackpressure       Status = C.ZOVA_TRACKING_BACKPRESSURE
+	StatusTrackingExpired            Status = C.ZOVA_TRACKING_EXPIRED
+	StatusTrackingIncarnationChanged Status = C.ZOVA_TRACKING_INCARNATION_CHANGED
+	StatusTrackingNotTracked         Status = C.ZOVA_TRACKING_NOT_TRACKED
+	StatusTrackingAlreadyTracked     Status = C.ZOVA_TRACKING_ALREADY_TRACKED
+	StatusTrackingConsumerNotFound   Status = C.ZOVA_TRACKING_CONSUMER_NOT_FOUND
+	StatusTrackingOrphaned           Status = C.ZOVA_TRACKING_ORPHANED
 )
 
 // Step is the result of advancing a prepared statement.

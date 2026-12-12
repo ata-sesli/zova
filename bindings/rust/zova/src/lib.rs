@@ -30,6 +30,7 @@ mod shared;
 mod sql_function;
 mod statement;
 mod store_view;
+mod tracking;
 mod vector;
 mod wal;
 
@@ -89,6 +90,10 @@ pub use shared::{
 pub use sql_function::{SqlFunctionFlags, SqlFunctionResult, SqlValue};
 pub use statement::{ColumnType, OwnedStatement, Statement, Step};
 pub use store_view::{GraphStoreView, ObjectStoreView, StoreView, VectorStoreView};
+pub use tracking::{
+    TrackingBudgets, TrackingConsumerOptions, TrackingConsumerStatus, TrackingEntry,
+    TrackingExpiry, TrackingPage, TrackingReadOptions, TrackingRow, TrackingStatus, TrackingValue,
+};
 pub use vector::{
     Vector, VectorCollectionInfo, VectorCollectionOptions, VectorElementType, VectorInput,
     VectorMetric, VectorMultiI8Aggregation, VectorMultiI8SearchMode, VectorMultiI8SearchOptions,

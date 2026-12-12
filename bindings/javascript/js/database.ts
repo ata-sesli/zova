@@ -39,6 +39,14 @@ import {
 } from "./object.js";
 import { sqlFunctionTrampoline } from "./sql-function.js";
 import type { SqlFunction, SqlFunctionOptions } from "./sql-function.js";
+import type {
+  TrackingBudgets,
+  TrackingConsumerOptions,
+  TrackingExpiryName,
+  TrackingPage,
+  TrackingReadOptions,
+  TrackingStatus,
+} from "./tracking.js";
 import { CommitToken } from "./replication.js";
 import { nativeMembers } from "./prepared.js";
 import type {
@@ -442,6 +450,86 @@ export class Database {
    */
   setReplicationOptions(options?: ReplicationOptions): void {
     callNative(() => this.#native.setReplicationOptions(options));
+  }
+
+  /**
+   * Track `table` (a table of main, by its current name): record the keys its
+   * writes change, by revision, for named consumers. Throws
+   * `ZOVA_TRACKING_ALREADY_TRACKED`. Every handle except a replication
+   * standby records its writes; a plain SQLite connection cannot write a
+   * tracked table.
+   */
+  trackTable(table: string, budgets: TrackingBudgets): void {
+    callNative(() => this.#native.trackTable(table, budgets));
+  }
+
+  /** Stop tracking `table`; an orphaned table goes by the name it was tracked under. */
+  untrackTable(table: string): void {
+    callNative(() => this.#native.untrackTable(table));
+  }
+
+  /** Replace a tracked table's budgets; they apply at once. */
+  setTrackingBudgets(table: string, budgets: TrackingBudgets): void {
+    callNative(() => this.#native.setTrackingBudgets(table, budgets));
+  }
+
+  /**
+   * Register `consumer` (or register it again) at the head; returns the
+   * revision after which it reads. Registering again replaces the options,
+   * clears an expiry and invalidates its earlier cursors.
+   */
+  registerTrackingConsumer(
+    table: string,
+    consumer: string,
+    options?: TrackingConsumerOptions,
+  ): number {
+    return callNative(() => this.#native.registerTrackingConsumer(table, consumer, options));
+  }
+
+  unregisterTrackingConsumer(table: string, consumer: string): void {
+    callNative(() => this.#native.unregisterTrackingConsumer(table, consumer));
+  }
+
+  /** Why `consumer` expired, or null while it is live. */
+  trackingConsumerExpiry(table: string, consumer: string): TrackingExpiryName | null {
+    return callNative(() => this.#native.trackingConsumerExpiry(table, consumer));
+  }
+
+  /**
+   * Read the changes after `cursor` (unset: after the consumer's acknowledged
+   * revision) in one snapshot: the open transaction's, or a read transaction
+   * of its own. A cursor from before an untrack and track, a reset or a new
+   * registration throws `ZOVA_TRACKING_INCARNATION_CHANGED`.
+   */
+  readTrackingPage(
+    table: string,
+    consumer: string,
+    cursor?: Uint8Array | null,
+    options?: TrackingReadOptions,
+  ): TrackingPage {
+    return callNative(() =>
+      this.#native.readTrackingPage(table, consumer, cursor ?? undefined, options),
+    ) as TrackingPage;
+  }
+
+  /** `consumer` applied every change through `revision` (at most the head). */
+  acknowledgeTracking(table: string, consumer: string, revision: number): void {
+    callNative(() => this.#native.acknowledgeTracking(table, consumer, revision));
+  }
+
+  /** One bounded maintenance transaction; true while work remains. */
+  maintainTracking(table: string): boolean {
+    return callNative(() => this.#native.maintainTracking(table));
+  }
+
+  /** Drop the table's history and start a new incarnation. */
+  resetTracking(table: string): void {
+    callNative(() => this.#native.resetTracking(table));
+  }
+
+  /** The table's tracking state; `physicalPages` counts the history's pages. */
+  trackingStatus(table: string, physicalPages = false): TrackingStatus {
+    return callNative(() => this.#native.trackingStatus(table, physicalPages)) as TrackingStatus;
   }
 
   /** Alpha: the replication status of this set; `enabled` is false without replication. */
