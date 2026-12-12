@@ -107,6 +107,10 @@ catch-ups inside open writer transactions.
 
 ## Performance (G2/G3)
 
+The G3 limits in force are the per-workload limits APPROVED on
+2026-12-12 (section "Qualification (2026-12-12)" below). The earlier G3
+limits in this section and the next ones are kept as history.
+
 Benchmark: `zig build bench-change-capture -Doptimize=ReleaseFast -- <tmpfs
 dir>`, 7 interleaved passes, medians; plain-WAL Zova database on
 `/dev/shm`. Tracker variants run maintenance, untimed, before each timed
@@ -630,10 +634,11 @@ runs; untimed here).
 ## Qualification (2026-12-12)
 
 The user decided to start qualification without another general
-optimization round. The per-workload G3 limits below are **provisional
-candidates only**. They are not approved G3 limits and do not change the
-G3 limits above. Final numbers will be set after this report. G2 stays
-unchanged.
+optimization round. After this report, the user **APPROVED (2026-12-12)**
+the per-workload G3 limits below. They replace the earlier G3 limits in
+this note. G2 is unchanged.
+
+Overhead against the matching untracked baseline, in us:
 
 | workload | one-row (us) | batched I/U/D (us/row) | batched REPLACE (us/row) |
 |---|---|---|---|
@@ -643,8 +648,20 @@ unchanged.
 | composite logged | 50 | 8 | 20 |
 | composite retained | 75 | 10 | 25 |
 
-Multi-table transactions: per-table budget in principle, and the 1/2/4/8
-scaling must stay roughly linear.
+Multi-table transactions: the variant's limits apply per tracked table
+written in the transaction. The 1/2/4/8-table table below is the scaling
+baseline.
+
+Every measurement in this section is kept as a regression baseline. Two
+costs are tracked in the 2.0 performance investigation #450, which is not
+a C3 merge blocker unless it finds a correctness defect:
+
+- the prepared-transaction p99 overhead (prepared4: 623 -> 1146 us);
+- the split-member multi-writer CWAL retry amplification (0.26 -> 0.57
+  retries per operation).
+
+`Tracker.reclaim` stays unchanged, and so does the 64 KiB
+statement-journal threshold. No further C3 optimization rounds.
 
 Method for every table here:
 
@@ -658,7 +675,7 @@ Method for every table here:
 
 ### Single writer, plain WAL and CWAL
 
-| variant | protocol | absolute one-row I/U/D/R | overhead one-row I/U/D/R | overhead batched I/U/D/R | max spread one-row; batched | candidate |
+| variant | protocol | absolute one-row I/U/D/R | overhead one-row I/U/D/R | overhead batched I/U/D/R | max spread one-row; batched | G3 (approved) |
 |---|---|---|---|---|---|---|
 | none | plain | 22.5 / 16.7 / 21.9 / 26.9 (batched 1.11 / 0.65 / 1.02 / 1.98) | | | | |
 | none | cwal | 23.5 / 17.5 / 22.6 / 28.1 (batched 1.17 / 0.70 / 1.09 / 2.07) | | | | |
@@ -694,7 +711,7 @@ passes): within noise of the default.
 | keyed | 34.3 / 35.3 / 36.6 / 41.8 | 5.49 / 5.33 / 6.05 / 16.03 |
 | keyed_retained | 34.9 / 43.8 / 44.6 / 59.6 | 6.47 / 8.04 / 8.70 / 20.67 |
 
-### Multi-table transactions
+### Multi-table transactions (scaling baseline)
 
 multiN_logged minus multiN_none; each timed transaction writes `t` and
 N - 1 more tracked tables. A benchmark defect inflated the earlier
@@ -738,7 +755,7 @@ are counted per operation.
 - Split (different members): the vector writer is unaffected.
 - The `t` writer already retries untracked (0.26/op, spread 1.5). CWAL
   causes that, and tracking does not: it raises the rate to about 0.57,
-  plausibly through the longer commit.
+  plausibly through the longer commit. Attribution is in #450.
 - New CWAL-specific cost: prepared transactions.
   - Tracking adds about 155 us p50 to a prepared transaction, against
     about 36 us to a direct commit.
@@ -748,8 +765,8 @@ are counted per operation.
     about 25 us each account for the p50 delta. This is consistent with
     the measurements but not proven per page.
   - The prepared4 tracked p99 (+523) is stable across passes (spread
-    29). It is not attributed and needs a closer look before G3
-    approval if prepared latency is in scope.
+    29). It is not attributed here; attribution and any optimization are
+    in #450.
 
 ### Tracker.reclaim (`bench-change-capture <dir> reclaim <rows> [plain|cwal]`)
 
