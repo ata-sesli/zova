@@ -638,3 +638,32 @@ test "replication cannot be enabled, nor CWAL disabled, while a prepared transac
     try std.testing.expectEqual(.row, try stmt.step());
     try std.testing.expectEqual(@as(i64, 4), stmt.columnInt64(0));
 }
+
+test "a prepared transaction on a protected set commits over its base after checkpoints (#405)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createEnabledSet(&paths);
+    var xid: [16]u8 = @splat(0x5d);
+    xid[0] = 2;
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    try db.exec("insert into t values (4)");
+    const conn = db.cwal_conn.?;
+    try conn.beginDeclared(1, 1);
+    try conn.exec("insert into main.t values (5)");
+    try conn.prepare(xid);
+    // Page 1's bytes 18/19 are 3 on disk and 2 to SQLite: a checkpoint
+    // writes the base's page 1 back to the file, still protected.
+    _ = try db.checkpoint(.truncate);
+    try expectProtectedFiles(&paths);
+    // A disable needs the set alone, which the hold refuses.
+    try std.testing.expectError(error.Busy, db.disableReplication());
+    const resolver = db.cwal_conn.?;
+    try std.testing.expect((try resolver.resolveOutcome(xid, true)).recorded);
+    try std.testing.expectEqual(@as(u64, 0), resolver.stats.base_mismatches);
+    try std.testing.expectEqual(@as(i64, 5), try queryCount(&db, "select count(*) from t"));
+    try std.testing.expect(db.replicationEnabled());
+}
