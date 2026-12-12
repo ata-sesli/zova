@@ -40,6 +40,7 @@ const salvageCommand = @import("cli/salvage.zig").salvageCommand;
 const splitCommand = @import("cli/stores.zig").splitCommand;
 const statsCommand = @import("cli/inspect.zig").statsCommand;
 const tablesCommand = @import("cli/inspect.zig").tablesCommand;
+const trackingCommand = @import("cli/tracking.zig").trackingCommand;
 const usageError = @import("cli/render.zig").usageError;
 const vectorCollectionCommand = @import("cli/inspect.zig").vectorCollectionCommand;
 const vectorStoreCommand = @import("cli/stores.zig").vectorStoreCommand;
@@ -191,6 +192,9 @@ pub fn runWithOptions(
     }
     if (std.mem.eql(u8, command, "replication")) {
         return replicationCommand(ctx, allocator, parsed_args[2..], stdout, stderr);
+    }
+    if (std.mem.eql(u8, command, "tracking")) {
+        return trackingCommand(ctx, allocator, parsed_args[2..], stdout, stderr);
     }
 
     try stderr.print("unknown command: {s}\n\n", .{command});

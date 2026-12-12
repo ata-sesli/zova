@@ -63,6 +63,10 @@ pub const Error = error{
     /// A replicated CWAL set's backpressure policy refused a write while
     /// the replication copy lags by its limit (#361, zova_error.zig).
     ReplicationBackpressure,
+    /// A tracked table's history is over a hard limit after the bounded
+    /// cleanup, so the write statement was refused (#408, #413). Retry
+    /// after an acknowledgement or maintenance makes progress.
+    TrackingBackpressure,
 };
 
 pub fn sqlAfterTrivia(sql: []const u8) []const u8 {
@@ -278,6 +282,10 @@ fn recordFailureText(handle: *c.sqlite3, err: Error, text: []const u8) Error {
 
 /// A SQLite call on `handle` returned `rc`.
 fn failed(handle: *c.sqlite3, rc: c_int) Error {
+    // Change tracking's backpressure: RAISE(ABORT, 'TrackingBackpressure')
+    // in a capture trigger (change_tracking.zig).
+    if (rc & 0xff == c.SQLITE_CONSTRAINT and std.mem.eql(u8, std.mem.span(c.sqlite3_errmsg(handle)), "TrackingBackpressure"))
+        return recordFailure(handle, error.TrackingBackpressure);
     if (rc & 0xff == c.SQLITE_MISUSE) {
         if (coordinatorOf(handle)) |co| {
             var buffer: [256]u8 = undefined;

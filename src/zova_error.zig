@@ -111,5 +111,22 @@ pub const Error = sqlite.Error || error{
     ReplicationHistoryDiscontinuity,
     /// Replication (#360): the envelope is not cut yet. Retry later.
     ReplicationEnvelopeNotReady,
+    /// Change tracking (#413): the consumer expired (`trackingConsumerExpiry`
+    /// gives the reason). Register it again; it resumes at the head.
+    TrackingExpired,
+    /// Change tracking (#413): the table's history was reset, or a cursor
+    /// belongs to an earlier tracking of the table, history incarnation or
+    /// registration of the consumer. Register again, or read without the
+    /// cursor.
+    TrackingIncarnationChanged,
+    /// Change tracking (#413): the table is not tracked.
+    TrackingNotTracked,
+    /// Change tracking (#413): the table is already tracked.
+    TrackingAlreadyTracked,
+    /// Change tracking (#413): no consumer of that name is registered.
+    TrackingConsumerNotFound,
+    /// Change tracking (#413): the tracked table was dropped; only
+    /// `untrackTable` (by its old name) removes its history.
+    TrackingOrphaned,
     OutOfMemory,
 };

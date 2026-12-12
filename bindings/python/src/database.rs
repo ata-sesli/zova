@@ -493,6 +493,172 @@ impl PyDatabase {
             .map_err(zova_error)
     }
 
+    /// Track `table` (a table of main, by its current name): record the keys
+    /// its writes change, by revision, for named consumers. `keys` and
+    /// `bytes` bound the retained history (both above 0); writes past the
+    /// hard limit (a multiple of the budgets; 0 selects 2 and 1) raise
+    /// `ZOVA_TRACKING_BACKPRESSURE`. Raises `ZOVA_TRACKING_ALREADY_TRACKED`.
+    #[pyo3(signature = (table, *, keys, bytes, retained_multiplier = 0, reclaimable_multiplier = 0))]
+    pub(crate) fn track_table(
+        &mut self,
+        table: &str,
+        keys: u64,
+        bytes: u64,
+        retained_multiplier: u32,
+        reclaimable_multiplier: u32,
+    ) -> PyResult<()> {
+        let budgets = zova_rust::TrackingBudgets {
+            keys,
+            bytes,
+            retained_multiplier,
+            reclaimable_multiplier,
+        };
+        self.db_mut()?
+            .track_table(table, budgets)
+            .map_err(zova_error)
+    }
+
+    /// Stop tracking `table` and drop its history. A dropped (orphaned)
+    /// table is untracked by the name it was tracked under.
+    pub(crate) fn untrack_table(&mut self, table: &str) -> PyResult<()> {
+        self.db_mut()?.untrack_table(table).map_err(zova_error)
+    }
+
+    /// Replace a tracked table's budgets; they apply at once.
+    #[pyo3(signature = (table, *, keys, bytes, retained_multiplier = 0, reclaimable_multiplier = 0))]
+    pub(crate) fn set_tracking_budgets(
+        &mut self,
+        table: &str,
+        keys: u64,
+        bytes: u64,
+        retained_multiplier: u32,
+        reclaimable_multiplier: u32,
+    ) -> PyResult<()> {
+        let budgets = zova_rust::TrackingBudgets {
+            keys,
+            bytes,
+            retained_multiplier,
+            reclaimable_multiplier,
+        };
+        self.db_mut()?
+            .set_tracking_budgets(table, budgets)
+            .map_err(zova_error)
+    }
+
+    /// Register `consumer` (or register it again) at the head and return the
+    /// revision after which it reads. `lag_limit` (revisions) and `lease_ms`
+    /// (wall-clock milliseconds since the last acknowledgement) expire it; 0
+    /// means no limit. Registering again replaces the options, clears an
+    /// expiry and invalidates its earlier cursors.
+    #[pyo3(signature = (table, consumer, *, lag_limit = 0, lease_ms = 0))]
+    pub(crate) fn register_tracking_consumer(
+        &mut self,
+        table: &str,
+        consumer: &str,
+        lag_limit: i64,
+        lease_ms: i64,
+    ) -> PyResult<i64> {
+        self.db_mut()?
+            .register_tracking_consumer(
+                table,
+                consumer,
+                zova_rust::TrackingConsumerOptions {
+                    lag_limit,
+                    lease_ms,
+                },
+            )
+            .map_err(zova_error)
+    }
+
+    pub(crate) fn unregister_tracking_consumer(
+        &mut self,
+        table: &str,
+        consumer: &str,
+    ) -> PyResult<()> {
+        self.db_mut()?
+            .unregister_tracking_consumer(table, consumer)
+            .map_err(zova_error)
+    }
+
+    /// Why `consumer` expired: None while it is live, or "key_budget",
+    /// "byte_budget", "lag_limit" or "lease".
+    pub(crate) fn tracking_consumer_expiry(
+        &mut self,
+        table: &str,
+        consumer: &str,
+    ) -> PyResult<Option<&'static str>> {
+        Ok(crate::tracking::expiry_name(
+            self.db_mut()?
+                .tracking_consumer_expiry(table, consumer)
+                .map_err(zova_error)?,
+        ))
+    }
+
+    /// Read the changes after `cursor` (None: after the consumer's
+    /// acknowledged revision) as a `TrackingPage`, in one snapshot: the open
+    /// transaction's, or a read transaction of its own. `limit` 0 selects
+    /// 1000 entries; `keys_only` reads no rows.
+    #[pyo3(signature = (table, consumer, cursor = None, *, limit = 0, keys_only = false))]
+    pub(crate) fn read_tracking_page(
+        &mut self,
+        py: Python<'_>,
+        table: &str,
+        consumer: &str,
+        cursor: Option<&[u8]>,
+        limit: u32,
+        keys_only: bool,
+    ) -> PyResult<crate::tracking::PyTrackingPage> {
+        let page = self
+            .db_mut()?
+            .read_tracking_page(
+                table,
+                consumer,
+                cursor,
+                zova_rust::TrackingReadOptions { limit, keys_only },
+            )
+            .map_err(zova_error)?;
+        crate::tracking::PyTrackingPage::from_page(py, page)
+    }
+
+    /// `consumer` applied every change through `revision` (at most the head).
+    pub(crate) fn acknowledge_tracking(
+        &mut self,
+        table: &str,
+        consumer: &str,
+        revision: i64,
+    ) -> PyResult<()> {
+        self.db_mut()?
+            .acknowledge_tracking(table, consumer, revision)
+            .map_err(zova_error)
+    }
+
+    /// One bounded maintenance transaction; True while work remains.
+    pub(crate) fn maintain_tracking(&mut self, table: &str) -> PyResult<bool> {
+        self.db_mut()?.maintain_tracking(table).map_err(zova_error)
+    }
+
+    /// Drop the table's history and start a new incarnation; consumers and
+    /// cursors from before must register again.
+    pub(crate) fn reset_tracking(&mut self, table: &str) -> PyResult<()> {
+        self.db_mut()?.reset_tracking(table).map_err(zova_error)
+    }
+
+    /// The table's tracking state as a `TrackingStatus`. `physical_pages`
+    /// walks the history's pages.
+    #[pyo3(signature = (table, *, physical_pages = false))]
+    pub(crate) fn tracking_status(
+        &mut self,
+        py: Python<'_>,
+        table: &str,
+        physical_pages: bool,
+    ) -> PyResult<crate::tracking::PyTrackingStatus> {
+        let status = self
+            .db_mut()?
+            .tracking_status(table, physical_pages)
+            .map_err(zova_error)?;
+        crate::tracking::PyTrackingStatus::from_status(py, status)
+    }
+
     /// Alpha: the replication status of this set as a `ReplicationStatus`;
     /// `enabled` is False on a set without replication.
     pub(crate) fn replication_status(

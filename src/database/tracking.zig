@@ -1,0 +1,45 @@
+//! Change tracking's public surface on `zova.Database` (#413): error
+//! mapping and the clock. The engine is `change_tracking.zig`.
+
+const std = @import("std");
+const change_tracking = @import("../change_tracking.zig");
+const filesystem = @import("filesystem.zig");
+const zova_error = @import("../zova_error.zig");
+
+const Error = zova_error.Error;
+
+/// The engine's errors as public ones: tracking errors get their own
+/// names, a capture refusal its reason.
+pub fn mapError(err: change_tracking.Error) Error {
+    return switch (err) {
+        error.Expired => error.TrackingExpired,
+        error.IncarnationChanged => error.TrackingIncarnationChanged,
+        error.NoConsumer => error.TrackingConsumerNotFound,
+        error.NotTracked => error.TrackingNotTracked,
+        error.AlreadyTracked => error.TrackingAlreadyTracked,
+        error.Orphaned => error.TrackingOrphaned,
+        error.Unsupported => blk: {
+            filesystem.setDetail(error.InvalidArgument, "the table's key is not trackable: more than {d} key columns, or a nullable PRIMARY KEY column on a rowid table", .{change_tracking.max_key_columns});
+            break :blk error.InvalidArgument;
+        },
+        error.CaptureTriggers => blk: {
+            filesystem.setDetail(error.InvalidArgument, "the table has a TEMP trigger, or its capture triggers are missing or do not fire first", .{});
+            break :blk error.InvalidArgument;
+        },
+        else => |e| e,
+    };
+}
+
+/// Milliseconds of the wall clock, for consumer leases. A clock that
+/// moves backward delays lease expiry; one that jumps forward can expire
+/// leases early (docs/change-tracking.md).
+pub fn nowMs() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.REALTIME, &ts);
+    return @as(i64, @intCast(ts.sec)) * std.time.ms_per_s + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
+}
+
+/// A consumer name: 1 to 255 bytes.
+pub fn checkConsumer(name: []const u8) Error!void {
+    if (name.len == 0 or name.len > 255) return error.InvalidArgument;
+}

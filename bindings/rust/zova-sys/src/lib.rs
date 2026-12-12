@@ -183,6 +183,13 @@ pub const ZOVA_REPLICATION_ENVELOPE_OUT_OF_ORDER: zova_status = 106;
 pub const ZOVA_REPLICATION_NEEDS_BOOTSTRAP: zova_status = 107;
 pub const ZOVA_REPLICATION_STANDBY: zova_status = 108;
 pub const ZOVA_REPLICATION_ENVELOPE_CORRUPT: zova_status = 109;
+pub const ZOVA_TRACKING_BACKPRESSURE: zova_status = 113;
+pub const ZOVA_TRACKING_EXPIRED: zova_status = 114;
+pub const ZOVA_TRACKING_INCARNATION_CHANGED: zova_status = 115;
+pub const ZOVA_TRACKING_NOT_TRACKED: zova_status = 116;
+pub const ZOVA_TRACKING_ALREADY_TRACKED: zova_status = 117;
+pub const ZOVA_TRACKING_CONSUMER_NOT_FOUND: zova_status = 118;
+pub const ZOVA_TRACKING_ORPHANED: zova_status = 119;
 
 #[repr(C)]
 pub struct zova_database {
@@ -1305,6 +1312,152 @@ pub struct zova_replication_status {
 pub struct zova_database_replication_status_request {
     pub db: *mut zova_database,
     pub out_status: *mut zova_replication_status,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct zova_tracking_budgets {
+    pub keys: u64,
+    pub bytes: u64,
+    pub retained_multiplier: u32,
+    pub reclaimable_multiplier: u32,
+}
+
+#[repr(C)]
+pub struct zova_database_tracking_budgets_request {
+    pub db: *mut zova_database,
+    pub table: *const c_char,
+    pub budgets: zova_tracking_budgets,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct zova_tracking_consumer_options {
+    pub lag_limit: i64,
+    pub lease_ms: i64,
+}
+
+#[repr(C)]
+pub struct zova_database_register_tracking_consumer_request {
+    pub db: *mut zova_database,
+    pub table: *const c_char,
+    pub consumer: *const c_char,
+    pub options: zova_tracking_consumer_options,
+    pub out_revision: *mut i64,
+}
+
+#[repr(C)]
+pub struct zova_database_tracking_consumer_request {
+    pub db: *mut zova_database,
+    pub table: *const c_char,
+    pub consumer: *const c_char,
+}
+
+pub const ZOVA_TRACKING_EXPIRY_NONE: u32 = 0;
+pub const ZOVA_TRACKING_EXPIRY_KEY_BUDGET: u32 = 1;
+pub const ZOVA_TRACKING_EXPIRY_BYTE_BUDGET: u32 = 2;
+pub const ZOVA_TRACKING_EXPIRY_LAG_LIMIT: u32 = 3;
+pub const ZOVA_TRACKING_EXPIRY_LEASE: u32 = 4;
+
+#[repr(C)]
+pub struct zova_database_tracking_consumer_expiry_request {
+    pub db: *mut zova_database,
+    pub table: *const c_char,
+    pub consumer: *const c_char,
+    pub out_expiry: *mut u32,
+}
+
+pub const ZOVA_TRACKING_ROW_NOT_READ: u32 = 0;
+pub const ZOVA_TRACKING_ROW_PRESENT: u32 = 1;
+pub const ZOVA_TRACKING_ROW_DELETED: u32 = 2;
+
+#[repr(C)]
+pub struct zova_tracking_entry {
+    pub revision: i64,
+    pub key: *const zova_sql_value,
+    pub key_len: usize,
+    pub row_state: u32,
+    pub reserved0: u32,
+    pub row: *const zova_sql_value,
+}
+
+#[repr(C)]
+pub struct zova_tracking_page {
+    pub entries: *const zova_tracking_entry,
+    pub len: usize,
+    pub columns: *const *const c_char,
+    pub column_count: usize,
+    pub cursor: *const u8,
+    pub cursor_len: usize,
+    pub ack_revision: i64,
+    pub head: i64,
+    pub reached_head: u8,
+    pub internal: *mut c_void,
+}
+
+#[repr(C)]
+pub struct zova_database_read_tracking_page_request {
+    pub db: *mut zova_database,
+    pub table: *const c_char,
+    pub consumer: *const c_char,
+    pub cursor: *const u8,
+    pub cursor_len: usize,
+    pub limit: u32,
+    pub keys_only: u8,
+    pub out_page: *mut zova_tracking_page,
+}
+
+#[repr(C)]
+pub struct zova_database_acknowledge_tracking_request {
+    pub db: *mut zova_database,
+    pub table: *const c_char,
+    pub consumer: *const c_char,
+    pub revision: i64,
+}
+
+#[repr(C)]
+pub struct zova_database_maintain_tracking_request {
+    pub db: *mut zova_database,
+    pub table: *const c_char,
+    pub out_more: *mut u8,
+}
+
+#[repr(C)]
+pub struct zova_tracking_consumer_status {
+    pub name: *const c_char,
+    pub revision: i64,
+    pub lag: i64,
+    pub expiry: u32,
+    pub stale: u8,
+}
+
+#[repr(C)]
+pub struct zova_tracking_status {
+    pub id: i64,
+    pub table: *const c_char,
+    pub incarnation: i64,
+    pub head: i64,
+    pub floor: i64,
+    pub rows_retained: i64,
+    pub bytes_retained: i64,
+    pub rows_reclaimable: i64,
+    pub bytes_reclaimable: i64,
+    pub budgets: zova_tracking_budgets,
+    pub enforcement_behind: u8,
+    pub oversized_revision: u8,
+    pub refused: u64,
+    pub physical_pages: i64,
+    pub consumers: *const zova_tracking_consumer_status,
+    pub consumer_count: usize,
+    pub internal: *mut c_void,
+}
+
+#[repr(C)]
+pub struct zova_database_tracking_status_request {
+    pub db: *mut zova_database,
+    pub table: *const c_char,
+    pub physical_pages: u8,
+    pub out_status: *mut zova_tracking_status,
 }
 
 #[repr(C)]
@@ -2504,6 +2657,41 @@ extern "C" {
         token: *const zova_replication_token,
         out_position: *mut zova_replication_position,
     ) -> zova_status;
+    pub fn zova_database_track_table(
+        request: *const zova_database_tracking_budgets_request,
+    ) -> zova_status;
+    pub fn zova_database_untrack_table(db: *mut zova_database, table: *const c_char)
+        -> zova_status;
+    pub fn zova_database_set_tracking_budgets(
+        request: *const zova_database_tracking_budgets_request,
+    ) -> zova_status;
+    pub fn zova_database_register_tracking_consumer(
+        request: *const zova_database_register_tracking_consumer_request,
+    ) -> zova_status;
+    pub fn zova_database_unregister_tracking_consumer(
+        request: *const zova_database_tracking_consumer_request,
+    ) -> zova_status;
+    pub fn zova_database_tracking_consumer_expiry(
+        request: *const zova_database_tracking_consumer_expiry_request,
+    ) -> zova_status;
+    pub fn zova_database_read_tracking_page(
+        request: *const zova_database_read_tracking_page_request,
+    ) -> zova_status;
+    pub fn zova_tracking_page_free(page: *mut zova_tracking_page);
+    pub fn zova_database_acknowledge_tracking(
+        request: *const zova_database_acknowledge_tracking_request,
+    ) -> zova_status;
+    pub fn zova_database_maintain_tracking(
+        request: *const zova_database_maintain_tracking_request,
+    ) -> zova_status;
+    pub fn zova_database_reset_tracking(
+        db: *mut zova_database,
+        table: *const c_char,
+    ) -> zova_status;
+    pub fn zova_database_tracking_status(
+        request: *const zova_database_tracking_status_request,
+    ) -> zova_status;
+    pub fn zova_tracking_status_free(status: *mut zova_tracking_status);
     pub fn zova_database_export_bootstrap(
         request: *const zova_database_export_bootstrap_request,
     ) -> zova_status;

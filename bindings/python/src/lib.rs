@@ -12,6 +12,7 @@ mod replication;
 mod sql_function;
 mod statement;
 mod store_view;
+mod tracking;
 mod vector;
 
 use database::{
@@ -46,6 +47,7 @@ use replication::{
     PyCommitToken, PyProducer, PyReplicationPosition, PyReplicationStatus, PyStandby,
 };
 use statement::PyStatement;
+use tracking::{PyTrackingConsumerStatus, PyTrackingEntry, PyTrackingPage, PyTrackingStatus};
 use vector::{
     encode_f32_le, PyVector, PyVectorCollectionInfo, PyVectorCollectionOptions, PyVectorInput,
     PyVectorSearchResult,
@@ -110,6 +112,10 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyReplicationPosition>()?;
     m.add_class::<PyCommitToken>()?;
     m.add_class::<PyStandby>()?;
+    m.add_class::<PyTrackingConsumerStatus>()?;
+    m.add_class::<PyTrackingEntry>()?;
+    m.add_class::<PyTrackingPage>()?;
+    m.add_class::<PyTrackingStatus>()?;
     m.add_class::<PyProducer>()?;
     m.add_class::<PyReplicationStatus>()?;
     m.add_function(wrap_pyfunction!(convert_sqlite_to_zova, m)?)?;

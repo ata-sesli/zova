@@ -118,6 +118,13 @@ mod tests {
             zova::Status::ReplicationNeedsBootstrap,
             zova::Status::ReplicationStandby,
             zova::Status::ReplicationEnvelopeCorrupt,
+            zova::Status::TrackingBackpressure,
+            zova::Status::TrackingExpired,
+            zova::Status::TrackingIncarnationChanged,
+            zova::Status::TrackingNotTracked,
+            zova::Status::TrackingAlreadyTracked,
+            zova::Status::TrackingConsumerNotFound,
+            zova::Status::TrackingOrphaned,
             zova::Status::Unknown(-91),
         ];
 

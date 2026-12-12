@@ -457,6 +457,7 @@ fn salvageOperationalError(err: Error) extension_impl.Error {
         error.Conflict => error.Conflict,
         error.BoundStoreNotFound => error.BoundStoreNotFound,
         error.ReplicationBackpressure => error.ReplicationBackpressure,
+        error.TrackingBackpressure => error.TrackingBackpressure,
         error.OutOfMemory => error.OutOfMemory,
         error.ExtensionInvalid, error.TrgmInvalid, error.TrgmIndexNotFound, error.TrgmDocumentNotFound => error.ExtensionInvalid,
     };

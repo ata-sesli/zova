@@ -22,6 +22,17 @@ export type { PoolOptions } from "./pool.js";
 export { ZovaError } from "./errors.js";
 export { CommitToken, Producer, Standby } from "./replication.js";
 export type {
+  TrackingBudgets,
+  TrackingConsumerOptions,
+  TrackingConsumerStatus,
+  TrackingEntry,
+  TrackingExpiryName,
+  TrackingPage,
+  TrackingReadOptions,
+  TrackingStatus,
+  TrackingValue,
+} from "./tracking.js";
+export type {
   InvalidationReasonName,
   ProducerOptions,
   ReplicationInvalidation,

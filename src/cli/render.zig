@@ -55,6 +55,7 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  zova replication standby create [--json] <standby.zova> <bootstrap-dir>
         \\  zova replication standby status [--json] <standby.zova>
         \\  zova replication standby promote [--json] <standby.zova>
+        \\  zova tracking status [--json] <file.zova> [table]
         \\  zova restore [--json] [--no-verify] <backup.zova> <destination.zova>
         \\  zova split (--objects | --vectors | --graphs) [--json] <main.zova> <store.zova>
         \\  zova object-store create [--json] <objects.zova>

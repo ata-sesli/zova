@@ -222,6 +222,27 @@ typedef enum zova_status {
      * continue the standby's received position. Ship it again; the standby
      * is unchanged. */
     ZOVA_REPLICATION_ENVELOPE_CORRUPT = 109,
+    /* Change tracking (113-119, #413). A write to a tracked table while its
+     * history is over a hard limit after the bounded cleanup. The refused
+     * statement changed nothing; an open transaction stays open. Retry after
+     * an acknowledgement or zova_database_maintain_tracking makes progress. */
+    ZOVA_TRACKING_BACKPRESSURE = 113,
+    /* The consumer expired; zova_database_tracking_consumer_expiry names the
+     * reason. Register it again: it resumes at the head. */
+    ZOVA_TRACKING_EXPIRED = 114,
+    /* The table's history was reset, or the cursor belongs to an earlier
+     * tracking of the table, history or registration of the consumer.
+     * Register the consumer again, or read without the cursor. */
+    ZOVA_TRACKING_INCARNATION_CHANGED = 115,
+    /* The table is not tracked. */
+    ZOVA_TRACKING_NOT_TRACKED = 116,
+    /* The table is already tracked. */
+    ZOVA_TRACKING_ALREADY_TRACKED = 117,
+    /* No consumer of that name is registered for the table. */
+    ZOVA_TRACKING_CONSUMER_NOT_FOUND = 118,
+    /* The tracked table was dropped. Only zova_database_untrack_table, with
+     * the name it was tracked under, removes its history. */
+    ZOVA_TRACKING_ORPHANED = 119,
 } zova_status;
 
 typedef enum zova_vector_metric {
@@ -1468,6 +1489,189 @@ typedef struct zova_standby_promote_request {
     zova_replication_position *out_position;
     zova_message *out_error_message;
 } zova_standby_promote_request;
+
+/*
+ * Change tracking (#413, docs/change-tracking.md): a net-change log of the
+ * keys a table of main changed, by revision (one per committing
+ * transaction), read by named consumers in pages and acknowledged by them.
+ * Calls name a table by its current name in main. Every zova_database
+ * handle except a replication standby tracks the writes it makes; a plain
+ * SQLite connection cannot write a tracked table. The browser build does
+ * not compile change tracking.
+ *
+ * Budgets bound the retained history: past one, the oldest revisions are
+ * dropped and the consumers still needing them expire
+ * (ZOVA_TRACKING_EXPIRY_KEY_BUDGET or _BYTE_BUDGET); past a hard limit,
+ * writes to the table return ZOVA_TRACKING_BACKPRESSURE.
+ */
+typedef struct zova_tracking_budgets {
+    uint64_t keys;                   /* retained log rows (changed keys), > 0 */
+    uint64_t bytes;                  /* retained logical bytes, > 0 */
+    uint32_t retained_multiplier;    /* hard limit on retained history, in budgets; 0: 2 */
+    uint32_t reclaimable_multiplier; /* hard limit on reclaimable history, in budgets; 0: 1 */
+} zova_tracking_budgets;
+
+/* zova_database_track_table and zova_database_set_tracking_budgets. */
+typedef struct zova_database_tracking_budgets_request {
+    zova_database *db;
+    const char *table;
+    zova_tracking_budgets budgets;
+} zova_database_tracking_budgets_request;
+
+/* Consumer expiry. lag_limit: expire when the head is more than this many
+ * revisions past the consumer's acknowledged revision. lease_ms: expire when
+ * its last acknowledgement (or registration) is older, by the wall clock. 0:
+ * no limit. Clock jumps move lease expiry only; budgets and hard limits do
+ * not depend on it. */
+typedef struct zova_tracking_consumer_options {
+    int64_t lag_limit;
+    int64_t lease_ms;
+} zova_tracking_consumer_options;
+
+/* Register (or register again) a consumer at the head: out_revision, when
+ * not NULL, receives the revision after which it reads. Registering again
+ * replaces the options, clears an expiry, moves the consumer to the head
+ * and invalidates its earlier cursors. Consumer names are 1 to 255 bytes. */
+typedef struct zova_database_register_tracking_consumer_request {
+    zova_database *db;
+    const char *table;
+    const char *consumer;
+    zova_tracking_consumer_options options;
+    int64_t *out_revision;
+} zova_database_register_tracking_consumer_request;
+
+typedef struct zova_database_tracking_consumer_request {
+    zova_database *db;
+    const char *table;
+    const char *consumer;
+} zova_database_tracking_consumer_request;
+
+typedef enum zova_tracking_expiry {
+    ZOVA_TRACKING_EXPIRY_NONE = 0,
+    ZOVA_TRACKING_EXPIRY_KEY_BUDGET = 1,
+    ZOVA_TRACKING_EXPIRY_BYTE_BUDGET = 2,
+    ZOVA_TRACKING_EXPIRY_LAG_LIMIT = 3,
+    ZOVA_TRACKING_EXPIRY_LEASE = 4
+} zova_tracking_expiry;
+
+typedef struct zova_database_tracking_consumer_expiry_request {
+    zova_database *db;
+    const char *table;
+    const char *consumer;
+    uint32_t *out_expiry; /* a zova_tracking_expiry value */
+} zova_database_tracking_consumer_expiry_request;
+
+typedef enum zova_tracking_row_state {
+    ZOVA_TRACKING_ROW_NOT_READ = 0, /* keys_only */
+    ZOVA_TRACKING_ROW_PRESENT = 1,
+    ZOVA_TRACKING_ROW_DELETED = 2
+} zova_tracking_row_state;
+
+/* One changed key at the revision of its latest change. The key is the
+ * rowid (one integer) or the PRIMARY KEY columns in order; row holds
+ * column_count values, in the page's column order, when row_state is
+ * ZOVA_TRACKING_ROW_PRESENT. Text values are not NUL-terminated. */
+typedef struct zova_tracking_entry {
+    int64_t revision;
+    const zova_sql_value *key;
+    size_t key_len;
+    uint32_t row_state;
+    uint32_t reserved0;
+    const zova_sql_value *row;
+} zova_tracking_entry;
+
+/*
+ * Owned page, read in one snapshot: entries in (revision, key) order, with
+ * the rows they name as of that snapshot. Every change through ack_revision
+ * is in this page or an earlier one of the sequence: acknowledge it once
+ * they are applied. reached_head is 1 when no entry follows in the snapshot.
+ * cursor (opaque bytes, owned by the page) resumes after the page; it is
+ * bound to the table's tracking, its history and the consumer's
+ * registration. Free with zova_tracking_page_free.
+ */
+typedef struct zova_tracking_page {
+    const zova_tracking_entry *entries;
+    size_t len;
+    const char *const *columns;
+    size_t column_count;
+    const uint8_t *cursor;
+    size_t cursor_len;
+    int64_t ack_revision;
+    int64_t head;
+    uint8_t reached_head;
+    void *internal;
+} zova_tracking_page;
+
+/* Read the changes after cursor (NULL: after the consumer's acknowledged
+ * revision). In an open transaction the page reads its snapshot; otherwise a
+ * read transaction of its own. limit: entries, 0: 1000. keys_only: 1 reads
+ * no rows. */
+typedef struct zova_database_read_tracking_page_request {
+    zova_database *db;
+    const char *table;
+    const char *consumer;
+    const uint8_t *cursor;
+    size_t cursor_len;
+    uint32_t limit;
+    uint8_t keys_only;
+    zova_tracking_page *out_page;
+} zova_database_read_tracking_page_request;
+
+/* The consumer applied every change through revision, at most the head.
+ * Also expires consumers past their lag limit or lease and reclaims history
+ * no consumer needs, within bounds. */
+typedef struct zova_database_acknowledge_tracking_request {
+    zova_database *db;
+    const char *table;
+    const char *consumer;
+    int64_t revision;
+} zova_database_acknowledge_tracking_request;
+
+/* One bounded maintenance transaction: lease and lag expiry, budget
+ * enforcement and reclamation. out_more, when not NULL, is 1 while work
+ * remains. */
+typedef struct zova_database_maintain_tracking_request {
+    zova_database *db;
+    const char *table;
+    uint8_t *out_more;
+} zova_database_maintain_tracking_request;
+
+typedef struct zova_tracking_consumer_status {
+    const char *name;
+    int64_t revision; /* acknowledged */
+    int64_t lag;      /* head - revision */
+    uint32_t expiry;  /* a zova_tracking_expiry value */
+    uint8_t stale;    /* registered before the last reset */
+} zova_tracking_consumer_status;
+
+/* Owned status, read in one transaction. Free with
+ * zova_tracking_status_free. */
+typedef struct zova_tracking_status {
+    int64_t id;            /* diagnostics: a new id after untrack and track */
+    const char *table;     /* NULL: orphaned (the table was dropped) */
+    int64_t incarnation;   /* changes at each reset */
+    int64_t head;
+    int64_t floor;
+    int64_t rows_retained;
+    int64_t bytes_retained;
+    int64_t rows_reclaimable;
+    int64_t bytes_reclaimable;
+    zova_tracking_budgets budgets;
+    uint8_t enforcement_behind;
+    uint8_t oversized_revision;
+    uint64_t refused;        /* writes refused by backpressure on this handle */
+    int64_t physical_pages;  /* -1 unless requested */
+    const zova_tracking_consumer_status *consumers;
+    size_t consumer_count;
+    void *internal;
+} zova_tracking_status;
+
+typedef struct zova_database_tracking_status_request {
+    zova_database *db;
+    const char *table;
+    uint8_t physical_pages; /* 1: count the history's pages (a page walk) */
+    zova_tracking_status *out_status;
+} zova_database_tracking_status_request;
 
 /*
  * Bound stores: a main database can keep its objects, its vectors and its
@@ -2904,6 +3108,19 @@ zova_status zova_standby_wait(const zova_standby_wait_request *request);
 zova_status zova_standby_promote(const zova_standby_promote_request *request);
 zova_status zova_database_commit_token(zova_database *db, zova_replication_token *out_token);
 zova_status zova_replication_token_position(const zova_replication_token *token, zova_replication_position *out_position);
+zova_status zova_database_track_table(const zova_database_tracking_budgets_request *request);
+zova_status zova_database_untrack_table(zova_database *db, const char *table);
+zova_status zova_database_set_tracking_budgets(const zova_database_tracking_budgets_request *request);
+zova_status zova_database_register_tracking_consumer(const zova_database_register_tracking_consumer_request *request);
+zova_status zova_database_unregister_tracking_consumer(const zova_database_tracking_consumer_request *request);
+zova_status zova_database_tracking_consumer_expiry(const zova_database_tracking_consumer_expiry_request *request);
+zova_status zova_database_read_tracking_page(const zova_database_read_tracking_page_request *request);
+void zova_tracking_page_free(zova_tracking_page *page);
+zova_status zova_database_acknowledge_tracking(const zova_database_acknowledge_tracking_request *request);
+zova_status zova_database_maintain_tracking(const zova_database_maintain_tracking_request *request);
+zova_status zova_database_reset_tracking(zova_database *db, const char *table);
+zova_status zova_database_tracking_status(const zova_database_tracking_status_request *request);
+void zova_tracking_status_free(zova_tracking_status *status);
 zova_status zova_database_create_store(const zova_database_create_store_request *request);
 zova_status zova_database_bind_store(const zova_database_bind_store_request *request);
 zova_status zova_database_split_store(const zova_database_split_store_request *request);

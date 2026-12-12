@@ -102,6 +102,9 @@ pub const Mutation = enum {
     revalidate,
     /// `unbounded`: the per-transaction allowances never run out.
     unbounded,
+    /// `no-adopt`: a lookup miss does not ask the owner to adopt newly
+    /// tracked tables (`Capture.adopt`).
+    no_adopt,
 };
 
 /// The per-transaction allowances of `_zova_ct_allowance` and
@@ -274,6 +277,17 @@ pub const Capture = struct {
     /// retries within a transaction cannot exceed an allowance.
     allowance: [2]u32 = .{ std.math.maxInt(u32), std.math.maxInt(u32) },
     spent: [2]u32 = .{ 0, 0 },
+    /// Called when a SQL function names a tag this capture does not track,
+    /// before the miss fails the statement: the owner loads the tables
+    /// tracked since it attached (`Tracker` adopts them). Only on a miss,
+    /// so writes to tracked tables it knows and to untracked tables never
+    /// run it.
+    adopt: ?Adopt = null,
+
+    pub const Adopt = struct {
+        ctx: *anyopaque,
+        run: *const fn (ctx: *anyopaque) void,
+    };
 
     pub const Stats = struct {
         /// Commits refused for a blob write or a lost key.
@@ -296,6 +310,8 @@ pub const Capture = struct {
     /// under CWAL. Switching the commit protocol reopens the connection: the
     /// caller attaches again.
     pub fn attachDatabase(allocator: std.mem.Allocator, db: *zova.Database) Error!*Capture {
+        // At most one capture per connection: not the handle's tracker too.
+        db.detachTracker();
         return attach(allocator, &db.sqlite_db, if (db.cwal_conn) |conn| .{ .cwal = conn } else .own);
     }
 
@@ -644,7 +660,12 @@ fn lookup(slot: *Slot, schema: ?*c.sqlite3_value, table: ?*c.sqlite3_value, err:
         err.* = "change capture is not attached to this connection";
         return null;
     };
-    const t = capture.findTag(valueText(schema), valueText(table)) orelse {
+    const t = capture.findTag(valueText(schema), valueText(table)) orelse adopted: {
+        // A table tracked from another handle after this one attached.
+        if (capture.adopt) |a| if (capture.mutation != .no_adopt) {
+            a.run(a.ctx);
+            if (capture.findTag(valueText(schema), valueText(table))) |t| break :adopted t;
+        };
         err.* = "table is not tracked on this connection";
         return null;
     };

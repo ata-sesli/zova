@@ -264,6 +264,46 @@ fn abi_version_and_status_names_are_available() {
                 std::mem::size_of::<zova_sys::zova_standby_apply_request>(),
                 32,
             ),
+            (std::mem::size_of::<zova_sys::zova_tracking_budgets>(), 24),
+            (
+                std::mem::size_of::<zova_sys::zova_database_tracking_budgets_request>(),
+                40,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_register_tracking_consumer_request>(),
+                48,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_tracking_consumer_request>(),
+                24,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_tracking_consumer_expiry_request>(),
+                32,
+            ),
+            (std::mem::size_of::<zova_sys::zova_tracking_entry>(), 40),
+            (std::mem::size_of::<zova_sys::zova_tracking_page>(), 80),
+            (
+                std::mem::size_of::<zova_sys::zova_database_read_tracking_page_request>(),
+                56,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_acknowledge_tracking_request>(),
+                32,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_database_maintain_tracking_request>(),
+                24,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_tracking_consumer_status>(),
+                32,
+            ),
+            (std::mem::size_of::<zova_sys::zova_tracking_status>(), 144),
+            (
+                std::mem::size_of::<zova_sys::zova_database_tracking_status_request>(),
+                32,
+            ),
             (
                 std::mem::size_of::<zova_sys::zova_database_set_replication_options_request>(),
                 32,
@@ -355,6 +395,28 @@ fn abi_version_and_status_names_are_available() {
                 zova_sys::ZOVA_REPLICATION_ENVELOPE_CORRUPT,
                 "ZOVA_REPLICATION_ENVELOPE_CORRUPT",
             ),
+            (
+                zova_sys::ZOVA_TRACKING_BACKPRESSURE,
+                "ZOVA_TRACKING_BACKPRESSURE",
+            ),
+            (zova_sys::ZOVA_TRACKING_EXPIRED, "ZOVA_TRACKING_EXPIRED"),
+            (
+                zova_sys::ZOVA_TRACKING_INCARNATION_CHANGED,
+                "ZOVA_TRACKING_INCARNATION_CHANGED",
+            ),
+            (
+                zova_sys::ZOVA_TRACKING_NOT_TRACKED,
+                "ZOVA_TRACKING_NOT_TRACKED",
+            ),
+            (
+                zova_sys::ZOVA_TRACKING_ALREADY_TRACKED,
+                "ZOVA_TRACKING_ALREADY_TRACKED",
+            ),
+            (
+                zova_sys::ZOVA_TRACKING_CONSUMER_NOT_FOUND,
+                "ZOVA_TRACKING_CONSUMER_NOT_FOUND",
+            ),
+            (zova_sys::ZOVA_TRACKING_ORPHANED, "ZOVA_TRACKING_ORPHANED"),
         ] {
             assert_eq!(
                 CStr::from_ptr(zova_sys::zova_status_name(status))

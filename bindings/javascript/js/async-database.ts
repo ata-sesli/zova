@@ -1,6 +1,14 @@
 import native = require("../index.js");
 
 import { normalizeNativeError, ZovaError } from "./errors.js";
+import type {
+  TrackingBudgets,
+  TrackingConsumerOptions,
+  TrackingExpiryName,
+  TrackingPage,
+  TrackingReadOptions,
+  TrackingStatus,
+} from "./tracking.js";
 import { CommitToken } from "./replication.js";
 import type {
   ReplicationOptions,
@@ -215,6 +223,95 @@ export class AsyncDatabase {
     return this.#enqueue(async () => {
       await this.#native.asyncSetReplicationOptions(options);
     });
+  }
+
+  /** `Database.trackTable` on the worker thread pool. */
+  trackTable(table: string, budgets: TrackingBudgets): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#native.asyncTrackTable(table, budgets);
+    });
+  }
+
+  /** `Database.untrackTable` on the worker thread pool. */
+  untrackTable(table: string): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#native.asyncUntrackTable(table);
+    });
+  }
+
+  /** `Database.setTrackingBudgets` on the worker thread pool. */
+  setTrackingBudgets(table: string, budgets: TrackingBudgets): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#native.asyncSetTrackingBudgets(table, budgets);
+    });
+  }
+
+  /** `Database.registerTrackingConsumer` on the worker thread pool. */
+  registerTrackingConsumer(
+    table: string,
+    consumer: string,
+    options?: TrackingConsumerOptions,
+  ): Promise<number> {
+    return this.#enqueue(() =>
+      this.#native.asyncRegisterTrackingConsumer(table, consumer, options),
+    );
+  }
+
+  /** `Database.unregisterTrackingConsumer` on the worker thread pool. */
+  unregisterTrackingConsumer(table: string, consumer: string): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#native.asyncUnregisterTrackingConsumer(table, consumer);
+    });
+  }
+
+  /** `Database.trackingConsumerExpiry` on the worker thread pool. */
+  trackingConsumerExpiry(table: string, consumer: string): Promise<TrackingExpiryName | null> {
+    return this.#enqueue(() => this.#native.asyncTrackingConsumerExpiry(table, consumer));
+  }
+
+  /** `Database.readTrackingPage` on the worker thread pool. */
+  readTrackingPage(
+    table: string,
+    consumer: string,
+    cursor?: Uint8Array | null,
+    options?: TrackingReadOptions,
+  ): Promise<TrackingPage> {
+    return this.#enqueue(
+      async () =>
+        (await this.#native.asyncReadTrackingPage(
+          table,
+          consumer,
+          cursor ?? undefined,
+          options,
+        )) as TrackingPage,
+    );
+  }
+
+  /** `Database.acknowledgeTracking` on the worker thread pool. */
+  acknowledgeTracking(table: string, consumer: string, revision: number): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#native.asyncAcknowledgeTracking(table, consumer, revision);
+    });
+  }
+
+  /** `Database.maintainTracking` on the worker thread pool. */
+  maintainTracking(table: string): Promise<boolean> {
+    return this.#enqueue(() => this.#native.asyncMaintainTracking(table));
+  }
+
+  /** `Database.resetTracking` on the worker thread pool. */
+  resetTracking(table: string): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#native.asyncResetTracking(table);
+    });
+  }
+
+  /** `Database.trackingStatus` on the worker thread pool. */
+  trackingStatus(table: string, physicalPages = false): Promise<TrackingStatus> {
+    return this.#enqueue(
+      async () =>
+        (await this.#native.asyncTrackingStatus(table, physicalPages)) as TrackingStatus,
+    );
   }
 
   /** `Database.replicationStatus` on the worker thread pool. */

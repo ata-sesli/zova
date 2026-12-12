@@ -100,6 +100,53 @@ static_assert(sizeof(zova_database_read_envelope_request) == 56 && offsetof(zova
 static_assert(sizeof(zova_producer_open_request) == 32 && offsetof(zova_producer_open_request, min_cut_interval_ms) == 8 &&
                   offsetof(zova_producer_open_request, out_producer) == 16,
               "producer open request layout is stable");
+static_assert(ZOVA_TRACKING_BACKPRESSURE == 113 && ZOVA_TRACKING_EXPIRED == 114 && ZOVA_TRACKING_INCARNATION_CHANGED == 115 &&
+                  ZOVA_TRACKING_NOT_TRACKED == 116 && ZOVA_TRACKING_ALREADY_TRACKED == 117 &&
+                  ZOVA_TRACKING_CONSUMER_NOT_FOUND == 118 && ZOVA_TRACKING_ORPHANED == 119,
+              "change-tracking status values are stable");
+static_assert(ZOVA_TRACKING_EXPIRY_NONE == 0 && ZOVA_TRACKING_EXPIRY_KEY_BUDGET == 1 && ZOVA_TRACKING_EXPIRY_BYTE_BUDGET == 2 &&
+                  ZOVA_TRACKING_EXPIRY_LAG_LIMIT == 3 && ZOVA_TRACKING_EXPIRY_LEASE == 4,
+              "tracking expiry values are stable");
+static_assert(ZOVA_TRACKING_ROW_NOT_READ == 0 && ZOVA_TRACKING_ROW_PRESENT == 1 && ZOVA_TRACKING_ROW_DELETED == 2,
+              "tracking row states are stable");
+static_assert(sizeof(zova_tracking_budgets) == 24 && offsetof(zova_tracking_budgets, retained_multiplier) == 16,
+              "tracking budgets layout is stable");
+static_assert(sizeof(zova_database_tracking_budgets_request) == 40 &&
+                  offsetof(zova_database_tracking_budgets_request, budgets) == 16,
+              "tracking budgets request layout is stable");
+static_assert(sizeof(zova_database_register_tracking_consumer_request) == 48 &&
+                  offsetof(zova_database_register_tracking_consumer_request, options) == 24 &&
+                  offsetof(zova_database_register_tracking_consumer_request, out_revision) == 40,
+              "register tracking consumer request layout is stable");
+static_assert(sizeof(zova_database_tracking_consumer_request) == 24 &&
+                  sizeof(zova_database_tracking_consumer_expiry_request) == 32 &&
+                  offsetof(zova_database_tracking_consumer_expiry_request, out_expiry) == 24,
+              "tracking consumer request layouts are stable");
+static_assert(sizeof(zova_tracking_entry) == 40 && offsetof(zova_tracking_entry, row_state) == 24 &&
+                  offsetof(zova_tracking_entry, row) == 32,
+              "tracking entry layout is stable");
+static_assert(sizeof(zova_tracking_page) == 80 && offsetof(zova_tracking_page, cursor) == 32 &&
+                  offsetof(zova_tracking_page, ack_revision) == 48 && offsetof(zova_tracking_page, reached_head) == 64 &&
+                  offsetof(zova_tracking_page, internal) == 72,
+              "tracking page layout is stable");
+static_assert(sizeof(zova_database_read_tracking_page_request) == 56 &&
+                  offsetof(zova_database_read_tracking_page_request, limit) == 40 &&
+                  offsetof(zova_database_read_tracking_page_request, keys_only) == 44 &&
+                  offsetof(zova_database_read_tracking_page_request, out_page) == 48,
+              "read tracking page request layout is stable");
+static_assert(sizeof(zova_database_acknowledge_tracking_request) == 32 &&
+                  offsetof(zova_database_acknowledge_tracking_request, revision) == 24 &&
+                  sizeof(zova_database_maintain_tracking_request) == 24,
+              "acknowledge and maintain tracking request layouts are stable");
+static_assert(sizeof(zova_tracking_consumer_status) == 32 && offsetof(zova_tracking_consumer_status, stale) == 28,
+              "tracking consumer status layout is stable");
+static_assert(sizeof(zova_tracking_status) == 144 && offsetof(zova_tracking_status, budgets) == 72 &&
+                  offsetof(zova_tracking_status, enforcement_behind) == 96 && offsetof(zova_tracking_status, refused) == 104 &&
+                  offsetof(zova_tracking_status, consumers) == 120 && offsetof(zova_tracking_status, internal) == 136,
+              "tracking status layout is stable");
+static_assert(sizeof(zova_database_tracking_status_request) == 32 &&
+                  offsetof(zova_database_tracking_status_request, out_status) == 24,
+              "tracking status request layout is stable");
 static_assert(sizeof(zova_commit_protocol) == 4, "commit protocol is a 32-bit value");
 static_assert(sizeof(zova_database_set_commit_protocol_request) == 16, "set commit protocol request is fixed layout");
 static_assert(offsetof(zova_database_set_commit_protocol_request, protocol) == 8, "set commit protocol request layout is stable");
@@ -214,6 +261,17 @@ int main() {
         zova_replication_token_position(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_set_replication_options(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_replication_status(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_track_table(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_untrack_table(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_set_tracking_budgets(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_register_tracking_consumer(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_unregister_tracking_consumer(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_tracking_consumer_expiry(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_read_tracking_page(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_acknowledge_tracking(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_maintain_tracking(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_reset_tracking(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_tracking_status(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_remint_history(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_history_position(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_read_envelope(nullptr) != ZOVA_INVALID_ARGUMENT ||

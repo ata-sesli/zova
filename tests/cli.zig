@@ -2986,6 +2986,91 @@ test "cli replication set, status, produce and remint (#366)" {
     try expectContains(reminted.stdout, " 0\n");
 }
 
+test "cli tracking status reports tracked tables (#413)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "tracking.zova");
+    {
+        var db = try createPlain(db_path);
+        defer db.deinit();
+        try db.exec("create table a(id integer primary key, v); create table b(k text primary key, v) without rowid");
+    }
+
+    var none = try runCli(&.{ "zova", "tracking", "status", "--json", db_path });
+    defer none.deinit();
+    try std.testing.expectEqual(@as(u8, 0), none.code);
+    var none_json = try parseJson(none.stdout);
+    defer none_json.deinit();
+    try expectJsonString(none_json.value.object, "command", "tracking status");
+    try std.testing.expectEqual(@as(usize, 0), none_json.value.object.get("tables").?.array.items.len);
+
+    {
+        var db = try zova.Database.open(db_path);
+        defer db.deinit();
+        db.trackTable("a", .{ .keys = 100, .bytes = 1 << 20 }) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
+        try db.trackTable("b", .{ .keys = 50, .bytes = 4096, .retained_multiplier = 3 });
+        _ = try db.registerTrackingConsumer("a", "sync", .{ .lag_limit = 1 });
+        try db.exec("insert into a(id, v) values (1, 'x'), (2, 'y'); insert into a(id, v) values (3, 'z')");
+        while (try db.maintainTracking("a")) {}
+        try db.exec("insert into b(k, v) values ('k', 1)");
+    }
+
+    var all = try runCli(&.{ "zova", "tracking", "status", db_path });
+    defer all.deinit();
+    try std.testing.expectEqual(@as(u8, 0), all.code);
+    try expectContains(all.stdout, "tracking status: ok\n");
+    try expectContains(all.stdout, "tracked tables: 2\n");
+    try expectContains(all.stdout, "table: a\n");
+    try expectContains(all.stdout, "table: b\n");
+    try expectContains(all.stdout, "budgets: 50 keys, 4096 bytes, retained x3, reclaimable x1\n");
+    try expectContains(all.stdout, "    sync: revision 0, lag 2, expired lag_limit, stale no\n");
+
+    var one = try runCli(&.{ "zova", "tracking", "status", "--json", db_path, "a" });
+    defer one.deinit();
+    try std.testing.expectEqual(@as(u8, 0), one.code);
+    var one_json = try parseJson(one.stdout);
+    defer one_json.deinit();
+    const tables = one_json.value.object.get("tables").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), tables.len);
+    try expectJsonString(tables[0].object, "table", "a");
+    try std.testing.expectEqual(@as(i64, 2), tables[0].object.get("head").?.integer);
+    const consumers = tables[0].object.get("consumers").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), consumers.len);
+    try expectJsonString(consumers[0].object, "name", "sync");
+    try expectJsonString(consumers[0].object, "expired", "lag_limit");
+
+    var missing = try runCli(&.{ "zova", "tracking", "status", db_path, "nope" });
+    defer missing.deinit();
+    try std.testing.expect(missing.code != 0);
+    try expectContains(missing.stderr, "tracking status: operation failed: TrackingNotTracked");
+
+    {
+        var db = try zova.Database.open(db_path);
+        defer db.deinit();
+        try db.exec("drop table b");
+    }
+    var dropped = try runCli(&.{ "zova", "tracking", "status", db_path });
+    defer dropped.deinit();
+    try std.testing.expectEqual(@as(u8, 0), dropped.code);
+    try expectContains(dropped.stdout, "table: (dropped)\n");
+
+    const bad_args = [_][]const []const u8{
+        &.{ "zova", "tracking" },
+        &.{ "zova", "tracking", "list", db_path },
+        &.{ "zova", "tracking", "status" },
+        &.{ "zova", "tracking", "status", "--pages", db_path },
+        &.{ "zova", "tracking", "status", db_path, "a", "b" },
+    };
+    for (bad_args) |args| {
+        var bad = try runCli(args);
+        defer bad.deinit();
+        try std.testing.expectEqual(@as(u8, 2), bad.code);
+        try expectContains(bad.stderr, "tracking accepts status <file.zova> [table]");
+    }
+}
+
 test "cli replication standby commands need a bootstrap and reject bad arguments" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

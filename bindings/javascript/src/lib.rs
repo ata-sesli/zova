@@ -15,6 +15,7 @@ mod replication;
 mod sql_function;
 mod statement;
 mod subscription;
+mod tracking;
 mod vector;
 
 #[napi]
