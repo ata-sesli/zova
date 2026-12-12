@@ -3,6 +3,12 @@ import native = require("../index.js");
 import { normalizeNativeError, ZovaError } from "./errors.js";
 import { CommitToken } from "./replication.js";
 import type {
+  PreparedDecision,
+  PreparedOutcome,
+  PreparedResolution,
+  PreparedTransaction,
+} from "./prepared.js";
+import type {
   ReplicationOptions,
   ReplicationPosition,
   ReplicationStatus,
@@ -235,6 +241,30 @@ export class AsyncDatabase {
   async commitToken(): Promise<CommitToken> {
     const bytes = await this.#enqueue(() => this.#native.asyncCommitToken());
     return CommitToken.fromBytes(bytes);
+  }
+
+  /**
+   * `Database.resolvePrepared` on the worker thread pool. `AsyncDatabase`
+   * has no transactions, so a coordinator prepares on a `Database` and may
+   * resolve, ask and list here.
+   */
+  async resolvePrepared(xid: Uint8Array, decision: PreparedDecision): Promise<PreparedResolution> {
+    return (await this.#enqueue(() => this.#native.asyncResolvePrepared(xid, decision))) as PreparedResolution;
+  }
+
+  /** `Database.preparedOutcome` on the worker thread pool. */
+  async preparedOutcome(xid: Uint8Array): Promise<PreparedOutcome> {
+    return (await this.#enqueue(() => this.#native.asyncPreparedOutcome(xid))) as PreparedOutcome;
+  }
+
+  /** `Database.forgetPrepared` on the worker thread pool. */
+  forgetPrepared(xid: Uint8Array): Promise<boolean> {
+    return this.#enqueue(() => this.#native.asyncForgetPrepared(xid));
+  }
+
+  /** `Database.preparedTransactions` on the worker thread pool. */
+  preparedTransactions(): Promise<PreparedTransaction[]> {
+    return this.#enqueue(() => this.#native.asyncPreparedTransactions());
   }
 
   /** `Database.historyPosition` on the worker thread pool. */

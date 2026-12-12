@@ -1,0 +1,332 @@
+//! Prepared transactions (2.0 alpha surface, #410): a participant's side of
+//! a two-phase commit run by an external coordinator, on a CWAL set.
+//!
+//! [`Database::begin_preparable`] starts a transaction that declares the
+//! members it reads and writes; [`Database::prepare_transaction`] makes its
+//! changes durable but invisible under a coordinator-chosen [`PreparedXid`]
+//! and ends it. Any writer handle of the set, in any process and also after
+//! a crash, then resolves it with [`Database::resolve_prepared`].
+//!
+//! A failed prepare was rolled back. [`Status::InvalidArgument`],
+//! [`Status::Misuse`], [`Status::ReadOnly`], [`Status::Busy`],
+//! [`Status::Conflict`], [`Status::PreparedIdInUse`],
+//! [`Status::PrepareReplicated`] and [`Status::ReplicationStandby`] mean
+//! nothing was prepared ([`is_definitely_not_prepared`]). Any other error
+//! may follow a prepare that became durable: ask
+//! [`Database::prepared_outcome`] (from a new handle if this one reports
+//! [`Status::CommitSetBroken`]) and resolve a prepared one as the
+//! coordinator decides. Ending the local transaction never means that no
+//! durable prepare exists.
+//!
+//! While a prepared transaction holds a member:
+//! - A prepared-member write refusal returns ZOVA_BUSY immediately,
+//!   regardless of the configured busy timeout.
+//! - The transaction remains open and may continue operating on other
+//!   members, subject to normal isolation checks.
+//! - Retrying the refused write inside the same OCC transaction is not a
+//!   valid retry strategy: it returns Busy while the hold exists and
+//!   Conflict after resolution.
+//! - To perform that write, the caller must restart the transaction after
+//!   resolution.
+//! - A prepare-time read-hold refusal is different: it rolls back the
+//!   transaction and constitutes an immediate no vote.
+//!
+//! A prepared transaction's commit delivers no notifications; its durable
+//! effects, change tracking included, apply with its commit. Ids are never
+//! reused, also not after [`Database::forget_prepared`]. A file-level copy
+//! of a set with prepared transactions refuses read-write opens until they
+//! are resolved on the original installation. Replication-enabled sets and
+//! standbys refuse prepared transactions.
+//!
+//! Only native libraries for Linux and macOS support prepared transactions;
+//! others fail with [`Status::UnsupportedZovaVersion`].
+
+use crate::bound_store::StoreKind;
+use crate::database::cstring;
+use crate::error::{Error, Result, Status};
+use crate::Database;
+use std::ffi::CString;
+use std::ptr;
+
+/// A prepared transaction's 128-bit id, chosen by its coordinator. Never all
+/// zero, and never reused.
+pub type PreparedXid = [u8; 16];
+
+/// A member of a set that a preparable transaction declares.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PreparedMember {
+    /// The main database.
+    Main,
+    /// The bound store `name` of `kind`.
+    Store { kind: StoreKind, name: String },
+}
+
+/// The members a preparable transaction reads and writes. A member it
+/// writes is read too. At least one write.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub reads: Vec<PreparedMember>,
+    pub writes: Vec<PreparedMember>,
+}
+
+/// A coordinator's decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Decision {
+    Commit,
+    Abort,
+}
+
+/// A prepared transaction's outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PreparedOutcome {
+    /// Neither held nor recorded: never prepared, a prepare that failed
+    /// before it was durable, or a forgotten outcome.
+    Unknown,
+    /// Held with no outcome recorded: in doubt until resolved.
+    Prepared,
+    Committed,
+    Aborted,
+}
+
+/// What [`Database::resolve_prepared`] recorded: the outcome after the
+/// call, and whether this call recorded it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Resolution {
+    pub outcome: PreparedOutcome,
+    pub recorded: bool,
+}
+
+/// An outstanding prepared transaction, from
+/// [`Database::prepared_transactions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PreparedTransaction {
+    pub xid: PreparedXid,
+    /// False: prepared on another installation of the set (a file-level
+    /// copy), which alone can resolve it.
+    pub installed: bool,
+}
+
+/// Whether a failed [`Database::prepare_transaction`] means that nothing
+/// was prepared. When false, the transaction may be prepared: ask
+/// [`Database::prepared_outcome`].
+pub fn is_definitely_not_prepared(error: &Error) -> bool {
+    matches!(
+        error.status(),
+        Some(
+            Status::InvalidArgument
+                | Status::Misuse
+                | Status::ReadOnly
+                | Status::Busy
+                | Status::Conflict
+                | Status::PreparedIdInUse
+                | Status::PrepareReplicated
+                | Status::ReplicationStandby
+        )
+    )
+}
+
+impl PreparedOutcome {
+    fn from_raw(code: u32) -> Self {
+        match code {
+            zova_sys::ZOVA_PREPARED_OUTCOME_PREPARED => Self::Prepared,
+            zova_sys::ZOVA_PREPARED_OUTCOME_COMMITTED => Self::Committed,
+            zova_sys::ZOVA_PREPARED_OUTCOME_ABORTED => Self::Aborted,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+fn raw_xid(xid: &PreparedXid) -> zova_sys::zova_prepared_xid {
+    zova_sys::zova_prepared_xid { bytes: *xid }
+}
+
+fn raw_members(
+    members: &[PreparedMember],
+    names: &mut Vec<CString>,
+) -> Result<Vec<zova_sys::zova_prepared_member>> {
+    let mut raw = Vec::with_capacity(members.len());
+    for member in members {
+        raw.push(match member {
+            PreparedMember::Main => zova_sys::zova_prepared_member {
+                member: zova_sys::ZOVA_PROGRESS_MEMBER_MAIN,
+                name: ptr::null(),
+            },
+            PreparedMember::Store { kind, name } => {
+                let name = cstring(name, "store name")?;
+                let pointer = name.as_ptr();
+                names.push(name);
+                zova_sys::zova_prepared_member {
+                    member: kind.code(),
+                    name: pointer,
+                }
+            }
+        });
+    }
+    Ok(raw)
+}
+
+impl Database {
+    /// Start a transaction that [`Database::prepare_transaction`] can
+    /// prepare, declaring the members it reads and writes. It waits up to
+    /// the busy timeout for them and never ends in [`Status::Conflict`];
+    /// a call that reaches a member outside `scope` fails.
+    /// [`Database::commit`] and [`Database::rollback`] end it as usual.
+    pub fn begin_preparable(&mut self, scope: &Scope) -> Result<()> {
+        let db = self.raw_ptr();
+        raw_begin_preparable(db, scope, |status| self.status(status))
+    }
+
+    /// Prepare the open preparable transaction as `xid`; the transaction
+    /// ends whatever the result. See the module documentation for which
+    /// errors mean that nothing was prepared.
+    pub fn prepare_transaction(&mut self, xid: &PreparedXid) -> Result<()> {
+        let db = self.raw_ptr();
+        raw_prepare_transaction(db, xid, |status| self.status(status))
+    }
+
+    /// Record `decision` for `xid` and release its holds. A retry returns
+    /// the recorded outcome with `recorded` false, also after the other
+    /// decision. An unknown id records nothing. A commit may fail with
+    /// [`Status::PreparedMemberChanged`]: an invariant violation, not a
+    /// retryable conflict; nothing was applied and the transaction stays
+    /// prepared.
+    pub fn resolve_prepared(
+        &mut self,
+        xid: &PreparedXid,
+        decision: Decision,
+    ) -> Result<Resolution> {
+        let db = self.raw_ptr();
+        raw_resolve_prepared(db, xid, decision, |status| self.status(status))
+    }
+
+    /// The outcome of `xid`. A read-only handle may ask.
+    pub fn prepared_outcome(&mut self, xid: &PreparedXid) -> Result<PreparedOutcome> {
+        let db = self.raw_ptr();
+        raw_prepared_outcome(db, xid, |status| self.status(status))
+    }
+
+    /// Delete the recorded outcome of `xid`; true when there was one.
+    /// [`Status::Busy`] while `xid` is held: an unresolved prepared
+    /// transaction is never discarded. The id must still never be reused.
+    pub fn forget_prepared(&mut self, xid: &PreparedXid) -> Result<bool> {
+        let db = self.raw_ptr();
+        raw_forget_prepared(db, xid, |status| self.status(status))
+    }
+
+    /// The outstanding prepared transactions of the set: the ids a
+    /// recovering coordinator resolves.
+    pub fn prepared_transactions(&mut self) -> Result<Vec<PreparedTransaction>> {
+        let db = self.raw_ptr();
+        raw_prepared_transactions(db, |status| self.status(status))
+    }
+}
+
+pub(crate) fn raw_begin_preparable(
+    db: *mut zova_sys::zova_database,
+    scope: &Scope,
+    check: impl FnOnce(i32) -> Result<()>,
+) -> Result<()> {
+    let mut names = Vec::new();
+    let reads = raw_members(&scope.reads, &mut names)?;
+    let writes = raw_members(&scope.writes, &mut names)?;
+    let request = zova_sys::zova_database_begin_preparable_request {
+        db,
+        reads: reads.as_ptr(),
+        read_count: reads.len(),
+        writes: writes.as_ptr(),
+        write_count: writes.len(),
+    };
+    // SAFETY: the request, its member arrays and names outlive the
+    // synchronous call.
+    check(unsafe { zova_sys::zova_database_begin_preparable(&request) })
+}
+
+pub(crate) fn raw_prepare_transaction(
+    db: *mut zova_sys::zova_database,
+    xid: &PreparedXid,
+    check: impl FnOnce(i32) -> Result<()>,
+) -> Result<()> {
+    let raw = raw_xid(xid);
+    // SAFETY: the id outlives the synchronous call.
+    check(unsafe { zova_sys::zova_database_prepare_transaction(db, &raw) })
+}
+
+pub(crate) fn raw_resolve_prepared(
+    db: *mut zova_sys::zova_database,
+    xid: &PreparedXid,
+    decision: Decision,
+    check: impl FnOnce(i32) -> Result<()>,
+) -> Result<Resolution> {
+    let raw = raw_xid(xid);
+    let code = match decision {
+        Decision::Commit => zova_sys::ZOVA_PREPARED_COMMIT,
+        Decision::Abort => zova_sys::ZOVA_PREPARED_ABORT,
+    };
+    let mut out = zova_sys::zova_prepared_resolution::default();
+    // SAFETY: the id and the output outlive the synchronous call.
+    check(unsafe { zova_sys::zova_database_resolve_prepared(db, &raw, code, &mut out) })?;
+    Ok(Resolution {
+        outcome: PreparedOutcome::from_raw(out.outcome),
+        recorded: out.recorded != 0,
+    })
+}
+
+pub(crate) fn raw_prepared_outcome(
+    db: *mut zova_sys::zova_database,
+    xid: &PreparedXid,
+    check: impl FnOnce(i32) -> Result<()>,
+) -> Result<PreparedOutcome> {
+    let raw = raw_xid(xid);
+    let mut out = zova_sys::ZOVA_PREPARED_OUTCOME_UNKNOWN;
+    // SAFETY: the id and the output outlive the synchronous call.
+    check(unsafe { zova_sys::zova_database_prepared_outcome(db, &raw, &mut out) })?;
+    Ok(PreparedOutcome::from_raw(out))
+}
+
+pub(crate) fn raw_forget_prepared(
+    db: *mut zova_sys::zova_database,
+    xid: &PreparedXid,
+    check: impl FnOnce(i32) -> Result<()>,
+) -> Result<bool> {
+    let raw = raw_xid(xid);
+    let mut out = 0;
+    // SAFETY: the id and the output outlive the synchronous call.
+    check(unsafe { zova_sys::zova_database_forget_prepared(db, &raw, &mut out) })?;
+    Ok(out != 0)
+}
+
+pub(crate) fn raw_prepared_transactions(
+    db: *mut zova_sys::zova_database,
+    mut check: impl FnMut(i32) -> Result<()>,
+) -> Result<Vec<PreparedTransaction>> {
+    loop {
+        let mut count = 0usize;
+        // SAFETY: capacity 0 with a null array only counts.
+        check(unsafe {
+            zova_sys::zova_database_prepared_list(db, ptr::null_mut(), 0, &mut count)
+        })?;
+        let empty = zova_sys::zova_prepared_transaction {
+            xid: zova_sys::zova_prepared_xid { bytes: [0; 16] },
+            installed: 0,
+        };
+        let mut raw = vec![empty; count];
+        let mut total = 0usize;
+        // SAFETY: the array has `count` elements and outlives the call.
+        check(unsafe {
+            zova_sys::zova_database_prepared_list(db, raw.as_mut_ptr(), count, &mut total)
+        })?;
+        // A prepare between the two calls: list again.
+        if total > count {
+            continue;
+        }
+        raw.truncate(total);
+        return Ok(raw
+            .into_iter()
+            .map(|entry| PreparedTransaction {
+                xid: entry.xid.bytes,
+                installed: entry.installed != 0,
+            })
+            .collect());
+    }
+}

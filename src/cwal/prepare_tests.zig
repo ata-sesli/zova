@@ -371,7 +371,7 @@ fn scenarioBaseChanged(alloc: bool) !void {
     defer set.deinit();
     const w = try changeBase(&set, xidOf(6), alloc);
     defer w.close();
-    try std.testing.expectError(error.ProtocolViolation, w.resolveOutcome(xidOf(6), true));
+    try std.testing.expectError(error.MemberChanged, w.resolveOutcome(xidOf(6), true));
     try std.testing.expectEqual(@as(u64, 1), w.stats.base_mismatches);
     try std.testing.expectEqual(@as(usize, 1), holdCount(w));
     try std.testing.expectEqual(@as(usize, 1), try set.sidecars());
@@ -902,7 +902,7 @@ fn recordedStore(set: *const Set, xid: cwal.Xid, m: u32) ![16]u8 {
 
 /// A refused resolution applied nothing and kept the sidecar and the hold.
 fn expectIdentityRefused(set: *const Set, w: *cwal.Conn, xid: cwal.Xid, commit_it: bool, mismatches: u64) !void {
-    try std.testing.expectError(error.ProtocolViolation, w.resolveOutcome(xid, commit_it));
+    try std.testing.expectError(error.MemberChanged, w.resolveOutcome(xid, commit_it));
     try std.testing.expectEqual(mismatches, w.stats.identity_mismatches);
     try std.testing.expectEqual(@as(usize, 1), try set.sidecars());
     try std.testing.expectEqual(@as(usize, 1), holdCount(w));

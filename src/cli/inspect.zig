@@ -546,7 +546,15 @@ pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, pat
         .commit_protocol = db.commitProtocol(),
     };
     summary.replication = try loadReplicationSummary(allocator, db, path);
-    summary.prepared_count = try zova.listPreparedSidecars(path, &summary.prepared);
+    {
+        const prepared = try zova.inspectPreparedTransactions(allocator, path);
+        defer allocator.free(prepared);
+        summary.prepared_count = prepared.len;
+        for (prepared[0..@min(prepared.len, summary.prepared.len)], summary.prepared[0..@min(prepared.len, summary.prepared.len)]) |entry, *out| {
+            out.* = .{ .xid = entry.xid, .installed = entry.installed, .outcome = try db.recordedPreparedOutcome(entry.xid) };
+        }
+        summary.prepared_retired = try zova.retiredPreparedSidecars(path);
+    }
 
     // Objects and vectors of each bound store live in its attached schema;
     // main keeps them only while no store of their kind is bound.

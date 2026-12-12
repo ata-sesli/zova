@@ -57,6 +57,13 @@ static_assert(ZOVA_REPLICATION_BACKPRESSURE == 100 && ZOVA_REPLICATION_HISTORY_I
                   ZOVA_REPLICATION_ENVELOPE_OUT_OF_ORDER == 106 && ZOVA_REPLICATION_NEEDS_BOOTSTRAP == 107 &&
                   ZOVA_REPLICATION_STANDBY == 108 && ZOVA_REPLICATION_ENVELOPE_CORRUPT == 109,
               "replication status values are stable");
+static_assert(ZOVA_PREPARED_ID_IN_USE == 110 && ZOVA_PREPARED_MEMBER_CHANGED == 111 && ZOVA_PREPARE_REPLICATED == 112,
+              "prepared-transaction status values are stable");
+static_assert(ZOVA_PREPARED_XID_LEN == 16 && sizeof(zova_prepared_xid) == 16, "prepared-transaction ids are 16 bytes");
+static_assert(ZOVA_PREPARED_OUTCOME_UNKNOWN == 0 && ZOVA_PREPARED_OUTCOME_PREPARED == 1 &&
+                  ZOVA_PREPARED_OUTCOME_COMMITTED == 2 && ZOVA_PREPARED_OUTCOME_ABORTED == 3 &&
+                  ZOVA_PREPARED_COMMIT == 1 && ZOVA_PREPARED_ABORT == 2,
+              "prepared-transaction outcome and decision values are stable");
 static_assert(ZOVA_REPLICATION_POLICY_INVALIDATE == 1 && ZOVA_REPLICATION_POLICY_RETAIN == 2 &&
                   ZOVA_REPLICATION_POLICY_BACKPRESSURE == 3,
               "replication policy values are stable");
@@ -208,6 +215,12 @@ int main() {
         zova_standby_wait(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_standby_promote(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_commit_token(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_begin_preparable(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_prepare_transaction(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_resolve_prepared(nullptr, nullptr, ZOVA_PREPARED_COMMIT, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_prepared_outcome(nullptr, nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_forget_prepared(nullptr, nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_prepared_list(nullptr, nullptr, 0, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_export_bootstrap(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_acknowledge(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_forget_standby(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||

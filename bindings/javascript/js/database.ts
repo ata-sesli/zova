@@ -40,6 +40,14 @@ import {
 import { sqlFunctionTrampoline } from "./sql-function.js";
 import type { SqlFunction, SqlFunctionOptions } from "./sql-function.js";
 import { CommitToken } from "./replication.js";
+import { nativeMembers } from "./prepared.js";
+import type {
+  PreparableScope,
+  PreparedDecision,
+  PreparedOutcome,
+  PreparedResolution,
+  PreparedTransaction,
+} from "./prepared.js";
 import type {
   ReplicationOptions,
   ReplicationPosition,
@@ -460,6 +468,57 @@ export class Database {
    */
   commitToken(): CommitToken {
     return CommitToken.fromBytes(callNative(() => this.#native.commitToken()));
+  }
+
+  /**
+   * Alpha (#410): start a transaction that `prepareTransaction` can prepare,
+   * declaring the members it reads and writes. It waits up to the busy
+   * timeout for them and never throws `ZOVA_CONFLICT`; `commit` and
+   * `rollback` end it as usual. See prepared.ts for the contract, including
+   * the five Busy points.
+   */
+  beginPreparable(scope: PreparableScope): void {
+    callNative(() => this.#native.beginPreparable(nativeMembers(scope.writes), nativeMembers(scope.reads)));
+  }
+
+  /**
+   * Alpha (#410): prepare the open preparable transaction as `xid` (16
+   * bytes); the transaction ends whatever the result. An error for which
+   * `isDefinitelyNotPrepared` is false may follow a durable prepare: ask
+   * `preparedOutcome(xid)`.
+   */
+  prepareTransaction(xid: Uint8Array): void {
+    callNative(() => this.#native.prepareTransaction(xid));
+  }
+
+  /**
+   * Alpha (#410): record `decision` for `xid` and release its holds. A
+   * retry returns the recorded outcome with `recorded` false, also after
+   * the other decision. A commit may throw `ZOVA_PREPARED_MEMBER_CHANGED`:
+   * an invariant violation, not a retryable conflict; nothing was applied
+   * and the transaction stays prepared.
+   */
+  resolvePrepared(xid: Uint8Array, decision: PreparedDecision): PreparedResolution {
+    return callNative(() => this.#native.resolvePrepared(xid, decision)) as PreparedResolution;
+  }
+
+  /** Alpha (#410): the outcome of `xid`. A read-only handle may ask. */
+  preparedOutcome(xid: Uint8Array): PreparedOutcome {
+    return callNative(() => this.#native.preparedOutcome(xid)) as PreparedOutcome;
+  }
+
+  /**
+   * Alpha (#410): delete the recorded outcome of `xid`; true when there was
+   * one. Throws `ZOVA_BUSY` while `xid` is held: an unresolved prepared
+   * transaction is never discarded. The id must still never be reused.
+   */
+  forgetPrepared(xid: Uint8Array): boolean {
+    return callNative(() => this.#native.forgetPrepared(xid));
+  }
+
+  /** Alpha (#410): the outstanding prepared transactions of the set. */
+  preparedTransactions(): PreparedTransaction[] {
+    return callNative(() => this.#native.preparedTransactions());
   }
 
   /** Alpha: the history id and the last cut (`k` 0 before the first cut). */

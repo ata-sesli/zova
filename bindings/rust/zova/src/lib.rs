@@ -23,6 +23,7 @@ mod kv;
 mod notification;
 mod object;
 mod pool;
+mod prepared;
 mod progress;
 mod replication;
 mod shared;
@@ -70,6 +71,10 @@ pub use object::{
 };
 pub use object::{ObjectSeekableReader, OwnedObjectSeekableReader};
 pub use pool::{Pool, PoolOptions, PoolReader, PoolSubscription, PoolWriter};
+pub use prepared::{
+    is_definitely_not_prepared, Decision, PreparedMember, PreparedOutcome, PreparedTransaction,
+    PreparedXid, Resolution, Scope,
+};
 pub use progress::{Progress, ProgressMember, ProgressPhase};
 pub use replication::{
     CommitToken, Invalidation, InvalidationReason, Producer, ProducerOptions, ReplicationOptions,

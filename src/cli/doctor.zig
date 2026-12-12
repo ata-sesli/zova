@@ -662,6 +662,7 @@ fn writeDoctorJson(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
         try writer.print(",\n  \"prepared_transaction_count\": {d},\n  \"prepared_transactions\": ", .{summary.prepared_count});
         try writePreparedJson(writer, summary);
     }
+    if (summary.prepared_retired != 0) try writer.print(",\n  \"prepared_retired_sidecar_count\": {d}", .{summary.prepared_retired});
     try writer.print(
         \\,
         \\  "quick_check": "ok",
