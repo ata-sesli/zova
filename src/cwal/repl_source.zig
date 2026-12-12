@@ -290,6 +290,9 @@ pub const Source = struct {
     /// Test mutation (A6): the invalidate policy releases the gate at its
     /// limit without recording the invalidation.
     skip_invalidation_record: bool = false,
+    /// Test mutation (M1 finding 1): an empty generation's seal overwrites
+    /// the previous generation's.
+    overwrite_empty_seal: bool = false,
     /// Segments and the last envelope's entries (#360 part 2).
     history: repl_history.Cache = .{},
     /// A segment takes no further envelope once it reaches this size
@@ -842,6 +845,15 @@ pub const Source = struct {
         }
         if (src.state.invalidation != null) return true;
         if (!std.mem.eql(u8, &live.salts, &m.salts) or live.mx != m.frame or src.seenFrame(s) > m.frame) return src.giveUp(s, live);
+        // An empty generation (a restarted header whose first frame write
+        // failed) keeps the previous generation's seal: the WAL file still
+        // holds that generation, and a wal-index rebuilt from it returns
+        // there, where `reconcile` resumes from the seal. Overwriting it
+        // would make that return adopt a new generation from frame 0 and
+        // copy the sealed frames again (#360, M1 finding 1). Nothing is
+        // left to copy, so the gate needs no new seal.
+        if (m.frame == 0 and src.seenFrame(s) == 0 and m.seal != .none and
+            !std.mem.eql(u8, &m.seal_salts, &m.salts) and !src.overwrite_empty_seal) return true;
         if (m.seal == kind and std.mem.eql(u8, &m.seal_salts, &m.salts) and m.seal_frame == m.frame) return true;
         m.seal = kind;
         m.seal_frame = m.frame;

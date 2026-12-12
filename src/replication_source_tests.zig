@@ -512,6 +512,91 @@ test "a sealed generation the WAL returns to resumes from its seal" {
     try testing.expectEqual(@as(u64, 4), state.members[0].cumulative);
 }
 
+/// M1 finding 1 (#360): two I/O failures, then the last close and a
+/// reopen. A copied, sealed generation; a writer's restart of the header
+/// whose first frame write fails (an empty generation while the file still
+/// holds the sealed one); a close rule that seals with every WAL kept
+/// (another member's copy failed); a reopen whose wal-index, rebuilt from
+/// the file, is the sealed generation again. The archive must hold each
+/// committed frame once, in order, and replay to the committed pages.
+/// `mutate` overwrites the sealed generation's seal with the empty one's.
+fn emptyGenerationScenario(mutate: bool) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var wal: FakeWal = .{};
+    var engine: Engine = .{};
+    try engine.init(&tmp, wal.live(s1));
+    defer engine.deinit();
+    engine.src.overwrite_empty_seal = mutate;
+
+    // Commit 1 (page 1), copied; a RESTART checkpoint seals it.
+    wal.append(s1, 1, 1);
+    engine.src.postCommit(0, wal.live(s1));
+    try testing.expect(engine.src.beforeRestart(0, wal.live(s1), wal.reader()));
+    engine.src.afterRestart();
+    const c1 = wal.bytes[@intCast(repl_source.frameOffset(1, page) + 24)..][0..page].*;
+    // A writer's walRestartLog: the gate allows it, the header restarts
+    // with new salts and no frame, and the frame write fails (I/O).
+    try testing.expect(engine.src.gate(0, wal.live(s1)));
+    const empty: repl_source.Live = .{ .salts = s2, .mx = 0, .page_size = page };
+    engine.src.postCommit(0, empty);
+    // The last close (the producer is dead): every WAL is kept because
+    // another member's copy failed, but this member's rule ran.
+    try testing.expect(engine.src.closeAllows(0, empty, wal.reader()));
+    const closed = (try loadState(engine.path)).members[0];
+    if (!mutate) try testing.expectEqualSlices(u8, &s1, &closed.seal_salts);
+
+    // Reopen: a new shared page, and a wal-index rebuilt from the file,
+    // which still holds the sealed generation.
+    engine.src.close();
+    engine.shared = std.mem.zeroes(repl_source.Shared);
+    engine.src = (try repl_source.Source.open(engine.path, &engine.shared)).?;
+    engine.src.overwrite_empty_seal = mutate;
+    try engine.copy(wal.live(s1), &wal);
+    // Commit 2 (page 1 again) in that generation, then a restart and
+    // commit 3 (page 2) in the next.
+    wal.append(s1, 1, 1);
+    const c2 = wal.bytes[@intCast(repl_source.frameOffset(2, page) + 24)..][0..page].*;
+    try engine.copy(wal.live(s1), &wal);
+    try testing.expect(engine.src.beforeRestart(0, wal.live(s1), wal.reader()));
+    engine.src.afterRestart();
+    wal.restart();
+    const s3 = [8]u8{ 3, 0, 0, 0, 0x77, 0x31, 0x0b, 0xe4 };
+    wal.append(s3, 2, 2);
+    const c3 = wal.bytes[@intCast(repl_source.frameOffset(1, page) + 24)..][0..page].*;
+    try engine.copy(wal.live(s3), &wal);
+
+    const state = try loadState(engine.path);
+    try testing.expect(state.invalidation == null);
+    try testing.expectEqual(@as(u64, 3), state.members[0].cumulative);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const archive = try readFile(try std.fmt.bufPrint(&path_buf, "{s}-repl/archive-0", .{engine.path}));
+    defer testing.allocator.free(archive);
+    // The archive sequence: commits 1, 2 and 3, each once, in order.
+    const rec_len = repl_source.record_header_len + page;
+    try testing.expectEqual(repl_source.archive_header_len + 3 * rec_len, archive.len);
+    const want = [_]struct { pgno: u32, data: *const [page]u8 }{ .{ .pgno = 1, .data = &c1 }, .{ .pgno = 1, .data = &c2 }, .{ .pgno = 2, .data = &c3 } };
+    for (want, 0..) |w, i| {
+        const rec = archive[repl_source.archive_header_len + i * rec_len ..][0..rec_len];
+        try testing.expectEqual(w.pgno, std.mem.readInt(u32, rec[12..16], .little));
+        try testing.expectEqualSlices(u8, w.data, rec[repl_source.record_header_len..]);
+    }
+    // A standby applying the archive converges on the committed pages.
+    const replayed = try replay(&.{}, archive);
+    defer testing.allocator.free(replayed);
+    try testing.expectEqualSlices(u8, &(c2 ++ c3), replayed);
+}
+
+test "an empty generation keeps the previous seal: two I/O failures copy each commit once (M1 finding 1)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try emptyGenerationScenario(false);
+}
+
+test "M1 finding 1 mutation: an empty generation's seal overwriting the previous one is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    if (emptyGenerationScenario(true)) |_| return error.TestUnexpectedResult else |_| {}
+}
+
 // ---------------------------------------------------------------------
 // Copy-lag limit and policies (#361)
 // ---------------------------------------------------------------------
