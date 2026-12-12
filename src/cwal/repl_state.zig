@@ -65,6 +65,8 @@ comptime {
 }
 pub const dir_suffix = "-repl";
 pub const file_name = "state";
+/// The state file while `File.create` writes it.
+pub const new_file_name = "state.new";
 
 const crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
@@ -390,22 +392,61 @@ pub const File = struct {
     pub const Event = enum { archive_synced, state_written, state_synced };
 
     /// Create `<main>-repl/state` with `initial` as its first state. The
-    /// directory must not exist yet. Follows #302: create, write in full,
-    /// sync the file, then sync the new directory and its parent.
+    /// directory must not exist yet. Follows #302: the file is written in
+    /// full and synced as `state.new`, then renamed to `state`, then the new
+    /// directory and its parent are synced. `state` is the commit point of
+    /// an enable (cwal_set.zig `replicationLayout`), so it never exists
+    /// without its whole first state (#369 A2); a `-repl` without it is an
+    /// interrupted enable.
     pub fn create(main_path: []const u8, initial: *const State) Error!void {
         var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}" ++ dir_suffix, .{main_path}, 0) catch return error.Io;
-        if (std.c.mkdir(dir.ptr, 0o755) != 0) return error.Io;
+        // Test builds: each step is a fault event with an injectable
+        // failure, and the power-loss model holds the write until the
+        // file's sync and each new entry until its directory's sync
+        // (cwal.zig `raw_file`, #369 A2).
+        if (cwal.hooks) {
+            if (cwal.raw_file.mkdir(dir) != 0) return error.Io;
+        } else if (std.c.mkdir(dir.ptr, 0o755) != 0) return error.Io;
+        crashPoint("repl-state-dir-created");
+        var final_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const final = std.fmt.bufPrintSentinel(&final_buf, "{s}/" ++ file_name, .{dir}, 0) catch return error.Io;
+        // Test mutation: create the file in place, as before #369 A2.
+        const in_place = cwal.hooks and cwal.fault.mutated("repl-state-in-place-create");
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/" ++ file_name, .{dir}, 0) catch return error.Io;
+        const path = if (in_place) final else std.fmt.bufPrintSentinel(&path_buf, "{s}/" ++ new_file_name, .{dir}, 0) catch return error.Io;
+        if (cwal.hooks and cwal.raw_file.failStep("raw-file-create")) return error.Io;
         const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
         if (fd < 0) return error.Io;
         defer _ = sys.close(fd);
+        if (cwal.hooks) cwal.raw_file.created(path);
+        crashPoint("repl-state-file-created");
         var bytes: [file_len]u8 = @splat(0);
         encodeSlot(initial, 1, bytes[0..slot_len]);
-        try writeAll(fd, &bytes, 0);
+        var held = false;
+        if (cwal.hooks) {
+            if (cwal.raw_file.failStep("raw-file-write")) {
+                cwal.raw_file.writeFailed(path, 0, &bytes);
+                return error.Io;
+            }
+            held = cwal.raw_file.held(path, 0, &bytes);
+        }
+        if (!held) try writeAll(fd, &bytes, 0);
+        crashPoint("repl-state-file-written");
+        if (cwal.hooks) {
+            if (cwal.raw_file.failStep("raw-file-sync")) {
+                cwal.raw_file.syncFailed(path);
+                return error.Io;
+            }
+            cwal.raw_file.syncing(path);
+        }
         // A new file: fsync, not fdatasync, so its size reaches the disk.
         if (syncDurably(fd, .full) != 0) return error.Io;
+        if (cwal.hooks) cwal.raw_file.synced(path);
+        if (!in_place) {
+            const rc = if (cwal.hooks) cwal.raw_file.rename(path, final) else sys.rename(path.ptr, final.ptr);
+            if (rc != 0) return error.Io;
+        }
         try syncDir(dir);
         try syncDir(parentOf(dir));
     }
@@ -545,7 +586,9 @@ fn syncDir(path: [:0]const u8) Error!void {
     const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     if (fd < 0) return error.Io;
     defer _ = sys.close(fd);
+    if (cwal.hooks and cwal.raw_file.failStep("raw-dir-sync")) return error.Io;
     if (syncDurably(fd, .full) != 0) return error.Io;
+    if (cwal.hooks) cwal.raw_file.dirSynced(path);
 }
 
 /// `path`'s parent directory, NUL-terminated in place of the last separator,

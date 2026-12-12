@@ -119,10 +119,11 @@ const Job = struct {
                 };
                 _ = try handle.promote();
             },
-            .enable, .disable => {
-                var db = try Database.open(job.main);
-                defer db.deinit();
-                if (job.kind == .enable) try db.enableReplication(.{}) else try db.disableReplication();
+            // An injected failure (CWAL_FAIL_TAG) fails the transition, or
+            // the open: a pass, so long as the parent's checks hold.
+            .enable, .disable => job.transition() catch |err| {
+                if (cwal.fault.failureCount() == 0) return err;
+                job.note('F', cwal.fault.failureCount());
             },
             .source_cut => {
                 // Cross-member transactions, each followed by a TRUNCATE
@@ -144,6 +145,17 @@ const Job = struct {
                 job.note('F', cwal.fault.failureCount());
             },
         }
+    }
+
+    /// Enable or disable replication; then `F<n>`, the failures injected
+    /// through the handle's close.
+    fn transition(job: *const Job) !void {
+        {
+            var db = try Database.open(job.main);
+            defer db.deinit();
+            if (job.kind == .enable) try db.enableReplication(.{}) else try db.disableReplication();
+        }
+        job.note('F', cwal.fault.failureCount());
     }
 
     /// Ten rows in the WAL, the invalidate policy's limit at their copy
@@ -1181,15 +1193,17 @@ test "a reader that finds itself alone after its recovery was busy recovers agai
 // ---------------------------------------------------------------------------
 
 const SetPaths = struct {
-    buffers: [3][std.fs.max_path_bytes]u8 = undefined,
+    buffers: [4][std.fs.max_path_bytes]u8 = undefined,
     main: [:0]const u8 = undefined,
     store: [:0]const u8 = undefined,
     state_dir: [:0]const u8 = undefined,
+    progress: [:0]const u8 = undefined,
 
     fn init(paths: *SetPaths, tmp: *std.testing.TmpDir) !void {
         paths.main = try testingDbPath(&paths.buffers[0], tmp.sub_path[0..], "main.zova");
         paths.store = try testingDbPath(&paths.buffers[1], tmp.sub_path[0..], "store.zova");
         paths.state_dir = try std.fmt.bufPrintSentinel(&paths.buffers[2], "{s}-repl", .{paths.main}, 0);
+        paths.progress = try testingDbPath(&paths.buffers[3], tmp.sub_path[0..], "progress");
     }
 };
 
@@ -1232,10 +1246,19 @@ fn queryInt(db: *Database, sql: [:0]const u8) !i64 {
     return stmt.columnInt64(0);
 }
 
-/// After a killed transition: a reader opens, or is refused while the
-/// transition is unfinished; the next writer finishes or undoes it; the set
-/// is then wholly enabled or wholly disabled, with its data, and the
-/// opposite transition works. Returns whether it was enabled.
+/// Every row of `pragma quick_check` (all attached members) is "ok".
+fn expectQuickCheck(db: *Database) !void {
+    var stmt = try db.sqlite_db.prepare("pragma quick_check");
+    defer stmt.deinit();
+    while (try stmt.step() == .row) try testing.expectEqualStrings("ok", stmt.columnText(0));
+}
+
+/// After a killed, power-lost or failed transition: a reader opens, or is
+/// refused while the transition is unfinished; the next writer finishes or
+/// undoes it; the set is then wholly enabled or wholly disabled (every
+/// member's bytes 18/19 and WAL name, and the state directory), with its
+/// data in main and the store, and the opposite transition works. Returns
+/// whether it was enabled.
 fn checkTransition(paths: *const SetPaths) !bool {
     if (Database.openWithOptions(paths.main, .{ .read_only = true })) |opened| {
         var reader = opened;
@@ -1249,10 +1272,19 @@ fn checkTransition(paths: *const SetPaths) !bool {
         try testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
         try testing.expectEqual(@as(i64, 3), try queryInt(&db, "select count(*) from t"));
         try testing.expect(try db.hasVectorCollection("v"));
-        try db.exec("pragma main.quick_check");
+        var vector = try db.getVector(testing.allocator, "v", "a");
+        defer vector.deinit(testing.allocator);
+        try testing.expectEqualSlices(f32, &.{ 1, 2 }, vector.values.f32);
+        try expectQuickCheck(&db);
     }
     const want: u8 = if (enabled) 3 else 2;
-    for ([_][:0]const u8{ paths.main, paths.store }) |path| try testing.expectEqual([2]u8{ want, want }, try rawVersions(path));
+    for ([_][:0]const u8{ paths.main, paths.store }) |path| {
+        try testing.expectEqual([2]u8{ want, want }, try rawVersions(path));
+        // No WAL under the other layout's name.
+        var wal_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const other = try std.fmt.bufPrintSentinel(&wal_buffer, "{s}{s}", .{ path, if (enabled) "-wal" else "-zwal" }, 0);
+        try testing.expect(!exists(other));
+    }
     try testing.expectEqual(enabled, exists(paths.state_dir));
     var db = try Database.open(paths.main);
     defer db.deinit();
@@ -1262,7 +1294,9 @@ fn checkTransition(paths: *const SetPaths) !bool {
     return enabled;
 }
 
-fn sweepTransition(enable: bool) !Stats {
+/// Kill an enable or a disable at every event in turn until one finishes,
+/// with the power-loss model on when `power_loss`.
+fn sweepTransition(enable: bool, power_loss: bool) !Stats {
     var stats: Stats = .{};
     var at: u64 = 1;
     while (at <= max_runs) : (at += 1) {
@@ -1273,10 +1307,16 @@ fn sweepTransition(enable: bool) !Stats {
         try createSet(&paths, !enable);
         const job: Job = .{ .kind = if (enable) .enable else .disable, .main = paths.main };
         var at_buffer: [24]u8 = undefined;
-        const outcome = runChild(&.{try crashAtEnv(&at_buffer, at)}, &job);
+        var seed_buffer: [24]u8 = undefined;
+        const seed = try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0);
+        const env: []const [2][:0]const u8 = if (power_loss)
+            &.{ try crashAtEnv(&at_buffer, at), .{ "CWAL_POWERLOSS", "1" }, .{ "CWAL_SEED", seed } }
+        else
+            &.{try crashAtEnv(&at_buffer, at)};
+        const outcome = runChild(env, &job);
         if (outcome == .failed) return error.ChildFailed;
         const enabled = checkTransition(&paths) catch |err| {
-            std.debug.print("{s} killed at event {d}: {s}\n", .{ if (enable) "enable" else "disable", at, @errorName(err) });
+            std.debug.print("{s}{s} at event {d}: {s}\n", .{ if (enable) "enable" else "disable", if (power_loss) ", power loss" else " killed", at, @errorName(err) });
             return err;
         };
         if (outcome == .finished) try testing.expectEqual(enable, enabled);
@@ -1291,8 +1331,62 @@ fn sweepTransition(enable: bool) !Stats {
 test "an enable and a disable killed at every event leave the set wholly enabled or wholly disabled" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]bool{ true, false }) |enable| {
-        const stats = try sweepTransition(enable);
+        const stats = try sweepTransition(enable, false);
         try testing.expect(stats.at_start > 0 and stats.advanced > 0);
+    }
+}
+
+test "A2: power loss at every event of an enable and a disable leaves the set wholly enabled or wholly disabled" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |enable| {
+        const stats = try sweepTransition(enable, true);
+        std.debug.print("{s}, power loss: {d} runs, {d} killed, {d} not done, {d} done\n", .{ if (enable) "enable" else "disable", stats.runs, stats.killed, stats.at_start, stats.advanced });
+        try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+    }
+}
+
+/// Every durable write and sync of an enable or a disable: the commits and
+/// checkpoints (SQLite's), bytes 18/19 and the state file (raw-file-*), the
+/// WAL renames, the state directory's creation and removal and the state
+/// file's rename (raw-dir-op), and every directory sync (raw-dir-sync).
+const transition_fail_tags = "write-wal,write-db,sync-wal,sync-db,truncate,raw-file-create,raw-file-write,raw-file-sync,raw-dir-op,raw-dir-sync";
+
+test "A2: ENOSPC or EIO at each write or sync of an enable and a disable leaves the set wholly enabled or wholly disabled, and the retry works" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |enable| {
+        for ([_]bool{ true, false }) |full| {
+            var faults: usize = 0;
+            var n: u64 = 1;
+            while (n <= max_runs) : (n += 1) {
+                var tmp = testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var paths: SetPaths = .{};
+                try paths.init(&tmp);
+                try createSet(&paths, !enable);
+                const job: Job = .{ .kind = if (enable) .enable else .disable, .main = paths.main, .progress = paths.progress };
+                var n_buffer: [24]u8 = undefined;
+                const env = [_][2][:0]const u8{
+                    .{ "CWAL_FAIL_TAG", transition_fail_tags },
+                    .{ "CWAL_FAIL_AT", try std.fmt.bufPrintSentinel(&n_buffer, "{d}", .{n}, 0) },
+                    .{ "CWAL_FAIL_KIND", if (full) "full" else "io" },
+                };
+                try testing.expectEqual(Outcome.finished, runChild(&env, &job));
+                const reported = try Reported.read(paths.progress);
+                // The retry: `checkTransition` runs the failed transition
+                // again when the set is where it started.
+                const enabled = checkTransition(&paths) catch |err| {
+                    std.debug.print("{s} with {s} at operation {d}: {s}\n", .{ if (enable) "enable" else "disable", if (full) "ENOSPC" else "EIO", n, @errorName(err) });
+                    return err;
+                };
+                if (reported.failures == 0) {
+                    try testing.expectEqual(enable, enabled);
+                    break;
+                }
+                faults += 1;
+            } else return error.SweepTooLong;
+            std.debug.print("{s}, {s}: {d} failed operations\n", .{ if (enable) "enable" else "disable", if (full) "ENOSPC" else "EIO", faults });
+            try testing.expect(faults > 0);
+        }
     }
 }
 
@@ -1316,6 +1410,150 @@ test "an enable and a disable killed at each named step" {
         // file's removal a disable is completed.
         try testing.expectEqual(false, try checkTransition(&paths));
     }
+}
+
+/// An enable interrupted inside the state file's creation, before its
+/// commit point (#369 A2): killed after the directory's creation, killed
+/// before the file's first write reached it, power lost after the write
+/// with the write still unsynced (several seeds), and ENOSPC creating the
+/// file.
+const CreateCase = struct { name: []const u8, env: []const [2][:0]const u8, power_loss: bool = false };
+const create_cases = [_]CreateCase{
+    .{ .name = "killed after mkdir", .env = &.{.{ "CWAL_KILL", "repl-state-dir-created" }} },
+    .{ .name = "killed during the write", .env = &.{.{ "CWAL_KILL", "repl-state-file-created" }} },
+    .{ .name = "power loss at the write", .env = &.{.{ "CWAL_KILL", "repl-state-file-written" }}, .power_loss = true },
+    .{ .name = "ENOSPC creating the file", .env = &.{ .{ "CWAL_FAIL_TAG", "raw-file-create" }, .{ "CWAL_FAIL_AT", "1" }, .{ "CWAL_FAIL_KIND", "full" } } },
+};
+const create_seeds = 24;
+
+/// Run `case` (each seed of a power-loss case) on a disabled set, with
+/// `mutation` in the child and `parent_mutation` here: the set opens, the
+/// enable is rolled back wholly with the data and protection unchanged,
+/// and the retried enable works (`checkTransition`).
+fn runCreateCase(case: CreateCase, mutation: [:0]const u8, parent_mutation: []const u8) !void {
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    const seeds: u64 = if (case.power_loss) create_seeds else 1;
+    var seed: u64 = 1;
+    while (seed <= seeds) : (seed += 1) {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: SetPaths = .{};
+        try paths.init(&tmp);
+        try createSet(&paths, false);
+        const job: Job = .{ .kind = .enable, .main = paths.main, .progress = paths.progress };
+        var env_buffer: [6][2][:0]const u8 = undefined;
+        var n: usize = 0;
+        for (case.env) |kv| {
+            env_buffer[n] = kv;
+            n += 1;
+        }
+        var seed_buffer: [24]u8 = undefined;
+        if (case.power_loss) {
+            env_buffer[n] = .{ "CWAL_POWERLOSS", "1" };
+            env_buffer[n + 1] = .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed}, 0) };
+            n += 2;
+        }
+        env_buffer[n] = .{ "CWAL_MUTATE", mutation };
+        n += 1;
+        const outcome = runChild(env_buffer[0..n], &job);
+        if (outcome == .failed) return error.ChildFailed;
+        if (outcome == .finished) try testing.expect((try Reported.read(paths.progress)).failures > 0);
+        cwal.fault.mutate = parent_mutation;
+        // Rolled back: `checkTransition` enables again (the retry).
+        try testing.expect(!try checkTransition(&paths));
+        cwal.fault.mutate = saved;
+    }
+}
+
+test "A2: an enable interrupted inside the state file's creation rolls back, and the retry works" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (create_cases) |case| runCreateCase(case, "", "") catch |err| {
+        std.debug.print("state file creation, {s}: {s}\n", .{ case.name, @errorName(err) });
+        return err;
+    };
+}
+
+test "A2 mutations: an in-place state file, or an open that needs the state file, are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // The in-place create leaves `state` empty or torn: the cases that
+    // reach the file catch it. An open that fails without the state file
+    // (in every process) leaves no handle able to open the set: every case
+    // catches it.
+    const mutations = [_]struct { [:0]const u8, []const bool }{
+        .{ "repl-state-in-place-create", &.{ false, true, true, false } },
+        .{ "repl-source-needs-state", &.{ true, true, true, true } },
+    };
+    for (mutations) |m| {
+        for (create_cases, m[1]) |case, caught| {
+            const result = runCreateCase(case, m[0], m[0]);
+            if (caught) {
+                if (result) |_| {
+                    std.debug.print("mutation {s} not caught: {s}\n", .{ m[0], case.name });
+                    return error.MutationNotCaught;
+                } else |_| {}
+            } else try result;
+        }
+    }
+}
+
+/// Power lost at main's WAL rename, before its directory's sync: in an
+/// enable, the second directory sync (the store's, then main's protect);
+/// in a disable, the third (the state directory's removal, then the
+/// store's and main's unprotect). The TRUNCATE checkpoint before it did not
+/// sync the WAL, so without the WAL's sync before the rename a crash can
+/// keep the rename and lose the truncation (#369 A2). An enable's switch
+/// commit leaves frames for its checkpoint to truncate; a replicated set's
+/// WAL is already empty when a disable checkpoints it, so the disable case
+/// guards the window without reaching that state.
+const WalRenameCase = struct { name: []const u8, enable: bool, at: [:0]const u8 };
+const wal_rename_cases = [_]WalRenameCase{
+    .{ .name = "enable, main's protect", .enable = true, .at = "2" },
+    .{ .name = "disable, main's unprotect", .enable = false, .at = "3" },
+};
+const wal_rename_seeds = 8;
+
+/// Run `case` for each seed with `mutation` in the child: the set opens,
+/// is wholly enabled or disabled with its data, and the opposite transition
+/// works (`checkTransition`).
+fn runWalRenameCase(case: WalRenameCase, mutation: [:0]const u8) !void {
+    var seed: u64 = 1;
+    while (seed <= wal_rename_seeds) : (seed += 1) {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: SetPaths = .{};
+        try paths.init(&tmp);
+        try createSet(&paths, !case.enable);
+        const job: Job = .{ .kind = if (case.enable) .enable else .disable, .main = paths.main };
+        var seed_buffer: [24]u8 = undefined;
+        const env = [_][2][:0]const u8{
+            .{ "CWAL_CRASH_TAG", "raw-dir-sync" },
+            .{ "CWAL_CRASH_AT", case.at },
+            .{ "CWAL_POWERLOSS", "1" },
+            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed}, 0) },
+            .{ "CWAL_MUTATE", mutation },
+        };
+        try testing.expectEqual(Outcome.killed, runChild(&env, &job));
+        _ = try checkTransition(&paths);
+    }
+}
+
+test "A2: power lost at a WAL's rename in protect or unprotect never brings checkpointed frames back" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (wal_rename_cases) |case| runWalRenameCase(case, "") catch |err| {
+        std.debug.print("WAL rename, {s}: {s}\n", .{ case.name, @errorName(err) });
+        return err;
+    };
+}
+
+test "A2 mutation: a WAL renamed without its sync is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // The enable case only: see `wal_rename_cases`.
+    const case = wal_rename_cases[0];
+    if (runWalRenameCase(case, "protect-no-wal-sync")) |_| {
+        std.debug.print("mutation protect-no-wal-sync not caught: {s}\n", .{case.name});
+        return error.MutationNotCaught;
+    } else |_| {}
 }
 
 // ---------------------------------------------------------------------------
