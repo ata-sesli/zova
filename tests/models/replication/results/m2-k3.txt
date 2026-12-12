@@ -1,0 +1,17 @@
+M2 none                   histories= 200 states=  1072470    21.6s ok
+M2 marker-recovery        histories=   6 states=    72795     1.6s caught: ('multi', 'multi', 'reuse'): R3 recovery refused: X's torn commit (marker (3, 3)) is checkpointed
+    trace: apply-1 -> boot-1 -> map-1 -> commit-1-X -> commit-1-YA -> publish-1 -> record-1 -> apply-2 -> boot-2 -> map-2 -> commit-2-X -> commit-2-YA -> publish-2 -> record-2 -> apply-3 -> boot-3 -> map-3 -> commit-3-X -> publish-3 -> ckpt-X -> crash
+M2 no-redo                histories=   1 states=       19     0.0s caught: ('multi', 'multi', 'multi'): R1 readers at 0 see X.m=(1, 3), cut has (0, 0)
+    trace: apply-1 -> boot-1 -> map-1 -> commit-1-X -> crash
+M2 readers-before-redo    histories=   1 states=       19     0.0s caught: ('multi', 'multi', 'multi'): R1 readers at 0 see X.m=(1, 3), cut has (0, 0)
+    trace: apply-1 -> boot-1 -> map-1 -> commit-1-X -> crash
+M2 record-before-commit   histories=   1 states=      399     0.0s caught: ('multi', 'multi', 'multi'): R1 readers at 3 see X.m=(0, 0), cut has (3, 3)
+    trace: apply-1 -> record-1-early -> crash -> open -> redo-2 -> record-2-early -> crash -> open -> redo-3 -> record-3-early -> crash -> open
+M2 prune-before-record    histories=   1 states=       70     0.0s caught: ('multi', 'multi', 'multi'): R3 envelope 1 is needed but deleted
+    trace: apply-1 -> boot-1 -> map-1 -> commit-1-X -> commit-1-YA -> publish-1 -> crash -> open
+M2 no-incarnation-check   histories=  31 states=   337756     7.7s caught: ('multi', 'reuse', 'multi'): R8 envelope 3: slot 1 image of YB written into YA
+    trace: apply-1 -> boot-1 -> map-1 -> commit-1-X -> commit-1-YA -> publish-1 -> record-1 -> apply-2 -> boot-2 -> map-2 -> commit-2-X -> publish-2 -> record-2 -> apply-3 -> boot-3 -> map-3
+M2 no-reader-pause        histories=   6 states=    89564     2.7s caught: ('multi', 'multi', 'reuse'): R1 readers at 2 resolve slot 1 to YB, the cut has YA
+    trace: apply-1 -> boot-1 -> map-1 -> commit-1-X -> commit-1-YA -> publish-1 -> record-1 -> apply-2 -> boot-2 -> map-2 -> commit-2-X -> commit-2-YA -> publish-2 -> record-2 -> apply-3 -> boot-3
+
+[exited with code 0]
