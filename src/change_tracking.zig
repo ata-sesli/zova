@@ -120,7 +120,7 @@ pub const summary_steps: u32 = 8;
 pub const reclaim_rows: u32 = 1024;
 /// Logical bytes of a log row beyond its key. A key value counts 8 bytes
 /// for an integer or real, its length for text or a blob, 0 for NULL.
-pub const row_overhead = 16;
+pub const row_overhead = acc_mod.row_overhead;
 
 const capture_triggers = capture_mod.guarded_trigger_count;
 
@@ -550,16 +550,14 @@ pub const Tracker = struct {
         // The log.
         try w.print("create table main._zova_ct_log_{d}(", .{id});
         if (columns.len == 0) {
-            try w.print("k0 integer primary key, rev integer not null, bytes integer as ({d}) virtual);\n", .{row_overhead + 8});
+            try w.writeAll("k0 integer primary key, rev integer not null);\n");
         } else {
             for (columns, 0..) |col, i| {
                 try w.print("k{d} {s} collate ", .{ i, col.decl });
                 try writeIdent(w, col.coll);
                 try w.writeAll(", ");
             }
-            try w.print("rev integer not null, bytes integer as ({d}", .{row_overhead});
-            for (0..columns.len) |i| try w.print(" + (case typeof(k{d}) when 'integer' then 8 when 'real' then 8 when 'null' then 0 else octet_length(k{d}) end)", .{ i, i });
-            try w.writeAll(") virtual, primary key(");
+            try w.writeAll("rev integer not null, primary key(");
             try keyList(w, columns.len, "");
             try w.writeAll(")) without rowid;\n");
         }
@@ -573,7 +571,9 @@ pub const Tracker = struct {
         // Reclamation's counters.
         if (self.mutation != .delete_counter) {
             try w.print("create trigger main._zova_ct_{d}_ld after delete on _zova_ct_log_{d} begin" ++
-                " update _zova_ct_state set rows_reclaimable = rows_reclaimable - 1, bytes_reclaimable = bytes_reclaimable - old.bytes where id = {d}; end;\n", .{ id, id, id });
+                " update _zova_ct_state set rows_reclaimable = rows_reclaimable - 1, bytes_reclaimable = bytes_reclaimable - (", .{ id, id });
+            if (columns.len == 0) try w.print("{d}", .{acc_mod.rowid_row_bytes}) else try acc_mod.writeRowBytes(w, "old.", columns.len);
+            try w.print(") where id = {d}; end;\n", .{id});
         } else {
             try w.print("create trigger main._zova_ct_{d}_ld after delete on _zova_ct_log_{d} begin select 0; end;\n", .{ id, id });
         }
@@ -627,8 +627,9 @@ pub const Tracker = struct {
         const w = &a.writer;
         var ends: [7]usize = undefined;
         const vtab_triggers = self.acc.mutation == .vtab_triggers;
+        const budget_only = self.acc.mutation == .enforce_budget_only;
         (struct {
-            fn write(wr: *std.Io.Writer, tid: Id, len: usize, e: *[7]usize, vtab: bool) !void {
+            fn write(wr: *std.Io.Writer, tid: Id, len: usize, e: *[7]usize, vtab: bool, only_budget: bool) !void {
                 if (vtab) {
                     try wr.print("insert into " ++ acc_mod.table_prefix ++ "{d}(", .{tid});
                     try keyList(wr, len, "");
@@ -640,31 +641,26 @@ pub const Tracker = struct {
                 e[1] = wr.end;
                 if (!vtab) try wr.writeAll(")");
                 e[2] = wr.end;
-                const hard = "(rows_retained > key_budget * retained_multiplier or bytes_retained > byte_budget * retained_multiplier" ++
-                    " or rows_reclaimable > key_budget * reclaimable_multiplier or bytes_reclaimable > byte_budget * reclaimable_multiplier)";
                 // The transaction's revision first: the previous one is
                 // no longer the newest, so enforcement may cross it.
                 try wr.print(" update _zova_ct_state set rev = rev + 1, txid = _zova_ct_txn() where id = {d};", .{tid});
-                // Enforcement for a table over budget, even when this
-                // transaction adds no retained row (the enforcement
-                // trigger spends the transaction's summary steps), then
-                // reclamation when over a hard limit.
-                try wr.print(" update _zova_ct_state set rows_retained = rows_retained where id = {d} and (rows_retained > key_budget or bytes_retained > byte_budget);", .{tid});
-                try wr.print(" delete from _zova_ct_log_{d} where (", .{tid});
-                try keyList(wr, len, "");
-                try wr.writeAll(") in (select ");
-                try keyList(wr, len, "");
-                try wr.print(" from _zova_ct_log_{d} where rev <= (select floor from _zova_ct_state where id = {d})" ++
-                    " and (select " ++ hard ++ " from _zova_ct_state where id = {d}) order by rev limit _zova_ct_allowance(1));", .{ tid, tid, tid });
-                try wr.writeAll(" select _zova_ct_spend(1, changes());");
-                try wr.print(" select _zova_ct_refuse('main', '{d}'), raise(abort, 'TrackingBackpressure') from _zova_ct_state where id = {d} and " ++ hard ++ ";", .{ tid, tid });
+                // Over a budget or a hard limit, enforcement (even when this
+                // transaction adds no retained row: the enforcement trigger
+                // spends the transaction's summary steps), then reclamation
+                // while over a hard limit, then refusal if still over one.
+                // A nested statement does that work only when needed: the
+                // reclamation DELETE costs a write's first statement even
+                // when it deletes nothing.
+                const gate: []const u8 = if (only_budget) acc_mod.over_budget else acc_mod.over_budget ++ " or " ++ acc_mod.over_hard_limit;
+                try wr.print(" select _zova_ct_refuse('main', '{d}'), raise(abort, 'TrackingBackpressure') from _zova_ct_state where id = {d}" ++
+                    " and case when {s} then " ++ acc_mod.enforce_function_name ++ "({d}) else 0 end;", .{ tid, tid, gate, tid });
                 e[3] = wr.end;
                 try wr.print("(select txid from _zova_ct_state where id = {d}) is not _zova_ct_txn()", .{tid});
                 e[4] = wr.end;
                 if (!vtab) try wr.print("select " ++ acc_mod.drain_function_name ++ "({d}, 'main', '{d}');", .{ tid, tid });
                 e[5] = wr.end;
             }
-        }).write(w, id, n, &ends, vtab_triggers) catch return error.OutOfMemory;
+        }).write(w, id, n, &ends, vtab_triggers, budget_only) catch return error.OutOfMemory;
         const buffer = try a.toOwnedSlice();
         return .{ .buffer = buffer, .sink = .{
             .insert = buffer[0..ends[6]],
@@ -1077,26 +1073,30 @@ pub const Tracker = struct {
     /// deep validation. Runs in the caller's transaction, if any.
     pub fn verify(self: *Tracker, id: Id) Error!bool {
         try self.flushPending();
-        var buf: [2048]u8 = undefined;
+        var bytes_buf: [1536]u8 = undefined;
+        var bw: std.Io.Writer = .fixed(&bytes_buf);
+        acc_mod.writeRowBytes(&bw, "", try self.logKeyLen(id)) catch unreachable;
+        const bytes = bw.buffered();
+        var buf: [8192]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(&buf,
             \\select
             \\  s.rows_retained = (select count(*) from main._zova_ct_log_{d} where rev > s.floor)
-            \\  and s.bytes_retained = (select coalesce(sum(bytes), 0) from main._zova_ct_log_{d} where rev > s.floor)
+            \\  and s.bytes_retained = (select coalesce(sum({s}), 0) from main._zova_ct_log_{d} where rev > s.floor)
             \\  and s.rows_reclaimable = (select count(*) from main._zova_ct_log_{d} where rev <= s.floor)
-            \\  and s.bytes_reclaimable = (select coalesce(sum(bytes), 0) from main._zova_ct_log_{d} where rev <= s.floor)
+            \\  and s.bytes_reclaimable = (select coalesce(sum({s}), 0) from main._zova_ct_log_{d} where rev <= s.floor)
             \\  and s.floor <= s.rev and s.enf_floor is null
             \\  and not exists (select 1 from main._zova_ct_log_{d} where rev > s.rev)
             \\  and not exists (select 1 from main._zova_ct_rev_{d} where rev <= s.floor)
             \\  and not exists (
             \\    select rev, rows, bytes from main._zova_ct_rev_{d}
-            \\    except select rev, count(*), sum(bytes) from main._zova_ct_log_{d} where rev > s.floor group by rev)
+            \\    except select rev, count(*), sum({s}) from main._zova_ct_log_{d} where rev > s.floor group by rev)
             \\  and not exists (
-            \\    select rev, count(*), sum(bytes) from main._zova_ct_log_{d} where rev > s.floor group by rev
+            \\    select rev, count(*), sum({s}) from main._zova_ct_log_{d} where rev > s.floor group by rev
             \\    except select rev, rows, bytes from main._zova_ct_rev_{d})
             \\  and not exists (select 1 from main._zova_ct_consumers c
             \\    where c.id = s.id and c.expired is null and c.incarnation = s.incarnation and c.pos < s.floor)
             \\from main._zova_ct_state s where s.id = {d}
-        , .{ id, id, id, id, id, id, id, id, id, id, id }, 0) catch unreachable;
+        , .{ id, bytes, id, id, bytes, id, id, id, id, bytes, id, bytes, id, id, id }, 0) catch unreachable;
         var stmt = try self.db.prepare(sql);
         defer stmt.deinit();
         if (try stmt.step() != .row) return error.NotTracked;

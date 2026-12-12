@@ -528,6 +528,28 @@ fn overHardLimit(m: *Conn) !Id {
     return error.TestUnexpectedResult;
 }
 
+/// Whether writes stop over H_rec while retained history is within its
+/// budget (the BEFORE trigger's gate covers the hard limits on their own).
+fn refusedOverReclaimableLimit(mutation: acc_mod.Mutation) !bool {
+    var m = try Conn.memory("create table t(id integer primary key, v);");
+    defer m.deinit();
+    m.tracker.acc.mutation = mutation;
+    _ = overHardLimit(&m) catch |err| switch (err) {
+        error.TestUnexpectedResult => return false,
+        else => return err,
+    };
+    try testing.expect(try m.int("select rows_retained <= key_budget and rows_reclaimable > key_budget from _zova_ct_state", .{}) == 1);
+    return true;
+}
+
+test "a table over the reclaimable hard limit alone refuses writes" {
+    try testing.expect(try refusedOverReclaimableLimit(.none));
+}
+
+test "enforce-budget-only mutation: writes over the reclaimable hard limit alone are accepted" {
+    try testing.expect(!try refusedOverReclaimableLimit(.enforce_budget_only));
+}
+
 test "a backpressure refusal undoes the refused statement only: explicit transactions, multi-row statements, savepoints" {
     var m = try Conn.memory(
         \\create table t(id integer primary key, v);

@@ -361,6 +361,31 @@ test "a tracker detached with keys buffered leaves the transaction unable to com
     try testing.expectEqual(@as(i64, 0), try test_support.testingCount(&db, "select count(*) from t where id = 1"));
 }
 
+/// A tracker detached inside a transaction its table joined, then
+/// savepoints: SQLite still calls the joined table. True if they run.
+fn savepointsAfterDetach(mutation: acc_mod.Mutation) !bool {
+    var db = try sqlite.Database.open(":memory:");
+    defer db.deinit();
+    try db.exec(rowid_schema);
+    const tracker = try Tracker.attach(testing.allocator, &db, .own);
+    _ = try tracker.track("t", big);
+    tracker.acc.mutation = mutation;
+    try db.exec("begin; insert into t values (1, 0)");
+    tracker.deinit();
+    defer if (c.sqlite3_get_autocommit(db.handle) == 0) db.exec("rollback") catch {};
+    db.exec("savepoint a; release a") catch return false;
+    try testing.expectError(error.SqliteError, db.exec("commit"));
+    return true;
+}
+
+test "savepoints after a tracker detaches inside a transaction run" {
+    try testing.expect(try savepointsAfterDetach(.none));
+}
+
+test "stale-vtab-cache mutation: the joined table's savepoint callbacks fail" {
+    try testing.expect(!try savepointsAfterDetach(.stale_vtab_cache));
+}
+
 // ------------------------------------------------------------ key equality
 
 test "value keys are one log row per key under the log's collation and affinity" {
@@ -390,6 +415,65 @@ test "value keys are one log row per key under the log's collation and affinity"
     try testing.expectEqual(@as(i64, 3), try m.int("select count(*) from _zova_ct_log_{d} where rev = 3", .{m.id}));
     try testing.expect(try m.tracker.verify(m.id));
     try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from _zova_ct_log_{d} where typeof(k3) = 'blob'", .{m.id}));
+}
+
+test "a table's first key in a transaction and its repeats are one key" {
+    var m = try Conn.init("create table t(k text primary key, v) without rowid;", .none);
+    defer m.deinit();
+    try m.db.exec("insert into t values ('a', 0)");
+    // The first key joins through the virtual table, the second is added
+    // by the function: one key, moving the older revision's row once.
+    try m.db.exec("begin; update t set v = 1 where k = 'a'; update t set v = 2 where k = 'a'; commit");
+    try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from _zova_ct_log_{d}", .{m.id}));
+    try testing.expectEqual(@as(i64, 2), try m.int("select rev from _zova_ct_log_{d}", .{m.id}));
+    try testing.expect(try m.tracker.verify(m.id));
+}
+
+/// Two keys equal to a log row under its collation, neither its stored key,
+/// in one flush: the row moves once. True if the flush succeeds and the
+/// counters and summaries equal a recount.
+fn aliasesMoveOnce(mutation: acc_mod.Mutation) !bool {
+    var m = try Conn.init("create table t(k text collate nocase primary key, v) without rowid;", mutation);
+    defer m.deinit();
+    // The log row keeps the key it was first written with, 'Ab'.
+    try m.db.exec("insert into t values ('Ab', 0); update t set k = 'aB'");
+    try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from _zova_ct_log_{d} where k0 = 'Ab' collate binary", .{m.id}));
+    try testing.expect(try m.tracker.verify(m.id));
+    // A key change equal under the collation logs only the new key.
+    m.db.exec("begin; update t set k = 'ab'; update t set k = 'AB'; commit") catch {
+        if (!m.autocommit()) try m.db.exec("rollback");
+        return false;
+    };
+    try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from _zova_ct_log_{d}", .{m.id}));
+    return m.tracker.verify(m.id);
+}
+
+test "keys equal to a log row under its collation move it once" {
+    try testing.expect(try aliasesMoveOnce(.none));
+}
+
+test "alias-count mutation: the row moves once per key" {
+    try testing.expect(!try aliasesMoveOnce(.alias_count));
+}
+
+/// A transaction flushing every key of a value-keyed table: its first flush
+/// counts the revision's rows by recounting them, later ones by their own
+/// rows. True if the counters and summaries equal a recount.
+fn flushesCountOnce(mutation: acc_mod.Mutation) !bool {
+    var m = try Conn.init("create table t(k text collate nocase primary key, v) without rowid;", mutation);
+    defer m.deinit();
+    m.tracker.acc.flush_bytes = 1;
+    try m.db.exec("begin; insert into t values ('a', 0); update t set v = 1 where k = 'A'; insert into t values ('bb', 0); commit");
+    try testing.expectEqual(@as(i64, 2), try m.int("select count(*) from _zova_ct_log_{d}", .{m.id}));
+    return m.tracker.verify(m.id);
+}
+
+test "a transaction's flushes count each log row once" {
+    try testing.expect(try flushesCountOnce(.none));
+}
+
+test "recount-at-cur mutation: later flushes count the revision's earlier rows again" {
+    try testing.expect(!try flushesCountOnce(.recount_at_cur));
 }
 
 // ------------------------------------------------------------ memory

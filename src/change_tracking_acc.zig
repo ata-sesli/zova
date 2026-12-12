@@ -61,16 +61,34 @@ const c = sqlite.c;
 pub const module_name = "_zova_ct_acc";
 pub const function_name = "_zova_ct_acc_add";
 pub const drain_function_name = "_zova_ct_acc_drain";
+pub const enforce_function_name = "_zova_ct_acc_enforce";
 pub const table_prefix = "_zova_ct_acc_";
 const clientdata_key = "_zova_ct_acc";
+
+/// Columns of `_zova_ct_state`: retained history over its budget.
+pub const over_budget = "(rows_retained > key_budget or bytes_retained > byte_budget)";
+/// Columns of `_zova_ct_state`: history over a hard limit, H_ret or H_rec.
+pub const over_hard_limit = "(rows_retained > key_budget * retained_multiplier or bytes_retained > byte_budget * retained_multiplier" ++
+    " or rows_reclaimable > key_budget * reclaimable_multiplier or bytes_reclaimable > byte_budget * reclaimable_multiplier)";
 
 /// The innermost savepoint level's buffer size that triggers a flush.
 pub const default_flush_bytes: usize = 1 << 20;
 /// Buffer cost of a rowid key, and of a value key beyond its bytes.
 const rowid_key_cost = 24;
 const value_key_cost = 48;
+/// Logical bytes of a log row beyond its key.
+pub const row_overhead = 16;
 /// Logical bytes of a rowid table's log row (`row_overhead` + 8).
-pub const rowid_row_bytes = 24;
+pub const rowid_row_bytes = row_overhead + 8;
+
+/// The logical bytes of a log row with key columns `{prefix}k0`..: 8 per
+/// integer or real, the length of text or a blob, 0 for NULL, plus
+/// `row_overhead`. The log stores no bytes column, so its writes do not
+/// compute it; reads that need it compute it from the key.
+pub fn writeRowBytes(w: *std.Io.Writer, prefix: []const u8, len: usize) !void {
+    try w.print("{d}", .{row_overhead});
+    for (0..len) |i| try w.print(" + (case typeof({s}k{d}) when 'integer' then 8 when 'real' then 8 when 'null' then 0 else octet_length({s}k{d}) end)", .{ prefix, i, prefix, i });
+}
 
 pub const max_columns = capture_mod.max_key_columns;
 
@@ -96,6 +114,9 @@ pub const Mutation = enum {
     /// `acc-keep-joined`: the end of a transaction does not reset the
     /// join, so the next transaction's keys never join.
     keep_joined,
+    /// `stale-vtab-cache`: removing an accumulator leaves the joined
+    /// virtual table's cached registry and accumulator set.
+    stale_vtab_cache,
     /// `vtab-triggers`: the capture triggers insert into the virtual table
     /// and drain from `_zova_ct_drain`, so a connection without the modules
     /// cannot rename tables or columns. Read by `Tracker.track`.
@@ -104,6 +125,16 @@ pub const Mutation = enum {
     no_poison,
     /// `no-read-flush`: reads inside the writing transaction do not flush.
     no_read_flush,
+    /// `alias-count`: every key that names a log row moves it, also keys
+    /// equal to its stored key under the log's collation and affinity.
+    alias_count,
+    /// `recount-at-cur`: a flush counts its rows by recounting the
+    /// revision even when an earlier flush wrote rows there.
+    recount_at_cur,
+    /// `enforce-budget-only`: the BEFORE trigger calls
+    /// `_zova_ct_acc_enforce` over a budget only, not over a hard limit
+    /// alone. Read by `Tracker.track`.
+    enforce_budget_only,
 };
 
 pub const Error = error{
@@ -148,6 +179,8 @@ pub const Acc = struct {
     joined: bool = false,
     /// `insert into _zova_ct_acc_<id>(k0, ...) values (...)`: joins.
     join_stmt: ?*c.sqlite3_stmt = null,
+    /// The joined virtual table caching this accumulator (`VTab.cache`).
+    vtab: ?*VTab = null,
 
     fn deinit(acc: *Acc, a: std.mem.Allocator) void {
         for (&acc.stmts) |*s| {
@@ -301,6 +334,38 @@ fn serialize(out: *std.ArrayList(u8), a: std.mem.Allocator, v: ?*c.sqlite3_value
     }
 }
 
+/// Binds the columns of serialized key `key` to parameters `first`..,
+/// borrowing its bytes until the statement's next step. Returns the bytes
+/// read.
+fn bindKey(s: *c.sqlite3_stmt, key: []const u8, len: u8, first: c_int) Error!usize {
+    var at: usize = 0;
+    for (0..len) |i| {
+        const t = key[at];
+        at += 1;
+        const p = first + @as(c_int, @intCast(i));
+        const rc = switch (t) {
+            1, 2 => rc: {
+                defer at += 8;
+                break :rc if (t == 1) c.sqlite3_bind_int64(s, p, std.mem.bytesToValue(i64, key[at..][0..8])) else c.sqlite3_bind_double(s, p, std.mem.bytesToValue(f64, key[at..][0..8]));
+            },
+            3, 4 => rc: {
+                const n = std.mem.bytesToValue(u32, key[at..][0..4]);
+                const bytes = key[at + 4 ..][0..n];
+                defer at += 4 + n;
+                break :rc if (t == 3)
+                    c.sqlite3_bind_text64(s, p, if (n == 0) "" else bytes.ptr, n, null, c.SQLITE_UTF8)
+                else if (n == 0)
+                    c.sqlite3_bind_zeroblob(s, p, 0)
+                else
+                    c.sqlite3_bind_blob64(s, p, bytes.ptr, n, null);
+            },
+            else => c.sqlite3_bind_null(s, p),
+        };
+        if (rc != c.SQLITE_OK) return error.SqliteError;
+    }
+    return at;
+}
+
 /// Column `i` of a serialized key, as a result, borrowing its bytes.
 fn resultColumn(ctx: ?*c.sqlite3_context, key: []const u8, i: usize) void {
     var at: usize = 0;
@@ -336,11 +401,18 @@ fn resultColumn(ctx: ?*c.sqlite3_context, key: []const u8, i: usize) void {
 }
 
 const Stmt = enum {
+    kick,
+    reclaim,
+    hard,
     state,
     groups,
-    upsert,
+    move,
+    insert,
     value_groups,
-    value_upsert,
+    value_move,
+    value_insert,
+    value_insert_returning,
+    recount,
     dec,
     empty,
     add,
@@ -381,6 +453,7 @@ pub const Registry = struct {
         self.* = .{ .allocator = allocator, .db = db, .capture = capture, .poisoned = old != null };
         if (c.sqlite3_create_module_v2(db, module_name, &module, null, null) != c.SQLITE_OK) return error.SqliteError;
         if (c.sqlite3_create_function_v2(db, function_name, -1, c.SQLITE_UTF8 | c.SQLITE_INNOCUOUS, null, addFn, null, null, null) != c.SQLITE_OK) return error.SqliteError;
+        if (c.sqlite3_create_function_v2(db, enforce_function_name, 1, c.SQLITE_UTF8 | c.SQLITE_INNOCUOUS, null, enforceFn, null, null, null) != c.SQLITE_OK) return error.SqliteError;
         if (c.sqlite3_create_function_v2(db, drain_function_name, 3, c.SQLITE_UTF8 | c.SQLITE_INNOCUOUS, null, drainFn, null, null, null) != c.SQLITE_OK) return error.SqliteError;
         if (c.sqlite3_set_clientdata(db, clientdata_key, self, null) != c.SQLITE_OK) return error.OutOfMemory;
         return self;
@@ -392,6 +465,7 @@ pub const Registry = struct {
         var pending = self.poisoned;
         for (self.accs.items) |acc| {
             pending = pending or acc.pending();
+            self.uncache(acc);
             acc.deinit(self.allocator);
             self.allocator.destroy(acc);
         }
@@ -414,10 +488,18 @@ pub const Registry = struct {
         self.accs.appendAssumeCapacity(acc);
     }
 
+    /// The joined virtual table stops caching `acc`, which is going away.
+    fn uncache(self: *Registry, acc: *Acc) void {
+        if (self.mutation == .stale_vtab_cache) return;
+        if (acc.vtab) |t| t.cache = null;
+        acc.vtab = null;
+    }
+
     pub fn remove(self: *Registry, id: i64) void {
         for (self.accs.items, 0..) |acc, i| {
             if (acc.id != id) continue;
             _ = self.accs.orderedRemove(i);
+            self.uncache(acc);
             acc.deinit(self.allocator);
             self.allocator.destroy(acc);
             return;
@@ -467,6 +549,24 @@ pub const Registry = struct {
         self.stats.peak_bytes = @max(self.stats.peak_bytes, acc.memoryBytes());
     }
 
+    /// `_zova_ct_acc_enforce`: whether table `acc` is still over a hard
+    /// limit after enforcement and reclamation.
+    fn enforce(self: *Registry, acc: *Acc) Error!bool {
+        try done(try self.stmt(acc, .kick));
+        if (!try self.overHardLimit(acc)) return false;
+        try done(try self.stmt(acc, .reclaim));
+        const reclaimed = c.sqlite3_changes64(self.db);
+        self.capture.spend(.reclaim_rows, @intCast(@min(reclaimed, std.math.maxInt(u32))));
+        return self.overHardLimit(acc);
+    }
+
+    fn overHardLimit(self: *Registry, acc: *Acc) Error!bool {
+        const s = try self.stmt(acc, .hard);
+        defer _ = c.sqlite3_reset(s);
+        if (c.sqlite3_step(s) != c.SQLITE_ROW) return error.SqliteError;
+        return c.sqlite3_column_int(s, 0) != 0;
+    }
+
     fn stmt(self: *Registry, acc: *Acc, kind: Stmt) Error!*c.sqlite3_stmt {
         if (acc.stmts[@backingInt(kind)]) |s| return s;
         var a: std.Io.Writer.Allocating = .init(self.allocator);
@@ -493,9 +593,11 @@ pub const Registry = struct {
         const floor = c.sqlite3_column_int64(st, 1);
         const txid_null = c.sqlite3_column_type(st, 2) == c.SQLITE_NULL;
         const txid = c.sqlite3_column_int64(st, 2);
+        // Log rows at `cur`, from earlier flushes of this transaction.
+        const at_cur = c.sqlite3_column_int64(st, 4);
         // No log row outside `cur`: no key moves, the old-revision lookup
         // is skipped.
-        const older = c.sqlite3_column_int64(st, 3) != 0;
+        const older = c.sqlite3_column_int64(st, 3) != at_cur;
         _ = c.sqlite3_reset(st);
         if (self.mutation != .flush_unreserved and (self.capture.txn == 0 or txid_null or txid != self.capture.txn)) return error.Unreserved;
 
@@ -503,90 +605,133 @@ pub const Registry = struct {
         // Rows now at `cur` (new or moved), and moved from reclaimable.
         var added: [2]i64 = .{ 0, 0 };
         var reclaimed: [2]i64 = .{ 0, 0 };
-        if (acc.rowid) {
-            const keys = acc.rowids.items[from..];
-            const groups = try self.stmt(acc, .groups);
-            if (c.sqlite3_carray_bind(groups, 1, @ptrCast(@constCast(keys.ptr)), @intCast(keys.len), c.SQLITE_CARRAY_INT64, null) != c.SQLITE_OK) return error.SqliteError;
-            _ = c.sqlite3_bind_int64(groups, 2, cur);
-            while (older) {
-                const rc = c.sqlite3_step(groups);
-                if (rc == c.SQLITE_DONE) break;
-                if (rc != c.SQLITE_ROW) {
-                    _ = c.sqlite3_reset(groups);
-                    return error.SqliteError;
+        // The log rows: `break :write` when every key moved.
+        write: {
+            if (acc.rowid) {
+                const keys = acc.rowids.items[from..];
+                // The keys of the rows to move.
+                var moves: std.ArrayList(i64) = .empty;
+                defer moves.deinit(self.allocator);
+                const groups = try self.stmt(acc, .groups);
+                if (c.sqlite3_carray_bind(groups, 1, @ptrCast(@constCast(keys.ptr)), @intCast(keys.len), c.SQLITE_CARRAY_INT64, null) != c.SQLITE_OK) return error.SqliteError;
+                _ = c.sqlite3_bind_int64(groups, 2, cur);
+                while (older) {
+                    const rc = c.sqlite3_step(groups);
+                    if (rc == c.SQLITE_DONE) break;
+                    if (rc != c.SQLITE_ROW) {
+                        _ = c.sqlite3_reset(groups);
+                        return error.SqliteError;
+                    }
+                    const rev = c.sqlite3_column_int64(groups, 0);
+                    try self.moved(acc, rev, floor, .{ 1, rowid_row_bytes }, &added, &reclaimed);
+                    try moves.append(self.allocator, c.sqlite3_column_int64(groups, 1));
                 }
-                const rev = c.sqlite3_column_int64(groups, 0);
-                try self.moved(acc, rev, floor, .{ 1, c.sqlite3_column_int64(groups, 1) }, &added, &reclaimed);
-            }
-            _ = c.sqlite3_reset(groups);
-            {
-                const up = try self.stmt(acc, .upsert);
-                if (c.sqlite3_carray_bind(up, 1, @ptrCast(@constCast(keys.ptr)), @intCast(keys.len), c.SQLITE_CARRAY_INT64, null) != c.SQLITE_OK) return error.SqliteError;
-                _ = c.sqlite3_bind_int64(up, 2, cur);
-                try done(up);
-                // Rows changed: those inserted and those moved.
-                const changed = c.sqlite3_changes64(self.db);
-                const moved_rows = added[0];
-                if (changed < moved_rows) return error.Corrupt;
-                const inserted = changed - moved_rows;
+                _ = c.sqlite3_reset(groups);
+                // The moves, then the new rows (see `writeSql`).
+                if (moves.items.len != 0) {
+                    const move = try self.stmt(acc, .move);
+                    _ = c.sqlite3_bind_int64(move, 2, cur);
+                    for (moves.items) |k| {
+                        _ = c.sqlite3_bind_int64(move, 1, k);
+                        try done(move);
+                        if (c.sqlite3_changes64(self.db) != 1) return error.Corrupt;
+                    }
+                }
+                // Every key moved: none is new.
+                if (moves.items.len == keys.len) break :write;
+                const ins = try self.stmt(acc, .insert);
+                if (c.sqlite3_carray_bind(ins, 1, @ptrCast(@constCast(keys.ptr)), @intCast(keys.len), c.SQLITE_CARRAY_INT64, null) != c.SQLITE_OK) return error.SqliteError;
+                _ = c.sqlite3_bind_int64(ins, 2, cur);
+                try done(ins);
+                const inserted = c.sqlite3_changes64(self.db);
                 added[0] += inserted;
                 added[1] += inserted * rowid_row_bytes;
-            }
-        } else {
-            // The table serves the keys as rows: the old revisions of the
-            // log rows they name (each row once: keys equal under the log's
-            // collation and affinity name one row), then one upsert.
-            acc.scan = acc.values.items[from..];
-            defer acc.scan = &.{};
-            const groups = try self.stmt(acc, .value_groups);
-            var moved_rows: [2]i64 = .{ 0, 0 };
-            _ = c.sqlite3_bind_int64(groups, 1, cur);
-            // Each log row once: by its stored key.
-            var rows_seen: std.StringHashMapUnmanaged(void) = .empty;
-            defer {
-                var it = rows_seen.keyIterator();
-                while (it.next()) |k| self.allocator.free(k.*);
-                rows_seen.deinit(self.allocator);
-            }
-            while (older) {
-                const rc = c.sqlite3_step(groups);
-                if (rc == c.SQLITE_DONE) break;
-                if (rc != c.SQLITE_ROW) {
-                    _ = c.sqlite3_reset(groups);
-                    return error.SqliteError;
+            } else {
+                // The table serves the keys as rows: the old revisions of the
+                // log rows they name, their moves, then the new rows.
+                acc.scan = acc.values.items[from..];
+                defer acc.scan = &.{};
+                var moved_rows: [2]i64 = .{ 0, 0 };
+                // The stored keys of the rows to move, serialized, and how many
+                // rows were named by their own stored key.
+                var moves: std.ArrayList(u8) = .empty;
+                defer moves.deinit(self.allocator);
+                var own_rows: usize = 0;
+                // Each log row once. Keys are distinct exactly, so a row is
+                // named once by its own stored key; other keys equal to it under
+                // the log's collation and affinity name it again (rare): those
+                // count once, and not at all if its own key is in the flush.
+                var scan_keys: std.StringHashMapUnmanaged(void) = .empty;
+                defer scan_keys.deinit(self.allocator);
+                var rows_seen: std.StringHashMapUnmanaged(void) = .empty;
+                defer {
+                    var it = rows_seen.keyIterator();
+                    while (it.next()) |k| self.allocator.free(k.*);
+                    rows_seen.deinit(self.allocator);
                 }
-                acc.scratch.clearRetainingCapacity();
-                for (0..acc.len) |i| try serialize(&acc.scratch, self.allocator, c.sqlite3_column_value(groups, @intCast(i + 2)));
-                const gop = try rows_seen.getOrPut(self.allocator, acc.scratch.items);
-                if (gop.found_existing) continue;
-                gop.key_ptr.* = self.allocator.dupe(u8, acc.scratch.items) catch |err| {
-                    rows_seen.removeByPtr(gop.key_ptr);
-                    return err;
-                };
-                const rows = [2]i64{ 1, c.sqlite3_column_int64(groups, 1) };
-                moved_rows[0] += rows[0];
-                moved_rows[1] += rows[1];
-                try self.moved(acc, c.sqlite3_column_int64(groups, 0), floor, rows, &added, &reclaimed);
-            }
-            _ = c.sqlite3_reset(groups);
-            // Returns the rows inserted and those moved to `cur`.
-            const up = try self.stmt(acc, .value_upsert);
-            _ = c.sqlite3_bind_int64(up, 1, cur);
-            var returned: [2]i64 = .{ 0, 0 };
-            while (true) {
-                const rc = c.sqlite3_step(up);
-                if (rc == c.SQLITE_DONE) break;
-                if (rc != c.SQLITE_ROW) {
-                    _ = c.sqlite3_reset(up);
-                    return error.SqliteError;
+                if (older) {
+                    const groups = try self.stmt(acc, .value_groups);
+                    _ = c.sqlite3_bind_int64(groups, 1, cur);
+                    defer _ = c.sqlite3_reset(groups);
+                    while (true) {
+                        const rc = c.sqlite3_step(groups);
+                        if (rc == c.SQLITE_DONE) break;
+                        if (rc != c.SQLITE_ROW) return error.SqliteError;
+                        const own = self.ownKey(groups, acc.len);
+                        if (self.mutation != .alias_count and !own and !try self.firstAlias(acc, groups, &scan_keys, &rows_seen)) continue;
+                        if (own) own_rows += 1;
+                        for (0..acc.len) |i| try serialize(&moves, self.allocator, c.sqlite3_column_value(groups, @intCast(2 + i)));
+                        const rows = [2]i64{ 1, c.sqlite3_column_int64(groups, 1) };
+                        moved_rows[0] += rows[0];
+                        moved_rows[1] += rows[1];
+                        try self.moved(acc, c.sqlite3_column_int64(groups, 0), floor, rows, &added, &reclaimed);
+                    }
                 }
-                returned[0] += 1;
-                returned[1] += c.sqlite3_column_int64(up, 0);
+                // Each row the lookup counted moves, once: by its stored key.
+                if (moves.items.len != 0) {
+                    const move = try self.stmt(acc, .value_move);
+                    _ = c.sqlite3_bind_int64(move, 1, cur);
+                    defer _ = c.sqlite3_clear_bindings(move);
+                    var at: usize = 0;
+                    while (at < moves.items.len) {
+                        at += try bindKey(move, moves.items[at..], acc.len, 2);
+                        try done(move);
+                        if (c.sqlite3_changes64(self.db) != 1) return error.Corrupt;
+                    }
+                }
+                // Every key moved its own row: none is new.
+                if (own_rows == acc.scan.len) break :write;
+                // The new rows. With no row at `cur` before, the revision's
+                // rows are those moved and inserted: recounted through its
+                // index, cheaper than RETURNING.
+                var inserted: [2]i64 = .{ 0, 0 };
+                if (at_cur == 0 or self.mutation == .recount_at_cur) {
+                    const ins = try self.stmt(acc, .value_insert);
+                    _ = c.sqlite3_bind_int64(ins, 1, cur);
+                    try done(ins);
+                    const changed = c.sqlite3_changes64(self.db);
+                    const recount = try self.stmt(acc, .recount);
+                    _ = c.sqlite3_bind_int64(recount, 1, cur);
+                    defer _ = c.sqlite3_reset(recount);
+                    if (c.sqlite3_step(recount) != c.SQLITE_ROW) return error.SqliteError;
+                    const written = [2]i64{ c.sqlite3_column_int64(recount, 0), c.sqlite3_column_int64(recount, 1) };
+                    if (self.mutation != .recount_at_cur and written[0] != changed + moved_rows[0]) return error.Corrupt;
+                    inserted = .{ written[0] - moved_rows[0], written[1] - moved_rows[1] };
+                } else {
+                    const ins = try self.stmt(acc, .value_insert_returning);
+                    _ = c.sqlite3_bind_int64(ins, 1, cur);
+                    defer _ = c.sqlite3_reset(ins);
+                    while (true) {
+                        const rc = c.sqlite3_step(ins);
+                        if (rc == c.SQLITE_DONE) break;
+                        if (rc != c.SQLITE_ROW) return error.SqliteError;
+                        inserted[0] += 1;
+                        inserted[1] += c.sqlite3_column_int64(ins, 0);
+                    }
+                }
+                added[0] += inserted[0];
+                added[1] += inserted[1];
             }
-            _ = c.sqlite3_reset(up);
-            if (returned[0] < moved_rows[0]) return error.Corrupt;
-            added[0] += returned[0] - moved_rows[0];
-            added[1] += returned[1] - moved_rows[1];
         }
         if (self.fail_next_flush) {
             self.fail_next_flush = false;
@@ -693,6 +838,35 @@ pub const Registry = struct {
         acc.joined = true;
     }
 
+    /// Whether a `value_groups` row's key is the log row's stored key.
+    fn ownKey(self: *Registry, row: *c.sqlite3_stmt, len: u8) bool {
+        _ = self;
+        for (0..len) |i| {
+            if (!sameValue(c.sqlite3_column_value(row, @intCast(2 + i)), c.sqlite3_column_value(row, @intCast(2 + len + i)))) return false;
+        }
+        return true;
+    }
+
+    /// For a `value_groups` row whose key is not the log row's own: whether
+    /// it is the first to name the row, and the row's own key is not in the
+    /// flush.
+    fn firstAlias(self: *Registry, acc: *Acc, row: *c.sqlite3_stmt, scan_keys: *std.StringHashMapUnmanaged(void), rows_seen: *std.StringHashMapUnmanaged(void)) Error!bool {
+        if (scan_keys.count() == 0) {
+            try scan_keys.ensureTotalCapacity(self.allocator, @intCast(acc.scan.len));
+            for (acc.scan) |key| scan_keys.putAssumeCapacity(key, {});
+        }
+        acc.scratch.clearRetainingCapacity();
+        for (0..acc.len) |i| try serialize(&acc.scratch, self.allocator, c.sqlite3_column_value(row, @intCast(2 + i)));
+        if (scan_keys.contains(acc.scratch.items)) return false;
+        const gop = try rows_seen.getOrPut(self.allocator, acc.scratch.items);
+        if (gop.found_existing) return false;
+        gop.key_ptr.* = self.allocator.dupe(u8, acc.scratch.items) catch |err| {
+            rows_seen.removeByPtr(gop.key_ptr);
+            return err;
+        };
+        return true;
+    }
+
     /// Account `rows` (count, bytes) moved from revision `rev` to the
     /// current one.
     fn moved(self: *Registry, acc: *Acc, rev: i64, floor: i64, rows: [2]i64, added: *[2]i64, reclaimed: *[2]i64) Error!void {
@@ -712,40 +886,96 @@ pub const Registry = struct {
 
 fn writeSql(w: *std.Io.Writer, kind: Stmt, id: i64, len: u8) !void {
     switch (kind) {
-        // Log rows outside the current revision: those a flush may move.
-        .state => try w.print("select rev, floor, txid, rows_retained + rows_reclaimable" ++
-            " - coalesce((select rows from main._zova_ct_rev_{d} r where r.rev = s.rev), 0)" ++
+        // Enforcement for a table over budget: the enforcement trigger
+        // fires on this update and spends the transaction's summary steps.
+        .kick => try w.print("update main._zova_ct_state set rows_retained = rows_retained where id = {d} and " ++ over_budget, .{id}),
+        // Reclamation of the oldest reclaimable rows, within the
+        // transaction's allowance; the caller spends `changes()`.
+        .reclaim => {
+            try w.print("delete from main._zova_ct_log_{d} where (", .{id});
+            try keyList(w, len);
+            try w.writeAll(") in (select ");
+            try keyList(w, len);
+            try w.print(" from main._zova_ct_log_{d} where rev <= (select floor from main._zova_ct_state where id = {d})" ++
+                " order by rev limit _zova_ct_allowance(1))", .{ id, id });
+        },
+        .hard => try w.print("select " ++ over_hard_limit ++ " from main._zova_ct_state where id = {d}", .{id}),
+        // Log rows, and those at the current revision (its summary).
+        .state => try w.print("select rev, floor, txid, rows_retained + rows_reclaimable," ++
+            " coalesce((select rows from main._zova_ct_rev_{d} r where r.rev = s.rev), 0)" ++
             " from main._zova_ct_state s where id = {d}", .{ id, id }),
-        .groups => try w.print("select l.rev, l.bytes from carray(?1) k join main._zova_ct_log_{d} l on l.k0 = k.value where l.rev <> ?2", .{id}),
+        .groups => try w.print("select l.rev, l.k0 from carray(?1) k join main._zova_ct_log_{d} l on l.k0 = k.value where l.rev <> ?2", .{id}),
         .dec => try w.print("update main._zova_ct_rev_{d} set rows = rows - ?2, bytes = bytes - ?3 where rev = ?1", .{id}),
         .empty => try w.print("delete from main._zova_ct_rev_{d} where rev = ?1 and rows = ?2", .{id}),
-        .upsert => try w.print("insert into main._zova_ct_log_{d}(k0, rev) select value, ?2 from carray(?1) where true" ++
-            " on conflict(k0) do update set rev = excluded.rev where rev <> excluded.rev", .{id}),
+        // A flush moves the rows the old-revision lookup found, one by one
+        // by stored key, then inserts the other keys. Not an upsert: OR
+        // IGNORE needs no statement journal, which an upsert (or a NOT
+        // NULL check that may abort) needs, and which copies every log page
+        // the flush changes and spills to a temporary file over 64 KiB. A
+        // flush that fails part-way fails its COMMIT or the statement that
+        // triggered it, which undoes it. OR IGNORE skips only keys already
+        // in the log: key columns are never NULL (`Tracker.track`).
+        .move => try w.print("update or ignore main._zova_ct_log_{d} set rev = ?2 where k0 = ?1 and rev <> ?2", .{id}),
+        .insert => try w.print("insert or ignore into main._zova_ct_log_{d}(k0, rev) select value, ?2 from carray(?1)", .{id}),
         .add => try w.print("insert into main._zova_ct_rev_{d}(rev, rows, bytes) values (?1, ?2, ?3)" ++
             " on conflict(rev) do update set rows = rows + excluded.rows, bytes = bytes + excluded.bytes", .{id}),
         .counters => try w.print("update main._zova_ct_state set rows_retained = rows_retained + ?1, bytes_retained = bytes_retained + ?2," ++
             " rows_reclaimable = rows_reclaimable - ?3, bytes_reclaimable = bytes_reclaimable - ?4 where id = {d}", .{id}),
+        // The log rows the keys name, with the stored key and the key.
         .value_groups => {
-            try w.writeAll("select l.rev, l.bytes");
+            try w.writeAll("select l.rev, ");
+            try writeRowBytes(w, "l.", len);
             for (0..len) |i| try w.print(", l.k{d}", .{i});
+            for (0..len) |i| try w.print(", k.k{d}", .{i});
             try w.print(" from " ++ table_prefix ++ "{d} k cross join main._zova_ct_log_{d} l on ", .{ id, id });
-            try keyMatch(w, len);
+            for (0..len) |i| try w.print("{s}l.k{d} = k.k{d}", .{ if (i == 0) "" else " and ", i, i });
             try w.writeAll(" where l.rev <> ?1");
         },
-        .value_upsert => {
-            try w.print("insert into main._zova_ct_log_{d}(", .{id});
-            for (0..len) |i| try w.print("k{d}, ", .{i});
-            try w.writeAll("rev) select ");
-            for (0..len) |i| try w.print("k{d}, ", .{i});
-            try w.print("?1 from " ++ table_prefix ++ "{d} where true on conflict(", .{id});
-            for (0..len) |i| try w.print("{s}k{d}", .{ if (i == 0) "" else ", ", i });
-            try w.writeAll(") do update set rev = excluded.rev where rev <> excluded.rev returning bytes");
+        .value_move => {
+            try w.print("update or ignore main._zova_ct_log_{d} set rev = ?1 where", .{id});
+            for (0..len) |i| try w.print(" k{d} = ?{d} and", .{ i, i + 2 });
+            try w.writeAll(" rev <> ?1");
+        },
+        .value_insert, .value_insert_returning => {
+            try w.print("insert or ignore into main._zova_ct_log_{d}(", .{id});
+            try keyList(w, len);
+            try w.writeAll(", rev) select ");
+            try keyList(w, len);
+            try w.print(", ?1 from " ++ table_prefix ++ "{d}", .{id});
+            if (kind == .value_insert_returning) {
+                try w.writeAll(" returning ");
+                try writeRowBytes(w, "", len);
+            }
+        },
+        // The rows at a revision, from the revision index alone.
+        .recount => {
+            try w.writeAll("select count(*), coalesce(sum(");
+            try writeRowBytes(w, "", len);
+            try w.print("), 0) from main._zova_ct_log_{d} where rev = ?1", .{id});
         },
     }
 }
 
-fn keyMatch(w: *std.Io.Writer, len: u8) !void {
-    for (0..len) |i| try w.print("{s}l.k{d} = k.k{d}", .{ if (i == 0) "" else " and ", i, i });
+/// Equal values of one type, as `serialize` writes them.
+fn sameValue(a: ?*c.sqlite3_value, b: ?*c.sqlite3_value) bool {
+    const t = c.sqlite3_value_type(a);
+    if (t != c.sqlite3_value_type(b)) return false;
+    switch (t) {
+        c.SQLITE_INTEGER => return c.sqlite3_value_int64(a) == c.sqlite3_value_int64(b),
+        c.SQLITE_FLOAT => return @as(u64, @bitCast(c.sqlite3_value_double(a))) == @as(u64, @bitCast(c.sqlite3_value_double(b))),
+        c.SQLITE_TEXT, c.SQLITE_BLOB => {
+            const pa: ?[*]const u8 = if (t == c.SQLITE_TEXT) c.sqlite3_value_text(a) else @ptrCast(c.sqlite3_value_blob(a));
+            const pb: ?[*]const u8 = if (t == c.SQLITE_TEXT) c.sqlite3_value_text(b) else @ptrCast(c.sqlite3_value_blob(b));
+            const na: usize = @intCast(c.sqlite3_value_bytes(a));
+            if (na != @as(usize, @intCast(c.sqlite3_value_bytes(b)))) return false;
+            return na == 0 or std.mem.eql(u8, pa.?[0..na], pb.?[0..na]);
+        },
+        else => return true,
+    }
+}
+
+fn keyList(w: *std.Io.Writer, len: u8) !void {
+    for (0..len) |i| try w.print("{s}k{d}", .{ if (i == 0) "" else ", ", i });
 }
 
 fn done(s: *c.sqlite3_stmt) Error!void {
@@ -766,6 +996,9 @@ fn flushMessage(err: Error) [*:0]const u8 {
     };
 }
 
+/// A safe build found a joined table's cache out of date.
+const stale_message = "change tracking: a joined table's cached state is stale";
+
 var poison_marker: u8 = 0;
 
 /// Clientdata left by a tracker detached with keys buffered.
@@ -779,6 +1012,13 @@ const VTab = struct {
     base: c.sqlite3_vtab,
     db: *c.sqlite3,
     id: i64,
+    /// From `xBegin` to the transaction's end: the registry and this
+    /// table's accumulator, so the savepoint callbacks SQLite makes for
+    /// every joined table at every statement skip the connection lookup.
+    /// Cleared when the accumulator goes (`Registry.uncache`).
+    cache: ?Cached = null,
+
+    const Cached = struct { reg: *Registry, acc: *Acc };
 
     fn of(v: ?*c.sqlite3_vtab) *VTab {
         return @fieldParentPtr("base", v.?);
@@ -797,6 +1037,38 @@ const VTab = struct {
         if (p == poisonMarker()) return .poisoned;
         const reg: *Registry = @ptrCast(@alignCast(p));
         return if (reg.poisoned) .poisoned else .{ .registry = reg };
+    }
+
+    /// The registry and accumulator of a joined table, unless detached or
+    /// poisoned. Safe builds check the cache against the connection's
+    /// registry before using it.
+    fn joinedTarget(t: *VTab) error{StaleCache}!?Cached {
+        if (t.cache) |cached| {
+            if (std.debug.runtime_safety and !t.cacheCurrent()) return error.StaleCache;
+            return if (cached.reg.poisoned) null else cached;
+        }
+        const reg = switch (t.lookup()) {
+            .registry => |r| r,
+            else => return null,
+        };
+        const acc = reg.find(t.id) orelse return null;
+        return .{ .reg = reg, .acc = acc };
+    }
+
+    /// Whether the cache names the connection's registry and this table's
+    /// accumulator. Checked before use in safe builds only.
+    fn cacheCurrent(t: *VTab) bool {
+        const cached = t.cache orelse return true;
+        const p = c.sqlite3_get_clientdata(t.db, clientdata_key);
+        return p == @as(?*anyopaque, cached.reg) and cached.reg.find(t.id) == cached.acc;
+    }
+
+    /// Release the cache at the transaction's end.
+    fn uncache(t: *VTab) void {
+        if (t.cache) |cached| {
+            if (!std.debug.runtime_safety or t.cacheCurrent()) cached.acc.vtab = null;
+        }
+        t.cache = null;
     }
 
     /// The registry and this table's accumulator, or an error result.
@@ -848,6 +1120,7 @@ fn create(db: ?*c.sqlite3, aux: ?*anyopaque, argc: c_int, argv: [*c]const [*c]co
 
 fn disconnect(v: ?*c.sqlite3_vtab) callconv(.c) c_int {
     const t = VTab.of(v);
+    t.uncache();
     if (t.base.zErrMsg) |m| c.sqlite3_free(m);
     std.heap.c_allocator.destroy(t);
     return c.SQLITE_OK;
@@ -931,7 +1204,8 @@ fn update(v: ?*c.sqlite3_vtab, argc: c_int, argv: [*c]?*c.sqlite3_value, r: [*c]
     const reg, const acc = t.target(&rc) orelse return rc;
     r.* = 0;
     acc.joined = true;
-    return switch (reg.buffer(acc, .{ .values = argv[2 .. 2 + max_columns] })) {
+    // The key's own columns, serialized as `_zova_ct_acc_add` does.
+    return switch (reg.buffer(acc, .{ .values = argv[2 .. 2 + acc.len] })) {
         .ok => c.SQLITE_OK,
         .nomem => c.SQLITE_NOMEM,
         .mismatch => c.SQLITE_MISMATCH,
@@ -991,6 +1265,24 @@ fn addFn(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) cal
     if (functionKey(ctx, reg, acc, .{ .values = keys })) c.sqlite3_result_null(ctx);
 }
 
+/// `_zova_ct_acc_enforce(id)`: for a write's first statement in a
+/// transaction over a budget or a hard limit (the BEFORE trigger's gate),
+/// enforce the budget, then reclaim within the allowance while over a hard
+/// limit. Returns 1 when still over a hard limit: the trigger refuses the
+/// statement. Nested statements, cached; the refused statement's rollback
+/// undoes them.
+fn enforceFn(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
+    if (argc != 1) return c.sqlite3_result_error(ctx, "change tracking: wrong arguments", -1);
+    const reg, const acc = functionTarget(ctx, argv[0]) orelse return;
+    const hard = reg.enforce(acc) catch |err| {
+        if (err == error.OutOfMemory) return c.sqlite3_result_error_nomem(ctx);
+        c.sqlite3_result_error(ctx, c.sqlite3_errmsg(reg.db), -1);
+        c.sqlite3_result_error_code(ctx, c.sqlite3_extended_errcode(reg.db));
+        return;
+    };
+    c.sqlite3_result_int(ctx, @intFromBool(hard));
+}
+
 /// `_zova_ct_acc_drain(id, schema, tag)`: buffer the keys change capture
 /// holds for table `id` (rows deleted without a delete trigger).
 fn drainFn(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
@@ -1017,6 +1309,9 @@ fn begin(v: ?*c.sqlite3_vtab) callconv(.c) c_int {
     switch (t.lookup()) {
         .registry => |reg| if (reg.find(t.id)) |acc| {
             acc.joined = true;
+            t.uncache();
+            t.cache = .{ .reg = reg, .acc = acc };
+            acc.vtab = t;
         },
         else => {},
     }
@@ -1049,6 +1344,7 @@ fn sync(v: ?*c.sqlite3_vtab) callconv(.c) c_int {
 /// The transaction ended: clear the buffer and any poisoning.
 fn end(v: ?*c.sqlite3_vtab) callconv(.c) c_int {
     const t = VTab.of(v);
+    t.uncache();
     const p = c.sqlite3_get_clientdata(t.db, clientdata_key) orelse return c.SQLITE_OK;
     if (p == poisonMarker()) {
         _ = c.sqlite3_set_clientdata(t.db, clientdata_key, null, null);
@@ -1064,24 +1360,18 @@ fn end(v: ?*c.sqlite3_vtab) callconv(.c) c_int {
 
 fn savepointFn(v: ?*c.sqlite3_vtab, i: c_int) callconv(.c) c_int {
     const t = VTab.of(v);
-    const reg = switch (t.lookup()) {
-        .registry => |r| r,
-        else => return c.SQLITE_OK,
-    };
+    const found = (t.joinedTarget() catch return t.fail(stale_message)) orelse return c.SQLITE_OK;
+    const reg, const acc = .{ found.reg, found.acc };
     if (reg.flushing) return c.SQLITE_OK;
-    const acc = reg.find(t.id) orelse return c.SQLITE_OK;
     acc.savepoint(reg.allocator, @intCast(i)) catch return c.SQLITE_NOMEM;
     return c.SQLITE_OK;
 }
 
 fn releaseFn(v: ?*c.sqlite3_vtab, i: c_int) callconv(.c) c_int {
     const t = VTab.of(v);
-    const reg = switch (t.lookup()) {
-        .registry => |r| r,
-        else => return c.SQLITE_OK,
-    };
+    const found = (t.joinedTarget() catch return t.fail(stale_message)) orelse return c.SQLITE_OK;
+    const reg, const acc = .{ found.reg, found.acc };
     if (reg.flushing) return c.SQLITE_OK;
-    const acc = reg.find(t.id) orelse return c.SQLITE_OK;
     acc.release(@intCast(i));
     if (reg.mutation != .unbounded_buffer and acc.segmentBytes() >= reg.flush_bytes) {
         reg.flush(acc, acc.segmentStart()) catch |err| return t.flushFailed(err);
@@ -1091,12 +1381,9 @@ fn releaseFn(v: ?*c.sqlite3_vtab, i: c_int) callconv(.c) c_int {
 
 fn rollbackToFn(v: ?*c.sqlite3_vtab, i: c_int) callconv(.c) c_int {
     const t = VTab.of(v);
-    const reg = switch (t.lookup()) {
-        .registry => |r| r,
-        else => return c.SQLITE_OK,
-    };
+    const found = (t.joinedTarget() catch return t.fail(stale_message)) orelse return c.SQLITE_OK;
+    const reg, const acc = .{ found.reg, found.acc };
     if (reg.flushing or reg.mutation == .rollback_to) return c.SQLITE_OK;
-    const acc = reg.find(t.id) orelse return c.SQLITE_OK;
     acc.rollbackTo(reg.allocator, @intCast(i));
     return c.SQLITE_OK;
 }

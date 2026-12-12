@@ -406,3 +406,223 @@ writes a second tracked table), others against `none`.
   table within -0.3..+3.3 us (one-row) and -0.1..+1.0 us/row (batched;
   `retained` batched delete +4.12), so the interleaved fixed-order result
   above is not order-dependent. Spill settings belong to lane C.
+
+## Optimization round (2026-12-12, G3 decision (a))
+
+Scope: (1) composite-key flush, (2) lagging-consumer cost, (3) shared
+costs across tracked tables. Option B, foreign-tool DDL compatibility,
+fail-closed behavior, bounded buffer memory, retention guarantees and
+enrollment semantics unchanged; G2 and G3 limits unchanged. No SQLite
+setting changed (statement-journal spill stays with lane C).
+
+Method: in-benchmark `perf_event_open` user-mode instruction counts per
+operation (`PC` lines; deterministic under the machine's background
+load), flat `perf record -e instructions:u` profiles, and per-statement
+instruction probes inside the flush (scratch builds only). Wall-clock
+qualification as before: 7 interleaved passes, medians, `/dev/shm`,
+ReleaseFast, default glibc malloc settings, no eatmydata.
+
+### Changes
+
+1. Enforcement gate (BEFORE trigger). The first tracked write of every
+   transaction ran four statements even under budget: the enforcement
+   kick (5.2 k instructions), the reclamation DELETE (14.4 k rowid,
+   24.4 k composite: SQLite opens an ephemeral table for a DELETE on a log
+   with a trigger even when the WHERE is false), `_zova_ct_spend` and the
+   refusal SELECT. Now one SELECT evaluates `over_budget or
+   over_hard_limit` from the state row and calls
+   `_zova_ct_acc_enforce(id)` only when true; the function runs the kick,
+   and while over a hard limit the reclamation and a recheck, as nested
+   statements (the same mechanism as enrollment), and the trigger refuses
+   if still over a hard limit. Same work and order as before when over a
+   limit. Mutation `enforce-budget-only` (gate tests the budget only):
+   "a table over the reclaimable hard limit alone refuses writes" fails.
+   A connection without the function fails to prepare the trigger
+   (`no such function`), as with `_zova_ct_acc_add`.
+2. Composite-key flush, first flush of a transaction (no log row at the
+   current revision yet): plain upsert without RETURNING (RETURNING forces
+   SQLite to materialize the virtual-table source and to accumulate the
+   returned rows in ephemeral tables), then the revision's rows and bytes
+   recounted through the covering revision index; the recount must equal
+   `changes()` (else `Corrupt`). Later flushes in the same transaction
+   keep the RETURNING upsert (a recount would rescan the revision).
+   Mutation `recount-at-cur`: "a transaction's flushes count each log row
+   once" fails.
+3. Old-revision lookup (key moves): the per-row Zig serialization, hash
+   and copy of every returned stored key is gone. A returned row whose
+   stored key equals the flushed key exactly (the normal case) counts
+   directly; only rows named by a different key equal under the log's
+   collation or affinity go through the dedup set. Mutation
+   `alias-count`: "keys equal to a log row under its collation move it
+   once" fails (the flush reports `Corrupt`). An `IN (select ...)` form
+   also dedups natively (checked: NOCASE, numeric affinity, 1 vs 1.0) but
+   measured 0.6..6 k instructions per row more than this one.
+4. The log's VIRTUAL `bytes` column is removed. SQLite computed it
+   (`typeof`/`octet_length` and text comparisons per key column) on
+   every log INSERT and again on every DO UPDATE, though nothing read it
+   there. Readers (`_ld` trigger, verification, the old-revision lookup,
+   RETURNING, the recount) compute the same expression from the key
+   (`writeRowBytes`); logical byte accounting is unchanged (tests compare
+   counters and summaries with a recount). Format 16 is unreleased and
+   schema validation does not inspect log columns.
+5. Joined-table savepoint callbacks. SQLite calls `xSavepoint`/`xRelease`
+   on every joined table at every statement, so a transaction writing N
+   tracked tables makes O(N^2) calls, each doing a connection lookup
+   (`sqlite3_get_clientdata`: mutex and string compares). The table now
+   caches its registry and accumulator from `xBegin` to the
+   transaction's end; the registry clears the cache when the accumulator
+   goes (untrack, detach). A joined table stays locked by SQLite until
+   the transaction ends, so the cache cannot outlive it. Safe builds
+   check the cache against the connection's registry before use.
+   Mutation `stale-vtab-cache`: "savepoints after a tracker detaches
+   inside a transaction run" fails.
+6. Fix: `xUpdate` (enrollment insert) passed all eight virtual-table
+   columns to the buffer, so a table's first key in a transaction was
+   serialized with trailing NULLs and did not dedup with the same key
+   added later by `_zova_ct_acc_add`. The old lookup's dedup by stored
+   key hid it; the exact-key path of change 3 would count the row twice.
+   It now passes the key's own columns.
+7. Flush without a statement journal. The flush's upsert (`INSERT ...
+   ON CONFLICT DO UPDATE`) made SQLite open a statement journal, which
+   copies every existing page the statement changes; past the 64 KiB
+   spill threshold it goes to a temporary file in `/var/tmp` (on disk
+   here, btrfs). Found by the gap between wall time and user cycles
+   (keyed batched delete: 19.6 k cycles per row = 4.4 us at the measured
+   clock, 11.1 us wall), then `strace` (one 7-pass-equivalent pass of
+   keyed_retained wrote about 400 MB of temporary files) and `gdb`
+   (`subjournalPage` under `Registry.write` from `xSync`). The flush now
+   moves each row the old-revision lookup counted with `UPDATE OR IGNORE
+   ... WHERE <stored key> = ?` (a primary-key seek; each must change
+   exactly one row, else `Corrupt`), then, unless every key moved its own
+   row, inserts the rest with `INSERT OR IGNORE`. (A first version moved
+   with one `UPDATE ... WHERE (key) IN (SELECT ... FROM buffer)`: it
+   removed the spill but cost one-row transactions that move a key
+   +21..35 k instructions, 5..10 us, for the subquery's ephemeral index
+   and second buffer scan; the per-row form costs fewer instructions than
+   the upsert did.) OR
+   IGNORE removes the may-abort constraint checks that require the
+   statement journal (checked on SQLite 3.53.4: upsert opens one with or
+   without NOT NULL on `rev`, a plain UPDATE only because of it, both OR
+   IGNORE forms none). OR IGNORE skips only keys already in the log: key
+   columns are never NULL (`track` refuses nullable key columns). A flush
+   that fails part-way poisons the transaction as before (the flush was
+   already several statements), so its COMMIT fails and the rollback
+   undoes it (mutation `no-poison`). keyed_retained temporary-file bytes
+   per pass: batched insert 44.7 MB -> 0.6, update 66.9 -> 0, delete
+   87.3 -> 0, replace 206 -> 62 MB (the rest, and keyed's, is mostly
+   `Tracker.reclaim` in the untimed maintenance; see Remaining).
+   Scratch mutations (not kept): skipping the insert whenever any key
+   moved fails 20 tests; skipping the moves fails 36.
+
+### Instruction counts per operation (ReleaseFast, same fixtures)
+
+Before = 1e84702; after = this round. Batched values are per row;
+"one-row" per transaction.
+
+| per op (k instructions) | base 1e84702 | after |
+|---|---|---|
+| keyed one-row insert / update / delete / replace | 148.7 / 144.7 / 149.3 / 176.6 | 102.5 / 99.3 / 103.7 / 129.1 |
+| keyed_retained one-row insert / update / delete / replace | 147.8 / 176.9 / 181.4 / 225.1 | 102.5 / 124.1 / 128.4 / 184.4 |
+| logged one-row insert / replace | 106.0 / 127.3 | 86.0 / 106.8 |
+| retained one-row update / replace | 126.3 / 166.8 | 103.5 / 149.9 |
+| enforced one-row insert / replace | 264.2 / 376.2 | 149.1 / 213.5 |
+| multi2_logged one-row insert | 218.9 | 177.7 |
+| keyed batched insert / update / delete / replace | 46.1 / 46.2 / 46.8 / 81.1 | 42.2 / 42.2 / 43.1 / 76.9 |
+| keyed_retained batched insert / update / delete / replace | 51.6 / 62.6 / 63.6 / 102.3 | 48.6 / 57.6 / 59.0 / 103.7 |
+| baselines: none one-row / batched insert | 18.0 / 7.4 | same |
+| baselines: keyed_none one-row / batched insert | 22.0 / 12.9 | same |
+
+### Multi-table scaling (item 3)
+
+Before the savepoint cache, the instruction overhead per one-row
+transaction was +76 k, +155 k, +331 k, +771 k at 1, 2, 4, 8 tracked tables
+(superlinear: `xSavepoint`/`xRelease` on every joined table at every
+statement, each with a connection lookup; at 8 tables they cost 30.8 k
+per batched row, measured by building with `iVersion = 1`, which drops
+the callbacks). After (wall clock, us, logged minus none at the same N;
+7 passes, medians):
+
+| tables | one-row insert / update / delete / replace | per table (insert) | batched insert / update / delete / replace per row | per table-row (insert) |
+|---|---|---|---|---|
+| 1 | 33.2 / 32.5 / 33.1 / 42.1 | 33.2 | 2.78 / 2.40 / 2.66 / 5.38 | 2.78 |
+| 2 | 65.9 / 63.7 / 63.8 / 71.4 | 32.9 | 5.20 / 4.81 / 4.91 / 7.79 | 2.60 |
+| 4 | 129.5 / 130.0 / 130.3 / 139.7 | 32.4 | 10.16 / 9.89 / 10.04 / 12.87 | 2.54 |
+| 8 | 285.0 / 284.3 / 283.5 / 292.1 | 35.6 | 21.94 / 21.65 / 21.29 / 24.18 | 2.74 |
+
+The cost is linear in tracked tables: no measurable fixed per-transaction
+part (the fit's intercept is within the spread), about 33..36 us per
+tracked table per one-row transaction and 2.5..2.8 us per table-row in
+batches. Per table and transaction the work is the enrollment (nested
+insert into the buffer table), the state row's revision update and the
+enforcement gate (BEFORE trigger), the flush (state read, log write,
+revision summary upsert, counters update) and about 4 written pages per
+table (pages per 1,000 one-row transactions grow by about 4,050 per
+table). Remaining SQLite dispatch for savepoint callbacks at 8 tables:
+about 4.7 k instructions per batched row. These are per-table costs, not
+a shared transaction cost: sharing them would mean one state row, one
+summary and one log for all tables of a transaction, which is the
+storage redesign the decision excludes.
+
+### Lagging consumers (item 2)
+
+With a lagging consumer the log keeps one row per key at its old
+revision. Every write of such a key then (a) finds the row and its old
+revision (the old-revision lookup: one primary-key seek per key), (b)
+moves it: rewrites the row and deletes and reinserts its revision-index
+entry, instead of inserting a new row, and (c) moves its bytes between
+revision summaries (`dec`/`empty` per old revision, the `revs` map). With
+a caught-up consumer, maintenance reclaims old rows, so a write inserts.
+Measured contribution before this round, per batched keyed row: lookup
++4.3 k instructions when it finds nothing (insert), +8.3 k when it finds
+the row (update/delete), +13.2 k (replace); write +1 k (insert) and
++8.1 k (the upsert's DO UPDATE path). The statement-journal spill (change
+7) was the largest wall-clock part: keyed_retained batched update/delete/
+replace spent 4..13 us per row in kernel writes to `/var/tmp`.
+Enforcement is not involved: the gate (change 1) costs one state-row
+SELECT when under budget.
+
+### G2/G3 qualification after the round
+
+7 interleaved passes, medians, `/dev/shm`, ReleaseFast, default glibc
+malloc settings, no eatmydata, load average about 0.7 on 8 CPUs, not
+pinned. Overhead in us: rowid variants minus `none`, keyed variants
+minus `keyed_none`, multiN_logged minus multiN_none. Limits: one-row
++50; batched insert/update/delete +4 per row, replace +8.
+
+| variant | baseline (us) | one-row I / U / D / R | batched I / U / D / R | spread (max - min) | G3 |
+|---|---|---|---|---|---|
+| none | 22.15 / 16.34 / 21.29 / 26.63; 1.13 / 0.65 / 1.04 / 1.94 | | | | |
+| keyed_none | 23.78 / 17.37 / 21.86 / 24.07; 2.05 / 1.72 / 1.61 / 3.39 | | | | |
+| logged | | 30.2 / 29.8 / 30.6 / 37.4 | 2.73 / 2.42 / 2.73 / 5.66 | <= 2.6; <= 0.62 | pass |
+| retained | | 30.0 / 40.2 / 40.4 / 51.8 | 3.38 / 3.78 / 4.03 / 6.69 | <= 3.2; <= 0.48 | miss: one-row R (+1.8), batched D (+0.03) |
+| enforced | | 46.4 / 46.2 / 46.1 / 65.3 | 2.69 / 2.35 / 2.64 / 5.47 | <= 7.2; <= 0.73 | miss: one-row R |
+| keyed | | 35.3 / 34.7 / 36.0 / 41.7 | 5.27 / 5.34 / 6.09 / 15.83 | <= 3.7; <= 0.82 | miss: all batched |
+| keyed_retained | | 34.2 / 44.3 / 45.4 / 59.3 | 6.49 / 7.92 / 8.68 / 20.63 | <= 13.7 (R); <= 0.84 | miss: one-row R, all batched |
+| multi2_logged | | 63.7..71.4 | 4.81..7.79 | <= 8.8; <= 1.65 | miss: one-row, batched I/U/D |
+| multi4 / multi8 | | see scaling table | | | miss (linear per table) |
+
+Before the round (same method): keyed one-row +48.8..56.5, batched
+6.14 / 6.30 / 10.49 / 17.11; keyed_retained batched 11.16 / 11.17 / 13.65 /
+30.47; enforced one-row +67..97; multi2 one-row +71.8..80.5.
+
+Remaining bottlenecks (instruction attribution, per batched row):
+
+- Composite text keys (keyed tracking overhead 29.3 k instructions per
+  batched insert row against logged's 14.9 k, so about 14 k more):
+  two text-keyed B-trees per log row (primary key and revision index:
+  record compares and memcmp dominate the profile difference), key values
+  passed through the trigger and serialized into the buffer, and the
+  buffer table scanned by the insert. Native key equality and collation
+  require the log to hold the keys themselves; a hash or rowid surrogate
+  would change those semantics.
+- REPLACE: the replaced row's key drains through `_zova_ct_acc_drain`
+  (the REPLACE conflict deletes without delete triggers), about +28 k
+  instructions per keyed row over insert.
+- Lagging consumers: the move (lookup, row rewrite, revision-index
+  delete and insert, summary moves), as described above.
+- Multiple tables: linear per-table cost, as above.
+
+Not changed and still open: `Tracker.reclaim` (maintenance) deletes log
+rows in one statement with a statement journal; on large logs it spills
+to a temporary file too (most remaining temporary-file bytes in these
+runs; untimed here).

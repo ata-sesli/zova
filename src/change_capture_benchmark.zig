@@ -18,14 +18,21 @@
 //! - keyed_none, keyed, keyed_retained: no capture, logged and retained, on
 //!   a WITHOUT ROWID table with a composite (text, integer) key: compare
 //!   with keyed_none.
-//! - multi_none, multi_logged: every timed transaction also writes a row
-//!   of `other` (one of 1,000), with no tracking, and with both tables
-//!   tracked into their logs: compare multi_logged with multi_none. One-row
-//!   transactions are explicit (BEGIN, the row, the `other` row, COMMIT).
+//! - keyed_tracked: the keyed table tracked by C2 into a two-column sink.
+//! - multiN_none, multiN_logged (N = 1, 2, 4, 8): every timed transaction
+//!   writes `t` and a row (one of 1,000) of each of N - 1 more tables
+//!   `o1`.., untracked, and with all N tables tracked into their logs:
+//!   compare multiN_logged with multiN_none. One-row transactions are
+//!   explicit (BEGIN, the row, the other tables' rows, COMMIT).
 //! Tracker variants run maintenance, untimed, before each timed phase.
 //! Passes run the variants interleaved, in rotating order. Each metric
-//! reports the median over passes. Optional arguments select variants
-//! (comma-separated; `none` always runs) and the number of passes.
+//! reports the median over passes, then its spread (max - min). Optional
+//! arguments select variants (comma-separated; `none` always runs) and the
+//! number of passes.
+//! Each timed phase also prints a `PC` line: user-mode cycles and
+//! instructions per operation (`perf_event_open`; 0 where not permitted),
+//! and pages written per 1,000 operations. Instruction counts do not
+//! depend on machine load.
 const std = @import("std");
 const zova = @import("zova.zig");
 const sqlite = @import("sqlite.zig");
@@ -36,13 +43,73 @@ const passes = 7;
 const single = 2000;
 const batch = 20000;
 
-const Variant = enum { none, untracked, tracked, untracked_log, logged, retained, enforced, keyed_none, keyed, keyed_retained, multi_none, multi_logged };
+const Variant = enum {
+    none,
+    untracked,
+    tracked,
+    untracked_log,
+    logged,
+    retained,
+    enforced,
+    keyed_none,
+    keyed_tracked,
+    keyed,
+    keyed_retained,
+    multi1_none,
+    multi1_logged,
+    multi2_none,
+    multi2_logged,
+    multi4_none,
+    multi4_logged,
+    multi8_none,
+    multi8_logged,
+};
 
 fn tracksLog(variant: Variant) bool {
     return switch (variant) {
-        .untracked_log, .logged, .retained, .enforced, .keyed, .keyed_retained, .multi_logged => true,
+        .untracked_log, .logged, .retained, .enforced, .keyed, .keyed_retained => true,
+        .multi1_logged, .multi2_logged, .multi4_logged, .multi8_logged => true,
         else => false,
     };
+}
+
+/// Tables a multi-table variant writes in each timed transaction (`t`
+/// and `o1`..), or 0.
+fn multiTables(variant: Variant) usize {
+    return switch (variant) {
+        .multi1_none, .multi1_logged => 1,
+        .multi2_none, .multi2_logged => 2,
+        .multi4_none, .multi4_logged => 4,
+        .multi8_none, .multi8_logged => 8,
+        else => 0,
+    };
+}
+
+const max_others = 7;
+
+var pc_fds: [2]i32 = .{ -1, -1 };
+fn pcOpen() void {
+    const linux = std.os.linux;
+    for (0..2) |i| {
+        var attr: linux.perf_event_attr = .{ .type = .HARDWARE, .config = if (i == 0) @backingInt(linux.PERF.COUNT.HW.CPU_CYCLES) else @backingInt(linux.PERF.COUNT.HW.INSTRUCTIONS), .flags = .{ .exclude_kernel = true, .exclude_hv = true } };
+        const rc = linux.perf_event_open(&attr, 0, -1, -1, 0);
+        pc_fds[i] = if (linux.errno(rc) == .SUCCESS) @intCast(rc) else -1;
+    }
+}
+var pc_db: ?*sqlite.c.sqlite3 = null;
+fn pcRead() [3]u64 {
+    var out: [3]u64 = .{ 0, 0, 0 };
+    if (pc_db) |h| {
+        var cur: c_int = 0;
+        var hi: c_int = 0;
+        _ = sqlite.c.sqlite3_db_status(h, sqlite.c.SQLITE_DBSTATUS_CACHE_WRITE, &cur, &hi, 0);
+        out[2] = @intCast(cur);
+    }
+    for (0..2) |i| {
+        if (pc_fds[i] < 0) continue;
+        _ = std.os.linux.read(pc_fds[i], @ptrCast(&out[i]), 8);
+    }
+    return out;
 }
 
 const metrics = [_][]const u8{
@@ -97,12 +164,17 @@ fn sample(dir: []const u8, variant: Variant, pass: usize, out: *[metrics.len]f64
         }
     }
     const raw = &db.sqlite_db;
+    pc_db = raw.handle;
     errdefer std.debug.print("{s}: {s}\n", .{ @tagName(variant), raw.errorMessage() });
-    const keyed = variant == .keyed_none or variant == .keyed or variant == .keyed_retained;
+    const keyed = variant == .keyed_none or variant == .keyed_tracked or variant == .keyed or variant == .keyed_retained;
+    for (1..max_others + 1) |o| {
+        var sql_buf: [128]u8 = undefined;
+        try raw.exec(try std.fmt.bufPrintSentinel(&sql_buf, "create table o{d}(id integer primary key, v integer)", .{o}, 0));
+    }
     try raw.exec(if (keyed)
         \\create table t(a text not null, id integer not null, u integer unique, v integer, primary key(a, id)) without rowid;
         \\create table other(id integer primary key, v integer);
-        \\create table sink(k0);
+        \\create table sink(k0, k1);
     else
         \\create table t(id integer primary key, u integer unique, v integer);
         \\create table other(id integer primary key, v integer);
@@ -111,7 +183,7 @@ fn sample(dir: []const u8, variant: Variant, pass: usize, out: *[metrics.len]f64
     var capture: ?*capture_mod.Capture = null;
     defer if (capture) |cap| cap.deinit();
     var tracker: ?*tracking.Tracker = null;
-    var tracked: [2]tracking.Id = .{ 0, 0 };
+    var tracked: [1 + max_others]tracking.Id = @splat(0);
     var tracked_count: usize = 0;
     defer if (tracker) |tr| tr.deinit();
     if (tracksLog(variant)) {
@@ -120,13 +192,14 @@ fn sample(dir: []const u8, variant: Variant, pass: usize, out: *[metrics.len]f64
         tracked[0] = try tracker.?.track(if (variant == .untracked_log) "other" else "t", .{ .keys = keys, .bytes = 1 << 50 });
         tracked_count = 1;
         if (variant == .retained or variant == .keyed_retained) _ = try tracker.?.register(tracked[0], "lagging", .{}, 0);
-        if (variant == .multi_logged) {
-            tracked[1] = try tracker.?.track("other", .{ .keys = keys, .bytes = 1 << 50 });
-            tracked_count = 2;
+        for (1..@max(multiTables(variant), 1)) |o| {
+            var name_buf: [8]u8 = undefined;
+            tracked[o] = try tracker.?.track(try std.fmt.bufPrint(&name_buf, "o{d}", .{o}), .{ .keys = keys, .bytes = 1 << 50 });
+            tracked_count = o + 1;
         }
-    } else if (variant != .none and !keyed) {
-        const name = if (variant == .tracked) "t" else "other";
-        try capture_mod.installTriggers(std.heap.c_allocator, raw, "main", name, .{ .insert = "insert into sink(k0)" });
+    } else if (variant != .none and variant != .keyed_none) {
+        const name = if (variant == .tracked or variant == .keyed_tracked) "t" else "other";
+        try capture_mod.installTriggers(std.heap.c_allocator, raw, "main", name, .{ .insert = if (keyed) "insert into sink(k0, k1)" else "insert into sink(k0)" });
         capture = try capture_mod.Capture.attach(std.heap.c_allocator, raw, .own);
         try capture.?.track("main", name);
     }
@@ -144,9 +217,15 @@ fn sample(dir: []const u8, variant: Variant, pass: usize, out: *[metrics.len]f64
     defer replace.deinit();
     const ops = [_]*sqlite.Statement{ &insert, &update, &delete, &replace };
     const ids = tracked[0..tracked_count];
-    const multi = variant == .multi_none or variant == .multi_logged;
-    var touch = try raw.prepare("insert or replace into other(id, v) values (?1 % 1000, ?2)");
-    defer touch.deinit();
+    const others = if (multiTables(variant) == 0) 0 else multiTables(variant) - 1;
+    const multi = multiTables(variant) != 0;
+    var touch_storage: [max_others]sqlite.Statement = undefined;
+    for (0..others) |o| {
+        var sql_buf: [128]u8 = undefined;
+        touch_storage[o] = try raw.prepare(try std.fmt.bufPrintSentinel(&sql_buf, "insert or replace into o{d}(id, v) values (?1 % 1000, ?2)", .{o + 1}, 0));
+    }
+    const touches = touch_storage[0..others];
+    defer for (touches) |*st| st.deinit();
 
     // One-row transactions (autocommit), then batches in one transaction.
     // Each phase after the inserts starts from `single` (or `batch`) rows.
@@ -156,16 +235,21 @@ fn sample(dir: []const u8, variant: Variant, pass: usize, out: *[metrics.len]f64
             for (0..single) |k| try run(&insert, @intCast(k), 0);
         }
         try maintain(raw, variant, tracker, ids);
+        const spc0 = pcRead();
         const start = now();
         for (0..single) |k| {
             if (multi) try raw.exec("begin");
             try run(stmt, @intCast(k), 1);
             if (multi) {
-                try run(&touch, @intCast(k), 1);
+                for (touches) |*st| try run(st, @intCast(k), 1);
                 try raw.exec("commit");
             }
         }
         out[i] = perOp(start, single);
+        {
+            const spc1 = pcRead();
+            std.debug.print("PC {s} single op{d} cyc {d} ins {d} pages/1k {d}\n", .{ @tagName(variant), i, (spc1[0] - spc0[0]) / single, (spc1[1] - spc0[1]) / single, (spc1[2] - spc0[2]) * 1000 / single });
+        }
         try clear(raw, variant, tracker, ids);
     }
     for (ops, 0..) |stmt, i| {
@@ -176,17 +260,20 @@ fn sample(dir: []const u8, variant: Variant, pass: usize, out: *[metrics.len]f64
             try raw.exec("commit");
         }
         try maintain(raw, variant, tracker, ids);
+        const pc0 = pcRead();
         try raw.exec("begin");
         const start = now();
         for (0..batch) |k| {
             try run(stmt, @intCast(k), 1);
-            if (multi) try run(&touch, @intCast(k), 1);
+            for (touches) |*st| try run(st, @intCast(k), 1);
         }
         try raw.exec("commit");
+        const pc1 = pcRead();
+        std.debug.print("PC {s} batch op{d} cyc {d} ins {d} pages/1k {d}\n", .{ @tagName(variant), i, (pc1[0] - pc0[0]) / batch, (pc1[1] - pc0[1]) / batch, (pc1[2] - pc0[2]) * 1000 / batch });
         out[ops.len + i] = perOp(start, batch);
         if (stmt == &insert) try clear(raw, variant, tracker, ids);
     }
-    if (variant == .tracked and capture.?.stats.discarded != 0) return error.UnexpectedDiscard;
+    if ((variant == .tracked or variant == .keyed_tracked) and capture.?.stats.discarded != 0) return error.UnexpectedDiscard;
 }
 
 fn median(values: []f64) f64 {
@@ -196,6 +283,7 @@ fn median(values: []f64) f64 {
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    pcOpen();
     if (args.len < 2 or args.len > 4) {
         std.debug.print("usage: {s} <directory> [variant,variant,...] [passes]\n", .{args[0]});
         return error.InvalidArgument;
@@ -241,6 +329,18 @@ pub fn main(init: std.process.Init) !void {
         for (0..variants.len) |v| std.debug.print(" {d:>13.3}", .{median(results[v][m][0..runs])});
         std.debug.print(" |                ", .{});
         for (1..variants.len) |v| std.debug.print(" {d:>13.3}", .{median(results[v][m][0..runs]) - none});
+        std.debug.print("\n", .{});
+    }
+    // Variability: each variant's spread over passes (max - min).
+    std.debug.print("{s:<22}", .{"spread (max - min)"});
+    for (variants) |v| std.debug.print(" {s:>13}", .{@tagName(v)});
+    std.debug.print("\n", .{});
+    for (metrics, 0..) |name, m| {
+        std.debug.print("{s:<22}", .{name});
+        for (0..variants.len) |v| {
+            const values = results[v][m][0..runs];
+            std.debug.print(" {d:>13.3}", .{std.mem.max(f64, values) - std.mem.min(f64, values)});
+        }
         std.debug.print("\n", .{});
     }
 }
