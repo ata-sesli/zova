@@ -25,7 +25,7 @@ FINGERPRINTS = ROOT / "src" / "zova_sqlite_fingerprints.txt"
 
 # (kind, name, inventory item). Functions and structs are hashed from their
 # first definition to their closing brace; macros and typedefs hash every
-# definition line of that name.
+# definition line of that name; opcodes hash their case in sqlite3VdbeExec.
 ITEMS = [
     # S1: internal functions the module calls.
     ("function", "sqlite3FindDbName", "S1"),
@@ -66,6 +66,26 @@ ITEMS = [
     ("function", "walRestartLog", "G1"),
     ("function", "walCheckpoint", "G1: checkpoint reset"),
     ("struct", "WalIndexHdr", "R1: wal-index header"),
+    # Change capture (#408): the parsed-schema helpers, S1/S2 and S4.11-14.
+    ("function", "sqlite3HashFind", "S1: capture helpers"),
+    ("function", "sqlite3PrimaryKeyIndex", "S1, S4.14"),
+    ("function", "sqlite3StrICmp", "S1, S4.13"),
+    ("struct", "Hash", "S2: Schema hashes"),
+    ("struct", "HashElem", "S2: Schema hashes"),
+    ("macro", "sqliteHashFirst", "S2"),
+    ("macro", "sqliteHashNext", "S2"),
+    ("macro", "sqliteHashData", "S2"),
+    ("struct", "Schema", "S2: schema_cookie, tblHash, trigHash"),
+    ("struct", "Table", "S2: zName, pTrigger, pIndex, iPKey, eTabType, tabFlags"),
+    ("struct", "Trigger", "S2: zName, table, pTabSchema, bReturning, pNext"),
+    ("struct", "Index", "S2: aiColumn, nKeyCol, idxType, pNext"),
+    ("macro", "IsOrdinaryTable", "S2"),
+    ("macro", "HasRowid", "S2"),
+    ("macro", "IsPrimaryKeyIndex", "S2"),
+    ("opcode", "OP_SetCookie", "S4.11"),
+    ("function", "sqlite3FinishTrigger", "S4.12"),
+    ("function", "sqlite3CodeRowTrigger", "S4.12"),
+    ("function", "sqlite3TriggerList", "S4.13"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),
@@ -115,7 +135,19 @@ def extract_typedef(lines, name):
     return found or None
 
 
+def extract_opcode(lines, name):
+    head = "case " + name + ": {"
+    for i, line in enumerate(lines):
+        if line == head:
+            j = i
+            while lines[j] != "}":
+                j += 1
+            return lines[i : j + 1]
+    return None
+
+
 EXTRACT = {
+    "opcode": extract_opcode,
     "function": extract_function,
     "struct": extract_struct,
     "macro": extract_defines,

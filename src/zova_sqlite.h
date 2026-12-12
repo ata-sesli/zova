@@ -20,4 +20,24 @@ int zova_page_apply_register(sqlite3 *db);
 ** linked SQLite is not the qualified one. */
 int zova_page_read(sqlite3 *db, const char *schema, unsigned int pgno, void *out, int out_len);
 
+/* Change capture (#408): the schema cookies of `schema` and of temp as the
+** connection has them parsed. SQLITE_ERROR for an unknown schema. */
+int zova_schema_cookies(sqlite3 *db, const char *schema, int *main_cookie, int *temp_cookie);
+
+/* Change capture (#408): the name of the table trigger `trigger` of
+** `schema` is on, or NULL. Valid until the connection's schema changes. */
+const char *zova_trigger_table(sqlite3 *db, const char *schema, const char *trigger);
+
+/* Change capture (#408): 1 if the `count` triggers of `schema.table` named
+** `prefix`... (ASCII case-insensitive) are all of them and fire before every
+** other trigger on the table, with no TEMP trigger on it; 0 if not; -1 for
+** an unknown table. */
+int zova_triggers_first(sqlite3 *db, const char *schema, const char *table, const char *prefix, int count);
+
+/* Change capture (#408): the key of `schema.table` as the connection has it
+** parsed. 0 for the rowid; else the PRIMARY KEY column count, with their
+** column indexes in `columns`. -1 for an unknown table, -2 for more than
+** `count` key columns. */
+int zova_table_key(sqlite3 *db, const char *schema, const char *table, int *columns, int count);
+
 #endif

@@ -28,9 +28,24 @@
 //! triggers first, then the table's own from the newest down, so `track`
 //! refuses a table whose capture triggers are missing or not the newest, or
 //! that has a TEMP trigger (`error.CaptureTriggers`), and `installTriggers`
-//! re-creates them as the newest. A trigger created on a tracked table
-//! later, from any connection, needs the check again: the caller re-runs
-//! `checkTriggers` when the schema changes.
+//! re-creates them as the newest.
+//!
+//! A trigger created on a tracked table later, from any connection, needs
+//! the check again. A sink with `before` statements gets BEFORE triggers
+//! too, and they call `_zova_ct_guard` for every row a statement changes:
+//! when the connection's parsed schema changed since the last check (its
+//! main or temp schema cookie moved), the guard re-reads the table's name
+//! and key and re-checks the trigger order on the parsed schema, the one the
+//! running statement was compiled from, and fails the statement with
+//! `CaptureTriggers` if the order is broken. A statement compiled before the
+//! change is re-prepared by SQLite before it runs, and a write through a
+//! user trigger fires the guard of the table it writes, so no tracked row
+//! changes under an unchecked trigger order.
+//!
+//! Triggers and the SQL functions name a table by its tag: its name for
+//! `track`, a stable id for `trackTag` (change tracking, #408). The table's
+//! current name is the one its `_zova_ct_<tag>_i` trigger is on, so a
+//! renamed table keeps its capture.
 //!
 //! Every connection that writes a tracked table needs a `Capture` that
 //! tracks the same tables. Without one the triggers fail (`no such
@@ -82,7 +97,34 @@ pub const Mutation = enum {
     /// `trigger-order`: `track` accepts capture triggers that do not fire
     /// first.
     trigger_order,
+    /// `revalidate`: the guard does not re-check the trigger order after a
+    /// schema change.
+    revalidate,
+    /// `unbounded`: the per-transaction allowances never run out.
+    unbounded,
 };
+
+/// The per-transaction allowances of `_zova_ct_allowance` and
+/// `_zova_ct_spend`.
+pub const Allowance = enum(u2) {
+    /// Revision summaries a floor advance may cross.
+    summary_steps = 0,
+    /// Log rows a reclamation may delete.
+    reclaim_rows = 1,
+};
+
+extern fn zova_schema_cookies(db: ?*c.sqlite3, schema: [*:0]const u8, main_cookie: *c_int, temp_cookie: *c_int) c_int;
+extern fn zova_trigger_table(db: ?*c.sqlite3, schema: [*:0]const u8, trigger: [*:0]const u8) ?[*:0]const u8;
+extern fn zova_triggers_first(db: ?*c.sqlite3, schema: [*:0]const u8, table: [*:0]const u8, prefix: [*:0]const u8, count: c_int) c_int;
+extern fn zova_table_key(db: ?*c.sqlite3, schema: [*:0]const u8, table: [*:0]const u8, columns: [*]c_int, count: c_int) c_int;
+
+const Cookies = [2]c_int;
+
+fn readCookies(db: ?*c.sqlite3, schema: [*:0]const u8) ?Cookies {
+    var cookies: Cookies = undefined;
+    if (zova_schema_cookies(db, schema, &cookies[0], &cookies[1]) != c.SQLITE_OK) return null;
+    return cookies;
+}
 
 /// A tracked table's key, read from its schema.
 pub const Key = struct {
@@ -98,12 +140,19 @@ pub const Key = struct {
         var sql_buf: [512]u8 = undefined;
         var key: Key = .{};
         {
-            var stmt = try prepare(db, &sql_buf, "select wr from pragma_table_list(?1) where lower(schema) = lower(?2) and type = 'table'", .{});
+            // The statement form reads `schema` alone: the table-valued
+            // `pragma_table_list` reads every attached schema, outside a
+            // CWAL transaction's footprint.
+            var w: std.Io.Writer = .fixed(&sql_buf);
+            w.writeAll("pragma ") catch return error.InvalidArgument;
+            writeIdent(&w, schema) catch return error.InvalidArgument;
+            w.writeAll(".table_list(") catch return error.InvalidArgument;
+            writeIdent(&w, table) catch return error.InvalidArgument;
+            w.writeAll(")\x00") catch return error.InvalidArgument;
+            var stmt = try db.prepare(sql_buf[0 .. w.end - 1 :0]);
             defer stmt.deinit();
-            try stmt.bindText(1, table);
-            try stmt.bindText(2, schema);
-            if (try stmt.step() != .row) return error.InvalidArgument;
-            const without_rowid = stmt.columnInt64(0) != 0;
+            if (try stmt.step() != .row or !std.mem.eql(u8, stmt.columnText(2), "table")) return error.InvalidArgument;
+            const without_rowid = stmt.columnInt64(4) != 0;
             if (!without_rowid) {
                 var pk = try prepare(db, &sql_buf, "select count(*) from pragma_index_list(?1, ?2) where origin = 'pk'", .{});
                 defer pk.deinit();
@@ -127,12 +176,38 @@ pub const Key = struct {
         if (key.len == 0) return error.InvalidArgument;
         return key;
     }
+
+    /// The key of `schema.table` in the connection's parsed schema, or null
+    /// for a missing table or an unsupported key. No SQL: safe in the
+    /// preupdate hook and in SQL functions.
+    fn parsed(db: ?*c.sqlite3, schema: [*:0]const u8, table: [*:0]const u8) ?Key {
+        var key: Key = .{};
+        const n = zova_table_key(db, schema, table, &key.columns, max_key_columns);
+        if (n < 0) return null;
+        if (n > 0) {
+            key.rowid = false;
+            key.len = @intCast(n);
+        }
+        return key;
+    }
 };
 
 const Table = struct {
     schema: [:0]u8,
     name: [:0]u8,
+    /// What triggers and SQL functions name the table by.
+    tag: [:0]u8,
+    /// How many capture triggers the table has: 5, or 8 with BEFORE guards.
+    triggers: u8,
     key: Key,
+    /// The schema cookies `name`, `key` and `valid` were read at.
+    cookies: ?Cookies = null,
+    /// `name` is the table the capture triggers are on.
+    present: bool = true,
+    /// The capture triggers exist and fire first.
+    valid: bool = true,
+    /// Statements refused by `_zova_ct_refuse` on this connection.
+    refused: u64 = 0,
     /// Buffered keys: rowids for a rowid key, else `key.len` values per key.
     rowids: std.ArrayList(i64) = .empty,
     values: std.ArrayList(*c.sqlite3_value) = .empty,
@@ -140,7 +215,11 @@ const Table = struct {
     /// SQLite names are case-insensitive (ASCII): the preupdate hook gives
     /// the declared names, the triggers the names they were installed with.
     fn named(t: *const Table, schema: []const u8, table: []const u8) bool {
-        return std.ascii.eqlIgnoreCase(t.name, table) and std.ascii.eqlIgnoreCase(t.schema, schema);
+        return t.present and std.ascii.eqlIgnoreCase(t.name, table) and std.ascii.eqlIgnoreCase(t.schema, schema);
+    }
+
+    fn tagged(t: *const Table, schema: []const u8, tag: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(t.tag, tag) and std.ascii.eqlIgnoreCase(t.schema, schema);
     }
 
     pub fn pending(t: *const Table) bool {
@@ -163,6 +242,7 @@ const Table = struct {
         t.rowids.deinit(allocator);
         allocator.free(t.schema);
         allocator.free(t.name);
+        allocator.free(t.tag);
         allocator.destroy(t);
     }
 };
@@ -186,6 +266,14 @@ pub const Capture = struct {
     lost: bool = false,
     mutation: Mutation = .none,
     stats: Stats = .{},
+    /// This transaction's id for `_zova_ct_txn`: random, drawn at first use,
+    /// 0 outside a transaction.
+    txn: i64 = 0,
+    /// Per-transaction allowances (`Allowance`) and what this transaction
+    /// spent of them. Spending is never undone, ROLLBACK TO included, so
+    /// retries within a transaction cannot exceed an allowance.
+    allowance: [2]u32 = .{ std.math.maxInt(u32), std.math.maxInt(u32) },
+    spent: [2]u32 = .{ 0, 0 },
 
     pub const Stats = struct {
         /// Commits refused for a blob write or a lost key.
@@ -223,8 +311,20 @@ pub const Capture = struct {
             // SQLite calls the destructor when registration fails.
             return mapRc(rc);
         }
-        rc = c.sqlite3_create_function_v2(db.handle, "_zova_ct_pending", 2, c.SQLITE_UTF8 | c.SQLITE_INNOCUOUS, slot, pendingFn, null, null, null);
-        if (rc != c.SQLITE_OK) return mapRc(rc);
+        // None is deterministic: SQLite would evaluate a deterministic
+        // function with constant arguments once per statement.
+        const functions = [_]struct { [*:0]const u8, c_int, *const fn (?*c.sqlite3_context, c_int, [*c]?*c.sqlite3_value) callconv(.c) void }{
+            .{ "_zova_ct_pending", 2, pendingFn },
+            .{ "_zova_ct_guard", 2, guardFn },
+            .{ "_zova_ct_refuse", 2, refuseFn },
+            .{ "_zova_ct_txn", 0, txnFn },
+            .{ "_zova_ct_allowance", 1, allowanceFn },
+            .{ "_zova_ct_spend", 2, spendFn },
+        };
+        for (functions) |f| {
+            rc = c.sqlite3_create_function_v2(db.handle, f[0], f[1], c.SQLITE_UTF8 | c.SQLITE_INNOCUOUS, slot, f[2], null, null, null);
+            if (rc != c.SQLITE_OK) return mapRc(rc);
+        }
 
         const self = try allocator.create(Capture);
         self.* = .{ .allocator = allocator, .db = db, .slot = slot, .hooks = hooks };
@@ -260,21 +360,43 @@ pub const Capture = struct {
         self.allocator.destroy(self);
     }
 
-    /// Capture `schema.table` on this connection. Its triggers are
-    /// installed separately (`installTriggers`), once per database, and must
-    /// fire first (`checkTriggers`).
+    /// Capture `schema.table` on this connection, tagged by its name. Its
+    /// triggers are installed separately (`installTriggers`), once per
+    /// database, and must fire first (`checkTriggers`).
     pub fn track(self: *Capture, schema: []const u8, table: []const u8) Error!void {
         if (self.find(schema, table) != null) return;
         if (self.mutation != .trigger_order) try checkTriggers(self.allocator, self.db, schema, table);
         const key = try Key.read(self.db, schema, table);
+        const t = try self.addTable(schema, table, table, trigger_suffixes.len);
+        t.key = key;
+        t.cookies = readCookies(self.db.handle, t.schema);
+    }
+
+    /// Capture the table whose capture triggers are tagged `tag` and number
+    /// `triggers` (`installTagged`), found by its `_zova_ct_<tag>_i`
+    /// trigger. Run inside a transaction, so the parsed schema is current. A
+    /// table whose triggers are missing or out of order is still tracked:
+    /// its guards refuse writes with `CaptureTriggers`.
+    pub fn trackTag(self: *Capture, schema: []const u8, tag: []const u8, triggers: u8) Error!void {
+        if (self.findTag(schema, tag) != null) return;
+        const t = try self.addTable(schema, "", tag, triggers);
+        const cookies = readCookies(self.db.handle, t.schema) orelse return error.InvalidArgument;
+        self.refresh(t, cookies);
+        if (self.lost) return error.OutOfMemory;
+    }
+
+    fn addTable(self: *Capture, schema: []const u8, name: []const u8, tag: []const u8, triggers: u8) Error!*Table {
         const t = try self.allocator.create(Table);
         errdefer self.allocator.destroy(t);
         const schema_z = try self.allocator.dupeSentinel(u8, schema, 0);
         errdefer self.allocator.free(schema_z);
-        const name_z = try self.allocator.dupeSentinel(u8, table, 0);
+        const name_z = try self.allocator.dupeSentinel(u8, name, 0);
         errdefer self.allocator.free(name_z);
-        t.* = .{ .schema = schema_z, .name = name_z, .key = key };
+        const tag_z = try self.allocator.dupeSentinel(u8, tag, 0);
+        errdefer self.allocator.free(tag_z);
+        t.* = .{ .schema = schema_z, .name = name_z, .tag = tag_z, .triggers = triggers, .key = .{} };
         try self.tables.append(self.allocator, t);
+        return t;
     }
 
     pub fn untrack(self: *Capture, schema: []const u8, table: []const u8) void {
@@ -286,11 +408,124 @@ pub const Capture = struct {
         }
     }
 
+    pub fn untrackTag(self: *Capture, schema: []const u8, tag: []const u8) void {
+        for (self.tables.items, 0..) |t, i| {
+            if (!t.tagged(schema, tag)) continue;
+            _ = self.tables.orderedRemove(i);
+            t.deinit(self.allocator);
+            return;
+        }
+    }
+
+    /// Statements `_zova_ct_refuse` refused on this connection for the
+    /// table tagged `tag`.
+    pub fn refused(self: *Capture, schema: []const u8, tag: []const u8) u64 {
+        const t = self.findTag(schema, tag) orelse return 0;
+        return t.refused;
+    }
+
+    /// Whether the table tagged `tag` has its capture triggers in order, as
+    /// of the last check.
+    pub fn valid(self: *Capture, schema: []const u8, tag: []const u8) bool {
+        const t = self.findTag(schema, tag) orelse return false;
+        return t.valid;
+    }
+
     fn find(self: *Capture, schema: []const u8, table: []const u8) ?*Table {
         for (self.tables.items) |t| {
             if (t.named(schema, table)) return t;
         }
         return null;
+    }
+
+    fn findTag(self: *Capture, schema: []const u8, tag: []const u8) ?*Table {
+        for (self.tables.items) |t| {
+            if (t.tagged(schema, tag)) return t;
+        }
+        return null;
+    }
+
+    /// Keys moved out of a table's buffer.
+    pub const Taken = struct {
+        allocator: std.mem.Allocator,
+        /// Rowids for a rowid key, else `len` values per key.
+        rowid: bool,
+        len: usize,
+        rowids: std.ArrayList(i64),
+        values: std.ArrayList(*c.sqlite3_value),
+
+        pub fn count(k: *const Taken) usize {
+            return if (k.rowid) k.rowids.items.len else k.values.items.len / k.len;
+        }
+
+        pub fn deinit(k: *Taken) void {
+            for (k.values.items) |v| c.sqlite3_value_free(v);
+            k.values.deinit(k.allocator);
+            k.rowids.deinit(k.allocator);
+        }
+    };
+
+    /// Move the buffered keys of the table tagged `tag` out, as the drain
+    /// does: for a sink that drains through its own function (`Sink.drain`).
+    /// Null if the table is not tracked on this connection.
+    pub fn take(self: *Capture, schema: []const u8, tag: []const u8) ?Taken {
+        const t = self.findTag(schema, tag) orelse return null;
+        const k: Taken = .{ .allocator = self.allocator, .rowid = t.key.rowid, .len = t.key.len, .rowids = t.rowids, .values = t.values };
+        t.rowids = .empty;
+        t.values = .empty;
+        return k;
+    }
+
+    /// Re-read the name, key and trigger order of every table in `schema`
+    /// whose cookies are not the connection's current ones. No SQL: runs in
+    /// the preupdate hook and in SQL functions.
+    fn refreshSchema(self: *Capture, schema: [*:0]const u8) void {
+        const cookies = readCookies(self.db.handle, schema) orelse return;
+        const name = std.mem.span(schema);
+        for (self.tables.items) |t| {
+            if (!std.ascii.eqlIgnoreCase(t.schema, name)) continue;
+            if (t.cookies) |old| if (old[0] == cookies[0] and old[1] == cookies[1]) continue;
+            self.refresh(t, cookies);
+        }
+    }
+
+    fn refresh(self: *Capture, t: *Table, cookies: Cookies) void {
+        const db = self.db.handle;
+        t.cookies = cookies;
+        t.valid = false;
+        t.present = false;
+        var trigger_buf: [256]u8 = undefined;
+        const trigger = std.fmt.bufPrintSentinel(&trigger_buf, "_zova_ct_{s}_i", .{t.tag}, 0) catch return;
+        var prefix_buf: [256]u8 = undefined;
+        const prefix = std.fmt.bufPrintSentinel(&prefix_buf, "_zova_ct_{s}_", .{t.tag}, 0) catch return;
+        // No trigger: dropped (with its table) or never created. The table
+        // then matches no hook event, and its guards are gone with it.
+        const current = zova_trigger_table(db, t.schema, trigger.ptr) orelse return;
+        const name = std.mem.span(current);
+        if (!std.mem.eql(u8, name, t.name)) {
+            const copy = self.allocator.dupeSentinel(u8, name, 0) catch {
+                // Fail closed: refuse writes and the commit.
+                self.lost = true;
+                return;
+            };
+            self.allocator.free(t.name);
+            t.name = copy;
+        }
+        t.present = true;
+        t.key = Key.parsed(db, t.schema, t.name) orelse return;
+        t.valid = zova_triggers_first(db, t.schema, t.name, prefix.ptr, t.triggers) == 1;
+    }
+
+    /// What is left of this transaction's allowance `kind`.
+    pub fn remaining(self: *const Capture, kind: Allowance) u32 {
+        if (self.mutation == .unbounded) return std.math.maxInt(u32);
+        const i = @backingInt(kind);
+        return self.allowance[i] -| self.spent[i];
+    }
+
+    pub fn spend(self: *Capture, kind: Allowance, n: u32) void {
+        const i = @backingInt(kind);
+        self.spent[i] +|= n;
     }
 
     fn clear(self: *Capture) usize {
@@ -301,6 +536,8 @@ pub const Capture = struct {
         }
         self.blob_write = false;
         self.lost = false;
+        self.txn = 0;
+        self.spent = .{ 0, 0 };
         return left;
     }
 
@@ -348,6 +585,9 @@ fn preupdate(
     if (op != c.SQLITE_DELETE) return;
     const self: *Capture = @ptrCast(@alignCast(arg.?));
     if (self.tables.items.len == 0) return;
+    // A rename or a column drop since the last check changes the names and
+    // key columns to match.
+    self.refreshSchema(schema);
     const t = self.find(std.mem.span(schema), std.mem.span(table)) orelse return;
     // An incremental blob write reaches the hook as a delete of the row it
     // changes in place.
@@ -396,7 +636,7 @@ fn valueText(v: ?*c.sqlite3_value) []const u8 {
     return p[0..@intCast(c.sqlite3_value_bytes(v))];
 }
 
-/// The tracked table named by a function's (schema, table) arguments, or an
+/// The tracked table named by a function's (schema, tag) arguments, or an
 /// error result: a connection without a capture, or one that does not track
 /// the table, must not let a tracked write through.
 fn lookup(slot: *Slot, schema: ?*c.sqlite3_value, table: ?*c.sqlite3_value, err: *[*c]const u8) ?struct { *Capture, *Table } {
@@ -404,7 +644,7 @@ fn lookup(slot: *Slot, schema: ?*c.sqlite3_value, table: ?*c.sqlite3_value, err:
         err.* = "change capture is not attached to this connection";
         return null;
     };
-    const t = capture.find(valueText(schema), valueText(table)) orelse {
+    const t = capture.findTag(valueText(schema), valueText(table)) orelse {
         err.* = "table is not tracked on this connection";
         return null;
     };
@@ -422,6 +662,96 @@ fn pendingFn(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value)
     };
     const capture, const t = found;
     c.sqlite3_result_int(ctx, @intFromBool(t.pending() and capture.mutation != .pre2_guard));
+}
+
+fn slotCapture(ctx: ?*c.sqlite3_context) ?*Capture {
+    const slot: *Slot = @ptrCast(@alignCast(c.sqlite3_user_data(ctx).?));
+    return slot.capture orelse {
+        c.sqlite3_result_error(ctx, "change capture is not attached to this connection", -1);
+        return null;
+    };
+}
+
+/// `_zova_ct_guard(schema, tag)`: 1 if the table's capture triggers fire
+/// first in the parsed schema the statement runs under, else the error
+/// `CaptureTriggers`. Re-checks only after a schema change.
+fn guardFn(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
+    _ = argc;
+    const slot: *Slot = @ptrCast(@alignCast(c.sqlite3_user_data(ctx).?));
+    var err: [*c]const u8 = null;
+    const found = lookup(slot, argv[0], argv[1], &err) orelse {
+        c.sqlite3_result_error(ctx, err, -1);
+        return;
+    };
+    const capture, const t = found;
+    if (capture.mutation != .revalidate) {
+        const cookies = readCookies(capture.db.handle, t.schema) orelse {
+            c.sqlite3_result_error(ctx, "CaptureTriggers", -1);
+            return;
+        };
+        const old = t.cookies orelse Cookies{ -1, -1 };
+        if (t.cookies == null or old[0] != cookies[0] or old[1] != cookies[1]) capture.refresh(t, cookies);
+        if (!t.valid) {
+            c.sqlite3_result_error(ctx, "CaptureTriggers", -1);
+            return;
+        }
+    }
+    c.sqlite3_result_int(ctx, 1);
+}
+
+/// `_zova_ct_refuse(schema, tag)`: count a statement refused for the table
+/// (backpressure); returns 1.
+fn refuseFn(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
+    _ = argc;
+    const slot: *Slot = @ptrCast(@alignCast(c.sqlite3_user_data(ctx).?));
+    var err: [*c]const u8 = null;
+    _, const t = lookup(slot, argv[0], argv[1], &err) orelse {
+        c.sqlite3_result_error(ctx, err, -1);
+        return;
+    };
+    t.refused += 1;
+    c.sqlite3_result_int(ctx, 1);
+}
+
+/// `_zova_ct_txn()`: this transaction's random nonzero id.
+fn txnFn(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
+    _ = argc;
+    _ = argv;
+    const capture = slotCapture(ctx) orelse return;
+    while (capture.txn == 0) c.sqlite3_randomness(@sizeOf(i64), &capture.txn);
+    c.sqlite3_result_int64(ctx, capture.txn);
+}
+
+fn allowanceKind(ctx: ?*c.sqlite3_context, v: ?*c.sqlite3_value) ?usize {
+    const kind = c.sqlite3_value_int64(v);
+    if (kind < 0 or kind > 1) {
+        c.sqlite3_result_error(ctx, "unknown allowance", -1);
+        return null;
+    }
+    return @intCast(kind);
+}
+
+/// `_zova_ct_allowance(kind)`: what is left of this transaction's
+/// allowance `kind` (`Allowance`).
+fn allowanceFn(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
+    _ = argc;
+    const capture = slotCapture(ctx) orelse return;
+    const kind = allowanceKind(ctx, argv[0]) orelse return;
+    c.sqlite3_result_int64(ctx, capture.remaining(@fromBackingInt(@intCast(kind))));
+}
+
+/// `_zova_ct_spend(kind, n)`: spend `n` of allowance `kind`; returns `n`.
+fn spendFn(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
+    _ = argc;
+    const capture = slotCapture(ctx) orelse return;
+    const kind = allowanceKind(ctx, argv[0]) orelse return;
+    const n = c.sqlite3_value_int64(argv[1]);
+    if (n < 0) {
+        c.sqlite3_result_error(ctx, "negative spend", -1);
+        return;
+    }
+    capture.spend(@fromBackingInt(@intCast(kind)), @intCast(@min(n, std.math.maxInt(u32))));
+    c.sqlite3_result_int64(ctx, n);
 }
 
 // ---------------------------------------------------------------- drain
@@ -615,36 +945,66 @@ fn drainRowid(cursor: ?*c.sqlite3_vtab_cursor, rowid: [*c]c.sqlite3_int64) callc
 
 /// Where captured keys go. Every capture trigger body runs `prelude`, then
 /// statements of the form
-/// `<insert> select <key columns><extra> [from _zova_ct_drain(...)] where <cond> <suffix>;`
+/// `<insert> select <open><key columns><close><extra> [from _zova_ct_drain(...)] where <cond> <suffix>;`
 /// The insert's columns take the key columns, in key order, then `extra`.
 /// `extra` must not add FROM terms (use scalar subqueries): a drain read
 /// more than once would see an empty buffer.
 pub const Sink = struct {
     /// Statements run first in every capture trigger, each ending in `;`.
     prelude: []const u8 = "",
-    /// `insert into <table>(<columns>)`.
+    /// `insert into <table>(<columns>)`, or empty for a plain select.
     insert: []const u8,
+    /// Text around the key columns in the select list, such as a function
+    /// call: `f(` and `)`.
+    open: []const u8 = "",
+    close: []const u8 = "",
     /// Select-list expressions after the key columns, starting with `, `.
     extra: []const u8 = "",
     /// Text after the WHERE clause, such as an ON CONFLICT clause.
     suffix: []const u8 = "",
+    /// When not empty, the statement (ending in `;`) that drains the
+    /// table's buffered keys in place of the insert from `_zova_ct_drain`;
+    /// it moves them out with `Capture.take`. No trigger then names a
+    /// virtual table, so a connection without this module can still rename
+    /// tables and columns (SQLite reparses every trigger).
+    drain: []const u8 = "",
+    /// When not empty, the table also gets a BEFORE INSERT, UPDATE and
+    /// DELETE trigger, which run `_zova_ct_guard` for every row and then,
+    /// when `before_when` holds, these statements (each ending in `;`).
+    before: []const u8 = "",
+    before_when: []const u8 = "true",
 };
 
 const trigger_suffixes = [_][]const u8{ "i", "u", "d", "pi", "pu" };
+const guard_suffixes = [_][]const u8{ "bi", "bu", "bd" };
+
+/// How many capture triggers a table has with BEFORE guards.
+pub const guarded_trigger_count = trigger_suffixes.len + guard_suffixes.len;
+
+/// How many capture triggers a table has with `sink`.
+pub fn triggerCount(sink: Sink) u8 {
+    return if (sink.before.len == 0) trigger_suffixes.len else trigger_suffixes.len + guard_suffixes.len;
+}
 
 /// Create the capture triggers of `schema.table`, writing through `sink`,
 /// as the table's newest triggers (an existing set is dropped first). Run in
 /// the caller's transaction: once per database, and again when a user
 /// trigger on the table is newer (`checkTriggers`).
 pub fn installTriggers(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []const u8, table: []const u8, sink: Sink) Error!void {
-    try dropTriggers(allocator, db, schema, table);
-    return writeTriggers(allocator, db, schema, table, sink) catch |err| switch (err) {
+    return installTagged(allocator, db, schema, table, table, sink);
+}
+
+/// `installTriggers` with the triggers and SQL function calls tagged `tag`
+/// (`Capture.trackTag`).
+pub fn installTagged(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []const u8, table: []const u8, tag: []const u8, sink: Sink) Error!void {
+    try dropTagged(allocator, db, schema, tag);
+    return writeTriggers(allocator, db, schema, table, tag, sink) catch |err| switch (err) {
         error.WriteFailed => error.OutOfMemory,
         else => |e| e,
     };
 }
 
-fn writeTriggers(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []const u8, table: []const u8, sink: Sink) (Error || error{WriteFailed})!void {
+fn writeTriggers(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []const u8, table: []const u8, tag: []const u8, sink: Sink) (Error || error{WriteFailed})!void {
     const key = try Key.read(db, schema, table);
     var names: std.ArrayList([]const u8) = .empty;
     defer {
@@ -673,7 +1033,7 @@ fn writeTriggers(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []c
     defer allocator.free(t);
     const ls = try quoteLiteral(allocator, schema);
     defer allocator.free(ls);
-    const lt = try quoteLiteral(allocator, table);
+    const lt = try quoteLiteral(allocator, tag);
     defer allocator.free(lt);
 
     const Gen = struct {
@@ -690,9 +1050,9 @@ fn writeTriggers(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []c
         }
 
         fn row(g: @This(), prefix: []const u8, changed: bool) !void {
-            try g.w.print("{s} select ", .{g.sink.insert});
+            try g.w.print("{s} select {s}", .{ g.sink.insert, g.sink.open });
             try g.keys(prefix);
-            try g.w.print("{s} where ", .{g.sink.extra});
+            try g.w.print("{s}{s} where ", .{ g.sink.close, g.sink.extra });
             if (!changed) {
                 try g.w.writeAll("true");
             } else if (g.key.rowid) {
@@ -704,15 +1064,26 @@ fn writeTriggers(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []c
         }
 
         fn drain(g: @This()) !void {
-            try g.w.print("{s} select ", .{g.sink.insert});
+            if (g.sink.drain.len != 0) return g.w.writeAll(g.sink.drain);
+            try g.w.print("{s} select {s}", .{ g.sink.insert, g.sink.open });
             for (0..g.key.len) |i| try g.w.print("{s}k{d}", .{ if (i == 0) "" else ", ", i });
-            try g.w.print("{s} from _zova_ct_drain({s}, {s}) where true {s};", .{ g.sink.extra, g.ls, g.lt, g.sink.suffix });
+            try g.w.print("{s}{s} from _zova_ct_drain({s}, {s}) where true {s};", .{ g.sink.close, g.sink.extra, g.ls, g.lt, g.sink.suffix });
         }
     };
     const g: Gen = .{ .w = w, .key = key, .names = names.items, .sink = sink, .ls = ls, .lt = lt };
 
+    if (sink.before.len != 0) for (guard_suffixes) |suffix| {
+        const name = try triggerName(allocator, tag, suffix);
+        defer allocator.free(name);
+        const event = switch (suffix[suffix.len - 1]) {
+            'i' => "insert",
+            'u' => "update",
+            else => "delete",
+        };
+        try w.print("create trigger {s}.{s} before {s} on {s} when _zova_ct_guard({s}, {s}) and ({s}) begin {s} end;\n", .{ s, name, event, t, ls, lt, sink.before_when, sink.before });
+    };
     for (trigger_suffixes) |suffix| {
-        const name = try triggerName(allocator, table, suffix);
+        const name = try triggerName(allocator, tag, suffix);
         defer allocator.free(name);
         const event = switch (suffix[suffix.len - 1]) {
             'i' => "insert",
@@ -737,10 +1108,15 @@ fn writeTriggers(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []c
 
 /// Drop the capture triggers of `schema.table`.
 pub fn dropTriggers(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []const u8, table: []const u8) Error!void {
+    return dropTagged(allocator, db, schema, table);
+}
+
+/// Drop the capture triggers tagged `tag` in `schema`.
+pub fn dropTagged(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []const u8, tag: []const u8) Error!void {
     const s = try quoteIdent(allocator, schema);
     defer allocator.free(s);
-    for (trigger_suffixes) |suffix| {
-        const name = try triggerName(allocator, table, suffix);
+    for (trigger_suffixes ++ guard_suffixes) |suffix| {
+        const name = try triggerName(allocator, tag, suffix);
         defer allocator.free(name);
         const sql = try std.fmt.allocPrintSentinel(allocator, "drop trigger if exists {s}.{s}", .{ s, name }, 0);
         defer allocator.free(sql);
@@ -801,6 +1177,16 @@ fn quote(allocator: std.mem.Allocator, text: []const u8, q: u8) ![]u8 {
     }
     try out.append(allocator, q);
     return out.toOwnedSlice(allocator);
+}
+
+/// `name` as a double-quoted SQL identifier.
+fn writeIdent(w: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void {
+    try w.writeByte('"');
+    for (name) |ch| {
+        if (ch == '"') try w.writeByte('"');
+        try w.writeByte(ch);
+    }
+    try w.writeByte('"');
 }
 
 fn prepare(db: *sqlite.Database, buffer: []u8, comptime sql: []const u8, args: anytype) sqlite.Error!sqlite.Statement {

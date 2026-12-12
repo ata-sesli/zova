@@ -389,3 +389,122 @@ int zova_page_apply_register(sqlite3 *db){
   }
   return rc;
 }
+
+/*
+** Change capture (#408): read-only views of the connection's parsed schema,
+** cheap enough for every tracked statement. Every pointer is read under the
+** connection mutex and nothing is kept: S2 Schema, Table and Trigger fields
+** (S4 items 11-13).
+*/
+
+/* The schema cookies of `schema` and of temp as this connection has them
+** parsed (S4 item 11). SQLITE_ERROR for an unknown schema. */
+int zova_schema_cookies(sqlite3 *db, const char *zSchema, int *pMain, int *pTemp){
+  int iDb;
+  int rc = SQLITE_ERROR;
+  sqlite3_mutex_enter(db->mutex);
+  iDb = sqlite3FindDbName(db, zSchema);
+  if( iDb>=0 && db->aDb[iDb].pSchema!=0 && db->aDb[1].pSchema!=0 ){
+    *pMain = db->aDb[iDb].pSchema->schema_cookie;
+    *pTemp = db->aDb[1].pSchema->schema_cookie;
+    rc = SQLITE_OK;
+  }
+  sqlite3_mutex_leave(db->mutex);
+  return rc;
+}
+
+/* The name of the table trigger `zTrigger` of `zSchema` is on, or NULL if
+** there is no such trigger or schema. The name is SQLite's own: it is valid
+** until the connection's schema changes, so the caller copies it at once. */
+const char *zova_trigger_table(sqlite3 *db, const char *zSchema, const char *zTrigger){
+  int iDb;
+  const char *zTable = 0;
+  sqlite3_mutex_enter(db->mutex);
+  iDb = sqlite3FindDbName(db, zSchema);
+  if( iDb>=0 && db->aDb[iDb].pSchema!=0 ){
+    Trigger *pTrig = sqlite3HashFind(&db->aDb[iDb].pSchema->trigHash, zTrigger);
+    if( pTrig ) zTable = pTrig->table;
+  }
+  sqlite3_mutex_leave(db->mutex);
+  return zTable;
+}
+
+/* Whether the `nCount` triggers of `zSchema.zTable` whose names start with
+** `zPrefix` (ASCII case-insensitive) are all its triggers with that prefix
+** and fire before every other trigger on the table, with no TEMP trigger on
+** it (S4 items 12-13): 1 if so, 0 if not, -1 for an unknown table. */
+int zova_triggers_first(sqlite3 *db, const char *zSchema, const char *zTable, const char *zPrefix, int nCount){
+  int iDb;
+  int rc = -1;
+  sqlite3_mutex_enter(db->mutex);
+  iDb = sqlite3FindDbName(db, zSchema);
+  if( iDb>=0 && db->aDb[iDb].pSchema!=0 && db->aDb[1].pSchema!=0 ){
+    Schema *pSchema = db->aDb[iDb].pSchema;
+    Table *pTab = sqlite3HashFind(&pSchema->tblHash, zTable);
+    if( pTab ){
+      int nPrefix = (int)strlen(zPrefix);
+      int nLead = 0, nAll = 0, bLead = 1;
+      Trigger *pTrig;
+      rc = 1;
+      if( iDb!=1 ){
+        HashElem *p;
+        for(p=sqliteHashFirst(&db->aDb[1].pSchema->trigHash); p; p=sqliteHashNext(p)){
+          pTrig = (Trigger*)sqliteHashData(p);
+          if( pTrig->pTabSchema==pSchema && pTrig->table && !pTrig->bReturning
+           && sqlite3StrICmp(pTrig->table, pTab->zName)==0 ){
+            rc = 0;
+          }
+        }
+      }
+      for(pTrig=pTab->pTrigger; pTrig; pTrig=pTrig->pNext){
+        if( sqlite3_strnicmp(pTrig->zName, zPrefix, nPrefix)==0 ){
+          nAll++;
+          if( bLead ) nLead++;
+        }else{
+          bLead = 0;
+        }
+      }
+      if( nAll!=nCount || nLead!=nCount ) rc = 0;
+    }
+  }
+  sqlite3_mutex_leave(db->mutex);
+  return rc;
+}
+
+/* The key of table `zSchema.zTable` as the connection has it parsed (S4 item
+** 14): 0 for the rowid (an INTEGER PRIMARY KEY, or no declared key), else
+** the number of PRIMARY KEY columns, with their column indexes (as
+** sqlite3_preupdate_old takes them) in `aiCol`. -1 for an unknown schema or
+** a name that is not an ordinary table, -2 if the key has more than `nCol`
+** columns. */
+int zova_table_key(sqlite3 *db, const char *zSchema, const char *zTable, int *aiCol, int nCol){
+  int iDb;
+  int rc = -1;
+  sqlite3_mutex_enter(db->mutex);
+  iDb = sqlite3FindDbName(db, zSchema);
+  if( iDb>=0 && db->aDb[iDb].pSchema!=0 ){
+    Table *pTab = sqlite3HashFind(&db->aDb[iDb].pSchema->tblHash, zTable);
+    if( pTab && IsOrdinaryTable(pTab) ){
+      Index *pPk = 0;
+      if( !HasRowid(pTab) ){
+        pPk = sqlite3PrimaryKeyIndex(pTab);
+      }else if( pTab->iPKey<0 ){
+        Index *pIdx;
+        for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
+          if( IsPrimaryKeyIndex(pIdx) ){ pPk = pIdx; break; }
+        }
+      }
+      if( pPk==0 ){
+        rc = 0;
+      }else if( pPk->nKeyCol>nCol ){
+        rc = -2;
+      }else{
+        int i;
+        for(i=0; i<pPk->nKeyCol; i++) aiCol[i] = pPk->aiColumn[i];
+        rc = pPk->nKeyCol;
+      }
+    }
+  }
+  sqlite3_mutex_leave(db->mutex);
+  return rc;
+}

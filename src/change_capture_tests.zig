@@ -16,7 +16,7 @@ const c = sqlite.c;
 const testing = std.testing;
 const Capture = capture_mod.Capture;
 
-const Tracked = struct {
+pub const Tracked = struct {
     name: []const u8,
     /// Key columns of the oracle's copy, matched against sink k0, k1.
     keys: []const []const u8,
@@ -24,7 +24,7 @@ const Tracked = struct {
     rows: []const u8 = "*",
 };
 
-const tracked = [_]Tracked{
+pub const tracked = [_]Tracked{
     .{ .name = "a", .keys = &.{"id"} },
     .{ .name = "w", .keys = &.{ "k1", "k2" } },
     .{ .name = "p", .keys = &.{"id"} },
@@ -34,7 +34,7 @@ const tracked = [_]Tracked{
     .{ .name = "tk", .keys = &.{"t"} },
 };
 
-const schema_sql =
+pub const schema_sql =
     \\pragma foreign_keys = on;
     \\create table a(id integer primary key, u1 text unique, u2 integer unique, x integer, s text, v integer);
     \\create unique index a_pu on a(x) where v > 50;
@@ -189,7 +189,7 @@ const Db = struct {
     }
 };
 
-const base_rows =
+pub const base_rows =
     \\insert into a values(1,'u1',1,1,'s1',60),(2,'u2',2,2,'s2',60),(3,'u3',3,3,'s3',60),(4,'u4',4,4,'s4',10);
     \\insert into w values('k',1,1,0),('k',2,2,0);
     \\insert into p values(1,0),(2,0);
@@ -288,7 +288,7 @@ fn conflict(r: std.Random) []const u8 {
     return all[r.uintLessThan(usize, all.len)];
 }
 
-fn randomOp(r: std.Random, buf: []u8) ![:0]const u8 {
+pub fn randomOp(r: std.Random, buf: []u8) ![:0]const u8 {
     const k = r.uintLessThan(u32, 40);
     const cf = conflict(r);
     const u = struct {
