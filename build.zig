@@ -736,6 +736,17 @@ pub fn build(b: *std.Build) void {
     change_capture_cmd.addPassthruArgs();
     b.step("bench-change-capture", "Run bounded change-capture overhead measurements (#404 G2/G3)").dependOn(&change_capture_cmd.step);
 
+    // 2.0 decision 2: statement-journal spill thresholds.
+    // scripts/bench-stmt-journal.sh runs it.
+    const stmt_journal_benchmark = b.addExecutable(.{
+        .name = "zova_stmt_journal_benchmark",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/stmt_journal_benchmark.zig"), .target = target, .optimize = optimize }),
+    });
+    addZovaBuildOptions(stmt_journal_benchmark.root_module, zova_build_options);
+    addSqlite(stmt_journal_benchmark.root_module, b, sqlite_lib);
+    const install_stmt_journal = b.addInstallArtifact(stmt_journal_benchmark, .{});
+    b.step("build-stmt-journal", "Build the statement-journal spill benchmark (2.0 decision 2)").dependOn(&install_stmt_journal.step);
+
     const storage_compat_check = b.addExecutable(.{
         .name = "zova_storage_compat_check",
         .root_module = b.createModule(.{
