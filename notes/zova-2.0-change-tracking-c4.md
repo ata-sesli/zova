@@ -164,3 +164,31 @@ Against the C3 qualification, no figure is more than 0.6 us (one-row,
 plain retained update) or 0.24 us/row (batched, CWAL retained delete)
 higher; most are lower. Largest spreads: one-row 6.3 (plain enforced delete) and
 11.3 (cwal keyed_retained update); batched at most 1.03.
+
+### Rerun after merging main (P6, 6e66a63)
+
+Same method, on the merge of main into this branch (P6 merged first on
+the ABI surface). `ADOPT attached runs 0` and `ADOPT adopted runs 1` in
+all 7 passes of both protocols.
+
+| variant | protocol | one-row I/U/D/R | batched I/U/D/R |
+|---|---|---|---|
+| attached | plain | +0.20 / +0.00 / +0.07 / +0.17 | +0.03 / +0.03 / +0.03 / +0.07 |
+| untracked_log | plain | +0.09 / +0.01 / -0.02 / +0.79 | +0.04 / +0.06 / +0.08 / +0.16 |
+| attached | cwal | +0.33 / +0.10 / -0.17 / -0.01 | +0.01 / +0.04 / +0.02 / +0.03 |
+| untracked_log | cwal | +0.09 / +0.24 / +0.14 / +0.14 | +0.03 / +0.04 / +0.08 / +0.09 |
+
+| workload | protocol | one-row I/U/D/R | batched I/U/D | batched R | limits (one-row; I/U/D; R) | G3 |
+|---|---|---|---|---|---|---|
+| rowid logged | plain | 30.3 / 29.4 / 29.6 / 37.1 | 2.71 / 2.40 / 2.77 | 5.54 | 50; 4; 8 | pass |
+| rowid retained | plain | 30.1 / 40.3 / 40.7 / 52.6 | 3.46 / 3.78 / 4.11 | 6.57 | 60; 5; 8 | pass |
+| rowid enforced | plain | 46.4 / 46.8 / 47.0 / 65.8 | 2.77 / 2.42 / 2.56 | 5.48 | 80; 4; 8 | pass |
+| composite logged | plain | 33.4 / 34.2 / 35.0 / 39.9 | 5.25 / 5.34 / 6.09 | 16.15 | 50; 8; 20 | pass |
+| composite retained | plain | 34.4 / 44.0 / 44.1 / 58.5 | 6.50 / 7.79 / 8.56 | 20.59 | 75; 10; 25 | pass |
+| rowid logged | cwal | 30.4 / 30.6 / 30.1 / 37.6 | 2.55 / 2.24 / 2.38 | 5.41 | 50; 4; 8 | pass |
+| rowid retained | cwal | 30.2 / 40.4 / 40.4 / 53.9 | 3.30 / 3.45 / 3.65 | 6.19 | 60; 5; 8 | pass |
+| rowid enforced | cwal | 47.9 / 47.3 / 47.9 / 67.4 | 2.57 / 2.37 / 2.45 | 5.37 | 80; 4; 8 | pass |
+| composite logged | cwal | 36.1 / 35.7 / 37.2 / 42.0 | 5.52 / 5.46 / 6.05 | 16.29 | 50; 8; 20 | pass |
+| composite retained | cwal | 36.2 / 46.2 / 47.0 / 62.6 | 6.60 / 8.13 / 8.78 | 21.14 | 75; 10; 25 | pass |
+
+G2 and every G3 row: met.
