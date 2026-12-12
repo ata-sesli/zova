@@ -244,6 +244,14 @@ pub const DatabaseSummary = struct {
     /// A replication source's status or a standby's positions; null on a
     /// set without replication.
     replication: ?ReplicationSummary = null,
+    /// Prepared transactions outstanding on the set (#407), read from its
+    /// sidecars: how many, and the first of them.
+    prepared_count: usize = 0,
+    prepared: [8]zova.PreparedSidecar = undefined,
+
+    pub fn preparedListed(self: *const DatabaseSummary) []const zova.PreparedSidecar {
+        return self.prepared[0..@min(self.prepared_count, self.prepared.len)];
+    }
 
     pub fn deinit(self: *DatabaseSummary, allocator: std.mem.Allocator) void {
         allocator.free(self.format_version);

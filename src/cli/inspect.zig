@@ -546,6 +546,7 @@ pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, pat
         .commit_protocol = db.commitProtocol(),
     };
     summary.replication = try loadReplicationSummary(allocator, db, path);
+    summary.prepared_count = try zova.listPreparedSidecars(path, &summary.prepared);
 
     // Objects and vectors of each bound store live in its attached schema;
     // main keeps them only while no store of their kind is bound.

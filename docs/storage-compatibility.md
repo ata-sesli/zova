@@ -689,6 +689,22 @@ exposed; #401). Format 16 records that state in two places:
   ending in `.zprep.tmp` is a prepare that failed before its commit point and
   is removed by the next opener that has the set alone. A copy of a set taken
   with the set closed must include `<main>-prep/`.
+- A sidecar belongs to the installation of main it was prepared on: the
+  device and inode numbers in its header. A file-level copy, a restore, or a
+  move across file systems gives main a new identity; a rename within one
+  file system does not. While a live sidecar names another installation, a
+  read-write open is refused with `CommitSetNeedsRepair`, whose detail names
+  the ids, before it reads or changes any file, so two copies never act as
+  the same prepared participant. Nothing is discarded. A read-only open
+  succeeds and holds nothing; `zova info` and `zova doctor` list the
+  outstanding ids and the installation each belongs to, and salvage reports
+  them and carries none into its output. Only the original installation can
+  resolve them. A copy without live sidecars opens as a set of its own.
+- A writer's open releases every hold whose outcome is already recorded (a
+  resolver that died between its outcome commit and its release), removing
+  the sidecar first.
+- A membership change cannot remove a slot a prepared transaction writes or
+  reads, nor detach one it writes (`Busy`) until the prepare is resolved.
 - CWAL cannot be disabled and replication cannot be enabled while a prepared
   transaction is outstanding (`Misuse`, with a detail naming how many).
 
@@ -712,8 +728,42 @@ A ZPREP v1 sidecar is little endian and immutable once renamed into place:
 Then one 64-byte record per write member in ascending slot order: slot (4),
 page size (4), the member's page count after the transaction (4), image count
 (4), store identity (16), base page count (4), base freelist trunk (4), base
-freelist count (4), base schema cookie (4) and base hash (16). The store
-identity is reserved and zero in this version. The base identity describes
+freelist count (4), base schema cookie (4) and base hash (16).
+
+The store identity names the store a write member was at the prepare. It is
+the first 16 bytes of BLAKE3 in key-derivation mode (`derive_key`) with the
+context string `zova ZPREP v1 store identity`, over 40 bytes: the store's
+32-byte store ID (the binary value of the 64 hexadecimal digits in its
+`_zova_meta` `store_id`), then the member's replication incarnation as an
+unsigned 64-bit little-endian integer (`0` on a set without replication).
+Main (slot 0) records all zeros, the sentinel for "no store identity"; main
+is covered by the installation identity instead. A sidecar written by a
+generic CWAL caller that supplies no store IDs records the sentinel for
+every member. In a Zova set every bound store must supply its store ID: a
+prepare that writes a store whose ID is missing or invalid, or whose digest
+is all zeros, is refused (`Misuse`) before anything is held. These digests
+are permanent test vectors:
+
+| Store ID (32 bytes) | Incarnation | Store identity |
+| --- | --- | --- |
+| all `00` | `0` | `59b3b2d497dfec4c14ac0cc7fceb39f1` |
+| `00 01 02 … 1f` | `1` | `166a7f4bde1e8434e7bade42cc0c06ba` |
+| all `ff` | `0x0123456789abcdef` | `f3e97fb0cb20bde459617faa93cfcb45` |
+
+A resolution checks the store identity of each member it writes before it
+writes anything: a commit, every write member; an abort, the lowest write
+member, which records its outcome. Another store at the slot, another
+incarnation of the same store, or a store ID that can no longer be read
+refuses the resolution with `ProtocolViolation`; nothing is applied, and
+the sidecar, the hold and any earlier record stay, so a retry once the
+original store is back resolves it. A replication promotion or a history
+remint that gives a member a new incarnation must therefore carry the
+outstanding prepares across in a verified, crash-safe identity transition;
+until one exists, the mismatch is a defensive refusal, not the intended
+result of a successful promotion. Store identities are never regenerated
+from whichever store occupies a slot.
+
+The base identity describes
 the member as the prepare found it, as logical page content (a checkpoint
 or the protection of a replication-enabled set does not change it): its page
 count, the freelist trunk, freelist count and schema cookie from page 1

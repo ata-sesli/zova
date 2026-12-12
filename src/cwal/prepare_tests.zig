@@ -694,6 +694,350 @@ test "prepare: a lookup during a resolution's commit window reads at a cut" {
     try scenarioWindowLookup();
 }
 
+// -- Store slots, copies and the sweep (#407) -----------------------------------
+
+/// A prepare that writes m1 alone holds slot 1: a `remove` of slot 1,
+/// committed on main, and a detach of it are refused with `Busy`; once
+/// resolved, nothing refuses them.
+fn scenarioRemoveHeld() anyerror!void {
+    var set: Set = undefined;
+    try set.init(10);
+    defer set.deinit();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    const other = try cwal.Conn.open(set.slice(), writer);
+    defer other.close();
+    try w.beginDeclared(0b10, 0b10);
+    try w.exec("insert into m1.t(v) values (1)");
+    try w.prepare(xidOf(12));
+
+    try other.beginDeclared(0b01, 0b01);
+    try other.exec("insert into main.t(v) values (1)");
+    other.setMemberOp(.remove, 1, null);
+    try std.testing.expectError(error.Busy, other.commit());
+    if (c.sqlite3_get_autocommit(other.db) == 0) other.rollbackOpen();
+    try std.testing.expectEqual(@as(i64, 10), try count(other, "select count(*) from main.t"));
+    try std.testing.expectError(error.Busy, other.detachMember(1, .release));
+    try std.testing.expectEqual(@as(usize, 1), holdCount(other));
+
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(12), true)).outcome);
+    try std.testing.expectEqual(@as(i64, 11), try count(other, "select count(*) from m1.t"));
+    try std.testing.expect(try integrityOk(other));
+}
+
+test "prepare: a held slot cannot be removed or detached until its prepare is resolved" {
+    registerOnce();
+    try scenarioRemoveHeld();
+}
+
+/// Copy the files of directory `from` and its subdirectories into `to`,
+/// as a file-level copy does: new files, so new inodes.
+fn copyTree(from: []const u8, to: []const u8) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.Dir.cwd().createDir(io, to, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    var dir = try std.Io.Dir.cwd().openDir(io, from, .{ .iterate = true });
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    while (try iterator.next(io)) |entry| {
+        var from_buffer: [512]u8 = undefined;
+        var to_buffer: [512]u8 = undefined;
+        const source = try std.fmt.bufPrint(&from_buffer, "{s}/{s}", .{ from, entry.name });
+        const destination = try std.fmt.bufPrint(&to_buffer, "{s}/{s}", .{ to, entry.name });
+        switch (entry.kind) {
+            .directory => try copyTree(source, destination),
+            .file => try std.Io.Dir.cwd().copyFile(source, std.Io.Dir.cwd(), destination, io, .{}),
+            else => {},
+        }
+    }
+}
+
+/// A writer open of `paths` fails with `ProtocolViolation` (a handle that
+/// opened is closed, not printed).
+fn expectOpenRefused(paths: []const []const u8) !void {
+    if (cwal.Conn.open(paths, writer)) |opened| {
+        opened.close();
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.ProtocolViolation, err);
+}
+
+/// A file-level copy of a set with a live sidecar (decisions 7.6): a
+/// writer open of the copy is refused before it changes anything, a reader
+/// opens it and holds nothing, and the original resolves the prepare.
+fn scenarioCopied() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    {
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        try prepareRows(w, xidOf(13));
+    }
+    var copy: Set = undefined;
+    try copy.init(0);
+    defer copy.deinit();
+    var dir_buffers: [2][256]u8 = undefined;
+    const from = try std.fmt.bufPrint(&dir_buffers[0], ".zig-cache/tmp/{s}", .{&set.tmp.sub_path});
+    const to = try std.fmt.bufPrint(&dir_buffers[1], ".zig-cache/tmp/{s}", .{&copy.tmp.sub_path});
+    try copyTree(from, to);
+
+    var ids: [2]cwal.Xid = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try cwal.Conn.foreignSidecars(copy.paths[0], &ids));
+    try std.testing.expectEqualSlices(u8, &xidOf(13), &ids[0]);
+    try std.testing.expectEqual(@as(usize, 0), try cwal.Conn.foreignSidecars(set.paths[0], &ids));
+    try expectOpenRefused(copy.slice());
+    {
+        const r = try cwal.Conn.open(copy.slice(), .{ .mode = .cwal, .role = .reader, .busy_timeout_ms = 0 });
+        defer r.close();
+        try std.testing.expectEqual(@as(usize, 0), holdCount(r));
+        try expectRows(r, .aborted);
+    }
+    try expectOpenRefused(copy.slice());
+    try std.testing.expectEqual(@as(usize, 1), try copy.sidecars());
+
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    try std.testing.expectEqual(@as(usize, 1), holdCount(w));
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(13), true)).outcome);
+    try expectRows(w, .committed);
+}
+
+test "prepare: a file-level copy with a live sidecar refuses writer opens; the original resolves it" {
+    registerOnce();
+    try scenarioCopied();
+}
+
+/// A resolver killed after its outcome commit, before its unlink or its
+/// release: the next writer's open releases the hold (and removes the
+/// sidecar) with no resolution call.
+fn sweepCase(point: []const u8, online: bool) !void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    var fds: [2]c_int = undefined;
+    if (std.c.pipe(&fds) != 0) return error.Unexpected;
+    const pid = std.c.fork();
+    if (pid == 0) {
+        _ = std.c.close(fds[1]);
+        runChild(&set, .{ .commit = true, .point = point }, fds[0]);
+    }
+    _ = std.c.close(fds[0]);
+    const keeper: ?*cwal.Conn = if (online) try cwal.Conn.open(set.slice(), writer) else null;
+    defer if (keeper) |k| k.close();
+    const byte: u8 = 1;
+    _ = std.c.write(fds[1], @ptrCast(&byte), 1);
+    _ = std.c.close(fds[1]);
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    if (status != 0) return error.TestUnexpectedResult;
+
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    // Offline after the unlink, no hold came back: nothing to sweep.
+    const expect_swept: u64 = if (online or std.mem.eql(u8, point, "resolve-before-unlink")) 1 else 0;
+    try std.testing.expectEqual(expect_swept, w.stats.swept);
+    try std.testing.expectEqual(@as(usize, 0), holdCount(w));
+    if (keeper) |k| try std.testing.expectEqual(@as(usize, 0), holdCount(k));
+    try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, try w.lookupOutcome(xidOf(7)));
+    try expectRows(w, .committed);
+    // A resolution after the sweep, either way, returns the recorded
+    // outcome and applies nothing again.
+    for ([_]bool{ true, false }) |decision| {
+        try std.testing.expectEqual(cwal.Conn.Resolution{ .outcome = .committed, .recorded = false }, try w.resolveOutcome(xidOf(7), decision));
+    }
+    try expectRows(w, .committed);
+    try w.beginDeclared(0b11, 0b11);
+    try w.exec("insert into main.t(v) values (1)");
+    try w.exec("insert into m1.t(v) values (1)");
+    try w.commit();
+}
+
+fn sweepCases() anyerror!void {
+    for ([_][]const u8{ "resolve-before-unlink", "resolve-before-release" }) |point| {
+        for ([_]bool{ true, false }) |online| {
+            sweepCase(point, online) catch |err| {
+                std.debug.print("sweep case {s} online={}: {s}\n", .{ point, online, @errorName(err) });
+                return err;
+            };
+        }
+    }
+}
+
+test "prepare: an open releases the holds whose outcome a killed resolver recorded (4 cases)" {
+    registerOnce();
+    try sweepCases();
+}
+
+// -- Store identity (#407) ------------------------------------------------------
+
+/// The store ids a managed test set reports, per slot (`Options.store_id`);
+/// null: missing.
+var test_store_ids: [2]?[32]u8 = .{ null, null };
+fn testStoreId(conn: *cwal.Conn, s: usize, out: *[32]u8) bool {
+    _ = conn;
+    out.* = test_store_ids[s] orelse return false;
+    return true;
+}
+const managed: cwal.Options = .{ .mode = .cwal, .role = .writer, .busy_timeout_ms = 0, .store_id = testStoreId };
+const store_a: [32]u8 = @splat(0x11);
+const store_b: [32]u8 = @splat(0x22);
+var test_incarnation_bump: u64 = 0;
+fn bumpIncarnation(s: usize, incarnation: u64) u64 {
+    _ = s;
+    return incarnation + test_incarnation_bump;
+}
+
+/// Member m's recorded store identity in `xid`'s sidecar.
+fn recordedStore(set: *const Set, xid: cwal.Xid, m: u32) ![16]u8 {
+    var sc = cwal.Conn.readSidecar(set.paths[0], &xid) orelse return error.TestUnexpectedResult;
+    defer sc.deinit();
+    for (sc.members[0..sc.nmembers]) |member| {
+        if (member.slot == m) return member.store;
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// A refused resolution applied nothing and kept the sidecar and the hold.
+fn expectIdentityRefused(set: *const Set, w: *cwal.Conn, xid: cwal.Xid, commit_it: bool, mismatches: u64) !void {
+    try std.testing.expectError(error.ProtocolViolation, w.resolveOutcome(xid, commit_it));
+    try std.testing.expectEqual(mismatches, w.stats.identity_mismatches);
+    try std.testing.expectEqual(@as(usize, 1), try set.sidecars());
+    try std.testing.expectEqual(@as(usize, 1), holdCount(w));
+    try std.testing.expectEqual(cwal.Conn.Outcome.prepared, try w.lookupOutcome(xid));
+}
+
+/// Slot 1 records the store identity of its id and incarnation, main the
+/// zero sentinel. A commit over another store at slot 1 (a replacement,
+/// or another store reusing the slot across a restart) or another
+/// incarnation of it is refused, applying nothing; with the store back, a
+/// retry commits.
+fn scenarioStoreCommit() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    test_store_ids = .{ null, store_a };
+    defer test_store_ids = .{ null, null };
+    defer cwal.test_delay.incarnation_hook = null;
+    {
+        const w = try cwal.Conn.open(set.slice(), managed);
+        defer w.close();
+        try prepareRows(w, xidOf(20));
+        try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &try recordedStore(&set, xidOf(20), 0));
+        try std.testing.expectEqualSlices(u8, &cwal.storeIdentity(&store_a, 0), &try recordedStore(&set, xidOf(20), 1));
+        // Replaced in place.
+        test_store_ids[1] = store_b;
+        try expectIdentityRefused(&set, w, xidOf(20), true, 1);
+        try expectRows(w, .aborted);
+        // Another incarnation of the same store.
+        test_store_ids[1] = store_a;
+        cwal.test_delay.incarnation_hook = bumpIncarnation;
+        test_incarnation_bump = 1;
+        try expectIdentityRefused(&set, w, xidOf(20), true, 2);
+        cwal.test_delay.incarnation_hook = null;
+        // A missing id.
+        test_store_ids[1] = null;
+        try expectIdentityRefused(&set, w, xidOf(20), true, 3);
+        try expectRows(w, .aborted);
+    }
+    // A restart that finds another store at the slot, then the original.
+    test_store_ids[1] = store_b;
+    {
+        const w = try cwal.Conn.open(set.slice(), managed);
+        defer w.close();
+        try expectIdentityRefused(&set, w, xidOf(20), true, 1);
+    }
+    test_store_ids[1] = store_a;
+    const w = try cwal.Conn.open(set.slice(), managed);
+    defer w.close();
+    try std.testing.expectEqual(cwal.Conn.Resolution{ .outcome = .committed, .recorded = true }, try w.resolveOutcome(xidOf(20), true));
+    try expectRows(w, .committed);
+    try std.testing.expect(try integrityOk(w));
+    try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
+}
+
+/// An abort checks only the member it records on (the lowest it wrote):
+/// a prepare of slot 1 alone is refused over another store there, while
+/// one that also wrote main aborts.
+fn scenarioStoreAbort() anyerror!void {
+    var set: Set = undefined;
+    try set.init(10);
+    defer set.deinit();
+    test_store_ids = .{ null, store_a };
+    defer test_store_ids = .{ null, null };
+    const w = try cwal.Conn.open(set.slice(), managed);
+    defer w.close();
+    try w.beginDeclared(0b10, 0b10);
+    try w.exec("insert into m1.t(v) values (1)");
+    try w.prepare(xidOf(21));
+    test_store_ids[1] = store_b;
+    try expectIdentityRefused(&set, w, xidOf(21), false, 1);
+    test_store_ids[1] = store_a;
+    try std.testing.expectEqual(cwal.Conn.Resolution{ .outcome = .aborted, .recorded = true }, try w.resolveOutcome(xidOf(21), false));
+    try std.testing.expectEqual(@as(i64, 10), try count(w, "select count(*) from m1.t"));
+
+    try prepareRows(w, xidOf(22));
+    test_store_ids[1] = store_b;
+    try std.testing.expectEqual(cwal.Conn.Resolution{ .outcome = .aborted, .recorded = true }, try w.resolveOutcome(xidOf(22), false));
+    try std.testing.expectEqual(@as(u64, 1), w.stats.identity_mismatches);
+    try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
+}
+
+/// A prepare writing a managed store without a valid id is refused before
+/// anything is held; one writing main alone needs none.
+fn scenarioStoreMissing() anyerror!void {
+    var set: Set = undefined;
+    try set.init(10);
+    defer set.deinit();
+    test_store_ids = .{ null, null };
+    const w = try cwal.Conn.open(set.slice(), managed);
+    defer w.close();
+    try w.beginDeclared(0b10, 0b10);
+    try w.exec("insert into m1.t(v) values (1)");
+    try std.testing.expectError(error.Misuse, w.prepare(xidOf(23)));
+    if (c.sqlite3_get_autocommit(w.db) == 0) w.rollbackOpen();
+    try std.testing.expectEqual(@as(usize, 0), holdCount(w));
+    try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
+    try std.testing.expectEqual(@as(i64, 10), try count(w, "select count(*) from m1.t"));
+    try w.beginDeclared(0b01, 0b01);
+    try w.exec("insert into main.t(v) values (1)");
+    try w.prepare(xidOf(24));
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(24), true)).outcome);
+}
+
+test "prepare: a resolution checks each member's store identity, refusing another store or incarnation" {
+    registerOnce();
+    try scenarioStoreCommit();
+}
+
+test "prepare: an abort checks the store identity of the member it records on" {
+    registerOnce();
+    try scenarioStoreAbort();
+}
+
+test "prepare: a managed store without a valid id cannot be prepared" {
+    registerOnce();
+    try scenarioStoreMissing();
+}
+
+test "prepare: ZPREP v1 store identity test vectors" {
+    var ascending: [32]u8 = undefined;
+    for (&ascending, 0..) |*b, i| b.* = @intCast(i);
+    const vectors = [_]struct { id: [32]u8, incarnation: u64, hex: []const u8 }{
+        .{ .id = @splat(0), .incarnation = 0, .hex = "59b3b2d497dfec4c14ac0cc7fceb39f1" },
+        .{ .id = ascending, .incarnation = 1, .hex = "166a7f4bde1e8434e7bade42cc0c06ba" },
+        .{ .id = @splat(0xff), .incarnation = 0x0123456789abcdef, .hex = "f3e97fb0cb20bde459617faa93cfcb45" },
+    };
+    for (vectors) |v| {
+        const got = cwal.storeIdentity(&v.id, v.incarnation);
+        var want: [16]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&want, v.hex);
+        try std.testing.expectEqualSlices(u8, &want, &got);
+    }
+}
+
 // -- Mutations ----------------------------------------------------------------
 
 /// Each mutation breaks one rule; a scenario that checks the rule must fail.
@@ -711,6 +1055,11 @@ const mutations = [_]struct { name: []const u8, scenario: *const fn () anyerror!
     .{ .name = "outcome-unprotected", .scenario = scenarioCommit },
     .{ .name = "prep-no-base-check", .scenario = scenarioBaseChangedInPlace },
     .{ .name = "prep-no-base-check", .scenario = scenarioBaseChangedGrown },
+    .{ .name = "prep-remove-held-ok", .scenario = scenarioRemoveHeld },
+    .{ .name = "prep-no-install-check", .scenario = scenarioCopied },
+    .{ .name = "prep-no-sweep", .scenario = sweepCases },
+    .{ .name = "prep-no-store-check", .scenario = scenarioStoreCommit },
+    .{ .name = "prep-no-store-check", .scenario = scenarioStoreAbort },
 };
 
 test "prepare: every prepared-transaction mutation is caught" {

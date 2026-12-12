@@ -2285,6 +2285,96 @@ test "cli salvage reads a CWAL set that refuses to open and names the members at
     try expectCliCode(&check, 0);
 }
 
+test "cli reports the prepared transactions of a file-level copy, which refuses read-write opens and changes no file (#407)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var orig_dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const orig_dir = try testingDbPath(&orig_dir_buffer, tmp.sub_path[0..], "orig");
+    var copy_dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const copy_dir = try testingDbPath(&copy_dir_buffer, tmp.sub_path[0..], "copy");
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "orig/main.zova");
+    var copy_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const copy_path = try testingDbPath(&copy_buffer, tmp.sub_path[0..], "copy/main.zova");
+    var destination_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const destination_path = try testingDbPath(&destination_buffer, tmp.sub_path[0..], "salvaged.zova");
+    try tmp.dir.createDir(defaultIo(), "orig", .default_dir);
+
+    var xid: [16]u8 = @splat(0x7e);
+    xid[0] = 3;
+    const xid_hex = std.fmt.bytesToHex(xid, .lower);
+    {
+        var db = try createPlain(main_path);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+        try db.exec("insert into t values (1)");
+        db.setCommitProtocol(.cwal) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
+        // Prepare through the CWAL connection: internal until P6 (#410).
+        const conn = db.cwal_conn.?;
+        try conn.beginDeclared(1, 1);
+        try conn.exec("insert into main.t values (2)");
+        try conn.prepare(xid);
+    }
+    var copied = try runProcessForTest(&.{ "cp", "-a", orig_dir, copy_dir }, null, null);
+    defer copied.deinit();
+    try std.testing.expectEqual(@as(u8, 0), copied.code);
+
+    var sidecar_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const sidecar = try std.fmt.bufPrintSentinel(&sidecar_buffer, "{s}-prep/{s}.zprep", .{ copy_path, &xid_hex }, 0);
+    const main_before = try fileSha256(copy_path);
+    const sidecar_before = try fileSha256(sidecar);
+
+    // A read-write open of the copy is refused, naming the prepare, and
+    // changes no file.
+    try std.testing.expectError(error.CommitSetNeedsRepair, zova.Database.open(copy_path));
+    try std.testing.expectEqual(main_before, try fileSha256(copy_path));
+    try std.testing.expectEqual(sidecar_before, try fileSha256(sidecar));
+
+    // A read-only open, `info` and `doctor` read the copy and report the
+    // prepare; salvage reports it too, and carries none.
+    {
+        var reader = try zova.Database.openWithOptions(copy_path, .{ .read_only = true });
+        defer reader.deinit();
+    }
+    var info = try runCli(&.{ "zova", "info", copy_path });
+    defer info.deinit();
+    try expectCliCode(&info, 0);
+    try expectContains(info.stdout, "prepared: " ++ xid_hex ++ " another installation\n");
+    var doctor = try runCli(&.{ "zova", "doctor", copy_path });
+    defer doctor.deinit();
+    try expectContains(doctor.stdout, "prepared_transactions: 1\n");
+    try expectContains(doctor.stdout, "prepared: " ++ xid_hex ++ " another installation\n");
+    var salvage = try runCli(&.{ "zova", "salvage", "--json", copy_path, destination_path });
+    defer salvage.deinit();
+    try expectCliCode(&salvage, 0);
+    try expectContains(salvage.stdout, "prepared_transactions_outstanding");
+    try expectContains(salvage.stdout, xid_hex ++ " (another installation)");
+    try std.testing.expectEqual(main_before, try fileSha256(copy_path));
+    try std.testing.expectEqual(sidecar_before, try fileSha256(sidecar));
+    {
+        var salvaged = try zova.Database.open(destination_path);
+        defer salvaged.deinit();
+        var listed: [1]zova.PreparedSidecar = undefined;
+        try std.testing.expectEqual(@as(usize, 0), try zova.listPreparedSidecars(destination_path, &listed));
+        var rows = try salvaged.prepare("select count(*) from t");
+        defer rows.deinit();
+        try std.testing.expectEqual(zova.sqlite.Step.row, try rows.step());
+        try std.testing.expectEqual(@as(i64, 1), rows.columnInt64(0));
+    }
+
+    // The original installation reports it as its own, and resolves it.
+    var listed: [2]zova.PreparedSidecar = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try zova.listPreparedSidecars(main_path, &listed));
+    try std.testing.expect(listed[0].installed);
+    var db = try zova.Database.open(main_path);
+    defer db.deinit();
+    try std.testing.expect((try db.cwal_conn.?.resolveOutcome(xid, true)).recorded);
+    var rows = try db.prepare("select count(*) from t");
+    defer rows.deinit();
+    try std.testing.expectEqual(zova.sqlite.Step.row, try rows.step());
+    try std.testing.expectEqual(@as(i64, 2), rows.columnInt64(0));
+}
+
 test "cli doctor and check categorize bound object store marker failures" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

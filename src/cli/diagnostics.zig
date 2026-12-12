@@ -175,6 +175,30 @@ pub fn addRefusedCwalSetIssue(allocator: std.mem.Allocator, db: *zova.Database, 
     report.issues = try issues.toOwnedSlice(allocator);
 }
 
+/// Salvage of a set with prepared transactions outstanding (#407): the
+/// salvage output carries none of them, and only the installation they were
+/// prepared on can resolve them.
+pub fn addPreparedTransactionsIssue(allocator: std.mem.Allocator, prepared: []const zova.PreparedSidecar, count: usize, report: *DiagnosticReport) !void {
+    if (count == 0) return;
+    var detail: std.Io.Writer.Allocating = .init(allocator);
+    defer detail.deinit();
+    const writer = &detail.writer;
+    try writer.print("{d} prepared transaction(s) are outstanding and are not carried into the salvage output; resolve them on the installation they were prepared on:", .{count});
+    for (prepared) |entry| {
+        const id = std.fmt.bytesToHex(entry.xid, .lower);
+        try writer.print(" {s} ({s})", .{ &id, if (entry.installed) "this installation" else "another installation" });
+    }
+
+    var issues: std.ArrayList(DiagnosticIssue) = .fromOwnedSlice(report.issues);
+    report.issues = &.{};
+    errdefer {
+        for (issues.items) |*issue| issue.deinit(allocator);
+        issues.deinit(allocator);
+    }
+    try addDiagnosticIssue(allocator, report, &issues, .bound_store, "prepared_transactions_outstanding", detail.written(), null, null, null, null, null);
+    report.issues = try issues.toOwnedSlice(allocator);
+}
+
 /// Row 0 of a member's `_zova_cwal_marker`, or null without one.
 fn memberMarkerTxn(allocator: std.mem.Allocator, db: *zova.Database, schema: []const u8) !?i64 {
     const sql = try std.fmt.allocPrintSentinel(allocator, "select txn from {s}._zova_cwal_marker where k = 0", .{schema}, 0);

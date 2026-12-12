@@ -35,6 +35,8 @@ const writeExtensionSuggestedActionsText = @import("render.zig").writeExtensionS
 const writeJsonString = @import("render.zig").writeJsonString;
 const writeReplicationJson = @import("inspect_render.zig").writeReplicationJson;
 const writeReplicationText = @import("inspect_render.zig").writeReplicationText;
+const writePreparedJson = @import("inspect_render.zig").writePreparedJson;
+const writePreparedText = @import("inspect_render.zig").writePreparedText;
 const writeSuggestedActionsJson = @import("render.zig").writeSuggestedActionsJson;
 const writeSuggestedActionsJsonForIssues = @import("render.zig").writeSuggestedActionsJsonForIssues;
 const writeSuggestedActionsText = @import("render.zig").writeSuggestedActionsText;
@@ -529,6 +531,7 @@ fn writeDoctorText(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
     , .{ source_path, if (has_issues) "needs_attention" else "ok" });
     if (summary.protocol) |protocol| try writer.print("protocol: {s}\n", .{protocol.label()});
     try writeReplicationText(writer, summary.replication);
+    try writePreparedText(writer, summary);
     try writer.print(
         \\quick_check: ok
         \\schema: ok
@@ -654,6 +657,10 @@ fn writeDoctorJson(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
     if (summary.replication) |replication| {
         try writer.writeAll(",\n  \"replication\": ");
         try writeReplicationJson(writer, replication);
+    }
+    if (summary.prepared_count != 0) {
+        try writer.print(",\n  \"prepared_transaction_count\": {d},\n  \"prepared_transactions\": ", .{summary.prepared_count});
+        try writePreparedJson(writer, summary);
     }
     try writer.print(
         \\,
