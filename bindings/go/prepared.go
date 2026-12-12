@@ -1,0 +1,287 @@
+package zova
+
+/*
+#include <stdlib.h>
+#include <string.h>
+#include "zova.h"
+*/
+import "C"
+
+import (
+	"errors"
+	"unsafe"
+)
+
+// Prepared transactions (2.0 alpha surface, #410): a participant's side of a
+// two-phase commit run by an external coordinator, on a CWAL set.
+//
+// BeginPreparable starts a transaction that declares the members it reads
+// and writes; PrepareTransaction makes its changes durable but invisible
+// under a coordinator-chosen PreparedXID and ends it. Any writer handle of
+// the set, in any process and also after a crash, then resolves it with
+// ResolvePrepared.
+//
+// A failed prepare was rolled back. StatusInvalidArgument, StatusMisuse,
+// StatusReadOnly, StatusBusy, StatusConflict, StatusPreparedIDInUse,
+// StatusPrepareReplicated and StatusReplicationStandby mean nothing was
+// prepared (IsDefinitelyNotPrepared). Any other error may follow a prepare
+// that became durable: ask PreparedOutcome (from a new handle if this one
+// reports StatusCommitSetBroken) and resolve a prepared one as the
+// coordinator decides. Ending the local transaction never means that no
+// durable prepare exists.
+//
+// While a prepared transaction holds a member:
+//   - A prepared-member write refusal returns ZOVA_BUSY immediately,
+//     regardless of the configured busy timeout.
+//   - The transaction remains open and may continue operating on other
+//     members, subject to normal isolation checks.
+//   - Retrying the refused write inside the same OCC transaction is not a
+//     valid retry strategy: it returns Busy while the hold exists and
+//     Conflict after resolution.
+//   - To perform that write, the caller must restart the transaction after
+//     resolution.
+//   - A prepare-time read-hold refusal is different: it rolls back the
+//     transaction and constitutes an immediate no vote.
+//
+// A prepared transaction's commit delivers no notifications; its durable
+// effects, change tracking included, apply with its commit. Ids are never
+// reused, also not after ForgetPrepared. A file-level copy of a set with
+// prepared transactions refuses read-write opens until they are resolved on
+// the original installation. Replication-enabled sets and standbys refuse
+// prepared transactions. Only native libraries for Linux and macOS support
+// them; others fail with StatusUnsupportedZovaVersion.
+
+// PreparedXID is a prepared transaction's 128-bit id, chosen by its
+// coordinator. Never all zero, and never reused.
+type PreparedXID [16]byte
+
+// PreparedMember is a member a preparable transaction declares: Main, or
+// the bound store Name of Kind.
+type PreparedMember struct {
+	Main bool
+	Kind StoreKind
+	Name string
+}
+
+// PreparedMain is the main database as a PreparedMember.
+var PreparedMain = PreparedMember{Main: true}
+
+// PreparedStore is the bound store name of kind as a PreparedMember; an
+// empty name is DefaultStoreName.
+func PreparedStore(kind StoreKind, name string) PreparedMember {
+	return PreparedMember{Kind: kind, Name: name}
+}
+
+// PreparableScope lists the members a preparable transaction reads and
+// writes. A member it writes is read too. At least one write.
+type PreparableScope struct {
+	Reads  []PreparedMember
+	Writes []PreparedMember
+}
+
+// PreparedDecision is a coordinator's decision.
+type PreparedDecision uint32
+
+const (
+	PreparedCommit PreparedDecision = C.ZOVA_PREPARED_COMMIT
+	PreparedAbort  PreparedDecision = C.ZOVA_PREPARED_ABORT
+)
+
+// PreparedOutcome is a prepared transaction's outcome. Unknown: never
+// prepared, a prepare that failed before it was durable, or a forgotten
+// outcome; Prepared: in doubt until resolved.
+type PreparedOutcome uint32
+
+const (
+	PreparedOutcomeUnknown   PreparedOutcome = C.ZOVA_PREPARED_OUTCOME_UNKNOWN
+	PreparedOutcomePrepared  PreparedOutcome = C.ZOVA_PREPARED_OUTCOME_PREPARED
+	PreparedOutcomeCommitted PreparedOutcome = C.ZOVA_PREPARED_OUTCOME_COMMITTED
+	PreparedOutcomeAborted   PreparedOutcome = C.ZOVA_PREPARED_OUTCOME_ABORTED
+)
+
+// PreparedResolution is what ResolvePrepared recorded: the outcome after
+// the call, and whether this call recorded it.
+type PreparedResolution struct {
+	Outcome  PreparedOutcome
+	Recorded bool
+}
+
+// PreparedTransaction is an outstanding prepared transaction. Installed is
+// false for one prepared on another installation of the set (a file-level
+// copy), which alone can resolve it.
+type PreparedTransaction struct {
+	XID       PreparedXID
+	Installed bool
+}
+
+// IsDefinitelyNotPrepared reports whether a PrepareTransaction error means
+// that nothing was prepared. When false, the transaction may be prepared:
+// ask PreparedOutcome.
+func IsDefinitelyNotPrepared(err error) bool {
+	var zerr *Error
+	if !errors.As(err, &zerr) {
+		return false
+	}
+	switch zerr.Status {
+	case StatusInvalidArgument, StatusMisuse, StatusReadOnly, StatusBusy, StatusConflict,
+		StatusPreparedIDInUse, StatusPrepareReplicated, StatusReplicationStandby:
+		return true
+	}
+	return false
+}
+
+func (a *cArena) preparedMembers(members []PreparedMember) (*C.zova_prepared_member, error) {
+	ptr := a.alloc(len(members), unsafe.Sizeof(C.zova_prepared_member{}))
+	if ptr == nil {
+		return nil, nil
+	}
+	slots := unsafe.Slice((*C.zova_prepared_member)(ptr), len(members))
+	for i, member := range members {
+		if member.Main {
+			slots[i].member = C.ZOVA_PROGRESS_MEMBER_MAIN
+			continue
+		}
+		slots[i].member = C.uint32_t(member.Kind)
+		if member.Name != "" {
+			name, err := a.str("store name", member.Name)
+			if err != nil {
+				return nil, err
+			}
+			slots[i].name = name
+		}
+	}
+	return (*C.zova_prepared_member)(ptr), nil
+}
+
+func (a *cArena) preparedXID(xid PreparedXID) *C.zova_prepared_xid {
+	ptr := (*C.zova_prepared_xid)(a.alloc(1, unsafe.Sizeof(C.zova_prepared_xid{})))
+	C.memcpy(unsafe.Pointer(&ptr.bytes[0]), unsafe.Pointer(&xid[0]), C.size_t(len(xid)))
+	return ptr
+}
+
+// BeginPreparable starts a transaction that PrepareTransaction can prepare,
+// declaring the members it reads and writes. It waits up to the busy
+// timeout for them and never ends in StatusConflict; a call that reaches a
+// member outside scope fails. Commit and Rollback end it as usual.
+func (db *DB) BeginPreparable(scope PreparableScope) error {
+	return db.withLock(func() error {
+		var arena cArena
+		defer arena.free()
+		reads, err := arena.preparedMembers(scope.Reads)
+		if err != nil {
+			return err
+		}
+		writes, err := arena.preparedMembers(scope.Writes)
+		if err != nil {
+			return err
+		}
+		request := (*C.zova_database_begin_preparable_request)(arena.alloc(1, unsafe.Sizeof(C.zova_database_begin_preparable_request{})))
+		request.db = db.ptr
+		request.reads = reads
+		request.read_count = C.size_t(len(scope.Reads))
+		request.writes = writes
+		request.write_count = C.size_t(len(scope.Writes))
+		return statusFromDB(db, C.zova_database_begin_preparable(request))
+	})
+}
+
+// PrepareTransaction prepares the open preparable transaction as xid; the
+// transaction ends whatever the result. See IsDefinitelyNotPrepared.
+func (db *DB) PrepareTransaction(xid PreparedXID) error {
+	return db.withLock(func() error {
+		var arena cArena
+		defer arena.free()
+		return statusFromDB(db, C.zova_database_prepare_transaction(db.ptr, arena.preparedXID(xid)))
+	})
+}
+
+// ResolvePrepared records decision for xid and releases its holds. A retry
+// returns the recorded outcome with Recorded false, also after the other
+// decision. An unknown id records nothing. A commit may fail with
+// StatusPreparedMemberChanged: an invariant violation, not a retryable
+// conflict; nothing was applied and the transaction stays prepared.
+func (db *DB) ResolvePrepared(xid PreparedXID, decision PreparedDecision) (PreparedResolution, error) {
+	var resolution PreparedResolution
+	err := db.withLock(func() error {
+		var arena cArena
+		defer arena.free()
+		out := (*C.zova_prepared_resolution)(arena.alloc(1, unsafe.Sizeof(C.zova_prepared_resolution{})))
+		if err := statusFromDB(db, C.zova_database_resolve_prepared(db.ptr, arena.preparedXID(xid), C.uint32_t(decision), out)); err != nil {
+			return err
+		}
+		resolution = PreparedResolution{Outcome: PreparedOutcome(out.outcome), Recorded: out.recorded != 0}
+		return nil
+	})
+	return resolution, err
+}
+
+// PreparedOutcome returns the outcome of xid. A read-only handle may ask.
+func (db *DB) PreparedOutcome(xid PreparedXID) (PreparedOutcome, error) {
+	outcome := PreparedOutcomeUnknown
+	err := db.withLock(func() error {
+		var arena cArena
+		defer arena.free()
+		out := (*C.uint32_t)(arena.alloc(1, unsafe.Sizeof(C.uint32_t(0))))
+		if err := statusFromDB(db, C.zova_database_prepared_outcome(db.ptr, arena.preparedXID(xid), out)); err != nil {
+			return err
+		}
+		outcome = PreparedOutcome(*out)
+		return nil
+	})
+	return outcome, err
+}
+
+// ForgetPrepared deletes the recorded outcome of xid; true when there was
+// one. StatusBusy while xid is held: an unresolved prepared transaction is
+// never discarded. The id must still never be reused.
+func (db *DB) ForgetPrepared(xid PreparedXID) (bool, error) {
+	forgotten := false
+	err := db.withLock(func() error {
+		var arena cArena
+		defer arena.free()
+		out := (*C.int)(arena.alloc(1, unsafe.Sizeof(C.int(0))))
+		if err := statusFromDB(db, C.zova_database_forget_prepared(db.ptr, arena.preparedXID(xid), out)); err != nil {
+			return err
+		}
+		forgotten = *out != 0
+		return nil
+	})
+	return forgotten, err
+}
+
+// PreparedTransactions returns the outstanding prepared transactions of the
+// set: the ids a recovering coordinator resolves.
+func (db *DB) PreparedTransactions() ([]PreparedTransaction, error) {
+	var result []PreparedTransaction
+	err := db.withLock(func() error {
+		var arena cArena
+		defer arena.free()
+		count := (*C.size_t)(arena.alloc(1, unsafe.Sizeof(C.size_t(0))))
+		for {
+			if err := statusFromDB(db, C.zova_database_prepared_list(db.ptr, nil, 0, count)); err != nil {
+				return err
+			}
+			capacity := int(*count)
+			if capacity == 0 {
+				result = nil
+				return nil
+			}
+			entries := (*C.zova_prepared_transaction)(arena.alloc(capacity, unsafe.Sizeof(C.zova_prepared_transaction{})))
+			if err := statusFromDB(db, C.zova_database_prepared_list(db.ptr, entries, C.size_t(capacity), count)); err != nil {
+				return err
+			}
+			// A prepare between the two calls: list again.
+			if int(*count) > capacity {
+				continue
+			}
+			slots := unsafe.Slice(entries, int(*count))
+			result = make([]PreparedTransaction, len(slots))
+			for i, entry := range slots {
+				C.memcpy(unsafe.Pointer(&result[i].XID[0]), unsafe.Pointer(&entry.xid.bytes[0]), 16)
+				result[i].Installed = entry.installed != 0
+			}
+			return nil
+		}
+	})
+	return result, err
+}

@@ -134,15 +134,72 @@ pub fn isReplicationProtected(path: []const u8) Error!bool {
     return cwal_set.isProtected(path);
 }
 
-pub const PreparedSidecar = cwal_set.PreparedSidecar;
+/// A prepared transaction's 128-bit id, chosen by its coordinator (#410).
+/// An id is never reused, not even after `Database.forgetPrepared`.
+pub const PreparedXid = [16]u8;
+
+/// A prepared transaction outstanding on a set (#407, #410): its id, and
+/// whether it was prepared on main's installation as it is now. One that
+/// is not `installed` was prepared on another installation of the set (a
+/// file-level copy, a restore, or a move across file systems): a
+/// read-write open is refused while it exists, and only the original
+/// installation can resolve it.
+pub const PreparedTransaction = cwal_set.PreparedTransaction;
+
+/// A prepared transaction's outcome (#410). `unknown`: neither held nor
+/// recorded: never prepared, a prepare that failed before it was durable,
+/// or a forgotten outcome. `prepared`: held with no outcome recorded, in
+/// doubt until its coordinator resolves it. `committed` and `aborted`: the
+/// recorded decision.
+pub const PreparedOutcome = cwal_set.PreparedOutcome;
+
+/// What `Database.resolvePrepared` recorded (#410): `outcome` after the
+/// call, and whether this call `recorded` it. A repeat of a resolution
+/// returns the recorded outcome with `recorded` false; a request for the
+/// other decision changes nothing and returns the recorded one too.
+/// `unknown` for an id that is neither held nor recorded: nothing is
+/// recorded then.
+pub const PreparedResolution = cwal_set.PreparedResolution;
+
+/// A coordinator's decision for a prepared transaction (#410).
+pub const PreparedDecision = enum { commit, abort };
+
+/// A member of a set that a preparable transaction declares (#410): main,
+/// or the bound store `name` of `kind`.
+pub const PreparedMember = union(enum) {
+    main,
+    store: struct { kind: StoreKind, name: []const u8 },
+};
+
+/// The members a preparable transaction reads and writes (#410). A member
+/// it writes is read too. At least one write.
+pub const PreparableScope = struct {
+    reads: []const PreparedMember = &.{},
+    writes: []const PreparedMember = &.{},
+};
 
 /// The prepared transactions outstanding on the set whose main file is
-/// `path`, read from its sidecars without opening it, at most `out.len`;
-/// returns how many there are. One not `installed` was prepared on another
-/// installation of the set (a file-level copy, #407): a read-write open
-/// is refused while it exists.
-pub fn listPreparedSidecars(path: []const u8, out: []PreparedSidecar) Error!usize {
-    return cwal_set.listPrepared(path, out);
+/// `path`, read from its sidecars without opening the set (#410). Free the
+/// slice with `allocator`.
+pub fn inspectPreparedTransactions(allocator: std.mem.Allocator, path: []const u8) Error![]PreparedTransaction {
+    var capacity: usize = 16;
+    while (true) {
+        const out = try allocator.alloc(PreparedTransaction, capacity);
+        const n = cwal_set.listPrepared(path, out) catch |err| {
+            allocator.free(out);
+            return err;
+        };
+        if (n <= capacity) return allocator.realloc(out, n) catch out[0..n];
+        allocator.free(out);
+        capacity = n;
+    }
+}
+
+/// The temp sidecars of prepares that failed before their sidecar became
+/// durable, left in `<main>-prep/` until the next opener that has the set
+/// alone removes them (#410). For `zova info`.
+pub fn retiredPreparedSidecars(path: []const u8) Error!usize {
+    return cwal_set.retiredPrepared(path);
 }
 
 /// Open a Zova file read-only through SQLite, outside any protocol, as a
@@ -1038,6 +1095,8 @@ pub const Database = struct {
     change_member_count: u8 = 0,
     /// The handle cannot write (`isReadOnly`).
     read_only: bool = false,
+    /// The open transaction was begun by `beginPreparable` (#410).
+    preparable: bool = false,
     /// A CWAL set opened with `immutable=1` on read-only media, outside the
     /// CWAL engine (#296). `cwal_conn` is null on such a handle.
     immutable_cwal: bool = false,
@@ -2061,6 +2120,7 @@ pub const Database = struct {
     /// CWAL writer it is optimistic: it may end in `error.Conflict`, after
     /// which the caller rolls back and runs the whole transaction again.
     pub fn begin(self: *Database) Error!void {
+        self.preparable = false;
         if (self.immediate_begin and self.cwal_conn == null) return self.beginImmediate();
         try self.sqlite_db.begin();
         self.notifications.begin() catch |err| {
@@ -2071,6 +2131,7 @@ pub const Database = struct {
 
     /// Start an immediate SQLite transaction and notification delivery scope.
     pub fn beginImmediate(self: *Database) Error!void {
+        self.preparable = false;
         try self.sqlite_db.beginImmediate();
         self.notifications.begin() catch |err| {
             self.sqlite_db.rollback() catch {};
@@ -2084,6 +2145,7 @@ pub const Database = struct {
     /// its graph and vector loads route to. Ordinary calls are refused while
     /// a session is open, so no other member is reached.
     pub fn beginFreshBuild(self: *Database) Error!void {
+        self.preparable = false;
         var footprint: Footprint = .main;
         // With no default store of a kind, the session's loads of that kind
         // fail and reach no member.
@@ -2103,14 +2165,180 @@ pub const Database = struct {
 
     /// Commit the active transaction, then deliver pending notifications.
     pub fn commit(self: *Database) Error!void {
+        self.preparable = false;
         try self.sqlite_db.commit();
         self.notifications.commit();
     }
 
     /// Roll back the active transaction and discard pending notifications.
     pub fn rollback(self: *Database) Error!void {
+        self.preparable = false;
         try self.sqlite_db.rollback();
         self.notifications.rollback();
+    }
+
+    // Prepared transactions (#410): a participant's side of a two-phase
+    // commit run by an external coordinator. docs/concurrency.md,
+    // "Prepared transactions", is the contract.
+
+    /// The CWAL handle a prepared-transaction call runs on: `Misuse` on a
+    /// set without CWAL, `ReplicationStandby` on a standby. With `writes`,
+    /// `ReadOnly` on a read-only handle.
+    fn preparedConn(self: *Database, writes: bool) Error!*cwal_set.Conn {
+        const conn = self.cwal_conn orelse {
+            filesystem.setDetail(error.Misuse, "prepared transactions need a CWAL set; enable CWAL first", .{});
+            return error.Misuse;
+        };
+        if (cwal_set.isStandby(conn)) {
+            filesystem.setDetail(error.ReplicationStandby, "prepared transactions are not available on a replication standby", .{});
+            return error.ReplicationStandby;
+        }
+        if (writes and self.read_only) return error.ReadOnly;
+        return conn;
+    }
+
+    fn refuseReplicated(conn: *cwal_set.Conn) Error!void {
+        if (!cwal_set.replicationEnabled(conn) or cwal_set.mutated("prep-replicated-ok")) return;
+        filesystem.setDetail(error.PrepareReplicated, "prepared transactions are not available on a replication-enabled set", .{});
+        return error.PrepareReplicated;
+    }
+
+    fn preparedSlot(self: *Database, member: PreparedMember) Error!u8 {
+        return switch (member) {
+            .main => 0,
+            .store => |store| (try self.storeView(store.kind, store.name)).slot,
+        };
+    }
+
+    /// Start a transaction that `prepareTransaction` can prepare (#410).
+    /// It declares the members it reads and writes (`scope`, at least one
+    /// write; a write is a read too): it waits up to the busy timeout for
+    /// them, never ends in `Conflict`, and a call that reaches a member
+    /// outside `scope` fails. Inside it, ordinary Zova calls and SQL run
+    /// as in any transaction; `commit` and `rollback` end it as usual.
+    ///
+    /// `Misuse` on a set without CWAL or inside an open transaction,
+    /// `ReadOnly` on a read-only handle, `ReplicationStandby` on a standby,
+    /// `PrepareReplicated` on a replication-enabled set (until R5),
+    /// `InvalidArgument` without a write, and `BoundStoreNotFound` for a
+    /// store that is not bound.
+    pub fn beginPreparable(self: *Database, scope: PreparableScope) Error!void {
+        const conn = try self.preparedConn(true);
+        try refuseReplicated(conn);
+        if (scope.writes.len == 0) return error.InvalidArgument;
+        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        var footprint: Footprint = .{};
+        for (scope.writes) |member| {
+            const f = Footprint.member(try self.preparedSlot(member));
+            footprint.read |= f.read;
+            footprint.write |= f.write;
+        }
+        for (scope.reads) |member| footprint.read |= Footprint.readOf(try self.preparedSlot(member)).read;
+        try self.sqlite_db.beginDeclared(footprint);
+        self.notifications.begin() catch |err| {
+            self.sqlite_db.rollback() catch {};
+            return err;
+        };
+        self.preparable = true;
+    }
+
+    /// Prepare the open preparable transaction (`beginPreparable`) as
+    /// `xid` (#410). The transaction ends whatever the result.
+    ///
+    /// On success its changes are durable but invisible, and the members
+    /// it wrote are held until `resolvePrepared` commits or aborts it, from
+    /// any writer handle of the set, in this process or another, also after
+    /// a crash. Its notifications are discarded: a prepared transaction's
+    /// commit delivers no notifications, in this process or any other. Its
+    /// durable effects (change tracking included) apply with its commit.
+    ///
+    /// On an error it was rolled back. These errors mean that nothing was
+    /// prepared: `InvalidArgument` (an all-zero id), `Misuse` (no open
+    /// preparable transaction; it wrote nothing; or a member it wrote
+    /// cannot take part: no outcome table, or no valid store id),
+    /// `PreparedIdInUse`,
+    /// `PrepareReplicated`, `Busy` (a member it reads is write-held by
+    /// another prepared transaction: an immediate no vote; or no hold
+    /// slot is free) and `Conflict`. Any other error, `CantOpen`,
+    /// `CommitSetBroken`, `CommitSetNeedsRepair` or `SqliteError`, means
+    /// the prepare may have become durable before the failure: ask
+    /// `preparedOutcome(xid)` (after reopening the set if this handle
+    /// is broken), and resolve a `prepared` one as the coordinator
+    /// decides.
+    pub fn prepareTransaction(self: *Database, xid: PreparedXid) Error!void {
+        const preparable = self.preparable;
+        self.preparable = false;
+        const conn = self.cwal_conn orelse return error.Misuse;
+        if (!preparable or !hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        errdefer self.endPreparable();
+        if (self.sqlite_db.conflicted()) return error.Conflict;
+        if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
+        try refuseReplicated(conn);
+        try cwal_set.prepare(conn, xid);
+        self.notifications.rollback();
+    }
+
+    fn endPreparable(self: *Database) void {
+        if (hasActiveTransaction(&self.sqlite_db) or self.sqlite_db.conflicted()) self.sqlite_db.rollback() catch {};
+        self.notifications.rollback();
+    }
+
+    /// Record `decision` for prepared transaction `xid` and release its
+    /// holds (#410). A retry is safe: it returns the recorded outcome with
+    /// `recorded` false, also when the other decision was recorded first
+    /// (which changes nothing). An `unknown` id records nothing.
+    ///
+    /// A commit first checks every member it writes: if one is another
+    /// store, another incarnation of it, or no longer at the prepare's
+    /// base, it fails with `PreparedMemberChanged`, an invariant violation
+    /// to investigate, not a retryable conflict. Nothing is applied and the
+    /// transaction stays prepared and held; an abort still resolves it.
+    ///
+    /// `Misuse` inside an open transaction, `ReadOnly` on a read-only
+    /// handle, `InvalidArgument` for an all-zero id.
+    pub fn resolvePrepared(self: *Database, xid: PreparedXid, decision: PreparedDecision) Error!PreparedResolution {
+        const conn = try self.preparedConn(true);
+        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
+        return cwal_set.resolvePrepared(conn, xid, decision == .commit);
+    }
+
+    /// The outcome of prepared transaction `xid` (#410), read at one cut.
+    /// A read-only handle may ask. `Misuse` inside an open transaction.
+    pub fn preparedOutcome(self: *Database, xid: PreparedXid) Error!PreparedOutcome {
+        const conn = try self.preparedConn(false);
+        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
+        return cwal_set.preparedOutcome(conn, xid);
+    }
+
+    /// The recorded outcome of `xid` read in the open transaction, holds
+    /// ignored: `committed`, `aborted` or `unknown`. For `zova info`.
+    pub fn recordedPreparedOutcome(self: *Database, xid: PreparedXid) Error!PreparedOutcome {
+        const conn = self.cwal_conn orelse return .unknown;
+        return cwal_set.recordedOutcome(conn, xid);
+    }
+
+    /// Delete the recorded outcome of `xid` once its coordinator needs it
+    /// no more (#410); true when there was one. `Busy` while `xid` is held:
+    /// an unresolved prepared transaction is never discarded. The id must
+    /// still never be reused: afterwards it reads `unknown`, so a late
+    /// resolution of the old transaction could not be told apart.
+    pub fn forgetPrepared(self: *Database, xid: PreparedXid) Error!bool {
+        const conn = try self.preparedConn(true);
+        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
+        return cwal_set.forgetPrepared(conn, xid);
+    }
+
+    /// The prepared transactions outstanding on the set this handle has
+    /// open (#410), from their sidecars: the ids a recovering coordinator
+    /// resolves. Free the slice with `allocator`.
+    pub fn preparedTransactions(self: *Database, allocator: std.mem.Allocator) Error![]PreparedTransaction {
+        _ = try self.preparedConn(false);
+        const path = try self.mainPathAlloc();
+        defer std.heap.c_allocator.free(path);
+        return inspectPreparedTransactions(allocator, path);
     }
 
     /// Create a named SQLite savepoint on this Zova connection.

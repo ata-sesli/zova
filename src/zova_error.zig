@@ -111,5 +111,19 @@ pub const Error = sqlite.Error || error{
     ReplicationHistoryDiscontinuity,
     /// Replication (#360): the envelope is not cut yet. Retry later.
     ReplicationEnvelopeNotReady,
+    /// Prepared transactions (#410): the id is already in use on this set,
+    /// held by an outstanding prepared transaction or recorded as resolved.
+    /// Ids are never reused. The transaction was rolled back; nothing was
+    /// prepared.
+    PreparedIdInUse,
+    /// Prepared transactions (#410): a commit resolution found a store the
+    /// prepared transaction writes changed since the prepare: another store
+    /// at its slot, another incarnation of it, or another base. An invariant
+    /// violation to investigate, not a retryable conflict. Nothing was
+    /// applied and the transaction stays prepared and held.
+    PreparedMemberChanged,
+    /// Prepared transactions (#410): the set is replication-enabled, where
+    /// prepared transactions are not available yet.
+    PrepareReplicated,
     OutOfMemory,
 };

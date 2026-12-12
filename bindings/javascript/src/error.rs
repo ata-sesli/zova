@@ -118,6 +118,9 @@ mod tests {
             zova::Status::ReplicationNeedsBootstrap,
             zova::Status::ReplicationStandby,
             zova::Status::ReplicationEnvelopeCorrupt,
+            zova::Status::PreparedIdInUse,
+            zova::Status::PreparedMemberChanged,
+            zova::Status::PrepareReplicated,
             zova::Status::Unknown(-91),
         ];
 

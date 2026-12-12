@@ -108,6 +108,16 @@ pub enum Status {
     /// The envelope or bootstrap bytes are invalid, or the envelope does not
     /// continue the standby's received position. The standby is unchanged.
     ReplicationEnvelopeCorrupt,
+    /// The prepared-transaction id is held or recorded on this set. Ids are
+    /// never reused. Nothing was prepared.
+    PreparedIdInUse,
+    /// A commit resolution found a store the prepared transaction writes
+    /// changed since its prepare. An invariant violation, not a retryable
+    /// conflict: nothing was applied and the transaction stays prepared.
+    PreparedMemberChanged,
+    /// Prepared transactions are not available on a replication-enabled
+    /// set. Nothing was prepared.
+    PrepareReplicated,
     Unknown(i32),
 }
 
@@ -183,6 +193,9 @@ impl Status {
             zova_sys::ZOVA_REPLICATION_NEEDS_BOOTSTRAP => Self::ReplicationNeedsBootstrap,
             zova_sys::ZOVA_REPLICATION_STANDBY => Self::ReplicationStandby,
             zova_sys::ZOVA_REPLICATION_ENVELOPE_CORRUPT => Self::ReplicationEnvelopeCorrupt,
+            zova_sys::ZOVA_PREPARED_ID_IN_USE => Self::PreparedIdInUse,
+            zova_sys::ZOVA_PREPARED_MEMBER_CHANGED => Self::PreparedMemberChanged,
+            zova_sys::ZOVA_PREPARE_REPLICATED => Self::PrepareReplicated,
             other => Self::Unknown(other),
         }
     }
@@ -258,6 +271,9 @@ impl Status {
             Self::ReplicationNeedsBootstrap => zova_sys::ZOVA_REPLICATION_NEEDS_BOOTSTRAP,
             Self::ReplicationStandby => zova_sys::ZOVA_REPLICATION_STANDBY,
             Self::ReplicationEnvelopeCorrupt => zova_sys::ZOVA_REPLICATION_ENVELOPE_CORRUPT,
+            Self::PreparedIdInUse => zova_sys::ZOVA_PREPARED_ID_IN_USE,
+            Self::PreparedMemberChanged => zova_sys::ZOVA_PREPARED_MEMBER_CHANGED,
+            Self::PrepareReplicated => zova_sys::ZOVA_PREPARE_REPLICATED,
             Self::Unknown(code) => code,
         }
     }

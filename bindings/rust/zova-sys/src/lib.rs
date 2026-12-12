@@ -183,6 +183,9 @@ pub const ZOVA_REPLICATION_ENVELOPE_OUT_OF_ORDER: zova_status = 106;
 pub const ZOVA_REPLICATION_NEEDS_BOOTSTRAP: zova_status = 107;
 pub const ZOVA_REPLICATION_STANDBY: zova_status = 108;
 pub const ZOVA_REPLICATION_ENVELOPE_CORRUPT: zova_status = 109;
+pub const ZOVA_PREPARED_ID_IN_USE: zova_status = 110;
+pub const ZOVA_PREPARED_MEMBER_CHANGED: zova_status = 111;
+pub const ZOVA_PREPARE_REPLICATED: zova_status = 112;
 
 #[repr(C)]
 pub struct zova_database {
@@ -1361,6 +1364,51 @@ pub struct zova_replication_token {
     pub bytes: [u8; ZOVA_REPLICATION_TOKEN_LEN],
 }
 
+pub const ZOVA_PREPARED_XID_LEN: usize = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct zova_prepared_xid {
+    pub bytes: [u8; ZOVA_PREPARED_XID_LEN],
+}
+
+pub const ZOVA_PREPARED_OUTCOME_UNKNOWN: u32 = 0;
+pub const ZOVA_PREPARED_OUTCOME_PREPARED: u32 = 1;
+pub const ZOVA_PREPARED_OUTCOME_COMMITTED: u32 = 2;
+pub const ZOVA_PREPARED_OUTCOME_ABORTED: u32 = 3;
+pub const ZOVA_PREPARED_COMMIT: u32 = 1;
+pub const ZOVA_PREPARED_ABORT: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct zova_prepared_member {
+    pub member: u32,
+    pub name: *const c_char,
+}
+
+#[repr(C)]
+pub struct zova_database_begin_preparable_request {
+    pub db: *mut zova_database,
+    pub reads: *const zova_prepared_member,
+    pub read_count: usize,
+    pub writes: *const zova_prepared_member,
+    pub write_count: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct zova_prepared_resolution {
+    pub outcome: u32,
+    pub recorded: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct zova_prepared_transaction {
+    pub xid: zova_prepared_xid,
+    pub installed: c_int,
+}
+
 pub const ZOVA_STANDBY_RECEIVED: u32 = 0;
 pub const ZOVA_STANDBY_APPLIED: u32 = 1;
 pub const ZOVA_STANDBY_WAIT_FOREVER: u32 = u32::MAX;
@@ -2503,6 +2551,35 @@ extern "C" {
     pub fn zova_replication_token_position(
         token: *const zova_replication_token,
         out_position: *mut zova_replication_position,
+    ) -> zova_status;
+    pub fn zova_database_begin_preparable(
+        request: *const zova_database_begin_preparable_request,
+    ) -> zova_status;
+    pub fn zova_database_prepare_transaction(
+        db: *mut zova_database,
+        xid: *const zova_prepared_xid,
+    ) -> zova_status;
+    pub fn zova_database_resolve_prepared(
+        db: *mut zova_database,
+        xid: *const zova_prepared_xid,
+        decision: u32,
+        out_resolution: *mut zova_prepared_resolution,
+    ) -> zova_status;
+    pub fn zova_database_prepared_outcome(
+        db: *mut zova_database,
+        xid: *const zova_prepared_xid,
+        out_outcome: *mut u32,
+    ) -> zova_status;
+    pub fn zova_database_forget_prepared(
+        db: *mut zova_database,
+        xid: *const zova_prepared_xid,
+        out_forgotten: *mut c_int,
+    ) -> zova_status;
+    pub fn zova_database_prepared_list(
+        db: *mut zova_database,
+        out_transactions: *mut zova_prepared_transaction,
+        capacity: usize,
+        out_count: *mut usize,
     ) -> zova_status;
     pub fn zova_database_export_bootstrap(
         request: *const zova_database_export_bootstrap_request,

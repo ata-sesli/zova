@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use napi::bindgen_prelude::{
-    AsyncTask, BigInt, Either3, Float32Array, Int8Array, Uint16Array, Uint8Array,
+    AsyncTask, BigInt, Either3, Either4, Float32Array, Int8Array, Uint16Array, Uint8Array,
 };
 use napi::{Env, Result, Task};
 use napi_derive::napi;
@@ -17,6 +17,7 @@ use crate::graph::{
     target_type, NativeGraphEdgeInput, NativeGraphNodeInput, NativeGraphWalkItem,
     NativeGraphWalkOptions,
 };
+use crate::prepared::{NativePreparedResolution, NativePreparedTransaction};
 use crate::progress::{NativeCancelToken, ProgressFunction, TaskProgress};
 use crate::replication::{
     NativeReplicationOptions, NativeReplicationPosition, NativeReplicationStatus,
@@ -204,6 +205,64 @@ impl Task for ReplicationTask {
 
     fn resolve(&mut self, _: Env, _: Self::Output) -> Result<Self::JsValue> {
         Ok(())
+    }
+
+    fn finally(mut self, _: Env) -> Result<()> {
+        self.state.take().expect("task state").finish();
+        Ok(())
+    }
+}
+
+pub struct PreparedTask {
+    state: Option<DatabaseTaskState>,
+    xid: zova::PreparedXid,
+    op: PreparedOp,
+}
+
+enum PreparedOp {
+    Resolve(zova::Decision),
+    Outcome,
+    Forget,
+    List,
+}
+
+pub enum PreparedOutput {
+    Resolution(zova::Resolution),
+    Outcome(zova::PreparedOutcome),
+    Forgotten(bool),
+    List(Vec<zova::PreparedTransaction>),
+}
+
+impl Task for PreparedTask {
+    type Output = PreparedOutput;
+    type JsValue = Either4<NativePreparedResolution, String, bool, Vec<NativePreparedTransaction>>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let database = &self.state.as_ref().expect("task state").database;
+        match self.op {
+            PreparedOp::Resolve(decision) => database
+                .resolve_prepared(&self.xid, decision)
+                .map(PreparedOutput::Resolution),
+            PreparedOp::Outcome => database
+                .prepared_outcome(&self.xid)
+                .map(PreparedOutput::Outcome),
+            PreparedOp::Forget => database
+                .forget_prepared(&self.xid)
+                .map(PreparedOutput::Forgotten),
+            PreparedOp::List => database.prepared_transactions().map(PreparedOutput::List),
+        }
+        .map_err(zova_error)
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(match output {
+            PreparedOutput::Resolution(resolution) => Either4::A(resolution.into()),
+            PreparedOutput::Outcome(outcome) => Either4::B(crate::prepared::outcome_name(outcome)),
+            PreparedOutput::Forgotten(forgotten) => Either4::C(forgotten),
+            PreparedOutput::List(entries) => {
+                Either4::D(entries.into_iter().map(Into::into).collect())
+            }
+        })
     }
 
     fn finally(mut self, _: Env) -> Result<()> {
@@ -1234,6 +1293,46 @@ impl NativeDatabase {
     #[napi(ts_return_type = "Promise<Uint8Array>")]
     pub fn async_commit_token(&self) -> Result<AsyncTask<CommitTokenTask>> {
         Ok(AsyncTask::new(CommitTokenTask {
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<NativePreparedResolution>")]
+    pub fn async_resolve_prepared(
+        &self,
+        xid: Uint8Array,
+        decision: String,
+    ) -> Result<AsyncTask<PreparedTask>> {
+        Ok(AsyncTask::new(PreparedTask {
+            xid: crate::prepared::xid(&xid)?,
+            op: PreparedOp::Resolve(crate::prepared::decision(&decision)?),
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn async_prepared_outcome(&self, xid: Uint8Array) -> Result<AsyncTask<PreparedTask>> {
+        Ok(AsyncTask::new(PreparedTask {
+            xid: crate::prepared::xid(&xid)?,
+            op: PreparedOp::Outcome,
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<boolean>")]
+    pub fn async_forget_prepared(&self, xid: Uint8Array) -> Result<AsyncTask<PreparedTask>> {
+        Ok(AsyncTask::new(PreparedTask {
+            xid: crate::prepared::xid(&xid)?,
+            op: PreparedOp::Forget,
+            state: Some(DatabaseTaskState::new(self)?),
+        }))
+    }
+
+    #[napi(ts_return_type = "Promise<Array<NativePreparedTransaction>>")]
+    pub fn async_prepared_transactions(&self) -> Result<AsyncTask<PreparedTask>> {
+        Ok(AsyncTask::new(PreparedTask {
+            xid: [0; 16],
+            op: PreparedOp::List,
             state: Some(DatabaseTaskState::new(self)?),
         }))
     }

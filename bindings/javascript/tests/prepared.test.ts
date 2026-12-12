@@ -1,0 +1,136 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { AsyncDatabase, Database, ZovaError, isDefinitelyNotPrepared } from "../js/index.js";
+
+const temporaryDirectories: string[] = [];
+
+afterEach(() => {
+  for (const created of temporaryDirectories.splice(0)) {
+    rmSync(created, { force: true, recursive: true });
+  }
+});
+
+function caught(run: () => unknown): ZovaError {
+  try {
+    run();
+  } catch (error) {
+    expect(error).toBeInstanceOf(ZovaError);
+    return error as ZovaError;
+  }
+  throw new Error("expected a ZovaError");
+}
+
+function count(db: Database): number {
+  const statement = db.prepare("select count(*) from t");
+  try {
+    statement.step();
+    return Number(statement.columnInteger(0));
+  } finally {
+    statement.close();
+  }
+}
+
+test("prepared transactions: prepare, outcome, list, resolve with retries, forget, and the Busy points", () => {
+  const dir = mkdtempSync(join(tmpdir(), "zova-javascript-prepared-"));
+  temporaryDirectories.push(dir);
+  const path = join(dir, "prepared.zova");
+  const db = Database.create(path);
+  try {
+    db.setBusyTimeout(5000);
+    db.exec("create table t(x)");
+    try {
+      db.beginPreparable({ writes: ["main"] });
+    } catch (error) {
+      if (error instanceof ZovaError && error.code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") {
+        expect(process.env.ZOVA_REQUIRE_CWAL).not.toBe("1");
+        return;
+      }
+      throw error;
+    }
+    db.exec("insert into t values (1)");
+    const xid = new Uint8Array(16).fill(0x51);
+    db.prepareTransaction(xid);
+    expect(count(db)).toBe(0);
+    expect(db.preparedOutcome(xid)).toBe("prepared");
+    const listed = db.preparedTransactions();
+    expect(listed.length).toBe(1);
+    expect(Array.from(listed[0].xid)).toEqual(Array.from(xid));
+    expect(listed[0].installed).toBe(true);
+
+    const other = Database.open(path);
+    try {
+      other.setBusyTimeout(5000);
+      other.begin();
+      const started = Date.now();
+      expect(caught(() => other.exec("insert into t values (9)")).code).toBe("ZOVA_BUSY");
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(caught(() => other.exec("insert into t values (9)")).code).toBe("ZOVA_BUSY");
+      expect(caught(() => db.forgetPrepared(xid)).code).toBe("ZOVA_BUSY");
+
+      expect(db.resolvePrepared(xid, "commit")).toEqual({ outcome: "committed", recorded: true });
+      expect(db.resolvePrepared(xid, "abort")).toEqual({ outcome: "committed", recorded: false });
+      expect(caught(() => other.exec("insert into t values (9)")).code).toBe("ZOVA_CONFLICT");
+      other.rollback();
+      other.exec("insert into t values (9)");
+    } finally {
+      other.close();
+    }
+    expect(count(db)).toBe(2);
+
+    db.beginPreparable({ writes: ["main"] });
+    db.exec("insert into t values (2)");
+    const reused = caught(() => db.prepareTransaction(xid));
+    expect(reused.code).toBe("ZOVA_PREPARED_ID_IN_USE");
+    expect(isDefinitelyNotPrepared(reused)).toBe(true);
+    expect(db.forgetPrepared(xid)).toBe(true);
+    expect(db.preparedOutcome(xid)).toBe("unknown");
+    expect(caught(() => db.preparedOutcome(new Uint8Array(16))).code).toBe("ZOVA_INVALID_ARGUMENT");
+
+    db.enableReplication();
+    expect(caught(() => db.beginPreparable({ writes: ["main"] })).code).toBe("ZOVA_PREPARE_REPLICATED");
+  } finally {
+    db.close();
+  }
+});
+
+test("prepared transactions: AsyncDatabase resolves, asks, lists and forgets", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zova-javascript-prepared-"));
+  temporaryDirectories.push(dir);
+  const path = join(dir, "prepared.zova");
+  const db = Database.create(path);
+  try {
+    db.exec("create table t(x)");
+    try {
+      db.beginPreparable({ writes: ["main"] });
+    } catch (error) {
+      if (error instanceof ZovaError && error.code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") {
+        expect(process.env.ZOVA_REQUIRE_CWAL).not.toBe("1");
+        return;
+      }
+      throw error;
+    }
+    db.exec("insert into t values (1)");
+    db.prepareTransaction(new Uint8Array(16).fill(0x52));
+  } finally {
+    db.close();
+  }
+  const resolver = AsyncDatabase.open(path);
+  try {
+    expect(await resolver.preparedOutcome(xid())).toBe("prepared");
+    const listed = await resolver.preparedTransactions();
+    expect(listed.map((entry) => [Array.from(entry.xid), entry.installed])).toEqual([[Array.from(xid()), true]]);
+    await expect(resolver.forgetPrepared(xid())).rejects.toMatchObject({ code: "ZOVA_BUSY" });
+    expect(await resolver.resolvePrepared(xid(), "abort")).toEqual({ outcome: "aborted", recorded: true });
+    expect(await resolver.preparedTransactions()).toEqual([]);
+    expect(await resolver.forgetPrepared(xid())).toBe(true);
+  } finally {
+    await resolver.close();
+  }
+
+  function xid(): Uint8Array {
+    return new Uint8Array(16).fill(0x52);
+  }
+});

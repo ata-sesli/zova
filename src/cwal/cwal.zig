@@ -297,7 +297,10 @@ pub const fault = struct {
     /// was prepared on another installation of main, and recovery rebuilds
     /// its hold, #407), "prep-no-sweep" (an open leaves holds whose outcome
     /// is recorded, #407), "prep-no-store-check" (a resolution writes
-    /// members without checking their store identity, #407).
+    /// members without checking their store identity, #407),
+    /// "prep-forget-held-ok" (a forget deletes the outcome record of a
+    /// held id, #410), "prep-replicated-ok" (Zova's prepared-transaction
+    /// calls skip their refusal on a replication-enabled set, #410).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -340,7 +343,10 @@ pub const fault = struct {
     /// Whether this operation must fail (see `fail_tag`). Tags: write-wal,
     /// write-db, write-other, sync-wal, sync-db, sync-other, truncate,
     /// read-wal, read-db, open-wal, open-db, recover-truncate, recover-fsync,
-    /// discard-truncate, discard-fsync, rollback-truncate, rollback-fsync.
+    /// discard-truncate, discard-fsync, rollback-truncate, rollback-fsync,
+    /// prep-sidecar-fsync (a prepare's sidecar sync, before its rename),
+    /// prep-rollback (a prepare's rollback of a member after its sidecar
+    /// was written, #410).
     pub fn shouldFail(tag: []const u8) bool {
         if (!hooks) return false;
         if (fail_also) |also| {
@@ -2845,7 +2851,9 @@ pub const Role = enum { writer, reader };
 /// restarts, #315). `ReplicationBackpressure`: a replicated set's
 /// backpressure policy refused a write while the copy lags by its limit
 /// (#361).
-pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale, ReplicationBackpressure };
+/// `MemberChanged`: a commit resolution found a member it writes changed
+/// since the prepare (its base, #405, or its store identity, #407).
+pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale, ReplicationBackpressure, MemberChanged };
 
 /// Why the VFS gate or the commit hook refused SQLite (`Conn.refused`).
 /// `footprint`: a WAL lock on a member outside the open transaction's
@@ -7060,8 +7068,8 @@ pub const Conn = struct {
     // gone was resolved. After the last handle closes or dies, the next
     // opener rebuilds the holds from the sidecars (`rebuildHolds`).
     //
-    // Internal until P6 (#405): not exported from src/root.zig, the C ABI
-    // or the bindings.
+    // Public through `Database.prepareTransaction` and its siblings (#410),
+    // which add the replication refusal and the public errors.
 
     /// `prepare`'s errors beyond `Error`: `Misuse`, no open declared
     /// transaction that wrote a member, an all-zero id, a member without
@@ -7326,14 +7334,14 @@ pub const Conn = struct {
     /// equals the one its prepare recorded. A mismatch is an invariant
     /// violation (coordinator condition C6), never an abort: nothing is
     /// applied, the hold stays for investigation, and the resolution
-    /// fails with `ProtocolViolation`.
+    /// fails with `MemberChanged`.
     fn checkBase(conn: *Conn, sc: *const Sidecar) Error!void {
         for (sc.members[0..sc.nmembers]) |*sm| {
             const now = try conn.baseIdentityNow(sc, sm);
             if (!now.eql(&sm.base)) {
                 conn.log("prepared {x}: member {d}'s base changed since the prepare (pages {d} -> {d})", .{ &sc.xid, sm.slot, sm.base.pages, now.pages });
                 conn.stats.base_mismatches += 1;
-                return error.ProtocolViolation;
+                return error.MemberChanged;
             }
         }
     }
@@ -7421,6 +7429,19 @@ pub const Conn = struct {
     /// `remove_tmp` (no other handle has the set open), a leftover temp
     /// file of a prepare that never renamed it is removed.
     pub fn liveSidecars(main_path: []const u8, out: []Xid, remove_tmp: bool) Error!usize {
+        return scanSidecars(main_path, out, remove_tmp, null);
+    }
+
+    /// The leftover temp files of prepares that failed before their
+    /// sidecar's rename, which the next opener that has the set alone
+    /// removes; for `zova info` (#410).
+    pub fn retiredSidecars(main_path: []const u8) Error!usize {
+        var retired: usize = 0;
+        _ = try scanSidecars(main_path, &.{}, false, &retired);
+        return retired;
+    }
+
+    fn scanSidecars(main_path: []const u8, out: []Xid, remove_tmp: bool, retired: ?*usize) Error!usize {
         var dir_buf: [1100]u8 = undefined;
         const dir = try sidecarDir(&dir_buf, main_path);
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -7439,6 +7460,7 @@ pub const Conn = struct {
             if (!std.mem.eql(u8, &hexXid(&xid), name[0..32])) continue;
             const rest = name[32..];
             if (std.mem.eql(u8, rest, sidecar_ext ++ ".tmp")) {
+                if (retired) |r| r.* += 1;
                 if (!remove_tmp) continue;
                 var buf: [1100]u8 = undefined;
                 const tmp = bufPrintZ(&buf, "{s}/{s}", .{ dir, name }) catch return error.Io;
@@ -7730,6 +7752,12 @@ pub const Conn = struct {
         if (!fault.mutated("prep-no-rollback")) {
             for (0..max_members) |m| {
                 if (w & slotBit(m) == 0) continue;
+                // A failed rollback of a member, before it changed
+                // anything (#410's maybe-prepared failure).
+                if (fault.shouldFail("prep-rollback")) {
+                    rolled = false;
+                    continue;
+                }
                 conn.rollBackMember(m, &saved[m], deadline) catch {
                     rolled = false;
                 };
@@ -7934,13 +7962,25 @@ pub const Conn = struct {
         return if (o == .unknown and holdOf(&holds, &xid) != null) .prepared else o;
     }
 
+    /// `xid`'s recorded outcome (`committed`, `aborted` or `unknown`),
+    /// read in the open transaction, holds ignored: for `zova info`, which
+    /// reads the whole set under one transaction (#410).
+    pub fn recordedOutcome(conn: *Conn, xid: Xid) Error!Outcome {
+        for (0..max_members) |m| {
+            if (!conn.has(m)) continue;
+            const o = try conn.outcomeOn(m, &xid);
+            if (o != .unknown) return o;
+        }
+        return .unknown;
+    }
+
     /// Delete `xid`'s outcome record once the coordinator no longer needs
     /// it; the id is then `unknown`, and must still never be reused.
     /// `Busy` while `xid` is held. False if there was no record.
     pub fn forgetOutcome(conn: *Conn, xid: Xid) Error!bool {
         if (conn.mode != .cwal or conn.role != .writer or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         const holds = conn.holdsNow();
-        if (holdOf(&holds, &xid) != null) return error.Busy;
+        if (holdOf(&holds, &xid) != null and !fault.mutated("prep-forget-held-ok")) return error.Busy;
         const found = try conn.lookupOutcomeAt(&xid);
         if (found[0] == .unknown) return false;
         const m = found[1];
@@ -8010,7 +8050,7 @@ pub const Conn = struct {
     /// A commit first checks each write member's base identity (#405):
     /// if a member's base changed since the prepare, nothing is applied,
     /// the sidecar and the hold stay, `Stats.base_mismatches` counts it
-    /// and the call fails with `ProtocolViolation`. That is an invariant
+    /// and the call fails with `MemberChanged`. That is an invariant
     /// violation to investigate, not an abort: an abort, which applies
     /// nothing, still resolves the transaction.
     ///
@@ -8018,7 +8058,7 @@ pub const Conn = struct {
     /// write member; an abort: the lowest, which records it) must still
     /// have its prepare's store identity (#407): another store at the slot,
     /// or another incarnation of it, refuses the resolution the same way
-    /// (`Stats.identity_mismatches`, `ProtocolViolation`, nothing applied,
+    /// (`Stats.identity_mismatches`, `MemberChanged`, nothing applied,
     /// the sidecar and the hold kept).
     pub fn resolveOutcome(conn: *Conn, xid: Xid, commit_it: bool) Error!Resolution {
         if (conn.mode != .cwal or conn.role != .writer or conn.replica or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
@@ -8140,7 +8180,7 @@ pub const Conn = struct {
             if (now != null and std.mem.eql(u8, &now.?, &m.store)) continue;
             conn.stats.identity_mismatches += 1;
             conn.log("resolve: member {d} is not the prepare's store", .{m.slot});
-            return error.ProtocolViolation;
+            return error.MemberChanged;
         }
     }
 

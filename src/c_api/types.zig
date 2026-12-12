@@ -92,6 +92,9 @@ pub const zova_status = enum(c_int) {
     REPLICATION_NEEDS_BOOTSTRAP = 107,
     REPLICATION_STANDBY = 108,
     REPLICATION_ENVELOPE_CORRUPT = 109,
+    PREPARED_ID_IN_USE = 110,
+    PREPARED_MEMBER_CHANGED = 111,
+    PREPARE_REPLICATED = 112,
 };
 
 pub const zova_step_result = enum(c_int) {
@@ -896,6 +899,44 @@ pub const ZOVA_REPLICATION_TOKEN_LEN = 64;
 
 pub const zova_replication_token = extern struct {
     bytes: [ZOVA_REPLICATION_TOKEN_LEN]u8 = @splat(0),
+};
+
+// Prepared transactions (#410).
+pub const ZOVA_PREPARED_XID_LEN = 16;
+
+pub const zova_prepared_xid = extern struct {
+    bytes: [ZOVA_PREPARED_XID_LEN]u8 = @splat(0),
+};
+
+pub const ZOVA_PREPARED_OUTCOME_UNKNOWN: u32 = 0;
+pub const ZOVA_PREPARED_OUTCOME_PREPARED: u32 = 1;
+pub const ZOVA_PREPARED_OUTCOME_COMMITTED: u32 = 2;
+pub const ZOVA_PREPARED_OUTCOME_ABORTED: u32 = 3;
+
+pub const ZOVA_PREPARED_COMMIT: u32 = 1;
+pub const ZOVA_PREPARED_ABORT: u32 = 2;
+
+pub const zova_prepared_member = extern struct {
+    member: u32 = 0,
+    name: ?[*:0]const u8 = null,
+};
+
+pub const zova_database_begin_preparable_request = extern struct {
+    db: ?*zova_database = null,
+    reads: ?[*]const zova_prepared_member = null,
+    read_count: usize = 0,
+    writes: ?[*]const zova_prepared_member = null,
+    write_count: usize = 0,
+};
+
+pub const zova_prepared_resolution = extern struct {
+    outcome: u32 = ZOVA_PREPARED_OUTCOME_UNKNOWN,
+    recorded: c_int = 0,
+};
+
+pub const zova_prepared_transaction = extern struct {
+    xid: zova_prepared_xid = .{},
+    installed: c_int = 0,
 };
 
 pub const ZOVA_STANDBY_RECEIVED: u32 = 0;

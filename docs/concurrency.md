@@ -440,6 +440,144 @@ begins and keeps it until the transaction ends:
   [Pool: writers and readers](#pool-writers-and-readers). Its writers follow
   these same rules.
 
+## Prepared transactions
+
+Alpha in the 2.0 pre-releases (#410). A read-write handle on a CWAL set can
+take part in a two-phase commit run by an external coordinator. The
+coordinator names each transaction with a 128-bit id (`xid`). Zova is a
+participant only: it prepares, then commits or aborts when told to, and it
+reports what it recorded. It does not log decisions for the coordinator.
+
+The names below are the Zig and JavaScript ones; the C ABI
+(`zova_database_begin_preparable`, `_prepare_transaction`,
+`_resolve_prepared`, `_prepared_outcome`, `_forget_prepared`,
+`_prepared_list`), Rust, Python and Go wrap the same calls.
+
+1. `beginPreparable(scope)` starts a transaction that declares the members
+   it reads and the members it writes (at least one): main, or a bound store
+   by kind and name. A member it writes is read too. It waits up to the busy
+   timeout for its members and never fails with `Conflict`. A call that
+   reaches an undeclared member fails. `commit` and `rollback` end it as
+   usual.
+2. `prepareTransaction(xid)` ends that transaction whatever the result. On
+   success its changes are durable but invisible, and every member it wrote
+   is held until the transaction is resolved.
+3. `resolvePrepared(xid, commit | abort)` records the decision and releases
+   the holds. Any writer handle of the set can call it, in this process or
+   another, including after a crash and reopen.
+4. `preparedOutcome(xid)` reports `prepared` (in doubt), `committed`,
+   `aborted` or `unknown`; a read-only handle may ask.
+   `preparedTransactions()` lists the outstanding ids, and `zova info` and
+   `zova doctor` show each with its state. `forgetPrepared(xid)` deletes a
+   recorded outcome once the coordinator no longer needs it.
+
+Prepared transactions are refused on plain-WAL sets (`Misuse`), on read-only
+handles (`ReadOnly`), on replication-enabled sets
+(`ZOVA_PREPARE_REPLICATED`) and on standbys (`ZOVA_REPLICATION_STANDBY`).
+Replication cannot be enabled, and CWAL cannot be disabled, while a prepared
+transaction is outstanding (`Misuse`). These restrictions stay until
+replication can carry prepared transactions across a promotion. The browser
+package does not offer prepared transactions.
+
+### When a prepare fails
+
+A failed prepare rolls its transaction back, but ending the local
+transaction does not mean that no durable prepare exists. The status says
+which case applies:
+
+- **Nothing was prepared:** `InvalidArgument` (an all-zero id), `Misuse`,
+  `ReadOnly`, `Busy`, `Conflict`, `ZOVA_PREPARED_ID_IN_USE`,
+  `ZOVA_PREPARE_REPLICATED` and `ZOVA_REPLICATION_STANDBY`. Vote no. Every
+  binding offers this test (`isDefinitelyNotPrepared` and its equivalents).
+- **Maybe prepared:** any other status, such as an I/O error or
+  `ZOVA_COMMIT_SET_BROKEN`. The prepare may have become durable before the
+  failure. Ask `preparedOutcome(xid)`, from a new handle if this one is
+  broken. `prepared` means it is in doubt and held: resolve it as the
+  coordinator decides. `unknown` means it never became durable.
+
+### Coordinator contract
+
+- One coordinator decides each id. It must make its decision durable in its
+  own log before it resolves any participant, and it must send every
+  participant the same decision.
+- Resolution can be retried: a repeat returns the recorded outcome with
+  `recorded` false. If the other decision was recorded first, the call
+  changes nothing and returns that recorded outcome. A coordinator that sees
+  an outcome other than the one it sent has violated this contract.
+- `prepared` means in doubt: the participant holds the transaction and has
+  recorded no outcome yet. Only the coordinator's log settles it. A
+  participant never decides an in-doubt transaction on its own, on a
+  timeout or on reopen. A recovering coordinator resolves every id that
+  `preparedTransactions()` lists; one it has no record of is presumed
+  aborted.
+- `unknown` means the id is neither held nor recorded. It was never
+  prepared, its prepare failed before it was durable, or its outcome was
+  forgotten. Resolving an `unknown` id records nothing and returns
+  `unknown`.
+- A duplicate id at prepare (one that is held or recorded) is refused with
+  `ZOVA_PREPARED_ID_IN_USE` and rolls the transaction back.
+- A commit resolution first checks that every member it writes is still the
+  store, at the same base, that was prepared. If one is not, the call fails
+  with `ZOVA_PREPARED_MEMBER_CHANGED`, nothing is applied, and the
+  transaction stays prepared and held. That is an invariant violation to
+  investigate, not an ordinary retryable conflict and not an abort. Once
+  the original store is back, a retry resolves the transaction. An abort
+  still resolves it.
+
+### No reuse after forget
+
+An id must never be reused, including after `forgetPrepared`. Once an
+outcome is forgotten, the id reads as `unknown`, so a late or repeated
+resolution for its old transaction can no longer be told apart from one for
+a new transaction under the same id. Forget an id only after every
+participant has acknowledged its outcome and the coordinator will never ask
+about it again. `forgetPrepared` fails with `Busy` while the id is held: an
+unresolved prepared transaction is never discarded.
+
+### Holds and Busy
+
+While a transaction is prepared, the members it wrote are held.
+
+- A prepared-member write refusal returns ZOVA_BUSY immediately, regardless of the configured busy timeout.
+- The transaction remains open and may continue operating on other members, subject to normal isolation checks.
+- Retrying the refused write inside the same OCC transaction is not a valid retry strategy: it returns Busy while the hold exists and Conflict after resolution.
+- To perform that write, the caller must restart the transaction after resolution.
+- A prepare-time read-hold refusal is different: it rolls back the transaction and constitutes an immediate no vote.
+
+Reads of a held member see its last committed state. A membership change
+cannot remove a member a prepared transaction reads or writes, nor detach a
+store it writes (`Busy`), until the transaction is resolved.
+
+### Notifications and change tracking
+
+A prepared transaction delivers no process-local notifications: they are
+discarded at the prepare, and its later commit, from whichever handle
+resolves it, delivers none either. Its durable effects apply with its
+commit, change tracking included: tracked tables record its changes as part
+of that commit, as for any other.
+
+### Copies of a set with prepared transactions (fail closed)
+
+A prepared transaction belongs to the installation of main it was prepared
+on. A file-level copy, a restore or a move to another file system gives main
+a new identity, but a rename on the same file system does not. A read-write
+open of a set whose outstanding prepared transactions belong to another
+installation is refused with `ZOVA_COMMIT_SET_NEEDS_REPAIR`. The detail names
+the ids, and nothing is read, changed or discarded. Two copies therefore
+never act as the same participant. A read-only open succeeds, and
+`zova info` and `zova doctor` list the outstanding ids as belonging to
+another installation. Salvage reports them and carries none into its output.
+Only the original installation can resolve them. A copy taken while no
+transaction is prepared opens as an ordinary set of its own. A copy of a
+closed set must include the `<main>-prep/` directory.
+
+### Lost participants
+
+An unavailable participant never permits reversing a durable decision. A
+decided commit stays authoritative, and the participant is reported as
+unavailable or unresolved until it can be resolved. Recovery from unmanaged
+copies with outstanding prepares is outside 2.0.
+
 ## Notifications and change detection
 
 Notifications are in memory and never leave the process.

@@ -1,0 +1,154 @@
+use std::path::PathBuf;
+use zova::{
+    is_definitely_not_prepared, Database, Decision, OpenOptions, PreparedMember, PreparedOutcome,
+    ReplicationOptions, Resolution, Scope, Status,
+};
+
+fn temp_path(name: &str) -> PathBuf {
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "zova-rust-prepared-{}-{}-{name}.zova",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    path
+}
+
+fn fail_if_cwal_required() {
+    assert!(
+        std::env::var("ZOVA_REQUIRE_CWAL").as_deref() != Ok("1"),
+        "ZOVA_REQUIRE_CWAL=1, but the native library was built without CWAL"
+    );
+}
+
+fn main_scope() -> Scope {
+    Scope {
+        reads: Vec::new(),
+        writes: vec![PreparedMember::Main],
+    }
+}
+
+fn count(db: &mut Database) -> i64 {
+    let mut stmt = db.prepare("select count(*) from t").unwrap();
+    stmt.step().unwrap();
+    stmt.column_i64(0).unwrap()
+}
+
+#[test]
+fn prepared_statuses_have_their_stable_values_and_names() {
+    for (status, code, name) in [
+        (Status::PreparedIdInUse, 110, "ZOVA_PREPARED_ID_IN_USE"),
+        (
+            Status::PreparedMemberChanged,
+            111,
+            "ZOVA_PREPARED_MEMBER_CHANGED",
+        ),
+        (Status::PrepareReplicated, 112, "ZOVA_PREPARE_REPLICATED"),
+    ] {
+        assert_eq!(status.raw(), code);
+        assert_eq!(Status::from_raw(code), status);
+        assert_eq!(status.name(), name);
+    }
+}
+
+#[test]
+fn prepare_resolve_forget_and_the_busy_points() {
+    let path = temp_path("round-trip");
+    let mut db = Database::create(&path).unwrap();
+    db.set_busy_timeout(5000).unwrap();
+    db.exec("create table t(x)").unwrap();
+    let xid = [0x51u8; 16];
+    match db.begin_preparable(&main_scope()) {
+        Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
+            fail_if_cwal_required();
+            return;
+        }
+        other => other.unwrap(),
+    }
+    db.exec("insert into t values (1)").unwrap();
+    db.prepare_transaction(&xid).unwrap();
+    assert_eq!(count(&mut db), 0);
+    assert_eq!(
+        db.prepared_outcome(&xid).unwrap(),
+        PreparedOutcome::Prepared
+    );
+    let listed = db.prepared_transactions().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].xid, xid);
+    assert!(listed[0].installed);
+
+    // A held member: Busy at once; the transaction stays open; a retry in
+    // it is Busy, then Conflict after resolution.
+    let mut other = Database::open_with_options(
+        &path,
+        OpenOptions {
+            busy_timeout_ms: 5000,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    other.begin().unwrap();
+    let started = std::time::Instant::now();
+    let err = other.exec("insert into t values (9)").unwrap_err();
+    assert_eq!(err.status(), Some(Status::Busy));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(
+        other.exec("insert into t values (9)").unwrap_err().status(),
+        Some(Status::Busy)
+    );
+    // Never forgotten while held.
+    assert_eq!(
+        db.forget_prepared(&xid).unwrap_err().status(),
+        Some(Status::Busy)
+    );
+
+    assert_eq!(
+        db.resolve_prepared(&xid, Decision::Commit).unwrap(),
+        Resolution {
+            outcome: PreparedOutcome::Committed,
+            recorded: true
+        }
+    );
+    // The opposite decision returns the recorded outcome.
+    assert_eq!(
+        db.resolve_prepared(&xid, Decision::Abort).unwrap(),
+        Resolution {
+            outcome: PreparedOutcome::Committed,
+            recorded: false
+        }
+    );
+    assert_eq!(
+        other.exec("insert into t values (9)").unwrap_err().status(),
+        Some(Status::Conflict)
+    );
+    other.rollback().unwrap();
+    other.exec("insert into t values (9)").unwrap();
+    assert_eq!(count(&mut db), 2);
+
+    // A recorded id is in use: nothing prepared.
+    db.begin_preparable(&main_scope()).unwrap();
+    db.exec("insert into t values (2)").unwrap();
+    let err = db.prepare_transaction(&xid).unwrap_err();
+    assert_eq!(err.status(), Some(Status::PreparedIdInUse));
+    assert!(is_definitely_not_prepared(&err));
+
+    assert!(db.forget_prepared(&xid).unwrap());
+    assert!(!db.forget_prepared(&xid).unwrap());
+    assert_eq!(db.prepared_outcome(&xid).unwrap(), PreparedOutcome::Unknown);
+    assert_eq!(
+        db.prepared_outcome(&[0; 16]).unwrap_err().status(),
+        Some(Status::InvalidArgument)
+    );
+    drop(other);
+
+    // A replication-enabled set refuses.
+    db.enable_replication(ReplicationOptions::default())
+        .unwrap();
+    assert_eq!(
+        db.begin_preparable(&main_scope()).unwrap_err().status(),
+        Some(Status::PrepareReplicated)
+    );
+}

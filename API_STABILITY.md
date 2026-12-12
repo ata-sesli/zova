@@ -91,6 +91,17 @@ native binding wraps it; in JavaScript, `AsyncDatabase` offers every database
 call, `Producer.run` works on the worker thread pool, and `Standby` is
 synchronous.
 
+Prepared transactions (`zova_database_begin_preparable`,
+`_prepare_transaction`, `_resolve_prepared`, `_prepared_outcome`,
+`_forget_prepared`, `_prepared_list` and the statuses 110–112) are an alpha
+surface in the 2.0 pre-releases;
+[Prepared transactions](docs/concurrency.md#prepared-transactions) describes
+the participant contract. Names and shapes may still change until
+2.0.0-beta.1 freezes them. They need CWAL, so the platform limits above
+apply, and the browser package does not offer them. Every native binding
+wraps them; in JavaScript, `AsyncDatabase` offers the calls that need no
+transaction (resolve, outcome, forget and list).
+
 ## Errors and statuses
 
 - C status numbers and their meanings are stable throughout 1.x. New statuses
@@ -148,6 +159,12 @@ synchronous.
     a read-write open of a standby; open it read-only) and
     `_ENVELOPE_CORRUPT` (109: a damaged envelope; fetch it again). The header
     documents the reaction to each one.
+  - Prepared-transaction statuses (alpha, numbered 110–112):
+    `ZOVA_PREPARED_ID_IN_USE` (110: the id is held or recorded; ids are never
+    reused), `ZOVA_PREPARED_MEMBER_CHANGED` (111: a commit resolution found a
+    store it writes changed since the prepare; an invariant violation, not a
+    retryable conflict, and the transaction stays prepared) and
+    `ZOVA_PREPARE_REPLICATED` (112: the set has replication enabled).
 
   Each reaches the caller with a message: SQLite's, recorded when the call
   failed, or a fixed Zova message when SQLite reported nothing.
