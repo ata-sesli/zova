@@ -446,7 +446,7 @@ test "record checks refuse each malformed field" {
         .{ .off = rec, .size = 4, .value = 0 }, // kind 0
         .{ .off = rec, .size = 4, .value = 3 }, // kind 3
         .{ .off = rec + 4, .size = 4, .value = 3 }, // outcome 3
-        .{ .off = rec + 8, .size = 4, .value = 0x05 }, // xid not ascending
+        .{ .off = rec + 8, .size = 4, .value = 0x09 }, // xid not ascending (09.. > 05 bb..)
         .{ .off = 2468 + 8, .size = 4, .value = 0x05 }, // xid repeats
         .{ .off = prep + 4, .size = 4, .value = 1 }, // member count is not |wmask|
         .{ .off = prep + 24, .size = 8, .value = 0 }, // marker number 0
