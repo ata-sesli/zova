@@ -626,3 +626,257 @@ Not changed and still open: `Tracker.reclaim` (maintenance) deletes log
 rows in one statement with a statement journal; on large logs it spills
 to a temporary file too (most remaining temporary-file bytes in these
 runs; untimed here).
+
+## Qualification (2026-12-12)
+
+The user decided to start qualification without another general
+optimization round. The per-workload G3 limits below are **provisional
+candidates only**. They are not approved G3 limits and do not change the
+G3 limits above. Final numbers will be set after this report. G2 stays
+unchanged.
+
+| workload | one-row (us) | batched I/U/D (us/row) | batched REPLACE (us/row) |
+|---|---|---|---|
+| rowid logged | 50 | 4 | 8 |
+| rowid retained | 60 | 5 | 8 |
+| rowid enforced | 80 | 4 | 8 |
+| composite logged | 50 | 8 | 20 |
+| composite retained | 75 | 10 | 25 |
+
+Multi-table transactions: per-table budget in principle, and the 1/2/4/8
+scaling must stay roughly linear.
+
+Method for every table here:
+
+- 7 interleaved passes, medians;
+- ReleaseFast, `/dev/shm`, no eatmydata, not pinned;
+- `bench-change-capture <dir> <variants> 7 [plain|cwal]`;
+- overhead is measured against the matching untracked baseline for the
+  same protocol (rowid minus `none`, keyed minus `keyed_none`,
+  multiN_logged minus multiN_none);
+- spread is max - min over the 7 passes.
+
+### Single writer, plain WAL and CWAL
+
+| variant | protocol | absolute one-row I/U/D/R | overhead one-row I/U/D/R | overhead batched I/U/D/R | max spread one-row; batched | candidate |
+|---|---|---|---|---|---|---|
+| none | plain | 22.5 / 16.7 / 21.9 / 26.9 (batched 1.11 / 0.65 / 1.02 / 1.98) | | | | |
+| none | cwal | 23.5 / 17.5 / 22.6 / 28.1 (batched 1.17 / 0.70 / 1.09 / 2.07) | | | | |
+| untracked_log (G2) | plain / cwal | | about 0 / 0.2..0.5 | about 0 / 0.03..0.08 | | |
+| logged | plain | | 30.9 / 30.3 / 30.7 / 37.6 | 2.91 / 2.40 / 2.70 / 5.74 | 3.2; 1.05 | pass |
+| logged | cwal | 54.6 / 48.6 / 53.7 / 66.2 | 31.1 / 31.1 / 31.1 / 38.1 | 2.65 / 2.31 / 2.47 / 5.49 | 2.4; 0.55 | pass |
+| retained | plain | | 30.7 / 39.1 / 39.0 / 52.9 | 3.49 / 3.81 / 4.16 / 6.46 | 5.1; 1.90 | pass |
+| retained | cwal | 55.0 / 58.8 / 63.2 / 82.6 | 31.5 / 41.3 / 40.6 / 54.5 | 3.34 / 3.54 / 3.70 / 6.32 | 3.3; 0.58 | pass |
+| enforced | plain | | 47.2 / 47.5 / 47.6 / 66.4 | 2.90 / 2.40 / 2.70 / 5.59 | 7.7; 0.62 | pass |
+| enforced | cwal | 71.5 / 65.2 / 71.1 / 94.8 | 48.0 / 47.7 / 48.5 / 66.8 | 2.59 / 2.33 / 2.47 / 5.39 | 5.4; 0.33 | pass |
+| keyed_none | plain | 24.1 / 17.5 / 22.5 / 24.5 (batched 2.07 / 1.75 / 1.62 / 3.43) | | | | |
+| keyed_none | cwal | 25.2 / 18.5 / 23.3 / 25.4 (batched 2.17 / 1.75 / 1.67 / 3.47) | | | | |
+| keyed | plain | | 35.0 / 34.7 / 35.6 / 42.3 | 5.47 / 5.47 / 5.92 / 16.01 | 18.9; 1.50 | pass |
+| keyed | cwal | 60.8 / 54.7 / 60.5 / 67.8 | 35.5 / 36.2 / 37.1 / 42.4 | 5.53 / 5.71 / 6.21 / 16.10 | 3.5; 0.85 | pass |
+| keyed_retained | plain | | 34.8 / 43.5 / 44.3 / 58.5 | 6.44 / 7.94 / 8.60 / 20.79 | 7.5; 3.27 | pass |
+| keyed_retained | cwal | 62.1 / 64.6 / 70.2 / 88.4 | 36.8 / 46.1 / 46.9 / 63.0 | 6.51 / 8.26 / 8.80 / 21.22 | 4.2; 0.71 | pass |
+
+- CWAL adds about 1 us to the untracked baseline itself.
+- Tracking overhead under CWAL equals plain WAL's within noise. There is
+  no new CWAL-specific single-writer cost.
+- The keyed one-row spread of 18.9 (plain) was not reproduced by the
+  CWAL run (3.5).
+
+Fixed glibc trim threshold
+(`GLIBC_TUNABLES=glibc.malloc.trim_threshold=67108864`, plain, 7
+passes): within noise of the default.
+
+| variant | one-row I/U/D/R | batched I/U/D/R |
+|---|---|---|
+| logged | 31.0 / 30.6 / 30.8 / 38.2 | 2.88 / 2.46 / 2.78 / 5.54 |
+| retained | 30.9 / 39.8 / 39.8 / 52.3 | 3.59 / 3.88 / 4.10 / 6.58 |
+| enforced | 47.1 / 47.3 / 47.1 / 66.8 | 2.98 / 2.43 / 2.68 / 5.48 |
+| keyed | 34.3 / 35.3 / 36.6 / 41.8 | 5.49 / 5.33 / 6.05 / 16.03 |
+| keyed_retained | 34.9 / 43.8 / 44.6 / 59.6 | 6.47 / 8.04 / 8.70 / 20.67 |
+
+### Multi-table transactions
+
+multiN_logged minus multiN_none; each timed transaction writes `t` and
+N - 1 more tracked tables. A benchmark defect inflated the earlier
+multiN_none baselines by about 1 us: they attached the legacy capture's
+preupdate hook. The rows below come from the corrected benchmark.
+
+| tables | plain one-row I/U/D/R | per table (I) | plain batched I/U/D/R | per table (I) | cwal one-row I | per table | cwal batched I | per table |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 32.5 / 32.3 / 32.6 / 41.0 | 32.5 | 2.72 / 2.40 / 2.75 / 5.68 | 2.72 | 33.2 | 33.2 | 2.61 | 2.61 |
+| 2 | 66.4 / 64.7 / 64.7 / 74.3 | 33.2 | 5.19 / 4.79 / 5.26 / 7.99 | 2.60 | 66.0 | 33.0 | 4.86 | 2.43 |
+| 4 | 133.1 / 131.4 / 129.6 / 140.3 | 33.3 | 10.03 / 9.72 / 10.14 / 13.24 | 2.51 | 130.7 | 32.7 | 10.37 | 2.59 |
+| 8 | 287.8 / 284.1 / 282.2 / 293.8 | 36.0 | 22.36 / 21.67 / 21.84 / 25.61 | 2.80 | 282.5 | 35.3 | 22.25 | 2.78 |
+
+The overhead is approximately linear. At 8 tables the per-table cost is
+about 9 % above the 1-to-4-table cost. Spreads: one-row at most 27
+(plain multi4_logged) and at most 10.9 (cwal); batched at most 1.6.
+
+### Multi-writer CWAL (`bench-change-capture <dir> mw 7`)
+
+Each writer does 2000 transactions. Latency is per transaction; retries
+are counted per operation.
+
+| scenario | untracked p50 / p99 | tracked p50 / p99 | delta p50 / p99 | wall per commit untracked -> tracked | retries/op untracked -> tracked |
+|---|---|---|---|---|---|
+| solo (one writer, `t`) | 34.7 / 49.8 | 71.4 / 107.8 | +36.7 / +58.0 | 35.8 -> 72.4 | 0 -> 0 |
+| same (two writers, both `t`) | 32.7 / 48.1 | 74.0 / 133.8 | +41.3 / +85.7 | 34.7 -> 79.3 | 0.012 -> 0.006 |
+| (second writer) | 32.2 / 47.3 | 77.5 / 131.9 | +45.3 / +84.6 | | 0.010 -> 0.006 |
+| split (`t` writer) | 33.0 / 44.4 | 68.8 / 107.2 | +35.9 / +62.8 | 58.7 -> 78.6 | 0.26 -> 0.57 |
+| (vector-store writer, untracked) | 77.3 / 142.5 | 76.6 / 152.4 | -0.7 / +9.9 | | 0 -> 0 |
+| prepared (2PC: prepare, then resolve) | 305 / 448 | 460 / 706 | +155 / +258 | 316 -> 463 | 0 -> 0 |
+| prepared4 (also 4 untracked tables) | 405 / 623 | 562 / 1146 | +157 / +523 | 420 -> 569 | 0 -> 0 |
+
+- Correctness:
+  - every run finished with no errors;
+  - CWAL correctness is checked by the suite, not here: the CWAL
+    snapshot oracles with two writers in `change_tracking_tests.zig` and
+    `change_tracking_prepare_tests.zig`;
+  - the benchmark only measures.
+- Two-writer contention on the same member adds about 5 to 9 us p50
+  above solo tracking, and p99 roughly +25.
+- Split (different members): the vector writer is unaffected.
+- The `t` writer already retries untracked (0.26/op, spread 1.5). CWAL
+  causes that, and tracking does not: it raises the rate to about 0.57,
+  plausibly through the longer commit.
+- New CWAL-specific cost: prepared transactions.
+  - Tracking adds about 155 us p50 to a prepared transaction, against
+    about 36 us to a direct commit.
+  - `prepared4` shows that each extra untracked table written in a
+    prepare costs about 25 us p50 (405 - 305 = 100 for four).
+  - Tracking's added pages (log, revision index, summary and state) at
+    about 25 us each account for the p50 delta. This is consistent with
+    the measurements but not proven per page.
+  - The prepared4 tracked p99 (+523) is stable across passes (spread
+    29). It is not attributed and needs a closer look before G3
+    approval if prepared latency is in scope.
+
+### Tracker.reclaim (`bench-change-capture <dir> reclaim <rows> [plain|cwal]`)
+
+Setup:
+
+- build a log of `rows` keys in 1000-row transactions;
+- move 100k keys (UPDATE in 1000-row transactions with a lagging
+  consumer);
+- acknowledge at head, then call `maintain` until the log is empty;
+- the log ends empty in every run;
+- "temp" is the default file temp store or `temp_store = memory`.
+
+| run | key | build untracked -> tracked (us/row, first -> last 10 txns) | move untracked -> tracked (us/row) | ack (ms) | calls | call p50 / p99 / max (ms) | us per reclaimed row |
+|---|---|---|---|---|---|---|---|
+| 100k plain, file | rowid | 1.18..1.29 -> 4.15..10.62 | 0.70 -> 11.19 | 3.0 | 97 | 2.8 / 4.3 / 4.3 | 2.72 |
+| 100k plain, memory | rowid | | 11.38 | 2.9 | 97 | 2.8 / 4.4 / 4.4 | 2.74 |
+| 100k plain, file | keyed | 2.28..3.78 -> 7.81..15.15 | 2.46 -> 15.37 | 8.3 | 97 | 7.2 / 9.8 / 9.8 | 6.95 |
+| 100k plain, memory | keyed | | 15.77 | 6.9 | 97 | 5.8 / 7.8 / 7.8 | 5.58 |
+| 1M plain, file | rowid | 1.17..1.42 -> 5.08..10.97 | 1.26 -> 12.37 | 3.9 | 976 | 2.9 / 4.2 / 5.3 | 2.90 |
+| 1M plain, memory | rowid | | 12.67 | 3.8 | 976 | 2.9 / 4.2 / 6.5 | 2.91 |
+| 1M plain, file | keyed | 2.17..3.92 -> 7.34..17.65 | 3.39 -> 17.74 | 8.2 | 976 | 7.7 / 10.3 / 14.4 | 7.65 |
+| 1M plain, memory | keyed | | 18.34 | 6.8 | 976 | 6.2 / 8.0 / 11.1 | 6.18 |
+| 1M cwal, file | rowid | 1.22..1.45 -> 4.27..11.18 | 1.15 -> 12.61 | 9.5 | 976 | 3.0 / 4.4 / 6.3 | 2.96 |
+| 1M cwal, memory | rowid | | 12.87 | 7.5 | 976 | 2.9 / 4.9 / 6.1 | 2.92 |
+| 1M cwal, file | keyed | 2.24..4.00 -> 7.56..17.82 | 3.40 -> 18.00 | 8.2 | 976 | 7.7 / 10.0 / 12.2 | 7.66 |
+| 1M cwal, memory | keyed | | 18.93 | 6.9 | 976 | 6.3 / 8.3 / 11.3 | 6.25 |
+| 1M plain, btrfs disk, file | rowid | 9.05..5.53 -> 12.49..17.06 | 13.65 -> 25.70 | 11.5 | 976 | 8.3 / 26.6 / 73.2 | 9.02 |
+| 1M plain, btrfs disk, memory | rowid | | 49.95 | 11.5 | 976 | 8.2 / 29.7 / 39.0 | 8.84 |
+| 1M plain, btrfs disk, file | keyed | 12.83..27.34 -> 15.27..44.03 | 21.45 -> 42.58 | 17.0 | 976 | 16.3 / 158 / 594 | 22.79 |
+| 1M plain, btrfs disk, memory | keyed | | 52.53 | 19.3 | 976 | 14.6 / 73.7 / 1526 | 22.04 |
+
+Findings:
+
+- Reclaim cost per row is flat from 100k to 1M rows and equal under
+  plain WAL and CWAL:
+  - about 2.9 us per row for rowid keys;
+  - 5.6 to 7.7 us per row for composite text keys.
+- Each call reclaims about 1024 rows (R = 1024). Calls take about 3 ms
+  (rowid) or 6 to 8 ms (keyed) at p50, and at most 14 ms on `/dev/shm`.
+- Temp file against `temp_store = memory`: no difference for rowid keys;
+  memory is about 20 % faster for keyed keys.
+- Disk-backed (database and `SQLITE_TMPDIR` on btrfs, real fsync):
+  - reclaim costs 9 (rowid) and 22 (keyed) us per row, with outlier
+    calls up to 0.6 s (file temp) and 1.5 s (memory temp, keyed);
+  - the untracked builds on the same disk slow down too (keyed
+    untracked 12.8 -> 27.3 us per row);
+  - the outliers point to filesystem flush stalls rather than reclaim
+    itself, and `temp_store = memory` does not remove them. This is
+    not proven.
+- Temporary-file bytes: strace of the 100k run, all six samples with
+  `SQLITE_TMPDIR` on disk:
+  - 48 MB of `etilqs_*` temp writes against 726 MB of WAL and 235 MB of
+    database writes;
+  - temp writes are about 7 % of WAL bytes and are not split by phase.
+- The tracked build cost per row rises from about 4 to 11 us over the
+  first 100k rows, then stays flat to 1M. This is B-tree depth and cache
+  behaviour, not growth with log size.
+- No substantive maintenance problem, so no redesign.
+
+### Correctness qualification
+
+OR IGNORE and constraint failures:
+
+- The flush uses `UPDATE OR IGNORE` (moves) and `INSERT OR IGNORE`
+  (inserts) on the log. OR IGNORE skips a row on any constraint
+  failure, not only the intended primary-key conflict.
+- A new test checks the log schema for rowid, composite and quoted-type
+  tables: only the primary key and `rev NOT NULL` constrain it. There is
+  no CHECK, UNIQUE (beyond the primary key), foreign key, generated
+  column or DEFAULT expression, exactly one non-unique revision index,
+  no STRICT, and only the after-delete trigger.
+- Key columns can't be NULL:
+  - a nullable rowid-table PRIMARY KEY is refused (Unsupported, tested);
+  - WITHOUT ROWID keys are NOT NULL;
+  - a NULL key passed directly to `_zova_ct_acc_add` names no row and
+    logs nothing (tested).
+- This found two defects in #408's own log DDL (the code is not on
+  main), both now fixed:
+  1. The log copied each key's declared type text. A quoted type such
+     as `"check(0)"` became a CHECK constraint on the log, and OR IGNORE
+     then dropped every key silently (0 log rows, and `verify()` still
+     held).
+  2. A STRICT table's `ANY` key got NUMERIC affinity in the log, which
+     merged `'1'` and `1` into one key (2 log rows for 3 keys).
+  - Fix: the log declares each key column's affinity (SQLite's
+    determination rules; STRICT `ANY` -> blob), with the key's
+    collation.
+  - Mutation `declared-type` restores the copied type, and the test
+    "declared-type mutation: the log drops or merges keys" fails.
+
+Poisoning:
+
+- Test "a flush failing after any step leaves no partial write, at every
+  flush point":
+  - fault injected after each flush step (moves, insert, summaries,
+    counters);
+  - at each flush point (COMMIT xSync, mid-statement `flush_bytes`,
+    read flush);
+  - for rowid and composite keys, with a move and a new key in the same
+    flush.
+- COMMIT and statement faults end with the transaction rolled back and
+  the log, summaries and state equal to before. A read-flush fault rolls
+  back its own savepoint and the transaction then commits. Redoing the
+  work gives the reference state.
+- Mutation `no-poison` makes "no-poison mutation: a statement's failed
+  flush commits partial writes" fail.
+
+Prepared transactions:
+
+- Test "a prepare that moves retained keys and enforces the budget
+  resolves like a direct commit":
+  - a composite NOCASE table with a lagging consumer and a 3-key budget;
+  - a prepared upsert moves a retained key (`'K'` matches `'k'`) and
+    adds one, exceeding the budget, so it expires the consumer and
+    advances the floor;
+  - commit resolution and resolution by the next opener after a restart
+    give the direct-commit state;
+  - abort restores the prior state;
+  - while prepared, another handle sees Busy and the unchanged state.
+- The existing prepare tests cover a refused prepare (duplicate id),
+  resolution retries with the same and the opposite decision, restart
+  recovery and a prepare whose key flush fails.
+
+Suites (local, eatmydata):
+
+- the complete `zig build test`: 94/94 steps, 1334 of 1342 tests passed,
+  8 skipped, 15 minutes;
+- this includes `test-change-capture` with the named mutation tests
+  (`no-poison`, `declared-type` and the earlier ones), and the CWAL,
+  replication and crash steps.

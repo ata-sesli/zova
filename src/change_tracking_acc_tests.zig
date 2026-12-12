@@ -339,6 +339,104 @@ test "a flush that fails inside a statement undoes the statement" {
     try testing.expect(try m.expectKeys("4"));
 }
 
+/// The log, its revision summaries and the table's state row, as text.
+fn snapshot(m: *Conn, composite: bool, buf: []u8) ![]const u8 {
+    var b: [1024]u8 = undefined;
+    var stmt = try m.db.prepare(try std.fmt.bufPrintSentinel(&b,
+        \\select coalesce((select group_concat(x, ',') from (select quote(k0){s} || ':' || rev as x from _zova_ct_log_{d} order by 1)), '')
+        \\  || '|' || coalesce((select group_concat(rev || ':' || rows || ':' || bytes, ',') from (select * from _zova_ct_rev_{d} order by rev)), '')
+        \\  || '|' || (select rev || ',' || floor || ',' || rows_retained || ',' || bytes_retained || ',' || rows_reclaimable || ',' || bytes_reclaimable
+        \\    from _zova_ct_state where id = {d})
+    , .{ if (composite) " || '/' || quote(k1)" else "", m.id, m.id, m.id }, 0));
+    defer stmt.deinit();
+    _ = try stmt.step();
+    const text = stmt.columnText(0);
+    @memcpy(buf[0..text.len], text);
+    return buf[0..text.len];
+}
+
+const FaultSite = enum { commit, statement, read };
+
+/// A flush that fails after `step`'s writes, at `site`, in a transaction
+/// that moves a retained key and inserts a new one. A failed COMMIT rolls
+/// back; a failed statement poisons the transaction, which must roll back;
+/// a failed read flush undoes itself and the transaction commits. Either
+/// way no partial write survives: the state equals the state of the same
+/// work without the fault. True if a defect shows.
+fn stepFault(mutation: acc_mod.Mutation, composite: bool, site: FaultSite, step: acc_mod.FlushStep) !bool {
+    const schema = if (composite)
+        "create table t(a text collate nocase, b integer, v, primary key(a, b)) without rowid;"
+    else
+        rowid_schema;
+    const seed = if (composite) "insert into t values ('k', 1, 0), ('k', 2, 0), ('k', 3, 0)" else "insert into t values (1, 0), (2, 0), (3, 0)";
+    const upsert = if (composite)
+        "insert into t values ('K', 1, 5), ('k', 10, 5) on conflict(a, b) do update set v = excluded.v"
+    else
+        "insert into t values (1, 5), (10, 5) on conflict(id) do update set v = excluded.v";
+    var expected_buf: [1024]u8 = undefined;
+    const expected = blk: {
+        var r = try Conn.init(schema, .none);
+        defer r.deinit();
+        _ = try r.tracker.register(r.id, "c", .{}, 0);
+        try r.db.exec(seed);
+        try r.db.exec(upsert);
+        break :blk try snapshot(&r, composite, &expected_buf);
+    };
+
+    var m = try Conn.init(schema, mutation);
+    defer m.deinit();
+    _ = try m.tracker.register(m.id, "c", .{}, 0);
+    try m.db.exec(seed);
+    var before_buf: [1024]u8 = undefined;
+    const before = try snapshot(&m, composite, &before_buf);
+    if (site == .statement) m.tracker.acc.flush_bytes = 1;
+    try m.db.exec("begin");
+    if (site != .statement) try m.db.exec(upsert);
+    m.tracker.acc.fail_flush_after = step;
+    switch (site) {
+        .commit => try testing.expectError(error.SqliteError, m.db.exec("commit")),
+        .statement => {
+            try testing.expectError(error.SqliteError, m.db.exec(upsert));
+            // Poisoned: COMMIT fails.
+            if (m.db.exec("commit")) |_| return true else |_| {}
+        },
+        .read => {
+            try testing.expectError(error.SqliteError, m.tracker.page(m.id, "c", null, 10));
+            try m.db.exec("commit");
+        },
+    }
+    try testing.expect(m.tracker.acc.fail_flush_after == null);
+    if (!m.autocommit()) try m.db.exec("rollback");
+    var buf: [1024]u8 = undefined;
+    if (site != .read) {
+        if (!std.mem.eql(u8, try snapshot(&m, composite, &buf), before)) return true;
+        if (!try m.tracker.verify(m.id)) return true;
+        m.tracker.acc.flush_bytes = acc_mod.default_flush_bytes;
+        try m.db.exec(upsert);
+    }
+    if (!std.mem.eql(u8, try snapshot(&m, composite, &buf), expected)) return true;
+    return !try m.tracker.verify(m.id);
+}
+
+test "a flush failing after any step leaves no partial write, at every flush point" {
+    for ([_]bool{ false, true }) |composite| {
+        for (std.enums.values(FaultSite)) |site| {
+            for (std.enums.values(acc_mod.FlushStep)) |step| {
+                if (try stepFault(.none, composite, site, step)) {
+                    std.debug.print("defect: composite {} site {s} step {s}\n", .{ composite, @tagName(site), @tagName(step) });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
+}
+
+test "no-poison mutation: a statement's failed flush commits partial writes" {
+    var any = false;
+    for (std.enums.values(acc_mod.FlushStep)) |step| any = any or try stepFault(.no_poison, true, .statement, step);
+    try testing.expect(any);
+}
+
 test "a tracker detached with keys buffered leaves the transaction unable to commit" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -415,6 +513,56 @@ test "value keys are one log row per key under the log's collation and affinity"
     try testing.expectEqual(@as(i64, 3), try m.int("select count(*) from _zova_ct_log_{d} where rev = 3", .{m.id}));
     try testing.expect(try m.tracker.verify(m.id));
     try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from _zova_ct_log_{d} where typeof(k3) = 'blob'", .{m.id}));
+}
+
+// The flush writes the log with UPDATE OR IGNORE and INSERT OR IGNORE
+// (no statement journal). OR IGNORE must skip nothing but keys already in
+// the log: the log has no constraint but its primary key and NOT NULL
+// columns, and no tracked key is NULL.
+test "a log's only constraints are its primary key and NOT NULL, so OR IGNORE skips only logged keys" {
+    for ([_][:0]const u8{
+        rowid_schema,
+        "create table t(a text collate nocase not null, b numeric not null, v, primary key(a, b));",
+        "create table t(a text collate nocase, b blob, v, primary key(a, b)) without rowid;",
+    }) |schema| {
+        var m = try Conn.init(schema, .none);
+        defer m.deinit();
+        // No CHECK, UNIQUE, foreign key or generated column; one unique
+        // index (the primary key) and the non-unique revision index.
+        try testing.expectEqual(@as(i64, 0), try m.int(
+            "select count(*) from sqlite_schema where tbl_name = '_zova_ct_log_{d}' and type = 'table'" ++
+                " and (sql like '%check%' or sql like '%unique%' or sql like '%references%' or sql like '% as (%' or sql like '%default%')",
+            .{m.id},
+        ));
+        try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from pragma_foreign_key_list('_zova_ct_log_{d}')", .{m.id}));
+        try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from pragma_table_xinfo('_zova_ct_log_{d}') where hidden <> 0", .{m.id}));
+        // Indexes: the primary key's (none for an integer primary key) and
+        // the non-unique revision index.
+        const rowid = std.mem.eql(u8, schema, rowid_schema);
+        try testing.expectEqual(@as(i64, if (rowid) 0 else 1), try m.int("select count(*) from pragma_index_list('_zova_ct_log_{d}') where \"unique\"", .{m.id}));
+        try testing.expectEqual(@as(i64, if (rowid) 0 else 1), try m.int("select count(*) from pragma_index_list('_zova_ct_log_{d}') where origin = 'pk'", .{m.id}));
+        try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from pragma_index_list('_zova_ct_log_{d}') where origin = 'c' and not \"unique\" and partial = 0", .{m.id}));
+        try testing.expectEqual(@as(i64, if (rowid) 1 else 2), try m.int("select count(*) from pragma_index_list('_zova_ct_log_{d}')", .{m.id}));
+        // Not STRICT: a key value never fails a type check.
+        try testing.expectEqual(@as(i64, 0), try m.int("select strict from pragma_table_list('_zova_ct_log_{d}')", .{m.id}));
+        // Its only trigger keeps the reclaimable counters on DELETE.
+        try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from sqlite_schema where type = 'trigger' and tbl_name = '_zova_ct_log_{d}'", .{m.id}));
+        try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from sqlite_schema where type = 'trigger' and tbl_name = '_zova_ct_log_{d}' and sql like '%after delete%'", .{m.id}));
+    }
+    // A nullable key column cannot be tracked.
+    var n = try Conn.init(rowid_schema, .none);
+    defer n.deinit();
+    try n.db.exec("create table n(a text, b integer, primary key(a, b))");
+    try testing.expectError(error.Unsupported, n.tracker.track("n", big));
+}
+
+test "a NULL key added directly names no row and logs nothing; the commit logs the rest" {
+    var m = try Conn.init("create table t(a text, b integer, v, primary key(a, b)) without rowid;", .none);
+    defer m.deinit();
+    try m.execf("begin; insert into t values ('x', 1, 0); select _zova_ct_acc_add({d}, null, 2); select _zova_ct_acc_add({d}, 'y', null); commit", .{ m.id, m.id });
+    try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from _zova_ct_log_{d}", .{m.id}));
+    try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from _zova_ct_log_{d} where k0 = 'x' and k1 = 1", .{m.id}));
+    try testing.expect(try m.tracker.verify(m.id));
 }
 
 test "a table's first key in a transaction and its repeats are one key" {

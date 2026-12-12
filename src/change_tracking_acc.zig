@@ -145,9 +145,12 @@ pub const Error = error{
     /// A flush failed earlier in this transaction.
     Poisoned,
     Corrupt,
-    /// Test fault (`Registry.fail_next_flush`).
+    /// Test fault (`Registry.fail_next_flush`, `fail_flush_after`).
     Fault,
 };
+
+/// The writing steps of a flush (`Registry.fail_flush_after`).
+pub const FlushStep = enum { moves, insert, summaries, counters };
 
 /// A buffer position: keys held and their cost.
 const Pos = struct { keys: usize = 0, bytes: usize = 0 };
@@ -435,6 +438,8 @@ pub const Registry = struct {
     poisoned: bool = false,
     /// Test fault: the next flush fails after writing the log rows.
     fail_next_flush: bool = false,
+    /// Test fault: the next flush fails right after this step's writes.
+    fail_flush_after: ?FlushStep = null,
     stats: Stats = .{},
 
     pub const Stats = struct {
@@ -637,6 +642,7 @@ pub const Registry = struct {
                         if (c.sqlite3_changes64(self.db) != 1) return error.Corrupt;
                     }
                 }
+                try self.faultAfter(.moves);
                 // Every key moved: none is new.
                 if (moves.items.len == keys.len) break :write;
                 const ins = try self.stmt(acc, .insert);
@@ -646,6 +652,7 @@ pub const Registry = struct {
                 const inserted = c.sqlite3_changes64(self.db);
                 added[0] += inserted;
                 added[1] += inserted * rowid_row_bytes;
+                try self.faultAfter(.insert);
             } else {
                 // The table serves the keys as rows: the old revisions of the
                 // log rows they name, their moves, then the new rows.
@@ -699,6 +706,7 @@ pub const Registry = struct {
                         if (c.sqlite3_changes64(self.db) != 1) return error.Corrupt;
                     }
                 }
+                try self.faultAfter(.moves);
                 // Every key moved its own row: none is new.
                 if (own_rows == acc.scan.len) break :write;
                 // The new rows. With no row at `cur` before, the revision's
@@ -731,6 +739,7 @@ pub const Registry = struct {
                 }
                 added[0] += inserted[0];
                 added[1] += inserted[1];
+                try self.faultAfter(.insert);
             }
         }
         if (self.fail_next_flush) {
@@ -765,6 +774,7 @@ pub const Registry = struct {
             _ = c.sqlite3_bind_int64(add_s, 3, added[1]);
             try done(add_s);
         }
+        try self.faultAfter(.summaries);
         // Retained history grows by the new rows and those moved from
         // reclaimable; the enforcement trigger fires on this update.
         const grown = [2]i64{ added[0] - moved_retained[0], added[1] - moved_retained[1] };
@@ -776,6 +786,13 @@ pub const Registry = struct {
             _ = c.sqlite3_bind_int64(counters, 4, reclaimed[1]);
             try done(counters);
         }
+        try self.faultAfter(.counters);
+    }
+
+    fn faultAfter(self: *Registry, step: FlushStep) Error!void {
+        if (self.fail_flush_after != step) return;
+        self.fail_flush_after = null;
+        return error.Fault;
     }
 
     const Buffered = union(enum) { ok, nomem, mismatch, flush: Error };

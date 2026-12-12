@@ -30,6 +30,12 @@ const Set = struct {
     /// In place. Main with `t` tracked (consumer `c` registered) and
     /// `plain`, bound to a vector store with collection `v`; CWAL; closed.
     fn init(set: *Set) !Id {
+        return set.initWith(false);
+    }
+
+    /// `init`; with `composite`, also `w` (a NOCASE composite key, tracked
+    /// under a 3-key budget, consumer `c`).
+    fn initWith(set: *Set, composite: bool) !Id {
         set.* = .{ .tmp = testing.tmpDir(.{}) };
         errdefer set.tmp.cleanup();
         set.main = try test_support.testingDbPath(&set.buffers[0], set.tmp.sub_path[0..], "main.zova");
@@ -41,6 +47,7 @@ const Set = struct {
             try db.bindVectorStore(vectors);
             _ = try test_support.testingUseWal(&db);
             try db.exec("create table t(id integer primary key, v); create table plain(id integer primary key)");
+            if (composite) try db.exec("create table w(a text collate nocase, b integer, v, primary key(a, b)) without rowid");
             try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
         }
         var db = try Database.open(set.main);
@@ -50,6 +57,11 @@ const Set = struct {
         defer tracker.deinit();
         const id = try tracker.track("t", budgets);
         _ = try tracker.register(id, "c", .{}, 0);
+        if (composite) {
+            const w = try tracker.track("w", .{ .keys = 3, .bytes = 1_000_000 });
+            _ = try tracker.register(w, "c", .{}, 0);
+            return w;
+        }
         return id;
     }
 
@@ -318,4 +330,90 @@ test "a prepare whose key flush fails leaves no vote, no hold and no log row" {
     try testing.expectEqual(head + 2, try b.drain(id, &keys));
     try testing.expectEqualSlices(i64, &.{3}, keys.items);
     try b.verify(id);
+}
+
+/// `w`'s log, revision summaries and state row, as text.
+fn wState(h: *Handle, id: Id, buf: []u8) ![]const u8 {
+    var b: [1024]u8 = undefined;
+    var stmt = try h.db.prepare(try std.fmt.bufPrintSentinel(&b,
+        \\select coalesce((select group_concat(x, ',') from (select quote(k0) || '/' || k1 || ':' || rev as x from _zova_ct_log_{d} order by 1)), '')
+        \\  || '|' || coalesce((select group_concat(rev || ':' || rows || ':' || bytes, ',') from (select * from _zova_ct_rev_{d} order by rev)), '')
+        \\  || '|' || (select rev || ',' || floor || ',' || rows_retained || ',' || bytes_retained || ',' || rows_reclaimable || ',' || bytes_reclaimable
+        \\    from _zova_ct_state where id = {d})
+    , .{ id, id, id }, 0));
+    defer stmt.deinit();
+    if (try stmt.step() != .row) return error.NoRow;
+    const text = stmt.columnText(0);
+    @memcpy(buf[0..text.len], text);
+    return buf[0..text.len];
+}
+
+/// Four single-key revisions of `w` (over its 3-key budget), then one
+/// transaction that changes a retained key spelled in another case (a
+/// move) and adds a key: committed directly, or prepared and then
+/// committed, aborted, or committed by the next opener after a restart.
+/// The flush runs the moves, the insert, the summaries and the budget
+/// enforcement inside the prepare. Returns the state after it.
+fn wRun(outcome: enum { direct, commit, abort, restart }, buf: []u8) ![]const u8 {
+    var set: Set = undefined;
+    const id = try set.initWith(true);
+    defer set.deinit();
+    var before_buf: [1024]u8 = undefined;
+    var before: []const u8 = undefined;
+    const xid = xidOf(6);
+    {
+        const a = try Handle.open(&set);
+        defer a.close();
+        for (1..5) |k| {
+            var q: [96]u8 = undefined;
+            try a.db.exec(try std.fmt.bufPrintSentinel(&q, "insert into w values ('k', {d}, 0)", .{k}, 0));
+        }
+        try a.verify(id);
+        before = try wState(a, id, &before_buf);
+        const work = "insert into main.w values ('K', 3, 1), ('k', 9, 1) on conflict(a, b) do update set v = excluded.v";
+        if (outcome == .direct) {
+            try a.db.exec("begin");
+            try a.db.exec(work);
+            try a.db.exec("commit");
+        } else {
+            const conn = a.db.cwal_conn.?;
+            try conn.beginDeclared(1, 1);
+            try conn.exec(work);
+            try conn.prepare(xid);
+            if (outcome != .restart) {
+                const b = try Handle.open(&set);
+                defer b.close();
+                try testing.expectError(error.Busy, b.db.exec("insert into w values ('z', 1, 0)"));
+                try testing.expectEqualStrings(before, try wState(b, id, buf));
+                try testing.expectEqual(if (outcome == .commit) cwal_set.Conn.Outcome.committed else cwal_set.Conn.Outcome.aborted, (try b.resolve(xid, outcome == .commit)).outcome);
+            }
+        }
+    }
+    const b = try Handle.open(&set);
+    defer b.close();
+    if (outcome == .restart) {
+        try testing.expectEqual(cwal_set.Conn.Outcome.prepared, try b.db.cwal_conn.?.lookupOutcome(xid));
+        try testing.expectEqualStrings(before, try wState(b, id, buf));
+        try testing.expectEqual(cwal_set.Conn.Outcome.committed, (try b.resolve(xid, true)).outcome);
+    }
+    try b.verify(id);
+    const after = try wState(b, id, buf);
+    if (outcome == .abort) try testing.expectEqualStrings(before, after);
+    return after;
+}
+
+test "a prepare that moves retained keys and enforces the budget resolves like a direct commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var direct_buf: [1024]u8 = undefined;
+    const direct = try wRun(.direct, &direct_buf);
+    // The move and the insert are in the log, at one new revision.
+    try testing.expect(std.mem.indexOf(u8, direct, "'k'/3:5") != null);
+    try testing.expect(std.mem.indexOf(u8, direct, "'k'/9:5") != null);
+    // Enforcement advanced the floor: (rev, floor, ...) is not (5, 0, ...).
+    const state = direct[std.mem.lastIndexOfScalar(u8, direct, '|').? + 1 ..];
+    try testing.expect(!std.mem.startsWith(u8, state, "5,0,"));
+    var buf: [1024]u8 = undefined;
+    try testing.expectEqualStrings(direct, try wRun(.commit, &buf));
+    try testing.expectEqualStrings(direct, try wRun(.restart, &buf));
+    _ = try wRun(.abort, &buf);
 }
