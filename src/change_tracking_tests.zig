@@ -13,6 +13,7 @@ const cwal_set = @import("database/cwal_set.zig");
 const test_support = @import("zova_test_support.zig");
 const capture_mod = @import("change_capture.zig");
 const tracking = @import("change_tracking.zig");
+const acc_mod = @import("change_tracking_acc.zig");
 const workload = @import("change_capture_tests.zig");
 
 const c = sqlite.c;
@@ -185,10 +186,11 @@ test "the log copies the key's declared types and collations" {
 /// Random transactions with savepoints, ROLLBACK TO, failing statements and
 /// rollbacks, small budgets (so enforcement runs), acks and maintenance:
 /// after every transaction the counters and summaries equal a recount.
-fn accountingRun(seed: u64, mutation: tracking.Mutation) !bool {
+fn accountingRun(seed: u64, mutation: tracking.Mutation, flush_bytes: usize) !bool {
     var m = try Conn.memory("create table t(id integer primary key, v integer, u integer unique);");
     defer m.deinit();
     m.tracker.mutation = mutation;
+    m.tracker.acc.flush_bytes = flush_bytes;
     const id = try m.tracker.track("t", .{ .keys = 12, .bytes = 600 });
     _ = try m.tracker.register(id, "c", .{}, 0);
     var prng = std.Random.DefaultPrng.init(seed);
@@ -245,11 +247,15 @@ fn accountingRun(seed: u64, mutation: tracking.Mutation) !bool {
 }
 
 test "counters and summaries equal a recount through savepoints, failures and rollbacks" {
-    for ([_]u64{ 1, 2, 3 }) |seed| try testing.expect(!try accountingRun(seed, .none));
+    for ([_]u64{ 1, 2, 3 }) |seed| try testing.expect(!try accountingRun(seed, .none, acc_mod.default_flush_bytes));
+    // Every key flushed as it is buffered: flushes inside statements and
+    // savepoints that are then undone.
+    for ([_]u64{ 4, 5 }) |seed| try testing.expect(!try accountingRun(seed, .none, 1));
+    try testing.expect(!try accountingRun(6, .none, 100));
 }
 
 test "delete-counter mutation: reclaimed rows stay counted" {
-    try testing.expect(try accountingRun(1, .delete_counter));
+    try testing.expect(try accountingRun(1, .delete_counter, acc_mod.default_flush_bytes));
 }
 
 // ------------------------------------------------------------ enforcement
@@ -297,6 +303,9 @@ test "the summary-step allowance is transaction-wide across ROLLBACK TO and fail
     defer m.deinit();
     const id = try m.tracker.track("t", .{ .keys = 45, .bytes = 1_000_000 });
     for (0..40) |i| try m.execf("insert into t values ({d}, 0, null)", .{i});
+    // Flush every key as it is buffered: steps are spent inside the
+    // statements and savepoints that ROLLBACK TO and failures undo.
+    m.tracker.acc.flush_bytes = 1;
     try m.db.exec("begin");
     // Spend 5 steps, then undo them.
     try m.db.exec("savepoint s");
@@ -806,6 +815,8 @@ test "format-16 validation of the tracking objects" {
         "drop table _zova_ct_rev_1",
         "drop trigger _zova_ct_1_e",
         "drop index _zova_ct_log_1_rev",
+        "drop table _zova_ct_acc_1",
+        "drop table _zova_ct_acc_1; create table _zova_ct_acc_1(k0)",
         "create table _zova_ct_log_9(k0 integer primary key)",
         "insert into _zova_ct_consumers values (9, 'x', 0, 0, null, 0, 0, 0)",
         "update _zova_ct_state set floor = rev + 1 where id = 1",
@@ -969,10 +980,11 @@ const Mirror = struct {
 
 const OracleResult = struct { statements: u64 = 0, failed: u64 = 0, conflicts: u64 = 0, checks: u64 = 0, mismatches: i64 = 0, reinits: u64 = 0 };
 
-/// Writers run the capture workload in random transactions (interleaved on
-/// two handles under CWAL); two consumers on another connection keep
-/// mirrors.
-fn oracle(backing: enum { memory, cwal }, seed: u64, rounds: usize, budgets: tracking.Budgets) !OracleResult {
+/// Writers run the capture workload in random transactions with random
+/// savepoints (interleaved on two handles under CWAL); two consumers on
+/// another connection keep mirrors. `flush_bytes` sets the writers' key
+/// buffer flush threshold (1: every key flushes as it is buffered).
+fn oracle(backing: enum { memory, cwal }, seed: u64, rounds: usize, budgets: tracking.Budgets, flush_bytes: usize) !OracleResult {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -1016,6 +1028,7 @@ fn oracle(backing: enum { memory, cwal }, seed: u64, rounds: usize, budgets: tra
             opened += 1;
         }
     }
+    for (conns[0..opened]) |*conn| conn.tracker.acc.flush_bytes = flush_bytes;
     try conns[0].db.exec(workload.base_rows);
 
     const reader = &conns[if (backing == .cwal) 2 else 0];
@@ -1032,12 +1045,24 @@ fn oracle(backing: enum { memory, cwal }, seed: u64, rounds: usize, budgets: tra
         // CWAL the reader catches up, without acking, while it is open.
         const w = r.uintLessThan(usize, writers);
         var open: [2]bool = .{ false, false };
+        var depth: u32 = 0;
         if (r.uintLessThan(u32, 4) != 0) {
             try conns[w].db.begin();
             open[w] = true;
         }
         for (0..1 + r.uintLessThan(usize, 10)) |_| {
             if (backing == .cwal and r.uintLessThan(u32, 6) == 0) try mirrors[r.uintLessThan(usize, mirrors.len)].step(1 + r.uintLessThan(u32, 8), false);
+            if (open[w] and r.uintLessThan(u32, 4) == 0) {
+                const sp = r.uintLessThan(u32, 3);
+                if (sp == 0 or depth == 0) {
+                    try conns[w].execf("savepoint s{d}", .{depth});
+                    depth += 1;
+                } else {
+                    const level = r.uintLessThan(u32, depth);
+                    try conns[w].execf("{s} s{d}", .{ if (sp == 1) "release" else "rollback to", level });
+                    depth = if (sp == 1) level else level + 1;
+                }
+            }
             const op = try workload.randomOp(r, &buf);
             result.statements += 1;
             conns[w].db.exec(op) catch |err| {
@@ -1049,7 +1074,10 @@ fn oracle(backing: enum { memory, cwal }, seed: u64, rounds: usize, budgets: tra
                     open[w] = false;
                 }
             };
-            if (open[w] and c.sqlite3_get_autocommit(conns[w].db.handle) != 0) open[w] = false;
+            if (open[w] and c.sqlite3_get_autocommit(conns[w].db.handle) != 0) {
+                open[w] = false;
+                depth = 0;
+            }
         }
         if (open[w]) {
             const end = if (r.uintLessThan(u32, 5) == 0) "rollback" else "commit";
@@ -1076,7 +1104,7 @@ fn oracle(backing: enum { memory, cwal }, seed: u64, rounds: usize, budgets: tra
 
 test "snapshot oracle: consumers' mirrors equal the tables at every catch-up" {
     for ([_]u64{ 1, 2 }) |seed| {
-        const result = try oracle(.memory, seed, 400, big);
+        const result = try oracle(.memory, seed, 400, big, acc_mod.default_flush_bytes);
         if (result.mismatches != 0) std.debug.print("seed {d}: {any}\n", .{ seed, result });
         try testing.expectEqual(@as(i64, 0), result.mismatches);
         try testing.expect(result.checks > 1000);
@@ -1086,7 +1114,7 @@ test "snapshot oracle: consumers' mirrors equal the tables at every catch-up" {
 }
 
 test "snapshot oracle under small budgets: expired consumers reinitialize, live ones miss nothing" {
-    const result = try oracle(.memory, 3, 400, .{ .keys = 3, .bytes = 100_000 });
+    const result = try oracle(.memory, 3, 400, .{ .keys = 3, .bytes = 100_000 }, acc_mod.default_flush_bytes);
     if (result.mismatches != 0) std.debug.print("{any}\n", .{result});
     try testing.expectEqual(@as(i64, 0), result.mismatches);
     try testing.expect(result.reinits > 0);
@@ -1094,8 +1122,26 @@ test "snapshot oracle under small budgets: expired consumers reinitialize, live 
 
 test "under CWAL, snapshot oracle with two interleaved writers" {
     if (!cwal_set.available) return error.SkipZigTest;
-    const result = try oracle(.cwal, 4, 300, big);
+    const result = try oracle(.cwal, 4, 300, big, acc_mod.default_flush_bytes);
     if (result.mismatches != 0) std.debug.print("{any}\n", .{result});
     try testing.expectEqual(@as(i64, 0), result.mismatches);
     try testing.expect(result.checks > 500);
+}
+
+test "snapshot oracle with every key flushed as it is buffered, through savepoints and failed statements" {
+    for ([_]u64{ 5, 6 }) |seed| {
+        const result = try oracle(.memory, seed, 400, big, 1);
+        if (result.mismatches != 0) std.debug.print("seed {d}: {any}\n", .{ seed, result });
+        try testing.expectEqual(@as(i64, 0), result.mismatches);
+        try testing.expect(result.failed > 50);
+    }
+    const small = try oracle(.memory, 7, 400, .{ .keys = 3, .bytes = 100_000 }, 1);
+    try testing.expectEqual(@as(i64, 0), small.mismatches);
+}
+
+test "under CWAL, snapshot oracle with two writers flushing every key" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const result = try oracle(.cwal, 8, 300, big, 1);
+    if (result.mismatches != 0) std.debug.print("{any}\n", .{result});
+    try testing.expectEqual(@as(i64, 0), result.mismatches);
 }

@@ -282,3 +282,40 @@ test "a prepare outstanding at restart is held by the next opener and resolves i
     try b.db.exec("insert into t values (4, 'b')");
     try b.verify(id);
 }
+
+test "a prepare whose key flush fails leaves no vote, no hold and no log row" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set: Set = undefined;
+    const id = try set.init();
+    defer set.deinit();
+    const a = try Handle.open(&set);
+    defer a.close();
+    const b = try Handle.open(&set);
+    defer b.close();
+    var keys: std.ArrayList(i64) = .empty;
+    defer keys.deinit(testing.allocator);
+
+    try b.db.exec("insert into t values (1, 'x')");
+    const head = try b.drain(id, &keys);
+    try b.tracker.ack(id, "c", head, 0);
+    // The flush runs in COMMIT's xSync, before the commit hook takes the
+    // write set and before the prepare records anything.
+    const xid = xidOf(5);
+    a.tracker.acc.fail_next_flush = true;
+    try testing.expectError(error.Sqlite, a.prepare(xid, 3));
+    if (@import("sqlite.zig").c.sqlite3_get_autocommit(a.db.cwal_conn.?.db.?) == 0) try a.db.cwal_conn.?.exec("rollback");
+    try testing.expectEqual(cwal_set.Conn.Outcome.unknown, try b.db.cwal_conn.?.lookupOutcome(xid));
+    // Not held: the other handle writes main.
+    try b.db.exec("insert into t values (2, 'b')");
+    try testing.expectEqual(head + 1, try b.drain(id, &keys));
+    try testing.expectEqualSlices(i64, &.{2}, keys.items);
+    try testing.expectEqual(@as(i64, 0), try b.int("select count(*) from t where id = 3"));
+    try b.verify(id);
+    // The id is still free, and the next prepare logs its key.
+    try a.prepare(xid, 3);
+    try testing.expectEqual(cwal_set.Conn.Outcome.committed, (try b.resolve(xid, true)).outcome);
+    try b.tracker.ack(id, "c", head + 1, 0);
+    try testing.expectEqual(head + 2, try b.drain(id, &keys));
+    try testing.expectEqualSlices(i64, &.{3}, keys.items);
+    try b.verify(id);
+}

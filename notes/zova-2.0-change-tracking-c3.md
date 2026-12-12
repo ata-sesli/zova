@@ -14,8 +14,10 @@ In short:
 - Objects live in `main`, named by a stable tracking id
   (`_zova_ct_state.id`, AUTOINCREMENT, never reused): the log
   `_zova_ct_log_<id>` with the table's native key types and collations,
-  the revision summary `_zova_ct_rev_<id>`, log triggers `_li/_lu/_ld`
-  that keep four exact counters, and the enforcement trigger `_e`.
+  the revision summary `_zova_ct_rev_<id>`, the accumulator virtual table
+  `_zova_ct_acc_<id>` (design V, adopted 2026-12-12; section "Production
+  V" below), the log trigger `_ld` for the reclaimable counters, and the
+  enforcement trigger `_e`.
 - Change capture (C2) calls the log through a sink. Its BEFORE guards
   allocate one revision per writing transaction at the first tracked
   write (`txid` compared in SQL, so ROLLBACK TO allocates it again) and
@@ -304,3 +306,103 @@ Correctness implications if V were adopted:
 - Production needs value keys (composite, text): deduplication must
   follow the key columns' collations (or move into the flush SQL), which
   the integer-only prototype does not cover.
+
+## Production V (adopted 2026-12-12)
+
+The user adopted V for C3 (decision 1) with revised G3 qualification
+limits: one-row transaction +50 us; batched insert, update and delete
++4 us/row; batched replace +8 us/row; G2 unchanged. `exp/c3-accounting-v`
+stays as evidence and is not merged. Production code:
+`src/change_tracking_acc.zig` (accumulator, module, functions, flush) and
+its tests `src/change_tracking_acc_tests.zig`.
+
+### Enrollment through a function (RENAME decision, option B)
+
+V's first production cut had the capture triggers insert into
+`_zova_ct_acc_<id>`. SQLite reparses every trigger on ALTER TABLE RENAME
+and RENAME COLUMN, so a connection without the module could no longer
+rename any table or column in a database with tracking. The user chose
+option B (2026-12-12): no trigger names a virtual table.
+
+- Capture triggers call `_zova_ct_acc_add(id, k0, ...)`
+  (SQLITE_UTF8 | SQLITE_INNOCUOUS). A table's first key in a transaction
+  runs one cached nested `insert into main._zova_ct_acc_<id>` that joins
+  the virtual table to the transaction (`xBegin`, then `xSavepoint` at the
+  current level); later keys go to the buffer directly. `joined` is set by
+  `xBegin` and the join insert and cleared at every transaction end, so a
+  first statement that fails or is rolled back to joins again.
+- Finding: C2's delete and pending triggers drained REPLACE keys through
+  the table-valued `_zova_ct_drain(...)`, which also broke a foreign
+  RENAME ("no such table: main._zova_ct_drain"). The tracker's sink now
+  drains through the scalar `_zova_ct_acc_drain(id, 'main', tag)`, which
+  takes the buffered keys with `Capture.take`. C2's generic sink keeps the
+  virtual-table drain; on main C2 is reachable only from its tests and
+  benchmark.
+- Fail closed: a connection without the functions gets "no such function"
+  from every tracked write and changes nothing; with them but no tracker
+  for the table, the function or table refuses.
+- Tests: a plain connection renames an untracked table and column, both
+  tracked tables (rowid; composite text NOCASE + integer WITHOUT ROWID)
+  and their key and non-key columns; its tracked writes fail with "no
+  such function"; afterwards the tracker writes both tables in one
+  transaction, status reports the new names, log and verification are
+  exact, and schema validation passes. Mutations: `vtab_triggers` (the
+  rename fails), `no_join`, `keep_joined`.
+
+### Memory
+
+Each open savepoint level buffers less than `flush_bytes` (1 MiB) of
+distinct keys before a threshold flush; a released level merged into its
+parent holds up to twice that until its next check. Repeated changes to
+one key are buffered once. Test: 50,000-row and 20,000-row statements,
+2,000 statements and 20 repeated 100-row updates in one transaction,
+nested savepoints, with a 16 KiB threshold; peak below 128 KiB, the
+`unbounded_buffer` mutation exceeds it.
+
+### G2/G3 qualification (production V with option B)
+
+`zig build bench-change-capture -Doptimize=ReleaseFast -- /dev/shm`, 7
+interleaved passes in a fixed variant order, medians, plain WAL, default
+glibc malloc settings (the qualifying result). Deltas in microseconds;
+`keyed*` against `keyed_none` (composite text + integer key WITHOUT
+ROWID), `multi_logged` against `multi_none` (each transaction also
+writes a second tracked table), others against `none`.
+
+| Metric | `untracked_log` (G2) | `logged` | `retained` | `enforced` | `keyed` | `keyed_retained` | `multi_logged` | Limit |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| One-row txn, insert | +0.0 | +37.8 | +38.2 | +66.9 | +48.8 | +48.4 | +71.8 | +50 |
+| One-row txn, update | -0.0 | +37.6 | +48.8 | +68.7 | +49.3 | +62.6 | +72.5 | +50 |
+| One-row txn, delete | +0.1 | +37.6 | +48.6 | +67.1 | +50.2 | +61.3 | +72.1 | +50 |
+| One-row txn, replace | +0.5 | +46.3 | +59.8 | +97.0 | +56.5 | +74.8 | +80.5 | +50 |
+| Batched insert, per row | +0.0 | +3.07 | +3.84 | +3.15 | +6.14 | +11.16 | +3.64 | +4 |
+| Batched update, per row | +0.0 | +2.86 | +3.81 | +2.69 | +6.30 | +11.17 | +3.52 | +4 |
+| Batched delete, per row | +0.1 | +3.04 | +3.99 | +3.07 | +10.49 | +13.65 | +3.76 | +4 |
+| Batched replace, per row | +0.1 | +5.86 | +6.68 | +5.92 | +17.11 | +30.47 | +6.46 | +8 |
+
+`multi_logged` batched rows change two tracked keys each.
+
+- G2: met.
+- Rowid tables, no lagging consumer (`logged`): every limit met.
+- Lagging consumer (`retained`): batched met; one-row update and delete at
+  the limit, one-row replace +59.8 (over).
+- `enforced` (budget exceeded every transaction, reported separately):
+  batched met; one-row +67..97.
+- Composite text keys (`keyed`, `keyed_retained`): over the batched limits
+  (+6..17 us/row, +11..30 with a lagging consumer) and at or over the
+  one-row limit. Instrumented: the flush writes 3.1 us per key (log with
+  two text-keyed B-trees, RETURNING upsert, collation lookups), C2's
+  triggers and key copy most of the rest; the extra delete and replace
+  cost appears outside the accumulator (statement journals; lane C).
+- Two tracked tables per transaction (`multi_logged`): about +72..81 per
+  one-row transaction (two enrollments, two state rows, two logs and
+  summaries); per row within the batched limits.
+- Statement journals: each statement journal SQLite opens mallocs its
+  first 64 KiB chunk (`SQLITE_STMTJRNL_SPILL`). Under glibc's dynamic trim
+  threshold this trims and regrows the heap every transaction (19.6 k vs
+  108 `brk` calls in one run): +30 us per explicit transaction, depending
+  on what ran earlier in the process; seen when `multi_logged` ran first
+  in a one-pass process (+75 vs +40 us against `none`). A second full run
+  with `GLIBC_TUNABLES=glibc.malloc.trim_threshold=67108864` matched the
+  table within -0.3..+3.3 us (one-row) and -0.1..+1.0 us/row (batched;
+  `retained` batched delete +4.12), so the interleaved fixed-order result
+  above is not order-dependent. Spill settings belong to lane C.

@@ -445,6 +445,37 @@ pub const Capture = struct {
         return null;
     }
 
+    /// Keys moved out of a table's buffer.
+    pub const Taken = struct {
+        allocator: std.mem.Allocator,
+        /// Rowids for a rowid key, else `len` values per key.
+        rowid: bool,
+        len: usize,
+        rowids: std.ArrayList(i64),
+        values: std.ArrayList(*c.sqlite3_value),
+
+        pub fn count(k: *const Taken) usize {
+            return if (k.rowid) k.rowids.items.len else k.values.items.len / k.len;
+        }
+
+        pub fn deinit(k: *Taken) void {
+            for (k.values.items) |v| c.sqlite3_value_free(v);
+            k.values.deinit(k.allocator);
+            k.rowids.deinit(k.allocator);
+        }
+    };
+
+    /// Move the buffered keys of the table tagged `tag` out, as the drain
+    /// does: for a sink that drains through its own function (`Sink.drain`).
+    /// Null if the table is not tracked on this connection.
+    pub fn take(self: *Capture, schema: []const u8, tag: []const u8) ?Taken {
+        const t = self.findTag(schema, tag) orelse return null;
+        const k: Taken = .{ .allocator = self.allocator, .rowid = t.key.rowid, .len = t.key.len, .rowids = t.rowids, .values = t.values };
+        t.rowids = .empty;
+        t.values = .empty;
+        return k;
+    }
+
     /// Re-read the name, key and trigger order of every table in `schema`
     /// whose cookies are not the connection's current ones. No SQL: runs in
     /// the preupdate hook and in SQL functions.
@@ -914,19 +945,29 @@ fn drainRowid(cursor: ?*c.sqlite3_vtab_cursor, rowid: [*c]c.sqlite3_int64) callc
 
 /// Where captured keys go. Every capture trigger body runs `prelude`, then
 /// statements of the form
-/// `<insert> select <key columns><extra> [from _zova_ct_drain(...)] where <cond> <suffix>;`
+/// `<insert> select <open><key columns><close><extra> [from _zova_ct_drain(...)] where <cond> <suffix>;`
 /// The insert's columns take the key columns, in key order, then `extra`.
 /// `extra` must not add FROM terms (use scalar subqueries): a drain read
 /// more than once would see an empty buffer.
 pub const Sink = struct {
     /// Statements run first in every capture trigger, each ending in `;`.
     prelude: []const u8 = "",
-    /// `insert into <table>(<columns>)`.
+    /// `insert into <table>(<columns>)`, or empty for a plain select.
     insert: []const u8,
+    /// Text around the key columns in the select list, such as a function
+    /// call: `f(` and `)`.
+    open: []const u8 = "",
+    close: []const u8 = "",
     /// Select-list expressions after the key columns, starting with `, `.
     extra: []const u8 = "",
     /// Text after the WHERE clause, such as an ON CONFLICT clause.
     suffix: []const u8 = "",
+    /// When not empty, the statement (ending in `;`) that drains the
+    /// table's buffered keys in place of the insert from `_zova_ct_drain`;
+    /// it moves them out with `Capture.take`. No trigger then names a
+    /// virtual table, so a connection without this module can still rename
+    /// tables and columns (SQLite reparses every trigger).
+    drain: []const u8 = "",
     /// When not empty, the table also gets a BEFORE INSERT, UPDATE and
     /// DELETE trigger, which run `_zova_ct_guard` for every row and then,
     /// when `before_when` holds, these statements (each ending in `;`).
@@ -1009,9 +1050,9 @@ fn writeTriggers(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []c
         }
 
         fn row(g: @This(), prefix: []const u8, changed: bool) !void {
-            try g.w.print("{s} select ", .{g.sink.insert});
+            try g.w.print("{s} select {s}", .{ g.sink.insert, g.sink.open });
             try g.keys(prefix);
-            try g.w.print("{s} where ", .{g.sink.extra});
+            try g.w.print("{s}{s} where ", .{ g.sink.close, g.sink.extra });
             if (!changed) {
                 try g.w.writeAll("true");
             } else if (g.key.rowid) {
@@ -1023,9 +1064,10 @@ fn writeTriggers(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []c
         }
 
         fn drain(g: @This()) !void {
-            try g.w.print("{s} select ", .{g.sink.insert});
+            if (g.sink.drain.len != 0) return g.w.writeAll(g.sink.drain);
+            try g.w.print("{s} select {s}", .{ g.sink.insert, g.sink.open });
             for (0..g.key.len) |i| try g.w.print("{s}k{d}", .{ if (i == 0) "" else ", ", i });
-            try g.w.print("{s} from _zova_ct_drain({s}, {s}) where true {s};", .{ g.sink.extra, g.ls, g.lt, g.sink.suffix });
+            try g.w.print("{s}{s} from _zova_ct_drain({s}, {s}) where true {s};", .{ g.sink.close, g.sink.extra, g.ls, g.lt, g.sink.suffix });
         }
     };
     const g: Gen = .{ .w = w, .key = key, .names = names.items, .sink = sink, .ls = ls, .lt = lt };

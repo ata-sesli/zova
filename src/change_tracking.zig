@@ -18,15 +18,25 @@
 //!   PRIMARY KEY columns with their declared types and collations.
 //! - `_zova_ct_rev_<id>`: the revision summary, `(rev, rows, bytes)` for
 //!   every revision above the floor.
-//! - triggers `_zova_ct_<id>_{li,lu,ld}` on the log keep the counters and the
-//!   summary; `_zova_ct_<id>_e` on the state row enforces the budgets.
+//! - `_zova_ct_acc_<id>`: a `_zova_ct_acc` virtual table, the transaction's
+//!   changed keys in memory (`change_tracking_acc.zig`). The capture
+//!   triggers pass keys to `_zova_ct_acc_add`, never naming the table, so a
+//!   connection without the module can still rename tables and columns.
+//!   Its flushes write the log, the summary and the counters in aggregate.
+//! - trigger `_zova_ct_<id>_ld` on the log keeps the reclaimable counters;
+//!   `_zova_ct_<id>_e` on the state row enforces the budgets.
 //! - the capture triggers `_zova_ct_<id>_{i,u,d,pi,pu,bi,bu,bd}` on the table.
 //!
 //! # Revisions
 //!
 //! The first tracked write of a transaction allocates the table's next
 //! revision (`rev`, with `txid` = the transaction's `_zova_ct_txn()`); every
-//! key the transaction changes is logged at that revision. The state row is
+//! key the transaction changes is logged at that revision, when its buffer
+//! flushes: at COMMIT (`xSync`, before CWAL's commit hook takes the write
+//! set and checks its markers, and before a prepared transaction's page
+//! images are taken), when a savepoint level's keys reach the flush
+//! threshold, and before reads of the log inside the writing transaction
+//! (`page`, `verify`, `physicalPages`, `status`). The state row is
 //! written by every transaction that writes the table, so writers of one
 //! table are serialized (plain WAL: one writer; CWAL: a conflict), and
 //! revisions are committed in order. `txid` is compared in SQL, so a
@@ -46,8 +56,9 @@
 //! read them) from reclaimable history (at or below it; no consumer can).
 //! The four counters are exact and transactional. Both budgets apply to
 //! retained history.
-//! - Enforcement runs in the commit path, inside the writing statement: at
-//!   the first tracked write of a transaction and whenever a counter grows,
+//! - Enforcement runs in the commit path: at the first tracked write of a
+//!   transaction (inside that statement) and at every buffer flush that
+//!   changes a counter (the enforcement trigger fires once per flush),
 //!   while a counter exceeds its budget, the floor crosses at most
 //!   `summary_steps` (S) summaries in the whole transaction, expiring the
 //!   consumers it passes. No log row is deleted.
@@ -86,14 +97,17 @@
 //! - `untrack` removes the triggers, history and consumers; tracking the
 //!   table again gives it a new id.
 //! - Every connection that writes a tracked table needs an attached
-//!   `Tracker`: without one the capture triggers fail (`no such function`),
-//!   and with one that has not loaded the table, `_zova_ct_guard` fails. A
-//!   commit-protocol switch reopens the connection: attach again.
+//!   `Tracker`: without one the capture triggers fail (`no such
+//!   function`), and with one that has not loaded the table,
+//!   `_zova_ct_guard` or the key buffer fails. A commit-protocol switch
+//!   reopens the connection: attach again. Detaching a tracker with tracked
+//!   writes buffered leaves that transaction unable to commit.
 
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const zova = @import("zova.zig");
 const capture_mod = @import("change_capture.zig");
+const acc_mod = @import("change_tracking_acc.zig");
 const schemaSqlEqual = @import("database/metadata.zig").schemaSqlEqual;
 
 const Capture = capture_mod.Capture;
@@ -304,6 +318,8 @@ pub const Tracker = struct {
     allocator: std.mem.Allocator,
     db: *sqlite.Database,
     capture: *Capture,
+    /// The tracked tables' key buffers (`change_tracking_acc.zig`).
+    acc: *acc_mod.Registry,
     mutation: Mutation = .none,
 
     /// Attach to a Zova handle's connection (see `Capture.attachDatabase`)
@@ -317,16 +333,46 @@ pub const Tracker = struct {
         const capture = try Capture.attach(allocator, db, hooks);
         errdefer capture.deinit();
         capture.allowance = .{ summary_steps, reclaim_rows };
+        const registry = acc_mod.Registry.attach(allocator, db.handle, capture) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidArgument => error.InvalidArgument,
+            else => error.SqliteError,
+        };
+        errdefer registry.deinit();
         const self = try allocator.create(Tracker);
         errdefer allocator.destroy(self);
-        self.* = .{ .allocator = allocator, .db = db, .capture = capture };
+        self.* = .{ .allocator = allocator, .db = db, .capture = capture, .acc = registry };
         try self.load();
         return self;
     }
 
+    /// Detach. With tracked writes buffered in an open transaction, that
+    /// transaction can no longer commit.
     pub fn deinit(self: *Tracker) void {
+        self.acc.deinit();
         self.capture.deinit();
         self.allocator.destroy(self);
+    }
+
+    /// Write the open transaction's buffered keys to the log, so reads in
+    /// it see them. Same revision, same allowances.
+    fn flushPending(self: *Tracker) Error!void {
+        self.acc.flushPending() catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Corrupt => error.Corrupt,
+            else => error.SqliteError,
+        };
+    }
+
+    /// Buffer table `id`'s keys on this connection, shaped like its log.
+    fn loadAcc(self: *Tracker, id: Id) Error!void {
+        const key_len = try self.logKeyLen(id);
+        var buf: [64]u8 = undefined;
+        const sql = std.fmt.bufPrintSentinel(&buf, "pragma main.table_list('_zova_ct_log_{d}')", .{id}, 0) catch unreachable;
+        var stmt = try self.db.prepare(sql);
+        defer stmt.deinit();
+        if (try stmt.step() != .row) return error.Corrupt;
+        try self.acc.add(id, stmt.columnInt64(4) == 0, key_len);
     }
 
     /// Track every table registered in `_zova_ct_state`.
@@ -336,7 +382,13 @@ pub const Tracker = struct {
         if (try objectExists(self.db, state_table)) {
             var stmt = try self.db.prepare("select id from main._zova_ct_state order by id");
             defer stmt.deinit();
-            while (try stmt.step() == .row) try self.trackId(stmt.columnInt64(0));
+            while (try stmt.step() == .row) {
+                const id = stmt.columnInt64(0);
+                try self.trackId(id);
+                // Without its log the table refuses writes on this
+                // connection (validation reports it).
+                self.loadAcc(id) catch |err| if (err != error.Corrupt) return err;
+            }
         }
         try self.db.commit();
     }
@@ -356,12 +408,16 @@ pub const Tracker = struct {
         var tag_buf: [24]u8 = undefined;
         self.trackIn(table, budgets, &id) catch |err| {
             self.db.rollback() catch {};
-            if (id != 0) self.capture.untrackTag("main", tagOf(&tag_buf, id));
+            if (id != 0) {
+                self.capture.untrackTag("main", tagOf(&tag_buf, id));
+                self.acc.remove(id);
+            }
             return err;
         };
         self.db.commit() catch |err| {
             self.db.rollback() catch {};
             self.capture.untrackTag("main", tagOf(&tag_buf, id));
+            self.acc.remove(id);
             return err;
         };
         return id;
@@ -428,6 +484,7 @@ pub const Tracker = struct {
         const columns = try self.keyColumns(table, key);
         defer freeColumns(self.allocator, columns);
         try self.createObjects(id, columns);
+        try self.acc.add(id, columns.len == 0, @intCast(@max(columns.len, 1)));
         const sink = try self.sinkFor(id, columns);
         defer sink.deinit(self.allocator);
         var tag_buf: [24]u8 = undefined;
@@ -509,16 +566,11 @@ pub const Tracker = struct {
         try w.print("create index main._zova_ct_log_{d}_rev on _zova_ct_log_{d}(rev);\n", .{ id, id });
         try w.print("create table main._zova_ct_rev_{d}(rev integer primary key, rows integer not null, bytes integer not null) strict;\n", .{id});
 
-        // Counters and the summary, kept by the log's own triggers.
-        const bump = "insert into _zova_ct_rev_{d}(rev, rows, bytes) values (new.rev, 1, new.bytes) on conflict(rev) do update set rows = rows + 1, bytes = bytes + excluded.bytes;";
-        try w.print("create trigger main._zova_ct_{d}_li after insert on _zova_ct_log_{d} begin " ++ bump ++
-            " update _zova_ct_state set rows_retained = rows_retained + 1, bytes_retained = bytes_retained + new.bytes where id = {d}; end;\n", .{ id, id, id, id });
-        try w.print("create trigger main._zova_ct_{d}_lu after update of rev on _zova_ct_log_{d} begin" ++
-            " update _zova_ct_rev_{d} set rows = rows - 1, bytes = bytes - old.bytes where rev = old.rev;" ++
-            " delete from _zova_ct_rev_{d} where rev = old.rev and rows = 0; " ++ bump ++
-            " update _zova_ct_state set rows_retained = rows_retained + 1, bytes_retained = bytes_retained + new.bytes," ++
-            " rows_reclaimable = rows_reclaimable - 1, bytes_reclaimable = bytes_reclaimable - old.bytes" ++
-            " where id = {d} and old.rev <= floor; end;\n", .{ id, id, id, id, id, id });
+        // The changed keys' buffer (`change_tracking_acc.zig`): its flushes
+        // write the log, the summaries and the counters.
+        try w.print("create virtual table main." ++ acc_mod.table_prefix ++ "{d} using " ++ acc_mod.module_name ++ ";\n", .{id});
+
+        // Reclamation's counters.
         if (self.mutation != .delete_counter) {
             try w.print("create trigger main._zova_ct_{d}_ld after delete on _zova_ct_log_{d} begin" ++
                 " update _zova_ct_state set rows_reclaimable = rows_reclaimable - 1, bytes_reclaimable = bytes_reclaimable - old.bytes where id = {d}; end;\n", .{ id, id, id });
@@ -573,18 +625,20 @@ pub const Tracker = struct {
         var a: std.Io.Writer.Allocating = .init(self.allocator);
         defer a.deinit();
         const w = &a.writer;
-        var ends: [6]usize = undefined;
+        var ends: [7]usize = undefined;
+        const vtab_triggers = self.acc.mutation == .vtab_triggers;
         (struct {
-            fn write(wr: *std.Io.Writer, tid: Id, len: usize, e: *[6]usize) !void {
-                try wr.print("insert into _zova_ct_log_{d}(", .{tid});
-                try keyList(wr, len, "");
-                try wr.writeAll(", rev)");
+            fn write(wr: *std.Io.Writer, tid: Id, len: usize, e: *[7]usize, vtab: bool) !void {
+                if (vtab) {
+                    try wr.print("insert into " ++ acc_mod.table_prefix ++ "{d}(", .{tid});
+                    try keyList(wr, len, "");
+                    try wr.writeAll(")");
+                }
+                e[6] = wr.end;
                 e[0] = wr.end;
-                try wr.print(", (select rev from _zova_ct_state where id = {d})", .{tid});
+                if (!vtab) try wr.print(acc_mod.function_name ++ "({d}, ", .{tid});
                 e[1] = wr.end;
-                try wr.writeAll("on conflict(");
-                try keyList(wr, len, "");
-                try wr.writeAll(") do update set rev = excluded.rev where rev <> excluded.rev");
+                if (!vtab) try wr.writeAll(")");
                 e[2] = wr.end;
                 const hard = "(rows_retained > key_budget * retained_multiplier or bytes_retained > byte_budget * retained_multiplier" ++
                     " or rows_reclaimable > key_budget * reclaimable_multiplier or bytes_reclaimable > byte_budget * reclaimable_multiplier)";
@@ -607,15 +661,18 @@ pub const Tracker = struct {
                 e[3] = wr.end;
                 try wr.print("(select txid from _zova_ct_state where id = {d}) is not _zova_ct_txn()", .{tid});
                 e[4] = wr.end;
+                if (!vtab) try wr.print("select " ++ acc_mod.drain_function_name ++ "({d}, 'main', '{d}');", .{ tid, tid });
+                e[5] = wr.end;
             }
-        }).write(w, id, n, &ends) catch return error.OutOfMemory;
+        }).write(w, id, n, &ends, vtab_triggers) catch return error.OutOfMemory;
         const buffer = try a.toOwnedSlice();
         return .{ .buffer = buffer, .sink = .{
-            .insert = buffer[0..ends[0]],
-            .extra = buffer[ends[0]..ends[1]],
-            .suffix = buffer[ends[1]..ends[2]],
+            .insert = buffer[0..ends[6]],
+            .open = buffer[ends[0]..ends[1]],
+            .close = buffer[ends[1]..ends[2]],
             .before = buffer[ends[2]..ends[3]],
             .before_when = buffer[ends[3]..ends[4]],
+            .drain = buffer[ends[4]..ends[5]],
         } };
     }
 
@@ -631,14 +688,16 @@ pub const Tracker = struct {
         var buf: [1024]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(&buf,
             \\drop trigger if exists main._zova_ct_{d}_e;
+            \\drop table if exists main._zova_ct_acc_{d};
             \\drop table if exists main._zova_ct_log_{d};
             \\drop table if exists main._zova_ct_rev_{d};
             \\delete from main._zova_ct_consumers where id = {d};
             \\delete from main._zova_ct_state where id = {d};
-        , .{ id, id, id, id, id }, 0) catch unreachable;
+        , .{ id, id, id, id, id, id }, 0) catch unreachable;
         try self.db.exec(sql);
         try self.db.commit();
         self.capture.untrackTag("main", tag);
+        self.acc.remove(id);
     }
 
     fn requireState(self: *Tracker, id: Id) Error!void {
@@ -738,6 +797,7 @@ pub const Tracker = struct {
     /// position), in the caller's open transaction: read them, and the rows
     /// they name, in that same transaction.
     pub fn page(self: *Tracker, id: Id, name: []const u8, after: ?*const Cursor, limit: u32) Error!Page {
+        try self.flushPending();
         const l = try self.live(id, name);
         if (try self.currentName(id)) |n| self.allocator.free(n) else return error.Orphaned;
         const key_len = try self.logKeyLen(id);
@@ -925,6 +985,7 @@ pub const Tracker = struct {
 
     /// The table's tracking status, read in one transaction.
     pub fn status(self: *Tracker, allocator: std.mem.Allocator, id: Id) Error!Status {
+        try self.flushPending();
         try self.db.beginDeclared(Footprint.readOf(0));
         defer self.db.commit() catch {};
         try self.requireState(id);
@@ -1002,6 +1063,7 @@ pub const Tracker = struct {
     /// Pages of the log b-trees (table and revision index), by a page walk
     /// (dbstat), on demand.
     pub fn physicalPages(self: *Tracker, id: Id) Error!i64 {
+        try self.flushPending();
         var buf: [256]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(&buf, "select count(*) from dbstat('main') where name in ('_zova_ct_log_{d}', '_zova_ct_log_{d}_rev', '_zova_ct_rev_{d}')", .{ id, id, id }, 0) catch unreachable;
         var stmt = try self.db.prepare(sql);
@@ -1014,6 +1076,7 @@ pub const Tracker = struct {
     /// no live consumer is below the floor. O(log size): for tests and
     /// deep validation. Runs in the caller's transaction, if any.
     pub fn verify(self: *Tracker, id: Id) Error!bool {
+        try self.flushPending();
         var buf: [2048]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(&buf,
             \\select
@@ -1082,7 +1145,8 @@ fn objectExists(db: *sqlite.Database, name: []const u8) Error!bool {
 
 /// Format-16 validation of the tracking objects: either none exist, or the
 /// registry and consumer tables have their exact schema, and every
-/// registered table has its log, summary and accounting triggers, with no
+/// registered table has its log, summary, key buffer (a `_zova_ct_acc`
+/// virtual table, exact SQL) and accounting triggers, with no
 /// tracking object left without a registry row. `false` if not.
 ///
 /// Tracking triggers are those named `_zova_ct_<id>_*`; capture triggers
@@ -1113,8 +1177,7 @@ pub fn validateSchema(db: *sqlite.Database) sqlite.Error!bool {
         \\  select '_zova_ct_log_' || id, 'table' from ids
         \\  union all select '_zova_ct_log_' || id || '_rev', 'index' from ids
         \\  union all select '_zova_ct_rev_' || id, 'table' from ids
-        \\  union all select '_zova_ct_' || id || '_li', 'trigger' from ids
-        \\  union all select '_zova_ct_' || id || '_lu', 'trigger' from ids
+        \\  union all select '_zova_ct_acc_' || id, 'table' from ids
         \\  union all select '_zova_ct_' || id || '_ld', 'trigger' from ids
         \\  union all select '_zova_ct_' || id || '_e', 'trigger' from ids),
         \\present as (select name, type from main.sqlite_schema where name like '\_zova\_ct\_%' escape '\'
@@ -1129,10 +1192,12 @@ pub fn validateSchema(db: *sqlite.Database) sqlite.Error!bool {
         \\  (select count(*) from main._zova_ct_consumers c where not exists (select 1 from ids where ids.id = c.id)),
         \\  (select count(*) from main._zova_ct_state where floor > rev or rows_retained < 0 or bytes_retained < 0
         \\    or rows_reclaimable < 0 or bytes_reclaimable < 0 or key_budget <= 0 or byte_budget <= 0
-        \\    or retained_multiplier <= 0 or reclaimable_multiplier <= 0 or enf_floor is not null)
+        \\    or retained_multiplier <= 0 or reclaimable_multiplier <= 0 or enf_floor is not null),
+        \\  (select count(*) from ids join main.sqlite_schema s on s.name = '_zova_ct_acc_' || ids.id
+        \\    where s.sql is not 'CREATE VIRTUAL TABLE _zova_ct_acc_' || ids.id || ' using _zova_ct_acc')
     );
     defer objects.deinit();
     if (try objects.step() != .row) return false;
-    for (0..4) |i| if (objects.columnInt64(@intCast(i)) != 0) return false;
+    for (0..5) |i| if (objects.columnInt64(@intCast(i)) != 0) return false;
     return true;
 }
