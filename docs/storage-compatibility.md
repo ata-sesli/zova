@@ -712,8 +712,18 @@ A ZPREP v1 sidecar is little endian and immutable once renamed into place:
 Then one 64-byte record per write member in ascending slot order: slot (4),
 page size (4), the member's page count after the transaction (4), image count
 (4), store identity (16), base page count (4), base freelist trunk (4), base
-freelist count (4), base schema cookie (4) and base hash (16). The store and
-base identity fields are reserved and zero in this version. Each record is
+freelist count (4), base schema cookie (4) and base hash (16). The store
+identity is reserved and zero in this version. The base identity describes
+the member as the prepare found it, as logical page content (a checkpoint
+or the protection of a replication-enabled set does not change it): its page
+count, the freelist trunk, freelist count and schema cookie from page 1
+(header offsets 32, 36 and 40), and the first 16 bytes of a BLAKE3 hash over
+every page the images replace or the final size removes, in ascending order,
+each as its page number (4, little endian) and its bytes. Pages past the
+base page count, and SQLite's pending-byte page, are not hashed. A commit
+resolution checks that every write member still has this identity before it
+applies anything; on a mismatch it applies nothing and keeps the sidecar.
+Each record is
 followed by its images, each a page number (4) and the page's bytes, in
 ascending page order. The file ends with a CRC-32C (Castagnoli) of every
 byte before it. An opener that finds a sidecar it cannot read refuses the
