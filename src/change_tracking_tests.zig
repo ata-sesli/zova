@@ -495,6 +495,78 @@ test "backpressure refuses tracked writes only above a hard limit, with no chang
     try m.verify(id);
 }
 
+/// The tracking state of table `id` in one comparable string.
+fn stateOf(m: *Conn, buf: []u8) ![]const u8 {
+    var stmt = try m.db.prepare("select rev, floor, rows_retained, bytes_retained, rows_reclaimable, bytes_reclaimable, (select count(*) from _zova_ct_log_1) from _zova_ct_state");
+    defer stmt.deinit();
+    if (try stmt.step() != .row) return error.NoRow;
+    var w: std.Io.Writer = .fixed(buf);
+    for (0..7) |i| try w.print("{d} ", .{stmt.columnInt64(@intCast(i))});
+    return w.buffered();
+}
+
+/// A table over H_rec: reclamation is off in the commit path, so floor
+/// moves (budget 10, no consumer) only add reclaimable history.
+fn overHardLimit(m: *Conn) !Id {
+    const id = try m.tracker.track("t", .{ .keys = 10, .bytes = 1_000_000 });
+    m.tracker.capture.allowance[1] = 0;
+    for (0..100) |i| {
+        m.execf("insert into t values ({d}, 0)", .{i}) catch |err| {
+            try m.expectRefused(error.TrackingBackpressure, err);
+            return id;
+        };
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "a backpressure refusal undoes the refused statement only: explicit transactions, multi-row statements, savepoints" {
+    var m = try Conn.memory(
+        \\create table t(id integer primary key, v);
+        \\create table plain(id integer primary key);
+    );
+    defer m.deinit();
+    const id = try overHardLimit(&m);
+    var before_buf: [256]u8 = undefined;
+    const before = try stateOf(&m, &before_buf);
+    var buf: [256]u8 = undefined;
+
+    // An explicit transaction: the earlier statement stays, the refused
+    // one changes nothing, the transaction stays open, and a retry in it
+    // is refused too.
+    try m.db.exec("begin; insert into plain values (1)");
+    try m.expectRefused(error.TrackingBackpressure, m.db.exec("insert into t values (1000, 0), (1001, 0), (1002, 0)"));
+    try testing.expect(c.sqlite3_get_autocommit(m.db.handle) == 0);
+    try testing.expectEqualStrings(before, try stateOf(&m, &buf));
+    try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from plain", .{}));
+    try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from t where id >= 1000", .{}));
+    try m.expectRefused(error.TrackingBackpressure, m.db.exec("update t set v = 1"));
+    try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from t where v = 1", .{}));
+    try m.db.exec("commit");
+    try testing.expectEqualStrings(before, try stateOf(&m, &buf));
+    try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from plain", .{}));
+
+    // A savepoint stays open; releasing it keeps its other work.
+    try m.db.exec("begin; savepoint s; insert into plain values (2)");
+    try m.expectRefused(error.TrackingBackpressure, m.db.exec("delete from t"));
+    try m.db.exec("release s; commit");
+    try testing.expectEqualStrings(before, try stateOf(&m, &buf));
+    try testing.expectEqual(@as(i64, 2), try m.int("select count(*) from plain", .{}));
+    try m.verify(id);
+
+    // Maintenance alone restores admission: no tracked write needed.
+    m.tracker.capture.allowance[1] = tracking.reclaim_rows;
+    var rounds: usize = 0;
+    while ((try m.tracker.maintain(id, 0)).more) rounds += 1;
+    try testing.expect(rounds < 10);
+    try testing.expectEqual(@as(i64, 0), try m.int(
+        \\select rows_retained > key_budget * retained_multiplier or bytes_retained > byte_budget * retained_multiplier
+        \\  or rows_reclaimable > key_budget * reclaimable_multiplier or bytes_reclaimable > byte_budget * reclaimable_multiplier
+        \\from _zova_ct_state
+    , .{}));
+    try m.db.exec("insert into t values (1000, 0), (1001, 0), (1002, 0)");
+    try m.verify(id);
+}
+
 // ------------------------------------------------------ trigger guard (Q3)
 
 fn lateTrigger(mutation: capture_mod.Mutation) !bool {

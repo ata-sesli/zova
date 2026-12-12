@@ -141,3 +141,166 @@ row once no revision is left to cross (first run only).
   after-commit budget guarantee and the bounded first-write work); write
   the log natively from a SQL function (nested writes; not recommended
   without a prototype).
+
+## Option B measurements (2026-12-12)
+
+Decision: measure B; G3 unchanged; C rejected. Same benchmark, build
+(ReleaseFast), fixtures (`/dev/shm` databases) and interleaved passes;
+never under eatmydata. Attribution variants (benchmark only, by dropping
+or replacing the generated triggers after `track`; the isolated
+prototypes below live on branch `exp/c3-accounting-v`):
+
+- `log_only`: the log row and the BEFORE body; no summary, counters or
+  enforcement.
+- `log_summary`: plus the revision summary.
+- `log_counters`: plus the state-row counters; no enforcement trigger.
+- `logged`: the production path (enforcement check, not firing).
+- `enforced`: production with a 1,000-key budget (enforcement fires).
+
+B0, 7 passes, deltas against no capture in microseconds (baseline:
+one-row txn 22.7/16.9/21.9/27.6, batched 1.10/0.71/1.05/1.98 per row):
+
+| Metric | C2 sink | log_only | log_summary | log_counters | logged | enforced | logged, temp_store=memory |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| One-row txn, insert | +5.2 | +23.5 | +30.7 | +32.0 | +33.8 | +61.9 | +33.6 |
+| One-row txn, update | +5.5 | +23.5 | +32.5 | +34.3 | +35.5 | +65.6 | +36.1 |
+| One-row txn, delete | +5.5 | +23.7 | +31.3 | +32.5 | +35.6 | +62.6 | +34.1 |
+| One-row txn, replace | +6.1 | +30.9 | +42.5 | +45.0 | +47.7 | +94.5 | +48.7 |
+| Batched insert, per row | +1.7 | +4.5 | +7.8 | +9.5 | +10.8 | +11.1 | +13.1 |
+| Batched update, per row | +1.4 | +4.5 | +9.3 | +10.7 | +12.3 | +12.5 | +13.7 |
+| Batched delete, per row | +0.7 | +4.3 | +7.7 | +17.9 | +19.5 | +19.4 | +13.0 |
+| Batched replace, per row | +2.9 | +53.7 | +75.4 | +86.7 | +90.4 | +91.2 | +25.1 |
+
+G2 (`untracked`, `untracked_log`): all deltas within -0.1..+0.3 us.
+
+Incremental costs (B0): the log row with the BEFORE body is +23.5 us per
+one-row transaction and +4.3..4.5 us per batched row, already at or above
+G3 (+20 us, +4 us/row) with no accounting at all. Summary +7..12 us per
+transaction, +3.2..4.9 us/row; counters +1.2..2.5 us per transaction,
++1.4..10 us/row (delete: +10, the `_ld`/`_lu` reclaimable path);
+enforcement check +1.8..2.7 us, +1.3..1.6 us/row; enforcement firing
++28..47 us per transaction.
+
+REPLACE amplification: not tracking work. 30,820 of 37,335 pwrite calls
+(63 MB) of a 3,000-row replace run go to a `/var/tmp/etilqs_*` file: the
+statement journal. SQLite keeps a statement journal in memory up to
+`SQLITE_STMTJRNL_SPILL` (64 KiB), then moves it to a temporary file; a
+spilled journal is no longer truncated at statement end (only an
+in-memory one is) and is closed only at transaction end. One statement
+over 64 KiB (16 pages) makes every later statement of the transaction
+write its journal pages to TMPDIR (btrfs here). A tracked REPLACE dirties
+more pages per statement (row, unique index, two log rows, log rev
+index, summary, state; B-tree splits/frees coincide), so the transaction
+spills and pays file writes per page from then on. With `pragma
+temp_store = memory` (memory statement journals) batched replace drops
+from +90.4 to +25.1 us/row and batched delete from +19.5 to +13.0; other
+metrics do not change. `none` never spills. The `_pi` drain INSERT ...
+SELECT from a virtual table also materializes an ephemeral table per row
+(SQLite treats any virtual-table read as reading the target), but a
+plain-table drain costs +7 us/row, so this is secondary.
+
+B optimizations measured as isolated prototypes (5 passes):
+
+- BEFORE body cut to the revision allocation only (upper bound for
+  moving reclamation/refusal to a hard-limit-only trigger): one-row txn
+  -3..6 us (logged +33.3/36.1/33.2/50.4 -> +29.1/31.1/28.6/44.5);
+  batched rows unchanged.
+- `_li` inlined into the capture trigger (no nested program): batched
+  insert -0.9 us/row; one-row txn unchanged within noise.
+- Current-revision accumulator (no per-row summary write; one summary
+  write per transaction): no measurable change.
+
+Conclusion: B, all parts together, at best about -6 us per one-row
+transaction and -1 us per batched row (plus the REPLACE/delete journal
+spill if statement journals stay in memory). G3 is not reachable with
+trigger-maintained accounting: the log row alone is at the limit.
+
+## Alternative V: transaction-participating accumulator (experiment)
+
+B misses G3, so a focused alternative was built and kept out of the
+production code (branch `exp/c3-accounting-v`, never merged):
+`src/change_tracking_acc_experiment.zig` and its tests.
+
+Design (the FTS5 pattern, supported SQLite behavior): capture triggers
+insert changed keys into a writable virtual table, an in-memory set per
+connection. SQLite includes the table in the transaction and reports
+savepoints and statement journals to it (`xSavepoint`, `xRelease`,
+`xRollbackTo`; `xRollback`, `xCommit`). `xSync`, inside COMMIT before the
+pager commits, writes the log rows (one bulk upsert through `carray`),
+the per-revision decrements, the current revision's summary and one
+counter update; the enforcement trigger fires on that update, once. No
+nested trigger per row, accounting aggregated per transaction. SQLite
+calls `xSavepoint` before it opens the statement's journal savepoint
+(`OP_Transaction`), so a later flush point at a statement boundary is
+also safe. Vendored SQLite unchanged; no reentrancy beyond what FTS5
+does (statements run from `xSync`).
+
+Final run, 7 interleaved passes, same build and fixtures; deltas against
+no capture, microseconds:
+
+| Metric | C2 sink | production `logged` | `enforced` | B: BEFORE minimal | V | V, BEFORE minimal | control: 4 plain trigger writes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| One-row txn, insert | +5.0 | +34.3 | +62.4 | +29.0 | +42.7 | +35.7 | +19.6 |
+| One-row txn, update | +5.9 | +35.4 | +64.1 | +31.4 | +42.8 | +35.3 | +19.7 |
+| One-row txn, delete | +5.9 | +33.9 | +62.7 | +28.9 | +42.8 | +35.9 | +20.2 |
+| One-row txn, replace | +6.1 | +48.4 | +95.2 | +43.0 | +51.9 | +44.3 | +19.9 |
+| Batched insert, per row | +1.7 | +10.9 | +11.3 | +10.8 | +3.5 | +3.0 | +48.5 (spill) |
+| Batched update, per row | +1.5 | +12.6 | +13.2 | +12.2 | +3.1 | +2.7 | +2.3 |
+| Batched delete, per row | +0.8 | +19.8 | +20.2 | +19.5 | +3.6 | +3.2 | +2.5 |
+| Batched replace, per row | +3.0 | +91.3 | +91.1 | +91.2 | +7.2 | +6.6 | +2.8 |
+
+G2 recheck: `untracked` and `untracked_log` within -0.01..+0.32 us.
+
+- V meets the batched G3 limit (+4 us/row) for insert, update and delete
+  (3.1..3.6), 3.5..5.5 times faster than production; replace +7.2 (its
+  statements no longer spill the statement journal).
+- Neither meets the one-row limit (+20 us). The control (no tracking:
+  plain triggers writing one row into each of four tables) costs
+  +19.6..20.2 us: the approved layout touches four more B-trees per
+  transaction (state row, log, log rev index, summary), so the limit is
+  already spent before any accounting logic. V's flush costs about 8 us
+  more per one-row transaction than the per-row triggers (six statements
+  at COMMIT); its BEFORE body could shrink as in B (-7 us).
+
+Correctness evidence for V (experiment tests, all passing):
+
+- Differential oracle: 20 x 60 random steps on two connections,
+  production and V: autocommit statements, explicit transactions with
+  nested savepoints (`rollback to`, `release`), multi-row statements
+  failing midway, key-changing updates, deletes, REPLACE, `or fail`,
+  `or rollback`, `or ignore`, partial maintenance (reclaimable rows moved
+  back). After every transaction end the log, state row, summaries and
+  table are identical and both verify.
+- Enforcement: 10 x 80 random transactions with a 12-key budget; after
+  each, retained <= budget or a documented exception flag, retained <=
+  H_ret + one transaction's additions, accounting exact, for production
+  and V.
+- CWAL prepared transactions: prepared commit (flush inside prepare's
+  COMMIT, images carry it), prepared abort, refused prepare (duplicate
+  id, buffer discarded), outstanding at restart then resolved; log and
+  accounting exact.
+- Mutations caught: `xRollbackTo` no-op, `xRollback` keeping the buffer,
+  `xSync` not flushing.
+
+Correctness implications if V were adopted:
+
+- The module must be registered on every connection before it writes a
+  tracked table; without it the write fails ("no such module"), so it
+  fails closed. Format-16 objects change (the virtual table; `_li`/`_lu`
+  go), with schema validation updated.
+- Within a writing transaction, the log, summaries and counters lag the
+  buffer until COMMIT: any in-transaction reader (status, verify, a
+  consumer reading its own transaction) must flush first. After commit
+  nothing differs.
+- Enforcement runs once per transaction at COMMIT instead of whenever a
+  counter grows: same allowance S, same post-commit guarantee and bounds
+  (tested). Backpressure refusal stays at the first tracked write
+  (BEFORE trigger), with the same ABORT scope.
+- A flush error fails COMMIT (the transaction stays open or rolls back
+  per SQLite's commit rules); nothing partial commits.
+- Memory: the buffer holds the transaction's distinct keys; a bounded
+  buffer needs a flush at a statement boundary (`xSavepoint`, safe as
+  above).
+- Production needs value keys (composite, text): deduplication must
+  follow the key columns' collations (or move into the flush SQL), which
+  the integer-only prototype does not cover.
