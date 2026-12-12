@@ -6,6 +6,19 @@ current threshold to be compared against 256 KiB, 1 MiB and 4 MiB, plus
 `temp_store=MEMORY`. Production defaults stay unchanged until the results
 are reviewed. This study is separate from C3 (#408, #439).
 
+## Decision (2026-12-12)
+
+- **Zova 2.0 keeps the 64 KiB threshold.** 96 KiB helps only a narrow
+  workload and does not fix batched spills. An in-memory statement journal
+  grows without bound in the worst case as a global default, and it is slower
+  on ordinary tracked batch inserts.
+- All production defaults stay unchanged.
+- There will be no new public configuration API, no VFS workaround and no
+  vendored SQLite change.
+- This study is kept for the final composed-system performance review.
+- The 128 KiB defect is reported upstream from the stock-SQLite reproduction
+  (draft below).
+
 ## Result
 
 - **Thresholds of 128 KiB or more are unsafe in SQLite 3.53.4 with the unix
@@ -73,12 +86,60 @@ are reviewed. This study is separate from C3 (#408, #439).
     132096 bytes. Page size (1 KiB or 16 KiB) does not change this.
   - In rollback-journal mode the same statement did not fail, because that
     statement's journal stayed small.
-- The exact write sequence that crosses the mask was not traced call by
-  call; the mask and the short-write path are confirmed from source and
-  `strace` (a 0-byte `pwrite` on the temp file right before the error).
-- A fix belongs upstream: either split large writes or cap the chunk size
-  that `memjrnlCreateFile` writes. Vendored SQLite stays untouched. Not
-  reported upstream yet.
+- **Root cause, confirmed** with a `-DSQLITE_DEBUG` build of the stock
+  reproduction at a 196608-byte threshold:
+  - `subjournalPage` writes a 4096-byte record at offset 192704;
+  - that write crosses the threshold, so `memjrnlCreateFile` copies the
+    192,704 bytes of in-memory journal with a single `unixWrite`;
+  - `seekAndWriteFd` then fails `assert(nBuf==(nBuf&0x1ffff))`.
+
+  In a release build the length is masked instead: 192704 & 0x1ffff = 61632,
+  which matches the 61,632-byte `pwrite` seen in `strace`. The retry loop's
+  next write is 131072 bytes, which the mask turns into 0 bytes, and
+  `unixWrite` returns `SQLITE_FULL`.
+- **Failure condition:** the bug triggers when the journal is larger than
+  131,071 bytes at the moment it spills, which a threshold above 128 KiB
+  allows. `bench/sqlite_stmtjrnl_spill_repro.c` gives:
+  - success at thresholds 65536, 131072 and 131073;
+  - `SQLITE_FULL` at 132096, 196608 and 1048576.
+- A fix belongs upstream: split large writes, or copy chunk by chunk in
+  pieces no larger than the mask.
+
+## Upstream report (draft)
+
+Title: Statement journal spill fails with SQLITE_FULL when
+SQLITE_CONFIG_STMTJRNL_SPILL exceeds 128 KiB (unix VFS)
+
+> **SQLite version:** 3.53.4 (source id 2026-07-24 19:02:57 bf7c7f30…9bcc),
+> Linux x86-64, glibc 2.44, the amalgamation built with defaults.
+>
+> **Observed:** with `sqlite3_config(SQLITE_CONFIG_STMTJRNL_SPILL, N)`, a
+> valid UPDATE of 100,000 rows inside an explicit transaction, in WAL mode,
+> fails with SQLITE_FULL ("database or disk is full") on a file system with
+> free space:
+> - it succeeds for N = 65536, 131072 and 131073;
+> - it fails for N = 132096, 196608 and 1048576.
+>
+> The statement is rolled back correctly and the transaction stays usable. In
+> journal_mode=DELETE the same script succeeded at N = 196608.
+>
+> **Reproduction:** the attached C program
+> (`./a.out test.db 196608`), built with
+> `cc -O1 repro.c sqlite3.c -lm -lpthread`.
+>
+> **With -DSQLITE_DEBUG:** the assertion `nBuf==(nBuf&0x1ffff)` in
+> `seekAndWriteFd` fails, with this call stack:
+> `memjrnlCreateFile` → `sqlite3OsWrite` → `unixWrite` (amt=192704)
+> ← `memjrnlWrite` (iAmt=4096, iOfst=192704) ← `subjournalPage`.
+>
+> **Likely cause:** `memjrnlCreateFile` writes each in-memory chunk with one
+> `sqlite3OsWrite`, and the chunk size equals the spill threshold
+> (`memjrnlOpen` sets `nChunkSize = nSpill`). The unix VFS masks write
+> lengths to 17 bits, so a write over 131071 bytes is cut short and
+> reported as SQLITE_FULL.
+>
+> **Suggested fix:** copy in pieces of at most 128 KiB in
+> `memjrnlCreateFile`, or cap `nChunkSize`.
 
 ## Method
 
@@ -214,8 +275,6 @@ No temp writes at any setting.
 - **C** would mean `temp_store=MEMORY`, or a per-connection setting of the
   statement journal only. SQLite has no such setting, so it would need a
   global `temp_store`, which decision 2 asked to avoid.
-- Separately from these options: report the 128 KiB defect upstream. That
-  needs approval, because it publishes to an external tracker.
 
 ## Reproduce
 
