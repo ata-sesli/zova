@@ -34,9 +34,9 @@ pub fn mapError(err: change_tracking.Error) Error {
 /// moves backward delays lease expiry; one that jumps forward can expire
 /// leases early (docs/change-tracking.md).
 pub fn nowMs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
-    return @as(i64, @intCast(ts.sec)) * std.time.ms_per_s + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
+    // Portable (Windows has no clock_gettime), as in extension_dynamic.zig.
+    const ts = std.Io.Clock.now(.real, std.Io.Threaded.global_single_threaded.io());
+    return @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
 }
 
 /// A consumer name: 1 to 255 bytes.
