@@ -16,6 +16,7 @@ const commit_protocol = @import("commit_protocol.zig");
 const max_bound_store_slot = @import("types.zig").max_bound_store_slot;
 const metadataValueAlloc = @import("metadata.zig").metadataValueAlloc;
 const tableExists = @import("metadata.zig").tableExists;
+const isValidStoreId = @import("metadata.zig").isValidStoreId;
 const setAttachedMetadataValue = @import("metadata.zig").setAttachedMetadataValue;
 const Error = @import("types.zig").Error;
 const OpenOptions = @import("types.zig").OpenOptions;
@@ -268,6 +269,24 @@ fn columnText(statement: ?*sqlite.c.sqlite3_stmt, index: c_int) []const u8 {
 /// `cwal.Resolver` for a Zova set: main's binding rows and a bind's pending
 /// key, read raw on the handle's own connection in autocommit, so the
 /// committed frames in main's WAL count too (#295 section 4.2).
+/// `cwal.Options.store_id` (#407): the store id in the `_zova_meta` of
+/// the store attached at slot `s`, read in the open transaction. False
+/// when the table, the row or a valid 64-hex value is missing: such a
+/// store cannot take part in a prepared transaction.
+fn readStoreId(conn: *Conn, s: usize, out: *[32]u8) bool {
+    var buf: [200]u8 = undefined;
+    const sql = std.fmt.bufPrintSentinel(&buf, "select value from \"{s}\"._zova_meta where key = 'store_id'", .{conn.schemas[s]}, 0) catch return false;
+    var statement: ?*sqlite.c.sqlite3_stmt = null;
+    defer _ = sqlite.c.sqlite3_finalize(statement);
+    if (sqlite.c.sqlite3_prepare_v2(conn.db.?, sql.ptr, -1, &statement, null) != sqlite.c.SQLITE_OK) return false;
+    if (sqlite.c.sqlite3_step(statement) != sqlite.c.SQLITE_ROW) return false;
+    const text = sqlite.c.sqlite3_column_text(statement, 0) orelse return false;
+    const value = text[0..@intCast(sqlite.c.sqlite3_column_bytes(statement, 0))];
+    if (!isValidStoreId(value)) return false;
+    _ = std.fmt.hexToBytes(out, value) catch return false;
+    return true;
+}
+
 fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
     const was_internal = conn.internal;
     conn.internal = true;
@@ -422,6 +441,22 @@ pub fn takeOpenDetail(err: anyerror) ?[]const u8 {
     return if (detail.err == err) detail.text else null;
 }
 
+/// The detail of a writable open refused because the set holds prepared
+/// transactions of another installation of main (#407, decisions 7.6): a
+/// file-level copy, restore or cross-file-system move. Names the ids.
+fn foreignPreparesDetail(path: []const u8) void {
+    var ids: [cwal.max_holds]cwal.Xid = undefined;
+    const n = cwal.Conn.foreignSidecars(path, &ids) catch return;
+    if (n == 0) return;
+    var list_buffer: [cwal.max_holds * 33]u8 = undefined;
+    var list: std.ArrayList(u8) = .initBuffer(&list_buffer);
+    for (ids[0..@min(n, ids.len)], 0..) |*xid, i| {
+        if (i > 0) list.appendAssumeCapacity(' ');
+        list.appendSliceAssumeCapacity(&std.fmt.bytesToHex(xid.*, .lower));
+    }
+    filesystem.setDetail(error.CommitSetNeedsRepair, "{s} has {d} prepared transactions made on another installation of this database (a file-level copy, a restore or a move across file systems): {s}; read-write opens are refused and nothing was changed; only the original installation can resolve them; this copy can still be opened read-only, inspected or salvaged", .{ path, n, list.items });
+}
+
 /// How often a standby reader recovers again after finding itself alone
 /// (`open`) before it gives up with `Busy`.
 const max_standby_open_attempts = 100;
@@ -478,10 +513,12 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
             .replica = is_standby,
             .replication = members.replication,
             .hold_gate = is_standby,
+            .store_id = readStoreId,
         };
         if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
         const opened = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
             if (err == error.WriterBusy) open_detail = .{ .err = error.Busy, .text = writer_limit_message };
+            if (err == error.ProtocolViolation and !options.read_only) foreignPreparesDetail(path);
             return mapError(err);
         };
         if (!is_standby) break opened;
@@ -1500,6 +1537,24 @@ pub fn refuseOutstandingPrepares(conn: *Conn, comptime what: []const u8) Error!v
     if (count == 0) return;
     filesystem.setDetail(error.Misuse, what ++ " while {d} prepared transaction(s) are outstanding; resolve them first", .{count});
     return error.Misuse;
+}
+
+/// A live prepared sidecar of a set (#407): its id, and whether it was
+/// prepared on main's installation as it is now (a file-level copy's are
+/// not).
+pub const PreparedSidecar = struct { xid: [16]u8, installed: bool };
+
+/// The live prepared sidecars of the set whose main file is `path`, read
+/// from the files without opening the set, at most `out.len`; returns how
+/// many there are. For `inspect`, `doctor` and salvage.
+pub fn listPrepared(path: []const u8, out: []PreparedSidecar) Error!usize {
+    if (!available) return 0;
+    var ids: [cwal.max_holds + 1]cwal.Xid = undefined;
+    const n = cwal.Conn.liveSidecars(path, &ids, false) catch |err| return mapError(err);
+    for (ids[0..@min(n, ids.len, out.len)], out[0..@min(n, ids.len, out.len)]) |*xid, *entry| {
+        entry.* = .{ .xid = xid.*, .installed = cwal.Conn.sidecarInstalled(path, xid) };
+    }
+    return n;
 }
 
 fn stopAfter(db: *sqlite.Database, step: Step) Error!void {

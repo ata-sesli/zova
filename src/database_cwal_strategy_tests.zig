@@ -472,3 +472,86 @@ test "a pool on plain WAL keeps one writer" {
     defer pool.deinit() catch unreachable;
     try std.testing.expectEqual(@as(u32, 1), pool.writerCount());
 }
+
+/// Copy the files of directory `from`, and of its subdirectories, to `to`,
+/// as a file-level copy does: new files, so new inodes.
+fn copyTree(from: []const u8, to: []const u8) !void {
+    try std.Io.Dir.cwd().createDir(io(), to, .default_dir);
+    var dir = try std.Io.Dir.cwd().openDir(io(), from, .{ .iterate = true });
+    defer dir.close(io());
+    var iterator = dir.iterate();
+    while (try iterator.next(io())) |entry| {
+        var from_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var to_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const source = try std.fmt.bufPrint(&from_buffer, "{s}/{s}", .{ from, entry.name });
+        const destination = try std.fmt.bufPrint(&to_buffer, "{s}/{s}", .{ to, entry.name });
+        switch (entry.kind) {
+            .directory => try copyTree(source, destination),
+            .file => try std.Io.Dir.cwd().copyFile(source, std.Io.Dir.cwd(), destination, io(), .{}),
+            else => {},
+        }
+    }
+}
+
+test "a file-level copy with a live prepared sidecar refuses read-write opens, naming it, and the original resolves it (#407)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const filesystem = @import("database/filesystem.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+    const orig = try testingDbPath(&buffers[0], tmp.sub_path[0..], "orig");
+    const copy = try testingDbPath(&buffers[1], tmp.sub_path[0..], "copy");
+    const main = try testingDbPath(&buffers[2], tmp.sub_path[0..], "orig/main.zova");
+    const copied = try testingDbPath(&buffers[3], tmp.sub_path[0..], "copy/main.zova");
+    try std.Io.Dir.cwd().createDir(io(), orig, .default_dir);
+    {
+        var db = try testingCreatePlain(main);
+        defer db.deinit();
+        _ = try testingUseWal(&db);
+        try db.exec("create table t(x)");
+        try db.setCommitProtocol(.cwal);
+    }
+
+    // Without a live sidecar, a copy is a set of its own and opens (X2).
+    {
+        var plain_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const plain_copy = try testingDbPath(&plain_buffer, tmp.sub_path[0..], "plain");
+        try copyTree(orig, plain_copy);
+        var plain_main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const plain_main = try testingDbPath(&plain_main_buffer, tmp.sub_path[0..], "plain/main.zova");
+        var db = try Database.open(plain_main);
+        defer db.deinit();
+        try db.exec("insert into t values (9)");
+    }
+
+    var xid: [16]u8 = @splat(0x6e);
+    xid[0] = 2;
+    const xid_hex = std.fmt.bytesToHex(xid, .lower);
+    {
+        var db = try Database.open(main);
+        defer db.deinit();
+        // Prepare through the CWAL connection: internal until P6 (#410).
+        const conn = db.cwal_conn.?;
+        try conn.beginDeclared(1, 1);
+        try conn.exec("insert into main.t values (1)");
+        try conn.prepare(xid);
+    }
+    try copyTree(orig, copy);
+
+    try std.testing.expectError(error.CommitSetNeedsRepair, Database.open(copied));
+    const detail = filesystem.takeDetail(error.CommitSetNeedsRepair) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, detail, &xid_hex) != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail, "another installation") != null);
+    // A reader opens the copy, and sees the rows without the prepare.
+    {
+        var reader = try Database.openWithOptions(copied, .{ .read_only = true });
+        defer reader.deinit();
+        try std.testing.expectEqual(@as(i64, 0), try rows(&reader));
+    }
+    try std.testing.expectError(error.CommitSetNeedsRepair, Database.open(copied));
+
+    var db = try Database.open(main);
+    defer db.deinit();
+    try std.testing.expect((try db.cwal_conn.?.resolveOutcome(xid, true)).recorded);
+    try std.testing.expectEqual(@as(i64, 1), try rows(&db));
+}

@@ -291,7 +291,13 @@ pub const fault = struct {
     /// "prep-occ-held-conflict" (an optimistic write to a held member is
     /// refused as contention, `Conflict`, not `Busy`), "prep-no-base-check"
     /// (a commit resolution applies its images without checking the base
-    /// identity, #405).
+    /// identity, #405), "prep-remove-held-ok" (a `remove` commit or a
+    /// detach of a slot a prepare holds goes ahead, #407),
+    /// "prep-no-install-check" (a writer opens a set whose live sidecar
+    /// was prepared on another installation of main, and recovery rebuilds
+    /// its hold, #407), "prep-no-sweep" (an open leaves holds whose outcome
+    /// is recorded, #407), "prep-no-store-check" (a resolution writes
+    /// members without checking their store identity, #407).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -1502,6 +1508,9 @@ pub const test_delay = struct {
     /// Test builds of the library that embeds CWAL (Zova's) run this at
     /// every named point, as CWAL_KILL and CWAL_PAUSE do in hook builds.
     pub var point_hook: ?*const fn (name: []const u8) void = null;
+    /// Tests: replace the replication incarnation a store identity is
+    /// computed from (`storeIdentityNow`), to stand for a new incarnation.
+    pub var incarnation_hook: ?*const fn (s: usize, incarnation: u64) u64 = null;
 
     pub fn hit(name: []const u8) void {
         if (point_hook) |run| run(name);
@@ -2883,6 +2892,12 @@ pub const Options = struct {
     /// (`ProtocolViolation`) instead of creating them: a Zova set creates
     /// them when it enables the protocol.
     require_markers: bool = false,
+    /// A managed set's store ids (#407): the 32-byte id of the store at
+    /// slot `s` (never main), read inside the caller's open transaction.
+    /// False when it is missing or unreadable: a prepare writing that slot
+    /// is refused, and a resolution's check fails. Null: every store
+    /// identity is the zero sentinel (`storeIdentity`).
+    store_id: ?StoreIdFn = null,
     /// Checkpoint a member once its WAL holds this many frames; 0 never
     /// does. In CWAL mode a writer runs it before a write transaction
     /// (`autoCheckpoint`); in plain mode it is SQLite's own autocheckpoint.
@@ -2945,6 +2960,29 @@ pub const Listing = struct {
         return out;
     }
 };
+
+/// Read the 32-byte id of the store at slot `s` (never main) into `out`, in
+/// `conn`'s open transaction; false when it is missing or unreadable
+/// (`Options.store_id`, #407).
+pub const StoreIdFn = *const fn (conn: *Conn, s: usize, out: *[32]u8) bool;
+
+/// ZPREP v1 store identity (#407): BLAKE3 in key-derivation mode with the
+/// context string `store_identity_context`, over the 32-byte store id
+/// followed by the replication incarnation as 8 bytes little endian (0
+/// without replication), truncated to its first 16 bytes. An all-zero
+/// result is never recorded: zero is the sentinel for "no store identity"
+/// (main, and sets without `Options.store_id`).
+pub const store_identity_context = "zova ZPREP v1 store identity";
+pub fn storeIdentity(store_id: *const [32]u8, incarnation: u64) [16]u8 {
+    var input: [40]u8 = undefined;
+    @memcpy(input[0..32], store_id);
+    std.mem.writeInt(u64, input[32..40], incarnation, .little);
+    var h = std.crypto.hash.Blake3.initKdf(store_identity_context, .{});
+    h.update(&input);
+    var out: [16]u8 = undefined;
+    h.final(&out);
+    return out;
+}
 
 /// Fill `out` with every store the set lists now (the rows and a bind's
 /// pending key), read in autocommit on `conn`'s own connection.
@@ -3047,6 +3085,12 @@ pub const Stats = struct {
     base_mismatches: u64 = 0,
     prepared: u64 = 0,
     resolved: u64 = 0,
+    /// Resolutions refused because a member's store identity no longer
+    /// matched its prepare's (#407).
+    identity_mismatches: u64 = 0,
+    /// Holds this handle's open released because their outcome was
+    /// already recorded (#407, the sweep after open).
+    swept: u64 = 0,
 };
 
 /// Callbacks a caller chains onto a CWAL handle's SQLite commit and
@@ -3248,6 +3292,10 @@ pub const Conn = struct {
     synchronous: [:0]const u8 = "FULL",
     cache_pages: i32 = 0,
     require_markers: bool = false,
+    /// `Options.store_id`, and the store identities `prepare` captured for
+    /// its write members (`captureMember` writes them).
+    store_id: ?StoreIdFn = null,
+    prep_store: [max_members][16]u8 = @splat(@splat(0)),
     /// Per slot, bumped each time this handle attaches a member there, so a
     /// caller that routes by slot tells a store from one attached later at
     /// the same slot.
@@ -3301,6 +3349,7 @@ pub const Conn = struct {
             .synchronous = options.synchronous,
             .cache_pages = options.cache_pages,
             .require_markers = options.require_markers,
+            .store_id = options.store_id,
             .pending = options.pending,
         };
         for (paths, 0..) |p, i| {
@@ -3330,6 +3379,19 @@ pub const Conn = struct {
         conn.set_hash = conn.setHash();
         @atomicStore(u64, &registry_set[id], conn.set_hash, .seq_cst);
         errdefer conn.close();
+
+        // A live sidecar prepared on another installation of main (a
+        // file-level copy, #407, decisions 7.6): the copy fails closed
+        // before it reads or changes any file, so two writable copies never
+        // act as the same prepared participant. A reader may open it.
+        if (options.mode == .cwal and options.role == .writer and !options.replica and !fault.mutated("prep-no-install-check")) {
+            var ids: [1]Xid = undefined;
+            const n = try foreignSidecars(conn.paths[0], &ids);
+            if (n > 0) {
+                conn.log("open refused: {d} prepared sidecars of another installation of main", .{n});
+                return error.ProtocolViolation;
+            }
+        }
 
         if (options.mode == .cwal) {
             // A member publishes only after its WAL sync, which SQLite runs
@@ -3386,6 +3448,7 @@ pub const Conn = struct {
                 conn.opened_alone = false;
             } else conn.releaseGate();
             _ = c.sqlite3_set_authorizer(conn.db, &authorize, conn);
+            if (options.role == .writer and !conn.replica) conn.sweepResolved();
         }
         return conn;
     }
@@ -5854,6 +5917,13 @@ pub const Conn = struct {
     pub fn detachMember(conn: *Conn, s: usize, retain: Retain) Error!void {
         if (s == 0 or !conn.has(s)) return error.ProtocolViolation;
         if (conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
+        // A slot a prepared transaction writes stays attached until it is
+        // resolved (#407): its resolver applies the images there.
+        if (conn.mode == .cwal and !fault.mutated("prep-remove-held-ok")) {
+            for (conn.holdsNow()) |h| {
+                if (h.state != 0 and h.wmask & slotBit(s) != 0) return error.Busy;
+            }
+        }
         for ([_]*?*c.sqlite3_stmt{ &conn.pin_stmts[s], &conn.marker_stmts[s] }) |stmt| {
             if (stmt.*) |st| _ = c.sqlite3_finalize(st);
             stmt.* = null;
@@ -6638,6 +6708,22 @@ pub const Conn = struct {
         }
         conn.pageLock();
         const cur = conn.view();
+        // A `remove` of a slot a prepared transaction holds (#407): its
+        // images or its reads name that slot's store, and a store bound
+        // there later would take them. Holds change only under the page
+        // lock; a write hold needs R EX on the slot, which this commit's
+        // read intent keeps off until it ends.
+        if (MemberOp.kindOf(conn.member_op) == .remove and !fault.mutated("prep-remove-held-ok")) {
+            const b = slotBit(MemberOp.slotOf(conn.member_op));
+            for (cur.holds) |h| {
+                if (h.state == 0 or (h.wmask | h.rmask) & b == 0) continue;
+                conn.pageUnlock();
+                conn.stats.prep_refusals += 1;
+                conn.refused = .held;
+                conn.log("commit hook: member {d} is held by a prepared transaction: no remove", .{MemberOp.slotOf(conn.member_op)});
+                return 1;
+            }
+        }
         // A membership change since this handle's begin (#295) may have
         // removed or rerouted a member this transaction wrote or read
         // routing for (I5). Membership changes only in page updates, so
@@ -7044,9 +7130,9 @@ pub const Conn = struct {
     // ZPREP v1, the prepared sidecar: little-endian; a 96-byte header, one
     // 64-byte record per write member in slot order, each followed by its
     // images (page number, page), then CRC-32C of everything before it.
-    // P1 writes the id, marker number, masks, images and main's
-    // installation identity; the store identity (P5) and base identity
-    // (P4) stay zero until those fill and check them.
+    // The id, marker number, masks, main's installation identity, and per
+    // write member its store identity (#407) and base identity (#405),
+    // then its images.
     pub const sidecar_magic = "ZOVAPREP";
     pub const sidecar_version: u32 = 1;
     const sidecar_header_size = 96;
@@ -7070,7 +7156,7 @@ pub const Conn = struct {
             std.heap.c_allocator.free(sc.bytes);
         }
     };
-    pub const SidecarMember = struct { slot: u32, page_size: u32, ntrunc: u32, npages: u32, offset: usize, base: BaseIdentity = .{} };
+    pub const SidecarMember = struct { slot: u32, page_size: u32, ntrunc: u32, npages: u32, offset: usize, store: [16]u8 = @splat(0), base: BaseIdentity = .{} };
 
     /// A write member's base identity (#405, X2, decision D-3): a check
     /// that a prepare's images still fit the base they were taken on, not
@@ -7315,6 +7401,7 @@ pub const Conn = struct {
                 .ntrunc = std.mem.readInt(u32, r[8..12], .little),
                 .npages = std.mem.readInt(u32, r[12..16], .little),
                 .offset = off + sidecar_member_size,
+                .store = r[16..32].*,
                 .base = BaseIdentity.load(r),
             };
             if (m.slot >= max_members or sc.wmask & slotBit(m.slot) == 0 or m.page_size < 512 or m.page_size > 65536) return null;
@@ -7363,6 +7450,46 @@ pub const Conn = struct {
             count += 1;
         }
         return count;
+    }
+
+    /// Whether `xid`'s live sidecar was prepared on main's installation as
+    /// it is now: the (device, inode) its header records is main's. A
+    /// header that cannot be read is left to the opener that rebuilds the
+    /// holds, which refuses an invalid sidecar. A file-level copy of the
+    /// set, a restore, or a move across file systems changes main's
+    /// identity; a rename of its directory does not.
+    pub fn sidecarInstalled(main_path: []const u8, xid: *const Xid) bool {
+        var buf: [1100]u8 = undefined;
+        const path = sidecarPath(&buf, main_path, xid, false) catch return true;
+        const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+        if (fd < 0) return true;
+        defer _ = sys.close(fd);
+        var head: [sidecar_header_size]u8 = undefined;
+        if (libc.pread(fd, &head, head.len, 0) != head.len) return true;
+        if (!std.mem.eql(u8, head[0..8], sidecar_magic) or std.mem.readInt(u32, head[8..12], .little) != sidecar_version) return true;
+        var mbuf: [1100]u8 = undefined;
+        const main_z = bufPrintZ(&mbuf, "{s}", .{main_path}) catch return true;
+        const id = fileId(main_z.ptr) orelse return false;
+        return std.mem.readInt(u64, head[56..64], .little) == id.dev and std.mem.readInt(u64, head[64..72], .little) == id.ino;
+    }
+
+    /// The ids of the live sidecars in `<main>-prep` prepared on another
+    /// installation of main (`sidecarInstalled`), at most `out.len`;
+    /// returns how many there are. A writer open refuses such a set
+    /// (#407): its prepares belong to the installation they were made on,
+    /// which alone may resolve them.
+    pub fn foreignSidecars(main_path: []const u8, out: []Xid) Error!usize {
+        var ids: [max_holds + 1]Xid = undefined;
+        const n = try liveSidecars(main_path, &ids, false);
+        // More than the holds can take is no valid set of this
+        // installation's either: those not read count as foreign.
+        var count: usize = 0;
+        for (ids[0..@min(n, ids.len)]) |xid| {
+            if (sidecarInstalled(main_path, &xid)) continue;
+            if (count < out.len) out[count] = xid;
+            count += 1;
+        }
+        return count + (n -| ids.len);
     }
 
     /// The prepared transactions outstanding on the set this handle has
@@ -7417,6 +7544,12 @@ pub const Conn = struct {
         var max_num: u64 = 0;
         var k: usize = 0;
         for (ids[0..n]) |xid| {
+            // A writer never opens a set with another installation's
+            // sidecar; a reader rebuilds no hold for one (#407).
+            if (!fault.mutated("prep-no-install-check") and !sidecarInstalled(conn.paths[0], &xid)) {
+                conn.log("recovery: prepared sidecar {x} is of another installation of main: no hold", .{&xid});
+                continue;
+            }
             var sc = readSidecar(conn.paths[0], &xid) orelse {
                 conn.log("recovery: prepared sidecar {x} is not valid", .{&xid});
                 return error.ProtocolViolation;
@@ -7474,6 +7607,7 @@ pub const Conn = struct {
         std.mem.writeInt(u32, rec[4..8], page_size, .little);
         std.mem.writeInt(u32, rec[8..12], ntrunc, .little);
         std.mem.writeInt(u32, rec[12..16], @intCast(pgnos.items.len), .little);
+        @memcpy(rec[16..32], &conn.prep_store[m]);
         const base = try conn.baseIdentityAt(m, saved, hdrSaltsEqual(&live, saved), fd, page_size, pgnos.items, ntrunc);
         base.store(&rec);
         out.appendSlice(gpa, &rec) catch return error.Io;
@@ -7729,6 +7863,15 @@ pub const Conn = struct {
                 if (written & slotBit(m) != 0 and try conn.outcomeOn(m, &xid) != .unknown) return error.Duplicate;
             }
         }
+        // Each write member's store identity, read in this transaction: a
+        // managed store without a valid one cannot take part (#407).
+        for (0..max_members) |m| {
+            if (written & slotBit(m) == 0) continue;
+            conn.prep_store[m] = conn.storeIdentityNow(m) orelse {
+                conn.log("prepare: member {d} has no valid store identity", .{m});
+                return error.Misuse;
+            };
+        }
         // The committed row travels with the images: applying them records
         // the commit atomically.
         if (!fault.mutated("prep-no-outcome")) {
@@ -7814,6 +7957,31 @@ pub const Conn = struct {
         return true;
     }
 
+    /// After a writer's open (#407): release every hold whose outcome is
+    /// already recorded, as the resolver that recorded it would have, had
+    /// it not died between its commit and the release. The outcome is read
+    /// at one cut, so only a durable and published resolution counts; then
+    /// the sidecar goes, then the hold, in the resolver's order. Best
+    /// effort: a hold left here is still cleared by any `resolveOutcome`.
+    fn sweepResolved(conn: *Conn) void {
+        if (fault.mutated("prep-no-sweep")) return;
+        for (conn.holdsNow(), 0..) |h, i| {
+            if (h.state != 2) continue;
+            const found = conn.lookupOutcomeAt(&h.xid) catch |err| {
+                conn.log("sweep: prepare {x}: {s}", .{ &h.xid, @errorName(err) });
+                continue;
+            };
+            if (found[0] == .unknown) continue;
+            var buf: [1100]u8 = undefined;
+            const path = sidecarPath(&buf, conn.paths[0], &h.xid, false) catch continue;
+            if (sys.unlink(path.ptr) != 0 and std.c._errno().* != sys.ENOENT) continue;
+            protect.syncParent(path) catch continue;
+            conn.releaseHold(i, &h.xid) catch continue;
+            conn.stats.swept += 1;
+            conn.log("sweep: prepare {x} was {s}: hold released", .{ &h.xid, @tagName(found[0]) });
+        }
+    }
+
     /// Settle a hold of `xid` its prepare left reserved (state 1): its
     /// owner is alive (`Busy`), or the death check and fence recovery on
     /// its members keep or drop it (`settleReserved`).
@@ -7845,6 +8013,13 @@ pub const Conn = struct {
     /// and the call fails with `ProtocolViolation`. That is an invariant
     /// violation to investigate, not an abort: an abort, which applies
     /// nothing, still resolves the transaction.
+    ///
+    /// Before that, each member the resolution writes (a commit: every
+    /// write member; an abort: the lowest, which records it) must still
+    /// have its prepare's store identity (#407): another store at the slot,
+    /// or another incarnation of it, refuses the resolution the same way
+    /// (`Stats.identity_mismatches`, `ProtocolViolation`, nothing applied,
+    /// the sidecar and the hold kept).
     pub fn resolveOutcome(conn: *Conn, xid: Xid, commit_it: bool) Error!Resolution {
         if (conn.mode != .cwal or conn.role != .writer or conn.replica or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         try conn.settleHold(&xid);
@@ -7886,6 +8061,9 @@ pub const Conn = struct {
                 conn.endCommit();
                 outcome = before;
             } else if (!commit_it) {
+                // An abort records its outcome on the lowest write member:
+                // that store must still be the prepare's.
+                if (!fault.mutated("prep-no-store-check")) try conn.checkStores(&sc, slotBit(lowest));
                 var buf: [200]u8 = undefined;
                 const sql = bufPrintZ(&buf, "insert or replace into \"{s}\"." ++ outcome_table ++ "(xid, outcome) values (?1, 2)", .{conn.schemas[lowest]}) catch return error.Io;
                 _ = conn.outcomeStep(sql, &xid) catch |err| return switch (err) {
@@ -7898,6 +8076,9 @@ pub const Conn = struct {
                 outcome = .aborted;
                 recorded = true;
             } else {
+                // Every write member is still the prepare's store, with its
+                // base, before anything is applied.
+                if (!fault.mutated("prep-no-store-check")) try conn.checkStores(&sc, sc.wmask);
                 if (!fault.mutated("prep-no-base-check")) try conn.checkBase(&sc);
                 try conn.applyImages(&sc);
                 // The images carry the prepare's markers and its committed
@@ -7924,6 +8105,43 @@ pub const Conn = struct {
         try conn.releaseHold(idx, &xid);
         if (recorded) conn.stats.resolved += 1;
         return .{ .outcome = outcome, .recorded = recorded };
+    }
+
+    /// Member s's store identity now, in the open transaction (#407): zero
+    /// for main and for a caller without `Options.store_id`; null when a
+    /// managed store's id is missing or unreadable, or the digest is the
+    /// zero sentinel.
+    fn storeIdentityNow(conn: *Conn, s: usize) ?[16]u8 {
+        const read = conn.store_id orelse return @splat(0);
+        if (s == 0) return @splat(0);
+        var id: [32]u8 = undefined;
+        const was_internal = conn.internal;
+        conn.internal = true;
+        const ok = read(conn, s, &id);
+        conn.internal = was_internal;
+        if (!ok) return null;
+        var incarnation: u64 = 0;
+        if (conn.repl) |r| {
+            _ = r.lock(true) catch return null;
+            defer r.unlock();
+            incarnation = r.member(s).incarnation;
+        }
+        if (test_delay.incarnation_hook) |f| incarnation = f(s, incarnation);
+        const digest = storeIdentity(&id, incarnation);
+        if (std.mem.allEqual(u8, &digest, 0)) return null;
+        return digest;
+    }
+
+    /// Each member of `sc` in `mask` still has its recorded store identity.
+    fn checkStores(conn: *Conn, sc: *const Sidecar, mask: u32) Error!void {
+        for (sc.members[0..sc.nmembers]) |m| {
+            if (mask & slotBit(m.slot) == 0) continue;
+            const now = conn.storeIdentityNow(m.slot);
+            if (now != null and std.mem.eql(u8, &now.?, &m.store)) continue;
+            conn.stats.identity_mismatches += 1;
+            conn.log("resolve: member {d} is not the prepare's store", .{m.slot});
+            return error.ProtocolViolation;
+        }
     }
 
     /// In the resolver's declared transaction: write a sidecar's images

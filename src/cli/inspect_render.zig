@@ -80,6 +80,30 @@ pub fn writeInfoText(stdout: *std.Io.Writer, path: []const u8, summary: Database
     try stdout.print("commit_protocol: {s}\n", .{@tagName(summary.commit_protocol)});
     if (summary.protocol) |protocol| try stdout.print("protocol: {s}\n", .{protocol.label()});
     try writeReplicationText(stdout, summary.replication);
+    try writePreparedText(stdout, summary);
+}
+
+/// `zova info` and `zova doctor`: the prepared transactions outstanding on
+/// the set (#407). One of another installation (a file-level copy) refuses
+/// read-write opens; only the original installation can resolve it.
+pub fn writePreparedText(writer: *std.Io.Writer, summary: DatabaseSummary) !void {
+    if (summary.prepared_count == 0) return;
+    try writer.print("prepared_transactions: {d}\n", .{summary.prepared_count});
+    for (summary.preparedListed()) |entry| {
+        const id = std.fmt.bytesToHex(entry.xid, .lower);
+        try writer.print("prepared: {s} {s}\n", .{ &id, if (entry.installed) "this installation" else "another installation" });
+    }
+}
+
+/// The JSON array of `writePreparedText`.
+pub fn writePreparedJson(writer: *std.Io.Writer, summary: DatabaseSummary) !void {
+    try writer.writeAll("[");
+    for (summary.preparedListed(), 0..) |entry, index| {
+        const id = std.fmt.bytesToHex(entry.xid, .lower);
+        if (index != 0) try writer.writeAll(", ");
+        try writer.print("{{\"xid\": \"{s}\", \"installed\": {}}}", .{ &id, entry.installed });
+    }
+    try writer.writeAll("]");
 }
 
 /// `zova info` and `zova doctor`: a replication source's history, copy lag
@@ -150,6 +174,11 @@ pub fn writeInfoJson(stdout: *std.Io.Writer, summary: DatabaseSummary) !void {
     if (summary.replication) |replication| {
         try stdout.writeAll("  \"replication\": ");
         try writeReplicationJson(stdout, replication);
+        try stdout.writeAll(",\n");
+    }
+    if (summary.prepared_count != 0) {
+        try stdout.print("  \"prepared_transaction_count\": {d},\n  \"prepared_transactions\": ", .{summary.prepared_count});
+        try writePreparedJson(stdout, summary);
         try stdout.writeAll(",\n");
     }
     try stdout.print(

@@ -134,6 +134,17 @@ pub fn isReplicationProtected(path: []const u8) Error!bool {
     return cwal_set.isProtected(path);
 }
 
+pub const PreparedSidecar = cwal_set.PreparedSidecar;
+
+/// The prepared transactions outstanding on the set whose main file is
+/// `path`, read from its sidecars without opening it, at most `out.len`;
+/// returns how many there are. One not `installed` was prepared on another
+/// installation of the set (a file-level copy, #407): a read-write open
+/// is refused while it exists.
+pub fn listPreparedSidecars(path: []const u8, out: []PreparedSidecar) Error!usize {
+    return cwal_set.listPrepared(path, out);
+}
+
 /// Open a Zova file read-only through SQLite, outside any protocol, as a
 /// diagnostic read; a file of a replication-enabled set is read through the
 /// CWAL VFS, which SQLite's own openers cannot (#359).

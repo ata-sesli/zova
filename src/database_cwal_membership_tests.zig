@@ -1357,3 +1357,55 @@ test "#356: an open still refuses a set whose bound store's file is missing" {
     try std.testing.expectError(error.NotZovaDatabase, Database.open(main));
     try std.testing.expectError(error.NotZovaDatabase, Database.openWithOptions(main, .{ .read_only = true }));
 }
+
+/// Prepare, through the CWAL connection (internal until P6, #410), a write
+/// to the set's bound store alone, running `sql` on it ({s} is its schema).
+fn prepareStoreWrite(db: *Database, xid: cwal.Xid, comptime sql: []const u8) !usize {
+    const conn = db.cwal_conn.?;
+    const s: usize = @ctz(conn.present & ~@as(u32, 1));
+    var buf: [256]u8 = undefined;
+    try conn.beginDeclared(@as(u32, 1) << @intCast(s), @as(u32, 1) << @intCast(s));
+    errdefer if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) conn.rollbackOpen();
+    try conn.exec(try std.fmt.bufPrintSentinel(&buf, sql, .{conn.schemas[s]}, 0));
+    try conn.prepare(xid);
+    return s;
+}
+
+test "a prepare records each bound store's identity from its store id, and refuses a store without one (#407)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const store = try d.path("store.zova");
+    try createSet(main, store);
+    var store_id: [32]u8 = undefined;
+    {
+        var raw = try sqlite.Database.open(store);
+        defer raw.deinit();
+        var stmt = try raw.prepare("select value from _zova_meta where key = 'store_id'");
+        defer stmt.deinit();
+        try std.testing.expect(try stmt.step() == .row);
+        _ = try std.fmt.hexToBytes(&store_id, stmt.columnText(0));
+    }
+    var db = try Database.open(main);
+    defer db.deinit();
+    const conn = db.cwal_conn.?;
+    const xid: cwal.Xid = @splat(0x47);
+    const s = try prepareStoreWrite(&db, xid, "insert into \"{s}\"._zova_meta(key, value) values ('p5', 'x')");
+    {
+        var sc = cwal.Conn.readSidecar(main, &xid) orelse return error.TestUnexpectedResult;
+        defer sc.deinit();
+        try std.testing.expectEqual(@as(usize, 1), sc.nmembers);
+        try std.testing.expectEqual(@as(u32, @intCast(s)), sc.members[0].slot);
+        // Without replication the incarnation is 0.
+        try std.testing.expectEqualSlices(u8, &cwal.storeIdentity(&store_id, 0), &sc.members[0].store);
+    }
+    try std.testing.expect((try conn.resolveOutcome(xid, true)).recorded);
+
+    // A store whose id is gone cannot take part: nothing is held.
+    const missing: cwal.Xid = @splat(0x48);
+    try std.testing.expectError(error.Misuse, prepareStoreWrite(&db, missing, "delete from \"{s}\"._zova_meta where key = 'store_id'"));
+    try std.testing.expectEqual(@as(usize, 0), try conn.preparedOutstanding());
+    try std.testing.expect(cwal.Conn.readSidecar(main, &missing) == null);
+    try expectHealthy(&db);
+}
