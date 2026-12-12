@@ -153,7 +153,7 @@ test "ack-beyond-head mutation: the ack is accepted" {
     try testing.expect(try ackBeyondHead(.ack_beyond_head));
 }
 
-test "the log copies the key's declared types and collations" {
+test "the log copies the key's affinities and collations" {
     var m = try Conn.memory(
         \\create table w(a text collate nocase not null, b integer not null, v, primary key(a, b)) without rowid;
         \\create table r(name varchar(20) collate rtrim primary key not null, v);
@@ -168,7 +168,7 @@ test "the log copies the key's declared types and collations" {
         "select count(*) from pragma_index_xinfo('sqlite_autoindex__zova_ct_log_{d}_1') where name = 'k0' and coll = 'NOCASE' collate nocase",
         .{w},
     ));
-    try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from pragma_table_xinfo('_zova_ct_log_{d}') where name = 'k0' and type = 'varchar(20)' collate nocase", .{r}));
+    try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from pragma_table_xinfo('_zova_ct_log_{d}') where name = 'k0' and type = 'text' collate nocase", .{r}));
 
     // 'A' and 'a' are one key under NOCASE: one log row.
     try m.db.exec("insert into w values ('A', 1, 0); update w set v = 1 where a = 'a'");
@@ -179,6 +179,38 @@ test "the log copies the key's declared types and collations" {
     try testing.expectEqual(@as(i64, tracking.row_overhead + 1 + 8), try m.int("select bytes_retained from _zova_ct_state where id = {d}", .{w}));
     try m.verify(w);
     try m.verify(r);
+}
+
+/// Key columns whose declared type text is not a plain type: a quoted type
+/// that reads as a constraint, and a STRICT table's ANY (no affinity). Each
+/// distinct key gets its own log row and every change is logged. True if a
+/// change is lost.
+fn declaredTypes(mutation: tracking.Mutation) !bool {
+    var m = try Conn.memory(
+        \\create table q(a "check(0)" primary key, v) without rowid;
+        \\create table s(a any primary key, v any) strict, without rowid;
+    );
+    defer m.deinit();
+    m.tracker.mutation = mutation;
+    const q = try m.tracker.track("q", big);
+    const s = try m.tracker.track("s", big);
+    try m.db.exec(
+        \\insert into q values ('x', 0), (2, 0);
+        \\insert into s values ('1', 0), (1, 0), (x'31', 0), (1.5, 0);
+    );
+    try m.verify(q);
+    try m.verify(s);
+    if (try m.int("select count(*) from _zova_ct_log_{d}", .{q}) != 2) return true;
+    // Each key round-trips with its own type.
+    return try m.int("select count(*) from _zova_ct_log_{d} l join s on s.a = l.k0 and typeof(s.a) = typeof(l.k0)", .{s}) != 4;
+}
+
+test "a quoted declared type adds no log constraint, and STRICT ANY keys stay distinct" {
+    try testing.expect(!try declaredTypes(.none));
+}
+
+test "declared-type mutation: the log drops or merges keys" {
+    try testing.expect(try declaredTypes(.declared_type));
 }
 
 // ------------------------------------------------------------ accounting

@@ -15,7 +15,7 @@
 //! Per tracked table `id`:
 //! - `_zova_ct_log_<id>`: one row per changed key, with the revision of its
 //!   last change. The key columns copy the table's key: the rowid, or the
-//!   PRIMARY KEY columns with their declared types and collations.
+//!   PRIMARY KEY columns with their types' affinities and collations.
 //! - `_zova_ct_rev_<id>`: the revision summary, `(rev, rows, bytes)` for
 //!   every revision above the floor.
 //! - `_zova_ct_acc_<id>`: a `_zova_ct_acc` virtual table, the transaction's
@@ -150,6 +150,9 @@ pub const Mutation = enum {
     consumer_expiry,
     /// `ack-beyond-head`: an ack past the head revision is accepted.
     ack_beyond_head,
+    /// `declared-type`: the log's key columns copy the declared type text,
+    /// not its affinity.
+    declared_type,
 };
 
 pub const Id = i64;
@@ -493,6 +496,8 @@ pub const Tracker = struct {
         if (!self.capture.valid("main", tagOf(&tag_buf, id))) return error.CaptureTriggers;
     }
 
+    /// A key column: its name, the type the log declares (the affinity,
+    /// see `keyColumns`) and its collation.
     const Column = struct { name: []u8, decl: []u8, coll: []u8 };
 
     fn freeColumns(allocator: std.mem.Allocator, columns: []Column) void {
@@ -516,14 +521,27 @@ pub const Tracker = struct {
             list.deinit(self.allocator);
         }
         if (key.rowid) return list.toOwnedSlice(self.allocator);
+        // The log declares each key column's affinity, never the declared
+        // type text: a quoted type such as "check(0)" would otherwise give
+        // the log a constraint that its OR IGNORE writes silently obey, and
+        // a STRICT table's ANY (no affinity) would become NUMERIC and merge
+        // distinct keys such as 1 and '1'. SQLite's affinity rules, in order
+        // (https://sqlite.org/datatype3.html#determination_of_column_affinity).
         var stmt = try self.db.prepare(
-            \\select ti.name, ti.type, xi.coll
+            \\select ti.name, case when ?2 then ti.type
+            \\  when (select strict from pragma_table_list(?1) where schema = 'main') and upper(ti.type) = 'ANY' then 'blob'
+            \\  when instr(upper(ti.type), 'INT') then 'integer'
+            \\  when instr(upper(ti.type), 'CHAR') or instr(upper(ti.type), 'CLOB') or instr(upper(ti.type), 'TEXT') then 'text'
+            \\  when ti.type = '' or instr(upper(ti.type), 'BLOB') then 'blob'
+            \\  when instr(upper(ti.type), 'REAL') or instr(upper(ti.type), 'FLOA') or instr(upper(ti.type), 'DOUB') then 'real'
+            \\  else 'numeric' end, xi.coll
             \\from pragma_index_list(?1, 'main') il, pragma_index_xinfo(il.name, 'main') xi, pragma_table_xinfo(?1, 'main') ti
             \\where il.origin = 'pk' and xi.key = 1 and ti.cid = xi.cid
             \\order by xi.seqno
         );
         defer stmt.deinit();
         try stmt.bindText(1, table);
+        try stmt.bindInt64(2, @intFromBool(self.mutation == .declared_type));
         while (try stmt.step() == .row) {
             try list.ensureUnusedCapacity(self.allocator, 1);
             const name = try self.allocator.dupe(u8, stmt.columnText(0));
