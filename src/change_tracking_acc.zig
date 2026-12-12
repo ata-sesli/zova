@@ -684,6 +684,9 @@ pub const Registry = struct {
                         const rc = c.sqlite3_step(groups);
                         if (rc == c.SQLITE_DONE) break;
                         if (rc != c.SQLITE_ROW) return error.SqliteError;
+                        // The row's key values are read outside SQLite.
+                        const held = sqlite.ConnectionMutex.enter(groups);
+                        defer held.leave();
                         const own = self.ownKey(groups, acc.len);
                         if (self.mutation != .alias_count and !own and !try self.firstAlias(acc, groups, &scan_keys, &rows_seen)) continue;
                         if (own) own_rows += 1;
@@ -855,7 +858,8 @@ pub const Registry = struct {
         acc.joined = true;
     }
 
-    /// Whether a `value_groups` row's key is the log row's stored key.
+    /// Whether a `value_groups` row's key is the log row's stored key. The
+    /// caller holds the connection's mutex.
     fn ownKey(self: *Registry, row: *c.sqlite3_stmt, len: u8) bool {
         _ = self;
         for (0..len) |i| {
@@ -866,7 +870,7 @@ pub const Registry = struct {
 
     /// For a `value_groups` row whose key is not the log row's own: whether
     /// it is the first to name the row, and the row's own key is not in the
-    /// flush.
+    /// flush. The caller holds the connection's mutex.
     fn firstAlias(self: *Registry, acc: *Acc, row: *c.sqlite3_stmt, scan_keys: *std.StringHashMapUnmanaged(void), rows_seen: *std.StringHashMapUnmanaged(void)) Error!bool {
         if (scan_keys.count() == 0) {
             try scan_keys.ensureTotalCapacity(self.allocator, @intCast(acc.scan.len));

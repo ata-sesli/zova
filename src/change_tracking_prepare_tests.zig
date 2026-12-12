@@ -122,7 +122,7 @@ const Handle = struct {
             var n: usize = 0;
             while (try p.next()) {
                 n += 1;
-                try keys.append(testing.allocator, @import("sqlite.zig").c.sqlite3_value_int64(p.key(0)));
+                try keys.append(testing.allocator, p.stmt.columnInt64(1));
                 if (cursor) |*cur| cur.deinit();
                 cursor = try p.cursor();
             }

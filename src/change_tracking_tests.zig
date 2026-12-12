@@ -83,7 +83,7 @@ const Conn = struct {
             var n: usize = 0;
             while (try p.next()) {
                 n += 1;
-                if (keys) |list| try list.append(testing.allocator, c.sqlite3_value_int64(p.key(0)));
+                if (keys) |list| try list.append(testing.allocator, p.stmt.columnInt64(1));
                 if (cursor) |*cur| cur.deinit();
                 cursor = try p.cursor();
             }
@@ -993,9 +993,13 @@ const Mirror = struct {
                 var n: usize = 0;
                 while (try p.next()) {
                     n += 1;
-                    for (0..p.key_len) |i| {
-                        _ = c.sqlite3_bind_value(del.handle, @intCast(i + 1), p.key(i));
-                        _ = c.sqlite3_bind_value(ins.handle, @intCast(i + 1), p.key(i));
+                    {
+                        const held = p.hold();
+                        defer held.leave();
+                        for (0..p.key_len) |i| {
+                            _ = c.sqlite3_bind_value(del.handle, @intCast(i + 1), p.key(i));
+                            _ = c.sqlite3_bind_value(ins.handle, @intCast(i + 1), p.key(i));
+                        }
                     }
                     try del.expectDone();
                     try del.reset();
