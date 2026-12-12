@@ -140,12 +140,19 @@ pub const Key = struct {
         var sql_buf: [512]u8 = undefined;
         var key: Key = .{};
         {
-            var stmt = try prepare(db, &sql_buf, "select wr from pragma_table_list(?1) where lower(schema) = lower(?2) and type = 'table'", .{});
+            // The statement form reads `schema` alone: the table-valued
+            // `pragma_table_list` reads every attached schema, outside a
+            // CWAL transaction's footprint.
+            var w: std.Io.Writer = .fixed(&sql_buf);
+            w.writeAll("pragma ") catch return error.InvalidArgument;
+            writeIdent(&w, schema) catch return error.InvalidArgument;
+            w.writeAll(".table_list(") catch return error.InvalidArgument;
+            writeIdent(&w, table) catch return error.InvalidArgument;
+            w.writeAll(")\x00") catch return error.InvalidArgument;
+            var stmt = try db.prepare(sql_buf[0 .. w.end - 1 :0]);
             defer stmt.deinit();
-            try stmt.bindText(1, table);
-            try stmt.bindText(2, schema);
-            if (try stmt.step() != .row) return error.InvalidArgument;
-            const without_rowid = stmt.columnInt64(0) != 0;
+            if (try stmt.step() != .row or !std.mem.eql(u8, stmt.columnText(2), "table")) return error.InvalidArgument;
+            const without_rowid = stmt.columnInt64(4) != 0;
             if (!without_rowid) {
                 var pk = try prepare(db, &sql_buf, "select count(*) from pragma_index_list(?1, ?2) where origin = 'pk'", .{});
                 defer pk.deinit();
@@ -1128,6 +1135,16 @@ fn quote(allocator: std.mem.Allocator, text: []const u8, q: u8) ![]u8 {
     }
     try out.append(allocator, q);
     return out.toOwnedSlice(allocator);
+}
+
+/// `name` as a double-quoted SQL identifier.
+fn writeIdent(w: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void {
+    try w.writeByte('"');
+    for (name) |ch| {
+        if (ch == '"') try w.writeByte('"');
+        try w.writeByte(ch);
+    }
+    try w.writeByte('"');
 }
 
 fn prepare(db: *sqlite.Database, buffer: []u8, comptime sql: []const u8, args: anytype) sqlite.Error!sqlite.Statement {

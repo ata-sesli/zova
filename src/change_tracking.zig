@@ -365,12 +365,22 @@ pub const Tracker = struct {
     fn trackIn(self: *Tracker, table: []const u8, budgets: Budgets, id_out: *Id) Error!void {
         const db = self.db;
         if (std.ascii.startsWithIgnoreCase(table, "_zova_") or std.ascii.startsWithIgnoreCase(table, "sqlite_")) return error.InvalidArgument;
+        // An ordinary table: not a view, virtual or shadow table. The
+        // statement form names main: the table-valued `pragma_table_list`
+        // reads every attached schema, outside a main-only footprint.
+        var without_rowid = false;
         {
-            // An ordinary table: not a view, virtual or shadow table.
-            var stmt = try db.prepare("select type = 'table' from pragma_table_list(?1) where schema = 'main'");
+            var sql: std.Io.Writer.Allocating = .init(self.allocator);
+            defer sql.deinit();
+            sql.writer.writeAll("pragma main.table_list(") catch return error.OutOfMemory;
+            writeIdent(&sql.writer, table) catch return error.OutOfMemory;
+            sql.writer.writeAll(")") catch return error.OutOfMemory;
+            const z = sql.toOwnedSliceSentinel(0) catch return error.OutOfMemory;
+            defer self.allocator.free(z);
+            var stmt = try db.prepare(z);
             defer stmt.deinit();
-            try stmt.bindText(1, table);
-            if (try stmt.step() != .row or stmt.columnInt64(0) == 0) return error.InvalidArgument;
+            if (try stmt.step() != .row or !std.mem.eql(u8, stmt.columnText(2), "table")) return error.InvalidArgument;
+            without_rowid = stmt.columnInt64(4) != 0;
         }
         {
             var stmt = try db.prepare("select count(*) from main.sqlite_schema where type = 'trigger' and tbl_name = ?1 collate nocase and name like '\\_zova\\_ct\\_%' escape '\\'");
@@ -383,15 +393,11 @@ pub const Tracker = struct {
         if (!key.rowid) {
             // A rowid table's PRIMARY KEY columns accept NULL unless declared
             // NOT NULL, and a NULL key names no row.
-            var stmt = try db.prepare(
-                \\select count(*) from pragma_table_xinfo(?1, 'main') x
-                \\where x.pk > 0 and x."notnull" = 0
-                \\  and (select wr from pragma_table_list(?1) where schema = 'main') = 0
-            );
+            var stmt = try db.prepare("select count(*) from pragma_table_xinfo(?1, 'main') where pk > 0 and \"notnull\" = 0");
             defer stmt.deinit();
             try stmt.bindText(1, table);
             _ = try stmt.step();
-            if (stmt.columnInt64(0) != 0) return error.Unsupported;
+            if (!without_rowid and stmt.columnInt64(0) != 0) return error.Unsupported;
         }
 
         try db.exec("create table if not exists main." ++ state_schema_sql["create table ".len..] ++ ";");
@@ -518,13 +524,14 @@ pub const Tracker = struct {
         // Budget enforcement: at most the transaction's remaining summary
         // steps, never the newest revision, no log row deleted.
         try w.print("create trigger main._zova_ct_{d}_e after update of rows_retained, bytes_retained on _zova_ct_state" ++
-            " when new.id = {d} and (new.rows_retained > new.key_budget or new.bytes_retained > new.byte_budget) and _zova_ct_allowance(0) > 0 begin" ++
+            " when new.id = {d} and (new.rows_retained > new.key_budget or new.bytes_retained > new.byte_budget) and _zova_ct_allowance(0) > 0" ++
+            " and exists (select 1 from _zova_ct_rev_{d} where rev > new.floor and rev < new.rev) begin" ++
             " update _zova_ct_state set enf_floor = coalesce(" ++
             "(select min(rev) from (select rev, sum(rows) over w as cr, sum(bytes) over w as cb from" ++
             " (select rev, rows, bytes from _zova_ct_rev_{d} where rev > new.floor and rev < new.rev order by rev limit _zova_ct_allowance(0))" ++
             " window w as (order by rev)) where new.rows_retained - cr <= new.key_budget and new.bytes_retained - cb <= new.byte_budget)," ++
             " (select max(rev) from (select rev from _zova_ct_rev_{d} where rev > new.floor and rev < new.rev order by rev limit _zova_ct_allowance(0))))" ++
-            " where id = {d};", .{ id, id, id, id, id });
+            " where id = {d};", .{ id, id, id, id, id, id });
         if (self.mutation != .consumer_expiry) {
             try w.print(" update _zova_ct_consumers set expired = iif(new.rows_retained > new.key_budget, 'key_budget', 'byte_budget')" ++
                 " where id = {d} and expired is null and pos < (select enf_floor from _zova_ct_state where id = {d});", .{ id, id });
