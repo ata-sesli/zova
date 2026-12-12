@@ -1,0 +1,1293 @@
+//! Online index build (#412, I1): an ordinary SQLite index built in index
+//! key order while writers keep writing, driven by the table's change
+//! tracking log (#408). Internal: the public API is I4 (#419); deferred
+//! uniqueness is I2 (#415); CWAL, replication, crash resume and cancellation
+//! are I3 (#417).
+//!
+//! The index exists from the start as a partial index whose predicate is the
+//! coverage `[W AND] entry < bound`: SQLite itself maintains every entry
+//! below the bound for every writer, and the build fills the rest in key
+//! order, one short write transaction (a batch) at a time.
+//!
+//!   start : one write transaction creates the index empty (on a stub table,
+//!           so no scan) and moves its catalog row onto the table with the
+//!           coverage `0`. The builder's tracking consumer is registered
+//!           first, so every change after the snapshot below is in the log.
+//!   run   : a read transaction (no writer waits) snapshots every entry at or
+//!           above the bound into a temp table, sorted in index order.
+//!   batch : one write transaction reads the log into the changed-row table
+//!           (each changed row's current entry, and whether it is pending:
+//!           present at or above the bound), picks the next bound `hi` so
+//!           that about `batch` entries lie below it, appends to the index b-
+//!           tree (an imposter table on its root page) the run's entries in
+//!           [bound, hi) of rows not changed since the snapshot plus the
+//!           pending entries below `hi`, popped in entry order from the
+//!           backlog index, and widens the coverage to `hi`. The last batch
+//!           installs the target statement.
+//!
+//! A changed row's run entry is stale, so the changed-row table keeps every
+//! row changed since the snapshot (popped or not) for the whole build. Its
+//! backlog index holds only pending rows, ordered like the index, so a batch
+//! pops in O(log n + popped). It is an index on a table keyed by the row's
+//! key, not a WITHOUT ROWID table keyed by the entry: entry columns can be
+//! NULL, and a WITHOUT ROWID key cannot.
+//!
+//! The coverage comparison is NULL-safe and lexicographic, with each
+//! column's collation and direction (NULLs first ascending, last
+//! descending), and never NULL. Bound values are SQL literals (`quote`, or
+//! a cast blob for text with a NUL), so the stored schema uses only built-in
+//! SQL and the index's own collations: any connection can parse it.
+
+const std = @import("std");
+const sqlite = @import("sqlite.zig");
+const tracking = @import("change_tracking.zig");
+const tracking_time = @import("database/tracking.zig");
+
+const c = sqlite.c;
+const Footprint = sqlite.Footprint;
+const Tracker = tracking.Tracker;
+
+pub const Error = tracking.Error || error{
+    InvalidArgument,
+    /// An index or table of the requested name exists.
+    AlreadyExists,
+};
+
+/// Test-only defects. Each must make an online-index test fail.
+pub const Mutation = enum {
+    none,
+    /// `desc-predicate`: the coverage compares descending columns as
+    /// ascending.
+    desc_predicate,
+    /// `skip-consume`: batches never read the log, so changed rows keep
+    /// their stale run entries and their new entries are never added.
+    skip_consume,
+    /// `run-unfiltered`: the run entries of changed rows are appended too.
+    run_unfiltered,
+    /// `pending-all`: changed rows below the bound, which SQLite already
+    /// maintains, are queued as pending too.
+    pending_all,
+    /// `backlog-key-order`: the backlog is popped in row-key order, not
+    /// entry order.
+    backlog_key_order,
+};
+
+pub const Options = struct {
+    /// Target writer exclusion of one batch. Batches adapt their size to it.
+    batch_budget_us: u32 = 50_000,
+    /// Entries in the first batch.
+    initial_batch: u32 = 4096,
+    min_batch: u32 = 16,
+    max_batch: u32 = 1 << 20,
+    /// Budgets for the table's tracking when the build starts it.
+    budgets: tracking.Budgets = .{ .keys = 1 << 40, .bytes = 1 << 50 },
+    mutation: Mutation = .none,
+};
+
+pub const Stats = struct {
+    batches: u64 = 0,
+    /// Entries appended from the snapshot run and from the backlog.
+    run_entries: u64 = 0,
+    backlog_entries: u64 = 0,
+    /// Snapshots taken: one, plus one per consumer expiry or reset.
+    snapshots: u64 = 0,
+    /// Writer exclusion of the longest batch and of all batches (from
+    /// holding the write lock to the end of `commit`), and the start's
+    /// whole duration.
+    max_batch_ns: u64 = 0,
+    total_batch_ns: u64 = 0,
+    start_ns: u64 = 0,
+    /// The longest wait for the write lock before a batch.
+    max_wait_ns: u64 = 0,
+    /// Duration of the snapshot reads (no writer exclusion).
+    snapshot_ns: u64 = 0,
+};
+
+/// One entry column: its SQL over the table (a quoted column, a
+/// parenthesized expression, or the rowid), collation and direction.
+const Column = struct {
+    expr: []u8,
+    coll: []u8,
+    desc: bool,
+    /// The index record's affinity for the column (`sqlite3IndexAffinityStr`):
+    /// none, TEXT or NUMERIC. An integral REAL is stored as an integer.
+    affinity: Affinity = .none,
+};
+
+const Affinity = enum {
+    none,
+    text,
+    numeric,
+
+    fn decl(a: Affinity) []const u8 {
+        return switch (a) {
+            .none => "",
+            .text => " TEXT",
+            .numeric => " NUMERIC",
+        };
+    }
+};
+
+pub const Build = struct {
+    allocator: std.mem.Allocator,
+    db: *sqlite.Database,
+    tracker: *Tracker,
+    options: Options,
+    id: tracking.Id,
+    /// The build started the table's tracking and stops it at the end.
+    owns_tracking: bool,
+    consumer: []const u8 = "",
+    /// The index and table names as stored.
+    name: []const u8 = "",
+    table: []const u8 = "",
+    /// `CREATE INDEX <name> ON <table>(<list>)`, as SQLite stores it.
+    head_sql: []const u8 = "",
+    /// The finished index's stored statement.
+    target_sql: []const u8 = "",
+    /// The target's WHERE text.
+    where: ?[]const u8 = null,
+    /// The entry: the index's columns, then the row key it stores.
+    columns: []Column = &.{},
+    /// The table key, shaped like its log: the rowid, or the PRIMARY KEY.
+    key: []Column = &.{},
+    /// `e0, e1, ...` and `p0, p1, ...`: temp-table column lists.
+    entry_list: [:0]const u8 = "e0",
+    key_list: [:0]const u8 = "p0",
+    lists_owned: bool = false,
+    /// Suffix of this build's temp and imposter tables.
+    tag: usize,
+    /// SQL literals of the lowest uncovered entry; null before the first
+    /// batch.
+    bound: ?[][]u8 = null,
+    /// Log revision read into the changed-row table.
+    consumed: i64 = 0,
+    /// Next run position (rowid) and the run's last.
+    run_pos: i64 = 1,
+    run_last: i64 = 0,
+    batch: u32,
+    /// The last batch's write-lock hold.
+    hold_ns: u64 = 0,
+    done: bool = false,
+    stats: Stats = .{},
+
+    /// Start building the index of `sql`, a CREATE INDEX statement on a
+    /// main table. Null for IF NOT EXISTS when the index exists. Runs its
+    /// own transactions; the caller has none open.
+    pub fn start(allocator: std.mem.Allocator, db: *sqlite.Database, tracker: *Tracker, sql: []const u8, options: Options) Error!?*Build {
+        if (c.sqlite3_get_autocommit(db.handle) == 0) return error.InvalidArgument;
+        if (options.min_batch == 0 or options.min_batch > options.max_batch or options.batch_budget_us == 0) return error.InvalidArgument;
+        var parsed = try parseCreateIndex(allocator, sql);
+        defer parsed.deinit(allocator);
+        const p = &parsed;
+        // Deferred uniqueness is I2 (#415).
+        if (p.unique) return error.Unsupported;
+        if (p.schema) |s| if (!std.ascii.eqlIgnoreCase(s, "main")) return error.InvalidArgument;
+
+        const self = try allocator.create(Build);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .allocator = allocator,
+            .db = db,
+            .tracker = tracker,
+            .options = options,
+            .id = 0,
+            .owns_tracking = false,
+            .tag = @intFromPtr(self),
+            .batch = std.math.clamp(options.initial_batch, options.min_batch, options.max_batch),
+        };
+        errdefer self.freeFields();
+        const table_sql = blk: {
+            const row = try tableRow(allocator, db, p.table) orelse return error.InvalidArgument;
+            self.table = row.name;
+            break :blk row.sql;
+        };
+        defer allocator.free(table_sql);
+        if (std.ascii.startsWithIgnoreCase(self.table, "_zova_") or std.ascii.startsWithIgnoreCase(self.table, "sqlite_")) return error.InvalidArgument;
+        if (try nameType(db, p.name)) |kind| {
+            if (!(p.if_not_exists and kind == .index)) return error.AlreadyExists;
+            self.freeFields();
+            allocator.destroy(self);
+            return null;
+        }
+        self.name = try allocator.dupe(u8, p.name);
+        self.head_sql = try std.mem.concat(allocator, u8, &.{ "CREATE INDEX ", p.head });
+        self.target_sql = try std.mem.concat(allocator, u8, &.{ "CREATE INDEX ", p.full });
+        if (p.where) |w| self.where = try allocator.dupe(u8, w);
+        self.consumer = try std.mem.concat(allocator, u8, &.{ "_zova_index_build:", p.name });
+
+        // Validate the statement and read the entry layout before anything
+        // is created; the start transaction checks the table is unchanged.
+        try self.readLayout(p, table_sql);
+
+        // Tracking: the table's own, or the build's for its duration.
+        self.id = tracker.idOf(self.table) catch |err| switch (err) {
+            error.NotTracked => blk: {
+                const id = try tracker.track(self.table, options.budgets);
+                self.owns_tracking = true;
+                break :blk id;
+            },
+            else => return err,
+        };
+        errdefer if (self.owns_tracking) tracker.untrack(self.id) catch {};
+        errdefer tracker.unregister(self.id, self.consumer) catch {};
+
+        const t0 = monotonicNs();
+        try self.createIndex(p, table_sql);
+        self.stats.start_ns = monotonicNs() - t0;
+        errdefer self.dropIndex() catch {};
+        {
+            const entry_list = try self.render(writeTempList, .{ 'e', self.columns.len });
+            errdefer allocator.free(entry_list);
+            const key_list = try self.render(writeTempList, .{ 'p', self.key.len });
+            self.entry_list = entry_list;
+            self.key_list = key_list;
+            self.lists_owned = true;
+        }
+
+        try self.snapshot();
+        return self;
+    }
+
+    pub fn deinit(self: *Build) void {
+        self.dropTemp() catch {};
+        self.freeFields();
+        self.allocator.destroy(self);
+    }
+
+    fn freeFields(self: *Build) void {
+        const a = self.allocator;
+        a.free(self.consumer);
+        a.free(self.name);
+        a.free(self.table);
+        a.free(self.head_sql);
+        a.free(self.target_sql);
+        if (self.where) |w| a.free(w);
+        freeColumns(a, self.columns);
+        freeColumns(a, self.key);
+        if (self.lists_owned) {
+            a.free(self.entry_list);
+            a.free(self.key_list);
+        }
+        self.freeBound();
+    }
+
+    fn freeBound(self: *Build) void {
+        if (self.bound) |b| freeLiterals(self.allocator, b);
+        self.bound = null;
+    }
+
+    /// Run batches until the index is complete.
+    pub fn run(self: *Build) Error!void {
+        while (!try self.step()) {}
+    }
+
+    /// One batch. True when the index is complete; the build's consumer
+    /// (and tracking, if the build started it) is gone then.
+    pub fn step(self: *Build) Error!bool {
+        if (self.done) return true;
+        const t0 = monotonicNs();
+        const last = self.batchOnce() catch |err| switch (err) {
+            // The log no longer holds every change since the snapshot:
+            // snapshot again from the bound.
+            error.Expired, error.IncarnationChanged => {
+                try self.snapshot();
+                return false;
+            },
+            else => return err,
+        };
+        const elapsed = self.hold_ns;
+        self.stats.max_wait_ns = @max(self.stats.max_wait_ns, monotonicNs() - t0 - elapsed);
+        self.stats.batches += 1;
+        self.stats.total_batch_ns += elapsed;
+        self.stats.max_batch_ns = @max(self.stats.max_batch_ns, elapsed);
+        self.adapt(elapsed);
+        // The batch's changes are in the index: release them for reclaim.
+        if (!last) {
+            self.tracker.ack(self.id, self.consumer, self.consumed, tracking_time.nowMs()) catch |err| switch (err) {
+                error.Expired, error.IncarnationChanged => {},
+                else => return err,
+            };
+            return false;
+        }
+        self.done = true;
+        try self.dropTemp();
+        self.tracker.unregister(self.id, self.consumer) catch |err| switch (err) {
+            error.NoConsumer, error.NotTracked => {},
+            else => return err,
+        };
+        if (self.owns_tracking) try self.tracker.untrack(self.id);
+        return true;
+    }
+
+    /// EXPLAIN QUERY PLAN of the backlog pop (tests: it must read the
+    /// backlog index in order, with no sort).
+    pub fn backlogPlan(self: *Build, allocator: std.mem.Allocator) Error![]u8 {
+        const inner = try self.render(writePending, .{ self.entry_list, "10" });
+        defer self.allocator.free(inner);
+        const sql = try std.mem.concatWithSentinel(self.allocator, u8, &.{ "explain query plan ", inner }, 0);
+        defer self.allocator.free(sql);
+        var stmt = try self.db.prepare(sql);
+        defer stmt.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        while (try stmt.step() == .row) {
+            try out.appendSlice(allocator, stmt.columnText(3));
+            try out.append(allocator, '\n');
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn adapt(self: *Build, elapsed_ns: u64) void {
+        const budget_ns = @as(u64, self.options.batch_budget_us) * std.time.ns_per_us;
+        const n: u64 = self.batch;
+        var next = if (elapsed_ns == 0) n * 2 else n * budget_ns / elapsed_ns;
+        next = std.math.clamp(next, n / 2, n * 2);
+        self.batch = @intCast(std.math.clamp(next, self.options.min_batch, self.options.max_batch));
+    }
+
+    // ------------------------------------------------------------ start
+
+    /// Create the index on the table with the coverage `0`, in one write
+    /// transaction, and read its entry layout.
+    fn createIndex(self: *Build, p: *const Parsed, table_sql: []const u8) Error!void {
+        const db = self.db;
+        try db.beginDeclared(Footprint.main);
+        errdefer db.rollback() catch {};
+        {
+            const row = try tableRow(self.allocator, db, self.table) orelse return error.InvalidArgument;
+            defer self.allocator.free(row.name);
+            defer self.allocator.free(row.sql);
+            if (!std.mem.eql(u8, row.sql, table_sql)) return error.Busy;
+        }
+
+        // An empty index on a stub, so no table scan; then its catalog row
+        // moves onto the table. The schema version bump makes every
+        // connection, this one included, reparse it.
+        try db.exec("create table main._zova_ib_stub(x)");
+        {
+            const sql = try std.mem.concatWithSentinel(self.allocator, u8, &.{ "create index main.", p.name_token, " on _zova_ib_stub(x)" }, 0);
+            defer self.allocator.free(sql);
+            try db.exec(sql);
+        }
+        const coverage = try self.render(writeCoverage, .{@as(?[]const []const u8, null)});
+        defer self.allocator.free(coverage);
+        try self.setIndexSql(coverage, self.table);
+        try db.exec("drop table main._zova_ib_stub");
+        try db.commit();
+    }
+
+    /// The entry layout, from the same index created on a temp copy of the
+    /// table (same connection: same functions and collations), which also
+    /// validates the statement.
+    fn readLayout(self: *Build, p: *const Parsed, table_sql: []const u8) Error!void {
+        const db = self.db;
+        const a = self.allocator;
+        const prefix = "CREATE TABLE ";
+        if (!std.mem.startsWith(u8, table_sql, prefix)) return error.Unsupported;
+        try db.exec("savepoint zova_ib_layout");
+        defer {
+            db.exec("rollback to zova_ib_layout") catch {};
+            db.exec("release zova_ib_layout") catch {};
+        }
+        {
+            const sql = try std.mem.concatWithSentinel(a, u8, &.{ "CREATE TEMP TABLE ", table_sql[prefix.len..] }, 0);
+            defer a.free(sql);
+            db.exec(sql) catch return error.InvalidArgument;
+        }
+        {
+            var w: std.Io.Writer.Allocating = .init(a);
+            defer w.deinit();
+            writeLayoutIndexSql(&w.writer, p, self.table) catch return error.OutOfMemory;
+            const sql = w.toOwnedSliceSentinel(0) catch return error.OutOfMemory;
+            defer a.free(sql);
+            db.exec(sql) catch return error.InvalidArgument;
+        }
+
+        var rowid_alias: ?[]const u8 = null;
+        var without_rowid = false;
+        {
+            var stmt = try db.prepare("select wr from pragma_table_list where schema = 'temp' and name = ?1");
+            defer stmt.deinit();
+            try stmt.bindText(1, self.table);
+            if (try stmt.step() != .row) return error.InvalidArgument;
+            without_rowid = stmt.columnInt64(0) != 0;
+        }
+        if (!without_rowid) rowid_alias = try rowidAlias(db, self.table);
+
+        var columns: std.ArrayList(Column) = .empty;
+        errdefer {
+            freeColumnList(a, &columns);
+        }
+        {
+            var stmt = try db.prepare("select cid, name, \"desc\", coll, key from pragma_index_xinfo(?1, 'temp') order by seqno");
+            defer stmt.deinit();
+            try stmt.bindText(1, self.name);
+            var keys: usize = 0;
+            while (try stmt.step() == .row) {
+                const cid = stmt.columnInt64(0);
+                const is_key = stmt.columnInt64(4) != 0;
+                var expr: []u8 = undefined;
+                if (cid == -2) {
+                    if (!is_key or keys >= p.items.len) return error.Unsupported;
+                    expr = try std.mem.concat(a, u8, &.{ "(", p.items[keys], ")" });
+                } else if (cid == -1) {
+                    expr = try a.dupe(u8, rowid_alias orelse return error.Unsupported);
+                } else {
+                    expr = try quoteIdent(a, stmt.columnText(1));
+                }
+                errdefer a.free(expr);
+                const coll = try a.dupe(u8, stmt.columnText(3));
+                errdefer a.free(coll);
+                try columns.append(a, .{ .expr = expr, .coll = coll, .desc = stmt.columnInt64(2) != 0 });
+                if (is_key) keys += 1;
+            }
+            if (keys != p.items.len or columns.items.len == 0) return error.Unsupported;
+        }
+        {
+            // A zero-row CREATE TABLE AS declares each column by its
+            // expression's affinity, as the index computes it.
+            var w: std.Io.Writer.Allocating = .init(a);
+            defer w.deinit();
+            w.writer.writeAll("create temp table _zova_ib_aff as select ") catch return error.OutOfMemory;
+            for (columns.items, 0..) |col, i| w.writer.print("{s}{s} as e{d}", .{ if (i == 0) "" else ", ", col.expr, i }) catch return error.OutOfMemory;
+            w.writer.writeAll(" from ") catch return error.OutOfMemory;
+            writeIdent(&w.writer, self.table) catch return error.OutOfMemory;
+            w.writer.writeAll(" limit 0") catch return error.OutOfMemory;
+            const sql = w.toOwnedSliceSentinel(0) catch return error.OutOfMemory;
+            defer a.free(sql);
+            try db.exec(sql);
+            var stmt = try db.prepare("select type from pragma_table_info('_zova_ib_aff', 'temp') order by cid");
+            defer stmt.deinit();
+            var i: usize = 0;
+            while (try stmt.step() == .row) : (i += 1) {
+                if (i >= columns.items.len) return error.Corrupt;
+                const t = stmt.columnText(0);
+                columns.items[i].affinity = if (t.len == 0) .none else if (std.ascii.eqlIgnoreCase(t, "TEXT")) .text else .numeric;
+            }
+            if (i != columns.items.len) return error.Corrupt;
+        }
+
+        var key: std.ArrayList(Column) = .empty;
+        errdefer freeColumnList(a, &key);
+        if (without_rowid) {
+            var stmt = try db.prepare(
+                \\select xi.name, xi.coll from pragma_index_list(?1, 'temp') il, pragma_index_xinfo(il.name, 'temp') xi
+                \\where il.origin = 'pk' and xi.key = 1 order by xi.seqno
+            );
+            defer stmt.deinit();
+            try stmt.bindText(1, self.table);
+            while (try stmt.step() == .row) {
+                const expr = try quoteIdent(a, stmt.columnText(0));
+                errdefer a.free(expr);
+                const coll = try a.dupe(u8, stmt.columnText(1));
+                errdefer a.free(coll);
+                try key.append(a, .{ .expr = expr, .coll = coll, .desc = false });
+            }
+            if (key.items.len == 0) return error.Unsupported;
+        } else {
+            const expr = try a.dupe(u8, rowid_alias.?);
+            errdefer a.free(expr);
+            try key.append(a, .{ .expr = expr, .coll = try a.dupe(u8, "BINARY"), .desc = false });
+        }
+        self.columns = try columns.toOwnedSlice(a);
+        self.key = try key.toOwnedSlice(a);
+    }
+
+    // ---------------------------------------------------------- snapshot
+
+    /// (Re)register at the head and snapshot every entry at or above the
+    /// bound, in index order, in a read transaction.
+    fn snapshot(self: *Build) Error!void {
+        const db = self.db;
+        self.consumed = try self.tracker.register(self.id, self.consumer, .{}, tracking_time.nowMs());
+        try self.dropTemp();
+        {
+            const sql = try self.render(writeTempTables, .{});
+            defer self.allocator.free(sql);
+            try db.exec(sql);
+        }
+        const t0 = monotonicNs();
+        const sql = try self.render(writeSnapshot, .{});
+        defer self.allocator.free(sql);
+        try db.begin();
+        errdefer db.rollback() catch {};
+        try db.exec(sql);
+        self.run_last = db.changes();
+        try db.commit();
+        self.run_pos = 1;
+        self.stats.snapshots += 1;
+        self.stats.snapshot_ns += monotonicNs() - t0;
+    }
+
+    fn dropTemp(self: *Build) Error!void {
+        const sql = try self.render(writeDropTemp, .{});
+        defer self.allocator.free(sql);
+        try self.db.exec(sql);
+    }
+
+    fn dropIndex(self: *Build) Error!void {
+        const sql = try self.render(writeDropIndex, .{});
+        defer self.allocator.free(sql);
+        try self.db.exec(sql);
+    }
+
+    fn writeDropIndex(self: *Build, w: *std.Io.Writer) !void {
+        try w.writeAll("drop index if exists main.");
+        try writeIdent(w, self.name);
+    }
+
+    // ------------------------------------------------------------- batch
+
+    /// One batch, in one write transaction. True for the last.
+    fn batchOnce(self: *Build) Error!bool {
+        const db = self.db;
+        const a = self.allocator;
+        try db.beginDeclared(Footprint.main);
+        const held = monotonicNs();
+        var imposter = false;
+        errdefer {
+            db.rollback() catch {};
+            if (imposter) resetImposter(db);
+        }
+
+        const window = try self.tracker.window(self.id, self.consumer);
+        const from = @max(self.consumed, window.pos);
+        if (self.options.mutation != .skip_consume and window.head > from) {
+            const sql = try self.render(writeConsume, .{});
+            defer a.free(sql);
+            var stmt = try db.prepare(sql);
+            defer stmt.deinit();
+            try stmt.bindInt64(1, from);
+            try stmt.bindInt64(2, window.head);
+            try stmt.expectDone();
+        }
+        self.consumed = @max(self.consumed, window.head);
+
+        const n: i64 = self.batch;
+        const hi = try self.nextBound(n);
+        errdefer if (hi) |h| freeLiterals(a, h);
+        const run_count: i64 = if (hi) |h| try self.countBelow(.run, n, h) else self.run_last - self.run_pos + 1;
+        const pop_count: i64 = if (hi) |h| try self.countBelow(.backlog, n, h) else -1;
+
+        try setImposter(db, self, &imposter);
+        var appended: i64 = 0;
+        {
+            const sql = try self.render(writeAppend, .{});
+            defer a.free(sql);
+            var stmt = try db.prepare(sql);
+            defer stmt.deinit();
+            try stmt.bindInt64(1, self.run_pos);
+            try stmt.bindInt64(2, self.run_pos + run_count);
+            try stmt.bindInt64(3, pop_count);
+            try stmt.expectDone();
+            appended = db.changes();
+        }
+        var popped: i64 = 0;
+        {
+            const sql = try self.render(writePop, .{});
+            defer a.free(sql);
+            var stmt = try db.prepare(sql);
+            defer stmt.deinit();
+            try stmt.bindInt64(1, pop_count);
+            try stmt.expectDone();
+            popped = db.changes();
+        }
+        if (hi) |h| {
+            const coverage = try self.render(writeCoverage, .{@as(?[]const []const u8, h)});
+            defer a.free(coverage);
+            try self.setIndexSql(coverage, null);
+        } else {
+            try self.setIndexSql(null, null);
+        }
+        try db.commit();
+        self.hold_ns = monotonicNs() - held;
+        resetImposter(db);
+        imposter = false;
+
+        self.run_pos += run_count;
+        self.stats.run_entries += @intCast(appended - popped);
+        self.stats.backlog_entries += @intCast(popped);
+        self.freeBound();
+        self.bound = hi;
+        return hi == null;
+    }
+
+    /// The (n+1)th entry at or above the bound, of the run and the backlog
+    /// merged: the next bound. Null if there are at most n.
+    fn nextBound(self: *Build, n: i64) Error!?[][]u8 {
+        const sql = try self.render(writeNextBound, .{});
+        defer self.allocator.free(sql);
+        var stmt = try self.db.prepare(sql);
+        defer stmt.deinit();
+        try stmt.bindInt64(1, self.run_pos);
+        try stmt.bindInt64(2, n + 1);
+        try stmt.bindInt64(3, n);
+        if (try stmt.step() != .row) return null;
+        const m = self.columns.len;
+        const out = try self.allocator.alloc([]u8, m);
+        var filled: usize = 0;
+        errdefer {
+            for (out[0..filled]) |s| self.allocator.free(s);
+            self.allocator.free(out);
+        }
+        while (filled < m) : (filled += 1) out[filled] = try self.allocator.dupe(u8, stmt.columnText(@intCast(filled)));
+        return out;
+    }
+
+    const Source = enum { run, backlog };
+
+    /// Entries of the first n + 1 of `source` (in entry order) below `hi`.
+    fn countBelow(self: *Build, source: Source, n: i64, hi: []const []const u8) Error!i64 {
+        const sql = try self.render(writeCountBelow, .{ source, hi });
+        defer self.allocator.free(sql);
+        var stmt = try self.db.prepare(sql);
+        defer stmt.deinit();
+        try stmt.bindInt64(1, self.run_pos);
+        try stmt.bindInt64(2, n + 1);
+        if (try stmt.step() != .row) return error.SqliteError;
+        return stmt.columnInt64(0);
+    }
+
+    /// Store the index's statement: with coverage `coverage`, or the target
+    /// (null). Also moves its row to `table` when given. The schema version
+    /// bump makes every connection reparse.
+    fn setIndexSql(self: *Build, coverage: ?[]const u8, table: ?[]const u8) Error!void {
+        const db = self.db;
+        const a = self.allocator;
+        var version: i64 = 0;
+        {
+            var stmt = try db.prepare("pragma main.schema_version");
+            defer stmt.deinit();
+            if (try stmt.step() != .row) return error.SqliteError;
+            version = stmt.columnInt64(0);
+        }
+        const text = if (coverage) |cov| try std.mem.concat(a, u8, &.{ self.head_sql, " WHERE ", cov }) else try a.dupe(u8, self.target_sql);
+        defer a.free(text);
+        _ = c.sqlite3_db_config(db.handle, c.SQLITE_DBCONFIG_WRITABLE_SCHEMA, @as(c_int, 1), @as(?*c_int, null));
+        defer _ = c.sqlite3_db_config(db.handle, c.SQLITE_DBCONFIG_WRITABLE_SCHEMA, @as(c_int, 0), @as(?*c_int, null));
+        {
+            var stmt = try db.prepare("update main.sqlite_schema set sql = ?1, tbl_name = coalesce(?3, tbl_name) where type = 'index' and name = ?2");
+            defer stmt.deinit();
+            try stmt.bindText(1, text);
+            try stmt.bindText(2, self.name);
+            if (table) |t| try stmt.bindText(3, t) else try stmt.bindNull(3);
+            try stmt.expectDone();
+            if (db.changes() != 1) return error.Corrupt;
+        }
+        var buf: [64]u8 = undefined;
+        const bump = std.fmt.bufPrintSentinel(&buf, "pragma main.schema_version = {d}", .{version + 1}, 0) catch unreachable;
+        try db.exec(bump);
+    }
+
+    // --------------------------------------------------------------- SQL
+
+    fn render(self: *Build, comptime f: anytype, args: anytype) Error![:0]u8 {
+        var w: std.Io.Writer.Allocating = .init(self.allocator);
+        defer w.deinit();
+        @call(.auto, f, .{ self, &w.writer } ++ args) catch return error.OutOfMemory;
+        return w.toOwnedSliceSentinel(0) catch return error.OutOfMemory;
+    }
+
+    /// Column `i` of the entry: over the table, or `prefix`e<i> over a temp
+    /// table.
+    fn writeX(self: *const Build, w: *std.Io.Writer, prefix: ?[]const u8, i: usize) !void {
+        if (prefix) |p| try w.print("{s}e{d}", .{ p, i }) else try w.writeAll(self.columns[i].expr);
+    }
+
+    fn writeColl(self: *const Build, w: *std.Io.Writer, i: usize) !void {
+        try w.writeAll(" COLLATE ");
+        try writeIdent(w, self.columns[i].coll);
+    }
+
+    /// entry < bound, NULL-safe and never NULL.
+    fn writeLess(self: *const Build, w: *std.Io.Writer, prefix: ?[]const u8, bound: []const []const u8, i: usize) !void {
+        const m = self.columns.len;
+        const desc = self.columns[i].desc and !(self.options.mutation == .desc_predicate and prefix == null);
+        const b = bound[i];
+        const b_null = std.ascii.eqlIgnoreCase(b, "NULL");
+        const last = i + 1 == m;
+        // less: column i alone orders the entry first.
+        const has_less = desc or !b_null;
+        if (!last) try w.writeByte('(');
+        if (has_less) {
+            if (desc) {
+                if (b_null) {
+                    try self.writeX(w, prefix, i);
+                    try w.writeAll(" IS NOT NULL");
+                } else {
+                    try w.writeByte('(');
+                    try self.writeX(w, prefix, i);
+                    try w.writeAll(" IS NOT NULL AND ");
+                    try self.writeX(w, prefix, i);
+                    try self.writeColl(w, i);
+                    try w.print(" > {s})", .{b});
+                }
+            } else {
+                try w.writeByte('(');
+                try self.writeX(w, prefix, i);
+                try w.writeAll(" IS NULL OR ");
+                try self.writeX(w, prefix, i);
+                try self.writeColl(w, i);
+                try w.print(" < {s})", .{b});
+            }
+        } else if (last) {
+            try w.writeByte('0');
+        }
+        if (last) return;
+        if (has_less) try w.writeAll(" OR (");
+        // eq: column i ties, and the rest orders the entry first.
+        if (b_null) {
+            try self.writeX(w, prefix, i);
+            try w.writeAll(" IS NULL");
+        } else {
+            try w.writeByte('(');
+            try self.writeX(w, prefix, i);
+            try w.writeAll(" IS NOT NULL AND ");
+            try self.writeX(w, prefix, i);
+            try self.writeColl(w, i);
+            try w.print(" = {s})", .{b});
+        }
+        try w.writeAll(" AND ");
+        try self.writeLess(w, prefix, bound, i + 1);
+        if (has_less) try w.writeByte(')');
+        try w.writeByte(')');
+    }
+
+    /// The index predicate covering every entry below `bound` (none if
+    /// null).
+    fn writeCoverage(self: *Build, w: *std.Io.Writer, bound: ?[]const []const u8) !void {
+        if (self.where) |wh| try w.print("({s}) AND ", .{wh});
+        if (bound) |b| try self.writeLess(w, null, b, 0) else try w.writeByte('0');
+    }
+
+    fn writeOrder(self: *const Build, w: *std.Io.Writer, prefix: ?[]const u8) !void {
+        for (0..self.columns.len) |i| {
+            if (i != 0) try w.writeAll(", ");
+            try self.writeX(w, prefix, i);
+            try self.writeColl(w, i);
+            if (self.columns[i].desc) try w.writeAll(" DESC");
+        }
+    }
+
+    fn writeBacklogOrder(self: *const Build, w: *std.Io.Writer) !void {
+        if (self.options.mutation == .backlog_key_order) {
+            for (0..self.key.len) |i| try w.print("{s}p{d}", .{ if (i == 0) "" else ", ", i });
+            return;
+        }
+        try self.writeOrder(w, "");
+    }
+
+    fn writeList(w: *std.Io.Writer, prefix: []const u8, letter: u8, n: usize) !void {
+        for (0..n) |i| try w.print("{s}{s}{c}{d}", .{ if (i == 0) "" else ", ", prefix, letter, i });
+    }
+
+    fn writeTempTables(self: *Build, w: *std.Io.Writer) !void {
+        const m = self.columns.len;
+        const k = self.key.len;
+        try w.print("create temp table _zova_ib_run_{x}(", .{self.tag});
+        try writeList(w, "", 'e', m);
+        try w.writeAll(", ");
+        try writeList(w, "", 'p', k);
+        try w.writeAll(");\n");
+        try w.print("create temp table _zova_ib_chg_{x}(", .{self.tag});
+        for (self.key, 0..) |col, i| {
+            try w.print("p{d} COLLATE ", .{i});
+            try writeIdent(w, col.coll);
+            try w.writeAll(", ");
+        }
+        try w.writeAll("present int not null, pending int not null, ");
+        try writeList(w, "", 'e', m);
+        try w.writeAll(", primary key(");
+        try writeList(w, "", 'p', k);
+        try w.writeAll(")) without rowid;\n");
+        try w.print("create index temp._zova_ib_chg_{x}_e on _zova_ib_chg_{x}(", .{ self.tag, self.tag });
+        try self.writeOrder(w, "");
+        try w.writeAll(") where pending;\n");
+    }
+
+    fn writeDropTemp(self: *Build, w: *std.Io.Writer) !void {
+        try w.print("drop table if exists temp._zova_ib_run_{x}; drop table if exists temp._zova_ib_chg_{x};", .{ self.tag, self.tag });
+    }
+
+    fn writeSnapshot(self: *Build, w: *std.Io.Writer) !void {
+        try w.print("insert into temp._zova_ib_run_{x} select ", .{self.tag});
+        for (self.columns, 0..) |col, i| try w.print("{s}{s} as e{d}", .{ if (i == 0) "" else ", ", col.expr, i });
+        for (self.key, 0..) |col, i| try w.print(", {s} as p{d}", .{ col.expr, i });
+        try w.writeAll(" from main.");
+        try writeIdent(w, self.table);
+        try w.writeAll(" where ");
+        if (self.where) |wh| try w.print("({s}) and ", .{wh});
+        try w.writeAll("not ");
+        if (self.bound) |b| try self.writeLess(w, null, b, 0) else try w.writeByte('0');
+        try w.writeAll(" order by ");
+        try self.writeOrder(w, null);
+    }
+
+    /// Log rows (?1, ?2] into the changed-row table: each row's current
+    /// entry, and whether it is pending (present, at or above the bound).
+    fn writeConsume(self: *Build, w: *std.Io.Writer) !void {
+        const m = self.columns.len;
+        const k = self.key.len;
+        try w.print("insert or replace into temp._zova_ib_chg_{x}(", .{self.tag});
+        try writeList(w, "", 'p', k);
+        try w.writeAll(", present, pending, ");
+        try writeList(w, "", 'e', m);
+        try w.writeAll(") select ");
+        try writeList(w, "l.", 'k', k);
+        try w.writeAll(", coalesce(x.present, 0), coalesce(x.present, 0)");
+        if (self.bound) |b| {
+            if (self.options.mutation != .pending_all) {
+                try w.writeAll(" and not ");
+                try self.writeLess(w, "x.", b, 0);
+            }
+        }
+        try w.writeAll(", ");
+        try writeList(w, "x.", 'e', m);
+        try w.print(" from main." ++ tracking.log_table_prefix ++ "{d} l left join (select ", .{self.id});
+        for (self.key, 0..) |col, i| try w.print("{s} as p{d}, ", .{ col.expr, i });
+        if (self.where) |wh| try w.print("case when ({s}) then 1 else 0 end", .{wh}) else try w.writeByte('1');
+        try w.writeAll(" as present");
+        for (self.columns, 0..) |col, i| try w.print(", {s} as e{d}", .{ col.expr, i });
+        try w.writeAll(" from main.");
+        try writeIdent(w, self.table);
+        try w.writeAll(") x on ");
+        for (0..k) |i| try w.print("{s}x.p{d} = l.k{d}", .{ if (i == 0) "" else " and ", i, i });
+        try w.writeAll(" where l.rev > ?1 and l.rev <= ?2");
+    }
+
+    fn writePending(self: *Build, w: *std.Io.Writer, columns: []const u8, limit: []const u8) !void {
+        try w.print("select {s} from temp._zova_ib_chg_{x} where pending order by ", .{ columns, self.tag });
+        try self.writeBacklogOrder(w);
+        try w.print(" limit {s}", .{limit});
+    }
+
+    fn writeEntryList(self: *Build, w: *std.Io.Writer, prefix: []const u8) !void {
+        try writeList(w, prefix, 'e', self.columns.len);
+    }
+
+    fn writeTempList(self: *Build, w: *std.Io.Writer, letter: u8, n: usize) !void {
+        _ = self;
+        try writeList(w, "", letter, n);
+    }
+
+    fn writeNextBound(self: *Build, w: *std.Io.Writer) !void {
+        const list = self.entry_list;
+        try w.writeAll("select ");
+        for (0..self.columns.len) |i| {
+            if (i != 0) try w.writeAll(", ");
+            try w.print("case when typeof(e{d}) = 'text' and instr(cast(e{d} as blob), x'00') then 'cast(x''' || hex(e{d}) || ''' as text)' else quote(e{d}) end", .{ i, i, i, i });
+        }
+        try w.print(" from (select * from (select {s} from temp._zova_ib_run_{x} where rowid >= ?1 order by rowid limit ?2) union all select * from (", .{ list, self.tag });
+        try self.writePending(w, list, "?2");
+        try w.writeAll(")) order by ");
+        try self.writeOrder(w, "");
+        try w.writeAll(" limit 1 offset ?3");
+    }
+
+    fn writeCountBelow(self: *Build, w: *std.Io.Writer, source: Source, hi: []const []const u8) !void {
+        const list = self.entry_list;
+        try w.writeAll("select count(*) from (");
+        switch (source) {
+            .run => try w.print("select {s} from temp._zova_ib_run_{x} where rowid >= ?1 order by rowid limit ?2", .{ list, self.tag }),
+            .backlog => try self.writePending(w, list, "?2"),
+        }
+        try w.writeAll(") where ");
+        try self.writeLess(w, "", hi, 0);
+    }
+
+    /// Append run rows [?1, ?2) of unchanged rows, and the first ?3 pending
+    /// entries, in entry order.
+    fn writeAppend(self: *Build, w: *std.Io.Writer) !void {
+        const list = self.entry_list;
+        try w.print("insert into main._zova_ib_imp_{x}({s}) select {s} from (select ", .{ self.tag, list, list });
+        try self.writeEntryList(w, "r.");
+        try w.print(" from temp._zova_ib_run_{x} r where r.rowid >= ?1 and r.rowid < ?2", .{self.tag});
+        if (self.options.mutation != .run_unfiltered) {
+            try w.print(" and not exists (select 1 from temp._zova_ib_chg_{x} c where ", .{self.tag});
+            for (0..self.key.len) |i| try w.print("{s}c.p{d} = r.p{d}", .{ if (i == 0) "" else " and ", i, i });
+            try w.writeAll(")");
+        }
+        try w.writeAll(" union all select * from (");
+        try self.writePending(w, list, "?3");
+        try w.writeAll(")) order by ");
+        try self.writeOrder(w, "");
+    }
+
+    /// Mark the first ?1 pending entries appended.
+    fn writePop(self: *Build, w: *std.Io.Writer) !void {
+        const keys = self.key_list;
+        try w.print("update temp._zova_ib_chg_{x} set pending = 0 where ({s}) in (", .{ self.tag, keys });
+        try self.writePending(w, keys, "?1");
+        try w.writeAll(")");
+    }
+
+    fn writeImposter(self: *Build, w: *std.Io.Writer) !void {
+        // Unqualified: while SQLite builds an imposter, a schema name is
+        // refused as corruption. It goes to the schema named at
+        // SQLITE_TESTCTRL_IMPOSTER.
+        try w.print("create table _zova_ib_imp_{x}(", .{self.tag});
+        for (self.columns, 0..) |col, i| {
+            try w.print("e{d}{s}", .{ i, col.affinity.decl() });
+            try self.writeColl(w, i);
+            try w.writeAll(", ");
+        }
+        try w.writeAll("primary key(");
+        for (self.columns, 0..) |col, i| try w.print("{s}e{d}{s}", .{ if (i == 0) "" else ", ", i, if (col.desc) " DESC" else "" });
+        try w.writeAll(")) without rowid");
+    }
+};
+
+// ------------------------------------------------------------- imposter
+
+/// Make the index b-tree writable as `main._zova_ib_imp_<tag>`: a WITHOUT
+/// ROWID table whose key is the whole entry, with the index's collations
+/// and directions (SQLITE_TESTCTRL_IMPOSTER; in memory only).
+fn setImposter(db: *sqlite.Database, build: *Build, active: *bool) Error!void {
+    var root: c_int = 0;
+    {
+        var stmt = try db.prepare("select rootpage from main.sqlite_schema where type = 'index' and name = ?1");
+        defer stmt.deinit();
+        try stmt.bindText(1, build.name);
+        if (try stmt.step() != .row) return error.Corrupt;
+        root = @intCast(stmt.columnInt64(0));
+    }
+    const sql = try build.render(Build.writeImposter, .{});
+    defer build.allocator.free(sql);
+    active.* = true;
+    _ = c.sqlite3_test_control(c.SQLITE_TESTCTRL_IMPOSTER, db.handle, "main", @as(c_int, 1), root);
+    const rc = c.sqlite3_exec(db.handle, sql.ptr, null, null, null);
+    _ = c.sqlite3_test_control(c.SQLITE_TESTCTRL_IMPOSTER, db.handle, "main", @as(c_int, 0), @as(c_int, 0));
+    if (rc != c.SQLITE_OK) return error.SqliteError;
+}
+
+/// Drop the imposter: reset the connection's parsed schema.
+fn resetImposter(db: *sqlite.Database) void {
+    _ = c.sqlite3_test_control(c.SQLITE_TESTCTRL_IMPOSTER, db.handle, "main", @as(c_int, 0), @as(c_int, 1));
+}
+
+// ------------------------------------------------------------- catalog
+
+const TableRow = struct { name: []u8, sql: []u8 };
+
+fn tableRow(allocator: std.mem.Allocator, db: *sqlite.Database, name: []const u8) Error!?TableRow {
+    var stmt = try db.prepare("select name, sql from main.sqlite_schema where type = 'table' and name = ?1 collate nocase");
+    defer stmt.deinit();
+    try stmt.bindText(1, name);
+    if (try stmt.step() != .row or stmt.columnType(1) == .null) return null;
+    const n = try allocator.dupe(u8, stmt.columnText(0));
+    errdefer allocator.free(n);
+    return .{ .name = n, .sql = try allocator.dupe(u8, stmt.columnText(1)) };
+}
+
+const ObjectKind = enum { index, other };
+
+fn nameType(db: *sqlite.Database, name: []const u8) Error!?ObjectKind {
+    var stmt = try db.prepare("select type from main.sqlite_schema where name = ?1 collate nocase");
+    defer stmt.deinit();
+    try stmt.bindText(1, name);
+    if (try stmt.step() != .row) return null;
+    return if (std.mem.eql(u8, stmt.columnText(0), "index")) .index else .other;
+}
+
+/// A name for the rowid that no column of `temp.table` shadows.
+fn rowidAlias(db: *sqlite.Database, table: []const u8) Error!?[]const u8 {
+    for ([_][]const u8{ "rowid", "_rowid_", "oid" }) |alias| {
+        var stmt = try db.prepare("select count(*) from pragma_table_xinfo(?1, 'temp') where name = ?2 collate nocase");
+        defer stmt.deinit();
+        try stmt.bindText(1, table);
+        try stmt.bindText(2, alias);
+        if (try stmt.step() != .row) return error.SqliteError;
+        if (stmt.columnInt64(0) == 0) return alias;
+    }
+    return null;
+}
+
+fn freeColumns(allocator: std.mem.Allocator, columns: []Column) void {
+    for (columns) |col| {
+        allocator.free(col.expr);
+        allocator.free(col.coll);
+    }
+    allocator.free(columns);
+}
+
+fn freeColumnList(allocator: std.mem.Allocator, list: *std.ArrayList(Column)) void {
+    for (list.items) |col| {
+        allocator.free(col.expr);
+        allocator.free(col.coll);
+    }
+    list.deinit(allocator);
+}
+
+fn freeLiterals(allocator: std.mem.Allocator, literals: [][]u8) void {
+    for (literals) |s| allocator.free(s);
+    allocator.free(literals);
+}
+
+fn writeIdent(w: *std.Io.Writer, name: []const u8) !void {
+    try w.writeByte('"');
+    for (name) |ch| {
+        if (ch == '"') try w.writeByte('"');
+        try w.writeByte(ch);
+    }
+    try w.writeByte('"');
+}
+
+fn quoteIdent(allocator: std.mem.Allocator, name: []const u8) Error![]u8 {
+    var w: std.Io.Writer.Allocating = .init(allocator);
+    defer w.deinit();
+    writeIdent(&w.writer, name) catch return error.OutOfMemory;
+    return w.toOwnedSlice() catch return error.OutOfMemory;
+}
+
+fn writeLayoutIndexSql(w: *std.Io.Writer, p: *const Parsed, table: []const u8) !void {
+    try w.print("CREATE INDEX temp.{s} ON ", .{p.name_token});
+    try writeIdent(w, table);
+    try w.writeAll(p.list_and_rest);
+}
+
+fn monotonicNs() u64 {
+    const ts = std.Io.Clock.now(.awake, std.Io.Threaded.global_single_threaded.io());
+    return @intCast(ts.nanoseconds);
+}
+
+// --------------------------------------------------------------- parsing
+
+/// A CREATE INDEX statement, split along SQLite's grammar:
+/// CREATE [UNIQUE] INDEX [IF NOT EXISTS] [schema.]name ON table
+/// ( item [, item]... ) [WHERE expr] [;]
+pub const Parsed = struct {
+    unique: bool,
+    if_not_exists: bool,
+    /// Dequoted names (owned).
+    schema: ?[]u8,
+    name: []u8,
+    table: []u8,
+    /// Slices of the statement: the index name token as written; from it
+    /// through the list's closing parenthesis (`head`) and through the last
+    /// token (`full`), which SQLite stores after `CREATE INDEX `; from the
+    /// list's opening parenthesis through the last token.
+    name_token: []const u8,
+    head: []const u8,
+    full: []const u8,
+    list_and_rest: []const u8,
+    /// The list items without a trailing ASC or DESC (owned slice of
+    /// slices).
+    items: [][]const u8,
+    where: ?[]const u8,
+
+    pub fn deinit(p: *Parsed, allocator: std.mem.Allocator) void {
+        if (p.schema) |s| allocator.free(s);
+        allocator.free(p.name);
+        allocator.free(p.table);
+        allocator.free(p.items);
+    }
+};
+
+const Kind = enum { word, quoted, string, number, lp, rp, comma, dot, semi, other };
+const Token = struct { kind: Kind, start: usize, end: usize };
+
+fn isIdentStart(ch: u8) bool {
+    return std.ascii.isAlphabetic(ch) or ch == '_' or ch >= 0x80;
+}
+
+fn isIdentChar(ch: u8) bool {
+    return isIdentStart(ch) or std.ascii.isDigit(ch) or ch == '$';
+}
+
+/// SQLite's tokens, without spaces and comments.
+fn lex(allocator: std.mem.Allocator, sql: []const u8) Error![]Token {
+    var list: std.ArrayList(Token) = .empty;
+    errdefer list.deinit(allocator);
+    var i: usize = 0;
+    while (i < sql.len) {
+        const ch = sql[i];
+        const start = i;
+        var kind: Kind = .other;
+        if (std.ascii.isWhitespace(ch)) {
+            i += 1;
+            continue;
+        } else if (ch == '-' and i + 1 < sql.len and sql[i + 1] == '-') {
+            while (i < sql.len and sql[i] != '\n') i += 1;
+            continue;
+        } else if (ch == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
+            const end = std.mem.indexOfPos(u8, sql, i + 2, "*/") orelse return error.InvalidArgument;
+            i = end + 2;
+            continue;
+        } else if (ch == '\'' or ch == '"' or ch == '`') {
+            i = try skipQuoted(sql, i, ch);
+            kind = if (ch == '\'') .string else .quoted;
+        } else if (ch == '[') {
+            i = (std.mem.indexOfScalarPos(u8, sql, i + 1, ']') orelse return error.InvalidArgument) + 1;
+            kind = .quoted;
+        } else if ((ch == 'x' or ch == 'X') and i + 1 < sql.len and sql[i + 1] == '\'') {
+            i = try skipQuoted(sql, i + 1, '\'');
+            kind = .other;
+        } else if (std.ascii.isDigit(ch) or (ch == '.' and i + 1 < sql.len and std.ascii.isDigit(sql[i + 1]))) {
+            i += 1;
+            while (i < sql.len) : (i += 1) {
+                const d = sql[i];
+                if (std.ascii.isAlphanumeric(d) or d == '.' or d == '_') continue;
+                if ((d == '+' or d == '-') and (sql[i - 1] == 'e' or sql[i - 1] == 'E')) continue;
+                break;
+            }
+            kind = .number;
+        } else if (isIdentStart(ch)) {
+            i += 1;
+            while (i < sql.len and isIdentChar(sql[i])) i += 1;
+            kind = .word;
+        } else {
+            i += 1;
+            kind = switch (ch) {
+                '(' => .lp,
+                ')' => .rp,
+                ',' => .comma,
+                '.' => .dot,
+                ';' => .semi,
+                // Parameters have no place in a schema statement.
+                '?', ':', '@', '$', '#' => return error.InvalidArgument,
+                else => .other,
+            };
+        }
+        try list.append(allocator, .{ .kind = kind, .start = start, .end = i });
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn skipQuoted(sql: []const u8, open: usize, quote: u8) Error!usize {
+    var i = open + 1;
+    while (i < sql.len) : (i += 1) {
+        if (sql[i] != quote) continue;
+        if (i + 1 < sql.len and sql[i + 1] == quote) {
+            i += 1;
+            continue;
+        }
+        return i + 1;
+    }
+    return error.InvalidArgument;
+}
+
+fn dequote(allocator: std.mem.Allocator, text: []const u8, kind: Kind) Error![]u8 {
+    if (kind == .word) return allocator.dupe(u8, text);
+    const open = text[0];
+    const close: u8 = if (open == '[') ']' else open;
+    const inner = text[1 .. text.len - 1];
+    if (open == '[') return allocator.dupe(u8, inner);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < inner.len) : (i += 1) {
+        try out.append(allocator, inner[i]);
+        if (inner[i] == close) i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn parseCreateIndex(allocator: std.mem.Allocator, sql: []const u8) Error!Parsed {
+    const toks = try lex(allocator, sql);
+    defer allocator.free(toks);
+    var i: usize = 0;
+    const T = struct {
+        fn word(s: []const u8, t: []const Token, at: usize, kw: []const u8) bool {
+            return at < t.len and t[at].kind == .word and std.ascii.eqlIgnoreCase(s[t[at].start..t[at].end], kw);
+        }
+        fn isName(t: []const Token, at: usize) bool {
+            return at < t.len and (t[at].kind == .word or t[at].kind == .quoted or t[at].kind == .string);
+        }
+    };
+    if (!T.word(sql, toks, i, "create")) return error.InvalidArgument;
+    i += 1;
+    const unique = T.word(sql, toks, i, "unique");
+    if (unique) i += 1;
+    if (!T.word(sql, toks, i, "index")) return error.InvalidArgument;
+    i += 1;
+    var if_not_exists = false;
+    if (T.word(sql, toks, i, "if")) {
+        if (!T.word(sql, toks, i + 1, "not") or !T.word(sql, toks, i + 2, "exists")) return error.InvalidArgument;
+        if_not_exists = true;
+        i += 3;
+    }
+    if (!T.isName(toks, i)) return error.InvalidArgument;
+    var schema_tok: ?Token = null;
+    var name_tok = toks[i];
+    i += 1;
+    if (i < toks.len and toks[i].kind == .dot) {
+        if (!T.isName(toks, i + 1)) return error.InvalidArgument;
+        schema_tok = name_tok;
+        name_tok = toks[i + 1];
+        i += 2;
+    }
+    if (!T.word(sql, toks, i, "on")) return error.InvalidArgument;
+    i += 1;
+    if (!T.isName(toks, i)) return error.InvalidArgument;
+    const table_tok = toks[i];
+    i += 1;
+    if (i >= toks.len or toks[i].kind != .lp) return error.InvalidArgument;
+    const lp = i;
+    i += 1;
+
+    var items: std.ArrayList([]const u8) = .empty;
+    errdefer items.deinit(allocator);
+    var depth: usize = 1;
+    var item_start = i;
+    var rp: usize = 0;
+    while (i < toks.len) : (i += 1) {
+        switch (toks[i].kind) {
+            .lp => depth += 1,
+            .rp, .comma => {
+                if (toks[i].kind == .rp) depth -= 1;
+                if (depth == 0 or (depth == 1 and toks[i].kind == .comma)) {
+                    var end = i;
+                    if (end > item_start and (T.word(sql, toks, end - 1, "asc") or T.word(sql, toks, end - 1, "desc"))) end -= 1;
+                    if (end <= item_start) return error.InvalidArgument;
+                    try items.append(allocator, sql[toks[item_start].start..toks[end - 1].end]);
+                    item_start = i + 1;
+                    if (depth == 0) {
+                        rp = i;
+                        break;
+                    }
+                }
+            },
+            .semi => return error.InvalidArgument,
+            else => {},
+        }
+    }
+    if (rp == 0) return error.InvalidArgument;
+    i = rp + 1;
+    var where: ?[]const u8 = null;
+    var last = rp;
+    if (T.word(sql, toks, i, "where")) {
+        const w_start = i + 1;
+        i += 1;
+        while (i < toks.len and toks[i].kind != .semi) i += 1;
+        if (i == w_start) return error.InvalidArgument;
+        last = i - 1;
+        where = sql[toks[w_start].start..toks[last].end];
+    }
+    // SQLite stores the text through the statement's end: up to its
+    // semicolon, or the end of the input, spaces and comments included.
+    var end = sql.len;
+    if (i < toks.len) {
+        if (toks[i].kind != .semi or i + 1 != toks.len) return error.InvalidArgument;
+        end = toks[i].start;
+    }
+
+    const name = try dequote(allocator, sql[name_tok.start..name_tok.end], name_tok.kind);
+    errdefer allocator.free(name);
+    const table = try dequote(allocator, sql[table_tok.start..table_tok.end], table_tok.kind);
+    errdefer allocator.free(table);
+    const schema = if (schema_tok) |t| try dequote(allocator, sql[t.start..t.end], t.kind) else null;
+    errdefer if (schema) |s| allocator.free(s);
+    return .{
+        .unique = unique,
+        .if_not_exists = if_not_exists,
+        .schema = schema,
+        .name = name,
+        .table = table,
+        .name_token = sql[name_tok.start..name_tok.end],
+        .head = sql[name_tok.start..toks[rp].end],
+        .full = sql[name_tok.start..end],
+        .list_and_rest = sql[toks[lp].start..toks[last].end],
+        .items = try items.toOwnedSlice(allocator),
+        .where = where,
+    };
+}

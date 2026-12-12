@@ -1,0 +1,624 @@
+//! Online index build (#412, I1).
+//!
+//! Every shape is built online under a random write workload between
+//! batches. `integrity_check` runs after every batch and every write burst:
+//! it checks the partial index against every row, with its predicate, so it
+//! checks each intermediate coverage. At the end the index b-tree, read in
+//! its own order through an imposter, must equal the same index built
+//! offline (`CREATE INDEX`) on a copy of the table, and so must its stored
+//! statement.
+
+const std = @import("std");
+const sqlite = @import("sqlite.zig");
+const tracking = @import("change_tracking.zig");
+const online = @import("online_index.zig");
+
+const c = sqlite.c;
+const testing = std.testing;
+const Tracker = tracking.Tracker;
+
+/// Table shapes: the key the workload names rows by.
+const Shape = enum {
+    /// `id INTEGER PRIMARY KEY`.
+    ipk,
+    /// A rowid table without a declared key.
+    rowid,
+    /// WITHOUT ROWID, `PRIMARY KEY(k1 NOCASE, k2 DESC)`.
+    without_rowid,
+    /// `id INTEGER PRIMARY KEY` with untyped and mixed-type columns.
+    mixed,
+};
+
+const Spec = struct {
+    name: []const u8,
+    shape: Shape,
+    /// The CREATE INDEX column list and predicate.
+    cols: []const u8,
+    where: ?[]const u8 = null,
+};
+
+const specs = [_]Spec{
+    .{ .name = "composite", .shape = .ipk, .cols = "b COLLATE NOCASE DESC, a, c DESC" },
+    .{ .name = "expression", .shape = .ipk, .cols = "lower(b), a % 7 DESC, substr(b, 1, 2) COLLATE NOCASE" },
+    .{ .name = "partial", .shape = .ipk, .cols = "a, b", .where = "c > 0.5" },
+    .{ .name = "rowid", .shape = .rowid, .cols = "c DESC, a" },
+    .{ .name = "without-rowid", .shape = .without_rowid, .cols = "a DESC, b COLLATE NOCASE" },
+    .{ .name = "without-rowid-key", .shape = .without_rowid, .cols = "k2, a" },
+    .{ .name = "partial-desc-expr", .shape = .without_rowid, .cols = "upper(b) DESC, c", .where = "a IS NOT NULL AND a % 3 <> 0" },
+    .{ .name = "mixed", .shape = .mixed, .cols = "a DESC, b, c COLLATE RTRIM" },
+    .{ .name = "single-desc", .shape = .ipk, .cols = "c DESC" },
+};
+
+fn ddl(shape: Shape) [:0]const u8 {
+    return switch (shape) {
+        .ipk => "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c REAL)",
+        .rowid => "CREATE TABLE t(a INT, b TEXT, c REAL)",
+        .without_rowid => "CREATE TABLE t(k1 TEXT COLLATE NOCASE, k2 INT, a INT, b TEXT, c REAL, PRIMARY KEY(k1, k2 DESC)) WITHOUT ROWID",
+        .mixed => "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b NUMERIC, c TEXT)",
+    };
+}
+
+/// Copy `main.t` into `o.t`, keeping rowids.
+fn copySql(shape: Shape) [:0]const u8 {
+    return switch (shape) {
+        .ipk, .mixed, .without_rowid => "INSERT INTO o.t SELECT * FROM main.t",
+        .rowid => "INSERT INTO o.t(rowid, a, b, c) SELECT rowid, a, b, c FROM main.t",
+    };
+}
+
+const Conn = struct {
+    db: *sqlite.Database,
+    tracker: *Tracker,
+
+    fn memory() !Conn {
+        const db = try testing.allocator.create(sqlite.Database);
+        errdefer testing.allocator.destroy(db);
+        db.* = try sqlite.Database.open(":memory:");
+        errdefer db.deinit();
+        const tracker = try Tracker.attach(testing.allocator, db, .own);
+        return .{ .db = db, .tracker = tracker };
+    }
+
+    fn file(path: [:0]const u8) !Conn {
+        const db = try testing.allocator.create(sqlite.Database);
+        errdefer testing.allocator.destroy(db);
+        db.* = try sqlite.Database.open(path);
+        errdefer db.deinit();
+        try db.exec("pragma journal_mode = wal");
+        const tracker = try Tracker.attach(testing.allocator, db, .own);
+        return .{ .db = db, .tracker = tracker };
+    }
+
+    fn deinit(m: *Conn) void {
+        m.tracker.deinit();
+        m.db.deinit();
+        testing.allocator.destroy(m.db);
+    }
+
+    fn execf(m: *Conn, comptime fmt: []const u8, args: anytype) !void {
+        var buf: [4096]u8 = undefined;
+        try m.db.exec(try std.fmt.bufPrintSentinel(&buf, fmt, args, 0));
+    }
+
+    fn int(m: *Conn, comptime fmt: []const u8, args: anytype) !i64 {
+        var buf: [4096]u8 = undefined;
+        var stmt = try m.db.prepare(try std.fmt.bufPrintSentinel(&buf, fmt, args, 0));
+        defer stmt.deinit();
+        if (try stmt.step() != .row) return error.NoRow;
+        return stmt.columnInt64(0);
+    }
+};
+
+/// Set while a test expects checks to fail: no diagnostics then.
+var expecting_failure = false;
+
+fn integrityOk(db: *sqlite.Database) !bool {
+    var stmt = try db.prepare("pragma integrity_check");
+    defer stmt.deinit();
+    if (try stmt.step() != .row) return false;
+    const ok = std.mem.eql(u8, stmt.columnText(0), "ok");
+    if (!ok and !expecting_failure) std.debug.print("integrity_check: {s}\n", .{stmt.columnText(0)});
+    return ok;
+}
+
+/// The index b-tree of `schema.index` in its own order: entry count and
+/// every entry (type, quoted value and bytes of each column).
+fn dumpIndex(allocator: std.mem.Allocator, db: *sqlite.Database, schema: [:0]const u8, index: []const u8) !struct { count: i64, text: []u8 } {
+    var create: std.Io.Writer.Allocating = .init(allocator);
+    defer create.deinit();
+    var select: std.Io.Writer.Allocating = .init(allocator);
+    defer select.deinit();
+    var root: c_int = 0;
+    {
+        var buf: [256]u8 = undefined;
+        var stmt = try db.prepare(try std.fmt.bufPrintSentinel(&buf, "select rootpage from {s}.sqlite_schema where type = 'index' and name = ?1", .{schema}, 0));
+        defer stmt.deinit();
+        try stmt.bindText(1, index);
+        if (try stmt.step() != .row) return error.NoIndex;
+        root = @intCast(stmt.columnInt64(0));
+    }
+    {
+        var stmt = try db.prepare("select coll, \"desc\" from pragma_index_xinfo(?1, ?2) order by seqno");
+        defer stmt.deinit();
+        try stmt.bindText(1, index);
+        try stmt.bindText(2, schema);
+        try create.writer.writeAll("CREATE TABLE _zova_chk(");
+        var keys: std.Io.Writer.Allocating = .init(allocator);
+        defer keys.deinit();
+        try select.writer.print("select count(*), coalesce(group_concat(", .{});
+        var i: usize = 0;
+        while (try stmt.step() == .row) : (i += 1) {
+            try create.writer.print("e{d} COLLATE \"{s}\", ", .{ i, stmt.columnText(0) });
+            try keys.writer.print("{s}e{d}{s}", .{ if (i == 0) "" else ", ", i, if (stmt.columnInt64(1) != 0) " DESC" else "" });
+            try select.writer.print("{s}typeof(e{d}) || ':' || quote(e{d}) || ':' || hex(e{d})", .{ if (i == 0) "" else " || ',' || ", i, i, i });
+        }
+        try create.writer.print("PRIMARY KEY({s})) WITHOUT ROWID", .{keys.written()});
+        try select.writer.print(", '|'), '') from (select * from {s}._zova_chk)", .{schema});
+    }
+    const create_sql = try create.toOwnedSliceSentinel(0);
+    defer allocator.free(create_sql);
+    const select_sql = try select.toOwnedSliceSentinel(0);
+    defer allocator.free(select_sql);
+
+    try db.begin();
+    defer db.commit() catch {};
+    defer _ = c.sqlite3_test_control(c.SQLITE_TESTCTRL_IMPOSTER, db.handle, "main", @as(c_int, 0), @as(c_int, 1));
+    _ = c.sqlite3_test_control(c.SQLITE_TESTCTRL_IMPOSTER, db.handle, schema.ptr, @as(c_int, 1), root);
+    const rc = c.sqlite3_exec(db.handle, create_sql.ptr, null, null, null);
+    _ = c.sqlite3_test_control(c.SQLITE_TESTCTRL_IMPOSTER, db.handle, schema.ptr, @as(c_int, 0), @as(c_int, 0));
+    if (rc != c.SQLITE_OK) return error.Imposter;
+    var stmt = try db.prepare(select_sql);
+    defer stmt.deinit();
+    if (try stmt.step() != .row) return error.NoRow;
+    return .{ .count = stmt.columnInt64(0), .text = try allocator.dupe(u8, stmt.columnText(1)) };
+}
+
+fn indexSql(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []const u8, index: []const u8) ![]u8 {
+    var buf: [256]u8 = undefined;
+    var stmt = try db.prepare(try std.fmt.bufPrintSentinel(&buf, "select sql from {s}.sqlite_schema where type = 'index' and name = ?1", .{schema}, 0));
+    defer stmt.deinit();
+    try stmt.bindText(1, index);
+    if (try stmt.step() != .row) return error.NoIndex;
+    return allocator.dupe(u8, stmt.columnText(0));
+}
+
+/// The finished index equals the same index built offline on a copy of
+/// the table: entries, order and stored statement.
+fn equalsOffline(m: *Conn, spec: Spec) !bool {
+    const a = testing.allocator;
+    try m.db.exec("attach ':memory:' as o");
+    defer m.db.exec("detach o") catch {};
+    try m.execf("CREATE TABLE o.{s}", .{ddl(spec.shape)["CREATE TABLE ".len..]});
+    try m.db.exec(copySql(spec.shape));
+    try m.execf("CREATE INDEX o.ix ON t({s}){s}{s}", .{ spec.cols, if (spec.where != null) " WHERE " else "", spec.where orelse "" });
+
+    const online_dump = try dumpIndex(a, m.db, "main", "ix");
+    defer a.free(online_dump.text);
+    const offline_dump = try dumpIndex(a, m.db, "o", "ix");
+    defer a.free(offline_dump.text);
+    const online_sql = try indexSql(a, m.db, "main", "ix");
+    defer a.free(online_sql);
+    const offline_sql = try indexSql(a, m.db, "o", "ix");
+    defer a.free(offline_sql);
+    const rows = try m.int("select count(*) from main.t", .{});
+    const ok = online_dump.count == offline_dump.count and std.mem.eql(u8, online_dump.text, offline_dump.text) and std.mem.eql(u8, online_sql, offline_sql);
+    if (!ok and !expecting_failure) {
+        std.debug.print("{s}: online {d} entries, offline {d}, rows {d}\n  online sql:  {s}\n  offline sql: {s}\n", .{ spec.name, online_dump.count, offline_dump.count, rows, online_sql, offline_sql });
+        const at = std.mem.indexOfDiff(u8, online_dump.text, offline_dump.text) orelse 0;
+        const from = at -| 120;
+        std.debug.print("  online:  ...{s}\n  offline: ...{s}\n", .{ online_dump.text[from..@min(online_dump.text.len, at + 120)], offline_dump.text[from..@min(offline_dump.text.len, at + 120)] });
+    }
+    return ok;
+}
+
+// ------------------------------------------------------------ workload
+
+const Workload = struct {
+    rng: std.Random.DefaultPrng,
+    shape: Shape,
+    rows: u32,
+
+    fn r(w: *Workload, n: u32) u32 {
+        return w.rng.random().uintLessThan(u32, n);
+    }
+
+    fn valA(w: *Workload, out: *std.Io.Writer) !void {
+        if (w.r(20) == 0) return out.writeAll("NULL");
+        if (w.shape == .mixed) return switch (w.r(6)) {
+            0 => out.print("{d}", .{w.r(100)}),
+            1 => out.print("{d}.5", .{w.r(50)}),
+            2 => out.print("'t{d}'", .{w.r(30)}),
+            3 => out.print("x'{x:0>4}'", .{w.r(4096)}),
+            4 => out.print("('n' || char(0) || '{d}')", .{w.r(5)}),
+            else => out.print("'{d}'", .{w.r(40)}),
+        };
+        return out.print("{d}", .{w.r(100)});
+    }
+
+    fn valB(w: *Workload, out: *std.Io.Writer) !void {
+        if (w.r(20) == 0) return out.writeAll("NULL");
+        const x: u8 = @intCast((if (w.r(2) == 0) @as(u32, 'a') else 'A') + w.r(4));
+        const y: u8 = @intCast((if (w.r(2) == 0) @as(u32, 'a') else 'A') + w.r(4));
+        if (w.shape == .mixed and w.r(3) == 0) return out.print("{d}", .{w.r(30)});
+        return out.print("'{c}{c}'", .{ x, y });
+    }
+
+    fn valC(w: *Workload, out: *std.Io.Writer) !void {
+        if (w.r(20) == 0) return out.writeAll("NULL");
+        if (w.shape == .mixed) return switch (w.r(3)) {
+            0 => out.print("'c{d} '", .{w.r(20)}),
+            1 => out.print("'c{d}'", .{w.r(20)}),
+            else => out.print("{d}", .{w.r(20)}),
+        };
+        if (w.r(4) == 0) return out.print("{d}.0", .{w.r(3)});
+        return out.print("0.{d:0>3}", .{w.r(1000)});
+    }
+
+    fn key(w: *Workload, out: *std.Io.Writer) !void {
+        switch (w.shape) {
+            .without_rowid => try out.print("k1 = '{c}{d}' AND k2 = {d}", .{ @as(u8, if (w.r(2) == 0) 'k' else 'K'), w.r(50), w.r(2 * w.rows / 50 + 1) }),
+            .rowid => try out.print("rowid = {d}", .{1 + w.r(2 * w.rows)}),
+            .ipk, .mixed => try out.print("id = {d}", .{1 + w.r(2 * w.rows)}),
+        }
+    }
+
+    fn insert(w: *Workload, out: *std.Io.Writer, conflict: []const u8) !void {
+        switch (w.shape) {
+            .without_rowid => try out.print("INSERT {s} INTO t(k1, k2, a, b, c) VALUES('{c}{d}', {d}, ", .{ conflict, @as(u8, if (w.r(2) == 0) 'k' else 'K'), w.r(50), w.r(2 * w.rows / 50 + 1) }),
+            .rowid => try out.print("INSERT {s} INTO t(rowid, a, b, c) VALUES({d}, ", .{ conflict, 1 + w.r(2 * w.rows) }),
+            .ipk, .mixed => try out.print("INSERT {s} INTO t(id, a, b, c) VALUES({d}, ", .{ conflict, 1 + w.r(2 * w.rows) }),
+        }
+        try w.valA(out);
+        try out.writeAll(", ");
+        try w.valB(out);
+        try out.writeAll(", ");
+        try w.valC(out);
+        try out.writeAll(")");
+    }
+
+    /// One random write statement.
+    fn write(w: *Workload, out: *std.Io.Writer) !void {
+        switch (w.r(8)) {
+            0, 1 => try w.insert(out, if (w.r(2) == 0) "OR IGNORE" else "OR REPLACE"),
+            2 => {
+                try out.writeAll("UPDATE t SET a = ");
+                try w.valA(out);
+                try out.writeAll(", b = ");
+                try w.valB(out);
+                try out.writeAll(" WHERE ");
+                try w.key(out);
+            },
+            3 => {
+                try out.writeAll("UPDATE t SET c = ");
+                try w.valC(out);
+                try out.writeAll(" WHERE ");
+                try w.key(out);
+            },
+            4 => {
+                try out.writeAll("DELETE FROM t WHERE ");
+                try w.key(out);
+            },
+            // The row's key moves.
+            5 => switch (w.shape) {
+                .without_rowid => {
+                    try out.print("UPDATE OR IGNORE t SET k2 = {d} WHERE ", .{w.r(2 * w.rows / 50 + 1)});
+                    try w.key(out);
+                },
+                .rowid => {
+                    try out.print("UPDATE OR IGNORE t SET rowid = {d} WHERE ", .{1 + w.r(2 * w.rows)});
+                    try w.key(out);
+                },
+                .ipk, .mixed => {
+                    try out.print("UPDATE OR IGNORE t SET id = {d} WHERE ", .{1 + w.r(2 * w.rows)});
+                    try w.key(out);
+                },
+            },
+            6 => switch (w.shape) {
+                .without_rowid => try out.print("UPDATE t SET a = coalesce(a, 0) + 1 WHERE k2 BETWEEN {d} AND {d}", .{ w.r(40), w.r(40) + 2 }),
+                .rowid => try out.print("UPDATE t SET b = upper(b) WHERE rowid BETWEEN {d} AND {d}", .{ w.r(2 * w.rows), w.r(2 * w.rows) + 10 }),
+                .ipk, .mixed => try out.print("UPDATE t SET b = lower(b), c = NULL WHERE id BETWEEN {d} AND {d}", .{ w.r(2 * w.rows), w.r(2 * w.rows) + 10 }),
+            },
+            else => switch (w.shape) {
+                .without_rowid => try out.print("DELETE FROM t WHERE k2 = {d}", .{w.r(2 * w.rows / 50 + 1)}),
+                .rowid => try out.print("DELETE FROM t WHERE rowid BETWEEN {d} AND {d}", .{ w.r(2 * w.rows), w.r(2 * w.rows) + 5 }),
+                .ipk, .mixed => try out.print("DELETE FROM t WHERE id BETWEEN {d} AND {d}", .{ w.r(2 * w.rows), w.r(2 * w.rows) + 5 }),
+            },
+        }
+    }
+
+    fn burst(w: *Workload, m: *Conn, count: u32) !void {
+        var buf: [1024]u8 = undefined;
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            // Some writes in a multi-statement transaction, some rolled back.
+            const txn = w.r(10);
+            if (txn == 0) try m.db.exec("begin");
+            const in_txn = txn == 0;
+            var j: u32 = 0;
+            while (j < (if (in_txn) @as(u32, 4) else 1)) : (j += 1) {
+                var out: std.Io.Writer = .fixed(&buf);
+                try w.write(&out);
+                try out.writeByte(0);
+                const sql = out.buffered();
+                try m.db.exec(sql[0 .. sql.len - 1 :0]);
+            }
+            if (in_txn) try m.db.exec(if (w.r(3) == 0) "rollback" else "commit");
+        }
+    }
+
+    fn fill(w: *Workload, m: *Conn) !void {
+        try m.db.exec("begin");
+        var buf: [1024]u8 = undefined;
+        var i: u32 = 0;
+        while (i < w.rows) : (i += 1) {
+            var out: std.Io.Writer = .fixed(&buf);
+            try w.insert(&out, "OR IGNORE");
+            try out.writeByte(0);
+            const sql = out.buffered();
+            try m.db.exec(sql[0 .. sql.len - 1 :0]);
+        }
+        try m.db.exec("commit");
+    }
+};
+
+const Scenario = struct {
+    rows: u32 = 600,
+    batch: u32 = 37,
+    writes: u32 = 12,
+    seed: u64 = 1,
+    /// Track the table before the build (the build then adds a consumer
+    /// only).
+    pretracked: bool = false,
+    mutation: online.Mutation = .none,
+};
+
+/// Build `spec` online under the workload. False if any check failed;
+/// engine errors propagate.
+fn runScenario(spec: Spec, sc: Scenario) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(spec.shape));
+    var w: Workload = .{ .rng = .init(sc.seed), .shape = spec.shape, .rows = sc.rows };
+    try w.fill(&m);
+    if (sc.pretracked) _ = try m.tracker.track("t", .{ .keys = 1 << 30, .bytes = 1 << 40 });
+
+    var sql_buf: [512]u8 = undefined;
+    const sql = try std.fmt.bufPrint(&sql_buf, "CREATE INDEX ix ON t({s}){s}{s}", .{ spec.cols, if (spec.where != null) " WHERE " else "", spec.where orelse "" });
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, sql, .{
+        .initial_batch = sc.batch,
+        .min_batch = sc.batch,
+        .max_batch = sc.batch,
+        .mutation = sc.mutation,
+    })).?;
+    defer build.deinit();
+    var ok = try integrityOk(m.db);
+    while (ok) {
+        try w.burst(&m, sc.writes);
+        ok = try integrityOk(m.db);
+        if (!ok) break;
+        const done = try build.step();
+        ok = try integrityOk(m.db);
+        if (done) break;
+        if (build.stats.batches > 10_000) return error.TooManyBatches;
+    }
+    if (!ok) return false;
+    // Writes after the build: SQLite maintains the finished index.
+    try w.burst(&m, sc.writes);
+    if (!try integrityOk(m.db)) return false;
+    if (!try equalsOffline(&m, spec)) return false;
+    // The build's consumer is gone; its own tracking too.
+    if (sc.pretracked) {
+        try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from _zova_ct_consumers", .{}));
+    } else {
+        try testing.expectError(error.NotTracked, m.tracker.idOf("t"));
+    }
+    try testing.expect(build.stats.backlog_entries > 0);
+    return true;
+}
+
+test "online index: every shape equals offline CREATE INDEX under writes" {
+    for (specs) |spec| {
+        for ([_]u64{ 1, 2 }) |seed| {
+            testing.expect(try runScenario(spec, .{ .seed = seed, .pretracked = seed == 2 })) catch |err| {
+                std.debug.print("spec {s} seed {d} failed\n", .{ spec.name, seed });
+                return err;
+            };
+        }
+    }
+}
+
+test "online index: batch sizes from one entry to the whole table" {
+    for ([_]u32{ 1, 2, 5, 1000 }) |batch| {
+        try testing.expect(try runScenario(specs[0], .{ .batch = batch, .rows = 150, .writes = 6, .seed = 7 }));
+        try testing.expect(try runScenario(specs[6], .{ .batch = batch, .rows = 150, .writes = 6, .seed = 8 }));
+    }
+}
+
+test "online index: empty table and IF NOT EXISTS" {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, "create index if not exists main.\"i x\" on t(a desc, b) where c > 0;", .{})).?;
+    defer build.deinit();
+    try testing.expect(try build.step());
+    try testing.expect(try integrityOk(m.db));
+    const stored = try indexSql(testing.allocator, m.db, "main", "i x");
+    defer testing.allocator.free(stored);
+    try testing.expectEqualStrings("CREATE INDEX \"i x\" on t(a desc, b) where c > 0", stored);
+
+    try testing.expectEqual(@as(?*online.Build, null), try online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX IF NOT EXISTS \"i x\" ON t(c)", .{}));
+    try testing.expectError(error.AlreadyExists, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX \"i x\" ON t(c)", .{}));
+    try testing.expectError(error.AlreadyExists, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX t ON t(c)", .{}));
+}
+
+test "online index: refusals leave nothing behind" {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try m.db.exec("insert into t values (1, 1, 'a', 0.5), (2, 2, 'b', 0.7)");
+    const objects = try m.int("select count(*) from sqlite_schema", .{});
+    // Deferred uniqueness is I2 (#415).
+    try testing.expectError(error.Unsupported, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE UNIQUE INDEX u ON t(a)", .{}));
+    try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX temp.x ON t(a)", .{}));
+    try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON nope(a)", .{}));
+    try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON t(nope)", .{}));
+    try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON t(random())", .{}));
+    try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON t(a) WHERE ?1", .{}));
+    try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON t(a); DROP TABLE t", .{}));
+    try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON _zova_ct_state(a)", .{}));
+    try m.db.exec("begin");
+    try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON t(a)", .{}));
+    try m.db.exec("rollback");
+    try testing.expectEqual(objects, try m.int("select count(*) from sqlite_schema", .{}));
+    try testing.expectError(error.NotTracked, m.tracker.idOf("t"));
+    try testing.expect(try integrityOk(m.db));
+}
+
+test "online index: parsing CREATE INDEX" {
+    const a = testing.allocator;
+    {
+        var p = try online.parseCreateIndex(a, "create unique index if not exists \"m\".[i] on 't'(a, (b || ',') desc, f(c, 'x)'), d collate nocase asc) where a > 0 and b <> ')' ; ");
+        defer p.deinit(a);
+        try testing.expect(p.unique and p.if_not_exists);
+        try testing.expectEqualStrings("m", p.schema.?);
+        try testing.expectEqualStrings("i", p.name);
+        try testing.expectEqualStrings("t", p.table);
+        try testing.expectEqual(@as(usize, 4), p.items.len);
+        try testing.expectEqualStrings("a", p.items[0]);
+        try testing.expectEqualStrings("(b || ',')", p.items[1]);
+        try testing.expectEqualStrings("f(c, 'x)')", p.items[2]);
+        try testing.expectEqualStrings("d collate nocase", p.items[3]);
+        try testing.expectEqualStrings("a > 0 and b <> ')'", p.where.?);
+        try testing.expectEqualStrings("[i] on 't'(a, (b || ',') desc, f(c, 'x)'), d collate nocase asc) where a > 0 and b <> ')' ", p.full);
+    }
+    {
+        var p = try online.parseCreateIndex(a, "CREATE INDEX \"a\"\"b\" /* c, ) */ ON `t``u` ( -- x)\n e )");
+        defer p.deinit(a);
+        try testing.expectEqualStrings("a\"b", p.name);
+        try testing.expectEqualStrings("t`u", p.table);
+        try testing.expectEqualStrings("e", p.items[0]);
+        try testing.expectEqual(@as(?[]const u8, null), p.where);
+    }
+    for ([_][]const u8{ "CREATE INDEX x ON t()", "CREATE INDEX x ON t(a", "CREATE INDEX x ON t(a) WHERE", "CREATE TABLE x(a)", "CREATE INDEX x ON t(a,)", "CREATE INDEX x ON t(a) x", "CREATE INDEX x ON t('a)" }) |bad| {
+        try testing.expectError(error.InvalidArgument, online.parseCreateIndex(a, bad));
+    }
+}
+
+test "online index: the stored statement matches SQLite's for odd spellings" {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec("CREATE TABLE \"my t\"(\"a b\" INT, c TEXT)");
+    try m.db.exec("insert into \"my t\" values (3, 'x'), (1, 'y'), (2, NULL)");
+    try m.db.exec("attach ':memory:' as o");
+    defer m.db.exec("detach o") catch {};
+    try m.db.exec("CREATE TABLE o.\"my t\"(\"a b\" INT, c TEXT)");
+    const cases = [_]struct { online: []const u8, offline: [:0]const u8, name: []const u8 }{
+        .{
+            .online = "create   index main.[i  1]  /* note */ on \"my t\" ( \"a b\" DESC , c collate nocase )  where c is not null ; ",
+            .offline = "create   index o.[i  1]  /* note */ on \"my t\" ( \"a b\" DESC , c collate nocase )  where c is not null ; ",
+            .name = "i  1",
+        },
+        .{
+            .online = "CREATE INDEX 'i2' ON 'my t'(+\"a b\", length(c))",
+            .offline = "CREATE INDEX o.'i2' ON 'my t'(+\"a b\", length(c))",
+            .name = "i2",
+        },
+    };
+    for (cases) |case| {
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, case.online, .{})).?;
+        defer build.deinit();
+        try build.run();
+        try testing.expect(try integrityOk(m.db));
+        try m.db.exec(case.offline);
+        const online_sql = try indexSql(testing.allocator, m.db, "main", case.name);
+        defer testing.allocator.free(online_sql);
+        const offline_sql = try indexSql(testing.allocator, m.db, "o", case.name);
+        defer testing.allocator.free(offline_sql);
+        try testing.expectEqualStrings(offline_sql, online_sql);
+    }
+}
+
+test "online index: a reset history snapshots again from the bound" {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    var w: Workload = .{ .rng = .init(11), .shape = .ipk, .rows = 400 };
+    try w.fill(&m);
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX ix ON t(b COLLATE NOCASE DESC, a, c DESC)", .{ .initial_batch = 25, .min_batch = 25, .max_batch = 25 })).?;
+    defer build.deinit();
+    var resets: u32 = 0;
+    while (true) {
+        try w.burst(&m, 10);
+        if (build.stats.batches % 4 == 3 and resets < 3) {
+            try m.tracker.reset(build.id);
+            resets += 1;
+        }
+        const done = try build.step();
+        try testing.expect(try integrityOk(m.db));
+        if (done) break;
+    }
+    try testing.expectEqual(@as(u64, 1 + resets), build.stats.snapshots);
+    try testing.expect(try equalsOffline(&m, specs[0]));
+}
+
+test "online index: the backlog pops in entry order from its index" {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.without_rowid));
+    var w: Workload = .{ .rng = .init(3), .shape = .without_rowid, .rows = 100 };
+    try w.fill(&m);
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX ix ON t(upper(b) DESC, c) WHERE a IS NOT NULL", .{})).?;
+    defer build.deinit();
+    const plan = try build.backlogPlan(testing.allocator);
+    defer testing.allocator.free(plan);
+    try testing.expect(std.mem.indexOf(u8, plan, "USING INDEX _zova_ib_chg_") != null);
+    try testing.expect(std.mem.indexOf(u8, plan, "TEMP B-TREE") == null);
+    try build.run();
+}
+
+test "online index: other connections parse every coverage and maintain it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/online.db", .{tmp.sub_path[0..]}, 0);
+    var m = try Conn.file(path);
+    defer m.deinit();
+    try m.db.exec(ddl(.without_rowid));
+    var w: Workload = .{ .rng = .init(5), .shape = .without_rowid, .rows = 300 };
+    try w.fill(&m);
+    // A second writer with its own tracker, and a reader without one.
+    var other = try Conn.file(path);
+    defer other.deinit();
+    var reader = try sqlite.Database.open(path);
+    defer reader.deinit();
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX ix ON t(a DESC, b COLLATE NOCASE)", .{ .initial_batch = 40, .min_batch = 40, .max_batch = 40 })).?;
+    defer build.deinit();
+    var ow: Workload = .{ .rng = .init(6), .shape = .without_rowid, .rows = 300 };
+    while (true) {
+        try ow.burst(&other, 10);
+        try testing.expect(try integrityOk(&reader));
+        if (try build.step()) break;
+    }
+    try testing.expect(try integrityOk(other.db));
+    try testing.expect(try equalsOffline(&m, specs[4]));
+}
+
+test "online index: mutations are detected" {
+    const cases = [_]struct { mutation: online.Mutation, spec: Spec }{
+        .{ .mutation = .desc_predicate, .spec = specs[0] },
+        .{ .mutation = .desc_predicate, .spec = specs[8] },
+        .{ .mutation = .skip_consume, .spec = specs[1] },
+        .{ .mutation = .run_unfiltered, .spec = specs[3] },
+        .{ .mutation = .pending_all, .spec = specs[4] },
+        .{ .mutation = .backlog_key_order, .spec = specs[6] },
+    };
+    expecting_failure = true;
+    defer expecting_failure = false;
+    for (cases) |case| {
+        const detected = if (runScenario(case.spec, .{ .mutation = case.mutation, .seed = 9 })) |ok| !ok else |_| true;
+        testing.expect(detected) catch |err| {
+            std.debug.print("mutation {s} on {s} not detected\n", .{ @tagName(case.mutation), case.spec.name });
+            return err;
+        };
+    }
+}
