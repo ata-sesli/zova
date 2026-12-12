@@ -118,6 +118,8 @@ pub const Producer = struct {
         while (@atomicLoad(u32, &self.stopping, .seq_cst) == 0) {
             // Before the status: a commit after this read wakes the wait.
             const seen = cwal_set.commitSeq(conn);
+            // Main adopts a history the node state minted (#402), unless busy.
+            try cwal_set.adoptHistory(conn, &self.db.sqlite_db);
             const st = (try cwal_set.replicationStatus(conn)) orelse return error.Misuse;
             if (st.invalidation) |inval| return if (inval.reason == .discontinuity) error.ReplicationHistoryDiscontinuity else error.ReplicationHistoryInvalidated;
             const interval_ms = if (self.min_cut_interval_ms != 0) self.min_cut_interval_ms else if (st.min_cut_interval_ms != 0) st.min_cut_interval_ms else zova.Database.default_min_cut_interval_ms;

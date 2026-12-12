@@ -578,7 +578,7 @@ pub const File = struct {
 /// fsync as the fallback for a filesystem without it (as `cwal.zig`).
 const full_fsync = builtin.os.tag.isDarwin();
 
-fn syncDurably(fd: c_int, kind: enum { data, full }) c_int {
+pub fn syncDurably(fd: c_int, kind: enum { data, full }) c_int {
     if (full_fsync) {
         if (sys.fcntl(fd, sys.F_FULLFSYNC, @as(c_int, 0)) == 0) return 0;
         return sys.fsync(fd);
@@ -588,7 +588,7 @@ fn syncDurably(fd: c_int, kind: enum { data, full }) c_int {
     };
 }
 
-fn syncDir(path: [:0]const u8) Error!void {
+pub fn syncDir(path: [:0]const u8) Error!void {
     const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     if (fd < 0) return error.Io;
     defer _ = sys.close(fd);
@@ -599,14 +599,14 @@ fn syncDir(path: [:0]const u8) Error!void {
 
 /// `path`'s parent directory, NUL-terminated in place of the last separator,
 /// or "." for a bare name.
-fn parentOf(path: [:0]u8) [:0]const u8 {
+pub fn parentOf(path: [:0]u8) [:0]const u8 {
     const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return ".";
     if (slash == 0) return "/";
     path[slash] = 0;
     return path[0..slash :0];
 }
 
-fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
+pub fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
     var done: usize = 0;
     while (done < bytes.len) {
         const n = libc.pwrite(fd, bytes[done..].ptr, bytes.len - done, offset + done);
@@ -635,16 +635,16 @@ fn readAll(fd: c_int, bytes: []u8, offset: u64) Error!void {
 
 /// The libc functions that Zig's std declares as well go through `std.c`,
 /// as in `cwal.zig`: generated C must not declare one function twice.
-const libc = struct {
-    fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
+pub const libc = struct {
+    pub fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
         return std.c.open(path, @bitCast(@as(@Int(.unsigned, @bitSizeOf(std.c.O)), @intCast(flags))), mode);
     }
 
-    fn pread(fd: c_int, buf: [*]u8, len: usize, offset: u64) isize {
+    pub fn pread(fd: c_int, buf: [*]u8, len: usize, offset: u64) isize {
         return std.c.pread(fd, buf, len, @intCast(offset));
     }
 
-    fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: u64) isize {
+    pub fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: u64) isize {
         return std.c.pwrite(fd, buf, len, @intCast(offset));
     }
 };

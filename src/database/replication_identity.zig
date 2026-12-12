@@ -2,14 +2,16 @@
 //! notes/zova-2.0-replication-design.md F10).
 //!
 //! Main's `_zova_meta` key `history_id` holds 16 random bytes as 32
-//! lowercase hexadecimal characters. A set whose `commit_protocol` is
-//! `cwal-2-repl` must carry one. The value changes only inside a commit:
-//! enabling replication mints it, and so does every operation that starts a
-//! new history (F10). A position is (`history_id`, k), and replication
-//! envelopes carry the raw 16 bytes (docs/replication-format.md).
+//! lowercase hexadecimal characters. A position is (`history_id`, k), and
+//! replication envelopes carry the raw 16 bytes
+//! (docs/replication-format.md).
 //!
-//! Validation tolerates a well-formed key on a set without `cwal-2-repl`:
-//! enable and disable decide their own crash-safe order (#359).
+//! The node state (`<main>-node`, #402) names the history: enabling
+//! replication and every operation that starts a new history (F10) mint it
+//! there, without writing main. Main adopts it later in a commit of its own
+//! (`cwal_set.adoptHistory`), so the key may lag the node's history, and a
+//! set with replication off may keep a stale one: the node state decides.
+//! Validation only requires a key present to be well formed.
 
 const std = @import("std");
 const sqlite = @import("../sqlite.zig");
@@ -57,20 +59,14 @@ pub fn read(db: *sqlite.Database) Error!?HistoryId {
     return parse(value) orelse error.NotZovaDatabase;
 }
 
-/// Write a fresh random history id into main and return it. The caller owns
-/// the transaction: the id changes only together with the commit that
-/// starts the new history.
-pub fn mint(db: *sqlite.Database) Error!HistoryId {
-    var id: HistoryId = undefined;
-    sqlite.c.sqlite3_randomness(len, &id);
-    const text = format(&id);
+/// Write `id` as main's history id. The caller owns the transaction
+/// (history adoption, #402).
+pub fn write(db: *sqlite.Database, id: *const HistoryId) Error!void {
+    const text = format(id);
     try setAttachedMetadataValue(db, "main", meta_key, &text);
-    return id;
 }
 
-/// Validate main's history id against its declared protocol: `replicated`
-/// requires the key, and any key present must be well formed.
-pub fn validate(db: *sqlite.Database, replicated: bool) Error!void {
-    const id = try read(db);
-    if (replicated and id == null) return error.NotZovaDatabase;
+/// Validate main's history id: any key present must be well formed.
+pub fn validate(db: *sqlite.Database) Error!void {
+    _ = try read(db);
 }

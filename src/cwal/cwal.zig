@@ -2187,12 +2187,12 @@ fn fullPath(p: []const u8) Error![:0]u8 {
 }
 
 /// A file by device and inode, and its number of hard links.
-const FileId = struct {
+pub const FileId = struct {
     dev: u64,
     ino: u64,
     links: u64,
 
-    fn same(a: FileId, b: FileId) bool {
+    pub fn same(a: FileId, b: FileId) bool {
         return a.dev == b.dev and a.ino == b.ino;
     }
 };
@@ -2200,7 +2200,7 @@ const FileId = struct {
 /// stat(2) of a path, following symlinks; null (errno set) if it fails.
 /// Zig's libc bindings give struct stat only outside Linux, and statx(2)
 /// on Linux.
-fn fileId(path: [*:0]const u8) ?FileId {
+pub fn fileId(path: [*:0]const u8) ?FileId {
     if (builtin.os.tag == .linux) {
         var stx: std.os.linux.Statx = undefined;
         if (std.c.statx(std.c.AT.FDCWD, path, 0, .{ .NLINK = true, .INO = true }, &stx) != 0) return null;
@@ -2928,7 +2928,7 @@ pub const Options = struct {
     /// recovery keeps that commit, which the apply record does not name yet,
     /// and an opener waits for the gate.
     hold_gate: bool = false,
-    /// The set declares `cwal-2-repl`: the handle opens the source history
+    /// The set is replication-enabled (main protected, #402): the handle opens the source history
     /// (`repl_source.zig`), runs the retention gate and observes commits.
     /// Read once at open; without it no replication code runs (4.5).
     replication: bool = false,
@@ -3834,15 +3834,26 @@ pub const Conn = struct {
         r.checkOpen(&lives, &wals) catch return error.Io;
     }
 
-    /// Compare main's `history_id` with the source history's (F10): a
-    /// mismatch means main changed outside this history, and is recorded
-    /// as a discontinuity at slot 0 unless the history is invalidated
-    /// already.
-    pub fn replCheckIdentity(conn: *Conn, main_history_id: [16]u8) ReplError!void {
+    /// Compare the node's current history id with the source history's
+    /// (F10, #402): a mismatch means the history changed outside the node
+    /// state (a re-mint stopped between its steps), and is recorded as a
+    /// discontinuity at slot 0 unless the history is invalidated already.
+    pub fn replCheckIdentity(conn: *Conn, current_history_id: [16]u8) ReplError!void {
         const r = conn.repl orelse return;
         _ = try r.lock(true);
         defer r.unlock();
-        if (std.mem.eql(u8, &r.state.history_id, &main_history_id)) return;
+        if (std.mem.eql(u8, &r.state.history_id, &current_history_id)) return;
+        try r.invalidate(.discontinuity, 0);
+    }
+
+    /// Record a discontinuity at slot 0 unless the history is invalidated
+    /// already: main's `history_id` is neither the node's current history
+    /// nor its unadopted base (#402 invariant H), so main changed outside
+    /// this history.
+    pub fn replInvalidateDiscontinuity(conn: *Conn) ReplError!void {
+        const r = conn.repl orelse return;
+        _ = try r.lock(true);
+        defer r.unlock();
         try r.invalidate(.discontinuity, 0);
     }
 
@@ -3858,7 +3869,7 @@ pub const Conn = struct {
     /// Start a new source history named `history_id` (re-mint, F10): a
     /// new state, the old history's segments removed, and every member's
     /// stream started at its live WAL. The caller holds the set alone and
-    /// committed `history_id` to main.
+    /// wrote `history_id` to the node state as the current history.
     pub fn replRestart(conn: *Conn, history_id: [16]u8) ReplError!void {
         const r = conn.repl orelse return error.ProtocolViolation;
         {

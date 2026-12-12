@@ -707,17 +707,14 @@ pub fn recoverForReader(main_path: []const u8) Error!?Applier {
 
 /// The promoted set's replication history (#365). Maintainer decision
 /// (2026-12-09): a promoted set does not continue the history it followed
-/// and promotion mints none. It ends it: main declares `cwal-2` and has no
-/// `history_id`, so the promoted set is an ordinary CWAL set with
-/// replication off (a standby's files are never protected). The caller
-/// replicates again with `Database.enableReplication`, which mints the new
-/// history. `from`, the promoted cut, is what `promote` returns. This is
-/// the one place that sets the history; it runs inside the promotion's
-/// commit, on main.
+/// and promotion mints none. It ends it: main has no `history_id`, so the
+/// promoted set is an ordinary CWAL set with replication off (a standby's
+/// files are never protected). The caller replicates again with
+/// `Database.enableReplication`, which mints the new history. `from`, the
+/// promoted cut, is what `promote` returns. It runs inside the promotion's
+/// commit, on main; #406 (X3) moves it to the node state.
 fn promotedHistory(conn: *cwal.Conn, from: Position) Error!void {
     _ = from;
-    try conn.exec("update main._zova_meta set value = '" ++ commit_protocol.cwal_value ++ "' where key = '" ++
-        commit_protocol.meta_key ++ "' and value = '" ++ commit_protocol.repl_value ++ "'");
     try conn.exec("delete from main._zova_meta where key = '" ++ replication_identity.meta_key ++ "'");
 }
 

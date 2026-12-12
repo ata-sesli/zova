@@ -1608,6 +1608,8 @@ pub const Database = struct {
         }
         try raw.commit();
         validated = true;
+        // Main adopts a history the node state minted (#402), unless busy.
+        try cwal_set.adoptHistory(conn, &raw);
         if (options.read_only) try raw.setQueryOnly(true);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);

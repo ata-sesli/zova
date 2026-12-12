@@ -27,6 +27,7 @@ const ensurePathExists = @import("paths.zig").ensurePathExists;
 const isValidStoreId = @import("metadata.zig").isValidStoreId;
 const isZovaPath = @import("paths.zig").isZovaPath;
 const wal_mode = @import("wal.zig");
+const store_routing = @import("store_routing.zig");
 const setAttachedMetadataValue = @import("metadata.zig").setAttachedMetadataValue;
 const sqliteI64ToU64 = @import("metadata.zig").sqliteI64ToU64;
 const tableExists = @import("metadata.zig").tableExists;
@@ -137,7 +138,9 @@ pub const BoundStoreRows = struct {
 
 const row_columns = "role, name, slot, path, store_id, bound_set_id, epoch";
 
-fn readRow(allocator: std.mem.Allocator, stmt: *sqlite.Statement) Error!BoundStoreRow {
+/// A binding row, its path resolved (`store_routing.resolve`): `path` is
+/// the store's file, which a node-state override can name.
+fn readRow(allocator: std.mem.Allocator, stmt: *sqlite.Statement, routing: *const store_routing.Routing) Error!BoundStoreRow {
     const kind = StoreKind.fromRole(stmt.columnText(0)) orelse return error.BoundStoreInvalid;
     if (!isValidStoreName(stmt.columnText(1))) return error.BoundStoreInvalid;
     const slot = stmt.columnInt64(2);
@@ -145,7 +148,16 @@ fn readRow(allocator: std.mem.Allocator, stmt: *sqlite.Statement) Error!BoundSto
 
     const name = try allocator.dupe(u8, stmt.columnText(1));
     errdefer allocator.free(name);
-    const path = try allocator.dupe(u8, stmt.columnText(3));
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const resolved = try store_routing.resolve(routing, .{
+        .slot = @intCast(slot),
+        .role = stmt.columnText(0),
+        .name = stmt.columnText(1),
+        .store_id = stmt.columnText(4),
+        .bound_set_id = stmt.columnText(5),
+        .path = stmt.columnText(3),
+    }, &path_buffer);
+    const path = try allocator.dupe(u8, resolved);
     errdefer allocator.free(path);
 
     const store_id = try allocator.dupe(u8, stmt.columnText(4));
@@ -172,6 +184,7 @@ fn readRow(allocator: std.mem.Allocator, stmt: *sqlite.Statement) Error!BoundSto
 /// binding table.
 pub fn loadBoundStoreRows(allocator: std.mem.Allocator, db: *sqlite.Database) Error!BoundStoreRows {
     if (!try tableExists(db, bound_stores_table)) return .{};
+    const routing = try store_routing.forConnection(db.handle);
     var stmt = try db.prepare("select " ++ row_columns ++ " from main._zova_bound_stores order by slot");
     defer stmt.deinit();
 
@@ -181,7 +194,7 @@ pub fn loadBoundStoreRows(allocator: std.mem.Allocator, db: *sqlite.Database) Er
         rows.deinit(allocator);
     }
     while ((try stmt.step()) == .row) {
-        var row = try readRow(allocator, &stmt);
+        var row = try readRow(allocator, &stmt, routing);
         errdefer row.deinit(allocator);
         try rows.append(allocator, row);
     }
@@ -199,7 +212,7 @@ pub fn loadBoundStoreRow(allocator: std.mem.Allocator, db: *sqlite.Database, kin
 
     return switch (try stmt.step()) {
         .done => null,
-        .row => try readRow(allocator, &stmt),
+        .row => try readRow(allocator, &stmt, try store_routing.forConnection(db.handle)),
     };
 }
 
