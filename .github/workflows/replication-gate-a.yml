@@ -58,7 +58,10 @@ jobs:
           arch=x86_64; [ "$(uname -m)" = aarch64 ] && arch=arm64
           gh release download v1.6.0 -R "$GITHUB_REPOSITORY" -p "zova-v1.6.0-linux-$arch-cli.tar.gz" -p "zova-v1.6.0-linux-$arch-checksums.txt" -D "$RUNNER_TEMP/v16"
           cd "$RUNNER_TEMP/v16"
-          grep " zova-v1.6.0-linux-$arch-cli.tar.gz\$" "zova-v1.6.0-linux-$arch-checksums.txt" | sha256sum -c -
+          # The checksum file names each archive by its build path.
+          expected="$(grep "/zova-v1.6.0-linux-$arch-cli.tar.gz\$" "zova-v1.6.0-linux-$arch-checksums.txt" | cut -d' ' -f1)"
+          [ -n "$expected" ]
+          echo "$expected  zova-v1.6.0-linux-$arch-cli.tar.gz" | sha256sum -c -
           tar xzf "zova-v1.6.0-linux-$arch-cli.tar.gz"
           echo "ZOVA_V16_CLI=$RUNNER_TEMP/v16/zova-v1.6.0-linux-$arch-cli/bin/zova" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/v16/zova-v1.6.0-linux-$arch-cli/bin/zova" --version | tee -a "$LOGS/host.txt"
