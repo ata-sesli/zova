@@ -57,9 +57,14 @@
 //!   retained history exceeds `retained_multiplier` (H_ret) times a budget,
 //!   or reclaimable history `reclaimable_multiplier` (H_rec) times a budget,
 //!   the write runs the bounded cleanup and, if a limit is still exceeded,
-//!   fails with `TrackingBackpressure` (RAISE(ABORT)): the statement,
-//!   cleanup included, changes nothing. Acknowledgements and maintenance
-//!   make the progress; then a retry succeeds.
+//!   fails with `TrackingBackpressure` (RAISE(ABORT)). ABORT undoes the
+//!   refused statement, including the synchronous reclamation it ran: the
+//!   statement changes nothing. It does not end an explicit transaction:
+//!   earlier statements and open savepoints stay, and a retry in the same
+//!   transaction is refused again (its allowances are spent). So writes
+//!   may stay refused until an acknowledgement or `maintain` makes
+//!   progress; maintenance needs no tracked write. Overshoot stays bounded:
+//!   retained history <= H_ret plus one transaction's additions.
 //!
 //! The allowances S and R are per transaction (`Capture.remaining`):
 //! spending is never undone, by ROLLBACK TO or a failed statement, so no
