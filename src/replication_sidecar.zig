@@ -445,7 +445,7 @@ pub const Sidecar = struct {
     pub fn createDir(main_path: []const u8) Error!void {
         var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const dir = try dirPath(&dir_buffer, main_path);
-        if (std.c.mkdir(dir.ptr, 0o755) != 0) {
+        if (cellMkdir("record", dir) != 0) {
             return if (std.c._errno().* == sys.EEXIST) error.DestinationExists else error.Io;
         }
     }
@@ -457,21 +457,20 @@ pub const Sidecar = struct {
         const dir = try dirPath(&dir_buffer, main_path);
         var envelopes_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const envelopes_dir = std.fmt.bufPrintSentinel(&envelopes_buffer, "{s}/" ++ envelopes_name, .{dir}, 0) catch return error.Io;
-        if (std.c.mkdir(envelopes_dir.ptr, 0o755) != 0) return error.Io;
+        if (cellMkdir("record", envelopes_dir) != 0) return error.Io;
         var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/" ++ record_name, .{dir}, 0) catch return error.Io;
-        const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
-        if (fd < 0) return error.Io;
+        const fd = try cellCreate("record", path);
         defer _ = sys.close(fd);
         var bytes: [record_file_len]u8 = @splat(0);
         encodeRecordSlot(initial, 1, bytes[0..record_slot_len]);
-        try writeAll(fd, &bytes, 0);
+        try cellWrite("record", fd, &bytes, 0);
         crashPoint("sidecar-record_created");
         // A new file: fsync, not fdatasync, so its size reaches the disk.
-        if (syncDurably(fd, .full) != 0) return error.Io;
-        try syncDir(envelopes_dir);
-        try syncDir(dir);
-        try syncDir(parentOf(dir));
+        try cellSync("record", fd, .full);
+        try cellSyncDir("record", envelopes_dir);
+        try cellSyncDir("record", dir);
+        try cellSyncDir("record", parentOf(dir));
     }
 
     /// Open the sidecar and recover it: load the newest valid record, check
@@ -541,9 +540,10 @@ pub const Sidecar = struct {
         if (needs_segment) try self.startSegment(view.k);
         const tail = &self.segments.items[self.segments.items.len - 1];
         if (self.tail_fd < 0) self.tail_fd = try self.openSegment(tail.first_k, sys.O_RDWR);
-        try writeAll(self.tail_fd, bytes, tail.len);
+        try cellWrite("store", self.tail_fd, bytes, tail.len);
         try self.reached(.envelope_written);
-        if (syncDurably(self.tail_fd, .data) != 0) return error.Io;
+        // Test mutation: an envelope is received unsynced (#369 A2).
+        if (!(cwal.hooks and cwal.fault.mutated("store-unsynced-receive"))) try cellSync("store", self.tail_fd, .data);
         try self.reached(.envelope_synced);
         tail.len += bytes.len;
         tail.last_k = view.k;
@@ -563,9 +563,10 @@ pub const Sidecar = struct {
         const next: u1 = self.record_index ^ 1;
         var bytes: [record_slot_len]u8 = undefined;
         encodeRecordSlot(record, self.record_seq + 1, &bytes);
-        try writeAll(self.record_fd, &bytes, @as(u64, next) * record_slot_len);
+        try cellWrite("record", self.record_fd, &bytes, @as(u64, next) * record_slot_len);
         try self.reached(.record_written);
-        if (syncDurably(self.record_fd, .data) != 0) return error.Io;
+        // Test mutation: the record is left unsynced (#369 A2).
+        if (!(cwal.hooks and cwal.fault.mutated("record-unsynced"))) try cellSync("record", self.record_fd, .data);
         try self.reached(.record_synced);
         self.record_index = next;
         self.record_seq += 1;
@@ -654,16 +655,15 @@ pub const Sidecar = struct {
         self.tail_fd = -1;
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try self.segmentPath(&buffer, first_k);
-        const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
-        if (fd < 0) return error.Io;
+        const fd = try cellCreate("store", path);
         self.tail_fd = fd;
         var header: [format.segment_header_len]u8 = undefined;
         (format.SegmentHeader{ .role = .standby, .history_id = self.record.history_id, .first_k = first_k }).encode(&header);
-        try writeAll(fd, &header, 0);
-        if (syncDurably(fd, .full) != 0) return error.Io;
+        try cellWrite("store", fd, &header, 0);
+        try cellSync("store", fd, .full);
         try self.reached(.segment_created);
         var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        try syncDir(try self.envelopesDir(&dir_buffer));
+        try cellSyncDir("store", try self.envelopesDir(&dir_buffer));
         try self.reached(.segment_dir_synced);
         self.segments.appendAssumeCapacity(.{ .first_k = first_k, .last_k = first_k - 1, .len = format.segment_header_len });
     }
@@ -676,7 +676,7 @@ pub const Sidecar = struct {
             if (segment.last_k > self.record.k) break;
             if (i == self.segments.items.len - 1) break;
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            if (sys.unlink((try self.segmentPath(&buffer, segment.first_k)).ptr) != 0) return error.Io;
+            try cellUnlink("store", try self.segmentPath(&buffer, segment.first_k));
             try self.reached(.segment_deleted);
             removed += 1;
         }
@@ -719,7 +719,7 @@ pub const Sidecar = struct {
                     // envelope: its header is synced before any append.
                     if (last and size <= format.segment_header_len) {
                         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                        if (sys.unlink((try self.segmentPath(&buffer, first_k)).ptr) != 0) return error.Io;
+                        try cellUnlink("store", try self.segmentPath(&buffer, first_k));
                         continue;
                     }
                     return error.ReplicationNeedsBootstrap;
@@ -742,8 +742,8 @@ pub const Sidecar = struct {
                         // Only an append to the last segment can be torn; it
                         // was never acknowledged.
                         if (!last) return error.ReplicationNeedsBootstrap;
-                        if (sys.ftruncate(fd, @intCast(offset)) != 0) return error.Io;
-                        if (syncDurably(fd, .full) != 0) return error.Io;
+                        try cellTruncate("store", fd, offset);
+                        try cellSync("store", fd, .full);
                         break;
                     },
                     .envelope => |view| {
@@ -761,7 +761,7 @@ pub const Sidecar = struct {
             // deleted: the next receive starts the segment it needs.
             if (last and segment.last_k < segment.first_k) {
                 var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                if (sys.unlink((try self.segmentPath(&buffer, first_k)).ptr) != 0) return error.Io;
+                try cellUnlink("store", try self.segmentPath(&buffer, first_k));
                 continue;
             }
             self.segments.append(self.allocator, segment) catch return error.NoMemory;
@@ -790,11 +790,63 @@ pub const Sidecar = struct {
     }
 };
 
+/// The steps of the apply record (`record`) and the envelope store
+/// (`store`), with CWAL's test hooks for them in test builds (cwal.zig
+/// `raw_file.Cell`, #369 A2): a fault event and an injectable failure at
+/// each, and the power-loss model.
+fn cellCreate(comptime cell: []const u8, path: [:0]const u8) Error!c_int {
+    if (cwal.hooks and !cwal.raw_file.Cell(cell).creating()) return error.Io;
+    const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
+    if (fd < 0) return error.Io;
+    if (cwal.hooks) cwal.raw_file.Cell(cell).created(fd);
+    return fd;
+}
+
+fn cellWrite(comptime cell: []const u8, fd: c_int, bytes: []const u8, offset: u64) Error!void {
+    if (cwal.hooks) switch (cwal.raw_file.Cell(cell).write(fd, bytes, offset)) {
+        .failed => return error.Io,
+        .held => return,
+        .write => {},
+    };
+    try writeAll(fd, bytes, offset);
+}
+
+fn cellSync(comptime cell: []const u8, fd: c_int, kind: SyncKind) Error!void {
+    if (cwal.hooks and !cwal.raw_file.Cell(cell).syncing(fd)) return error.Io;
+    if (syncDurably(fd, kind) != 0) return error.Io;
+    if (cwal.hooks) cwal.raw_file.Cell(cell).synced(fd);
+}
+
+fn cellTruncate(comptime cell: []const u8, fd: c_int, size: u64) Error!void {
+    if (cwal.hooks and !cwal.raw_file.Cell(cell).truncating(fd, size)) return error.Io;
+    if (sys.ftruncate(fd, @intCast(size)) != 0) return error.Io;
+}
+
+fn cellUnlink(comptime cell: []const u8, path: [:0]const u8) Error!void {
+    if ((if (cwal.hooks) cwal.raw_file.Cell(cell).unlink(path) else sys.unlink(path.ptr)) != 0) return error.Io;
+}
+
+/// `mkdir(2)`; nonzero with errno set when it fails.
+fn cellMkdir(comptime cell: []const u8, path: [:0]const u8) c_int {
+    return if (cwal.hooks) cwal.raw_file.Cell(cell).mkdir(path) else std.c.mkdir(path.ptr, 0o755);
+}
+
+fn cellSyncDir(comptime cell: []const u8, path: [:0]const u8) Error!void {
+    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+    if (fd < 0) return error.Io;
+    defer _ = sys.close(fd);
+    if (cwal.hooks and !cwal.raw_file.Cell(cell).dirSyncing()) return error.Io;
+    if (syncDurably(fd, .full) != 0) return error.Io;
+    if (cwal.hooks) cwal.raw_file.Cell(cell).dirSynced(path);
+}
+
 /// Darwin's fsync does not flush the drive cache; F_FULLFSYNC does, with
 /// fsync as the fallback for a filesystem without it (as `cwal.zig`).
 const full_fsync = builtin.os.tag.isDarwin();
 
-pub fn syncDurably(fd: c_int, kind: enum { data, full }) c_int {
+pub const SyncKind = enum { data, full };
+
+pub fn syncDurably(fd: c_int, kind: SyncKind) c_int {
     if (full_fsync) {
         if (sys.fcntl(fd, sys.F_FULLFSYNC, @as(c_int, 0)) == 0) return 0;
         return sys.fsync(fd);

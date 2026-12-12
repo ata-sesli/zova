@@ -752,7 +752,7 @@ pub const Source = struct {
         const rec_len = record_header_len + @as(u64, page_size);
         var end = archive_header_len + (m.cumulative - base) * rec_len;
         // Cut a torn tail (records written after the last stored state).
-        if (sys.ftruncate(fd, @intCast(end)) != 0) return error.Io;
+        try cellTruncate("archive", fd, end);
         const frame_len = wal_frame_header_len + @as(usize, page_size);
         const buf = std.heap.c_allocator.alloc(u8, frame_len) catch return error.Io;
         defer std.heap.c_allocator.free(buf);
@@ -773,7 +773,7 @@ pub const Source = struct {
             crc.update(rec[0..20]);
             crc.update(rec[record_header_len..]);
             std.mem.writeInt(u32, rec[20..24], crc.final(), .little);
-            try writeAll(fd, rec, end);
+            try cellWrite("archive", fd, rec, end);
             end += rec_len;
             checksum = buf[16..24].*;
         }
@@ -907,8 +907,7 @@ pub const Source = struct {
         const tmp = std.fmt.bufPrintSentinel(&tmp_buf, "{s}.new", .{path}, 0) catch return error.Io;
         if (src.archives[s] >= 0) _ = sys.close(src.archives[s]);
         src.archives[s] = -1;
-        const fd = libc.open(tmp.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o644);
-        if (fd < 0) return error.Io;
+        const fd = try cellCreate("archive", tmp, sys.O_TRUNC);
         errdefer _ = sys.close(fd);
         var h: [archive_header_len]u8 = @splat(0);
         @memcpy(h[0..8], archive_magic);
@@ -920,10 +919,10 @@ pub const Source = struct {
         @memcpy(h[32..48], &src.state.history_id);
         std.mem.writeInt(u64, h[48..56], base, .little);
         std.mem.writeInt(u32, h[60..64], crc32c.hash(h[0..60]), .little);
-        try writeAll(fd, &h, 0);
-        if (syncDurably(fd) != 0) return error.Io;
-        if (sys.rename(tmp.ptr, path.ptr) != 0) return error.Io;
-        try syncDir(src.dir);
+        try cellWrite("archive", fd, &h, 0);
+        try cellSync("archive", fd);
+        try cellRename("archive", tmp, path);
+        try cellSyncDir("archive", src.dir);
         src.archives[s] = fd;
         return fd;
     }
@@ -994,6 +993,57 @@ pub fn syncDir(path: [:0]const u8) Error!void {
     if (fd < 0) return error.Io;
     defer _ = sys.close(fd);
     if (syncDurably(fd) != 0) return error.Io;
+}
+
+/// The steps of one of replication's raw durable files (`cell`: archive,
+/// segment), with CWAL's test hooks for it (cwal.zig `raw_file.Cell`, #369
+/// A2) in test builds: a fault event and an injectable failure at each, and
+/// the power-loss model.
+pub fn cellCreate(comptime cell: []const u8, path: [:0]const u8, flags: c_int) error{Io}!c_int {
+    if (cwal.hooks and !cwal.raw_file.Cell(cell).creating()) return error.Io;
+    const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC | flags, 0o644);
+    if (fd < 0) return error.Io;
+    if (cwal.hooks) cwal.raw_file.Cell(cell).created(fd);
+    return fd;
+}
+
+pub fn cellWrite(comptime cell: []const u8, fd: c_int, bytes: []const u8, offset: u64) error{Io}!void {
+    if (cwal.hooks) switch (cwal.raw_file.Cell(cell).write(fd, bytes, offset)) {
+        .failed => return error.Io,
+        .held => return,
+        .write => {},
+    };
+    writeAll(fd, bytes, offset) catch return error.Io;
+}
+
+pub fn cellSync(comptime cell: []const u8, fd: c_int) error{Io}!void {
+    if (cwal.hooks and !cwal.raw_file.Cell(cell).syncing(fd)) return error.Io;
+    if (syncDurably(fd) != 0) return error.Io;
+    if (cwal.hooks) cwal.raw_file.Cell(cell).synced(fd);
+}
+
+pub fn cellTruncate(comptime cell: []const u8, fd: c_int, size: u64) error{Io}!void {
+    if (cwal.hooks and !cwal.raw_file.Cell(cell).truncating(fd, size)) return error.Io;
+    if (sys.ftruncate(fd, @intCast(size)) != 0) return error.Io;
+}
+
+pub fn cellRename(comptime cell: []const u8, from: [:0]const u8, to: [:0]const u8) error{Io}!void {
+    const rc = if (cwal.hooks) cwal.raw_file.Cell(cell).rename(from, to) else sys.rename(from.ptr, to.ptr);
+    if (rc != 0) return error.Io;
+}
+
+/// `unlink(2)`; false when it fails.
+pub fn cellUnlink(comptime cell: []const u8, path: [:0]const u8) bool {
+    return (if (cwal.hooks) cwal.raw_file.Cell(cell).unlink(path) else std.c.unlink(path.ptr)) == 0;
+}
+
+pub fn cellSyncDir(comptime cell: []const u8, path: [:0]const u8) error{Io}!void {
+    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+    if (fd < 0) return error.Io;
+    defer _ = sys.close(fd);
+    if (cwal.hooks and !cwal.raw_file.Cell(cell).dirSyncing()) return error.Io;
+    if (syncDurably(fd) != 0) return error.Io;
+    if (cwal.hooks) cwal.raw_file.Cell(cell).dirSynced(path);
 }
 
 pub fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {

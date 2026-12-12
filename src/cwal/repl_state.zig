@@ -515,7 +515,13 @@ pub const File = struct {
         if (self.poisoned) return error.Io;
         errdefer self.poisoned = true;
         for (archives) |archive| {
-            if (syncDurably(archive, .data) != 0) return error.Io;
+            // Test builds: the archive cell's hooks (#369 A2). The
+            // mutation stores the state over unsynced records.
+            if (!(cwal.hooks and cwal.fault.mutated("archive-unsynced-store"))) {
+                if (cwal.hooks and !cwal.raw_file.Cell("archive").syncing(archive)) return error.Io;
+                if (syncDurably(archive, .data) != 0) return error.Io;
+                if (cwal.hooks) cwal.raw_file.Cell("archive").synced(archive);
+            }
             try self.reached(.archive_synced);
         }
         const next: u1 = self.current ^ 1;

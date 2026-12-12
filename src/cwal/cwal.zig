@@ -624,6 +624,26 @@ const overlay = struct {
         } else slot.undo = .{ .offset = size, .data = cut };
     }
 
+    /// Before truncating `path` to `size` with writes still held: the held
+    /// writes past `size` go with the cut, the rest stay held (a
+    /// truncation does not make them durable), and the bytes it cuts on
+    /// disk may come back at a crash before the next sync.
+    fn truncatingHeld(path: []const u8, size: i64) void {
+        const slot = find(path, true).?;
+        var i: usize = 0;
+        while (i < slot.pending.items.len) {
+            const p = &slot.pending.items[i];
+            if (p.offset >= size) {
+                allocator.free(p.data);
+                _ = slot.pending.orderedRemove(i);
+                continue;
+            }
+            if (p.offset + @as(i64, @intCast(p.data.len)) > size) p.data = p.data[0..@intCast(size - p.offset)];
+            i += 1;
+        }
+        truncating(path, size);
+    }
+
     /// Delete `path` as a file system without a directory sync would: the
     /// file is renamed aside and may come back at a crash. Returns the
     /// unix VFS result for a missing file.
@@ -718,6 +738,19 @@ const overlay = struct {
 
     fn opCreated(path: []const u8) void {
         record(.{ .kind = .create, .dir = dupeZ(dirName(path)), .path = dupeZ(path) });
+        // A new file under a name an earlier file was renamed from (an
+        // archive's temporary name): writes to that name are its own.
+        var i: usize = 0;
+        while (i < renames.items.len) {
+            const r = renames.items[i];
+            if (!std.mem.eql(u8, r.from, path)) {
+                i += 1;
+                continue;
+            }
+            allocator.free(r.from);
+            allocator.free(r.to);
+            _ = renames.orderedRemove(i);
+        }
     }
 
     fn opRename(from: [:0]const u8, to: [:0]const u8) c_int {
@@ -907,11 +940,58 @@ const overlay = struct {
 /// through its own descriptor, not through SQLite (the replication state
 /// file, #361 A2). Callers reach it only when `hooks` is set.
 pub const raw_file = struct {
+    const PathBuf = [std.Io.Dir.max_path_bytes]u8;
+
+    /// `path` as the power-loss model names files: its directory's real
+    /// path (absolute, symlinks resolved, as SQLite names a database file)
+    /// and its last component, so that every caller's name for a file or a
+    /// directory is the same key. `path` itself when its directory does not
+    /// resolve.
+    fn modelPath(path: [:0]const u8, buf: *PathBuf) [:0]const u8 {
+        if (!fault.powerLoss()) return path;
+        const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+        var dir_buf: PathBuf = undefined;
+        const dir = bufPrintZ(&dir_buf, "{s}", .{if (slash) |i| (if (i == 0) "/" else path[0..i]) else "."}) catch return path;
+        var real: PathBuf = undefined;
+        if (std.c.realpath(dir.ptr, &real) == null) return path;
+        const r = std.mem.sliceTo(&real, 0);
+        const base = if (slash) |i| path[i + 1 ..] else path;
+        return bufPrintZ(buf, "{s}/{s}", .{ if (std.mem.eql(u8, r, "/")) "" else r, base }) catch path;
+    }
+
+    /// Directory `dir` as the power-loss model names it.
+    fn modelDir(dir: [:0]const u8, buf: *PathBuf) [:0]const u8 {
+        if (!fault.powerLoss()) return dir;
+        if (std.c.realpath(dir.ptr, buf) == null) return dir;
+        return std.mem.sliceTo(@as([*:0]const u8, @ptrCast(buf)), 0);
+    }
+
+    /// The path of the file `fd` is open on, as the power-loss model names
+    /// it; null where the system cannot tell.
+    fn fdPath(fd: c_int, buf: *PathBuf) ?[:0]const u8 {
+        switch (builtin.os.tag) {
+            .linux => {
+                var link_buf: [32]u8 = undefined;
+                const link = bufPrintZ(&link_buf, "/proc/self/fd/{d}", .{fd}) catch return null;
+                const n = std.c.readlink(link.ptr, buf, buf.len - 1);
+                if (n <= 0) return null;
+                buf[@intCast(n)] = 0;
+                return buf[0..@intCast(n) :0];
+            },
+            .macos => {
+                if (std.c.fcntl(fd, std.c.F.GETPATH, buf) != 0) return null;
+                return std.mem.sliceTo(@as([*:0]const u8, @ptrCast(buf)), 0);
+            },
+            else => return null,
+        }
+    }
+
     /// Before writing `bytes` at `offset`: true when the power-loss model
     /// holds them until the next sync (the caller writes nothing).
-    pub fn held(path: []const u8, offset: u64, bytes: []const u8) bool {
+    pub fn held(path: [:0]const u8, offset: u64, bytes: []const u8) bool {
         if (!fault.powerLoss()) return false;
-        overlay.add(path, @intCast(offset), bytes);
+        var buf: PathBuf = undefined;
+        overlay.add(modelPath(path, &buf), @intCast(offset), bytes);
         return true;
     }
 
@@ -921,29 +1001,36 @@ pub const raw_file = struct {
         const sectors = (bytes.len + 511) / 512;
         const keep = @min(bytes.len, (fault.random() % (sectors + 1)) * 512);
         if (keep == 0) return;
-        if (fault.powerLoss()) overlay.add(path, @intCast(offset), bytes[0..keep]) else overlay.writeRaw(path, @intCast(offset), bytes[0..keep]);
+        var buf: PathBuf = undefined;
+        const p = modelPath(path, &buf);
+        if (fault.powerLoss()) overlay.add(p, @intCast(offset), bytes[0..keep]) else overlay.writeRaw(p, @intCast(offset), bytes[0..keep]);
     }
 
     /// Before the file's sync: the held writes reach the file.
-    pub fn syncing(path: []const u8) void {
-        if (fault.powerLoss()) overlay.flush(path);
+    pub fn syncing(path: [:0]const u8) void {
+        var buf: PathBuf = undefined;
+        if (fault.powerLoss()) overlay.flush(modelPath(path, &buf));
     }
 
     /// An injected sync failure: some held writes reach the disk, the rest
     /// never do.
-    pub fn syncFailed(path: []const u8) void {
-        if (fault.powerLoss()) overlay.failSync(path);
+    pub fn syncFailed(path: [:0]const u8) void {
+        var buf: PathBuf = undefined;
+        if (fault.powerLoss()) overlay.failSync(modelPath(path, &buf));
     }
 
-    pub fn synced(path: []const u8) void {
-        if (fault.powerLoss()) overlay.synced(path, false);
+    pub fn synced(path: [:0]const u8) void {
+        var buf: PathBuf = undefined;
+        if (fault.powerLoss()) overlay.synced(modelPath(path, &buf), false);
     }
 
     /// A fault event before a raw durable step, and its injected failure
     /// (`CWAL_FAIL_TAG`): true when the step fails, with errno ENOSPC
     /// (CWAL_FAIL_KIND=full) or EIO. Tags: raw-file-create, raw-file-write,
-    /// raw-file-sync (a file's creation and bytes), raw-dir-op (an entry created, renamed or removed),
-    /// raw-dir-sync (a directory's sync) (#369 A2).
+    /// raw-file-sync (a file's creation and bytes), raw-dir-op (an entry
+    /// created, renamed or removed), raw-dir-sync (a directory's sync)
+    /// (#369 A2); and the same steps of replication's other durable files
+    /// under their cell's prefix (`Cell`).
     pub fn failStep(comptime tag: []const u8) bool {
         fault.event(tag);
         if (!fault.shouldFail(tag)) return false;
@@ -954,23 +1041,19 @@ pub const raw_file = struct {
     /// `rename(2)` (within one directory), volatile until the directory's
     /// sync under the power-loss model.
     pub fn rename(from: [:0]const u8, to: [:0]const u8) c_int {
-        if (failStep("raw-dir-op")) return -1;
-        if (fault.powerLoss()) return overlay.opRename(from, to);
-        return sys.rename(from.ptr, to.ptr);
+        return renameIn("raw", from, to);
     }
 
     /// `unlink(2)`, volatile likewise. A missing file is no step.
     pub fn unlink(path: [:0]const u8) c_int {
-        if (sys.access(path.ptr, sys.F_OK) != 0) return sys.unlink(path.ptr);
-        if (failStep("raw-dir-op")) return -1;
-        if (fault.powerLoss()) return overlay.opUnlink(path);
-        return sys.unlink(path.ptr);
+        return unlinkIn("raw", path);
     }
 
     pub fn mkdir(dir: [:0]const u8) c_int {
         if (failStep("raw-dir-op")) return -1;
         if (sys.mkdir(dir.ptr, 0o755) != 0) return -1;
-        if (fault.powerLoss()) overlay.opDir(.mkdir, dir);
+        var buf: PathBuf = undefined;
+        if (fault.powerLoss()) overlay.opDir(.mkdir, modelPath(dir, &buf));
         return 0;
     }
 
@@ -978,20 +1061,138 @@ pub const raw_file = struct {
     pub fn rmdir(dir: [:0]const u8) c_int {
         if (sys.access(dir.ptr, sys.F_OK) != 0) return sys.rmdir(dir.ptr);
         if (failStep("raw-dir-op")) return -1;
+        var buf: PathBuf = undefined;
+        const p = modelPath(dir, &buf);
         if (sys.rmdir(dir.ptr) != 0) return -1;
-        if (fault.powerLoss()) overlay.opDir(.rmdir, dir);
+        if (fault.powerLoss()) overlay.opDir(.rmdir, p);
         return 0;
     }
 
     /// A file `path` was created (its entry volatile until the directory's
     /// sync).
-    pub fn created(path: []const u8) void {
-        if (fault.powerLoss()) overlay.opCreated(path);
+    pub fn created(path: [:0]const u8) void {
+        var buf: PathBuf = undefined;
+        if (fault.powerLoss()) overlay.opCreated(modelPath(path, &buf));
     }
 
     /// Directory `dir` was synced.
-    pub fn dirSynced(dir: []const u8) void {
-        if (fault.powerLoss()) overlay.syncedDir(dir);
+    pub fn dirSynced(dir: [:0]const u8) void {
+        var buf: PathBuf = undefined;
+        if (fault.powerLoss()) overlay.syncedDir(modelDir(dir, &buf));
+    }
+
+    fn renameIn(comptime cell: []const u8, from: [:0]const u8, to: [:0]const u8) c_int {
+        if (failStep(cell ++ "-dir-op")) return -1;
+        if (!fault.powerLoss()) return sys.rename(from.ptr, to.ptr);
+        var from_buf: PathBuf = undefined;
+        var to_buf: PathBuf = undefined;
+        return overlay.opRename(modelPath(from, &from_buf), modelPath(to, &to_buf));
+    }
+
+    fn unlinkIn(comptime cell: []const u8, path: [:0]const u8) c_int {
+        if (sys.access(path.ptr, sys.F_OK) != 0) return sys.unlink(path.ptr);
+        if (failStep(cell ++ "-dir-op")) return -1;
+        if (!fault.powerLoss()) return sys.unlink(path.ptr);
+        var buf: PathBuf = undefined;
+        return overlay.opUnlink(modelPath(path, &buf));
+    }
+
+    /// The test hooks of one of replication's other durable files (#369
+    /// A2): `archive` (a source member's archive), `segment` (the source
+    /// history's segments: the cut log), `record` (a standby's apply
+    /// record) and `store` (a standby's envelope store). Called only in
+    /// test builds, around the module's own system calls, on a descriptor
+    /// whose path the power-loss model keys. Fault events and injectable
+    /// failures `<cell>-file-create`, `-file-write`, `-file-sync`,
+    /// `-file-truncate`, `<cell>-dir-op` and `-dir-sync`.
+    pub fn Cell(comptime cell: []const u8) type {
+        return struct {
+            /// Before `open(2)` with `O_CREAT`: false when it fails.
+            pub fn creating() bool {
+                return !failStep(cell ++ "-file-create");
+            }
+
+            /// After the create: the entry is volatile until its
+            /// directory's sync.
+            pub fn created(fd: c_int) void {
+                if (!fault.powerLoss()) return;
+                var buf: PathBuf = undefined;
+                if (fdPath(fd, &buf)) |p| overlay.opCreated(p);
+            }
+
+            pub const Write = enum { write, held, failed };
+
+            /// Before writing `bytes` at `offset`: write them, or the
+            /// power-loss model holds them, or an injected failure (a torn
+            /// prefix reaches the file or the model).
+            pub fn write(fd: c_int, bytes: []const u8, offset: u64) Write {
+                var buf: PathBuf = undefined;
+                if (failStep(cell ++ "-file-write")) {
+                    if (fdPath(fd, &buf)) |p| writeFailed(p, offset, bytes);
+                    return .failed;
+                }
+                if (!fault.powerLoss()) return .write;
+                const p = fdPath(fd, &buf) orelse return .write;
+                overlay.add(p, @intCast(offset), bytes);
+                return .held;
+            }
+
+            /// Before the sync: false when it fails (some held writes reach
+            /// the disk, the rest never do).
+            pub fn syncing(fd: c_int) bool {
+                var buf: PathBuf = undefined;
+                const p = fdPath(fd, &buf);
+                if (failStep(cell ++ "-file-sync")) {
+                    if (fault.powerLoss()) if (p) |path| overlay.failSync(path);
+                    return false;
+                }
+                if (fault.powerLoss()) if (p) |path| overlay.flush(path);
+                return true;
+            }
+
+            pub fn synced(fd: c_int) void {
+                if (!fault.powerLoss()) return;
+                var buf: PathBuf = undefined;
+                if (fdPath(fd, &buf)) |p| overlay.synced(p, false);
+            }
+
+            /// Before `ftruncate(2)` to `size`: false when it fails. The
+            /// truncation cuts the held writes past `size`, keeps the
+            /// others held, and is lost at a crash before the next sync.
+            pub fn truncating(fd: c_int, size: u64) bool {
+                if (failStep(cell ++ "-file-truncate")) return false;
+                if (!fault.powerLoss()) return true;
+                var buf: PathBuf = undefined;
+                const p = fdPath(fd, &buf) orelse return true;
+                overlay.truncatingHeld(p, @intCast(size));
+                return true;
+            }
+
+            pub fn rename(from: [:0]const u8, to: [:0]const u8) c_int {
+                return renameIn(cell, from, to);
+            }
+
+            pub fn unlink(path: [:0]const u8) c_int {
+                return unlinkIn(cell, path);
+            }
+
+            pub fn mkdir(dir: [:0]const u8) c_int {
+                if (failStep(cell ++ "-dir-op")) return -1;
+                if (sys.mkdir(dir.ptr, 0o755) != 0) return -1;
+                var buf: PathBuf = undefined;
+                if (fault.powerLoss()) overlay.opDir(.mkdir, modelPath(dir, &buf));
+                return 0;
+            }
+
+            /// Before a directory's sync: false when it fails.
+            pub fn dirSyncing() bool {
+                return !failStep(cell ++ "-dir-sync");
+            }
+
+            pub fn dirSynced(dir: [:0]const u8) void {
+                raw_file.dirSynced(dir);
+            }
+        };
     }
 };
 

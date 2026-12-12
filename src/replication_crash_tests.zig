@@ -67,6 +67,9 @@ const Job = struct {
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
     bootstrap: [:0]const u8 = "",
+    /// An apply stores each envelope in a segment of its own, so that it
+    /// starts and prunes segments (#369 A2).
+    small_segments: bool = false,
 
     fn run(job: *const Job) !void {
         const a = std.heap.c_allocator;
@@ -74,6 +77,7 @@ const Job = struct {
             .apply, .recover => {
                 var handle = try replication.Standby.open(a, job.main);
                 defer handle.close();
+                if (job.small_segments) handle.applier.sidecar.segment_limit = 1;
                 job.note('O', handle.positions().applied.k);
                 for (job.envelopes) |bytes| {
                     try handle.receive(bytes);
@@ -223,9 +227,15 @@ fn runChild(env: []const [2][:0]const u8, job: *const Job) Outcome {
         for (env) |kv| _ = setenv(kv[0], kv[1], 1);
         cwal.reloadHooks();
         job.run() catch |err| {
-            std.debug.print("child: {s}\n", .{@errorName(err)});
-            std.c._exit(1);
+            // An injected failure (CWAL_FAIL_TAG) may fail any job: a
+            // pass, so long as the parent's checks hold.
+            if (cwal.fault.failureCount() == 0) {
+                std.debug.print("child: {s}\n", .{@errorName(err)});
+                std.c._exit(1);
+            }
         };
+        // `F<n>`: the failures injected, some of them caught on the way.
+        if (cwal.fault.failureCount() != 0) job.note('F', cwal.fault.failureCount());
         // Writes the power-loss model still holds (CWAL_POWERLOSS).
         cwal.flushPending();
         std.c._exit(0);
@@ -2023,4 +2033,261 @@ test "a promotion killed at each named step" {
         try testing.expect(standby.promoting(fixture.main) == p[1]);
         try testing.expectEqual(p[1], try checkPromotion(&fixture, envelope));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Gate A A2: replication's other durable files (#369)
+// ---------------------------------------------------------------------------
+
+/// The fault tags of one durable-file cell (cwal.zig `raw_file.Cell`):
+/// its files' creations, writes, syncs and truncations, its directory
+/// entries, and its directory syncs.
+fn cellTags(comptime cell: []const u8) [:0]const u8 {
+    return cell ++ "-file-create," ++ cell ++ "-file-write," ++ cell ++ "-file-sync," ++ cell ++ "-file-truncate," ++ cell ++ "-dir-op," ++ cell ++ "-dir-sync";
+}
+
+/// A source's copies and cuts (`CutRun`): the archives, and the cut log's
+/// appends.
+const CutScenario = struct {
+    run: CutRun,
+
+    fn init(s: *CutScenario, _: *Fixture) !void {
+        try s.run.init();
+    }
+    fn deinit(s: *CutScenario) void {
+        s.run.deinit();
+    }
+    fn job(s: *const CutScenario) Job {
+        return s.run.job();
+    }
+    /// Returns whether the run cut past k 1.
+    fn check(s: *CutScenario, _: *Fixture, complete: bool) !bool {
+        const k = try s.run.check();
+        if (complete) try testing.expectEqual(@as(u64, 1 + source_rounds), k);
+        return k > 1;
+    }
+};
+
+/// A source's retention (`RetainRun`): a segment per cut, and the
+/// segments it reclaims.
+const RetainScenario = struct {
+    run: RetainRun,
+
+    fn init(s: *RetainScenario, _: *Fixture) !void {
+        try s.run.init();
+    }
+    fn deinit(s: *RetainScenario) void {
+        s.run.deinit();
+    }
+    fn job(s: *const RetainScenario) Job {
+        return s.run.job();
+    }
+    /// Returns whether the run reached the expiry.
+    fn check(s: *RetainScenario, _: *Fixture, complete: bool) !bool {
+        const expired = try s.run.check();
+        if (complete) try testing.expect(expired);
+        return expired;
+    }
+};
+
+/// The first envelope a standby apply run starts after, and the last it
+/// receives.
+const apply_from = 1;
+const apply_to = @min(apply_from + 3, n_envelopes);
+
+/// A standby at envelope 1 that receives envelopes 2 through 4, each in a
+/// segment of its own, and applies them: the envelope store's appends,
+/// new segments and pruning, and the apply record's writes.
+const ApplyScenario = struct {
+    cell: Cell,
+    envelopes: []const []u8 = &.{},
+
+    fn init(s: *ApplyScenario, fx: *Fixture) !void {
+        s.envelopes = fx.envelopes[apply_from..apply_to];
+        try s.cell.init();
+        errdefer s.cell.deinit();
+        try standbyAt(fx, s.cell.main, apply_from);
+    }
+    fn deinit(s: *ApplyScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const ApplyScenario) Job {
+        return .{ .kind = .apply, .main = s.cell.main, .progress = s.cell.progress, .envelopes = s.envelopes, .small_segments = true };
+    }
+    /// Recovery reaches a cut no earlier than the run reported, and the
+    /// standby goes on. Returns whether it applied past its start.
+    fn check(s: *ApplyScenario, fx: *Fixture, complete: bool) !bool {
+        const applied = try recoverAndCheck(fx, &s.cell, apply_from, apply_to);
+        if (complete) try testing.expectEqual(@as(u64, apply_to), applied);
+        try continueFrom(fx, &s.cell, applied);
+        return applied > apply_from;
+    }
+};
+
+/// A standby's creation: the sidecar directory and the apply record.
+const CreateScenario = struct {
+    cell: Cell,
+    bootstrap: [:0]const u8 = "",
+
+    fn init(s: *CreateScenario, fx: *Fixture) !void {
+        try s.cell.init();
+        s.bootstrap = fx.bootstrap;
+    }
+    fn deinit(s: *CreateScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const CreateScenario) Job {
+        return .{ .kind = .create, .main = s.cell.main, .progress = s.cell.progress, .bootstrap = s.bootstrap };
+    }
+    /// The standby is complete at the bootstrap, or needs one (then, as
+    /// documented, delete it and create it again); either way it goes on.
+    /// Returns whether it was complete.
+    fn check(s: *CreateScenario, fx: *Fixture, complete: bool) !bool {
+        const cell = &s.cell;
+        var created = true;
+        if (replication.Standby.open(testing.allocator, cell.main)) |opened| {
+            var handle = opened;
+            const k = handle.positions().applied.k;
+            handle.close();
+            try testing.expectEqual(@as(u64, fixtures.bootstrap_k), k);
+        } else |err| {
+            try testing.expectEqual(error.ReplicationNeedsBootstrap, err);
+            try testing.expect(!complete);
+            created = false;
+            var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            try cell.tmp.dir.deleteTree(std.testing.io, try std.fmt.bufPrint(&dir_buffer, "standby.zova{s}", .{sidecar_module.dir_suffix}));
+            cell.tmp.dir.deleteFile(std.testing.io, "standby.zova") catch |delete_err| switch (delete_err) {
+                error.FileNotFound => {},
+                else => return delete_err,
+            };
+            try replication.Standby.create(cell.main, fx.bootstrap);
+        }
+        try expectCut(fx, cell.main, fixtures.bootstrap_k);
+        try continueFrom(fx, cell, fixtures.bootstrap_k);
+        return created;
+    }
+};
+
+/// Power loss at every event tagged `tags` in turn (the power-loss model
+/// from the first event, seed = the crash's number) until a run finishes;
+/// each time the files recover to a consistent state and the work goes on
+/// (`Scenario.check`). With `mutation`, in the child.
+fn sweepCellPowerLoss(comptime Scenario: type, fx: *Fixture, comptime label: []const u8, tags: [:0]const u8, mutation: [:0]const u8) !Stats {
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var scenario: Scenario = undefined;
+        try scenario.init(fx);
+        defer scenario.deinit();
+        const job = scenario.job();
+        var at_buffer: [24]u8 = undefined;
+        var seed_buffer: [24]u8 = undefined;
+        const env = [_][2][:0]const u8{
+            .{ "CWAL_CRASH_TAG", tags },
+            try crashAtEnv(&at_buffer, at),
+            .{ "CWAL_POWERLOSS", "1" },
+            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0) },
+            .{ "CWAL_MUTATE", mutation },
+        };
+        const outcome = runChild(&env, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        const advanced = scenario.check(fx, outcome == .finished) catch |err| {
+            if (mutation.len == 0) std.debug.print(label ++ ", power loss at event {d}: {s}\n", .{ at, @errorName(err) });
+            return err;
+        };
+        stats.add(outcome, @intFromBool(advanced), 0);
+        if (outcome == .finished) return stats;
+    }
+    return error.SweepTooLong;
+}
+
+/// ENOSPC, then EIO, at each operation tagged `tags` in turn until a run
+/// injects none: each time the files recover to a consistent state and the
+/// work goes on (`Scenario.check`: the retry). Returns the failed
+/// operations.
+fn sweepCellFailures(comptime Scenario: type, fx: *Fixture, comptime label: []const u8, tags: [:0]const u8) !usize {
+    var faults: usize = 0;
+    for ([_]bool{ true, false }) |full| {
+        var n: u64 = 1;
+        while (n <= max_runs) : (n += 1) {
+            var scenario: Scenario = undefined;
+            try scenario.init(fx);
+            defer scenario.deinit();
+            const job = scenario.job();
+            var n_buffer: [24]u8 = undefined;
+            const env = [_][2][:0]const u8{
+                .{ "CWAL_FAIL_TAG", tags },
+                .{ "CWAL_FAIL_AT", try std.fmt.bufPrintSentinel(&n_buffer, "{d}", .{n}, 0) },
+                .{ "CWAL_FAIL_KIND", if (full) "full" else "io" },
+            };
+            try testing.expectEqual(Outcome.finished, runChild(&env, &job));
+            const reported = try Reported.read(job.progress);
+            _ = scenario.check(fx, reported.failures == 0) catch |err| {
+                std.debug.print(label ++ " with {s} at operation {d}: {s}\n", .{ if (full) "ENOSPC" else "EIO", n, @errorName(err) });
+                return err;
+            };
+            if (reported.failures == 0) break;
+            faults += 1;
+        } else return error.SweepTooLong;
+    }
+    return faults;
+}
+
+/// The standby fixture, which the standby scenarios use.
+fn withFixture(fx: *Fixture) !void {
+    try fx.init();
+    fx.closeSource();
+}
+
+fn sweepCell(comptime Scenario: type, comptime cell: []const u8, comptime label: []const u8) !void {
+    var fx: Fixture = undefined;
+    try withFixture(&fx);
+    defer fx.deinit();
+    const stats = try sweepCellPowerLoss(Scenario, &fx, label, cellTags(cell), "");
+    std.debug.print(label ++ ", power loss: {d} runs, {d} killed, {d} at the start, {d} later\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0);
+    const faults = try sweepCellFailures(Scenario, &fx, label, cellTags(cell));
+    std.debug.print(label ++ ": {d} failed operations (ENOSPC and EIO)\n", .{faults});
+    try testing.expect(faults > 0);
+}
+
+/// `mutation` makes the cell's power-loss sweep fail.
+fn expectCellMutationCaught(comptime Scenario: type, comptime cell: []const u8, mutation: [:0]const u8) !void {
+    var fx: Fixture = undefined;
+    try withFixture(&fx);
+    defer fx.deinit();
+    if (sweepCellPowerLoss(Scenario, &fx, "", cellTags(cell), mutation)) |_| {
+        std.debug.print("mutation {s} not caught\n", .{mutation});
+        return error.MutationNotCaught;
+    } else |err| if (err == error.SweepTooLong or err == error.ChildFailed) return err;
+}
+
+test "A2 archives: power loss, ENOSPC or EIO at each archive operation of a copy and cut recover, and the source cuts again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try sweepCell(CutScenario, "archive", "archives");
+}
+
+test "A2 segments: power loss, ENOSPC or EIO at each cut-log operation of a cut or retention recover, and the source cuts again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try sweepCell(CutScenario, "segment", "cut log");
+    try sweepCell(RetainScenario, "segment", "cut log, retention");
+}
+
+test "A2 apply record: power loss, ENOSPC or EIO at each record operation of a creation or an apply recover, and the standby goes on" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try sweepCell(CreateScenario, "record", "apply record, creation");
+    try sweepCell(ApplyScenario, "record", "apply record");
+}
+
+test "A2 envelope store: power loss, ENOSPC or EIO at each store operation of a receive, apply and prune recover, and the standby goes on" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try sweepCell(ApplyScenario, "store", "envelope store");
+}
+
+test "A2 mutations: an unsynced archive, cut, apply record or received envelope is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try expectCellMutationCaught(CutScenario, "archive", "archive-unsynced-store");
+    try expectCellMutationCaught(CutScenario, "segment", "segment-unsynced-cut");
+    try expectCellMutationCaught(ApplyScenario, "record", "record-unsynced");
+    try expectCellMutationCaught(ApplyScenario, "store", "store-unsynced-receive");
 }

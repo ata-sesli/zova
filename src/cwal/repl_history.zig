@@ -32,6 +32,7 @@ const sys = @import("cwal_sys");
 const format = @import("../replication_format.zig");
 const repl_source = @import("repl_source.zig");
 const repl_state = @import("repl_state.zig");
+const cwal = @import("cwal.zig");
 
 const Source = repl_source.Source;
 const Error = repl_source.Error;
@@ -154,9 +155,12 @@ pub fn cut(src: *Source, members: *const [max_members]?Member, register: ?[]cons
     repl_state.crashPoint("repl-cut-appended");
     std.debug.assert(out.off - cache.end == len);
     // Bytes of an earlier torn append past this envelope.
-    if (sys.ftruncate(cache.fd, @intCast(out.off)) != 0) return error.Io;
-    if (repl_source.syncDurably(cache.fd) != 0) return error.Io;
-    if (fresh) try repl_source.syncDir(src.dir);
+    try repl_source.cellTruncate("segment", cache.fd, out.off);
+    // Test mutation: `durable_k` counts an unsynced envelope (#369 A2).
+    if (!(cwal.hooks and cwal.fault.mutated("segment-unsynced-cut"))) {
+        try repl_source.cellSync("segment", cache.fd);
+        if (fresh) try repl_source.cellSyncDir("segment", src.dir);
+    }
     repl_state.crashPoint("repl-cut-synced");
 
     // The envelope is durable: count it, with the retention it allows.
@@ -443,7 +447,7 @@ const Out = struct {
     }
 
     fn flush(o: *Out) Error!void {
-        try repl_source.writeAll(o.fd, o.buf[0..o.len], o.off);
+        try repl_source.cellWrite("segment", o.fd, o.buf[0..o.len], o.off);
         o.off += o.len;
         o.len = 0;
     }
@@ -524,11 +528,11 @@ fn loadCache(src: *Source) Error!void {
         if (first_k > k or first_k < src.state.first_k) {
             var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const path = try segmentPath(src, first_k, &buf);
-            if (std.c.unlink(path.ptr) != 0) return error.Io;
+            if (!repl_source.cellUnlink("segment", path)) return error.Io;
             removed = true;
         } else holder = first_k;
     }
-    if (removed) try repl_source.syncDir(src.dir);
+    if (removed) try repl_source.cellSyncDir("segment", src.dir);
     var next: Cache = .{ .valid = true, .k = k, .history_id = src.state.history_id };
     if (k != 0) {
         const first_k = holder orelse return error.ReplicationStateCorrupt;
@@ -542,7 +546,7 @@ fn loadCache(src: *Source) Error!void {
         next.first_k = first_k;
         next.end = last.off + last.len;
         // A torn append after envelope k.
-        if (sys.ftruncate(fd, @intCast(next.end)) != 0) return error.Io;
+        try repl_source.cellTruncate("segment", fd, next.end);
     }
     cache.* = next;
 }
@@ -603,12 +607,11 @@ fn openSegment(src: *Source, first_k: u64) Error!void {
     const cache = &src.history;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try segmentPath(src, first_k, &buf);
-    const fd = repl_source.openFile(path, sys.O_RDWR | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o644);
-    if (fd < 0) return error.Io;
+    const fd = try repl_source.cellCreate("segment", path, sys.O_TRUNC);
     errdefer _ = sys.close(fd);
     var h: [format.segment_header_len]u8 = undefined;
     (format.SegmentHeader{ .role = .source, .history_id = src.state.history_id, .first_k = first_k }).encode(&h);
-    try repl_source.writeAll(fd, &h, 0);
+    try repl_source.cellWrite("segment", fd, &h, 0);
     if (cache.fd >= 0) _ = sys.close(cache.fd);
     cache.fd = fd;
     cache.first_k = first_k;
@@ -721,11 +724,11 @@ fn removeReclaimed(src: *Source) void {
         if (first_k >= src.state.first_k) break;
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = segmentPath(src, first_k, &buf) catch return;
-        if (std.c.unlink(path.ptr) != 0) break;
+        if (!repl_source.cellUnlink("segment", path)) break;
         removed = true;
         repl_state.crashPoint("repl-retain-unlinked");
     }
-    if (removed) repl_source.syncDir(src.dir) catch {};
+    if (removed) repl_source.cellSyncDir("segment", src.dir) catch {};
 }
 
 /// Plan retention on the loaded state, store it if anything changed since
