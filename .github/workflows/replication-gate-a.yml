@@ -1,0 +1,147 @@
+name: Replication Gate A
+
+# Manual only: the qualification run for replication Gate A (#369) on Linux
+# x86-64 and ARM64. Each job uploads its logs as the row's retained result.
+# It never runs on push or pull request.
+on:
+  workflow_dispatch:
+    inputs:
+      a8_reps:
+        description: A8 interleaved repetitions per shape and variant
+        type: number
+        default: 10
+
+permissions:
+  contents: read
+
+concurrency:
+  group: replication-gate-a-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ZOVA_REQUIRE_CWAL: "1"
+  LOGS: ${{ github.workspace }}/gate-a-logs
+
+defaults:
+  run:
+    # Explicit bash adds -o pipefail, so a failure piped into tee fails.
+    shell: bash
+
+jobs:
+  # A1 process kills, A2 power loss and ENOSPC, A3 writer processes with the
+  # producer, A4 the opener matrix, A7 gate semantics: the replication suite
+  # (which includes test-replication-crash) in Debug and ReleaseSafe.
+  suite:
+    name: A1-A4, A7 (${{ matrix.os }}, ${{ matrix.optimize }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        optimize: [Debug, ReleaseSafe]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Record host and openers
+        run: |
+          mkdir -p "$LOGS"
+          sudo apt-get update -q && sudo apt-get install -y -q sqlite3
+          { git rev-parse HEAD; uname -a; nproc; zig version; sqlite3 -version; python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'; } | tee "$LOGS/host.txt"
+      # A4: Zova 1.6.0's CLI joins the opener matrix (ZOVA_V16_CLI).
+      - name: Fetch the Zova 1.6.0 CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          arch=x86_64; [ "$(uname -m)" = aarch64 ] && arch=arm64
+          gh release download v1.6.0 -R "$GITHUB_REPOSITORY" -p "zova-v1.6.0-linux-$arch-cli.tar.gz" -p "zova-v1.6.0-linux-$arch-checksums.txt" -D "$RUNNER_TEMP/v16"
+          cd "$RUNNER_TEMP/v16"
+          grep " zova-v1.6.0-linux-$arch-cli.tar.gz\$" "zova-v1.6.0-linux-$arch-checksums.txt" | sha256sum -c -
+          tar xzf "zova-v1.6.0-linux-$arch-cli.tar.gz"
+          echo "ZOVA_V16_CLI=$RUNNER_TEMP/v16/zova-v1.6.0-linux-$arch-cli/bin/zova" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/v16/zova-v1.6.0-linux-$arch-cli/bin/zova" --version | tee -a "$LOGS/host.txt"
+      - name: Replication suite
+        run: zig build test-replication -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee "$LOGS/test-replication.log"
+      - name: CWAL membership suite
+        run: zig build test-cwal-membership -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee "$LOGS/test-cwal-membership.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-a-suite-${{ matrix.os }}-${{ matrix.optimize }}
+          path: gate-a-logs/
+
+  # A5: the page module and the replication suite under SQLite's invariants.
+  sqlite-invariants:
+    name: A5 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: mkdir -p "$LOGS" && python3 scripts/check-sqlite-internals.py 2>&1 | tee "$LOGS/sqlite-internals.log"
+      - run: zig build test-sqlite-page-apply test-replication -Dsqlite-invariants=true -Doptimize=ReleaseSafe --summary all 2>&1 | tee "$LOGS/invariants.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-a-a5-${{ matrix.os }}
+          path: gate-a-logs/
+
+  # A6: the replication models at A6 bounds (CI runs the quick bounds).
+  models:
+    name: A6
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - run: mkdir -p "$LOGS" && python3 -I tests/models/replication/m1_source.py 2>&1 | tee "$LOGS/m1-a6.txt"
+      - run: python3 -I tests/models/replication/m2_standby.py 2>&1 | tee "$LOGS/m2-a6.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-a-a6
+          path: gate-a-logs/
+
+  # A8: replication-disabled sets against the pre-replication baseline
+  # e12d6f3, #388's method. Shared runners are noisy: the maintainer reads
+  # the medians; the job fails only if a point fails.
+  disabled-overhead:
+    name: A8 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Build the candidate and the baseline
+        run: |
+          mkdir -p "$LOGS"
+          zig build build-commit-modes -Doptimize=ReleaseFast -p "$RUNNER_TEMP/cand"
+          git worktree add "$RUNNER_TEMP/base-src" e12d6f3
+          (cd "$RUNNER_TEMP/base-src" && zig build build-commit-modes -Doptimize=ReleaseFast -p "$RUNNER_TEMP/base")
+      - name: Interleaved runs
+        env:
+          REPS: ${{ inputs.a8_reps }}
+        run: |
+          scripts/gate-a-a8.sh "$RUNNER_TEMP/base/bin/zova_commit_modes_benchmark" "$RUNNER_TEMP/cand/bin/zova_commit_modes_benchmark" "$RUNNER_TEMP/a8-work" "$LOGS" 2>&1 | tee "$LOGS/a8.log"
+          ! grep -q FAILED "$LOGS/a8-results.txt"
+          cat "$LOGS/a8-summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-a-a8-${{ matrix.os }}
+          path: gate-a-logs/

@@ -409,8 +409,9 @@ test "backupTo copies a replication-enabled set as a plain set without a history
 // reading, reading through a read-only URI and writing, against main and a
 // store, while the set is clean, while frames sit in its hidden WALs, and
 // while a Zova handle holds it open. Every opener must refuse and leave
-// every file unchanged. A missing tool skips its rows; Zova 1.6.0 as an
-// opener is not covered here.
+// every file unchanged. A missing tool skips its rows. When ZOVA_V16_CLI
+// names a Zova 1.6.0 `zova` binary, its info, check and compact commands are
+// openers too: each must fail and change nothing.
 
 const python_opener =
     \\import sqlite3, sys
@@ -502,6 +503,22 @@ fn expectOpenersRefuse(tmp: *std.testing.TmpDir, paths: *const Paths, have_cli: 
             var after = try DirImage.take(tmp);
             defer after.deinit();
             try before.expectEqual(&after);
+        }
+        if (std.c.getenv("ZOVA_V16_CLI")) |value| {
+            const cli = std.mem.span(value);
+            for ([_][]const u8{ "info", "check", "compact" }) |command| {
+                var before = try DirImage.take(tmp);
+                defer before.deinit();
+                const result = (try runOpener(&.{ cli, command, target })) orelse return error.FileNotFound;
+                defer std.testing.allocator.free(result.output);
+                if (result.code == 0) {
+                    std.debug.print("opener matrix: zova 1.6.0 {s} did not refuse {s} ({s}): {s}\n", .{ command, target, state_name, result.output });
+                    return error.TestUnexpectedResult;
+                }
+                var after = try DirImage.take(tmp);
+                defer after.deinit();
+                try before.expectEqual(&after);
+            }
         }
     }
 }
