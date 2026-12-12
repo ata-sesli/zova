@@ -278,8 +278,10 @@ test "export: a producer cuts k+1 while the export copies; the standby receives 
     defer replication_export.test_during_copy = null;
     const position = try db.exportBootstrap(set.bootstrap, null);
     replication_export.test_during_copy = null;
-    // The producer cut the hook's commit after the export's cut.
-    try testing.expectEqual(position.k + 1, hook_k);
+    // The producer cut the hook's commit after the export's cut: in k+1,
+    // or later when a cut the producer decided on before the export's cut
+    // came after it as an empty envelope (see the next test).
+    try testing.expect(hook_k > position.k);
 
     try replication.Standby.create(set.standby, set.bootstrap);
     var standby = try replication.Standby.open(testing.allocator, set.standby);
@@ -295,6 +297,43 @@ test "export: a producer cuts k+1 while the export copies; the standby receives 
     try follow(&db, &standby);
     try expectSame(&db, set.standby, 6);
     // Round 50 came through envelope k+1.
+    var reader = try Database.openWithOptions(set.standby, .{ .read_only = true });
+    defer reader.deinit();
+    try testing.expect(try (try (try reader.storeView(.vector, "vec")).vectors()).hasVector("vec", "r50"));
+}
+
+// A producer decides to cut from a status read before it takes the history
+// lock. When the export's cut takes the pending frames in between, the
+// producer's cut comes after it with nothing new: an empty envelope k+1.
+// The standby made from the bootstrap applies it and the envelopes after it.
+test "export: an empty cut right after the export's cut; the standby follows through it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(tmp.sub_path[0..]);
+
+    var db = try open(set.main);
+    defer db.deinit();
+    for (0..3) |round| try write(&db, round);
+    // The producer's decision: frames are waiting to be cut.
+    const st = (try db.replicationStatus(testing.allocator));
+    try testing.expect(st.copy_lag_bytes != 0 or st.retained_bytes != 0);
+    const position = try db.exportBootstrap(set.bootstrap, null);
+    // The producer's cut, after the export's: nothing new since cut k.
+    try testing.expectEqual(position.k + 1, try cut(&db));
+    const empty = try db.readEnvelope(testing.allocator, position.history_id, position.k + 1);
+    defer testing.allocator.free(empty);
+    try write(&db, 50);
+    try testing.expectEqual(position.k + 2, try cut(&db));
+
+    try replication.Standby.create(set.standby, set.bootstrap);
+    var standby = try replication.Standby.open(testing.allocator, set.standby);
+    defer standby.close();
+    try testing.expectEqual(position, standby.positions().applied);
+    try follow(&db, &standby);
+    try testing.expectEqual(position.k + 2, standby.positions().applied.k);
+    try expectSame(&db, set.standby, 3);
     var reader = try Database.openWithOptions(set.standby, .{ .read_only = true });
     defer reader.deinit();
     try testing.expect(try (try (try reader.storeView(.vector, "vec")).vectors()).hasVector("vec", "r50"));
