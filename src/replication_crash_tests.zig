@@ -1497,6 +1497,65 @@ test "A2 mutations: an in-place state file, or an open that needs the state file
     }
 }
 
+/// Power lost at main's WAL rename, before its directory's sync: in an
+/// enable, the second directory sync (the store's, then main's protect);
+/// in a disable, the third (the state directory's removal, then the
+/// store's and main's unprotect). The TRUNCATE checkpoint before it did not
+/// sync the WAL, so without the WAL's sync before the rename a crash can
+/// keep the rename and lose the truncation (#369 A2). An enable's switch
+/// commit leaves frames for its checkpoint to truncate; a replicated set's
+/// WAL is already empty when a disable checkpoints it, so the disable case
+/// guards the window without reaching that state.
+const WalRenameCase = struct { name: []const u8, enable: bool, at: [:0]const u8 };
+const wal_rename_cases = [_]WalRenameCase{
+    .{ .name = "enable, main's protect", .enable = true, .at = "2" },
+    .{ .name = "disable, main's unprotect", .enable = false, .at = "3" },
+};
+const wal_rename_seeds = 8;
+
+/// Run `case` for each seed with `mutation` in the child: the set opens,
+/// is wholly enabled or disabled with its data, and the opposite transition
+/// works (`checkTransition`).
+fn runWalRenameCase(case: WalRenameCase, mutation: [:0]const u8) !void {
+    var seed: u64 = 1;
+    while (seed <= wal_rename_seeds) : (seed += 1) {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: SetPaths = .{};
+        try paths.init(&tmp);
+        try createSet(&paths, !case.enable);
+        const job: Job = .{ .kind = if (case.enable) .enable else .disable, .main = paths.main };
+        var seed_buffer: [24]u8 = undefined;
+        const env = [_][2][:0]const u8{
+            .{ "CWAL_CRASH_TAG", "raw-dir-sync" },
+            .{ "CWAL_CRASH_AT", case.at },
+            .{ "CWAL_POWERLOSS", "1" },
+            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed}, 0) },
+            .{ "CWAL_MUTATE", mutation },
+        };
+        try testing.expectEqual(Outcome.killed, runChild(&env, &job));
+        _ = try checkTransition(&paths);
+    }
+}
+
+test "A2: power lost at a WAL's rename in protect or unprotect never brings checkpointed frames back" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (wal_rename_cases) |case| runWalRenameCase(case, "") catch |err| {
+        std.debug.print("WAL rename, {s}: {s}\n", .{ case.name, @errorName(err) });
+        return err;
+    };
+}
+
+test "A2 mutation: a WAL renamed without its sync is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // The enable case only: see `wal_rename_cases`.
+    const case = wal_rename_cases[0];
+    if (runWalRenameCase(case, "protect-no-wal-sync")) |_| {
+        std.debug.print("mutation protect-no-wal-sync not caught: {s}\n", .{case.name});
+        return error.MutationNotCaught;
+    } else |_| {}
+}
+
 // ---------------------------------------------------------------------------
 // Source copy, cut and invalidation (Gate A A1 and A2: #360, #361)
 // ---------------------------------------------------------------------------

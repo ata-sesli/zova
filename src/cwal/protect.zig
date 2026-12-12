@@ -96,7 +96,7 @@ pub fn inspect(path: []const u8) Error!State {
 
 /// Switch `path` to the protected layout: the WAL is renamed to the hidden
 /// name, then bytes 18/19 are set to 3. Each step is synced before the next
-/// (#302: a renamed entry syncs its directory). Idempotent, so a transition
+/// (#302: the WAL before its rename, a renamed entry's directory). Idempotent, so a transition
 /// a crash stopped can be repeated. `ProtocolViolation` if a WAL holds
 /// frames: the caller checkpoints (TRUNCATE) first.
 ///
@@ -111,6 +111,7 @@ pub fn protect(path: []const u8) Error!void {
     const wal = try walPath(&wal_buf, path, false);
     const hidden = try walPath(&hidden_buf, path, true);
     if (state.wal_size != null) {
+        try syncWals(state, wal, hidden);
         if (state.protected and state.hidden_size != null) {
             if (unlink(wal) != 0) return error.Io;
         } else if (rename(wal, hidden) != 0) return error.Io;
@@ -134,11 +135,40 @@ pub fn unprotect(path: []const u8) Error!void {
         var hidden_buf: [max_path]u8 = undefined;
         const wal = try walPath(&wal_buf, path, false);
         const hidden = try walPath(&hidden_buf, path, true);
+        try syncWals(state, wal, hidden);
         if (state.protected or state.wal_size == null) {
             if (rename(hidden, wal) != 0) return error.Io;
         } else if (unlink(hidden) != 0) return error.Io;
         try syncParent(path);
     }
+}
+
+/// Sync each WAL of `state` before its rename or unlink: a TRUNCATE
+/// checkpoint truncates a WAL without syncing it, and a crash must not
+/// keep the new name while it loses the truncation, bringing checkpointed
+/// frames back under it (#369 A2).
+fn syncWals(state: State, wal: [:0]const u8, hidden: [:0]const u8) Error!void {
+    // Test mutation: the WAL is renamed unsynced, as before #369 A2.
+    if (cwal.hooks and cwal.fault.mutated("protect-no-wal-sync")) return;
+    if (state.wal_size != null) try syncFile(wal);
+    if (state.hidden_size != null) try syncFile(hidden);
+}
+
+/// Sync the file at `path`: a fault event, an injectable failure and the
+/// power-loss model's sync in test builds.
+fn syncFile(path: [:0]const u8) Error!void {
+    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    if (fd < 0) return error.Io;
+    defer _ = sys.close(fd);
+    if (cwal.hooks) {
+        if (cwal.raw_file.failStep("raw-file-sync")) {
+            cwal.raw_file.syncFailed(path);
+            return error.Io;
+        }
+        cwal.raw_file.syncing(path);
+    }
+    if (syncDurably(fd) != 0) return error.Io;
+    if (cwal.hooks) cwal.raw_file.synced(path);
 }
 
 /// A WAL with no frame: absent, empty, or a header only.
