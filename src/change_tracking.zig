@@ -263,15 +263,23 @@ pub const Page = struct {
         return p.stmt.columnInt64(0);
     }
 
-    /// Key column `i` of the current row.
+    /// Key column `i` of the current row. Read it with `sqlite3_value_*`
+    /// only while holding `hold()`.
     pub fn key(p: *Page, i: usize) ?*c.sqlite3_value {
         return c.sqlite3_column_value(p.stmt.handle, @intCast(i + 1));
+    }
+
+    /// The connection's mutex, for reading `key` values.
+    pub fn hold(p: *Page) sqlite.ConnectionMutex {
+        return .enter(p.stmt.handle);
     }
 
     /// The cursor after the current row. The caller frees it.
     pub fn cursor(p: *Page) Error!Cursor {
         var cur: Cursor = .{ .rev = p.rev() };
         errdefer cur.deinit();
+        const held = p.hold();
+        defer held.leave();
         for (0..p.key_len) |i| {
             cur.keys[i] = c.sqlite3_value_dup(p.key(i)) orelse return error.OutOfMemory;
             cur.len += 1;

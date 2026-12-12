@@ -333,6 +333,25 @@ fn connectionError(handle: *c.sqlite3, rc: c_int) Error {
     return failed(handle, rc);
 }
 
+/// A statement's connection mutex, entered. `sqlite3_column_*` enter it
+/// themselves; `sqlite3_value_*` do not, so hold it while reading values
+/// from `sqlite3_column_value`. The mutex is recursive: code that SQLite
+/// calls back, which already holds it, may enter it again. Null (a no-op)
+/// in single-thread mode.
+pub const ConnectionMutex = struct {
+    mutex: ?*c.sqlite3_mutex,
+
+    pub fn enter(stmt: *c.sqlite3_stmt) ConnectionMutex {
+        const mutex = c.sqlite3_db_mutex(c.sqlite3_db_handle(stmt));
+        c.sqlite3_mutex_enter(mutex);
+        return .{ .mutex = mutex };
+    }
+
+    pub fn leave(self: ConnectionMutex) void {
+        c.sqlite3_mutex_leave(self.mutex);
+    }
+};
+
 pub const Database = struct {
     handle: *c.sqlite3,
     // Engine-owned connection-local SQL facilities. Not a SQLite handle or
