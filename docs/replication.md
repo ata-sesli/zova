@@ -272,7 +272,11 @@ enable and disable steps in detail.
   mismatch it records a discontinuity, the open succeeds and writes continue,
   but the producer and envelope reads fail with
   `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` until you remint. Because the check
-  is best effort, it may not catch every such change.
+  is best effort, it may not catch every such change. In particular, if a
+  member's `-zwal` file still holds commits the history has not copied when
+  the last handle closes or the process crashes, and that file is deleted or
+  replaced before the next open, the open does not notice: those commits are
+  missing from the history and the standbys, and no error is reported.
 - **Restoring an old file copy** over a replication-enabled set is a write from
   outside Zova. Remint afterwards and recreate the standbys.
 

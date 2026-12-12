@@ -19,7 +19,9 @@ where the unmutated protocol passes at the same bounds.
 M1 has one mutation that no reachable state catches: `seal-survives-append`.
 `sealIfCopied` overwrites the seal at every gated restart, so a seal that an
 append should have cleared is replaced before any rule reads it. The script
-reports it without requiring it.
+reports it without requiring it. That argument relies on seals being
+overwritten, so it must be rechecked once the fix for finding 1 below keeps
+an earlier seal across an empty generation.
 
 M1 also reports the H10 residual (`h10 residual window`): an ungated delete of
 a WAL whose frames were not all copied, followed by a reset of the shared
@@ -52,7 +54,7 @@ caught. CI runs the quick bounds in the repository checks job.
 
 ## Open findings
 
-Two results need a decision; neither is fixed in this directory.
+Neither is fixed in this directory.
 
 1. **Duplicate archive records after two I/O failures.** With `io_faults=2`,
    M1 finds: `solo0 -> observe -> restart0 -> producer-dies -> inject-io ->
@@ -64,9 +66,14 @@ Two results need a decision; neither is fixed in this directory.
    copied again (S3). Candidate fix, as the model option `empty_keeps_seal`:
    an empty generation keeps the earlier generation's seal. With it, M1
    passes with `io_faults=2` at 2 commits (504,355 states) and 3 commits
-   (14,970,027 states).
+   (14,970,027 states). Decided 2026-12-12: the engine fix, its regression
+   test and a named mutation for it are lane S's work; finding 1 is resolved
+   only with those and CI, not by the model alone.
 2. **The H10 residual window is wider than documented.** The seen watermarks
    live on the shared page, so after every handle closes or crashes, an
    ungated delete of a WAL with uncopied frames is not detected at the next
    open (`h10 residual window`). A durable "this generation has a frame" bit
    set at the post-commit observation does not close it in the model.
+   Decided 2026-12-12: documented as a residual limitation
+   (`docs/replication.md`, Unsupported cases); a structural fix is a
+   separate decision.
