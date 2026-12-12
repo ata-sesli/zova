@@ -508,7 +508,7 @@ const overlay = struct {
     }
 
     fn writeRaw(path: [:0]const u8, offset: i64, bytes: []const u8) void {
-        const fd = libc.open(path.ptr, sys.O_WRONLY | sys.O_CLOEXEC, 0);
+        const fd = libc.open(renamedTo(path).ptr, sys.O_WRONLY | sys.O_CLOEXEC, 0);
         if (fd < 0) return;
         defer _ = sys.close(fd);
         _ = libc.pwrite(fd, bytes.ptr, bytes.len, offset);
@@ -602,7 +602,7 @@ const overlay = struct {
             if (end > size) g.data = g.data[0..@intCast(size - g.offset)];
             i += 1;
         }
-        const fd = libc.open(slot.path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+        const fd = libc.open(renamedTo(slot.path).ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
         if (fd < 0) return;
         defer _ = sys.close(fd);
         var end = fileSize(fd) orelse return;
@@ -673,6 +673,21 @@ const overlay = struct {
         kept: bool = false,
     };
     var dir_ops: std.ArrayList(DirOp) = .empty;
+    /// Every rename `opRename` made, in order, for the life of the process:
+    /// a file SQLite keeps open across one (a WAL that protect.zig renames)
+    /// keeps its old name in its slot, and its held writes go to the file
+    /// under its new name.
+    const Renamed = struct { from: [:0]u8, to: [:0]u8 };
+    var renames: std.ArrayList(Renamed) = .empty;
+
+    /// The name of the file a slot named `path` now has.
+    fn renamedTo(path: [:0]const u8) [:0]const u8 {
+        var out = path;
+        for (renames.items) |r| {
+            if (std.mem.eql(u8, out, r.from)) out = r.to;
+        }
+        return out;
+    }
     var asides: u64 = 0;
     var undone_dir_ops: u64 = 0;
 
@@ -725,6 +740,7 @@ const overlay = struct {
             return -1;
         }
         record(.{ .kind = .rename, .dir = dupeZ(dirName(to)), .path = dupeZ(to), .from = dupeZ(from), .saved = saved });
+        renames.append(allocator, .{ .from = dupeZ(from), .to = dupeZ(to) }) catch @panic("oom");
         return 0;
     }
 
@@ -925,8 +941,8 @@ pub const raw_file = struct {
 
     /// A fault event before a raw durable step, and its injected failure
     /// (`CWAL_FAIL_TAG`): true when the step fails, with errno ENOSPC
-    /// (CWAL_FAIL_KIND=full) or EIO. Tags: raw-file-write, raw-file-sync
-    /// (a file's bytes), raw-dir-op (an entry created, renamed or removed),
+    /// (CWAL_FAIL_KIND=full) or EIO. Tags: raw-file-create, raw-file-write,
+    /// raw-file-sync (a file's creation and bytes), raw-dir-op (an entry created, renamed or removed),
     /// raw-dir-sync (a directory's sync) (#369 A2).
     pub fn failStep(comptime tag: []const u8) bool {
         fault.event(tag);

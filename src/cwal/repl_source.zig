@@ -39,6 +39,7 @@ const builtin = @import("builtin");
 const sys = @import("cwal_sys");
 const c = @import("sqlite_c");
 const repl_state = @import("repl_state.zig");
+const cwal = @import("cwal.zig");
 const repl_history = @import("repl_history.zig");
 
 pub const max_members = repl_state.max_members;
@@ -319,7 +320,17 @@ pub const Source = struct {
             return null;
         }
         _ = sys.close(probe);
-        var file = try repl_state.File.open(main_path);
+        // A directory without the state file is an enable interrupted
+        // before its commit point (`repl_state.File.create`): no source.
+        // The set's layout is interrupted, so a reader is refused and a
+        // writer rolls the transition back (cwal_set.zig, #369 A2).
+        var file = repl_state.File.open(main_path) catch |err| {
+            if (std.c._errno().* != @backingInt(std.c.E.NOENT)) return err;
+            // Test mutation: fail the open, as before #369 A2.
+            if (cwal.hooks and cwal.fault.mutated("repl-source-needs-state")) return err;
+            a.free(dir);
+            return null;
+        };
         errdefer file.close();
         _ = try file.lock(true);
         const state = file.load();

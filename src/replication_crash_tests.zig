@@ -1347,9 +1347,9 @@ test "A2: power loss at every event of an enable and a disable leaves the set wh
 
 /// Every durable write and sync of an enable or a disable: the commits and
 /// checkpoints (SQLite's), bytes 18/19 and the state file (raw-file-*), the
-/// WAL renames, the state file's creation and the state directory's
-/// removal (raw-dir-op), and every directory sync (raw-dir-sync).
-const transition_fail_tags = "write-wal,write-db,sync-wal,sync-db,truncate,raw-file-write,raw-file-sync,raw-dir-op,raw-dir-sync";
+/// WAL renames, the state directory's creation and removal and the state
+/// file's rename (raw-dir-op), and every directory sync (raw-dir-sync).
+const transition_fail_tags = "write-wal,write-db,sync-wal,sync-db,truncate,raw-file-create,raw-file-write,raw-file-sync,raw-dir-op,raw-dir-sync";
 
 test "A2: ENOSPC or EIO at each write or sync of an enable and a disable leaves the set wholly enabled or wholly disabled, and the retry works" {
     if (!cwal_set.available) return error.SkipZigTest;
@@ -1409,6 +1409,91 @@ test "an enable and a disable killed at each named step" {
         // Before the state file an enable is undone; after the state
         // file's removal a disable is completed.
         try testing.expectEqual(false, try checkTransition(&paths));
+    }
+}
+
+/// An enable interrupted inside the state file's creation, before its
+/// commit point (#369 A2): killed after the directory's creation, killed
+/// before the file's first write reached it, power lost after the write
+/// with the write still unsynced (several seeds), and ENOSPC creating the
+/// file.
+const CreateCase = struct { name: []const u8, env: []const [2][:0]const u8, power_loss: bool = false };
+const create_cases = [_]CreateCase{
+    .{ .name = "killed after mkdir", .env = &.{.{ "CWAL_KILL", "repl-state-dir-created" }} },
+    .{ .name = "killed during the write", .env = &.{.{ "CWAL_KILL", "repl-state-file-created" }} },
+    .{ .name = "power loss at the write", .env = &.{.{ "CWAL_KILL", "repl-state-file-written" }}, .power_loss = true },
+    .{ .name = "ENOSPC creating the file", .env = &.{ .{ "CWAL_FAIL_TAG", "raw-file-create" }, .{ "CWAL_FAIL_AT", "1" }, .{ "CWAL_FAIL_KIND", "full" } } },
+};
+const create_seeds = 24;
+
+/// Run `case` (each seed of a power-loss case) on a disabled set, with
+/// `mutation` in the child and `parent_mutation` here: the set opens, the
+/// enable is rolled back wholly with the data and protection unchanged,
+/// and the retried enable works (`checkTransition`).
+fn runCreateCase(case: CreateCase, mutation: [:0]const u8, parent_mutation: []const u8) !void {
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    const seeds: u64 = if (case.power_loss) create_seeds else 1;
+    var seed: u64 = 1;
+    while (seed <= seeds) : (seed += 1) {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: SetPaths = .{};
+        try paths.init(&tmp);
+        try createSet(&paths, false);
+        const job: Job = .{ .kind = .enable, .main = paths.main, .progress = paths.progress };
+        var env_buffer: [6][2][:0]const u8 = undefined;
+        var n: usize = 0;
+        for (case.env) |kv| {
+            env_buffer[n] = kv;
+            n += 1;
+        }
+        var seed_buffer: [24]u8 = undefined;
+        if (case.power_loss) {
+            env_buffer[n] = .{ "CWAL_POWERLOSS", "1" };
+            env_buffer[n + 1] = .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed}, 0) };
+            n += 2;
+        }
+        env_buffer[n] = .{ "CWAL_MUTATE", mutation };
+        n += 1;
+        const outcome = runChild(env_buffer[0..n], &job);
+        if (outcome == .failed) return error.ChildFailed;
+        if (outcome == .finished) try testing.expect((try Reported.read(paths.progress)).failures > 0);
+        cwal.fault.mutate = parent_mutation;
+        // Rolled back: `checkTransition` enables again (the retry).
+        try testing.expect(!try checkTransition(&paths));
+        cwal.fault.mutate = saved;
+    }
+}
+
+test "A2: an enable interrupted inside the state file's creation rolls back, and the retry works" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (create_cases) |case| runCreateCase(case, "", "") catch |err| {
+        std.debug.print("state file creation, {s}: {s}\n", .{ case.name, @errorName(err) });
+        return err;
+    };
+}
+
+test "A2 mutations: an in-place state file, or an open that needs the state file, are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // The in-place create leaves `state` empty or torn: the cases that
+    // reach the file catch it. An open that fails without the state file
+    // (in every process) leaves no handle able to open the set: every case
+    // catches it.
+    const mutations = [_]struct { [:0]const u8, []const bool }{
+        .{ "repl-state-in-place-create", &.{ false, true, true, false } },
+        .{ "repl-source-needs-state", &.{ true, true, true, true } },
+    };
+    for (mutations) |m| {
+        for (create_cases, m[1]) |case, caught| {
+            const result = runCreateCase(case, m[0], m[0]);
+            if (caught) {
+                if (result) |_| {
+                    std.debug.print("mutation {s} not caught: {s}\n", .{ m[0], case.name });
+                    return error.MutationNotCaught;
+                } else |_| {}
+            } else try result;
+        }
     }
 }
 

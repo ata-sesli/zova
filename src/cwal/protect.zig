@@ -225,6 +225,10 @@ pub fn removeStateDir(main_path: []const u8, dir_suffix: []const u8, file_name: 
     var file_buf: [max_path]u8 = undefined;
     const file = std.fmt.bufPrintSentinel(&file_buf, "{s}/{s}", .{ dir, file_name }, 0) catch return error.Io;
     if (unlink(file) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+    // The state file of a creation a crash interrupted (repl_state.zig
+    // `File.create`).
+    const new_file = std.fmt.bufPrintSentinel(&file_buf, "{s}/{s}.new", .{ dir, file_name }, 0) catch return error.Io;
+    if (unlink(new_file) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
     // The source history's archives (repl_source.zig): `archive-<slot>`,
     // and `archive-<slot>.new` while one is being created.
     for (0..archive_slots) |slot| {
