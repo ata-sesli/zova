@@ -7,6 +7,7 @@ const sqlite = zova.sqlite;
 const DiagnosticIssue = @import("types.zig").DiagnosticIssue;
 const DiagnosticIssueArea = @import("types.zig").DiagnosticIssueArea;
 const DiagnosticReport = @import("types.zig").DiagnosticReport;
+const DatabaseSummary = @import("types.zig").DatabaseSummary;
 const StorePlace = @import("common.zig").StorePlace;
 const storePlaces = @import("common.zig").storePlaces;
 const graphTargetTypeFromText = @import("common.zig").graphTargetTypeFromText;
@@ -172,6 +173,30 @@ pub fn addRefusedCwalSetIssue(allocator: std.mem.Allocator, db: *zova.Database, 
         issues.deinit(allocator);
     }
     try addDiagnosticIssue(allocator, report, &issues, .bound_store, "cwal_set_needs_repair", detail.written(), null, null, null, null, null);
+    report.issues = try issues.toOwnedSlice(allocator);
+}
+
+/// Salvage of a set with prepared transactions outstanding (#407): the
+/// salvage output carries none of them, and only the installation they were
+/// prepared on can resolve them.
+pub fn addPreparedTransactionsIssue(allocator: std.mem.Allocator, prepared: []const DatabaseSummary.PreparedEntry, count: usize, report: *DiagnosticReport) !void {
+    if (count == 0) return;
+    var detail: std.Io.Writer.Allocating = .init(allocator);
+    defer detail.deinit();
+    const writer = &detail.writer;
+    try writer.print("{d} prepared transaction(s) are outstanding and are not carried into the salvage output; resolve them on the installation they were prepared on:", .{count});
+    for (prepared) |entry| {
+        const id = std.fmt.bytesToHex(entry.xid, .lower);
+        try writer.print(" {s} ({s})", .{ &id, if (entry.installed) "this installation" else "another installation" });
+    }
+
+    var issues: std.ArrayList(DiagnosticIssue) = .fromOwnedSlice(report.issues);
+    report.issues = &.{};
+    errdefer {
+        for (issues.items) |*issue| issue.deinit(allocator);
+        issues.deinit(allocator);
+    }
+    try addDiagnosticIssue(allocator, report, &issues, .bound_store, "prepared_transactions_outstanding", detail.written(), null, null, null, null, null);
     report.issues = try issues.toOwnedSlice(allocator);
 }
 

@@ -80,6 +80,44 @@ pub fn writeInfoText(stdout: *std.Io.Writer, path: []const u8, summary: Database
     try stdout.print("commit_protocol: {s}\n", .{@tagName(summary.commit_protocol)});
     if (summary.protocol) |protocol| try stdout.print("protocol: {s}\n", .{protocol.label()});
     try writeReplicationText(stdout, summary.replication);
+    try writePreparedText(stdout, summary);
+}
+
+/// `zova info` and `zova doctor`: the prepared transactions outstanding on
+/// the set (#407, #410), each with its state: `in_doubt` (no outcome
+/// recorded; its coordinator resolves it), or `committed` or `aborted`
+/// (resolved; the next writer open releases it). One of another
+/// installation (a file-level copy) refuses read-write opens; only the
+/// original installation can resolve it. Then the temp sidecars of
+/// prepares that failed before they became durable.
+pub fn writePreparedText(writer: *std.Io.Writer, summary: DatabaseSummary) !void {
+    if (summary.prepared_count != 0) {
+        try writer.print("prepared_transactions: {d}\n", .{summary.prepared_count});
+        for (summary.preparedListed()) |entry| {
+            const id = std.fmt.bytesToHex(entry.xid, .lower);
+            try writer.print("prepared: {s} {s} {s}\n", .{ &id, if (entry.installed) "this installation" else "another installation", preparedState(entry.outcome) });
+        }
+    }
+    if (summary.prepared_retired != 0) try writer.print("prepared_retired_sidecars: {d}\n", .{summary.prepared_retired});
+}
+
+fn preparedState(outcome: zova.PreparedOutcome) []const u8 {
+    return switch (outcome) {
+        .committed => "committed",
+        .aborted => "aborted",
+        .unknown, .prepared => "in_doubt",
+    };
+}
+
+/// The JSON array of `writePreparedText`.
+pub fn writePreparedJson(writer: *std.Io.Writer, summary: DatabaseSummary) !void {
+    try writer.writeAll("[");
+    for (summary.preparedListed(), 0..) |entry, index| {
+        const id = std.fmt.bytesToHex(entry.xid, .lower);
+        if (index != 0) try writer.writeAll(", ");
+        try writer.print("{{\"xid\": \"{s}\", \"installed\": {}, \"state\": \"{s}\"}}", .{ &id, entry.installed, preparedState(entry.outcome) });
+    }
+    try writer.writeAll("]");
 }
 
 /// `zova info` and `zova doctor`: a replication source's history, copy lag
@@ -152,6 +190,12 @@ pub fn writeInfoJson(stdout: *std.Io.Writer, summary: DatabaseSummary) !void {
         try writeReplicationJson(stdout, replication);
         try stdout.writeAll(",\n");
     }
+    if (summary.prepared_count != 0) {
+        try stdout.print("  \"prepared_transaction_count\": {d},\n  \"prepared_transactions\": ", .{summary.prepared_count});
+        try writePreparedJson(stdout, summary);
+        try stdout.writeAll(",\n");
+    }
+    if (summary.prepared_retired != 0) try stdout.print("  \"prepared_retired_sidecar_count\": {d},\n", .{summary.prepared_retired});
     try stdout.print(
         \\  "files": {{
         \\    "database_bytes": {d},

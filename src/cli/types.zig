@@ -244,6 +244,23 @@ pub const DatabaseSummary = struct {
     /// A replication source's status or a standby's positions; null on a
     /// set without replication.
     replication: ?ReplicationSummary = null,
+    /// Prepared transactions outstanding on the set (#407), read from its
+    /// sidecars: how many, and the first of them.
+    prepared_count: usize = 0,
+    prepared: [8]PreparedEntry = undefined,
+    /// Temp sidecars of prepares that failed before they became durable
+    /// (#410), removed by the next opener that has the set alone.
+    prepared_retired: usize = 0,
+
+    /// One outstanding prepared transaction: its id, whether this
+    /// installation prepared it, and the outcome recorded for it, if any
+    /// (`unknown`: in doubt; recorded: resolved, released at the next
+    /// writer open).
+    pub const PreparedEntry = struct { xid: [16]u8, installed: bool, outcome: zova.PreparedOutcome };
+
+    pub fn preparedListed(self: *const DatabaseSummary) []const PreparedEntry {
+        return self.prepared[0..@min(self.prepared_count, self.prepared.len)];
+    }
 
     pub fn deinit(self: *DatabaseSummary, allocator: std.mem.Allocator) void {
         allocator.free(self.format_version);

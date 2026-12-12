@@ -17,6 +17,7 @@ const UserSqlRowCopyResult = @import("types.zig").UserSqlRowCopyResult;
 const boundedCommandErrorFormat = @import("parse.zig").boundedCommandErrorFormat;
 const buildInsertAllSql = @import("common.zig").buildInsertAllSql;
 const cli_json_version = @import("common.zig").cli_json_version;
+const addPreparedTransactionsIssue = @import("diagnostics.zig").addPreparedTransactionsIssue;
 const addRefusedCwalSetIssue = @import("diagnostics.zig").addRefusedCwalSetIssue;
 const diagnosticErrorReport = @import("diagnostics.zig").diagnosticErrorReport;
 const diagnosticIssueAreaText = @import("render.zig").diagnosticIssueAreaText;
@@ -124,7 +125,14 @@ pub fn salvageCommand(
             writeSalvageExecutionFailure(stderr, parsed.format, parsed.source_path, parsed.destination_path.?, plan);
     };
 
-    if (refused_cwal_set) addRefusedCwalSetIssue(allocator, &db, &report) catch |err| {
+    // A set refused for another installation's prepares (#407) is not torn.
+    var foreign_prepares = false;
+    for (summary.preparedListed()) |entry| foreign_prepares = foreign_prepares or !entry.installed;
+    if (refused_cwal_set and !foreign_prepares) addRefusedCwalSetIssue(allocator, &db, &report) catch |err| {
+        report.deinit(allocator);
+        return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
+    };
+    addPreparedTransactionsIssue(allocator, summary.preparedListed(), summary.prepared_count, &report) catch |err| {
         report.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };
