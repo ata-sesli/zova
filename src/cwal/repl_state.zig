@@ -395,17 +395,41 @@ pub const File = struct {
     pub fn create(main_path: []const u8, initial: *const State) Error!void {
         var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}" ++ dir_suffix, .{main_path}, 0) catch return error.Io;
-        if (std.c.mkdir(dir.ptr, 0o755) != 0) return error.Io;
+        // Test builds: each step is a fault event with an injectable
+        // failure, and the power-loss model holds the write until the
+        // file's sync and each new entry until its directory's sync
+        // (cwal.zig `raw_file`, #369 A2).
+        if (cwal.hooks) {
+            if (cwal.raw_file.mkdir(dir) != 0) return error.Io;
+        } else if (std.c.mkdir(dir.ptr, 0o755) != 0) return error.Io;
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/" ++ file_name, .{dir}, 0) catch return error.Io;
+        if (cwal.hooks and cwal.raw_file.failStep("raw-dir-op")) return error.Io;
         const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
         if (fd < 0) return error.Io;
         defer _ = sys.close(fd);
+        if (cwal.hooks) cwal.raw_file.created(path);
         var bytes: [file_len]u8 = @splat(0);
         encodeSlot(initial, 1, bytes[0..slot_len]);
-        try writeAll(fd, &bytes, 0);
+        var held = false;
+        if (cwal.hooks) {
+            if (cwal.raw_file.failStep("raw-file-write")) {
+                cwal.raw_file.writeFailed(path, 0, &bytes);
+                return error.Io;
+            }
+            held = cwal.raw_file.held(path, 0, &bytes);
+        }
+        if (!held) try writeAll(fd, &bytes, 0);
+        if (cwal.hooks) {
+            if (cwal.raw_file.failStep("raw-file-sync")) {
+                cwal.raw_file.syncFailed(path);
+                return error.Io;
+            }
+            cwal.raw_file.syncing(path);
+        }
         // A new file: fsync, not fdatasync, so its size reaches the disk.
         if (syncDurably(fd, .full) != 0) return error.Io;
+        if (cwal.hooks) cwal.raw_file.synced(path);
         try syncDir(dir);
         try syncDir(parentOf(dir));
     }
@@ -545,7 +569,9 @@ fn syncDir(path: [:0]const u8) Error!void {
     const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     if (fd < 0) return error.Io;
     defer _ = sys.close(fd);
+    if (cwal.hooks and cwal.raw_file.failStep("raw-dir-sync")) return error.Io;
     if (syncDurably(fd, .full) != 0) return error.Io;
+    if (cwal.hooks) cwal.raw_file.dirSynced(path);
 }
 
 /// `path`'s parent directory, NUL-terminated in place of the last separator,

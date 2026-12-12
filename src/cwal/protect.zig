@@ -25,6 +25,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("cwal_sys");
+const cwal = @import("cwal.zig");
 
 pub const Error = error{ Io, ProtocolViolation };
 
@@ -111,8 +112,8 @@ pub fn protect(path: []const u8) Error!void {
     const hidden = try walPath(&hidden_buf, path, true);
     if (state.wal_size != null) {
         if (state.protected and state.hidden_size != null) {
-            if (sys.unlink(wal.ptr) != 0) return error.Io;
-        } else if (sys.rename(wal.ptr, hidden.ptr) != 0) return error.Io;
+            if (unlink(wal) != 0) return error.Io;
+        } else if (rename(wal, hidden) != 0) return error.Io;
         try syncParent(path);
     }
     if (!state.protected) try writeVersions(path, protected_version);
@@ -134,8 +135,8 @@ pub fn unprotect(path: []const u8) Error!void {
         const wal = try walPath(&wal_buf, path, false);
         const hidden = try walPath(&hidden_buf, path, true);
         if (state.protected or state.wal_size == null) {
-            if (sys.rename(hidden.ptr, wal.ptr) != 0) return error.Io;
-        } else if (sys.unlink(hidden.ptr) != 0) return error.Io;
+            if (rename(hidden, wal) != 0) return error.Io;
+        } else if (unlink(hidden) != 0) return error.Io;
         try syncParent(path);
     }
 }
@@ -154,8 +155,26 @@ fn writeVersions(path: []const u8, value: u8) Error!void {
     if (fd < 0) return error.Io;
     defer _ = sys.close(fd);
     const bytes = [version_len]u8{ value, value };
-    if (libc.pwrite(fd, &bytes, bytes.len, version_offset) != bytes.len) return error.Io;
+    // Test builds: a fault event and an injectable failure at the write and
+    // at the sync; the power-loss model holds the write until the sync.
+    var held = false;
+    if (cwal.hooks) {
+        if (cwal.raw_file.failStep("raw-file-write")) {
+            cwal.raw_file.writeFailed(z, version_offset, &bytes);
+            return error.Io;
+        }
+        held = cwal.raw_file.held(z, version_offset, &bytes);
+    }
+    if (!held and libc.pwrite(fd, &bytes, bytes.len, version_offset) != bytes.len) return error.Io;
+    if (cwal.hooks) {
+        if (cwal.raw_file.failStep("raw-file-sync")) {
+            cwal.raw_file.syncFailed(z);
+            return error.Io;
+        }
+        cwal.raw_file.syncing(z);
+    }
     if (syncDurably(fd) != 0) return error.Io;
+    if (cwal.hooks) cwal.raw_file.synced(z);
 }
 
 fn sizeOf(path: [:0]const u8) Error!?i64 {
@@ -180,7 +199,9 @@ pub fn syncParent(path: []const u8) Error!void {
     const fd = libc.open(dir.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     if (fd < 0) return error.Io;
     defer _ = sys.close(fd);
+    if (cwal.hooks and cwal.raw_file.failStep("raw-dir-sync")) return error.Io;
     if (syncDurably(fd) != 0) return error.Io;
+    if (cwal.hooks) cwal.raw_file.dirSynced(dir);
 }
 
 /// Slots that may have an archive in `<main>-repl` (`repl_state.max_members`).
@@ -203,19 +224,19 @@ pub fn removeStateDir(main_path: []const u8, dir_suffix: []const u8, file_name: 
     const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}{s}", .{ main_path, dir_suffix }, 0) catch return error.Io;
     var file_buf: [max_path]u8 = undefined;
     const file = std.fmt.bufPrintSentinel(&file_buf, "{s}/{s}", .{ dir, file_name }, 0) catch return error.Io;
-    if (sys.unlink(file.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+    if (unlink(file) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
     // The source history's archives (repl_source.zig): `archive-<slot>`,
     // and `archive-<slot>.new` while one is being created.
     for (0..archive_slots) |slot| {
         inline for (.{ "", ".new" }) |suffix| {
             const archive = std.fmt.bufPrintSentinel(&file_buf, "{s}/archive-{d}" ++ suffix, .{ dir, slot }, 0) catch return error.Io;
-            if (sys.unlink(archive.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+            if (unlink(archive) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
         }
     }
     try removeSegments(dir);
     const lease = std.fmt.bufPrintSentinel(&file_buf, "{s}/" ++ producer_lease_name, .{dir}, 0) catch return error.Io;
-    if (sys.unlink(lease.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
-    if (sys.rmdir(dir.ptr) != 0) {
+    if (unlink(lease) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+    if (rmdir(dir) != 0) {
         const errno = std.c._errno().*;
         if (errno == sys.ENOENT) return;
         if (errno == sys.ENOTEMPTY or errno == sys.EEXIST) return error.ProtocolViolation;
@@ -240,7 +261,7 @@ pub fn removeSegments(dir: [:0]const u8) Error!void {
         if (name.len != segment_prefix.len + segment_digits or !std.mem.startsWith(u8, name, segment_prefix)) continue;
         _ = std.fmt.parseUnsigned(u64, name[segment_prefix.len..], 10) catch continue;
         const path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, name }, 0) catch return error.Io;
-        if (sys.unlink(path.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+        if (unlink(path) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
     }
 }
 
@@ -255,6 +276,21 @@ pub fn stateDirExists(main_path: []const u8, dir_suffix: []const u8) Error!bool 
     }
     _ = sys.close(fd);
     return true;
+}
+
+/// Entry changes, through CWAL's fault model in test builds (#369 A2:
+/// fault events, injected failures, the power-loss model's volatile
+/// directory entries).
+fn rename(from: [:0]const u8, to: [:0]const u8) c_int {
+    return if (cwal.hooks) cwal.raw_file.rename(from, to) else sys.rename(from.ptr, to.ptr);
+}
+
+fn unlink(path: [:0]const u8) c_int {
+    return if (cwal.hooks) cwal.raw_file.unlink(path) else sys.unlink(path.ptr);
+}
+
+fn rmdir(dir: [:0]const u8) c_int {
+    return if (cwal.hooks) cwal.raw_file.rmdir(dir) else sys.rmdir(dir.ptr);
 }
 
 /// Darwin's fsync does not flush the drive cache; F_FULLFSYNC does (as

@@ -563,7 +563,13 @@ const overlay = struct {
     }
 
     fn dirSynced(path: []const u8) void {
-        const dir = dirName(path);
+        syncedDir(dirName(path));
+    }
+
+    /// A successful sync of directory `dir`: every entry change in it is
+    /// durable.
+    fn syncedDir(dir: []const u8) void {
+        dirOpsSynced(dir);
         for (slots.items) |*slot| {
             if (!std.mem.eql(u8, dirName(slot.path), dir)) continue;
             slot.created = false;
@@ -645,7 +651,175 @@ const overlay = struct {
         return c.SQLITE_OK;
     }
 
+    /// A directory entry change outside SQLite that no sync of its directory
+    /// has made durable yet: the protection steps and the replication state
+    /// directory (protect.zig, repl_state.zig `File.create`; #369 A2). A
+    /// crash keeps a random prefix of each directory's changes, in order,
+    /// and undoes the rest; an rmdir kept keeps every change inside the
+    /// directory. Renames stay within one directory.
+    const DirOp = struct {
+        kind: enum { create, rename, unlink, mkdir, rmdir },
+        /// The directory holding the entry.
+        dir: [:0]u8,
+        /// The entry (a rename's new name, the directory itself for mkdir
+        /// and rmdir).
+        path: [:0]u8,
+        /// A rename's old name.
+        from: ?[:0]u8 = null,
+        /// Moved aside: the file an unlink removed, or the one a rename
+        /// replaced. It leaves the directory, so an rmdir after the unlink
+        /// works.
+        saved: ?[:0]u8 = null,
+        kept: bool = false,
+    };
+    var dir_ops: std.ArrayList(DirOp) = .empty;
+    var asides: u64 = 0;
+    var undone_dir_ops: u64 = 0;
+
+    fn dupeZ(bytes: []const u8) [:0]u8 {
+        return allocator.dupeSentinel(u8, bytes, 0) catch @panic("oom");
+    }
+
+    /// A name for a file moved aside: in the directory above the entry's,
+    /// so the entry's directory can still be removed.
+    fn asidePath(path: []const u8) [:0]u8 {
+        asides += 1;
+        return std.fmt.allocPrintSentinel(allocator, "{s}/cwal-aside-{d}-{d}", .{ dirName(dirName(path)), sys.getpid(), asides }, 0) catch @panic("oom");
+    }
+
+    fn record(op: DirOp) void {
+        dir_ops.append(allocator, op) catch @panic("oom");
+    }
+
+    fn freeOp(op: *DirOp, keep_saved: bool) void {
+        if (op.saved) |s| {
+            if (!keep_saved) _ = sys.unlink(s.ptr);
+            allocator.free(s);
+        }
+        if (op.from) |f| allocator.free(f);
+        allocator.free(op.path);
+        allocator.free(op.dir);
+    }
+
+    fn opCreated(path: []const u8) void {
+        record(.{ .kind = .create, .dir = dupeZ(dirName(path)), .path = dupeZ(path) });
+    }
+
+    fn opRename(from: [:0]const u8, to: [:0]const u8) c_int {
+        var saved: ?[:0]u8 = null;
+        if (sys.access(to.ptr, sys.F_OK) == 0) {
+            const aside = asidePath(to);
+            if (sys.link(to.ptr, aside.ptr) != 0) {
+                allocator.free(aside);
+                return -1;
+            }
+            saved = aside;
+        }
+        if (sys.rename(from.ptr, to.ptr) != 0) {
+            if (saved) |s| {
+                const errno = std.c._errno().*;
+                _ = sys.unlink(s.ptr);
+                allocator.free(s);
+                std.c._errno().* = errno;
+            }
+            return -1;
+        }
+        record(.{ .kind = .rename, .dir = dupeZ(dirName(to)), .path = dupeZ(to), .from = dupeZ(from), .saved = saved });
+        return 0;
+    }
+
+    fn opUnlink(path: [:0]const u8) c_int {
+        const aside = asidePath(path);
+        if (sys.rename(path.ptr, aside.ptr) != 0) {
+            const errno = std.c._errno().*;
+            allocator.free(aside);
+            std.c._errno().* = errno;
+            return -1;
+        }
+        record(.{ .kind = .unlink, .dir = dupeZ(dirName(path)), .path = dupeZ(path), .saved = aside });
+        return 0;
+    }
+
+    fn opDir(kind: @FieldType(DirOp, "kind"), dir: [:0]const u8) void {
+        record(.{ .kind = kind, .dir = dupeZ(dirName(dir)), .path = dupeZ(dir) });
+    }
+
+    /// `dir` was synced: its entry changes are durable, and so is
+    /// everything inside a directory whose removal is.
+    fn dirOpsSynced(dir: []const u8) void {
+        var i: usize = 0;
+        while (i < dir_ops.items.len) {
+            const op = &dir_ops.items[i];
+            if (std.mem.eql(u8, op.dir, dir) and op.kind == .rmdir) dirOpsSynced(op.path);
+            if (!std.mem.eql(u8, op.dir, dir)) {
+                i += 1;
+                continue;
+            }
+            freeOp(op, false);
+            _ = dir_ops.orderedRemove(i);
+        }
+    }
+
+    /// Remove `dir` and what it holds (an undone mkdir).
+    fn removeTree(dir: [:0]const u8) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    }
+
+    /// At a crash: keep a random prefix of each directory's pending entry
+    /// changes, then undo the rest, the latest first.
+    fn dirOpsLost() void {
+        for (dir_ops.items, 0..) |*op, i| {
+            // The first change of this directory picks its prefix.
+            var first = true;
+            for (dir_ops.items[0..i]) |prev| if (std.mem.eql(u8, prev.dir, op.dir)) {
+                first = false;
+                break;
+            };
+            if (!first) continue;
+            var count: u64 = 0;
+            for (dir_ops.items[i..]) |o| count += @intFromBool(std.mem.eql(u8, o.dir, op.dir));
+            var keep = fault.random() % (count + 1);
+            for (dir_ops.items[i..]) |*o| {
+                if (keep == 0) break;
+                if (!std.mem.eql(u8, o.dir, op.dir)) continue;
+                o.kept = true;
+                keep -= 1;
+            }
+        }
+        // A removed directory was empty: what it held went before it.
+        for (dir_ops.items) |op| if (op.kind == .rmdir and op.kept) {
+            for (dir_ops.items) |*o| if (std.mem.eql(u8, o.dir, op.path)) {
+                o.kept = true;
+            };
+        };
+        var i = dir_ops.items.len;
+        while (i > 0) {
+            i -= 1;
+            const op = &dir_ops.items[i];
+            if (op.kept) {
+                freeOp(op, false);
+                continue;
+            }
+            undone_dir_ops += 1;
+            switch (op.kind) {
+                .create => _ = sys.unlink(op.path.ptr),
+                .rename => {
+                    _ = sys.rename(op.path.ptr, op.from.?.ptr);
+                    if (op.saved) |s| _ = sys.rename(s.ptr, op.path.ptr);
+                },
+                .unlink => _ = sys.rename(op.saved.?.ptr, op.path.ptr),
+                .mkdir => removeTree(op.path),
+                .rmdir => _ = sys.mkdir(op.path.ptr, 0o755),
+            }
+            freeOp(op, true);
+        }
+        dir_ops.clearRetainingCapacity();
+    }
+
     fn flushAll() void {
+        for (dir_ops.items) |*op| freeOp(op, false);
+        dir_ops.clearRetainingCapacity();
         for (slots.items) |*slot| {
             flush(slot.path);
             // A failed sync's writes never reach the disk.
@@ -700,11 +874,12 @@ const overlay = struct {
                 }
             }
         }
+        dirOpsLost();
         if (sys.getenv("CWAL_PL_LOG")) |log_path| {
             const fd = libc.open(log_path, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND | sys.O_CLOEXEC, @as(c_uint, 0o644));
             if (fd >= 0) {
                 var buf: [256]u8 = undefined;
-                const line = std.fmt.bufPrint(&buf, "pl unsynced_writes={d} lost_entries={d} revived={d} undone_truncates={d} scattered={d} ghosts={d} failures={d}\n", .{ unsynced_writes, lost_entries, revived, undone_truncates, scattered, ghost_writes, fault.failureCount() }) catch "";
+                const line = std.fmt.bufPrint(&buf, "pl unsynced_writes={d} lost_entries={d} revived={d} undone_truncates={d} scattered={d} ghosts={d} undone_dir_ops={d} failures={d}\n", .{ unsynced_writes, lost_entries, revived, undone_truncates, scattered, ghost_writes, undone_dir_ops, fault.failureCount() }) catch "";
                 _ = sys.write(fd, line.ptr, line.len);
                 _ = sys.close(fd);
             }
@@ -746,6 +921,61 @@ pub const raw_file = struct {
 
     pub fn synced(path: []const u8) void {
         if (fault.powerLoss()) overlay.synced(path, false);
+    }
+
+    /// A fault event before a raw durable step, and its injected failure
+    /// (`CWAL_FAIL_TAG`): true when the step fails, with errno ENOSPC
+    /// (CWAL_FAIL_KIND=full) or EIO. Tags: raw-file-write, raw-file-sync
+    /// (a file's bytes), raw-dir-op (an entry created, renamed or removed),
+    /// raw-dir-sync (a directory's sync) (#369 A2).
+    pub fn failStep(comptime tag: []const u8) bool {
+        fault.event(tag);
+        if (!fault.shouldFail(tag)) return false;
+        std.c._errno().* = if (fault.fail_full) sys.ENOSPC else sys.EIO;
+        return true;
+    }
+
+    /// `rename(2)` (within one directory), volatile until the directory's
+    /// sync under the power-loss model.
+    pub fn rename(from: [:0]const u8, to: [:0]const u8) c_int {
+        if (failStep("raw-dir-op")) return -1;
+        if (fault.powerLoss()) return overlay.opRename(from, to);
+        return sys.rename(from.ptr, to.ptr);
+    }
+
+    /// `unlink(2)`, volatile likewise. A missing file is no step.
+    pub fn unlink(path: [:0]const u8) c_int {
+        if (sys.access(path.ptr, sys.F_OK) != 0) return sys.unlink(path.ptr);
+        if (failStep("raw-dir-op")) return -1;
+        if (fault.powerLoss()) return overlay.opUnlink(path);
+        return sys.unlink(path.ptr);
+    }
+
+    pub fn mkdir(dir: [:0]const u8) c_int {
+        if (failStep("raw-dir-op")) return -1;
+        if (sys.mkdir(dir.ptr, 0o755) != 0) return -1;
+        if (fault.powerLoss()) overlay.opDir(.mkdir, dir);
+        return 0;
+    }
+
+    /// `rmdir(2)`, volatile likewise. A missing directory is no step.
+    pub fn rmdir(dir: [:0]const u8) c_int {
+        if (sys.access(dir.ptr, sys.F_OK) != 0) return sys.rmdir(dir.ptr);
+        if (failStep("raw-dir-op")) return -1;
+        if (sys.rmdir(dir.ptr) != 0) return -1;
+        if (fault.powerLoss()) overlay.opDir(.rmdir, dir);
+        return 0;
+    }
+
+    /// A file `path` was created (its entry volatile until the directory's
+    /// sync).
+    pub fn created(path: []const u8) void {
+        if (fault.powerLoss()) overlay.opCreated(path);
+    }
+
+    /// Directory `dir` was synced.
+    pub fn dirSynced(dir: []const u8) void {
+        if (fault.powerLoss()) overlay.syncedDir(dir);
     }
 };
 
