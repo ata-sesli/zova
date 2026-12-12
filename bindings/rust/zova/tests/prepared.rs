@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use zova::{
-    is_definitely_not_prepared, Database, Decision, OpenOptions, PreparedMember, PreparedOutcome,
-    ReplicationOptions, Resolution, Scope, Status,
+    is_definitely_not_prepared, CommitProtocol, Database, Decision, OpenOptions, PreparedMember,
+    PreparedOutcome, ReplicationOptions, Resolution, Scope, Status,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -61,13 +61,16 @@ fn prepare_resolve_forget_and_the_busy_points() {
     db.set_busy_timeout(5000).unwrap();
     db.exec("create table t(x)").unwrap();
     let xid = [0x51u8; 16];
-    match db.begin_preparable(&main_scope()) {
+    // A build without CWAL (Windows) creates a plain WAL set and refuses
+    // to switch it.
+    match db.set_commit_protocol(CommitProtocol::Cwal) {
         Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
             fail_if_cwal_required();
             return;
         }
         other => other.unwrap(),
     }
+    db.begin_preparable(&main_scope()).unwrap();
     db.exec("insert into t values (1)").unwrap();
     db.prepare_transaction(&xid).unwrap();
     assert_eq!(count(&mut db), 0);
