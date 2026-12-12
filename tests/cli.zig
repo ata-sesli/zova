@@ -2286,6 +2286,8 @@ test "cli salvage reads a CWAL set that refuses to open and names the members at
 }
 
 test "cli reports the prepared transactions of a file-level copy, which refuses read-write opens and changes no file (#407)" {
+    // CWAL (and `cp -a`) are POSIX-only; on Windows the CWAL handle is opaque.
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var orig_dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
