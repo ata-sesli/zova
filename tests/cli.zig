@@ -2341,11 +2341,11 @@ test "cli reports the prepared transactions of a file-level copy, which refuses 
     var info = try runCli(&.{ "zova", "info", copy_path });
     defer info.deinit();
     try expectCliCode(&info, 0);
-    try expectContains(info.stdout, "prepared: " ++ xid_hex ++ " another installation\n");
+    try expectContains(info.stdout, "prepared: " ++ xid_hex ++ " another installation in_doubt\n");
     var doctor = try runCli(&.{ "zova", "doctor", copy_path });
     defer doctor.deinit();
     try expectContains(doctor.stdout, "prepared_transactions: 1\n");
-    try expectContains(doctor.stdout, "prepared: " ++ xid_hex ++ " another installation\n");
+    try expectContains(doctor.stdout, "prepared: " ++ xid_hex ++ " another installation in_doubt\n");
     var salvage = try runCli(&.{ "zova", "salvage", "--json", copy_path, destination_path });
     defer salvage.deinit();
     try expectCliCode(&salvage, 0);
@@ -2356,8 +2356,9 @@ test "cli reports the prepared transactions of a file-level copy, which refuses 
     {
         var salvaged = try zova.Database.open(destination_path);
         defer salvaged.deinit();
-        var listed: [1]zova.PreparedSidecar = undefined;
-        try std.testing.expectEqual(@as(usize, 0), try zova.listPreparedSidecars(destination_path, &listed));
+        const listed = try zova.inspectPreparedTransactions(std.testing.allocator, destination_path);
+        defer std.testing.allocator.free(listed);
+        try std.testing.expectEqual(@as(usize, 0), listed.len);
         var rows = try salvaged.prepare("select count(*) from t");
         defer rows.deinit();
         try std.testing.expectEqual(zova.sqlite.Step.row, try rows.step());
@@ -2365,8 +2366,9 @@ test "cli reports the prepared transactions of a file-level copy, which refuses 
     }
 
     // The original installation reports it as its own, and resolves it.
-    var listed: [2]zova.PreparedSidecar = undefined;
-    try std.testing.expectEqual(@as(usize, 1), try zova.listPreparedSidecars(main_path, &listed));
+    const listed = try zova.inspectPreparedTransactions(std.testing.allocator, main_path);
+    defer std.testing.allocator.free(listed);
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
     try std.testing.expect(listed[0].installed);
     var db = try zova.Database.open(main_path);
     defer db.deinit();

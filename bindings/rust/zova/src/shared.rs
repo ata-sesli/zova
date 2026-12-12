@@ -676,6 +676,58 @@ impl SharedDatabase {
         })
     }
 
+    /// [`crate::Database::begin_preparable`] for a shared handle.
+    pub fn begin_preparable(&self, scope: &crate::Scope) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        crate::prepared::raw_begin_preparable(self.inner.raw_ptr(), scope, |status| {
+            self.inner.status_locked(status)
+        })
+    }
+
+    /// [`crate::Database::prepare_transaction`] for a shared handle.
+    pub fn prepare_transaction(&self, xid: &crate::PreparedXid) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        crate::prepared::raw_prepare_transaction(self.inner.raw_ptr(), xid, |status| {
+            self.inner.status_locked(status)
+        })
+    }
+
+    /// [`crate::Database::resolve_prepared`] for a shared handle.
+    pub fn resolve_prepared(
+        &self,
+        xid: &crate::PreparedXid,
+        decision: crate::Decision,
+    ) -> Result<crate::Resolution> {
+        let _guard = self.inner.enter()?;
+        crate::prepared::raw_resolve_prepared(self.inner.raw_ptr(), xid, decision, |status| {
+            self.inner.status_locked(status)
+        })
+    }
+
+    /// [`crate::Database::prepared_outcome`] for a shared handle.
+    pub fn prepared_outcome(&self, xid: &crate::PreparedXid) -> Result<crate::PreparedOutcome> {
+        let _guard = self.inner.enter()?;
+        crate::prepared::raw_prepared_outcome(self.inner.raw_ptr(), xid, |status| {
+            self.inner.status_locked(status)
+        })
+    }
+
+    /// [`crate::Database::forget_prepared`] for a shared handle.
+    pub fn forget_prepared(&self, xid: &crate::PreparedXid) -> Result<bool> {
+        let _guard = self.inner.enter()?;
+        crate::prepared::raw_forget_prepared(self.inner.raw_ptr(), xid, |status| {
+            self.inner.status_locked(status)
+        })
+    }
+
+    /// [`crate::Database::prepared_transactions`] for a shared handle.
+    pub fn prepared_transactions(&self) -> Result<Vec<crate::PreparedTransaction>> {
+        let _guard = self.inner.enter()?;
+        crate::prepared::raw_prepared_transactions(self.inner.raw_ptr(), |status| {
+            self.inner.status_locked(status)
+        })
+    }
+
     /// [`crate::Database::read_envelope`] for a shared handle.
     pub fn read_envelope(&self, history_id: &str, k: u64) -> Result<Vec<u8>> {
         let _guard = self.inner.enter()?;

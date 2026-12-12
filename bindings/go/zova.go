@@ -90,6 +90,17 @@ const (
 	StatusReplicationNeedsBootstrap       Status = C.ZOVA_REPLICATION_NEEDS_BOOTSTRAP
 	StatusReplicationStandby              Status = C.ZOVA_REPLICATION_STANDBY
 	StatusReplicationEnvelopeCorrupt      Status = C.ZOVA_REPLICATION_ENVELOPE_CORRUPT
+	// StatusPreparedIDInUse: the prepared-transaction id is held or
+	// recorded on this set. Ids are never reused. Nothing was prepared.
+	StatusPreparedIDInUse Status = C.ZOVA_PREPARED_ID_IN_USE
+	// StatusPreparedMemberChanged: a commit resolution found a store the
+	// prepared transaction writes changed since its prepare. An invariant
+	// violation, not a retryable conflict: nothing was applied and the
+	// transaction stays prepared.
+	StatusPreparedMemberChanged Status = C.ZOVA_PREPARED_MEMBER_CHANGED
+	// StatusPrepareReplicated: prepared transactions are not available on a
+	// replication-enabled set. Nothing was prepared.
+	StatusPrepareReplicated Status = C.ZOVA_PREPARE_REPLICATED
 )
 
 // Step is the result of advancing a prepared statement.

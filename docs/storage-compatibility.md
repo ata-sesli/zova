@@ -666,8 +666,9 @@ Open validation accepts `commit_protocol` absent or exactly `cwal-2`.
 #### Prepared-transaction outcomes and sidecars
 
 A `cwal-2` set can prepare a transaction under a coordinator's 128-bit id and
-commit or abort it later (an internal 2.0 development interface until it is
-exposed; #401). Format 16 records that state in two places:
+commit or abort it later (an alpha 2.0 interface, #410; see
+[Prepared transactions](concurrency.md#prepared-transactions)). Format 16
+records that state in two places:
 
 | Marker | Where | Value |
 | --- | --- | --- |
@@ -754,7 +755,8 @@ A resolution checks the store identity of each member it writes before it
 writes anything: a commit, every write member; an abort, the lowest write
 member, which records its outcome. Another store at the slot, another
 incarnation of the same store, or a store ID that can no longer be read
-refuses the resolution with `ProtocolViolation`; nothing is applied, and
+refuses the resolution with `PreparedMemberChanged`
+(`ZOVA_PREPARED_MEMBER_CHANGED`, `111`); nothing is applied, and
 the sidecar, the hold and any earlier record stay, so a retry once the
 original store is back resolves it. A replication promotion or a history
 remint that gives a member a new incarnation must therefore carry the
@@ -772,7 +774,8 @@ every page the images replace or the final size removes, in ascending order,
 each as its page number (4, little endian) and its bytes. Pages past the
 base page count, and SQLite's pending-byte page, are not hashed. A commit
 resolution checks that every write member still has this identity before it
-applies anything; on a mismatch it applies nothing and keeps the sidecar.
+applies anything; on a mismatch it applies nothing, keeps the sidecar and
+fails with `PreparedMemberChanged` as well.
 Each record is
 followed by its images, each a page number (4) and the page's bytes, in
 ascending page order. The file ends with a CRC-32C (Castagnoli) of every

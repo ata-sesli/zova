@@ -1409,3 +1409,291 @@ test "a prepare records each bound store's identity from its store id, and refus
     try std.testing.expect(cwal.Conn.readSidecar(main, &missing) == null);
     try expectHealthy(&db);
 }
+
+// ---------------------------------------------------------------------------
+// Prepared transactions through the public API (#410)
+// ---------------------------------------------------------------------------
+
+fn setFault(tag: [:0]const u8, at: [:0]const u8) void {
+    _ = setenv("CWAL_FAIL_TAG", tag, 1);
+    _ = setenv("CWAL_FAIL_AT", at, 1);
+    cwal.reloadHooks();
+}
+
+fn clearHooks() void {
+    setFault("", "");
+    setMutation("");
+}
+
+fn openWaiting(path: [:0]const u8) !Database {
+    return Database.openWithOptions(path, .{ .busy_timeout_ms = 5000 });
+}
+
+/// Prepare `xid`: one row into main's `t`.
+fn preparePublic(db: *Database, xid: zova.PreparedXid, value: i64) !void {
+    try db.beginPreparable(.{ .writes = &.{.main} });
+    var buf: [64]u8 = undefined;
+    try db.exec(try std.fmt.bufPrintSentinel(&buf, "insert into t values ({d})", .{value}, 0));
+    try db.prepareTransaction(xid);
+}
+
+fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn inTransaction(db: *Database) bool {
+    return sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) == 0;
+}
+
+fn countRows(db: *Database) !i64 {
+    var stmt = try db.sqlite_db.prepare("select count(*) from t");
+    defer stmt.deinit();
+    try std.testing.expect(try stmt.step() == .row);
+    return stmt.columnInt64(0);
+}
+
+fn createPreparedSet(d: *Dir) ![:0]const u8 {
+    const main = try d.path("main.zova");
+    const store = try d.path("store.zova");
+    try createSet(main, store);
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.exec("create table t(x)");
+    return main;
+}
+
+test "public prepared transactions: prepare, outcome, list, resolve with retries, forget, id reuse; no notifications (#410)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try createPreparedSet(&d);
+    var db = try openWaiting(main);
+    defer db.deinit();
+    var subscription = try db.listen("c");
+    defer subscription.deinit();
+    const xid: zova.PreparedXid = @splat(0x51);
+
+    try std.testing.expectEqual(zova.PreparedOutcome.unknown, try db.preparedOutcome(xid));
+    try db.beginPreparable(.{ .writes = &.{.main} });
+    try db.exec("insert into t values (1)");
+    try db.notify("c", "prepared");
+    try db.prepareTransaction(xid);
+    try std.testing.expect(!db.preparable);
+    // Invisible until resolved, and its notification is discarded.
+    try std.testing.expectEqual(@as(i64, 0), try countRows(&db));
+    try std.testing.expect(try subscription.tryReceive(gpa) == null);
+    try std.testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(xid));
+    {
+        const listed = try db.preparedTransactions(gpa);
+        defer gpa.free(listed);
+        try std.testing.expectEqual(@as(usize, 1), listed.len);
+        try std.testing.expectEqualSlices(u8, &xid, &listed[0].xid);
+        try std.testing.expect(listed[0].installed);
+        const inspected = try zova.inspectPreparedTransactions(gpa, main);
+        defer gpa.free(inspected);
+        try std.testing.expectEqual(@as(usize, 1), inspected.len);
+    }
+    // Never discarded while unresolved.
+    try std.testing.expectError(error.Busy, db.forgetPrepared(xid));
+    try std.testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(xid));
+    // Resolution: recorded once; a repeat and the opposite decision return
+    // the recorded outcome.
+    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .committed, .recorded = true }, try db.resolvePrepared(xid, .commit));
+    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .committed, .recorded = false }, try db.resolvePrepared(xid, .commit));
+    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .committed, .recorded = false }, try db.resolvePrepared(xid, .abort));
+    try std.testing.expectEqual(@as(i64, 1), try countRows(&db));
+    try std.testing.expect(try subscription.tryReceive(gpa) == null);
+    // A recorded id is in use, and the transaction ended.
+    try std.testing.expectError(error.PreparedIdInUse, preparePublic(&db, xid, 2));
+    try std.testing.expect(!db.preparable);
+    try db.exec("insert into t values (2)");
+    // An abort: nothing applied.
+    const aborted: zova.PreparedXid = @splat(0x52);
+    try preparePublic(&db, aborted, 3);
+    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .aborted, .recorded = true }, try db.resolvePrepared(aborted, .abort));
+    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .aborted, .recorded = false }, try db.resolvePrepared(aborted, .commit));
+    try std.testing.expectEqual(@as(i64, 2), try countRows(&db));
+    // Forget: the outcome goes, the id reads unknown.
+    try std.testing.expect(try db.forgetPrepared(xid));
+    try std.testing.expect(!try db.forgetPrepared(xid));
+    try std.testing.expectEqual(zova.PreparedOutcome.unknown, try db.preparedOutcome(xid));
+    // An unknown id records nothing.
+    const never: zova.PreparedXid = @splat(0x53);
+    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .unknown, .recorded = false }, try db.resolvePrepared(never, .commit));
+    try std.testing.expectEqual(zova.PreparedOutcome.unknown, try db.preparedOutcome(never));
+    // Argument and state errors.
+    const zero: zova.PreparedXid = @splat(0);
+    try std.testing.expectError(error.InvalidArgument, db.preparedOutcome(zero));
+    try std.testing.expectError(error.InvalidArgument, preparePublic(&db, zero, 4));
+    try std.testing.expectError(error.Misuse, db.prepareTransaction(never));
+    try db.begin();
+    try std.testing.expectError(error.Misuse, db.prepareTransaction(never));
+    try std.testing.expectError(error.Misuse, db.resolvePrepared(never, .commit));
+    try std.testing.expectError(error.Misuse, db.beginPreparable(.{ .writes = &.{.main} }));
+    try db.rollback();
+    try std.testing.expectError(error.InvalidArgument, db.beginPreparable(.{ .reads = &.{.main} }));
+    try std.testing.expectError(error.BoundStoreNotFound, db.beginPreparable(.{ .writes = &.{.{ .store = .{ .kind = .graph, .name = "nowhere" } }} }));
+    // commit and rollback end a preparable transaction as usual.
+    try db.beginPreparable(.{ .writes = &.{.main} });
+    try db.exec("insert into t values (5)");
+    try db.commit();
+    try std.testing.expectEqual(@as(i64, 3), try countRows(&db));
+    try expectHealthy(&db);
+}
+
+test "public prepared transactions: the five Busy points, a read-hold no vote, a store member (#410)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try createPreparedSet(&d);
+    var db = try openWaiting(main);
+    defer db.deinit();
+    var other = try openWaiting(main);
+    defer other.deinit();
+    const xid: zova.PreparedXid = @splat(0x61);
+    const store: zova.PreparedMember = .{ .store = .{ .kind = .vector, .name = zova.default_store_name } };
+    try preparePublic(&db, xid, 1);
+
+    // 1: a write to the held member is Busy at once, whatever the timeout.
+    try other.begin();
+    const started = nowNs();
+    try std.testing.expectError(error.Busy, other.exec("insert into t values (9)"));
+    try std.testing.expect(nowNs() - started < 2 * std.time.ns_per_s);
+    // 2: the transaction stays open and may use other members.
+    try std.testing.expect(inTransaction(&other));
+    var read = try other.getVector(gpa, "v", "a");
+    read.deinit(gpa);
+    // 3: retrying inside it is Busy while held ...
+    try std.testing.expectError(error.Busy, other.exec("insert into t values (9)"));
+    try std.testing.expect((try db.resolvePrepared(xid, .commit)).recorded);
+    // ... and Conflict after resolution.
+    try std.testing.expectError(error.Conflict, other.exec("insert into t values (9)"));
+    try other.rollback();
+    // 4: restarted after resolution, the write goes through.
+    try other.begin();
+    try other.exec("insert into t values (9)");
+    try other.commit();
+
+    // 5: a prepare that read a member another prepared transaction holds
+    // is refused and rolled back: an immediate no vote.
+    const holder: zova.PreparedXid = @splat(0x62);
+    try preparePublic(&db, holder, 2);
+    const voter: zova.PreparedXid = @splat(0x63);
+    try other.beginPreparable(.{ .reads = &.{.main}, .writes = &.{store} });
+    try other.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
+    try std.testing.expectError(error.Busy, other.prepareTransaction(voter));
+    try std.testing.expect(!inTransaction(&other));
+    try std.testing.expectEqual(zova.PreparedOutcome.unknown, try other.preparedOutcome(voter));
+    _ = try db.resolvePrepared(holder, .abort);
+
+    // A store member: prepared, then committed from the other handle.
+    try other.beginPreparable(.{ .writes = &.{store} });
+    try other.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
+    try other.prepareTransaction(voter);
+    try std.testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(voter));
+    try std.testing.expectEqual(zova.PreparedOutcome.committed, (try db.resolvePrepared(voter, .commit)).outcome);
+    var vector = try db.getVector(gpa, "v", "b");
+    vector.deinit(gpa);
+    try expectHealthy(&db);
+}
+
+test "public prepared transactions: a failed prepare that may be durable is found by its id and resolved (#410)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try createPreparedSet(&d);
+    defer clearHooks();
+    const xid: zova.PreparedXid = @splat(0x71);
+    {
+        var db = try openWaiting(main);
+        defer db.deinit();
+        // The sidecar is durable, then a member's rollback fails: the
+        // prepare fails, but the transaction is prepared.
+        setFault("prep-rollback", "1");
+        const failed: ?anyerror = if (preparePublic(&db, xid, 1)) |_| null else |err| err;
+        clearHooks();
+        try std.testing.expect(failed != null);
+        // Not one of the errors that mean nothing was prepared.
+        for ([_]anyerror{ error.InvalidArgument, error.Misuse, error.ReadOnly, error.Busy, error.Conflict, error.PreparedIdInUse, error.PrepareReplicated, error.ReplicationStandby }) |definite| {
+            try std.testing.expect(failed.? != definite);
+        }
+    }
+    {
+        var db = try openWaiting(main);
+        defer db.deinit();
+        try std.testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(xid));
+        try std.testing.expectEqual(zova.PreparedOutcome.committed, (try db.resolvePrepared(xid, .commit)).outcome);
+        try std.testing.expectEqual(@as(i64, 1), try countRows(&db));
+        try expectHealthy(&db);
+    }
+    {
+        var db = try openWaiting(main);
+        defer db.deinit();
+        // A failure before the sidecar is durable: nothing prepared, and
+        // the handle goes on.
+        const lost: zova.PreparedXid = @splat(0x72);
+        setFault("prep-sidecar-fsync", "1");
+        const failed: ?anyerror = if (preparePublic(&db, lost, 2)) |_| null else |err| err;
+        clearHooks();
+        try std.testing.expect(failed != null);
+        try std.testing.expectEqual(zova.PreparedOutcome.unknown, try db.preparedOutcome(lost));
+        try std.testing.expectEqual(@as(i64, 1), try countRows(&db));
+        try preparePublic(&db, @splat(0x73), 2);
+        _ = try db.resolvePrepared(@splat(0x73), .commit);
+        try std.testing.expectEqual(@as(i64, 2), try countRows(&db));
+        try expectHealthy(&db);
+    }
+}
+
+test "public prepared transactions: refused on read-only handles, plain WAL and replication-enabled sets; mutations prep-forget-held-ok and prep-replicated-ok are caught (#410)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    defer clearHooks();
+    const main = try createPreparedSet(&d);
+    {
+        var reader = try Database.openWithOptions(main, .{ .read_only = true });
+        defer reader.deinit();
+        try std.testing.expectError(error.ReadOnly, reader.beginPreparable(.{ .writes = &.{.main} }));
+        try std.testing.expectError(error.ReadOnly, reader.resolvePrepared(@splat(1), .commit));
+        try std.testing.expectError(error.ReadOnly, reader.forgetPrepared(@splat(1)));
+        try std.testing.expectEqual(zova.PreparedOutcome.unknown, try reader.preparedOutcome(@splat(1)));
+    }
+    {
+        const plain_path = try d.path("plain.zova");
+        var plain = try Database.createWithOptions(plain_path, .{ .commit_protocol = .plain_wal });
+        defer plain.deinit();
+        try std.testing.expectError(error.Misuse, plain.beginPreparable(.{ .writes = &.{.main} }));
+        try std.testing.expectError(error.Misuse, plain.preparedOutcome(@splat(1)));
+    }
+    {
+        // The forget guard: with it off, a held id's forget is not refused.
+        var db = try openWaiting(main);
+        defer db.deinit();
+        const xid: zova.PreparedXid = @splat(0x81);
+        try preparePublic(&db, xid, 1);
+        setMutation("prep-forget-held-ok");
+        const mutated = db.forgetPrepared(xid);
+        setMutation("");
+        try std.testing.expect(if (mutated) |_| true else |_| false);
+        try std.testing.expectError(error.Busy, db.forgetPrepared(xid));
+        _ = try db.resolvePrepared(xid, .abort);
+    }
+    {
+        var db = try openWaiting(main);
+        defer db.deinit();
+        try db.enableReplication(.{});
+        try std.testing.expectError(error.PrepareReplicated, db.beginPreparable(.{ .writes = &.{.main} }));
+        // The replication guard: with it off, a replicated set prepares.
+        setMutation("prep-replicated-ok");
+        const begun = db.beginPreparable(.{ .writes = &.{.main} });
+        setMutation("");
+        try std.testing.expect(if (begun) |_| true else |_| false);
+        try db.rollback();
+        const listed = try db.preparedTransactions(gpa);
+        defer gpa.free(listed);
+        try std.testing.expectEqual(@as(usize, 0), listed.len);
+    }
+}

@@ -176,6 +176,9 @@ fn fixedMessage(err: anyerror) ?[]const u8 {
         error.ReplicationNeedsBootstrap => "the standby has no valid sidecar or bootstrap; delete it and create it again from a bootstrap",
         error.ReplicationStandby => "the database is a replication standby; open it read-only or promote it",
         error.ReplicationFormatCorrupt => "the replication envelope or bootstrap is invalid, or does not continue the standby's received position",
+        error.PreparedIdInUse => "the prepared-transaction id is held or recorded on this set; ids are never reused",
+        error.PreparedMemberChanged => "a store the prepared transaction writes changed since its prepare; nothing was applied and the transaction stays prepared",
+        error.PrepareReplicated => "prepared transactions are not available on a replication-enabled set",
         error.BoundStoreLimit => "every bound-store slot is taken: a database binds at most 30 stores; unbind a store first",
         else => null,
     };
@@ -254,6 +257,9 @@ fn statusFromError(err: anyerror) zova_status {
         error.ReplicationNeedsBootstrap => .REPLICATION_NEEDS_BOOTSTRAP,
         error.ReplicationStandby => .REPLICATION_STANDBY,
         error.ReplicationFormatCorrupt => .REPLICATION_ENVELOPE_CORRUPT,
+        error.PreparedIdInUse => .PREPARED_ID_IN_USE,
+        error.PreparedMemberChanged => .PREPARED_MEMBER_CHANGED,
+        error.PrepareReplicated => .PREPARE_REPLICATED,
         error.InvalidArgument => .INVALID_ARGUMENT,
         else => .SQLITE_ERROR,
     };
@@ -346,6 +352,9 @@ fn statusName(status: c_int) [*:0]const u8 {
         @backingInt(zova_status.REPLICATION_NEEDS_BOOTSTRAP) => "ZOVA_REPLICATION_NEEDS_BOOTSTRAP",
         @backingInt(zova_status.REPLICATION_STANDBY) => "ZOVA_REPLICATION_STANDBY",
         @backingInt(zova_status.REPLICATION_ENVELOPE_CORRUPT) => "ZOVA_REPLICATION_ENVELOPE_CORRUPT",
+        @backingInt(zova_status.PREPARED_ID_IN_USE) => "ZOVA_PREPARED_ID_IN_USE",
+        @backingInt(zova_status.PREPARED_MEMBER_CHANGED) => "ZOVA_PREPARED_MEMBER_CHANGED",
+        @backingInt(zova_status.PREPARE_REPLICATED) => "ZOVA_PREPARE_REPLICATED",
         else => "ZOVA_UNKNOWN_STATUS",
     };
 }

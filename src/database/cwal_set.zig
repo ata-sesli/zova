@@ -412,6 +412,7 @@ fn mapError(err: anyerror) Error {
         error.MemberOwned => error.MemberOwned,
         error.WriterBusy, error.Busy, error.Retry, error.Rebuild, error.Stale => error.Busy,
         error.Conflict => error.Conflict,
+        error.MemberChanged => error.PreparedMemberChanged,
         error.ReplicationBackpressure => error.ReplicationBackpressure,
         error.ReplicationHistoryInvalidated => error.ReplicationHistoryInvalidated,
         error.ReplicationHistoryUnavailable => error.ReplicationHistoryUnavailable,
@@ -1539,15 +1540,15 @@ pub fn refuseOutstandingPrepares(conn: *Conn, comptime what: []const u8) Error!v
     return error.Misuse;
 }
 
-/// A live prepared sidecar of a set (#407): its id, and whether it was
-/// prepared on main's installation as it is now (a file-level copy's are
-/// not).
-pub const PreparedSidecar = struct { xid: [16]u8, installed: bool };
+/// A prepared transaction outstanding on a set, from its live sidecar
+/// (#407): its id, and whether it was prepared on main's installation as
+/// it is now (a file-level copy's are not).
+pub const PreparedTransaction = struct { xid: [16]u8, installed: bool };
 
 /// The live prepared sidecars of the set whose main file is `path`, read
 /// from the files without opening the set, at most `out.len`; returns how
-/// many there are. For `inspect`, `doctor` and salvage.
-pub fn listPrepared(path: []const u8, out: []PreparedSidecar) Error!usize {
+/// many there are.
+pub fn listPrepared(path: []const u8, out: []PreparedTransaction) Error!usize {
     if (!available) return 0;
     var ids: [cwal.max_holds + 1]cwal.Xid = undefined;
     const n = cwal.Conn.liveSidecars(path, &ids, false) catch |err| return mapError(err);
@@ -1555,6 +1556,67 @@ pub fn listPrepared(path: []const u8, out: []PreparedSidecar) Error!usize {
         entry.* = .{ .xid = xid.*, .installed = cwal.Conn.sidecarInstalled(path, xid) };
     }
     return n;
+}
+
+/// The temp sidecars of prepares that failed before their rename, left for
+/// the next opener that has the set alone to remove (#410).
+pub fn retiredPrepared(path: []const u8) Error!usize {
+    if (!available) return 0;
+    return cwal.Conn.retiredSidecars(path) catch |err| mapError(err);
+}
+
+/// A prepared transaction's outcome as the public API reports it (#410).
+pub const PreparedOutcome = enum(u32) { unknown = 0, prepared = 1, committed = 2, aborted = 3 };
+
+fn publicOutcome(o: anytype) PreparedOutcome {
+    return switch (o) {
+        .unknown => .unknown,
+        .prepared => .prepared,
+        .committed => .committed,
+        .aborted => .aborted,
+    };
+}
+
+/// Prepare the open declared transaction as `xid` (`cwal.Conn.prepare`);
+/// it ends either way. A duplicate id is `PreparedIdInUse`.
+pub fn prepare(conn: *Conn, xid: [16]u8) Error!void {
+    if (!available) return error.UnsupportedZovaVersion;
+    conn.prepare(xid) catch |err| return switch (err) {
+        error.Duplicate => error.PreparedIdInUse,
+        error.Misuse => error.Misuse,
+        else => mapError(err),
+    };
+}
+
+/// Commit or abort prepared transaction `xid` (`cwal.Conn.resolveOutcome`).
+pub fn resolvePrepared(conn: *Conn, xid: [16]u8, commit_it: bool) Error!PreparedResolution {
+    if (!available) return error.UnsupportedZovaVersion;
+    const r = conn.resolveOutcome(xid, commit_it) catch |err| return mapError(err);
+    return .{ .outcome = publicOutcome(r.outcome), .recorded = r.recorded };
+}
+
+/// What a resolution recorded (#410): the outcome after the call, and
+/// whether this call recorded it.
+pub const PreparedResolution = struct { outcome: PreparedOutcome, recorded: bool };
+
+/// `xid`'s outcome (`cwal.Conn.lookupOutcome`), in autocommit.
+pub fn preparedOutcome(conn: *Conn, xid: [16]u8) Error!PreparedOutcome {
+    if (!available) return error.UnsupportedZovaVersion;
+    return publicOutcome(conn.lookupOutcome(xid) catch |err| return mapError(err));
+}
+
+/// `xid`'s recorded outcome read in the open transaction, holds ignored
+/// (`cwal.Conn.recordedOutcome`).
+pub fn recordedOutcome(conn: *Conn, xid: [16]u8) Error!PreparedOutcome {
+    if (!available) return error.UnsupportedZovaVersion;
+    return publicOutcome(conn.recordedOutcome(xid) catch |err| return mapError(err));
+}
+
+/// Delete `xid`'s recorded outcome (`cwal.Conn.forgetOutcome`): `Busy`
+/// while it is held; false when nothing was recorded.
+pub fn forgetPrepared(conn: *Conn, xid: [16]u8) Error!bool {
+    if (!available) return error.UnsupportedZovaVersion;
+    return conn.forgetOutcome(xid) catch |err| mapError(err);
 }
 
 fn stopAfter(db: *sqlite.Database, step: Step) Error!void {

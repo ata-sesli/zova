@@ -163,6 +163,18 @@ pub const zova_standby_promote_request = internal.zova_standby_promote_request;
 pub const zova_database_export_bootstrap_request = internal.zova_database_export_bootstrap_request;
 pub const zova_database_acknowledge_request = internal.zova_database_acknowledge_request;
 pub const zova_replication_token = internal.zova_replication_token;
+pub const zova_prepared_xid = internal.zova_prepared_xid;
+pub const ZOVA_PREPARED_XID_LEN = internal.ZOVA_PREPARED_XID_LEN;
+pub const ZOVA_PREPARED_OUTCOME_UNKNOWN = internal.ZOVA_PREPARED_OUTCOME_UNKNOWN;
+pub const ZOVA_PREPARED_OUTCOME_PREPARED = internal.ZOVA_PREPARED_OUTCOME_PREPARED;
+pub const ZOVA_PREPARED_OUTCOME_COMMITTED = internal.ZOVA_PREPARED_OUTCOME_COMMITTED;
+pub const ZOVA_PREPARED_OUTCOME_ABORTED = internal.ZOVA_PREPARED_OUTCOME_ABORTED;
+pub const ZOVA_PREPARED_COMMIT = internal.ZOVA_PREPARED_COMMIT;
+pub const ZOVA_PREPARED_ABORT = internal.ZOVA_PREPARED_ABORT;
+pub const zova_prepared_member = internal.zova_prepared_member;
+pub const zova_database_begin_preparable_request = internal.zova_database_begin_preparable_request;
+pub const zova_prepared_resolution = internal.zova_prepared_resolution;
+pub const zova_prepared_transaction = internal.zova_prepared_transaction;
 pub const zova_database_create_store_request = internal.zova_database_create_store_request;
 pub const zova_database_bind_store_request = internal.zova_database_bind_store_request;
 pub const zova_split_store_result = internal.zova_split_store_result;
@@ -677,6 +689,30 @@ pub fn zova_standby_wait(request: ?*const zova_standby_wait_request) callconv(.c
 
 pub fn zova_standby_promote(request: ?*const zova_standby_promote_request) callconv(.c) zova_status {
     return internal.zova_standby_promote(request);
+}
+
+pub fn zova_database_begin_preparable(request: ?*const zova_database_begin_preparable_request) callconv(.c) zova_status {
+    return internal.zova_database_begin_preparable(request);
+}
+
+pub fn zova_database_prepare_transaction(db: ?*zova_database, xid: ?*const zova_prepared_xid) callconv(.c) zova_status {
+    return internal.zova_database_prepare_transaction(db, xid);
+}
+
+pub fn zova_database_resolve_prepared(db: ?*zova_database, xid: ?*const zova_prepared_xid, decision: u32, out_resolution: ?*zova_prepared_resolution) callconv(.c) zova_status {
+    return internal.zova_database_resolve_prepared(db, xid, decision, out_resolution);
+}
+
+pub fn zova_database_prepared_outcome(db: ?*zova_database, xid: ?*const zova_prepared_xid, out_outcome: ?*u32) callconv(.c) zova_status {
+    return internal.zova_database_prepared_outcome(db, xid, out_outcome);
+}
+
+pub fn zova_database_forget_prepared(db: ?*zova_database, xid: ?*const zova_prepared_xid, out_forgotten: ?*c_int) callconv(.c) zova_status {
+    return internal.zova_database_forget_prepared(db, xid, out_forgotten);
+}
+
+pub fn zova_database_prepared_list(db: ?*zova_database, out_transactions: ?[*]zova_prepared_transaction, capacity: usize, out_count: ?*usize) callconv(.c) zova_status {
+    return internal.zova_database_prepared_list(db, out_transactions, capacity, out_count);
 }
 
 pub fn zova_database_commit_token(db: ?*zova_database, out_token: ?*zova_replication_token) callconv(.c) zova_status {

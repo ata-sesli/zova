@@ -4828,6 +4828,100 @@ fn shipEnvelopes(db: ?*zova_database, standby: ?*c_api_internal.zova_standby, hi
     }
 }
 
+test "c api prepared transactions (#410)" {
+    const xid: c_api_internal.zova_prepared_xid = .{ .bytes = @splat(0x41) };
+    const zero: c_api_internal.zova_prepared_xid = .{};
+    var outcome: u32 = 99;
+    var resolution: c_api_internal.zova_prepared_resolution = .{};
+    var forgotten: c_int = 0;
+    var count: usize = 0;
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_begin_preparable(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_prepare_transaction(null, &xid));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_resolve_prepared(null, &xid, c_api_internal.ZOVA_PREPARED_COMMIT, null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_prepared_outcome(null, &xid, &outcome));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_forget_prepared(null, &xid, null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_prepared_list(null, null, 0, &count));
+    if (!@import("database/cwal_set.zig").available) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/prepared.zova", .{tmp.sub_path[0..]}, 0);
+    defer a.free(path);
+    const plain_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/plain.zova", .{tmp.sub_path[0..]}, 0);
+    defer a.free(plain_path);
+
+    const main_member = [_]c_api_internal.zova_prepared_member{.{ .member = c_api_internal.ZOVA_PROGRESS_MEMBER_MAIN }};
+    // Plain WAL has no prepared transactions.
+    var plain: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_create_with_options(&.{ .path = plain_path, .page_size = 0, .out_db = &plain, .out_error_message = null, .commit_protocol = c_api_internal.ZOVA_COMMIT_PROTOCOL_PLAIN_WAL }));
+    defer _ = zova_database_close(plain);
+    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_begin_preparable(&.{ .db = plain, .writes = &main_member, .write_count = 1 }));
+
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_create_with_options(&.{ .path = path, .page_size = 0, .out_db = &db, .out_error_message = null, .commit_protocol = c_api_internal.ZOVA_COMMIT_PROTOCOL_CWAL }));
+    defer _ = zova_database_close(db);
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "create table rows(x)" }));
+
+    // A scope needs a write, and only known members.
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .reads = &main_member, .read_count = 1 }));
+    const bad_member = [_]c_api_internal.zova_prepared_member{.{ .member = 9 }};
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &bad_member, .write_count = 1 }));
+    const missing_store = [_]c_api_internal.zova_prepared_member{.{ .member = c_api_internal.ZOVA_PROGRESS_MEMBER_VECTOR_STORE, .name = "nowhere" }};
+    try std.testing.expectEqual(zova_status.BOUND_STORE_NOT_FOUND, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &missing_store, .write_count = 1 }));
+    // Prepare needs a preparable transaction.
+    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_prepare_transaction(db, &xid));
+
+    // An all-zero id ends the transaction with nothing prepared.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &main_member, .write_count = 1 }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(1)" }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_prepare_transaction(db, &zero));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepared_list(db, null, 0, &count));
+    try std.testing.expectEqual(@as(usize, 0), count);
+
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &main_member, .write_count = 1 }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(2)" }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepare_transaction(db, &xid));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepared_outcome(db, &xid, &outcome));
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_OUTCOME_PREPARED, outcome);
+    var listed: [2]c_api_internal.zova_prepared_transaction = undefined;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepared_list(db, &listed, listed.len, &count));
+    try std.testing.expectEqual(@as(usize, 1), count);
+    try std.testing.expectEqualSlices(u8, &xid.bytes, &listed[0].xid.bytes);
+    try std.testing.expectEqual(@as(c_int, 1), listed[0].installed);
+
+    // Held: a write to main is refused at once.
+    try std.testing.expectEqual(zova_status.BUSY, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(3)" }));
+    // An unresolved prepared transaction is never forgotten.
+    try std.testing.expectEqual(zova_status.BUSY, c_api_internal.zova_database_forget_prepared(db, &xid, &forgotten));
+
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_resolve_prepared(db, &xid, 0, &resolution));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_resolve_prepared(db, &xid, c_api_internal.ZOVA_PREPARED_COMMIT, &resolution));
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_OUTCOME_COMMITTED, resolution.outcome);
+    try std.testing.expectEqual(@as(c_int, 1), resolution.recorded);
+    // The opposite decision changes nothing and returns the recorded one.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_resolve_prepared(db, &xid, c_api_internal.ZOVA_PREPARED_ABORT, &resolution));
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_OUTCOME_COMMITTED, resolution.outcome);
+    try std.testing.expectEqual(@as(c_int, 0), resolution.recorded);
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(3)" }));
+    // A recorded id is in use.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &main_member, .write_count = 1 }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(4)" }));
+    try std.testing.expectEqual(zova_status.PREPARED_ID_IN_USE, c_api_internal.zova_database_prepare_transaction(db, &xid));
+
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_forget_prepared(db, &xid, &forgotten));
+    try std.testing.expectEqual(@as(c_int, 1), forgotten);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepared_outcome(db, &xid, &outcome));
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_OUTCOME_UNKNOWN, outcome);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_forget_prepared(db, &xid, &forgotten));
+    try std.testing.expectEqual(@as(c_int, 0), forgotten);
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_prepared_outcome(db, &zero, &outcome));
+
+    // Replication-enabled sets refuse.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_enable_replication(&.{ .db = db }));
+    try std.testing.expectEqual(zova_status.PREPARE_REPLICATED, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &main_member, .write_count = 1 }));
+}
+
 test "c api commit tokens, standby waits and promotion (#364, #365, #366)" {
     var message: zova_message = .{ .data = null, .len = 0 };
     defer zova_message_free(&message);

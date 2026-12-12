@@ -21,6 +21,15 @@ export { AsyncPool } from "./pool.js";
 export type { PoolOptions } from "./pool.js";
 export { ZovaError } from "./errors.js";
 export { CommitToken, Producer, Standby } from "./replication.js";
+export { isDefinitelyNotPrepared } from "./prepared.js";
+export type {
+  PreparableScope,
+  PreparedDecision,
+  PreparedMember,
+  PreparedOutcome,
+  PreparedResolution,
+  PreparedTransaction,
+} from "./prepared.js";
 export type {
   InvalidationReasonName,
   ProducerOptions,

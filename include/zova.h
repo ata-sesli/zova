@@ -222,6 +222,20 @@ typedef enum zova_status {
      * continue the standby's received position. Ship it again; the standby
      * is unchanged. */
     ZOVA_REPLICATION_ENVELOPE_CORRUPT = 109,
+    /* Prepared transactions (110-112). */
+    /* The prepared-transaction id is held or recorded on this set. Ids are
+     * never reused, also not after zova_database_forget_prepared. Nothing
+     * was prepared. */
+    ZOVA_PREPARED_ID_IN_USE = 110,
+    /* A commit resolution found a store the prepared transaction writes
+     * changed since its prepare: another store, another incarnation of it,
+     * or no longer at the prepare's base. An invariant violation to
+     * investigate, not a retryable conflict. Nothing was applied and the
+     * transaction stays prepared; an abort still resolves it. */
+    ZOVA_PREPARED_MEMBER_CHANGED = 111,
+    /* Prepared transactions are not available on a replication-enabled
+     * set. Nothing was prepared. */
+    ZOVA_PREPARE_REPLICATED = 112,
 } zova_status;
 
 typedef enum zova_vector_metric {
@@ -1449,6 +1463,127 @@ typedef struct zova_standby_apply_request {
 typedef struct zova_replication_token {
     uint8_t bytes[ZOVA_REPLICATION_TOKEN_LEN];
 } zova_replication_token;
+
+/*
+ * Prepared transactions (#410): a participant's side of a two-phase commit
+ * run by an external coordinator, on a CWAL set. docs/concurrency.md,
+ * "Prepared transactions", is the contract.
+ *
+ * zova_database_begin_preparable starts a transaction that declares the
+ * members it reads and writes: member is ZOVA_PROGRESS_MEMBER_MAIN, or
+ * ZOVA_PROGRESS_MEMBER_OBJECT_STORE, _VECTOR_STORE or _GRAPH_STORE with the
+ * bound store's name (NULL: "default"). It needs at least one write; a
+ * member written is read too. It waits up to the busy timeout for its
+ * members and never ends in ZOVA_CONFLICT; a call that reaches a member
+ * outside them fails. zova_database_commit and zova_database_rollback end
+ * it as usual. ZOVA_MISUSE on a set without CWAL or inside an open
+ * transaction; ZOVA_READ_ONLY; ZOVA_REPLICATION_STANDBY on a standby;
+ * ZOVA_PREPARE_REPLICATED on a replication-enabled set.
+ *
+ * zova_database_prepare_transaction prepares it as xid, chosen by the
+ * coordinator, unique and never all zero. The transaction ends whatever
+ * the result. On ZOVA_OK its changes are durable but invisible, and the
+ * members it wrote are held until zova_database_resolve_prepared commits
+ * or aborts it from any writer handle, in any process, also after a crash.
+ * Its notifications are discarded: a prepared transaction's commit
+ * delivers no notifications. Its durable effects, change tracking
+ * included, apply with its commit.
+ *
+ * A failed prepare was rolled back. ZOVA_INVALID_ARGUMENT, ZOVA_MISUSE,
+ * ZOVA_READ_ONLY, ZOVA_BUSY, ZOVA_CONFLICT, ZOVA_PREPARED_ID_IN_USE,
+ * ZOVA_PREPARE_REPLICATED and ZOVA_REPLICATION_STANDBY mean nothing was
+ * prepared: vote no. ZOVA_BUSY here is a prepare-time read-hold refusal (a
+ * member it read is write-held by another prepared transaction) or no free
+ * hold slot: an immediate no vote. Any other status may follow a prepare
+ * that became durable: the transaction is in doubt. Ask
+ * zova_database_prepared_outcome(xid), from a new handle if this one
+ * reports ZOVA_COMMIT_SET_BROKEN, and resolve a prepared one as the
+ * coordinator decides. Ending the local transaction never means that no
+ * durable prepare exists.
+ *
+ * While a prepared transaction holds a member:
+ * - A prepared-member write refusal returns ZOVA_BUSY immediately,
+ *   regardless of the configured busy timeout.
+ * - The transaction remains open and may continue operating on other
+ *   members, subject to normal isolation checks.
+ * - Retrying the refused write inside the same OCC transaction is not a
+ *   valid retry strategy: it returns Busy while the hold exists and
+ *   Conflict after resolution.
+ * - To perform that write, the caller must restart the transaction after
+ *   resolution.
+ * - A prepare-time read-hold refusal is different: it rolls back the
+ *   transaction and constitutes an immediate no vote.
+ *
+ * zova_database_resolve_prepared records decision (ZOVA_PREPARED_COMMIT or
+ * ZOVA_PREPARED_ABORT) and releases the holds. *out_resolution (optional)
+ * gets the outcome after the call and whether this call recorded it. A
+ * retry returns the recorded outcome with recorded 0, also when the other
+ * decision was recorded first, which changes nothing. An unknown xid
+ * records nothing and returns outcome ZOVA_PREPARED_OUTCOME_UNKNOWN. A
+ * commit may return ZOVA_PREPARED_MEMBER_CHANGED (see the status).
+ *
+ * zova_database_prepared_outcome sets *out_outcome: UNKNOWN (never
+ * prepared, a prepare that failed before it was durable, or forgotten),
+ * PREPARED (in doubt), COMMITTED or ABORTED. A read-only handle may ask.
+ *
+ * zova_database_forget_prepared deletes the recorded outcome of xid once
+ * its coordinator needs it no more; *out_forgotten (optional) is 1 when
+ * there was one. ZOVA_BUSY while xid is held: an unresolved prepared
+ * transaction is never discarded. A forgotten xid reads UNKNOWN and must
+ * still never be reused.
+ *
+ * zova_database_prepared_list copies up to capacity outstanding prepared
+ * transactions into out_transactions (NULL when capacity is 0) and sets
+ * *out_count to how many there are. A recovering coordinator resolves each
+ * by its own log; one it has no record of is presumed aborted. installed 0
+ * marks one prepared on another installation of the set (a file-level
+ * copy, a restore, or a move across file systems): read-write opens are
+ * refused while it exists and only the original installation can resolve
+ * it.
+ *
+ * Every call but prepared_outcome and prepared_list needs a writer handle;
+ * all return ZOVA_MISUSE inside an open transaction (prepare: outside a
+ * preparable one), ZOVA_INVALID_ARGUMENT for a NULL or all-zero xid,
+ * ZOVA_MISUSE on a set without CWAL and ZOVA_REPLICATION_STANDBY on a
+ * standby. Prepared transactions need a CWAL set and are not available in
+ * the browser build.
+ */
+#define ZOVA_PREPARED_XID_LEN 16
+
+typedef struct zova_prepared_xid {
+    uint8_t bytes[ZOVA_PREPARED_XID_LEN];
+} zova_prepared_xid;
+
+#define ZOVA_PREPARED_OUTCOME_UNKNOWN 0u
+#define ZOVA_PREPARED_OUTCOME_PREPARED 1u
+#define ZOVA_PREPARED_OUTCOME_COMMITTED 2u
+#define ZOVA_PREPARED_OUTCOME_ABORTED 3u
+
+#define ZOVA_PREPARED_COMMIT 1u
+#define ZOVA_PREPARED_ABORT 2u
+
+typedef struct zova_prepared_member {
+    uint32_t member;
+    const char *name;
+} zova_prepared_member;
+
+typedef struct zova_database_begin_preparable_request {
+    zova_database *db;
+    const zova_prepared_member *reads;
+    size_t read_count;
+    const zova_prepared_member *writes;
+    size_t write_count;
+} zova_database_begin_preparable_request;
+
+typedef struct zova_prepared_resolution {
+    uint32_t outcome;
+    int recorded;
+} zova_prepared_resolution;
+
+typedef struct zova_prepared_transaction {
+    zova_prepared_xid xid;
+    int installed;
+} zova_prepared_transaction;
 
 #define ZOVA_STANDBY_RECEIVED 0u
 #define ZOVA_STANDBY_APPLIED 1u
@@ -2904,6 +3039,12 @@ zova_status zova_standby_wait(const zova_standby_wait_request *request);
 zova_status zova_standby_promote(const zova_standby_promote_request *request);
 zova_status zova_database_commit_token(zova_database *db, zova_replication_token *out_token);
 zova_status zova_replication_token_position(const zova_replication_token *token, zova_replication_position *out_position);
+zova_status zova_database_begin_preparable(const zova_database_begin_preparable_request *request);
+zova_status zova_database_prepare_transaction(zova_database *db, const zova_prepared_xid *xid);
+zova_status zova_database_resolve_prepared(zova_database *db, const zova_prepared_xid *xid, uint32_t decision, zova_prepared_resolution *out_resolution);
+zova_status zova_database_prepared_outcome(zova_database *db, const zova_prepared_xid *xid, uint32_t *out_outcome);
+zova_status zova_database_forget_prepared(zova_database *db, const zova_prepared_xid *xid, int *out_forgotten);
+zova_status zova_database_prepared_list(zova_database *db, zova_prepared_transaction *out_transactions, size_t capacity, size_t *out_count);
 zova_status zova_database_create_store(const zova_database_create_store_request *request);
 zova_status zova_database_bind_store(const zova_database_bind_store_request *request);
 zova_status zova_database_split_store(const zova_database_split_store_request *request);

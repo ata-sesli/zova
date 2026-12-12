@@ -855,6 +855,79 @@ impl NativeDatabase {
     }
 
     #[napi]
+    pub fn begin_preparable(
+        &self,
+        writes: Vec<crate::prepared::NativePreparedMember>,
+        reads: Option<Vec<crate::prepared::NativePreparedMember>>,
+    ) -> Result<()> {
+        let scope = zova::Scope {
+            reads: crate::prepared::members(reads.unwrap_or_default())?,
+            writes: crate::prepared::members(writes)?,
+        };
+        self.state
+            .database()?
+            .begin_preparable(&scope)
+            .map_err(zova_error)
+    }
+
+    #[napi]
+    pub fn prepare_transaction(&self, xid: Uint8Array) -> Result<()> {
+        let xid = crate::prepared::xid(&xid)?;
+        self.state
+            .database()?
+            .prepare_transaction(&xid)
+            .map_err(zova_error)
+    }
+
+    #[napi]
+    pub fn resolve_prepared(
+        &self,
+        xid: Uint8Array,
+        decision: String,
+    ) -> Result<crate::prepared::NativePreparedResolution> {
+        let xid = crate::prepared::xid(&xid)?;
+        let decision = crate::prepared::decision(&decision)?;
+        Ok(self
+            .state
+            .database()?
+            .resolve_prepared(&xid, decision)
+            .map_err(zova_error)?
+            .into())
+    }
+
+    #[napi]
+    pub fn prepared_outcome(&self, xid: Uint8Array) -> Result<String> {
+        let xid = crate::prepared::xid(&xid)?;
+        Ok(crate::prepared::outcome_name(
+            self.state
+                .database()?
+                .prepared_outcome(&xid)
+                .map_err(zova_error)?,
+        ))
+    }
+
+    #[napi]
+    pub fn forget_prepared(&self, xid: Uint8Array) -> Result<bool> {
+        let xid = crate::prepared::xid(&xid)?;
+        self.state
+            .database()?
+            .forget_prepared(&xid)
+            .map_err(zova_error)
+    }
+
+    #[napi]
+    pub fn prepared_transactions(&self) -> Result<Vec<crate::prepared::NativePreparedTransaction>> {
+        Ok(self
+            .state
+            .database()?
+            .prepared_transactions()
+            .map_err(zova_error)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    #[napi]
     pub fn history_position(&self) -> Result<crate::replication::NativeReplicationPosition> {
         Ok(self
             .state

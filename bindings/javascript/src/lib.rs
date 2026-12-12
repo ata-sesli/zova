@@ -10,6 +10,7 @@ mod graph;
 mod graph_keyed;
 mod object;
 mod pool;
+mod prepared;
 mod progress;
 mod replication;
 mod sql_function;

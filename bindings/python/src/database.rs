@@ -535,6 +535,116 @@ impl PyDatabase {
         Ok(self.db_mut()?.commit_token().map_err(zova_error)?.into())
     }
 
+    /// Alpha (#410): start a transaction that `prepare_transaction` can
+    /// prepare. `writes` (at least one) and `reads` list its members:
+    /// "main", or a `(kind, name)` tuple for a bound store. A member it
+    /// writes is read too. It waits up to the busy timeout for its members
+    /// and never raises `ZOVA_CONFLICT`; `commit` and `rollback` end it as
+    /// usual. Raises `ZOVA_MISUSE` on a set without CWAL,
+    /// `ZOVA_PREPARE_REPLICATED` on a replication-enabled set and
+    /// `ZOVA_REPLICATION_STANDBY` on a standby.
+    ///
+    /// While a prepared transaction holds a member:
+    /// - A prepared-member write refusal returns ZOVA_BUSY immediately,
+    ///   regardless of the configured busy timeout.
+    /// - The transaction remains open and may continue operating on other
+    ///   members, subject to normal isolation checks.
+    /// - Retrying the refused write inside the same OCC transaction is not a
+    ///   valid retry strategy: it returns Busy while the hold exists and
+    ///   Conflict after resolution.
+    /// - To perform that write, the caller must restart the transaction
+    ///   after resolution.
+    /// - A prepare-time read-hold refusal is different: it rolls back the
+    ///   transaction and constitutes an immediate no vote.
+    #[pyo3(signature = (writes, reads = None))]
+    pub(crate) fn begin_preparable(
+        &mut self,
+        writes: Vec<Bound<'_, PyAny>>,
+        reads: Option<Vec<Bound<'_, PyAny>>>,
+    ) -> PyResult<()> {
+        let scope = zova_rust::Scope {
+            reads: reads
+                .unwrap_or_default()
+                .iter()
+                .map(crate::prepared::member)
+                .collect::<PyResult<_>>()?,
+            writes: writes
+                .iter()
+                .map(crate::prepared::member)
+                .collect::<PyResult<_>>()?,
+        };
+        self.db_mut()?.begin_preparable(&scope).map_err(zova_error)
+    }
+
+    /// Alpha (#410): prepare the open preparable transaction as `xid` (16
+    /// bytes, chosen by the coordinator, never all zero, never reused). The
+    /// transaction ends whatever the result. On success its changes are
+    /// durable but invisible, and the members it wrote are held until
+    /// `resolve_prepared`, from any writer handle in any process, also after
+    /// a crash. Its notifications are discarded; its durable effects,
+    /// change tracking included, apply with its commit. An error for which
+    /// `is_definitely_not_prepared` is False may follow a prepare that
+    /// became durable: ask `prepared_outcome(xid)` (from a new handle after
+    /// `ZOVA_COMMIT_SET_BROKEN`) and resolve a prepared one.
+    pub(crate) fn prepare_transaction(&mut self, xid: &[u8]) -> PyResult<()> {
+        let xid = crate::prepared::xid(xid)?;
+        self.db_mut()?.prepare_transaction(&xid).map_err(zova_error)
+    }
+
+    /// Alpha (#410): record `decision` ("commit" or "abort") for `xid` and
+    /// release its holds; returns a `PreparedResolution`. A retry returns
+    /// the recorded outcome with `recorded` False, also after the other
+    /// decision. An unknown id records nothing. A commit may raise
+    /// `ZOVA_PREPARED_MEMBER_CHANGED`: an invariant violation, not a
+    /// retryable conflict; nothing was applied and the transaction stays
+    /// prepared.
+    pub(crate) fn resolve_prepared(
+        &mut self,
+        xid: &[u8],
+        decision: &str,
+    ) -> PyResult<crate::prepared::PyPreparedResolution> {
+        let xid = crate::prepared::xid(xid)?;
+        let decision = crate::prepared::decision(decision)?;
+        Ok(self
+            .db_mut()?
+            .resolve_prepared(&xid, decision)
+            .map_err(zova_error)?
+            .into())
+    }
+
+    /// Alpha (#410): the outcome of `xid`: "unknown", "prepared" (in
+    /// doubt), "committed" or "aborted". A read-only handle may ask.
+    pub(crate) fn prepared_outcome(&mut self, xid: &[u8]) -> PyResult<&'static str> {
+        let xid = crate::prepared::xid(xid)?;
+        Ok(crate::prepared::outcome_name(
+            self.db_mut()?.prepared_outcome(&xid).map_err(zova_error)?,
+        ))
+    }
+
+    /// Alpha (#410): delete the recorded outcome of `xid`; True when there
+    /// was one. Raises `ZOVA_BUSY` while `xid` is held: an unresolved
+    /// prepared transaction is never discarded. The id must still never be
+    /// reused.
+    pub(crate) fn forget_prepared(&mut self, xid: &[u8]) -> PyResult<bool> {
+        let xid = crate::prepared::xid(xid)?;
+        self.db_mut()?.forget_prepared(&xid).map_err(zova_error)
+    }
+
+    /// Alpha (#410): the outstanding prepared transactions of the set, as
+    /// `PreparedTransaction` values: the ids a recovering coordinator
+    /// resolves.
+    pub(crate) fn prepared_transactions(
+        &mut self,
+    ) -> PyResult<Vec<crate::prepared::PyPreparedTransaction>> {
+        Ok(self
+            .db_mut()?
+            .prepared_transactions()
+            .map_err(zova_error)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
     /// Alpha: envelope `k` of history `history_id` as bytes, to ship to a
     /// standby. Raises `ZOVA_REPLICATION_ENVELOPE_NOT_READY` before it is
     /// cut, `ZOVA_REPLICATION_HISTORY_UNAVAILABLE` once it is no longer
@@ -1958,7 +2068,7 @@ pub(crate) fn create_store(role: &str, path: &str) -> PyResult<()> {
     zova_rust::create_store(parse_store_role(role)?, path).map_err(zova_error)
 }
 
-fn parse_store_role(role: &str) -> PyResult<zova_rust::StoreRole> {
+pub(crate) fn parse_store_role(role: &str) -> PyResult<zova_rust::StoreRole> {
     match role {
         "object" | "objects" => Ok(zova_rust::StoreRole::Object),
         "vector" | "vectors" => Ok(zova_rust::StoreRole::Vector),
