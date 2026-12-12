@@ -31,6 +31,12 @@ const Set = struct {
     /// In place: `paths` point into `buf`. Each member has `t` with
     /// `base` rows.
     fn init(set: *Set, base: usize) !void {
+        return set.initVacuum(base, false);
+    }
+
+    /// `init`, with `auto_vacuum = full` when `vacuum` is set, so a commit
+    /// that frees pages truncates the file.
+    fn initVacuum(set: *Set, base: usize, vacuum: bool) !void {
         set.* = .{ .tmp = std.testing.tmpDir(.{}) };
         for (0..2) |i| {
             set.paths[i] = try std.fmt.bufPrintSentinel(&set.buf[i], ".zig-cache/tmp/{s}/{s}", .{ &set.tmp.sub_path, if (i == 0) "main.db" else "s1.db" }, 0);
@@ -38,6 +44,7 @@ const Set = struct {
             var db: ?*c.sqlite3 = null;
             defer _ = c.sqlite3_close(db);
             if (c.sqlite3_open_v2(set.paths[i].ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE, null) != c.SQLITE_OK) return error.Sqlite;
+            if (vacuum and c.sqlite3_exec(db, "pragma auto_vacuum = full", null, null, null) != c.SQLITE_OK) return error.Sqlite;
             if (c.sqlite3_exec(db, "pragma journal_mode=wal; create table t(k integer primary key, v blob)", null, null, null) != c.SQLITE_OK) return error.Sqlite;
             for (0..base) |_| {
                 if (c.sqlite3_exec(db, "insert into t(v) values (randomblob(300))", null, null, null) != c.SQLITE_OK) return error.Sqlite;
@@ -313,6 +320,160 @@ test "prepare: a checkpoint of a held member copies only committed frames" {
     try scenarioCheckpoint();
 }
 
+// -- Base identity (#405) -----------------------------------------------------
+
+const changed_rows = 20;
+
+/// Prepare `xid` on both members, then change main's base outside the
+/// hold, as a write before a restarted set rebuilt its holds would: with
+/// every handle closed and the sidecar set aside, a writer rewrites rows
+/// on pages the prepare's images replace (and, with `alloc`, grows main
+/// by new pages). With the sidecar back, the next opener holds the
+/// members again. Returns the open handle; the caller resolves.
+fn changeBase(set: *Set, xid: cwal.Xid, alloc: bool) !*cwal.Conn {
+    {
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        try prepareRows(w, xid);
+    }
+    var pbuf: [300]u8 = undefined;
+    const path = try cwal.Conn.sidecarPath(&pbuf, set.paths[0], &xid, false);
+    var abuf: [310]u8 = undefined;
+    const aside = try std.fmt.bufPrintSentinel(&abuf, "{s}.aside", .{path}, 0);
+    var snap_buf: [300]u8 = undefined;
+    const snap = try std.fmt.bufPrintSentinel(&snap_buf, "{s}-cwal-snap", .{set.paths[0]}, 0);
+    if (std.c.rename(path.ptr, aside.ptr) != 0) return error.TestUnexpectedResult;
+    _ = std.c.unlink(snap.ptr);
+    {
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        try std.testing.expectEqual(@as(usize, 0), holdCount(w));
+        // The rows next to the prepare's delete (k 1, 2) and its appends.
+        try w.autocommit(std.fmt.comptimePrint("update main.t set v = x'01' where k between 3 and {d} or k > {d}", .{ 2 + changed_rows / 2, base_rows - changed_rows / 2 }));
+        if (alloc) {
+            try w.autocommit("create table main.u(v blob)");
+            for (0..50) |_| try w.autocommit("insert into main.u(v) values (randomblob(3000))");
+        }
+    }
+    if (std.c.rename(aside.ptr, path.ptr) != 0) return error.TestUnexpectedResult;
+    _ = std.c.unlink(snap.ptr);
+    const w = try cwal.Conn.open(set.slice(), writer);
+    errdefer w.close();
+    try std.testing.expectEqual(@as(usize, 1), holdCount(w));
+    return w;
+}
+
+/// A commit over a changed base is refused: nothing applied, the hold
+/// kept, the mismatch counted. An abort still resolves it.
+fn scenarioBaseChanged(alloc: bool) !void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const w = try changeBase(&set, xidOf(6), alloc);
+    defer w.close();
+    try std.testing.expectError(error.ProtocolViolation, w.resolveOutcome(xidOf(6), true));
+    try std.testing.expectEqual(@as(u64, 1), w.stats.base_mismatches);
+    try std.testing.expectEqual(@as(usize, 1), holdCount(w));
+    try std.testing.expectEqual(@as(usize, 1), try set.sidecars());
+    try std.testing.expectEqual(cwal.Conn.Outcome.prepared, try w.lookupOutcome(xidOf(6)));
+    try std.testing.expectEqual(@as(i64, changed_rows), try count(w, "select count(*) from main.t where v = x'01'"));
+    try std.testing.expect(try integrityOk(w));
+    // An abort applies nothing, so it needs no check.
+    try std.testing.expectEqual(cwal.Conn.Resolution{ .outcome = .aborted, .recorded = true }, try w.resolveOutcome(xidOf(6), false));
+    try std.testing.expectEqual(@as(i64, changed_rows), try count(w, "select count(*) from main.t where v = x'01'"));
+    try std.testing.expectEqual(@as(i64, base_rows), (try rows(w))[1]);
+    try std.testing.expect(try integrityOk(w));
+}
+
+fn scenarioBaseChangedInPlace() anyerror!void {
+    return scenarioBaseChanged(false);
+}
+
+fn scenarioBaseChangedGrown() anyerror!void {
+    return scenarioBaseChanged(true);
+}
+
+test "prepare: a commit over a base changed outside the hold is refused and keeps the hold" {
+    registerOnce();
+    try scenarioBaseChanged(false);
+    try scenarioBaseChanged(true);
+}
+
+test "prepare: without the base check, a commit over a changed base loses rows or corrupts" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "prep-no-base-check";
+    for ([_]bool{ false, true }) |alloc| {
+        var set: Set = undefined;
+        try set.init(base_rows);
+        defer set.deinit();
+        const w = try changeBase(&set, xidOf(7), alloc);
+        defer w.close();
+        try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(7), true)).outcome);
+        const kept = count(w, "select count(*) from main.t where v = x'01'") catch -1;
+        const intact = integrityOk(w) catch false;
+        try std.testing.expect(kept < changed_rows or !intact);
+    }
+}
+
+/// The base identity is logical content: a base read partly from WAL
+/// frames (past the wal-index's first hash table) and a checkpoint of
+/// either member, in `mode`, between prepare and resolution change
+/// nothing.
+fn scenarioBaseCheckpoint(mode: c_int) !void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    // About 4700 frames: main's base pages sit in its WAL, some past the
+    // first hash table's 4062 frames.
+    try w.autocommit("create table main.big(v blob)");
+    try w.autocommit("insert into main.big(v) with recursive n(i) as (select 1 union all select i + 1 from n where i < 4500) select randomblob(3000) from n");
+    for (0..20) |i| {
+        var buf: [96]u8 = undefined;
+        try w.autocommit(try std.fmt.bufPrintSentinel(&buf, "update main.t set v = randomblob(300) where k = {d}", .{3 + i}, 0));
+    }
+    try prepareRows(w, xidOf(8));
+    for (0..2) |m| try std.testing.expect((try w.checkpointMemberMode(m, mode)).ran);
+    try expectRows(w, .aborted);
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(8), true)).outcome);
+    try std.testing.expectEqual(@as(u64, 0), w.stats.base_mismatches);
+    try expectRows(w, .committed);
+    try std.testing.expect(try integrityOk(w));
+}
+
+test "prepare: checkpoints of any mode between prepare and resolution keep the base identity" {
+    registerOnce();
+    try scenarioBaseCheckpoint(c.SQLITE_CHECKPOINT_PASSIVE);
+    try scenarioBaseCheckpoint(c.SQLITE_CHECKPOINT_RESTART);
+    try scenarioBaseCheckpoint(c.SQLITE_CHECKPOINT_TRUNCATE);
+}
+
+test "prepare: a prepare that truncates a member, and one that grows it, commit over their base" {
+    registerOnce();
+    var set: Set = undefined;
+    try set.initVacuum(base_rows, true);
+    defer set.deinit();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    const before = try count(w, "select page_count from pragma_page_count('main')");
+    try w.beginDeclared(0b01, 0b01);
+    try w.exec("delete from main.t where k > 500");
+    try w.prepare(xidOf(9));
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(9), true)).outcome);
+    try std.testing.expectEqual(@as(i64, 500), try count(w, "select count(*) from main.t"));
+    try std.testing.expect(try count(w, "select page_count from pragma_page_count('main')") < before);
+    try std.testing.expect(try integrityOk(w));
+    try prepareRows(w, xidOf(10));
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(10), true)).outcome);
+    try std.testing.expectEqual(@as(i64, 500 + added), try count(w, "select count(*) from main.t"));
+    try std.testing.expectEqual(@as(u64, 0), w.stats.base_mismatches);
+    try std.testing.expect(try integrityOk(w));
+}
+
 // -- Kill matrix --------------------------------------------------------------
 
 var kill_point: []const u8 = "";
@@ -548,6 +709,8 @@ const mutations = [_]struct { name: []const u8, scenario: *const fn () anyerror!
     .{ .name = "prep-no-duplicate-check", .scenario = scenarioDuplicates },
     .{ .name = "outcome-raw-read", .scenario = scenarioWindowLookup },
     .{ .name = "outcome-unprotected", .scenario = scenarioCommit },
+    .{ .name = "prep-no-base-check", .scenario = scenarioBaseChangedInPlace },
+    .{ .name = "prep-no-base-check", .scenario = scenarioBaseChangedGrown },
 };
 
 test "prepare: every prepared-transaction mutation is caught" {

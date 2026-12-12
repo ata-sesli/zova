@@ -289,7 +289,9 @@ pub const fault = struct {
     /// "prep-read-check-off" (only the prepare-time read-hold check is
     /// skipped, so a resolver meets the overlap it reports),
     /// "prep-occ-held-conflict" (an optimistic write to a held member is
-    /// refused as contention, `Conflict`, not `Busy`).
+    /// refused as contention, `Conflict`, not `Busy`), "prep-no-base-check"
+    /// (a commit resolution applies its images without checking the base
+    /// identity, #405).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -2260,6 +2262,51 @@ fn hdrSaltsEqual(a: *const [48]u8, b: *const [48]u8) bool {
     return std.mem.eql(u8, a[32..40], b[32..40]);
 }
 
+fn hdrPages(h: *const [48]u8) u32 {
+    return std.mem.readInt(u32, h[20..24], native_endian);
+}
+
+// The wal-index hash tables (SQLite's walHashGet and walFindFrame, 3.53.4):
+// 32 KiB regions, each an array of HASHTABLE_NPAGE page numbers and then
+// HASHTABLE_NSLOT u16 slots; region 0's array starts after the 136-byte
+// header, so it holds HASHTABLE_NPAGE_ONE frames.
+const walindex_hdr_size = 136;
+const hash_npage = 4096;
+const hash_nslot = 2 * hash_npage;
+const hash_npage_one = hash_npage - walindex_hdr_size / 4;
+
+/// The newest frame of the WAL generation `f`'s wal-index holds, at or
+/// below `mx`, that holds page `pgno`; null if none does. The caller keeps
+/// frames up to `mx` from being rewritten (by holding the member's write
+/// reservation).
+fn walIndexFrame(f: *File, pgno: u32, mx: u32) error{ProtocolViolation}!?u32 {
+    if (mx == 0) return null;
+    var region: usize = (mx + hash_npage - hash_npage_one - 1) / hash_npage;
+    while (true) : (region -= 1) {
+        var base: ?*volatile anyopaque = null;
+        if (realMethods(f).xShmMap.?(f.real, @intCast(region), shm_region_size, 0, &base) != c.SQLITE_OK or base == null) return error.ProtocolViolation;
+        const words: [*]volatile u32 = @ptrCast(@alignCast(base.?));
+        const slots: [*]volatile u16 = @ptrCast(@alignCast(words + hash_npage));
+        const pgnos = if (region == 0) words + walindex_hdr_size / 4 else words;
+        const zero: u32 = if (region == 0) 0 else hash_npage_one + @as(u32, @intCast(region - 1)) * hash_npage;
+        var key: usize = (@as(usize, pgno) *% 383) & (hash_nslot - 1);
+        var found: ?u32 = null;
+        var collide: usize = hash_nslot;
+        while (true) {
+            const h: u32 = slots[key];
+            if (h == 0) break;
+            const frame = h + zero;
+            if (frame <= mx and pgnos[(h - 1) & (hash_npage - 1)] == pgno) {
+                if (found == null or frame > found.?) found = frame;
+            }
+            if (collide == 0) return error.ProtocolViolation;
+            collide -= 1;
+            key = (key + 1) & (hash_nslot - 1);
+        }
+        if (found != null or region == 0) return found;
+    }
+}
+
 /// Whether a commit has published on a member since its window saved
 /// `saved`. A WAL restart (at the commit's first frame) rewrites the live
 /// header with mxFrame 0 and new salts before anything is published.
@@ -2349,8 +2396,11 @@ pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, Memb
 /// declared footprint (`declare`, #313). `backpressure`: a write on a
 /// member whose copy lags by the replication backpressure limit (#361).
 /// `held`: a write to a member a prepared transaction holds (#401): `Busy`
-/// at once, with no wait on the hold, even in an optimistic transaction
-/// (#403).
+/// at once, whatever the busy timeout, with no wait on the hold, even in an
+/// optimistic transaction (#403). An optimistic transaction stays open, but
+/// retrying the write in it is not a retry strategy: `Busy` while the hold
+/// lasts, then `Conflict` once it is resolved; only a new transaction,
+/// begun after the resolution, can make the write.
 pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint, backpressure, held };
 
 /// The kind of the transaction this module runs on a handle.
@@ -2545,6 +2595,9 @@ pub const Stats = struct {
     /// A resolver found its write member held by another prepare too: an
     /// invariant violation under the read-hold rule (#403).
     hold_overlaps: u64 = 0,
+    /// Resolutions refused because a write member's base no longer
+    /// matched its prepare's base identity (#405).
+    base_mismatches: u64 = 0,
     prepared: u64 = 0,
     resolved: u64 = 0,
 };
@@ -6570,7 +6623,187 @@ pub const Conn = struct {
             std.heap.c_allocator.free(sc.bytes);
         }
     };
-    pub const SidecarMember = struct { slot: u32, page_size: u32, ntrunc: u32, npages: u32, offset: usize };
+    pub const SidecarMember = struct { slot: u32, page_size: u32, ntrunc: u32, npages: u32, offset: usize, base: BaseIdentity = .{} };
+
+    /// A write member's base identity (#405, X2, decision D-3): a check
+    /// that a prepare's images still fit the base they were taken on, not
+    /// a detector of every write since. Reservations (the hold and the
+    /// read-hold rule) keep a held member's base unchanged; this catches a
+    /// base changed outside them (a write before a restarted set rebuilt
+    /// its holds, a promotion) before the images are applied over it.
+    ///
+    /// The base page count; page 1's freelist trunk, freelist count and
+    /// schema cookie; and a 128-bit hash (BLAKE3, truncated) over the base
+    /// content of every page the images replace or remove, in ascending
+    /// order, each as its page number (4 bytes, little endian) and its
+    /// bytes (`basePages`). Pages past the base count (newly allocated)
+    /// have no base and are not hashed: resolution requires the count
+    /// unchanged. Every field is logical page content (the newest
+    /// committed version, through SQLite's pager or the CWAL VFS), so
+    /// checkpoints of any mode and the protection bytes of a
+    /// replication-enabled set do not change it.
+    pub const BaseIdentity = struct {
+        pages: u32 = 0,
+        trunk: u32 = 0,
+        free: u32 = 0,
+        cookie: u32 = 0,
+        hash: [16]u8 = @splat(0),
+
+        /// Record bytes 32..64 of a ZPREP v1 member record.
+        fn store(id: *const BaseIdentity, rec: *[sidecar_member_size]u8) void {
+            std.mem.writeInt(u32, rec[32..36], id.pages, .little);
+            std.mem.writeInt(u32, rec[36..40], id.trunk, .little);
+            std.mem.writeInt(u32, rec[40..44], id.free, .little);
+            std.mem.writeInt(u32, rec[44..48], id.cookie, .little);
+            @memcpy(rec[48..64], &id.hash);
+        }
+
+        fn load(rec: *const [sidecar_member_size]u8) BaseIdentity {
+            return .{
+                .pages = std.mem.readInt(u32, rec[32..36], .little),
+                .trunk = std.mem.readInt(u32, rec[36..40], .little),
+                .free = std.mem.readInt(u32, rec[40..44], .little),
+                .cookie = std.mem.readInt(u32, rec[44..48], .little),
+                .hash = rec[48..64].*,
+            };
+        }
+
+        fn eql(a: *const BaseIdentity, b: *const BaseIdentity) bool {
+            return a.pages == b.pages and a.trunk == b.trunk and a.free == b.free and a.cookie == b.cookie and std.mem.eql(u8, &a.hash, &b.hash);
+        }
+
+        /// Page 1's fields, from its content.
+        fn setHeader(id: *BaseIdentity, page1: []const u8) void {
+            id.trunk = std.mem.readInt(u32, page1[32..36], .big);
+            id.free = std.mem.readInt(u32, page1[36..40], .big);
+            id.cookie = std.mem.readInt(u32, page1[40..44], .big);
+        }
+    };
+
+    /// The pages a member's base identity hashes, in ascending order:
+    /// the images' pages within the base count `pages` (`images`,
+    /// ascending, each at most `ntrunc`), then those the images' final
+    /// size `ntrunc` removes. SQLite's pending-byte page holds no data.
+    fn basePages(images: []const u32, ntrunc: u32, pages: u32, page_size: u32, out: *std.ArrayList(u32)) Error!void {
+        const gpa = std.heap.c_allocator;
+        const pending: u32 = @intCast(0x40000000 / @as(u64, page_size) + 1);
+        for (images) |p| {
+            if (p <= pages and p != pending) out.append(gpa, p) catch return error.Io;
+        }
+        var p = ntrunc + 1;
+        while (p <= pages) : (p += 1) {
+            if (p != pending) out.append(gpa, p) catch return error.Io;
+        }
+    }
+
+    fn hashPage(h: *std.crypto.hash.Blake3, pgno: u32, page: []const u8) void {
+        var pg: [4]u8 = undefined;
+        std.mem.writeInt(u32, &pg, pgno, .little);
+        h.update(&pg);
+        h.update(page);
+    }
+
+    /// In phase two of a prepare, before the rollback: member m's base
+    /// identity at its saved header `saved`. A base page is the newest
+    /// frame of the saved WAL generation at or below the saved mxFrame
+    /// (the wal-index's own lookup), else the database file's copy read
+    /// through the CWAL VFS. A WAL the commit restarted held no frame that
+    /// the database file lacked.
+    fn baseIdentityAt(conn: *Conn, m: usize, saved: *const [48]u8, same_gen: bool, wal_fd: c_int, page_size: u32, images: []const u32, ntrunc: u32) Error!BaseIdentity {
+        const gpa = std.heap.c_allocator;
+        const f = conn.member_db[m] orelse return error.ProtocolViolation;
+        var id: BaseIdentity = .{};
+        if (hdrMx(saved) > 0) {
+            id.pages = hdrPages(saved);
+        } else {
+            var size: c.sqlite3_int64 = 0;
+            if (realMethods(f).xFileSize.?(f.real, &size) != c.SQLITE_OK) return error.Io;
+            id.pages = @intCast(@divTrunc(size, page_size));
+        }
+        const page = gpa.alloc(u8, page_size) catch return error.Io;
+        defer gpa.free(page);
+        var set: std.ArrayList(u32) = .empty;
+        defer set.deinit(gpa);
+        try basePages(images, ntrunc, id.pages, page_size, &set);
+        var h = std.crypto.hash.Blake3.init(.{});
+        var header_read = false;
+        for (set.items) |p| {
+            try conn.readBase(f, saved, same_gen, wal_fd, p, page);
+            hashPage(&h, p, page);
+            if (p == 1) {
+                id.setHeader(page);
+                header_read = true;
+            }
+        }
+        if (!header_read and id.pages > 0) {
+            try conn.readBase(f, saved, same_gen, wal_fd, 1, page);
+            id.setHeader(page);
+        }
+        h.final(&id.hash);
+        return id;
+    }
+
+    fn readBase(conn: *Conn, f: *File, saved: *const [48]u8, same_gen: bool, wal_fd: c_int, pgno: u32, out: []u8) Error!void {
+        _ = conn;
+        const page_size: i64 = @intCast(out.len);
+        if (same_gen) if (try walIndexFrame(f, pgno, hdrMx(saved))) |frame| {
+            const off: i64 = wal_header_size + @as(i64, frame - 1) * (wal_frame_header_size + page_size) + wal_frame_header_size;
+            if (libc.pread(wal_fd, out.ptr, out.len, off) != out.len) return error.Io;
+            return;
+        };
+        const rc = ioRead(@ptrCast(f), out.ptr, @intCast(out.len), @as(i64, pgno - 1) * page_size);
+        if (rc != c.SQLITE_OK and rc != c.SQLITE_IOERR_SHORT_READ) return error.Io;
+    }
+
+    /// In the resolver's declared transaction, before the images are
+    /// applied: member `sm`'s identity now, through SQLite's pager.
+    fn baseIdentityNow(conn: *Conn, sc: *const Sidecar, sm: *const SidecarMember) Error!BaseIdentity {
+        const gpa = std.heap.c_allocator;
+        const schema = conn.schemas[sm.slot];
+        var id: BaseIdentity = .{ .pages = try conn.pageCount(sm.slot) };
+        // A count that moved already fails the check; the hash of the
+        // recorded pages is only read when they all exist.
+        if (id.pages != sm.base.pages) return id;
+        const page = gpa.alloc(u8, sm.page_size) catch return error.Io;
+        defer gpa.free(page);
+        var images: std.ArrayList(u32) = .empty;
+        defer images.deinit(gpa);
+        var off = sm.offset;
+        for (0..sm.npages) |_| {
+            images.append(gpa, std.mem.readInt(u32, sc.bytes[off..][0..4], .little)) catch return error.Io;
+            off += 4 + sm.page_size;
+        }
+        var set: std.ArrayList(u32) = .empty;
+        defer set.deinit(gpa);
+        try basePages(images.items, sm.ntrunc, id.pages, sm.page_size, &set);
+        var h = std.crypto.hash.Blake3.init(.{});
+        for (set.items) |p| {
+            if (zova_page_read(conn.db, schema.ptr, p, page.ptr, @intCast(page.len)) != c.SQLITE_OK) return error.Io;
+            hashPage(&h, p, page);
+        }
+        h.final(&id.hash);
+        if (id.pages > 0) {
+            if (zova_page_read(conn.db, schema.ptr, 1, page.ptr, @intCast(page.len)) != c.SQLITE_OK) return error.Io;
+            id.setHeader(page);
+        }
+        return id;
+    }
+
+    /// Resolution's base check (#405): every write member's identity now
+    /// equals the one its prepare recorded. A mismatch is an invariant
+    /// violation (coordinator condition C6), never an abort: nothing is
+    /// applied, the hold stays for investigation, and the resolution
+    /// fails with `ProtocolViolation`.
+    fn checkBase(conn: *Conn, sc: *const Sidecar) Error!void {
+        for (sc.members[0..sc.nmembers]) |*sm| {
+            const now = try conn.baseIdentityNow(sc, sm);
+            if (!now.eql(&sm.base)) {
+                conn.log("prepared {x}: member {d}'s base changed since the prepare (pages {d} -> {d})", .{ &sc.xid, sm.slot, sm.base.pages, now.pages });
+                conn.stats.base_mismatches += 1;
+                return error.ProtocolViolation;
+            }
+        }
+    }
 
     fn hexXid(xid: *const Xid) [32]u8 {
         return std.fmt.bytesToHex(xid.*, .lower);
@@ -6580,7 +6813,7 @@ pub const Conn = struct {
         return bufPrintZ(buf, "{s}" ++ sidecar_dir_suffix, .{main_path}) catch error.Io;
     }
 
-    fn sidecarPath(buf: []u8, main_path: []const u8, xid: *const Xid, tmp: bool) Error![:0]u8 {
+    pub fn sidecarPath(buf: []u8, main_path: []const u8, xid: *const Xid, tmp: bool) Error![:0]u8 {
         const hex = hexXid(xid);
         return bufPrintZ(buf, "{s}" ++ sidecar_dir_suffix ++ "/{s}" ++ sidecar_ext ++ "{s}", .{ main_path, @as([]const u8, &hex), if (tmp) ".tmp" else "" }) catch error.Io;
     }
@@ -6635,6 +6868,7 @@ pub const Conn = struct {
                 .ntrunc = std.mem.readInt(u32, r[8..12], .little),
                 .npages = std.mem.readInt(u32, r[12..16], .little),
                 .offset = off + sidecar_member_size,
+                .base = BaseIdentity.load(r),
             };
             if (m.slot >= max_members or sc.wmask & slotBit(m.slot) == 0 or m.page_size < 512 or m.page_size > 65536) return null;
             if (k > 0 and m.slot <= sc.members[k - 1].slot) return null;
@@ -6793,6 +7027,8 @@ pub const Conn = struct {
         std.mem.writeInt(u32, rec[4..8], page_size, .little);
         std.mem.writeInt(u32, rec[8..12], ntrunc, .little);
         std.mem.writeInt(u32, rec[12..16], @intCast(pgnos.items.len), .little);
+        const base = try conn.baseIdentityAt(m, saved, hdrSaltsEqual(&live, saved), fd, page_size, pgnos.items, ntrunc);
+        base.store(&rec);
         out.appendSlice(gpa, &rec) catch return error.Io;
         for (pgnos.items) |pgno| {
             const frame = latest.get(pgno).?;
@@ -6996,12 +7232,19 @@ pub const Conn = struct {
     /// error it is rolled back, and nothing of it stays. `Busy` at once
     /// when a member it read is write-held by another prepared transaction
     /// (the read-hold rule, #403): a no vote, which a retry after that
-    /// transaction resolves can turn into a prepare. While prepared, a
-    /// write to a member it holds gets `Busy` at once, with no wait on the
-    /// hold, in any transaction (`Refusal.held`); an optimistic
-    /// transaction stays open, its other work kept, but either resolution
-    /// writes the member past its cut, so it can only write it again in a
-    /// new transaction.
+    /// transaction resolves can turn into a prepare; unlike the refusal
+    /// below, it ends the transaction. While prepared, a write to a member
+    /// it holds gets `Busy` at once, whatever the busy timeout, with no
+    /// wait on the hold, in any transaction (`Refusal.held`). An
+    /// optimistic transaction stays open, its other work kept, but
+    /// retrying the refused write in it is not a valid retry: it gets
+    /// `Busy` while the hold lasts and `Conflict` after the resolution
+    /// (either resolution writes the member past its cut). The write needs
+    /// a new transaction, begun after the resolution.
+    ///
+    /// Each write member's sidecar record carries its base identity
+    /// (`BaseIdentity`, #405), which a commit resolution checks before it
+    /// applies anything.
     pub fn prepare(conn: *Conn, xid: Xid) PrepareError!void {
         if (c.sqlite3_get_autocommit(conn.db) != 0) return error.Misuse;
         errdefer if (c.sqlite3_get_autocommit(conn.db) == 0) {
@@ -7148,6 +7391,13 @@ pub const Conn = struct {
     /// and the prepare's markers, under its marker number), an abort by an
     /// aborted row. A retry returns the recorded outcome; a request for
     /// the other decision changes nothing and returns it too.
+    ///
+    /// A commit first checks each write member's base identity (#405):
+    /// if a member's base changed since the prepare, nothing is applied,
+    /// the sidecar and the hold stay, `Stats.base_mismatches` counts it
+    /// and the call fails with `ProtocolViolation`. That is an invariant
+    /// violation to investigate, not an abort: an abort, which applies
+    /// nothing, still resolves the transaction.
     pub fn resolveOutcome(conn: *Conn, xid: Xid, commit_it: bool) Error!Resolution {
         if (conn.mode != .cwal or conn.role != .writer or conn.replica or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         try conn.settleHold(&xid);
@@ -7201,6 +7451,7 @@ pub const Conn = struct {
                 outcome = .aborted;
                 recorded = true;
             } else {
+                if (!fault.mutated("prep-no-base-check")) try conn.checkBase(&sc);
                 try conn.applyImages(&sc);
                 // The images carry the prepare's markers and its committed
                 // outcome row: its number, not a new one.
@@ -7502,6 +7753,7 @@ pub const Conn = struct {
 /// The page module of the SQLite translation unit (src/zova_sqlite.c),
 /// through which a resolution applies a prepare's images (#401).
 extern fn zova_page_apply_register(db: ?*c.sqlite3) c_int;
+extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, out: ?*anyopaque, out_len: c_int) c_int;
 
 /// Outcome of the last recovery this process ran: "none", "rollback" or
 /// "refused".
