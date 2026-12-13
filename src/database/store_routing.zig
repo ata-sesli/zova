@@ -21,6 +21,7 @@ const c = sqlite.c;
 const Error = @import("types.zig").Error;
 const filesystem = @import("filesystem.zig");
 const available = @import("cwal_set.zig").available;
+const mutated = @import("cwal_set.zig").mutated;
 pub const node_state = if (available) @import("../cwal/node_state.zig") else struct {
     pub const State = void;
     pub const Override = void;
@@ -124,6 +125,7 @@ pub const Row = struct {
 /// directory, where one matches the row in every field; else the row's.
 pub fn resolve(routing: *const Routing, row: Row, buffer: []u8) Error![]const u8 {
     if (!available) return row.path;
+    if (mutated("route-no-override")) return row.path;
     const o = matching(routing, row) orelse return row.path;
     return std.fmt.bufPrint(buffer, "{s}/{s}", .{ routing.main_dir, o.path() }) catch error.CantOpen;
 }
@@ -135,7 +137,7 @@ pub fn matching(routing: *const Routing, row: Row) ?*const node_state.Override {
     const o = node.findOverride(row.slot) orelse return null;
     if (!std.mem.eql(u8, o.kind.role(), row.role)) return null;
     if (!std.mem.eql(u8, o.name(), row.name)) return null;
-    if (!hexEquals(&o.store_id, row.store_id)) return null;
+    if (!hexEquals(&o.store_id, row.store_id) and !mutated("route-any-store")) return null;
     if (!hexEquals(&o.bound_set_id, row.bound_set_id)) return null;
     return o;
 }

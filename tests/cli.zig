@@ -7454,6 +7454,35 @@ fn expectJsonBool(object: std.json.ObjectMap, key: []const u8, expected: bool) !
     try std.testing.expectEqual(expected, value.bool);
 }
 
+test "cli salvage of a set with node state writes a destination without one (#402)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "node.zova");
+    try createHealthyDatabase(db_path);
+    if (try zova.probeCommitProtocol(db_path) != .cwal) return error.SkipZigTest;
+    {
+        // An enable and a disable leave the node state, role disabled.
+        var db = try zova.Database.open(db_path);
+        defer db.deinit();
+        try db.enableReplication(.{});
+        try db.disableReplication();
+    }
+    var node_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try expectFileExists(std.Io.Dir.cwd(), try std.fmt.bufPrint(&node_buffer, "{s}-node", .{db_path}));
+
+    var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dest_path = try testingDbPath(&dest_buffer, tmp.sub_path[0..], "node-dest.zova");
+    var result = try runCli(&.{ "zova", "salvage", "--json", db_path, dest_path });
+    defer result.deinit();
+    try expectCliCode(&result, 0);
+    var dest_node_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try expectPathMissing(try std.fmt.bufPrint(&dest_node_buffer, "{s}-node", .{dest_path}));
+    var dest = try zova.Database.open(dest_path);
+    defer dest.deinit();
+    try std.testing.expect(!dest.replicationEnabled());
+}
+
 test "cli info, doctor, format and migrate report a replication-enabled set as cwal-2" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

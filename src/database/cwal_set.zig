@@ -2173,7 +2173,7 @@ pub fn adoptHistory(conn: *Conn, db: *sqlite.Database) Error!void {
     conn.setBusyTimeout(0);
     defer conn.setBusyTimeout(@intCast(wait_ms));
     adoptCommit(db, &cached.current.?) catch |err| switch (err) {
-        error.Busy, error.ReplicationBackpressure => return,
+        error.Busy, error.ReplicationBackpressure => if (!mutated("adopt-busy-fails")) return else return err,
         else => return err,
     };
     hit("adopt-committed");

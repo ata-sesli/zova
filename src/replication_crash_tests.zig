@@ -2347,6 +2347,22 @@ fn checkAdoption() !void {
     try testing.expectEqualSlices(u8, &status.history_id, &status.main_history_id.?);
 }
 
+/// A writer open that finds main busy skips history adoption and opens.
+fn checkBusyAdoption() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try nodeSet(&tmp, &buffer);
+    var holder = try Database.open(main);
+    defer holder.deinit();
+    try holder.remintHistory();
+    try holder.sqlite_db.beginImmediate();
+    defer holder.sqlite_db.rollback() catch {};
+    var db = try Database.open(main);
+    defer db.deinit();
+    try testing.expect((try db.replicationStatus(testing.allocator)).history_adoption_pending);
+}
+
 /// A main file replaced in place gets a new node id and invalidates the
 /// history.
 fn checkInstallation() !void {
@@ -2454,12 +2470,15 @@ fn expectCaught(mutation: []const u8, result: anyerror!void) !void {
     } else |_| {}
 }
 
-test "#402 mutations: skipped adoption, skipped installation check, ignored birth time, missing node state, a copied standby, a re-mint over a prepare and a mint that keeps a stale base are caught" {
+test "#402 mutations: skipped adoption, adoption failing on a busy main, a resolver that ignores overrides or store ids, skipped installation check, ignored birth time, missing node state, a copied standby, a re-mint over a prepare and a mint that keeps a stale base are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     var fx: Fixture = undefined;
     try fx.init();
     defer fx.deinit();
     try checkAdoption();
+    try checkBusyAdoption();
+    try node_state_tests.checkMatchingOverride();
+    try node_state_tests.checkMismatchedOverride();
     const installation = try ran(checkInstallation());
     const birth_time = try ran(checkBirthTime());
     try checkMissingNode();
@@ -2469,6 +2488,12 @@ test "#402 mutations: skipped adoption, skipped installation check, ignored birt
     defer cwal.fault.mutate = "";
     cwal.fault.mutate = "adopt-skip";
     try expectCaught("adopt-skip", checkAdoption());
+    cwal.fault.mutate = "adopt-busy-fails";
+    try expectCaught("adopt-busy-fails", checkBusyAdoption());
+    cwal.fault.mutate = "route-no-override";
+    try expectCaught("route-no-override", node_state_tests.checkMatchingOverride());
+    cwal.fault.mutate = "route-any-store";
+    try expectCaught("route-any-store", node_state_tests.checkMismatchedOverride());
     if (installation) {
         cwal.fault.mutate = "install-skip";
         try expectCaught("install-skip", checkInstallation());
