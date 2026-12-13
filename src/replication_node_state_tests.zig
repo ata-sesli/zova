@@ -432,3 +432,338 @@ test "a backup and a compacted copy carry no history id and no node state" {
         try testing.expect(try replication_identity.read(&db.sqlite_db) == null);
     }
 }
+
+/// Open `main` while `holder` keeps a write transaction on main: the
+/// open's history adoption finds main busy and is skipped, so the open
+/// succeeds with adoption still pending.
+fn openWhileMainBusy(holder: *Database, main: [:0]const u8) !Database.ReplicationStatus {
+    try holder.sqlite_db.beginImmediate();
+    defer holder.sqlite_db.rollback() catch {};
+    var db = try Database.open(main);
+    defer db.deinit();
+    return db.replicationStatus(testing.allocator);
+}
+
+test "adoption that finds main busy is skipped; re-mints and a disable complete meanwhile and the base stays main's id" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try testingDbPath(&buffer, tmp.sub_path[0..], "main.zova");
+    try createSet(main);
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.enableReplication(.{});
+    const first = (try db.replicationStatus(testing.allocator)).history_id;
+
+    // Each re-mint moves only the current id; the base stays the id main
+    // holds, however many re-mints come before adoption.
+    var previous = first;
+    for (0..3) |_| {
+        try db.remintHistory();
+        const busy = try openWhileMainBusy(&db, main);
+        try testing.expect(busy.history_adoption_pending);
+        try testing.expect(!busy.invalidated);
+        try testing.expectEqualSlices(u8, &first, &busy.main_history_id.?);
+        const node = (try node_state.read(main)).?;
+        try testing.expectEqualSlices(u8, &first, &node.base.?);
+        try testing.expect(!std.mem.eql(u8, &previous, &node.current.?));
+        previous = node.current.?;
+    }
+
+    // The next open that finds main free adopts the latest history.
+    db.deinit();
+    db = try Database.open(main);
+    const adopted = try db.replicationStatus(testing.allocator);
+    try testing.expect(!adopted.history_adoption_pending);
+    try testing.expect(!adopted.invalidated);
+    try testing.expectEqualSlices(u8, &previous, &adopted.main_history_id.?);
+
+    // A disable while adoption is pending completes and ends it; the next
+    // enable starts a valid history.
+    try db.remintHistory();
+    _ = try openWhileMainBusy(&db, main);
+    try db.disableReplication();
+    const disabled = (try node_state.read(main)).?;
+    try testing.expect(!disabled.history_adoption_pending);
+    try testing.expect(disabled.base == null);
+    try db.enableReplication(.{});
+    const again = try db.replicationStatus(testing.allocator);
+    try testing.expect(!again.invalidated);
+    try testing.expect(!again.history_adoption_pending);
+}
+
+// ---------------------------------------------------------------------
+// Routing end to end: each path that maps a bound store to a file, with
+// a matching override and with a mismatched one (r3-decisions 7.6). X2
+// writes no override, so these node states are written by hand.
+// ---------------------------------------------------------------------
+
+const RoutedSet = struct {
+    buffers: [4][std.fs.max_path_bytes]u8 = undefined,
+    dir: [:0]const u8 = undefined,
+    main: [:0]const u8 = undefined,
+    store: [:0]const u8 = undefined,
+    moved: [:0]const u8 = undefined,
+
+    /// `<sub>/main.zova`, a CWAL set bound to the vector store `images`
+    /// at `<sub>/store.zova`, closed. A named store, so that `backupTo` and
+    /// `compactTo` copy it into a file of its own.
+    fn init(self: *RoutedSet, tmp: *std.testing.TmpDir, sub: []const u8) !void {
+        self.dir = try testingDbPath(&self.buffers[0], tmp.sub_path[0..], sub);
+        try std.Io.Dir.cwd().createDirPath(io(), self.dir);
+        try self.paths();
+        try zova.createVectorStore(self.store);
+        var db = try Database.create(self.main);
+        defer db.deinit();
+        try testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try db.bindNamedStore(.vector, "images", self.store);
+        try db.exec("create table t(x); insert into t values (1)");
+    }
+
+    /// The paths under `dir`, after `dir` has moved.
+    fn paths(self: *RoutedSet) !void {
+        self.main = try std.fmt.bufPrintSentinel(&self.buffers[1], "{s}/main.zova", .{self.dir}, 0);
+        self.store = try std.fmt.bufPrintSentinel(&self.buffers[2], "{s}/store.zova", .{self.dir}, 0);
+        self.moved = try std.fmt.bufPrintSentinel(&self.buffers[3], "{s}/moved/store.zova", .{self.dir}, 0);
+    }
+
+    /// Move the store's file, and any file beside it named after it, to
+    /// `moved/` (same file system: the same inodes).
+    fn moveStore(self: *const RoutedSet) !void {
+        var moved_dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        try std.Io.Dir.cwd().createDirPath(io(), try std.fmt.bufPrint(&moved_dir_buffer, "{s}/moved", .{self.dir}));
+        var dir = try std.Io.Dir.cwd().openDir(io(), self.dir, .{ .iterate = true });
+        defer dir.close(io());
+        var names: [8][64]u8 = undefined;
+        var lens: [8]usize = undefined;
+        var count: usize = 0;
+        var iterator = dir.iterate();
+        while (try iterator.next(io())) |entry| {
+            if (entry.kind != .file or !std.mem.startsWith(u8, entry.name, "store.zova")) continue;
+            @memcpy(names[count][0..entry.name.len], entry.name);
+            lens[count] = entry.name.len;
+            count += 1;
+        }
+        try testing.expect(count >= 1);
+        for (names[0..count], lens[0..count]) |*name, len| {
+            var to: [80]u8 = undefined;
+            try std.Io.Dir.rename(dir, name[0..len], dir, try std.fmt.bufPrint(&to, "moved/{s}", .{name[0..len]}), io());
+        }
+    }
+
+    /// Write a node state for the set whose override for the vector store
+    /// names `moved/store.zova`; `matching` false gives it another store id.
+    fn forgeOverride(self: *const RoutedSet, matching: bool) !void {
+        var store_id: [32]u8 = undefined;
+        var bound_set_id: [32]u8 = undefined;
+        var slot: u8 = undefined;
+        {
+            var db = try Database.open(self.main);
+            defer db.deinit();
+            var stores = try db.listStores(testing.allocator);
+            defer stores.deinit(testing.allocator);
+            try testing.expectEqual(@as(usize, 1), stores.items.len);
+            _ = try std.fmt.hexToBytes(&store_id, stores.items[0].store_id);
+            _ = try std.fmt.hexToBytes(&bound_set_id, stores.items[0].bound_set_id);
+            slot = stores.items[0].slot;
+        }
+        if (!matching) store_id[0] ^= 0xff;
+        const id = cwal.fileId(self.main.ptr).?;
+        var node: node_state.State = (try node_state.read(self.main)) orelse .{
+            .node_id = node_state.newNodeId(),
+            .install_dev = id.dev,
+            .install_ino = id.ino,
+            .install_btime = id.btime,
+        };
+        node.putOverride(try node_state.Override.init(slot, .vector_store, "images", store_id, bound_set_id, 1, "moved/store.zova"));
+        try node_state.write(self.main, &node);
+    }
+};
+
+/// Whether `a` and `b` name the same file (one may be absolute).
+fn expectSameFile(a: []const u8, b: []const u8) !void {
+    var a_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var b_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const a_len = try std.Io.Dir.cwd().realPathFile(io(), a, &a_buffer);
+    const b_len = try std.Io.Dir.cwd().realPathFile(io(), b, &b_buffer);
+    try testing.expectEqualStrings(a_buffer[0..a_len], b_buffer[0..b_len]);
+}
+
+/// The store `images` that `db` has bound is the file `expected`: as its
+/// binding resolves, as the store list has it and as SQLite attached it.
+fn expectStoreAt(db: *Database, expected: []const u8) !void {
+    var info = (try db.namedStoreInfo(testing.allocator, .vector, "images")).?;
+    defer info.deinit(testing.allocator);
+    try expectSameFile(expected, info.path);
+    var stores = try db.listStores(testing.allocator);
+    defer stores.deinit(testing.allocator);
+    try expectSameFile(expected, stores.items[0].path);
+    const schema = info.schema();
+    const attached = sqlite.c.sqlite3_db_filename(db.sqlite_db.handle, schema.sqliteName());
+    if (attached != null and std.mem.span(attached).len != 0) try expectSameFile(expected, std.mem.span(attached));
+}
+
+/// Every path that maps the bound store to a file finds it at `expected`:
+/// open and attach, a read-only open, the inspection open (`inspect`,
+/// `doctor`), the salvage open, maintenance, and the store copies of
+/// `backupTo` and `compactTo`.
+fn expectEveryPathAt(set: *const RoutedSet, tmp: *std.testing.TmpDir, expected: []const u8) !void {
+    const registry = zova.bundledExtensionRegistry();
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try expectStoreAt(&db, expected);
+        _ = try db.checkpoint(.passive);
+        _ = try db.reclaimSpace(.{});
+        try db.vacuum();
+        try expectStoreAt(&db, expected);
+
+        var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+        const backup = try testingDbPath(&buffers[0], tmp.sub_path[0..], "copies/backup.zova");
+        const compact = try testingDbPath(&buffers[1], tmp.sub_path[0..], "copies/compact.zova");
+        try std.Io.Dir.cwd().deleteTree(io(), std.fs.path.dirname(backup).?);
+        try std.Io.Dir.cwd().createDirPath(io(), std.fs.path.dirname(backup).?);
+        try db.backupTo(backup, .{});
+        try db.compactTo(compact, .{});
+        for ([_][:0]const u8{ backup, compact }) |copy| {
+            try testing.expect(try node_state.read(copy) == null);
+            var copied = try Database.open(copy);
+            defer copied.deinit();
+            var info = (try copied.namedStoreInfo(testing.allocator, .vector, "images")).?;
+            defer info.deinit(testing.allocator);
+            try testing.expect(std.mem.startsWith(u8, info.path, std.fs.path.dirname(backup).?));
+        }
+    }
+    {
+        var db = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer db.deinit();
+        try expectStoreAt(&db, expected);
+    }
+    {
+        var db = try Database.openForExtensionInspectionWithExtensions(set.main, .{}, registry);
+        defer db.deinit();
+        try expectStoreAt(&db, expected);
+    }
+    {
+        var db = try Database.openRefusedCwalSetForSalvageWithExtensions(set.main, registry);
+        defer db.deinit();
+        try expectStoreAt(&db, expected);
+    }
+}
+
+/// A matching override routes every path to the store's new file. Also
+/// run by the #402 mutation test (`route-no-override`).
+pub fn checkMatchingOverride() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: RoutedSet = .{};
+    try set.init(&tmp, "set");
+    try set.forgeOverride(true);
+    try set.moveStore();
+    try expectEveryPathAt(&set, &tmp, set.moved);
+}
+
+test "routing: a matching override routes every path to the store's new file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkMatchingOverride();
+}
+
+/// A mismatched override is inert on every path. Also run by the #402
+/// mutation test (`route-any-store`).
+pub fn checkMismatchedOverride() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: RoutedSet = .{};
+    try set.init(&tmp, "set");
+    try set.forgeOverride(false);
+    // A file at the override's path that is no store: using it would fail.
+    try std.Io.Dir.cwd().createDirPath(io(), std.fs.path.dirname(set.moved).?);
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = set.moved, .data = "not a store" });
+    try expectEveryPathAt(&set, &tmp, set.store);
+}
+
+test "routing: a mismatched override is inert on every path; main's row names the file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkMismatchedOverride();
+}
+
+test "routing: a damaged node state fails closed on open and on salvage, never falling back to main's paths" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: RoutedSet = .{};
+    try set.init(&tmp, "set");
+    try set.forgeOverride(true);
+    var node_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const node_path = try std.fmt.bufPrint(&node_buffer, "{s}-node", .{set.main});
+    const bytes = try readFile(node_path);
+    defer testing.allocator.free(bytes);
+    bytes[40] ^= 0x01;
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = node_path, .data = bytes });
+    try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+    try testing.expectError(error.CommitSetNeedsRepair, Database.openRefusedCwalSetForSalvageWithExtensions(set.main, zova.bundledExtensionRegistry()));
+}
+
+test "relocation: a set whose directory is renamed keeps its node id, its history and its overrides" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: RoutedSet = .{};
+    try set.init(&tmp, "set");
+    var history: replication_identity.HistoryId = undefined;
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.enableReplication(.{});
+        history = (try db.replicationStatus(testing.allocator)).history_id;
+    }
+    try set.forgeOverride(true);
+    try set.moveStore();
+    const before = (try node_state.read(set.main)).?;
+
+    var renamed_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const renamed = try testingDbPath(&renamed_buffer, tmp.sub_path[0..], "renamed");
+    try std.Io.Dir.rename(std.Io.Dir.cwd(), set.dir, std.Io.Dir.cwd(), renamed, io());
+    set.dir = renamed;
+    try set.paths();
+
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    const after = (try node_state.read(set.main)).?;
+    try testing.expectEqualSlices(u8, &before.node_id, &after.node_id);
+    const status = try db.replicationStatus(testing.allocator);
+    try testing.expect(status.enabled);
+    try testing.expect(!status.invalidated);
+    try testing.expectEqualSlices(u8, &history, &status.history_id);
+    try expectStoreAt(&db, set.moved);
+}
+
+test "repair: an interrupted enable or disable refuses a reader and is finished by a writer that has the set alone" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]node_state.Role{ .enabling, .disabling }) |role| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const main = try testingDbPath(&buffer, tmp.sub_path[0..], "main.zova");
+        try createSet(main);
+        {
+            var db = try Database.open(main);
+            defer db.deinit();
+            try db.enableReplication(.{});
+        }
+        var node = (try node_state.read(main)).?;
+        node.role = role;
+        try node_state.write(main, &node);
+
+        try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(main, .{ .read_only = true }));
+        {
+            var db = try Database.open(main);
+            defer db.deinit();
+            try testing.expect(!db.replicationEnabled());
+        }
+        try testing.expectEqual(node_state.Role.disabled, (try node_state.read(main)).?.role);
+        var reader = try Database.openWithOptions(main, .{ .read_only = true });
+        reader.deinit();
+    }
+}
