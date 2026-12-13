@@ -165,7 +165,7 @@ pub const Stats = struct {
     /// Entries appended from the snapshot run and from the backlog.
     run_entries: u64 = 0,
     backlog_entries: u64 = 0,
-    /// Snapshots taken: one, plus one per consumer expiry or reset.
+    /// Snapshots taken: one, plus one per consumer expiry.
     snapshots: u64 = 0,
     /// Writer exclusion of the longest batch and of all batches (from
     /// holding the write lock to the end of `commit`), and the start's

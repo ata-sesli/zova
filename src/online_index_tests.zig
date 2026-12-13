@@ -594,6 +594,28 @@ test "online index: a reset or an untrack fails the build and leaves a valid par
     }
 }
 
+/// Whether a reset of the table's history fails a running build.
+fn resetFails(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    var w: Workload = .{ .rng = .init(17), .shape = .ipk, .rows = 200 };
+    try w.fill(&m);
+    var options = fixed_25;
+    options.mutation = mutation;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
+    defer build.deinit();
+    try testing.expect(!try build.step());
+    try m.tracker.reset(build.id);
+    try w.burst(&m, 10);
+    return if (build.step()) |_| false else |err| err == error.IncarnationChanged;
+}
+
+test "online index: reset-resnapshots is detected" {
+    try testing.expect(try resetFails(.none));
+    try testing.expect(!try resetFails(.reset_resnapshots));
+}
+
 test "online index: an expired consumer snapshots again from the bound" {
     var m = try Conn.memory();
     defer m.deinit();
