@@ -730,7 +730,8 @@ const LockHolder = struct {
 const LockWait = struct {
     /// The step's error, if it failed.
     err: ?anyerror,
-    /// From the holder's commit to the end of the step that waited for it.
+    /// From the holder's commit to the step taking the lock (0: it did
+    /// not). Not to the step's end, which adds the batch's commits.
     after_release_ns: u64,
     /// From the start of that step to its end.
     step_ns: u64,
@@ -771,7 +772,7 @@ fn lockWait(mutation: online.Mutation, hold_ms: i64, timeout_ms: u32) !LockWait 
     if (holder.err) |err| return err;
     const result: LockWait = .{
         .err = if (stepped) |_| null else |err| err,
-        .after_release_ns = end -| holder.released_ns.load(.acquire),
+        .after_release_ns = if (stepped) |_| build.last.held_at_ns -| holder.released_ns.load(.acquire) else |_| 0,
         .step_ns = end - t0,
         .timeout_ms = try m.int("pragma busy_timeout", .{}),
     };
@@ -833,6 +834,10 @@ fn pausesOnlyForWriters(mutation: online.Mutation) !bool {
     try w.burst(&m, 10);
     try testing.expect(!try build.step());
     if (build.resume_ns == 0) return false;
+    // The pause owed is one batch's lock time: a test thread descheduled
+    // that long would find it over. The step must still pause when it owes
+    // one.
+    build.resume_ns = @max(build.resume_ns, nowNs() + 20 * std.time.ns_per_ms);
     try testing.expect(!try build.step());
     if (build.stats.pauses != 1 or build.stats.pause_ns == 0) return false;
     while (!try build.step()) {}
@@ -846,15 +851,22 @@ test "online index: a build pauses between batches only while writers write" {
     try testing.expect(!try pausesOnlyForWriters(.pause_always));
 }
 
-/// A writer that never waits for the lock (busy timeout 0) and counts its
-/// commits that both start and end within [from_ns, to_ns].
+/// A writer that never waits for the lock (busy timeout 0) and records when
+/// each of its transactions began and committed.
 const EagerWriter = struct {
     conn: *Conn,
-    from_ns: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
-    to_ns: std.atomic.Value(u64) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
-    inside: usize = 0,
+    commits: std.ArrayList([2]u64) = .empty,
     err: ?anyerror = null,
+
+    /// Commits that both began and ended within [from_ns, to_ns].
+    fn inside(e: *const EagerWriter, from_ns: u64, to_ns: u64) usize {
+        var n: usize = 0;
+        for (e.commits.items) |t| {
+            if (t[0] >= from_ns and t[1] <= to_ns) n += 1;
+        }
+        return n;
+    }
 
     fn run(e: *EagerWriter) void {
         e.loop() catch |err| {
@@ -873,15 +885,15 @@ const EagerWriter = struct {
             try e.conn.execf("insert into t(id, a, b, c) values ({d}, 1, 'eager', 0.25)", .{next});
             next += 1;
             try e.conn.db.exec("commit");
-            const t1 = nowNs();
-            if (t0 >= e.from_ns.load(.acquire) and t1 <= e.to_ns.load(.acquire)) e.inside += 1;
+            try e.commits.append(testing.allocator, .{ t0, nowNs() });
         }
     }
 };
 
-/// Commits an eager writer makes inside a build's pause (from 5 ms after
-/// the pause starts, when the step has taken the lock if it pauses inside
-/// its transaction, to 1 ms before it ends), and the pause's length.
+/// Commits an eager writer makes inside a build's pause (from 1 ms after
+/// it begins to 1 ms before it ends, as the build recorded them: with
+/// `pause-in-transaction` it begins when the batch has the lock), and the
+/// pause's length.
 fn commitsInPause(mutation: online.Mutation) !struct { commits: usize, pause_ns: u64 } {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -908,19 +920,20 @@ fn commitsInPause(mutation: online.Mutation) !struct { commits: usize, pause_ns:
     var other = try Conn.file(path);
     defer other.deinit();
     var eager: EagerWriter = .{ .conn = &other };
-    const start = nowNs();
-    const pause_ns = build.resume_ns -| start;
-    eager.from_ns.store(start + 5 * std.time.ns_per_ms, .release);
-    eager.to_ns.store(build.resume_ns -| std.time.ns_per_ms, .release);
+    defer eager.commits.deinit(testing.allocator);
     const thread = try std.Thread.spawn(.{}, EagerWriter.run, .{&eager});
     const stepped = build.step();
     eager.stop.store(true, .release);
     thread.join();
     if (eager.err) |err| return err;
     try testing.expect(!try stepped);
+    const pause_at = build.last.pause_at_ns;
+    const pause_ns = build.last.pause_ns;
+    try testing.expect(pause_at != 0);
+    const commits = eager.inside(pause_at + std.time.ns_per_ms, (pause_at + pause_ns) -| std.time.ns_per_ms);
     while (!try build.step()) {}
     try testing.expect(try integrityOk(m.db));
-    return .{ .commits = eager.inside, .pause_ns = pause_ns };
+    return .{ .commits = commits, .pause_ns = pause_ns };
 }
 
 test "online index: a pause holds no lock" {
@@ -954,7 +967,14 @@ test "online index: a timeout or a stop during a pause leaves the build as betwe
         try w.burst(&m, 10);
         try testing.expect(!try build.step());
         try testing.expect(build.resume_ns != 0);
-        var holder: LockHolder = .{ .path = path, .hold_ms = 600 };
+        // The pause owed is 9 times the last batch's lock time, its fsyncs
+        // included: unbounded. Owe at least 100 ms, so the step still
+        // pauses once the holder has the lock, and hold the lock 400 ms
+        // past the pause and the 50 ms busy timeout.
+        const now = nowNs();
+        build.resume_ns = @max(build.resume_ns, now + 100 * std.time.ns_per_ms);
+        const owed_ms: i64 = @intCast((build.resume_ns - now) / std.time.ns_per_ms + 1);
+        var holder: LockHolder = .{ .path = path, .hold_ms = owed_ms + 50 + 400 };
         const thread = try std.Thread.spawn(.{}, LockHolder.run, .{&holder});
         while (!holder.held.load(.acquire)) std.atomic.spinLoopHint();
         const failed = build.step();

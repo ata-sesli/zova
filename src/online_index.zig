@@ -232,6 +232,10 @@ pub const BatchCosts = struct {
     entries: u64 = 0,
     /// Tracking-log changes it applied to the backlog.
     changes: i64 = 0,
+    /// When it took the write lock and when its pause began (0: none),
+    /// on the monotonic clock.
+    held_at_ns: u64 = 0,
+    pause_at_ns: u64 = 0,
     /// Waiting for the write lock (`begin immediate`).
     wait_ns: u64 = 0,
     /// Holding the lock: reading the tracking log and applying it to the
@@ -474,9 +478,11 @@ pub const Build = struct {
         if (self.done) return true;
         const now = monotonicNs();
         var paused: u64 = 0;
+        var pause_at: u64 = 0;
         if (self.resume_ns > now) {
             const owed = self.resume_ns - now;
             paused = owed;
+            if (self.options.mutation != .pause_in_transaction) pause_at = now;
             self.stats.pauses += 1;
             self.stats.pause_ns += owed;
             if (self.options.mutation == .pause_in_transaction) self.pause_inside_ns = owed else sleepNs(owed);
@@ -505,6 +511,7 @@ pub const Build = struct {
         };
         const elapsed = self.hold_ns;
         self.last.pause_ns = paused;
+        if (pause_at != 0) self.last.pause_at_ns = pause_at;
         self.stats.max_wait_ns = @max(self.stats.max_wait_ns, monotonicNs() - t0 - elapsed);
         self.stats.batches += 1;
         self.stats.total_batch_ns += elapsed;
@@ -815,7 +822,9 @@ pub const Build = struct {
         try db.beginDeclared(Footprint.main);
         const held = monotonicNs();
         self.last.wait_ns = held - asked;
+        self.last.held_at_ns = held;
         if (self.pause_inside_ns != 0) {
+            self.last.pause_at_ns = held;
             sleepNs(self.pause_inside_ns);
             self.pause_inside_ns = 0;
         }
