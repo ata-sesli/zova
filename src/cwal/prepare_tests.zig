@@ -861,6 +861,51 @@ test "prepare: a file-level copy with a live sidecar refuses writer opens; the o
     try scenarioCopied();
 }
 
+/// A main file created again in place (ext4 reuses its inode number at
+/// once) is another installation only by its birth time. Recorded as a
+/// sidecar whose birth time is not main's: a writer open refuses it, and
+/// with the recorded time restored the original resolves it. Skips where
+/// the file system reports no birth time.
+fn scenarioBirthTime() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    {
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        try prepareRows(w, xidOf(14));
+    }
+    var buf: [1100]u8 = undefined;
+    const path = try cwal.Conn.sidecarPath(&buf, set.paths[0], &xidOf(14), false);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), path, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(bytes);
+    const btime = std.mem.readInt(u64, bytes[72..80], .little);
+    if (btime == 0) return error.SkipZigTest;
+    try std.testing.expectEqual(cwal.fileId(set.paths[0].ptr).?.btime, btime);
+    try rewriteBirthTime(path, bytes, btime +% 1);
+    try std.testing.expect(!cwal.Conn.sidecarInstalled(set.paths[0], &xidOf(14)));
+    try expectOpenRefused(set.slice());
+    try rewriteBirthTime(path, bytes, btime);
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(14), true)).outcome);
+    try expectRows(w, .committed);
+}
+
+/// Write `bytes`, a sidecar, to `path` with `btime` as main's birth time
+/// and its CRC recomputed.
+fn rewriteBirthTime(path: []const u8, bytes: []u8, btime: u64) !void {
+    std.mem.writeInt(u64, bytes[72..80], btime, .little);
+    const crc = std.hash.crc.@"CRC-32/ISCSI".hash(bytes[0 .. bytes.len - 4]);
+    std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], crc, .little);
+    try std.Io.Dir.cwd().writeFile(std.Io.Threaded.global_single_threaded.io(), .{ .sub_path = path, .data = bytes });
+}
+
+test "prepare: a sidecar records main's birth time; another birth time is another installation" {
+    registerOnce();
+    try scenarioBirthTime();
+}
+
 /// A resolver killed after its outcome commit, before its unlink or its
 /// release: the next writer's open releases the hold (and removes the
 /// sidecar) with no resolution call.
@@ -1109,6 +1154,7 @@ const mutations = [_]struct { name: []const u8, scenario: *const fn () anyerror!
     .{ .name = "prep-no-base-check", .scenario = scenarioBaseChangedGrown },
     .{ .name = "prep-remove-held-ok", .scenario = scenarioRemoveHeld },
     .{ .name = "prep-no-install-check", .scenario = scenarioCopied },
+    .{ .name = "prep-install-no-btime", .scenario = scenarioBirthTime },
     .{ .name = "prep-no-sweep", .scenario = sweepCases },
     .{ .name = "prep-no-store-check", .scenario = scenarioStoreCommit },
     .{ .name = "prep-no-store-check", .scenario = scenarioStoreAbort },
