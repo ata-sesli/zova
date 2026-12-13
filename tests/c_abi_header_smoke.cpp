@@ -91,9 +91,12 @@ static_assert(ZOVA_REPLICATION_REASON_NONE == 0 && ZOVA_REPLICATION_REASON_COPY_
 static_assert(sizeof(zova_database_set_replication_options_request) == 32 &&
                   offsetof(zova_database_set_replication_options_request, options) == 8,
               "set replication options request layout is stable");
-static_assert(sizeof(zova_replication_status) == 80 && offsetof(zova_replication_status, invalidation_reason) == 4 &&
+static_assert(sizeof(zova_replication_status) == 120 && offsetof(zova_replication_status, invalidation_reason) == 4 &&
                   offsetof(zova_replication_status, history_id) == 8 && offsetof(zova_replication_status, last_k) == 40 &&
-                  offsetof(zova_replication_status, invalidation_time_ms) == 72,
+                  offsetof(zova_replication_status, invalidation_time_ms) == 72 &&
+                  offsetof(zova_replication_status, history_adoption_pending) == 80 &&
+                  offsetof(zova_replication_status, path_adoption_pending) == 84 &&
+                  offsetof(zova_replication_status, main_history_id) == 88,
               "replication status layout is stable");
 static_assert(sizeof(zova_database_replication_status_request) == 16 &&
                   offsetof(zova_database_replication_status_request, out_status) == 8,

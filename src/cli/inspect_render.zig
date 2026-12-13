@@ -131,6 +131,8 @@ pub fn writeReplicationText(writer: *std.Io.Writer, replication: ?ReplicationSum
             try writer.print("replication_copy_lag_bytes: {d}\n", .{status.copy_lag_bytes});
             try writer.print("replication_retained_bytes: {d}\n", .{status.retained_bytes});
             try writer.print("replication_producer: {s}\n", .{if (status.producer_running) "running" else "stopped"});
+            try writer.print("replication_history_adoption: {s}\n", .{if (status.history_adoption_pending) "pending" else "done"});
+            try writer.print("replication_path_adoption_pending: {d}\n", .{status.path_adoption_pending});
             if (status.invalidated) {
                 try writer.print("replication_invalidated: {s} (last valid {d}, at {d} ms)\n", .{ @tagName(status.invalidation_reason), status.invalidation_last_valid_k, status.invalidation_time_ms });
             } else {
@@ -153,7 +155,7 @@ pub fn writeReplicationJson(writer: *std.Io.Writer, replication: ReplicationSumm
     switch (replication) {
         .source => |status| {
             const id = std.fmt.bytesToHex(status.history_id, .lower);
-            try writer.print("{{\"role\": \"source\", \"history_id\": \"{s}\", \"last_k\": {d}, \"copy_lag_bytes\": {d}, \"retained_bytes\": {d}, \"producer_running\": {}, \"invalidation\": ", .{ &id, status.last_k, status.copy_lag_bytes, status.retained_bytes, status.producer_running });
+            try writer.print("{{\"role\": \"source\", \"history_id\": \"{s}\", \"last_k\": {d}, \"copy_lag_bytes\": {d}, \"retained_bytes\": {d}, \"producer_running\": {}, \"history_adoption_pending\": {}, \"path_adoption_pending\": {d}, \"invalidation\": ", .{ &id, status.last_k, status.copy_lag_bytes, status.retained_bytes, status.producer_running, status.history_adoption_pending, status.path_adoption_pending });
             if (status.invalidated) {
                 try writer.print("{{\"reason\": \"{s}\", \"last_valid_k\": {d}, \"time_ms\": {d}}}}}", .{ @tagName(status.invalidation_reason), status.invalidation_last_valid_k, status.invalidation_time_ms });
             } else {

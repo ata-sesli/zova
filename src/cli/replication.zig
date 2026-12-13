@@ -434,6 +434,13 @@ fn writeReplicationStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []
             try stdout.print("copy lag bytes: {d}\n", .{status.copy_lag_bytes});
             try stdout.print("retained bytes: {d}\n", .{status.retained_bytes});
             try stdout.print("producer: {s}\n", .{if (status.producer_running) "running" else "stopped"});
+            if (status.history_adoption_pending) {
+                const main_id = if (status.main_history_id) |m| std.fmt.bytesToHex(m, .lower) else @as([32]u8, @splat('0'));
+                try stdout.print("history adoption: pending (main {s})\n", .{if (status.main_history_id != null) @as([]const u8, &main_id) else "none"});
+            } else {
+                try stdout.writeAll("history adoption: done\n");
+            }
+            try stdout.print("path adoption pending: {d}\n", .{status.path_adoption_pending});
             if (status.invalidated) {
                 try stdout.print("invalidated: {s} (last valid {d}, at {d} ms)\n", .{ reason, status.invalidation_last_valid_k, status.invalidation_time_ms });
             } else {
@@ -451,6 +458,13 @@ fn writeReplicationStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []
             try stdout.print(",\n  \"history_id\": \"{s}\",\n  \"last_k\": {d}", .{ id, status.last_k });
             try stdout.print(",\n  \"copy_lag_bytes\": {d},\n  \"retained_bytes\": {d}", .{ status.copy_lag_bytes, status.retained_bytes });
             try stdout.print(",\n  \"producer_running\": {}", .{status.producer_running});
+            try stdout.print(",\n  \"history_adoption_pending\": {}", .{status.history_adoption_pending});
+            if (status.main_history_id) |m| {
+                try stdout.print(",\n  \"main_history_id\": \"{s}\"", .{&std.fmt.bytesToHex(m, .lower)});
+            } else {
+                try stdout.writeAll(",\n  \"main_history_id\": null");
+            }
+            try stdout.print(",\n  \"path_adoption_pending\": {d}", .{status.path_adoption_pending});
             if (status.invalidated) {
                 try stdout.print(",\n  \"invalidation\": {{\"reason\": \"{s}\", \"last_valid_k\": {d}, \"time_ms\": {d}}}\n}}\n", .{ reason, status.invalidation_last_valid_k, status.invalidation_time_ms });
             } else {

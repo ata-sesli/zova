@@ -885,7 +885,7 @@ pub fn build(b: *std.Build) void {
         "test-replication",
         "Run replication format, identity, state file, source history, cuts, sidecar, standby, token, retention, export and protection tests",
         "src/test_replication_root.zig",
-        &.{ "replication_format_tests", "database_replication_identity_tests", "replication_state_tests", "replication_source_tests", "replication_history_tests", "replication_producer_tests", "replication_sidecar_tests", "replication_map_tests", "replication_standby_tests", "replication_token_tests", "replication_retention_tests", "replication_export_tests", "database_replication_protection_tests" },
+        &.{ "replication_format_tests", "database_replication_identity_tests", "replication_state_tests", "replication_source_tests", "replication_history_tests", "replication_producer_tests", "replication_sidecar_tests", "replication_map_tests", "replication_standby_tests", "replication_token_tests", "replication_retention_tests", "replication_export_tests", "database_replication_protection_tests", "replication_node_state_tests" },
         target,
         optimize,
         zova_build_options,

@@ -8,6 +8,8 @@ const std = @import("std");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const replication_identity = @import("database/replication_identity.zig");
+const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else struct {};
+const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
@@ -105,7 +107,13 @@ fn expectDisabled(paths: *const Paths, rows: i64) !void {
         defer db.deinit();
         try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
         try std.testing.expect(!db.replicationEnabled());
-        try std.testing.expect(try replication_identity.read(&db.sqlite_db) == null);
+        // Main keeps any history id it adopted (#402: transitions write no
+        // page of main); the node state names no history.
+        if (try node_state.read(paths.main)) |node| {
+            try std.testing.expectEqual(node_state.Role.disabled, node.role);
+            try std.testing.expect(node.current == null);
+            try std.testing.expect(!node.history_adoption_pending);
+        }
         try std.testing.expectEqual(rows, try queryCount(&db, "select count(*) from t"));
     }
     for ([_][:0]const u8{ paths.main, paths.store }) |path| {
@@ -239,8 +247,7 @@ test "enable removes a leftover replication state directory" {
     var paths: Paths = .{};
     try paths.init(&tmp);
     try createCwalSet(&paths);
-    // What a disable leaves when it stops before removing the state file,
-    // with a state that names another history.
+    // A state directory with a state that names another history.
     try std.testing.expectEqual(@as(c_int, 0), std.c.mkdir(paths.state_dir.ptr, 0o755));
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const state = try std.fmt.bufPrintSentinel(&buffer, "{s}/state", .{paths.state_dir}, 0);
@@ -249,6 +256,16 @@ test "enable removes a leftover replication state directory" {
         try std.testing.expect(fd >= 0);
         _ = std.c.write(fd, "stale", 5);
         _ = std.c.close(fd);
+    }
+    // Without node state it is no leftover of this node: a copy, fail
+    // closed (#402).
+    try std.testing.expectError(error.CommitSetNeedsRepair, Database.open(paths.main));
+    try std.testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(paths.main, .{ .read_only = true }));
+    // With the node state a disable leaves, the open removes it.
+    {
+        const id = cwal.fileId(paths.main.ptr).?;
+        var node: node_state.State = .{ .node_id = node_state.newNodeId(), .install_dev = id.dev, .install_ino = id.ino, .role = .disabling };
+        try node_state.write(paths.main, &node);
     }
     var db = try Database.open(paths.main);
     defer db.deinit();
@@ -585,7 +602,7 @@ test "Zova's own paths read a replication-enabled set and keep its protection" {
     // Raw probes read through the CWAL VFS, frames included.
     try std.testing.expect(try zova.isReplicationProtected(paths.main));
     try std.testing.expect(try zova.isReplicationProtected(paths.store));
-    try std.testing.expectEqual(zova.CommitProtocolProbe.cwal2_repl, try zova.classifyCommitProtocol(paths.main));
+    try std.testing.expectEqual(zova.CommitProtocolProbe.cwal2, try zova.classifyCommitProtocol(paths.main));
     try std.testing.expectEqual(zova.FormatCompatibility.current, (try zova.probeDatabaseFormat(paths.main)).compatibility);
     {
         var raw = try zova.openSqliteReadOnly(paths.store);

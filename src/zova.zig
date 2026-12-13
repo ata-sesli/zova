@@ -1580,6 +1580,8 @@ pub const Database = struct {
             try cwal_set.finishReplicationTransition(conn, &raw);
         }
 
+        // A copied, restored or moved set is a new node (#402).
+        try cwal_set.checkInstallation(conn);
         try enableForeignKeys(&raw);
         // Validate in one read transaction: outside one, each statement
         // would begin its own read of every member (#303).
@@ -1608,6 +1610,8 @@ pub const Database = struct {
         }
         try raw.commit();
         validated = true;
+        // Main adopts a history the node state minted (#402), unless busy.
+        try cwal_set.adoptHistory(conn, &raw);
         if (options.read_only) try raw.setQueryOnly(true);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
@@ -1817,14 +1821,27 @@ pub const Database = struct {
         /// with one-second precision. The state file keeps whole seconds,
         /// so the value is always a multiple of 1000.
         invalidation_time_ms: i64 = 0,
+        /// Main has not adopted `history_id` yet (#402): its own history
+        /// id, `main_history_id`, is the one it held before the last
+        /// enable or re-mint. Adoption is a commit of main that never waits;
+        /// a busy main or a prepared transaction holding it defers it.
+        history_adoption_pending: bool = false,
+        /// Main's `history_id`, which equals `history_id` once adopted.
+        main_history_id: ?[16]u8 = null,
+        /// The slots whose store file the node state routes elsewhere than
+        /// main's row names, until main adopts the path (#406).
+        path_adoption_pending: u32 = 0,
     };
 
-    /// Enable replication on the CWAL set this handle has open: switch main
-    /// to `commit_protocol = 'cwal-2-repl'` with a new `history_id`,
+    /// Enable replication on the CWAL set this handle has open: name a new
+    /// history in the node state `<main>-node` (role `enabling`),
     /// checkpoint every member (TRUNCATE), protect every file of the set
     /// (P3: each WAL under the hidden name `<file>-zwal`, page-1 bytes
-    /// 18/19 = 3 on disk), and create the replication state file
-    /// `<main>-repl/state`; then open the set again through this handle.
+    /// 18/19 = 3 on disk), create the replication state file
+    /// `<main>-repl/state`, and record role `enabled` (the commit point);
+    /// then open the set again through this handle. Main's pages are not
+    /// written: main adopts the history id later in a commit of its own
+    /// that never waits (#402).
     /// Preconditions as `setCommitProtocol`; a plain WAL set fails with
     /// `Misuse` (enable CWAL first), and so does a set with a prepared
     /// transaction outstanding, with a detail naming how many. Nothing to
@@ -1862,10 +1879,13 @@ pub const Database = struct {
     }
 
     /// Start a new source history (F10): give up the current one (reason
-    /// `manual` unless it is invalidated already), commit a fresh
-    /// `history_id` to main, and start every member's stream again; the
-    /// first cut bootstraps every member. A still-valid history may be
-    /// given up too (reason `manual`). Existing standbys and the positions
+    /// `manual` unless it is invalidated already), record a fresh
+    /// history id in the node state (main adopts it later in a commit of
+    /// its own, #402), and start every member's stream again; the first
+    /// cut bootstraps every member. A still-valid history may be given up
+    /// too (reason `manual`). Like `enableReplication`, it fails with
+    /// `Misuse` while a prepared transaction is outstanding, with a detail
+    /// naming how many: resolve them first. Existing standbys and the positions
     /// they hold cannot continue against the new history: each must
     /// bootstrap from it again. The way out of
     /// `ReplicationHistoryDiscontinuity` and of an invalidation. Read-write,
@@ -1909,7 +1929,12 @@ pub const Database = struct {
             .copy_lag_bytes = st.copy_lag_bytes,
             .retained_bytes = st.retained_bytes,
             .producer_running = cwal_set.producerRunning(conn),
+            .main_history_id = try replication_identity.read(&self.sqlite_db),
         };
+        if (try cwal_set.nodeState(conn)) |node| {
+            out.history_adoption_pending = node.history_adoption_pending;
+            out.path_adoption_pending = node.path_adoption_pending;
+        }
         if (st.invalidation) |inval| {
             out.invalidated = true;
             out.invalidation_reason = std.enums.fromInt(ReplicationInvalidationReason, @backingInt(inval.reason)) orelse .none;
@@ -2010,7 +2035,9 @@ pub const Database = struct {
     /// standby whose received (applied) position reaches it holds (serves)
     /// those commits (`replication.Standby.wait`). A pure read under the
     /// history's state lock; nothing is recorded per commit. `k` 0 means
-    /// no replication envelope is needed yet. `Misuse` inside an open
+    /// no replication envelope is needed yet; right after an enable `k` is
+    /// 1, since the enable's reopen adopts the new history in main, the
+    /// history's first commit (#402). `Misuse` inside an open
     /// transaction (its writes are not committed) and on a set without
     /// replication. A read-only handle may ask too. Once the history is
     /// invalidated, `ReplicationHistoryInvalidated` or
@@ -2472,7 +2499,12 @@ pub const Database = struct {
         const conn = try self.preparedConn(true);
         if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
         if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
-        return cwal_set.resolvePrepared(conn, xid, decision == .commit);
+        const resolution = try cwal_set.resolvePrepared(conn, xid, decision == .commit);
+        // A hold on main deferred history adoption (#402); the resolution
+        // may have released it. Its result stands either way: a failed
+        // adoption is retried at the next opportunity.
+        cwal_set.adoptHistory(conn, &self.sqlite_db) catch {};
+        return resolution;
     }
 
     /// The outcome of prepared transaction `xid` (#410), read at one cut.
@@ -3722,8 +3754,9 @@ pub const Database = struct {
     fn clearCommitProtocol(copy: *sqlite.Database) Error!void {
         try copy.exec("pragma main.application_id = 0");
         try commit_protocol.removeLeftovers(copy, &.{"main"});
-        // A copy starts no replication history of its own (#359).
-        try copy.exec("delete from main._zova_meta where key = 'history_id'");
+        // A copy starts no replication history of its own (#359), and has
+        // no node state: the node-local keys stay with the source (#402).
+        try copy.exec("delete from main._zova_meta where key in ('history_id', '" ++ cwal_set.pending_bind_key ++ "')");
     }
 
     fn inlineBoundStoresIntoDestination(self: *Database, destination_path: [:0]const u8, progress: ?ProgressCallback) Error!void {
@@ -5999,6 +6032,7 @@ const mapSqliteResultCode = @import("database/metadata.zig").mapSqliteResultCode
 
 const validateZovaSchema = @import("database/validation.zig").validateZovaSchema;
 const commit_protocol = @import("database/commit_protocol.zig");
+const replication_identity = @import("database/replication_identity.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const replication = @import("replication.zig");
 const change_tracking = @import("change_tracking.zig");

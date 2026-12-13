@@ -423,6 +423,80 @@ Rules:
   synced with `fsync`, and then the new directory and its parent directory
   are synced.
 
+## Node state
+
+Replication state is node-local (#402). `<main>-node`, next to the main
+database file, records this node's role, the history it produces or follows,
+and the store-path overrides; `src/cwal/node_state.zig` implements it.
+`enableReplication`, `disableReplication`, `remintHistory`, `Standby.create`
+and promotion write it; no transition writes a page of main, and
+`commit_protocol` stays `cwal-2`. Every write goes to `<main>-node.new`, is
+made durable, renamed over `<main>-node`, and the directory is synced; a
+leftover `.new` is never read.
+
+The file is a 160-byte header, then one record per override, then a CRC-32C
+(Castagnoli) of every byte before it. Integers are little-endian.
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 8 | magic | `ZOVANODE` |
+| 8 | 4 | version | 1; a later version fails with `UnsupportedZovaVersion` |
+| 12 | 4 | header length | 160 |
+| 16 | 16 | node id | random, new for each node and each installation |
+| 32 | 8 | install dev | device of main's file when the node state was written |
+| 40 | 8 | install ino | inode of main's file |
+| 48 | 4 | role | 0 disabled, 1 enabling, 2 enabled, 3 disabling, 4 standby, 5 promoting, 6 promoted |
+| 52 | 4 | flags | bit 0 history adoption pending, bit 1 current set, bit 2 base set, bit 3 ended set |
+| 56 | 4 | path adoption pending | mask of override slots main's binding row does not hold yet |
+| 60 | 4 | override count | at most 30 |
+| 64 | 16 | current | the history this node produces (enabled) or follows (standby) |
+| 80 | 16 | base | main's `history_id` when `current` was minted; only while adoption is pending |
+| 96 | 16 | ended history | a promotion's ended history |
+| 112 | 8 | ended k | its last applied envelope |
+| 120 | 8 | marker floor | reserved for #406; 0 |
+| 128 | 4 | file length | the whole file, CRC included |
+| 132 | 8 | install birth time | main's birth time in nanoseconds since the epoch; 0 where the file system reports none |
+| 140 | 20 | reserved | zero |
+
+Override record (80 bytes, then the name and the path):
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 4 | slot | 1 to 30, ascending across records |
+| 4 | 4 | kind | 1 object store, 2 vector store, 3 graph store |
+| 8 | 4 | incarnation | the replication incarnation it came from |
+| 12 | 2 | name length | 1 to 32 |
+| 14 | 2 | path length | 1 to 1024 |
+| 16 | 32 | store id | as main's binding row |
+| 48 | 32 | bound set id | as main's binding row |
+
+The path is relative to main's directory, with no `..` component. An override
+applies only while main's binding row matches it in slot, kind, name, store
+id and bound set id; otherwise the row's own path is used (a mismatched
+override is inert). Every store path Zova opens goes through this one
+resolver.
+
+History adoption. An enable or a re-mint names a new history as `current`
+and sets the pending flag; main's `history_id` at that moment becomes `base`.
+Main adopts `current` in a commit of its own that never waits: the next
+read-write open, a producer pass, or the end of a prepared transaction's
+resolution. A busy main, an open transaction or an outstanding prepared
+transaction defers it. Until then main's id may be `current` or `base`;
+any other id is a discontinuity (invalidation reason 3). The adoption commit
+is the new history's first commit, so its first envelope carries it.
+
+Installation identity. A writer whose main file no longer has the recorded
+device, inode and birth time (a copy, a restore, a file replaced in place)
+gets a new node id; if the node was enabled or enabling, the history is invalidated as
+a discontinuity. A live foreign sidecar is refused when the CWAL set opens.
+
+Fail-closed rules. A set whose main is protected or has `<main>-repl`, but
+has no node state, fails to open with `CommitSetNeedsRepair`. A standby opens
+only with role `standby` or `promoted` and a matching installation identity;
+otherwise it needs a bootstrap (`ReplicationNeedsBootstrap`). Copies made by
+Zova (`backup`, `copyTo`, `compactTo`) drop main's `history_id` and pending
+store binds, and write no node state.
+
 ## Standby sidecar
 
 A standby keeps, next to its main database file, the state that makes its

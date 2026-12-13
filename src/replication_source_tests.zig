@@ -32,8 +32,8 @@ fn readFile(path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io(), path, testing.allocator, .unlimited);
 }
 
-/// A replication-enabled set: main with table `t`, `cwal-2-repl`, a
-/// history id and the state file, then main's database file as the
+/// A replication-enabled set: main with table `t`, the node state, an
+/// adopted history id and the state file, then main's database file as the
 /// history starts (`base`, owned by the caller).
 pub const Set = struct {
     buffers: [2][std.fs.max_path_bytes]u8 = undefined,
@@ -325,8 +325,9 @@ test "a set without replication, or not yet started, has no history source" {
         defer db.deinit();
         try testing.expect(db.cwal_conn.?.repl == null);
     }
-    try execRaw(path, "update _zova_meta set value = 'cwal-2-repl' where key = 'commit_protocol'; " ++
-        "insert into _zova_meta (key, value) values ('history_id', '00112233445566778899aabbccddeeff'); " ++
+    // A history id in main alone does not enable replication: the node
+    // state does (#402).
+    try execRaw(path, "insert into _zova_meta (key, value) values ('history_id', '00112233445566778899aabbccddeeff'); " ++
         "pragma wal_checkpoint(truncate)");
     var db = try open(path);
     defer db.deinit();

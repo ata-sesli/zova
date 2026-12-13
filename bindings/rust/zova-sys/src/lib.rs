@@ -1309,6 +1309,11 @@ pub struct zova_replication_status {
     pub retained_bytes: u64,
     pub invalidation_last_valid_k: u64,
     pub invalidation_time_ms: i64,
+    pub history_adoption_pending: u8,
+    pub has_main_history_id: u8,
+    pub reserved1: [u8; 2],
+    pub path_adoption_pending: u32,
+    pub main_history_id: [c_char; ZOVA_REPLICATION_HISTORY_ID_LEN],
 }
 
 #[repr(C)]

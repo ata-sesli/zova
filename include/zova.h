@@ -1195,9 +1195,11 @@ typedef struct zova_database_set_commit_protocol_request {
  * primitives and no transport.
  *
  * zova_database_enable_replication switches the CWAL set this handle has open
- * to replication (commit protocol cwal-2-repl) with a new history id: it
- * checkpoints every member, protects every member file, creates the
- * replication state, then opens the set again through the same handle. The
+ * to replication with a new history id, recorded in the node-local state
+ * file <main>-node: it checkpoints every member, protects every member file,
+ * creates the replication state, then opens the set again through the same
+ * handle. Main adopts the history id later in a commit of its own that never
+ * waits (history_adoption_pending in zova_replication_status). The
  * preconditions are those of zova_database_set_commit_protocol (read-write
  * handle on a file, outside a transaction, no other handle on the set, no
  * live child handles or registered SQL functions). A plain WAL set returns
@@ -1224,7 +1226,13 @@ typedef struct zova_database_set_commit_protocol_request {
  * history_id all '0'. invalidation_reason is a
  * zova_replication_invalidation_reason value, ZOVA_REPLICATION_REASON_NONE
  * unless invalidated is 1. invalidation_time_ms is Unix milliseconds with
- * one-second precision.
+ * one-second precision. Replication state is node-local: an enable or a
+ * re-mint names the new history in the node state, and main adopts it later
+ * in a commit of its own that never waits. Until then
+ * history_adoption_pending is 1 and main_history_id is main's earlier id
+ * (all '0' with has_main_history_id 0 when main has none).
+ * path_adoption_pending is a mask of store slots whose file the node state
+ * routes elsewhere than main's binding row, until main adopts the path.
  *
  * zova_database_remint_history gives up the current history (recording the
  * invalidation reason MANUAL unless it is invalidated already) and starts a
@@ -1338,7 +1346,9 @@ typedef struct zova_database_set_commit_protocol_request {
  * ZOVA_MISUSE. On an invalidated history it returns
  * ZOVA_REPLICATION_HISTORY_INVALIDATED or
  * ZOVA_REPLICATION_HISTORY_DISCONTINUITY. k 0 means no replication envelope
- * is needed yet. zova_replication_token_position decodes a token into its
+ * is needed yet; right after an enable k is 1, since the enable's reopen
+ * adopts the new history in main, the history's first commit.
+ * zova_replication_token_position decodes a token into its
  * history and k, so a process without a standby handle can compare it with
  * the positions it reads; an unknown version or nonzero reserved bytes
  * return ZOVA_INVALID_ARGUMENT.
@@ -1418,6 +1428,11 @@ typedef struct zova_replication_status {
     uint64_t retained_bytes;
     uint64_t invalidation_last_valid_k;
     int64_t invalidation_time_ms;
+    uint8_t history_adoption_pending;
+    uint8_t has_main_history_id;
+    uint8_t reserved1[2];
+    uint32_t path_adoption_pending;
+    char main_history_id[ZOVA_REPLICATION_HISTORY_ID_LEN];
 } zova_replication_status;
 
 typedef struct zova_database_replication_status_request {

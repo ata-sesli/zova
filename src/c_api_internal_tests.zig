@@ -4958,10 +4958,11 @@ test "c api commit tokens, standby waits and promotion (#364, #365, #366)" {
     try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_commit_token(db, &token));
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_enable_replication(&.{ .db = db }));
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_commit_token(db, null));
-    // Nothing needs an envelope yet: k 0.
+    // Main's adoption of the new history (#402) is its first commit, not
+    // yet cut: k 1.
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_commit_token(db, &token));
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_replication_token_position(&token, &position));
-    try std.testing.expectEqual(@as(u64, 0), position.k);
+    try std.testing.expectEqual(@as(u64, 1), position.k);
     try std.testing.expectEqual(@as(u8, 1), token.bytes[0]);
     var source_position: c_api_internal.zova_replication_position = .{};
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_history_position(db, &source_position));

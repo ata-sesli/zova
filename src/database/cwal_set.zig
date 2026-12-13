@@ -73,8 +73,8 @@ const Members = struct {
     slots: [max_set_members]u8 = undefined,
     /// Slots of a bind's candidate: its pending key, not a row (#295).
     pending: u32 = 0,
-    /// Main declares `cwal-2-repl`: the handle keeps the source history
-    /// (#360).
+    /// Main is protected (P3): the set is replication-enabled and the
+    /// handle keeps the source history (#360).
     replication: bool = false,
 
     fn deinit(self: *Members) void {
@@ -112,20 +112,47 @@ pub const PendingBind = struct {
     role: []const u8,
     name: []const u8,
     path: []const u8,
+    /// The node id of the node that wrote it (#402), as `n:<32 hex>` before
+    /// the slot. Untagged where the writer had no node state.
+    node: ?[16]u8 = null,
 
     pub fn parse(value: []const u8) ?PendingBind {
         var parts = std.mem.splitScalar(u8, value, ' ');
-        const slot_text = parts.next() orelse return null;
+        var first = parts.next() orelse return null;
+        var node: ?[16]u8 = null;
+        if (std.mem.startsWith(u8, first, "n:")) {
+            const hex = first[2..];
+            if (hex.len != 32) return null;
+            var id: [16]u8 = undefined;
+            _ = std.fmt.hexToBytes(&id, hex) catch return null;
+            node = id;
+            first = parts.next() orelse return null;
+        }
         const role = parts.next() orelse return null;
         const name = parts.next() orelse return null;
         const path = parts.rest();
-        const slot = std.fmt.parseInt(u8, slot_text, 10) catch return null;
+        const slot = std.fmt.parseInt(u8, first, 10) catch return null;
         if (slot < 1 or slot > max_bound_store_slot or role.len == 0 or name.len == 0 or path.len == 0) return null;
-        return .{ .slot = slot, .role = role, .name = name, .path = path };
+        return .{ .slot = slot, .role = role, .name = name, .path = path, .node = node };
     }
 
     pub fn format(self: PendingBind, allocator_: std.mem.Allocator) Error![]u8 {
+        if (self.node) |id| {
+            const hex = std.fmt.bytesToHex(id, .lower);
+            return std.fmt.allocPrint(allocator_, "n:{s} {d} {s} {s} {s}", .{ &hex, self.slot, self.role, self.name, self.path }) catch error.NoMemory;
+        }
         return std.fmt.allocPrint(allocator_, "{d} {s} {s} {s}", .{ self.slot, self.role, self.name, self.path }) catch error.NoMemory;
+    }
+
+    /// Whether the node whose state is `node` (null: none) wrote this value
+    /// and so may attach and decide its candidate. A tagged value belongs
+    /// to its node only; an untagged one only where no node state exists
+    /// (r3-decisions 3.1).
+    pub fn ownedBy(self: PendingBind, node: ?*const node_state.State) bool {
+        if (!available) return true;
+        const id = self.node orelse return node == null;
+        const n = node orelse return false;
+        return std.mem.eql(u8, &id, &n.node_id);
     }
 
     fn schema(self: PendingBind, buffer: []u8) ?[]const u8 {
@@ -147,7 +174,7 @@ pub const PendingBind = struct {
 /// before any sidecar is created or any file is touched: a cwal-1 set (a
 /// 1.6.0 `-Dexperimental-cwal` build's) with `MigrationRequired`, an
 /// unknown protocol with `UnsupportedZovaVersion`.
-fn readMembers(main_path: [:0]const u8) Error!Members {
+fn readMembers(main_path: [:0]const u8, routing: *const store_routing.Routing) Error!Members {
     var members: Members = .{};
     errdefer members.deinit();
 
@@ -157,22 +184,29 @@ fn readMembers(main_path: [:0]const u8) Error!Members {
         if (try metadataValueAlloc(allocator, &db, commit_protocol.meta_key)) |value| {
             defer allocator.free(value);
             try commit_protocol.requireCurrent(value);
-            members.replication = std.mem.eql(u8, value, commit_protocol.repl_value);
         }
     }
-    // A torn file can hide the protocol row, so a protected main (P3:
-    // raw bytes 18/19, which no checkpoint of a protected file rewrites)
-    // attaches the source history too. Without the history's directory
-    // nothing attaches either way (`repl_source.Source.open`).
-    if (!members.replication) members.replication = try isProtected(main_path);
+    // Replication is node-local (#402): main is protected (P3: raw bytes
+    // 18/19, which no checkpoint of a protected file rewrites) exactly
+    // while the set is replication-enabled. Without the history's directory
+    // nothing attaches (`repl_source.Source.open`).
+    members.replication = try isProtected(main_path);
     try members.add(main_path, "main", 0);
     if (!try tableExists(&db, "_zova_bound_stores")) return members;
-    var stmt = try db.prepare("select role, name, slot, path from _zova_bound_stores order by slot");
+    var stmt = try db.prepare("select role, name, slot, path, store_id, bound_set_id from _zova_bound_stores order by slot");
     defer stmt.deinit();
     while (try stmt.step() == .row) {
         const slot = stmt.columnInt64(2);
         if (slot < 1 or slot > max_bound_store_slot) return error.BoundStoreInvalid;
-        const path = stmt.columnText(3);
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try store_routing.resolve(routing, .{
+            .slot = @intCast(slot),
+            .role = stmt.columnText(0),
+            .name = stmt.columnText(1),
+            .store_id = stmt.columnText(4),
+            .bound_set_id = stmt.columnText(5),
+            .path = stmt.columnText(3),
+        }, &path_buffer);
         if (!paths.isZovaPath(path)) return error.NotZovaPath;
         // The file can lag main's WAL (#356): it still lists a store whose
         // unbind is not yet checkpointed, and that store's file may be
@@ -189,6 +223,9 @@ fn readMembers(main_path: [:0]const u8) Error!Members {
     if (try metadataValueAlloc(allocator, &db, pending_bind_key)) |value| {
         defer allocator.free(value);
         const pending = PendingBind.parse(value) orelse return error.BoundStoreInvalid;
+        // Another node's candidate (a copy, or a source's on a standby) is
+        // never attached here (#402).
+        if (!pending.ownedBy(routing.node)) return members;
         var schema_buffer: [96]u8 = undefined;
         const schema = pending.schema(&schema_buffer) orelse return error.BoundStoreInvalid;
         // A slot or name a row holds would be a key the activation deleted;
@@ -292,10 +329,11 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
     conn.internal = true;
     defer conn.internal = was_internal;
     const db = conn.db.?;
+    const routing = store_routing.forConnection(db) catch return error.Io;
     {
         var statement: ?*sqlite.c.sqlite3_stmt = null;
         defer _ = sqlite.c.sqlite3_finalize(statement);
-        if (sqlite.c.sqlite3_prepare_v2(db, "select slot, role, name, path from main._zova_bound_stores", -1, &statement, null) == sqlite.c.SQLITE_OK) {
+        if (sqlite.c.sqlite3_prepare_v2(db, "select slot, role, name, path, store_id, bound_set_id from main._zova_bound_stores", -1, &statement, null) == sqlite.c.SQLITE_OK) {
             while (true) {
                 const rc = sqlite.c.sqlite3_step(statement);
                 if (rc == sqlite.c.SQLITE_DONE) break;
@@ -304,7 +342,16 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
                 if (slot < 1 or slot > max_bound_store_slot) return error.ProtocolViolation;
                 var schema_buffer: [96]u8 = undefined;
                 const schema = memberSchemaName(&schema_buffer, columnText(statement, 1), columnText(statement, 2)) orelse return error.ProtocolViolation;
-                try out.set(@intCast(slot), columnText(statement, 3), schema);
+                var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                const path = store_routing.resolve(routing, .{
+                    .slot = @intCast(slot),
+                    .role = columnText(statement, 1),
+                    .name = columnText(statement, 2),
+                    .store_id = columnText(statement, 4),
+                    .bound_set_id = columnText(statement, 5),
+                    .path = columnText(statement, 3),
+                }, &path_buffer) catch return error.Io;
+                try out.set(@intCast(slot), path, schema);
             }
         } else if (!std.mem.startsWith(u8, std.mem.span(sqlite.c.sqlite3_errmsg(db)), "no such table")) return error.Sqlite;
     }
@@ -318,6 +365,8 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
     if (rc == sqlite.c.SQLITE_DONE) return;
     if (rc != sqlite.c.SQLITE_ROW) return error.Sqlite;
     const pending = PendingBind.parse(columnText(statement, 0)) orelse return error.ProtocolViolation;
+    // Another node's candidate is inert here (#402).
+    if (!pending.ownedBy(routing.node)) return;
     if (out.paths[pending.slot] != null) return;
     var schema_buffer: [96]u8 = undefined;
     const schema = pending.schema(&schema_buffer) orelse return error.ProtocolViolation;
@@ -335,6 +384,8 @@ pub fn memberSchemaName(buffer: []u8, role: []const u8, name: []const u8) ?[]con
 
 const filesystem = @import("filesystem.zig");
 const replication_identity = @import("replication_identity.zig");
+const store_routing = @import("store_routing.zig");
+const node_state = store_routing.node_state;
 const repl_state = if (available) @import("../cwal/repl_state.zig") else struct {};
 const protect = if (available) cwal.protect else struct {};
 
@@ -467,6 +518,23 @@ const max_standby_open_attempts = 100;
 /// usual schema names. A read-write open takes one of the set's
 /// `max_writers` writer slots (`Busy` when every one is taken); a
 /// read-only open is a reader.
+/// Fail closed (r3-decisions 7.2): a set whose files show replication (a
+/// protected main or a `<main>-repl` directory) but which has no node state
+/// lost it, and its routing and history cannot be known. A set that never
+/// enabled replication has neither and needs no node state.
+fn refuseMissingNodeState(path: [:0]const u8) Error!void {
+    if (mutated("node-missing-ok")) return;
+    const protected = try isProtected(path);
+    const history = blk: {
+        var buffer: [std.c.PATH_MAX]u8 = undefined;
+        const dir = std.fmt.bufPrintSentinel(&buffer, "{s}" ++ repl_state.dir_suffix, .{path}, 0) catch return error.CantOpen;
+        break :blk protect.exists(dir.ptr);
+    };
+    if (!protected and !history) return;
+    filesystem.setDetail(error.CommitSetNeedsRepair, "{s} has {s} but no node state ({s}-node); it was lost or the set was copied without it, so the set's store routing and replication history are unknown. Restore the node state, or salvage the set", .{ path, if (protected) "replication-protected files" else "a replication history (-repl)", path });
+    return error.CommitSetNeedsRepair;
+}
+
 pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
     if (!available) return error.UnsupportedZovaVersion;
     open_detail = null;
@@ -476,13 +544,17 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
     const is_standby = options.read_only and replication_sidecar.exists(path);
     // A standby being promoted (#365) opens no reader until it is a set.
     if (is_standby and standby.promoting(path)) return error.Busy;
+    // The set's routing, read once (G9) and kept with the connection.
+    var routing: ?*store_routing.Routing = if (is_standby) null else try store_routing.load(path);
+    defer if (routing) |r| r.deinit();
+    if (routing) |r| if (r.node == null) try refuseMissingNodeState(path);
     var attempts: usize = 0;
     const conn = while (true) : (attempts += 1) {
         // A standby reader keeps the applier that recovered the standby
         // until its own handle has the set open (`recoverForReader`).
         var recovery = if (is_standby) standby.recoverForReader(path) catch |err| return standbyError(err) else null;
         defer if (recovery) |*applier| applier.close();
-        var members = if (is_standby) try standbyMembers(path) else readMembers(path) catch |err| switch (err) {
+        var members = if (is_standby) try standbyMembers(path) else readMembers(path, routing.?) catch |err| switch (err) {
             // A crash during a checkpoint of main leaves its database file torn
             // until the next checkpoint. Open with main alone: an opener that
             // finds no other handle adds the stores main lists through its WAL
@@ -522,7 +594,15 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
             if (err == error.ProtocolViolation and !options.read_only) foreignPreparesDetail(path);
             return mapError(err);
         };
-        if (!is_standby) break opened;
+        if (!is_standby) {
+            store_routing.attach(opened.db.?, routing.?) catch |err| {
+                routing = null;
+                opened.close();
+                return err;
+            };
+            routing = null;
+            break opened;
+        }
         // The standby was busy at `recoverForReader`, and this handle
         // recovered the set alone: the applier closed or died since. A dead
         // one may have left an apply its record does not name, which only
@@ -1517,6 +1597,8 @@ pub const Step = enum {
     repl_enable_checkpoints,
     repl_enable_protect_store,
     repl_enable_protect_main,
+    repl_enable_state,
+    repl_disable_role,
     repl_disable_state,
     repl_disable_checkpoints,
     repl_disable_unprotect_store,
@@ -1799,10 +1881,10 @@ pub fn disable(conn: *Conn, db: *sqlite.Database) Error!void {
 
 /// The durable layout of a set's replication, as an open finds it.
 pub const ReplicationLayout = enum {
-    /// `commit_protocol = 'cwal-2'` and no protected file.
+    /// Node role `disabled` (or no node state) and no protected file.
     disabled,
-    /// `commit_protocol = 'cwal-2-repl'`, every member protected, and the
-    /// replication state file present: the commit point of an enable.
+    /// Node role `enabled`, every member protected, and the replication
+    /// state file present: the commit point of an enable.
     enabled,
     /// Anything else: an enable or a disable a crash stopped, which a writer
     /// that holds the set alone rolls back (`finishReplicationTransition`).
@@ -1817,16 +1899,16 @@ pub const ReplicationSettings = struct {
     min_cut_interval_ms: u32 = 0,
 };
 
-/// Decide the layout from main's protocol, the protection the CWAL VFS found
-/// when it opened each member, and the state file. The VFS decision is made
-/// once per open; this reads one metadata row and, on a replication-enabled
-/// set only, checks that the state file exists.
+/// Decide the layout from the node role (#402), the protection the CWAL VFS
+/// found when it opened each member, and the state file. Main is not read
+/// for it: replication transitions never write main. The node state was
+/// read at the open (`store_routing`); on a replication-enabled set this
+/// also checks that the state file exists.
 pub fn replicationLayout(conn: *Conn, db: *sqlite.Database) Error!ReplicationLayout {
     if (!available) unreachable;
-    const protocol = try commit_protocol.declaredProtocol(db);
-    // Enable and its rollback each commit the protocol and the history id
-    // together, so a malformed pair is damage, never a transition to undo.
-    try replication_identity.validate(db, protocol == .repl);
+    // Any history id main holds must be well formed (F10).
+    try replication_identity.validate(db);
+    const node = try store_routing.nodeOf(conn.db.?);
     var any = false;
     var all = true;
     for (0..cwal.max_members) |slot| {
@@ -1835,9 +1917,13 @@ pub fn replicationLayout(conn: *Conn, db: *sqlite.Database) Error!ReplicationLay
         any = any or protected;
         all = all and protected;
     }
-    if (protocol != .repl) return if (any) .interrupted else .disabled;
-    if (!all) return .interrupted;
-    return if (try stateFileExists(conn.paths[0])) .enabled else .interrupted;
+    const role: node_state.Role = if (node) |n| n.role else .disabled;
+    return switch (role) {
+        .enabled => if (all and try stateFileExists(conn.paths[0])) .enabled else .interrupted,
+        .enabling, .disabling => .interrupted,
+        // A promoted standby is an ordinary set with replication off.
+        .disabled, .standby, .promoting, .promoted => if (any or try stateFileExists(conn.paths[0])) .interrupted else .disabled,
+    };
 }
 
 /// Whether the set this handle has open is replication-enabled. Main is
@@ -1880,23 +1966,24 @@ fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error
 }
 
 /// Enable replication on the CWAL set this writer handle has open, while no
-/// other handle has it open (`Busy` otherwise). Steps, each durable before
+/// other handle has it open (`Busy` otherwise). Main is not written (#402):
+/// it adopts the new history later (`adopt`). Steps, each durable before
 /// the next:
 ///
 /// 1. Hold `-alive` exclusively (`Conn.holdAlone`); undo an interrupted
 ///    transition (`rollBackReplication`); remove a `<main>-repl/` a crashed
 ///    enable or disable left, never reusing it.
-/// 2. One commit in main: `commit_protocol = 'cwal-2-repl'` and a fresh
-///    `history_id` (replication_identity.zig).
-/// 3. A TRUNCATE checkpoint of every member, main included, so the switch
-///    is in main's database file and no WAL holds a frame. If one cannot
-///    complete, the switch is rolled back and enable fails (report 3.1).
+/// 2. Node state: role `enabling`, a fresh current history id, and main's
+///    history id as the base with history adoption pending (`mint`).
+/// 3. A TRUNCATE checkpoint of every member, main included, so no WAL
+///    holds a frame. If one cannot complete, the enable is rolled back and
+///    fails (report 3.1).
 /// 4. Protect each store, then main (protect.zig: hidden WAL name, then
 ///    bytes 18/19 = 3).
 /// 5. Create the replication state file (`repl_state.File.create`, #302).
-///    This is the commit point.
+/// 6. Node state: role `enabled`. This is the commit point.
 ///
-/// An open that finds any state before step 5's end rolls it back
+/// An open that finds any state before step 6's end rolls it back
 /// (`ReplicationLayout.interrupted`).
 pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: ReplicationSettings) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
@@ -1911,19 +1998,20 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     // Until roadmap item R5, replication carries no prepared transaction
     // (#401, decisions 7.6).
     try refuseOutstandingPrepares(conn, "replication cannot be enabled");
+    var initial: repl_state.State = .{ .history_id = undefined };
+    initial.policy = std.enums.fromInt(repl_state.Policy, settings.policy) orelse return error.InvalidArgument;
+    initial.copy_lag_limit_bytes = settings.copy_lag_limit_bytes;
+    initial.retention_limit_bytes = settings.retention_limit_bytes;
+    initial.min_cut_interval_ms = settings.min_cut_interval_ms;
     const main_path = conn.paths[0];
     protect.removeStateDir(main_path, repl_state.dir_suffix, repl_state.file_name) catch |err| return mapProtectError(err);
     // No `syncFully`: a CWAL handle set fullfsync and checkpoint_fullfsync
     // at open on Darwin, and its authorizer refuses changing them.
 
-    try db.beginImmediate();
-    const history_id = blk: {
-        errdefer db.rollback() catch {};
-        try setAttachedMetadataValue(db, "main", commit_protocol.meta_key, commit_protocol.repl_value);
-        const id = try replication_identity.mint(db);
-        try db.commit();
-        break :blk id;
-    };
+    var node = (try store_routing.nodeOf(conn.db.?)) orelse try freshNode(conn);
+    try mint(&node, db);
+    node.role = .enabling;
+    try writeNode(conn, &node);
     try stopAfter(db, .repl_enable_switch);
 
     var schema_buffer: [max_set_members][:0]const u8 = undefined;
@@ -1942,12 +2030,38 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     try setProtection(conn, db, 0, true);
     try stopAfter(db, .repl_enable_protect_main);
 
-    var initial: repl_state.State = .{ .history_id = history_id };
-    initial.policy = std.enums.fromInt(repl_state.Policy, settings.policy) orelse return error.InvalidArgument;
-    initial.copy_lag_limit_bytes = settings.copy_lag_limit_bytes;
-    initial.retention_limit_bytes = settings.retention_limit_bytes;
-    initial.min_cut_interval_ms = settings.min_cut_interval_ms;
+    initial.history_id = node.current.?;
     repl_state.File.create(main_path, &initial) catch return error.CantOpen;
+    try stopAfter(db, .repl_enable_state);
+
+    node.role = .enabled;
+    try writeNode(conn, &node);
+}
+
+/// A node state for a set that has none: a new node id and main's
+/// installation identity (7.6).
+fn freshNode(conn: *Conn) Error!node_state.State {
+    const id = cwal.fileId(conn.paths[0]) orelse return error.CantOpen;
+    return .{ .node_id = node_state.newNodeId(), .install_dev = id.dev, .install_ino = id.ino, .install_btime = id.btime };
+}
+
+/// Write `node` as this set's node state and keep it with the handle.
+fn writeNode(conn: *Conn, node: *const node_state.State) Error!void {
+    try store_routing.storeNode(conn.db.?, conn.paths[0], node);
+}
+
+/// The mint rule (r3-decisions 7.2): a new current history id; the base is
+/// main's history id as read now (a snapshot read, which a hold does not
+/// block), or absent. Another mint before adoption keeps the base, since
+/// main still holds the same unadopted value, and moves only `current`.
+fn mint(node: *node_state.State, db: *sqlite.Database) Error!void {
+    if (!node.history_adoption_pending) {
+        node.base = try replication_identity.read(db);
+        node.history_adoption_pending = true;
+    }
+    var id: node_state.Id = undefined;
+    sqlite.c.sqlite3_randomness(id.len, &id);
+    node.current = id;
 }
 
 /// Replace the policy and limits of the replication-enabled set this handle
@@ -1968,32 +2082,143 @@ pub fn replicationStatus(conn: *Conn) Error!?ReplicationStatus {
     return conn.replStatus() catch |err| mapError(err);
 }
 
-/// Discontinuity detection at a writer's open (F10): main's `history_id`
-/// against the source history's. A mismatch (main changed outside the
-/// history, or a re-mint stopped between its two commits) is recorded as a
-/// discontinuity unless the history is invalidated already. Nothing on a
-/// set without replication.
+/// Discontinuity detection at a writer's open (F10, #402 invariant H):
+/// main's `history_id` must be the node's current history, or its base
+/// while history adoption is pending; the source history must be the
+/// node's current one. Anything else (main changed outside the history, a
+/// re-mint stopped between its steps) is recorded as a discontinuity
+/// unless the history is invalidated already. Nothing on a set without
+/// replication.
 pub fn checkHistoryIdentity(conn: *Conn, db: *sqlite.Database) Error!void {
     if (!available) return;
     if (conn.repl == null or conn.role != .writer) return;
-    const id = try replication_identity.read(db) orelse return error.NotZovaDatabase;
-    conn.replCheckIdentity(id) catch |err| return mapError(err);
+    const node = (try store_routing.nodeOf(conn.db.?)) orelse return error.CommitSetNeedsRepair;
+    const current = node.current orelse return error.CommitSetNeedsRepair;
+    if (!historyAccepted(&node, try replication_identity.read(db))) {
+        conn.replInvalidateDiscontinuity() catch |err| return mapError(err);
+        return;
+    }
+    conn.replCheckIdentity(current) catch |err| return mapError(err);
+}
+
+/// The node state of the set this handle has open, as last read or
+/// written through this connection (null: none).
+pub fn nodeState(conn: *Conn) Error!?node_state.State {
+    if (!available) return null;
+    return store_routing.nodeOf(conn.db.?);
+}
+
+/// The installation check at a writer's open (#402, r3-decisions 7.6):
+/// the node state belongs to main's installation, the device, inode and
+/// birth time it records (`node_state.sameInstallation`). A file-level
+/// copy, a restore or a move across file systems changes it; the birth
+/// time tells a file created in place of main from main where the file
+/// system reuses the inode number at once, as ext4 does. Live prepared sidecars of another installation already
+/// failed the open (`cwal.Conn.open`, #407); otherwise the set is a new
+/// node: the history, if any, is invalidated as a discontinuity first, then
+/// the node state takes a new node id and main's identity, so the old
+/// node's pending bind is inert here. Under the gate, re-read: another
+/// handle may have done it.
+pub fn checkInstallation(conn: *Conn) Error!void {
+    if (!available) return;
+    if (conn.role != .writer or conn.replica) return;
+    const cached = (try store_routing.nodeOf(conn.db.?)) orelse return;
+    const id = cwal.fileId(conn.paths[0]) orelse return error.CantOpen;
+    if (node_state.sameInstallation(&cached, id)) return;
+    if (mutated("install-skip")) return;
+    conn.lockGate() catch |err| return mapError(err);
+    defer conn.unlockGate();
+    var node = (try store_routing.reloadNode(conn.db.?)) orelse return;
+    if (node_state.sameInstallation(&node, id)) return;
+    if (node.role == .enabled or node.role == .enabling) {
+        conn.replInvalidateDiscontinuity() catch |err| return mapError(err);
+    }
+    node.node_id = node_state.newNodeId();
+    node.install_dev = id.dev;
+    node.install_ino = id.ino;
+    node.install_btime = id.btime;
+    try writeNode(conn, &node);
+}
+
+/// History adoption (#402, r3-decisions 3.4): commit the node's current
+/// history id into main, then clear the base in the node state. A {main}
+/// commit that never waits: a busy main, a prepared transaction holding
+/// main, or an open transaction on this handle defers it to the next
+/// opportunity (a writer's open, a resolution that releases main, a
+/// producer tick). Invariant H holds at every crash point: before the
+/// commit main holds the base, after it the current id, and both are
+/// accepted while adoption is pending.
+///
+/// Other handles may adopt at the same time, so the node state is written
+/// under the open/close gate, taken without waiting, and re-read under it:
+/// a handle that finds adoption done writes nothing. Enable, disable and
+/// re-mint hold the set alone, so only adoption writes the node state of
+/// a set other handles have open.
+pub fn adoptHistory(conn: *Conn, db: *sqlite.Database) Error!void {
+    if (!available) return;
+    if (conn.role != .writer or conn.replica) return;
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return;
+    const cached = (try store_routing.nodeOf(conn.db.?)) orelse return;
+    if (!cached.history_adoption_pending or cached.role != .enabled) return;
+    if (mutated("adopt-skip")) return;
+    const wait_ms = conn.wait_ms;
+    conn.setBusyTimeout(0);
+    defer conn.setBusyTimeout(@intCast(wait_ms));
+    adoptCommit(db, &cached.current.?) catch |err| switch (err) {
+        error.Busy, error.ReplicationBackpressure => return,
+        else => return err,
+    };
+    hit("adopt-committed");
+    conn.lockGate() catch |err| switch (err) {
+        error.Busy => return,
+        else => return mapError(err),
+    };
+    defer conn.unlockGate();
+    var node = (try store_routing.reloadNode(conn.db.?)) orelse return;
+    if (!node.history_adoption_pending or node.role != .enabled) return;
+    // A re-mint since `cached` was read needs a handle of its own to adopt.
+    if (!optionalIdEql(node.current, cached.current)) return;
+    node.history_adoption_pending = false;
+    node.base = null;
+    try writeNode(conn, &node);
+}
+
+fn adoptCommit(db: *sqlite.Database, current: *const node_state.Id) Error!void {
+    if (optionalIdEql(try replication_identity.read(db), current.*)) return;
+    try db.beginImmediate();
+    errdefer db.rollback() catch {};
+    try replication_identity.write(db, current);
+    try db.commit();
+}
+
+/// Invariant H: main's history id is the current one, or the base while
+/// adoption is pending.
+fn historyAccepted(node: *const node_state.State, main_id: ?node_state.Id) bool {
+    if (optionalIdEql(main_id, node.current)) return true;
+    return node.history_adoption_pending and optionalIdEql(main_id, node.base);
+}
+
+fn optionalIdEql(a: ?node_state.Id, b: ?node_state.Id) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, &a.?, &b.?);
 }
 
 /// Start a new source history on the replication-enabled set this writer
 /// handle has open, while no other handle has it open (`Busy` otherwise),
-/// outside a transaction (F10). Steps, each durable before the next:
+/// outside a transaction (F10). Main is not written (#402). Steps, each
+/// durable before the next:
 ///
 /// 1. Invalidate the history with reason `manual`, unless it is
 ///    invalidated already, so nothing extends it from here on.
-/// 2. One commit in main: a fresh `history_id`.
+/// 2. Node state: a fresh current history id (`mint`; the base stays
+///    while an earlier mint is still unadopted).
 /// 3. A new state with no envelope and no invalidation (the policy and
 ///    limits stay); this is the commit point. Then the old history's
 ///    segments are removed and every member's stream starts at its live
 ///    WAL; the first cut bootstraps every member.
 ///
 /// A crash after step 1 leaves an invalidated history, and one after step
-/// 2 one whose id differs from main's; either way the history stays
+/// 2 one whose id differs from the node's; either way the history stays
 /// invalidated until `remintHistory` runs again. A crash after step 3
 /// leaves an unstarted history, whose streams the next writer open starts.
 pub fn remintHistory(conn: *Conn, db: *sqlite.Database) Error!void {
@@ -2001,19 +2226,22 @@ pub fn remintHistory(conn: *Conn, db: *sqlite.Database) Error!void {
     if (conn.role != .writer) return error.ReadOnly;
     if (conn.repl == null) return error.Misuse;
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.ObjectTransactionActive;
+    // As an enable (#401): a re-mint is refused while a prepared
+    // transaction is outstanding (#402). Checked before the hold, which a
+    // prepare's held members would make `Busy`, and again with the set
+    // alone.
+    const refuse = !mutated("remint-prepares-ok");
+    if (refuse) try refuseOutstandingPrepares(conn, "the history cannot be re-minted");
     if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
+    if (refuse) try refuseOutstandingPrepares(conn, "the history cannot be re-minted");
     conn.replInvalidateManual() catch |err| return mapError(err);
     try stopAfter(db, .repl_remint_invalidate);
-    try db.beginImmediate();
-    const history_id = blk: {
-        errdefer db.rollback() catch {};
-        const id = try replication_identity.mint(db);
-        try db.commit();
-        break :blk id;
-    };
+    var node = (try store_routing.nodeOf(conn.db.?)) orelse return error.CommitSetNeedsRepair;
+    try mint(&node, db);
+    try writeNode(conn, &node);
     try stopAfter(db, .repl_remint_mint);
-    conn.replRestart(history_id) catch |err| return mapError(err);
+    conn.replRestart(node.current.?) catch |err| return mapError(err);
 }
 
 /// Take the next cut of the source history and make its envelope durable
@@ -2165,15 +2393,18 @@ pub fn finishReplicationTransition(conn: *Conn, db: *sqlite.Database) Error!void
 }
 
 /// Return the set to the disabled layout, in the reverse order of
-/// `enableReplication`; the caller holds the set alone. Steps:
+/// `enableReplication`; the caller holds the set alone. Main is not written
+/// (#402). Steps:
 ///
-/// 1. Remove the replication state file and `<main>-repl/` (the commit
+/// 1. Node state: role `disabling`.
+/// 2. Remove the replication state file and `<main>-repl/` (the commit
 ///    point of a disable: the history is gone from here on).
-/// 2. A TRUNCATE checkpoint of every member.
-/// 3. Unprotect each store, then main (protect.zig: bytes 18/19 = 2, then
+/// 3. A TRUNCATE checkpoint of every member.
+/// 4. Unprotect each store, then main (protect.zig: bytes 18/19 = 2, then
 ///    the hidden WAL back to `-wal`).
-/// 4. One commit in main: `commit_protocol = 'cwal-2'`, `history_id`
-///    deleted.
+/// 5. Node state: role `disabled`, no current history, no adoption
+///    pending. Main's history id is meaningful only under the `enabled`
+///    role, so a stale one is inert; the overrides stay.
 ///
 /// Every step is idempotent, so an open that finds a state a crash left
 /// anywhere in an enable or a disable runs the whole sequence again.
@@ -2182,6 +2413,12 @@ fn rollBackReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     // The history ends here: this handle's source must not gate the
     // checkpoints below or copy into the archives being removed (#360).
     conn.replDrop();
+    var node = (try store_routing.nodeOf(conn.db.?)) orelse try freshNode(conn);
+    if (node.role != .disabling) {
+        node.role = .disabling;
+        try writeNode(conn, &node);
+    }
+    try stopAfter(db, .repl_disable_role);
     protect.removeStateDir(main_path, repl_state.dir_suffix, repl_state.file_name) catch |err| return mapProtectError(err);
     try stopAfter(db, .repl_disable_state);
 
@@ -2197,13 +2434,11 @@ fn rollBackReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     try setProtection(conn, db, 0, false);
     try stopAfter(db, .repl_disable_unprotect_main);
 
-    if (try commit_protocol.declaredProtocol(db) == .repl or try replication_identity.read(db) != null) {
-        try db.beginImmediate();
-        errdefer db.rollback() catch {};
-        try setAttachedMetadataValue(db, "main", commit_protocol.meta_key, commit_protocol.cwal_value);
-        try db.exec("delete from main._zova_meta where key = '" ++ replication_identity.meta_key ++ "'");
-        try db.commit();
-    }
+    node.role = .disabled;
+    node.current = null;
+    node.base = null;
+    node.history_adoption_pending = false;
+    try writeNode(conn, &node);
 }
 
 /// Refuse to bind `path` if it is a file of a replication-enabled set (F9):

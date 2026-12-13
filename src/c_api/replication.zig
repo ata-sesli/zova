@@ -109,6 +109,10 @@ pub fn statusToAbi(st: zova.Database.ReplicationStatus) zova_replication_status 
         .retained_bytes = st.retained_bytes,
         .invalidation_last_valid_k = st.invalidation_last_valid_k,
         .invalidation_time_ms = st.invalidation_time_ms,
+        .history_adoption_pending = @intFromBool(st.history_adoption_pending),
+        .has_main_history_id = @intFromBool(st.main_history_id != null),
+        .path_adoption_pending = st.path_adoption_pending,
+        .main_history_id = if (st.main_history_id) |id| std.fmt.bytesToHex(id, .lower) else @splat('0'),
     };
 }
 

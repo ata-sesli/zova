@@ -87,6 +87,18 @@ pub struct ReplicationStatus {
     /// Set once the history is invalidated: why, the last valid envelope,
     /// and when (Unix milliseconds, one-second precision).
     pub invalidation: Option<Invalidation>,
+    /// Main has not adopted `history_id` yet. Replication state is
+    /// node-local: an enable or a re-mint names the new history in the
+    /// node state, and main adopts it later in a commit of its own that
+    /// never waits (a busy main or a prepared transaction holding it
+    /// defers it).
+    pub history_adoption_pending: bool,
+    /// Main's own history id, `None` when it has none; equal to
+    /// `history_id` once adopted.
+    pub main_history_id: Option<String>,
+    /// Store slots whose file the node state routes elsewhere than main's
+    /// binding row, until main adopts the path.
+    pub path_adoption_pending: u32,
 }
 
 /// An invalidation recorded in a [`ReplicationStatus`].
@@ -124,6 +136,10 @@ impl ReplicationStatus {
             retained_bytes: raw.retained_bytes,
             producer_running: raw.producer_running != 0,
             invalidation,
+            history_adoption_pending: raw.history_adoption_pending != 0,
+            main_history_id: (raw.has_main_history_id != 0)
+                .then(|| history_id_string(&raw.main_history_id)),
+            path_adoption_pending: raw.path_adoption_pending,
         }
     }
 }
@@ -269,9 +285,11 @@ impl ReplicationOptions {
 }
 
 impl Database {
-    /// Enable replication on the CWAL set this handle has open: switch it to
-    /// the `cwal-2-repl` commit protocol with a new history id, then open it
-    /// again through this handle. The preconditions are those of
+    /// Enable replication on the CWAL set this handle has open with a new
+    /// history id, recorded in the set's node-local state, then open it
+    /// again through this handle. Main adopts the history id later in a
+    /// commit of its own that never waits
+    /// ([`ReplicationStatus::history_adoption_pending`]). The preconditions are those of
     /// [`Database::set_commit_protocol`]: a read-write handle on a file,
     /// outside a transaction, no other handle on the set, and no live child
     /// handles or registered SQL functions ([`crate::Status::Misuse`]). A
@@ -443,6 +461,11 @@ pub(crate) fn raw_replication_status(
         retained_bytes: 0,
         invalidation_last_valid_k: 0,
         invalidation_time_ms: 0,
+        history_adoption_pending: 0,
+        has_main_history_id: 0,
+        reserved1: [0; 2],
+        path_adoption_pending: 0,
+        main_history_id: [0; zova_sys::ZOVA_REPLICATION_HISTORY_ID_LEN],
     };
     let request = zova_sys::zova_database_replication_status_request {
         db,

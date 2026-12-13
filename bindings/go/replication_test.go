@@ -203,7 +203,9 @@ func TestCommitTokensRoundTripAndNameTheHistory(t *testing.T) {
 	must(t, err)
 	history, err := db.HistoryPosition()
 	must(t, err)
-	if position != history || position.K != 0 {
+	// The enable's reopen adopted the new history in main's first commit
+	// (#402), not yet cut: the token names the next envelope, K 1.
+	if position.HistoryID != history.HistoryID || history.K != 0 || position.K != 1 {
 		t.Fatalf("token position %+v, history %+v", position, history)
 	}
 	again, err := CommitTokenFromBytes(token[:])

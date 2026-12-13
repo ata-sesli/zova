@@ -91,6 +91,18 @@ type ReplicationStatus struct {
 	InvalidationReason     InvalidationReason
 	InvalidationLastValidK uint64
 	InvalidationTimeMs     int64
+	// HistoryAdoptionPending: main has not adopted HistoryID yet.
+	// Replication state is node-local: an enable or a re-mint names the new
+	// history in the node state, and main adopts it later in a commit of its
+	// own that never waits (a busy main or a prepared transaction holding it
+	// defers it).
+	HistoryAdoptionPending bool
+	// MainHistoryID is main's own history id, "" when it has none; equal to
+	// HistoryID once adopted.
+	MainHistoryID string
+	// PathAdoptionPending is a mask of store slots whose file the node state
+	// routes elsewhere than main's binding row, until main adopts the path.
+	PathAdoptionPending uint32
 }
 
 // ReplicationPosition is envelope K of a replication history.
@@ -110,8 +122,9 @@ type StandbyPositions struct {
 }
 
 // EnableReplication switches the CWAL set this handle has open to replication
-// (commit protocol cwal-2-repl) with a new history id, then opens it again
-// through the same handle. The preconditions are those of SetCommitProtocol;
+// with a new history id, recorded in the set's node-local state, then opens it
+// again through the same handle. Main adopts the history id later in a commit
+// of its own that never waits (ReplicationStatus.HistoryAdoptionPending). The preconditions are those of SetCommitProtocol;
 // a plain WAL set fails with StatusMisuse (enable CWAL first). An enabled set
 // is left as it is. Only libraries for Linux and macOS support it; others fail
 // with StatusUnsupportedZovaVersion.
@@ -170,6 +183,11 @@ func (db *DB) ReplicationStatus() (ReplicationStatus, error) {
 			InvalidationReason:     InvalidationReason(out.invalidation_reason),
 			InvalidationLastValidK: uint64(out.invalidation_last_valid_k),
 			InvalidationTimeMs:     int64(out.invalidation_time_ms),
+			HistoryAdoptionPending: out.history_adoption_pending != 0,
+			PathAdoptionPending:    uint32(out.path_adoption_pending),
+		}
+		if out.has_main_history_id != 0 {
+			status.MainHistoryID = C.GoStringN(&out.main_history_id[0], C.ZOVA_REPLICATION_HISTORY_ID_LEN)
 		}
 		return nil
 	})

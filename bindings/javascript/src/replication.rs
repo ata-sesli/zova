@@ -78,6 +78,9 @@ pub struct NativeReplicationStatus {
     pub retained_bytes: f64,
     pub producer_running: bool,
     pub invalidation: Option<NativeReplicationInvalidation>,
+    pub history_adoption_pending: bool,
+    pub main_history_id: Option<String>,
+    pub path_adoption_pending: u32,
 }
 
 impl From<zova::ReplicationStatus> for NativeReplicationStatus {
@@ -89,6 +92,9 @@ impl From<zova::ReplicationStatus> for NativeReplicationStatus {
             copy_lag_bytes: status.copy_lag_bytes as f64,
             retained_bytes: status.retained_bytes as f64,
             producer_running: status.producer_running,
+            history_adoption_pending: status.history_adoption_pending,
+            main_history_id: status.main_history_id,
+            path_adoption_pending: status.path_adoption_pending,
             invalidation: status.invalidation.map(|i| NativeReplicationInvalidation {
                 reason: match i.reason {
                     Some(zova::InvalidationReason::CopyLag) => "copy_lag",
