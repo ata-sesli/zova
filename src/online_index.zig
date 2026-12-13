@@ -132,6 +132,9 @@ pub const Mutation = enum {
     /// `untrack-always`: the end removes owned tracking even when another
     /// build of the table or another consumer still uses it.
     untrack_always,
+    /// `bound-ignores-backlog`: the run's entry at the batch size is the
+    /// next bound even with pending entries below it.
+    bound_ignores_backlog,
     /// `desc-predicate`: the coverage compares descending columns as
     /// ascending.
     desc_predicate,
@@ -455,9 +458,13 @@ pub const Build = struct {
 
     fn adapt(self: *Build, elapsed_ns: u64) void {
         const budget_ns = @as(u64, self.options.batch_budget_us) * std.time.ns_per_us;
+        // Aim at half the budget and grow by at most a quarter: a batch's
+        // time varies with its entries' pages and the commit, so a batch
+        // sized for the whole budget overshoots it.
         const n: u64 = self.batch;
-        var next = if (elapsed_ns == 0) n * 2 else n * budget_ns / elapsed_ns;
-        next = std.math.clamp(next, n / 2, n * 2);
+        const grown = n + @max(n / 4, 1);
+        var next = if (elapsed_ns == 0) grown else n * (budget_ns / 2) / elapsed_ns;
+        next = std.math.clamp(next, n / 2, grown);
         self.batch = @intCast(std.math.clamp(next, self.options.min_batch, self.options.max_batch));
     }
 
@@ -702,26 +709,43 @@ pub const Build = struct {
         const consumed = @max(self.consumed, window.head);
 
         const n: i64 = self.batch;
-        const hi = try self.nextBound(n);
+        var hi: ?[][]u8 = null;
         errdefer if (hi) |h| freeLiterals(a, h);
-        const run_count: i64 = if (hi) |h| try self.countBelow(.run, n, h) else self.run_last - self.run_pos + 1;
-        const pop_count: i64 = if (hi) |h| try self.countBelow(.backlog, n, h) else -1;
+        var run_count: i64 = 0;
+        var pop_count: i64 = 0;
+        // The run's (n+1)th entry from its position is the next bound when
+        // no pending entry lies below it: no merge with the backlog needed.
+        const candidate = try self.runEntryAt(self.run_pos + n);
+        if (candidate) |cand| {
+            if (self.options.mutation == .bound_ignores_backlog or try self.countBelow(.backlog, 0, cand) == 0) {
+                hi = cand;
+                run_count = n;
+            } else freeLiterals(a, cand);
+        }
+        if (hi == null) {
+            hi = try self.nextBound(n);
+            run_count = if (hi) |h| try self.countBelow(.run, n, h) else self.run_last - self.run_pos + 1;
+            pop_count = if (hi) |h| try self.countBelow(.backlog, n, h) else -1;
+        }
 
         try setImposter(db, self, root, &imposter);
         var appended: i64 = 0;
         {
-            const sql = try self.render(writeAppend, .{});
+            // Without backlog entries the run slice is already in entry
+            // order: no merge and no sort, so the imposter appends.
+            const run_only = pop_count == 0;
+            const sql = try self.render(writeAppend, .{run_only});
             defer a.free(sql);
             var stmt = try db.prepare(sql);
             defer stmt.deinit();
             try stmt.bindInt64(1, self.run_pos);
             try stmt.bindInt64(2, self.run_pos + run_count);
-            try stmt.bindInt64(3, pop_count);
+            if (!run_only) try stmt.bindInt64(3, pop_count);
             try stmt.expectDone();
             appended = db.changes();
         }
         var popped: i64 = 0;
-        {
+        if (pop_count != 0) {
             const sql = try self.render(writePop, .{});
             defer a.free(sql);
             var stmt = try db.prepare(sql);
@@ -824,6 +848,21 @@ pub const Build = struct {
         try stmt.bindInt64(2, n + 1);
         try stmt.bindInt64(3, n);
         if (try stmt.step() != .row) return null;
+        return try self.literalRow(&stmt);
+    }
+
+    /// The run entry at `pos`, as SQL literals; null past the run's end.
+    fn runEntryAt(self: *Build, pos: i64) Error!?[][]u8 {
+        const sql = try self.render(writeRunEntryAt, .{});
+        defer self.allocator.free(sql);
+        var stmt = try self.db.prepare(sql);
+        defer stmt.deinit();
+        try stmt.bindInt64(1, pos);
+        if (try stmt.step() != .row) return null;
+        return try self.literalRow(&stmt);
+    }
+
+    fn literalRow(self: *Build, stmt: *sqlite.Statement) Error![][]u8 {
         const m = self.columns.len;
         const out = try self.allocator.alloc([]u8, m);
         var filled: usize = 0;
@@ -1072,13 +1111,23 @@ pub const Build = struct {
         try writeList(w, "", letter, n);
     }
 
-    fn writeNextBound(self: *Build, w: *std.Io.Writer) !void {
-        const list = self.entry_list;
+    /// The entry columns e0.. as SQL literals.
+    fn writeLiterals(self: *Build, w: *std.Io.Writer) !void {
         try w.writeAll("select ");
         for (0..self.columns.len) |i| {
             if (i != 0) try w.writeAll(", ");
             try w.print("case when typeof(e{d}) = 'text' and instr(cast(e{d} as blob), x'00') then 'cast(x''' || hex(e{d}) || ''' as text)' else quote(e{d}) end", .{ i, i, i, i });
         }
+    }
+
+    fn writeRunEntryAt(self: *Build, w: *std.Io.Writer) !void {
+        try self.writeLiterals(w);
+        try w.print(" from temp._zova_ib_run_{x} where rowid = ?1", .{self.tag});
+    }
+
+    fn writeNextBound(self: *Build, w: *std.Io.Writer) !void {
+        const list = self.entry_list;
+        try self.writeLiterals(w);
         try w.print(" from (select * from (select {s} from temp._zova_ib_run_{x} where rowid >= ?1 order by rowid limit ?2) union all select * from (", .{ list, self.tag });
         try self.writePending(w, list, "?2");
         try w.writeAll(")) order by ");
@@ -1098,8 +1147,9 @@ pub const Build = struct {
     }
 
     /// Append run rows [?1, ?2) of unchanged rows, and the first ?3 pending
-    /// entries, in entry order.
-    fn writeAppend(self: *Build, w: *std.Io.Writer) !void {
+    /// entries, in entry order. `run_only`: no pending entries (no ?3), and
+    /// the run rows go in their own order, which is the entry order.
+    fn writeAppend(self: *Build, w: *std.Io.Writer, run_only: bool) !void {
         const list = self.entry_list;
         try w.print("insert into main._zova_ib_imp_{x}({s}) select {s} from (select ", .{ self.tag, list, list });
         try self.writeEntryList(w, "r.");
@@ -1109,6 +1159,7 @@ pub const Build = struct {
             for (0..self.key.len) |i| try w.print("{s}c.p{d} = r.p{d}", .{ if (i == 0) "" else " and ", i, i });
             try w.writeAll(")");
         }
+        if (run_only) return w.writeAll(" order by r.rowid)");
         try w.writeAll(" union all select * from (");
         try self.writePending(w, list, "?3");
         try w.writeAll(")) order by ");

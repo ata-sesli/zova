@@ -856,6 +856,7 @@ test "online index: mutations are detected" {
         .{ .mutation = .run_unfiltered, .spec = specs[3] },
         .{ .mutation = .pending_all, .spec = specs[4] },
         .{ .mutation = .backlog_key_order, .spec = specs[6] },
+        .{ .mutation = .bound_ignores_backlog, .spec = specs[2] },
     };
     expecting_failure = true;
     defer expecting_failure = false;
