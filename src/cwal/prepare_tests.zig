@@ -452,6 +452,58 @@ test "prepare: checkpoints of any mode between prepare and resolution keep the b
     try scenarioBaseCheckpoint(c.SQLITE_CHECKPOINT_TRUNCATE);
 }
 
+fn baseHash(pages: []const []const u8, pgnos: []const u32) [16]u8 {
+    var h: cwal.Conn.BaseHasher = .{};
+    for (pages) |p| h.page(p);
+    var out: [16]u8 = undefined;
+    h.final(pgnos, &out);
+    return out;
+}
+
+fn vectorPages() [2][4096]u8 {
+    var pages: [2][4096]u8 = undefined;
+    for (&pages[0], 0..) |*b, i| b.* = @intCast(i % 251);
+    @memset(&pages[1], 0x5a);
+    return pages;
+}
+
+// Permanent vectors: the hash is part of the ZPREP v1 base identity
+// (docs/storage-compatibility.md), so a sidecar written by one build must
+// check under another.
+test "prepare: the base identity hash is the pages, then their numbers" {
+    const pages = vectorPages();
+    const a: []const u8 = &pages[0];
+    const b: []const u8 = &pages[1];
+    // No pages: BLAKE3 of the empty input (its published value).
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49 }, &baseHash(&.{}, &.{}));
+    // Pages 1 (bytes i % 251) and 7 (all 0x5a).
+    const v1 = baseHash(&.{ a, b }, &.{ 1, 7 });
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x90, 0xb7, 0xaa, 0x25, 0xeb, 0x78, 0xc5, 0x65, 0x25, 0x40, 0x69, 0xa0, 0x5a, 0xb8, 0x23, 0xda }, &v1);
+    // The same as one BLAKE3 over a || b || le32(1) || le32(7).
+    var flat: [2 * 4096 + 8]u8 = undefined;
+    @memcpy(flat[0..4096], a);
+    @memcpy(flat[4096..8192], b);
+    std.mem.writeInt(u32, flat[8192..8196], 1, .little);
+    std.mem.writeInt(u32, flat[8196..8200], 7, .little);
+    var one: [16]u8 = undefined;
+    std.crypto.hash.Blake3.hash(&flat, &one, .{});
+    try std.testing.expectEqualSlices(u8, &one, &v1);
+    // Page numbers and order are covered, not only the bytes.
+    try std.testing.expect(!std.mem.eql(u8, &v1, &baseHash(&.{ a, b }, &.{ 1, 8 })));
+    try std.testing.expect(!std.mem.eql(u8, &v1, &baseHash(&.{ b, a }, &.{ 1, 7 })));
+}
+
+test "prepare: without the page numbers, the base hash misses a page moved to another number" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "base-hash-no-pgno";
+    const pages = vectorPages();
+    const a: []const u8 = &pages[0];
+    const b: []const u8 = &pages[1];
+    try std.testing.expectEqualSlices(u8, &baseHash(&.{ a, b }, &.{ 1, 7 }), &baseHash(&.{ a, b }, &.{ 1, 8 }));
+}
+
 test "prepare: a prepare that truncates a member, and one that grows it, commit over their base" {
     registerOnce();
     var set: Set = undefined;

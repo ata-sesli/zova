@@ -776,10 +776,34 @@ The base identity describes
 the member as the prepare found it, as logical page content (a checkpoint
 or the protection of a replication-enabled set does not change it): its page
 count, the freelist trunk, freelist count and schema cookie from page 1
-(header offsets 32, 36 and 40), and the first 16 bytes of a BLAKE3 hash over
-every page the images replace or the final size removes, in ascending order,
-each as its page number (4, little endian) and its bytes. Pages past the
-base page count, and SQLite's pending-byte page, are not hashed. A commit
+(header offsets 32, 36 and 40), and the first 16 bytes of a BLAKE3 hash. The
+hash covers every page the images replace or the final size removes, in
+ascending page order: first the bytes of each page, then each page's number
+(4, little endian) in the same order. Pages past the base page count, and
+SQLite's pending-byte page, are not hashed. These digests are permanent test
+vectors (4096-byte pages):
+
+| Pages hashed | Base hash |
+| --- | --- |
+| none | `af1349b9f5f9a1a6a0404dea36dcc949` |
+| page 1 with byte `i` = `i mod 251`, then page 7 with every byte `5a` | `90b7aa25eb78c565254069a05ab823da` |
+
+A sidecar records the hash its prepare computed, and its resolution
+recomputes it, so both must use this layout. Format 16 is unreleased; an
+earlier development build hashed each page's number before its bytes.
+
+Upgrade restriction for development builds: resolve every outstanding
+prepare before replacing a build that predates this layout. A sidecar left
+by such a build fails a commit resolution's base check
+(`PreparedMemberChanged`); the commit applies nothing and keeps the sidecar
+and the hold, so the transaction stays prepared. Zova never turns that
+failure into an abort, and an encoding change is never a reason to reverse
+a coordinator's durable decision: if the coordinator decided to commit,
+commit the transaction with the build that prepared it. Abort the
+transaction only if the coordinator decided to abort; an abort applies
+nothing and does not check the base, so it succeeds on either build.
+
+A commit
 resolution checks that every write member still has this identity before it
 applies anything; on a mismatch it applies nothing, keeps the sidecar and
 fails with `PreparedMemberChanged` as well.

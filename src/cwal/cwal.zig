@@ -7260,12 +7260,30 @@ pub const Conn = struct {
         }
     }
 
-    fn hashPage(h: *std.crypto.hash.Blake3, pgno: u32, page: []const u8) void {
-        var pg: [4]u8 = undefined;
-        std.mem.writeInt(u32, &pg, pgno, .little);
-        h.update(&pg);
-        h.update(page);
-    }
+    /// The base identity's hash (#405): the bytes of every hashed page in
+    /// ascending page order, then each page's number (4, little endian) in
+    /// the same order; the first 16 bytes of the BLAKE3 output. Prepare
+    /// (`baseIdentityAt`) and resolution (`baseIdentityNow`) both use it.
+    /// The pages come first so that each starts on a BLAKE3 chunk
+    /// boundary: a number before each page made hashing about 3x slower
+    /// (#450).
+    pub const BaseHasher = struct {
+        h: std.crypto.hash.Blake3 = .init(.{}),
+
+        pub fn page(b: *BaseHasher, bytes: []const u8) void {
+            b.h.update(bytes);
+        }
+
+        /// `pgnos`: the numbers of the pages passed to `page`, in order.
+        pub fn final(b: *BaseHasher, pgnos: []const u32, out: *[16]u8) void {
+            if (!fault.mutated("base-hash-no-pgno")) for (pgnos) |pgno| {
+                var pg: [4]u8 = undefined;
+                std.mem.writeInt(u32, &pg, pgno, .little);
+                b.h.update(&pg);
+            };
+            b.h.final(out);
+        }
+    };
 
     /// In phase two of a prepare, before the rollback: member m's base
     /// identity at its saved header `saved`. A base page is the newest
@@ -7289,11 +7307,11 @@ pub const Conn = struct {
         var set: std.ArrayList(u32) = .empty;
         defer set.deinit(gpa);
         try basePages(images, ntrunc, id.pages, page_size, &set);
-        var h = std.crypto.hash.Blake3.init(.{});
+        var h: BaseHasher = .{};
         var header_read = false;
         for (set.items) |p| {
             try conn.readBase(f, saved, same_gen, wal_fd, p, page);
-            hashPage(&h, p, page);
+            h.page(page);
             if (p == 1) {
                 id.setHeader(page);
                 header_read = true;
@@ -7303,7 +7321,7 @@ pub const Conn = struct {
             try conn.readBase(f, saved, same_gen, wal_fd, 1, page);
             id.setHeader(page);
         }
-        h.final(&id.hash);
+        h.final(set.items, &id.hash);
         return id;
     }
 
@@ -7340,12 +7358,12 @@ pub const Conn = struct {
         var set: std.ArrayList(u32) = .empty;
         defer set.deinit(gpa);
         try basePages(images.items, sm.ntrunc, id.pages, sm.page_size, &set);
-        var h = std.crypto.hash.Blake3.init(.{});
+        var h: BaseHasher = .{};
         for (set.items) |p| {
             if (zova_page_read(conn.db, schema.ptr, p, page.ptr, @intCast(page.len)) != c.SQLITE_OK) return error.Io;
-            hashPage(&h, p, page);
+            h.page(page);
         }
-        h.final(&id.hash);
+        h.final(set.items, &id.hash);
         if (id.pages > 0) {
             if (zova_page_read(conn.db, schema.ptr, 1, page.ptr, @intCast(page.len)) != c.SQLITE_OK) return error.Io;
             id.setHeader(page);

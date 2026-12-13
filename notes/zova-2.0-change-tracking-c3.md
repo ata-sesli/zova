@@ -768,6 +768,115 @@ are counted per operation.
     29). It is not attributed here; attribution and any optimization are
     in #450.
 
+#### #450 attribution (2026-12-13)
+
+The table above was measured at e3690d0, before P4 (#440, base identity)
+was merged under C3. On main (b5c0725) the prepared numbers are higher:
+
+| build (`mw 5`, /dev/shm, ReleaseFast) | prepared untracked p50 | tracked p50 | delta p50 | prepared4 untracked p50 | tracked p50 | delta p50 |
+|---|---|---|---|---|---|---|
+| e3690d0 (C3 branch, no P4) | 310 | 471 | +162 | 419 | 583 | +164 |
+| bd00643 (C3 merge, has P4) | 396 | 714 | +318 | 601 | 924 | +322 |
+| 5584ffa (P5 merge) | 402 | 727 | +325 | 624 | 948 | +324 |
+| b5c0725 (main) | 398 | 716 | +317 | 611 | 930 | +319 |
+| main + base-hash order (#450 fix) | 370 | 602 | +231 | 523 | 761 | +238 |
+
+The machine was shared with other lanes' test runs (load 4 to 7), so the
+absolute numbers move by about 5 to 10 percent between runs. Each row's
+tracked/untracked pair is interleaved in one run. 6e66a63 (P6) measured
+higher untracked prepared4 (890) in a single 3-pass run; P6 does not touch
+the prepare path, and later runs on main do not reproduce it, so it is
+treated as noise.
+
+Hypothesis tested first: more checkpoints. Tracking writes about six more
+pages per transaction, so a member reaches the 1000-frame autocheckpoint
+sooner. CWAL runs that checkpoint at the next write's begin, inside a
+timed operation. The benchmark now counts the operations that ran one.
+Tracked runs have 10 more of them per 2000 operations (prepared 6 -> 16,
+solo and split 2 -> 12), and p99 without them stays within 10 percent of
+p99 with them. So checkpoints explain neither the prepared delta nor the
+p99 tail.
+
+Phase timers in `Conn.prepare` and `Conn.resolveOutcome` (a temporary
+experiment, not kept), mean µs per prepared transaction on main:
+
+| phase | untracked | tracked | delta |
+|---|---|---|---|
+| prepare: checks before COMMIT | 43 | 49 | +6 |
+| prepare: COMMIT without phase two (SQLite commit, tracking flush) | 35 | 100 | +65 |
+| phase two: `captureMember` (frames, base identity) | 81 | 192 | +111 |
+| phase two: `writeSidecar` (write, fsync, rename) | 47 | 60 | +13 |
+| phase two: roll back to the saved headers | 35 | 44 | +9 |
+| resolve: settle, read sidecar | 19 | 23 | +5 |
+| resolve: `checkStores` + `checkBase` | 55 | 145 | +90 |
+| resolve: `applyImages` | 12 | 19 | +7 |
+| resolve: COMMIT | 44 | 77 | +33 |
+| resolve: unlink, release | 27 | 33 | +6 |
+
+The sidecar grows from 12 KiB (3 pages) to 36 KiB (9 pages) with tracking.
+`captureMember` and `checkBase` both compute the base identity, a BLAKE3
+hash over every replaced page. `hashPage` feeds each page's 4-byte number
+before its bytes, so no page starts on a BLAKE3 chunk boundary, and Zig's
+`std.crypto.hash.Blake3` loses its fast path: 13.3 µs per 4 KiB page,
+against 4.8 µs aligned (microbenchmark, ReleaseFast, native CPU). Over
+nine pages, interleaved hashing costs 127 µs and pages-then-numbers costs
+37 µs. Each prepared transaction hashes twice (prepare and resolve), so
+tracking's six extra pages cost about 160 µs there. That is the whole gap
+between the e3690d0 and main deltas.
+
+Fix (applied in the #450 PR): hash the pages in ascending order, then
+their numbers in the same order. The identity still covers the same pages,
+numbers, order and content; `BaseHasher` in `src/cwal/cwal.zig` is the one
+implementation that prepare (`baseIdentityAt`) and resolution
+(`baseIdentityNow`) share, and recovery, sweeps and promotion resolve
+through the same path. The layout is documented with two permanent test
+vectors in `docs/storage-compatibility.md` (base identity). ZPREP is part
+of unreleased format 16, so there is no version change; a sidecar written
+by an earlier development build fails its base check
+(`PreparedMemberChanged`, nothing applied) and must be aborted. Phase
+timers with the fix: captureMember 192 -> 104 µs and checkBase
+145 -> 60 µs tracked (untracked 81 -> 51 and 55 -> 25).
+
+Before/after under identical conditions (2026-12-13, quiet machine, load
+1.0 to 1.2, no other lane running; ReleaseFast; /dev/shm; three rounds
+alternating the main b5c0725 binary and the fixed binary, `mw 3` each, so
+nine passes per cell; medians of the per-round values, µs):
+
+| scenario | tracking | p50 main | p50 fixed | p99 main | p99 fixed |
+|---|---|---|---|---|---|
+| solo | off | 34.6 | 35.0 | 47.7 | 44.9 |
+| solo | on | 71.2 | 71.9 | 113.8 | 113.7 |
+| split | off | 33.2 | 32.9 | 48.1 | 43.1 |
+| split | on | 68.7 | 69.3 | 107.9 | 106.4 |
+| prepared | off | 399.1 | 350.1 | 631.9 | 531.1 |
+| prepared | on | 710.4 | 565.0 | 1052.2 | 892.2 |
+| prepared4 | off | 606.2 | 490.9 | 1024.4 | 795.5 |
+| prepared4 | on | 923.1 | 705.0 | 1473.3 | 1276.7 |
+
+Per-round p50 values were within 1 percent of each other in every cell.
+Solo and split do not prepare and are unchanged. The tracked-minus-untracked
+prepared p50 delta falls from +311 to +215 µs (prepared4 +317 to +214),
+against +162 at e3690d0 before P4.
+
+What remains after the fix is proportional to tracking's extra pages and
+inherent to two-phase CWAL commits: each page is written to the WAL, read
+back, hashed twice, written to the sidecar, rolled back, applied and
+written to the WAL again. Tracking's flush in COMMIT (+65) is C3's own
+direct-commit cost.
+
+p99: on the quiet machine the tracked-minus-untracked prepared p99 delta
+is +420 µs on main and +361 µs with the fix (prepared4 +449 and +481). The
+fix lowers p99 in absolute terms, but the tracked p99 excess is not
+explained by the hash, checkpoints or the page count alone. It is not
+attributed yet; #450 stays open for it.
+
+Split retries: untracked retries per operation range from 0.47 to 1.25
+across today's runs. Tracked minus untracked was +0.05, +0.38, -0.55 and
+-0.67 in four runs, and the per-run spread is above 1. The earlier
+0.26 -> 0.57 is within that noise, so no tracking-specific retry
+amplification is measurable. The `t` writer's tracked p50 delta in split
+(+37) equals solo's (+37).
+
 ### Tracker.reclaim (`bench-change-capture <dir> reclaim <rows> [plain|cwal]`)
 
 Setup:
