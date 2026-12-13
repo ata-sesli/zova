@@ -216,6 +216,36 @@ pub const Stats = struct {
     /// Pauses between batches for writers, and their total.
     pauses: u64 = 0,
     pause_ns: u64 = 0,
+    /// All batches' time by part (see `BatchCosts`).
+    wait_total_ns: u64 = 0,
+    reconcile_ns: u64 = 0,
+    construct_ns: u64 = 0,
+    state_ns: u64 = 0,
+    commit_ns: u64 = 0,
+};
+
+/// The latest batch's costs, for measurements (`Build.last`).
+pub const BatchCosts = struct {
+    /// The batch size it aimed at (`adapt`), and the entries it wrote.
+    target: u32 = 0,
+    entries: u64 = 0,
+    /// Tracking-log changes it applied to the backlog.
+    changes: i64 = 0,
+    /// Waiting for the write lock (`begin immediate`).
+    wait_ns: u64 = 0,
+    /// Holding the lock: reading the tracking log and applying it to the
+    /// backlog (reconcile); choosing the bound and writing the entries
+    /// (construct); the identity check, catalog row and build state
+    /// (state); the commit, its fsync included (commit).
+    reconcile_ns: u64 = 0,
+    construct_ns: u64 = 0,
+    state_ns: u64 = 0,
+    commit_ns: u64 = 0,
+    /// From holding the lock to the end of the commit: the four above.
+    hold_ns: u64 = 0,
+    /// Its ack (a write transaction of its own) and the pause before it.
+    ack_ns: u64 = 0,
+    pause_ns: u64 = 0,
 };
 
 /// One entry column: its SQL over the table (a quoted column, a
@@ -294,6 +324,7 @@ pub const Build = struct {
     pause_inside_ns: u64 = 0,
     done: bool = false,
     stats: Stats = .{},
+    last: BatchCosts = .{},
 
     /// Start building the index of `sql`, a CREATE INDEX statement on a
     /// main table. Null for IF NOT EXISTS when the index exists. Runs its
@@ -422,8 +453,10 @@ pub const Build = struct {
     pub fn step(self: *Build) Error!bool {
         if (self.done) return true;
         const now = monotonicNs();
+        var paused: u64 = 0;
         if (self.resume_ns > now) {
             const owed = self.resume_ns - now;
+            paused = owed;
             self.stats.pauses += 1;
             self.stats.pause_ns += owed;
             if (self.options.mutation == .pause_in_transaction) self.pause_inside_ns = owed else sleepNs(owed);
@@ -451,6 +484,7 @@ pub const Build = struct {
             else => return err,
         };
         const elapsed = self.hold_ns;
+        self.last.pause_ns = paused;
         self.stats.max_wait_ns = @max(self.stats.max_wait_ns, monotonicNs() - t0 - elapsed);
         self.stats.batches += 1;
         self.stats.total_batch_ns += elapsed;
@@ -466,6 +500,7 @@ pub const Build = struct {
             const end = monotonicNs();
             const ack = end - ack_t0;
             self.stats.ack_ns += ack;
+            self.last.ack_ns = ack;
             // Writers are active: leave them the lock for a while.
             if (self.saw_writes or self.options.mutation == .pause_always) {
                 const d: u64 = self.options.max_duty_percent;
@@ -755,8 +790,11 @@ pub const Build = struct {
     fn batchOnce(self: *Build) Error!bool {
         const db = self.db;
         const a = self.allocator;
+        self.last = .{ .target = self.batch };
+        const asked = monotonicNs();
         try db.beginDeclared(Footprint.main);
         const held = monotonicNs();
+        self.last.wait_ns = held - asked;
         if (self.pause_inside_ns != 0) {
             sleepNs(self.pause_inside_ns);
             self.pause_inside_ns = 0;
@@ -770,6 +808,7 @@ pub const Build = struct {
         // The index must be the one this build last wrote: its root page is
         // the build's to write only then.
         const root = try self.indexRoot();
+        const t1 = monotonicNs();
         const window = try self.tracker.window(self.id, self.consumer);
         const from = @max(self.consumed, window.pos);
         if (self.options.mutation != .skip_consume and window.head > from) {
@@ -781,6 +820,7 @@ pub const Build = struct {
             try stmt.bindInt64(2, window.head);
             try stmt.expectDone();
         }
+        const t2 = monotonicNs();
         const consumed = @max(self.consumed, window.head);
         const saw_writes = window.head > from;
 
@@ -830,6 +870,7 @@ pub const Build = struct {
             try stmt.expectDone();
             popped = db.changes();
         }
+        const t3 = monotonicNs();
         const stored = if (hi) |h| blk: {
             const coverage = try self.render(writeCoverage, .{@as(?[]const []const u8, h)});
             defer a.free(coverage);
@@ -837,8 +878,22 @@ pub const Build = struct {
         } else try self.setIndexSql(null, null);
         errdefer a.free(stored);
         const owns = try self.writeState(consumed, hi == null);
+        const t4 = monotonicNs();
         try db.commit();
-        self.hold_ns = monotonicNs() - held;
+        const t5 = monotonicNs();
+        self.hold_ns = t5 - held;
+        self.last.reconcile_ns = t2 - t1;
+        self.last.construct_ns = t3 - t2;
+        self.last.state_ns = (t1 - held) + (t4 - t3);
+        self.last.commit_ns = t5 - t4;
+        self.last.hold_ns = self.hold_ns;
+        self.last.entries = @intCast(appended);
+        self.last.changes = if (saw_writes) window.head - from else 0;
+        self.stats.wait_total_ns += self.last.wait_ns;
+        self.stats.reconcile_ns += self.last.reconcile_ns;
+        self.stats.construct_ns += self.last.construct_ns;
+        self.stats.state_ns += self.last.state_ns;
+        self.stats.commit_ns += self.last.commit_ns;
         resetImposter(db);
         imposter = false;
         a.free(self.stored_sql);

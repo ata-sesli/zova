@@ -1,12 +1,17 @@
 //! Bounded online index build benchmark (#412, gate G4). Pass a directory
 //! for the database files, ideally on tmpfs, and run without eatmydata.
 //!
-//! `<directory> [rows] [passes] [budget_ms] [shape] [loads] [duty]`
+//! `<directory> [rows] [passes] [budget_ms] [shape] [loads] [duty] [trace]`
 //!
 //! `shape` is `composite`, `partial` or `all`; `loads` is `none` (offline
 //! and online0), `gate` (also saturation and the paced loads) or `all`
 //! (default; also the saturated stress row); `duty` is the build's
 //! `max_duty_percent` (default 50; 100 = no pause between batches).
+//! `budget_ms` may list budgets (`40,50`): every pass then runs each
+//! budget, in turn order alternating by pass, and each gets its table.
+//! `trace` prints one `T,` line per batch: shape, variant, pass, budget,
+//! batch, target, entries, changes, then wait, reconcile, construct,
+//! state, commit, hold, ack and pause in ns (`online_index.BatchCosts`).
 //!
 //! Each sample builds a fresh plain-WAL Zova database with `rows` rows in
 //! `t(id integer primary key, a integer, b text, c real)`, checkpoints
@@ -54,6 +59,13 @@
 //!   build_ms is the snapshot, pauses and lock waits;
 //! - log_rows, log_kb: the most the table's tracking log retained after
 //!   any batch (read outside build_ms);
+//! - wait_ms, recon_ms, constr_ms, state_ms, commit_ms: all batches' lock
+//!   waits and, holding the lock, reconcile (log apply), construction,
+//!   identity/catalog/state writes and commit (fsync included);
+//! - commit_p50, commit_p99 (ms) and rows_p50 (entries) per batch;
+//! - hmax_commit: the commit part of the longest hold (hold_max_ms);
+//! - lock_amp: lock_ms over the same pass's online0 lock_ms;
+//! - sched: build_ms / (snap_ms + lock_ms × 100 / duty);
 //! - w_target: the paced writer's target rate;
 //! - starved: 1 when the build did not finish: a batch's lock wait reached
 //!   the 60 s busy timeout, or the build ran past its cap (saturated: 60
@@ -65,6 +77,7 @@ const sqlite = @import("sqlite.zig");
 const online = @import("online_index.zig");
 
 const max_passes = 16;
+const max_budgets = 4;
 
 const Shape = struct { name: []const u8, sql: [:0]const u8 };
 const shapes = [_]Shape{
@@ -104,10 +117,12 @@ const saturation_windows = 3;
 const saturation_window_ms = 1000;
 
 const metric_names = [_][]const u8{
-    "build_ms", "ratio",    "hold_max_ms",  "wait_max_ms", "batches",  "w_tps",
-    "w_p50_us", "w_p99_us", "w_max_ms",     "r_p50_us",    "r_p99_us", "wal_amp",
-    "start_ms", "snap_ms",  "batch_max_ms", "batches_ms",  "w_target", "starved",
-    "pause_ms", "ack_ms",   "lock_ms",      "log_rows",    "log_kb",
+    "build_ms", "ratio",       "hold_max_ms",  "wait_max_ms", "batches",    "w_tps",
+    "w_p50_us", "w_p99_us",    "w_max_ms",     "r_p50_us",    "r_p99_us",   "wal_amp",
+    "start_ms", "snap_ms",     "batch_max_ms", "batches_ms",  "w_target",   "starved",
+    "pause_ms", "ack_ms",      "lock_ms",      "log_rows",    "log_kb",     "wait_ms",
+    "recon_ms", "constr_ms",   "state_ms",     "commit_ms",   "commit_p50", "commit_p99",
+    "rows_p50", "hmax_commit", "lock_amp",     "sched",
 };
 const Metrics = [metric_names.len]f64;
 
@@ -218,7 +233,7 @@ fn quantile(sorted: []const u64, q: usize) f64 {
     return @floatFromInt(sorted[@min(sorted.len - 1, sorted.len * q / 100)]);
 }
 
-fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, shape: Shape, variant: Variant, pass: usize, target_tps: f64, out: *Metrics) !void {
+fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, shape: Shape, variant: Variant, pass: usize, target_tps: f64, out: *Metrics) !void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/oi-{s}-{s}-{d}.zova", .{ dir, shape.name, @tagName(variant), pass }, 0);
     removeDb(path);
@@ -270,6 +285,13 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, shape: Shape, va
     var log_bytes: i64 = 0;
     // Time spent reading the log's size, left out of build_ns.
     var probe_ns: u64 = 0;
+    var costs = [5]u64{ 0, 0, 0, 0, 0 };
+    var commits: std.ArrayList(u64) = .empty;
+    defer commits.deinit(std.heap.c_allocator);
+    var sizes: std.ArrayList(u64) = .empty;
+    defer sizes.deinit(std.heap.c_allocator);
+    var hmax: u64 = 0;
+    var hmax_commit: u64 = 0;
     // saturation: the best one-window rate.
     var best_tps: f64 = 0;
     if (variant == .saturation) {
@@ -289,6 +311,7 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, shape: Shape, va
         defer build.deinit();
         const cap_ns = @as(u64, if (variant == .saturated) 60 else 300) * std.time.ns_per_s;
         while (true) {
+            const before = build.stats.batches;
             const finished = build.step() catch |err| switch (err) {
                 error.Busy => {
                     starved = true;
@@ -296,6 +319,16 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, shape: Shape, va
                 },
                 else => return err,
             };
+            if (build.stats.batches != before) {
+                const c = build.last;
+                try commits.append(std.heap.c_allocator, c.commit_ns);
+                try sizes.append(std.heap.c_allocator, c.entries);
+                if (c.hold_ns >= hmax) {
+                    hmax = c.hold_ns;
+                    hmax_commit = c.commit_ns;
+                }
+                if (trace) std.debug.print("T,{s},{s},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{ shape.name, @tagName(variant), pass, budget_ms, build.stats.batches, c.target, c.entries, c.changes, c.wait_ns, c.reconcile_ns, c.construct_ns, c.state_ns, c.commit_ns, c.hold_ns, c.ack_ns, c.pause_ns });
+            }
             if (finished) break;
             {
                 const p0 = nowNs();
@@ -315,6 +348,7 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, shape: Shape, va
         batches = build.stats.batches;
         parts = .{ build.stats.start_ns, build.stats.snapshot_ns, build.stats.max_batch_ns, build.stats.total_batch_ns };
         extra = .{ build.stats.pause_ns, build.stats.ack_ns, build.stats.start_ns + build.stats.total_batch_ns + build.stats.ack_ns };
+        costs = .{ build.stats.wait_total_ns, build.stats.reconcile_ns, build.stats.construct_ns, build.stats.state_ns, build.stats.commit_ns };
     }
     const build_ns = nowNs() - t0 - probe_ns;
     shared.stop.store(true, .release);
@@ -343,6 +377,8 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, shape: Shape, va
     const reads = workers[writers].lat.items;
     std.mem.sort(u64, reads, {}, std.sort.asc(u64));
     const secs = @as(f64, @floatFromInt(build_ns)) / 1e9;
+    std.mem.sort(u64, commits.items, {}, std.sort.asc(u64));
+    std.mem.sort(u64, sizes.items, {}, std.sort.asc(u64));
     out.* = .{
         @as(f64, @floatFromInt(build_ns)) / 1e6,
         0,
@@ -367,6 +403,17 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, shape: Shape, va
         @as(f64, @floatFromInt(extra[2])) / 1e6,
         @floatFromInt(log_rows),
         @as(f64, @floatFromInt(log_bytes)) / 1024,
+        @as(f64, @floatFromInt(costs[0])) / 1e6,
+        @as(f64, @floatFromInt(costs[1])) / 1e6,
+        @as(f64, @floatFromInt(costs[2])) / 1e6,
+        @as(f64, @floatFromInt(costs[3])) / 1e6,
+        @as(f64, @floatFromInt(costs[4])) / 1e6,
+        quantile(commits.items, 50) / 1e6,
+        quantile(commits.items, 99) / 1e6,
+        quantile(sizes.items, 50),
+        @as(f64, @floatFromInt(hmax_commit)) / 1e6,
+        0,
+        0,
     };
 }
 
@@ -386,13 +433,24 @@ fn median(values: []f64) f64 {
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        std.debug.print("usage: {s} <directory> [rows] [passes] [budget_ms] [composite|partial|all] [none|gate|all] [duty]\n", .{args[0]});
+        std.debug.print("usage: {s} <directory> [rows] [passes] [budget_ms[,budget_ms...]] [composite|partial|all] [none|gate|all] [duty] [trace]\n", .{args[0]});
         return error.InvalidArgument;
     }
     const dir = args[1];
     const rows = if (args.len > 2) try std.fmt.parseInt(i64, args[2], 10) else 1_000_000;
     const passes = if (args.len > 3) try std.fmt.parseInt(usize, args[3], 10) else 3;
-    const budget_ms = if (args.len > 4) try std.fmt.parseInt(u32, args[4], 10) else 50;
+    var budget_list: [max_budgets]u32 = undefined;
+    var budget_count: usize = 0;
+    {
+        var it = std.mem.splitScalar(u8, if (args.len > 4) args[4] else "50", ',');
+        while (it.next()) |part| {
+            if (budget_count == max_budgets) return error.InvalidArgument;
+            budget_list[budget_count] = try std.fmt.parseInt(u32, part, 10);
+            budget_count += 1;
+        }
+    }
+    const budgets = budget_list[0..budget_count];
+    const trace = args.len > 8 and std.mem.eql(u8, args[8], "trace");
     const loads = if (args.len > 6) std.meta.stringToEnum(Loads, args[6]) orelse return error.InvalidArgument else .all;
     const duty = if (args.len > 7) try std.fmt.parseInt(u8, args[7], 10) else 50;
     if (passes == 0 or passes > max_passes) return error.InvalidArgument;
@@ -400,11 +458,15 @@ pub fn main(init: std.process.Init) !void {
     const variants = std.enums.values(Variant);
     const offline = @backingInt(Variant.offline);
     const rotated = variants.len - 1;
-    var results: [shapes.len][variants.len][metric_names.len][max_passes]f64 = undefined;
-    std.debug.print("rows {d}, passes {d}, batch budget {d} ms, loads {s}, duty {d}%\n", .{ rows, passes, budget_ms, @tagName(loads), duty });
+    const online0 = @backingInt(Variant.online0);
+    var results: [max_budgets][shapes.len][variants.len][metric_names.len][max_passes]f64 = undefined;
+    std.debug.print("rows {d}, passes {d}, batch budgets {any} ms, loads {s}, duty {d}%\n", .{ rows, passes, budgets, @tagName(loads), duty });
     for (shapes, 0..) |shape, s| {
         if (args.len > 5 and !std.mem.eql(u8, args[5], "all") and !std.mem.eql(u8, args[5], shape.name)) continue;
-        for (0..passes) |pass| {
+        for (0..passes) |pass| for (0..budgets.len) |turn| {
+            // Budgets in turn, the order alternating by pass.
+            const b = if (pass % 2 == 0) turn else budgets.len - 1 - turn;
+            const budget_ms = budgets[b];
             var saturation_tps: f64 = 0;
             for (0..variants.len) |offset| {
                 // Saturation first, then the others rotated by pass.
@@ -413,28 +475,34 @@ pub fn main(init: std.process.Init) !void {
                 if (!included(variant, loads)) continue;
                 const target = @as(f64, @floatFromInt(pacePercent(variant))) / 100 * saturation_tps;
                 var out: Metrics = undefined;
-                try sample(dir, rows, budget_ms, duty, shape, variant, pass, target, &out);
+                try sample(dir, rows, budget_ms, duty, trace, shape, variant, pass, target, &out);
                 if (variant == .saturation) saturation_tps = out[5];
-                for (out, 0..) |value, m| results[s][v][m][pass] = value;
-                std.debug.print("  {s} pass {d}/{d} {s}: build {d:.1} ms, hold max {d:.1} ms, writer {d:.0}/{d:.0} tps{s} | load {s}\n", .{ shape.name, pass + 1, passes, @tagName(variant), out[0], out[2], out[5], out[16], if (out[17] != 0) " STARVED" else "", loadavg() });
+                for (out, 0..) |value, m| results[b][s][v][m][pass] = value;
+                std.debug.print("  {s} pass {d}/{d} budget {d} {s}: build {d:.1} ms, hold max {d:.1} ms, writer {d:.0}/{d:.0} tps{s} | load {s}\n", .{ shape.name, pass + 1, passes, budget_ms, @tagName(variant), out[0], out[2], out[5], out[16], if (out[17] != 0) " STARVED" else "", loadavg() });
             }
             for (0..variants.len) |v| if (included(variants[v], loads)) {
-                results[s][v][1][pass] = if (variants[v] == .saturation) 0 else results[s][v][0][pass] / results[s][offline][0][pass];
+                const r = &results[b][s][v];
+                const builds = variants[v] != .saturation and variants[v] != .offline;
+                r[1][pass] = if (variants[v] == .saturation) 0 else r[0][pass] / results[b][s][offline][0][pass];
+                r[32][pass] = if (builds) r[20][pass] / results[b][s][online0][20][pass] else 0;
+                r[33][pass] = if (builds) r[0][pass] / (r[13][pass] + r[20][pass] * 100 / @as(f64, @floatFromInt(duty))) else 0;
             };
-        }
-        std.debug.print("\n{s}: {s}\n{s:<10}", .{ shape.name, shape.sql, "variant" });
-        for (metric_names) |name| std.debug.print(" {s:>11}", .{name});
-        std.debug.print("\n", .{});
-        for (variants, 0..) |variant, v| {
-            if (!included(variant, loads)) continue;
-            std.debug.print("{s:<10}", .{@tagName(variant)});
-            for (0..metric_names.len) |m| std.debug.print(" {d:>11.2}", .{median(results[s][v][m][0..passes])});
-            std.debug.print("\n{s:<10}", .{"  spread"});
-            for (0..metric_names.len) |m| {
-                const values = results[s][v][m][0..passes];
-                std.debug.print(" {d:>11.2}", .{std.mem.max(f64, values) - std.mem.min(f64, values)});
-            }
+        };
+        for (budgets, 0..) |budget_ms, b| {
+            std.debug.print("\n{s}, budget {d} ms: {s}\n{s:<10}", .{ shape.name, budget_ms, shape.sql, "variant" });
+            for (metric_names) |name| std.debug.print(" {s:>11}", .{name});
             std.debug.print("\n", .{});
+            for (variants, 0..) |variant, v| {
+                if (!included(variant, loads)) continue;
+                std.debug.print("{s:<10}", .{@tagName(variant)});
+                for (0..metric_names.len) |m| std.debug.print(" {d:>11.2}", .{median(results[b][s][v][m][0..passes])});
+                std.debug.print("\n{s:<10}", .{"  spread"});
+                for (0..metric_names.len) |m| {
+                    const values = results[b][s][v][m][0..passes];
+                    std.debug.print(" {d:>11.2}", .{std.mem.max(f64, values) - std.mem.min(f64, values)});
+                }
+                std.debug.print("\n", .{});
+            }
         }
     }
 }
