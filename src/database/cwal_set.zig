@@ -2052,13 +2052,21 @@ fn writeNode(conn: *Conn, node: *const node_state.State) Error!void {
 
 /// The mint rule (r3-decisions 7.2): a new current history id; the base is
 /// main's history id as read now (a snapshot read, which a hold does not
-/// block), or absent. Another mint before adoption keeps the base, since
-/// main still holds the same unadopted value, and moves only `current`.
+/// block), or absent. Another mint before adoption reads the same
+/// unadopted value, so only `current` moves; but where adoption committed
+/// the current id to main and did not clear the base (its gate was busy,
+/// or the process died in between), main holds the old current, which
+/// becomes the base. Keeping the old base there would break invariant H.
+///
+/// The value read is never one F10 has not seen: an enable mints on a set
+/// whose role is not `enabled`, where main's id is inert; a re-mint runs on
+/// a writer whose open checked main's id (`checkHistoryIdentity`), and
+/// only adoption, which writes the current id, writes it since.
 fn mint(node: *node_state.State, db: *sqlite.Database) Error!void {
-    if (!node.history_adoption_pending) {
+    if (!(node.history_adoption_pending and mutated("mint-keeps-base"))) {
         node.base = try replication_identity.read(db);
-        node.history_adoption_pending = true;
     }
+    node.history_adoption_pending = true;
     var id: node_state.Id = undefined;
     sqlite.c.sqlite3_randomness(id.len, &id);
     node.current = id;
@@ -2210,8 +2218,8 @@ fn optionalIdEql(a: ?node_state.Id, b: ?node_state.Id) bool {
 ///
 /// 1. Invalidate the history with reason `manual`, unless it is
 ///    invalidated already, so nothing extends it from here on.
-/// 2. Node state: a fresh current history id (`mint`; the base stays
-///    while an earlier mint is still unadopted).
+/// 2. Node state: a fresh current history id (`mint`; the base is the id
+///    main holds).
 /// 3. A new state with no envelope and no invalidation (the policy and
 ///    limits stay); this is the commit point. Then the old history's
 ///    segments are removed and every member's stream starts at its live
