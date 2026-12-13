@@ -783,9 +783,18 @@ vectors (4096-byte pages):
 
 A sidecar records the hash its prepare computed, and its resolution
 recomputes it, so both must use this layout. Format 16 is unreleased; an
-earlier development build hashed each page's number before its bytes, and a
-sidecar left by such a build fails its resolution's base check
-(`PreparedMemberChanged`, nothing applied) until it is aborted.
+earlier development build hashed each page's number before its bytes.
+
+Upgrade restriction for development builds: resolve every outstanding
+prepare before replacing a build that predates this layout. A sidecar left
+by such a build fails a commit resolution's base check
+(`PreparedMemberChanged`); the commit applies nothing and keeps the sidecar
+and the hold, so the transaction stays prepared. Zova never turns that
+failure into an abort, and an encoding change is never a reason to reverse
+a coordinator's durable decision: if the coordinator decided to commit,
+commit the transaction with the build that prepared it. Abort the
+transaction only if the coordinator decided to abort; an abort applies
+nothing and does not check the base, so it succeeds on either build.
 
 A commit
 resolution checks that every write member still has this identity before it
