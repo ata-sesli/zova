@@ -956,6 +956,21 @@ set, cwal-2 with replication disabled) were written by 2.0 development commit
 `27bd701`, through `scripts/export-format-16-fixtures.sh`, because format 16
 is not released yet. A replication-enabled fixture is not retained yet: its
 node state is node-local and refers to the file's installation identity.
+The format-16 state fixtures were written through
+`scripts/export-format-16-state-fixtures.sh` by 2.0 development commits:
+`cwal2-state-format-16.*` by `53c0a05`, after the last format-16 storage
+addition (online index build state), and `wal-state-format-16.*` by
+`cc67e1e`, which puts every store of a plain-WAL set in WAL mode. They hold
+the format-16 storage the earlier format-16 fixtures predate:
+`cwal2-state-format-16.*` is a cwal-2 set with a named object store
+(`archive`, slot 4) and the recorded outcomes of three resolved prepared
+transactions; `wal-state-format-16.*` is a plain-WAL set. Every member of
+both sets is in WAL mode. Both hold a tracked table with an acknowledged consumer, a
+completed online index, and two interrupted online builds with their
+`building` rows and partial indexes. No set with an outstanding prepare is
+retained: a prepare's sidecar is node-local, as replication node state is.
+After these fixtures, a format-16 storage change needs explicit
+authorization.
 
 `zig build check-storage-compat` is a release gate. It runs in
 `scripts/check-release.sh` and in CI, and it verifies that:
