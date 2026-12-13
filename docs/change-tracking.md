@@ -237,6 +237,15 @@ database.
   timeout expires. The partial index stays valid, and the build can try the
   batch again.
 
+  While writers write the table, the build pauses between batches so that
+  it holds the write lock at most half of the time (`max_duty_percent`,
+  default 50): after a batch that read writers' changes, the next batch
+  waits as long as that batch and its ack held the lock. The pause comes
+  before the next batch's transaction, with no lock held, so waiting
+  writers take the lock. Without writers there is no pause. A timeout or a
+  stopped build during a pause leaves the build as between any two
+  batches.
+
 ## Status
 
 `trackingStatus(table, physical_pages)` reads, in one transaction:
