@@ -169,8 +169,13 @@ test "node state: write replaces the file atomically and read returns null witho
 // The resolver: one routing per path, every override field must match.
 // ---------------------------------------------------------------------
 
-const hex_aa = "aa" ** 32;
-const hex_bb = "bb" ** 32;
+fn hexOf(comptime digit: u8) *const [64]u8 {
+    const text: [64]u8 = @splat(digit);
+    return &text;
+}
+
+const hex_aa = hexOf('a');
+const hex_bb = hexOf('b');
 
 fn row(slot: u8, role: []const u8, name: []const u8, store_id: []const u8, bound_set_id: []const u8) store_routing.Row {
     return .{ .slot = slot, .role = role, .name = name, .store_id = store_id, .bound_set_id = bound_set_id, .path = "/elsewhere/row.zova" };
@@ -186,14 +191,14 @@ test "resolver: a matching override routes the store under main's directory; any
 
     // Store ids compare as bytes, in either hexadecimal case.
     try testing.expectEqualStrings("/data/stores/vec.zova", try store_routing.resolve(&routing, row(2, "vector_store", "vec", hex_aa, hex_bb), &buffer));
-    try testing.expectEqualStrings("/data/stores/vec.zova", try store_routing.resolve(&routing, row(2, "vector_store", "vec", "AA" ** 32, hex_bb), &buffer));
+    try testing.expectEqualStrings("/data/stores/vec.zova", try store_routing.resolve(&routing, row(2, "vector_store", "vec", hexOf('A'), hex_bb), &buffer));
 
     for ([_]store_routing.Row{
         row(3, "vector_store", "vec", hex_aa, hex_bb), // no override in the slot
         row(2, "graph_store", "vec", hex_aa, hex_bb), // another kind
         row(2, "vector_store", "vec2", hex_aa, hex_bb), // another name
-        row(2, "vector_store", "vec", "ab" ** 32, hex_bb), // another store
-        row(2, "vector_store", "vec", hex_aa, "bc" ** 32), // another binding
+        row(2, "vector_store", "vec", hexOf('c'), hex_bb), // another store
+        row(2, "vector_store", "vec", hex_aa, hexOf('d')), // another binding
         row(2, "vector_store", "vec", hex_aa[0..62], hex_bb), // malformed id
     }) |r| {
         try testing.expectEqualStrings(r.path, try store_routing.resolve(&routing, r, &buffer));
@@ -363,4 +368,30 @@ test "disable ends at role disabled and leaves main's history id for the next en
     const second = try db.replicationStatus(testing.allocator);
     try testing.expect(!std.mem.eql(u8, &first, &second.history_id));
     try testing.expect(!second.invalidated);
+}
+
+test "a backup and a compacted copy carry no history id and no node state" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const backup = try testingDbPath(&buffers[1], tmp.sub_path[0..], "backup.zova");
+    const compact = try testingDbPath(&buffers[2], tmp.sub_path[0..], "compact.zova");
+    try createSet(main);
+    {
+        var db = try Database.open(main);
+        defer db.deinit();
+        try db.enableReplication(.{});
+        try testing.expect((try db.replicationStatus(testing.allocator)).main_history_id != null);
+        try db.backupTo(backup, .{});
+        try db.compactTo(compact, .{});
+    }
+    for ([_][:0]const u8{ backup, compact }) |copy| {
+        try testing.expect(try node_state.read(copy) == null);
+        var db = try Database.open(copy);
+        defer db.deinit();
+        try testing.expect(!db.replicationEnabled());
+        try testing.expect(try replication_identity.read(&db.sqlite_db) == null);
+    }
 }
