@@ -2228,6 +2228,91 @@ test "cli doctor, check, info and stats refuse a set whose members' journal mode
     }
 }
 
+/// Copy a retained format-16 state set (M-F16) into `dir`, its store rows
+/// pointed at the copies, and return main's path.
+fn copyStateSet(allocator: std.mem.Allocator, dir: []const u8, stem: []const u8, suffixes: []const []const u8) ![:0]u8 {
+    try std.Io.Dir.cwd().createDirPath(defaultIo(), dir);
+    for (suffixes) |suffix| {
+        const from = try std.fmt.allocPrintSentinel(allocator, "tests/fixtures/{s}{s}", .{ stem, suffix }, 0);
+        defer allocator.free(from);
+        const to = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}{s}", .{ dir, stem, suffix }, 0);
+        defer allocator.free(to);
+        try copyFixtureFile(from, to);
+    }
+    const main_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}.zova", .{ dir, stem }, 0);
+    errdefer allocator.free(main_path);
+    var raw = try zova.sqlite.Database.open(main_path);
+    defer raw.deinit();
+    var stmt = try raw.prepare("update _zova_bound_stores set path = ?1 || '/' || path");
+    defer stmt.deinit();
+    try stmt.bindText(1, dir);
+    _ = try stmt.step();
+    return main_path;
+}
+
+test "cli check --deep and doctor pass on the format-16 state fixtures and keep their interrupted builds" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Set = struct { stem: []const u8, suffixes: []const []const u8, warning: bool };
+    const sets = [_]Set{
+        .{ .stem = "wal-state-format-16", .suffixes = &.{ ".zova", ".objects.zova", ".vectors.zova", ".graphs.zova" }, .warning = true },
+        .{ .stem = "cwal2-state-format-16", .suffixes = &.{ ".zova", ".objects.zova", ".vectors.zova", ".graphs.zova", ".archive.objects.zova" }, .warning = false },
+    };
+    const builds_sql = "select name, phase, consumed, batches from _zova_index_builds order by name";
+    const builds = "user_documents_recent_idx|building|14|3;user_settings_value_idx|building|0|1";
+    const indexes_sql = "select name || ' ' || sql from sqlite_master where name in ('user_documents_recent_idx', 'user_settings_value_idx') order by name";
+    for (sets) |set| {
+        const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path[0..], set.stem });
+        defer allocator.free(dir);
+        const main_path = try copyStateSet(allocator, dir, set.stem, set.suffixes);
+        defer allocator.free(main_path);
+        // A build without CWAL cannot read the cwal-2 set.
+        if (try zova.classifyCommitProtocol(main_path) == .unsupported) continue;
+
+        var before_raw = try zova.sqlite.Database.openWithFlags(main_path, .read_only);
+        const before_builds = try queryJoined(allocator, &before_raw, builds_sql);
+        defer allocator.free(before_builds);
+        const before_indexes = try queryJoined(allocator, &before_raw, indexes_sql);
+        defer allocator.free(before_indexes);
+        before_raw.deinit();
+        try std.testing.expectEqualStrings(builds, before_builds);
+
+        var check = try runCli(&.{ "zova", "check", "--deep", main_path });
+        defer check.deinit();
+        try expectCliCode(&check, 0);
+        try std.testing.expectEqual(set.warning, std.mem.indexOf(u8, check.stdout, "wal_bound_set") != null);
+        var doctor = try runCli(&.{ "zova", "doctor", main_path });
+        defer doctor.deinit();
+        try expectCliCode(&doctor, 0);
+
+        var after_raw = try zova.sqlite.Database.openWithFlags(main_path, .read_only);
+        defer after_raw.deinit();
+        const after_builds = try queryJoined(allocator, &after_raw, builds_sql);
+        defer allocator.free(after_builds);
+        const after_indexes = try queryJoined(allocator, &after_raw, indexes_sql);
+        defer allocator.free(after_indexes);
+        try std.testing.expectEqualStrings(before_builds, after_builds);
+        try std.testing.expectEqualStrings(before_indexes, after_indexes);
+    }
+}
+
+/// Every row of `sql`, columns joined with `|`, rows with `;`.
+fn queryJoined(allocator: std.mem.Allocator, db: *zova.sqlite.Database, sql: [:0]const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    while (try stmt.step() == .row) {
+        if (out.items.len != 0) try out.append(allocator, ';');
+        for (0..@intCast(stmt.columnCount())) |i| {
+            if (i != 0) try out.append(allocator, '|');
+            try out.appendSlice(allocator, stmt.columnText(@intCast(i)));
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 test "cli check and doctor on a plain set report no commit protocol" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

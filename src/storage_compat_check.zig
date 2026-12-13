@@ -91,12 +91,24 @@ const refused_sets = [_]MigrationSet{
     .{ .format = 15, .members = &.{ "cwal1-torn.zova", "cwal1-torn.zova-wal", "cwal1-torn.objects.zova", "cwal1-torn.objects.zova-wal", "cwal1-torn.vectors.zova", "cwal1-torn.vectors.zova-wal" }, .cwal1 = true },
 };
 
-/// Retained sets in the current format, which must open as they are: Zova
-/// 2.0 development cwal-2 sets with replication disabled (#358). A build
-/// without CWAL refuses them with `UnsupportedZovaVersion`.
-const current_sets = [_]MigrationSet{
-    .{ .format = 16, .members = &.{"cwal2-one-format-16.zova"} },
-    .{ .format = 16, .members = &.{ "cwal2-format-16.zova", "cwal2-format-16.objects.zova", "cwal2-format-16.vectors.zova", "cwal2-format-16.graphs.zova" } },
+/// A retained set in the current format, which must open as it is.
+const CurrentSet = struct {
+    members: []const []const u8,
+    /// A plain-WAL set; otherwise cwal-2, which a build without CWAL
+    /// refuses with `UnsupportedZovaVersion`.
+    plain_wal: bool = false,
+    /// The value of KV `settings/mode`.
+    mode: []const u8 = "cwal-2",
+};
+
+/// Zova 2.0 development sets with replication disabled: cwal-2 sets (#358),
+/// and a cwal-2 and a plain-WAL set with the format-16 state added after
+/// them (M-F16).
+const current_sets = [_]CurrentSet{
+    .{ .members = &.{"cwal2-one-format-16.zova"} },
+    .{ .members = &.{ "cwal2-format-16.zova", "cwal2-format-16.objects.zova", "cwal2-format-16.vectors.zova", "cwal2-format-16.graphs.zova" } },
+    .{ .members = &.{ "cwal2-state-format-16.zova", "cwal2-state-format-16.objects.zova", "cwal2-state-format-16.vectors.zova", "cwal2-state-format-16.graphs.zova", "cwal2-state-format-16.archive.objects.zova" } },
+    .{ .members = &.{ "wal-state-format-16.zova", "wal-state-format-16.objects.zova", "wal-state-format-16.vectors.zova", "wal-state-format-16.graphs.zova" }, .plain_wal = true, .mode = "wal" },
 };
 
 fn hasMember(set: MigrationSet, suffix: []const u8) bool {
@@ -289,6 +301,17 @@ fn rewriteBoundStorePaths(allocator: std.mem.Allocator, main_path: [:0]const u8,
         try update.bindText(2, entry[0]);
         _ = try update.step();
     }
+}
+
+/// Point a current set's store rows, which record bare sibling names,
+/// default and named stores alike, at the staged copies in `dir`.
+fn rewriteCurrentStorePaths(main_path: [:0]const u8, dir: []const u8) !void {
+    var raw = try sqlite.Database.open(main_path);
+    defer raw.deinit();
+    var update = try raw.prepare("update _zova_bound_stores set path = ?1 || '/' || path");
+    defer update.deinit();
+    try update.bindText(1, dir);
+    _ = try update.step();
 }
 
 fn now() std.Io.Timestamp {
@@ -541,15 +564,15 @@ pub fn main(init: std.process.Init) !void {
             try copyFixtureInto(allocator, name, staged);
         }
         const main_path = try pathJoin(allocator, "{s}/{s}", .{ dir, set.members[0] });
-        if (set.members.len > 1) try rewriteBoundStorePaths(allocator, main_path, dir, set.members[0]);
+        if (set.members.len > 1) try rewriteCurrentStorePaths(main_path, dir);
         const probe = zova.classifyCommitProtocol(main_path) catch |err| {
             check.fail("{s}: commit protocol probe failed ({s})", .{ set.members[0], @errorName(err) });
             continue;
         };
         // A build without CWAL cannot read the flagged set.
-        const expected_probe: zova.CommitProtocolProbe = if (cwal_set.available) .cwal2 else .unsupported;
+        const expected_probe: zova.CommitProtocolProbe = if (set.plain_wal) .plain_wal else if (cwal_set.available) .cwal2 else .unsupported;
         check.record(probe == expected_probe, "{s}: commit protocol {s}", .{ set.members[0], probe.label() });
-        if (!cwal_set.available) {
+        if (!cwal_set.available and !set.plain_wal) {
             const result = zova.Database.open(main_path);
             check.record(result == error.UnsupportedZovaVersion, "{s}: cwal-2 set unsupported without CWAL", .{set.members[0]});
             continue;
@@ -559,9 +582,13 @@ pub fn main(init: std.process.Init) !void {
             continue;
         };
         defer db.deinit();
-        check.record(db.commitProtocol() == .cwal, "{s}: opens as a CWAL set", .{set.members[0]});
+        if (set.plain_wal) {
+            check.record(db.commitProtocol() == .plain_wal, "{s}: opens as a plain-WAL set", .{set.members[0]});
+        } else {
+            check.record(db.commitProtocol() == .cwal, "{s}: opens as a CWAL set", .{set.members[0]});
+        }
         const mode = try db.kvGet(allocator, "settings", "mode");
-        check.record(mode.found and std.mem.eql(u8, mode.value, "cwal-2"), "{s}: reads its data", .{set.members[0]});
+        check.record(mode.found and std.mem.eql(u8, mode.value, set.mode), "{s}: reads its data", .{set.members[0]});
     }
 
     check.heading("refused sets", .{});

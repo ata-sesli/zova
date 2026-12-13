@@ -21,3 +21,7 @@ test "progress_tests suite" {
 test "migration_cwal_tests suite" {
     _ = @import("migration_cwal_tests.zig");
 }
+
+test "format_16_state_fixture_tests suite" {
+    _ = @import("format_16_state_fixture_tests.zig");
+}
