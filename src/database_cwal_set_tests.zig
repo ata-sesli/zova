@@ -197,7 +197,8 @@ test "a set enables CWAL from new files outside WAL mode, with nothing written" 
     var db = try Database.open(paths.main);
     defer db.deinit();
     try db.bindVectorStore(paths.store);
-    try std.testing.expect(!try testingIsWal(&db, "vector_store"));
+    // A native store is in WAL mode from its creation (#292, #293).
+    try std.testing.expect(try testingIsWal(&db, "vector_store"));
     try db.setCommitProtocol(.cwal);
     try std.testing.expectEqual(@as(i64, 2), try markerTables(&db));
     try std.testing.expect(try testingIsWal(&db, "vector_store"));

@@ -101,6 +101,19 @@ pub const StoreKind = enum {
             .graph => validateAttachedGraphStoreAlloc(allocator, db, schema_name),
         };
     }
+
+    /// `validateAttachedAlloc` for a store file opened alone, as the
+    /// connection's `main`, where main's protocol key is not visible.
+    pub fn validateStandaloneAlloc(self: StoreKind, allocator: std.mem.Allocator, db: *sqlite.Database) Error![]u8 {
+        const validation = @import("validation.zig");
+        const format_version = @import("types.zig").format_version;
+        switch (self) {
+            .object => try validation.validateObjectStoreDatabaseExpected(db, format_version),
+            .vector => try validation.validateVectorStoreDatabaseExpected(db, format_version),
+            .graph => try validation.validateGraphStoreDatabaseExpected(db, format_version),
+        }
+        return @import("metadata.zig").objectStoreIdAlloc(allocator, db);
+    }
 };
 
 /// One binding row.
@@ -277,6 +290,21 @@ pub fn isPlainWalSet(db: *sqlite.Database, rows: []const BoundStoreRow) Error!bo
         if (try wal_mode.isWal(db, schema.sqliteName())) return true;
     }
     return false;
+}
+
+/// Every persistent member of a native set uses WAL (#292, #293); the
+/// rollback journal is not a supported native configuration. Refuse a set
+/// with any member out of WAL mode, main included and with or without
+/// bound stores, naming the member and its mode, and convert nothing.
+/// `main_path` is the path the caller opened, so the detail names main as
+/// the caller spelled it; `rows` are the bound stores the caller has
+/// attached, named by their binding rows.
+pub fn refuseMembersOutOfWal(db: *sqlite.Database, main_path: []const u8, rows: []const BoundStoreRow) Error!void {
+    try wal_mode.refuseSchemaOutOfWal(db, "main", main_path);
+    for (rows) |*row| {
+        const schema = row.schema();
+        try wal_mode.refuseSchemaOutOfWal(db, schema.sqliteName(), row.path);
+    }
 }
 
 /// Validate the store a CWAL handle attached for `row` (cwal_set.zig) while

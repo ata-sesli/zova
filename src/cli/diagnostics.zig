@@ -59,11 +59,11 @@ pub fn runDiagnostics(allocator: std.mem.Allocator, db: *zova.Database, issue_li
 pub const wal_epoch_mismatch_detail = "this store's epoch differs from main's binding record; in a WAL bound set without the cross-file commit protocol a crash can leave a store at a different commit from main, and the set still opens; the next write to the store sets its epoch from main's again";
 
 /// Detail of the `wal_bound_set` warning.
-pub const wal_bound_set_detail = "a member of this bound set uses WAL without the cross-file commit protocol: a crash during a commit that writes several files can leave them at different commits, and the set still opens that way; open does not detect a stale copy of a store; a read transaction can see each file at a different commit; switch the set to the cross-file commit protocol when transactions must stay consistent across files";
+pub const wal_bound_set_detail = "this bound set uses plain WAL, without the cross-file commit protocol: a crash during a commit that writes several files can leave them at different commits, and the set still opens that way; open does not detect a stale copy of a store; a read transaction can see each file at a different commit; switch the set to the cross-file commit protocol when transactions must stay consistent across files";
 
 /// Flag a set with a bound store and a member in WAL mode that is not in
-/// CWAL mode. Advisory only: the set is valid, and WAL may be the caller's
-/// informed choice (docs/concurrency.md, "Bound stores").
+/// CWAL mode. Advisory only: the set is valid, and plain WAL may be the
+/// caller's informed choice (docs/concurrency.md, "Bound stores").
 fn checkWalBoundSet(db: *zova.Database, report: *DiagnosticReport) !void {
     if (!try isPlainWalSet(db)) return;
     report.wal_bound_set = true;

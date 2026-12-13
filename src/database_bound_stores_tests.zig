@@ -7,8 +7,6 @@ const createVectorStore = @import("zova.zig").createVectorStore;
 const std = @import("std");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
-const testingUseWal = @import("zova_test_support.zig").testingUseWal;
-const testingUseRollback = @import("zova_test_support.zig").testingUseRollback;
 
 test "bind and unbind graph store preserve external graph data" {
     var tmp = std.testing.tmpDir(.{});
@@ -375,7 +373,7 @@ fn setStoreEpoch(path: [:0]const u8, comptime kind: []const u8, epoch: i64) !voi
 }
 
 test "a plain WAL bound set opens with store epochs apart from main, and one write realigns them" {
-    for ([_]bool{ true, false }) |wal| {
+    {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
@@ -391,7 +389,6 @@ test "a plain WAL bound set opens with store epochs apart from main, and one wri
             defer db.deinit();
             try db.bindObjectStore(object_path);
             try db.bindGraphStore(graph_path);
-            _ = try if (wal) testingUseWal(&db) else testingUseRollback(&db);
             _ = try db.putObject("before the crash");
             try db.createGraph("g");
             for ([_][]const u8{ "a", "b", "c" }) |node| try db.putGraphNode(.{ .graph_name = "g", .node_id = node, .kind = "n" });
@@ -402,13 +399,6 @@ test "a plain WAL bound set opens with store epochs apart from main, and one wri
         // one ahead.
         try setStoreEpoch(graph_path, "graph", epochs.graph - 3);
         try setStoreEpoch(object_path, "object", epochs.object + 1);
-
-        if (!wal) {
-            // A rollback-journal set commits its files together, so a
-            // mismatch means a wrong or stale file: open refuses it.
-            try std.testing.expectError(error.BoundStoreInvalid, Database.open(main_path));
-            continue;
-        }
 
         var db = try Database.open(main_path);
         defer db.deinit();

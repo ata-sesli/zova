@@ -1,5 +1,7 @@
 //! Issue #265: read throughput over 1, 2, 4 and 8 pool readers while one
-//! writer commits at a fixed pace, in rollback-journal and WAL mode.
+//! writer commits at a fixed pace. The file is in WAL mode, as every native
+//! file is (#292, #293); the rollback-journal mode this benchmark also ran
+//! before is no longer a native configuration.
 //!
 //! Usage: <binary> <empty dir> [seconds per point] [trials] [writer commits/s]
 //!
@@ -158,13 +160,13 @@ pub fn main(init: std.process.Init) !u8 {
     if (seconds == 0 or trials == 0 or trials > 16 or commits_per_s == 0) return error.InvalidArgument;
     std.debug.print("seconds_per_point={d} trials={d} writer_commits_per_s={d} objects={d} keys={d}\n", .{ seconds, trials, commits_per_s, object_count, key_count });
 
-    for ([_]enum { delete, wal }{ .delete, .wal }) |mode| {
-        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}.zova", .{ args[1], @tagName(mode) }, 0);
+    {
+        const mode = "wal";
+        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}.zova", .{ args[1], mode }, 0);
         var ids: [object_count]zova.ObjectId = undefined;
         {
             var db = try zova.Database.create(path);
             defer db.deinit();
-            try db.exec(if (mode == .wal) "pragma journal_mode=wal" else "pragma journal_mode=delete");
             try db.begin();
             var bytes: [object_size]u8 = undefined;
             for (&ids, 0..) |*id, i| {
@@ -186,12 +188,12 @@ pub fn main(init: std.process.Init) !u8 {
                 reads[trial] = point.reads_per_s;
                 commits[trial] = point.commits_per_s;
                 std.debug.print("mode={s} readers={d} trial={d} reads_per_s={d:.0} per_reader={d:.0} writer_commits_per_s={d:.1}\n", .{
-                    @tagName(mode), readers, trial + 1, point.reads_per_s, point.reads_per_s / @as(f64, @floatFromInt(readers)), point.commits_per_s,
+                    mode, readers, trial + 1, point.reads_per_s, point.reads_per_s / @as(f64, @floatFromInt(readers)), point.commits_per_s,
                 });
             }
             std.mem.sort(f64, reads[0..trials], {}, lessThan);
             std.mem.sort(f64, commits[0..trials], {}, lessThan);
-            std.debug.print("median mode={s} readers={d} reads_per_s={d:.0} writer_commits_per_s={d:.1}\n", .{ @tagName(mode), readers, reads[trials / 2], commits[trials / 2] });
+            std.debug.print("median mode={s} readers={d} reads_per_s={d:.0} writer_commits_per_s={d:.1}\n", .{ mode, readers, reads[trials / 2], commits[trials / 2] });
         }
     }
     return 0;

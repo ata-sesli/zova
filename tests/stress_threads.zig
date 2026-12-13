@@ -1,6 +1,6 @@
 //! Threaded multi-handle stress test (issue #265).
 //!
-//! For each configuration ({single file, bound set} x {rollback journal, WAL})
+//! For each configuration (a single file and a bound set, both in WAL mode)
 //! a pool runs one writer thread, N reader threads and one notification
 //! thread for a fixed time. The writer commits generations (see
 //! stress_common.zig); readers check each read transaction against the model;

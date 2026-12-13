@@ -7,6 +7,7 @@ const kv_impl = @import("../kv.zig");
 const object_impl = @import("../object.zig");
 const sqlite = @import("../sqlite.zig");
 const vector_impl = @import("../vector.zig");
+const wal_mode = @import("wal.zig");
 
 const CreateOptions = @import("types.zig").CreateOptions;
 const Error = @import("types.zig").Error;
@@ -49,6 +50,7 @@ pub fn createObjectStore(path: [:0]const u8) Error!void {
     try enableIncrementalAutoVacuum(&raw);
     try initializeZovaSchema(&raw);
     try markAsObjectStore(&raw);
+    try useWal(&raw);
 }
 
 /// Create a standalone vector-store `.zova` file.
@@ -76,6 +78,7 @@ pub fn createVectorStore(path: [:0]const u8) Error!void {
     try enableIncrementalAutoVacuum(&raw);
     try initializeZovaSchema(&raw);
     try markAsVectorStore(&raw);
+    try useWal(&raw);
 }
 
 /// Create a standalone graph-store `.zova` file.
@@ -98,6 +101,15 @@ pub fn createGraphStore(path: [:0]const u8) Error!void {
     try enableIncrementalAutoVacuum(&raw);
     try initializeZovaSchema(&raw);
     try markAsGraphStore(&raw);
+    try useWal(&raw);
+}
+
+/// A native store file is in WAL mode from its creation, as every member
+/// of a native set is (#292, #293); the browser package keeps its own
+/// journal mode.
+fn useWal(raw: *sqlite.Database) Error!void {
+    if (@import("paths.zig").wasm_opfs or wal_mode.mutated(.create_skips_wal)) return;
+    try wal_mode.enable(raw, "main");
 }
 
 pub fn validateCreateOptions(options: CreateOptions) Error!void {

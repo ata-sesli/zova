@@ -7,9 +7,8 @@
 //! commit g are therefore (g-window, g] in every subsystem.
 //!
 //! A reader checks one read transaction against that model. On a single
-//! file, and on a bound set in rollback-journal mode or under the cross-file
-//! commit protocol (CWAL), every subsystem must agree with the head read from
-//! the main file. On a bound set in plain WAL mode each file is checked on its
+//! file, and on a bound set under the cross-file commit protocol (CWAL),
+//! every subsystem must agree with the head read from the main file. On a bound set in plain WAL mode each file is checked on its
 //! own, because a WAL read transaction pins each file when it first reads it
 //! (docs/concurrency.md, "Bound stores").
 //!
@@ -23,16 +22,16 @@ const zova = @import("zova");
 pub const window: u64 = 32;
 pub const notification_channel = "gen";
 
-pub const Journal = enum { delete, wal, cwal };
+/// Every native member is in WAL mode (#292, #293): plain WAL, or WAL under
+/// the cross-file commit protocol.
+pub const Journal = enum { wal, cwal };
 
 pub const Config = struct {
     bound: bool,
     journal: Journal,
 
     pub const all = [_]Config{
-        .{ .bound = false, .journal = .delete },
         .{ .bound = false, .journal = .wal },
-        .{ .bound = true, .journal = .delete },
         .{ .bound = true, .journal = .wal },
     };
 
@@ -47,7 +46,6 @@ pub const Config = struct {
 
     pub fn name(self: Config) []const u8 {
         return switch (self.journal) {
-            .delete => if (self.bound) "bound-rollback" else "single-rollback",
             .wal => if (self.bound) "bound-wal" else "single-wal",
             .cwal => "bound-cwal",
         };
@@ -89,10 +87,6 @@ pub fn createSet(paths: SetPaths, config: Config) !void {
         try db.bindObjectStore(paths.objects);
         try db.bindVectorStore(paths.vectors);
         try db.bindGraphStore(paths.graphs);
-    }
-    if (config.journal == .wal) {
-        try db.exec("pragma main.journal_mode=wal");
-        if (config.bound) try db.exec("pragma object_store.journal_mode=wal; pragma vector_store.journal_mode=wal; pragma graph_store.journal_mode=wal");
     }
     if (config.journal == .cwal) try db.setCommitProtocol(.cwal);
     try db.exec("create table records(gen integer primary key, object_id blob not null)");

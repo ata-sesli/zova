@@ -736,8 +736,6 @@ test "configured graph store attaches routes graph APIs and reopens" {
     {
         var db = try testingCreatePlain(main_path);
         defer db.deinit();
-        // A rollback-journal set, whose open checks store epochs.
-        try db.exec("pragma main.journal_mode=delete");
 
         try ensureBoundStoreTable(&db.sqlite_db);
         try attachStore(&db.sqlite_db, bound_graph_store_schema_name, store_path, false);
@@ -778,9 +776,10 @@ test "configured graph store attaches routes graph APIs and reopens" {
     }
 
     {
-        var raw = try sqlite.Database.open(main_path);
+        // A plain WAL set compares no epochs, but the store's identity.
+        var raw = try sqlite.Database.open(store_path);
         defer raw.deinit();
-        try raw.exec("update _zova_bound_stores set epoch = 1 where role = 'graph_store' and name = 'default'");
+        try raw.exec("update _zova_meta set value = replace(value, substr(value, 1, 1), case substr(value, 1, 1) when '0' then '1' else '0' end) where key = 'store_id'");
     }
     try std.testing.expectError(error.BoundStoreInvalid, Database.open(main_path));
 }
