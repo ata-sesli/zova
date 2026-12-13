@@ -55,7 +55,8 @@ the table again starts a new, empty history.
 ## Consumers
 
 `registerTrackingConsumer(table, consumer, options)` registers a consumer
-name (1 to 255 bytes) at the table's head. It returns that revision: the
+name (1 to 255 bytes, not starting with `_zova_`, which is reserved for
+Zova's own consumers) at the table's head. It returns that revision: the
 consumer reads the changes after it. Registering an existing consumer again
 does four things: it moves the consumer to the head, replaces its options,
 clears its expiry, and invalidates its earlier cursors (see
@@ -213,6 +214,47 @@ database.
   copies user objects only, so a salvaged database has no tracking.
 - **Replication**: a standby applies the source's history with its pages. Read
   the history on the source.
+- **Online index builds** (internal until the public build API, #419) use
+  change tracking: a build tracks an untracked table itself for its
+  duration and stops tracking it at the end, unless another build of the
+  table still needs it or someone else registered a consumer meanwhile. On a
+  tracked table it only adds its consumer, `_zova_index_build:<index>`.
+  While a build runs:
+  - every connection that writes the table needs a tracker, that is a Zova
+    2.0 handle, as for any tracked table;
+  - the table's writes pay the tracking cost;
+  - `trackingStatus` reports the table as tracked, with the build's
+    consumer;
+  - `untrackTable` or `resetTracking` on the table fails the build at its
+    next batch. The partial index stays valid and maintained; dropping it
+    lets a later build of that name start again.
+
+  Each batch is a short write transaction between the writers'. The build
+  waits for the write lock by trying every 100 µs, up to the connection's
+  busy timeout, instead of SQLite's default waits of up to 100 ms. Writers
+  that hold the write lock without pause, one transaction straight after
+  another, can still starve a build: its batch then fails as busy when the
+  timeout expires. The partial index stays valid, and the build can try the
+  batch again.
+
+  While writers write the table, the build pauses between batches so that
+  it holds the write lock at most half of the time (`max_duty_percent`,
+  default 50): after a batch that read writers' changes, the next batch
+  waits as long as that batch and its ack held the lock. The pause comes
+  before the next batch's transaction, with no lock held, so waiting
+  writers take the lock. Without writers there is no pause. A timeout or a
+  stopped build during a pause leaves the build as between any two
+  batches.
+
+  Each batch aims to hold the write lock for at most its budget
+  (`batch_budget_us`, default 40 ms) and sizes the next batch from the
+  last one's time, commit included. Zova qualifies the build against
+  limits measured with its benchmark on 1M-row tables: its longest lock
+  hold, the commit's fsync included, at most 100 ms as the median over
+  passes, without writers and with one writer at 25, 50 and 75% of its
+  saturated rate. That is a qualification threshold, not a runtime
+  guarantee: a slow fsync, a large row or a loaded machine can make
+  a single hold longer.
 
 ## Status
 
