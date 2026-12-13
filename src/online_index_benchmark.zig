@@ -1,7 +1,10 @@
 //! Bounded online index build benchmark (#412, gate G4). Pass a directory
 //! for the database files, ideally on tmpfs, and run without eatmydata.
 //!
-//! `<directory> [rows] [passes] [budget_ms] [shapes]`
+//! `<directory> [rows] [passes] [budget_ms] [shape] [max_writers]`
+//!
+//! `shape` is `composite`, `partial` or `all`; `max_writers` (default 2)
+//! skips the online variants with more writer threads.
 //!
 //! Each sample builds a fresh plain-WAL Zova database with `rows` rows in
 //! `t(id integer primary key, a integer, b text, c real)`, checkpoints
@@ -31,6 +34,9 @@
 //! - r_p50_us, r_p99_us: reader latency;
 //! - wal_amp: WAL bytes written during the build over the index's bytes
 //!   (dbstat), writers' frames included.
+//! - start_ms, snap_ms, batch_max_ms, batches_ms (online only): the start
+//!   transaction (index creation), the snapshot reads, the longest
+//!   batch and all batches.
 //! The online samples end with `pragma integrity_check`, untimed.
 const std = @import("std");
 const zova = @import("zova.zig");
@@ -56,8 +62,9 @@ fn writerCount(v: Variant) usize {
 }
 
 const metric_names = [_][]const u8{
-    "build_ms", "ratio",    "hold_max_ms", "wait_max_ms", "batches",  "w_tps",
-    "w_p50_us", "w_p99_us", "w_max_ms",    "r_p50_us",    "r_p99_us", "wal_amp",
+    "build_ms", "ratio",    "hold_max_ms",  "wait_max_ms", "batches",  "w_tps",
+    "w_p50_us", "w_p99_us", "w_max_ms",     "r_p50_us",    "r_p99_us", "wal_amp",
+    "start_ms", "snap_ms",  "batch_max_ms", "batches_ms",
 };
 const Metrics = [metric_names.len]f64;
 
@@ -198,6 +205,7 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, shape: Shape, variant: Var
     var hold_ns: u64 = 0;
     var wait_ns: u64 = 0;
     var batches: u64 = 0;
+    var parts = [4]u64{ 0, 0, 0, 0 };
     if (variant == .offline) {
         try raw.exec(shape.sql);
         hold_ns = nowNs() - t0;
@@ -209,6 +217,7 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, shape: Shape, variant: Var
         hold_ns = @max(build.stats.max_batch_ns, build.stats.start_ns);
         wait_ns = build.stats.max_wait_ns;
         batches = build.stats.batches;
+        parts = .{ build.stats.start_ns, build.stats.snapshot_ns, build.stats.max_batch_ns, build.stats.total_batch_ns };
     }
     const build_ns = nowNs() - t0;
     shared.stop.store(true, .release);
@@ -250,6 +259,10 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, shape: Shape, variant: Var
         quantile(reads, 50) / 1e3,
         quantile(reads, 99) / 1e3,
         @as(f64, @floatFromInt(wal)) / @as(f64, @floatFromInt(@max(index_bytes, 1))),
+        @as(f64, @floatFromInt(parts[0])) / 1e6,
+        @as(f64, @floatFromInt(parts[1])) / 1e6,
+        @as(f64, @floatFromInt(parts[2])) / 1e6,
+        @as(f64, @floatFromInt(parts[3])) / 1e6,
     };
 }
 
@@ -269,34 +282,39 @@ fn median(values: []f64) f64 {
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        std.debug.print("usage: {s} <directory> [rows] [passes] [budget_ms] [composite|partial]\n", .{args[0]});
+        std.debug.print("usage: {s} <directory> [rows] [passes] [budget_ms] [composite|partial|all] [max_writers]\n", .{args[0]});
         return error.InvalidArgument;
     }
     const dir = args[1];
     const rows = if (args.len > 2) try std.fmt.parseInt(i64, args[2], 10) else 1_000_000;
     const passes = if (args.len > 3) try std.fmt.parseInt(usize, args[3], 10) else 3;
     const budget_ms = if (args.len > 4) try std.fmt.parseInt(u32, args[4], 10) else 50;
+    const max_writers = if (args.len > 6) try std.fmt.parseInt(usize, args[6], 10) else 2;
     if (passes == 0 or passes > max_passes) return error.InvalidArgument;
     try std.Io.Dir.cwd().createDirPath(io(), dir);
     const variants = std.enums.values(Variant);
     var results: [shapes.len][variants.len][metric_names.len][max_passes]f64 = undefined;
     std.debug.print("rows {d}, passes {d}, batch budget {d} ms\n", .{ rows, passes, budget_ms });
     for (shapes, 0..) |shape, s| {
-        if (args.len > 5 and !std.mem.eql(u8, args[5], shape.name)) continue;
+        if (args.len > 5 and !std.mem.eql(u8, args[5], "all") and !std.mem.eql(u8, args[5], shape.name)) continue;
         for (0..passes) |pass| {
             for (0..variants.len) |offset| {
                 const v = (pass + offset) % variants.len;
+                if (writerCount(variants[v]) > max_writers) continue;
                 var out: Metrics = undefined;
                 try sample(dir, rows, budget_ms, shape, variants[v], pass, &out);
                 for (out, 0..) |value, m| results[s][v][m][pass] = value;
                 std.debug.print("  {s} pass {d}/{d} {s}: build {d:.1} ms, hold max {d:.1} ms\n", .{ shape.name, pass + 1, passes, @tagName(variants[v]), out[0], out[2] });
             }
-            for (0..variants.len) |v| results[s][v][1][pass] = results[s][v][0][pass] / results[s][0][0][pass];
+            for (0..variants.len) |v| if (writerCount(variants[v]) <= max_writers) {
+                results[s][v][1][pass] = results[s][v][0][pass] / results[s][0][0][pass];
+            };
         }
         std.debug.print("\n{s}: {s}\n{s:<9}", .{ shape.name, shape.sql, "variant" });
         for (metric_names) |name| std.debug.print(" {s:>11}", .{name});
         std.debug.print("\n", .{});
         for (variants, 0..) |variant, v| {
+            if (writerCount(variant) > max_writers) continue;
             std.debug.print("{s:<9}", .{@tagName(variant)});
             for (0..metric_names.len) |m| std.debug.print(" {d:>11.2}", .{median(results[s][v][m][0..passes])});
             std.debug.print("\n{s:<9}", .{"  spread"});
