@@ -180,7 +180,7 @@ test "envelope checks refuse each malformed field" {
         .{ .off = 32, .size = 8, .value = 0 }, // k = 0
         .{ .off = 40, .size = 4, .value = 0 }, // no entry
         .{ .off = 40, .size = 4, .value = 32 }, // too many entries
-        .{ .off = 44, .size = 4, .value = 1 }, // reserved
+        .{ .off = 44, .size = 4, .value = 1 }, // a record past the end
         .{ .off = 48, .size = 4, .value = 1 }, // first slot is not main
         .{ .off = 52, .size = 4, .value = 0 }, // kind 0
         .{ .off = 52, .size = 4, .value = 3 }, // kind 3
@@ -304,4 +304,271 @@ test "a segment reader refuses a wrong k, a foreign history, and a corrupt middl
     std.mem.writeInt(u32, newer[4..8], 2, .little);
     var newer_reader = try format.SegmentReader.init(file.items);
     try testing.expectError(error.UnsupportedZovaVersion, newer_reader.next());
+}
+
+// Records (#409).
+
+const xid_resolved: format.Xid = .{ 0x01, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01 };
+const xid_prepared: format.Xid = .{ 0x05, 0xbb, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
+const xid_aborted: format.Xid = .{ 0x09, 0xcc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff };
+
+const r1 = page(512, 21);
+const r4 = page(512, 24);
+const s2 = page(1024, 32);
+
+/// A cut whose only change is its records: three members without page
+/// records, a resolution, a prepare on slots 0 and 2 that read slot 5, and
+/// an abort.
+fn recordEnvelope(k: u64) format.Envelope {
+    const Static = struct {
+        const entries = [_]format.Entry{
+            .{ .slot = 0, .kind = .delta, .page_size = 512, .db_pages = 4, .incarnation = 1, .generation = 4, .frame = 17, .cumulative = 120, .pages = &.{} },
+            .{ .slot = 2, .kind = .delta, .page_size = 1024, .db_pages = 2, .incarnation = 3, .generation = 2, .frame = 5, .cumulative = 9, .pages = &.{} },
+            .{ .slot = 5, .kind = .delta, .page_size = 512, .db_pages = 1, .incarnation = 8, .generation = 1, .frame = 0, .cumulative = 0, .pages = &.{} },
+        };
+        const main_images = [_]format.Page{ .{ .pgno = 1, .image = &r1 }, .{ .pgno = 4, .image = &r4 } };
+        const store_images = [_]format.Page{.{ .pgno = 2, .image = &s2 }};
+        const members = [_]format.PreparedMember{
+            .{ .slot = 0, .page_size = 512, .ntrunc = 4, .store = @splat(0x11), .base = .{ .pages = 3, .trunk = 0, .free = 0, .cookie = 7, .hash = @splat(0x22) }, .pages = &main_images },
+            .{ .slot = 2, .page_size = 1024, .ntrunc = 2, .store = @splat(0x33), .base = .{ .pages = 2, .trunk = 2, .free = 1, .cookie = 4, .hash = @splat(0x44) }, .pages = &store_images },
+        };
+        const records = [_]format.Record{
+            .{ .resolved = .{ .xid = xid_resolved, .outcome = .committed } },
+            .{ .prepared = .{ .xid = xid_prepared, .number = 41, .wmask = 0b101, .rmask = 0b100000, .members = &members } },
+            .{ .resolved = .{ .xid = xid_aborted, .outcome = .aborted } },
+        };
+    };
+    return .{ .history_id = history, .k = k, .entries = &Static.entries, .records = &Static.records };
+}
+
+test "records round-trip through encode and decode" {
+    const envelope = recordEnvelope(12);
+    const bytes = try encodeAlloc(envelope);
+    defer testing.allocator.free(bytes);
+    // Header, three entries without pages, the records, crc.
+    try testing.expectEqual(@as(usize, 48 + 3 * 56 + 24 + (40 + 64 + 2 * 516 + 64 + 1028) + 24 + 4), bytes.len);
+
+    const view = try format.decode(bytes);
+    try testing.expectEqual(@as(u64, 12), view.k);
+    try testing.expectEqual(@as(u32, 3), view.entry_count);
+    try testing.expectEqual(@as(u32, 3), view.record_count);
+    var entries = view.entries();
+    while (entries.next()) |entry| try testing.expectEqual(@as(u32, 0), entry.page_count);
+
+    var records = view.records();
+    const first = records.next().?;
+    try testing.expectEqualSlices(u8, &xid_resolved, &first.resolved.xid);
+    try testing.expectEqual(format.Outcome.committed, first.resolved.outcome);
+
+    const prepared = records.next().?.prepared;
+    const want = envelope.records[1].prepared;
+    try testing.expectEqualSlices(u8, &want.xid, &prepared.xid);
+    try testing.expectEqual(want.number, prepared.number);
+    try testing.expectEqual(want.wmask, prepared.wmask);
+    try testing.expectEqual(want.rmask, prepared.rmask);
+    try testing.expectEqual(@as(u32, 2), prepared.member_count);
+    var members = prepared.members();
+    for (want.members) |m| {
+        const got = members.next().?;
+        try testing.expectEqual(m.slot, got.slot);
+        try testing.expectEqual(m.page_size, got.page_size);
+        try testing.expectEqual(m.ntrunc, got.ntrunc);
+        try testing.expectEqualSlices(u8, &m.store, &got.store);
+        try testing.expectEqual(m.base, got.base);
+        try testing.expectEqual(@as(u32, @intCast(m.pages.len)), got.page_count);
+        var pages = got.pages();
+        for (m.pages) |p| {
+            const g = pages.next().?;
+            try testing.expectEqual(p.pgno, g.pgno);
+            try testing.expectEqualSlices(u8, p.image, g.image);
+        }
+        try testing.expect(pages.next() == null);
+    }
+    try testing.expect(members.next() == null);
+
+    const last = records.next().?;
+    try testing.expectEqualSlices(u8, &xid_aborted, &last.resolved.xid);
+    try testing.expectEqual(format.Outcome.aborted, last.resolved.outcome);
+    try testing.expect(records.next() == null);
+
+    // Re-encoding the view gives the same bytes.
+    const again = try reencode(view);
+    defer testing.allocator.free(again);
+    try testing.expectEqualSlices(u8, bytes, again);
+}
+
+test "an envelope without page records: records only, or nothing changed" {
+    // Records only (a prepare-only cut).
+    const with_records = try encodeAlloc(recordEnvelope(3));
+    defer testing.allocator.free(with_records);
+    _ = try format.decode(with_records);
+
+    // No page record and no record: still an envelope of the cut.
+    var none = recordEnvelope(4);
+    none.records = &.{};
+    const bytes = try encodeAlloc(none);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqual(@as(usize, 48 + 3 * 56 + 4), bytes.len);
+    const view = try format.decode(bytes);
+    try testing.expectEqual(@as(u32, 0), view.record_count);
+    var records = view.records();
+    try testing.expect(records.next() == null);
+
+    // A resolution alone.
+    var resolved_only = recordEnvelope(5);
+    resolved_only.records = recordEnvelope(5).records[2..];
+    const r = try encodeAlloc(resolved_only);
+    defer testing.allocator.free(r);
+    var it = (try format.decode(r)).records();
+    try testing.expectEqual(format.Outcome.aborted, it.next().?.resolved.outcome);
+}
+
+test "record checks refuse each malformed field" {
+    const good = try encodeAlloc(recordEnvelope(5));
+    defer testing.allocator.free(good);
+    const bytes = try testing.allocator.dupe(u8, good);
+    defer testing.allocator.free(bytes);
+
+    // Offsets: records start after the header and three entries without
+    // pages (48 + 3 * 56 = 216). The resolution is 24 bytes, so the
+    // prepared record starts at 240, its first member at 280 with pages at
+    // 344, its second member at 344 + 2 * 516 = 1376 with its page at 1440,
+    // and the last resolution at 1440 + 1028 = 2468.
+    const Edit = struct { off: usize, size: u8, value: u64 };
+    const rec = 216;
+    const prep = 240;
+    const m0 = 280;
+    const m1 = 1376;
+    for ([_]Edit{
+        .{ .off = 44, .size = 4, .value = 17 }, // too many records
+        .{ .off = 44, .size = 4, .value = 2 }, // bytes after the last record
+        .{ .off = 44, .size = 4, .value = 4 }, // a record past the end
+        .{ .off = rec, .size = 4, .value = 0 }, // kind 0
+        .{ .off = rec, .size = 4, .value = 3 }, // kind 3
+        .{ .off = rec + 4, .size = 4, .value = 3 }, // outcome 3
+        .{ .off = rec + 8, .size = 4, .value = 0x09 }, // xid not ascending (09.. > 05 bb..)
+        .{ .off = 2468 + 8, .size = 4, .value = 0x05 }, // xid repeats
+        .{ .off = prep + 4, .size = 4, .value = 1 }, // member count is not |wmask|
+        .{ .off = prep + 24, .size = 8, .value = 0 }, // marker number 0
+        .{ .off = prep + 32, .size = 4, .value = 0 }, // no write member
+        .{ .off = prep + 32, .size = 4, .value = 0b11 }, // writes slot 1, not a member of the cut
+        .{ .off = prep + 32, .size = 4, .value = 0b100101 }, // writes and reads slot 5
+        .{ .off = prep + 36, .size = 4, .value = 0b10 }, // reads slot 1, not a member of the cut
+        .{ .off = prep + 36, .size = 4, .value = 0b100001 }, // reads a slot it writes
+        .{ .off = prep + 36, .size = 4, .value = 1 << 31 }, // reads slot 31
+        .{ .off = m0, .size = 4, .value = 2 }, // member slots not ascending
+        .{ .off = m0, .size = 4, .value = 31 }, // member slot past 30
+        .{ .off = m1, .size = 4, .value = 5 }, // a member the transaction does not write
+        .{ .off = m0 + 4, .size = 4, .value = 1024 }, // page size is not the entry's
+        .{ .off = m0 + 8, .size = 4, .value = 0 }, // final size 0
+        .{ .off = m0 + 8, .size = 4, .value = 3 }, // image of page 4 past the final size
+        .{ .off = m0 + 12, .size = 4, .value = 3 }, // page count past the record's end
+        .{ .off = m0 + 64, .size = 4, .value = 0 }, // pgno 0
+        .{ .off = m0 + 64 + 516, .size = 4, .value = 1 }, // pgno not ascending
+    }) |edit| {
+        @memcpy(bytes, good);
+        switch (edit.size) {
+            4 => std.mem.writeInt(u32, bytes[edit.off..][0..4], @intCast(edit.value), .little),
+            8 => std.mem.writeInt(u64, bytes[edit.off..][0..8], edit.value, .little),
+            else => unreachable,
+        }
+        reseal(bytes);
+        testing.expectError(error.ReplicationFormatCorrupt, format.decode(bytes)) catch |err| {
+            std.debug.print("edit at {d} = {d} was accepted\n", .{ edit.off, edit.value });
+            return err;
+        };
+    }
+
+    // Base and store identities are data: any value is accepted.
+    @memcpy(bytes, good);
+    @memset(bytes[m0 + 16 .. m0 + 64], 0xff);
+    reseal(bytes);
+    _ = try format.decode(bytes);
+}
+
+/// Encode the envelope `view` describes, from its fields alone.
+fn reencode(view: format.EnvelopeView) ![]u8 {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var entries: std.ArrayList(format.Entry) = .empty;
+    var it = view.entries();
+    while (it.next()) |e| {
+        var pages: std.ArrayList(format.Page) = .empty;
+        var pit = e.pages();
+        while (pit.next()) |p| try pages.append(a, p);
+        try entries.append(a, .{ .slot = e.slot, .kind = e.kind, .page_size = e.page_size, .db_pages = e.db_pages, .incarnation = e.incarnation, .generation = e.generation, .frame = e.frame, .cumulative = e.cumulative, .pages = pages.items });
+    }
+    var records: std.ArrayList(format.Record) = .empty;
+    var rit = view.records();
+    while (rit.next()) |r| switch (r) {
+        .resolved => |resolved| try records.append(a, .{ .resolved = resolved }),
+        .prepared => |p| {
+            var members: std.ArrayList(format.PreparedMember) = .empty;
+            var mit = p.members();
+            while (mit.next()) |m| {
+                var pages: std.ArrayList(format.Page) = .empty;
+                var pit = m.pages();
+                while (pit.next()) |pg| try pages.append(a, pg);
+                try members.append(a, .{ .slot = m.slot, .page_size = m.page_size, .ntrunc = m.ntrunc, .store = m.store, .base = m.base, .pages = pages.items });
+            }
+            try testing.expectEqual(p.member_count, @as(u32, @intCast(members.items.len)));
+            try records.append(a, .{ .prepared = .{ .xid = p.xid, .number = p.number, .wmask = p.wmask, .rmask = p.rmask, .members = members.items } });
+        },
+    };
+    const envelope: format.Envelope = .{ .history_id = view.history_id, .k = view.k, .entries = entries.items, .records = records.items };
+    return encodeAlloc(envelope);
+}
+
+/// A decoded envelope encodes back to the same bytes.
+fn expectCanonical(bytes: []const u8) !void {
+    const view = format.decode(bytes) catch |err| switch (err) {
+        error.ReplicationFormatCorrupt, error.UnsupportedZovaVersion => return,
+    };
+    const again = try reencode(view);
+    defer testing.allocator.free(again);
+    try testing.expectEqualSlices(u8, bytes, again);
+}
+
+const fuzz_corpus = @import("fuzz_corpus.zig");
+
+test "fuzz: envelope decoder rejects arbitrary bytes or accepts them canonically" {
+    try std.testing.fuzz({}, fuzzDecode, .{ .corpus = comptime &.{
+        fuzz_corpus.slice("ZENV\x01\x00\x00\x00\x34\x00\x00\x00\x00\x00\x00\x00"),
+        fuzz_corpus.slice("ZENV\x02\x00\x00\x00"),
+        fuzz_corpus.slice("not an envelope"),
+    } });
+}
+
+fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input: [4096]u8 = undefined;
+    const len = smith.slice(&input);
+    try expectCanonical(input[0..len]);
+}
+
+test "fuzz: envelope decoder on edits of a valid envelope with records" {
+    try std.testing.fuzz({}, fuzzEdits, .{
+        .corpus = comptime &.{
+            // No edit: the valid envelope.
+            fuzz_corpus.int(0) ++ fuzz_corpus.int(0) ++ fuzz_corpus.int(0),
+            // The member count of the prepared record, resealed.
+            fuzz_corpus.int(1) ++ fuzz_corpus.int(244) ++ fuzz_corpus.int(3) ++ fuzz_corpus.int(1) ++ fuzz_corpus.int(0),
+            // An outcome, resealed, and the record count.
+            fuzz_corpus.int(2) ++ fuzz_corpus.int(220) ++ fuzz_corpus.int(2) ++ fuzz_corpus.int(44) ++ fuzz_corpus.int(1) ++ fuzz_corpus.int(1) ++ fuzz_corpus.int(0),
+        },
+    });
+}
+
+fn fuzzEdits(_: void, smith: *std.testing.Smith) anyerror!void {
+    const good = try encodeAlloc(recordEnvelope(7));
+    defer testing.allocator.free(good);
+    const edits = smith.valueRangeAtMost(u8, 0, 8);
+    for (0..edits) |_| {
+        const at = smith.index(good.len - 4);
+        good[at] = smith.value(u8);
+    }
+    // Most edits are resealed, so the field checks see them, not the crc.
+    if (smith.valueRangeAtMost(u8, 0, 3) != 0) reseal(good);
+    const keep = good.len - smith.valueRangeAtMost(u16, 0, @intCast(@min(good.len, 600)));
+    try expectCanonical(good[0..keep]);
 }

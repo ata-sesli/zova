@@ -2,7 +2,8 @@
 //!
 //! An envelope carries one step of a source's history: for every member of
 //! the set at cut k, its position and the final images of the pages that
-//! changed since cut k - 1. A segment file stores consecutive envelopes of one
+//! changed since cut k - 1, then the prepared transactions that opened or
+//! closed since cut k - 1 (records, #409). A segment file stores consecutive envelopes of one
 //! history; source history segments and the standby's envelope store share
 //! it (decision F11). This module only encodes and checks bytes. Files,
 //! durability, and the state checks (history, next k, positions) belong to
@@ -36,6 +37,15 @@ pub const envelope_header_len = 48;
 pub const entry_header_len = 56;
 pub const crc_len = 4;
 pub const min_envelope_len = envelope_header_len + crc_len;
+
+/// Records per envelope: a set holds at most 8 prepared transactions
+/// (`cwal.max_holds`), so a cut opens at most 8 and closes at most 8.
+pub const max_records = 16;
+pub const xid_len = 16;
+pub const Xid = [xid_len]u8;
+pub const prepared_header_len = 40;
+pub const member_header_len = 64;
+pub const resolved_len = 24;
 
 pub const segment_magic = "ZOVAHSEG";
 pub const segment_header_len = 64;
@@ -72,19 +82,96 @@ pub const Entry = struct {
     pages: []const Page,
 };
 
+pub const RecordKind = enum(u32) {
+    prepared = 1,
+    resolved = 2,
+};
+
+/// The outcome a `resolved` record reports. Informational: the outcome row
+/// in the pages is authoritative.
+pub const Outcome = enum(u32) {
+    /// The cut's pages do not tell.
+    unknown = 0,
+    committed = 1,
+    aborted = 2,
+};
+
+/// A write member's base identity, as in ZPREP v1 (#405): the base page
+/// count, page 1's freelist trunk, freelist count and schema cookie, and the
+/// 128-bit hash of the base pages the images replace or remove.
+pub const BaseIdentity = struct {
+    pages: u32,
+    trunk: u32,
+    free: u32,
+    cookie: u32,
+    hash: [16]u8,
+};
+
+/// A write member of a prepared transaction: its slot, its store identity
+/// and base identity, and its images (as in the ZPREP v1 sidecar).
+pub const PreparedMember = struct {
+    slot: u32,
+    page_size: u32,
+    /// The member's page count once the images are applied.
+    ntrunc: u32,
+    /// The store identity (#407): BLAKE3 of store_id and incarnation.
+    store: [16]u8,
+    base: BaseIdentity,
+    /// Ascending by pgno, each at most `ntrunc`.
+    pages: []const Page,
+};
+
+/// A prepared transaction whose hold is in the cut and was not in the cut
+/// before (or, in an export, every open one).
+pub const Prepared = struct {
+    xid: Xid,
+    /// The marker number the prepare took; resolution commits under it.
+    number: u64,
+    wmask: u32,
+    rmask: u32,
+    /// One per bit of `wmask`, ascending by slot.
+    members: []const PreparedMember,
+};
+
+/// A prepared transaction whose hold was in the cut before and is not in
+/// this one.
+pub const Resolved = struct {
+    xid: Xid,
+    outcome: Outcome,
+};
+
+pub const Record = union(RecordKind) {
+    prepared: Prepared,
+    resolved: Resolved,
+};
+
 /// An envelope, for encoding.
 pub const Envelope = struct {
     history_id: HistoryId,
     k: u64,
     /// Ascending by slot, slot 0 first.
     entries: []const Entry,
+    /// Ascending by xid; each xid at most once.
+    records: []const Record = &.{},
 };
 
 /// Bytes `envelope` encodes to.
 pub fn encodedLen(envelope: Envelope) usize {
     var len: usize = envelope_header_len + crc_len;
     for (envelope.entries) |entry| len += entry_header_len + entry.pages.len * (4 + @as(usize, entry.page_size));
+    for (envelope.records) |record| len += recordLen(record);
     return len;
+}
+
+fn recordLen(record: Record) usize {
+    switch (record) {
+        .resolved => return resolved_len,
+        .prepared => |p| {
+            var len: usize = prepared_header_len;
+            for (p.members) |m| len += member_header_len + m.pages.len * (4 + @as(usize, m.page_size));
+            return len;
+        },
+    }
 }
 
 /// Encode `envelope` into `out`, which must be `encodedLen(envelope)` bytes.
@@ -97,7 +184,7 @@ pub fn encode(envelope: Envelope, out: []u8) void {
     @memcpy(out[16..32], &envelope.history_id);
     put64(out, 32, envelope.k);
     put32(out, 40, @intCast(envelope.entries.len));
-    put32(out, 44, 0);
+    put32(out, 44, @intCast(envelope.records.len));
     var off: usize = envelope_header_len;
     for (envelope.entries) |entry| {
         put32(out, off, entry.slot);
@@ -119,6 +206,43 @@ pub fn encode(envelope: Envelope, out: []u8) void {
             off += 4 + entry.page_size;
         }
     }
+    for (envelope.records) |record| {
+        put32(out, off, @backingInt(@as(RecordKind, record)));
+        switch (record) {
+            .resolved => |r| {
+                put32(out, off + 4, @backingInt(r.outcome));
+                @memcpy(out[off + 8 ..][0..xid_len], &r.xid);
+                off += resolved_len;
+            },
+            .prepared => |p| {
+                put32(out, off + 4, @intCast(p.members.len));
+                @memcpy(out[off + 8 ..][0..xid_len], &p.xid);
+                put64(out, off + 24, p.number);
+                put32(out, off + 32, p.wmask);
+                put32(out, off + 36, p.rmask);
+                off += prepared_header_len;
+                for (p.members) |m| {
+                    put32(out, off, m.slot);
+                    put32(out, off + 4, m.page_size);
+                    put32(out, off + 8, m.ntrunc);
+                    put32(out, off + 12, @intCast(m.pages.len));
+                    @memcpy(out[off + 16 ..][0..16], &m.store);
+                    put32(out, off + 32, m.base.pages);
+                    put32(out, off + 36, m.base.trunk);
+                    put32(out, off + 40, m.base.free);
+                    put32(out, off + 44, m.base.cookie);
+                    @memcpy(out[off + 48 ..][0..16], &m.base.hash);
+                    off += member_header_len;
+                    for (m.pages) |pg| {
+                        std.debug.assert(pg.image.len == m.page_size);
+                        put32(out, off, pg.pgno);
+                        @memcpy(out[off + 4 ..][0..m.page_size], pg.image);
+                        off += 4 + m.page_size;
+                    }
+                }
+            },
+        }
+    }
     put32(out, off, crc32c.hash(out[0..off]));
     if (std.debug.runtime_safety) _ = decode(out) catch unreachable;
 }
@@ -129,9 +253,113 @@ pub const EnvelopeView = struct {
     history_id: HistoryId,
     k: u64,
     entry_count: u32,
+    record_count: u32,
+    /// Where the records start: the end of the entries.
+    records_off: usize,
 
     pub fn entries(view: EnvelopeView) EntryIterator {
         return .{ .bytes = view.bytes, .remaining = view.entry_count, .off = envelope_header_len };
+    }
+
+    pub fn records(view: EnvelopeView) RecordIterator {
+        return .{ .bytes = view.bytes, .remaining = view.record_count, .off = view.records_off };
+    }
+};
+
+pub const RecordView = union(RecordKind) {
+    prepared: PreparedView,
+    resolved: Resolved,
+};
+
+pub const PreparedView = struct {
+    xid: Xid,
+    number: u64,
+    wmask: u32,
+    rmask: u32,
+    member_count: u32,
+    /// The member records and their images.
+    member_bytes: []const u8,
+
+    pub fn members(view: PreparedView) MemberIterator {
+        return .{ .bytes = view.member_bytes };
+    }
+};
+
+pub const PreparedMemberView = struct {
+    slot: u32,
+    page_size: u32,
+    ntrunc: u32,
+    store: [16]u8,
+    base: BaseIdentity,
+    page_count: u32,
+    /// The page records: page_count times (u32 pgno, page_size bytes).
+    page_bytes: []const u8,
+
+    pub fn pages(member: PreparedMemberView) PageIterator {
+        return .{ .bytes = member.page_bytes, .page_size = member.page_size };
+    }
+};
+
+pub const RecordIterator = struct {
+    bytes: []const u8,
+    remaining: u32,
+    off: usize,
+
+    /// The next record of a decoded (already checked) envelope.
+    pub fn next(it: *RecordIterator) ?RecordView {
+        if (it.remaining == 0) return null;
+        it.remaining -= 1;
+        const at = it.off;
+        const xid = it.bytes[at + 8 ..][0..xid_len].*;
+        if (get32(it.bytes, at) == @backingInt(RecordKind.resolved)) {
+            it.off += resolved_len;
+            return .{ .resolved = .{ .xid = xid, .outcome = @fromBackingInt(get32(it.bytes, at + 4)) } };
+        }
+        const member_count = get32(it.bytes, at + 4);
+        var end = at + prepared_header_len;
+        for (0..member_count) |_| {
+            end += member_header_len + @as(usize, get32(it.bytes, end + 12)) * (4 + @as(usize, get32(it.bytes, end + 4)));
+        }
+        it.off = end;
+        return .{ .prepared = .{
+            .xid = xid,
+            .number = get64(it.bytes, at + 24),
+            .wmask = get32(it.bytes, at + 32),
+            .rmask = get32(it.bytes, at + 36),
+            .member_count = member_count,
+            .member_bytes = it.bytes[at + prepared_header_len .. end],
+        } };
+    }
+};
+
+pub const MemberIterator = struct {
+    bytes: []const u8,
+    off: usize = 0,
+
+    pub fn next(it: *MemberIterator) ?PreparedMemberView {
+        if (it.off == it.bytes.len) return null;
+        const b = it.bytes;
+        const at = it.off;
+        const page_size = get32(b, at + 4);
+        const page_count = get32(b, at + 12);
+        const start = at + member_header_len;
+        const end = start + @as(usize, page_count) * (4 + @as(usize, page_size));
+        it.off = end;
+        return .{
+            .slot = get32(b, at),
+            .page_size = page_size,
+            .ntrunc = get32(b, at + 8),
+            .store = b[at + 16 ..][0..16].*,
+            .base = .{
+                .pages = get32(b, at + 32),
+                .trunk = get32(b, at + 36),
+                .free = get32(b, at + 40),
+                .cookie = get32(b, at + 44),
+                .hash = b[at + 48 ..][0..16].*,
+            },
+            .page_count = page_count,
+            .page_bytes = b[start..end],
+        };
     }
 };
 
@@ -191,10 +419,14 @@ pub fn decode(bytes: []const u8) Error!EnvelopeView {
     if (crc32c.hash(bytes[0..body_len]) != get32(bytes, body_len)) return error.ReplicationFormatCorrupt;
     const k = get64(bytes, 32);
     const entry_count = get32(bytes, 40);
-    if (k == 0 or entry_count == 0 or entry_count > max_entries or get32(bytes, 44) != 0) return error.ReplicationFormatCorrupt;
+    const record_count = get32(bytes, 44);
+    if (k == 0 or entry_count == 0 or entry_count > max_entries or record_count > max_records) return error.ReplicationFormatCorrupt;
 
     var off: usize = envelope_header_len;
     var previous_slot: ?u32 = null;
+    // The members of the cut, and each one's page size, for the records.
+    var slots: u32 = 0;
+    var page_sizes: [max_slot + 1]u32 = @splat(0);
     for (0..entry_count) |_| {
         if (body_len - off < entry_header_len) return error.ReplicationFormatCorrupt;
         const slot = get32(bytes, off);
@@ -207,6 +439,8 @@ pub fn decode(bytes: []const u8) Error!EnvelopeView {
             if (slot <= p) return error.ReplicationFormatCorrupt;
         } else if (slot != 0) return error.ReplicationFormatCorrupt;
         previous_slot = slot;
+        slots |= @as(u32, 1) << @intCast(slot);
+        page_sizes[slot] = page_size;
         if (kind != @backingInt(EntryKind.delta) and kind != @backingInt(EntryKind.bootstrap)) return error.ReplicationFormatCorrupt;
         if (page_size < min_page_size or page_size > max_page_size or !std.math.isPowerOfTwo(page_size)) return error.ReplicationFormatCorrupt;
         if (get64(bytes, off + 16) == 0) return error.ReplicationFormatCorrupt;
@@ -223,8 +457,64 @@ pub fn decode(bytes: []const u8) Error!EnvelopeView {
             off += record_len;
         }
     }
+    const records_off = off;
+    var previous_xid: ?Xid = null;
+    for (0..record_count) |_| {
+        if (body_len - off < resolved_len) return error.ReplicationFormatCorrupt;
+        const kind = get32(bytes, off);
+        const xid = bytes[off + 8 ..][0..xid_len].*;
+        if (previous_xid) |p| {
+            if (std.mem.order(u8, &p, &xid) != .lt) return error.ReplicationFormatCorrupt;
+        }
+        previous_xid = xid;
+        if (kind == @backingInt(RecordKind.resolved)) {
+            if (get32(bytes, off + 4) > @backingInt(Outcome.aborted)) return error.ReplicationFormatCorrupt;
+            off += resolved_len;
+            continue;
+        }
+        if (kind != @backingInt(RecordKind.prepared)) return error.ReplicationFormatCorrupt;
+        off = try checkPrepared(bytes[0..body_len], off, slots, &page_sizes);
+    }
     if (off != body_len) return error.ReplicationFormatCorrupt;
-    return .{ .bytes = bytes, .history_id = bytes[16..32].*, .k = k, .entry_count = entry_count };
+    return .{ .bytes = bytes, .history_id = bytes[16..32].*, .k = k, .entry_count = entry_count, .record_count = record_count, .records_off = records_off };
+}
+
+/// Check the `prepared` record at `off` of `body` against the cut's members
+/// `slots` and their page sizes; returns where it ends.
+fn checkPrepared(body: []const u8, off: usize, slots: u32, page_sizes: *const [max_slot + 1]u32) Error!usize {
+    if (body.len - off < prepared_header_len) return error.ReplicationFormatCorrupt;
+    const member_count = get32(body, off + 4);
+    const number = get64(body, off + 24);
+    const wmask = get32(body, off + 32);
+    const rmask = get32(body, off + 36);
+    // Every slot the transaction writes or reads is a member of the cut: a
+    // held slot is not removed (#407).
+    if (wmask == 0 or wmask & rmask != 0 or (wmask | rmask) & ~slots != 0) return error.ReplicationFormatCorrupt;
+    if (number == 0 or member_count != @popCount(wmask)) return error.ReplicationFormatCorrupt;
+    var at = off + prepared_header_len;
+    var previous_slot: ?u32 = null;
+    for (0..member_count) |_| {
+        if (body.len - at < member_header_len) return error.ReplicationFormatCorrupt;
+        const slot = get32(body, at);
+        const page_size = get32(body, at + 4);
+        const ntrunc = get32(body, at + 8);
+        const page_count = get32(body, at + 12);
+        if (slot > max_slot or wmask & (@as(u32, 1) << @intCast(slot)) == 0) return error.ReplicationFormatCorrupt;
+        if (previous_slot) |p| if (slot <= p) return error.ReplicationFormatCorrupt;
+        previous_slot = slot;
+        if (page_size != page_sizes[slot] or ntrunc == 0) return error.ReplicationFormatCorrupt;
+        at += member_header_len;
+        const record_len = 4 + @as(usize, page_size);
+        if (page_count > (body.len - at) / record_len) return error.ReplicationFormatCorrupt;
+        var previous_pgno: u32 = 0;
+        for (0..page_count) |_| {
+            const pgno = get32(body, at);
+            if (pgno <= previous_pgno or pgno > ntrunc) return error.ReplicationFormatCorrupt;
+            previous_pgno = pgno;
+            at += record_len;
+        }
+    }
+    return at;
 }
 
 /// The `length` field of a record that starts with an envelope's magic and

@@ -311,6 +311,9 @@ pub const Page = struct {
 
 pub const state_table = "_zova_ct_state";
 pub const consumers_table = "_zova_ct_consumers";
+/// A tracked table's log is `log_table_prefix` ++ its id: columns `k0`..
+/// (the key, or `k0` the rowid) and `rev`.
+pub const log_table_prefix = "_zova_ct_log_";
 
 pub const state_schema_sql =
     \\create table _zova_ct_state(
@@ -902,6 +905,24 @@ pub const Tracker = struct {
         // Defensive: a live consumer is never below the floor.
         if (pos < stmt.columnInt64(3)) return error.Expired;
         return .{ .pos = pos, .head = stmt.columnInt64(4), .incarnation = stmt.columnInt64(5), .registration = stmt.columnInt64(6) };
+    }
+
+    pub const Window = struct {
+        /// The consumer's position: it has applied every change through it.
+        pos: i64,
+        /// The head revision in the caller's snapshot.
+        head: i64,
+    };
+
+    /// The consumer's position and the head, in the caller's open
+    /// transaction, for a reader of the log table itself
+    /// (`log_table_prefix` ++ id, rows `rev > pos and rev <= head`): the
+    /// online index builder (#412). The same refusals as `page`.
+    pub fn window(self: *Tracker, id: Id, name: []const u8) Error!Window {
+        try self.flushPending();
+        const l = try self.live(id, name);
+        if (try self.currentName(id)) |n| self.allocator.free(n) else return error.Orphaned;
+        return .{ .pos = l.pos, .head = l.head };
     }
 
     /// Why consumer `name` expired, if it did.

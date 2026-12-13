@@ -40,4 +40,11 @@ int zova_triggers_first(sqlite3 *db, const char *schema, const char *table, cons
 ** `count` key columns. */
 int zova_table_key(sqlite3 *db, const char *schema, const char *table, int *columns, int count);
 
+/* Online index builds (#412): one token of the NUL-terminated SQL text `z`
+** as SQLite's tokenizer reads it. Returns its length (0 at the NUL) and its
+** class in `*token_class`: 1 space or comment, 2 identifier or keyword, 3
+** string, 4 number, 5 '(', 6 ')', 7 ',', 8 '.', 9 ';', 10 parameter, 11
+** illegal, 12 other. */
+int zova_sql_token(const char *z, int *token_class);
+
 #endif

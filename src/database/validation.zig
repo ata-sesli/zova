@@ -8,6 +8,7 @@ const object_impl = @import("../object.zig");
 const sqlite = @import("../sqlite.zig");
 const vector_impl = @import("../vector.zig");
 const change_tracking = @import("../change_tracking.zig");
+const online_index = @import("../online_index.zig");
 const commit_protocol = @import("commit_protocol.zig");
 
 const Error = @import("types.zig").Error;
@@ -300,6 +301,7 @@ pub fn validateZovaSchema(db: *sqlite.Database) Error!void {
     try validateExtensionSchema(db);
     try validateObjectSchema(db);
     if (!try change_tracking.validateSchema(db)) return error.NotZovaDatabase;
+    if (!try online_index.validateSchema(db)) return error.NotZovaDatabase;
     try validateVectorSchema(db);
     try validateGraphSchema(db);
     try validateKvSchema(db);

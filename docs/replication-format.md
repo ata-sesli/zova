@@ -12,7 +12,8 @@ standby and never parse them. Only Zova writes and reads this format.
 
 Status: format version 1, introduced in the 2.0 development series with
 storage format 16. The source history (#360) writes it, and the standby
-(#363) reads and stores it.
+(#363) reads and stores it. Version 1 is unreleased, and #409 redefined it
+to carry prepared-transaction records.
 
 ## Versioning
 
@@ -43,7 +44,9 @@ Every envelope and every segment file header carries `format_version`.
 
 Envelope `k` holds, for every member of the set at cut `k`, the final image of
 every page that changed between cut `k - 1` and cut `k`, the member's page
-count at cut `k`, and the member's position. Applying envelope `k` to a
+count at cut `k`, and the member's position. It then holds a record for every
+prepared transaction that opened or closed between the two cuts (see
+"Prepared-transaction records"). Applying envelope `k` to a
 standby at cut `k - 1` yields cut `k`. Because an envelope holds final page
 images, applying it more than once to a member already at cut `k` or later,
 during redo, also yields cut `k` (see "Exactly once" in the replication design
@@ -59,8 +62,9 @@ An envelope is one record:
 | 16 | 16 | `history_id` | The history this envelope belongs to |
 | 32 | 8 | `k` | Envelope sequence number, at least 1. Envelope `k` covers cut `k - 1` to cut `k` |
 | 40 | 4 | `entry_count` | Members of the set at cut `k`: 1 through 31 |
-| 44 | 4 | `reserved` | 0 |
+| 44 | 4 | `record_count` | Prepared-transaction records: 0 through 16 |
 | 48 | ... | entries | `entry_count` entries, ascending by `slot` |
+| ... | ... | records | `record_count` records, after the last entry, ascending by `xid` |
 | `length - 4` | 4 | `crc` | `crc32c` of bytes `0` through `length - 5` |
 
 ### Entry
@@ -104,6 +108,79 @@ Page 1 bytes 24-27 (file change counter) and 92-99 (version-valid-for and
 SQLite version number) may differ between a source member and its standby copy
 after apply; every other byte is identical (replication report, P-R7, H7).
 
+An envelope may carry no page record at all: every entry is a delta without
+page records. Its only change is then its records, or nothing.
+
+### Prepared-transaction records
+
+A prepared transaction (#401) is not a page change: its images stay in its
+sidecar, `<main>-prep/<xid>.zprep` (ZPREP v1), and its hold keeps its members
+unchanged until it is resolved. Records carry it to a standby, which needs it
+to rebuild the hold at promotion (decisions D-5 and 7.5).
+
+Let `O_k` be the set of prepared transactions whose holds are prepared in cut
+`k`'s snapshot. Envelope `k` carries:
+
+- a `prepared` record for every transaction in `O_k` that is not in
+  `O_(k-1)`;
+- a `resolved` record for every transaction in `O_(k-1)` that is not in
+  `O_k`.
+
+A transaction prepared and resolved between two cuts has no record: the
+pages carry its outcome. Ids are never reused, so an `xid` appears at most
+once in an envelope and identifies one prepared transaction for good. A
+bootstrap export carries a `prepared` record for every transaction in `O_k`
+at its cut. Which cut emits a record, and how a standby stores and applies
+records, are the source's (#411) and the standby's (#416) rules; a standby
+applies an envelope's pages and records as one step.
+
+Every record starts with `kind` and `xid` at the same offsets.
+
+`prepared` (kind 1), 40 bytes followed by its members:
+
+| Offset | Size | Field | Rule |
+| --- | --- | --- | --- |
+| 0 | 4 | `kind` | 1 |
+| 4 | 4 | `member_count` | The number of bits set in `wmask` |
+| 8 | 16 | `xid` | The prepared transaction's 128-bit id |
+| 24 | 8 | `number` | The marker number the prepare took, at least 1. Its images carry markers with it, and resolution commits under it, not a new number |
+| 32 | 4 | `wmask` | The slots it writes: nonzero, each a member of cut `k` |
+| 36 | 4 | `rmask` | The other slots it read: each a member of cut `k`, none in `wmask` |
+| 40 | ... | members | `member_count` members, ascending by `slot` |
+
+A member (one per write slot) is the ZPREP v1 member record followed by its
+images:
+
+| Offset | Size | Field | Rule |
+| --- | --- | --- | --- |
+| 0 | 4 | `slot` | A slot in `wmask` |
+| 4 | 4 | `page_size` | The page size of this slot's entry |
+| 8 | 4 | `ntrunc` | The member's page count once the images are applied: at least 1 |
+| 12 | 4 | `page_count` | Number of page records that follow |
+| 16 | 16 | `store` | The store identity (#407): 128 bits derived from the store's `store_id` and incarnation |
+| 32 | 4 | `base_pages` | Base identity (#405): the page count the images were taken on |
+| 36 | 4 | `base_trunk` | Base identity: page 1's first freelist trunk page |
+| 40 | 4 | `base_free` | Base identity: page 1's freelist page count |
+| 44 | 4 | `base_cookie` | Base identity: page 1's schema cookie |
+| 48 | 16 | `base_hash` | Base identity: the 128-bit hash of the base pages the images replace or remove |
+| 64 | ... | pages | `page_count` page records, ascending by `pgno` within `1..ntrunc` |
+
+The store and base identities are data: any value is valid here, and the
+node that resolves the transaction compares them with its members. Main's
+installation identity, which the sidecar also holds, is node-local and is not
+carried.
+
+`resolved` (kind 2), 24 bytes:
+
+| Offset | Size | Field | Rule |
+| --- | --- | --- | --- |
+| 0 | 4 | `kind` | 2 |
+| 4 | 4 | `outcome` | 0 = unknown, 1 = committed, 2 = aborted |
+| 8 | 16 | `xid` | The resolved transaction's id |
+
+`outcome` is informational: the outcome row in the members' pages is
+authoritative, and 0 means the cut's pages do not tell.
+
 ### Envelope checks
 
 A reader accepts an envelope only if all of the following hold, in this order;
@@ -113,15 +190,18 @@ otherwise it refuses the whole envelope and uses none of it:
 2. `format_version` is 1; otherwise `UnsupportedZovaVersion`.
 3. `length` equals the number of bytes given and is at least 52, and `crc`
    matches.
-4. `k` is at least 1, `entry_count` is 1 through 31, every reserved field is
-   0.
+4. `k` is at least 1, `entry_count` is 1 through 31, `record_count` is 0
+   through 16.
 5. Each entry satisfies the entry table, entries ascend by `slot` starting with
-   slot 0, `incarnation` is nonzero, page records ascend by `pgno` within
-   `1..db_pages`, and a bootstrap entry has exactly the pages
-   `1..db_pages`.
-6. The entries end exactly at `length - 4`.
+   slot 0, `incarnation` is nonzero, every reserved field is 0, page records
+   ascend by `pgno` within `1..db_pages`, and a bootstrap entry has exactly
+   the pages `1..db_pages`.
+6. Each record satisfies its table: `kind` is 1 or 2, records ascend strictly
+   by `xid` (compared as bytes), and a `prepared` record's slots, members,
+   page sizes and page records follow the rules above.
+7. The records end exactly at `length - 4`.
 
-Checks 1 and 3 through 6 fail as a corrupt envelope. Checks that need state,
+Checks 1 and 3 through 7 fail as a corrupt envelope. Checks that need state,
 such as `history_id` against the standby's history, `k` against the expected
 next envelope, or `cumulative` against the previous envelope, belong to the
 standby and the source, not to this format.
@@ -736,7 +816,10 @@ promotion mints no new one. Promotion ends the history: main declares
 ## Limits
 
 - At most 31 entries per envelope (main and 30 bound stores).
+- At most 16 records per envelope: a set holds at most 8 prepared
+  transactions at once, so a cut opens at most 8 and closes at most 8.
 - An entry with `p` page records of page size `s` occupies `56 + p * (4 + s)`
-  bytes. `length` is a 64-bit field; a reader may refuse an envelope larger
+  bytes. A `prepared` record occupies 40 bytes plus, per member,
+  `64 + p * (4 + s)`; a `resolved` record 24 bytes. `length` is a 64-bit field; a reader may refuse an envelope larger
   than the memory it can give one envelope, and reports that as an
   out-of-memory error, not as corruption.

@@ -2470,7 +2470,7 @@ fn expectCaught(mutation: []const u8, result: anyerror!void) !void {
     } else |_| {}
 }
 
-test "#402 mutations: skipped adoption, adoption failing on a busy main, a resolver that ignores overrides or store ids, skipped installation check, ignored birth time, missing node state, a copied standby and a re-mint over a prepare are caught" {
+test "#402 mutations: skipped adoption, adoption failing on a busy main, a resolver that ignores overrides or store ids, skipped installation check, ignored birth time, missing node state, a copied standby, a re-mint over a prepare and a mint that keeps a stale base are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     var fx: Fixture = undefined;
     try fx.init();
@@ -2484,6 +2484,7 @@ test "#402 mutations: skipped adoption, adoption failing on a busy main, a resol
     try checkMissingNode();
     try checkStandbyCopy(&fx);
     try checkRemintPrepares();
+    try node_state_tests.checkRemintAfterAdoptedId();
     defer cwal.fault.mutate = "";
     cwal.fault.mutate = "adopt-skip";
     try expectCaught("adopt-skip", checkAdoption());
@@ -2507,4 +2508,6 @@ test "#402 mutations: skipped adoption, adoption failing on a busy main, a resol
     try expectCaught("standby-copy-ok", checkStandbyCopy(&fx));
     cwal.fault.mutate = "remint-prepares-ok";
     try expectCaught("remint-prepares-ok", checkRemintPrepares());
+    cwal.fault.mutate = "mint-keeps-base";
+    try expectCaught("mint-keeps-base", node_state_tests.checkRemintAfterAdoptedId());
 }
