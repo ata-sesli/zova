@@ -143,7 +143,7 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
 /// installation (main's file must exist), following `history_id`.
 pub fn writeStandbyNode(main_path: [:0]const u8, history_id: [16]u8) Error!void {
     const id = cwal.fileId(main_path.ptr) orelse return error.Io;
-    var node: node_state.State = .{ .node_id = node_state.newNodeId(), .install_dev = id.dev, .install_ino = id.ino, .role = .standby, .current = history_id };
+    var node: node_state.State = .{ .node_id = node_state.newNodeId(), .install_dev = id.dev, .install_ino = id.ino, .install_btime = id.btime, .role = .standby, .current = history_id };
     node_state.write(main_path, &node) catch return error.Io;
 }
 
@@ -165,7 +165,7 @@ pub fn checkNode(main_path: []const u8) Error!void {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const main_z = std.fmt.bufPrintSentinel(&buffer, "{s}", .{main_path}, 0) catch return error.Io;
     const id = cwal.fileId(main_z.ptr) orelse return error.Io;
-    if (node.install_dev != id.dev or node.install_ino != id.ino) return refuseCopy(main_path, "it was copied, restored or moved from where it was created");
+    if (!node_state.sameInstallation(&node, id)) return refuseCopy(main_path, "it was copied, restored or moved from where it was created");
 }
 
 fn refuseCopy(main_path: []const u8, why: []const u8) Error {

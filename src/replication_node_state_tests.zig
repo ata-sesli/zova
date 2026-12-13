@@ -9,6 +9,7 @@ const sqlite = @import("sqlite.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const store_routing = @import("database/store_routing.zig");
 const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else struct {};
+const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const replication_identity = @import("database/replication_identity.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
@@ -320,12 +321,48 @@ test "a main file replaced in place gets a new node id and invalidates the histo
     defer testing.allocator.free(bytes);
     try std.Io.Dir.cwd().deleteFile(io(), main);
     try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = main, .data = bytes });
+    // A file system that reuses the inode number and reports no birth time
+    // (fuse2fs, some network file systems) cannot tell the new file apart.
+    const now = cwal.fileId(main.ptr).?;
+    if (now.dev == before.install_dev and now.ino == before.install_ino and now.btime == 0) return error.SkipZigTest;
 
     var db = try Database.open(main);
     defer db.deinit();
     const after = (try node_state.read(main)).?;
     try testing.expect(!std.mem.eql(u8, &before.node_id, &after.node_id));
-    try testing.expect(after.install_ino != before.install_ino or after.install_dev != before.install_dev);
+    try testing.expect(!node_state.sameInstallation(&before, now));
+    try testing.expect(node_state.sameInstallation(&after, now));
+    const status = try db.replicationStatus(testing.allocator);
+    try testing.expect(status.invalidated);
+    try testing.expectEqual(Database.ReplicationInvalidationReason.discontinuity, status.invalidation_reason);
+}
+
+test "a main file created again with the same inode number is told apart by its birth time" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try testingDbPath(&buffer, tmp.sub_path[0..], "main.zova");
+    try createSet(main);
+    {
+        var db = try Database.open(main);
+        defer db.deinit();
+        try db.enableReplication(.{});
+    }
+    // ext4 gives a file created in place of main main's inode number at
+    // once; only the birth time differs. Recorded here as a node state
+    // whose birth time is not main's.
+    var node = (try node_state.read(main)).?;
+    if (node.install_btime == 0) return error.SkipZigTest;
+    try testing.expectEqual(cwal.fileId(main.ptr).?.btime, node.install_btime);
+    node.install_btime +%= 1;
+    try node_state.write(main, &node);
+
+    var db = try Database.open(main);
+    defer db.deinit();
+    const after = (try node_state.read(main)).?;
+    try testing.expect(!std.mem.eql(u8, &node.node_id, &after.node_id));
+    try testing.expectEqual(cwal.fileId(main.ptr).?.btime, after.install_btime);
     const status = try db.replicationStatus(testing.allocator);
     try testing.expect(status.invalidated);
     try testing.expectEqual(Database.ReplicationInvalidationReason.discontinuity, status.invalidation_reason);

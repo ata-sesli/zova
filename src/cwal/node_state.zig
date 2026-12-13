@@ -130,6 +130,14 @@ pub fn validPath(p: []const u8) bool {
     return true;
 }
 
+/// Whether main's file, by device, inode and birth time, is still the one
+/// `state` was written for. A copy, a restore or a file created in place
+/// of main is another installation.
+pub fn sameInstallation(state: *const State, id: cwal.FileId) bool {
+    const btime_same = state.install_btime == id.btime or cwal.fault.mutated("install-no-btime");
+    return state.install_dev == id.dev and state.install_ino == id.ino and btime_same;
+}
+
 /// The ended history and last applied position of a promotion.
 pub const Ended = struct { history_id: Id, k: u64 };
 
@@ -137,6 +145,9 @@ pub const State = struct {
     node_id: Id,
     install_dev: u64,
     install_ino: u64,
+    /// Main's birth time (`cwal.FileId.btime`), 0 if not reported: an
+    /// inode number can be reused by a file created in place of main.
+    install_btime: u64 = 0,
     role: Role = .disabled,
     /// The history this node produces (enabled) or follows (standby).
     current: ?Id = null,
@@ -240,6 +251,7 @@ pub fn encode(state: *const State, out: []u8) void {
     put32(out, 60, state.override_count);
     put64(out, 120, state.marker_floor);
     put32(out, 128, @intCast(out.len));
+    put64(out, 132, state.install_btime);
     var off: usize = header_len;
     for (state.overrideSlice()) |*o| {
         const rec = out[off..][0..override_fixed_len];
@@ -270,11 +282,12 @@ pub fn decode(bytes: []const u8) Error!State {
     if (get32(bytes, 8) != format_version) return error.UnsupportedZovaVersion;
     if (get32(bytes, 12) != header_len) return error.NodeStateCorrupt;
     if (get32(bytes, 128) != bytes.len) return error.NodeStateCorrupt;
-    if (!allZero(bytes[132..header_len])) return error.NodeStateCorrupt;
+    if (!allZero(bytes[140..header_len])) return error.NodeStateCorrupt;
     var state: State = .{
         .node_id = bytes[16..32].*,
         .install_dev = get64(bytes, 32),
         .install_ino = get64(bytes, 40),
+        .install_btime = get64(bytes, 132),
         .role = std.enums.fromInt(Role, get32(bytes, 48)) orelse return error.NodeStateCorrupt,
     };
     const flags = get32(bytes, 52);

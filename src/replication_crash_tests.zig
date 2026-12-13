@@ -2359,12 +2359,42 @@ fn checkInstallation() !void {
     defer testing.allocator.free(bytes);
     try std.Io.Dir.cwd().deleteFile(io, main);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = main, .data = bytes });
+    // Undetectable where the inode number is reused and no birth time is
+    // reported (fuse2fs, some network file systems).
+    const now = cwal.fileId(main.ptr).?;
+    if (now.dev == before.install_dev and now.ino == before.install_ino and now.btime == 0) return error.SkipZigTest;
     var db = try Database.open(main);
     defer db.deinit();
     try testing.expect(!std.mem.eql(u8, &before.node_id, &(try node_state.read(main)).?.node_id));
     const status = try db.replicationStatus(testing.allocator);
     try testing.expect(status.invalidated);
     try testing.expectEqual(Database.ReplicationInvalidationReason.discontinuity, status.invalidation_reason);
+}
+
+/// A main file created again with main's inode number (ext4 reuses it at
+/// once) is told apart by its birth time: a node state recording another
+/// birth time gets a new node id.
+fn checkBirthTime() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try nodeSet(&tmp, &buffer);
+    var node = (try node_state.read(main)).?;
+    if (node.install_btime == 0) return error.SkipZigTest;
+    node.install_btime +%= 1;
+    try node_state.write(main, &node);
+    var db = try Database.open(main);
+    defer db.deinit();
+    try testing.expect(!std.mem.eql(u8, &node.node_id, &(try node_state.read(main)).?.node_id));
+}
+
+/// Whether `check` ran: false if it skipped (the file system cannot show it).
+fn ran(result: anyerror!void) !bool {
+    result catch |err| {
+        if (err == error.SkipZigTest) return false;
+        return err;
+    };
+    return true;
 }
 
 /// A replicated set without node state fails closed.
@@ -2423,21 +2453,28 @@ fn expectCaught(mutation: []const u8, result: anyerror!void) !void {
     } else |_| {}
 }
 
-test "#402 mutations: skipped adoption, skipped installation check, missing node state, a copied standby and a re-mint over a prepare are caught" {
+test "#402 mutations: skipped adoption, skipped installation check, ignored birth time, missing node state, a copied standby and a re-mint over a prepare are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     var fx: Fixture = undefined;
     try fx.init();
     defer fx.deinit();
     try checkAdoption();
-    try checkInstallation();
+    const installation = try ran(checkInstallation());
+    const birth_time = try ran(checkBirthTime());
     try checkMissingNode();
     try checkStandbyCopy(&fx);
     try checkRemintPrepares();
     defer cwal.fault.mutate = "";
     cwal.fault.mutate = "adopt-skip";
     try expectCaught("adopt-skip", checkAdoption());
-    cwal.fault.mutate = "install-skip";
-    try expectCaught("install-skip", checkInstallation());
+    if (installation) {
+        cwal.fault.mutate = "install-skip";
+        try expectCaught("install-skip", checkInstallation());
+    }
+    if (birth_time) {
+        cwal.fault.mutate = "install-no-btime";
+        try expectCaught("install-no-btime", checkBirthTime());
+    }
     cwal.fault.mutate = "node-missing-ok";
     try expectCaught("node-missing-ok", checkMissingNode());
     cwal.fault.mutate = "standby-copy-ok";

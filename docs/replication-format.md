@@ -455,7 +455,8 @@ The file is a 160-byte header, then one record per override, then a CRC-32C
 | 112 | 8 | ended k | its last applied envelope |
 | 120 | 8 | marker floor | reserved for #406; 0 |
 | 128 | 4 | file length | the whole file, CRC included |
-| 132 | 28 | reserved | zero |
+| 132 | 8 | install birth time | main's birth time in nanoseconds since the epoch; 0 where the file system reports none |
+| 140 | 20 | reserved | zero |
 
 Override record (80 bytes, then the name and the path):
 
@@ -485,8 +486,8 @@ any other id is a discontinuity (invalidation reason 3). The adoption commit
 is the new history's first commit, so its first envelope carries it.
 
 Installation identity. A writer whose main file no longer has the recorded
-device and inode (a copy, a restore, a file replaced in place) gets a new
-node id; if the node was enabled or enabling, the history is invalidated as
+device, inode and birth time (a copy, a restore, a file replaced in place)
+gets a new node id; if the node was enabled or enabling, the history is invalidated as
 a discontinuity. A live foreign sidecar is refused when the CWAL set opens.
 
 Fail-closed rules. A set whose main is protected or has `<main>-repl`, but

@@ -2186,11 +2186,15 @@ fn fullPath(p: []const u8) Error![:0]u8 {
     return std.heap.c_allocator.dupeSentinel(u8, std.mem.sliceTo(&out, 0), 0) catch error.Io;
 }
 
-/// A file by device and inode, and its number of hard links.
+/// A file by device and inode, and its number of hard links. `btime` is
+/// its birth time in nanoseconds since the epoch, 0 where the file system
+/// does not report one: a file deleted and created again can reuse the
+/// inode number (ext4 does at once) but not the birth time.
 pub const FileId = struct {
     dev: u64,
     ino: u64,
     links: u64,
+    btime: u64 = 0,
 
     pub fn same(a: FileId, b: FileId) bool {
         return a.dev == b.dev and a.ino == b.ino;
@@ -2203,12 +2207,20 @@ pub const FileId = struct {
 pub fn fileId(path: [*:0]const u8) ?FileId {
     if (builtin.os.tag == .linux) {
         var stx: std.os.linux.Statx = undefined;
-        if (std.c.statx(std.c.AT.FDCWD, path, 0, .{ .NLINK = true, .INO = true }, &stx) != 0) return null;
-        return .{ .dev = @as(u64, stx.dev_major) << 32 | stx.dev_minor, .ino = stx.ino, .links = stx.nlink };
+        if (std.c.statx(std.c.AT.FDCWD, path, 0, .{ .NLINK = true, .INO = true, .BTIME = true }, &stx) != 0) return null;
+        const btime = if (stx.mask.BTIME) birthStamp(stx.btime.sec, stx.btime.nsec) else 0;
+        return .{ .dev = @as(u64, stx.dev_major) << 32 | stx.dev_minor, .ino = stx.ino, .links = stx.nlink, .btime = btime };
     }
     var st: std.c.Stat = undefined;
     if (std.c.stat(path, &st) != 0) return null;
-    return .{ .dev = @bitCast(@as(i64, st.dev)), .ino = @intCast(st.ino), .links = @intCast(st.nlink) };
+    const btime = if (@hasDecl(std.c.Stat, "birthtime")) birthStamp(st.birthtime().sec, st.birthtime().nsec) else 0;
+    return .{ .dev = @bitCast(@as(i64, st.dev)), .ino = @intCast(st.ino), .links = @intCast(st.nlink), .btime = btime };
+}
+
+/// A birth time as nanoseconds since the epoch; 0 (unknown) for none.
+fn birthStamp(sec: anytype, nsec: anytype) u64 {
+    if (sec <= 0) return 0;
+    return @as(u64, @intCast(sec)) *% std.time.ns_per_s +% @as(u64, @intCast(nsec));
 }
 
 /// A file's identity, size and change times. Equal stamps mean nothing
