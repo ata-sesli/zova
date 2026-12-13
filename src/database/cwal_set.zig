@@ -22,6 +22,7 @@ const Error = @import("types.zig").Error;
 const OpenOptions = @import("types.zig").OpenOptions;
 const mapSqliteResultCode = @import("metadata.zig").mapSqliteResultCode;
 const paths = @import("paths.zig");
+const wal_mode = @import("wal.zig");
 const Footprint = sqlite.Footprint;
 
 /// The targets CWAL is qualified on: Linux and macOS, x86_64 and aarch64.
@@ -1375,7 +1376,10 @@ fn slotBit(slot: i64) Error!u32 {
 /// (`MemberOwned` when another set owns it), then, through a plain
 /// connection outside the set, put it in WAL mode with an empty WAL and its
 /// marker row reset to (0, 0), as a fresh store's (section 3.2).
-pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8) Error!void {
+/// `identity.check(store)` runs on that connection first, before the file
+/// is changed: a file that is not the store the bind expects stays as it
+/// was (#292, #293).
+pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Error!void {
     if (!available) unreachable;
     conn.claimMember(slot, path) catch |err| return switch (err) {
         error.ProtocolViolation => error.BoundStoreExists,
@@ -1385,6 +1389,7 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8) Error!void {
     if (mutated("no-prepare-truncate")) return;
     var store = try sqlite.Database.open(path);
     defer store.deinit();
+    if (!wal_mode.mutated(.cwal_bind_prepares_before_identity)) try identity.check(&store);
     try syncFully(&store);
     {
         var stmt = try store.prepare("pragma journal_mode=wal");

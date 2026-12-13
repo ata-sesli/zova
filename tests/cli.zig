@@ -2182,6 +2182,62 @@ test "cli inspects extensions of a CWAL set as a reader beside its writer" {
     try writer.exec("insert into t values (1)");
 }
 
+test "cli doctor, check, info and stats refuse a set whose members' journal modes differ and change no file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "mixed-main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "mixed-objects.zova");
+    {
+        var db = try createPlain(main_path);
+        defer db.deinit();
+        try zova.createObjectStore(store_path);
+        try db.bindObjectStore(store_path);
+        _ = try db.putObject("object");
+    }
+    // Diagnostics on a set in WAL mode leave it there.
+    for ([_][]const []const u8{
+        &.{ "zova", "doctor", main_path },
+        &.{ "zova", "check", "--deep", main_path },
+        &.{ "zova", "info", main_path },
+    }) |args| {
+        var result = try runCli(args);
+        defer result.deinit();
+        try expectCliCode(&result, 0);
+        try std.testing.expect(try fileHeaderIsWal(main_path));
+        try std.testing.expect(try fileHeaderIsWal(store_path));
+    }
+
+    // Every native member uses WAL (#292, #293); only a test puts one in
+    // the rollback journal.
+    {
+        var store = try zova.sqlite.Database.open(store_path);
+        defer store.deinit();
+        try store.exec("pragma journal_mode=delete");
+    }
+    const main_before = try fileSha256(main_path);
+    const store_before = try fileSha256(store_path);
+
+    const commands = [_][]const []const u8{
+        &.{ "zova", "doctor", main_path },
+        &.{ "zova", "doctor", "--json", main_path },
+        &.{ "zova", "check", main_path },
+        &.{ "zova", "check", "--deep", main_path },
+        &.{ "zova", "info", main_path },
+        &.{ "zova", "stats", main_path },
+    };
+    for (commands) |args| {
+        var result = try runCli(args);
+        defer result.deinit();
+        try std.testing.expect(result.code != 0);
+        // The CLI names the error; the C ABI and Zig detail name the member.
+        try expectContains(result.stderr, "BoundStoreInvalid");
+        try std.testing.expectEqual(main_before, try fileSha256(main_path));
+        try std.testing.expectEqual(store_before, try fileSha256(store_path));
+    }
+}
+
 test "cli check and doctor on a plain set report no commit protocol" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2394,6 +2450,7 @@ test "cli doctor and check categorize bound object store marker failures" {
         defer db.deinit();
         try zova.createObjectStore(missing_store_path);
         try db.bindObjectStore(missing_store_path);
+        try useRollback(&db);
     }
 
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -2462,6 +2519,7 @@ test "cli doctor categorizes bound vector store marker failures" {
         defer db.deinit();
         try zova.createVectorStore(missing_store_path);
         try db.bindVectorStore(missing_store_path);
+        try useRollback(&db);
     }
 
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -2485,6 +2543,7 @@ test "cli doctor categorizes bound vector store marker failures" {
         defer db.deinit();
         try zova.createVectorStore(store_path);
         try db.bindVectorStore(store_path);
+        try useRollback(&db);
         try db.createVectorCollection("docs", .{ .dimensions = 2, .metric = .l2 });
         try db.putVector("docs", "private-vector-id", .{ .f32 = &.{ 1.0, 2.0 } });
     }
@@ -2521,6 +2580,7 @@ test "cli doctor validates bound graph store identity and epoch" {
         defer db.deinit();
         try zova.createGraphStore(store_path);
         try db.bindGraphStore(store_path);
+        try useRollback(&db);
         try db.createGraph("diagnostic");
     }
 
@@ -2572,6 +2632,7 @@ test "cli doctor categorizes every bound graph store marker failure" {
             defer db.deinit();
             try zova.createGraphStore(store_path);
             try db.bindGraphStore(store_path);
+            try useRollback(&db);
         }
         {
             var store = try zova.sqlite.Database.open(store_path);
@@ -6777,6 +6838,14 @@ fn copyFixtureFile(fixture_path: []const u8, dest_path: [:0]const u8) !void {
     try std.Io.Dir.cwd().copyFile(fixture_path, std.Io.Dir.cwd(), dest_path, defaultIo(), .{});
 }
 
+/// The SQLite header of the database at `path` says WAL mode.
+fn fileHeaderIsWal(path: [:0]const u8) !bool {
+    const io = defaultIo();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(64 * 1024 * 1024));
+    defer std.testing.allocator.free(bytes);
+    return bytes[18] == 2 and bytes[19] == 2;
+}
+
 fn fileSha256(path: [:0]const u8) ![32]u8 {
     const io = defaultIo();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(64 * 1024 * 1024));
@@ -7552,6 +7621,17 @@ test "cli info reports the commit protocol and WAL bytes, and no journal fields"
 /// Put every member of `db`'s set in WAL mode with SQL pragmas: a plain-WAL
 /// set, before 2.0 creates one itself (#293).
 fn useWal(db: *zova.Database) !void {
+    try useJournal(db, "wal");
+}
+
+/// Put every member of `db`'s set in the rollback journal, as only a test
+/// may: a native store is in WAL mode from its creation (#292, #293), and
+/// a set whose members' modes differ does not open.
+fn useRollback(db: *zova.Database) !void {
+    try useJournal(db, "delete");
+}
+
+fn useJournal(db: *zova.Database, comptime mode: []const u8) !void {
     var names: [4][32]u8 = undefined;
     var lens: [4]usize = undefined;
     var count: usize = 0;
@@ -7568,7 +7648,7 @@ fn useWal(db: *zova.Database) !void {
     }
     for (names[0..count], lens[0..count]) |*name, len| {
         var sql_buffer: [80]u8 = undefined;
-        try db.exec(try std.fmt.bufPrintSentinel(&sql_buffer, "pragma \"{s}\".journal_mode=wal", .{name[0..len]}, 0));
+        try db.exec(try std.fmt.bufPrintSentinel(&sql_buffer, "pragma \"{s}\".journal_mode=" ++ mode, .{name[0..len]}, 0));
     }
 }
 
@@ -7593,6 +7673,7 @@ test "cli doctor and check --deep warn about a bound set in WAL without changing
         defer db.deinit();
         try zova.createObjectStore(store_path);
         try db.bindObjectStore(store_path);
+        try useRollback(&db);
         _ = try db.putObject("object");
     }
     {
@@ -7664,7 +7745,7 @@ test "cli doctor reports a store epoch apart from main as a warning in a plain W
             defer db.deinit();
             try zova.createGraphStore(store_path);
             try db.bindGraphStore(store_path);
-            if (wal) try useWal(&db);
+            if (wal) try useWal(&db) else try useRollback(&db);
             try db.createGraph("g");
         }
         // What a crash between the commits of main and the store can leave.

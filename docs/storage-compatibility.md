@@ -550,17 +550,34 @@ valid Zova database.
 
 ## Journal mode of a bound set
 
-The storage format records no journal-mode policy. Each member of a bound set
-keeps its own journal mode in its file header, as SQLite stores it, and this
-release does not refuse WAL on a set with bound stores. Without the cross-file
-commit protocol below, such a set keeps SQLite's per-file WAL guarantees only:
-a commit that writes several members is atomic in each file but not across
-them after a crash, and a read transaction can see each member at a different
-commit. Rollback-journal mode keeps a multi-file commit atomic.
-`docs/concurrency.md` ("Bound stores") explains when to choose which.
-`zova doctor` and `zova check --deep` report a WAL bound set without the
-protocol as the `wal_bound_set` warning, which does not change their status or
-exit code.
+The storage format records no journal-mode policy: each member of a bound set
+keeps its journal mode in its file header, as SQLite stores it. Since 2.0,
+every member of a native set uses WAL, under the cross-file commit protocol
+below and under plain WAL alike. Zova creates the main database and every
+store in WAL mode, a bind or split puts the store in WAL mode before it
+records the binding, and a backup or compaction leaves every member of its
+copy in WAL mode.
+
+An open refuses a native set whose members' journal modes differ with
+`BoundStoreInvalid` and a message that names the member out of WAL mode. It
+changes no file and never converts a member. Read-only opens and the
+diagnostics (`zova doctor`, `zova check`, `zova info`) refuse such a set the
+same way. To open it, recreate the set, or close every connection to it and
+run `PRAGMA journal_mode=WAL` on the member the message names. The browser
+package keeps its own journal mode, and none of this applies there.
+
+Without the cross-file commit protocol, a plain-WAL set keeps SQLite's
+per-file WAL guarantees only: a commit that writes several members is atomic
+in each file but not across them after a crash, and a read transaction can see
+each member at a different commit. `docs/concurrency.md` ("Bound stores")
+explains the difference. `zova doctor` and `zova check --deep` report a
+plain-WAL bound set as the `wal_bound_set` warning, which does not change
+their status or exit code.
+
+Zova 1.x created bound stores in rollback-journal mode, which kept a
+multi-file commit atomic, and did not refuse WAL on a set with bound stores. A
+1.x set in any mix of journal modes is still a migration source (see above),
+and migration writes every member of the new set in WAL mode.
 
 ## Cross-file commit markers (format 15)
 

@@ -101,6 +101,19 @@ pub const StoreKind = enum {
             .graph => validateAttachedGraphStoreAlloc(allocator, db, schema_name),
         };
     }
+
+    /// `validateAttachedAlloc` for a store file opened alone, as the
+    /// connection's `main`, where main's protocol key is not visible.
+    pub fn validateStandaloneAlloc(self: StoreKind, allocator: std.mem.Allocator, db: *sqlite.Database) Error![]u8 {
+        const validation = @import("validation.zig");
+        const format_version = @import("types.zig").format_version;
+        switch (self) {
+            .object => try validation.validateObjectStoreDatabaseExpected(db, format_version),
+            .vector => try validation.validateVectorStoreDatabaseExpected(db, format_version),
+            .graph => try validation.validateGraphStoreDatabaseExpected(db, format_version),
+        }
+        return @import("metadata.zig").objectStoreIdAlloc(allocator, db);
+    }
 };
 
 /// One binding row.
@@ -277,6 +290,23 @@ pub fn isPlainWalSet(db: *sqlite.Database, rows: []const BoundStoreRow) Error!bo
         if (try wal_mode.isWal(db, schema.sqliteName())) return true;
     }
     return false;
+}
+
+/// Every member of a native set uses WAL (#292, #293). Refuse a set whose
+/// members' journal modes differ, naming a member out of WAL, and convert
+/// nothing: a development build before that rule, or a journal-mode PRAGMA
+/// on one member, made such a set.
+/// `rows` are the bound stores the caller has attached.
+pub fn refuseMixedJournalModes(db: *sqlite.Database, rows: []const BoundStoreRow) Error!void {
+    if (rows.len == 0) return;
+    const main_wal = try wal_mode.isWal(db, "main");
+    for (rows) |*row| {
+        const schema = row.schema();
+        if (try wal_mode.isWal(db, schema.sqliteName()) == main_wal) continue;
+        if (main_wal) return wal_mode.refuseMemberOutOfWal(row.path);
+        const main_path: ?[*:0]const u8 = sqlite.c.sqlite3_db_filename(db.handle, "main");
+        return wal_mode.refuseMemberOutOfWal(if (main_path) |name| std.mem.span(name) else "main");
+    }
 }
 
 /// Validate the store a CWAL handle attached for `row` (cwal_set.zig) while

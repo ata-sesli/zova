@@ -38,8 +38,8 @@ Use one handle for all writes and one handle per concurrent reader.
    The browser package creates its databases in its own journal mode.
 
    WAL mode is stored in the file. Later opens, from any handle or process,
-   use it without setting it again. For a database with bound stores, read
-   [Bound stores](#bound-stores) before choosing.
+   use it without setting it again. Every member of a set with bound stores
+   uses WAL as well; see [Bound stores](#bound-stores).
 
 Zova leaves `synchronous` at SQLite's default. SQLite documents that
 `synchronous=NORMAL` in WAL mode keeps the file consistent but can lose the
@@ -137,7 +137,10 @@ alike, because all of them are rows in the same SQLite files.
   and reads, later commits by the writer stay invisible to it until the reader
   ends the transaction. Bound stores add an exception, described below.
 
-### Rollback-journal mode (the default)
+### Rollback-journal mode
+
+Zova 1.x created databases in rollback-journal mode, and the browser package
+uses it internally. A native 2.0 database is in WAL mode from its creation.
 
 - **The writer can start and stage changes beside open readers,** and those
   readers keep seeing the committed state.
@@ -147,8 +150,8 @@ alike, because all of them are rows in the same SQLite files.
   readers finish.
 - **Readers wait in turn** while a commit is being written.
 
-In this mode long-running readers delay writes. That is the reason WAL is
-recommended for single-file databases.
+In this mode long-running readers delay writes, one reason Zova 2.0 creates
+native databases in WAL mode.
 
 ### One call, one view
 
@@ -239,16 +242,27 @@ On a CWAL set (see below), four more errors can occur:
 ## Bound stores
 
 A bound object, vector or graph store is a separate file attached to the main
-database. Each file has its own journal mode: `PRAGMA journal_mode` changes
-the main file only, and `PRAGMA object_store.journal_mode` (or
-`vector_store`, `graph_store`) changes one store. Switching the set to the
-cross-file commit protocol described below puts every member in WAL mode.
-`zova info` reports the set's commit protocol.
+database. Every member of a native set uses WAL, under the cross-file commit
+protocol described below and under plain WAL alike: Zova creates each store
+in WAL mode, a bind or split puts the store in WAL mode before it records
+the binding, and a backup or compaction leaves every member of its copy in
+WAL mode. A bind that cannot switch the store, because another connection
+holds it, fails with `Busy` and records nothing.
 
-With bound stores, WAL mode gives up two guarantees that rollback-journal mode
-keeps. Choose with these in mind.
+Each file still keeps its journal mode in its own header, so a `PRAGMA
+journal_mode` on main or on one store (`object_store`, `vector_store`,
+`graph_store`) can put the members out of step. Do not do that: an open
+refuses a set whose members' journal modes differ with `BoundStoreInvalid`
+and a message naming the member out of WAL mode, and it changes no file. Read
+the message, close every connection to the set, and run `PRAGMA
+journal_mode=WAL` on that member, or recreate the set. The browser package
+keeps its own journal mode and is not checked. `zova info` reports the set's
+commit protocol.
 
-**1. A transaction that spans files is not atomic across a crash in WAL mode.**
+Without the cross-file commit protocol, a plain-WAL set gives up two
+guarantees that the protocol keeps:
+
+**1. A transaction that spans files is not atomic across a crash in plain WAL.**
 SQLite commits a multi-file transaction atomically only in rollback-journal
 mode. In WAL mode each file is updated atomically on its own, and SQLite
 documents that a crash or power loss during the commit can leave some files
@@ -258,28 +272,22 @@ object it refers to) is such a transaction. After such a crash the set still
 opens, with its files possibly at different commits; Zova neither detects nor
 repairs that.
 
-**2. A read transaction can see files at different points in time in WAL
-mode.** A reader fixes its view of each file when it first reads that file
+**2. A read transaction can see files at different points in time in plain
+WAL.** A reader fixes its view of each file when it first reads that file
 inside the transaction. If the writer commits one transaction across the main
 file and a store between the reader's first read of the main file and its
 first read of the store, that reader sees the main file from before the commit
 and the store from after it. Each single call still sees only committed data.
 
-In rollback-journal mode neither happens: a multi-file commit is atomic, and it
-cannot complete while a reader holds a read transaction on a file it changes.
+The cross-file commit protocol keeps both: a multi-file commit is atomic across
+a crash, and a read transaction sees every member at one commit. Use it, the
+default, when transactions must stay consistent across files; plain WAL is
+usable when concurrency matters more than cross-file consistency, with the two
+limits above. (Zova 1.x offered rollback-journal mode for a consistent set
+instead; 2.0 replaces that choice with the protocol.)
 
-Recommendation:
-
-- **No bound stores:** use WAL.
-- **Bound stores, and transactions that must stay consistent across files:**
-  stay in rollback-journal mode, keep reader transactions short, and set a busy
-  timeout on the writer.
-- **Bound stores, with concurrency more important than cross-file
-  consistency:** WAL is usable, with the two limits above.
-
-Zova does not refuse WAL on a set with bound stores. `zova doctor` and
-`zova check --deep` report such a set with a `wal_bound_set` warning unless it
-uses the cross-file commit protocol described below. The warning appears in
+`zova doctor` and `zova check --deep` report a plain-WAL set with bound stores
+with a `wal_bound_set` warning. The warning appears in
 the text output as a `warnings:` block and in the JSON output in the
 `warnings` array and `severity_counts.warning`; it leaves the status and exit
 code unchanged.

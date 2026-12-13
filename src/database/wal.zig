@@ -1,9 +1,13 @@
 //! WAL mode and WAL checkpoints for every member of a database set (#258).
 //! Zova selects WAL itself; the journal mode is not part of the public API.
+//! Every persistent native member uses WAL, under CWAL and plain WAL alike
+//! (#292, #293); the browser package keeps its own journal mode.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sqlite = @import("../sqlite.zig");
 const cwal_set = @import("cwal_set.zig");
+const filesystem = @import("filesystem.zig");
 
 const CheckpointMode = @import("types.zig").CheckpointMode;
 const CheckpointedMember = @import("types.zig").CheckpointedMember;
@@ -17,6 +21,69 @@ pub const Member = struct {
     slot: u8 = 0,
     schema: [:0]const u8,
 };
+
+/// Named mutations of the journal-mode guards. Each removes one guard, and
+/// a test in database_journal_mode_tests.zig fails under it.
+pub const Mutation = enum {
+    none,
+    /// `create-skips-wal`: a new store file keeps the rollback journal.
+    create_skips_wal,
+    /// `bind-skips-wal`: a plain bind leaves the store's journal mode.
+    bind_skips_wal,
+    /// `bind-wal-before-identity`: a plain bind switches the store to WAL
+    /// before it checks that the file is a store of this kind and not
+    /// bound already.
+    bind_wal_before_identity,
+    /// `cwal-bind-prepares-before-identity`: a CWAL bind puts the store in
+    /// WAL mode and writes its marker tables before the identity check.
+    cwal_bind_prepares_before_identity,
+    /// `open-allows-mixed`: open accepts a set whose members' journal
+    /// modes differ.
+    open_allows_mixed,
+    /// `copy-skips-wal`: a backup or compaction leaves each copied member
+    /// in the journal mode the copy wrote.
+    copy_skips_wal,
+};
+
+pub threadlocal var mutation: if (builtin.is_test) Mutation else void = if (builtin.is_test) .none else {};
+
+pub fn mutated(which: Mutation) bool {
+    return builtin.is_test and mutation == which;
+}
+
+/// Put one attached schema in WAL mode. SQLite fails, or returns the old
+/// mode, when it cannot switch; either fails the call with `Busy` and the
+/// file keeps its mode. The caller has checked that no transaction is open.
+pub fn enable(db: *sqlite.Database, schema: [:0]const u8) Error!void {
+    var sql_buffer: [128]u8 = undefined;
+    const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma {s}.journal_mode=wal", .{schema}, 0) catch return error.InvalidArgument;
+    const wal = pragmaReportsWal(db, sql) catch |err| return switch (err) {
+        error.Busy, error.Locked => error.Busy,
+        else => err,
+    };
+    if (!wal) return error.Busy;
+}
+
+/// Whether the file header at `path` records WAL mode (bytes 18 and 19 are
+/// 2), read without SQLite, so nothing is opened, locked or converted. A
+/// switch between WAL and the rollback journal rewrites the header in the
+/// database file itself. A file without a full header is not reported.
+pub fn fileIsWal(path: []const u8) Error!bool {
+    const io = @import("paths.zig").defaultIo();
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return error.CantOpen;
+    defer file.close(io);
+    var header: [20]u8 = undefined;
+    const read = file.readPositional(io, &.{&header}, 0) catch return error.CantOpen;
+    if (read < header.len) return true;
+    return header[18] == 2 and header[19] == 2;
+}
+
+/// Refuse a native set with `member` out of WAL mode (#292, #293): the
+/// detail names the file and what to do. Nothing is converted.
+pub fn refuseMemberOutOfWal(member: []const u8) Error {
+    filesystem.setDetail(error.BoundStoreInvalid, "{s} is not in WAL mode, but every member of a native set uses WAL, so Zova refuses the set and changes nothing; recreate the set with this version, or close every connection to the set and run PRAGMA journal_mode=WAL on {s}", .{ member, member });
+    return error.BoundStoreInvalid;
+}
 
 /// Whether SQLite reports WAL mode for one attached schema.
 pub fn isWal(db: *sqlite.Database, schema: [:0]const u8) Error!bool {

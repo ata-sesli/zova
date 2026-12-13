@@ -742,6 +742,8 @@ test "configured graph store attaches routes graph APIs and reopens" {
         try ensureBoundStoreTable(&db.sqlite_db);
         try attachStore(&db.sqlite_db, bound_graph_store_schema_name, store_path, false);
         defer db.sqlite_db.detachDatabase(bound_graph_store_schema_name) catch {};
+        // A store is created in WAL mode; the set's members share a mode.
+        try db.sqlite_db.exec("pragma " ++ bound_graph_store_schema_name ++ ".journal_mode=delete");
 
         const store_id = try validateAttachedGraphStoreAlloc(std.testing.allocator, &db.sqlite_db, bound_graph_store_schema_name);
         defer std.testing.allocator.free(store_id);

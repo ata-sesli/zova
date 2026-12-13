@@ -9,6 +9,7 @@ const std = @import("std");
 const zova = @import("zova.zig");
 const cwal = @import("cwal/cwal.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const wal_mode = @import("database/wal.zig");
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
@@ -878,7 +879,13 @@ fn undoRetention() !?[]const u8 {
     pin_failed = null;
     pin_armed = true;
     cwal.test_delay.point_hook = pinAfterFirstCommit;
+    // A bind checks the file's identity before it changes the file
+    // (#292, #293), so a file of the wrong kind no longer reaches the key.
+    // Skip that check to fail the bind after its key, as this test needs.
+    const kept_mutation = wal_mode.mutation;
+    wal_mode.mutation = .cwal_bind_prepares_before_identity;
     const bound = a.bindNamedStore(.vector, "extra", extra);
+    wal_mode.mutation = kept_mutation;
     cwal.test_delay.point_hook = null;
     pin_armed = false;
     if (pin_failed) |err| return err;
