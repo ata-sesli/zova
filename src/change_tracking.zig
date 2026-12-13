@@ -168,6 +168,9 @@ pub const Mutation = enum {
     /// `cursor-unbound`: a cursor from another tracking of the table,
     /// history incarnation or consumer registration resumes a read.
     cursor_unbound,
+    /// `window-allows-orphaned`: the online index builder's window reads
+    /// the history of a dropped table.
+    window_allows_orphaned,
 };
 
 pub const Id = i64;
@@ -921,7 +924,7 @@ pub const Tracker = struct {
     pub fn window(self: *Tracker, id: Id, name: []const u8) Error!Window {
         try self.flushPending();
         const l = try self.live(id, name);
-        if (try self.currentName(id)) |n| self.allocator.free(n) else return error.Orphaned;
+        if (try self.currentName(id)) |n| self.allocator.free(n) else if (self.mutation != .window_allows_orphaned) return error.Orphaned;
         return .{ .pos = l.pos, .head = l.head };
     }
 
