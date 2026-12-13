@@ -23,6 +23,7 @@ const filesystem = @import("filesystem.zig");
 const available = @import("cwal_set.zig").available;
 pub const node_state = if (available) @import("../cwal/node_state.zig") else struct {
     pub const State = void;
+    pub const Override = void;
 };
 
 const clientdata_key = "_zova_routing";
@@ -122,6 +123,7 @@ pub const Row = struct {
 /// The file of the store `row` names: an override's path, joined to main's
 /// directory, where one matches the row in every field; else the row's.
 pub fn resolve(routing: *const Routing, row: Row, buffer: []u8) Error![]const u8 {
+    if (!available) return row.path;
     const o = matching(routing, row) orelse return row.path;
     return std.fmt.bufPrint(buffer, "{s}/{s}", .{ routing.main_dir, o.path() }) catch error.CantOpen;
 }

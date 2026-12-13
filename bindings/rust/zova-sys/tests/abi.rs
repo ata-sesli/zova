@@ -308,7 +308,10 @@ fn abi_version_and_status_names_are_available() {
                 std::mem::size_of::<zova_sys::zova_database_set_replication_options_request>(),
                 32,
             ),
-            (std::mem::size_of::<zova_sys::zova_replication_status>(), 120),
+            (
+                std::mem::size_of::<zova_sys::zova_replication_status>(),
+                120,
+            ),
             (
                 std::mem::size_of::<zova_sys::zova_database_replication_status_request>(),
                 16,

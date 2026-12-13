@@ -20,7 +20,6 @@ const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const Database = zova.Database;
 const max_slots = format.max_entries;
 
-
 /// A history id no node state names (a foreign writer or a restored main).
 const foreign_history: replication_identity.HistoryId = @splat(0x5a);
 fn io() std.Io {

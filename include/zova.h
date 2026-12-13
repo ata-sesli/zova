@@ -1346,7 +1346,9 @@ typedef struct zova_database_set_commit_protocol_request {
  * ZOVA_MISUSE. On an invalidated history it returns
  * ZOVA_REPLICATION_HISTORY_INVALIDATED or
  * ZOVA_REPLICATION_HISTORY_DISCONTINUITY. k 0 means no replication envelope
- * is needed yet. zova_replication_token_position decodes a token into its
+ * is needed yet; right after an enable k is 1, since the enable's reopen
+ * adopts the new history in main, the history's first commit.
+ * zova_replication_token_position decodes a token into its
  * history and k, so a process without a standby handle can compare it with
  * the positions it reads; an unknown version or nonzero reserved bytes
  * return ZOVA_INVALID_ARGUMENT.

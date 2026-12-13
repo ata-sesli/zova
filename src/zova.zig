@@ -2035,7 +2035,9 @@ pub const Database = struct {
     /// standby whose received (applied) position reaches it holds (serves)
     /// those commits (`replication.Standby.wait`). A pure read under the
     /// history's state lock; nothing is recorded per commit. `k` 0 means
-    /// no replication envelope is needed yet. `Misuse` inside an open
+    /// no replication envelope is needed yet; right after an enable `k` is
+    /// 1, since the enable's reopen adopts the new history in main, the
+    /// history's first commit (#402). `Misuse` inside an open
     /// transaction (its writes are not committed) and on a set without
     /// replication. A read-only handle may ask too. Once the history is
     /// invalidated, `ReplicationHistoryInvalidated` or

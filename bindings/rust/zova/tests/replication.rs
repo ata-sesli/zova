@@ -272,8 +272,11 @@ fn commit_tokens_round_trip_and_name_the_history() {
         .unwrap();
     let token = db.commit_token().unwrap();
     let position = token.position().unwrap();
-    assert_eq!(position, db.history_position().unwrap());
-    assert_eq!(position.k, 0);
+    // The enable's reopen adopted the new history in main's first commit
+    // (#402), not yet cut: the token names the next envelope, k 1.
+    let history = db.history_position().unwrap();
+    assert_eq!(position.history_id, history.history_id);
+    assert_eq!((history.k, position.k), (0, 1));
     let bytes = token.to_bytes();
     assert_eq!(bytes.len(), CommitToken::LEN);
     assert_eq!(CommitToken::from_bytes(&bytes).unwrap(), token);
