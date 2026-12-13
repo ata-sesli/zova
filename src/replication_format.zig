@@ -10,6 +10,9 @@
 //! the source history and the standby.
 
 const std = @import("std");
+/// Test builds: a named defect of a check, which the #409 mutation test
+/// turns on (`cwal.fault.mutate`); false in every other build.
+const mutated = @import("database/cwal_set.zig").mutated;
 
 const crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
@@ -420,7 +423,8 @@ pub fn decode(bytes: []const u8) Error!EnvelopeView {
     const k = get64(bytes, 32);
     const entry_count = get32(bytes, 40);
     const record_count = get32(bytes, 44);
-    if (k == 0 or entry_count == 0 or entry_count > max_entries or record_count > max_records) return error.ReplicationFormatCorrupt;
+    if (k == 0 or entry_count == 0 or entry_count > max_entries) return error.ReplicationFormatCorrupt;
+    if (record_count > max_records and !mutated("record-count-max")) return error.ReplicationFormatCorrupt;
 
     var off: usize = envelope_header_len;
     var previous_slot: ?u32 = null;
@@ -460,19 +464,19 @@ pub fn decode(bytes: []const u8) Error!EnvelopeView {
     const records_off = off;
     var previous_xid: ?Xid = null;
     for (0..record_count) |_| {
-        if (body_len - off < resolved_len) return error.ReplicationFormatCorrupt;
+        if (body_len - off < resolved_len and !mutated("record-truncated")) return error.ReplicationFormatCorrupt;
         const kind = get32(bytes, off);
         const xid = bytes[off + 8 ..][0..xid_len].*;
         if (previous_xid) |p| {
-            if (std.mem.order(u8, &p, &xid) != .lt) return error.ReplicationFormatCorrupt;
+            if (std.mem.order(u8, &p, &xid) != .lt and !mutated("record-xid-order")) return error.ReplicationFormatCorrupt;
         }
         previous_xid = xid;
         if (kind == @backingInt(RecordKind.resolved)) {
-            if (get32(bytes, off + 4) > @backingInt(Outcome.aborted)) return error.ReplicationFormatCorrupt;
+            if (get32(bytes, off + 4) > @backingInt(Outcome.aborted) and !mutated("record-outcome")) return error.ReplicationFormatCorrupt;
             off += resolved_len;
             continue;
         }
-        if (kind != @backingInt(RecordKind.prepared)) return error.ReplicationFormatCorrupt;
+        if (kind != @backingInt(RecordKind.prepared) and !mutated("record-kind")) return error.ReplicationFormatCorrupt;
         off = try checkPrepared(bytes[0..body_len], off, slots, &page_sizes);
     }
     if (off != body_len) return error.ReplicationFormatCorrupt;
@@ -482,34 +486,40 @@ pub fn decode(bytes: []const u8) Error!EnvelopeView {
 /// Check the `prepared` record at `off` of `body` against the cut's members
 /// `slots` and their page sizes; returns where it ends.
 fn checkPrepared(body: []const u8, off: usize, slots: u32, page_sizes: *const [max_slot + 1]u32) Error!usize {
-    if (body.len - off < prepared_header_len) return error.ReplicationFormatCorrupt;
+    if (body.len - off < prepared_header_len and !mutated("record-prepared-truncated")) return error.ReplicationFormatCorrupt;
     const member_count = get32(body, off + 4);
     const number = get64(body, off + 24);
     const wmask = get32(body, off + 32);
     const rmask = get32(body, off + 36);
     // Every slot the transaction writes or reads is a member of the cut: a
     // held slot is not removed (#407).
-    if (wmask == 0 or wmask & rmask != 0 or (wmask | rmask) & ~slots != 0) return error.ReplicationFormatCorrupt;
-    if (number == 0 or member_count != @popCount(wmask)) return error.ReplicationFormatCorrupt;
+    if (wmask == 0 and !mutated("record-wmask-empty")) return error.ReplicationFormatCorrupt;
+    if (wmask & rmask != 0 and !mutated("record-masks-overlap")) return error.ReplicationFormatCorrupt;
+    if ((wmask | rmask) & ~slots != 0 and !mutated("record-mask-not-member")) return error.ReplicationFormatCorrupt;
+    if (number == 0 and !mutated("record-number-zero")) return error.ReplicationFormatCorrupt;
+    if (member_count != @popCount(wmask) and !mutated("record-member-count")) return error.ReplicationFormatCorrupt;
     var at = off + prepared_header_len;
     var previous_slot: ?u32 = null;
     for (0..member_count) |_| {
-        if (body.len - at < member_header_len) return error.ReplicationFormatCorrupt;
+        if (body.len - at < member_header_len and !mutated("record-member-truncated")) return error.ReplicationFormatCorrupt;
         const slot = get32(body, at);
         const page_size = get32(body, at + 4);
         const ntrunc = get32(body, at + 8);
         const page_count = get32(body, at + 12);
-        if (slot > max_slot or wmask & (@as(u32, 1) << @intCast(slot)) == 0) return error.ReplicationFormatCorrupt;
-        if (previous_slot) |p| if (slot <= p) return error.ReplicationFormatCorrupt;
+        if (slot > max_slot and !mutated("record-member-slot-max")) return error.ReplicationFormatCorrupt;
+        if (wmask & (@as(u32, 1) << @intCast(slot)) == 0 and !mutated("record-member-not-written")) return error.ReplicationFormatCorrupt;
+        if (previous_slot) |p| if (slot <= p and !mutated("record-member-order")) return error.ReplicationFormatCorrupt;
         previous_slot = slot;
-        if (page_size != page_sizes[slot] or ntrunc == 0) return error.ReplicationFormatCorrupt;
+        if (page_size != page_sizes[slot] and !mutated("record-page-size")) return error.ReplicationFormatCorrupt;
+        if (ntrunc == 0 and !mutated("record-ntrunc-zero")) return error.ReplicationFormatCorrupt;
         at += member_header_len;
         const record_len = 4 + @as(usize, page_size);
-        if (page_count > (body.len - at) / record_len) return error.ReplicationFormatCorrupt;
+        if (page_count > (body.len - at) / record_len and !mutated("record-page-count")) return error.ReplicationFormatCorrupt;
         var previous_pgno: u32 = 0;
         for (0..page_count) |_| {
             const pgno = get32(body, at);
-            if (pgno <= previous_pgno or pgno > ntrunc) return error.ReplicationFormatCorrupt;
+            if (pgno <= previous_pgno and !mutated("record-pgno-order")) return error.ReplicationFormatCorrupt;
+            if (pgno > ntrunc and !mutated("record-pgno-range")) return error.ReplicationFormatCorrupt;
             previous_pgno = pgno;
             at += record_len;
         }
