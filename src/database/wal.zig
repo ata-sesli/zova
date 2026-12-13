@@ -37,9 +37,12 @@ pub const Mutation = enum {
     /// `cwal-bind-prepares-before-identity`: a CWAL bind puts the store in
     /// WAL mode and writes its marker tables before the identity check.
     cwal_bind_prepares_before_identity,
-    /// `open-allows-mixed`: open accepts a set whose members' journal
-    /// modes differ.
-    open_allows_mixed,
+    /// `open-allows-rollback`: open accepts a native member, main
+    /// included, that is not in WAL mode.
+    open_allows_rollback,
+    /// `convert-skips-wal`: converting a SQLite file leaves the new Zova
+    /// file in the source's journal mode.
+    convert_skips_wal,
     /// `copy-skips-wal`: a backup or compaction leaves each copied member
     /// in the journal mode the copy wrote.
     copy_skips_wal,
@@ -78,11 +81,27 @@ pub fn fileIsWal(path: []const u8) Error!bool {
     return header[18] == 2 and header[19] == 2;
 }
 
-/// Refuse a native set with `member` out of WAL mode (#292, #293): the
-/// detail names the file and what to do. Nothing is converted.
-pub fn refuseMemberOutOfWal(member: []const u8) Error {
-    filesystem.setDetail(error.BoundStoreInvalid, "{s} is not in WAL mode, but every member of a native set uses WAL, so Zova refuses the set and changes nothing; recreate the set with this version, or close every connection to the set and run PRAGMA journal_mode=WAL on {s}", .{ member, member });
+/// Refuse a native set with `member` in journal mode `mode`, not WAL
+/// (#292, #293): the detail names both. Nothing is converted.
+pub fn refuseMemberOutOfWal(member: []const u8, mode: []const u8) Error {
+    filesystem.setDetail(error.BoundStoreInvalid, "{s} uses the {s} journal mode, not WAL, so no supported native build wrote this set; recreate it, for example by migrating its 1.x original or restoring a backup made by a supported build", .{ member, mode });
     return error.BoundStoreInvalid;
+}
+
+/// Refuse the set when the attached `schema`, the file `member`, is not
+/// in WAL mode, naming the mode SQLite reports.
+pub fn refuseSchemaOutOfWal(db: *sqlite.Database, schema: [:0]const u8, member: []const u8) Error!void {
+    var sql_buffer: [128]u8 = undefined;
+    const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma {s}.journal_mode", .{schema}, 0) catch return error.InvalidArgument;
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    if ((try stmt.step()) != .row) return error.SqliteError;
+    const mode = stmt.columnText(0);
+    if (std.ascii.eqlIgnoreCase(mode, "wal")) return;
+    var mode_buffer: [16]u8 = undefined;
+    const kept = mode[0..@min(mode.len, mode_buffer.len)];
+    @memcpy(mode_buffer[0..kept.len], kept);
+    return refuseMemberOutOfWal(member, mode_buffer[0..kept.len]);
 }
 
 /// Whether SQLite reports WAL mode for one attached schema.

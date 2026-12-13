@@ -218,13 +218,44 @@ test "journal mode: open refuses a plain native set whose members' journal modes
             try testing.expectError(error.BoundStoreInvalid, Database.openWithOptions(members[0], .{ .read_only = read_only }));
             const detail = filesystem.takeDetail(error.BoundStoreInvalid) orelse return error.TestExpectedDetail;
             try testing.expect(std.mem.indexOf(u8, detail, members[member]) != null);
-            try testing.expect(std.mem.indexOf(u8, detail, "is not in WAL mode") != null);
-            try testing.expect(std.mem.indexOf(u8, detail, "PRAGMA journal_mode=WAL") != null);
+            try testing.expect(std.mem.indexOf(u8, detail, "uses the delete journal mode, not WAL") != null);
+            try testing.expect(std.mem.indexOf(u8, detail, "recreate it") != null);
             // A refused open, read-only or not, converts nothing.
             try testing.expectEqual(JournalMode.rollback, try headerMode(members[member]));
             try testing.expectEqual(JournalMode.wal, try headerMode(other));
         }
     }
+}
+
+test "journal mode: open refuses a native set with every member, or a single file, out of WAL mode, plain WAL and CWAL" {
+    // The rollback journal is not a supported native configuration, so
+    // members that agree on it are refused as well.
+    for (protocols) |protocol| for ([_]bool{ false, true }) |with_store| {
+        var paths = Paths.init();
+        defer paths.deinit();
+        const main_path = try paths.path(0, "main.zova");
+        const objects = try paths.path(1, "objects.zova");
+        {
+            var db = try Database.createWithOptions(main_path, .{ .commit_protocol = protocol });
+            defer db.deinit();
+            if (with_store) {
+                try zova.createObjectStore(objects);
+                try db.bindObjectStore(objects);
+            }
+            _ = try db.putObject("kept");
+            _ = try db.checkpoint(.truncate);
+        }
+        try forceRollback(main_path);
+        if (with_store) try forceRollback(objects);
+        for ([_]bool{ false, true }) |read_only| {
+            try testing.expectError(error.BoundStoreInvalid, Database.openWithOptions(main_path, .{ .read_only = read_only }));
+            const detail = filesystem.takeDetail(error.BoundStoreInvalid) orelse return error.TestExpectedDetail;
+            try testing.expect(std.mem.indexOf(u8, detail, main_path) != null);
+            try testing.expect(std.mem.indexOf(u8, detail, "journal mode, not WAL") != null);
+            try testing.expectEqual(JournalMode.rollback, try headerMode(main_path));
+            if (with_store) try testing.expectEqual(JournalMode.rollback, try headerMode(objects));
+        }
+    };
 }
 
 test "journal mode: open refuses a CWAL set with a member out of WAL mode and converts nothing" {

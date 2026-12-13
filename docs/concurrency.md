@@ -140,7 +140,10 @@ alike, because all of them are rows in the same SQLite files.
 ### Rollback-journal mode
 
 Zova 1.x created databases in rollback-journal mode, and the browser package
-uses it internally. A native 2.0 database is in WAL mode from its creation.
+uses it internally. A native 2.0 database is in WAL mode from its creation,
+and a native open refuses a file out of WAL mode (see
+[Bound stores](#bound-stores)), so this mode applies to the browser package
+only.
 
 - **The writer can start and stage changes beside open readers,** and those
   readers keep seeing the committed state.
@@ -251,12 +254,14 @@ holds it, fails with `Busy` and records nothing.
 
 Each file still keeps its journal mode in its own header, so a `PRAGMA
 journal_mode` on main or on one store (`object_store`, `vector_store`,
-`graph_store`) can put the members out of step. Do not do that: an open
-refuses a set whose members' journal modes differ with `BoundStoreInvalid`
-and a message naming the member out of WAL mode, and it changes no file. Read
-the message, close every connection to the set, and run `PRAGMA
-journal_mode=WAL` on that member, or recreate the set. The browser package
-keeps its own journal mode and is not checked. `zova info` reports the set's
+`graph_store`) can take a member out of WAL mode. Do not do that: the
+rollback journal is not a supported native configuration. An open, read-only
+or not, refuses a native database or set with any member out of WAL mode,
+a single file included, with `BoundStoreInvalid` and a message naming the
+member and its journal mode, and it changes no file. Such a set was not
+written by a supported native build; recreate it, for example by migrating
+its 1.x original or restoring a backup made by a supported build. The
+browser package keeps its own journal mode and is not checked. `zova info` reports the set's
 commit protocol.
 
 Without the cross-file commit protocol, a plain-WAL set gives up two

@@ -4001,9 +4001,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "busy-snapshot, CWAL, replication and tracking status names: unexpected\n");
         return 1;
     }
-    expect_status(zova_database_exec(&(zova_database_exec_request){.db = db, .sql = "pragma journal_mode=delete"}),
-                  ZOVA_OK,
-                  "switch the database back to DELETE");
+    /* The database stays in WAL mode: open refuses a native file out of it. */
     expect_status(zova_database_vacuum(&(zova_database_simple_request){.db = db}), ZOVA_OK, "explicit vacuum");
     expect_status(zova_database_close(db), ZOVA_OK, "close database");
     if (!sql_state.destroyed) {

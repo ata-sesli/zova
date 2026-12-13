@@ -569,9 +569,10 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 /// Convert an existing SQLite database file into a new `.zova` database.
 ///
 /// The source is opened as plain SQLite and is never mutated. The destination
-/// must use the `.zova` extension and must not already exist. Source schema
-/// objects with `_zova_` names are rejected because that namespace is reserved
-/// for Zova-owned metadata inside `.zova` files.
+/// must use the `.zova` extension and must not already exist, and is written
+/// in WAL mode. Source schema objects with `_zova_` names are rejected
+/// because that namespace is reserved for Zova-owned metadata inside `.zova`
+/// files.
 pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) Error!void {
     try reserveDestinationZovaFile(dest_path);
     errdefer deleteDestinationFile(dest_path);
@@ -589,6 +590,9 @@ pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) E
 
         try backupMainDatabase(&source, &dest);
         try initializeZovaSchema(&dest);
+        // The backup copies the source's journal mode; every native Zova
+        // file uses WAL (#292, #293).
+        if (!@import("database/paths.zig").wasm_opfs and !wal_mode.mutated(.convert_skips_wal)) try wal_mode.enable(&dest, "main");
     }
 
     var validated = try Database.open(dest_path);
@@ -1440,7 +1444,7 @@ pub const Database = struct {
     /// report. A protected file's page 1 is transformed (#359) and only a
     /// CWAL set, all in WAL mode, protects one.
     fn refuseCwalMemberOutOfWal(path: [:0]const u8) Error!void {
-        if (!try cwal_set.isProtected(path) and !try wal_mode.fileIsWal(path)) return wal_mode.refuseMemberOutOfWal(path);
+        if (!try cwal_set.isProtected(path) and !try wal_mode.fileIsWal(path)) return wal_mode.refuseMemberOutOfWal(path, "rollback");
         var db = try cwal_set.openImmutable(path);
         defer db.deinit();
         var rows = loadBoundStoreRows(std.heap.c_allocator, &db) catch |err| switch (err) {
@@ -1450,7 +1454,7 @@ pub const Database = struct {
         defer rows.deinit(std.heap.c_allocator);
         for (rows.items) |row| {
             if (!filesystem.canAccess(row.path, .{}) or try cwal_set.isProtected(row.path)) continue;
-            if (!try wal_mode.fileIsWal(row.path)) return wal_mode.refuseMemberOutOfWal(row.path);
+            if (!try wal_mode.fileIsWal(row.path)) return wal_mode.refuseMemberOutOfWal(row.path, "rollback");
         }
     }
 
@@ -1535,11 +1539,11 @@ pub const Database = struct {
             raw.detachDatabase(schema.sqliteName()) catch {};
         };
         if (mode == .salvage) for (rows.items) |*row| try refuseProtectedSalvage(row.path);
-        // A native set whose members' journal modes differ is refused,
-        // never converted (#292, #293). `immutable=1` reports no WAL mode,
-        // and salvage reads whatever a refused set holds.
-        if (mode == .detect and !@import("database/paths.zig").wasm_opfs and !wal_mode.mutated(.open_allows_mixed)) {
-            try refuseMixedJournalModes(&raw, rows.items);
+        // A native set with any member out of WAL mode is refused, never
+        // converted (#292, #293). `immutable=1` reports no WAL mode, and
+        // salvage reads whatever a refused set holds.
+        if (mode == .detect and !@import("database/paths.zig").wasm_opfs and !wal_mode.mutated(.open_allows_rollback)) {
+            try refuseMembersOutOfWal(&raw, path, rows.items);
         }
         const immutable_cwal = filesystem.opens_immutable and mode == .immutable and try commit_protocol.sqliteFlagSet(&raw);
         // An `immutable=1` member reports no WAL mode; every native 2.0 set
@@ -1580,7 +1584,7 @@ pub const Database = struct {
 
     /// Open a set whose main file holds the CWAL flag (database/cwal_set.zig).
     fn openCwal(path: [:0]const u8, options: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode) Error!Database {
-        if (!wal_mode.mutated(.open_allows_mixed)) try refuseCwalMemberOutOfWal(path);
+        if (!wal_mode.mutated(.open_allows_rollback)) try refuseCwalMemberOutOfWal(path);
         const conn = try cwal_set.open(path, options);
         var raw = cwal_set.connection(conn);
         var conn_open = true;
@@ -5767,7 +5771,7 @@ const isPlainWalSet = @import("database/bound_stores.zig").isPlainWalSet;
 const validateConfiguredBoundStore = @import("database/bound_stores.zig").validateConfiguredBoundStore;
 
 const attachConfiguredBoundStores = @import("database/bound_stores.zig").attachConfiguredBoundStores;
-const refuseMixedJournalModes = @import("database/bound_stores.zig").refuseMixedJournalModes;
+const refuseMembersOutOfWal = @import("database/bound_stores.zig").refuseMembersOutOfWal;
 
 const prepareSchemaSql = @import("database/metadata.zig").prepareSchemaSql;
 

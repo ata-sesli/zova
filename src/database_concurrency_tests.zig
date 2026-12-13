@@ -2,7 +2,7 @@
 //!
 //! These tests pin the behavior that `docs/concurrency.md` describes: one
 //! writer handle and several reader handles on the same database file, with
-//! and without bound stores, in WAL and in rollback-journal mode.
+//! and without bound stores. Every native member is in WAL mode (#292, #293).
 
 const Database = @import("zova.zig").Database;
 const Notification = @import("zova.zig").Notification;
@@ -14,8 +14,6 @@ const std = @import("std");
 const testingCount = @import("zova_test_support.zig").testingCount;
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
-
-const Journal = enum { rollback, wal };
 
 fn now() std.Io.Timestamp {
     return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io());
@@ -41,9 +39,9 @@ const SetPaths = struct {
 };
 
 /// Create the main database, optionally bind one external store of each kind,
-/// select the journal mode for every file, and write one seed entry through
-/// each subsystem.
-fn createSeededSet(paths: *SetPaths, sub_path: []const u8, bound: bool, journal: Journal) !Database {
+/// and write one seed entry through each subsystem. Every member is created
+/// in WAL mode.
+fn createSeededSet(paths: *SetPaths, sub_path: []const u8, bound: bool) !Database {
     try paths.init(sub_path);
     var writer = try testingCreatePlain(paths.main);
     errdefer writer.deinit();
@@ -58,24 +56,6 @@ fn createSeededSet(paths: *SetPaths, sub_path: []const u8, bound: bool, journal:
         try writer.bindObjectStore(object_path);
         try writer.bindVectorStore(vector_path);
         try writer.bindGraphStore(graph_path);
-    }
-    if (journal == .wal) {
-        // The journal mode is stored in each file, so every member of the set
-        // is switched separately.
-        try writer.exec("pragma main.journal_mode=wal");
-        if (bound) {
-            try writer.exec("pragma object_store.journal_mode=wal");
-            try writer.exec("pragma vector_store.journal_mode=wal");
-            try writer.exec("pragma graph_store.journal_mode=wal");
-        }
-    } else {
-        // A plain database is created in WAL mode (#293).
-        try writer.exec("pragma main.journal_mode=delete");
-        if (bound) {
-            try writer.exec("pragma object_store.journal_mode=delete");
-            try writer.exec("pragma vector_store.journal_mode=delete");
-            try writer.exec("pragma graph_store.journal_mode=delete");
-        }
     }
 
     try writer.exec("create table records(id integer primary key, body text not null)");
@@ -115,7 +95,7 @@ test "WAL readers see the last committed state while a writer transaction is ope
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var paths: SetPaths = .{};
-        var writer = try createSeededSet(&paths, tmp.sub_path[0..], bound, .wal);
+        var writer = try createSeededSet(&paths, tmp.sub_path[0..], bound);
         defer writer.deinit();
 
         var reader_a = try Database.openWithOptions(paths.main, .{ .read_only = true, .busy_timeout_ms = 1000 });
@@ -144,43 +124,12 @@ test "WAL readers see the last committed state while a writer transaction is ope
     }
 }
 
-test "rollback-journal readers block the writer's commit until they finish" {
-    for ([_]bool{ false, true }) |bound| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var paths: SetPaths = .{};
-        var writer = try createSeededSet(&paths, tmp.sub_path[0..], bound, .rollback);
-        defer writer.deinit();
-
-        var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
-        defer reader.deinit();
-
-        try reader.begin();
-        try std.testing.expectEqual(@as(i64, 1), try testingCount(&reader, "select count(*) from records"));
-
-        // The writer can start and stage its changes beside the open reader,
-        // and the reader keeps reading the committed state.
-        try writer.beginImmediate();
-        const new_object = try writeNewEntries(&writer);
-        try expectView(&reader, new_object, false);
-
-        // The commit needs exclusive access to the main file, which the open
-        // reader transaction denies. The writer transaction stays open.
-        try std.testing.expectError(error.Busy, writer.commit());
-        try expectView(&writer, new_object, true);
-
-        try reader.rollback();
-        try writer.commit();
-        try expectView(&reader, new_object, true);
-    }
-}
-
 test "a second writer fails with Busy at once without a timeout and waits with one" {
-    for ([_]Journal{ .rollback, .wal }) |journal| {
+    {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var paths: SetPaths = .{};
-        var first = try createSeededSet(&paths, tmp.sub_path[0..], false, journal);
+        var first = try createSeededSet(&paths, tmp.sub_path[0..], false);
         defer first.deinit();
         var second = try Database.open(paths.main);
         defer second.deinit();
@@ -219,11 +168,11 @@ test "a second writer fails with Busy at once without a timeout and waits with o
 }
 
 test "a transaction that has read fails its write with Busy at once while another handle writes" {
-    for ([_]Journal{ .rollback, .wal }) |journal| {
+    {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var paths: SetPaths = .{};
-        var writer = try createSeededSet(&paths, tmp.sub_path[0..], false, journal);
+        var writer = try createSeededSet(&paths, tmp.sub_path[0..], false);
         defer writer.deinit();
         var other = try Database.openWithOptions(paths.main, .{ .busy_timeout_ms = 30_000 });
         defer other.deinit();
@@ -256,7 +205,7 @@ test "a WAL write from a stale view fails with BusySnapshot at once and keeps th
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var paths: SetPaths = .{};
-        var writer = try createSeededSet(&paths, tmp.sub_path[0..], bound, .wal);
+        var writer = try createSeededSet(&paths, tmp.sub_path[0..], bound);
         defer writer.deinit();
         var stale = try Database.openWithOptions(paths.main, .{ .busy_timeout_ms = 30_000 });
         defer stale.deinit();
@@ -290,33 +239,11 @@ test "a WAL write from a stale view fails with BusySnapshot at once and keeps th
     }
 }
 
-test "rollback-journal mode reports a reader's write against a newer commit as Busy, not BusySnapshot" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var paths: SetPaths = .{};
-    var writer = try createSeededSet(&paths, tmp.sub_path[0..], false, .rollback);
-    defer writer.deinit();
-    var other = try Database.open(paths.main);
-    defer other.deinit();
-
-    // In rollback-journal mode a commit waits for readers, so a transaction
-    // cannot read, see another handle commit, and then write. The writer's
-    // commit is refused while `other` holds its read.
-    try other.begin();
-    try std.testing.expectEqual(@as(i64, 1), try testingCount(&other, "select count(*) from records"));
-    try writer.beginImmediate();
-    try writer.kvPut("ns", "writer", "value");
-    try std.testing.expectError(error.Busy, writer.commit());
-    try std.testing.expectError(error.Busy, other.kvPut("ns", "other", "value"));
-    try other.rollback();
-    try writer.commit();
-}
-
 test "bound-store WAL readers pin each file when they first read it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: SetPaths = .{};
-    var writer = try createSeededSet(&paths, tmp.sub_path[0..], true, .wal);
+    var writer = try createSeededSet(&paths, tmp.sub_path[0..], true);
     defer writer.deinit();
 
     var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
@@ -344,11 +271,11 @@ test "bound-store WAL readers pin each file when they first read it" {
 }
 
 test "hasChanged reports commits by this handle, other handles, and every member of a set" {
-    for ([_]Journal{ .wal, .rollback }) |journal| {
+    {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var paths: SetPaths = .{};
-        var writer = try createSeededSet(&paths, tmp.sub_path[0..], true, journal);
+        var writer = try createSeededSet(&paths, tmp.sub_path[0..], true);
         defer writer.deinit();
         var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
         defer reader.deinit();
@@ -386,7 +313,7 @@ test "notifications are delivered only on the handle that published them" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: SetPaths = .{};
-    var writer = try createSeededSet(&paths, tmp.sub_path[0..], false, .wal);
+    var writer = try createSeededSet(&paths, tmp.sub_path[0..], false);
     defer writer.deinit();
     var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
     defer reader.deinit();
@@ -420,11 +347,11 @@ fn createTypedGraph(db: *Database, edge_type: []const u8) !void {
 }
 
 test "graph reads see edge types another handle recreated under reused keys" {
-    for ([_]Journal{ .rollback, .wal }) |journal| for ([_]bool{ false, true }) |bound| {
+    for ([_]bool{ false, true }) |bound| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var paths: SetPaths = .{};
-        var writer = try createSeededSet(&paths, tmp.sub_path[0..], bound, journal);
+        var writer = try createSeededSet(&paths, tmp.sub_path[0..], bound);
         defer writer.deinit();
         try createTypedGraph(&writer, "calls");
         var reader = try Database.open(paths.main);
@@ -460,14 +387,13 @@ test "graph reads see edge types another handle recreated under reused keys" {
             try std.testing.expectEqual(@as(usize, 2), walk.items.len);
             try std.testing.expectEqualStrings("imports", walk.items[1].edge_type.?);
         }
-    };
+    }
 }
 
-/// Commits bound-store writes on its own handle, `pause_ms` apart, until stopped.
+/// Commits bound-store writes on its own handle, back to back, until stopped.
 /// Every commit advances main's binding epochs and each store's epoch.
 const BoundWriter = struct {
     db: *Database,
-    pause_ms: i64,
     stop: std.atomic.Value(bool) = .init(false),
     commits: std.atomic.Value(u32) = .init(0),
     finished: std.atomic.Value(bool) = .init(false),
@@ -485,7 +411,6 @@ const BoundWriter = struct {
                 return;
             };
             _ = self.commits.fetchAdd(1, .release);
-            if (self.pause_ms != 0) std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(self.pause_ms), .clock = .awake }, std.Io.Threaded.global_single_threaded.io()) catch {};
         }
     }
 
@@ -500,18 +425,16 @@ const BoundWriter = struct {
 };
 
 test "a bound set opens while another handle commits bound-store writes" {
-    for ([_]Journal{ .wal, .rollback }) |journal| {
+    {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var paths: SetPaths = .{};
-        var writer_db = try createSeededSet(&paths, tmp.sub_path[0..], true, journal);
+        var writer_db = try createSeededSet(&paths, tmp.sub_path[0..], true);
         defer writer_db.deinit();
         // The writer waits for the opening handle's short read transactions.
         try writer_db.exec("pragma busy_timeout=5000");
 
-        // A rollback-journal writer that commits back to back keeps a new reader
-        // from taking its lock (`Busy`); that limit is not tested here.
-        var writer: BoundWriter = .{ .db = &writer_db, .pause_ms = if (journal == .wal) 0 else 20 };
+        var writer: BoundWriter = .{ .db = &writer_db };
         const thread = try std.Thread.spawn(.{}, BoundWriter.run, .{&writer});
         defer thread.join();
         defer writer.stop.store(true, .release);
@@ -522,24 +445,24 @@ test "a bound set opens while another handle commits bound-store writes" {
         // Opens continue until the writer has committed twice during them, so
         // the overlap does not depend on how fast an open is.
         const commits_before = writer.commits.load(.acquire);
-        const min_opens: usize = if (journal == .wal) 100 else 10;
+        const min_opens: usize = 100;
         var opens: usize = 0;
         while (opens < min_opens or writer.commits.load(.acquire) - commits_before < 2) : (opens += 1) {
             if (writer.finished.load(.acquire)) break;
             var reader = Database.openWithOptions(paths.main, .{ .read_only = true, .busy_timeout_ms = 5000 }) catch |err| {
-                std.debug.print("{s} set: open {d} failed: {s}\n", .{ @tagName(journal), opens, @errorName(err) });
+                std.debug.print("set: open {d} failed: {s}\n", .{ opens, @errorName(err) });
                 return err;
             };
             defer reader.deinit();
             if (!try reader.hasGraphNode("g", "seed")) {
-                std.debug.print("{s} set: open {d} did not see the seed node\n", .{ @tagName(journal), opens });
+                std.debug.print("set: open {d} did not see the seed node\n", .{opens});
                 return error.TestUnexpectedResult;
             }
         }
         writer.stop.store(true, .release);
         while (!writer.finished.load(.acquire)) std.Thread.yield() catch {};
         if (writer.failure) |err| {
-            std.debug.print("{s} set: writer failed after {d} opens: {s}\n", .{ @tagName(journal), opens, @errorName(err) });
+            std.debug.print("set: writer failed after {d} opens: {s}\n", .{ opens, @errorName(err) });
             return err;
         }
     }

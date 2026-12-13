@@ -556,15 +556,20 @@ every member of a native set uses WAL, under the cross-file commit protocol
 below and under plain WAL alike. Zova creates the main database and every
 store in WAL mode, a bind or split puts the store in WAL mode before it
 records the binding, and a backup or compaction leaves every member of its
-copy in WAL mode.
+copy in WAL mode. Converting a SQLite file writes the new Zova file in WAL
+mode.
 
-An open refuses a native set whose members' journal modes differ with
-`BoundStoreInvalid` and a message that names the member out of WAL mode. It
-changes no file and never converts a member. Read-only opens and the
-diagnostics (`zova doctor`, `zova check`, `zova info`) refuse such a set the
-same way. To open it, recreate the set, or close every connection to it and
-run `PRAGMA journal_mode=WAL` on the member the message names. The browser
-package keeps its own journal mode, and none of this applies there.
+The rollback journal is not a supported native configuration. An open
+refuses a native database or set with any member out of WAL mode, a single
+file included, with `BoundStoreInvalid` and a message that names the member
+and its journal mode. It changes no file and never converts a member.
+Read-only opens and the diagnostics (`zova doctor`, `zova check`,
+`zova info`) refuse such a set the same way; an open from read-only media,
+which reads every member with SQLite's `immutable=1`, and salvage are not
+checked. No supported native build writes such a set: recreate it,
+for example by migrating its 1.x original or restoring a backup made by a
+supported build. The browser package keeps its own journal mode, and none of
+this applies there.
 
 Without the cross-file commit protocol, a plain-WAL set keeps SQLite's
 per-file WAL guarantees only: a commit that writes several members is atomic

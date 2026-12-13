@@ -292,20 +292,18 @@ pub fn isPlainWalSet(db: *sqlite.Database, rows: []const BoundStoreRow) Error!bo
     return false;
 }
 
-/// Every member of a native set uses WAL (#292, #293). Refuse a set whose
-/// members' journal modes differ, naming a member out of WAL, and convert
-/// nothing: a development build before that rule, or a journal-mode PRAGMA
-/// on one member, made such a set.
-/// `rows` are the bound stores the caller has attached.
-pub fn refuseMixedJournalModes(db: *sqlite.Database, rows: []const BoundStoreRow) Error!void {
-    if (rows.len == 0) return;
-    const main_wal = try wal_mode.isWal(db, "main");
+/// Every persistent member of a native set uses WAL (#292, #293); the
+/// rollback journal is not a supported native configuration. Refuse a set
+/// with any member out of WAL mode, main included and with or without
+/// bound stores, naming the member and its mode, and convert nothing.
+/// `main_path` is the path the caller opened, so the detail names main as
+/// the caller spelled it; `rows` are the bound stores the caller has
+/// attached, named by their binding rows.
+pub fn refuseMembersOutOfWal(db: *sqlite.Database, main_path: []const u8, rows: []const BoundStoreRow) Error!void {
+    try wal_mode.refuseSchemaOutOfWal(db, "main", main_path);
     for (rows) |*row| {
         const schema = row.schema();
-        if (try wal_mode.isWal(db, schema.sqliteName()) == main_wal) continue;
-        if (main_wal) return wal_mode.refuseMemberOutOfWal(row.path);
-        const main_path: ?[*:0]const u8 = sqlite.c.sqlite3_db_filename(db.handle, "main");
-        return wal_mode.refuseMemberOutOfWal(if (main_path) |name| std.mem.span(name) else "main");
+        try wal_mode.refuseSchemaOutOfWal(db, schema.sqliteName(), row.path);
     }
 }
 

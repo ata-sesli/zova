@@ -11,16 +11,6 @@ fn createPlain(path: [:0]const u8) zova.Error!zova.Database {
     return zova.Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
 }
 
-/// A main database in the rollback journal, as every new database was
-/// before 2.0: a bound set out of WAL, where doctor reports a store epoch
-/// apart from main's as an error rather than a warning.
-fn createRollback(path: [:0]const u8) zova.Error!zova.Database {
-    var db = try createPlain(path);
-    errdefer db.deinit();
-    try db.exec("pragma journal_mode=delete");
-    return db;
-}
-
 test "cli extension rebuild is explicit and requires path and name" {
     var result = try runCli(&.{ "zova", "extension", "rebuild" });
     defer result.deinit();
@@ -2446,11 +2436,10 @@ test "cli doctor and check categorize bound object store marker failures" {
     const missing_store_path = try testingDbPath(&missing_store_buffer, tmp.sub_path[0..], "bound-marker-missing.zova");
 
     {
-        var db = try createRollback(main_path);
+        var db = try createPlain(main_path);
         defer db.deinit();
         try zova.createObjectStore(missing_store_path);
         try db.bindObjectStore(missing_store_path);
-        try useRollback(&db);
     }
 
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -2491,17 +2480,19 @@ test "cli doctor and check categorize bound object store marker failures" {
         try store.exec("update _zova_meta set value = '999' where key = 'object_epoch'");
     }
 
+    // Every native set is in WAL mode (#292, #293): on a plain WAL set a
+    // store epoch apart from main's is a warning, not an issue.
     var epoch_doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
     defer epoch_doctor.deinit();
-    try std.testing.expectEqual(@as(u8, 4), epoch_doctor.code);
-    var epoch_doctor_json = try parseJson(epoch_doctor.stderr);
+    try expectCliCode(&epoch_doctor, 0);
+    var epoch_doctor_json = try parseJson(epoch_doctor.stdout);
     defer epoch_doctor_json.deinit();
     const epoch_root = epoch_doctor_json.value.object;
     try expectJsonString(epoch_root, "command", "doctor");
-    try std.testing.expect((try jsonObjectInt(epoch_root, "issue_counts", "bound_store")) > 0);
-    try expectContains(epoch_doctor.stderr, "object_epoch_mismatch");
-    try std.testing.expect(std.mem.indexOf(u8, epoch_doctor.stderr, "zova object-store bind") == null);
-    try std.testing.expect(std.mem.indexOf(u8, epoch_doctor.stderr, "bound epoch object") == null);
+    try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(epoch_root, "issue_counts", "bound_store"));
+    try expectJsonString((try jsonWarnings(epoch_root))[1].object, "kind", "object_epoch_mismatch");
+    try std.testing.expect(std.mem.indexOf(u8, epoch_doctor.stdout, "zova object-store bind") == null);
+    try std.testing.expect(std.mem.indexOf(u8, epoch_doctor.stdout, "bound epoch object") == null);
 }
 
 test "cli doctor categorizes bound vector store marker failures" {
@@ -2515,11 +2506,10 @@ test "cli doctor categorizes bound vector store marker failures" {
     const missing_store_path = try testingDbPath(&missing_store_buffer, tmp.sub_path[0..], "bound-vector-missing-vectors.zova");
 
     {
-        var db = try createRollback(missing_main_path);
+        var db = try createPlain(missing_main_path);
         defer db.deinit();
         try zova.createVectorStore(missing_store_path);
         try db.bindVectorStore(missing_store_path);
-        try useRollback(&db);
     }
 
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -2539,11 +2529,10 @@ test "cli doctor categorizes bound vector store marker failures" {
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "bound-vector-marker-vectors.zova");
 
     {
-        var db = try createRollback(main_path);
+        var db = try createPlain(main_path);
         defer db.deinit();
         try zova.createVectorStore(store_path);
         try db.bindVectorStore(store_path);
-        try useRollback(&db);
         try db.createVectorCollection("docs", .{ .dimensions = 2, .metric = .l2 });
         try db.putVector("docs", "private-vector-id", .{ .f32 = &.{ 1.0, 2.0 } });
     }
@@ -2554,16 +2543,17 @@ test "cli doctor categorizes bound vector store marker failures" {
         try store.exec("update _zova_meta set value = '999' where key = 'vector_epoch'");
     }
 
+    // On a plain WAL set, as every native set is, a warning.
     var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
     defer doctor.deinit();
-    try std.testing.expectEqual(@as(u8, 4), doctor.code);
-    var doctor_json = try parseJson(doctor.stderr);
+    try expectCliCode(&doctor, 0);
+    var doctor_json = try parseJson(doctor.stdout);
     defer doctor_json.deinit();
     const root = doctor_json.value.object;
     try expectJsonString(root, "command", "doctor");
-    try std.testing.expect((try jsonObjectInt(root, "issue_counts", "bound_store")) > 0);
-    try expectContains(doctor.stderr, "vector_epoch_mismatch");
-    try std.testing.expect(std.mem.indexOf(u8, doctor.stderr, "private-vector-id") == null);
+    try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(root, "issue_counts", "bound_store"));
+    try expectJsonString((try jsonWarnings(root))[1].object, "kind", "vector_epoch_mismatch");
+    try std.testing.expect(std.mem.indexOf(u8, doctor.stdout, "private-vector-id") == null);
 }
 
 test "cli doctor validates bound graph store identity and epoch" {
@@ -2576,11 +2566,10 @@ test "cli doctor validates bound graph store identity and epoch" {
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "bound-graph-store.zova");
 
     {
-        var db = try createRollback(main_path);
+        var db = try createPlain(main_path);
         defer db.deinit();
         try zova.createGraphStore(store_path);
         try db.bindGraphStore(store_path);
-        try useRollback(&db);
         try db.createGraph("diagnostic");
     }
 
@@ -2597,27 +2586,31 @@ test "cli doctor validates bound graph store identity and epoch" {
         try store.exec("update _zova_meta set value = '999' where key = 'graph_epoch'");
     }
 
+    // On a plain WAL set, as every native set is, a warning.
     var mismatch = try runCli(&.{ "zova", "doctor", "--json", main_path });
     defer mismatch.deinit();
-    try std.testing.expectEqual(@as(u8, 4), mismatch.code);
-    try expectContains(mismatch.stderr, "graph_epoch_mismatch");
-    var mismatch_json = try parseJson(mismatch.stderr);
+    try expectCliCode(&mismatch, 0);
+    var mismatch_json = try parseJson(mismatch.stdout);
     defer mismatch_json.deinit();
-    try std.testing.expect((try jsonObjectInt(mismatch_json.value.object, "issue_counts", "bound_store")) > 0);
+    try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(mismatch_json.value.object, "issue_counts", "bound_store"));
+    try expectJsonString((try jsonWarnings(mismatch_json.value.object))[1].object, "kind", "graph_epoch_mismatch");
 }
 
 test "cli doctor categorizes every bound graph store marker failure" {
-    const cases = [_]struct { name: []const u8, sql: [:0]const u8, kind: []const u8 }{
+    // `failure`: the error with which doctor fails instead of naming the
+    // kind. Every native set is in WAL mode (#292, #293), and a plain WAL
+    // open accepts a store whose epoch is broken: a later diagnostic step
+    // fails on it.
+    const cases = [_]struct { name: []const u8, sql: [:0]const u8, kind: []const u8, failure: ?[]const u8 = null }{
         .{ .name = "magic", .sql = "update _zova_meta set value = 'wrong' where key = 'magic'", .kind = "store_magic_mismatch" },
         .{ .name = "format", .sql = "update _zova_meta set value = '999' where key = 'format_version'", .kind = "store_format_version_mismatch" },
         .{ .name = "role", .sql = "update _zova_meta set value = 'object_store' where key = 'store_role'", .kind = "store_role_mismatch" },
         .{ .name = "store-id", .sql = "update _zova_meta set value = replace(value, substr(value, 1, 1), case substr(value, 1, 1) when '0' then '1' else '0' end) where key = 'store_id'", .kind = "store_id_mismatch" },
         .{ .name = "bound-set", .sql = "update _zova_meta set value = replace(value, substr(value, 1, 1), case substr(value, 1, 1) when '0' then '1' else '0' end) where key = 'bound_set_id'", .kind = "bound_set_id_mismatch" },
-        .{ .name = "epoch-missing", .sql = "delete from _zova_meta where key = 'graph_epoch'", .kind = "missing_graph_epoch" },
-        .{ .name = "epoch-unreadable", .sql = "alter table _zova_meta rename to saved_meta; create view _zova_meta as select key, case when key = 'graph_epoch' then json_extract('invalid', '$') else value end as value from saved_meta", .kind = "graph_epoch_unreadable" },
-        .{ .name = "epoch-text", .sql = "update _zova_meta set value = 'not-an-integer' where key = 'graph_epoch'", .kind = "graph_epoch_invalid" },
-        .{ .name = "epoch-negative", .sql = "update _zova_meta set value = '-1' where key = 'graph_epoch'", .kind = "graph_epoch_invalid" },
-        .{ .name = "epoch-mismatch", .sql = "update _zova_meta set value = '999' where key = 'graph_epoch'", .kind = "graph_epoch_mismatch" },
+        .{ .name = "epoch-missing", .sql = "delete from _zova_meta where key = 'graph_epoch'", .kind = "missing_graph_epoch", .failure = "BoundStoreInvalid" },
+        .{ .name = "epoch-unreadable", .sql = "alter table _zova_meta rename to saved_meta; create view _zova_meta as select key, case when key = 'graph_epoch' then json_extract('invalid', '$') else value end as value from saved_meta", .kind = "graph_epoch_unreadable", .failure = "SqliteError" },
+        .{ .name = "epoch-text", .sql = "update _zova_meta set value = 'not-an-integer' where key = 'graph_epoch'", .kind = "graph_epoch_invalid", .failure = "BoundStoreInvalid" },
+        .{ .name = "epoch-negative", .sql = "update _zova_meta set value = '-1' where key = 'graph_epoch'", .kind = "graph_epoch_invalid", .failure = "BoundStoreInvalid" },
     };
 
     inline for (cases) |case| {
@@ -2628,11 +2621,10 @@ test "cli doctor categorizes every bound graph store marker failure" {
         var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], case.name ++ "-store.zova");
         {
-            var db = try createRollback(main_path);
+            var db = try createPlain(main_path);
             defer db.deinit();
             try zova.createGraphStore(store_path);
             try db.bindGraphStore(store_path);
-            try useRollback(&db);
         }
         {
             var store = try zova.sqlite.Database.open(store_path);
@@ -2642,6 +2634,11 @@ test "cli doctor categorizes every bound graph store marker failure" {
         var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
         defer doctor.deinit();
         try std.testing.expectEqual(@as(u8, 4), doctor.code);
+        if (case.failure) |failure| {
+            try expectContains(doctor.stderr, "diagnostic check failed");
+            try expectContains(doctor.stderr, failure);
+            continue;
+        }
         try expectContains(doctor.stderr, case.kind);
         try expectContains(doctor.stderr, "\"area\": \"bound_store\"");
         try expectContains(doctor.stderr, "\"severity\": \"error\"");
@@ -7624,13 +7621,6 @@ fn useWal(db: *zova.Database) !void {
     try useJournal(db, "wal");
 }
 
-/// Put every member of `db`'s set in the rollback journal, as only a test
-/// may: a native store is in WAL mode from its creation (#292, #293), and
-/// a set whose members' modes differ does not open.
-fn useRollback(db: *zova.Database) !void {
-    try useJournal(db, "delete");
-}
-
 fn useJournal(db: *zova.Database, comptime mode: []const u8) !void {
     var names: [4][32]u8 = undefined;
     var lens: [4]usize = undefined;
@@ -7669,34 +7659,26 @@ test "cli doctor and check --deep warn about a bound set in WAL without changing
     var single_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const single_path = try testingDbPath(&single_buffer, tmp.sub_path[0..], "wal-single.zova");
     {
-        var db = try createRollback(main_path);
+        var db = try createPlain(main_path);
         defer db.deinit();
         try zova.createObjectStore(store_path);
         try db.bindObjectStore(store_path);
-        try useRollback(&db);
         _ = try db.putObject("object");
     }
     {
         var db = try createPlain(single_path);
         defer db.deinit();
-        try useWal(&db);
     }
 
-    // Rollback-journal set and single-file WAL database: no warning.
-    for ([_][:0]const u8{ main_path, single_path }) |path| {
-        var doctor = try runCli(&.{ "zova", "doctor", "--json", path });
+    // A single-file WAL database: no warning.
+    {
+        var doctor = try runCli(&.{ "zova", "doctor", "--json", single_path });
         defer doctor.deinit();
         try expectCliCode(&doctor, 0);
         var json = try parseJson(doctor.stdout);
         defer json.deinit();
         try std.testing.expectEqual(@as(usize, 0), (try jsonWarnings(json.value.object)).len);
         try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(json.value.object, "severity_counts", "warning"));
-    }
-
-    {
-        var db = try zova.Database.open(main_path);
-        defer db.deinit();
-        try useWal(&db);
     }
 
     var doctor = try runCli(&.{ "zova", "doctor", main_path });
@@ -7731,8 +7713,8 @@ test "cli doctor and check --deep warn about a bound set in WAL without changing
     try expectJsonString((try jsonWarnings(parsed_check.value.object))[0].object, "kind", "wal_bound_set");
 }
 
-test "cli doctor reports a store epoch apart from main as a warning in a plain WAL set and an issue otherwise" {
-    for ([_]bool{ true, false }) |wal| {
+test "cli doctor reports a store epoch apart from main as a warning in a plain WAL set" {
+    {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
 
@@ -7741,11 +7723,10 @@ test "cli doctor reports a store epoch apart from main as a warning in a plain W
         var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "epoch-gap-graph.zova");
         {
-            var db = try createRollback(main_path);
+            var db = try createPlain(main_path);
             defer db.deinit();
             try zova.createGraphStore(store_path);
             try db.bindGraphStore(store_path);
-            if (wal) try useWal(&db) else try useRollback(&db);
             try db.createGraph("g");
         }
         // What a crash between the commits of main and the store can leave.
@@ -7757,11 +7738,6 @@ test "cli doctor reports a store epoch apart from main as a warning in a plain W
 
         var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
         defer doctor.deinit();
-        if (!wal) {
-            try expectCliCode(&doctor, 4);
-            try expectContains(doctor.stderr, "graph_epoch_mismatch");
-            continue;
-        }
         try expectCliCode(&doctor, 0);
         var json = try parseJson(doctor.stdout);
         defer json.deinit();
