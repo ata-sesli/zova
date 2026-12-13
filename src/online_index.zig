@@ -1086,84 +1086,46 @@ pub const Parsed = struct {
 const Kind = enum { word, quoted, string, number, lp, rp, comma, dot, semi, other };
 const Token = struct { kind: Kind, start: usize, end: usize };
 
-fn isIdentStart(ch: u8) bool {
-    return std.ascii.isAlphabetic(ch) or ch == '_' or ch >= 0x80;
-}
+extern fn zova_sql_token(z: [*:0]const u8, token_class: *c_int) c_int;
 
-fn isIdentChar(ch: u8) bool {
-    return isIdentStart(ch) or std.ascii.isDigit(ch) or ch == '$';
-}
-
-/// SQLite's tokens, without spaces and comments.
+/// SQLite's tokens, without spaces and comments, from SQLite's own
+/// tokenizer (`zova_sql_token` in the wrapper TU).
 fn lex(allocator: std.mem.Allocator, sql: []const u8) Error![]Token {
+    if (std.mem.indexOfScalar(u8, sql, 0) != null) return error.InvalidArgument;
+    const z = try allocator.dupeSentinel(u8, sql, 0);
+    defer allocator.free(z);
     var list: std.ArrayList(Token) = .empty;
     errdefer list.deinit(allocator);
     var i: usize = 0;
     while (i < sql.len) {
-        const ch = sql[i];
-        const start = i;
-        var kind: Kind = .other;
-        if (std.ascii.isWhitespace(ch)) {
-            i += 1;
-            continue;
-        } else if (ch == '-' and i + 1 < sql.len and sql[i + 1] == '-') {
-            while (i < sql.len and sql[i] != '\n') i += 1;
-            continue;
-        } else if (ch == '/' and i + 1 < sql.len and sql[i + 1] == '*') {
-            const end = std.mem.indexOfPos(u8, sql, i + 2, "*/") orelse return error.InvalidArgument;
-            i = end + 2;
-            continue;
-        } else if (ch == '\'' or ch == '"' or ch == '`') {
-            i = try skipQuoted(sql, i, ch);
-            kind = if (ch == '\'') .string else .quoted;
-        } else if (ch == '[') {
-            i = (std.mem.indexOfScalarPos(u8, sql, i + 1, ']') orelse return error.InvalidArgument) + 1;
-            kind = .quoted;
-        } else if ((ch == 'x' or ch == 'X') and i + 1 < sql.len and sql[i + 1] == '\'') {
-            i = try skipQuoted(sql, i + 1, '\'');
-            kind = .other;
-        } else if (std.ascii.isDigit(ch) or (ch == '.' and i + 1 < sql.len and std.ascii.isDigit(sql[i + 1]))) {
-            i += 1;
-            while (i < sql.len) : (i += 1) {
-                const d = sql[i];
-                if (std.ascii.isAlphanumeric(d) or d == '.' or d == '_') continue;
-                if ((d == '+' or d == '-') and (sql[i - 1] == 'e' or sql[i - 1] == 'E')) continue;
-                break;
-            }
-            kind = .number;
-        } else if (isIdentStart(ch)) {
-            i += 1;
-            while (i < sql.len and isIdentChar(sql[i])) i += 1;
-            kind = .word;
-        } else {
-            i += 1;
-            kind = switch (ch) {
-                '(' => .lp,
-                ')' => .rp,
-                ',' => .comma,
-                '.' => .dot,
-                ';' => .semi,
-                // Parameters have no place in a schema statement.
-                '?', ':', '@', '$', '#' => return error.InvalidArgument,
-                else => .other,
-            };
-        }
-        try list.append(allocator, .{ .kind = kind, .start = start, .end = i });
+        var class: c_int = 0;
+        const n: usize = @intCast(zova_sql_token(z[i..].ptr, &class));
+        if (n == 0) break;
+        const kind: Kind = switch (class) {
+            1 => {
+                i += n;
+                continue;
+            },
+            2 => switch (sql[i]) {
+                '"', '[', '`' => .quoted,
+                else => .word,
+            },
+            3 => .string,
+            4 => .number,
+            5 => .lp,
+            6 => .rp,
+            7 => .comma,
+            8 => .dot,
+            9 => .semi,
+            12 => .other,
+            // Parameters have no place in a schema statement; an illegal
+            // token is a syntax error.
+            else => return error.InvalidArgument,
+        };
+        try list.append(allocator, .{ .kind = kind, .start = i, .end = i + n });
+        i += n;
     }
     return list.toOwnedSlice(allocator);
-}
-
-fn skipQuoted(sql: []const u8, open: usize, quote: u8) Error!usize {
-    var i = open + 1;
-    while (i < sql.len) : (i += 1) {
-        if (sql[i] != quote) continue;
-        if (i + 1 < sql.len and sql[i + 1] == quote) {
-            i += 1;
-            continue;
-        }
-        return i + 1;
-    }
-    return error.InvalidArgument;
 }
 
 fn dequote(allocator: std.mem.Allocator, text: []const u8, kind: Kind) Error![]u8 {

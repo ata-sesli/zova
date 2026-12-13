@@ -499,7 +499,25 @@ test "online index: parsing CREATE INDEX" {
         try testing.expectEqualStrings("e", p.items[0]);
         try testing.expectEqual(@as(?[]const u8, null), p.where);
     }
-    for ([_][]const u8{ "CREATE INDEX x ON t()", "CREATE INDEX x ON t(a", "CREATE INDEX x ON t(a) WHERE", "CREATE TABLE x(a)", "CREATE INDEX x ON t(a,)", "CREATE INDEX x ON t(a) x", "CREATE INDEX x ON t('a)" }) |bad| {
+    {
+        // Blob literals, numbers SQLite reads as one token (`1e+5`, `0x1F`,
+        // `1_000`), and a block comment running to the end.
+        var p = try online.parseCreateIndex(a, "CREATE INDEX x ON t(a || x'29', b + 1e+5, c + 0x1F, d + 1_000) WHERE a <> x'2c' /* trailing");
+        defer p.deinit(a);
+        try testing.expectEqual(@as(usize, 4), p.items.len);
+        try testing.expectEqualStrings("a || x'29'", p.items[0]);
+        try testing.expectEqualStrings("b + 1e+5", p.items[1]);
+        try testing.expectEqualStrings("c + 0x1F", p.items[2]);
+        try testing.expectEqualStrings("d + 1_000", p.items[3]);
+        try testing.expectEqualStrings("a <> x'2c'", p.where.?);
+    }
+    for ([_][]const u8{
+        "CREATE INDEX x ON t()",      "CREATE INDEX x ON t(a",    "CREATE INDEX x ON t(a) WHERE", "CREATE TABLE x(a)",                  "CREATE INDEX x ON t(a,)",             "CREATE INDEX x ON t(a) x",            "CREATE INDEX x ON t('a)",
+        // SQLite's tokenizer: unterminated quotes, parameters, illegal
+        // characters and an embedded NUL.
+        "CREATE INDEX [x ON t(a)",    "CREATE INDEX \"x ON t(a)", "CREATE INDEX `x ON t(a)",      "CREATE INDEX x ON t(a) WHERE a > ?", "CREATE INDEX x ON t(a) WHERE a > :p", "CREATE INDEX x ON t(a) WHERE a > $p", "CREATE INDEX x ON t(a) WHERE a ! 1",
+        "CREATE INDEX x ON t(a)\x00",
+    }) |bad| {
         try testing.expectError(error.InvalidArgument, online.parseCreateIndex(a, bad));
     }
 }

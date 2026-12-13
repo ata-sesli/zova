@@ -56,7 +56,7 @@ fn writerCount(v: Variant) usize {
 }
 
 const metric_names = [_][]const u8{
-    "build_ms", "ratio",    "hold_max_ms", "wait_max_ms", "batches", "w_tps",
+    "build_ms", "ratio",    "hold_max_ms", "wait_max_ms", "batches",  "w_tps",
     "w_p50_us", "w_p99_us", "w_max_ms",    "r_p50_us",    "r_p99_us", "wal_amp",
 };
 const Metrics = [metric_names.len]f64;
