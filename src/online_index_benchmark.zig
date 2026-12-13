@@ -11,7 +11,9 @@
 //! budget, in turn order alternating by pass, and each gets its table.
 //! `trace` prints one `T,` line per batch: shape, variant, pass, budget,
 //! batch, target, entries, changes, then wait, reconcile, construct,
-//! state, commit, hold, ack and pause in ns (`online_index.BatchCosts`).
+//! state, commit, hold, ack and pause in ns, then popped, merged (0/1),
+//! bound, append and pop in ns, cache misses and hits
+//! (`online_index.BatchCosts`).
 //!
 //! Each sample builds a fresh plain-WAL Zova database with `rows` rows in
 //! `t(id integer primary key, a integer, b text, c real)`, checkpoints
@@ -327,7 +329,7 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, sha
                     hmax = c.hold_ns;
                     hmax_commit = c.commit_ns;
                 }
-                if (trace) std.debug.print("T,{s},{s},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{ shape.name, @tagName(variant), pass, budget_ms, build.stats.batches, c.target, c.entries, c.changes, c.wait_ns, c.reconcile_ns, c.construct_ns, c.state_ns, c.commit_ns, c.hold_ns, c.ack_ns, c.pause_ns });
+                if (trace) std.debug.print("T,{s},{s},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{ shape.name, @tagName(variant), pass, budget_ms, build.stats.batches, c.target, c.entries, c.changes, c.wait_ns, c.reconcile_ns, c.construct_ns, c.state_ns, c.commit_ns, c.hold_ns, c.ack_ns, c.pause_ns, c.popped, @intFromBool(c.merged), c.bound_ns, c.append_ns, c.pop_ns, c.cache_miss, c.cache_hit });
             }
             if (finished) break;
             {

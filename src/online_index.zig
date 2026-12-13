@@ -246,7 +246,26 @@ pub const BatchCosts = struct {
     /// Its ack (a write transaction of its own) and the pause before it.
     ack_ns: u64 = 0,
     pause_ns: u64 = 0,
+    /// Backlog entries merged in; `merged` false: the run-only append.
+    popped: i64 = 0,
+    merged: bool = false,
+    /// Construction by part: choosing the bound, the append (merged with
+    /// the backlog on the merge path), the backlog pop.
+    bound_ns: u64 = 0,
+    append_ns: u64 = 0,
+    pop_ns: u64 = 0,
+    /// Page-cache misses and hits during construction (the connection's
+    /// main and temp schemas).
+    cache_miss: i64 = 0,
+    cache_hit: i64 = 0,
 };
+
+fn dbStatus(db: *sqlite.Database, op: c_int, reset: bool) i64 {
+    var current: c_int = 0;
+    var high: c_int = 0;
+    _ = c.sqlite3_db_status(db.handle, op, &current, &high, @intFromBool(reset));
+    return current;
+}
 
 /// One entry column: its SQL over the table (a quoted column, a
 /// parenthesized expression, or the rowid), collation and direction.
@@ -821,6 +840,8 @@ pub const Build = struct {
             try stmt.expectDone();
         }
         const t2 = monotonicNs();
+        _ = dbStatus(db, c.SQLITE_DBSTATUS_CACHE_MISS, true);
+        _ = dbStatus(db, c.SQLITE_DBSTATUS_CACHE_HIT, true);
         const consumed = @max(self.consumed, window.head);
         const saw_writes = window.head > from;
 
@@ -844,6 +865,7 @@ pub const Build = struct {
             pop_count = if (hi) |h| try self.countBelow(.backlog, n, h) else -1;
         }
 
+        const tb = monotonicNs();
         try setImposter(db, self, root, &imposter);
         var appended: i64 = 0;
         {
@@ -860,6 +882,7 @@ pub const Build = struct {
             try stmt.expectDone();
             appended = db.changes();
         }
+        const ta = monotonicNs();
         var popped: i64 = 0;
         if (pop_count != 0) {
             const sql = try self.render(writePop, .{});
@@ -871,6 +894,13 @@ pub const Build = struct {
             popped = db.changes();
         }
         const t3 = monotonicNs();
+        self.last.cache_miss = dbStatus(db, c.SQLITE_DBSTATUS_CACHE_MISS, false);
+        self.last.cache_hit = dbStatus(db, c.SQLITE_DBSTATUS_CACHE_HIT, false);
+        self.last.bound_ns = tb - t2;
+        self.last.append_ns = ta - tb;
+        self.last.pop_ns = t3 - ta;
+        self.last.merged = pop_count != 0;
+        self.last.popped = popped;
         const stored = if (hi) |h| blk: {
             const coverage = try self.render(writeCoverage, .{@as(?[]const []const u8, h)});
             defer a.free(coverage);
