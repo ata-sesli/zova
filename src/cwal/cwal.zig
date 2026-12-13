@@ -7161,7 +7161,8 @@ pub const Conn = struct {
     // ZPREP v1, the prepared sidecar: little-endian; a 96-byte header, one
     // 64-byte record per write member in slot order, each followed by its
     // images (page number, page), then CRC-32C of everything before it.
-    // The id, marker number, masks, main's installation identity, and per
+    // The id, marker number, masks, main's installation identity (device,
+    // inode and birth time), and per
     // write member its store identity (#407) and base identity (#405),
     // then its images.
     pub const sidecar_magic = "ZOVAPREP";
@@ -7176,9 +7177,11 @@ pub const Conn = struct {
         num: u64,
         wmask: u32,
         rmask: u32,
-        /// Main's device and inode when it was prepared.
+        /// Main's device, inode and birth time (`FileId.btime`, 0 if not
+        /// reported) when it was prepared.
         install_dev: u64,
         install_ino: u64,
+        install_btime: u64,
         bytes: []u8,
         members: [max_members]SidecarMember = undefined,
         nmembers: usize = 0,
@@ -7417,6 +7420,7 @@ pub const Conn = struct {
             .rmask = std.mem.readInt(u32, body[44..48], .little),
             .install_dev = std.mem.readInt(u64, body[56..64], .little),
             .install_ino = std.mem.readInt(u64, body[64..72], .little),
+            .install_btime = std.mem.readInt(u64, body[72..80], .little),
             .bytes = bytes,
         };
         if (xid) |want| if (!std.mem.eql(u8, &sc.xid, want)) return null;
@@ -7498,11 +7502,13 @@ pub const Conn = struct {
     }
 
     /// Whether `xid`'s live sidecar was prepared on main's installation as
-    /// it is now: the (device, inode) its header records is main's. A
-    /// header that cannot be read is left to the opener that rebuilds the
-    /// holds, which refuses an invalid sidecar. A file-level copy of the
-    /// set, a restore, or a move across file systems changes main's
-    /// identity; a rename of its directory does not.
+    /// it is now: the device, inode and birth time its header records are
+    /// main's. A header that cannot be read is left to the opener that
+    /// rebuilds the holds, which refuses an invalid sidecar. A file-level
+    /// copy of the set, a restore, or a move across file systems changes
+    /// main's identity; a rename of its directory does not. The birth time
+    /// tells a file created in place of main from main where the file
+    /// system reuses the inode number at once, as ext4 does.
     pub fn sidecarInstalled(main_path: []const u8, xid: *const Xid) bool {
         var buf: [1100]u8 = undefined;
         const path = sidecarPath(&buf, main_path, xid, false) catch return true;
@@ -7515,7 +7521,8 @@ pub const Conn = struct {
         var mbuf: [1100]u8 = undefined;
         const main_z = bufPrintZ(&mbuf, "{s}", .{main_path}) catch return true;
         const id = fileId(main_z.ptr) orelse return false;
-        return std.mem.readInt(u64, head[56..64], .little) == id.dev and std.mem.readInt(u64, head[64..72], .little) == id.ino;
+        const btime_same = std.mem.readInt(u64, head[72..80], .little) == id.btime or fault.mutated("prep-install-no-btime");
+        return std.mem.readInt(u64, head[56..64], .little) == id.dev and std.mem.readInt(u64, head[64..72], .little) == id.ino and btime_same;
     }
 
     /// The ids of the live sidecars in `<main>-prep` prepared on another
@@ -7743,6 +7750,7 @@ pub const Conn = struct {
             if (fileId(conn.paths[0])) |id| {
                 std.mem.writeInt(u64, head[56..64], id.dev, .little);
                 std.mem.writeInt(u64, head[64..72], id.ino, .little);
+                std.mem.writeInt(u64, head[72..80], id.btime, .little);
             } else err = error.Io;
             out.appendSlice(gpa, &head) catch {
                 err = error.Io;

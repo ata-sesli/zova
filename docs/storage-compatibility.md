@@ -697,7 +697,9 @@ records that state in two places:
   is removed by the next opener that has the set alone. A copy of a set taken
   with the set closed must include `<main>-prep/`.
 - A sidecar belongs to the installation of main it was prepared on: the
-  device and inode numbers in its header. A file-level copy, a restore, or a
+  device number, inode number and birth time in its header (the birth time
+  tells a file created in place of main from main where the file system
+  reuses inode numbers, as ext4 does). A file-level copy, a restore, or a
   move across file systems gives main a new identity; a rename within one
   file system does not. While a live sidecar names another installation, a
   read-write open is refused with `CommitSetNeedsRepair`, whose detail names
@@ -731,7 +733,8 @@ A ZPREP v1 sidecar is little endian and immutable once renamed into place:
 | 52 | 4 | flags, `0` |
 | 56 | 8 | main's device number when prepared |
 | 64 | 8 | main's inode number when prepared |
-| 72 | 24 | reserved, zero |
+| 72 | 8 | main's birth time when prepared, in nanoseconds since the epoch; `0` where the file system reports none |
+| 80 | 16 | reserved, zero |
 
 Then one 64-byte record per write member in ascending slot order: slot (4),
 page size (4), the member's page count after the transaction (4), image count

@@ -7,6 +7,7 @@
 const std = @import("std");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const pool_impl = @import("pool.zig");
 const sqlite = @import("sqlite.zig");
 const testingCount = @import("zova_test_support.zig").testingCount;
@@ -554,4 +555,92 @@ test "a file-level copy with a live prepared sidecar refuses read-write opens, n
     defer db.deinit();
     try std.testing.expect((try db.cwal_conn.?.resolveOutcome(xid, true)).recorded);
     try std.testing.expectEqual(@as(i64, 1), try rows(&db));
+}
+
+/// A CWAL set at `main` with one live prepared transaction, `xid`.
+fn preparedSet(main: [:0]const u8, xid: [16]u8) !void {
+    {
+        var db = try testingCreatePlain(main);
+        defer db.deinit();
+        _ = try testingUseWal(&db);
+        try db.exec("create table t(x)");
+        try db.setCommitProtocol(.cwal);
+    }
+    var db = try Database.open(main);
+    defer db.deinit();
+    const conn = db.cwal_conn.?;
+    try conn.beginDeclared(1, 1);
+    try conn.exec("insert into main.t values (1)");
+    try conn.prepare(xid);
+}
+
+/// A read-write open of `main` is refused: a live sidecar names another
+/// installation.
+fn expectAnotherInstallation(main: [:0]const u8) !void {
+    const filesystem = @import("database/filesystem.zig");
+    if (Database.open(main)) |opened| {
+        var db = opened;
+        db.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.CommitSetNeedsRepair, err);
+    const detail = filesystem.takeDetail(error.CommitSetNeedsRepair) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, detail, "another installation") != null);
+}
+
+test "a main file created again in place, with a live prepared sidecar, is another installation (#407)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try testingDbPath(&buffer, tmp.sub_path[0..], "main.zova");
+    try preparedSet(main, @splat(0x71));
+    const before = cwal.fileId(main.ptr).?;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), main, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(bytes);
+    try std.Io.Dir.cwd().deleteFile(io(), main);
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = main, .data = bytes });
+    // A file system that reuses the inode number and reports no birth time
+    // (fuse2fs, some network file systems) cannot tell the new file apart.
+    const now = cwal.fileId(main.ptr).?;
+    if (now.dev == before.dev and now.ino == before.ino and now.btime == 0) return error.SkipZigTest;
+    try expectAnotherInstallation(main);
+}
+
+/// ext4 gives a file created in place of main main's inode number at once;
+/// only the birth time differs. Recorded here as a sidecar whose birth time
+/// is not main's: a read-write open refuses it as another installation's.
+fn checkSidecarBirthTime() !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const main = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const xid: [16]u8 = @splat(0x72);
+    try preparedSet(main, xid);
+    const sidecar = try std.fmt.bufPrint(&buffers[1], "{s}-prep/{s}.zprep", .{ main, &std.fmt.bytesToHex(xid, .lower) });
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), sidecar, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(bytes);
+    const btime = std.mem.readInt(u64, bytes[72..80], .little);
+    if (btime == 0) return error.SkipZigTest;
+    try std.testing.expectEqual(cwal.fileId(main.ptr).?.btime, btime);
+    std.mem.writeInt(u64, bytes[72..80], btime +% 1, .little);
+    const crc = std.hash.crc.@"CRC-32/ISCSI".hash(bytes[0 .. bytes.len - 4]);
+    std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], crc, .little);
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = sidecar, .data = bytes });
+    try expectAnotherInstallation(main);
+}
+
+test "a prepared sidecar records main's birth time: one with another birth time is another installation's (#407)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkSidecarBirthTime();
+}
+
+test "#407 mutation: a sidecar's birth time ignored is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "prep-install-no-btime";
+    if (checkSidecarBirthTime()) |_| {
+        std.debug.print("mutation prep-install-no-btime not caught\n", .{});
+        return error.MutationNotCaught;
+    } else |err| if (err == error.SkipZigTest) return err;
 }
