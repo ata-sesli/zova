@@ -55,6 +55,13 @@
 //! without pause can still starve a build; its batch then fails with `Busy`
 //! and may be retried. The public build call (I4) must say so.
 //!
+//! Pauses (`max_duty_percent`): after a batch that read writers' changes
+//! from the log, the next batch waits so that the build holds the write
+//! lock at most that share of the time; writers waiting in SQLite's
+//! backoff (sleeps of up to 100 ms) take the lock meanwhile. The pause is
+//! taken before the next batch's transaction, with no lock held. Without
+//! writers there is no pause.
+//!
 //! Every batch checks that the index's catalog row is the one the build
 //! last wrote (name, table and statement) before it writes the b-tree: an
 //! index dropped, replaced or moved by a rename fails the build
@@ -161,6 +168,12 @@ pub const Mutation = enum {
     /// `busy-timeout-lost`: a build call leaves the connection without its
     /// busy timeout.
     busy_timeout_lost,
+    /// `pause-always`: the build pauses after every batch, with or without
+    /// writers.
+    pause_always,
+    /// `pause-in-transaction`: the pause happens after the next batch has
+    /// taken the write lock.
+    pause_in_transaction,
 };
 
 pub const Options = struct {
@@ -172,6 +185,12 @@ pub const Options = struct {
     max_batch: u32 = 1 << 20,
     /// Budgets for the table's tracking when the build starts it.
     budgets: tracking.Budgets = .{ .keys = 1 << 40, .bytes = 1 << 50 },
+    /// While writers write the table, the share of time (percent, 1 to
+    /// 100) the build may hold the write lock: after a batch that read
+    /// writers' changes, the next batch waits `lock × (100 - d) / d`, with
+    /// no lock held, where `lock` is the batch's and its ack's write-lock
+    /// time. 100: no pause.
+    max_duty_percent: u8 = 50,
     mutation: Mutation = .none,
 };
 
@@ -192,6 +211,11 @@ pub const Stats = struct {
     max_wait_ns: u64 = 0,
     /// Duration of the snapshot reads (no writer exclusion).
     snapshot_ns: u64 = 0,
+    /// The acks' total duration (a write transaction each, after a batch).
+    ack_ns: u64 = 0,
+    /// Pauses between batches for writers, and their total.
+    pauses: u64 = 0,
+    pause_ns: u64 = 0,
 };
 
 /// One entry column: its SQL over the table (a quoted column, a
@@ -260,6 +284,14 @@ pub const Build = struct {
     batch: u32,
     /// The last batch's write-lock hold.
     hold_ns: u64 = 0,
+    /// The last batch read writers' changes from the log.
+    saw_writes: bool = false,
+    /// The next batch starts no earlier (monotonic ns): the pause owed to
+    /// writers. 0: none.
+    resume_ns: u64 = 0,
+    /// Test-only (`pause-in-transaction`): the pause to take inside the
+    /// next batch's transaction.
+    pause_inside_ns: u64 = 0,
     done: bool = false,
     stats: Stats = .{},
 
@@ -269,6 +301,7 @@ pub const Build = struct {
     pub fn start(allocator: std.mem.Allocator, db: *sqlite.Database, tracker: *Tracker, sql: []const u8, options: Options) Error!?*Build {
         if (c.sqlite3_get_autocommit(db.handle) == 0) return error.InvalidArgument;
         if (options.min_batch == 0 or options.min_batch > options.max_batch or options.batch_budget_us == 0) return error.InvalidArgument;
+        if (options.max_duty_percent == 0 or options.max_duty_percent > 100) return error.InvalidArgument;
         var poll: ShortPoll = undefined;
         try poll.install(db, options.mutation);
         defer poll.restore();
@@ -382,9 +415,20 @@ pub const Build = struct {
     }
 
     /// One batch. True when the index is complete; the build's consumer
-    /// (and tracking, if the build started it) is gone then.
+    /// (and tracking, if the build started it) is gone then. It first waits
+    /// out the pause the last batch owes writers, holding no lock and
+    /// outside any transaction, so a failure or a caller stopping between
+    /// steps finds the build as between any two batches.
     pub fn step(self: *Build) Error!bool {
         if (self.done) return true;
+        const now = monotonicNs();
+        if (self.resume_ns > now) {
+            const owed = self.resume_ns - now;
+            self.stats.pauses += 1;
+            self.stats.pause_ns += owed;
+            if (self.options.mutation == .pause_in_transaction) self.pause_inside_ns = owed else sleepNs(owed);
+        }
+        self.resume_ns = 0;
         var poll: ShortPoll = undefined;
         try poll.install(self.db, self.options.mutation);
         defer poll.restore();
@@ -414,10 +458,19 @@ pub const Build = struct {
         self.adapt(elapsed);
         // The batch's changes are in the index: release them for reclaim.
         if (!last) {
+            const ack_t0 = monotonicNs();
             self.tracker.ack(self.id, self.consumer, self.consumed, tracking_time.nowMs()) catch |err| switch (err) {
                 error.Expired, error.IncarnationChanged => {},
                 else => return err,
             };
+            const end = monotonicNs();
+            const ack = end - ack_t0;
+            self.stats.ack_ns += ack;
+            // Writers are active: leave them the lock for a while.
+            if (self.saw_writes or self.options.mutation == .pause_always) {
+                const d: u64 = self.options.max_duty_percent;
+                self.resume_ns = end + (elapsed + ack) * (100 - d) / d;
+            }
             return false;
         }
         self.done = true;
@@ -704,6 +757,10 @@ pub const Build = struct {
         const a = self.allocator;
         try db.beginDeclared(Footprint.main);
         const held = monotonicNs();
+        if (self.pause_inside_ns != 0) {
+            sleepNs(self.pause_inside_ns);
+            self.pause_inside_ns = 0;
+        }
         var imposter = false;
         errdefer {
             db.rollback() catch {};
@@ -725,6 +782,7 @@ pub const Build = struct {
             try stmt.expectDone();
         }
         const consumed = @max(self.consumed, window.head);
+        const saw_writes = window.head > from;
 
         const n: i64 = self.batch;
         var hi: ?[][]u8 = null;
@@ -786,6 +844,7 @@ pub const Build = struct {
         a.free(self.stored_sql);
         self.stored_sql = stored;
         self.consumed = consumed;
+        self.saw_writes = saw_writes;
         self.owns_tracking = owns;
 
         self.run_pos += run_count;
@@ -1383,11 +1442,15 @@ const ShortPoll = struct {
         const now = monotonicNs();
         if (count == 0) p.first_ns = now;
         if (p.mutation != .busy_no_deadline and now - p.first_ns >= p.timeout_ns) return 0;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        std.Io.Clock.Duration.sleep(.{ .raw = .fromNanoseconds(poll_ns), .clock = .awake }, io) catch {};
+        sleepNs(poll_ns);
         return 1;
     }
 };
+
+fn sleepNs(ns: u64) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.Clock.Duration.sleep(.{ .raw = .fromNanoseconds(@intCast(ns)), .clock = .awake }, io) catch {};
+}
 
 fn monotonicNs() u64 {
     const ts = std.Io.Clock.now(.awake, std.Io.Threaded.global_single_threaded.io());

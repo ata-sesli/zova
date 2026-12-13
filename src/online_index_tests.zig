@@ -803,6 +803,174 @@ test "online index: the short poll keeps the busy timeout and restores it" {
     try testing.expectEqual(@as(i64, 0), (try lockWait(.busy_timeout_lost, 600, 50)).timeout_ms);
 }
 
+/// Batches without writes, then batches after writer bursts. True if the
+/// build paused only after the batches that read writers' changes.
+fn pausesOnlyForWriters(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    var w: Workload = .{ .rng = .init(23), .shape = .ipk, .rows = 300 };
+    try w.fill(&m);
+    var options = fixed_25;
+    options.mutation = mutation;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
+    defer build.deinit();
+    for (0..3) |_| try testing.expect(!try build.step());
+    if (build.stats.pauses != 0 or build.resume_ns != 0) return false;
+    try w.burst(&m, 10);
+    try testing.expect(!try build.step());
+    if (build.resume_ns == 0) return false;
+    try testing.expect(!try build.step());
+    if (build.stats.pauses != 1 or build.stats.pause_ns == 0) return false;
+    while (!try build.step()) {}
+    return try equalsOffline(&m, specs[0]);
+}
+
+test "online index: a build pauses between batches only while writers write" {
+    try testing.expect(try pausesOnlyForWriters(.none));
+    expecting_failure = true;
+    defer expecting_failure = false;
+    try testing.expect(!try pausesOnlyForWriters(.pause_always));
+}
+
+/// A writer that never waits for the lock (busy timeout 0) and counts its
+/// commits that both start and end within [from_ns, to_ns].
+const EagerWriter = struct {
+    conn: *Conn,
+    from_ns: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+    to_ns: std.atomic.Value(u64) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    inside: usize = 0,
+    err: ?anyerror = null,
+
+    fn run(e: *EagerWriter) void {
+        e.loop() catch |err| {
+            e.err = err;
+        };
+    }
+
+    fn loop(e: *EagerWriter) !void {
+        var next: i64 = 1_000_000;
+        while (!e.stop.load(.acquire)) {
+            const t0 = nowNs();
+            e.conn.db.exec("begin immediate") catch |err| switch (err) {
+                error.Busy => continue,
+                else => return err,
+            };
+            try e.conn.execf("insert into t(id, a, b, c) values ({d}, 1, 'eager', 0.25)", .{next});
+            next += 1;
+            try e.conn.db.exec("commit");
+            const t1 = nowNs();
+            if (t0 >= e.from_ns.load(.acquire) and t1 <= e.to_ns.load(.acquire)) e.inside += 1;
+        }
+    }
+};
+
+/// Commits an eager writer makes inside a build's pause (from 5 ms after
+/// the pause starts, when the step has taken the lock if it pauses inside
+/// its transaction, to 1 ms before it ends), and the pause's length.
+fn commitsInPause(mutation: online.Mutation) !struct { commits: usize, pause_ns: u64 } {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/pause.db", .{tmp.sub_path[0..]}, 0);
+    var m = try Conn.file(path);
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    var w: Workload = .{ .rng = .init(29), .shape = .ipk, .rows = 300 };
+    try w.fill(&m);
+    // The build waits for the eager writer's transactions to end.
+    try m.db.setBusyTimeout(10_000);
+    var options = fixed_25;
+    // Pause 99 times the batch's lock time.
+    options.max_duty_percent = 1;
+    options.mutation = mutation;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
+    defer build.deinit();
+    try testing.expect(!try build.step());
+    try w.burst(&m, 10);
+    try testing.expect(!try build.step());
+    try testing.expect(build.resume_ns != 0);
+
+    var other = try Conn.file(path);
+    defer other.deinit();
+    var eager: EagerWriter = .{ .conn = &other };
+    const start = nowNs();
+    const pause_ns = build.resume_ns -| start;
+    eager.from_ns.store(start + 5 * std.time.ns_per_ms, .release);
+    eager.to_ns.store(build.resume_ns -| std.time.ns_per_ms, .release);
+    const thread = try std.Thread.spawn(.{}, EagerWriter.run, .{&eager});
+    const stepped = build.step();
+    eager.stop.store(true, .release);
+    thread.join();
+    if (eager.err) |err| return err;
+    try testing.expect(!try stepped);
+    while (!try build.step()) {}
+    try testing.expect(try integrityOk(m.db));
+    return .{ .commits = eager.inside, .pause_ns = pause_ns };
+}
+
+test "online index: a pause holds no lock" {
+    const paused = try commitsInPause(.none);
+    try testing.expect(paused.pause_ns >= 20 * std.time.ns_per_ms);
+    try testing.expect(paused.commits > 0);
+    // pause-in-transaction: the batch holds the lock through the pause.
+    const held = try commitsInPause(.pause_in_transaction);
+    try testing.expect(held.pause_ns >= 20 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(usize, 0), held.commits);
+}
+
+test "online index: a timeout or a stop during a pause leaves the build as between batches" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/pause-stop.db", .{tmp.sub_path[0..]}, 0);
+    var m = try Conn.file(path);
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    var w: Workload = .{ .rng = .init(31), .shape = .ipk, .rows = 300 };
+    try w.fill(&m);
+    try m.db.setBusyTimeout(50);
+    var options = fixed_25;
+    options.max_duty_percent = 10;
+    {
+        // A timeout: the lock is busy past the pause and the busy timeout.
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
+        defer build.deinit();
+        try testing.expect(!try build.step());
+        try w.burst(&m, 10);
+        try testing.expect(!try build.step());
+        try testing.expect(build.resume_ns != 0);
+        var holder: LockHolder = .{ .path = path, .hold_ms = 600 };
+        const thread = try std.Thread.spawn(.{}, LockHolder.run, .{&holder});
+        while (!holder.held.load(.acquire)) std.atomic.spinLoopHint();
+        const failed = build.step();
+        thread.join();
+        if (holder.err) |err| return err;
+        try testing.expectError(error.Busy, failed);
+        try testing.expectEqual(@as(u64, 1), build.stats.pauses);
+        try testing.expectEqual(@as(i64, 50), try m.int("pragma busy_timeout", .{}));
+        // The retry takes no second pause and the build completes.
+        try testing.expect(!try build.step());
+        try testing.expectEqual(@as(u64, 1), build.stats.pauses);
+        while (!try build.step()) try w.burst(&m, 5);
+        try testing.expect(try equalsOffline(&m, specs[0]));
+    }
+    try m.db.exec("drop index ix");
+    {
+        // A stop: the caller ends the build while it owes a pause.
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
+        try testing.expect(!try build.step());
+        try w.burst(&m, 10);
+        try testing.expect(!try build.step());
+        try testing.expect(build.resume_ns != 0);
+        build.deinit();
+        try w.burst(&m, 10);
+        try testing.expect(try integrityOk(m.db));
+        try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from _zova_index_builds where name = 'ix' and phase = 'building'", .{}));
+    }
+}
+
 test "online index: the build state follows every batch" {
     try testing.expect(try stateFollows(.none));
     try testing.expect(!try stateFollows(.no_state_row));
