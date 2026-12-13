@@ -533,28 +533,47 @@ The file is a 160-byte header, then one record per override, then a CRC-32C
 | 80 | 16 | base | main's `history_id` when `current` was minted; only while adoption is pending |
 | 96 | 16 | ended history | a promotion's ended history |
 | 112 | 8 | ended k | its last applied envelope |
-| 120 | 8 | marker floor | reserved for #406; 0 |
+| 120 | 8 | marker floor | a promotion's floor for CWAL's marker counter; 0 none |
 | 128 | 4 | file length | the whole file, CRC included |
 | 132 | 8 | install birth time | main's birth time in nanoseconds since the epoch; 0 where the file system reports none |
 | 140 | 20 | reserved | zero |
 
-Override record (80 bytes, then the name and the path):
+Override record (84 bytes, then the name and the path):
 
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
 | 0 | 4 | slot | 1 to 30, ascending across records |
 | 4 | 4 | kind | 1 object store, 2 vector store, 3 graph store |
-| 8 | 4 | incarnation | the replication incarnation it came from |
-| 12 | 2 | name length | 1 to 32 |
-| 14 | 2 | path length | 1 to 1024 |
-| 16 | 32 | store id | as main's binding row |
-| 48 | 32 | bound set id | as main's binding row |
+| 8 | 8 | incarnation | the replication incarnation it came from |
+| 16 | 2 | name length | 1 to 32 |
+| 18 | 2 | path length | 1 to 1024 |
+| 20 | 32 | store id | as main's binding row |
+| 52 | 32 | bound set id | as main's binding row |
 
 The path is relative to main's directory, with no `..` component. An override
 applies only while main's binding row matches it in slot, kind, name, store
 id and bound set id; otherwise the row's own path is used (a mismatched
 override is inert). Every store path Zova opens goes through this one
 resolver.
+
+Path adoption (#406). Promotion writes an override for each store, with its
+path adoption pending. Main adopts the paths in a commit of its own that never
+waits, as history adoption does: the next read-write open, a producer pass, or
+the end of a prepared transaction's resolution. A slot is adopted only when the
+handle attached the file at the override's path; the commit rewrites the row's
+path to that file's absolute path (main's directory resolved, then the
+override's relative path, the string the resolver returned) only where the row
+still matches the override's key. Then the node state drops the overrides.
+Every path routes to the same file before, during and after adoption, and a
+crash between the commit and the node-state write leaves an override and a row
+that name the same file. Any node-state write also removes an override whose
+row no longer matches.
+
+Relocation. Only a slot whose adoption is still pending routes relative to
+main's directory: a set moved as a whole before then keeps its routing, and the
+next writer adopts the new location. After adoption the slot has no override,
+and its row's absolute path routes it, as for any bound store: a set moved
+after adoption needs its bindings repaired like any other moved set.
 
 History adoption. An enable or a re-mint names a new history as `current`
 and sets the pending flag; main's `history_id` at that moment becomes `base`.
@@ -572,7 +591,7 @@ a discontinuity. A live foreign sidecar is refused when the CWAL set opens.
 
 Fail-closed rules. A set whose main is protected or has `<main>-repl`, but
 has no node state, fails to open with `CommitSetNeedsRepair`. A standby opens
-only with role `standby` or `promoted` and a matching installation identity;
+only with role `standby` or `promoting` and a matching installation identity;
 otherwise it needs a bootstrap (`ReplicationNeedsBootstrap`). Copies made by
 Zova (`backup`, `copyTo`, `compactTo`) drop main's `history_id` and pending
 store binds, and write no node state.
@@ -773,9 +792,10 @@ converges.
 
 ### Promotion
 
-`Standby.promote` (`Applier.promote` in `src/replication_standby.zig`, #365)
-turns the standby into an ordinary CWAL set at the same main path. Each step
-is durable before the next:
+`Standby.promote` (`Applier.promote` in `src/replication_standby.zig`, #365,
+#406) turns the standby into an ordinary CWAL set at the same main path. It
+writes no member, main included: the promotion is recorded in the node state.
+Each step is durable before the next:
 
 1. Every received envelope is applied, and the applier holds the set alone.
    While a reader has the standby open, promotion fails with `Busy` and
@@ -784,34 +804,40 @@ is durable before the next:
 2. The fence `<main>-standby/promote` is created and synced with its
    directory. While it exists the standby receives and applies nothing,
    ordinary read-only opens fail with `Busy`, and only `promote` continues.
-3. One commit on main rewrites every `_zova_bound_stores.path` to the
-   member's absolute path under `<main>-stores/members/`. It also removes a
-   pending bind's `cwal_pending_bind` key, which names a file of the source,
-   and sets the history (see below).
-4. CWAL's marker counter is raised above every `_zova_cwal_marker.txn` in
-   the members. Those numbers are the source's: a replica takes none, and
-   an open after a clean close does not read them. Without the raise, the
-   promoted set's first cross-file commits would get lower numbers, and a
-   later crash recovery would take a member's source marker for a torn
-   commit.
+3. The node state is written with role `promoting`: no current history, the
+   ended history and its last applied envelope, the marker floor (the highest
+   `_zova_cwal_marker.txn` in the members), and one override per store naming
+   `<main>-stores/members/<slot>-<incarnation>.zova` relative to main's
+   directory, its path adoption pending (see "Node state").
+4. CWAL's marker counter is raised to the floor. Those numbers are the
+   source's: a replica takes none, and an open after a clean close does not
+   read them. Without the raise, the promoted set's first cross-file commits
+   would get lower numbers, and a later crash recovery would take a member's
+   source marker for a torn commit. A handle that recovers the set alone
+   raises the counter to the floor too, so a lost shared page cannot undo it.
 5. `<main>-standby` is renamed `<main>-stores`, and the parent directory is
-   synced. From here on, main opens read-write.
-6. `apply`, the fence, `envelopes/` and `members/map` are removed from
+   synced. From here on, the overrides route each store to its file.
+6. The node state's role becomes `promoted`.
+7. `apply`, the fence, `envelopes/` and `members/map` are removed from
    `<main>-stores`. A crash can leave them behind, and nothing reads them.
 
 `promote` returns the promoted cut: the standby's applied position, in the
 history it followed, after the final apply.
 
-A crash before step 5 leaves a standby: `Standby.open` followed by
-`promote` finishes the promotion. Before the fence, the standby can also go
-on receiving and applying. After step 5, `Standby.open` fails with
+A crash before step 5 leaves a standby: `Standby.open` followed by `promote`
+finishes the promotion, and writes the same node state. Before the fence, the
+standby can also go on receiving and applying. A crash between steps 5 and 6
+leaves role `promoting` with the standby renamed: a reader's open fails with
+`CommitSetNeedsRepair`, and a read-write open that has the set alone sets the
+role `promoted`. After step 6, `Standby.open` fails with
 `ReplicationNeedsBootstrap` because the set is already promoted.
 
 A promoted set does not continue the history the standby followed, and
-promotion mints no new one. Promotion ends the history: main declares
-`cwal-2` and has no `history_id`, so the set does not replicate.
-`Database.enableReplication` on the promoted set mints a new history.
-`promotedHistory` is the one place that sets this.
+promotion mints no new one. Main keeps the `history_id` and any pending bind's
+`cwal_pending_bind` value it had; with role `promoted` and no current history,
+the set does not replicate. `Database.enableReplication` on the promoted set
+mints a new history, with main's id as its base until main adopts it. The
+first read-write open adopts the store paths (see "Node state").
 
 ## Limits
 

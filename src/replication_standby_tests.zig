@@ -563,7 +563,9 @@ test "an ordinary read-write open of a standby is refused with ReplicationStandb
 pub const ZovaSource = struct {
     source: Source,
     main: [:0]u8,
-    next_incarnation: u64 = 2,
+    /// Full-width incarnations (#406), as a source mints them: the first
+    /// store gets UINT64_MAX, each next one the number below.
+    next_incarnation: u64 = std.math.maxInt(u64),
 
     fn init(source: *ZovaSource, dir: []const u8) !void {
         const a = testing.allocator;
@@ -626,7 +628,7 @@ pub const ZovaSource = struct {
             }
             if (paths[slot]) |want| {
                 try source.source.addFile(slot, source.next_incarnation, want);
-                source.next_incarnation += 1;
+                source.next_incarnation -= 1;
             }
         }
     }
@@ -1109,14 +1111,9 @@ test "promotion: a fenced standby takes no envelope and opens no reader until pr
     try testing.expect(!try hasVector(&db, "one", "b"));
 }
 
-test "promotion: a standby of a replicating source comes out with replication off and no history id; an enable mints a new one" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    var fixture: ZovaStandby = undefined;
-    try fixture.init(true);
-    defer fixture.deinit();
-    const a = testing.allocator;
-    // The source's main carries the history the envelopes carry, as a
-    // replicating source's main does once adopted; the standby applies it.
+/// Give the source's main the history id the envelopes carry, as a
+/// replicating source's main holds once adopted, and ship it.
+fn shipSourceHistory(fixture: *ZovaStandby) !void {
     {
         var raw = try sqlite.Database.open(fixture.source.main);
         defer raw.deinit();
@@ -1127,32 +1124,221 @@ test "promotion: a standby of a replicating source comes out with replication of
         try testing.expect(try stmt.step() == .done);
     }
     try fixture.ship();
+}
+
+test "promotion: a standby of a replicating source comes out with replication off; main keeps its history id; an enable mints a new one" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    const a = testing.allocator;
+    try shipSourceHistory(&fixture);
 
     var handle = try replication.Standby.open(a, fixture.main);
     const promoted = try handle.promote();
     // The last applied position of the old history.
     try testing.expectEqualSlices(u8, &history, &promoted.history_id);
 
-    // Promotion neither enables replication nor mints a history; the node
-    // state keeps the interim role `promoted` (#402, X3 takes the rest).
+    // Promotion neither enables replication nor mints a history (#365),
+    // and writes no member (#406): the node state carries the role, the
+    // ended history and position, the marker floor and one override per
+    // store, each with its path adoption pending.
     try testing.expectEqual(zova.CommitProtocolProbe.cwal2, try zova.classifyCommitProtocol(fixture.main));
     {
         const node = (try node_state.read(fixture.main)).?;
         try testing.expectEqual(node_state.Role.promoted, node.role);
         try testing.expect(node.current == null);
         try testing.expectEqualSlices(u8, &history, &node.ended.?.history_id);
+        try testing.expectEqual(promoted.k, node.ended.?.k);
+        try testing.expect(node.marker_floor > 0);
+        try testing.expectEqual(@as(u8, 2), node.override_count);
+        for (node.overrideSlice()) |*o| {
+            try testing.expect(node.path_adoption_pending & (@as(u32, 1) << @intCast(o.slot)) != 0);
+            // The source's full-width incarnation, in the record and the path.
+            try testing.expect(o.incarnation > std.math.maxInt(u32));
+            var suffix: [32]u8 = undefined;
+            try testing.expect(std.mem.endsWith(u8, o.path(), try std.fmt.bufPrint(&suffix, "-{d}.zova", .{o.incarnation})));
+            var want: [64]u8 = undefined;
+            try testing.expect(std.mem.startsWith(u8, o.path(), try std.fmt.bufPrint(&want, "standby.zova" ++ standby.promoted_dir_suffix ++ "/" ++ standby.members_name ++ "/{d}-", .{o.slot})));
+        }
     }
     var state_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try testing.expect(!pathExists(try suffixed(&state_buffer, fixture.main, "-repl")));
+    // The first writer open adopts the paths into main's rows.
     try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" } });
+    {
+        const node = (try node_state.read(fixture.main)).?;
+        try testing.expectEqual(@as(u8, 0), node.override_count);
+        try testing.expectEqual(@as(u32, 0), node.path_adoption_pending);
+    }
     var db = try Database.open(fixture.main);
     defer db.deinit();
-    try testing.expect(try replication_identity.read(&db.sqlite_db) == null);
+    try testing.expectEqualSlices(u8, &history, &(try replication_identity.read(&db.sqlite_db)).?);
 
-    // The caller's explicit enable mints the new history.
+    // The caller's explicit enable mints the new history, with main's id
+    // as its base until main adopts it.
     try db.enableReplication(.{});
     try testing.expect(db.replicationEnabled());
-    const minted = (try replication_identity.read(&db.sqlite_db)).?;
-    try testing.expect(!std.mem.eql(u8, &history, &minted));
+    const status = try db.replicationStatus(testing.allocator);
+    try testing.expect(!std.mem.eql(u8, &history, &status.history_id));
+    try testing.expect(!status.invalidated);
     try writePromoted(&db);
+}
+
+/// A file's bytes, or null when it does not exist.
+fn fileBytes(path: []const u8) !?[]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), path, testing.allocator, .unlimited) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => err,
+    };
+}
+
+/// Promotion writes no member, main included (#406): main's file and WAL,
+/// and every member's file and WAL, are the same bytes after a promotion
+/// as before it (the members now under `<main>-stores/members/`). The
+/// source's main holds a history id, which the promotion before #406
+/// deleted in a main commit (mutation `promote-writes-main`).
+pub fn checkPromotionWritesNoFile() !void {
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    const a = testing.allocator;
+    try shipSourceHistory(&fixture);
+
+    var handle = try replication.Standby.open(a, fixture.main);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| a.free(n);
+        names.deinit(a);
+    }
+    var before: std.ArrayList(?[]u8) = .empty;
+    defer {
+        for (before.items) |b| if (b) |bytes| a.free(bytes);
+        before.deinit(a);
+    }
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for ([_][]const u8{ "", "-wal" }) |suffix| {
+        try names.append(a, try std.fmt.allocPrint(a, "{s}{s}", .{ fixture.main, suffix }));
+    }
+    {
+        const members = try std.fmt.bufPrint(&buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/" ++ standby.members_name, .{fixture.main});
+        var dir = try std.Io.Dir.cwd().openDir(io(), members, .{ .iterate = true });
+        defer dir.close(io());
+        var iterator = dir.iterate();
+        while (try iterator.next(io())) |entry| {
+            // Member files and their WALs; `map` is the sidecar's, which
+            // promotion removes.
+            if (entry.kind != .file or !(std.mem.endsWith(u8, entry.name, ".zova") or std.mem.endsWith(u8, entry.name, ".zova-wal"))) continue;
+            try names.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ standby.members_name, entry.name }));
+        }
+    }
+    try testing.expect(names.items.len >= 4);
+    for (names.items, 0..) |name, i| {
+        const path = if (i < 2) name else try std.fmt.bufPrint(&buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/{s}", .{ fixture.main, name });
+        try before.append(a, try fileBytes(path));
+    }
+    _ = try handle.promote();
+    for (names.items, before.items, 0..) |name, want, i| {
+        const path = if (i < 2) name else try std.fmt.bufPrint(&buffer, "{s}" ++ standby.promoted_dir_suffix ++ "/{s}", .{ fixture.main, name });
+        const got = try fileBytes(path);
+        defer if (got) |bytes| a.free(bytes);
+        if (want == null or got == null) {
+            // SQLite removes a WAL with no frames at the last close: an empty
+            // WAL (at most its 32-byte header) and none are the same.
+            const present = want orelse got;
+            if (present != null and present.?.len > 32) {
+                std.debug.print("promotion {s} {s}\n", .{ if (got == null) "removed" else "created", path });
+                return error.PromotionWroteAFile;
+            }
+            continue;
+        }
+        if (!std.mem.eql(u8, want.?, got.?)) {
+            std.debug.print("promotion changed {s}\n", .{path});
+            return error.PromotionWroteAFile;
+        }
+    }
+}
+
+test "promotion writes no member: main's and every store's file and WAL keep their bytes" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkPromotionWritesNoFile();
+}
+
+fn io() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+/// The marker floor (#406): with the shared page's counter lost (zeroed)
+/// while the page still says the set closed cleanly, an open reads no
+/// marker, and only the node state's floor keeps the promoted set's
+/// cross-file commits above the source's marker numbers (mutation
+/// `marker-floor-ignored`).
+pub fn checkMarkerFloor() !void {
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    {
+        var handle = try replication.Standby.open(testing.allocator, fixture.main);
+        _ = try handle.promote();
+    }
+    // The first writer open adopts the paths; it closes cleanly.
+    {
+        var db = try Database.open(fixture.main);
+        db.deinit();
+    }
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const snap = try std.fmt.bufPrintSentinel(&buffer, "{s}-cwal-snap", .{fixture.main}, 0);
+    const fd = std.c.open(snap.ptr, .{ .ACCMODE = .RDWR });
+    try testing.expect(fd >= 0);
+    {
+        defer _ = std.c.close(fd);
+        const zero: [8]u8 = @splat(0);
+        // `SnapPage.ctr`, after `seq` and `cur`.
+        try testing.expectEqual(@as(isize, 8), std.c.pwrite(fd, &zero, 8, 16));
+    }
+    var db = try Database.open(fixture.main);
+    defer db.deinit();
+    const before = try markerTxn(&db, "two");
+    try testing.expect(before > 0);
+    try writePromoted(&db);
+    try testing.expect(try markerTxn(&db, "main") > before);
+}
+
+test "promotion: the node state's marker floor keeps commits above the source's markers when the page's counter is lost" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkMarkerFloor();
+}
+
+/// Promotion's repair (#406): with node state `promoting` and the standby
+/// renamed (a crash between steps 5 and 6), a reader is refused with
+/// `CommitSetNeedsRepair` and a writer that has the set alone finishes the
+/// promotion; then a reader opens.
+pub fn checkPromotingRepair(main: [:0]const u8) !void {
+    try testing.expectEqual(node_state.Role.promoting, (try node_state.read(main)).?.role);
+    try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(main, .{ .read_only = true }));
+    try testing.expectEqual(node_state.Role.promoting, (try node_state.read(main)).?.role);
+    {
+        var db = try Database.open(main);
+        db.deinit();
+    }
+    try testing.expectEqual(node_state.Role.promoted, (try node_state.read(main)).?.role);
+    var reader = try Database.openWithOptions(main, .{ .read_only = true });
+    reader.deinit();
+}
+
+test "promotion: a promotion stopped after the rename refuses a reader until a writer finishes it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    {
+        var handle = try replication.Standby.open(testing.allocator, fixture.main);
+        _ = try handle.promote();
+    }
+    // As a crash between the rename and node state `promoted` leaves it.
+    var node = (try node_state.read(fixture.main)).?;
+    node.role = .promoting;
+    try node_state.write(fixture.main, &node);
+    try checkPromotingRepair(fixture.main);
+    try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" } });
 }

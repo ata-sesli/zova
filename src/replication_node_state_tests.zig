@@ -34,8 +34,9 @@ fn sampleState() node_state.State {
         .history_adoption_pending = true,
         .marker_floor = 9,
     };
-    state.putOverride(node_state.Override.init(2, .vector_store, "vec", @splat(0xaa), @splat(0xbb), 3, "stores/vec.zova") catch unreachable);
-    state.putOverride(node_state.Override.init(1, .object_store, "obj", @splat(0xcc), @splat(0xdd), 3, "obj.zova") catch unreachable);
+    // Full-width incarnations (#406): UINT64_MAX, and just above UINT32_MAX.
+    state.putOverride(node_state.Override.init(2, .vector_store, "vec", @splat(0xaa), @splat(0xbb), std.math.maxInt(u64), "stores/vec.zova") catch unreachable);
+    state.putOverride(node_state.Override.init(1, .object_store, "obj", @splat(0xcc), @splat(0xdd), @as(u64, std.math.maxInt(u32)) + 1, "obj.zova") catch unreachable);
     state.path_adoption_pending = 1 << 2;
     return state;
 }
@@ -67,7 +68,7 @@ test "node state: encode and decode round-trip, overrides kept in slot order" {
     try testing.expectEqual(@as(u8, 1), back.overrides[0].slot);
     try testing.expectEqualStrings("obj", back.overrides[0].name());
     try testing.expectEqualStrings("stores/vec.zova", back.findOverride(2).?.path());
-    try testing.expectEqual(@as(u32, 3), back.findOverride(2).?.incarnation);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), back.findOverride(2).?.incarnation);
 
     var ended = state;
     ended.role = .promoted;
@@ -80,6 +81,28 @@ test "node state: encode and decode round-trip, overrides kept in slot order" {
     const ended_back = try node_state.decode(ended_bytes);
     try testing.expect(ended_back.current == null);
     try testing.expectEqual(@as(u64, 41), ended_back.ended.?.k);
+}
+
+/// An override's incarnation is 64 bits wide (#406): UINT64_MAX and
+/// UINT32_MAX + 1 are written at record offset 8 as eight little-endian
+/// bytes and read back whole (mutation `node-incarnation-u32`).
+pub fn checkFullWidthIncarnation() !void {
+    const state = sampleState();
+    const bytes = try encodeAlloc(&state);
+    defer testing.allocator.free(bytes);
+    // Records in slot order: obj (slot 1), then vec (slot 2).
+    const first = node_state.header_len;
+    const second = first + node_state.override_fixed_len + "obj".len + "obj.zova".len;
+    try testing.expectEqual(@as(u64, std.math.maxInt(u32)) + 1, std.mem.readInt(u64, bytes[first + 8 ..][0..8], .little));
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), std.mem.readInt(u64, bytes[second + 8 ..][0..8], .little));
+    const back = try node_state.decode(bytes);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u32)) + 1, back.findOverride(1).?.incarnation);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), back.findOverride(2).?.incarnation);
+}
+
+test "node state: an override's incarnation keeps all 64 bits" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkFullWidthIncarnation();
 }
 
 test "node state: damage, a later version and inconsistent fields are refused" {
@@ -627,6 +650,21 @@ const RoutedSet = struct {
     /// Write a node state for the set whose override for the vector store
     /// names `moved/store.zova`; `matching` false gives it another store id.
     fn forgeOverride(self: *const RoutedSet, matching: bool) !void {
+        try self.forge(.{ .matching = matching });
+    }
+
+    const Forge = struct {
+        matching: bool = true,
+        /// The override's path, relative to the set's directory.
+        path: []const u8 = "moved/store.zova",
+        /// Path adoption pending, as a promotion leaves it (#406).
+        pending: bool = false,
+    };
+
+    /// Write a node state for the set with an override for the vector store
+    /// as `options` says.
+    fn forge(self: *const RoutedSet, options: Forge) !void {
+        const matching = options.matching;
         var store_id: [32]u8 = undefined;
         var bound_set_id: [32]u8 = undefined;
         var slot: u8 = undefined;
@@ -648,7 +686,8 @@ const RoutedSet = struct {
             .install_ino = id.ino,
             .install_btime = id.btime,
         };
-        node.putOverride(try node_state.Override.init(slot, .vector_store, "images", store_id, bound_set_id, 1, "moved/store.zova"));
+        node.putOverride(try node_state.Override.init(slot, .vector_store, "images", store_id, bound_set_id, 1, options.path));
+        if (options.pending) node.path_adoption_pending |= @as(u32, 1) << @intCast(slot);
         try node_state.write(self.main, &node);
     }
 };
@@ -838,4 +877,335 @@ test "repair: an interrupted enable or disable refuses a reader and is finished 
         var reader = try Database.openWithOptions(main, .{ .read_only = true });
         reader.deinit();
     }
+}
+
+// ---------------------------------------------------------------------
+// Path adoption and stale-override removal (#406, r3-decisions 7.6). The
+// node states are a promotion's: an override per store with its path
+// adoption pending.
+// ---------------------------------------------------------------------
+
+/// Main's binding row path for the vector store `images`.
+fn rowPath(main: [:0]const u8, buffer: []u8) ![]const u8 {
+    var db = try sqlite.Database.open(main);
+    defer db.deinit();
+    var stmt = try db.prepare("select path from main._zova_bound_stores where name = 'images'");
+    defer stmt.deinit();
+    try testing.expect(try stmt.step() == .row);
+    return std.fmt.bufPrint(buffer, "{s}", .{stmt.columnText(0)});
+}
+
+/// `<realpath of dir>/<relative>`: the string path adoption writes.
+fn adoptedPath(buffer: []u8, dir: []const u8, relative: []const u8) ![]const u8 {
+    var real: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try std.Io.Dir.cwd().realPathFile(io(), dir, &real);
+    return std.fmt.bufPrint(buffer, "{s}/{s}", .{ real[0..len], relative });
+}
+
+fn pendingSlots(main: [:0]const u8) !u32 {
+    return (try node_state.read(main)).?.path_adoption_pending;
+}
+
+fn overrideCount(main: [:0]const u8) !u8 {
+    return (try node_state.read(main)).?.override_count;
+}
+
+/// Invariant P: a pending override routes every path to the store's file;
+/// a writer's open adopts it (main's row then names the file, in the
+/// string the resolver gave) and drops the override; every path still
+/// routes to the same file.
+pub fn checkPathAdoption() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: RoutedSet = .{};
+    try set.init(&tmp, "set");
+    try set.forge(.{ .pending = true });
+    try set.moveStore();
+    {
+        var reader = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer reader.deinit();
+        try expectStoreAt(&reader, set.moved);
+    }
+    try testing.expect(try pendingSlots(set.main) != 0);
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try expectStoreAt(&db, set.moved);
+    }
+    try testing.expectEqual(@as(u32, 0), try pendingSlots(set.main));
+    try testing.expectEqual(@as(u8, 0), try overrideCount(set.main));
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectEqualStrings(try adoptedPath(&buffers[0], set.dir, "moved/store.zova"), try rowPath(set.main, &buffers[1]));
+    try expectEveryPathAt(&set, &tmp, set.moved);
+}
+
+test "path adoption: a writer's open rewrites main's row to the override's file and drops the override; every path routes to the same file before and after" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkPathAdoption();
+}
+
+/// Path adoption never waits: with main busy, a writer's open returns at
+/// once (not after its busy timeout), the override and its pending flag
+/// stay, and the store still routes to its file; the next open adopts.
+pub fn checkBusyPathAdoption() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: RoutedSet = .{};
+    try set.init(&tmp, "set");
+    var holder = try Database.open(set.main);
+    defer holder.deinit();
+    try set.forge(.{ .pending = true });
+    try set.moveStore();
+    {
+        try holder.sqlite_db.beginImmediate();
+        defer holder.sqlite_db.rollback() catch {};
+        const start = std.Io.Clock.awake.now(io());
+        var db = try Database.openWithOptions(set.main, .{ .busy_timeout_ms = 4000 });
+        defer db.deinit();
+        const elapsed = @divTrunc(start.durationTo(std.Io.Clock.awake.now(io())).toNanoseconds(), std.time.ns_per_ms);
+        if (elapsed >= 2000) {
+            std.debug.print("an open with main busy took {d} ms\n", .{elapsed});
+            return error.AdoptionWaited;
+        }
+        try expectStoreAt(&db, set.moved);
+        try testing.expectEqual(@as(u8, 1), try overrideCount(set.main));
+        try testing.expect(try pendingSlots(set.main) != 0);
+        var reader = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer reader.deinit();
+        try expectStoreAt(&reader, set.moved);
+    }
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    try testing.expectEqual(@as(u8, 0), try overrideCount(set.main));
+    try expectStoreAt(&db, set.moved);
+}
+
+test "path adoption: a busy main defers it without waiting; the override keeps routing until a later open adopts it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkBusyPathAdoption();
+}
+
+/// Identity: a handle adopts a slot only where the file at the override's
+/// path is the one it attached. A different store put there since the
+/// open is not written into main's row.
+pub fn checkPathIdentity() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: RoutedSet = .{};
+    try set.init(&tmp, "set");
+    var holder = try Database.open(set.main);
+    defer holder.deinit();
+    try set.forge(.{ .pending = true });
+    try set.moveStore();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const original = try rowPath(set.main, &buffers[0]);
+    var db = blk: {
+        try holder.sqlite_db.beginImmediate();
+        defer holder.sqlite_db.rollback() catch {};
+        break :blk try Database.open(set.main);
+    };
+    defer db.deinit();
+    try testing.expect(try pendingSlots(set.main) != 0);
+    // Another store takes the override's path; `db` keeps the old file.
+    const moved_dir = std.fs.path.dirname(set.moved).?;
+    const aside = try std.fmt.bufPrint(&buffers[1], "{s}/aside", .{set.dir});
+    try std.Io.Dir.rename(std.Io.Dir.cwd(), moved_dir, std.Io.Dir.cwd(), aside, io());
+    try std.Io.Dir.cwd().createDirPath(io(), moved_dir);
+    try zova.createVectorStore(set.moved);
+    try cwal_set.adoptPaths(db.cwal_conn.?, &db.sqlite_db);
+    try testing.expectEqualStrings(original, try rowPath(set.main, &buffers[2]));
+    try testing.expect(try pendingSlots(set.main) != 0);
+}
+
+test "path adoption: a file put at the override's path after the open is not adopted" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkPathIdentity();
+}
+
+/// A pending override whose row no longer matches (a rebind gave the slot
+/// another store id) is not adopted: the update matches the whole key, so
+/// main's row keeps its path, and the stale override is removed. Its path
+/// names the row's own file, so the identity check passes and only the key
+/// keeps the row as it is.
+pub fn checkStalePendingOverride() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: RoutedSet = .{};
+    try set.init(&tmp, "set");
+    try set.forge(.{ .matching = false, .pending = true, .path = "./store.zova" });
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const original = try rowPath(set.main, &buffers[0]);
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try expectStoreAt(&db, set.store);
+    }
+    try testing.expectEqualStrings(original, try rowPath(set.main, &buffers[1]));
+    try testing.expectEqual(@as(u8, 0), try overrideCount(set.main));
+}
+
+test "path adoption: a pending override whose row was rebound leaves the row as it is and is removed" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkStalePendingOverride();
+}
+
+/// Stale-override removal at any node-state write: an enable drops an
+/// override whose row no longer matches, and keeps a matching one.
+pub fn checkPrune() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]bool{ false, true }) |matching| {
+        var set: RoutedSet = .{};
+        try set.init(&tmp, if (matching) "matching" else "stale");
+        try set.forge(.{ .matching = matching });
+        if (matching) try set.moveStore();
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try testing.expectEqual(@as(u8, 1), try overrideCount(set.main));
+        try db.enableReplication(.{});
+        try testing.expectEqual(@as(u8, if (matching) 1 else 0), try overrideCount(set.main));
+        try expectStoreAt(&db, if (matching) set.moved else set.store);
+    }
+}
+
+test "stale overrides: a node-state write removes an override whose row changed and keeps a matching one" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkPrune();
+}
+
+test "relocation: pending overrides route from the moved directory and a writer adopts the new location; an adopted slot routes by main's absolute path, as any bound store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: RoutedSet = .{};
+    try set.init(&tmp, "set");
+    try set.forge(.{ .pending = true });
+    try set.moveStore();
+
+    // Pending: the override is relative to main's directory, so a rename of
+    // the directory keeps the routing.
+    var renamed_buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const renamed = try testingDbPath(&renamed_buffers[0], tmp.sub_path[0..], "renamed");
+    try std.Io.Dir.rename(std.Io.Dir.cwd(), set.dir, std.Io.Dir.cwd(), renamed, io());
+    set.dir = renamed;
+    try set.paths();
+    {
+        var reader = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer reader.deinit();
+        try expectStoreAt(&reader, set.moved);
+    }
+    // A writer's open adopts the location the set has now.
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try expectStoreAt(&db, set.moved);
+    }
+    try testing.expectEqual(@as(u8, 0), try overrideCount(set.main));
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectEqualStrings(try adoptedPath(&buffers[0], set.dir, "moved/store.zova"), try rowPath(set.main, &buffers[1]));
+
+    // Adopted: no override is left, and main's row holds an absolute path.
+    // Moving the directory again leaves the row naming the old location,
+    // as for any bound store today: the open fails, and no override routes.
+    const again = try testingDbPath(&renamed_buffers[1], tmp.sub_path[0..], "again");
+    try std.Io.Dir.rename(std.Io.Dir.cwd(), set.dir, std.Io.Dir.cwd(), again, io());
+    set.dir = again;
+    try set.paths();
+    try testing.expectEqual(@as(u8, 0), try overrideCount(set.main));
+    try testing.expectError(error.CantOpen, Database.open(set.main));
+}
+
+/// Path adoption killed after its main commit, before its node-state write
+/// (`kill` runs a writer's open in a child, killed at `point`): main's row
+/// and the override name the same file, every path routes to it
+/// (invariant P), and the next writer's node-state write removes the
+/// override.
+pub fn checkAdoptionKilled(kill: anytype) !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: RoutedSet = .{};
+    try set.init(&tmp, "set");
+    try set.forge(.{ .pending = true });
+    try set.moveStore();
+    try kill(set.main, "path-adopt-committed");
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectEqualStrings(try adoptedPath(&buffers[0], set.dir, "moved/store.zova"), try rowPath(set.main, &buffers[1]));
+    try testing.expectEqual(@as(u8, 1), try overrideCount(set.main));
+    {
+        var reader = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer reader.deinit();
+        try expectStoreAt(&reader, set.moved);
+    }
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try expectStoreAt(&db, set.moved);
+    }
+    try testing.expectEqual(@as(u8, 0), try overrideCount(set.main));
+    try expectEveryPathAt(&set, &tmp, set.moved);
+}
+
+// ---------------------------------------------------------------------
+// Decoder fuzzing (#406: the override record's width changed).
+// ---------------------------------------------------------------------
+
+const fuzz_corpus = @import("fuzz_corpus.zig");
+
+/// A decoded node state encodes back to the same bytes; anything else is
+/// refused.
+fn expectCanonicalNode(bytes: []const u8) !void {
+    const state = node_state.decode(bytes) catch |err| switch (err) {
+        error.NodeStateCorrupt, error.UnsupportedZovaVersion => return,
+        error.Io => return err,
+    };
+    const again = try encodeAlloc(&state);
+    defer testing.allocator.free(again);
+    try testing.expectEqualSlices(u8, bytes, again);
+}
+
+fn resealNode(bytes: []u8) void {
+    const crc32c = std.hash.crc.@"CRC-32/ISCSI";
+    std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], crc32c.hash(bytes[0 .. bytes.len - 4]), .little);
+}
+
+test "fuzz: node-state decoder rejects arbitrary bytes or accepts them canonically" {
+    if (comptime !cwal_set.available) return error.SkipZigTest;
+    try std.testing.fuzz({}, fuzzNodeDecode, .{ .corpus = comptime &.{
+        fuzz_corpus.slice("ZOVANODE\x01\x00\x00\x00\xa0\x00\x00\x00"),
+        fuzz_corpus.slice("ZOVANODE\x02\x00\x00\x00"),
+        fuzz_corpus.slice("not a node state"),
+    } });
+}
+
+fn fuzzNodeDecode(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input: [4096]u8 = undefined;
+    const len = smith.slice(&input);
+    try expectCanonicalNode(input[0..len]);
+}
+
+test "fuzz: node-state decoder on edits of a valid node state with full-width overrides" {
+    if (comptime !cwal_set.available) return error.SkipZigTest;
+    try std.testing.fuzz({}, fuzzNodeEdits, .{
+        .corpus = comptime &.{
+            // No edit: the valid node state.
+            fuzz_corpus.int(0) ++ fuzz_corpus.int(0) ++ fuzz_corpus.int(0),
+            // The first override's incarnation, resealed.
+            fuzz_corpus.int(1) ++ fuzz_corpus.int(node_state.header_len + 12) ++ fuzz_corpus.int(1) ++ fuzz_corpus.int(1) ++ fuzz_corpus.int(0),
+        },
+    });
+}
+
+fn fuzzNodeEdits(_: void, smith: *std.testing.Smith) anyerror!void {
+    const state = sampleState();
+    const good = try encodeAlloc(&state);
+    defer testing.allocator.free(good);
+    const edits = smith.valueRangeAtMost(u8, 0, 8);
+    for (0..edits) |_| {
+        const at = smith.index(good.len - 4);
+        good[at] = smith.value(u8);
+    }
+    // Most edits are resealed, so the field checks see them, not the crc.
+    if (smith.valueRangeAtMost(u8, 0, 3) != 0) resealNode(good);
+    const keep = good.len - smith.valueRangeAtMost(u16, 0, @intCast(@min(good.len, 300)));
+    try expectCanonicalNode(good[0..keep]);
 }

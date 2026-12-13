@@ -2944,6 +2944,11 @@ pub const Options = struct {
     /// (`repl_source.zig`), runs the retention gate and observes commits.
     /// Read once at open; without it no replication code runs (4.5).
     replication: bool = false,
+    /// A floor for the shared page's marker counter, applied when this
+    /// handle recovers the set alone: a promoted node's marker floor
+    /// (#406), above every marker number its members copied from the
+    /// source. 0: none.
+    ctr_floor: u64 = 0,
 };
 
 /// The members a set lists (#295): per slot, the member's resolved path
@@ -3165,6 +3170,9 @@ pub const Conn = struct {
     /// Per member, `-cwal-own`, held shared while this handle is open (see
     /// `acquireMembers`).
     own_fd: [max_members]c_int = @splat(-1),
+    /// Per member, the file's identity when this handle attached it (null
+    /// if unknown); `memberId`.
+    member_id: [max_members]?FileId = @splat(null),
     /// Listed slots this opener left out because another set owns their
     /// store (#295 section 9.3); the open fails with MemberOwned if main
     /// still lists one once SQL sees its WAL.
@@ -3312,6 +3320,8 @@ pub const Conn = struct {
     synchronous: [:0]const u8 = "FULL",
     cache_pages: i32 = 0,
     require_markers: bool = false,
+    /// `Options.ctr_floor`.
+    ctr_floor: u64 = 0,
     /// `Options.store_id`, and the store identities `prepare` captured for
     /// its write members (`captureMember` writes them).
     store_id: ?StoreIdFn = null,
@@ -3371,6 +3381,7 @@ pub const Conn = struct {
             .require_markers = options.require_markers,
             .store_id = options.store_id,
             .pending = options.pending,
+            .ctr_floor = options.ctr_floor,
         };
         for (paths, 0..) |p, i| {
             const s: usize = if (options.slots) |slots| slots[i] else i;
@@ -4142,6 +4153,13 @@ pub const Conn = struct {
     }
 
     /// Whether slot `s` is a member of this handle's set.
+    /// The identity member `s`'s file had when this handle attached it
+    /// (`fileId`), or null: a store whose path was given another file since
+    /// is not the one this handle has (#406 path adoption).
+    pub fn memberId(conn: *const Conn, s: usize) ?FileId {
+        return if (conn.has(s)) conn.member_id[s] else null;
+    }
+
     pub fn has(conn: *const Conn, s: usize) bool {
         return conn.present & slotBit(s) != 0;
     }
@@ -4482,6 +4500,7 @@ pub const Conn = struct {
         defer allocator.free(id);
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
+            conn.member_id[i] = ids[i];
             conn.own_fd[i] = acquireMember(conn.paths[i], id) catch |err| {
                 // #295 section 9.3: once every handle of the set is gone,
                 // main's database file can still list a store that a removal
@@ -4594,6 +4613,7 @@ pub const Conn = struct {
             listing.paths[s] = null;
             listing.schemas[s] = null;
             conn.own_fd[s] = fd;
+            conn.member_id[s] = file;
             conn.present |= slotBit(s);
             if (listing.pending & slotBit(s) != 0) conn.pending |= slotBit(s);
             if (fault.mutated("no-repair-lock")) {
@@ -4630,7 +4650,10 @@ pub const Conn = struct {
         // marker numbers are on no member yet, and resolution commits
         // under them: the counter starts past them too.
         const prep_max = try conn.rebuildHolds(&p.data[0]);
-        const ctr_floor = if (fault.mutated("prep-no-ctr")) max_txn else @max(max_txn, prep_max);
+        const prep_floor = if (fault.mutated("prep-no-ctr")) max_txn else @max(max_txn, prep_max);
+        // A promoted node's floor (#406): numbers its members' copied
+        // source markers took, which a clean open does not read.
+        const ctr_floor = if (fault.mutated("marker-floor-ignored")) prep_floor else @max(prep_floor, conn.ctr_floor);
         @atomicStore(u64, &p.ctr, @max(@atomicLoad(u64, &p.ctr, .seq_cst), ctr_floor), .seq_cst);
         // Membership, from the member list this handle read at open.
         @atomicStore(u32, &p.present, conn.present, .seq_cst);
@@ -5910,6 +5933,7 @@ pub const Conn = struct {
         conn.paths[s] = own_path;
         conn.schemas[s] = own_schema;
         conn.own_fd[s] = fd;
+        conn.member_id[s] = id;
         conn.present |= b;
         var attached = false;
         errdefer {
@@ -5988,6 +6012,7 @@ pub const Conn = struct {
             _ = sys.close(conn.own_fd[s]);
         }
         conn.own_fd[s] = -1;
+        conn.member_id[s] = null;
         allocator.free(conn.paths[s]);
         allocator.free(conn.schemas[s]);
         conn.schemas[s] = schema_names[s];

@@ -32,7 +32,10 @@ const clientdata_key = "_zova_routing";
 pub const Routing = struct {
     /// Main's path, as the set was opened.
     main_path: []u8,
-    /// Main's directory, without a trailing separator ("." for none).
+    /// Main's directory, canonical (`realpath`) where it resolves, without
+    /// a trailing separator. Every handle joins an override to the same
+    /// directory string, and path adoption writes that same string into
+    /// main's row (#406): the CWAL handles compare member paths as strings.
     main_dir: []u8,
     node: ?*node_state.State = null,
 
@@ -69,7 +72,7 @@ pub fn load(main_path: []const u8) Error!*Routing {
     errdefer allocator.destroy(self);
     const owned_path = allocator.dupe(u8, main_path) catch return error.NoMemory;
     errdefer allocator.free(owned_path);
-    self.* = .{ .main_path = owned_path, .main_dir = allocator.dupe(u8, std.fs.path.dirname(main_path) orelse ".") catch return error.NoMemory };
+    self.* = .{ .main_path = owned_path, .main_dir = try canonicalDir(main_path) };
     errdefer allocator.free(self.main_dir);
     if (available) {
         if (try readNodeState(main_path)) |state| {
@@ -79,6 +82,23 @@ pub fn load(main_path: []const u8) Error!*Routing {
         }
     }
     return self;
+}
+
+/// Main's directory as `realpath` gives it, or as `main_path` spells it
+/// where it does not resolve (no realpath on the target, or no directory).
+fn canonicalDir(main_path: []const u8) Error![]u8 {
+    const allocator = std.heap.c_allocator;
+    const dir = std.fs.path.dirname(main_path) orelse ".";
+    if (comptime available) {
+        var dir_buffer: [std.c.PATH_MAX]u8 = undefined;
+        if (std.fmt.bufPrintSentinel(&dir_buffer, "{s}", .{dir}, 0)) |dir_z| {
+            var resolved_buffer: [std.c.PATH_MAX]u8 = undefined;
+            if (std.c.realpath(dir_z.ptr, &resolved_buffer)) |resolved| {
+                return allocator.dupe(u8, std.mem.span(resolved)) catch error.NoMemory;
+            }
+        } else |_| {}
+    }
+    return allocator.dupe(u8, dir) catch error.NoMemory;
 }
 
 fn destroyRouting(value: ?*anyopaque) callconv(.c) void {
@@ -127,6 +147,14 @@ pub fn resolve(routing: *const Routing, row: Row, buffer: []u8) Error![]const u8
     if (!available) return row.path;
     if (mutated("route-no-override")) return row.path;
     const o = matching(routing, row) orelse return row.path;
+    return overridePath(routing, o, buffer);
+}
+
+/// The file an override names: its relative path joined to main's
+/// (canonical) directory. Path adoption writes exactly this into main's
+/// row, so the resolver returns the same string before and after it
+/// (invariant P).
+pub fn overridePath(routing: *const Routing, o: *const node_state.Override, buffer: []u8) Error![]const u8 {
     return std.fmt.bufPrint(buffer, "{s}/{s}", .{ routing.main_dir, o.path() }) catch error.CantOpen;
 }
 
@@ -135,11 +163,18 @@ pub fn matching(routing: *const Routing, row: Row) ?*const node_state.Override {
     if (!available) return null;
     const node = routing.node orelse return null;
     const o = node.findOverride(row.slot) orelse return null;
-    if (!std.mem.eql(u8, o.kind.role(), row.role)) return null;
-    if (!std.mem.eql(u8, o.name(), row.name)) return null;
-    if (!hexEquals(&o.store_id, row.store_id) and !mutated("route-any-store")) return null;
-    if (!hexEquals(&o.bound_set_id, row.bound_set_id)) return null;
-    return o;
+    return if (keyMatches(o, row)) o else null;
+}
+
+/// Whether the override `o` applies to `row`: every key field matches.
+pub fn keyMatches(o: *const node_state.Override, row: Row) bool {
+    if (!available) return false;
+    if (o.slot != row.slot) return false;
+    if (!std.mem.eql(u8, o.kind.role(), row.role)) return false;
+    if (!std.mem.eql(u8, o.name(), row.name)) return false;
+    if (!hexEquals(&o.store_id, row.store_id) and !mutated("route-any-store")) return false;
+    if (!hexEquals(&o.bound_set_id, row.bound_set_id)) return false;
+    return true;
 }
 
 /// Whether the 64 hexadecimal characters `text` (either case) are `raw`.

@@ -33,7 +33,7 @@ pub const Error = error{ Io, UnsupportedZovaVersion, NodeStateCorrupt };
 pub const magic = "ZOVANODE";
 pub const format_version: u32 = 1;
 pub const header_len = 160;
-pub const override_fixed_len = 80;
+pub const override_fixed_len = 84;
 pub const crc_len = 4;
 /// Bound stores occupy slots 1..30 (D14), so at most 30 overrides.
 pub const max_overrides = 30;
@@ -70,10 +70,7 @@ pub const StoreKind = enum(u32) {
     }
 
     pub fn fromRole(text: []const u8) ?StoreKind {
-        inline for (@typeInfo(StoreKind).@"enum".fields) |field| {
-            if (std.mem.eql(u8, text, field.name)) return @field(StoreKind, field.name);
-        }
-        return null;
+        return std.meta.stringToEnum(StoreKind, text);
     }
 };
 
@@ -83,7 +80,7 @@ pub const StoreKind = enum(u32) {
 pub const Override = struct {
     slot: u8,
     kind: StoreKind,
-    incarnation: u32,
+    incarnation: u64,
     store_id: [32]u8,
     bound_set_id: [32]u8,
     name_len: u8,
@@ -99,7 +96,7 @@ pub const Override = struct {
         return self.path_buf[0..self.path_len];
     }
 
-    pub fn init(slot: u8, kind: StoreKind, store_name: []const u8, store_id: [32]u8, bound_set_id: [32]u8, incarnation: u32, relative_path: []const u8) error{InvalidArgument}!Override {
+    pub fn init(slot: u8, kind: StoreKind, store_name: []const u8, store_id: [32]u8, bound_set_id: [32]u8, incarnation: u64, relative_path: []const u8) error{InvalidArgument}!Override {
         if (slot < 1 or slot > max_overrides) return error.InvalidArgument;
         if (store_name.len == 0 or store_name.len > max_name_len) return error.InvalidArgument;
         if (!validPath(relative_path)) return error.InvalidArgument;
@@ -258,11 +255,12 @@ pub fn encode(state: *const State, out: []u8) void {
         @memset(rec, 0);
         put32(rec, 0, o.slot);
         put32(rec, 4, @backingInt(o.kind));
-        put32(rec, 8, o.incarnation);
-        std.mem.writeInt(u16, rec[12..14], o.name_len, .little);
-        std.mem.writeInt(u16, rec[14..16], o.path_len, .little);
-        @memcpy(rec[16..48], &o.store_id);
-        @memcpy(rec[48..80], &o.bound_set_id);
+        // Mutation `node-incarnation-u32`: the record's former 4-byte width.
+        put64(rec, 8, if (cwal.fault.mutated("node-incarnation-u32")) @as(u32, @truncate(o.incarnation)) else o.incarnation);
+        std.mem.writeInt(u16, rec[16..18], o.name_len, .little);
+        std.mem.writeInt(u16, rec[18..20], o.path_len, .little);
+        @memcpy(rec[20..52], &o.store_id);
+        @memcpy(rec[52..84], &o.bound_set_id);
         off += override_fixed_len;
         @memcpy(out[off..][0..o.name_len], o.name());
         off += o.name_len;
@@ -316,14 +314,14 @@ pub fn decode(bytes: []const u8) Error!State {
         if (slot < 1 or slot > max_overrides or slot <= previous) return error.NodeStateCorrupt;
         previous = slot;
         const kind = std.enums.fromInt(StoreKind, get32(rec, 4)) orelse return error.NodeStateCorrupt;
-        const name_len = std.mem.readInt(u16, rec[12..14], .little);
-        const path_len = std.mem.readInt(u16, rec[14..16], .little);
+        const name_len = std.mem.readInt(u16, rec[16..18], .little);
+        const path_len = std.mem.readInt(u16, rec[18..20], .little);
         off += override_fixed_len;
         if (off + @as(usize, name_len) + path_len > crc_off) return error.NodeStateCorrupt;
         const store_name = bytes[off..][0..name_len];
         const p = bytes[off + name_len ..][0..path_len];
         off += @as(usize, name_len) + path_len;
-        state.overrides[i] = Override.init(@intCast(slot), kind, store_name, rec[16..48].*, rec[48..80].*, get32(rec, 8), p) catch return error.NodeStateCorrupt;
+        state.overrides[i] = Override.init(@intCast(slot), kind, store_name, rec[20..52].*, rec[52..84].*, get64(rec, 8), p) catch return error.NodeStateCorrupt;
         mask |= @as(u32, 1) << @intCast(slot);
     }
     if (off != crc_off) return error.NodeStateCorrupt;
