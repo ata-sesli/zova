@@ -50,6 +50,11 @@
 //! the end, owned tracking passes to another build of the table, stays if
 //! someone else registered a consumer, and is removed otherwise.
 //!
+//! Lock waits (`ShortPoll`): a batch tries for the write lock every 100 µs
+//! up to the connection's busy timeout. Writers that hold the write lock
+//! without pause can still starve a build; its batch then fails with `Busy`
+//! and may be retried. The public build call (I4) must say so.
+//!
 //! Every batch checks that the index's catalog row is the one the build
 //! last wrote (name, table and statement) before it writes the b-tree: an
 //! index dropped, replaced or moved by a rename fails the build
@@ -149,6 +154,13 @@ pub const Mutation = enum {
     /// `backlog-key-order`: the backlog is popped in row-key order, not
     /// entry order.
     backlog_key_order,
+    /// `busy-default`: lock waits keep the connection's busy handler.
+    busy_default,
+    /// `busy-no-deadline`: the short poll ignores the busy timeout.
+    busy_no_deadline,
+    /// `busy-timeout-lost`: a build call leaves the connection without its
+    /// busy timeout.
+    busy_timeout_lost,
 };
 
 pub const Options = struct {
@@ -257,6 +269,9 @@ pub const Build = struct {
     pub fn start(allocator: std.mem.Allocator, db: *sqlite.Database, tracker: *Tracker, sql: []const u8, options: Options) Error!?*Build {
         if (c.sqlite3_get_autocommit(db.handle) == 0) return error.InvalidArgument;
         if (options.min_batch == 0 or options.min_batch > options.max_batch or options.batch_budget_us == 0) return error.InvalidArgument;
+        var poll: ShortPoll = undefined;
+        try poll.install(db, options.mutation);
+        defer poll.restore();
         var parsed = try parseCreateIndex(allocator, sql);
         defer parsed.deinit(allocator);
         const p = &parsed;
@@ -370,6 +385,9 @@ pub const Build = struct {
     /// (and tracking, if the build started it) is gone then.
     pub fn step(self: *Build) Error!bool {
         if (self.done) return true;
+        var poll: ShortPoll = undefined;
+        try poll.install(self.db, self.options.mutation);
+        defer poll.restore();
         const t0 = monotonicNs();
         const last = self.batchOnce() catch |err| switch (err) {
             // The consumer expired (budgets, lag): the log no longer holds
@@ -1325,6 +1343,51 @@ fn writeLayoutIndexSql(w: *std.Io.Writer, p: *const Parsed, table: []const u8) !
     try writeIdent(w, table);
     try w.writeAll(p.list_and_rest);
 }
+
+/// The build's lock waits: a try every 100 µs until the connection's busy
+/// timeout. SQLite's default handler sleeps 1 ms, rising to 100 ms, between
+/// tries, so a build waiting behind writers that commit back to back almost
+/// never finds the write lock free. Writers that keep the lock busy all the
+/// time starve a build either way. Each build call installs it and restores
+/// the busy timeout (`pragma busy_timeout`) before returning, so a custom
+/// busy handler (`sqlite3_busy_handler`) does not survive a build call. Not
+/// on a CWAL set, which waits in its own way (I3).
+const ShortPoll = struct {
+    const poll_ns = 100 * std.time.ns_per_us;
+
+    db: *sqlite.Database,
+    timeout_ns: u64,
+    first_ns: u64 = 0,
+    mutation: Mutation,
+    installed: bool = false,
+
+    fn install(p: *ShortPoll, db: *sqlite.Database, mutation: Mutation) Error!void {
+        p.* = .{ .db = db, .timeout_ns = 0, .mutation = mutation };
+        if (mutation == .busy_default or db.coordinator() != null) return;
+        var stmt = try db.prepare("pragma busy_timeout");
+        defer stmt.deinit();
+        if (try stmt.step() != .row) return error.Misuse;
+        p.timeout_ns = @as(u64, @intCast(@max(stmt.columnInt64(0), 0))) * std.time.ns_per_ms;
+        _ = c.sqlite3_busy_handler(db.handle, wait, p);
+        p.installed = true;
+    }
+
+    fn restore(p: *ShortPoll) void {
+        if (!p.installed) return;
+        const ms = if (p.mutation == .busy_timeout_lost) 0 else p.timeout_ns / std.time.ns_per_ms;
+        _ = c.sqlite3_busy_timeout(p.db.handle, @intCast(ms));
+    }
+
+    fn wait(context: ?*anyopaque, count: c_int) callconv(.c) c_int {
+        const p: *ShortPoll = @ptrCast(@alignCast(context.?));
+        const now = monotonicNs();
+        if (count == 0) p.first_ns = now;
+        if (p.mutation != .busy_no_deadline and now - p.first_ns >= p.timeout_ns) return 0;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        std.Io.Clock.Duration.sleep(.{ .raw = .fromNanoseconds(poll_ns), .clock = .awake }, io) catch {};
+        return 1;
+    }
+};
 
 fn monotonicNs() u64 {
     const ts = std.Io.Clock.now(.awake, std.Io.Threaded.global_single_threaded.io());

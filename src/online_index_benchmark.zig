@@ -1,21 +1,29 @@
 //! Bounded online index build benchmark (#412, gate G4). Pass a directory
 //! for the database files, ideally on tmpfs, and run without eatmydata.
 //!
-//! `<directory> [rows] [passes] [budget_ms] [shape] [max_writers]`
+//! `<directory> [rows] [passes] [budget_ms] [shape] [loads]`
 //!
-//! `shape` is `composite`, `partial` or `all`; `max_writers` (default 2)
-//! skips the online variants with more writer threads.
+//! `shape` is `composite`, `partial` or `all`; `loads` is `none` (offline
+//! and online0), `gate` (also saturation and the paced loads) or `all`
+//! (default; also the saturated stress row).
 //!
 //! Each sample builds a fresh plain-WAL Zova database with `rows` rows in
 //! `t(id integer primary key, a integer, b text, c real)`, checkpoints
 //! it, turns automatic checkpoints off, then builds one index:
+//! - saturation: no index; one writer thread on its own handle runs
+//!   one-row transactions (60% updates of `a` and `b`, 20% inserts, 20%
+//!   deletes) back to back for 3 s. Its rate is the pass's single-writer
+//!   saturation, measured first in every pass;
 //! - offline: `CREATE INDEX`, with no writer;
-//! - onlineN (N = 0, 1, 2): `online_index.Build` with N writer threads,
-//!   each on its own handle, running one-row transactions (60% updates of
-//!   `a` and `b`, 20% inserts, 20% deletes) back to back until the build
-//!   ends.
+//! - online0: `online_index.Build` with no writer;
+//! - paced25, paced50, paced75: the build with one writer paced at 25, 50
+//!   and 75% of the pass's saturation (G4's qualification loads, user
+//!   decision 2026-12-13);
+//! - saturated: the build with one writer back to back, a stress row that
+//!   does not gate: such writers can starve a build. Stopped after 60 s.
 //! Every sample also runs one reader thread on its own handle: point reads
-//! of `t` by id.
+//! of `t` by id. The passes rotate the order of the variants after
+//! saturation.
 //!
 //! Index shapes: `composite` = `t(b, a)`; `partial` = an expression and a
 //! DESC column under a WHERE, `t(lower(b) desc, c) where a % 3 <> 0`.
@@ -36,7 +44,11 @@
 //!   (dbstat), writers' frames included.
 //! - start_ms, snap_ms, batch_max_ms, batches_ms (online only): the start
 //!   transaction (index creation), the snapshot reads, the longest
-//!   batch and all batches.
+//!   batch and all batches;
+//! - w_target: the paced writer's target rate;
+//! - starved: 1 when the build did not finish: a batch's lock wait reached
+//!   the 60 s busy timeout, or the build ran past its cap (saturated: 60
+//!   s; paced: 300 s).
 //! The online samples end with `pragma integrity_check`, untimed.
 const std = @import("std");
 const zova = @import("zova.zig");
@@ -51,20 +63,40 @@ const shapes = [_]Shape{
     .{ .name = "partial", .sql = "create index ix on t(lower(b) desc, c) where a % 3 <> 0" },
 };
 
-const Variant = enum { offline, online0, online1, online2 };
+const Variant = enum { saturation, offline, online0, paced25, paced50, paced75, saturated };
+const Loads = enum { none, gate, all };
 
 fn writerCount(v: Variant) usize {
     return switch (v) {
         .offline, .online0 => 0,
-        .online1 => 1,
-        .online2 => 2,
+        .saturation, .paced25, .paced50, .paced75, .saturated => 1,
     };
 }
+
+/// The paced writer's share of saturation, in percent; 0 = back to back.
+fn pacePercent(v: Variant) u64 {
+    return switch (v) {
+        .paced25 => 25,
+        .paced50 => 50,
+        .paced75 => 75,
+        else => 0,
+    };
+}
+
+fn included(v: Variant, loads: Loads) bool {
+    return switch (v) {
+        .offline, .online0 => true,
+        .saturation, .paced25, .paced50, .paced75 => loads != .none,
+        .saturated => loads == .all,
+    };
+}
+
+const saturation_ms = 3000;
 
 const metric_names = [_][]const u8{
     "build_ms", "ratio",    "hold_max_ms",  "wait_max_ms", "batches",  "w_tps",
     "w_p50_us", "w_p99_us", "w_max_ms",     "r_p50_us",    "r_p99_us", "wal_amp",
-    "start_ms", "snap_ms",  "batch_max_ms", "batches_ms",
+    "start_ms", "snap_ms",  "batch_max_ms", "batches_ms",  "w_target", "starved",
 };
 const Metrics = [metric_names.len]f64;
 
@@ -79,6 +111,8 @@ fn nowNs() u64 {
 const Shared = struct {
     path: [:0]const u8,
     rows: i64,
+    /// Writers start a transaction every `interval_ns`; 0 = back to back.
+    interval_ns: u64 = 0,
     ready: std.atomic.Value(usize) = .init(0),
     go: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(bool) = .init(false),
@@ -117,7 +151,17 @@ fn workerRun(shared: *Shared, w: *Worker) !void {
     var next_id: i64 = shared.rows + 1 + @as(i64, @intCast(w.index));
     _ = shared.ready.fetchAdd(1, .acq_rel);
     while (!shared.go.load(.acquire)) std.atomic.spinLoopHint();
+    var next = nowNs();
     while (!shared.stop.load(.acquire)) {
+        if (!w.reader and shared.interval_ns != 0) {
+            // A fixed schedule; a writer late by more than one interval
+            // does not catch up in a burst.
+            next += shared.interval_ns;
+            const now = nowNs();
+            if (next > now) {
+                std.Io.Clock.Duration.sleep(.{ .raw = .fromNanoseconds(@intCast(next - now)), .clock = .awake }, io()) catch {};
+            } else if (now - next > shared.interval_ns) next = now;
+        }
         const id = r.intRangeAtMost(i64, 1, shared.rows);
         const t0 = nowNs();
         if (w.reader) {
@@ -160,7 +204,7 @@ fn quantile(sorted: []const u64, q: usize) f64 {
     return @floatFromInt(sorted[@min(sorted.len - 1, sorted.len * q / 100)]);
 }
 
-fn sample(dir: []const u8, rows: i64, budget_ms: u32, shape: Shape, variant: Variant, pass: usize, out: *Metrics) !void {
+fn sample(dir: []const u8, rows: i64, budget_ms: u32, shape: Shape, variant: Variant, pass: usize, target_tps: f64, out: *Metrics) !void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/oi-{s}-{s}-{d}.zova", .{ dir, shape.name, @tagName(variant), pass }, 0);
     removeDb(path);
@@ -181,7 +225,7 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, shape: Shape, variant: Var
     try raw.exec("pragma wal_checkpoint(truncate)");
     try raw.exec("pragma wal_autocheckpoint = 0");
 
-    var shared: Shared = .{ .path = path, .rows = rows };
+    var shared: Shared = .{ .path = path, .rows = rows, .interval_ns = if (target_tps > 0) @intFromFloat(1e9 / target_tps) else 0 };
     const writers = writerCount(variant);
     var workers: [3]Worker = undefined;
     const count = writers + 1;
@@ -206,14 +250,31 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, shape: Shape, variant: Var
     var wait_ns: u64 = 0;
     var batches: u64 = 0;
     var parts = [4]u64{ 0, 0, 0, 0 };
-    if (variant == .offline) {
+    var starved = false;
+    if (variant == .saturation) {
+        std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(saturation_ms), .clock = .awake }, io()) catch {};
+    } else if (variant == .offline) {
         try raw.exec(shape.sql);
         hold_ns = nowNs() - t0;
     } else {
         const tracker = db.tracker orelse return error.NoTracker;
         const build = (try online.Build.start(std.heap.c_allocator, raw, tracker, shape.sql, .{ .batch_budget_us = budget_ms * 1000 })).?;
         defer build.deinit();
-        try build.run();
+        const cap_ns = @as(u64, if (variant == .saturated) 60 else 300) * std.time.ns_per_s;
+        while (true) {
+            const finished = build.step() catch |err| switch (err) {
+                error.Busy => {
+                    starved = true;
+                    break;
+                },
+                else => return err,
+            };
+            if (finished) break;
+            if (nowNs() - t0 > cap_ns) {
+                starved = true;
+                break;
+            }
+        }
         hold_ns = @max(build.stats.max_batch_ns, build.stats.start_ns);
         wait_ns = build.stats.max_wait_ns;
         batches = build.stats.batches;
@@ -228,8 +289,8 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, shape: Shape, variant: Var
         return err;
     };
     const wal = try walBytes(path) - wal_before;
-    const index_bytes = try int(raw, "select sum(pgsize) from dbstat('main') where name = 'ix'");
-    if (variant != .offline) {
+    const index_bytes = if (variant == .saturation) 0 else try int(raw, "select sum(pgsize) from dbstat('main') where name = 'ix'");
+    if (variant != .offline and variant != .saturation) {
         var stmt = try raw.prepare("pragma integrity_check");
         defer stmt.deinit();
         _ = try stmt.step();
@@ -258,11 +319,13 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, shape: Shape, variant: Var
         if (w_all.items.len == 0) 0 else @as(f64, @floatFromInt(w_all.items[w_all.items.len - 1])) / 1e6,
         quantile(reads, 50) / 1e3,
         quantile(reads, 99) / 1e3,
-        @as(f64, @floatFromInt(wal)) / @as(f64, @floatFromInt(@max(index_bytes, 1))),
+        if (index_bytes == 0) 0 else @as(f64, @floatFromInt(wal)) / @as(f64, @floatFromInt(index_bytes)),
         @as(f64, @floatFromInt(parts[0])) / 1e6,
         @as(f64, @floatFromInt(parts[1])) / 1e6,
         @as(f64, @floatFromInt(parts[2])) / 1e6,
         @as(f64, @floatFromInt(parts[3])) / 1e6,
+        target_tps,
+        if (starved) 1 else 0,
     };
 }
 
@@ -282,42 +345,49 @@ fn median(values: []f64) f64 {
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        std.debug.print("usage: {s} <directory> [rows] [passes] [budget_ms] [composite|partial|all] [max_writers]\n", .{args[0]});
+        std.debug.print("usage: {s} <directory> [rows] [passes] [budget_ms] [composite|partial|all] [none|gate|all]\n", .{args[0]});
         return error.InvalidArgument;
     }
     const dir = args[1];
     const rows = if (args.len > 2) try std.fmt.parseInt(i64, args[2], 10) else 1_000_000;
     const passes = if (args.len > 3) try std.fmt.parseInt(usize, args[3], 10) else 3;
     const budget_ms = if (args.len > 4) try std.fmt.parseInt(u32, args[4], 10) else 50;
-    const max_writers = if (args.len > 6) try std.fmt.parseInt(usize, args[6], 10) else 2;
+    const loads = if (args.len > 6) std.meta.stringToEnum(Loads, args[6]) orelse return error.InvalidArgument else .all;
     if (passes == 0 or passes > max_passes) return error.InvalidArgument;
     try std.Io.Dir.cwd().createDirPath(io(), dir);
     const variants = std.enums.values(Variant);
+    const offline = @backingInt(Variant.offline);
+    const rotated = variants.len - 1;
     var results: [shapes.len][variants.len][metric_names.len][max_passes]f64 = undefined;
-    std.debug.print("rows {d}, passes {d}, batch budget {d} ms\n", .{ rows, passes, budget_ms });
+    std.debug.print("rows {d}, passes {d}, batch budget {d} ms, loads {s}\n", .{ rows, passes, budget_ms, @tagName(loads) });
     for (shapes, 0..) |shape, s| {
         if (args.len > 5 and !std.mem.eql(u8, args[5], "all") and !std.mem.eql(u8, args[5], shape.name)) continue;
         for (0..passes) |pass| {
+            var saturation_tps: f64 = 0;
             for (0..variants.len) |offset| {
-                const v = (pass + offset) % variants.len;
-                if (writerCount(variants[v]) > max_writers) continue;
+                // Saturation first, then the others rotated by pass.
+                const v = if (offset == 0) 0 else 1 + (pass + offset - 1) % rotated;
+                const variant = variants[v];
+                if (!included(variant, loads)) continue;
+                const target = @as(f64, @floatFromInt(pacePercent(variant))) / 100 * saturation_tps;
                 var out: Metrics = undefined;
-                try sample(dir, rows, budget_ms, shape, variants[v], pass, &out);
+                try sample(dir, rows, budget_ms, shape, variant, pass, target, &out);
+                if (variant == .saturation) saturation_tps = out[5];
                 for (out, 0..) |value, m| results[s][v][m][pass] = value;
-                std.debug.print("  {s} pass {d}/{d} {s}: build {d:.1} ms, hold max {d:.1} ms\n", .{ shape.name, pass + 1, passes, @tagName(variants[v]), out[0], out[2] });
+                std.debug.print("  {s} pass {d}/{d} {s}: build {d:.1} ms, hold max {d:.1} ms, writer {d:.0}/{d:.0} tps{s} | load {s}\n", .{ shape.name, pass + 1, passes, @tagName(variant), out[0], out[2], out[5], out[16], if (out[17] != 0) " STARVED" else "", loadavg() });
             }
-            for (0..variants.len) |v| if (writerCount(variants[v]) <= max_writers) {
-                results[s][v][1][pass] = results[s][v][0][pass] / results[s][0][0][pass];
+            for (0..variants.len) |v| if (included(variants[v], loads)) {
+                results[s][v][1][pass] = if (variants[v] == .saturation) 0 else results[s][v][0][pass] / results[s][offline][0][pass];
             };
         }
-        std.debug.print("\n{s}: {s}\n{s:<9}", .{ shape.name, shape.sql, "variant" });
+        std.debug.print("\n{s}: {s}\n{s:<10}", .{ shape.name, shape.sql, "variant" });
         for (metric_names) |name| std.debug.print(" {s:>11}", .{name});
         std.debug.print("\n", .{});
         for (variants, 0..) |variant, v| {
-            if (writerCount(variant) > max_writers) continue;
-            std.debug.print("{s:<9}", .{@tagName(variant)});
+            if (!included(variant, loads)) continue;
+            std.debug.print("{s:<10}", .{@tagName(variant)});
             for (0..metric_names.len) |m| std.debug.print(" {d:>11.2}", .{median(results[s][v][m][0..passes])});
-            std.debug.print("\n{s:<9}", .{"  spread"});
+            std.debug.print("\n{s:<10}", .{"  spread"});
             for (0..metric_names.len) |m| {
                 const values = results[s][v][m][0..passes];
                 std.debug.print(" {d:>11.2}", .{std.mem.max(f64, values) - std.mem.min(f64, values)});
@@ -325,4 +395,18 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("\n", .{});
         }
     }
+}
+
+/// The first three fields of /proc/loadavg, or "?".
+fn loadavg() []const u8 {
+    const S = struct {
+        var buf: [64]u8 = undefined;
+    };
+    const text = std.Io.Dir.cwd().readFile(io(), "/proc/loadavg", &S.buf) catch return "?";
+    var end: usize = 0;
+    var fields: usize = 0;
+    while (end < text.len and fields < 3) : (end += 1) {
+        if (text[end] == ' ') fields += 1;
+    }
+    return std.mem.trimEnd(u8, text[0..end], " ");
 }

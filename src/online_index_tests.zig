@@ -697,6 +697,112 @@ fn stateFollows(mutation: online.Mutation) !bool {
     return consumed_seen and try m.int("select count(*) from _zova_index_builds", .{}) == 0;
 }
 
+fn nowNs() u64 {
+    return @intCast(std.Io.Clock.now(.awake, std.Io.Threaded.global_single_threaded.io()).nanoseconds);
+}
+
+/// Another connection holding the write lock for `hold_ms`.
+const LockHolder = struct {
+    path: [:0]const u8,
+    hold_ms: i64,
+    held: std.atomic.Value(bool) = .init(false),
+    released_ns: std.atomic.Value(u64) = .init(0),
+    err: ?anyerror = null,
+
+    fn run(h: *LockHolder) void {
+        h.hold() catch |err| {
+            h.err = err;
+            h.held.store(true, .release);
+        };
+    }
+
+    fn hold(h: *LockHolder) !void {
+        var db = try sqlite.Database.open(h.path);
+        defer db.deinit();
+        try db.exec("begin immediate");
+        h.held.store(true, .release);
+        std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(h.hold_ms), .clock = .awake }, std.Io.Threaded.global_single_threaded.io()) catch {};
+        try db.exec("commit");
+        h.released_ns.store(nowNs(), .release);
+    }
+};
+
+const LockWait = struct {
+    /// The step's error, if it failed.
+    err: ?anyerror,
+    /// From the holder's commit to the end of the step that waited for it.
+    after_release_ns: u64,
+    /// From the start of that step to its end.
+    step_ns: u64,
+    /// The builder connection's busy timeout after the step.
+    timeout_ms: i64,
+};
+
+/// One build step while another connection holds the write lock for
+/// `hold_ms`, with the builder connection's busy timeout `timeout_ms`.
+/// The build then completes once the lock is free.
+fn lockWait(mutation: online.Mutation, hold_ms: i64, timeout_ms: u32) !LockWait {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/wait.db", .{tmp.sub_path[0..]}, 0);
+    var m = try Conn.file(path);
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    var w: Workload = .{ .rng = .init(19), .shape = .ipk, .rows = 200 };
+    try w.fill(&m);
+    try m.db.setBusyTimeout(timeout_ms);
+    var options = fixed_25;
+    options.mutation = mutation;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
+    defer build.deinit();
+
+    var holder: LockHolder = .{ .path = path, .hold_ms = hold_ms };
+    const thread = try std.Thread.spawn(.{}, LockHolder.run, .{&holder});
+    while (!holder.held.load(.acquire)) std.atomic.spinLoopHint();
+    if (holder.err) |err| {
+        thread.join();
+        return err;
+    }
+    const t0 = nowNs();
+    const stepped = build.step();
+    const end = nowNs();
+    thread.join();
+    if (holder.err) |err| return err;
+    const result: LockWait = .{
+        .err = if (stepped) |_| null else |err| err,
+        .after_release_ns = end -| holder.released_ns.load(.acquire),
+        .step_ns = end - t0,
+        .timeout_ms = try m.int("pragma busy_timeout", .{}),
+    };
+    try build.run();
+    try testing.expect(try equalsOffline(&m, specs[0]));
+    return result;
+}
+
+test "online index: a build waiting for the write lock polls in short steps" {
+    // SQLite's default handler, past 228 ms of waiting, tries again only
+    // every 100 ms: a lock freed at 240 ms is taken about 90 ms late.
+    const short = try lockWait(.none, 240, 5000);
+    try testing.expectEqual(@as(?anyerror, null), short.err);
+    try testing.expect(short.after_release_ns < 60 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(i64, 5000), short.timeout_ms);
+    const default = try lockWait(.busy_default, 240, 5000);
+    try testing.expectEqual(@as(?anyerror, null), default.err);
+    try testing.expect(default.after_release_ns >= 60 * std.time.ns_per_ms);
+}
+
+test "online index: the short poll keeps the busy timeout and restores it" {
+    const timed_out = try lockWait(.none, 600, 50);
+    try testing.expectEqual(@as(?anyerror, error.Busy), timed_out.err);
+    try testing.expect(timed_out.step_ns < 400 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(i64, 50), timed_out.timeout_ms);
+    // busy-no-deadline: the step waits for the holder and succeeds.
+    try testing.expectEqual(@as(?anyerror, null), (try lockWait(.busy_no_deadline, 600, 50)).err);
+    // busy-timeout-lost: the connection is left without its timeout.
+    try testing.expectEqual(@as(i64, 0), (try lockWait(.busy_timeout_lost, 600, 50)).timeout_ms);
+}
+
 test "online index: the build state follows every batch" {
     try testing.expect(try stateFollows(.none));
     try testing.expect(!try stateFollows(.no_state_row));

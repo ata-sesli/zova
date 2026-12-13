@@ -229,6 +229,14 @@ database.
     next batch. The partial index stays valid and maintained; dropping it
     lets a later build of that name start again.
 
+  Each batch is a short write transaction between the writers'. The build
+  waits for the write lock by trying every 100 µs, up to the connection's
+  busy timeout, instead of SQLite's default waits of up to 100 ms. Writers
+  that hold the write lock without pause, one transaction straight after
+  another, can still starve a build: its batch then fails as busy when the
+  timeout expires. The partial index stays valid, and the build can try the
+  batch again.
+
 ## Status
 
 `trackingStatus(table, physical_pages)` reads, in one transaction:
