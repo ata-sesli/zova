@@ -20,6 +20,9 @@ const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const Database = zova.Database;
 const max_slots = format.max_entries;
 
+
+/// A history id no node state names (a foreign writer or a restored main).
+const foreign_history: replication_identity.HistoryId = @splat(0x5a);
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
@@ -397,7 +400,7 @@ test "a main whose history id changed outside the history is a discontinuity at 
         // Main's history id changes without the history (as a foreign
         // writer or a restored main would change it).
         try db.sqlite_db.beginImmediate();
-        _ = try replication_identity.mint(&db.sqlite_db);
+        try replication_identity.write(&db.sqlite_db, &foreign_history);
         try db.sqlite_db.commit();
         try testing.expect(!(try db.replicationStatus(testing.allocator)).invalidated);
     }
@@ -425,7 +428,10 @@ test "a main whose history id changed outside the history is a discontinuity at 
     try testing.expect(!fresh.invalidated);
     try testing.expectEqual(@as(u64, 0), fresh.last_k);
     try testing.expect(!std.mem.eql(u8, &old, &fresh.history_id));
-    try testing.expectEqualSlices(u8, &(try mainHistoryId(&db)), &fresh.history_id);
+    // The re-mint wrote the node state only (#402): main adopts the new
+    // history in a commit of its own, at the next open or producer pass.
+    try testing.expect(fresh.history_adoption_pending);
+    try testing.expectEqualSlices(u8, &foreign_history, &(try mainHistoryId(&db)));
     try testing.expectEqual(@as(usize, 0), try segmentCount(set.main));
     try testing.expectError(error.ReplicationHistoryMismatch, db.readEnvelope(testing.allocator, old, 1));
 
@@ -443,10 +449,11 @@ test "a main whose history id changed outside the history is a discontinuity at 
     try images.expectMatches(0, set.main);
     try images.expectMatches(store_slot, set.store);
 
-    // A new handle continues the new history.
+    // A new handle adopts and continues the new history.
     db.deinit();
     db = try open(set.main);
     try testing.expect(!(try db.replicationStatus(testing.allocator)).invalidated);
+    try testing.expectEqualSlices(u8, &fresh.history_id, &(try mainHistoryId(&db)));
     try db.exec("insert into t values (9, 10)");
     try testing.expectEqual(@as(u64, 2), try cut(&db));
     {
@@ -677,7 +684,8 @@ test "a re-mint stopped after either commit leaves the history invalidated until
         try db.remintHistory();
         const fresh = try db.replicationStatus(testing.allocator);
         try testing.expect(!fresh.invalidated);
-        try testing.expectEqualSlices(u8, &(try mainHistoryId(&db)), &fresh.history_id);
+        try testing.expect(fresh.history_adoption_pending);
+        try testing.expectEqualSlices(u8, &(try mainHistoryId(&db)), &fresh.main_history_id.?);
         try db.exec("insert into t values (3, 4)");
         try testing.expectEqual(@as(u64, 1), try cut(&db));
     }
@@ -698,7 +706,7 @@ test "a discontinuity found at open that cannot be recorded fails the open (fail
         try testing.expectEqual(@as(u64, 1), try cut(&db));
         // Main's history id changes without the history.
         try db.sqlite_db.beginImmediate();
-        _ = try replication_identity.mint(&db.sqlite_db);
+        try replication_identity.write(&db.sqlite_db, &foreign_history);
         try db.sqlite_db.commit();
     }
     // The record of the discontinuity reaches the file but not the disk:

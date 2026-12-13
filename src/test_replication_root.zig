@@ -49,3 +49,7 @@ test "replication_map_tests suite" {
 test "database_replication_protection_tests suite" {
     _ = @import("database_replication_protection_tests.zig");
 }
+
+test "replication_node_state_tests suite" {
+    _ = @import("replication_node_state_tests.zig");
+}

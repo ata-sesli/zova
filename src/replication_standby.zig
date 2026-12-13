@@ -41,6 +41,8 @@ const cwal_set = @import("database/cwal_set.zig");
 const map_module = @import("replication_map.zig");
 const commit_protocol = @import("database/commit_protocol.zig");
 const replication_identity = @import("database/replication_identity.zig");
+const node_state = @import("cwal/node_state.zig");
+const filesystem = @import("database/filesystem.zig");
 
 const Sidecar = sidecar_module.Sidecar;
 const syncDir = sidecar_module.syncDir;
@@ -132,7 +134,43 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
     try copyBootstrapMember(bootstrap_dir, record.cut.members[0], try memberPath(&main_buffer, main_path, 0, record.cut.members[0].incarnation));
     sidecar_module.crashPoint("create-main");
     try syncDir(sidecar_module.parentOf(sidecar_dir));
+    // Before the apply record, so a standby with a record always has one.
+    try writeStandbyNode(main_buffer[0..main_path.len :0], record.history_id);
     try Sidecar.createRecord(main_path, &record);
+}
+
+/// The standby's node state (#402): a node of its own, on main's
+/// installation (main's file must exist), following `history_id`.
+pub fn writeStandbyNode(main_path: [:0]const u8, history_id: [16]u8) Error!void {
+    const id = cwal.fileId(main_path.ptr) orelse return error.Io;
+    var node: node_state.State = .{ .node_id = node_state.newNodeId(), .install_dev = id.dev, .install_ino = id.ino, .role = .standby, .current = history_id };
+    node_state.write(main_path, &node) catch return error.Io;
+}
+
+/// A standby opens only on the node that created it (#402, r3-decisions
+/// 7.6): its node state says `standby` (or `promoted`, after a promotion's
+/// commit that a crash stopped) and names main's installation. A file-level
+/// copy of a standby, or one without node state, is refused: its sidecar
+/// and envelope store belong to the original, which a copy must not follow
+/// the source as. Create the copy again from a bootstrap.
+pub fn checkNode(main_path: []const u8) Error!void {
+    if (cwal.fault.mutated("standby-copy-ok")) return;
+    const read = node_state.read(main_path) catch |err| return switch (err) {
+        error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
+        error.NodeStateCorrupt => refuseCopy(main_path, "its node state is damaged"),
+        else => error.Io,
+    };
+    const node = read orelse return refuseCopy(main_path, "it has no node state");
+    if (node.role != .standby and node.role != .promoted) return refuseCopy(main_path, "its node state is not a standby's");
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const main_z = std.fmt.bufPrintSentinel(&buffer, "{s}", .{main_path}, 0) catch return error.Io;
+    const id = cwal.fileId(main_z.ptr) orelse return error.Io;
+    if (node.install_dev != id.dev or node.install_ino != id.ino) return refuseCopy(main_path, "it was copied, restored or moved from where it was created");
+}
+
+fn refuseCopy(main_path: []const u8, why: []const u8) Error {
+    filesystem.setDetail(error.ReplicationNeedsBootstrap, "{s} cannot open as a standby: {s}; create it again from a bootstrap", .{ main_path, why });
+    return error.ReplicationNeedsBootstrap;
 }
 
 fn readBootstrapPosition(path: [:0]const u8) Error!Record {
@@ -200,6 +238,7 @@ pub const Applier = struct {
 
     /// Open the standby whose main file is `main_path` and recover it.
     pub fn open(allocator: std.mem.Allocator, main_path: []const u8, options: Options) Error!Applier {
+        try checkNode(main_path);
         const owned = allocator.dupeSentinel(u8, main_path, 0) catch return error.NoMemory;
         errdefer allocator.free(owned);
         var sidecar = try Sidecar.open(allocator, main_path);
@@ -311,6 +350,8 @@ pub const Applier = struct {
 
         try self.commitPromotion(stores_dir);
         sidecar_module.crashPoint("promote-commit");
+        // Interim until #406 (X3): the node records the ended history.
+        try self.markPromoted(promoted);
         try raiseMarkerCounter(conn);
         alone = false;
         try conn.releaseAlone();
@@ -324,6 +365,14 @@ pub const Applier = struct {
         sidecar_module.crashPoint("promote-retire");
         removeSidecarFiles(stores_dir);
         return promoted;
+    }
+
+    fn markPromoted(self: *Applier, promoted: Position) Error!void {
+        var node = (node_state.read(self.main_path) catch return error.Io) orelse return error.Io;
+        node.role = .promoted;
+        node.current = null;
+        node.ended = .{ .history_id = promoted.history_id, .k = promoted.k };
+        node_state.write(self.main_path, &node) catch return error.Io;
     }
 
     fn writeFence(self: *Applier) Error!void {

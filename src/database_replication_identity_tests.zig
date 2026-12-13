@@ -32,7 +32,7 @@ test "a history id parses only as 32 lowercase hex characters and formats back" 
     }) |bad| try std.testing.expect(replication_identity.parse(bad) == null);
 }
 
-test "mint writes a fresh history id inside the caller's transaction" {
+test "write stores a history id inside the caller's transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -43,25 +43,24 @@ test "mint writes a fresh history id inside the caller's transaction" {
     var raw = try sqlite.Database.open(path);
     defer raw.deinit();
     try std.testing.expect(try replication_identity.read(&raw) == null);
+    const first: replication_identity.HistoryId = @splat(0x11);
+    const second: replication_identity.HistoryId = @splat(0x22);
     try raw.exec("begin");
-    const first = try replication_identity.mint(&raw);
+    try replication_identity.write(&raw, &first);
     try raw.exec("rollback");
     try std.testing.expect(try replication_identity.read(&raw) == null);
 
     try raw.exec("begin");
-    const second = try replication_identity.mint(&raw);
+    try replication_identity.write(&raw, &first);
     try raw.exec("commit");
-    try std.testing.expect(!std.mem.eql(u8, &first, &second));
-    try std.testing.expectEqualSlices(u8, &second, &(try replication_identity.read(&raw)).?);
-
+    try std.testing.expectEqualSlices(u8, &first, &(try replication_identity.read(&raw)).?);
     try raw.exec("begin");
-    const third = try replication_identity.mint(&raw);
+    try replication_identity.write(&raw, &second);
     try raw.exec("commit");
-    try std.testing.expect(!std.mem.eql(u8, &second, &third));
-    try std.testing.expectEqualSlices(u8, &third, &(try replication_identity.read(&raw)).?);
+    try std.testing.expectEqualSlices(u8, &second, &(try replication_identity.read(&raw)).?);
 }
 
-test "a cwal-2-repl set needs a well-formed history id; any history id must be well formed" {
+test "any history id must be well formed; the retired cwal-2-repl protocol value is refused" {
     if (!cwal_available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -71,8 +70,8 @@ test "a cwal-2-repl set needs a well-formed history id; any history id must be w
         var db = try Database.create(path);
         db.deinit();
     }
-    // A cwal-2 set may carry a well-formed id (enable and disable order
-    // their steps in #359).
+    // The node state decides replication (#402): a set with replication
+    // off may keep a well-formed main history id.
     try execRaw(path, "insert into _zova_meta (key, value) values ('history_id', '00112233445566778899aabbccddeeff'); pragma wal_checkpoint(truncate)");
     {
         var db = try Database.open(path);
@@ -81,17 +80,16 @@ test "a cwal-2-repl set needs a well-formed history id; any history id must be w
     try execRaw(path, "update _zova_meta set value = '00112233445566778899AABBCCDDEEFF' where key = 'history_id'; pragma wal_checkpoint(truncate)");
     try std.testing.expectError(error.NotZovaDatabase, Database.open(path));
     try std.testing.expectError(error.NotZovaDatabase, Database.openWithOptions(path, .{ .read_only = true }));
-
-    try execRaw(path, "update _zova_meta set value = 'cwal-2-repl' where key = 'commit_protocol'; delete from _zova_meta where key = 'history_id'; pragma wal_checkpoint(truncate)");
-    try std.testing.expectError(error.NotZovaDatabase, Database.open(path));
-    try std.testing.expectError(error.NotZovaDatabase, Database.openWithOptions(path, .{ .read_only = true }));
-    // The raw probe still reports what main declares.
-    try std.testing.expectEqual(zova.CommitProtocolProbe.cwal2_repl, try zova.classifyCommitProtocol(path));
-
-    try execRaw(path, "insert into _zova_meta (key, value) values ('history_id', '0011223344556677'); pragma wal_checkpoint(truncate)");
+    try execRaw(path, "update _zova_meta set value = '0011223344556677' where key = 'history_id'; pragma wal_checkpoint(truncate)");
     try std.testing.expectError(error.NotZovaDatabase, Database.open(path));
 
-    try execRaw(path, "update _zova_meta set value = '00112233445566778899aabbccddeeff' where key = 'history_id'; pragma wal_checkpoint(truncate)");
+    // Unreleased format-16 builds declared `cwal-2-repl`; replication is
+    // node-local now and the value is unknown (#402).
+    try execRaw(path, "update _zova_meta set value = '00112233445566778899aabbccddeeff' where key = 'history_id'; update _zova_meta set value = 'cwal-2-repl' where key = 'commit_protocol'; pragma wal_checkpoint(truncate)");
+    try std.testing.expectError(error.UnsupportedZovaVersion, Database.open(path));
+    try std.testing.expectEqual(zova.CommitProtocolProbe.unsupported, try zova.classifyCommitProtocol(path));
+
+    try execRaw(path, "update _zova_meta set value = 'cwal-2' where key = 'commit_protocol'; pragma wal_checkpoint(truncate)");
     var db = try Database.open(path);
     defer db.deinit();
     try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());

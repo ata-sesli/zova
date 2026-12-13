@@ -523,6 +523,7 @@ const max_standby_open_attempts = 100;
 /// lost it, and its routing and history cannot be known. A set that never
 /// enabled replication has neither and needs no node state.
 fn refuseMissingNodeState(path: [:0]const u8) Error!void {
+    if (mutated("node-missing-ok")) return;
     const protected = try isProtected(path);
     const history = blk: {
         var buffer: [std.c.PATH_MAX]u8 = undefined;
@@ -2098,6 +2099,42 @@ pub fn checkHistoryIdentity(conn: *Conn, db: *sqlite.Database) Error!void {
         return;
     }
     conn.replCheckIdentity(current) catch |err| return mapError(err);
+}
+
+/// The node state of the set this handle has open, as last read or
+/// written through this connection (null: none).
+pub fn nodeState(conn: *Conn) Error!?node_state.State {
+    if (!available) return null;
+    return store_routing.nodeOf(conn.db.?);
+}
+
+/// The installation check at a writer's open (#402, r3-decisions 7.6):
+/// the node state belongs to main's installation, the (device, inode) it
+/// records. A file-level copy, a restore or a move across file systems
+/// changes it. Live prepared sidecars of another installation already
+/// failed the open (`cwal.Conn.open`, #407); otherwise the set is a new
+/// node: the history, if any, is invalidated as a discontinuity first, then
+/// the node state takes a new node id and main's identity, so the old
+/// node's pending bind is inert here. Under the gate, re-read: another
+/// handle may have done it.
+pub fn checkInstallation(conn: *Conn) Error!void {
+    if (!available) return;
+    if (conn.role != .writer or conn.replica) return;
+    const cached = (try store_routing.nodeOf(conn.db.?)) orelse return;
+    const id = cwal.fileId(conn.paths[0]) orelse return error.CantOpen;
+    if (cached.install_dev == id.dev and cached.install_ino == id.ino) return;
+    if (mutated("install-skip")) return;
+    conn.lockGate() catch |err| return mapError(err);
+    defer conn.unlockGate();
+    var node = (try store_routing.reloadNode(conn.db.?)) orelse return;
+    if (node.install_dev == id.dev and node.install_ino == id.ino) return;
+    if (node.role == .enabled or node.role == .enabling) {
+        conn.replInvalidateDiscontinuity() catch |err| return mapError(err);
+    }
+    node.node_id = node_state.newNodeId();
+    node.install_dev = id.dev;
+    node.install_ino = id.ino;
+    try writeNode(conn, &node);
 }
 
 /// History adoption (#402, r3-decisions 3.4): commit the node's current

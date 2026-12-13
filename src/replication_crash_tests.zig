@@ -1402,11 +1402,19 @@ test "A2: ENOSPC or EIO at each write or sync of an enable and a disable leaves 
 
 test "an enable and a disable killed at each named step" {
     if (!cwal_set.available) return error.SkipZigTest;
-    const points = [_]struct { [:0]const u8, bool }{
-        .{ "repl_enable_switch", true },            .{ "repl_enable_checkpoints", true },
-        .{ "repl_enable_protect_store", true },     .{ "repl_enable_protect_main", true },
-        .{ "repl_disable_state", false },           .{ "repl_disable_checkpoints", false },
-        .{ "repl_disable_unprotect_store", false }, .{ "repl_disable_unprotect_main", false },
+    // The enable's first node-state write (role `enabling`) and the
+    // disable's (role `disabling`), killed before and after its rename
+    // (#402), then each named step. An enable killed anywhere before its
+    // last node-state write (role `enabled`) is undone; a disable killed
+    // before its first rename stays enabled, and after it is completed.
+    const points = [_]struct { [:0]const u8, bool, bool }{
+        .{ "node-state-written", true, false },            .{ "node-state-renamed", true, false },
+        .{ "repl_enable_switch", true, false },            .{ "repl_enable_checkpoints", true, false },
+        .{ "repl_enable_protect_store", true, false },     .{ "repl_enable_protect_main", true, false },
+        .{ "repl_enable_state", true, false },             .{ "node-state-written", false, true },
+        .{ "node-state-renamed", false, false },           .{ "repl_disable_role", false, false },
+        .{ "repl_disable_state", false, false },           .{ "repl_disable_checkpoints", false, false },
+        .{ "repl_disable_unprotect_store", false, false }, .{ "repl_disable_unprotect_main", false, false },
     };
     for (points) |p| {
         var tmp = testing.tmpDir(.{});
@@ -1416,9 +1424,11 @@ test "an enable and a disable killed at each named step" {
         try createSet(&paths, !p[1]);
         const job: Job = .{ .kind = if (p[1]) .enable else .disable, .main = paths.main };
         try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", p[0] }}, &job));
-        // Before the state file an enable is undone; after the state
-        // file's removal a disable is completed.
-        try testing.expectEqual(false, try checkTransition(&paths));
+        const enabled = checkTransition(&paths) catch |err| {
+            std.debug.print("{s} killed at {s}: {s}\n", .{ if (p[1]) "enable" else "disable", p[0], @errorName(err) });
+            return err;
+        };
+        try testing.expectEqual(p[2], enabled);
     }
 }
 
@@ -2290,4 +2300,118 @@ test "A2 mutations: an unsynced archive, cut, apply record or received envelope 
     try expectCellMutationCaught(CutScenario, "segment", "segment-unsynced-cut");
     try expectCellMutationCaught(ApplyScenario, "record", "record-unsynced");
     try expectCellMutationCaught(ApplyScenario, "store", "store-unsynced-receive");
+}
+
+// ---------------------------------------------------------------------
+// #402 guards and their mutations: each check passes, and fails with the
+// named defect (CWAL_MUTATE, set in this hooked build directly).
+// ---------------------------------------------------------------------
+
+const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else struct {};
+
+fn nodeSet(tmp: *std.testing.TmpDir, buffer: []u8) ![:0]const u8 {
+    const main = try testingDbPath(buffer, tmp.sub_path[0..], "main.zova");
+    var db = try Database.create(main);
+    defer db.deinit();
+    try db.exec("create table t(x); insert into t values (1)");
+    try db.enableReplication(.{});
+    return main;
+}
+
+/// A re-minted history is adopted by main at the next open.
+fn checkAdoption() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try nodeSet(&tmp, &buffer);
+    {
+        var db = try Database.open(main);
+        defer db.deinit();
+        try db.remintHistory();
+        try testing.expect((try db.replicationStatus(testing.allocator)).history_adoption_pending);
+    }
+    var db = try Database.open(main);
+    defer db.deinit();
+    const status = try db.replicationStatus(testing.allocator);
+    try testing.expect(!status.history_adoption_pending);
+    try testing.expectEqualSlices(u8, &status.history_id, &status.main_history_id.?);
+}
+
+/// A main file replaced in place gets a new node id and invalidates the
+/// history.
+fn checkInstallation() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try nodeSet(&tmp, &buffer);
+    const before = (try node_state.read(main)).?;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, main, testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    try std.Io.Dir.cwd().deleteFile(io, main);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = main, .data = bytes });
+    var db = try Database.open(main);
+    defer db.deinit();
+    try testing.expect(!std.mem.eql(u8, &before.node_id, &(try node_state.read(main)).?.node_id));
+    const status = try db.replicationStatus(testing.allocator);
+    try testing.expect(status.invalidated);
+    try testing.expectEqual(Database.ReplicationInvalidationReason.discontinuity, status.invalidation_reason);
+}
+
+/// A replicated set without node state fails closed.
+fn checkMissingNode() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try nodeSet(&tmp, &buffer);
+    try node_state.remove(main);
+    if (Database.open(main)) |opened| {
+        var db = opened;
+        db.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| try testing.expectEqual(error.CommitSetNeedsRepair, err);
+}
+
+/// A standby whose node state names another installation (a copy) needs a
+/// bootstrap.
+fn checkStandbyCopy(fx: *Fixture) !void {
+    var cell: Cell = undefined;
+    try cell.init();
+    defer cell.deinit();
+    try fx.createStandby(cell.main);
+    var node = (try node_state.read(cell.main)).?;
+    node.install_ino +%= 1;
+    try node_state.write(cell.main, &node);
+    if (replication.Standby.open(testing.allocator, cell.main)) |opened| {
+        var handle = opened;
+        handle.close();
+        return error.TestUnexpectedResult;
+    } else |err| try testing.expectEqual(error.ReplicationNeedsBootstrap, err);
+}
+
+fn expectCaught(mutation: []const u8, result: anyerror!void) !void {
+    if (result) |_| {
+        std.debug.print("mutation {s} not caught\n", .{mutation});
+        return error.MutationNotCaught;
+    } else |_| {}
+}
+
+test "#402 mutations: skipped adoption, skipped installation check, missing node state and a copied standby are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try checkAdoption();
+    try checkInstallation();
+    try checkMissingNode();
+    try checkStandbyCopy(&fx);
+    defer cwal.fault.mutate = "";
+    cwal.fault.mutate = "adopt-skip";
+    try expectCaught("adopt-skip", checkAdoption());
+    cwal.fault.mutate = "install-skip";
+    try expectCaught("install-skip", checkInstallation());
+    cwal.fault.mutate = "node-missing-ok";
+    try expectCaught("node-missing-ok", checkMissingNode());
+    cwal.fault.mutate = "standby-copy-ok";
+    try expectCaught("standby-copy-ok", checkStandbyCopy(&fx));
 }

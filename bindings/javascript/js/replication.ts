@@ -54,6 +54,17 @@ export interface ReplicationStatus {
   producerRunning: boolean;
   /** Set once the history is invalidated; `remintHistory` starts a new one. */
   invalidation?: ReplicationInvalidation;
+  /**
+   * Main has not adopted `historyId` yet. Replication state is node-local:
+   * an enable or a re-mint names the new history in the node state, and main
+   * adopts it later in a commit of its own that never waits (a busy main or a
+   * prepared transaction holding it defers it).
+   */
+  historyAdoptionPending: boolean;
+  /** Main's own history id, absent when it has none; `historyId` once adopted. */
+  mainHistoryId?: string;
+  /** Store slots whose file the node state routes elsewhere than main's row. */
+  pathAdoptionPending: number;
 }
 
 /**

@@ -21,6 +21,7 @@
 //! `NodeStateCorrupt`, never treated as missing.
 
 const std = @import("std");
+const c = @import("sqlite_c");
 const sys = @import("cwal_sys");
 const cwal = @import("cwal.zig");
 const repl_state = @import("repl_state.zig");
@@ -191,7 +192,7 @@ pub const State = struct {
 /// A fresh node id.
 pub fn newNodeId() Id {
     var id: Id = undefined;
-    std.crypto.random.bytes(&id);
+    c.sqlite3_randomness(id.len, &id);
     return id;
 }
 
@@ -376,7 +377,7 @@ pub fn write(main_path: []const u8, state: *const State) Error!void {
         }
         held = cwal.raw_file.held(new, 0, encoded);
     }
-    if (!held) try repl_state.writeAll(fd, encoded, 0);
+    if (!held) repl_state.writeAll(fd, encoded, 0) catch return error.Io;
     if (cwal.hooks) {
         if (cwal.raw_file.failStep("raw-file-sync")) {
             cwal.raw_file.syncFailed(new);
@@ -390,7 +391,7 @@ pub fn write(main_path: []const u8, state: *const State) Error!void {
     const rc = if (cwal.hooks) cwal.raw_file.rename(new, final) else sys.rename(new.ptr, final.ptr);
     if (rc != 0) return error.Io;
     crashPoint("node-state-renamed");
-    try repl_state.syncDir(repl_state.parentOf(final));
+    repl_state.syncDir(repl_state.parentOf(final)) catch return error.Io;
 }
 
 /// Remove `<main>-node` and a leftover `<main>-node.new`, then sync the
@@ -403,7 +404,7 @@ pub fn remove(main_path: []const u8) Error!void {
         if (std.c._errno().* == sys.ENOENT) return;
         return error.Io;
     }
-    try repl_state.syncDir(repl_state.parentOf(p));
+    repl_state.syncDir(repl_state.parentOf(p)) catch return error.Io;
 }
 
 /// A crash point of the process-kill tests, as `repl_state.crashPoint`.

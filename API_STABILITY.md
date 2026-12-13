@@ -90,6 +90,10 @@ platform limits above apply, and the browser package does not offer it. Every
 native binding wraps it; in JavaScript, `AsyncDatabase` offers every database
 call, `Producer.run` works on the worker thread pool, and `Standby` is
 synchronous.
+Replication state is node-local (#402): `zova_replication_status` grew from
+80 to 120 bytes in the 2.0 pre-releases, adding `history_adoption_pending`,
+`has_main_history_id`, `path_adoption_pending` and `main_history_id` after
+`invalidation_time_ms`; the earlier fields keep their offsets.
 
 Prepared transactions (`zova_database_begin_preparable`,
 `_prepare_transaction`, `_resolve_prepared`, `_prepared_outcome`,
