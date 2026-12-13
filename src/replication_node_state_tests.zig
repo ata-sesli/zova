@@ -1169,6 +1169,7 @@ fn resealNode(bytes: []u8) void {
 }
 
 test "fuzz: node-state decoder rejects arbitrary bytes or accepts them canonically" {
+    if (comptime !cwal_set.available) return error.SkipZigTest;
     try std.testing.fuzz({}, fuzzNodeDecode, .{ .corpus = comptime &.{
         fuzz_corpus.slice("ZOVANODE\x01\x00\x00\x00\xa0\x00\x00\x00"),
         fuzz_corpus.slice("ZOVANODE\x02\x00\x00\x00"),
@@ -1183,6 +1184,7 @@ fn fuzzNodeDecode(_: void, smith: *std.testing.Smith) anyerror!void {
 }
 
 test "fuzz: node-state decoder on edits of a valid node state with full-width overrides" {
+    if (comptime !cwal_set.available) return error.SkipZigTest;
     try std.testing.fuzz({}, fuzzNodeEdits, .{
         .corpus = comptime &.{
             // No edit: the valid node state.
