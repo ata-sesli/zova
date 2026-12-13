@@ -1175,3 +1175,219 @@ test "online index: mutations are detected" {
         };
     }
 }
+
+/// Whether `start` refuses invalid options. The last case (a minimum above
+/// the maximum) is reached only when every earlier one is refused: with
+/// the check gone it would fail `clamp`'s assertion.
+fn optionsRefused(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    const bad = [_]online.Options{
+        .{ .max_duty_percent = 0 },
+        .{ .max_duty_percent = 101 },
+        .{ .batch_budget_us = 0 },
+        .{ .min_batch = 0 },
+        .{ .min_batch = 8, .max_batch = 4 },
+    };
+    for (bad) |case| {
+        var options = case;
+        options.mutation = mutation;
+        if (online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)) |build| {
+            build.?.deinit();
+            return false;
+        } else |err| if (err != error.InvalidArgument) return err;
+    }
+    return true;
+}
+
+/// Whether `start` inside the caller's open transaction is refused with
+/// `InvalidArgument`.
+fn refusedInTransaction(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try m.db.exec("insert into t values (1, 1, 'a', 0.5)");
+    var options = fixed_25;
+    options.mutation = mutation;
+    try m.db.exec("begin");
+    const started = online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options);
+    if (c.sqlite3_get_autocommit(m.db.handle) == 0) try m.db.exec("rollback");
+    if (started) |build| {
+        build.?.deinit();
+        return false;
+    } else |err| return err == error.InvalidArgument;
+}
+
+/// Whether `start` refuses a table named like Zova's private objects
+/// first: before it creates anything, and before it finds an index of the
+/// name already there (`IF NOT EXISTS`). The tracker refuses such a table
+/// too, but only after that check.
+fn reservedTableRefused(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec("create table _zova_user(id integer primary key, a)");
+    try m.db.exec("insert into _zova_user values (1, 1), (2, 2)");
+    try m.db.exec("create index uy on _zova_user(a)");
+    const objects = try m.int("select count(*) from sqlite_schema", .{});
+    var options = fixed_25;
+    options.mutation = mutation;
+    for ([_][]const u8{ "CREATE INDEX ux ON _zova_user(a)", "CREATE INDEX IF NOT EXISTS uy ON _zova_user(a)" }) |sql| {
+        if (online.Build.start(testing.allocator, m.db, m.tracker, sql, options)) |build| {
+            if (build) |b| b.deinit();
+            return false;
+        } else |err| if (err != error.InvalidArgument) return false;
+    }
+    return objects == try m.int("select count(*) from sqlite_schema", .{});
+}
+
+test "online index: start refuses invalid options, an open transaction and a reserved table" {
+    try testing.expect(try optionsRefused(.none));
+    try testing.expect(try refusedInTransaction(.none));
+    try testing.expect(try reservedTableRefused(.none));
+    expecting_failure = true;
+    defer expecting_failure = false;
+    try testing.expect(!try optionsRefused(.no_option_check));
+    try testing.expect(!try refusedInTransaction(.no_autocommit_check));
+    try testing.expect(!try reservedTableRefused(.no_reserved_table_check));
+}
+
+/// A build of the name of a failed build whose index was dropped. True if
+/// it takes over the tracking the failed build owned.
+fn adoptsStaleTracking(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    var w: Workload = .{ .rng = .init(37), .shape = .ipk, .rows = 200 };
+    try w.fill(&m);
+    {
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, fixed_25)).?;
+        defer build.deinit();
+        try testing.expect(build.owns_tracking);
+        try testing.expect(!try build.step());
+        try m.tracker.reset(build.id);
+        try testing.expectError(error.IncarnationChanged, build.step());
+    }
+    try m.db.exec("drop index ix");
+    var options = fixed_25;
+    options.mutation = mutation;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
+    defer build.deinit();
+    return build.owns_tracking;
+}
+
+test "online index: a build takes over the tracking a failed build of its name owned" {
+    try testing.expect(try adoptsStaleTracking(.none));
+    try testing.expect(!try adoptsStaleTracking(.no_stale_adoption));
+}
+
+/// Adds a column to the table from another connection when the builder
+/// starts reading the entry layout, after `start` read the table.
+const Alterer = struct {
+    other: *sqlite.Database,
+    done: bool = false,
+    err: ?anyerror = null,
+
+    fn trace(_: c_uint, context: ?*anyopaque, _: ?*anyopaque, x: ?*anyopaque) callconv(.c) c_int {
+        const self: *Alterer = @ptrCast(@alignCast(context.?));
+        const sql = std.mem.span(@as([*:0]const u8, @ptrCast(x.?)));
+        if (!self.done and std.mem.startsWith(u8, sql, "savepoint zova_ib_layout")) {
+            self.done = true;
+            self.other.exec("alter table t add column z") catch |err| {
+                self.err = err;
+            };
+        }
+        return 0;
+    }
+};
+
+/// True if a table changed between `start` reading it and the start
+/// transaction makes `start` fail with `Busy` and leaves nothing behind.
+fn tableChangeRefused(mutation: online.Mutation) !bool {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/alter.db", .{tmp.sub_path[0..]}, 0);
+    var m = try Conn.file(path);
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try m.db.exec("insert into t values (1, 1, 'a', 0.5), (2, 2, 'b', 0.7)");
+    var other = try sqlite.Database.open(path);
+    defer other.deinit();
+    var alterer: Alterer = .{ .other = &other };
+    _ = c.sqlite3_trace_v2(m.db.handle, c.SQLITE_TRACE_STMT, Alterer.trace, &alterer);
+    var options = fixed_25;
+    options.mutation = mutation;
+    const started = online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options);
+    _ = c.sqlite3_trace_v2(m.db.handle, 0, null, null);
+    if (alterer.err) |err| return err;
+    try testing.expect(alterer.done);
+    if (started) |build| {
+        build.?.deinit();
+        return false;
+    } else |err| if (err != error.Busy) return err;
+    if (try m.int("select count(*) from sqlite_schema where type = 'index'", .{}) != 0) return false;
+    if (m.tracker.idOf("t")) |_| return false else |err| if (err != error.NotTracked) return err;
+    return true;
+}
+
+test "online index: a table changed while the build starts refuses the start" {
+    try testing.expect(try tableChangeRefused(.none));
+    try testing.expect(!try tableChangeRefused(.no_table_check));
+}
+
+/// An authorizer that hides the `name` column of `table` from the UPDATE
+/// statements on it, as SQL NULL: an update keyed by name changes no row.
+/// Lets a test reach a guard after a lookup by the same key in the same
+/// transaction.
+const HideName = struct {
+    table: []const u8,
+    in_update: bool = false,
+    hidden: usize = 0,
+
+    fn auth(context: ?*anyopaque, action: c_int, a1: [*c]const u8, a2: [*c]const u8, _: [*c]const u8, _: [*c]const u8) callconv(.c) c_int {
+        const self: *HideName = @ptrCast(@alignCast(context.?));
+        const object: []const u8 = if (a1 != null) std.mem.span(a1) else "";
+        switch (action) {
+            c.SQLITE_UPDATE => self.in_update = std.mem.eql(u8, object, self.table),
+            c.SQLITE_READ => if (self.in_update and std.mem.eql(u8, object, self.table) and a2 != null and std.mem.eql(u8, std.mem.span(a2), "name")) {
+                self.hidden += 1;
+                return c.SQLITE_IGNORE;
+            },
+            c.SQLITE_FUNCTION => {},
+            else => self.in_update = false,
+        }
+        return c.SQLITE_OK;
+    }
+};
+
+/// A batch whose update of `table` by name changes no row. True if it
+/// fails with `expected` and leaves the database consistent.
+fn noRowFails(mutation: online.Mutation, table: []const u8, expected: anyerror) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    var w: Workload = .{ .rng = .init(41), .shape = .ipk, .rows = 200 };
+    try w.fill(&m);
+    var options = fixed_25;
+    options.mutation = mutation;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
+    defer build.deinit();
+    try testing.expect(!try build.step());
+    var hide: HideName = .{ .table = table };
+    _ = c.sqlite3_set_authorizer(m.db.handle, HideName.auth, &hide);
+    const stepped = build.step();
+    _ = c.sqlite3_set_authorizer(m.db.handle, null, null);
+    try testing.expect(hide.hidden > 0);
+    const failed = if (stepped) |_| false else |err| err == expected;
+    return failed and try integrityOk(m.db);
+}
+
+test "online index: a batch whose state or index statement update changes no row fails" {
+    try testing.expect(try noRowFails(.none, "_zova_index_builds", error.IndexChanged));
+    try testing.expect(try noRowFails(.none, "sqlite_master", error.Corrupt));
+    expecting_failure = true;
+    defer expecting_failure = false;
+    try testing.expect(!try noRowFails(.no_state_check, "_zova_index_builds", error.IndexChanged));
+    try testing.expect(!try noRowFails(.no_index_row_check, "sqlite_master", error.Corrupt));
+}

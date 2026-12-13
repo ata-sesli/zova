@@ -174,6 +174,24 @@ pub const Mutation = enum {
     /// `pause-in-transaction`: the pause happens after the next batch has
     /// taken the write lock.
     pause_in_transaction,
+    /// `no-autocommit-check`: a build starts inside an open transaction.
+    no_autocommit_check,
+    /// `no-option-check`: a build starts with invalid options.
+    no_option_check,
+    /// `no-reserved-table-check`: a build starts on a `_zova_` or `sqlite_`
+    /// table.
+    no_reserved_table_check,
+    /// `no-stale-adoption`: a build does not take over the tracking a
+    /// stale build of its name owned.
+    no_stale_adoption,
+    /// `no-table-check`: the start transaction does not check the table is
+    /// the one whose layout the build read.
+    no_table_check,
+    /// `no-state-check`: a batch's build-state update may change no row.
+    no_state_check,
+    /// `no-index-row-check`: an index statement update may change no
+    /// catalog row.
+    no_index_row_check,
 };
 
 pub const Options = struct {
@@ -354,9 +372,11 @@ pub const Build = struct {
     /// main table. Null for IF NOT EXISTS when the index exists. Runs its
     /// own transactions; the caller has none open.
     pub fn start(allocator: std.mem.Allocator, db: *sqlite.Database, tracker: *Tracker, sql: []const u8, options: Options) Error!?*Build {
-        if (c.sqlite3_get_autocommit(db.handle) == 0) return error.InvalidArgument;
-        if (options.min_batch == 0 or options.min_batch > options.max_batch or options.batch_budget_us == 0) return error.InvalidArgument;
-        if (options.max_duty_percent == 0 or options.max_duty_percent > 100) return error.InvalidArgument;
+        if (options.mutation != .no_autocommit_check and c.sqlite3_get_autocommit(db.handle) == 0) return error.InvalidArgument;
+        if (options.mutation != .no_option_check) {
+            if (options.min_batch == 0 or options.min_batch > options.max_batch or options.batch_budget_us == 0) return error.InvalidArgument;
+            if (options.max_duty_percent == 0 or options.max_duty_percent > 100) return error.InvalidArgument;
+        }
         var poll: ShortPoll = undefined;
         try poll.install(db, options.mutation);
         defer poll.restore();
@@ -386,7 +406,8 @@ pub const Build = struct {
             break :blk row.sql;
         };
         defer allocator.free(table_sql);
-        if (std.ascii.startsWithIgnoreCase(self.table, "_zova_") or std.ascii.startsWithIgnoreCase(self.table, "sqlite_")) return error.InvalidArgument;
+        if (options.mutation != .no_reserved_table_check and
+            (std.ascii.startsWithIgnoreCase(self.table, "_zova_") or std.ascii.startsWithIgnoreCase(self.table, "sqlite_"))) return error.InvalidArgument;
         if (try nameType(db, p.name)) |kind| {
             if (!(p.if_not_exists and kind == .index)) return error.AlreadyExists;
             self.freeFields();
@@ -414,7 +435,7 @@ pub const Build = struct {
             },
             else => return err,
         };
-        if (!self.owns_tracking) self.owns_tracking = try staleOwner(db, self.name, self.id);
+        if (!self.owns_tracking and options.mutation != .no_stale_adoption) self.owns_tracking = try staleOwner(db, self.name, self.id);
         errdefer if (self.owns_tracking) tracker.untrack(self.id) catch {};
         errdefer tracker.unregister(self.id, self.consumer) catch {};
 
@@ -613,7 +634,7 @@ pub const Build = struct {
             const row = try tableRow(self.allocator, db, self.table) orelse return error.InvalidArgument;
             defer self.allocator.free(row.name);
             defer self.allocator.free(row.sql);
-            if (!std.mem.eql(u8, row.sql, table_sql)) return error.Busy;
+            if (self.options.mutation != .no_table_check and !std.mem.eql(u8, row.sql, table_sql)) return error.Busy;
         }
 
         // An empty index on a stub, so no table scan; then its catalog row
@@ -1005,7 +1026,7 @@ pub const Build = struct {
         try stmt.bindInt64(4, @intFromBool(owns));
         try stmt.bindInt64(5, self.id);
         try stmt.expectDone();
-        if (self.db.changes() != 1) return error.IndexChanged;
+        if (self.db.changes() != 1 and self.options.mutation != .no_state_check) return error.IndexChanged;
         return owns;
     }
 
@@ -1084,7 +1105,7 @@ pub const Build = struct {
             try stmt.bindText(2, self.name);
             if (table) |t| try stmt.bindText(3, t) else try stmt.bindNull(3);
             try stmt.expectDone();
-            if (db.changes() != 1) return error.Corrupt;
+            if (db.changes() != 1 and self.options.mutation != .no_index_row_check) return error.Corrupt;
         }
         var buf: [64]u8 = undefined;
         const bump = std.fmt.bufPrintSentinel(&buf, "pragma main.schema_version = {d}", .{version + 1}, 0) catch unreachable;
