@@ -51,6 +51,10 @@
 //!   tables (attribution: the cost of a prepare per page written).
 //! It reports, per writer kind, the median over passes of p50 and p99
 //! latency, wall time per commit and retries per commit, and the spread.
+//! For the first writer it also reports (#450) the operations that ran
+//! an auto checkpoint (CWAL runs it at a write's begin), p99 without them
+//! and their p50, and for prepared writers the statement, prepare and
+//! resolution phases and the median sidecar size.
 //!
 //! `<directory> reclaim <rows> [plain|cwal]` measures `Tracker.reclaim`
 //! (#408): for the rowid and the keyed table, with temporary files on
@@ -471,6 +475,15 @@ const MwWriter = struct {
     extra: usize = 0,
     index: usize,
     lat: [mw_ops]u64 = undefined,
+    /// #450 attribution: whether the operation ran an auto checkpoint
+    /// (CWAL runs it before a write transaction begins), and, for prepared
+    /// writers, the time in the statements, in prepare and in resolution.
+    ckpt: [mw_ops]bool = undefined,
+    exec: [mw_ops]u64 = undefined,
+    prep: [mw_ops]u64 = undefined,
+    resolve: [mw_ops]u64 = undefined,
+    /// Prepared writers: the sidecar's size after prepare (page images).
+    sidecar: [mw_ops]u64 = undefined,
     retries: u64 = 0,
     err: ?anyerror = null,
 };
@@ -512,6 +525,10 @@ fn mwRun(shared: *MwShared, w: *MwWriter) !void {
     _ = shared.ready.fetchAdd(1, .acq_rel);
     while (!shared.go.load(.acquire)) std.atomic.spinLoopHint();
     for (0..mw_ops) |k| {
+        const ckpts_before = if (db.cwal_conn) |cn| cn.stats.auto_checkpoints else 0;
+        w.exec[k] = 0;
+        w.prep[k] = 0;
+        w.resolve[k] = 0;
         const start = now();
         const id = base + @as(i64, @intCast(k % mw_rows));
         switch (w.kind) {
@@ -557,6 +574,7 @@ fn mwRun(shared: *MwShared, w: *MwWriter) !void {
                 var xid: [16]u8 = @splat(0x7a);
                 std.mem.writeInt(u64, xid[8..16], k + 1, .big);
                 try conn.beginDeclared(1, 1);
+                const t_exec = now();
                 try update.bindInt64(1, id);
                 _ = try update.step();
                 try update.reset();
@@ -565,18 +583,33 @@ fn mwRun(shared: *MwShared, w: *MwWriter) !void {
                     _ = try st.step();
                     try st.reset();
                 }
+                const t_prep = now();
+                w.exec[k] = @intCast(t_exec.durationTo(t_prep).toNanoseconds());
                 try conn.prepare(xid);
+                w.prep[k] = @intCast(t_prep.durationTo(now()).toNanoseconds());
+                {
+                    var sc_buf: [1100]u8 = undefined;
+                    const sc_path = try @TypeOf(conn.*).sidecarPath(&sc_buf, shared.path, &xid, false);
+                    const fd = std.c.open(sc_path.ptr, .{}, @as(std.c.mode_t, 0));
+                    w.sidecar[k] = if (fd >= 0) blk: {
+                        defer _ = std.c.close(fd);
+                        break :blk @intCast(@max(std.c.lseek(fd, 0, std.c.SEEK.END), 0));
+                    } else 0;
+                }
+                const t_res = now();
                 if ((try conn.resolveOutcome(xid, true)).outcome != .committed) return error.NotCommitted;
+                w.resolve[k] = @intCast(t_res.durationTo(now()).toNanoseconds());
             },
         }
         w.lat[k] = @intCast(start.durationTo(now()).toNanoseconds());
+        w.ckpt[k] = (if (db.cwal_conn) |cn| cn.stats.auto_checkpoints else 0) != ckpts_before;
     }
 }
 
 /// One `mw` sample on a fresh CWAL set (main and a vector store):
 /// p50 and p99 latency (µs) and retries per operation for each writer
 /// kind, and wall µs per commit over all writers.
-const mw_metrics = [_][]const u8{ "t_p50_us", "t_p99_us", "t_retry_op", "v_p50_us", "v_p99_us", "v_retry_op", "wall_us_commit" };
+const mw_metrics = [_][]const u8{ "t_p50_us", "t_p99_us", "t_retry_op", "v_p50_us", "v_p99_us", "v_retry_op", "wall_us_commit", "t_ckpt_ops", "t_p99_nockpt", "t_ckpt_p50_us", "exec_p99_us", "prep_p50_us", "prep_p99_us", "res_p50_us", "res_p99_us", "sidecar_kib" };
 
 fn mwSample(dir: []const u8, scenario: Scenario, tracked: bool, pass: usize, out: *[mw_metrics.len]f64) !void {
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -624,7 +657,29 @@ fn mwSample(dir: []const u8, scenario: Scenario, tracked: bool, pass: usize, out
             std.debug.print("mw {s} tracked={} writer {d}: {s}\n", .{ @tagName(scenario), tracked, w.index, @errorName(err) });
             return err;
         }
+    }
+    // #450: split writer 0's latencies by whether the operation checkpointed.
+    var nockpt: [mw_ops]u64 = undefined;
+    var withckpt: [mw_ops]u64 = undefined;
+    var n_no: usize = 0;
+    var n_ck: usize = 0;
+    for (writers[0].lat, writers[0].ckpt) |l, ck| {
+        if (ck) {
+            withckpt[n_ck] = l;
+            n_ck += 1;
+        } else {
+            nockpt[n_no] = l;
+            n_no += 1;
+        }
+    }
+    std.mem.sort(u64, nockpt[0..n_no], {}, std.sort.asc(u64));
+    std.mem.sort(u64, withckpt[0..n_ck], {}, std.sort.asc(u64));
+    for (writers[0..count]) |*w| {
         std.mem.sort(u64, &w.lat, {}, std.sort.asc(u64));
+        std.mem.sort(u64, &w.exec, {}, std.sort.asc(u64));
+        std.mem.sort(u64, &w.prep, {}, std.sort.asc(u64));
+        std.mem.sort(u64, &w.resolve, {}, std.sort.asc(u64));
+        std.mem.sort(u64, &w.sidecar, {}, std.sort.asc(u64));
     }
     const us = struct {
         fn at(lat: []const u64, q: usize) f64 {
@@ -634,7 +689,12 @@ fn mwSample(dir: []const u8, scenario: Scenario, tracked: bool, pass: usize, out
     // Writer kinds: `t` (table or prepared) and `v` (vectors; for `same`
     // the second table writer).
     const per_op = @as(f64, @floatFromInt(mw_ops));
-    out.* = .{ us(&writers[0].lat, 50), us(&writers[0].lat, 99), @as(f64, @floatFromInt(writers[0].retries)) / per_op, 0, 0, 0, wall };
+    const w0 = &writers[0];
+    out.* = .{
+        us(&w0.lat, 50),     us(&w0.lat, 99),                                                                         @as(f64, @floatFromInt(w0.retries)) / per_op,   0,                0,                0,                wall,
+        @floatFromInt(n_ck), if (n_no > 0) us(nockpt[0..n_no], 99) else 0,                                            if (n_ck > 0) us(withckpt[0..n_ck], 50) else 0, us(&w0.exec, 99), us(&w0.prep, 50), us(&w0.prep, 99), us(&w0.resolve, 50),
+        us(&w0.resolve, 99), if (w0.kind == .prepared) @as(f64, @floatFromInt(w0.sidecar[mw_ops / 2])) / 1024 else 0,
+    };
     if (count == 2) {
         out[3] = us(&writers[1].lat, 50);
         out[4] = us(&writers[1].lat, 99);
