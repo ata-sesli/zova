@@ -609,6 +609,7 @@ test "a main file created again in place, with a live prepared sidecar, is anoth
 /// ext4 gives a file created in place of main main's inode number at once;
 /// only the birth time differs. Recorded here as a sidecar whose birth time
 /// is not main's: a read-write open refuses it as another installation's.
+/// (The mutation is in `cwal/prepare_tests.zig`, built with test hooks.)
 fn checkSidecarBirthTime() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -632,15 +633,4 @@ fn checkSidecarBirthTime() !void {
 test "a prepared sidecar records main's birth time: one with another birth time is another installation's (#407)" {
     if (!cwal_set.available) return error.SkipZigTest;
     try checkSidecarBirthTime();
-}
-
-test "#407 mutation: a sidecar's birth time ignored is caught" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    const saved = cwal.fault.mutate;
-    defer cwal.fault.mutate = saved;
-    cwal.fault.mutate = "prep-install-no-btime";
-    if (checkSidecarBirthTime()) |_| {
-        std.debug.print("mutation prep-install-no-btime not caught\n", .{});
-        return error.MutationNotCaught;
-    } else |err| if (err == error.SkipZigTest) return err;
 }
