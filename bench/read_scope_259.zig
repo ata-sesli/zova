@@ -1,5 +1,5 @@
 //! Issue #259: cost of the internal read transaction on single-row reads.
-//! One bounded sample. Usage: <binary> <new .zova path> delete|wal
+//! One bounded sample. Usage: <binary> <new .zova path> wal
 //! Build the same file against the baseline and candidate trees and compare.
 const std = @import("std");
 const zova = @import("zova");
@@ -21,9 +21,8 @@ pub fn main(init: std.process.Init) !void {
     const path = try init.arena.allocator().dupeSentinel(u8, args[1], 0);
     var db = try zova.Database.create(path);
     defer db.deinit();
-    if (std.mem.eql(u8, args[2], "wal")) {
-        try db.exec("pragma journal_mode=wal");
-    } else if (!std.mem.eql(u8, args[2], "delete")) return error.InvalidArgument;
+    // A new file is in WAL mode, as every native file is (#292, #293).
+    if (!std.mem.eql(u8, args[2], "wal")) return error.InvalidArgument;
 
     try db.kvPut("ns", "key", "small-value");
     const object_id = try db.putObject("small object");

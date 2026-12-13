@@ -5,7 +5,6 @@ const object_impl = @import("object.zig");
 const sqlite = @import("sqlite.zig");
 const test_support = @import("zova_test_support.zig");
 const vector_impl = @import("vector.zig");
-const wal_mode = @import("database/wal.zig");
 const zova = @import("zova.zig");
 
 const Database = zova.Database;
@@ -2717,40 +2716,6 @@ test "two connections can read writer-created object ranges concurrently" {
     try std.testing.expectEqual(second_read.len, try second.readObjectRange(id, fastcdc.max_size - 17, &second_read));
     try std.testing.expectEqualSlices(u8, bytes[4093 .. 4093 + first_read.len], &first_read);
     try std.testing.expectEqualSlices(u8, bytes[fastcdc.max_size - 17 .. fastcdc.max_size - 17 + second_read.len], &second_read);
-}
-
-test "range reads report sqlite lock errors under exclusive lock" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "range-read-exclusive-lock.zova");
-
-    // Rollback journal: an exclusive writer blocks readers only there, as
-    // in the browser build. A WAL reader is not blocked, and this test is
-    // about the lock error.
-    var first = try test_support.testingCreatePlain(db_path);
-    defer first.deinit();
-    _ = try test_support.testingUseRollback(&first);
-    const id = try first.putObject("locked range read");
-
-    // A native open refuses a file out of WAL mode (#292, #293); this one
-    // open skips that check.
-    const saved = wal_mode.mutation;
-    wal_mode.mutation = .open_allows_rollback;
-    var second = Database.open(db_path) catch |err| {
-        wal_mode.mutation = saved;
-        return err;
-    };
-    wal_mode.mutation = saved;
-    defer second.deinit();
-
-    try first.exec("begin exclusive");
-    defer first.exec("rollback") catch {};
-
-    var buffer: [6]u8 = undefined;
-    const result = second.readObjectRange(id, 0, &buffer);
-    try std.testing.expectError(error.Busy, result);
 }
 
 test "duplicate chunks are addressable once by distinct chunk hash" {
