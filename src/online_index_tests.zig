@@ -780,16 +780,29 @@ fn lockWait(mutation: online.Mutation, hold_ms: i64, timeout_ms: u32) !LockWait 
     return result;
 }
 
+/// Whether the VFS sleeps, which SQLite's default busy handler uses, last
+/// about as long as asked: ten 1 ms sleeps within 30 ms. Not on Windows by
+/// default, where `Sleep` rounds each one up to the scheduler tick
+/// (15.6 ms).
+fn preciseSleeps() bool {
+    const t0 = nowNs();
+    for (0..10) |_| _ = c.sqlite3_sleep(1);
+    return nowNs() - t0 < 30 * std.time.ns_per_ms;
+}
+
 test "online index: a build waiting for the write lock polls in short steps" {
-    // SQLite's default handler, past 228 ms of waiting, tries again only
-    // every 100 ms: a lock freed at 240 ms is taken about 90 ms late.
     const short = try lockWait(.none, 240, 5000);
     try testing.expectEqual(@as(?anyerror, null), short.err);
     try testing.expect(short.after_release_ns < 60 * std.time.ns_per_ms);
     try testing.expectEqual(@as(i64, 5000), short.timeout_ms);
     const default = try lockWait(.busy_default, 240, 5000);
     try testing.expectEqual(@as(?anyerror, null), default.err);
-    try testing.expect(default.after_release_ns >= 60 * std.time.ns_per_ms);
+    // SQLite's default handler, past 228 ms of its sleeps, tries again
+    // only every 100 ms: a lock freed at 240 ms is taken about 90 ms late.
+    // Its schedule counts the sleeps it asks for, so where sleeps round up
+    // to a coarse tick, its tries fall elsewhere (on Windows about 265 ms)
+    // and this contrast does not hold.
+    if (preciseSleeps()) try testing.expect(default.after_release_ns >= 60 * std.time.ns_per_ms);
 }
 
 test "online index: the short poll keeps the busy timeout and restores it" {
