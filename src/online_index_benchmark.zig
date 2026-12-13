@@ -13,8 +13,9 @@
 //! it, turns automatic checkpoints off, then builds one index:
 //! - saturation: no index; one writer thread on its own handle runs
 //!   one-row transactions (60% updates of `a` and `b`, 20% inserts, 20%
-//!   deletes) back to back for 3 s. Its rate is the pass's single-writer
-//!   saturation, measured first in every pass;
+//!   deletes) back to back for 3 s. Its best rate over the three 1 s
+//!   windows, so that one fsync stall does not lower it, is the pass's
+//!   single-writer saturation, measured first in every pass;
 //! - offline: `CREATE INDEX`, with no writer;
 //! - online0: `online_index.Build` with no writer;
 //! - paced25, paced50, paced75: the build with one writer paced at 25, 50
@@ -38,7 +39,8 @@
 //! - wait_max_ms: the builder's longest wait for the write lock;
 //! - batches;
 //! - w_tps, w_p50_us, w_p99_us, w_max_ms: writer transactions per second
-//!   during the build (all writers), and per-transaction latency including
+//!   during the build (all writers; saturation: its best 1 s window),
+//!   and per-transaction latency including
 //!   lock waits (SQLite's busy handler sleeps in steps of 1 ms and more);
 //! - r_p50_us, r_p99_us: reader latency;
 //! - wal_amp: WAL bytes written during the build over the index's bytes
@@ -98,7 +100,8 @@ fn included(v: Variant, loads: Loads) bool {
     };
 }
 
-const saturation_ms = 3000;
+const saturation_windows = 3;
+const saturation_window_ms = 1000;
 
 const metric_names = [_][]const u8{
     "build_ms", "ratio",    "hold_max_ms",  "wait_max_ms", "batches",  "w_tps",
@@ -130,6 +133,8 @@ const Worker = struct {
     index: usize,
     reader: bool,
     lat: std.ArrayList(u64) = .empty,
+    /// Transactions done, read by the main thread while the worker runs.
+    done: std.atomic.Value(u64) = .init(0),
     err: ?anyerror = null,
 };
 
@@ -190,6 +195,7 @@ fn workerRun(shared: *Shared, w: *Worker) !void {
             try raw.exec("commit");
         }
         try w.lat.append(a, nowNs() - t0);
+        _ = w.done.fetchAdd(1, .release);
     }
 }
 
@@ -264,8 +270,16 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, shape: Shape, va
     var log_bytes: i64 = 0;
     // Time spent reading the log's size, left out of build_ns.
     var probe_ns: u64 = 0;
+    // saturation: the best one-window rate.
+    var best_tps: f64 = 0;
     if (variant == .saturation) {
-        std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(saturation_ms), .clock = .awake }, io()) catch {};
+        for (0..saturation_windows) |_| {
+            const w0 = nowNs();
+            const d0 = workers[0].done.load(.acquire);
+            std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(saturation_window_ms), .clock = .awake }, io()) catch {};
+            const done = workers[0].done.load(.acquire) - d0;
+            best_tps = @max(best_tps, @as(f64, @floatFromInt(done)) * 1e9 / @as(f64, @floatFromInt(nowNs() - w0)));
+        }
     } else if (variant == .offline) {
         try raw.exec(shape.sql);
         hold_ns = nowNs() - t0;
@@ -335,7 +349,7 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, shape: Shape, va
         @as(f64, @floatFromInt(hold_ns)) / 1e6,
         @as(f64, @floatFromInt(wait_ns)) / 1e6,
         @floatFromInt(batches),
-        @as(f64, @floatFromInt(w_all.items.len)) / secs,
+        if (variant == .saturation) best_tps else @as(f64, @floatFromInt(w_all.items.len)) / secs,
         quantile(w_all.items, 50) / 1e3,
         quantile(w_all.items, 99) / 1e3,
         if (w_all.items.len == 0) 0 else @as(f64, @floatFromInt(w_all.items[w_all.items.len - 1])) / 1e6,
