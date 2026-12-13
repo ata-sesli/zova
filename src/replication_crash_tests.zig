@@ -2317,6 +2317,8 @@ test "A2 mutations: an unsynced archive, cut, apply record or received envelope 
 // ---------------------------------------------------------------------
 
 const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else struct {};
+const format_tests = @import("replication_format_tests.zig");
+const replication_format = @import("replication_format.zig");
 
 fn nodeSet(tmp: *std.testing.TmpDir, buffer: []u8) ![:0]const u8 {
     const main = try testingDbPath(buffer, tmp.sub_path[0..], "main.zova");
@@ -2481,4 +2483,35 @@ test "#402 mutations: skipped adoption, skipped installation check, ignored birt
     try expectCaught("standby-copy-ok", checkStandbyCopy(&fx));
     cwal.fault.mutate = "remint-prepares-ok";
     try expectCaught("remint-prepares-ok", checkRemintPrepares());
+}
+
+/// Decode `bytes` in a child with `mutation` on: whether the mutation is
+/// caught, that is the child accepts them or dies (a read out of bounds),
+/// rather than refusing them as without it.
+fn decodeCaught(mutation: []const u8, bytes: []const u8) bool {
+    const pid = std.c.fork();
+    if (pid < 0) @panic("fork");
+    if (pid == 0) {
+        cwal.fault.mutate = mutation;
+        _ = replication_format.decode(bytes) catch std.c._exit(0);
+        std.c._exit(3);
+    }
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    return status != 0;
+}
+
+test "#409 mutations: each record check of the envelope decoder, turned off, is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (format_tests.mutation_cases) |case| {
+        const bytes = try case.build();
+        defer testing.allocator.free(bytes);
+        try testing.expectError(error.ReplicationFormatCorrupt, replication_format.decode(bytes));
+        // Control: a child without the mutation refuses them.
+        try testing.expect(!decodeCaught("", bytes));
+        if (!decodeCaught(case.mutation, bytes)) {
+            std.debug.print("mutation {s} not caught\n", .{case.mutation});
+            return error.MutationNotCaught;
+        }
+    }
 }

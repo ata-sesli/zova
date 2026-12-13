@@ -486,6 +486,154 @@ test "record checks refuse each malformed field" {
     _ = try format.decode(bytes);
 }
 
+// Mutations of the record checks (#409).
+
+/// Each check that envelope v1's records added to `decode` has a named
+/// mutation that turns it off (`record-*` in replication_format.zig). Each
+/// case is an envelope that this check alone refuses. With the mutation on,
+/// `decode` accepts it, or, where the check bounds a read, reads out of
+/// bounds and panics. The #409 mutation test (replication_crash_tests.zig)
+/// runs each case in a child with its mutation on.
+pub const MutationCase = struct { mutation: []const u8, build: *const fn () anyerror![]u8 };
+
+const Patch = struct { off: usize, size: u8, value: u64 };
+
+/// `envelope` encoded, with `cut_len` bytes at `cut_off` removed, `extra`
+/// appended to the body, `patches` written, then its length and crc fixed.
+fn patched(envelope: format.Envelope, patches: []const Patch, cut_off: usize, cut_len: usize, extra: []const u8) ![]u8 {
+    const good = try encodeAlloc(envelope);
+    defer testing.allocator.free(good);
+    const body = good[0 .. good.len - 4];
+    const len = good.len - cut_len + extra.len;
+    const out = try testing.allocator.alloc(u8, len);
+    @memcpy(out[0..cut_off], body[0..cut_off]);
+    const rest = body[cut_off + cut_len ..];
+    @memcpy(out[cut_off..][0..rest.len], rest);
+    @memcpy(out[cut_off + rest.len ..][0..extra.len], extra);
+    std.mem.writeInt(u64, out[8..16], len, .little);
+    for (patches) |edit| switch (edit.size) {
+        4 => std.mem.writeInt(u32, out[edit.off..][0..4], @intCast(edit.value), .little),
+        8 => std.mem.writeInt(u64, out[edit.off..][0..8], edit.value, .little),
+        else => unreachable,
+    };
+    reseal(out);
+    return out;
+}
+
+/// Offsets in `recordEnvelope`: the resolution at 216, the prepared record
+/// at 240 (member count 244, number 264, wmask 272, rmask 276), its first
+/// member at 280 (slot, page size 284, final size 288) with its first page
+/// at 344, and the last resolution at 2468.
+fn editOfRecords(comptime patches: []const Patch) fn () anyerror![]u8 {
+    return struct {
+        fn build() anyerror![]u8 {
+            return patched(recordEnvelope(5), patches, 0, 0, &.{});
+        }
+    }.build;
+}
+
+/// One prepared record, writing slot 0 with one member and no page. The
+/// record is at 216 (member count 220, wmask 248), its member at 256
+/// (final size 264), and the body ends at 320.
+fn onePageless() format.Envelope {
+    const Static = struct {
+        const members = [_]format.PreparedMember{
+            .{ .slot = 0, .page_size = 512, .ntrunc = 4, .store = @splat(0x11), .base = .{ .pages = 3, .trunk = 0, .free = 0, .cookie = 7, .hash = @splat(0x22) }, .pages = &.{} },
+        };
+        const records = [_]format.Record{.{ .prepared = .{ .xid = xid_prepared, .number = 41, .wmask = 0b1, .rmask = 0, .members = &members } }};
+    };
+    return .{ .history_id = history, .k = 5, .entries = recordEnvelope(5).entries, .records = &Static.records };
+}
+
+fn editOfPageless(comptime patches: []const Patch, comptime cut_off: usize, comptime cut_len: usize) fn () anyerror![]u8 {
+    return struct {
+        fn build() anyerror![]u8 {
+            return patched(onePageless(), patches, cut_off, cut_len, &.{});
+        }
+    }.build;
+}
+
+/// One prepared record writing slots 0 and 5, both 512-byte pages: the
+/// record at 216 (wmask 248), member 0 at 256 with two pages, member 5 at
+/// 1352 (page count 1364) with one page; the body ends at 1932. Slot 5's
+/// entry has its page size at 168.
+fn twoSmallPages() format.Envelope {
+    const Static = struct {
+        const main_images = [_]format.Page{ .{ .pgno = 1, .image = &r1 }, .{ .pgno = 4, .image = &r4 } };
+        const store_images = [_]format.Page{.{ .pgno = 1, .image = &r1 }};
+        const members = [_]format.PreparedMember{
+            .{ .slot = 0, .page_size = 512, .ntrunc = 4, .store = @splat(0x11), .base = .{ .pages = 3, .trunk = 0, .free = 0, .cookie = 7, .hash = @splat(0x22) }, .pages = &main_images },
+            .{ .slot = 5, .page_size = 512, .ntrunc = 1, .store = @splat(0x55), .base = .{ .pages = 1, .trunk = 0, .free = 0, .cookie = 1, .hash = @splat(0x66) }, .pages = &store_images },
+        };
+        const records = [_]format.Record{.{ .prepared = .{ .xid = xid_prepared, .number = 41, .wmask = 0b100001, .rmask = 0, .members = &members } }};
+    };
+    return .{ .history_id = history, .k = 5, .entries = recordEnvelope(5).entries, .records = &Static.records };
+}
+
+fn editOfTwo(comptime patches: []const Patch) fn () anyerror![]u8 {
+    return struct {
+        fn build() anyerror![]u8 {
+            return patched(twoSmallPages(), patches, 0, 0, &.{});
+        }
+    }.build;
+}
+
+/// Sixteen resolutions, the most an envelope carries, and a seventeenth
+/// appended after them.
+fn seventeenRecords() anyerror![]u8 {
+    const Static = struct {
+        const records = blk: {
+            var all: [format.max_records]format.Record = undefined;
+            for (&all, 0..) |*r, i| r.* = .{ .resolved = .{ .xid = .{@as(u8, i + 1)} ++ @as([15]u8, @splat(0)), .outcome = .committed } };
+            break :blk all;
+        };
+    };
+    const envelope: format.Envelope = .{ .history_id = history, .k = 5, .entries = recordEnvelope(5).entries, .records = &Static.records };
+    var extra: [format.resolved_len]u8 = @splat(0);
+    std.mem.writeInt(u32, extra[0..4], 2, .little);
+    extra[8] = 0x20;
+    return patched(envelope, &.{.{ .off = 44, .size = 4, .value = format.max_records + 1 }}, 0, 0, &extra);
+}
+
+pub const mutation_cases = [_]MutationCase{
+    .{ .mutation = "record-count-max", .build = seventeenRecords },
+    .{ .mutation = "record-truncated", .build = editOfRecords(&.{.{ .off = 44, .size = 4, .value = 4 }}) },
+    .{ .mutation = "record-xid-order", .build = editOfRecords(&.{.{ .off = 2476, .size = 4, .value = 0x05 }}) },
+    .{ .mutation = "record-outcome", .build = editOfRecords(&.{.{ .off = 220, .size = 4, .value = 3 }}) },
+    .{ .mutation = "record-kind", .build = editOfRecords(&.{.{ .off = 240, .size = 4, .value = 3 }}) },
+    .{ .mutation = "record-prepared-truncated", .build = editOfRecords(&.{.{ .off = 2468, .size = 4, .value = 1 }}) },
+    .{ .mutation = "record-wmask-empty", .build = editOfPageless(&.{ .{ .off = 248, .size = 4, .value = 0 }, .{ .off = 220, .size = 4, .value = 0 } }, 256, 64) },
+    .{ .mutation = "record-masks-overlap", .build = editOfRecords(&.{.{ .off = 276, .size = 4, .value = 0b100001 }}) },
+    .{ .mutation = "record-mask-not-member", .build = editOfRecords(&.{.{ .off = 276, .size = 4, .value = 0b10 }}) },
+    .{ .mutation = "record-number-zero", .build = editOfRecords(&.{.{ .off = 264, .size = 8, .value = 0 }}) },
+    .{ .mutation = "record-member-count", .build = editOfRecords(&.{ .{ .off = 272, .size = 4, .value = 0b100101 }, .{ .off = 276, .size = 4, .value = 0 } }) },
+    .{ .mutation = "record-member-truncated", .build = editOfPageless(&.{ .{ .off = 248, .size = 4, .value = 0b101 }, .{ .off = 220, .size = 4, .value = 2 } }, 0, 0) },
+    .{ .mutation = "record-member-slot-max", .build = editOfRecords(&.{.{ .off = 280, .size = 4, .value = 32 }}) },
+    .{ .mutation = "record-member-not-written", .build = editOfTwo(&.{.{ .off = 248, .size = 4, .value = 0b101 }}) },
+    .{ .mutation = "record-member-order", .build = editOfTwo(&.{.{ .off = 256, .size = 4, .value = 5 }}) },
+    .{ .mutation = "record-page-size", .build = editOfTwo(&.{.{ .off = 168, .size = 4, .value = 1024 }}) },
+    .{ .mutation = "record-ntrunc-zero", .build = editOfPageless(&.{.{ .off = 264, .size = 4, .value = 0 }}, 0, 0) },
+    .{ .mutation = "record-page-count", .build = editOfTwo(&.{.{ .off = 1364, .size = 4, .value = 2 }}) },
+    .{ .mutation = "record-pgno-order", .build = editOfRecords(&.{.{ .off = 344, .size = 4, .value = 0 }}) },
+    .{ .mutation = "record-pgno-range", .build = editOfRecords(&.{.{ .off = 288, .size = 4, .value = 3 }}) },
+};
+
+test "each record check's mutation case is refused, and its envelope is valid without the edit" {
+    for ([_]format.Envelope{ onePageless(), twoSmallPages() }) |envelope| {
+        const bytes = try encodeAlloc(envelope);
+        defer testing.allocator.free(bytes);
+        _ = try format.decode(bytes);
+    }
+    for (mutation_cases) |case| {
+        const bytes = try case.build();
+        defer testing.allocator.free(bytes);
+        testing.expectError(error.ReplicationFormatCorrupt, format.decode(bytes)) catch |err| {
+            std.debug.print("case {s} was accepted\n", .{case.mutation});
+            return err;
+        };
+    }
+}
+
 /// Encode the envelope `view` describes, from its fields alone.
 fn reencode(view: format.EnvelopeView) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
