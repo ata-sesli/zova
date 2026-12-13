@@ -38,6 +38,11 @@ pub(crate) fn replication_options(
 /// and the numbers are 0. `invalidation_reason` is None, or "copy_lag",
 /// "retention", "discontinuity" or "manual" once the history is invalidated;
 /// `invalidation_time_ms` is Unix milliseconds with one-second precision.
+/// `history_adoption_pending` is True until main adopts `history_id` (a
+/// commit that never waits; a busy main or a prepared transaction holding
+/// it defers it); `main_history_id` is main's own id, None when it has none.
+/// `path_adoption_pending` is a mask of store slots whose file the node
+/// state routes elsewhere than main's binding row.
 #[pyclass(name = "ReplicationStatus", frozen, skip_from_py_object)]
 pub(crate) struct PyReplicationStatus {
     #[pyo3(get)]
@@ -60,6 +65,12 @@ pub(crate) struct PyReplicationStatus {
     invalidation_last_valid_k: u64,
     #[pyo3(get)]
     invalidation_time_ms: i64,
+    #[pyo3(get)]
+    history_adoption_pending: bool,
+    #[pyo3(get)]
+    main_history_id: Option<String>,
+    #[pyo3(get)]
+    path_adoption_pending: u32,
 }
 
 #[pymethods]
@@ -95,6 +106,9 @@ impl From<zova_rust::ReplicationStatus> for PyReplicationStatus {
             }),
             invalidation_last_valid_k: invalidation.map_or(0, |i| i.last_valid_k),
             invalidation_time_ms: invalidation.map_or(0, |i| i.time_ms),
+            history_adoption_pending: status.history_adoption_pending,
+            main_history_id: status.main_history_id,
+            path_adoption_pending: status.path_adoption_pending,
         }
     }
 }

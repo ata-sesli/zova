@@ -855,6 +855,11 @@ pub const zova_replication_status = extern struct {
     retained_bytes: u64 = 0,
     invalidation_last_valid_k: u64 = 0,
     invalidation_time_ms: i64 = 0,
+    history_adoption_pending: u8 = 0,
+    has_main_history_id: u8 = 0,
+    reserved1: [2]u8 = @splat(0),
+    path_adoption_pending: u32 = 0,
+    main_history_id: [ZOVA_REPLICATION_HISTORY_ID_LEN]u8 = @splat('0'),
 };
 
 pub const zova_tracking_budgets = extern struct {

@@ -474,8 +474,8 @@ The names below are the Zig and JavaScript ones; the C ABI
 Prepared transactions are refused on plain-WAL sets (`Misuse`), on read-only
 handles (`ReadOnly`), on replication-enabled sets
 (`ZOVA_PREPARE_REPLICATED`) and on standbys (`ZOVA_REPLICATION_STANDBY`).
-Replication cannot be enabled, and CWAL cannot be disabled, while a prepared
-transaction is outstanding (`Misuse`). These restrictions stay until
+Replication cannot be enabled, its history cannot be re-minted, and CWAL
+cannot be disabled while a prepared transaction is outstanding (`Misuse`). These restrictions stay until
 replication can carry prepared transactions across a promotion. The browser
 package does not offer prepared transactions.
 

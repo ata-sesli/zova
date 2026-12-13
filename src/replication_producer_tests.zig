@@ -16,7 +16,8 @@ fn open(path: [:0]const u8) !Database {
     return Database.openWithOptions(path, .{ .busy_timeout_ms = 5000 });
 }
 
-/// A replication-enabled set with table `t`, its streams started.
+/// A replication-enabled set with table `t`, its streams started and
+/// envelope 1 cut: the history adoption, the history's first commit (#402).
 fn createSet(buf: []u8, tmp: *std.testing.TmpDir) ![:0]const u8 {
     const path = try testingDbPath(buf, tmp.sub_path[0..], "main.zova");
     {
@@ -26,7 +27,8 @@ fn createSet(buf: []u8, tmp: *std.testing.TmpDir) ![:0]const u8 {
         try db.enableReplication(.{});
     }
     var db = try open(path);
-    db.deinit();
+    defer db.deinit();
+    try testing.expectEqual(@as(u64, 1), try cwal_set.replicationCut(db.cwal_conn.?));
     return path;
 }
 
@@ -114,24 +116,25 @@ test "producer: a commit wakes it; commits within the interval share one envelop
 
     var db = try open(path);
     defer db.deinit();
-    // Nothing committed since the streams started: no cut.
+    // Nothing committed since the adoption's cut: no cut.
     sleepMs(100);
-    try testing.expectEqual(@as(u64, 0), (try db.historyPosition()).k);
+    try testing.expectEqual(@as(u64, 1), (try db.historyPosition()).k);
 
-    // The first commit is cut at once (no earlier cut to wait for).
+    // The first commit is cut at once (no earlier cut of this producer to
+    // wait for).
     try db.exec("insert into t values (1)");
-    try waitForK(&db, 1);
-    // Five commits within the interval after that cut share envelope 2.
+    try waitForK(&db, 2);
+    // Five commits within the interval after that cut share envelope 3.
     var sql: [64]u8 = undefined;
     for (0..5) |i| try db.exec(try std.fmt.bufPrintSentinel(&sql, "insert into t values ({d})", .{i + 2}, 0));
-    try waitForK(&db, 2);
+    try waitForK(&db, 3);
     const status = try db.replicationStatus(testing.allocator);
     try testing.expectEqual(@as(u64, 0), status.copy_lag_bytes);
     try testing.expectEqual(@as(u64, 0), status.retained_bytes);
     // Idle past the interval: no further envelope.
     sleepMs(1200);
-    try testing.expectEqual(@as(u64, 2), (try db.historyPosition()).k);
-    const envelope = try db.readEnvelope(testing.allocator, status.history_id, 2);
+    try testing.expectEqual(@as(u64, 3), (try db.historyPosition()).k);
+    const envelope = try db.readEnvelope(testing.allocator, status.history_id, 3);
     testing.allocator.free(envelope);
 
     // Stop wakes the idle wait well before its one-second check.

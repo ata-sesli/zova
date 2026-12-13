@@ -2186,13 +2186,17 @@ fn fullPath(p: []const u8) Error![:0]u8 {
     return std.heap.c_allocator.dupeSentinel(u8, std.mem.sliceTo(&out, 0), 0) catch error.Io;
 }
 
-/// A file by device and inode, and its number of hard links.
-const FileId = struct {
+/// A file by device and inode, and its number of hard links. `btime` is
+/// its birth time in nanoseconds since the epoch, 0 where the file system
+/// does not report one: a file deleted and created again can reuse the
+/// inode number (ext4 does at once) but not the birth time.
+pub const FileId = struct {
     dev: u64,
     ino: u64,
     links: u64,
+    btime: u64 = 0,
 
-    fn same(a: FileId, b: FileId) bool {
+    pub fn same(a: FileId, b: FileId) bool {
         return a.dev == b.dev and a.ino == b.ino;
     }
 };
@@ -2200,15 +2204,23 @@ const FileId = struct {
 /// stat(2) of a path, following symlinks; null (errno set) if it fails.
 /// Zig's libc bindings give struct stat only outside Linux, and statx(2)
 /// on Linux.
-fn fileId(path: [*:0]const u8) ?FileId {
+pub fn fileId(path: [*:0]const u8) ?FileId {
     if (builtin.os.tag == .linux) {
         var stx: std.os.linux.Statx = undefined;
-        if (std.c.statx(std.c.AT.FDCWD, path, 0, .{ .NLINK = true, .INO = true }, &stx) != 0) return null;
-        return .{ .dev = @as(u64, stx.dev_major) << 32 | stx.dev_minor, .ino = stx.ino, .links = stx.nlink };
+        if (std.c.statx(std.c.AT.FDCWD, path, 0, .{ .NLINK = true, .INO = true, .BTIME = true }, &stx) != 0) return null;
+        const btime = if (stx.mask.BTIME) birthStamp(stx.btime.sec, stx.btime.nsec) else 0;
+        return .{ .dev = @as(u64, stx.dev_major) << 32 | stx.dev_minor, .ino = stx.ino, .links = stx.nlink, .btime = btime };
     }
     var st: std.c.Stat = undefined;
     if (std.c.stat(path, &st) != 0) return null;
-    return .{ .dev = @bitCast(@as(i64, st.dev)), .ino = @intCast(st.ino), .links = @intCast(st.nlink) };
+    const btime = if (@hasDecl(std.c.Stat, "birthtime")) birthStamp(st.birthtime().sec, st.birthtime().nsec) else 0;
+    return .{ .dev = @bitCast(@as(i64, st.dev)), .ino = @intCast(st.ino), .links = @intCast(st.nlink), .btime = btime };
+}
+
+/// A birth time as nanoseconds since the epoch; 0 (unknown) for none.
+fn birthStamp(sec: anytype, nsec: anytype) u64 {
+    if (sec <= 0) return 0;
+    return @as(u64, @intCast(sec)) *% std.time.ns_per_s +% @as(u64, @intCast(nsec));
 }
 
 /// A file's identity, size and change times. Equal stamps mean nothing
@@ -2928,7 +2940,7 @@ pub const Options = struct {
     /// recovery keeps that commit, which the apply record does not name yet,
     /// and an opener waits for the gate.
     hold_gate: bool = false,
-    /// The set declares `cwal-2-repl`: the handle opens the source history
+    /// The set is replication-enabled (main protected, #402): the handle opens the source history
     /// (`repl_source.zig`), runs the retention gate and observes commits.
     /// Read once at open; without it no replication code runs (4.5).
     replication: bool = false,
@@ -3834,15 +3846,26 @@ pub const Conn = struct {
         r.checkOpen(&lives, &wals) catch return error.Io;
     }
 
-    /// Compare main's `history_id` with the source history's (F10): a
-    /// mismatch means main changed outside this history, and is recorded
-    /// as a discontinuity at slot 0 unless the history is invalidated
-    /// already.
-    pub fn replCheckIdentity(conn: *Conn, main_history_id: [16]u8) ReplError!void {
+    /// Compare the node's current history id with the source history's
+    /// (F10, #402): a mismatch means the history changed outside the node
+    /// state (a re-mint stopped between its steps), and is recorded as a
+    /// discontinuity at slot 0 unless the history is invalidated already.
+    pub fn replCheckIdentity(conn: *Conn, current_history_id: [16]u8) ReplError!void {
         const r = conn.repl orelse return;
         _ = try r.lock(true);
         defer r.unlock();
-        if (std.mem.eql(u8, &r.state.history_id, &main_history_id)) return;
+        if (std.mem.eql(u8, &r.state.history_id, &current_history_id)) return;
+        try r.invalidate(.discontinuity, 0);
+    }
+
+    /// Record a discontinuity at slot 0 unless the history is invalidated
+    /// already: main's `history_id` is neither the node's current history
+    /// nor its unadopted base (#402 invariant H), so main changed outside
+    /// this history.
+    pub fn replInvalidateDiscontinuity(conn: *Conn) ReplError!void {
+        const r = conn.repl orelse return;
+        _ = try r.lock(true);
+        defer r.unlock();
         try r.invalidate(.discontinuity, 0);
     }
 
@@ -3858,7 +3881,7 @@ pub const Conn = struct {
     /// Start a new source history named `history_id` (re-mint, F10): a
     /// new state, the old history's segments removed, and every member's
     /// stream started at its live WAL. The caller holds the set alone and
-    /// committed `history_id` to main.
+    /// wrote `history_id` to the node state as the current history.
     pub fn replRestart(conn: *Conn, history_id: [16]u8) ReplError!void {
         const r = conn.repl orelse return error.ProtocolViolation;
         {
@@ -7237,12 +7260,30 @@ pub const Conn = struct {
         }
     }
 
-    fn hashPage(h: *std.crypto.hash.Blake3, pgno: u32, page: []const u8) void {
-        var pg: [4]u8 = undefined;
-        std.mem.writeInt(u32, &pg, pgno, .little);
-        h.update(&pg);
-        h.update(page);
-    }
+    /// The base identity's hash (#405): the bytes of every hashed page in
+    /// ascending page order, then each page's number (4, little endian) in
+    /// the same order; the first 16 bytes of the BLAKE3 output. Prepare
+    /// (`baseIdentityAt`) and resolution (`baseIdentityNow`) both use it.
+    /// The pages come first so that each starts on a BLAKE3 chunk
+    /// boundary: a number before each page made hashing about 3x slower
+    /// (#450).
+    pub const BaseHasher = struct {
+        h: std.crypto.hash.Blake3 = .init(.{}),
+
+        pub fn page(b: *BaseHasher, bytes: []const u8) void {
+            b.h.update(bytes);
+        }
+
+        /// `pgnos`: the numbers of the pages passed to `page`, in order.
+        pub fn final(b: *BaseHasher, pgnos: []const u32, out: *[16]u8) void {
+            if (!fault.mutated("base-hash-no-pgno")) for (pgnos) |pgno| {
+                var pg: [4]u8 = undefined;
+                std.mem.writeInt(u32, &pg, pgno, .little);
+                b.h.update(&pg);
+            };
+            b.h.final(out);
+        }
+    };
 
     /// In phase two of a prepare, before the rollback: member m's base
     /// identity at its saved header `saved`. A base page is the newest
@@ -7266,11 +7307,11 @@ pub const Conn = struct {
         var set: std.ArrayList(u32) = .empty;
         defer set.deinit(gpa);
         try basePages(images, ntrunc, id.pages, page_size, &set);
-        var h = std.crypto.hash.Blake3.init(.{});
+        var h: BaseHasher = .{};
         var header_read = false;
         for (set.items) |p| {
             try conn.readBase(f, saved, same_gen, wal_fd, p, page);
-            hashPage(&h, p, page);
+            h.page(page);
             if (p == 1) {
                 id.setHeader(page);
                 header_read = true;
@@ -7280,7 +7321,7 @@ pub const Conn = struct {
             try conn.readBase(f, saved, same_gen, wal_fd, 1, page);
             id.setHeader(page);
         }
-        h.final(&id.hash);
+        h.final(set.items, &id.hash);
         return id;
     }
 
@@ -7317,12 +7358,12 @@ pub const Conn = struct {
         var set: std.ArrayList(u32) = .empty;
         defer set.deinit(gpa);
         try basePages(images.items, sm.ntrunc, id.pages, sm.page_size, &set);
-        var h = std.crypto.hash.Blake3.init(.{});
+        var h: BaseHasher = .{};
         for (set.items) |p| {
             if (zova_page_read(conn.db, schema.ptr, p, page.ptr, @intCast(page.len)) != c.SQLITE_OK) return error.Io;
-            hashPage(&h, p, page);
+            h.page(page);
         }
-        h.final(&id.hash);
+        h.final(set.items, &id.hash);
         if (id.pages > 0) {
             if (zova_page_read(conn.db, schema.ptr, 1, page.ptr, @intCast(page.len)) != c.SQLITE_OK) return error.Io;
             id.setHeader(page);

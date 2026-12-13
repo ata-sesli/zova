@@ -184,10 +184,9 @@ test "the raw protocol probe classifies each kind of database, refused ones too"
     try std.testing.expectEqualStrings("cwal-1 (migrate required)", Probe.cwal1.label());
     try std.testing.expectEqualStrings("plain WAL (2.0)", Probe.plain_wal.label());
     try std.testing.expectEqualStrings("cwal-2", Probe.cwal2.label());
-    try std.testing.expectEqualStrings("cwal-2-repl", Probe.cwal2_repl.label());
 }
 
-test "a cwal-2-repl set opens as a CWAL set, read-only too; the probe reports it and migrate refuses it" {
+test "a replication-enabled set declares cwal-2 and opens read-only too; the probe reports it and migrate refuses it" {
     // Only a CWAL build can make the set: a build without CWAL refuses its
     // `application_id` before SQLite opens the file.
     if (!cwal_available) return error.SkipZigTest;
@@ -200,14 +199,13 @@ test "a cwal-2-repl set opens as a CWAL set, read-only too; the probe reports it
         defer db.deinit();
         try db.kvPut("n", "k", "v");
     }
-    // The protocol value and history id alone are an enable a crash stopped
-    // (#359); `enableReplication` writes the whole layout.
+    // Replication is node-local (#402): main keeps declaring `cwal-2`.
     {
         var db = try Database.open(path);
         defer db.deinit();
         try db.enableReplication(.{});
     }
-    try std.testing.expectEqual(zova.CommitProtocolProbe.cwal2_repl, try zova.classifyCommitProtocol(path));
+    try std.testing.expectEqual(zova.CommitProtocolProbe.cwal2, try zova.classifyCommitProtocol(path));
     {
         var db = try Database.open(path);
         defer db.deinit();
@@ -223,8 +221,8 @@ test "a cwal-2-repl set opens as a CWAL set, read-only too; the probe reports it
         try std.testing.expect(got.found);
         try std.testing.expectEqualStrings("v2", got.value);
     }
-    // Opening and writing keep the value.
-    try std.testing.expectEqual(zova.CommitProtocolProbe.cwal2_repl, try zova.classifyCommitProtocol(path));
+    // Opening and writing keep it.
+    try std.testing.expectEqual(zova.CommitProtocolProbe.cwal2, try zova.classifyCommitProtocol(path));
 
     const destination = try testingDbPath(&buffers[1], tmp.sub_path[0..], "migrated.zova");
     try std.testing.expectError(error.NoMigrationPath, zova.migrateDatabase(path, destination, .{}));

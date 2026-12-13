@@ -196,8 +196,11 @@ describe("replication", () => {
       expect(caught(() => db.commitToken()).code).toBe("ZOVA_MISUSE");
       db.enableReplication();
       const token = db.commitToken();
-      expect(token.position()).toEqual(db.historyPosition());
-      expect(token.position().k).toBe(0);
+      // The enable's reopen adopted the new history in main's first commit
+      // (#402), not yet cut: the token names the next envelope, k 1.
+      const history = db.historyPosition();
+      expect(token.position().historyId).toBe(history.historyId);
+      expect([history.k, token.position().k]).toEqual([0, 1]);
       const bytes = token.toBytes();
       expect(bytes.length).toBe(64);
       expect(CommitToken.fromBytes(bytes).toBytes()).toEqual(bytes);

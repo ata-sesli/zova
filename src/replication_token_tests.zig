@@ -91,9 +91,10 @@ test "commit token: durable_k with nothing to cut, the next cut while frames are
     var db = try open(set.main);
     defer db.deinit();
     const id = (try db.historyPosition()).history_id;
-    // A new history that nothing has needed a cut in yet.
+    // A new history's first commit is main's history adoption (#402),
+    // not cut yet.
     var token = try db.commitToken();
-    try testing.expectEqual(@as(u64, 0), token.k);
+    try testing.expectEqual(@as(u64, 1), token.k);
     try testing.expectEqualSlices(u8, &id, &token.history_id);
 
     // Committed, not copied yet.

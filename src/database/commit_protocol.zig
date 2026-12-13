@@ -42,10 +42,9 @@ pub const meta_key = "commit_protocol";
 pub const cwal_value = "cwal-2";
 /// The value of 1.6.0 `-Dexperimental-cwal` builds: dense member positions.
 pub const cwal1_value = "cwal-1";
-/// A cwal-2 set with replication enabled (format 16,
-/// notes/zova-2.0-replication-design.md F9). Builds that predate it refuse
-/// it with `UnsupportedZovaVersion`.
-pub const repl_value = "cwal-2-repl";
+// Replication is node-local (#402, r3-decisions D-1): main declares
+// `cwal-2` whether or not the set replicates. Unreleased format-16 builds
+// wrote `cwal-2-repl`; it is retired and refused like any unknown value.
 
 pub const marker_table = "_zova_cwal_marker";
 /// Row 0 holds `(txn, mask)` in every member; row 1 holds main's writer epoch.
@@ -147,26 +146,16 @@ fn readApplicationId(db: *sqlite.Database) Error!i64 {
 /// a commit protocol this release does not know, such as a later protocol
 /// version, so the file is refused as unsupported rather than as not Zova.
 pub fn mainDeclaresProtocol(db: *sqlite.Database) Error!bool {
-    return try declaredProtocol(db) != null;
-}
-
-/// A protocol value this release opens.
-pub const Declared = enum { cwal2, repl };
-
-/// Main's declared protocol, or null without the key; refuses any value
-/// `requireCurrent` refuses.
-pub fn declaredProtocol(db: *sqlite.Database) Error!?Declared {
-    const value = try metadataValueAlloc(std.heap.c_allocator, db, meta_key) orelse return null;
+    const value = try metadataValueAlloc(std.heap.c_allocator, db, meta_key) orelse return false;
     defer std.heap.c_allocator.free(value);
     try requireCurrent(value);
-    return if (std.mem.eql(u8, value, repl_value)) .repl else .cwal2;
+    return true;
 }
 
-/// Accept `cwal_value` and `repl_value`: a cwal-1 set needs migration
-/// (#297), any other value is a protocol this release does not know.
+/// Accept `cwal_value`: a cwal-1 set needs migration (#297), any other
+/// value is a protocol this release does not know.
 pub fn requireCurrent(value: []const u8) Error!void {
     if (std.mem.eql(u8, value, cwal_value)) return;
-    if (std.mem.eql(u8, value, repl_value)) return;
     if (std.mem.eql(u8, value, cwal1_value)) return error.MigrationRequired;
     return error.UnsupportedZovaVersion;
 }
@@ -176,9 +165,8 @@ pub fn requireCurrent(value: []const u8) Error!void {
 /// main's key and its exact definition. For main, also its history id
 /// (`replication_identity`).
 pub fn validateMember(db: *sqlite.Database, schema_name: []const u8) Error!void {
-    const protocol = try declaredProtocol(db);
-    const declared = protocol != null;
-    if (std.mem.eql(u8, schema_name, "main")) try replication_identity.validate(db, protocol == .repl);
+    const declared = try mainDeclaresProtocol(db);
+    if (std.mem.eql(u8, schema_name, "main")) try replication_identity.validate(db);
     for (member_tables) |table| {
         var stmt = try prepareSchemaSql(db, "select sql from {s}.sqlite_schema where name = ?1", .{schema_name});
         defer stmt.deinit();

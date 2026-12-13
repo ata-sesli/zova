@@ -184,7 +184,9 @@ zova replication token main.zova
 The token is 64 opaque bytes. It names an envelope that contains every commit
 finished on the set before it was taken, on any handle. It is portable: store
 it or send it to another process or machine. Taking one adds no work to
-commits.
+commits. Right after an enable, a token already names envelope 1: the
+enable's reopen adopts the new history in main, and that adoption is the
+history's first commit.
 
 On the standby, `zova_standby_wait` waits until the received or applied
 position reaches the token, or until a timeout. Any thread can wait while

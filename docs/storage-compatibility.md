@@ -64,7 +64,6 @@ decides how a current-format database opens:
 | Format and `commit_protocol` | Open result | `zova format` / `zova doctor` / `zova info` `protocol` |
 | --- | --- | --- |
 | 16, `cwal-2` | opens as a CWAL set | `cwal-2` |
-| 16, `cwal-2-repl` | opens as a CWAL set with replication enabled; Zova 1.x and 2.0 development builds that predate replication refuse it with `UnsupportedZovaVersion` | `cwal-2-repl` |
 | 16, absent | opens as plain WAL | `plain WAL (2.0)` |
 | 16, any other value | `UnsupportedZovaVersion` | `unsupported` |
 | 15, `cwal-1` (Zova 1.6.0 experimental CWAL) | `MigrationRequired` | `cwal-1 (migrate required)` |
@@ -100,21 +99,28 @@ A set without replication, plain WAL or CWAL, keeps SQLite's own layout.
 `enableReplication` runs on a CWAL writer with the set alone, in this order:
 
 1. Remove any leftover `<main>-repl/` directory.
-2. Commit `commit_protocol = 'cwal-2-repl'` with a new `history_id` in one
-   transaction.
+2. Write the node state `<main>-node` with role `enabling` and a new history
+   id as `current` (main's own id, if any, becomes `base`, history adoption
+   pending).
 3. Checkpoint every member with `TRUNCATE`; if a checkpoint cannot complete,
    the enable is rolled back and fails.
 4. Protect each store, then main: rename a WAL to `-zwal`, sync the
    directory, write `3` into bytes 18/19 and sync the file.
-5. Create the replication state file `<main>-repl/state`. Its existence is the
-   commit point of the enable.
+5. Create the replication state file `<main>-repl/state`.
+6. Write the node state with role `enabled`: the commit point of the enable.
 
-`disableReplication` removes `<main>-repl/` first (the history ends there),
-checkpoints every member, removes the protection of each store and then
-main, and commits `commit_protocol = 'cwal-2'` without `history_id`.
+No step writes a page of main: `commit_protocol` stays `cwal-2`. Main adopts
+the new `history_id` later, in a commit of its own that never waits; until
+then the node state accepts main's id if it is `current` or `base`.
 
-An open that finds any other combination (a protocol, protection or state
-file out of step) treats it as an enable or disable a crash stopped. A
+`disableReplication` writes role `disabling`, removes `<main>-repl/` (the
+history ends there), checkpoints every member, removes the protection of each
+store and then main, and writes role `disabled`.
+
+A set whose main is protected or has `<main>-repl` but has no node state
+(a copy made without Zova, or a lost `<main>-node`) fails with
+`CommitSetNeedsRepair`. An open that finds any other combination (a role,
+protection or state file out of step) treats it as an enable or disable a crash stopped. A
 read-only open fails with `CommitSetNeedsRepair`; the next read-write open
 that has the set alone rolls it back to a set without replication, history
 discarded, before it opens. A read-write open while another handle has the
@@ -706,8 +712,9 @@ records that state in two places:
   the sidecar first.
 - A membership change cannot remove a slot a prepared transaction writes or
   reads, nor detach one it writes (`Busy`) until the prepare is resolved.
-- CWAL cannot be disabled and replication cannot be enabled while a prepared
-  transaction is outstanding (`Misuse`, with a detail naming how many).
+- CWAL cannot be disabled, replication cannot be enabled and its history
+  cannot be re-minted while a prepared transaction is outstanding (`Misuse`,
+  with a detail naming how many).
 
 A ZPREP v1 sidecar is little endian and immutable once renamed into place:
 
@@ -769,10 +776,34 @@ The base identity describes
 the member as the prepare found it, as logical page content (a checkpoint
 or the protection of a replication-enabled set does not change it): its page
 count, the freelist trunk, freelist count and schema cookie from page 1
-(header offsets 32, 36 and 40), and the first 16 bytes of a BLAKE3 hash over
-every page the images replace or the final size removes, in ascending order,
-each as its page number (4, little endian) and its bytes. Pages past the
-base page count, and SQLite's pending-byte page, are not hashed. A commit
+(header offsets 32, 36 and 40), and the first 16 bytes of a BLAKE3 hash. The
+hash covers every page the images replace or the final size removes, in
+ascending page order: first the bytes of each page, then each page's number
+(4, little endian) in the same order. Pages past the base page count, and
+SQLite's pending-byte page, are not hashed. These digests are permanent test
+vectors (4096-byte pages):
+
+| Pages hashed | Base hash |
+| --- | --- |
+| none | `af1349b9f5f9a1a6a0404dea36dcc949` |
+| page 1 with byte `i` = `i mod 251`, then page 7 with every byte `5a` | `90b7aa25eb78c565254069a05ab823da` |
+
+A sidecar records the hash its prepare computed, and its resolution
+recomputes it, so both must use this layout. Format 16 is unreleased; an
+earlier development build hashed each page's number before its bytes.
+
+Upgrade restriction for development builds: resolve every outstanding
+prepare before replacing a build that predates this layout. A sidecar left
+by such a build fails a commit resolution's base check
+(`PreparedMemberChanged`); the commit applies nothing and keeps the sidecar
+and the hold, so the transaction stays prepared. Zova never turns that
+failure into an abort, and an encoding change is never a reason to reverse
+a coordinator's durable decision: if the coordinator decided to commit,
+commit the transaction with the build that prepared it. Abort the
+transaction only if the coordinator decided to abort; an abort applies
+nothing and does not check the base, so it succeeds on either build.
+
+A commit
 resolution checks that every write member still has this identity before it
 applies anything; on a mismatch it applies nothing, keeps the sidecar and
 fails with `PreparedMemberChanged` as well.
@@ -859,8 +890,8 @@ files) were written by the unmodified `v1.6.0` tag built with
 The format-16 fixtures (`cwal2-one-format-16` and the `cwal2-format-16.*`
 set, cwal-2 with replication disabled) were written by 2.0 development commit
 `27bd701`, through `scripts/export-format-16-fixtures.sh`, because format 16
-is not released yet. A `cwal-2-repl` fixture is not retained yet; it follows
-once replication can be enabled.
+is not released yet. A replication-enabled fixture is not retained yet: its
+node state is node-local and refers to the file's installation identity.
 
 `zig build check-storage-compat` is a release gate. It runs in
 `scripts/check-release.sh` and in CI, and it verifies that:

@@ -3263,8 +3263,10 @@ test "cli replication token and standby promote (#366)" {
     _ = try std.fmt.hexToBytes(&bytes, encoded);
     const decoded = try zova.replication.Token.decode(&bytes);
     const history = token_json.value.object.get("history").?.object;
-    try std.testing.expectEqual(@as(i64, 0), history.get("k").?.integer);
-    try std.testing.expectEqual(@as(u64, 0), decoded.k);
+    // The token's open adopts the new history in main's first commit
+    // (#402), not yet cut: k 1.
+    try std.testing.expectEqual(@as(i64, 1), history.get("k").?.integer);
+    try std.testing.expectEqual(@as(u64, 1), decoded.k);
     var text = try runCli(&.{ "zova", "replication", "token", db_path });
     defer text.deinit();
     try expectContains(text.stdout, "replication token: ok");
@@ -3371,7 +3373,8 @@ test "cli info and doctor report a replication source and a standby (#366)" {
         var source_text = try runCli(&.{ "zova", command, db_path });
         defer source_text.deinit();
         try std.testing.expectEqual(@as(u8, 0), source_text.code);
-        try expectContains(source_text.stdout, "protocol: cwal-2-repl\n");
+        try expectContains(source_text.stdout, "protocol: cwal-2\n");
+        try expectContains(source_text.stdout, "replication_history_adoption: done\n");
         try expectContains(source_text.stdout, "replication: source\n");
         try expectContains(source_text.stdout, history_id);
         try expectContains(source_text.stdout, "replication_copy_lag_bytes: ");
@@ -7451,7 +7454,7 @@ fn expectJsonBool(object: std.json.ObjectMap, key: []const u8, expected: bool) !
     try std.testing.expectEqual(expected, value.bool);
 }
 
-test "cli info, doctor, format and migrate report a cwal-2-repl set" {
+test "cli info, doctor, format and migrate report a replication-enabled set as cwal-2" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -7470,26 +7473,26 @@ test "cli info, doctor, format and migrate report a cwal-2-repl set" {
     var info = try runCli(&.{ "zova", "info", db_path });
     defer info.deinit();
     try std.testing.expectEqual(@as(u8, 0), info.code);
-    try expectContains(info.stdout, "commit_protocol: cwal\nprotocol: cwal-2-repl\n");
+    try expectContains(info.stdout, "commit_protocol: cwal\nprotocol: cwal-2\n");
     var info_json = try runCli(&.{ "zova", "info", "--json", db_path });
     defer info_json.deinit();
     try std.testing.expectEqual(@as(u8, 0), info_json.code);
     var parsed_info = try parseJson(info_json.stdout);
     defer parsed_info.deinit();
     try expectJsonString(parsed_info.value.object, "commit_protocol", "cwal");
-    try expectJsonString(parsed_info.value.object, "protocol", "cwal-2-repl");
+    try expectJsonString(parsed_info.value.object, "protocol", "cwal-2");
 
     for ([_][]const u8{ "doctor", "format" }) |command| {
         var text = try runCli(&.{ "zova", command, db_path });
         defer text.deinit();
         try std.testing.expectEqual(@as(u8, 0), text.code);
-        try expectContains(text.stdout, "protocol: cwal-2-repl\n");
+        try expectContains(text.stdout, "protocol: cwal-2\n");
         var json = try runCli(&.{ "zova", command, "--json", db_path });
         defer json.deinit();
         try std.testing.expectEqual(@as(u8, 0), json.code);
         var parsed = try parseJson(json.stdout);
         defer parsed.deinit();
-        try expectJsonString(parsed.value.object, "protocol", "cwal-2-repl");
+        try expectJsonString(parsed.value.object, "protocol", "cwal-2");
     }
 
     var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;

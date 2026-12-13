@@ -70,6 +70,10 @@ const Job = struct {
     /// An apply stores each envelope in a segment of its own, so that it
     /// starts and prunes segments (#369 A2).
     small_segments: bool = false,
+    /// An enable first commits a table, so main's WAL holds frames for the
+    /// enable's TRUNCATE checkpoint: an enable writes no page of main
+    /// itself (#402).
+    write_first: bool = false,
 
     fn run(job: *const Job) !void {
         const a = std.heap.c_allocator;
@@ -157,6 +161,7 @@ const Job = struct {
         {
             var db = try Database.open(job.main);
             defer db.deinit();
+            if (job.write_first) try db.exec("create table w(x)");
             if (job.kind == .enable) try db.enableReplication(.{}) else try db.disableReplication();
         }
         job.note('F', cwal.fault.failureCount());
@@ -1402,11 +1407,19 @@ test "A2: ENOSPC or EIO at each write or sync of an enable and a disable leaves 
 
 test "an enable and a disable killed at each named step" {
     if (!cwal_set.available) return error.SkipZigTest;
-    const points = [_]struct { [:0]const u8, bool }{
-        .{ "repl_enable_switch", true },            .{ "repl_enable_checkpoints", true },
-        .{ "repl_enable_protect_store", true },     .{ "repl_enable_protect_main", true },
-        .{ "repl_disable_state", false },           .{ "repl_disable_checkpoints", false },
-        .{ "repl_disable_unprotect_store", false }, .{ "repl_disable_unprotect_main", false },
+    // The enable's first node-state write (role `enabling`) and the
+    // disable's (role `disabling`), killed before and after its rename
+    // (#402), then each named step. An enable killed anywhere before its
+    // last node-state write (role `enabled`) is undone; a disable killed
+    // before its first rename stays enabled, and after it is completed.
+    const points = [_]struct { [:0]const u8, bool, bool }{
+        .{ "node-state-written", true, false },            .{ "node-state-renamed", true, false },
+        .{ "repl_enable_switch", true, false },            .{ "repl_enable_checkpoints", true, false },
+        .{ "repl_enable_protect_store", true, false },     .{ "repl_enable_protect_main", true, false },
+        .{ "repl_enable_state", true, false },             .{ "node-state-written", false, true },
+        .{ "node-state-renamed", false, false },           .{ "repl_disable_role", false, false },
+        .{ "repl_disable_state", false, false },           .{ "repl_disable_checkpoints", false, false },
+        .{ "repl_disable_unprotect_store", false, false }, .{ "repl_disable_unprotect_main", false, false },
     };
     for (points) |p| {
         var tmp = testing.tmpDir(.{});
@@ -1416,9 +1429,11 @@ test "an enable and a disable killed at each named step" {
         try createSet(&paths, !p[1]);
         const job: Job = .{ .kind = if (p[1]) .enable else .disable, .main = paths.main };
         try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", p[0] }}, &job));
-        // Before the state file an enable is undone; after the state
-        // file's removal a disable is completed.
-        try testing.expectEqual(false, try checkTransition(&paths));
+        const enabled = checkTransition(&paths) catch |err| {
+            std.debug.print("{s} killed at {s}: {s}\n", .{ if (p[1]) "enable" else "disable", p[0], @errorName(err) });
+            return err;
+        };
+        try testing.expectEqual(p[2], enabled);
     }
 }
 
@@ -1432,7 +1447,8 @@ const create_cases = [_]CreateCase{
     .{ .name = "killed after mkdir", .env = &.{.{ "CWAL_KILL", "repl-state-dir-created" }} },
     .{ .name = "killed during the write", .env = &.{.{ "CWAL_KILL", "repl-state-file-created" }} },
     .{ .name = "power loss at the write", .env = &.{.{ "CWAL_KILL", "repl-state-file-written" }}, .power_loss = true },
-    .{ .name = "ENOSPC creating the file", .env = &.{ .{ "CWAL_FAIL_TAG", "raw-file-create" }, .{ "CWAL_FAIL_AT", "1" }, .{ "CWAL_FAIL_KIND", "full" } } },
+    // The second file create: the first is the node state's (#402).
+    .{ .name = "ENOSPC creating the file", .env = &.{ .{ "CWAL_FAIL_TAG", "raw-file-create" }, .{ "CWAL_FAIL_AT", "2" }, .{ "CWAL_FAIL_KIND", "full" } } },
 };
 const create_seeds = 24;
 
@@ -1508,18 +1524,21 @@ test "A2 mutations: an in-place state file, or an open that needs the state file
 }
 
 /// Power lost at main's WAL rename, before its directory's sync: in an
-/// enable, the second directory sync (the store's, then main's protect);
-/// in a disable, the third (the state directory's removal, then the
-/// store's and main's unprotect). The TRUNCATE checkpoint before it did not
+/// enable, the third directory sync (the node state's, the store's, then
+/// main's protect); in a disable, the fourth (the node state's, the state
+/// directory's removal, then the store's and main's unprotect). Each was
+/// confirmed by the WAL's name at the crash: some seeds keep the rename.
+/// The TRUNCATE checkpoint before it did not
 /// sync the WAL, so without the WAL's sync before the rename a crash can
-/// keep the rename and lose the truncation (#369 A2). An enable's switch
-/// commit leaves frames for its checkpoint to truncate; a replicated set's
+/// keep the rename and lose the truncation (#369 A2). An enable writes no
+/// page of main (#402), so its job commits a table first, leaving frames for
+/// the checkpoint to truncate; a replicated set's
 /// WAL is already empty when a disable checkpoints it, so the disable case
 /// guards the window without reaching that state.
 const WalRenameCase = struct { name: []const u8, enable: bool, at: [:0]const u8 };
 const wal_rename_cases = [_]WalRenameCase{
-    .{ .name = "enable, main's protect", .enable = true, .at = "2" },
-    .{ .name = "disable, main's unprotect", .enable = false, .at = "3" },
+    .{ .name = "enable, main's protect", .enable = true, .at = "3" },
+    .{ .name = "disable, main's unprotect", .enable = false, .at = "4" },
 };
 const wal_rename_seeds = 8;
 
@@ -1534,7 +1553,7 @@ fn runWalRenameCase(case: WalRenameCase, mutation: [:0]const u8) !void {
         var paths: SetPaths = .{};
         try paths.init(&tmp);
         try createSet(&paths, !case.enable);
-        const job: Job = .{ .kind = if (case.enable) .enable else .disable, .main = paths.main };
+        const job: Job = .{ .kind = if (case.enable) .enable else .disable, .main = paths.main, .write_first = case.enable };
         var seed_buffer: [24]u8 = undefined;
         const env = [_][2][:0]const u8{
             .{ "CWAL_CRASH_TAG", "raw-dir-sync" },
@@ -2290,4 +2309,176 @@ test "A2 mutations: an unsynced archive, cut, apply record or received envelope 
     try expectCellMutationCaught(CutScenario, "segment", "segment-unsynced-cut");
     try expectCellMutationCaught(ApplyScenario, "record", "record-unsynced");
     try expectCellMutationCaught(ApplyScenario, "store", "store-unsynced-receive");
+}
+
+// ---------------------------------------------------------------------
+// #402 guards and their mutations: each check passes, and fails with the
+// named defect (CWAL_MUTATE, set in this hooked build directly).
+// ---------------------------------------------------------------------
+
+const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else struct {};
+
+fn nodeSet(tmp: *std.testing.TmpDir, buffer: []u8) ![:0]const u8 {
+    const main = try testingDbPath(buffer, tmp.sub_path[0..], "main.zova");
+    var db = try Database.create(main);
+    defer db.deinit();
+    try db.exec("create table t(x); insert into t values (1)");
+    try db.enableReplication(.{});
+    return main;
+}
+
+/// A re-minted history is adopted by main at the next open.
+fn checkAdoption() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try nodeSet(&tmp, &buffer);
+    {
+        var db = try Database.open(main);
+        defer db.deinit();
+        try db.remintHistory();
+        try testing.expect((try db.replicationStatus(testing.allocator)).history_adoption_pending);
+    }
+    var db = try Database.open(main);
+    defer db.deinit();
+    const status = try db.replicationStatus(testing.allocator);
+    try testing.expect(!status.history_adoption_pending);
+    try testing.expectEqualSlices(u8, &status.history_id, &status.main_history_id.?);
+}
+
+/// A main file replaced in place gets a new node id and invalidates the
+/// history.
+fn checkInstallation() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try nodeSet(&tmp, &buffer);
+    const before = (try node_state.read(main)).?;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, main, testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    try std.Io.Dir.cwd().deleteFile(io, main);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = main, .data = bytes });
+    // Undetectable where the inode number is reused and no birth time is
+    // reported (fuse2fs, some network file systems).
+    const now = cwal.fileId(main.ptr).?;
+    if (now.dev == before.install_dev and now.ino == before.install_ino and now.btime == 0) return error.SkipZigTest;
+    var db = try Database.open(main);
+    defer db.deinit();
+    try testing.expect(!std.mem.eql(u8, &before.node_id, &(try node_state.read(main)).?.node_id));
+    const status = try db.replicationStatus(testing.allocator);
+    try testing.expect(status.invalidated);
+    try testing.expectEqual(Database.ReplicationInvalidationReason.discontinuity, status.invalidation_reason);
+}
+
+/// A main file created again with main's inode number (ext4 reuses it at
+/// once) is told apart by its birth time: a node state recording another
+/// birth time gets a new node id.
+fn checkBirthTime() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try nodeSet(&tmp, &buffer);
+    var node = (try node_state.read(main)).?;
+    if (node.install_btime == 0) return error.SkipZigTest;
+    node.install_btime +%= 1;
+    try node_state.write(main, &node);
+    var db = try Database.open(main);
+    defer db.deinit();
+    try testing.expect(!std.mem.eql(u8, &node.node_id, &(try node_state.read(main)).?.node_id));
+}
+
+/// Whether `check` ran: false if it skipped (the file system cannot show it).
+fn ran(result: anyerror!void) !bool {
+    result catch |err| {
+        if (err == error.SkipZigTest) return false;
+        return err;
+    };
+    return true;
+}
+
+/// A replicated set without node state fails closed.
+fn checkMissingNode() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try nodeSet(&tmp, &buffer);
+    try node_state.remove(main);
+    if (Database.open(main)) |opened| {
+        var db = opened;
+        db.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| try testing.expectEqual(error.CommitSetNeedsRepair, err);
+}
+
+/// A standby whose node state names another installation (a copy) needs a
+/// bootstrap.
+fn checkStandbyCopy(fx: *Fixture) !void {
+    var cell: Cell = undefined;
+    try cell.init();
+    defer cell.deinit();
+    try fx.createStandby(cell.main);
+    var node = (try node_state.read(cell.main)).?;
+    node.install_ino +%= 1;
+    try node_state.write(cell.main, &node);
+    if (replication.Standby.open(testing.allocator, cell.main)) |opened| {
+        var handle = opened;
+        handle.close();
+        return error.TestUnexpectedResult;
+    } else |err| try testing.expectEqual(error.ReplicationNeedsBootstrap, err);
+}
+
+/// A re-mint is refused while a prepared transaction is outstanding.
+fn checkRemintPrepares() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try nodeSet(&tmp, &buffer);
+    var db = try Database.open(main);
+    defer db.deinit();
+    var xid: [16]u8 = @splat(0x6e);
+    xid[0] = 1;
+    const conn = db.cwal_conn.?;
+    try conn.beginDeclared(1, 1);
+    try conn.exec("insert into main.t values (2)");
+    try conn.prepare(xid);
+    defer _ = conn.resolveOutcome(xid, false) catch {};
+    try testing.expectError(error.Misuse, db.remintHistory());
+}
+
+fn expectCaught(mutation: []const u8, result: anyerror!void) !void {
+    if (result) |_| {
+        std.debug.print("mutation {s} not caught\n", .{mutation});
+        return error.MutationNotCaught;
+    } else |_| {}
+}
+
+test "#402 mutations: skipped adoption, skipped installation check, ignored birth time, missing node state, a copied standby and a re-mint over a prepare are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try checkAdoption();
+    const installation = try ran(checkInstallation());
+    const birth_time = try ran(checkBirthTime());
+    try checkMissingNode();
+    try checkStandbyCopy(&fx);
+    try checkRemintPrepares();
+    defer cwal.fault.mutate = "";
+    cwal.fault.mutate = "adopt-skip";
+    try expectCaught("adopt-skip", checkAdoption());
+    if (installation) {
+        cwal.fault.mutate = "install-skip";
+        try expectCaught("install-skip", checkInstallation());
+    }
+    if (birth_time) {
+        cwal.fault.mutate = "install-no-btime";
+        try expectCaught("install-no-btime", checkBirthTime());
+    }
+    cwal.fault.mutate = "node-missing-ok";
+    try expectCaught("node-missing-ok", checkMissingNode());
+    cwal.fault.mutate = "standby-copy-ok";
+    try expectCaught("standby-copy-ok", checkStandbyCopy(&fx));
+    cwal.fault.mutate = "remint-prepares-ok";
+    try expectCaught("remint-prepares-ok", checkRemintPrepares());
 }
