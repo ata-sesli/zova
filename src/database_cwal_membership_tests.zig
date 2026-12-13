@@ -9,7 +9,6 @@ const std = @import("std");
 const zova = @import("zova.zig");
 const cwal = @import("cwal/cwal.zig");
 const cwal_set = @import("database/cwal_set.zig");
-const wal_mode = @import("database/wal.zig");
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
@@ -851,10 +850,27 @@ fn pinAfterFirstCommit(name: []const u8) void {
     };
 }
 
-/// Section 3.3: a bind that fails after its pending key (the file is a
-/// graph store, bound as a vector store: the activation's validation
-/// refuses it) is undone and keeps the store until main's checkpoint
-/// passes the undo. Reader `r2` pins main between the key and its delete,
+/// A second writer of main that, once armed, creates a graph in main at
+/// the bind's pending key: the activation's check then finds main's own
+/// graph tables in use and refuses to bind a first graph store.
+var graph_writer: ?*Database = null;
+var graph_writer_armed = false;
+var graph_writer_failed: ?anyerror = null;
+
+fn pinThenWriteGraphAtPending(name: []const u8) void {
+    pinAfterFirstCommit(name);
+    if (!graph_writer_armed or !std.mem.eql(u8, name, "bind-pending")) return;
+    graph_writer_armed = false;
+    const w = graph_writer orelse return;
+    w.createGraph("g") catch |err| {
+        graph_writer_failed = err;
+    };
+}
+
+/// Section 3.3: a bind that fails after its pending key (another writer
+/// creates a graph in main between the key and the activation, so the
+/// activation refuses the set's first graph store) is undone and keeps the
+/// store until main's checkpoint passes the undo. Reader `r2` pins main between the key and its delete,
 /// so a checkpoint copies the key, not the delete, into main's database
 /// file. Null, or what was violated: another set took the store, and an
 /// opener of this set, which lists the store from main's file, fails.
@@ -874,23 +890,27 @@ fn undoRetention() !?[]const u8 {
     defer r2.deinit();
     var other = try Database.open(other_main);
     defer other.deinit();
+    var w = try Database.open(main);
+    defer w.deinit();
 
     pin_reader = &r2;
     pin_failed = null;
     pin_armed = true;
-    cwal.test_delay.point_hook = pinAfterFirstCommit;
-    // A bind checks the file's identity before it changes the file
-    // (#292, #293), so a file of the wrong kind no longer reaches the key.
-    // Skip that check to fail the bind after its key, as this test needs.
-    const kept_mutation = wal_mode.mutation;
-    wal_mode.mutation = .cwal_bind_prepares_before_identity;
-    const bound = a.bindNamedStore(.vector, "extra", extra);
-    wal_mode.mutation = kept_mutation;
+    graph_writer = &w;
+    graph_writer_failed = null;
+    graph_writer_armed = true;
+    cwal.test_delay.point_hook = pinThenWriteGraphAtPending;
+    const bound = a.bindNamedStore(.graph, "extra", extra);
     cwal.test_delay.point_hook = null;
     pin_armed = false;
+    const wrote = !graph_writer_armed;
+    graph_writer_armed = false;
     if (pin_failed) |err| return err;
-    // The activation's validation refuses the graph store after the key.
-    if (bound) |_| return error.TestUnexpectedResult else |err| if (err == error.Busy or err == error.MemberOwned) return err;
+    if (graph_writer_failed) |err| return err;
+    if (!wrote) return error.TestUnexpectedResult;
+    // The activation refuses the graph store after the key: main's own
+    // graph tables are no longer empty.
+    if (bound) |_| return error.TestUnexpectedResult else |err| if (err != error.BoundStoreExists) return err;
     try std.testing.expectEqual(@as(usize, 1), try storeCount(&a));
 
     const refused = try claimRefusedAs(&other, .graph, extra);
