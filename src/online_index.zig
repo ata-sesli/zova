@@ -32,6 +32,29 @@
 //! key, not a WITHOUT ROWID table keyed by the entry: entry columns can be
 //! NULL, and a WITHOUT ROWID key cannot.
 //!
+//! Durable state (format 16): `_zova_index_builds` holds one row per build,
+//! written in the start transaction and in every batch's: the index and
+//! table, the tracking id, whether the build owns the table's tracking, the
+//! phase (`building`, then `finishing` from the last batch until the
+//! consumer and owned tracking are gone), the target statement, the log
+//! revision consumed and the batch count. Crash resume and cancellation
+//! read it (I3); a failed or interrupted build leaves its row and its valid
+//! partial index.
+//!
+//! Tracking (#408): the build tracks an untracked table itself and owns
+//! that tracking; on a tracked table it only adds its consumer, named
+//! `_zova_index_build:<index>` (the public API refuses `_zova_` consumer
+//! names). Every writer of the table during a build needs a tracker (a Zova
+//! 2.0 handle). Untracking or resetting the table fails the build at its
+//! next batch; a consumer expiry (budgets, lag) only snapshots again. At
+//! the end, owned tracking passes to another build of the table, stays if
+//! someone else registered a consumer, and is removed otherwise.
+//!
+//! Every batch checks that the index's catalog row is the one the build
+//! last wrote (name, table and statement) before it writes the b-tree: an
+//! index dropped, replaced or moved by a rename fails the build
+//! (`IndexChanged`) instead of writing to a page the build no longer owns.
+//!
 //! The coverage comparison is NULL-safe and lexicographic, with each
 //! column's collation and direction (NULLs first ascending, last
 //! descending), and never NULL. Bound values are SQL literals (`quote`, or
@@ -51,11 +74,64 @@ pub const Error = tracking.Error || error{
     InvalidArgument,
     /// An index or table of the requested name exists.
     AlreadyExists,
+    /// The index's catalog row is not the one the build wrote: dropped,
+    /// replaced, or moved by a table rename. The build stops.
+    IndexChanged,
 };
+
+/// The build state (format 16).
+pub const builds_table = "_zova_index_builds";
+pub const builds_schema_sql =
+    \\create table _zova_index_builds(
+    \\  name text not null collate nocase primary key,
+    \\  table_name text not null,
+    \\  tracking_id integer not null,
+    \\  owns_tracking integer not null check (owns_tracking in (0, 1)),
+    \\  phase text not null check (phase in ('building', 'finishing')),
+    \\  target_sql text not null,
+    \\  consumed integer not null check (consumed >= 0),
+    \\  batches integer not null check (batches >= 0)
+    \\) without rowid, strict
+;
+/// A build's tracking consumer is this prefix and the index name.
+pub const consumer_prefix = "_zova_index_build:";
+
+const schemaSqlEqual = @import("database/metadata.zig").schemaSqlEqual;
+
+/// Format-16 validation of the build objects: `_zova_index_builds` absent
+/// or with its exact definition, and no other `_zova_ib_` object in main
+/// (the start transaction's stub never outlives it). Rows need not name an
+/// existing index: a dropped partial index leaves its build's row until a
+/// build of that name replaces it, or I3 cleans it.
+pub fn validateSchema(db: *sqlite.Database) sqlite.Error!bool {
+    var stmt = try db.prepare(
+        \\select
+        \\  (select count(*) from main.sqlite_schema where name = '_zova_index_builds'),
+        \\  (select sql from main.sqlite_schema where type = 'table' and name = '_zova_index_builds'),
+        \\  (select count(*) from main.sqlite_schema where name like '\_zova\_ib\_%' escape '\')
+    );
+    defer stmt.deinit();
+    if (try stmt.step() != .row) return false;
+    if (stmt.columnInt64(2) != 0) return false;
+    if (stmt.columnInt64(0) == 0) return true;
+    if (stmt.columnInt64(0) != 1 or stmt.columnType(1) == .null) return false;
+    return schemaSqlEqual(stmt.columnText(1), builds_schema_sql);
+}
 
 /// Test-only defects. Each must make an online-index test fail.
 pub const Mutation = enum {
     none,
+    /// `no-identity-check`: batches skip the catalog row check and find
+    /// the root page by name.
+    no_identity_check,
+    /// `no-state-row`: batches do not update the build state.
+    no_state_row,
+    /// `reset-resnapshots`: a reset table history snapshots again instead
+    /// of failing the build.
+    reset_resnapshots,
+    /// `untrack-always`: the end removes owned tracking even when another
+    /// build of the table or another consumer still uses it.
+    untrack_always,
     /// `desc-predicate`: the coverage compares descending columns as
     /// ascending.
     desc_predicate,
@@ -144,6 +220,8 @@ pub const Build = struct {
     head_sql: []const u8 = "",
     /// The finished index's stored statement.
     target_sql: []const u8 = "",
+    /// The index's statement as the build last stored it.
+    stored_sql: []const u8 = "",
     /// The target's WHERE text.
     where: ?[]const u8 = null,
     /// The entry: the index's columns, then the row key it stores.
@@ -213,13 +291,15 @@ pub const Build = struct {
         self.head_sql = try std.mem.concat(allocator, u8, &.{ "CREATE INDEX ", p.head });
         self.target_sql = try std.mem.concat(allocator, u8, &.{ "CREATE INDEX ", p.full });
         if (p.where) |w| self.where = try allocator.dupe(u8, w);
-        self.consumer = try std.mem.concat(allocator, u8, &.{ "_zova_index_build:", p.name });
+        self.consumer = try std.mem.concat(allocator, u8, &.{ consumer_prefix, p.name });
 
         // Validate the statement and read the entry layout before anything
         // is created; the start transaction checks the table is unchanged.
         try self.readLayout(p, table_sql);
 
-        // Tracking: the table's own, or the build's for its duration.
+        // Tracking: the table's own, or the build's for its duration. A
+        // stale row of a failed build of this name (its index is gone)
+        // passes on its ownership of the table's current tracking.
         self.id = tracker.idOf(self.table) catch |err| switch (err) {
             error.NotTracked => blk: {
                 const id = try tracker.track(self.table, options.budgets);
@@ -228,6 +308,7 @@ pub const Build = struct {
             },
             else => return err,
         };
+        if (!self.owns_tracking) self.owns_tracking = try staleOwner(db, self.name, self.id);
         errdefer if (self.owns_tracking) tracker.untrack(self.id) catch {};
         errdefer tracker.unregister(self.id, self.consumer) catch {};
 
@@ -261,6 +342,7 @@ pub const Build = struct {
         a.free(self.table);
         a.free(self.head_sql);
         a.free(self.target_sql);
+        a.free(self.stored_sql);
         if (self.where) |w| a.free(w);
         freeColumns(a, self.columns);
         freeColumns(a, self.key);
@@ -287,9 +369,17 @@ pub const Build = struct {
         if (self.done) return true;
         const t0 = monotonicNs();
         const last = self.batchOnce() catch |err| switch (err) {
-            // The log no longer holds every change since the snapshot:
-            // snapshot again from the bound.
-            error.Expired, error.IncarnationChanged => {
+            // The consumer expired (budgets, lag): the log no longer holds
+            // every change since the snapshot, so snapshot again from the
+            // bound.
+            error.Expired => {
+                try self.snapshot();
+                return false;
+            },
+            // A reset history fails the build (an untracked table fails it
+            // with NotTracked); the partial index stays valid.
+            error.IncarnationChanged => {
+                if (self.options.mutation != .reset_resnapshots) return err;
                 try self.snapshot();
                 return false;
             },
@@ -315,8 +405,34 @@ pub const Build = struct {
             error.NoConsumer, error.NotTracked => {},
             else => return err,
         };
-        if (self.owns_tracking) try self.tracker.untrack(self.id);
+        // The last batch passed ownership to another build of the table if
+        // there is one. Tracking someone else registered a consumer on stays.
+        if (self.owns_tracking and (self.options.mutation == .untrack_always or !try self.othersConsume())) {
+            self.tracker.untrack(self.id) catch |err| switch (err) {
+                error.NotTracked => {},
+                else => return err,
+            };
+        }
+        {
+            const sql = try self.render(writeFinish, .{});
+            defer self.allocator.free(sql);
+            try self.db.exec(sql);
+        }
         return true;
+    }
+
+    /// Whether a consumer other than this build's is registered on the
+    /// table's tracking.
+    fn othersConsume(self: *Build) Error!bool {
+        var st = try self.tracker.status(self.allocator, self.id);
+        defer st.deinit(self.allocator);
+        for (st.consumers) |con| if (!std.mem.eql(u8, con.name, self.consumer)) return true;
+        return false;
+    }
+
+    fn writeFinish(self: *Build, w: *std.Io.Writer) !void {
+        try w.writeAll("delete from main._zova_index_builds where name = ");
+        try writeLiteral(w, self.name);
     }
 
     /// EXPLAIN QUERY PLAN of the backlog pop (tests: it must read the
@@ -371,9 +487,25 @@ pub const Build = struct {
         }
         const coverage = try self.render(writeCoverage, .{@as(?[]const []const u8, null)});
         defer self.allocator.free(coverage);
-        try self.setIndexSql(coverage, self.table);
+        const stored = try self.setIndexSql(coverage, self.table);
+        errdefer self.allocator.free(stored);
         try db.exec("drop table main._zova_ib_stub");
+        try ensureBuildsTable(db);
+        {
+            var stmt = try db.prepare(
+                \\insert or replace into main._zova_index_builds(name, table_name, tracking_id, owns_tracking, phase, target_sql, consumed, batches)
+                \\values (?1, ?2, ?3, ?4, 'building', ?5, 0, 0)
+            );
+            defer stmt.deinit();
+            try stmt.bindText(1, self.name);
+            try stmt.bindText(2, self.table);
+            try stmt.bindInt64(3, self.id);
+            try stmt.bindInt64(4, @intFromBool(self.owns_tracking));
+            try stmt.bindText(5, self.target_sql);
+            try stmt.expectDone();
+        }
         try db.commit();
+        self.stored_sql = stored;
     }
 
     /// The entry layout, from the same index created on a temp copy of the
@@ -532,8 +664,11 @@ pub const Build = struct {
     }
 
     fn writeDropIndex(self: *Build, w: *std.Io.Writer) !void {
-        try w.writeAll("drop index if exists main.");
+        try w.writeAll("begin immediate; drop index if exists main.");
         try writeIdent(w, self.name);
+        try w.writeAll("; delete from main._zova_index_builds where name = ");
+        try writeLiteral(w, self.name);
+        try w.writeAll("; commit");
     }
 
     // ------------------------------------------------------------- batch
@@ -550,6 +685,9 @@ pub const Build = struct {
             if (imposter) resetImposter(db);
         }
 
+        // The index must be the one this build last wrote: its root page is
+        // the build's to write only then.
+        const root = try self.indexRoot();
         const window = try self.tracker.window(self.id, self.consumer);
         const from = @max(self.consumed, window.pos);
         if (self.options.mutation != .skip_consume and window.head > from) {
@@ -561,7 +699,7 @@ pub const Build = struct {
             try stmt.bindInt64(2, window.head);
             try stmt.expectDone();
         }
-        self.consumed = @max(self.consumed, window.head);
+        const consumed = @max(self.consumed, window.head);
 
         const n: i64 = self.batch;
         const hi = try self.nextBound(n);
@@ -569,7 +707,7 @@ pub const Build = struct {
         const run_count: i64 = if (hi) |h| try self.countBelow(.run, n, h) else self.run_last - self.run_pos + 1;
         const pop_count: i64 = if (hi) |h| try self.countBelow(.backlog, n, h) else -1;
 
-        try setImposter(db, self, &imposter);
+        try setImposter(db, self, root, &imposter);
         var appended: i64 = 0;
         {
             const sql = try self.render(writeAppend, .{});
@@ -592,17 +730,21 @@ pub const Build = struct {
             try stmt.expectDone();
             popped = db.changes();
         }
-        if (hi) |h| {
+        const stored = if (hi) |h| blk: {
             const coverage = try self.render(writeCoverage, .{@as(?[]const []const u8, h)});
             defer a.free(coverage);
-            try self.setIndexSql(coverage, null);
-        } else {
-            try self.setIndexSql(null, null);
-        }
+            break :blk try self.setIndexSql(coverage, null);
+        } else try self.setIndexSql(null, null);
+        errdefer a.free(stored);
+        const owns = try self.writeState(consumed, hi == null);
         try db.commit();
         self.hold_ns = monotonicNs() - held;
         resetImposter(db);
         imposter = false;
+        a.free(self.stored_sql);
+        self.stored_sql = stored;
+        self.consumed = consumed;
+        self.owns_tracking = owns;
 
         self.run_pos += run_count;
         self.stats.run_entries += @intCast(appended - popped);
@@ -610,6 +752,65 @@ pub const Build = struct {
         self.freeBound();
         self.bound = hi;
         return hi == null;
+    }
+
+    /// The index's root page, if its catalog row is the one the build last
+    /// wrote: same name, table and statement.
+    fn indexRoot(self: *Build) Error!c_int {
+        const by_name = self.options.mutation == .no_identity_check;
+        var stmt = try self.db.prepare(if (by_name)
+            "select rootpage from main.sqlite_schema where type = 'index' and name = ?1 and ?2 is not null and ?3 is not null"
+        else
+            "select rootpage from main.sqlite_schema where type = 'index' and name = ?1 and tbl_name = ?2 and sql = ?3");
+        defer stmt.deinit();
+        try stmt.bindText(1, self.name);
+        try stmt.bindText(2, self.table);
+        try stmt.bindText(3, self.stored_sql);
+        if (try stmt.step() != .row) return error.IndexChanged;
+        return @intCast(stmt.columnInt64(0));
+    }
+
+    /// Record the batch in the build state, which holds the ownership of
+    /// the table's tracking: another build may have passed it on. The last
+    /// batch starts the `finishing` phase and passes owned tracking to
+    /// another build of the table, if there is one. Returns the build's
+    /// ownership after the batch.
+    fn writeState(self: *Build, consumed: i64, last: bool) Error!bool {
+        if (self.options.mutation == .no_state_row) return self.owns_tracking;
+        var owns = blk: {
+            var stmt = try self.db.prepare("select owns_tracking from main._zova_index_builds where name = ?1 and tracking_id = ?2");
+            defer stmt.deinit();
+            try stmt.bindText(1, self.name);
+            try stmt.bindInt64(2, self.id);
+            if (try stmt.step() != .row) return error.IndexChanged;
+            break :blk stmt.columnInt64(0) == 1;
+        };
+        if (last and owns and self.options.mutation != .untrack_always) {
+            var stmt = try self.db.prepare(
+                \\update main._zova_index_builds set owns_tracking = 1
+                \\where name = (select name from main._zova_index_builds
+                \\  where tracking_id = ?1 and name <> ?2 and phase = 'building' order by name limit 1)
+            );
+            defer stmt.deinit();
+            try stmt.bindInt64(1, self.id);
+            try stmt.bindText(2, self.name);
+            try stmt.expectDone();
+            if (self.db.changes() == 1) owns = false;
+        }
+        var stmt = try self.db.prepare(
+            \\update main._zova_index_builds set consumed = ?2, batches = batches + 1,
+            \\  phase = iif(?3, 'finishing', phase), owns_tracking = ?4
+            \\where name = ?1 and tracking_id = ?5
+        );
+        defer stmt.deinit();
+        try stmt.bindText(1, self.name);
+        try stmt.bindInt64(2, consumed);
+        try stmt.bindInt64(3, @intFromBool(last));
+        try stmt.bindInt64(4, @intFromBool(owns));
+        try stmt.bindInt64(5, self.id);
+        try stmt.expectDone();
+        if (self.db.changes() != 1) return error.IndexChanged;
+        return owns;
     }
 
     /// The (n+1)th entry at or above the bound, of the run and the backlog
@@ -651,7 +852,7 @@ pub const Build = struct {
     /// Store the index's statement: with coverage `coverage`, or the target
     /// (null). Also moves its row to `table` when given. The schema version
     /// bump makes every connection reparse.
-    fn setIndexSql(self: *Build, coverage: ?[]const u8, table: ?[]const u8) Error!void {
+    fn setIndexSql(self: *Build, coverage: ?[]const u8, table: ?[]const u8) Error![]u8 {
         const db = self.db;
         const a = self.allocator;
         var version: i64 = 0;
@@ -662,7 +863,7 @@ pub const Build = struct {
             version = stmt.columnInt64(0);
         }
         const text = if (coverage) |cov| try std.mem.concat(a, u8, &.{ self.head_sql, " WHERE ", cov }) else try a.dupe(u8, self.target_sql);
-        defer a.free(text);
+        errdefer a.free(text);
         _ = c.sqlite3_db_config(db.handle, c.SQLITE_DBCONFIG_WRITABLE_SCHEMA, @as(c_int, 1), @as(?*c_int, null));
         defer _ = c.sqlite3_db_config(db.handle, c.SQLITE_DBCONFIG_WRITABLE_SCHEMA, @as(c_int, 0), @as(?*c_int, null));
         {
@@ -677,6 +878,7 @@ pub const Build = struct {
         var buf: [64]u8 = undefined;
         const bump = std.fmt.bufPrintSentinel(&buf, "pragma main.schema_version = {d}", .{version + 1}, 0) catch unreachable;
         try db.exec(bump);
+        return text;
     }
 
     // --------------------------------------------------------------- SQL
@@ -942,15 +1144,7 @@ pub const Build = struct {
 /// Make the index b-tree writable as `main._zova_ib_imp_<tag>`: a WITHOUT
 /// ROWID table whose key is the whole entry, with the index's collations
 /// and directions (SQLITE_TESTCTRL_IMPOSTER; in memory only).
-fn setImposter(db: *sqlite.Database, build: *Build, active: *bool) Error!void {
-    var root: c_int = 0;
-    {
-        var stmt = try db.prepare("select rootpage from main.sqlite_schema where type = 'index' and name = ?1");
-        defer stmt.deinit();
-        try stmt.bindText(1, build.name);
-        if (try stmt.step() != .row) return error.Corrupt;
-        root = @intCast(stmt.columnInt64(0));
-    }
+fn setImposter(db: *sqlite.Database, build: *Build, root: c_int, active: *bool) Error!void {
     const sql = try build.render(Build.writeImposter, .{});
     defer build.allocator.free(sql);
     active.* = true;
@@ -966,6 +1160,32 @@ fn resetImposter(db: *sqlite.Database) void {
 }
 
 // ------------------------------------------------------------- catalog
+
+/// Create the build state table if it is absent; refuse one that is not
+/// exactly it.
+fn ensureBuildsTable(db: *sqlite.Database) Error!void {
+    var stmt = try db.prepare("select sql from main.sqlite_schema where type = 'table' and name = '_zova_index_builds'");
+    defer stmt.deinit();
+    if (try stmt.step() == .row) {
+        if (!schemaSqlEqual(stmt.columnText(0), builds_schema_sql)) return error.Corrupt;
+        return;
+    }
+    try db.exec("create table main." ++ builds_schema_sql["create table ".len..]);
+}
+
+/// Whether a stale build row of `name` (a failed build whose index is
+/// gone) owns the tracking `id`, which is still the table's.
+fn staleOwner(db: *sqlite.Database, name: []const u8, id: tracking.Id) Error!bool {
+    var stmt = db.prepare("select owns_tracking from main._zova_index_builds where name = ?1 and tracking_id = ?2") catch |err| switch (err) {
+        // No build state yet.
+        error.SqliteError => return false,
+        else => return err,
+    };
+    defer stmt.deinit();
+    try stmt.bindText(1, name);
+    try stmt.bindInt64(2, id);
+    return try stmt.step() == .row and stmt.columnInt64(0) == 1;
+}
 
 const TableRow = struct { name: []u8, sql: []u8 };
 
@@ -1030,6 +1250,16 @@ fn writeIdent(w: *std.Io.Writer, name: []const u8) !void {
         try w.writeByte(ch);
     }
     try w.writeByte('"');
+}
+
+/// A text literal (names hold no NUL: they come from the catalog).
+fn writeLiteral(w: *std.Io.Writer, text: []const u8) !void {
+    try w.writeByte('\'');
+    for (text) |ch| {
+        if (ch == '\'') try w.writeByte('\'');
+        try w.writeByte(ch);
+    }
+    try w.writeByte('\'');
 }
 
 fn quoteIdent(allocator: std.mem.Allocator, name: []const u8) Error![]u8 {

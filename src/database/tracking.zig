@@ -39,7 +39,12 @@ pub fn nowMs() i64 {
     return @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
 }
 
-/// A consumer name: 1 to 255 bytes.
+/// A consumer name: 1 to 255 bytes, not starting with `_zova_` (Zova's
+/// own consumers, such as an online index build's).
 pub fn checkConsumer(name: []const u8) Error!void {
     if (name.len == 0 or name.len > 255) return error.InvalidArgument;
+    if (std.mem.startsWith(u8, name, "_zova_")) {
+        filesystem.setDetail(error.InvalidArgument, "consumer names starting with _zova_ are reserved", .{});
+        return error.InvalidArgument;
+    }
 }

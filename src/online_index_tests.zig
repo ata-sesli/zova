@@ -12,6 +12,7 @@ const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const tracking = @import("change_tracking.zig");
 const online = @import("online_index.zig");
+const zova = @import("zova.zig");
 
 const c = sqlite.c;
 const testing = std.testing;
@@ -556,27 +557,231 @@ test "online index: the stored statement matches SQLite's for odd spellings" {
     }
 }
 
-test "online index: a reset history snapshots again from the bound" {
+const ix_sql = "CREATE INDEX ix ON t(b COLLATE NOCASE DESC, a, c DESC)";
+const fixed_25: online.Options = .{ .initial_batch = 25, .min_batch = 25, .max_batch = 25 };
+
+test "online index: a reset or an untrack fails the build and leaves a valid partial index" {
+    for ([_]bool{ false, true }) |untrack| {
+        var m = try Conn.memory();
+        defer m.deinit();
+        try m.db.exec(ddl(.ipk));
+        var w: Workload = .{ .rng = .init(11), .shape = .ipk, .rows = 400 };
+        try w.fill(&m);
+        {
+            const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, fixed_25)).?;
+            defer build.deinit();
+            try testing.expect(!try build.step());
+            try w.burst(&m, 10);
+            if (untrack) try m.tracker.untrack(build.id) else try m.tracker.reset(build.id);
+            try w.burst(&m, 10);
+            try testing.expectError(if (untrack) error.NotTracked else error.IncarnationChanged, build.step());
+            // Writers keep maintaining the partial index.
+            try w.burst(&m, 10);
+            try testing.expect(try integrityOk(m.db));
+            try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from _zova_index_builds where name = 'ix' and phase = 'building' and owns_tracking = 1", .{}));
+        }
+        // Dropping the partial index lets a new build of the name replace
+        // the stale state, adopting the stale build's tracking if the table
+        // still has it.
+        try m.db.exec("drop index ix");
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, fixed_25)).?;
+        defer build.deinit();
+        try testing.expect(build.owns_tracking);
+        while (!try build.step()) try w.burst(&m, 10);
+        try testing.expect(try equalsOffline(&m, specs[0]));
+        try testing.expectError(error.NotTracked, m.tracker.idOf("t"));
+        try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from _zova_index_builds", .{}));
+    }
+}
+
+test "online index: an expired consumer snapshots again from the bound" {
     var m = try Conn.memory();
     defer m.deinit();
     try m.db.exec(ddl(.ipk));
-    var w: Workload = .{ .rng = .init(11), .shape = .ipk, .rows = 400 };
+    var w: Workload = .{ .rng = .init(12), .shape = .ipk, .rows = 400 };
     try w.fill(&m);
-    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX ix ON t(b COLLATE NOCASE DESC, a, c DESC)", .{ .initial_batch = 25, .min_batch = 25, .max_batch = 25 })).?;
+    // A small key budget: a burst between two batches expires the build's
+    // consumer.
+    _ = try m.tracker.track("t", .{ .keys = 20, .bytes = 1 << 40, .retained_multiplier = 1000 });
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, fixed_25)).?;
     defer build.deinit();
-    var resets: u32 = 0;
     while (true) {
-        try w.burst(&m, 10);
-        if (build.stats.batches % 4 == 3 and resets < 3) {
-            try m.tracker.reset(build.id);
-            resets += 1;
-        }
+        try w.burst(&m, 60);
         const done = try build.step();
         try testing.expect(try integrityOk(m.db));
         if (done) break;
     }
-    try testing.expectEqual(@as(u64, 1 + resets), build.stats.snapshots);
+    try testing.expect(build.stats.snapshots >= 2);
     try testing.expect(try equalsOffline(&m, specs[0]));
+    // The table's own tracking stays.
+    _ = try m.tracker.idOf("t");
+}
+
+/// Replace the index under a running build (`rename`: rename its table
+/// instead). True if the build stopped with `IndexChanged` and every index
+/// stayed consistent.
+fn replacedIndexStops(mutation: online.Mutation, rename: bool) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    var w: Workload = .{ .rng = .init(13), .shape = .ipk, .rows = 300 };
+    try w.fill(&m);
+    var options = fixed_25;
+    options.mutation = mutation;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
+    defer build.deinit();
+    try testing.expect(!try build.step());
+    if (rename) {
+        try m.db.exec("alter table t rename to t2");
+    } else {
+        try m.db.exec("drop index ix");
+        try m.db.exec("create index ix on t(c, a)");
+    }
+    const stopped = if (build.step()) |_| false else |err| err == error.IndexChanged;
+    return stopped and try integrityOk(m.db);
+}
+
+test "online index: a replaced or moved index stops the build" {
+    try testing.expect(try replacedIndexStops(.none, false));
+    try testing.expect(try replacedIndexStops(.none, true));
+    expecting_failure = true;
+    defer expecting_failure = false;
+    // no-identity-check: the build writes its entries into the new index.
+    try testing.expect(!try replacedIndexStops(.no_identity_check, false));
+}
+
+/// Whether the build state follows every batch: batch count, consumed
+/// revision, phase and ownership, and is gone at the end.
+fn stateFollows(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    var w: Workload = .{ .rng = .init(14), .shape = .ipk, .rows = 300 };
+    try w.fill(&m);
+    var options = fixed_25;
+    options.mutation = mutation;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
+    defer build.deinit();
+    if (try m.int("select count(*) from _zova_index_builds where name = 'ix' and table_name = 't' and owns_tracking = 1 and target_sql = '{s}'", .{ix_sql}) != 1) return false;
+    var consumed_seen = false;
+    while (true) {
+        try w.burst(&m, 10);
+        if (try build.step()) break;
+        if (try m.int("select batches from _zova_index_builds where name = 'ix' and phase = 'building' and tracking_id = {d}", .{build.id}) != build.stats.batches) return false;
+        const consumed = try m.int("select consumed from _zova_index_builds where name = 'ix'", .{});
+        if (consumed != build.consumed) return false;
+        if (consumed > 0) consumed_seen = true;
+    }
+    return consumed_seen and try m.int("select count(*) from _zova_index_builds", .{}) == 0;
+}
+
+test "online index: the build state follows every batch" {
+    try testing.expect(try stateFollows(.none));
+    try testing.expect(!try stateFollows(.no_state_row));
+}
+
+/// Two builds on one untracked table: the first owns its tracking and
+/// finishes first. True if the second completes and the tracking is gone
+/// at the end.
+fn ownershipPasses(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    var w: Workload = .{ .rng = .init(15), .shape = .ipk, .rows = 300 };
+    try w.fill(&m);
+    var options = fixed_25;
+    options.mutation = mutation;
+    const first = (try online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX ia ON t(a)", options)).?;
+    defer first.deinit();
+    var big = options;
+    big.initial_batch = 5;
+    big.min_batch = 5;
+    big.max_batch = 5;
+    const second = (try online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX ib ON t(b)", big)).?;
+    defer second.deinit();
+    try testing.expect(first.owns_tracking and !second.owns_tracking);
+    var first_done = false;
+    while (true) {
+        try w.burst(&m, 5);
+        if (!first_done) first_done = try first.step();
+        const done = second.step() catch |err| switch (err) {
+            error.NotTracked => return false,
+            else => return err,
+        };
+        if (!try integrityOk(m.db)) return false;
+        if (done) break;
+    }
+    if (!first_done) return error.TestUnexpectedResult;
+    if (m.tracker.idOf("t")) |_| return false else |err| if (err != error.NotTracked) return err;
+    return true;
+}
+
+test "online index: owned tracking passes to the table's other build, and stays for other consumers" {
+    try testing.expect(try ownershipPasses(.none));
+    try testing.expect(!try ownershipPasses(.untrack_always));
+
+    // A consumer someone registered on the build's tracking keeps it.
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    var w: Workload = .{ .rng = .init(16), .shape = .ipk, .rows = 200 };
+    try w.fill(&m);
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, fixed_25)).?;
+    defer build.deinit();
+    _ = try m.tracker.register(build.id, "app", .{}, 0);
+    try build.run();
+    try testing.expectEqual(build.id, try m.tracker.idOf("t"));
+    try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from _zova_ct_consumers where name = 'app'", .{}));
+}
+
+test "online index: format-16 validation of the build state" {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try testing.expect(try online.validateSchema(m.db));
+    try m.db.exec(ddl(.ipk));
+    try m.db.exec("insert into t(a, b, c) values (1, 'x', 2)");
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, .{})).?;
+    defer build.deinit();
+    try testing.expect(try online.validateSchema(m.db));
+    try build.run();
+    try testing.expect(try online.validateSchema(m.db));
+    const bad = [_][:0]const u8{
+        "alter table _zova_index_builds add column extra integer",
+        "create table _zova_ib_stub(x)",
+        "drop table _zova_index_builds; create view _zova_index_builds as select 1",
+    };
+    for (bad) |sql| {
+        try m.db.exec("savepoint v");
+        try m.db.exec(sql);
+        try testing.expect(!try online.validateSchema(m.db));
+        try m.db.exec("rollback to v; release v");
+    }
+    try testing.expect(try online.validateSchema(m.db));
+}
+
+test "online index: a Zova database refuses a damaged build state and reserves _zova_ consumers" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/v.zova", .{tmp.sub_path[0..]}, 0);
+    {
+        var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
+        defer db.deinit();
+        try db.exec("create table t(id integer primary key, a)");
+        try db.trackTable("t", .{ .keys = 1 << 20, .bytes = 1 << 30 });
+        try testing.expectError(error.InvalidArgument, db.registerTrackingConsumer("t", "_zova_index_build:x", .{}));
+        try testing.expectError(error.InvalidArgument, db.registerTrackingConsumer("t", "_zova_", .{}));
+        _ = try db.registerTrackingConsumer("t", "zova_app", .{});
+        const build = (try online.Build.start(testing.allocator, &db.sqlite_db, db.tracker.?, "create index ia on t(a)", .{})).?;
+        defer build.deinit();
+        try build.run();
+    }
+    {
+        var db = try zova.Database.open(path);
+        defer db.deinit();
+        try db.exec("alter table _zova_index_builds add column extra integer");
+    }
+    try testing.expectError(error.NotZovaDatabase, zova.Database.open(path));
 }
 
 test "online index: the backlog pops in entry order from its index" {

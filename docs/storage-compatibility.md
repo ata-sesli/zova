@@ -826,6 +826,45 @@ Lifecycle:
   refuse), so writes are never accepted unlogged; attaching again is needed
   after a commit-protocol switch reopens the connection.
 
+### Online index build state (format 16, internal)
+
+An online index build (#412) keeps its durable state in one private table
+of main, created by the first build. It is part of format 16, not a format
+change:
+
+```sql
+create table _zova_index_builds(
+  name text not null collate nocase primary key,
+  table_name text not null,
+  tracking_id integer not null,
+  owns_tracking integer not null check (owns_tracking in (0, 1)),
+  phase text not null check (phase in ('building', 'finishing')),
+  target_sql text not null,
+  consumed integer not null check (consumed >= 0),
+  batches integer not null check (batches >= 0)
+) without rowid, strict
+```
+
+One row per build, written by its start transaction and updated by every
+batch's write transaction: the index and its table, the table's tracking id
+(`_zova_ct_state.id`) and whether the build owns that tracking (it tracked
+the table itself), the phase (`finishing` from the last batch until the
+build's consumer and owned tracking are removed, after which the row is
+deleted), the target `CREATE INDEX` statement, the last log revision
+consumed and the batch count.
+
+While a build runs, its index exists as an ordinary partial index whose
+`WHERE` clause is the build's coverage: every SQLite connection maintains
+it and the query planner can use it like any partial index. A build that
+fails or is interrupted leaves its row and that valid partial index;
+dropping the index lets a later build of the same name replace the row.
+
+Open validation: `_zova_index_builds` must be absent or have exactly the
+definition above, and no other `_zova_ib_` object may exist in main (the
+start transaction's stub table never outlives it). A row need not name an
+existing index. A database failing either rule is refused with
+`NotZovaDatabase`.
+
 ## What a migration preserves
 
 A migration preserves the logical database. User SQLite schema and rows are

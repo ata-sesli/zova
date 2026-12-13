@@ -55,7 +55,8 @@ the table again starts a new, empty history.
 ## Consumers
 
 `registerTrackingConsumer(table, consumer, options)` registers a consumer
-name (1 to 255 bytes) at the table's head. It returns that revision: the
+name (1 to 255 bytes, not starting with `_zova_`, which is reserved for
+Zova's own consumers) at the table's head. It returns that revision: the
 consumer reads the changes after it. Registering an existing consumer again
 does four things: it moves the consumer to the head, replaces its options,
 clears its expiry, and invalidates its earlier cursors (see
@@ -213,6 +214,20 @@ database.
   copies user objects only, so a salvaged database has no tracking.
 - **Replication**: a standby applies the source's history with its pages. Read
   the history on the source.
+- **Online index builds** (internal until the public build API, #419) use
+  change tracking: a build tracks an untracked table itself for its
+  duration and stops tracking it at the end, unless another build of the
+  table still needs it or someone else registered a consumer meanwhile. On a
+  tracked table it only adds its consumer, `_zova_index_build:<index>`.
+  While a build runs:
+  - every connection that writes the table needs a tracker, that is a Zova
+    2.0 handle, as for any tracked table;
+  - the table's writes pay the tracking cost;
+  - `trackingStatus` reports the table as tracked, with the build's
+    consumer;
+  - `untrackTable` or `resetTracking` on the table fails the build at its
+    next batch. The partial index stays valid and maintained; dropping it
+    lets a later build of that name start again.
 
 ## Status
 

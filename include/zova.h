@@ -1666,7 +1666,8 @@ typedef struct zova_tracking_consumer_options {
 /* Register (or register again) a consumer at the head: out_revision, when
  * not NULL, receives the revision after which it reads. Registering again
  * replaces the options, clears an expiry, moves the consumer to the head
- * and invalidates its earlier cursors. Consumer names are 1 to 255 bytes. */
+ * and invalidates its earlier cursors. Consumer names are 1 to 255 bytes and
+ * do not start with "_zova_" (reserved). */
 typedef struct zova_database_register_tracking_consumer_request {
     zova_database *db;
     const char *table;
