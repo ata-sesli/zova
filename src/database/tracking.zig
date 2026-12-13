@@ -4,6 +4,7 @@
 const std = @import("std");
 const change_tracking = @import("../change_tracking.zig");
 const filesystem = @import("filesystem.zig");
+const online_index = @import("../online_index.zig");
 const zova_error = @import("../zova_error.zig");
 
 const Error = zova_error.Error;
@@ -43,7 +44,7 @@ pub fn nowMs() i64 {
 /// own consumers, such as an online index build's).
 pub fn checkConsumer(name: []const u8) Error!void {
     if (name.len == 0 or name.len > 255) return error.InvalidArgument;
-    if (std.mem.startsWith(u8, name, "_zova_")) {
+    if (!online_index.mutated(.consumer_prefix_open) and std.mem.startsWith(u8, name, "_zova_")) {
         filesystem.setDetail(error.InvalidArgument, "consumer names starting with _zova_ are reserved", .{});
         return error.InvalidArgument;
     }

@@ -616,7 +616,9 @@ test "online index: reset-resnapshots is detected" {
     try testing.expect(!try resetFails(.reset_resnapshots));
 }
 
-test "online index: an expired consumer snapshots again from the bound" {
+/// True if a build whose consumer expires between batches snapshots
+/// again and completes an index equal to the offline one.
+fn expiredResnapshots(mutation: online.Mutation) !bool {
     var m = try Conn.memory();
     defer m.deinit();
     try m.db.exec(ddl(.ipk));
@@ -625,18 +627,28 @@ test "online index: an expired consumer snapshots again from the bound" {
     // A small key budget: a burst between two batches expires the build's
     // consumer.
     _ = try m.tracker.track("t", .{ .keys = 20, .bytes = 1 << 40, .retained_multiplier = 1000 });
-    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, fixed_25)).?;
+    var options = fixed_25;
+    options.mutation = mutation;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
     defer build.deinit();
+    var consistent = true;
     while (true) {
-        try w.burst(&m, 60);
-        const done = try build.step();
-        try testing.expect(try integrityOk(m.db));
+        // A missed change can also fail a writer or a batch.
+        w.burst(&m, 60) catch return false;
+        const done = build.step() catch return false;
+        if (!try integrityOk(m.db)) consistent = false;
         if (done) break;
     }
-    try testing.expect(build.stats.snapshots >= 2);
-    try testing.expect(try equalsOffline(&m, specs[0]));
     // The table's own tracking stays.
     _ = try m.tracker.idOf("t");
+    return consistent and build.stats.snapshots >= 2 and try equalsOffline(&m, specs[0]);
+}
+
+test "online index: an expired consumer snapshots again from the bound" {
+    try testing.expect(try expiredResnapshots(.none));
+    expecting_failure = true;
+    defer expecting_failure = false;
+    try testing.expect(!try expiredResnapshots(.expired_skips_snapshot));
 }
 
 /// Replace the index under a running build (`rename`: rename its table
@@ -1088,18 +1100,25 @@ test "online index: format-16 validation of the build state" {
     try testing.expect(try online.validateSchema(m.db));
 }
 
-test "online index: a Zova database refuses a damaged build state and reserves _zova_ consumers" {
+/// With `online.test_mutation` set to `mutation`: true if a Zova
+/// database refuses consumer names starting with `_zova_`, and refuses to
+/// open once its build state is damaged.
+fn zovaRefusals(mutation: online.Mutation) !bool {
+    online.test_mutation = mutation;
+    defer online.test_mutation = .none;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [256]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/v.zova", .{tmp.sub_path[0..]}, 0);
+    var reserved = true;
     {
         var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
         defer db.deinit();
         try db.exec("create table t(id integer primary key, a)");
         try db.trackTable("t", .{ .keys = 1 << 20, .bytes = 1 << 30 });
-        try testing.expectError(error.InvalidArgument, db.registerTrackingConsumer("t", "_zova_index_build:x", .{}));
-        try testing.expectError(error.InvalidArgument, db.registerTrackingConsumer("t", "_zova_", .{}));
+        for ([_][]const u8{ "_zova_index_build:x", "_zova_" }) |name| {
+            if (db.registerTrackingConsumer("t", name, .{})) |_| reserved = false else |err| if (err != error.InvalidArgument) return err;
+        }
         _ = try db.registerTrackingConsumer("t", "zova_app", .{});
         const build = (try online.Build.start(testing.allocator, &db.sqlite_db, db.tracker.?, "create index ia on t(a)", .{})).?;
         defer build.deinit();
@@ -1110,7 +1129,15 @@ test "online index: a Zova database refuses a damaged build state and reserves _
         defer db.deinit();
         try db.exec("alter table _zova_index_builds add column extra integer");
     }
-    try testing.expectError(error.NotZovaDatabase, zova.Database.open(path));
+    var db = zova.Database.open(path) catch |err| return reserved and err == error.NotZovaDatabase;
+    db.deinit();
+    return false;
+}
+
+test "online index: a Zova database refuses a damaged build state and reserves _zova_ consumers" {
+    try testing.expect(try zovaRefusals(.none));
+    try testing.expect(!try zovaRefusals(.consumer_prefix_open));
+    try testing.expect(!try zovaRefusals(.open_skips_build_state));
 }
 
 test "online index: the backlog pops in entry order from its index" {
@@ -1390,4 +1417,186 @@ test "online index: a batch whose state or index statement update changes no row
     defer expecting_failure = false;
     try testing.expect(!try noRowFails(.no_state_check, "_zova_index_builds", error.IndexChanged));
     try testing.expect(!try noRowFails(.no_index_row_check, "sqlite_master", error.Corrupt));
+}
+
+/// With `online.test_mutation` set to `mutation`: true if `sql` fails to
+/// parse with `InvalidArgument`.
+fn parseRefused(mutation: online.Mutation, sql: []const u8) !bool {
+    online.test_mutation = mutation;
+    defer online.test_mutation = .none;
+    var p = online.parseCreateIndex(testing.allocator, sql) catch |err| return err == error.InvalidArgument;
+    p.deinit(testing.allocator);
+    return false;
+}
+
+test "online index: every parser refusal has a mutation that accepts its statement" {
+    const cases = [_]struct { mutation: online.Mutation, sql: []const u8 }{
+        .{ .mutation = .parse_allows_nul, .sql = "CREATE INDEX x ON t(a)\x00" },
+        .{ .mutation = .parse_allows_any_token, .sql = "CREATE INDEX x ON t(a) WHERE a > ?" },
+        .{ .mutation = .parse_allows_any_token, .sql = "CREATE INDEX x ON t(a) WHERE a ! 1" },
+        .{ .mutation = .parse_no_create, .sql = "DROP INDEX x ON t(a)" },
+        .{ .mutation = .parse_no_index_keyword, .sql = "CREATE VIEW x ON t(a)" },
+        .{ .mutation = .parse_no_if_not_exists, .sql = "CREATE INDEX IF EXISTS NOT x ON t(a)" },
+        .{ .mutation = .parse_no_name_check, .sql = "CREATE INDEX 12 ON t(a)" },
+        .{ .mutation = .parse_no_dotted_name_check, .sql = "CREATE INDEX m. 12 ON t(a)" },
+        .{ .mutation = .parse_no_on, .sql = "CREATE INDEX x IN t(a)" },
+        .{ .mutation = .parse_no_table_name_check, .sql = "CREATE INDEX x ON 12(a)" },
+        .{ .mutation = .parse_no_list_open, .sql = "CREATE INDEX x ON t a b)" },
+        .{ .mutation = .parse_allows_empty_item, .sql = "CREATE INDEX x ON t(a,)" },
+        .{ .mutation = .parse_allows_semicolon_in_list, .sql = "CREATE INDEX x ON t(a; b)" },
+        .{ .mutation = .parse_allows_unclosed_list, .sql = "CREATE INDEX x ON t(a" },
+        .{ .mutation = .parse_allows_empty_where, .sql = "CREATE INDEX x ON t(a) WHERE" },
+        .{ .mutation = .parse_allows_trailing, .sql = "CREATE INDEX x ON t(a) x" },
+        .{ .mutation = .parse_allows_trailing, .sql = "CREATE INDEX x ON t(a); DROP TABLE t" },
+    };
+    for (cases) |case| {
+        testing.expect(try parseRefused(.none, case.sql) and !try parseRefused(case.mutation, case.sql)) catch |err| {
+            std.debug.print("mutation {s} on {s} not detected\n", .{ @tagName(case.mutation), case.sql });
+            return err;
+        };
+    }
+}
+
+/// On a table `t` (or the table `setup` creates): true if `start` refuses
+/// `sql` with `expected` and leaves the schema and the tracking as they
+/// were.
+fn startRefused(mutation: online.Mutation, setup: [:0]const u8, sql: []const u8, expected: anyerror) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try m.db.exec("insert into t values (1, 1, 'a', 0.5), (2, 2, 'b', 0.7)");
+    try m.db.exec(setup);
+    const objects = try m.int("select count(*) from sqlite_schema", .{});
+    var options = fixed_25;
+    options.mutation = mutation;
+    if (online.Build.start(testing.allocator, m.db, m.tracker, sql, options)) |build| {
+        if (build) |b| b.deinit();
+        return false;
+    } else |err| if (err != expected) return false;
+    if (objects != try m.int("select count(*) from sqlite_schema", .{})) return false;
+    if (m.tracker.idOf("t")) |_| return false else |err| if (err != error.NotTracked) return err;
+    return try integrityOk(m.db);
+}
+
+test "online index: every start refusal has a mutation that starts the build" {
+    const cases = [_]struct { mutation: online.Mutation, setup: [:0]const u8 = "", sql: []const u8, expected: anyerror }{
+        // Deferred uniqueness is I2 (#415).
+        .{ .mutation = .unique_allowed, .sql = "CREATE UNIQUE INDEX u ON t(a)", .expected = error.Unsupported },
+        .{ .mutation = .any_schema, .sql = "CREATE INDEX temp.x ON t(a)", .expected = error.InvalidArgument },
+        .{ .mutation = .no_statement_validation, .sql = "CREATE INDEX x ON t(nope)", .expected = error.InvalidArgument },
+        .{ .mutation = .virtual_table_allowed, .setup = "create virtual table v using fts5(a)", .sql = "CREATE INDEX x ON v(a)", .expected = error.Unsupported },
+        // Every name of the rowid is a column.
+        .{ .mutation = .shadowed_rowid, .setup = "create table r(rowid, _rowid_, oid, a); insert into r values (7, 8, 9, 1)", .sql = "CREATE INDEX x ON r(a)", .expected = error.Unsupported },
+    };
+    expecting_failure = true;
+    defer expecting_failure = false;
+    for (cases) |case| {
+        testing.expect(try startRefused(.none, case.setup, case.sql, case.expected) and !try startRefused(case.mutation, case.setup, case.sql, case.expected)) catch |err| {
+            std.debug.print("mutation {s} on {s} not detected\n", .{ @tagName(case.mutation), case.sql });
+            return err;
+        };
+    }
+}
+
+/// True if a start whose index name is taken, by an index or a table,
+/// fails with `AlreadyExists`.
+fn takenNameRefused(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try m.db.exec("create index ix on t(a)");
+    var options = fixed_25;
+    options.mutation = mutation;
+    for ([_][]const u8{ "CREATE INDEX ix ON t(c)", "CREATE INDEX t ON t(c)" }) |sql| {
+        if (online.Build.start(testing.allocator, m.db, m.tracker, sql, options)) |build| {
+            if (build) |b| b.deinit();
+            return false;
+        } else |err| if (err != error.AlreadyExists) return false;
+    }
+    return true;
+}
+
+/// True if a start refuses an existing `_zova_index_builds` that is not
+/// exactly the build state table, with `Corrupt`.
+fn damagedBuildsTableRefused(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try m.db.exec("insert into t values (1, 1, 'a', 0.5)");
+    {
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX ia ON t(a)", fixed_25)).?;
+        defer build.deinit();
+        try build.run();
+    }
+    try m.db.exec("alter table _zova_index_builds add column extra integer");
+    var options = fixed_25;
+    options.mutation = mutation;
+    if (online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)) |build| {
+        if (build) |b| b.deinit();
+        return false;
+    } else |err| return err == error.Corrupt;
+}
+
+test "online index: a taken name and a damaged build state table refuse the start" {
+    try testing.expect(try takenNameRefused(.none));
+    try testing.expect(try damagedBuildsTableRefused(.none));
+    expecting_failure = true;
+    defer expecting_failure = false;
+    try testing.expect(!try takenNameRefused(.no_exists_check));
+    try testing.expect(!try damagedBuildsTableRefused(.builds_table_unchecked));
+}
+
+/// With `online.test_mutation` set to `mutation`: true if format-16
+/// validation refuses the build state after `damage`.
+fn validationRefuses(mutation: online.Mutation, damage: [:0]const u8) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try m.db.exec("insert into t(a, b, c) values (1, 'x', 2)");
+    {
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, .{})).?;
+        defer build.deinit();
+        try build.run();
+    }
+    try m.db.exec(damage);
+    online.test_mutation = mutation;
+    defer online.test_mutation = .none;
+    return !try online.validateSchema(m.db);
+}
+
+test "online index: every format-16 build state refusal has a mutation that accepts it" {
+    const cases = [_]struct { mutation: online.Mutation, damage: [:0]const u8 }{
+        .{ .mutation = .builds_schema_unchecked, .damage = "alter table _zova_index_builds add column extra integer" },
+        .{ .mutation = .ib_objects_allowed, .damage = "create table _zova_ib_stub(x)" },
+        // A trigger shares the table's name: two catalog rows.
+        .{ .mutation = .builds_kind_unchecked, .damage = "create trigger _zova_index_builds after insert on t begin select 1; end" },
+    };
+    for (cases) |case| {
+        testing.expect(try validationRefuses(.none, case.damage) and !try validationRefuses(case.mutation, case.damage)) catch |err| {
+            std.debug.print("mutation {s} on {s} not detected\n", .{ @tagName(case.mutation), case.damage });
+            return err;
+        };
+    }
+}
+
+/// True if the builder's window refuses the history of a dropped table
+/// with `Orphaned`.
+fn windowRefusesOrphan(mutation: tracking.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    m.tracker.mutation = mutation;
+    try m.db.exec(ddl(.ipk));
+    const id = try m.tracker.track("t", .{ .keys = 1 << 20, .bytes = 1 << 30 });
+    _ = try m.tracker.register(id, "_zova_index_build:ix", .{}, 0);
+    try m.db.exec("insert into t values (1, 1, 'a', 0.5)");
+    try m.db.exec("drop table t");
+    try m.db.exec("begin");
+    defer m.db.exec("rollback") catch {};
+    _ = m.tracker.window(id, "_zova_index_build:ix") catch |err| return err == error.Orphaned;
+    return false;
+}
+
+test "online index: the builder's window refuses a dropped table's history" {
+    try testing.expect(try windowRefusesOrphan(.none));
+    try testing.expect(!try windowRefusesOrphan(.window_allows_orphaned));
 }

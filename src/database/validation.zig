@@ -301,7 +301,7 @@ pub fn validateZovaSchema(db: *sqlite.Database) Error!void {
     try validateExtensionSchema(db);
     try validateObjectSchema(db);
     if (!try change_tracking.validateSchema(db)) return error.NotZovaDatabase;
-    if (!try online_index.validateSchema(db)) return error.NotZovaDatabase;
+    if (!online_index.mutated(.open_skips_build_state) and !try online_index.validateSchema(db)) return error.NotZovaDatabase;
     try validateVectorSchema(db);
     try validateGraphSchema(db);
     try validateKvSchema(db);

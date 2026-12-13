@@ -74,6 +74,7 @@
 //! SQL and the index's own collations: any connection can parse it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sqlite = @import("sqlite.zig");
 const tracking = @import("change_tracking.zig");
 const tracking_time = @import("database/tracking.zig");
@@ -124,10 +125,10 @@ pub fn validateSchema(db: *sqlite.Database) sqlite.Error!bool {
     );
     defer stmt.deinit();
     if (try stmt.step() != .row) return false;
-    if (stmt.columnInt64(2) != 0) return false;
+    if (!mutated(.ib_objects_allowed) and stmt.columnInt64(2) != 0) return false;
     if (stmt.columnInt64(0) == 0) return true;
-    if (stmt.columnInt64(0) != 1 or stmt.columnType(1) == .null) return false;
-    return schemaSqlEqual(stmt.columnText(1), builds_schema_sql);
+    if (!mutated(.builds_kind_unchecked) and (stmt.columnInt64(0) != 1 or stmt.columnType(1) == .null)) return false;
+    return mutated(.builds_schema_unchecked) or schemaSqlEqual(stmt.columnText(1), builds_schema_sql);
 }
 
 /// Test-only defects. Each must make an online-index test fail.
@@ -192,7 +193,92 @@ pub const Mutation = enum {
     /// `no-index-row-check`: an index statement update may change no
     /// catalog row.
     no_index_row_check,
+    /// `unique-allowed`: a build starts for CREATE UNIQUE INDEX and builds
+    /// the index without its uniqueness.
+    unique_allowed,
+    /// `any-schema`: a build starts for an index named in a schema other
+    /// than main, and builds it in main.
+    any_schema,
+    /// `no-exists-check`: a build starts with the index name already taken.
+    no_exists_check,
+    /// `virtual-table-allowed`: a build starts on a table whose statement
+    /// is not a plain CREATE TABLE.
+    virtual_table_allowed,
+    /// `no-statement-validation`: the statement is not created on the
+    /// table's temp copy, so SQLite never checks it.
+    no_statement_validation,
+    /// `shadowed-rowid`: a rowid table whose columns shadow every rowid
+    /// name uses `rowid`, a column, as its key.
+    shadowed_rowid,
+    /// `builds-table-unchecked`: a build uses an existing
+    /// `_zova_index_builds` whatever its definition.
+    builds_table_unchecked,
+    /// `expired-skips-snapshot`: an expired build consumer registers again
+    /// without snapshotting again, so the changes it missed stay missing.
+    expired_skips_snapshot,
+
+    // Mutations of code outside a build, selected through `test_mutation`.
+
+    /// `parse-allows-nul`: the parser reads up to an embedded NUL.
+    parse_allows_nul,
+    /// `parse-allows-any-token`: parameters and illegal tokens parse as
+    /// other tokens.
+    parse_allows_any_token,
+    /// `parse-no-create`: the first word may be other than CREATE.
+    parse_no_create,
+    /// `parse-no-index-keyword`: the word after CREATE [UNIQUE] may be
+    /// other than INDEX.
+    parse_no_index_keyword,
+    /// `parse-no-if-not-exists`: IF may be followed by other words than
+    /// NOT EXISTS.
+    parse_no_if_not_exists,
+    /// `parse-no-name-check`: the index name may be any token.
+    parse_no_name_check,
+    /// `parse-no-dotted-name-check`: the name after a schema may be any
+    /// token.
+    parse_no_dotted_name_check,
+    /// `parse-no-on`: the word after the name may be other than ON.
+    parse_no_on,
+    /// `parse-no-table-name-check`: the table name may be any token.
+    parse_no_table_name_check,
+    /// `parse-no-list-open`: the token after the table name may be other
+    /// than `(`.
+    parse_no_list_open,
+    /// `parse-allows-empty-item`: an empty item in the list is accepted.
+    parse_allows_empty_item,
+    /// `parse-allows-semicolon-in-list`: a `;` inside the list is accepted.
+    parse_allows_semicolon_in_list,
+    /// `parse-allows-unclosed-list`: an unclosed list ends at the input's
+    /// last token.
+    parse_allows_unclosed_list,
+    /// `parse-allows-empty-where`: an empty WHERE is dropped.
+    parse_allows_empty_where,
+    /// `parse-allows-trailing`: tokens after the statement are accepted.
+    parse_allows_trailing,
+    /// `ib-objects-allowed`: format-16 validation accepts other
+    /// `_zova_ib_` objects in main.
+    ib_objects_allowed,
+    /// `builds-kind-unchecked`: format-16 validation accepts a
+    /// `_zova_index_builds` that is not exactly one table.
+    builds_kind_unchecked,
+    /// `builds-schema-unchecked`: format-16 validation accepts any
+    /// definition of `_zova_index_builds`.
+    builds_schema_unchecked,
+    /// `open-skips-build-state`: opening a Zova database does not validate
+    /// its build state.
+    open_skips_build_state,
+    /// `consumer-prefix-open`: an application may register a tracking
+    /// consumer whose name starts with `_zova_`.
+    consumer_prefix_open,
 };
+
+/// Test-only: the mutation of code that runs without a build's options
+/// (the parser, format validation, consumer names). Tests set it.
+pub threadlocal var test_mutation: if (builtin.is_test) Mutation else void = if (builtin.is_test) .none else {};
+
+pub fn mutated(which: Mutation) bool {
+    return builtin.is_test and test_mutation == which;
+}
 
 pub const Options = struct {
     /// Target writer exclusion of one batch. Batches adapt their size to it.
@@ -384,8 +470,8 @@ pub const Build = struct {
         defer parsed.deinit(allocator);
         const p = &parsed;
         // Deferred uniqueness is I2 (#415).
-        if (p.unique) return error.Unsupported;
-        if (p.schema) |s| if (!std.ascii.eqlIgnoreCase(s, "main")) return error.InvalidArgument;
+        if (p.unique and options.mutation != .unique_allowed) return error.Unsupported;
+        if (p.schema) |s| if (options.mutation != .any_schema and !std.ascii.eqlIgnoreCase(s, "main")) return error.InvalidArgument;
 
         const self = try allocator.create(Build);
         errdefer allocator.destroy(self);
@@ -408,11 +494,13 @@ pub const Build = struct {
         defer allocator.free(table_sql);
         if (options.mutation != .no_reserved_table_check and
             (std.ascii.startsWithIgnoreCase(self.table, "_zova_") or std.ascii.startsWithIgnoreCase(self.table, "sqlite_"))) return error.InvalidArgument;
-        if (try nameType(db, p.name)) |kind| {
-            if (!(p.if_not_exists and kind == .index)) return error.AlreadyExists;
-            self.freeFields();
-            allocator.destroy(self);
-            return null;
+        if (options.mutation != .no_exists_check) {
+            if (try nameType(db, p.name)) |kind| {
+                if (!(p.if_not_exists and kind == .index)) return error.AlreadyExists;
+                self.freeFields();
+                allocator.destroy(self);
+                return null;
+            }
         }
         self.name = try allocator.dupe(u8, p.name);
         self.head_sql = try std.mem.concat(allocator, u8, &.{ "CREATE INDEX ", p.head });
@@ -518,6 +606,10 @@ pub const Build = struct {
             // every change since the snapshot, so snapshot again from the
             // bound.
             error.Expired => {
+                if (self.options.mutation == .expired_skips_snapshot) {
+                    self.consumed = try self.tracker.register(self.id, self.consumer, .{}, tracking_time.nowMs());
+                    return false;
+                }
                 try self.snapshot();
                 return false;
             },
@@ -651,7 +743,7 @@ pub const Build = struct {
         const stored = try self.setIndexSql(coverage, self.table);
         errdefer self.allocator.free(stored);
         try db.exec("drop table main._zova_ib_stub");
-        try ensureBuildsTable(db);
+        try ensureBuildsTable(db, self.options.mutation);
         {
             var stmt = try db.prepare(
                 \\insert or replace into main._zova_index_builds(name, table_name, tracking_id, owns_tracking, phase, target_sql, consumed, batches)
@@ -676,7 +768,7 @@ pub const Build = struct {
         const db = self.db;
         const a = self.allocator;
         const prefix = "CREATE TABLE ";
-        if (!std.mem.startsWith(u8, table_sql, prefix)) return error.Unsupported;
+        if (self.options.mutation != .virtual_table_allowed and !std.mem.startsWith(u8, table_sql, prefix)) return error.Unsupported;
         try db.exec("savepoint zova_ib_layout");
         defer {
             db.exec("rollback to zova_ib_layout") catch {};
@@ -687,7 +779,7 @@ pub const Build = struct {
             defer a.free(sql);
             db.exec(sql) catch return error.InvalidArgument;
         }
-        {
+        if (self.options.mutation != .no_statement_validation) {
             var w: std.Io.Writer.Allocating = .init(a);
             defer w.deinit();
             writeLayoutIndexSql(&w.writer, p, self.table) catch return error.OutOfMemory;
@@ -706,6 +798,7 @@ pub const Build = struct {
             without_rowid = stmt.columnInt64(0) != 0;
         }
         if (!without_rowid) rowid_alias = try rowidAlias(db, self.table);
+        if (self.options.mutation == .shadowed_rowid and !without_rowid and rowid_alias == null) rowid_alias = "rowid";
 
         var columns: std.ArrayList(Column) = .empty;
         errdefer {
@@ -1407,11 +1500,11 @@ fn resetImposter(db: *sqlite.Database) void {
 
 /// Create the build state table if it is absent; refuse one that is not
 /// exactly it.
-fn ensureBuildsTable(db: *sqlite.Database) Error!void {
+fn ensureBuildsTable(db: *sqlite.Database, mutation: Mutation) Error!void {
     var stmt = try db.prepare("select sql from main.sqlite_schema where type = 'table' and name = '_zova_index_builds'");
     defer stmt.deinit();
     if (try stmt.step() == .row) {
-        if (!schemaSqlEqual(stmt.columnText(0), builds_schema_sql)) return error.Corrupt;
+        if (mutation != .builds_table_unchecked and !schemaSqlEqual(stmt.columnText(0), builds_schema_sql)) return error.Corrupt;
         return;
     }
     try db.exec("create table main." ++ builds_schema_sql["create table ".len..]);
@@ -1614,7 +1707,7 @@ extern fn zova_sql_token(z: [*:0]const u8, token_class: *c_int) c_int;
 /// SQLite's tokens, without spaces and comments, from SQLite's own
 /// tokenizer (`zova_sql_token` in the wrapper TU).
 fn lex(allocator: std.mem.Allocator, sql: []const u8) Error![]Token {
-    if (std.mem.indexOfScalar(u8, sql, 0) != null) return error.InvalidArgument;
+    if (!mutated(.parse_allows_nul) and std.mem.indexOfScalar(u8, sql, 0) != null) return error.InvalidArgument;
     const z = try allocator.dupeSentinel(u8, sql, 0);
     defer allocator.free(z);
     var list: std.ArrayList(Token) = .empty;
@@ -1643,7 +1736,7 @@ fn lex(allocator: std.mem.Allocator, sql: []const u8) Error![]Token {
             12 => .other,
             // Parameters have no place in a schema statement; an illegal
             // token is a syntax error.
-            else => return error.InvalidArgument,
+            else => if (mutated(.parse_allows_any_token)) .other else return error.InvalidArgument,
         };
         try list.append(allocator, .{ .kind = kind, .start = i, .end = i + n });
         i += n;
@@ -1679,34 +1772,34 @@ pub fn parseCreateIndex(allocator: std.mem.Allocator, sql: []const u8) Error!Par
             return at < t.len and (t[at].kind == .word or t[at].kind == .quoted or t[at].kind == .string);
         }
     };
-    if (!T.word(sql, toks, i, "create")) return error.InvalidArgument;
+    if (!mutated(.parse_no_create) and !T.word(sql, toks, i, "create")) return error.InvalidArgument;
     i += 1;
     const unique = T.word(sql, toks, i, "unique");
     if (unique) i += 1;
-    if (!T.word(sql, toks, i, "index")) return error.InvalidArgument;
+    if (!mutated(.parse_no_index_keyword) and !T.word(sql, toks, i, "index")) return error.InvalidArgument;
     i += 1;
     var if_not_exists = false;
     if (T.word(sql, toks, i, "if")) {
-        if (!T.word(sql, toks, i + 1, "not") or !T.word(sql, toks, i + 2, "exists")) return error.InvalidArgument;
+        if (!mutated(.parse_no_if_not_exists) and (!T.word(sql, toks, i + 1, "not") or !T.word(sql, toks, i + 2, "exists"))) return error.InvalidArgument;
         if_not_exists = true;
         i += 3;
     }
-    if (!T.isName(toks, i)) return error.InvalidArgument;
+    if (!mutated(.parse_no_name_check) and !T.isName(toks, i)) return error.InvalidArgument;
     var schema_tok: ?Token = null;
     var name_tok = toks[i];
     i += 1;
     if (i < toks.len and toks[i].kind == .dot) {
-        if (!T.isName(toks, i + 1)) return error.InvalidArgument;
+        if (!mutated(.parse_no_dotted_name_check) and !T.isName(toks, i + 1)) return error.InvalidArgument;
         schema_tok = name_tok;
         name_tok = toks[i + 1];
         i += 2;
     }
-    if (!T.word(sql, toks, i, "on")) return error.InvalidArgument;
+    if (!mutated(.parse_no_on) and !T.word(sql, toks, i, "on")) return error.InvalidArgument;
     i += 1;
-    if (!T.isName(toks, i)) return error.InvalidArgument;
+    if (!mutated(.parse_no_table_name_check) and !T.isName(toks, i)) return error.InvalidArgument;
     const table_tok = toks[i];
     i += 1;
-    if (i >= toks.len or toks[i].kind != .lp) return error.InvalidArgument;
+    if (!mutated(.parse_no_list_open) and (i >= toks.len or toks[i].kind != .lp)) return error.InvalidArgument;
     const lp = i;
     i += 1;
 
@@ -1723,7 +1816,7 @@ pub fn parseCreateIndex(allocator: std.mem.Allocator, sql: []const u8) Error!Par
                 if (depth == 0 or (depth == 1 and toks[i].kind == .comma)) {
                     var end = i;
                     if (end > item_start and (T.word(sql, toks, end - 1, "asc") or T.word(sql, toks, end - 1, "desc"))) end -= 1;
-                    if (end <= item_start) return error.InvalidArgument;
+                    if (!mutated(.parse_allows_empty_item) and end <= item_start) return error.InvalidArgument;
                     try items.append(allocator, sql[toks[item_start].start..toks[end - 1].end]);
                     item_start = i + 1;
                     if (depth == 0) {
@@ -1732,11 +1825,14 @@ pub fn parseCreateIndex(allocator: std.mem.Allocator, sql: []const u8) Error!Par
                     }
                 }
             },
-            .semi => return error.InvalidArgument,
+            .semi => if (!mutated(.parse_allows_semicolon_in_list)) return error.InvalidArgument,
             else => {},
         }
     }
-    if (rp == 0) return error.InvalidArgument;
+    if (rp == 0) {
+        if (!mutated(.parse_allows_unclosed_list)) return error.InvalidArgument;
+        rp = toks.len - 1;
+    }
     i = rp + 1;
     var where: ?[]const u8 = null;
     var last = rp;
@@ -1744,15 +1840,18 @@ pub fn parseCreateIndex(allocator: std.mem.Allocator, sql: []const u8) Error!Par
         const w_start = i + 1;
         i += 1;
         while (i < toks.len and toks[i].kind != .semi) i += 1;
-        if (i == w_start) return error.InvalidArgument;
-        last = i - 1;
-        where = sql[toks[w_start].start..toks[last].end];
+        if (i == w_start) {
+            if (!mutated(.parse_allows_empty_where)) return error.InvalidArgument;
+        } else {
+            last = i - 1;
+            where = sql[toks[w_start].start..toks[last].end];
+        }
     }
     // SQLite stores the text through the statement's end: up to its
     // semicolon, or the end of the input, spaces and comments included.
     var end = sql.len;
     if (i < toks.len) {
-        if (toks[i].kind != .semi or i + 1 != toks.len) return error.InvalidArgument;
+        if (!mutated(.parse_allows_trailing) and (toks[i].kind != .semi or i + 1 != toks.len)) return error.InvalidArgument;
         end = toks[i].start;
     }
 
