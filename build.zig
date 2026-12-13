@@ -1132,6 +1132,7 @@ pub fn build(b: *std.Build) void {
         .{ "fuzz-objects", "src/test_objects_root.zig" },
         .{ "fuzz-vectors", "src/test_vectors_root.zig" },
         .{ "fuzz-extensions", "src/test_extensions_root.zig" },
+        .{ "fuzz-replication", "src/test_replication_root.zig" },
     }) |suite| {
         const fuzz_tests = b.addTest(.{
             .name = suite[0],
