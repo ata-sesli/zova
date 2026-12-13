@@ -655,6 +655,36 @@ test "a member WAL removed while no handle had the set open is a discontinuity a
     try testing.expectEqual(@as(u64, 1), try cut(&db));
 }
 
+test "a re-mint is refused while a prepared transaction is outstanding, as an enable is (#402)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const filesystem = @import("database/filesystem.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, false);
+    var db = try open(set.main);
+    defer db.deinit();
+    const before = try db.replicationStatus(testing.allocator);
+    // Prepare through the CWAL connection: the public prepare refuses a
+    // replication-enabled set (`PrepareReplicated`).
+    var xid: [16]u8 = @splat(0x6d);
+    xid[0] = 1;
+    const conn = db.cwal_conn.?;
+    try conn.beginDeclared(1, 1);
+    try conn.exec("insert into main.t values (7, 8)");
+    try conn.prepare(xid);
+    try testing.expectError(error.Misuse, db.remintHistory());
+    const detail = filesystem.takeDetail(error.Misuse).?;
+    try testing.expect(std.mem.indexOf(u8, detail, "the history cannot be re-minted while 1 prepared transaction(s) are outstanding; resolve them first") != null);
+    // Nothing changed: the same valid history.
+    const after = try db.replicationStatus(testing.allocator);
+    try testing.expect(!after.invalidated);
+    try testing.expectEqualSlices(u8, &before.history_id, &after.history_id);
+    try testing.expect((try conn.resolveOutcome(xid, true)).recorded);
+    try db.remintHistory();
+    try testing.expect(!std.mem.eql(u8, &before.history_id, &(try db.replicationStatus(testing.allocator)).history_id));
+}
+
 test "a re-mint stopped after either commit leaves the history invalidated until it runs again" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});

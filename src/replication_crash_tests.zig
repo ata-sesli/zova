@@ -2389,6 +2389,24 @@ fn checkStandbyCopy(fx: *Fixture) !void {
     } else |err| try testing.expectEqual(error.ReplicationNeedsBootstrap, err);
 }
 
+/// A re-mint is refused while a prepared transaction is outstanding.
+fn checkRemintPrepares() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try nodeSet(&tmp, &buffer);
+    var db = try Database.open(main);
+    defer db.deinit();
+    var xid: [16]u8 = @splat(0x6e);
+    xid[0] = 1;
+    const conn = db.cwal_conn.?;
+    try conn.beginDeclared(1, 1);
+    try conn.exec("insert into main.t values (2)");
+    try conn.prepare(xid);
+    defer _ = conn.resolveOutcome(xid, false) catch {};
+    try testing.expectError(error.Misuse, db.remintHistory());
+}
+
 fn expectCaught(mutation: []const u8, result: anyerror!void) !void {
     if (result) |_| {
         std.debug.print("mutation {s} not caught\n", .{mutation});
@@ -2396,7 +2414,7 @@ fn expectCaught(mutation: []const u8, result: anyerror!void) !void {
     } else |_| {}
 }
 
-test "#402 mutations: skipped adoption, skipped installation check, missing node state and a copied standby are caught" {
+test "#402 mutations: skipped adoption, skipped installation check, missing node state, a copied standby and a re-mint over a prepare are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     var fx: Fixture = undefined;
     try fx.init();
@@ -2405,6 +2423,7 @@ test "#402 mutations: skipped adoption, skipped installation check, missing node
     try checkInstallation();
     try checkMissingNode();
     try checkStandbyCopy(&fx);
+    try checkRemintPrepares();
     defer cwal.fault.mutate = "";
     cwal.fault.mutate = "adopt-skip";
     try expectCaught("adopt-skip", checkAdoption());
@@ -2414,4 +2433,6 @@ test "#402 mutations: skipped adoption, skipped installation check, missing node
     try expectCaught("node-missing-ok", checkMissingNode());
     cwal.fault.mutate = "standby-copy-ok";
     try expectCaught("standby-copy-ok", checkStandbyCopy(&fx));
+    cwal.fault.mutate = "remint-prepares-ok";
+    try expectCaught("remint-prepares-ok", checkRemintPrepares());
 }

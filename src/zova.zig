@@ -1879,10 +1879,13 @@ pub const Database = struct {
     }
 
     /// Start a new source history (F10): give up the current one (reason
-    /// `manual` unless it is invalidated already), commit a fresh
-    /// `history_id` to main, and start every member's stream again; the
-    /// first cut bootstraps every member. A still-valid history may be
-    /// given up too (reason `manual`). Existing standbys and the positions
+    /// `manual` unless it is invalidated already), record a fresh
+    /// history id in the node state (main adopts it later in a commit of
+    /// its own, #402), and start every member's stream again; the first
+    /// cut bootstraps every member. A still-valid history may be given up
+    /// too (reason `manual`). Like `enableReplication`, it fails with
+    /// `Misuse` while a prepared transaction is outstanding, with a detail
+    /// naming how many: resolve them first. Existing standbys and the positions
     /// they hold cannot continue against the new history: each must
     /// bootstrap from it again. The way out of
     /// `ReplicationHistoryDiscontinuity` and of an invalidation. Read-write,

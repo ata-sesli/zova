@@ -3263,8 +3263,10 @@ test "cli replication token and standby promote (#366)" {
     _ = try std.fmt.hexToBytes(&bytes, encoded);
     const decoded = try zova.replication.Token.decode(&bytes);
     const history = token_json.value.object.get("history").?.object;
-    try std.testing.expectEqual(@as(i64, 0), history.get("k").?.integer);
-    try std.testing.expectEqual(@as(u64, 0), decoded.k);
+    // The token's open adopts the new history in main's first commit
+    // (#402), not yet cut: k 1.
+    try std.testing.expectEqual(@as(i64, 1), history.get("k").?.integer);
+    try std.testing.expectEqual(@as(u64, 1), decoded.k);
     var text = try runCli(&.{ "zova", "replication", "token", db_path });
     defer text.deinit();
     try expectContains(text.stdout, "replication token: ok");

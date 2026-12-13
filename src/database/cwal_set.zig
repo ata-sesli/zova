@@ -2223,8 +2223,15 @@ pub fn remintHistory(conn: *Conn, db: *sqlite.Database) Error!void {
     if (conn.role != .writer) return error.ReadOnly;
     if (conn.repl == null) return error.Misuse;
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.ObjectTransactionActive;
+    // As an enable (#401): a re-mint is refused while a prepared
+    // transaction is outstanding (#402). Checked before the hold, which a
+    // prepare's held members would make `Busy`, and again with the set
+    // alone.
+    const refuse = !mutated("remint-prepares-ok");
+    if (refuse) try refuseOutstandingPrepares(conn, "the history cannot be re-minted");
     if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
+    if (refuse) try refuseOutstandingPrepares(conn, "the history cannot be re-minted");
     conn.replInvalidateManual() catch |err| return mapError(err);
     try stopAfter(db, .repl_remint_invalidate);
     var node = (try store_routing.nodeOf(conn.db.?)) orelse return error.CommitSetNeedsRepair;
