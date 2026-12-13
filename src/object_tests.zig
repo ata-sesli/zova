@@ -2718,31 +2718,6 @@ test "two connections can read writer-created object ranges concurrently" {
     try std.testing.expectEqualSlices(u8, bytes[fastcdc.max_size - 17 .. fastcdc.max_size - 17 + second_read.len], &second_read);
 }
 
-test "range reads report sqlite lock errors under exclusive lock" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "range-read-exclusive-lock.zova");
-
-    // Rollback journal: an exclusive writer blocks readers only there. A
-    // WAL reader is not blocked, and this test is about the lock error.
-    var first = try test_support.testingCreatePlain(db_path);
-    defer first.deinit();
-    _ = try test_support.testingUseRollback(&first);
-    const id = try first.putObject("locked range read");
-
-    var second = try Database.open(db_path);
-    defer second.deinit();
-
-    try first.exec("begin exclusive");
-    defer first.exec("rollback") catch {};
-
-    var buffer: [6]u8 = undefined;
-    const result = second.readObjectRange(id, 0, &buffer);
-    try std.testing.expectError(error.Busy, result);
-}
-
 test "duplicate chunks are addressable once by distinct chunk hash" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

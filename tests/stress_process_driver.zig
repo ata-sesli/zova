@@ -83,9 +83,8 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (std.mem.eql(u8, role, "reader")) {
         if (args.len != 6) return error.InvalidArgument;
-        // A read-write handle: after the writer is killed in rollback-journal
-        // mode, the next reader must roll the hot journal back. A CWAL set
-        // allows one read-write handle, the writer's.
+        // A read-write handle, as the writer's would be. A CWAL set allows
+        // one read-write handle, the writer's.
         var db = try zova.Database.openWithOptions(paths.main, .{ .read_only = config.journal == .cwal, .busy_timeout_ms = 5000 });
         defer db.deinit();
         // Tell the runner this handle is open; it starts the writer after

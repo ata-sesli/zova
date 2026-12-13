@@ -144,6 +144,8 @@ test "genuine format11 migration preserves vector rows keys and database identit
     try std.testing.expectEqual(@as(u32, 14), try zova.runMigrationStep(&raw));
     try std.testing.expectEqual(@as(u32, 15), try zova.runMigrationStep(&raw));
     try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
+    // Migration puts its output in WAL mode, as open requires (#292, #293).
+    try @import("database/migration.zig").setStagedWal(&raw);
     var opened = try Database.open(path);
     defer opened.deinit();
 }
@@ -196,6 +198,8 @@ test "genuine format12 migration adds the chunk-reference index and keeps auto_v
     try std.testing.expectEqual(@as(u32, 14), try zova.runMigrationStep(&raw));
     try std.testing.expectEqual(@as(u32, 15), try zova.runMigrationStep(&raw));
     try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
+    // Migration puts its output in WAL mode, as open requires (#292, #293).
+    try @import("database/migration.zig").setStagedWal(&raw);
     var opened = try Database.open(path);
     defer opened.deinit();
 }
@@ -351,6 +355,8 @@ test "genuine format13 migration adds raw chunk encodings without rewriting chun
 
     try std.testing.expectEqual(@as(u32, 15), try zova.runMigrationStep(&raw));
     try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
+    // Migration puts its output in WAL mode, as open requires (#292, #293).
+    try @import("database/migration.zig").setStagedWal(&raw);
     var opened = try Database.open(path);
     defer opened.deinit();
     {
@@ -436,6 +442,8 @@ test "genuine format14 migration changes only the format version and adds no CWA
         try std.testing.expectEqual(@as(i64, 0), try scalarCount(&raw, "select count(*) from _zova_meta where key = 'commit_protocol'"));
         try std.testing.expectEqual(@as(i64, 0), try scalarCount(&raw, "pragma application_id"));
         try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
+        // Migration puts its output in WAL mode, as open requires (#292, #293).
+        try @import("database/migration.zig").setStagedWal(&raw);
         var db = try Database.open(path);
         db.deinit();
     }
@@ -461,6 +469,8 @@ test "genuine format15 migration of a single file changes only the format versio
         try expectScalarTextRaw(&raw, "select value from _zova_meta where key='format_version'", "16");
         try expectScalarTextRaw(&raw, schema_digest, schema_before);
         try expectScalarTextRaw(&raw, meta_digest, meta_before);
+        // Migration puts its output in WAL mode, as open requires (#292, #293).
+        try @import("database/migration.zig").setStagedWal(&raw);
         var db = try Database.open(path);
         db.deinit();
     }
@@ -705,6 +715,8 @@ test "genuine format-10 object schema migrates atomically to fixed-1MiB format 1
             "select count(*) from sqlite_master where name like '%_format10'",
         ));
         try @import("database/migration.zig").runMigrationsToCurrent(&raw);
+        // Migration puts its output in WAL mode, as open requires (#292, #293).
+        try @import("database/migration.zig").setStagedWal(&raw);
     }
 
     var db = try Database.open(copy_path);
@@ -839,6 +851,8 @@ test "migration transforms genuine format-9 fixtures through adjacent steps into
             defer raw.deinit();
             try std.testing.expectEqual(@as(u32, 11), try zova.runMigrationStep(&raw));
             try @import("database/migration.zig").runMigrationsToCurrent(&raw);
+            // Migration puts its output in WAL mode, as open requires (#292, #293).
+            try @import("database/migration.zig").setStagedWal(&raw);
         }
 
         // The migrated file reopens through the full open path.
@@ -886,6 +900,8 @@ test "migration transforms genuine format-9 fixtures through adjacent steps into
             _ = try zova.runMigrationStep(&raw);
             try expectScalarTextRaw(&raw, "select value from _zova_meta where key = 'format_version'", "11");
             try @import("database/migration.zig").runMigrationsToCurrent(&raw);
+            // Migration puts its output in WAL mode, as open requires (#292, #293).
+            try @import("database/migration.zig").setStagedWal(&raw);
         }
     }
 
@@ -945,6 +961,8 @@ test "migrated populated format-9 database preserves object vector graph and ext
         _ = try zova.runMigrationStep(&raw);
         _ = try zova.runMigrationStep(&raw);
         try @import("database/migration.zig").runMigrationsToCurrent(&raw);
+        // Migration puts its output in WAL mode, as open requires (#292, #293).
+        try @import("database/migration.zig").setStagedWal(&raw);
     }
 
     var db = try Database.open(copy_path);

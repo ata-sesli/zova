@@ -92,6 +92,8 @@ test "checkpoint is refused inside a transaction and runs on a read-only handle"
     try std.testing.expectError(error.ObjectTransactionActive, db.checkpoint(.passive));
     try db.rollback();
 
+    // Open refuses a native set out of WAL mode (#292, #293).
+    _ = try testingUseWal(&db);
     var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
     defer reader.deinit();
     _ = try reader.checkpoint(.passive);
