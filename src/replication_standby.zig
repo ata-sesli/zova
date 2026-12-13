@@ -148,8 +148,9 @@ pub fn writeStandbyNode(main_path: [:0]const u8, history_id: [16]u8) Error!void 
 }
 
 /// A standby opens only on the node that created it (#402, r3-decisions
-/// 7.6): its node state says `standby` (or `promoted`, after a promotion's
-/// commit that a crash stopped) and names main's installation. A file-level
+/// 7.6): its node state says `standby` (or `promoting`, a promotion a
+/// crash stopped before it renamed the standby, #406) and names main's
+/// installation. A file-level
 /// copy of a standby, or one without node state, is refused: its sidecar
 /// and envelope store belong to the original, which a copy must not follow
 /// the source as. Create the copy again from a bootstrap.
@@ -161,7 +162,7 @@ pub fn checkNode(main_path: []const u8) Error!void {
         else => error.Io,
     };
     const node = read orelse return refuseCopy(main_path, "it has no node state");
-    if (node.role != .standby and node.role != .promoted) return refuseCopy(main_path, "its node state is not a standby's");
+    if (node.role != .standby and node.role != .promoting) return refuseCopy(main_path, "its node state is not a standby's");
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const main_z = std.fmt.bufPrintSentinel(&buffer, "{s}", .{main_path}, 0) catch return error.Io;
     const id = cwal.fileId(main_z.ptr) orelse return error.Io;
@@ -300,34 +301,45 @@ pub const Applier = struct {
         return count;
     }
 
-    /// Promote the standby (#365, design F12): from here on its main path is
-    /// an ordinary set that opens read-write, whose bound stores are the
-    /// standby's member files. Every received envelope is applied first.
-    /// `Busy` while a reader has the standby open (nothing changes then);
-    /// `DestinationExists` if `<main>-stores` exists. The connection is
-    /// closed afterwards; close the applier.
+    /// Promote the standby (#365; #406, r3-decisions 3.2 and 7.2): from
+    /// here on its main path is an ordinary set that opens read-write,
+    /// whose bound stores are the standby's member files. Every received
+    /// envelope is applied first. `Busy` while a reader has the standby
+    /// open (nothing changes then); `DestinationExists` if `<main>-stores`
+    /// exists. The connection is closed afterwards; close the applier.
     ///
-    /// Steps, each durable before the next:
+    /// Promotion writes no member, main included: the node state carries
+    /// it. Steps, each durable before the next:
     /// 1. Apply every received envelope; hold the set alone
     ///    (`cwal.Conn.holdAlone`).
     /// 2. The fence: `<main>-standby/promote`. From here on the standby
     ///    takes and applies no envelope and opens no reader.
-    /// 3. One commit in main, the promotion's commit point: every
-    ///    `_zova_bound_stores` row names its member's file under
-    ///    `<main>-stores/members/`, a bind's pending key is dropped (it names
-    ///    the source's file), and `promotedHistory` ends the history:
-    ///    replication is off afterwards.
-    /// 4. The page's marker counter passes every marker in the members
-    ///    (`raiseMarkerCounter`); the connection closes.
+    /// 3. Node state `promoting`, the promotion's commit point: the ended
+    ///    history and the last applied position, one routing override per
+    ///    binding row (the row's key, the cut's incarnation, and the path
+    ///    `<main>-stores/members/<slot>-<inc>.zova` relative to main's
+    ///    directory), path adoption pending for each, and the marker floor,
+    ///    the newest marker number in the members (the source's).
+    /// 4. The page's marker counter passes the floor (`raiseMarkerCounter`);
+    ///    the connection closes.
     /// 5. `<main>-standby` is renamed `<main>-stores`, which ends the replica
     ///    role, and the parent directory is synced.
-    /// 6. The sidecar's own files (`apply`, the fence, the envelope store,
+    /// 6. Node state `promoted`.
+    /// 7. The sidecar's own files (`apply`, the fence, the envelope store,
     ///    the map) are removed from `<main>-stores`. A crash here leaves
     ///    them; nothing reads them.
     ///
-    /// A crash before step 5 leaves a standby: `promote` (after `open`)
-    /// finishes the promotion, and before the fence the standby can also
-    /// go on applying. A crash after it leaves the promoted set.
+    /// Main keeps its rows' paths (the source's), its history id and any
+    /// pending-bind value (another node's, so inert here, #402). The
+    /// overrides route the stores until path adoption rewrites the rows
+    /// (`cwal_set.adoptPaths`).
+    ///
+    /// A crash before step 5 leaves a fenced standby: `promote` (after
+    /// `open`) does step 3 and the rest again, from the same cut, and before the
+    /// fence the standby can also go on applying. A crash after step 5
+    /// leaves node state `promoting` with no standby: the next writer open
+    /// with the set alone writes `promoted`; a reader is refused
+    /// (`CommitSetNeedsRepair`) until then.
     ///
     /// Returns the promoted cut: the standby's applied position, in the
     /// history it followed, that the set's contents are.
@@ -348,11 +360,11 @@ pub const Applier = struct {
         }
         sidecar_module.crashPoint("promote-fence");
 
-        try self.commitPromotion(stores_dir);
-        sidecar_module.crashPoint("promote-commit");
-        // Interim until #406 (X3): the node records the ended history.
-        try self.markPromoted(promoted);
-        try raiseMarkerCounter(conn);
+        const floor = try newestMarker(conn);
+        try self.markPromoting(promoted, floor);
+        if (cwal.fault.mutated("promote-writes-main")) try writeMainAsBefore(conn);
+        sidecar_module.crashPoint("promote-state");
+        raiseMarkerCounter(conn, floor);
         alone = false;
         try conn.releaseAlone();
         conn.close();
@@ -363,16 +375,61 @@ pub const Applier = struct {
         if (sys.rename(sidecar_dir.ptr, stores_dir.ptr) != 0) return error.Io;
         try syncDir(sidecar_module.parentOf(sidecar_dir));
         sidecar_module.crashPoint("promote-retire");
+        if (!cwal.fault.mutated("promote-skip-promoting")) try finishPromotion(self.main_path);
+        sidecar_module.crashPoint("promote-promoted");
         removeSidecarFiles(stores_dir);
         return promoted;
     }
 
-    fn markPromoted(self: *Applier, promoted: Position) Error!void {
+    /// Step 3 of `promote`: node state `promoting`, with the routing
+    /// overrides of the promoted cut. Computed from the cut and main's rows
+    /// alone, so a promotion done again after a crash writes the same.
+    fn markPromoting(self: *Applier, promoted: Position, floor: u64) Error!void {
         var node = (node_state.read(self.main_path) catch return error.Io) orelse return error.Io;
-        node.role = .promoted;
+        node.role = if (cwal.fault.mutated("promote-skip-promoting")) .promoted else .promoting;
         node.current = null;
+        node.base = null;
+        node.history_adoption_pending = false;
         node.ended = .{ .history_id = promoted.history_id, .k = promoted.k };
+        node.marker_floor = floor;
+        node.override_count = 0;
+        node.path_adoption_pending = 0;
+        try self.promotedOverrides(&node);
         node_state.write(self.main_path, &node) catch return error.Io;
+    }
+
+    /// One override per binding row: its key, the cut's incarnation of its
+    /// slot, and its member file under `<main>-stores/members/`, relative to
+    /// main's directory.
+    fn promotedOverrides(self: *Applier, node: *node_state.State) Error!void {
+        const db = self.conn.?.db;
+        var statement: ?*c.sqlite3_stmt = null;
+        defer _ = c.sqlite3_finalize(statement);
+        if (c.sqlite3_prepare_v2(db, "select slot, role, name, store_id, bound_set_id from main._zova_bound_stores order by slot", -1, &statement, null) != c.SQLITE_OK) {
+            // A set that never bound a store has no `_zova_bound_stores`.
+            if (std.mem.startsWith(u8, std.mem.span(c.sqlite3_errmsg(db)), "no such table")) return;
+            return error.Sqlite;
+        }
+        const base = std.fs.path.basename(self.main_path);
+        while (true) {
+            const rc = c.sqlite3_step(statement);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.Sqlite;
+            const slot = std.math.cast(u8, c.sqlite3_column_int64(statement, 0)) orelse return error.ProtocolViolation;
+            if (slot < 1 or slot >= sidecar_module.max_members) return error.ProtocolViolation;
+            // A row names a member of the cut: an activation adds both.
+            const member = self.applied.cut.find(slot) orelse return error.ProtocolViolation;
+            const kind = node_state.StoreKind.fromRole(columnText(statement, 1)) orelse return error.ProtocolViolation;
+            var store_id: [32]u8 = undefined;
+            var bound_set_id: [32]u8 = undefined;
+            _ = std.fmt.hexToBytes(&store_id, columnText(statement, 3)) catch return error.ProtocolViolation;
+            _ = std.fmt.hexToBytes(&bound_set_id, columnText(statement, 4)) catch return error.ProtocolViolation;
+            var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const relative = std.fmt.bufPrint(&path_buffer, "{s}" ++ promoted_dir_suffix ++ "/" ++ members_name ++ "/{d}-{d}.zova", .{ base, slot, member.incarnation }) catch return error.Io;
+            const o = node_state.Override.init(slot, kind, columnText(statement, 2), store_id, bound_set_id, member.incarnation, relative) catch return error.ProtocolViolation;
+            node.putOverride(o);
+            node.path_adoption_pending |= @as(u32, 1) << @intCast(slot);
+        }
     }
 
     fn writeFence(self: *Applier) Error!void {
@@ -383,54 +440,6 @@ pub const Applier = struct {
         defer _ = sys.close(fd);
         if (sidecar_module.syncDurably(fd, .full) != 0) return error.Io;
         try syncDir(sidecar_module.parentOf(path));
-    }
-
-    /// Step 3 of `promote`: one commit in main.
-    fn commitPromotion(self: *Applier, stores_dir: [:0]const u8) Error!void {
-        const conn = self.conn.?;
-        const db = conn.db;
-        var slots: [sidecar_module.max_members]u8 = undefined;
-        var count: usize = 0;
-        {
-            var statement: ?*c.sqlite3_stmt = null;
-            defer _ = c.sqlite3_finalize(statement);
-            if (c.sqlite3_prepare_v2(db, "select slot from main._zova_bound_stores", -1, &statement, null) == c.SQLITE_OK) {
-                while (true) {
-                    const rc = c.sqlite3_step(statement);
-                    if (rc == c.SQLITE_DONE) break;
-                    if (rc != c.SQLITE_ROW) return error.Sqlite;
-                    const slot = c.sqlite3_column_int64(statement, 0);
-                    if (slot < 1 or slot >= sidecar_module.max_members) return error.ProtocolViolation;
-                    slots[count] = @intCast(slot);
-                    count += 1;
-                }
-            } else if (!std.mem.startsWith(u8, std.mem.span(c.sqlite3_errmsg(db)), "no such table")) return error.Sqlite;
-        }
-
-        try conn.beginDeclared(0, 1);
-        errdefer {
-            conn.rollbackOpen();
-            conn.endCommit();
-        }
-        // Bound with SQLITE_STATIC: the buffer outlives the statement.
-        // (SQLITE_TRANSIENT, -1 as a function pointer, does not compile on
-        // aarch64.)
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        var update: ?*c.sqlite3_stmt = null;
-        // A set that never bound a store has no `_zova_bound_stores`.
-        if (count > 0 and c.sqlite3_prepare_v2(db, "update main._zova_bound_stores set path = ?1 where slot = ?2", -1, &update, null) != c.SQLITE_OK) return error.Sqlite;
-        defer _ = c.sqlite3_finalize(update);
-        for (slots[0..count]) |slot| {
-            // A row names a member of the cut: an activation adds both.
-            const member = self.applied.cut.find(slot) orelse return error.ProtocolViolation;
-            const path = std.fmt.bufPrint(&path_buffer, "{s}/" ++ members_name ++ "/{d}-{d}.zova", .{ stores_dir, slot, member.incarnation }) catch return error.Io;
-            _ = c.sqlite3_bind_text(update, 1, path.ptr, @intCast(path.len), c.SQLITE_STATIC);
-            _ = c.sqlite3_bind_int64(update, 2, slot);
-            try stepInsert(conn, update);
-        }
-        try conn.exec("delete from main._zova_meta where key = '" ++ cwal_set.pending_bind_key ++ "'");
-        try promotedHistory(conn, self.appliedPosition());
-        try conn.commit();
     }
 
     fn failAt(self: *const Applier, point: Point, k: u64) Error!void {
@@ -754,27 +763,31 @@ pub fn recoverForReader(main_path: []const u8) Error!?Applier {
     };
 }
 
-/// The promoted set's replication history (#365). Maintainer decision
-/// (2026-12-09): a promoted set does not continue the history it followed
-/// and promotion mints none. It ends it: main has no `history_id`, so the
-/// promoted set is an ordinary CWAL set with replication off (a standby's
-/// files are never protected). The caller replicates again with
-/// `Database.enableReplication`, which mints the new history. `from`, the
-/// promoted cut, is what `promote` returns. It runs inside the promotion's
-/// commit, on main; #406 (X3) moves it to the node state.
-fn promotedHistory(conn: *cwal.Conn, from: Position) Error!void {
-    _ = from;
-    try conn.exec("delete from main._zova_meta where key = '" ++ replication_identity.meta_key ++ "'");
+/// Step 6 of `promote`, and the repair of a promotion a crash stopped
+/// after step 5 (`cwal_set.finishPromotion`): node state `promoted`.
+pub fn finishPromotion(main_path: []const u8) Error!void {
+    var node = (node_state.read(main_path) catch return error.Io) orelse return error.Io;
+    if (node.role != .promoting) return;
+    node.role = .promoted;
+    node_state.write(main_path, &node) catch return error.Io;
 }
 
-/// Step 4 of `promote`, with the set held alone: put the page's marker
-/// counter past every marker number in the members. Those are the source's,
-/// which applies copied in with the pages; a replica takes no marker
-/// number, and an open after a clean close does not read the markers. A
-/// cross-file commit of the promoted set must take a number above them all,
-/// or recovery, which handles numbers newest first, would take a member's
-/// old source marker for a torn commit.
-fn raiseMarkerCounter(conn: *cwal.Conn) Error!void {
+/// Mutation `promote-writes-main`: the main commit promotion made before
+/// #406 (its history id deleted), which the byte comparison must catch.
+fn writeMainAsBefore(conn: *cwal.Conn) Error!void {
+    try conn.beginDeclared(0, 1);
+    errdefer {
+        conn.rollbackOpen();
+        conn.endCommit();
+    }
+    try conn.exec("delete from main._zova_meta where key = '" ++ replication_identity.meta_key ++ "'");
+    try conn.commit();
+}
+
+/// The newest marker number in the members, with the set held alone.
+/// Those are the source's, which applies copied in with the pages; a
+/// replica takes no marker number. It is the promoted node's marker floor.
+fn newestMarker(conn: *cwal.Conn) Error!u64 {
     var newest: u64 = 0;
     const was_internal = conn.internal;
     conn.internal = true;
@@ -793,12 +806,22 @@ fn raiseMarkerCounter(conn: *cwal.Conn) Error!void {
             else => return error.Sqlite,
         }
     }
+    return newest;
+}
+
+/// Step 4 of `promote`, with the set held alone: put the page's marker
+/// counter past `floor`, every marker number in the members. A cross-file
+/// commit of the promoted set must take a number above them all, or
+/// recovery, which handles numbers newest first, would take a member's old
+/// source marker for a torn commit. The node state keeps the floor too, for
+/// an open that recovers the set alone (`cwal.Options.ctr_floor`).
+fn raiseMarkerCounter(conn: *cwal.Conn, floor: u64) void {
     // A compare-and-swap loop, not `@atomicRmw(.Max)`: GCC has no
     // `__atomic_fetch_max` for the generated C to call.
     const page = conn.snap.?;
     var current = @atomicLoad(u64, &page.ctr, .seq_cst);
-    while (current < newest) {
-        current = @cmpxchgWeak(u64, &page.ctr, current, newest, .seq_cst, .seq_cst) orelse return;
+    while (current < floor) {
+        current = @cmpxchgWeak(u64, &page.ctr, current, floor, .seq_cst, .seq_cst) orelse return;
     }
 }
 

@@ -1580,6 +1580,9 @@ pub const Database = struct {
             try cwal_set.finishReplicationTransition(conn, &raw);
         }
 
+        // A promotion a crash stopped after it renamed the standby (#406):
+        // a writer that has the set alone finishes it; a reader is refused.
+        if (!cwal_set.isStandby(conn)) try cwal_set.finishPromotion(conn);
         // A copied, restored or moved set is a new node (#402).
         try cwal_set.checkInstallation(conn);
         try enableForeignKeys(&raw);
@@ -1610,8 +1613,10 @@ pub const Database = struct {
         }
         try raw.commit();
         validated = true;
-        // Main adopts a history the node state minted (#402), unless busy.
+        // Main adopts a history the node state minted (#402) and the paths
+        // of a promotion's overrides (#406), unless busy.
         try cwal_set.adoptHistory(conn, &raw);
+        try cwal_set.adoptPaths(conn, &raw);
         if (options.read_only) try raw.setQueryOnly(true);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
@@ -2504,6 +2509,7 @@ pub const Database = struct {
         // may have released it. Its result stands either way: a failed
         // adoption is retried at the next opportunity.
         cwal_set.adoptHistory(conn, &self.sqlite_db) catch {};
+        cwal_set.adoptPaths(conn, &self.sqlite_db) catch {};
         return resolution;
     }
 

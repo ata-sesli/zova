@@ -436,3 +436,104 @@ test "zova_page_read: refuses a b-tree without a transaction, a wrong size, temp
     try testing.expectEqual(c.SQLITE_ERROR, zova_page_read(db, "nope", 1, &page, page.len));
     try testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db, "commit", null, null, null));
 }
+
+const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else struct {};
+
+/// Each override of a promoted node carries the source's 64-bit incarnation
+/// (random, so above UINT32_MAX but for a 2^-32 chance), the number its
+/// path names.
+fn expectFullWidth(node: *const node_state.State) !void {
+    try testing.expect(node.override_count > 0);
+    for (node.overrideSlice()) |*o| {
+        var suffix: [32]u8 = undefined;
+        try testing.expect(std.mem.endsWith(u8, o.path(), try std.fmt.bufPrint(&suffix, "-{d}.zova", .{o.incarnation})));
+    }
+}
+
+/// The vector store `vec` of `db` is a file under `<main>-stores/members/`.
+fn expectStoreUnder(db: *Database, main: [:0]const u8) !void {
+    var info = (try db.namedStoreInfo(testing.allocator, .vector, "vec")).?;
+    defer info.deinit(testing.allocator);
+    var real: [std.c.PATH_MAX]u8 = undefined;
+    var prefix: [std.fs.max_path_bytes]u8 = undefined;
+    const want = try std.fmt.bufPrint(&prefix, "{s}-stores/members/", .{std.mem.span(std.c.realpath(main.ptr, &real).?)});
+    try testing.expect(std.mem.startsWith(u8, info.path, want));
+}
+
+test "promotion A to B to C: each promotion ends its history in the node state, and each node routes its own files" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(tmp.sub_path[0..]);
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const c_main = try testingDbPath(&buffers[0], tmp.sub_path[0..], "c.zova");
+    const c_bootstrap = try testingDbPath(&buffers[1], tmp.sub_path[0..], "bootstrap-c");
+
+    // A replicates to B; B is promoted.
+    var a_history: [16]u8 = undefined;
+    {
+        var a = try open(set.main);
+        defer a.deinit();
+        try write(&a, 0);
+        _ = try cut(&a);
+        _ = try a.exportBootstrap(set.bootstrap, null);
+        try replication.Standby.create(set.standby, set.bootstrap);
+        var b = try replication.Standby.open(testing.allocator, set.standby);
+        try write(&a, 1);
+        _ = try cut(&a);
+        try follow(&a, &b);
+        a_history = (try a.historyPosition()).history_id;
+        const promoted = try b.promote();
+        try testing.expectEqualSlices(u8, &a_history, &promoted.history_id);
+    }
+    const b_node = (try node_state.read(set.standby)).?;
+    try testing.expectEqual(node_state.Role.promoted, b_node.role);
+    try expectFullWidth(&b_node);
+    try testing.expectEqualSlices(u8, &a_history, &b_node.ended.?.history_id);
+
+    // B replicates to C; C is promoted.
+    var b_history: [16]u8 = undefined;
+    {
+        {
+            var b = try open(set.standby);
+            defer b.deinit();
+            try expectStoreUnder(&b, set.standby);
+            try b.enableReplication(.{});
+        }
+        var b = try open(set.standby);
+        defer b.deinit();
+        try write(&b, 2);
+        _ = try cut(&b);
+        _ = try b.exportBootstrap(c_bootstrap, null);
+        try replication.Standby.create(c_main, c_bootstrap);
+        var c_standby = try replication.Standby.open(testing.allocator, c_main);
+        try write(&b, 3);
+        _ = try cut(&b);
+        try follow(&b, &c_standby);
+        b_history = (try b.historyPosition()).history_id;
+        try testing.expect(!std.mem.eql(u8, &a_history, &b_history));
+        const promoted = try c_standby.promote();
+        try testing.expectEqualSlices(u8, &b_history, &promoted.history_id);
+        // B is unchanged by C's promotion and still routes its own files.
+        try expectStoreUnder(&b, set.standby);
+    }
+    const c_node = (try node_state.read(c_main)).?;
+    try testing.expectEqual(node_state.Role.promoted, c_node.role);
+    try expectFullWidth(&c_node);
+    try testing.expectEqualSlices(u8, &b_history, &c_node.ended.?.history_id);
+    try testing.expect(!std.mem.eql(u8, &b_node.node_id, &c_node.node_id));
+
+    var c_db = try open(c_main);
+    defer c_db.deinit();
+    try expectStoreUnder(&c_db, c_main);
+    const view = try (try c_db.storeView(.vector, "vec")).vectors();
+    var key: [16]u8 = undefined;
+    for (0..4) |round| try testing.expect(try view.hasVector("vec", try std.fmt.bufPrint(&key, "r{d}", .{round})));
+    try write(&c_db, 4);
+    var b = try open(set.standby);
+    defer b.deinit();
+    try expectStoreUnder(&b, set.standby);
+    const b_view = try (try b.storeView(.vector, "vec")).vectors();
+    try testing.expect(!try b_view.hasVector("vec", "r4"));
+}

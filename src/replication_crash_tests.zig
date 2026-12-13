@@ -62,7 +62,7 @@ const Outcome = enum { finished, failed, killed };
 /// the WAL after an invalidation, `F<n>` n injected failures. A write
 /// survives the kill.
 const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable, source_cut, source_invalidate, source_retain, promote, export_bootstrap },
+    kind: enum { apply, recover, ship, create, enable, disable, source_cut, source_invalidate, source_retain, promote, export_bootstrap, open },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
@@ -114,6 +114,11 @@ const Job = struct {
                 }
             },
             .create => try replication.Standby.create(job.main, job.bootstrap),
+            // A writer's open, which adopts pending paths (#406).
+            .open => {
+                var db = try Database.open(job.main);
+                db.deinit();
+            },
             .export_bootstrap => {
                 var db = try Database.open(job.main);
                 defer db.deinit();
@@ -2039,8 +2044,9 @@ test "a promotion killed at every event leaves a standby that promotes again, or
 
 test "a promotion killed at each named step" {
     if (!cwal_set.available) return error.SkipZigTest;
+    // Whether the standby is still fenced (not yet renamed) after the kill.
     const points = [_]struct { [:0]const u8, bool }{
-        .{ "promote-fence", true }, .{ "promote-commit", true }, .{ "promote-retire", false },
+        .{ "promote-fence", true }, .{ "promote-state", true }, .{ "promote-retire", false }, .{ "promote-promoted", false },
     };
     for (points) |p| {
         var fixture: fixtures.ZovaStandby = undefined;
@@ -2050,8 +2056,63 @@ test "a promotion killed at each named step" {
         const job: Job = .{ .kind = .promote, .main = fixture.main, .envelopes = &.{envelope} };
         try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", p[0] }}, &job));
         try testing.expect(standby.promoting(fixture.main) == p[1]);
+        // Between the rename and node state `promoted`: a reader is refused
+        // and a writer finishes the promotion.
+        if (std.mem.eql(u8, p[0], "promote-retire")) try fixtures.checkPromotingRepair(fixture.main);
         try testing.expectEqual(p[1], try checkPromotion(&fixture, envelope));
     }
+}
+
+fn nodeBytes(main: [:0]const u8) ![]u8 {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, "{s}-node", .{main});
+    return std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), path, testing.allocator, .unlimited);
+}
+
+/// A promotion killed before the rename, at node state `promoting`, and
+/// done again (killed at the same point once more): the node state it
+/// writes is the same bytes, overrides included; then the promotion
+/// completes. With `mutation` set in the children.
+fn checkPromoteAgain(mutation: [:0]const u8) !void {
+    var fixture: fixtures.ZovaStandby = undefined;
+    const envelope = try promotionFixture(&fixture);
+    defer fixture.deinit();
+    defer testing.allocator.free(envelope);
+    const first: Job = .{ .kind = .promote, .main = fixture.main, .envelopes = &.{envelope} };
+    try testing.expectEqual(Outcome.killed, runChild(&.{ .{ "CWAL_KILL", "promote-state" }, .{ "CWAL_MUTATE", mutation } }, &first));
+    const before = try nodeBytes(fixture.main);
+    defer testing.allocator.free(before);
+    try testing.expect(standby.promoting(fixture.main));
+    // The fence refuses envelopes: the promotion again receives none.
+    const again: Job = .{ .kind = .promote, .main = fixture.main };
+    const outcome = runChild(&.{ .{ "CWAL_KILL", "promote-state" }, .{ "CWAL_MUTATE", mutation } }, &again);
+    if (outcome != .killed) return error.PromotionNotRedone;
+    const after = try nodeBytes(fixture.main);
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, before, after);
+    const node = (try node_state.read(fixture.main)).?;
+    try testing.expectEqual(node_state.Role.promoting, node.role);
+    try testing.expectEqual(@as(u8, 2), node.override_count);
+    try testing.expect(try checkPromotion(&fixture, envelope));
+}
+
+test "a promotion killed before the rename and done again writes the same node state" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkPromoteAgain("");
+}
+
+// A writer's open killed after path adoption's main commit and before its
+// node-state write: main's row and the override name the same file, every
+// path routes to it (invariant P), and the next node-state write removes the
+// override.
+test "path adoption killed between its main commit and its node-state write keeps invariant P" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try node_state_tests.checkAdoptionKilled(killedOpen);
+}
+
+fn killedOpen(main: [:0]const u8, point: [:0]const u8) !void {
+    const job: Job = .{ .kind = .open, .main = main };
+    try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", point }}, &job));
 }
 
 // ---------------------------------------------------------------------------
@@ -2512,6 +2573,38 @@ test "#402 mutations: skipped adoption, adoption failing on a busy main, a resol
     try expectCaught("remint-prepares-ok", checkRemintPrepares());
     cwal.fault.mutate = "mint-keeps-base";
     try expectCaught("mint-keeps-base", node_state_tests.checkRemintAfterAdoptedId());
+}
+
+test "#406 mutations: a promotion that writes main or skips `promoting`, an ignored marker floor, path adoption that drops first, waits, ignores the key or the file's identity, and kept stale overrides are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Each check passes without its mutation.
+    try fixtures.checkPromotionWritesNoFile();
+    try checkPromoteAgain("");
+    try fixtures.checkMarkerFloor();
+    try node_state_tests.checkBusyPathAdoption();
+    try node_state_tests.checkStalePendingOverride();
+    try node_state_tests.checkPathIdentity();
+    try node_state_tests.checkPrune();
+    try node_state_tests.checkFullWidthIncarnation();
+    defer cwal.fault.mutate = "";
+    cwal.fault.mutate = "promote-writes-main";
+    try expectCaught("promote-writes-main", fixtures.checkPromotionWritesNoFile());
+    cwal.fault.mutate = "";
+    try expectCaught("promote-skip-promoting", checkPromoteAgain("promote-skip-promoting"));
+    cwal.fault.mutate = "marker-floor-ignored";
+    try expectCaught("marker-floor-ignored", fixtures.checkMarkerFloor());
+    cwal.fault.mutate = "path-adopt-drop-first";
+    try expectCaught("path-adopt-drop-first", node_state_tests.checkBusyPathAdoption());
+    cwal.fault.mutate = "path-adopt-blocks";
+    try expectCaught("path-adopt-blocks", node_state_tests.checkBusyPathAdoption());
+    cwal.fault.mutate = "path-adopt-any-row";
+    try expectCaught("path-adopt-any-row", node_state_tests.checkStalePendingOverride());
+    cwal.fault.mutate = "path-adopt-no-identity";
+    try expectCaught("path-adopt-no-identity", node_state_tests.checkPathIdentity());
+    cwal.fault.mutate = "prune-keeps-stale";
+    try expectCaught("prune-keeps-stale", node_state_tests.checkPrune());
+    cwal.fault.mutate = "node-incarnation-u32";
+    try expectCaught("node-incarnation-u32", node_state_tests.checkFullWidthIncarnation());
 }
 
 /// Decode `bytes` in a child with `mutation` on: whether the mutation is

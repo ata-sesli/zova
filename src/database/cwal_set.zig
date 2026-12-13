@@ -535,6 +535,15 @@ fn refuseMissingNodeState(path: [:0]const u8) Error!void {
     return error.CommitSetNeedsRepair;
 }
 
+/// The node's marker floor (#406): a promoted node's members hold the
+/// source's markers, and the counter starts past them.
+fn markerFloor(routing: ?*store_routing.Routing) u64 {
+    if (!available) return 0;
+    const r = routing orelse return 0;
+    const node = r.node orelse return 0;
+    return node.marker_floor;
+}
+
 pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
     if (!available) return error.UnsupportedZovaVersion;
     open_detail = null;
@@ -587,6 +596,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
             .replication = members.replication,
             .hold_gate = is_standby,
             .store_id = readStoreId,
+            .ctr_floor = markerFloor(routing),
         };
         if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
         const opened = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
@@ -2046,8 +2056,58 @@ fn freshNode(conn: *Conn) Error!node_state.State {
 }
 
 /// Write `node` as this set's node state and keep it with the handle.
+/// Stale overrides are removed first (`pruneOverrides`).
 fn writeNode(conn: *Conn, node: *const node_state.State) Error!void {
-    try store_routing.storeNode(conn.db.?, conn.paths[0], node);
+    var pruned = node.*;
+    try pruneOverrides(conn.db.?, &pruned);
+    try store_routing.storeNode(conn.db.?, conn.paths[0], &pruned);
+}
+
+/// Stale-override removal (#406, r3-decisions 7.6): drop every override
+/// whose binding row is gone or no longer matches its key (an unbind, or a
+/// rebind, which gives the slot a new store id), and every one whose row
+/// already holds its path (a path adoption whose node-state write a crash
+/// or a busy gate stopped). Neither routes anything: the first is inert
+/// and the second resolves to the file main names. Runs at every node-state
+/// write of a handle (`writeNode`); a reader never writes the node state.
+fn pruneOverrides(db: *sqlite.c.sqlite3, node: *node_state.State) Error!void {
+    if (node.override_count == 0) return;
+    if (mutated("prune-keeps-stale")) return;
+    const routing = try store_routing.forConnection(db);
+    var statement: ?*sqlite.c.sqlite3_stmt = null;
+    defer _ = sqlite.c.sqlite3_finalize(statement);
+    const has_rows = sqlite.c.sqlite3_prepare_v2(db, "select role, name, store_id, bound_set_id, path from main._zova_bound_stores where slot = ?1", -1, &statement, null) == sqlite.c.SQLITE_OK;
+    if (!has_rows and !std.mem.startsWith(u8, std.mem.span(sqlite.c.sqlite3_errmsg(db)), "no such table")) return error.SqliteError;
+    var slots: [node_state.max_overrides]u8 = undefined;
+    var count: usize = 0;
+    for (node.overrideSlice()) |*o| {
+        slots[count] = o.slot;
+        count += 1;
+    }
+    for (slots[0..count]) |slot| {
+        const o = node.findOverride(slot).?;
+        const keep = blk: {
+            if (!has_rows) break :blk false;
+            _ = sqlite.c.sqlite3_reset(statement);
+            _ = sqlite.c.sqlite3_bind_int64(statement, 1, slot);
+            const rc = sqlite.c.sqlite3_step(statement);
+            if (rc == sqlite.c.SQLITE_DONE) break :blk false;
+            if (rc != sqlite.c.SQLITE_ROW) return error.SqliteError;
+            const row: store_routing.Row = .{
+                .slot = slot,
+                .role = columnText(statement, 0),
+                .name = columnText(statement, 1),
+                .store_id = columnText(statement, 2),
+                .bound_set_id = columnText(statement, 3),
+                .path = columnText(statement, 4),
+            };
+            if (!store_routing.keyMatches(o, row)) break :blk false;
+            var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const routed = try store_routing.overridePath(routing, o, &path_buffer);
+            break :blk !std.mem.eql(u8, routed, row.path);
+        };
+        if (!keep) node.dropOverride(slot);
+    }
 }
 
 /// The mint rule (r3-decisions 7.2): a new current history id; the base is
@@ -2188,6 +2248,139 @@ pub fn adoptHistory(conn: *Conn, db: *sqlite.Database) Error!void {
     if (!optionalIdEql(node.current, cached.current)) return;
     node.history_adoption_pending = false;
     node.base = null;
+    try writeNode(conn, &node);
+}
+
+/// Path adoption (#406, r3-decisions 7.6): rewrite main's binding row of
+/// each overridden slot to the override's path, then drop the override
+/// from the node state. Invariant P: the resolver returns the same file
+/// before, during and after, since the row and the override name the same
+/// file (`store_routing.overridePath`, the same string too). Durable order:
+/// the {main} commit first, the node state second. A crash in between
+/// leaves an override whose row already holds its path, which routes to the
+/// same file and is removed at the next node-state write
+/// (`pruneOverrides`); dropping it first would route to main's old path.
+///
+/// Like history adoption it never waits and never blocks a transition: a
+/// writer handle only, outside any transaction, no busy timeout; a busy
+/// main, a hold on main or backpressure defers it to the next opportunity
+/// (a writer's open, a resolution that releases main, a producer tick).
+/// Roles `enabled`, `disabled` and `promoted` only. Each row is updated
+/// only where its whole key still matches the override, so a rebind or an
+/// unbind since makes the update a no-op and the override stale.
+///
+/// Identity: a slot is adopted only where this handle has the store
+/// attached at the override's file (the same device and inode), whose
+/// store id the open checked against the row (`validateCwalBoundStore`).
+/// A file put at the override's path since is not adopted.
+///
+/// After adoption a slot has no override: its row's absolute path routes
+/// it, as any bound store's, so moving the set's directory then breaks
+/// its routing as it does for any set. Only slots whose adoption is still
+/// pending route relative to main's directory.
+pub fn adoptPaths(conn: *Conn, db: *sqlite.Database) Error!void {
+    if (!available) return;
+    if (conn.role != .writer or conn.replica) return;
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return;
+    const cached = (try store_routing.nodeOf(conn.db.?)) orelse return;
+    if (cached.path_adoption_pending == 0) return;
+    switch (cached.role) {
+        .enabled, .disabled, .promoted => {},
+        else => return,
+    }
+    const routing = try store_routing.forConnection(conn.db.?);
+    var adopt: u32 = 0;
+    for (cached.overrideSlice()) |*o| {
+        const bit = @as(u32, 1) << @intCast(o.slot);
+        if (cached.path_adoption_pending & bit == 0) continue;
+        if (!conn.has(o.slot)) continue;
+        if (!mutated("path-adopt-no-identity")) {
+            var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const routed = try store_routing.overridePath(routing, o, &path_buffer);
+            var z_buffer: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+            const routed_z = std.fmt.bufPrintSentinel(&z_buffer, "{s}", .{routed}, 0) catch return error.CantOpen;
+            const file = cwal.fileId(routed_z.ptr) orelse continue;
+            const attached = conn.memberId(o.slot) orelse continue;
+            if (!file.same(attached)) continue;
+        }
+        adopt |= bit;
+    }
+    if (adopt == 0) return;
+    if (mutated("path-adopt-drop-first")) {
+        var node = cached;
+        for (cached.overrideSlice()) |*o| {
+            if (adopt & (@as(u32, 1) << @intCast(o.slot)) != 0) node.dropOverride(o.slot);
+        }
+        try store_routing.storeNode(conn.db.?, conn.paths[0], &node);
+        hit("path-adopt-dropped");
+    }
+    const wait_ms = conn.wait_ms;
+    if (!mutated("path-adopt-blocks")) conn.setBusyTimeout(0);
+    defer conn.setBusyTimeout(@intCast(wait_ms));
+    pathCommit(db, routing, &cached, adopt) catch |err| switch (err) {
+        error.Busy, error.ReplicationBackpressure => return,
+        else => return err,
+    };
+    hit("path-adopt-committed");
+    conn.lockGate() catch |err| switch (err) {
+        error.Busy => return,
+        else => return mapError(err),
+    };
+    defer conn.unlockGate();
+    var node = (try store_routing.reloadNode(conn.db.?)) orelse return;
+    // `writeNode` drops the adopted overrides: their rows hold their paths.
+    try writeNode(conn, &node);
+}
+
+/// Path adoption's {main} commit: per slot in `adopt`, the row's path
+/// becomes the override's where the row still matches its whole key.
+fn pathCommit(db: *sqlite.Database, routing: *const store_routing.Routing, node: *const node_state.State, adopt: u32) Error!void {
+    try db.beginImmediate();
+    errdefer db.rollback() catch {};
+    const sql = if (mutated("path-adopt-any-row"))
+        "update main._zova_bound_stores set path = ?1 where slot = ?2"
+    else
+        "update main._zova_bound_stores set path = ?1 where slot = ?2 and role = ?3 and name = ?4 and lower(store_id) = ?5 and lower(bound_set_id) = ?6";
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    for (node.overrideSlice()) |*o| {
+        if (adopt & (@as(u32, 1) << @intCast(o.slot)) == 0) continue;
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const routed = try store_routing.overridePath(routing, o, &path_buffer);
+        const store_hex = std.fmt.bytesToHex(o.store_id, .lower);
+        const set_hex = std.fmt.bytesToHex(o.bound_set_id, .lower);
+        try stmt.reset();
+        try stmt.clearBindings();
+        try stmt.bindText(1, routed);
+        try stmt.bindInt64(2, o.slot);
+        if (!mutated("path-adopt-any-row")) {
+            try stmt.bindText(3, o.kind.role());
+            try stmt.bindText(4, o.name());
+            try stmt.bindText(5, &store_hex);
+            try stmt.bindText(6, &set_hex);
+        }
+        try stmt.expectDone();
+    }
+    try db.commit();
+}
+
+/// Finish a promotion a crash stopped after it renamed the standby (#406,
+/// `replication_standby.Applier.promote` step 6): node state `promoting`
+/// becomes `promoted`, by a writer with the set alone (`Busy` otherwise).
+/// A reader is refused (`CommitSetNeedsRepair`) and writes nothing.
+pub fn finishPromotion(conn: *Conn) Error!void {
+    if (!available) return;
+    const cached = (try store_routing.nodeOf(conn.db.?)) orelse return;
+    if (cached.role != .promoting) return;
+    if (conn.role != .writer) {
+        filesystem.setDetail(error.CommitSetNeedsRepair, "a promotion of {s} was interrupted; open the set read-write once, with no other handle open, to finish it", .{conn.paths[0]});
+        return error.CommitSetNeedsRepair;
+    }
+    if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
+    defer conn.releaseAlone() catch {};
+    var node = (try store_routing.reloadNode(conn.db.?)) orelse return;
+    if (node.role != .promoting) return;
+    node.role = .promoted;
     try writeNode(conn, &node);
 }
 

@@ -237,10 +237,17 @@ zova replication standby promote /srv/replica/main.zova
 Promotion turns the standby into an ordinary writable CWAL set and reports the
 last applied position of the old history. The promoted set does **not**
 replicate: enable replication on it to start a new history, then create its
-standbys from new bootstraps. Promotion returns `ZOVA_BUSY`, changing nothing,
-while a reader has the standby open. After a crash, open the standby and
-promote again; if opening returns `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, the set
-is already promoted.
+standbys from new bootstraps. Promotion writes none of the set's database
+files; the first read-write open records the stores' new paths in main.
+Promotion returns `ZOVA_BUSY`, changing nothing, while a reader has the
+standby open. After a crash, open the standby and promote again; if opening
+returns `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, the set is already promoted. If a
+read-only open returns `ZOVA_COMMIT_SET_NEEDS_REPAIR`, open the set read-write
+once, with no other handle open, to finish the promotion.
+
+Until that first read-write open, the promoted set can be moved as a whole
+directory. After it, the stores' paths in main are absolute, as for any bound
+store.
 
 Promotion does not stop the old source. Before you promote, make sure the old
 source no longer accepts writes; otherwise both sets accept writes and their
