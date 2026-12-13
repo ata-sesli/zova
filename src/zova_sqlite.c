@@ -508,3 +508,39 @@ int zova_table_key(sqlite3 *db, const char *zSchema, const char *zTable, int *ai
   sqlite3_mutex_leave(db->mutex);
   return rc;
 }
+
+/* Online index builds (#412): one token of the NUL-terminated SQL text `z`,
+** as SQLite's own tokenizer reads it (sqlite3GetToken, S4 item 15). Returns
+** the token's length in bytes, 0 at the terminating NUL, and its class in
+** `*pClass`: 1 space or comment, 2 identifier or keyword (quoted
+** identifiers included), 3 string literal, 4 number, 5 '(', 6 ')', 7 ',',
+** 8 '.', 9 ';', 10 parameter, 11 illegal (an unterminated quote included),
+** 12 any other token. */
+int zova_sql_token(const char *z, int *pClass){
+  int tokenType = TK_ILLEGAL;
+  sqlite3_int64 n64 = sqlite3GetToken((const unsigned char*)z, &tokenType);
+  int n;
+  if( n64>0x7fffffff ){
+    *pClass = 11;
+    return 1;
+  }
+  n = (int)n64;
+  switch( tokenType ){
+    case TK_SPACE: case TK_COMMENT: *pClass = 1; break;
+    case TK_ID: *pClass = 2; break;
+    case TK_STRING: *pClass = 3; break;
+    case TK_INTEGER: case TK_FLOAT: case TK_QNUMBER: *pClass = 4; break;
+    case TK_LP: *pClass = 5; break;
+    case TK_RP: *pClass = 6; break;
+    case TK_COMMA: *pClass = 7; break;
+    case TK_DOT: *pClass = 8; break;
+    case TK_SEMI: *pClass = 9; break;
+    case TK_VARIABLE: *pClass = 10; break;
+    case TK_ILLEGAL: *pClass = 11; break;
+    default:
+      /* A keyword starts with an identifier character; operators do not. */
+      *pClass = (n>0 && sqlite3IsIdChar((u8)z[0]) && !sqlite3Isdigit(z[0])) ? 2 : 12;
+      break;
+  }
+  return n;
+}

@@ -303,6 +303,78 @@ test "a main history id the node state does not name is a discontinuity" {
     try testing.expectEqual(Database.ReplicationInvalidationReason.discontinuity, status.invalidation_reason);
 }
 
+/// A re-mint after adoption committed main's id but left the node state
+/// pending (its gate was busy, or the process died between the two) takes
+/// main's id as the base, so the next open finds invariant H. Also run by
+/// the #402 mutation test (`mint-keeps-base`).
+pub fn checkRemintAfterAdoptedId() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try testingDbPath(&buffer, tmp.sub_path[0..], "main.zova");
+    try createSet(main);
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.enableReplication(.{});
+    try db.remintHistory();
+    const pending = (try node_state.read(main)).?;
+    try testing.expect(pending.history_adoption_pending);
+    try db.sqlite_db.beginImmediate();
+    try replication_identity.write(&db.sqlite_db, &pending.current.?);
+    try db.sqlite_db.commit();
+    try db.remintHistory();
+    const node = (try node_state.read(main)).?;
+    try testing.expect(node.history_adoption_pending);
+    try testing.expectEqualSlices(u8, &pending.current.?, &node.base.?);
+    db.deinit();
+    db = try Database.open(main);
+    const status = try db.replicationStatus(testing.allocator);
+    try testing.expect(!status.invalidated);
+    try testing.expect(!status.history_adoption_pending);
+}
+
+test "a re-mint after adoption committed main's id but left the node state pending keeps invariant H" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkRemintAfterAdoptedId();
+}
+
+test "a stale main id while adoption is pending is a discontinuity at open, before a re-mint can take it as the base" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try testingDbPath(&buffer, tmp.sub_path[0..], "main.zova");
+    try createSet(main);
+    // Main holds an id that is neither the base nor the current one (a
+    // stale main restored in place), while adoption is pending.
+    const stale: replication_identity.HistoryId = @splat(0x5a);
+    {
+        var db = try Database.open(main);
+        defer db.deinit();
+        try db.enableReplication(.{});
+        try db.remintHistory();
+        const node = (try node_state.read(main)).?;
+        try testing.expect(node.history_adoption_pending);
+        try testing.expect(!std.mem.eql(u8, &stale, &node.base.?));
+        try db.sqlite_db.beginImmediate();
+        try replication_identity.write(&db.sqlite_db, &stale);
+        try db.sqlite_db.commit();
+    }
+    // A writer's open, which every re-mint needs, records it first.
+    var db = try Database.open(main);
+    defer db.deinit();
+    var status = try db.replicationStatus(testing.allocator);
+    try testing.expect(status.invalidated);
+    try testing.expectEqual(Database.ReplicationInvalidationReason.discontinuity, status.invalidation_reason);
+    // The re-mint that recovers starts a new history from what main holds.
+    try db.remintHistory();
+    db.deinit();
+    db = try Database.open(main);
+    status = try db.replicationStatus(testing.allocator);
+    try testing.expect(!status.invalidated);
+    try testing.expect(!status.history_adoption_pending);
+}
+
 test "a main file replaced in place gets a new node id and invalidates the history" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});

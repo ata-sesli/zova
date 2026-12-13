@@ -36,6 +36,8 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3HashFind` | 38868 | change capture (#408): a schema's table or trigger by name |
 | `sqlite3PrimaryKeyIndex` | 127611 | change capture: a WITHOUT ROWID table's key |
 | `sqlite3StrICmp` | 36804 | change capture: table names, as `sqlite3TriggerList` compares them |
+| `sqlite3GetToken` | 186355 | online index builds (#412): `zova_sql_token`, SQLite's own tokens of a CREATE INDEX statement |
+| `sqlite3IsIdChar` | 186272 | online index builds: tells a keyword token from an operator |
 
 `pageReinit` (75707), which `sqlite_dbpage` uses through the pager's reinit
 callback, is not called: the module never refreshes decoded b-tree pages (see
@@ -138,6 +140,14 @@ S1 functions.
     rowid if there is none. A WITHOUT ROWID table's key is
     `sqlite3PrimaryKeyIndex` (127611). `aiColumn[0..nKeyCol]` are table
     column indexes, which `sqlite3_preupdate_old` takes.
+15. `sqlite3GetToken` (186355) returns one token's length and type: 0 and
+    `TK_ILLEGAL` at the terminating NUL; `TK_SPACE` or `TK_COMMENT` for
+    spaces and comments (an unterminated block comment runs to the end);
+    `TK_ID` for identifiers, quoted ones included (`"x"`, `[x]`, `` `x` ``);
+    a keyword's own type for keywords; `TK_STRING` for `'x'`;
+    `TK_VARIABLE` for parameters; and `TK_ILLEGAL` for an unterminated
+    quote. The tokens are the ones `sqlite3RunParser` (186687) parses, so
+    `zova_sql_token` splits a statement exactly where SQLite does.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint

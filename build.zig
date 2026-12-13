@@ -736,6 +736,16 @@ pub fn build(b: *std.Build) void {
     change_capture_cmd.addPassthruArgs();
     b.step("bench-change-capture", "Run bounded change-capture overhead measurements (#404 G2/G3)").dependOn(&change_capture_cmd.step);
 
+    const online_index_benchmark = b.addExecutable(.{
+        .name = "zova_online_index_benchmark",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/online_index_benchmark.zig"), .target = target, .optimize = optimize }),
+    });
+    addZovaBuildOptions(online_index_benchmark.root_module, zova_build_options);
+    addSqlite(online_index_benchmark.root_module, b, sqlite_lib);
+    const online_index_cmd = b.addRunArtifact(online_index_benchmark);
+    online_index_cmd.addPassthruArgs();
+    b.step("bench-online-index", "Run bounded online index build measurements (#412 G4)").dependOn(&online_index_cmd.step);
+
     // 2.0 decision 2: statement-journal spill thresholds.
     // scripts/bench-stmt-journal.sh runs it.
     const stmt_journal_benchmark = b.addExecutable(.{
@@ -880,6 +890,18 @@ pub fn build(b: *std.Build) void {
         plugin_fixture_options,
         sqlite_lib,
     );
+    const online_index_test_step = addZigTestSuite(
+        b,
+        "test-online-index",
+        "Run online index build tests",
+        "src/test_online_index_root.zig",
+        &.{"online_index_tests"},
+        target,
+        optimize,
+        zova_build_options,
+        plugin_fixture_options,
+        sqlite_lib,
+    );
     const replication_test_step = addZigTestSuite(
         b,
         "test-replication",
@@ -984,6 +1006,7 @@ pub fn build(b: *std.Build) void {
         graph_test_step,
         kv_test_step,
         change_capture_test_step,
+        online_index_test_step,
         replication_test_step,
         statement_cache_test_step,
         graph_walk_scratch_test_step,
