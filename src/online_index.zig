@@ -178,7 +178,8 @@ pub const Mutation = enum {
 
 pub const Options = struct {
     /// Target writer exclusion of one batch. Batches adapt their size to it.
-    batch_budget_us: u32 = 50_000,
+    /// The default, 40 ms, is the one qualified by gate G4 (#412).
+    batch_budget_us: u32 = 40_000,
     /// Entries in the first batch.
     initial_batch: u32 = 4096,
     min_batch: u32 = 16,

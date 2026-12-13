@@ -3,6 +3,9 @@
 //!
 //! `<directory> [rows] [passes] [budget_ms] [shape] [loads] [duty] [trace]`
 //!
+//! Defaults: 1000000 rows, 3 passes, budget 40 ms (`Options`' default),
+//! both shapes, all loads, duty 50.
+//!
 //! `shape` is `composite`, `partial` or `all`; `loads` is `none` (offline
 //! and online0), `gate` (also saturation and the paced loads) or `all`
 //! (default; also the saturated stress row); `duty` is the build's
@@ -67,12 +70,32 @@
 //! - commit_p50, commit_p99 (ms) and rows_p50 (entries) per batch;
 //! - hmax_commit: the commit part of the longest hold (hold_max_ms);
 //! - lock_amp: lock_ms over the same pass's online0 lock_ms;
-//! - sched: build_ms / (snap_ms + lock_ms × 100 / duty);
+//! - sched: build_ms / (snap_ms + lock_ms × 100 / duty + wait_ms);
 //! - w_target: the paced writer's target rate;
+//! - commit_max: the slowest batch commit (fsync included), ms;
+//! - holds_100: batches whose hold exceeded 100 ms;
+//! - w_dropped: schedule slots the paced writer skipped because it ran
+//!   more than one interval late;
+//! - w_ratio: w_tps over w_target;
 //! - starved: 1 when the build did not finish: a batch's lock wait reached
 //!   the 60 s busy timeout, or the build ran past its cap (saturated: 60
 //!   s; paced: 300 s).
 //! The online samples end with `pragma integrity_check`, untimed.
+//!
+//! After the tables, each shape and budget gets G4's gates (user decision
+//! 2026-12-13), on medians over passes, each marked PASS or FAIL:
+//! a. online0 ratio ≤ 4;
+//! b. hold_max_ms ≤ 100 at online0 and the paced loads, the commit's fsync
+//!    included. A qualification threshold, not a runtime guarantee: every
+//!    pass's longest hold, its commit part, the slowest commit and the
+//!    holds over 100 ms are listed after the gates;
+//! c. sched ≤ 1.15 at the paced loads;
+//! d. lock_amp ≤ 4.5 at the paced loads;
+//! e. w_p99_us ≤ 100 ms at the paced loads.
+//! A gated build that starved fails. The paced loads are valid when every
+//! pass's saturation is at least half the passes' median; the list also
+//! gives each pass's achieved rate over its target and dropped slots. The
+//! saturated stress row is listed, not gated.
 const std = @import("std");
 const zova = @import("zova.zig");
 const sqlite = @import("sqlite.zig");
@@ -119,13 +142,31 @@ const saturation_windows = 3;
 const saturation_window_ms = 1000;
 
 const metric_names = [_][]const u8{
-    "build_ms", "ratio",       "hold_max_ms",  "wait_max_ms", "batches",    "w_tps",
-    "w_p50_us", "w_p99_us",    "w_max_ms",     "r_p50_us",    "r_p99_us",   "wal_amp",
-    "start_ms", "snap_ms",     "batch_max_ms", "batches_ms",  "w_target",   "starved",
-    "pause_ms", "ack_ms",      "lock_ms",      "log_rows",    "log_kb",     "wait_ms",
-    "recon_ms", "constr_ms",   "state_ms",     "commit_ms",   "commit_p50", "commit_p99",
-    "rows_p50", "hmax_commit", "lock_amp",     "sched",
+    "build_ms",  "ratio",       "hold_max_ms",  "wait_max_ms", "batches",    "w_tps",
+    "w_p50_us",  "w_p99_us",    "w_max_ms",     "r_p50_us",    "r_p99_us",   "wal_amp",
+    "start_ms",  "snap_ms",     "batch_max_ms", "batches_ms",  "w_target",   "starved",
+    "pause_ms",  "ack_ms",      "lock_ms",      "log_rows",    "log_kb",     "wait_ms",
+    "recon_ms",  "constr_ms",   "state_ms",     "commit_ms",   "commit_p50", "commit_p99",
+    "rows_p50",  "hmax_commit", "lock_amp",     "sched",       "commit_max", "holds_100",
+    "w_dropped", "w_ratio",
 };
+
+/// The index of metric `name`.
+fn mi(comptime name: []const u8) usize {
+    inline for (metric_names, 0..) |n, i| if (comptime std.mem.eql(u8, n, name)) return i;
+    @compileError("no metric " ++ name);
+}
+
+const variant_count = std.enums.values(Variant).len;
+
+// G4's limits (user decision 2026-12-13).
+const ratio_limit = 4.0;
+const hold_limit_ms = 100.0;
+const sched_limit = 1.15;
+const lock_amp_limit = 4.5;
+const writer_p99_limit_ms = 100.0;
+/// A pass's saturation is valid at this share of the passes' median.
+const saturation_valid_share = 0.5;
 const Metrics = [metric_names.len]f64;
 
 fn io() std.Io {
@@ -150,6 +191,8 @@ const Worker = struct {
     index: usize,
     reader: bool,
     lat: std.ArrayList(u64) = .empty,
+    /// Paced schedule slots skipped (read after the join).
+    dropped: u64 = 0,
     /// Transactions done, read by the main thread while the worker runs.
     done: std.atomic.Value(u64) = .init(0),
     err: ?anyerror = null,
@@ -190,7 +233,10 @@ fn workerRun(shared: *Shared, w: *Worker) !void {
             const now = nowNs();
             if (next > now) {
                 std.Io.Clock.Duration.sleep(.{ .raw = .fromNanoseconds(@intCast(next - now)), .clock = .awake }, io()) catch {};
-            } else if (now - next > shared.interval_ns) next = now;
+            } else if (now - next > shared.interval_ns) {
+                w.dropped += (now - next) / shared.interval_ns;
+                next = now;
+            }
         }
         const id = r.intRangeAtMost(i64, 1, shared.rows);
         const t0 = nowNs();
@@ -294,6 +340,8 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, sha
     defer sizes.deinit(std.heap.c_allocator);
     var hmax: u64 = 0;
     var hmax_commit: u64 = 0;
+    var commit_max: u64 = 0;
+    var holds_100: u64 = 0;
     // saturation: the best one-window rate.
     var best_tps: f64 = 0;
     if (variant == .saturation) {
@@ -325,6 +373,8 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, sha
                 const c = build.last;
                 try commits.append(std.heap.c_allocator, c.commit_ns);
                 try sizes.append(std.heap.c_allocator, c.entries);
+                commit_max = @max(commit_max, c.commit_ns);
+                if (c.hold_ns > 100 * std.time.ns_per_ms) holds_100 += 1;
                 if (c.hold_ns >= hmax) {
                     hmax = c.hold_ns;
                     hmax_commit = c.commit_ns;
@@ -381,13 +431,16 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, sha
     const secs = @as(f64, @floatFromInt(build_ns)) / 1e9;
     std.mem.sort(u64, commits.items, {}, std.sort.asc(u64));
     std.mem.sort(u64, sizes.items, {}, std.sort.asc(u64));
+    const w_tps = if (variant == .saturation) best_tps else @as(f64, @floatFromInt(w_all.items.len)) / secs;
+    var dropped: u64 = 0;
+    for (workers[0..writers]) |w| dropped += w.dropped;
     out.* = .{
         @as(f64, @floatFromInt(build_ns)) / 1e6,
         0,
         @as(f64, @floatFromInt(hold_ns)) / 1e6,
         @as(f64, @floatFromInt(wait_ns)) / 1e6,
         @floatFromInt(batches),
-        if (variant == .saturation) best_tps else @as(f64, @floatFromInt(w_all.items.len)) / secs,
+        w_tps,
         quantile(w_all.items, 50) / 1e3,
         quantile(w_all.items, 99) / 1e3,
         if (w_all.items.len == 0) 0 else @as(f64, @floatFromInt(w_all.items[w_all.items.len - 1])) / 1e6,
@@ -416,6 +469,10 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, sha
         @as(f64, @floatFromInt(hmax_commit)) / 1e6,
         0,
         0,
+        @as(f64, @floatFromInt(commit_max)) / 1e6,
+        @floatFromInt(holds_100),
+        @floatFromInt(if (target_tps > 0) dropped else 0),
+        if (target_tps > 0) w_tps / target_tps else 0,
     };
 }
 
@@ -427,9 +484,58 @@ fn removeDb(path: []const u8) void {
     }
 }
 
-fn median(values: []f64) f64 {
-    std.mem.sort(f64, values, {}, std.sort.asc(f64));
-    return values[values.len / 2];
+/// The median, leaving `values` in pass order.
+fn median(values: []const f64) f64 {
+    var buf: [max_passes]f64 = undefined;
+    const sorted = buf[0..values.len];
+    @memcpy(sorted, values);
+    std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
+    return sorted[sorted.len / 2];
+}
+
+fn check(gate: []const u8, variant: Variant, metric: []const u8, value: f64, limit: f64) bool {
+    const ok = value <= limit;
+    std.debug.print("  {s} {s:<10} {s:<12} {d:>8.2} <= {d:<6.2} {s}\n", .{ gate, @tagName(variant), metric, value, limit, if (ok) "PASS" else "FAIL" });
+    return ok;
+}
+
+/// G4's gates for one shape and budget, then every pass's outliers and
+/// load. True when every gate passes and the load is valid.
+fn gates(name: []const u8, budget_ms: u32, r: *const [variant_count][metric_names.len][max_passes]f64, passes: usize, loads: Loads) bool {
+    std.debug.print("\nG4 gates, {s}, budget {d} ms (median over {d} passes):\n", .{ name, budget_ms, passes });
+    var ok = true;
+    const paced = [_]Variant{ .paced25, .paced50, .paced75 };
+    ok = check("a", .online0, "ratio", median(r[@backingInt(Variant.online0)][comptime mi("ratio")][0..passes]), ratio_limit) and ok;
+    for ([_]Variant{.online0} ++ paced) |v| if (included(v, loads)) {
+        ok = check("b", v, "hold_max_ms", median(r[@backingInt(v)][comptime mi("hold_max_ms")][0..passes]), hold_limit_ms) and ok;
+    };
+    if (loads != .none) {
+        for (paced) |v| ok = check("c", v, "sched", median(r[@backingInt(v)][comptime mi("sched")][0..passes]), sched_limit) and ok;
+        for (paced) |v| ok = check("d", v, "lock_amp", median(r[@backingInt(v)][comptime mi("lock_amp")][0..passes]), lock_amp_limit) and ok;
+        for (paced) |v| ok = check("e", v, "w_p99_ms", median(r[@backingInt(v)][comptime mi("w_p99_us")][0..passes]) / 1e3, writer_p99_limit_ms) and ok;
+        const sat = r[@backingInt(Variant.saturation)][comptime mi("w_tps")][0..passes];
+        const m = median(sat);
+        std.debug.print("  load: saturation per pass", .{});
+        for (sat) |t| {
+            const valid = t >= saturation_valid_share * m;
+            ok = ok and valid;
+            std.debug.print(" {d:.0}{s}", .{ t, if (valid) "" else " INVALID" });
+        }
+        std.debug.print(" tps (median {d:.0}; valid at {d:.0}% of it or more)\n", .{ m, saturation_valid_share * 100 });
+    }
+    for ([_]Variant{.online0} ++ paced) |v| if (included(v, loads)) {
+        for (r[@backingInt(v)][comptime mi("starved")][0..passes]) |starved| if (starved != 0) {
+            std.debug.print("  {s} starved\n", .{@tagName(v)});
+            ok = false;
+        };
+    };
+    std.debug.print("  G4 {s}: {s}\n", .{ name, if (ok) "PASS" else "FAIL" });
+    std.debug.print("every pass: {s:<10} {s:>4} {s:>11} {s:>11} {s:>11} {s:>9} {s:>8} {s:>8} {s:>8} {s:>9} {s:>7}\n", .{ "variant", "pass", "hold_max_ms", "hold_commit", "commit_max", "holds_100", "w_tps", "w_target", "w_ratio", "w_dropped", "starved" });
+    for ([_]Variant{.online0} ++ paced ++ [_]Variant{.saturated}) |v| if (included(v, loads)) {
+        const x = &r[@backingInt(v)];
+        for (0..passes) |p| std.debug.print("            {s:<10} {d:>4} {d:>11.1} {d:>11.1} {d:>11.1} {d:>9.0} {d:>8.1} {d:>8.1} {d:>8.2} {d:>9.0} {d:>7.0}\n", .{ @tagName(v), p + 1, x[comptime mi("hold_max_ms")][p], x[comptime mi("hmax_commit")][p], x[comptime mi("commit_max")][p], x[comptime mi("holds_100")][p], x[comptime mi("w_tps")][p], x[comptime mi("w_target")][p], x[comptime mi("w_ratio")][p], x[comptime mi("w_dropped")][p], x[comptime mi("starved")][p] });
+    };
+    return ok;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -444,7 +550,7 @@ pub fn main(init: std.process.Init) !void {
     var budget_list: [max_budgets]u32 = undefined;
     var budget_count: usize = 0;
     {
-        var it = std.mem.splitScalar(u8, if (args.len > 4) args[4] else "50", ',');
+        var it = std.mem.splitScalar(u8, if (args.len > 4) args[4] else "40", ',');
         while (it.next()) |part| {
             if (budget_count == max_budgets) return error.InvalidArgument;
             budget_list[budget_count] = try std.fmt.parseInt(u32, part, 10);
@@ -461,7 +567,8 @@ pub fn main(init: std.process.Init) !void {
     const offline = @backingInt(Variant.offline);
     const rotated = variants.len - 1;
     const online0 = @backingInt(Variant.online0);
-    var results: [max_budgets][shapes.len][variants.len][metric_names.len][max_passes]f64 = undefined;
+    var results: [max_budgets][shapes.len][variant_count][metric_names.len][max_passes]f64 = undefined;
+    var all_pass = true;
     std.debug.print("rows {d}, passes {d}, batch budgets {any} ms, loads {s}, duty {d}%\n", .{ rows, passes, budgets, @tagName(loads), duty });
     for (shapes, 0..) |shape, s| {
         if (args.len > 5 and !std.mem.eql(u8, args[5], "all") and !std.mem.eql(u8, args[5], shape.name)) continue;
@@ -486,8 +593,9 @@ pub fn main(init: std.process.Init) !void {
                 const r = &results[b][s][v];
                 const builds = variants[v] != .saturation and variants[v] != .offline;
                 r[1][pass] = if (variants[v] == .saturation) 0 else r[0][pass] / results[b][s][offline][0][pass];
-                r[32][pass] = if (builds) r[20][pass] / results[b][s][online0][20][pass] else 0;
-                r[33][pass] = if (builds) r[0][pass] / (r[13][pass] + r[20][pass] * 100 / @as(f64, @floatFromInt(duty))) else 0;
+                const lock = comptime mi("lock_ms");
+                r[comptime mi("lock_amp")][pass] = if (builds) r[lock][pass] / results[b][s][online0][lock][pass] else 0;
+                r[comptime mi("sched")][pass] = if (builds) r[comptime mi("build_ms")][pass] / (r[comptime mi("snap_ms")][pass] + r[lock][pass] * 100 / @as(f64, @floatFromInt(duty)) + r[comptime mi("wait_ms")][pass]) else 0;
             };
         };
         for (budgets, 0..) |budget_ms, b| {
@@ -505,8 +613,10 @@ pub fn main(init: std.process.Init) !void {
                 }
                 std.debug.print("\n", .{});
             }
+            all_pass = gates(shape.name, budget_ms, &results[b][s], passes, loads) and all_pass;
         }
     }
+    std.debug.print("\nG4 overall: {s}\n", .{if (all_pass) "PASS" else "FAIL"});
 }
 
 /// The first three fields of /proc/loadavg, or "?".

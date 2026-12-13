@@ -246,6 +246,16 @@ database.
   stopped build during a pause leaves the build as between any two
   batches.
 
+  Each batch aims to hold the write lock for at most its budget
+  (`batch_budget_us`, default 40 ms) and sizes the next batch from the
+  last one's time, commit included. Zova qualifies the build against
+  limits measured with its benchmark on 1M-row tables: its longest lock
+  hold, the commit's fsync included, at most 100 ms as the median over
+  passes, without writers and with one writer at 25, 50 and 75% of its
+  saturated rate. That is a qualification threshold, not a runtime
+  guarantee: a slow fsync, a large row or a loaded machine can make
+  a single hold longer.
+
 ## Status
 
 `trackingStatus(table, physical_pages)` reads, in one transaction:
