@@ -70,6 +70,10 @@ const Job = struct {
     /// An apply stores each envelope in a segment of its own, so that it
     /// starts and prunes segments (#369 A2).
     small_segments: bool = false,
+    /// An enable first commits a table, so main's WAL holds frames for the
+    /// enable's TRUNCATE checkpoint: an enable writes no page of main
+    /// itself (#402).
+    write_first: bool = false,
 
     fn run(job: *const Job) !void {
         const a = std.heap.c_allocator;
@@ -157,6 +161,7 @@ const Job = struct {
         {
             var db = try Database.open(job.main);
             defer db.deinit();
+            if (job.write_first) try db.exec("create table w(x)");
             if (job.kind == .enable) try db.enableReplication(.{}) else try db.disableReplication();
         }
         job.note('F', cwal.fault.failureCount());
@@ -1442,7 +1447,8 @@ const create_cases = [_]CreateCase{
     .{ .name = "killed after mkdir", .env = &.{.{ "CWAL_KILL", "repl-state-dir-created" }} },
     .{ .name = "killed during the write", .env = &.{.{ "CWAL_KILL", "repl-state-file-created" }} },
     .{ .name = "power loss at the write", .env = &.{.{ "CWAL_KILL", "repl-state-file-written" }}, .power_loss = true },
-    .{ .name = "ENOSPC creating the file", .env = &.{ .{ "CWAL_FAIL_TAG", "raw-file-create" }, .{ "CWAL_FAIL_AT", "1" }, .{ "CWAL_FAIL_KIND", "full" } } },
+    // The second file create: the first is the node state's (#402).
+    .{ .name = "ENOSPC creating the file", .env = &.{ .{ "CWAL_FAIL_TAG", "raw-file-create" }, .{ "CWAL_FAIL_AT", "2" }, .{ "CWAL_FAIL_KIND", "full" } } },
 };
 const create_seeds = 24;
 
@@ -1518,18 +1524,21 @@ test "A2 mutations: an in-place state file, or an open that needs the state file
 }
 
 /// Power lost at main's WAL rename, before its directory's sync: in an
-/// enable, the second directory sync (the store's, then main's protect);
-/// in a disable, the third (the state directory's removal, then the
-/// store's and main's unprotect). The TRUNCATE checkpoint before it did not
+/// enable, the third directory sync (the node state's, the store's, then
+/// main's protect); in a disable, the fourth (the node state's, the state
+/// directory's removal, then the store's and main's unprotect). Each was
+/// confirmed by the WAL's name at the crash: some seeds keep the rename.
+/// The TRUNCATE checkpoint before it did not
 /// sync the WAL, so without the WAL's sync before the rename a crash can
-/// keep the rename and lose the truncation (#369 A2). An enable's switch
-/// commit leaves frames for its checkpoint to truncate; a replicated set's
+/// keep the rename and lose the truncation (#369 A2). An enable writes no
+/// page of main (#402), so its job commits a table first, leaving frames for
+/// the checkpoint to truncate; a replicated set's
 /// WAL is already empty when a disable checkpoints it, so the disable case
 /// guards the window without reaching that state.
 const WalRenameCase = struct { name: []const u8, enable: bool, at: [:0]const u8 };
 const wal_rename_cases = [_]WalRenameCase{
-    .{ .name = "enable, main's protect", .enable = true, .at = "2" },
-    .{ .name = "disable, main's unprotect", .enable = false, .at = "3" },
+    .{ .name = "enable, main's protect", .enable = true, .at = "3" },
+    .{ .name = "disable, main's unprotect", .enable = false, .at = "4" },
 };
 const wal_rename_seeds = 8;
 
@@ -1544,7 +1553,7 @@ fn runWalRenameCase(case: WalRenameCase, mutation: [:0]const u8) !void {
         var paths: SetPaths = .{};
         try paths.init(&tmp);
         try createSet(&paths, !case.enable);
-        const job: Job = .{ .kind = if (case.enable) .enable else .disable, .main = paths.main };
+        const job: Job = .{ .kind = if (case.enable) .enable else .disable, .main = paths.main, .write_first = case.enable };
         var seed_buffer: [24]u8 = undefined;
         const env = [_][2][:0]const u8{
             .{ "CWAL_CRASH_TAG", "raw-dir-sync" },
