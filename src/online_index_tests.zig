@@ -3334,6 +3334,31 @@ fn firstBatchCounts(mutation: online.Mutation) !bool {
     return true;
 }
 
+/// Whether a running build's cancellation starts at `initial_batch`: the
+/// build first grows its batch past twice that, then is cancelled; the
+/// first cancellation batch must target `initial_batch` (#417, G4 on CWAL).
+fn cancelStartsAtInitialBatch(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(specs[0].shape));
+    var w: Workload = .{ .rng = .init(11), .shape = specs[0].shape, .rows = 2000 };
+    try w.fill(&m);
+    // A budget no batch here reaches: each batch grows by a quarter.
+    const options: online.Options = .{ .initial_batch = 20, .min_batch = 1, .max_batch = 100_000, .batch_budget_us = 60_000_000, .max_duty_percent = 100, .mutation = mutation };
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX ix ON t(" ++ specs[0].cols ++ ")", options)).?;
+    defer build.deinit();
+    while (build.batch <= 2 * options.initial_batch) try testing.expect(!try build.step());
+    try build.cancel();
+    try testing.expect(!try build.step());
+    try testing.expectEqual(@as(u64, 1), build.stats.cancel_batches);
+    try testing.expect(try integrityOk(m.db));
+    return build.last.target == options.initial_batch and build.last.entries == options.initial_batch;
+}
+
+test "online index: a running build's cancellation starts at the initial batch size" {
+    try testing.expect(try cancelStartsAtInitialBatch(.none));
+}
+
 test "online index: cancel mutations are detected" {
     expecting_failure = true;
     defer expecting_failure = false;
@@ -3359,6 +3384,7 @@ test "online index: cancel mutations are detected" {
     try testing.expect(try renamedCancelRefused(.none));
     try testing.expect(!try renamedCancelRefused(.cancel_stale_by_table));
     try testing.expect(!try declaredCancelled(unique_specs[0], .cancel_first_batch_skipped));
+    try testing.expect(!try cancelStartsAtInitialBatch(.cancel_inherits_batch));
 }
 
 test "online index: on CWAL, a cancellation under another handle's writes, killed and cancelled again" {
