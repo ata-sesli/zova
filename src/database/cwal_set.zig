@@ -845,6 +845,7 @@ fn connFrom(context: *anyopaque) *Conn {
 /// a connection without a CWAL coordinator (plain WAL, where SQLite
 /// checkpoints inside the commit).
 pub fn autoCheckpointNs(db: *const sqlite.Database) u64 {
+    if (!available) return 0;
     const co = db.coordinator() orelse return 0;
     if (co.begin != &begin) return 0;
     return connFrom(co.context).stats.auto_checkpoint_ns;
