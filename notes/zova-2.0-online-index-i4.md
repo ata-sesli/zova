@@ -1,10 +1,39 @@
 # Online index build I4: public API, C ABI, bindings and CLI (#419)
 
-Status: a design draft (preparation), with nothing implemented. The decisions
-below (D1–D9) are proposals and wait for the user's approval. No ABI change
-lands before the I4 PR itself. I4 follows I3 (#417), which stays open until
-G4 on CWAL qualifies. On the ABI surface, I4 merges after R5 (roadmap
-section 4: P6 → C4 → R5 → I4), and M-ABI follows it.
+Status: implemented on branch `work/issue-419-i4` (one PR, Refs #419). The
+user approved D1–D9 on 2026-12-14 with these clarifications: destroying a
+handle releases it and never cancels; closing a database with a live handle
+is `ZOVA_MISUSE`; codes 120–122; the D5 states below. G4 on CWAL is still not
+qualified (#417); I4 changes no engine behavior or default.
+
+What landed, and where it differs from the draft below:
+- **States (D5).** `incomplete`, `awaiting_validation`, `declared`,
+  `cancel_interrupted`, `index_missing` and `index_changed`, classified from
+  the row and the index's stored statement. No progress fraction is stored.
+- **Early refusal (D3).** `startIndexBuild` returns the start's violation
+  through an out parameter (C: the request's `out_violation`; Rust:
+  `start_index_build_reporting`; Python: the exception's `violation`; Go:
+  `*IndexBuildRefusedError`; JavaScript: `IndexBuildRefusedError`). The
+  status detail says the key is in the violation.
+- **Handle lifetime (D6).** The C ABI refuses closing a database (and
+  `begin_fresh_build`) while a build handle is live. Bindings follow their
+  existing rules: Rust and Python handles keep the database alive, Go's
+  `DB.Close` releases live handles (as it does statements and fresh builds),
+  and JavaScript's `close` fails while a handle is open.
+- **Bindings (D7).** Python's `step` and `run` release the GIL, and `run`
+  calls `check_signals` between steps. JavaScript's
+  `AsyncDatabase.runIndexBuild(build, { signal })` and `IndexBuild.runAsync`
+  step on the worker thread pool, one step per lock, and an abort stops at a
+  step boundary with `ZOVA_INTERRUPTED`.
+- **CLI (D8).** `zova index build|resume|cancel|status [--json]`, default
+  options only, no periodic progress output. The SIGINT/SIGTERM handler is
+  installed before the database opens, so a signal during the start stops
+  the build before its first step; the command reports `Interrupted` (exit
+  code 3) and the build stays resumable.
+- **Docs.** `docs/online-index.md`, `API_STABILITY.md` and the browser
+  README; the WASM ABI allow-list names the 11 functions.
+
+The rest of this file is the preparation draft, kept as written.
 
 Engine: `src/online_index.zig` (I1 #411, I2 #415, I3 #417). The public
 surface follows C4 (#413, `notes/zova-2.0-change-tracking-c4.md`):
