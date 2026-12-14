@@ -56,6 +56,10 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  zova replication standby status [--json] <standby.zova>
         \\  zova replication standby promote [--json] <standby.zova>
         \\  zova tracking status [--json] <file.zova> [table]
+        \\  zova index build [--json] <file.zova> <create-index-sql>
+        \\  zova index resume [--json] <file.zova> <name>
+        \\  zova index cancel [--json] <file.zova> <name>
+        \\  zova index status [--json] <file.zova> [name]
         \\  zova restore [--json] [--no-verify] <backup.zova> <destination.zova>
         \\  zova split (--objects | --vectors | --graphs) [--json] <main.zova> <store.zova>
         \\  zova object-store create [--json] <objects.zova>
