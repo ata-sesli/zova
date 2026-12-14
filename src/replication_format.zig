@@ -162,7 +162,7 @@ pub const Envelope = struct {
 pub fn encodedLen(envelope: Envelope) usize {
     var len: usize = envelope_header_len + crc_len;
     for (envelope.entries) |entry| len += entry_header_len + entry.pages.len * (4 + @as(usize, entry.page_size));
-    for (envelope.records) |record| len += recordLen(record);
+    len += recordsLen(envelope.records);
     return len;
 }
 
@@ -177,39 +177,19 @@ fn recordLen(record: Record) usize {
     }
 }
 
-/// Encode `envelope` into `out`, which must be `encodedLen(envelope)` bytes.
-/// The envelope must pass the checks of `decode`; a debug build asserts it.
-pub fn encode(envelope: Envelope, out: []u8) void {
-    std.debug.assert(out.len == encodedLen(envelope));
-    @memcpy(out[0..4], envelope_magic);
-    put32(out, 4, format_version);
-    put64(out, 8, out.len);
-    @memcpy(out[16..32], &envelope.history_id);
-    put64(out, 32, envelope.k);
-    put32(out, 40, @intCast(envelope.entries.len));
-    put32(out, 44, @intCast(envelope.records.len));
-    var off: usize = envelope_header_len;
-    for (envelope.entries) |entry| {
-        put32(out, off, entry.slot);
-        put32(out, off + 4, @backingInt(entry.kind));
-        put32(out, off + 8, entry.page_size);
-        put32(out, off + 12, entry.db_pages);
-        put64(out, off + 16, entry.incarnation);
-        put64(out, off + 24, entry.generation);
-        put32(out, off + 32, entry.frame);
-        put32(out, off + 36, 0);
-        put64(out, off + 40, entry.cumulative);
-        put32(out, off + 48, @intCast(entry.pages.len));
-        put32(out, off + 52, 0);
-        off += entry_header_len;
-        for (entry.pages) |page| {
-            std.debug.assert(page.image.len == entry.page_size);
-            put32(out, off, page.pgno);
-            @memcpy(out[off + 4 ..][0..entry.page_size], page.image);
-            off += 4 + entry.page_size;
-        }
-    }
-    for (envelope.records) |record| {
+/// Bytes `records` encode to, as the end of an envelope (#411: a cut
+/// writes them after its entries).
+pub fn recordsLen(records: []const Record) usize {
+    var len: usize = 0;
+    for (records) |record| len += recordLen(record);
+    return len;
+}
+
+/// Encode `records` into `out`, which must be `recordsLen(records)` bytes.
+/// Returns the bytes written.
+pub fn encodeRecords(records: []const Record, out: []u8) usize {
+    var off: usize = 0;
+    for (records) |record| {
         put32(out, off, @backingInt(@as(RecordKind, record)));
         switch (record) {
             .resolved => |r| {
@@ -246,6 +226,43 @@ pub fn encode(envelope: Envelope, out: []u8) void {
             },
         }
     }
+    std.debug.assert(off == out.len);
+    return off;
+}
+
+/// Encode `envelope` into `out`, which must be `encodedLen(envelope)` bytes.
+/// The envelope must pass the checks of `decode`; a debug build asserts it.
+pub fn encode(envelope: Envelope, out: []u8) void {
+    std.debug.assert(out.len == encodedLen(envelope));
+    @memcpy(out[0..4], envelope_magic);
+    put32(out, 4, format_version);
+    put64(out, 8, out.len);
+    @memcpy(out[16..32], &envelope.history_id);
+    put64(out, 32, envelope.k);
+    put32(out, 40, @intCast(envelope.entries.len));
+    put32(out, 44, @intCast(envelope.records.len));
+    var off: usize = envelope_header_len;
+    for (envelope.entries) |entry| {
+        put32(out, off, entry.slot);
+        put32(out, off + 4, @backingInt(entry.kind));
+        put32(out, off + 8, entry.page_size);
+        put32(out, off + 12, entry.db_pages);
+        put64(out, off + 16, entry.incarnation);
+        put64(out, off + 24, entry.generation);
+        put32(out, off + 32, entry.frame);
+        put32(out, off + 36, 0);
+        put64(out, off + 40, entry.cumulative);
+        put32(out, off + 48, @intCast(entry.pages.len));
+        put32(out, off + 52, 0);
+        off += entry_header_len;
+        for (entry.pages) |page| {
+            std.debug.assert(page.image.len == entry.page_size);
+            put32(out, off, page.pgno);
+            @memcpy(out[off + 4 ..][0..entry.page_size], page.image);
+            off += 4 + entry.page_size;
+        }
+    }
+    off += encodeRecords(envelope.records, out[off .. out.len - crc_len]);
     put32(out, off, crc32c.hash(out[0..off]));
     if (std.debug.runtime_safety) _ = decode(out) catch unreachable;
 }

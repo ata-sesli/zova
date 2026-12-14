@@ -34,6 +34,8 @@ const export_tests = @import("replication_export_tests.zig");
 const history_fx = @import("replication_history_tests.zig");
 const source_fx = @import("replication_source_tests.zig");
 const retention_fx = @import("replication_retention_tests.zig");
+const prepare_source_fx = @import("replication_prepare_source_tests.zig");
+const repl_state = if (cwal_set.available) @import("cwal/repl_state.zig") else struct {};
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
@@ -2635,5 +2637,80 @@ test "#409 mutations: each record check of the envelope decoder, turned off, is 
             std.debug.print("mutation {s} not caught\n", .{case.mutation});
             return error.MutationNotCaught;
         }
+    }
+}
+
+/// A state slot with open set `xids` (count `count`), resealed.
+fn openSetSlot(xids: []const [16]u8, count: u32) [repl_state.slot_len]u8 {
+    const state: repl_state.State = .{ .history_id = @splat(7), .durable_k = 3, .first_k = 1 };
+    var slot: [repl_state.slot_len]u8 = undefined;
+    repl_state.encodeSlot(&state, 1, &slot);
+    std.mem.writeInt(u32, slot[repl_state.open_offset..][0..4], count, .little);
+    for (xids, 0..) |x, i| @memcpy(slot[repl_state.open_offset + 8 + i * 16 ..][0..16], &x);
+    const crc = std.hash.crc.@"CRC-32/ISCSI".hash(slot[0..repl_state.crc_offset]);
+    std.mem.writeInt(u32, slot[repl_state.crc_offset..][0..4], crc, .little);
+    return slot;
+}
+
+/// The open-set rules of the state decoder: no all-zero id, ascending.
+fn checkOpenSetDecode() !void {
+    const a: [16]u8 = @splat(1);
+    const b: [16]u8 = @splat(2);
+    var slot = openSetSlot(&.{ a, b }, 2);
+    try testing.expectEqual(@as(usize, 2), (try repl_state.decodeSlot(&slot)).state.openSet().len);
+    slot = openSetSlot(&.{ b, a }, 2);
+    try testing.expectError(error.ReplicationStateCorrupt, repl_state.decodeSlot(&slot));
+    slot = openSetSlot(&.{ a, a }, 2);
+    try testing.expectError(error.ReplicationStateCorrupt, repl_state.decodeSlot(&slot));
+    slot = openSetSlot(&.{@as([16]u8, @splat(0))}, 1);
+    try testing.expectError(error.ReplicationStateCorrupt, repl_state.decodeSlot(&slot));
+}
+
+test "#411 mutations: an open set not stored, a late cut announcement, owed tokens and open-set changes the producer ignores, unlinked or early-deleted retired sidecars, a sweep without the lock or blind to holds, and a lax open-set decoder are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Each check passes without its mutation.
+    try prepare_source_fx.checkOpenSetStored();
+    try prepare_source_fx.checkAnnounce();
+    try prepare_source_fx.checkTokenWait(true);
+    try prepare_source_fx.checkWake();
+    try prepare_source_fx.checkSweep();
+    try prepare_source_fx.checkRecoveredRelease();
+    try prepare_source_fx.checkRecoveredHold();
+    try checkOpenSetDecode();
+    defer cwal.fault.mutate = "";
+    const cases = [_]struct { mutation: []const u8, check: *const fn () anyerror!void }{
+        .{ .mutation = "repl-no-open-set", .check = prepare_source_fx.checkOpenSetStored },
+        .{ .mutation = "cut-announce-after-snap", .check = prepare_source_fx.checkAnnounce },
+        .{ .mutation = "token-no-want", .check = checkTokenWaitRetry },
+        .{ .mutation = "release-no-wake", .check = prepare_source_fx.checkWake },
+        .{ .mutation = "wal-hook-before-hold", .check = prepare_source_fx.checkWake },
+        .{ .mutation = "retire-unlinks", .check = prepare_source_fx.checkSweep },
+        .{ .mutation = "retired-delete-early", .check = prepare_source_fx.checkSweep },
+        .{ .mutation = "sweep-ignores-holds", .check = prepare_source_fx.checkSweep },
+        .{ .mutation = "sweep-no-lock", .check = prepare_source_fx.checkSweep },
+        .{ .mutation = "producer-ignores-holds", .check = prepare_source_fx.checkRecoveredHold },
+        .{ .mutation = "open-set-decode-lax", .check = checkOpenSetDecode },
+    };
+    for (cases) |case| {
+        cwal.fault.mutate = case.mutation;
+        const result = case.check();
+        // The wake-order check's negative control fails at that check.
+        if (std.mem.eql(u8, case.mutation, "wal-hook-before-hold")) {
+            try testing.expectError(error.WakeBeforeHold, result);
+        } else try expectCaught(case.mutation, result);
+    }
+}
+
+fn checkTokenWaitRetry() anyerror!void {
+    try prepare_source_fx.checkTokenWait(true);
+}
+
+test "#411 recovery: a process killed at every point of a cut leaves the exact open set of the last durable cut in the state" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    for (prepare_source_fx.cut_kill_points) |at| {
+        prepare_source_fx.checkOpenSetRecovery(at) catch |err| {
+            std.debug.print("killed at {s}\n", .{at});
+            return err;
+        };
     }
 }

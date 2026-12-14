@@ -26,6 +26,7 @@ const sys = @import("cwal_sys");
 /// The source history of a replication-enabled set (#360).
 pub const repl_source = @import("repl_source.zig");
 pub const repl_history = @import("repl_history.zig");
+const repl_state = @import("repl_state.zig");
 
 /// The libc functions that Zig's std declares as well, called through
 /// `std.c` instead of `cwal_sys`: generated C must not declare one function
@@ -2699,8 +2700,9 @@ const snap_page_size = 16384;
 /// set's handles no longer take SQLite's WAL write lock, only pin it
 /// (`pinWriteLock`); a build that still takes it would wait on every pin.
 /// 7: `repl` (#358), so that a build without replication never shares a
-/// replicated set's page. 8: `Data.holds` (#401).
-pub const snap_layout: u32 = 8;
+/// replicated set's page. 8: `Data.holds` (#401). 9: the cut announcement
+/// and owed tokens in `repl` (#411).
+pub const snap_layout: u32 = 9;
 
 comptime {
     std.debug.assert(@sizeOf(Entry) == 32);
@@ -2722,7 +2724,7 @@ comptime {
     std.debug.assert(@offsetOf(Data, "holds") == 4792);
     std.debug.assert(@offsetOf(SnapPage, "stamps") == 10288);
     std.debug.assert(@offsetOf(SnapPage, "repl") == 12024);
-    std.debug.assert(@sizeOf(ReplShared) == 560);
+    std.debug.assert(@sizeOf(ReplShared) == 592);
     std.debug.assert(@offsetOf(SnapPage, "repl") + @offsetOf(ReplShared, "standby_applied_k") == 12304);
     std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
 }
@@ -3116,6 +3118,8 @@ pub const Stats = struct {
     /// Holds this handle's open released because their outcome was
     /// already recorded (#407, the sweep after open).
     swept: u64 = 0,
+    /// Retired sidecars deleted (#411).
+    retired_deleted: u64 = 0,
 };
 
 /// Callbacks a caller chains onto a CWAL handle's SQLite commit and
@@ -3227,6 +3231,9 @@ pub const Conn = struct {
     repl: ?*repl_source.Source = null,
     /// `replCut`: the next read takes a cut with every member's header.
     full_cut: bool = false,
+    /// The holds in the last full cut's snapshot (#411): the source of the
+    /// cut's open set.
+    cut_holds: [max_holds]Hold = @splat(.{}),
 
     // Transaction state.
     txn: Txn = .none,
@@ -3272,6 +3279,12 @@ pub const Conn = struct {
     prep_xid: ?Xid = null,
     prep_index: ?usize = null,
     prep_err: ?Error = null,
+    /// The token of the last prepare's hold install, and of the last hold
+    /// release (a resolution's), on a replication-enabled set (#411):
+    /// (history, k), every cut at or after k contains the change. (none,
+    /// 0) without a source history.
+    prep_token: repl_history.Position = .{ .history_id = @splat(0), .k = 0 },
+    resolve_token: repl_history.Position = .{ .history_id = @splat(0), .k = 0 },
     resolve_xid: ?Xid = null,
     hold_exempt: bool = false,
     page_apply_registered: bool = false,
@@ -3479,7 +3492,10 @@ pub const Conn = struct {
                 conn.opened_alone = false;
             } else conn.releaseGate();
             _ = c.sqlite3_set_authorizer(conn.db, &authorize, conn);
-            if (options.role == .writer and !conn.replica) conn.sweepResolved();
+            if (options.role == .writer and !conn.replica) {
+                conn.sweepResolved();
+                conn.sweepRetired();
+            }
         }
         return conn;
     }
@@ -3814,7 +3830,10 @@ pub const Conn = struct {
             break;
         }
         // The producer's wake-up (#362). The hook runs after the whole
-        // commit has published, so a cut it wakes sees the commit.
+        // commit has published, so a cut it wakes sees the commit, and
+        // after a prepare's phase two, so it sees the prepare's hold
+        // (#411, pinned by the test point).
+        test_delay.hit("repl-wal-hook");
         repl_source.notifyCommit(r.shared);
         return c.SQLITE_OK;
     }
@@ -3958,11 +3977,21 @@ pub const Conn = struct {
     /// On success the read transaction stays open for the caller to end
     /// (`rollbackOpen`); on an error it is rolled back.
     fn replCutOpen(conn: *Conn, r: *repl_source.Source, members: *[max_members]?repl_history.Member, standby_name: ?[]const u8) ReplError!u64 {
+        // Announce cut k before its snapshot (#411): a hold installed or
+        // released after this is in the snapshot of cut k + 1 and later,
+        // which its token names. Cuts are numbered under the history lock
+        // the caller holds.
+        const k = r.state.durable_k + 1;
+        const late = fault.mutated("cut-announce-after-snap");
+        if (!late) conn.announceCut(k);
+        test_delay.hit("cut-announced");
         conn.full_cut = true;
         const begun = conn.beginRead(0);
         conn.full_cut = false;
         try begun;
         errdefer conn.rollbackOpen();
+        test_delay.hit("cut-snapped");
+        if (late) conn.announceCut(k);
         for (0..max_members) |m| {
             if (!conn.has(m) or conn.pending & slotBit(m) != 0) continue;
             const h = &conn.cut[m];
@@ -3974,7 +4003,131 @@ pub const Conn = struct {
                 .db = conn.replDb(m) orelse return error.Io,
             };
         }
-        return repl_history.cut(r, members, standby_name);
+        var records: CutRecords = .{};
+        defer records.deinit();
+        try conn.cutRecords(r, &records);
+        const cut_k = try repl_history.cut(r, members, standby_name, records.open[0..records.open_count], records.list.items);
+        repl_state.crashPoint("repl-cut-before-retired");
+        conn.deleteRetired(r);
+        return cut_k;
+    }
+
+    fn announceCut(conn: *Conn, k: u64) void {
+        conn.pageLock();
+        defer conn.pageUnlock();
+        repl_source.atomicMax(&conn.snap.?.repl.cut_k, k);
+    }
+
+    /// A cut's open set and records (#411), with the sidecars whose images
+    /// the `prepared` records borrow.
+    const CutRecords = struct {
+        open: [max_holds]Xid = undefined,
+        open_count: usize = 0,
+        list: std.ArrayList(repl_history.Record) = .empty,
+        arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator),
+        sidecars: [max_holds]?Sidecar = @splat(null),
+
+        fn deinit(cr: *CutRecords) void {
+            for (&cr.sidecars) |*sc| if (sc.*) |*each| each.deinit();
+            cr.list.deinit(std.heap.c_allocator);
+            cr.arena.deinit();
+        }
+    };
+
+    /// The cut's open set O_k, the xids of the holds in state 2 in its
+    /// snapshot, and its records against the open set at `durable_k`
+    /// (decisions 7.5 point 3): `prepared` for O_k - O_(k-1), with the
+    /// images of the live sidecar or else the retired one; `resolved` for
+    /// O_(k-1) - O_k, with the outcome the cut's pages hold. Ascending by
+    /// xid. In the cut's read transaction, under the history lock.
+    fn cutRecords(conn: *Conn, r: *repl_source.Source, out: *CutRecords) ReplError!void {
+        const gpa = std.heap.c_allocator;
+        for (conn.cut_holds) |h| {
+            if (h.state != 2) continue;
+            out.open[out.open_count] = h.xid;
+            out.open_count += 1;
+        }
+        const now = out.open[0..out.open_count];
+        std.mem.sort(Xid, now, {}, xidLess);
+        const prev = r.state.openSet();
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < now.len or j < prev.len) {
+            const order: std.math.Order = if (i == now.len) .gt else if (j == prev.len) .lt else std.mem.order(u8, &now[i], &prev[j]);
+            switch (order) {
+                .eq => {
+                    i += 1;
+                    j += 1;
+                },
+                .lt => {
+                    const record = try conn.preparedRecord(&now[i], out, i);
+                    out.list.append(gpa, .{ .prepared = record }) catch return error.Io;
+                    i += 1;
+                },
+                .gt => {
+                    out.list.append(gpa, .{ .resolved = .{ .xid = prev[j], .outcome = conn.cutOutcome(&prev[j]) } }) catch return error.Io;
+                    j += 1;
+                },
+            }
+        }
+    }
+
+    fn xidLess(_: void, a: Xid, b: Xid) bool {
+        return std.mem.order(u8, &a, &b) == .lt;
+    }
+
+    /// The `prepared` record of `xid` from its sidecar: the live one, else
+    /// the retired one (#411; the content of both is the same, written
+    /// once). The hold in the cut's snapshot was in state 2, so the sidecar
+    /// was durable; the history lock keeps the retired one from deletion
+    /// (`deleteRetired`).
+    fn preparedRecord(conn: *Conn, xid: *const Xid, out: *CutRecords, at: usize) ReplError!repl_history.Prepared {
+        const a = out.arena.allocator();
+        var buf: [1100]u8 = undefined;
+        const live = try sidecarPath(&buf, conn.paths[0], xid, false);
+        const sc_found = readSidecarAt(live, xid) orelse blk: {
+            const retired = try retiredSidecarPath(&buf, conn.paths[0], xid);
+            break :blk readSidecarAt(retired, xid);
+        };
+        out.sidecars[at] = sc_found orelse {
+            conn.log("cut: prepared {x} has no readable sidecar", .{xid});
+            return error.Io;
+        };
+        const sc = &out.sidecars[at].?;
+        const members = a.alloc(repl_history.PreparedMember, sc.nmembers) catch return error.Io;
+        for (sc.members[0..sc.nmembers], members) |sm, *pm| {
+            const pages = a.alloc(repl_history.Page, sm.npages) catch return error.Io;
+            var off = sm.offset;
+            for (pages) |*pg| {
+                pg.* = .{ .pgno = std.mem.readInt(u32, sc.bytes[off..][0..4], .little), .image = sc.bytes[off + 4 ..][0..sm.page_size] };
+                off += 4 + sm.page_size;
+            }
+            pm.* = .{
+                .slot = sm.slot,
+                .page_size = sm.page_size,
+                .ntrunc = sm.ntrunc,
+                .store = sm.store,
+                .base = .{ .pages = sm.base.pages, .trunk = sm.base.trunk, .free = sm.base.free, .cookie = sm.base.cookie, .hash = sm.base.hash },
+                .pages = pages,
+            };
+        }
+        return .{ .xid = xid.*, .number = sc.num, .wmask = sc.wmask, .rmask = sc.rmask, .members = members };
+    }
+
+    /// `xid`'s outcome in the cut's pages, for its `resolved` record:
+    /// informational (the outcome row is authoritative), so a read that
+    /// fails reports `unknown`.
+    fn cutOutcome(conn: *Conn, xid: *const Xid) repl_history.RecordOutcome {
+        for (0..max_members) |m| {
+            if (!conn.has(m) or conn.pending & slotBit(m) != 0) continue;
+            const o = conn.outcomeOn(m, xid) catch return .unknown;
+            switch (o) {
+                .committed => return .committed,
+                .aborted => return .aborted,
+                else => {},
+            }
+        }
+        return .unknown;
     }
 
     /// A member of the cut `replExport` exports: its slot, its schema on
@@ -4036,6 +4189,30 @@ pub const Conn = struct {
             if (conn.has(m)) lives[m] = conn.replLive(m);
         }
         return r.status(&lives) catch error.Io;
+    }
+
+    /// Whether the producer owes a cut that no WAL frame asks for (#411):
+    /// the holds in state 2 now differ from the open set at `durable_k`
+    /// (a prepare or a release changed it), or a prepare's or a
+    /// resolution's token names a cut past `durable_k`.
+    pub fn replCutOwed(conn: *Conn) ReplError!bool {
+        const r = conn.repl orelse return false;
+        _ = try r.lock(true);
+        defer r.unlock();
+        if (r.tokenOwed()) return true;
+        if (fault.mutated("producer-ignores-holds")) return false;
+        var now: [max_holds]Xid = undefined;
+        var n: usize = 0;
+        for (conn.holdsNow()) |h| {
+            if (h.state != 2) continue;
+            now[n] = h.xid;
+            n += 1;
+        }
+        std.mem.sort(Xid, now[0..n], {}, xidLess);
+        const prev = r.state.openSet();
+        if (prev.len != n) return true;
+        for (prev, now[0..n]) |a, b| if (!std.mem.eql(u8, &a, &b)) return true;
+        return false;
     }
 
     /// The cut a commit token names (#364): `repl_history.tokenPosition`
@@ -6225,6 +6402,9 @@ pub const Conn = struct {
                     test_delay.hitm("cut-m", m);
                 }
             }
+            if (full) for (&conn.cut_holds, 0..) |*h, i| {
+                h.* = d.holds[i];
+            };
             if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) == s1) {
                 conn.cut_seq = s1;
                 return headers;
@@ -6908,7 +7088,12 @@ pub const Conn = struct {
             // needs no page update of its own.
             if (conn.replica) @atomicStore(u64, &conn.snap.?.repl.standby_applied_k, conn.replica_k, .seq_cst);
             conn.commitEnded();
-        } else if (conn.prep_xid != null) conn.preparePhaseTwo() else conn.closeWindows(true);
+        } else if (conn.prep_xid != null) {
+            // Negative control of the wake-order check (#411): the WAL
+            // hook's test point as if SQLite ran it before this phase.
+            if (fault.mutated("wal-hook-before-hold")) test_delay.hit("repl-wal-hook");
+            conn.preparePhaseTwo();
+        } else conn.closeWindows(true);
         test_delay.hit("closed");
     }
 
@@ -7423,6 +7608,15 @@ pub const Conn = struct {
         return bufPrintZ(buf, "{s}" ++ sidecar_dir_suffix, .{main_path}) catch error.Io;
     }
 
+    pub const retired_ext = ".zprep-retired";
+
+    /// The retired sidecar of `xid` (#411, decisions 7.5 point 2): renamed
+    /// from the live one on a replication-enabled set, never rewritten.
+    pub fn retiredSidecarPath(buf: []u8, main_path: []const u8, xid: *const Xid) Error![:0]u8 {
+        const hex = hexXid(xid);
+        return bufPrintZ(buf, "{s}" ++ sidecar_dir_suffix ++ "/{s}" ++ retired_ext, .{ main_path, @as([]const u8, &hex) }) catch error.Io;
+    }
+
     pub fn sidecarPath(buf: []u8, main_path: []const u8, xid: *const Xid, tmp: bool) Error![:0]u8 {
         const hex = hexXid(xid);
         return bufPrintZ(buf, "{s}" ++ sidecar_dir_suffix ++ "/{s}" ++ sidecar_ext ++ "{s}", .{ main_path, @as([]const u8, &hex), if (tmp) ".tmp" else "" }) catch error.Io;
@@ -7502,9 +7696,14 @@ pub const Conn = struct {
         return scanSidecars(main_path, out, remove_tmp, null);
     }
 
-    /// The leftover temp files of prepares that failed before their
-    /// sidecar's rename, which the next opener that has the set alone
-    /// removes; for `zova info` (#410).
+    /// Retired prepared resources, for `zova info` and `zova doctor`
+    /// (#410, #411): the ids with a `.zprep.tmp` leftover (a prepare that
+    /// failed before its sidecar's rename, removed by the next opener that
+    /// has the set alone) or a `.zprep-retired` file (a resolved prepare's
+    /// sidecar), each id once even if it has both. Never a live `.zprep`
+    /// sidecar: outstanding prepares are not retired. Diagnostic only:
+    /// deletion follows the durable resolution and export-pin rules
+    /// (`deleteRetired`), never this count.
     pub fn retiredSidecars(main_path: []const u8) Error!usize {
         var retired: usize = 0;
         _ = try scanSidecars(main_path, &.{}, false, &retired);
@@ -7529,8 +7728,17 @@ pub const Conn = struct {
             _ = std.fmt.hexToBytes(&xid, name[0..32]) catch continue;
             if (!std.mem.eql(u8, &hexXid(&xid), name[0..32])) continue;
             const rest = name[32..];
-            if (std.mem.eql(u8, rest, sidecar_ext ++ ".tmp")) {
+            if (std.mem.eql(u8, rest, retired_ext)) {
                 if (retired) |r| r.* += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, rest, sidecar_ext ++ ".tmp")) {
+                // Counted with its id's retired file when there is one.
+                if (retired) |r| {
+                    var buf: [1100]u8 = undefined;
+                    const other = retiredSidecarPath(&buf, main_path, &xid) catch return error.Io;
+                    if (sys.access(other.ptr, sys.F_OK) != 0) r.* += 1;
+                }
                 if (!remove_tmp) continue;
                 var buf: [1100]u8 = undefined;
                 const tmp = bufPrintZ(&buf, "{s}/{s}", .{ dir, name }) catch return error.Io;
@@ -7848,13 +8056,20 @@ pub const Conn = struct {
         } else {
             d.win &= ~w;
             if (idx) |i| {
-                if (err == null) d.holds[i].state = 2 else d.holds[i] = .{};
+                if (err == null) {
+                    d.holds[i].state = 2;
+                    conn.prep_token = conn.holdToken();
+                } else d.holds[i] = .{};
             }
             recomputeHoldMask(d);
         }
         d.commit[conn.slot.?] = .{};
         conn.pageCommit(false);
         conn.pageUnlock();
+        // The hold changes the history's open set (#411). No wake here: the
+        // prepare is a SQLite commit whose frames go to its sidecar, and
+        // SQLite runs the WAL hook (`replWalHook`, which wakes the
+        // producer) after the statement, so after this phase two.
         if (err != null and rolled and wrote) {
             // A sidecar may have become durable before the failure; its
             // hold is gone, so it must not come back at a restart.
@@ -7929,6 +8144,7 @@ pub const Conn = struct {
     /// (`BaseIdentity`, #405), which a commit resolution checks before it
     /// applies anything.
     pub fn prepare(conn: *Conn, xid: Xid) PrepareError!void {
+        conn.prep_token = .{ .history_id = @splat(0), .k = 0 };
         if (c.sqlite3_get_autocommit(conn.db) != 0) return error.Misuse;
         errdefer if (c.sqlite3_get_autocommit(conn.db) == 0) {
             conn.rollbackOpen();
@@ -8086,10 +8302,7 @@ pub const Conn = struct {
                 continue;
             };
             if (found[0] == .unknown) continue;
-            var buf: [1100]u8 = undefined;
-            const path = sidecarPath(&buf, conn.paths[0], &h.xid, false) catch continue;
-            if (sys.unlink(path.ptr) != 0 and std.c._errno().* != sys.ENOENT) continue;
-            protect.syncParent(path) catch continue;
+            conn.dropSidecar(&h.xid) catch continue;
             conn.releaseHold(i, &h.xid) catch continue;
             conn.stats.swept += 1;
             conn.log("sweep: prepare {x} was {s}: hold released", .{ &h.xid, @tagName(found[0]) });
@@ -8135,6 +8348,7 @@ pub const Conn = struct {
     /// (`Stats.identity_mismatches`, `MemberChanged`, nothing applied,
     /// the sidecar and the hold kept).
     pub fn resolveOutcome(conn: *Conn, xid: Xid, commit_it: bool) Error!Resolution {
+        conn.resolve_token = .{ .history_id = @splat(0), .k = 0 };
         if (conn.mode != .cwal or conn.role != .writer or conn.replica or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         try conn.settleHold(&xid);
         const holds = conn.holdsNow();
@@ -8211,10 +8425,7 @@ pub const Conn = struct {
         // The sidecar goes first: a hold without one is resolved, while a
         // sidecar without its hold would come back as a hold after a
         // restart. Both go only once the outcome is durable.
-        var buf: [1100]u8 = undefined;
-        const path = try sidecarPath(&buf, conn.paths[0], &xid, false);
-        if (sys.unlink(path.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
-        try protect.syncParent(path);
+        try conn.dropSidecar(&xid);
         test_delay.hit("resolve-before-release");
         try conn.releaseHold(idx, &xid);
         if (recorded) conn.stats.resolved += 1;
@@ -8294,16 +8505,162 @@ pub const Conn = struct {
         }
     }
 
+    /// Take `xid`'s live sidecar away once its outcome is durable, before
+    /// its hold is released. On a replication-enabled set it is retired
+    /// (renamed `<xid>.zprep-retired`, decisions 7.5 point 2): a cut whose
+    /// snapshot still has the hold reads its images for a `prepared`
+    /// record, and `deleteRetired` removes it once no cut can. Elsewhere it
+    /// is unlinked.
+    fn dropSidecar(conn: *Conn, xid: *const Xid) Error!void {
+        var buf: [1100]u8 = undefined;
+        const path = try sidecarPath(&buf, conn.paths[0], xid, false);
+        if (conn.repl != null and !fault.mutated("retire-unlinks")) {
+            var rbuf: [1100]u8 = undefined;
+            const retired = try retiredSidecarPath(&rbuf, conn.paths[0], xid);
+            if (sys.rename(path.ptr, retired.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+        } else if (sys.unlink(path.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+        try protect.syncParent(path);
+    }
+
+    /// Delete the retired sidecars no cut can need any more (#411,
+    /// decisions 7.5 point 3), under the history lock the caller holds,
+    /// which every cut holds from its announcement to its state store: so
+    /// no cut is reading a `prepared` image meanwhile. A retired sidecar
+    /// of `xid` goes when
+    /// - `xid` is not in the open set at `durable_k`: the envelope that
+    ///   removed it (or none ever had it) is durable;
+    /// - the page has no hold of `xid`, read under the page lock: a hold
+    ///   still there (a resolution between retiring and releasing it) is in
+    ///   the snapshot of the next cut, which reads its images;
+    /// - (R3, #414: no pinned export has a floor at or before that
+    ///   envelope; `exportPinned` goes here.)
+    /// Best effort: what stays is removed by a later call.
+    pub fn deleteRetired(conn: *Conn, r: *repl_source.Source) void {
+        std.debug.assert(r.depth > 0);
+        var ids: [64]Xid = undefined;
+        const n = scanRetired(conn.paths[0], &ids) catch return;
+        var removed = false;
+        var last: [1100]u8 = undefined;
+        var last_len: usize = 0;
+        for (ids[0..@min(n, ids.len)]) |*xid| {
+            if (inOpenSet(r.state.openSet(), xid) and !fault.mutated("retired-delete-early")) continue;
+            if (!fault.mutated("sweep-ignores-holds")) {
+                conn.pageLock();
+                const held = holdOf(&conn.view().holds, xid) != null;
+                conn.pageUnlock();
+                if (held) continue;
+            }
+            const path = retiredSidecarPath(&last, conn.paths[0], xid) catch continue;
+            last_len = path.len;
+            if (sys.unlink(path.ptr) == 0) {
+                removed = true;
+                conn.stats.retired_deleted += 1;
+            }
+        }
+        if (removed) protect.syncParent(last[0..last_len :0]) catch {};
+    }
+
+    fn inOpenSet(set: []const Xid, xid: *const Xid) bool {
+        for (set) |x| if (std.mem.eql(u8, &x, xid)) return true;
+        return false;
+    }
+
+    /// The retired sidecars in `<main>-prep`, at most `out.len`; returns
+    /// how many there are.
+    fn scanRetired(main_path: []const u8, out: []Xid) Error!usize {
+        var dir_buf: [1100]u8 = undefined;
+        const dir = try sidecarDir(&dir_buf, main_path);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return 0,
+            else => return error.Io,
+        };
+        defer handle.close(io);
+        var iterator = handle.iterate();
+        var count: usize = 0;
+        while (iterator.next(io) catch return error.Io) |entry| {
+            const name = entry.name;
+            if (name.len != 32 + retired_ext.len or !std.mem.eql(u8, name[32..], retired_ext)) continue;
+            var xid: Xid = undefined;
+            _ = std.fmt.hexToBytes(&xid, name[0..32]) catch continue;
+            if (!std.mem.eql(u8, &hexXid(&xid), name[0..32])) continue;
+            if (count < out.len) out[count] = xid;
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Delete every retired sidecar (#411): no history needs them. With the
+    /// set held alone, when a history starts or ends (enable, re-mint,
+    /// disable). Best effort.
+    pub fn removeRetired(main_path: []const u8) void {
+        var ids: [64]Xid = undefined;
+        const n = scanRetired(main_path, &ids) catch return;
+        var buf: [1100]u8 = undefined;
+        var any: ?[:0]u8 = null;
+        for (ids[0..@min(n, ids.len)]) |*xid| {
+            const path = retiredSidecarPath(&buf, main_path, xid) catch continue;
+            if (sys.unlink(path.ptr) == 0) any = path;
+        }
+        if (any) |path| protect.syncParent(path) catch {};
+    }
+
+    /// At a writer's open on a replication-enabled set (#411): delete the
+    /// retired sidecars a crash left between a cut's state store and its
+    /// deletion (`deleteRetired`), under the history lock if no cut holds
+    /// it (else the cut deletes them).
+    pub fn sweepRetired(conn: *Conn) void {
+        const r = conn.repl orelse return;
+        if (fault.mutated("sweep-no-lock")) {
+            const depth = r.depth;
+            r.depth = 1;
+            defer r.depth = depth;
+            conn.deleteRetired(r);
+            return;
+        }
+        const locked = r.lock(false) catch return;
+        if (!locked) return;
+        defer r.unlock();
+        conn.deleteRetired(r);
+    }
+
     fn releaseHold(conn: *Conn, idx: usize, xid: *const Xid) Error!void {
-        conn.pageLock();
-        defer conn.pageUnlock();
-        const v = conn.view();
-        if (v.holds[idx].state == 2 and std.mem.eql(u8, &v.holds[idx].xid, xid)) {
+        {
+            conn.pageLock();
+            defer conn.pageUnlock();
+            const v = conn.view();
+            if (v.holds[idx].state != 2 or !std.mem.eql(u8, &v.holds[idx].xid, xid)) return;
             const d = conn.pageBegin();
             d.holds[idx] = .{};
             recomputeHoldMask(d);
             conn.pageCommit(false);
+            conn.resolve_token = conn.holdToken();
         }
+        // The release changes the history's open set (#411), after the
+        // resolution's commit and its WAL hook: wake the producer.
+        conn.wakeProducer("release-no-wake");
+    }
+
+    /// Under the page lock, at a hold's install (state 2) or release: the
+    /// token of the change (#411, decisions 7.5 point 5). Every cut that
+    /// announced itself before this point may have taken its snapshot
+    /// before the change; cut `cut_k + 1` announces after it, so its
+    /// snapshot, and every later one, contains it. The producer owes that
+    /// cut (`want_k`). (none, 0) without a source history.
+    fn holdToken(conn: *Conn) repl_history.Position {
+        if (conn.repl == null) return .{ .history_id = @splat(0), .k = 0 };
+        const sh = &conn.snap.?.repl;
+        const k = @atomicLoad(u64, &sh.cut_k, .seq_cst) + 1;
+        if (!fault.mutated("token-no-want")) repl_source.atomicMax(&sh.want_k, k);
+        return .{ .history_id = sh.cut_history, .k = k };
+    }
+
+    /// Wake the producer after a change of the open set (#411). `mutation`
+    /// names the test mutation that skips it.
+    fn wakeProducer(conn: *Conn, comptime mutation: []const u8) void {
+        const r = conn.repl orelse return;
+        if (fault.mutated(mutation)) return;
+        repl_source.notifyCommit(r.shared);
     }
 
     // -- Online fence recovery -------------------------------------------------------

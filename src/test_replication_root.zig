@@ -30,6 +30,10 @@ test "replication_standby_tests suite" {
     _ = @import("replication_standby_tests.zig");
 }
 
+test "replication_prepare_source_tests suite" {
+    _ = @import("replication_prepare_source_tests.zig");
+}
+
 test "replication_token_tests suite" {
     _ = @import("replication_token_tests.zig");
 }

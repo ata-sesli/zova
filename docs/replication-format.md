@@ -130,9 +130,28 @@ A transaction prepared and resolved between two cuts has no record: the
 pages carry its outcome. Ids are never reused, so an `xid` appears at most
 once in an envelope and identifies one prepared transaction for good. A
 bootstrap export carries a `prepared` record for every transaction in `O_k`
-at its cut. Which cut emits a record, and how a standby stores and applies
-records, are the source's (#411) and the standby's (#416) rules; a standby
-applies an envelope's pages and records as one step.
+at its cut. How a standby stores and applies records is the standby's rule
+(#416); a standby applies an envelope's pages and records as one step.
+
+The source (#411) takes `O_k` from the holds in the cut's snapshot, stores it
+with `durable_k` in the state file (`open`), and compares it with the stored
+`O_(k-1)`. A `prepared` record's images come from the transaction's sidecar.
+A `resolved` record's outcome is the one the cut's snapshot reads from the
+outcome table: a resolution publishes its commit or abort before it releases
+the hold, so a cut without the hold sees the outcome and, for a commit, its
+pages. A resolution renames the sidecar to `<main>-prep/<xid>.zprep-retired`
+before it releases the hold, so a cut whose snapshot still holds the
+transaction can read its images. A retired sidecar is deleted, under the
+history lock, by the cut that stores an open set without it (or by a
+writer's open, which deletes any left by a crash) once no hold has it;
+enabling, re-minting and disabling replication delete all of them. R3
+(#414) adds the export pin to that rule.
+
+A prepare's token is the first cut whose snapshot follows the hold's
+install, and a resolution's the first cut after the hold's release. Each
+cut announces its number in the shared page before it takes its snapshot,
+and the token is the announced number plus one, so the cut it names
+contains the change. Tokens are internal until R5 (#418).
 
 Every record starts with `kind` and `xid` at the same offsets.
 
@@ -341,9 +360,13 @@ waits on the low 32 bits of `commit_seq` with a process-shared futex on
 Linux and a shared compare-and-wait ulock on macOS. An idle
 producer also checks the history once a second without a wake-up.
 
-The producer cuts only while there is something to cut (copy lag or
-archived frames past the last cut), and at most once per minimum cut
-interval: commits within it share one envelope. The interval is the
+The producer cuts only while there is something to cut (copy lag, archived
+frames past the last cut, a prepared hold set that differs from the stored
+open set, or a prepare or resolution token past `durable_k`), and at most
+once per minimum cut interval: commits within it share one envelope. A
+prepare wakes it like a commit (SQLite runs the commit hook after the prepare
+has installed its hold), and so does a hold's release, which comes after the
+resolution's commit (#411). The interval is the
 producer's own option when given, else the state file's
 `min_cut_interval_ms`, else 50 ms.
 
@@ -430,7 +453,10 @@ Slot (offsets in bytes):
 | 124 | 4 | reserved | 0 |
 | 128 | 31 × 64 | members | one record per member slot |
 | 2112 | 32 × 128 | standbys | one record per registered standby (#364); all zero when free |
-| 6208 | 1980 | reserved | 0 |
+| 6208 | 4 | `open_count` | prepared transactions open at cut `durable_k` (#411): 0 through 8, the hold slots |
+| 6212 | 4 | reserved | 0 |
+| 6216 | 8 × 16 | `open` | their ids, `open_count` of them ascending (compared as bytes), each nonzero; the rest 0 |
+| 6344 | 1844 | reserved | 0 |
 | 8188 | 4 | `crc` | `crc32c` of bytes 0 through 8187 |
 
 Member record:
@@ -464,7 +490,11 @@ Standby record (#364):
 
 The standby table and the fields at 112-123 were reserved and zero before
 #364, so a state written before it reads as a history with no registered
-standby. The storage format stays 16.
+standby. The open set was reserved and zero before #411, so a state written
+before it reads as a history with no open prepare, which it was: a
+replication-enabled set refused prepares until then. The open set is stored
+in the same slot as `durable_k`, so the two are always of the same cut. The
+storage format stays 16 and the slot's `format_version` stays 1.
 
 Rules:
 

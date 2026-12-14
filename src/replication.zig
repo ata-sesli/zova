@@ -126,7 +126,9 @@ pub const Producer = struct {
             if (st.invalidation) |inval| return if (inval.reason == .discontinuity) error.ReplicationHistoryDiscontinuity else error.ReplicationHistoryInvalidated;
             const interval_ms = if (self.min_cut_interval_ms != 0) self.min_cut_interval_ms else if (st.min_cut_interval_ms != 0) st.min_cut_interval_ms else zova.Database.default_min_cut_interval_ms;
             const interval_ns = @as(u64, interval_ms) * std.time.ns_per_ms;
-            if (st.copy_lag_bytes == 0 and st.retained_bytes == 0) {
+            if (st.copy_lag_bytes == 0 and st.retained_bytes == 0 and !try cwal_set.replicationCutOwed(conn)) {
+                // Tests: the producer is idle with `seen` (#411 wake tests).
+                cwal_set.hit("producer-idle");
                 cwal_set.waitCommit(conn, seen, idle_check_ns, interval_ns);
                 continue;
             }
