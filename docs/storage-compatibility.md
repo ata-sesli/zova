@@ -906,14 +906,19 @@ batch's write transaction: the index and its table, the table's tracking id
 (`_zova_ct_state.id`) and whether the build owns that tracking (it tracked
 the table itself), the phase (`finishing` from the last batch until the
 build's consumer and owned tracking are removed, after which the row is
-deleted), the target `CREATE INDEX` statement, the last log revision
-consumed and the batch count.
+deleted; also from a cancellation's first transaction until its cleanup),
+the target `CREATE INDEX` statement, the last log revision consumed and the
+batch count.
 
 While a build runs, its index exists as an ordinary partial index whose
 `WHERE` clause is the build's coverage: every SQLite connection maintains
 it and the query planner can use it like any partial index. A build that
 fails or is interrupted leaves its row and that valid partial index;
 dropping the index lets a later build of the same name replace the row.
+A cancellation deletes the index's entries from the top a batch per write
+transaction, lowering the coverage in the same transaction, so its index is
+a valid partial index at every commit too; its row is in `finishing` with
+an index statement that is not the target.
 
 Open validation: `_zova_index_builds` must be absent or have exactly the
 definition above, and no other `_zova_ib_` object may exist in main (the

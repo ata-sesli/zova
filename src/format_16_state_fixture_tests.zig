@@ -453,13 +453,55 @@ fn dumpIndex(allocator: std.mem.Allocator, db: *sqlite.Database, schema: [:0]con
     return .{ .count = stmt.columnInt64(0), .text = try allocator.dupe(u8, stmt.columnText(1)) };
 }
 
+/// Index `index` of `table` holds what it holds built offline with its own
+/// statement (`expectIndexesEqualOffline`); its entry count. `o` is an
+/// attached in-memory database.
+fn expectIndexEqualOffline(db: *sqlite.Database, index: []const u8, table: []const u8) !i64 {
+    const allocator = testing.allocator;
+    const index_sql = blk: {
+        var stmt = try db.prepare("select sql from main.sqlite_master where name = ?1");
+        defer stmt.deinit();
+        try stmt.bindText(1, index);
+        try testing.expectEqual(sqlite.Step.row, try stmt.step());
+        break :blk try allocator.dupe(u8, stmt.columnText(0));
+    };
+    defer allocator.free(index_sql);
+    const table_sql = blk: {
+        var stmt = try db.prepare("select sql from main.sqlite_master where name = ?1");
+        defer stmt.deinit();
+        try stmt.bindText(1, table);
+        try testing.expectEqual(sqlite.Step.row, try stmt.step());
+        break :blk try allocator.dupe(u8, stmt.columnText(0));
+    };
+    defer allocator.free(table_sql);
+
+    const prefix = try std.fmt.allocPrint(allocator, "CREATE INDEX {s} ON ", .{index});
+    defer allocator.free(prefix);
+    try testing.expect(std.mem.startsWith(u8, index_sql, prefix));
+    const statements = try std.fmt.allocPrintSentinel(allocator,
+        \\drop table if exists o.{s};
+        \\CREATE TABLE o.{s};
+        \\insert into o.{s} select * from main.{s};
+        \\CREATE INDEX o.{s} ON {s};
+    , .{ table, table_sql["CREATE TABLE ".len..], table, table, index, index_sql[prefix.len..] }, 0);
+    defer allocator.free(statements);
+    try db.exec(statements);
+
+    const fixture = try dumpIndex(allocator, db, "main", index);
+    defer allocator.free(fixture.text);
+    const offline = try dumpIndex(allocator, db, "o", index);
+    defer allocator.free(offline.text);
+    try testing.expectEqual(offline.count, fixture.count);
+    try testing.expectEqualStrings(offline.text, fixture.text);
+    return fixture.count;
+}
+
 /// Each index, the two interrupted builds' partial indexes with their
 /// coverage predicate and the completed one, holds in its b-tree, entry by
 /// entry and in order, what the same index built offline over the table's
 /// rows holds: the offline oracle is `CREATE INDEX` with the index's own
 /// statement in an in-memory copy of the table.
 fn expectIndexesEqualOffline(main_path: [:0]const u8) !void {
-    const allocator = testing.allocator;
     const Case = struct { index: []const u8, table: []const u8, entries: i64 };
     const cases = [_]Case{
         .{ .index = "user_documents_recent_idx", .table = "user_documents", .entries = 3 },
@@ -469,44 +511,7 @@ fn expectIndexesEqualOffline(main_path: [:0]const u8) !void {
     var db = try sqlite.Database.open(main_path);
     defer db.deinit();
     try db.exec("attach ':memory:' as o");
-    for (cases) |case| {
-        const index_sql = blk: {
-            var stmt = try db.prepare("select sql from main.sqlite_master where name = ?1");
-            defer stmt.deinit();
-            try stmt.bindText(1, case.index);
-            try testing.expectEqual(sqlite.Step.row, try stmt.step());
-            break :blk try allocator.dupe(u8, stmt.columnText(0));
-        };
-        defer allocator.free(index_sql);
-        const table_sql = blk: {
-            var stmt = try db.prepare("select sql from main.sqlite_master where name = ?1");
-            defer stmt.deinit();
-            try stmt.bindText(1, case.table);
-            try testing.expectEqual(sqlite.Step.row, try stmt.step());
-            break :blk try allocator.dupe(u8, stmt.columnText(0));
-        };
-        defer allocator.free(table_sql);
-
-        const prefix = try std.fmt.allocPrint(allocator, "CREATE INDEX {s} ON ", .{case.index});
-        defer allocator.free(prefix);
-        try testing.expect(std.mem.startsWith(u8, index_sql, prefix));
-        const statements = try std.fmt.allocPrintSentinel(allocator,
-            \\drop table if exists o.{s};
-            \\CREATE TABLE o.{s};
-            \\insert into o.{s} select * from main.{s};
-            \\CREATE INDEX o.{s} ON {s};
-        , .{ case.table, table_sql["CREATE TABLE ".len..], case.table, case.table, case.index, index_sql[prefix.len..] }, 0);
-        defer allocator.free(statements);
-        try db.exec(statements);
-
-        const fixture = try dumpIndex(allocator, &db, "main", case.index);
-        defer allocator.free(fixture.text);
-        const offline = try dumpIndex(allocator, &db, "o", case.index);
-        defer allocator.free(offline.text);
-        try testing.expectEqual(case.entries, fixture.count);
-        try testing.expectEqual(offline.count, fixture.count);
-        try testing.expectEqualStrings(offline.text, fixture.text);
-    }
+    for (cases) |case| try testing.expectEqual(case.entries, try expectIndexEqualOffline(&db, case.index, case.table));
     try db.exec("detach o");
     try expectRows(&db, "pragma integrity_check", "ok");
 }
@@ -556,4 +561,72 @@ fn expectBuildsSurvive(comptime stem: []const u8, members: []const Member) !void
 test "format-16 state fixtures: interrupted builds keep their rows and partial indexes, equal to the offline oracle, through open" {
     try expectBuildsSurvive(set_b.stem, &set_b.members);
     if (cwal_set.available) try expectBuildsSurvive(set_a.stem, &set_a.members);
+}
+
+const interrupted = [_]struct { name: []const u8, table: []const u8 }{
+    .{ .name = "user_documents_recent_idx", .table = "user_documents" },
+    .{ .name = "user_settings_value_idx", .table = "user_settings" },
+};
+
+/// Resume (or cancel) both interrupted builds of a copy of the set through
+/// a 2.0 handle to the end, a batch of 1 so each takes several steps.
+fn finishInterrupted(copy: *const Copy, cancel: bool) !void {
+    var db = try copy.open();
+    defer db.deinit();
+    for (interrupted) |b| {
+        const opts: online.Options = .{ .initial_batch = 1, .min_batch = 1, .max_batch = 1, .max_duty_percent = 100 };
+        const build = if (cancel)
+            try online.Build.cancelBuild(testing.allocator, &db.sqlite_db, db.tracker.?, b.name, opts)
+        else
+            try online.Build.resumeBuild(testing.allocator, &db.sqlite_db, db.tracker.?, b.name, opts);
+        defer build.deinit();
+        var steps: usize = 0;
+        while (!try build.step()) : (steps += 1) {
+            if (steps > 1000) return error.TooManySteps;
+            try expectRows(&db.sqlite_db, "pragma main.integrity_check", "ok");
+        }
+        // A cancellation deletes one entry a batch, then drops the index.
+        if (cancel) try testing.expect(steps >= 2);
+    }
+}
+
+fn expectResumed(comptime stem: []const u8, members: []const Member) !void {
+    var copy = try Copy.init(stem, members);
+    defer copy.deinit();
+    try finishInterrupted(&copy, false);
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var db = try sqlite.Database.open(try copy.path(&main_buffer, main_member));
+    defer db.deinit();
+    try expectRows(&db, build_rows_sql, "");
+    try expectRows(&db, indexes_sql, "user_documents_recent_idx|CREATE INDEX user_documents_recent_idx ON user_documents(created_at_unix DESC, title) WHERE word_count > 20;" ++
+        "user_documents_words_idx|CREATE INDEX user_documents_words_idx ON user_documents(word_count DESC, title COLLATE NOCASE);" ++
+        "user_settings_value_idx|CREATE INDEX user_settings_value_idx ON user_settings(value DESC)");
+    try expectRows(&db, "select count(*) from _zova_ct_consumers where name like '\\_zova\\_index\\_build:%' escape '\\'", "0");
+    try db.exec("attach ':memory:' as o");
+    for (interrupted) |b| try testing.expect(try expectIndexEqualOffline(&db, b.name, b.table) > 0);
+    try db.exec("detach o");
+    try expectRows(&db, "pragma integrity_check", "ok");
+}
+
+fn expectCancelled(comptime stem: []const u8, members: []const Member) !void {
+    var copy = try Copy.init(stem, members);
+    defer copy.deinit();
+    try finishInterrupted(&copy, true);
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var db = try sqlite.Database.open(try copy.path(&main_buffer, main_member));
+    defer db.deinit();
+    try expectRows(&db, build_rows_sql, "");
+    try expectRows(&db, indexes_sql, "user_documents_words_idx|CREATE INDEX user_documents_words_idx ON user_documents(word_count DESC, title COLLATE NOCASE)");
+    try expectRows(&db, "select count(*) from _zova_ct_consumers where name like '\\_zova\\_index\\_build:%' escape '\\'", "0");
+    try expectRows(&db, "pragma integrity_check", "ok");
+}
+
+test "format-16 state fixtures: a 2.0 handle resumes both interrupted builds to the offline index" {
+    try expectResumed(set_b.stem, &set_b.members);
+    if (cwal_set.available) try expectResumed(set_a.stem, &set_a.members);
+}
+
+test "format-16 state fixtures: a 2.0 handle cancels both interrupted builds a batch at a time" {
+    try expectCancelled(set_b.stem, &set_b.members);
+    if (cwal_set.available) try expectCancelled(set_a.stem, &set_a.members);
 }

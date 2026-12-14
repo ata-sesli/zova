@@ -876,6 +876,13 @@ pub const Tracker = struct {
     pub fn unregister(self: *Tracker, id: Id, name: []const u8) Error!void {
         try self.db.beginDeclared(Footprint.main);
         errdefer self.db.rollback() catch {};
+        try self.removeConsumer(id, name);
+        try self.db.commit();
+    }
+
+    /// `unregister` in the caller's write transaction (the online index
+    /// builder's cancellation, #417): `NoConsumer` if there is none.
+    pub fn removeConsumer(self: *Tracker, id: Id, name: []const u8) Error!void {
         try self.requireState(id);
         var stmt = try self.db.prepare("delete from main._zova_ct_consumers where id = ?1 and name = ?2");
         defer stmt.deinit();
@@ -883,7 +890,6 @@ pub const Tracker = struct {
         try stmt.bindText(2, name);
         try stmt.expectDone();
         if (self.db.changes() == 0) return error.NoConsumer;
-        try self.db.commit();
     }
 
     const Live = struct { pos: i64, head: i64, incarnation: i64, registration: i64 };
