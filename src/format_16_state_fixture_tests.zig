@@ -627,3 +627,47 @@ test "format-16 state fixtures: a 2.0 handle resumes both interrupted builds to 
     try expectResumed(set_b.stem, &set_b.members);
     if (cwal_set.available) try expectResumed(set_a.stem, &set_a.members);
 }
+
+/// Cancel both interrupted builds of a copy of the set through a 2.0
+/// handle, a batch of 1, integrity_check after every step: each index and
+/// row goes, no build consumer is left, owned tracking goes and the
+/// application's stays; the completed index and the retained files are
+/// unchanged.
+fn expectCancelled(comptime stem: []const u8, members: []const Member) !void {
+    const digest = try fixtureDigest(stem, members);
+    var copy = try Copy.init(stem, members);
+    defer copy.deinit();
+    {
+        var db = try copy.open();
+        defer db.deinit();
+        for (interrupted) |b| {
+            const opts: online.Options = .{ .initial_batch = 1, .min_batch = 1, .max_batch = 1, .max_duty_percent = 100 };
+            const build = try online.Build.cancelBuild(testing.allocator, &db.sqlite_db, db.tracker.?, b.name, opts);
+            defer build.deinit();
+            var steps: usize = 0;
+            while (!try build.step()) : (steps += 1) {
+                if (steps > 1000) return error.TooManySteps;
+                try expectRows(&db.sqlite_db, "pragma main.integrity_check", "ok");
+            }
+            // One entry a batch, then the drop.
+            try testing.expect(steps >= 2);
+        }
+    }
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var db = try sqlite.Database.open(try copy.path(&main_buffer, main_member));
+    defer db.deinit();
+    try expectRows(&db, build_rows_sql, "");
+    try expectRows(&db, indexes_sql, "user_documents_words_idx|CREATE INDEX user_documents_words_idx ON user_documents(word_count DESC, title COLLATE NOCASE)");
+    try expectRows(&db, "select id || ',' || name from _zova_ct_consumers order by id, name", "1,app");
+    try expectRows(&db, "select id from _zova_ct_state order by id", "1");
+    try db.exec("attach ':memory:' as o");
+    try testing.expectEqual(@as(i64, 14), try expectIndexEqualOffline(&db, "user_documents_words_idx", "user_documents"));
+    try db.exec("detach o");
+    try expectRows(&db, "pragma integrity_check", "ok");
+    try testing.expectEqual(digest, try fixtureDigest(stem, members));
+}
+
+test "format-16 state fixtures: a 2.0 handle cancels both interrupted builds a batch at a time" {
+    try expectCancelled(set_b.stem, &set_b.members);
+    if (cwal_set.available) try expectCancelled(set_a.stem, &set_a.members);
+}

@@ -1,9 +1,9 @@
 //! Online index build (#412, I1): an ordinary SQLite index built in index
 //! key order while writers keep writing, driven by the table's change
 //! tracking log (#408), with deferred uniqueness (#415, I2), resumable from
-//! its durable state and built on CWAL sets (#417, I3a). Internal: the
-//! public API is I4 (#419); cancellation and replication are the rest of
-//! I3 (#417).
+//! its durable state, built on CWAL sets and cancelled in bounded batches
+//! (#417, I3a and I3b). Internal: the public API is I4 (#419); the kill
+//! matrix and replication are the rest of I3 (#417).
 //!
 //! The index exists from the start as a partial index whose predicate is the
 //! coverage `[W AND] entry < bound`: SQLite itself maintains every entry
@@ -47,14 +47,38 @@
 //!           final write transaction probes the rest and declares UNIQUE
 //!           (from then on SQLite enforces it). It is a batch for the
 //!           costs, pauses and state, and starts the `finishing` phase.
-//!   refuse: one write transaction drops the index and its state row, then
-//!           the consumer and owned tracking go. The drop frees the index's
-//!           pages under the write lock, O(index pages), not held to the
-//!           batch budget; I3's bounded cancellation replaces it (#417).
+//!   refuse: the build becomes its cancellation (below), whose last step
+//!           fails with `Constraint`.
 //!
 //! A consumer expiry during the checks scans again. The durable state does
 //! not change: until the declaration, the row is in phase `building` with
 //! the UNIQUE target statement, and the index is a valid non-unique one.
+//!
+//! Cancellation (`Build.cancel`, `Build.cancelBuild`): the index's entries
+//! go from the top in index order, a batch per write transaction, so the
+//! write lock is held as for a build's batch and every committed state is a
+//! valid partial index.
+//!
+//!   first : one write transaction sets the phase `finishing` (passing owned
+//!           tracking to another build of the table, as at the end of a
+//!           build), releases the consumer, and deletes the first batch:
+//!           from then on the statement is never the target.
+//!   batch : reads the top `batch` + 1 entries through the imposter in
+//!           reverse index order, deletes the top `batch` by their whole
+//!           entry (the imposter's key), and lowers the coverage to the
+//!           lowest entry deleted: `[W AND] entry < B'`. With no more than
+//!           `batch` left, it deletes them all and stores the coverage `0`.
+//!   drop  : the next transaction drops the empty index, O(1) pages; then
+//!           the cleanup removes owned tracking and the row.
+//!
+//! A cancellation in progress is phase `finishing` with a coverage, which
+//! no build writes (a build's `finishing` statement is its target). It is
+//! recognized positively: the bound read from the statement must render it
+//! again byte for byte (or the coverage is `0`), the row's table must be
+//! the target's, and the consumer must be released; anything else is
+//! refused with `IndexChanged`, writing nothing. Resume refuses it. A row
+//! whose index is gone (the drop committed, the cleanup did not) is
+//! cleanup only.
 //!
 //! A changed row's run entry is stale, so the changed-row table keeps every
 //! row changed since the snapshot (popped or not) for the whole build. Its
@@ -71,7 +95,7 @@
 //! revision consumed and the batch count. A failed or interrupted build
 //! leaves its row and its valid partial index; `Build.resumeBuild`
 //! continues it from the row and the index's statement alone, in any
-//! process, and the cancellation (I3) reads them too.
+//! process, and `Build.cancelBuild` cancels it from them.
 //!
 //! Tracking (#408): the build tracks an untracked table itself and owns
 //! that tracking; on a tracked table it only adds its consumer, named
@@ -98,7 +122,7 @@
 //! Main only (#476): a build's table must be in main. An index named in
 //! another schema, or a table found only outside main (a bound store, an
 //! attached or temp database), is refused with `InvalidArgument` before
-//! anything is written, by `start` and `resumeBuild`. Tracking and the
+//! anything is written, by `start`, `resumeBuild` and `cancelBuild`. Tracking and the
 //! build state are main's (C3); other members' tables are post-2.0.
 //!
 //! Pauses (`max_duty_percent`): after a batch that read writers' changes
@@ -289,6 +313,36 @@ pub const Mutation = enum {
     /// execution of the build registered the consumer again past this
     /// one's.
     consumer_takeover_unchecked,
+    /// `row-identity-unchecked`: resume and cancellation take a row whose
+    /// table is not its target statement's table.
+    row_identity_unchecked,
+    /// `cancel-bound-not-lowered`: a cancellation batch deletes the top
+    /// entries but leaves the coverage as it was.
+    cancel_bound_not_lowered,
+    /// `cancel-deletes-below-bound`: a cancellation batch also deletes the
+    /// entry just below its new bound.
+    cancel_deletes_below_bound,
+    /// `cancel-first-batch-skipped`: the cancellation's first transaction
+    /// sets `finishing` and releases the consumer but deletes nothing, so
+    /// its statement stays what it was.
+    cancel_first_batch_skipped,
+    /// `cancel-drop-nonempty`: a cancellation drops the index in its first
+    /// transaction, whatever it holds.
+    cancel_drop_nonempty,
+    /// `cancel-skips-byte-check`: a cancellation resumed in `finishing`
+    /// takes the bound it read without rendering it again and comparing.
+    cancel_skips_byte_check,
+    /// `cancel-finishing-full-accepted`: a unique build's complete,
+    /// undeclared statement in `finishing` (no state a build or a
+    /// cancellation commits) is taken as complete.
+    cancel_finishing_full_accepted,
+    /// `cancel-consumer-unchecked`: a cancellation resumed in `finishing`
+    /// with a coverage is accepted while the build's consumer is
+    /// registered (its first transaction releases it).
+    cancel_consumer_unchecked,
+    /// `cancel-stale-by-table`: a cancellation takes a row as stale when
+    /// its table has no index of its name, even if another table has one.
+    cancel_stale_by_table,
 
     // Mutations of code outside a build, selected through `test_mutation`.
 
@@ -421,6 +475,10 @@ pub const Stats = struct {
     /// Entries appended from the snapshot run and from the backlog.
     run_entries: u64 = 0,
     backlog_entries: u64 = 0,
+    /// Cancellation batches (also counted in `batches`) and the entries
+    /// they deleted.
+    cancel_batches: u64 = 0,
+    cancel_entries: u64 = 0,
     /// Snapshots taken: one, plus one per consumer expiry.
     snapshots: u64 = 0,
     /// Writer exclusion of the longest batch and of all batches (from
@@ -551,7 +609,14 @@ pub const Build = struct {
     /// write transaction that declares UNIQUE).
     /// `cleanup`: a resumed build in `finishing` (`resumeBuild`), whose
     /// consumer, owned tracking and state row are left to remove.
-    pub const Phase = enum { batches, scan, late, cleanup };
+    /// `cancel`: the index's entries go, a batch at a time from the top,
+    /// then the index (`cancel`, `cancelBuild`); then `cleanup`'s work.
+    pub const Phase = enum { batches, scan, late, cleanup, cancel };
+
+    /// What a cancellation's index holds: no entry (its coverage is `0`),
+    /// the entries below `bound`, or every entry (its statement is the
+    /// target, or the target without UNIQUE).
+    pub const Extent = enum { empty, partial, complete };
 
     /// Probe rounds before the final transaction probes what is left.
     pub const max_late_rounds = 16;
@@ -624,6 +689,14 @@ pub const Build = struct {
     /// Test-only (`pause-in-transaction`): the pause to take inside the
     /// next batch's transaction.
     pause_inside_ns: u64 = 0,
+    /// Cancellation: the first transaction (phase `finishing`, the
+    /// consumer released) is still to commit.
+    cancel_first: bool = false,
+    /// Cancellation: what the index holds.
+    extent: Extent = .empty,
+    /// The cancellation refuses a unique build: its last step fails with
+    /// `Constraint`.
+    refusing: bool = false,
     done: bool = false,
     stats: Stats = .{},
     last: BatchCosts = .{},
@@ -798,11 +871,7 @@ pub const Build = struct {
         errdefer allocator.destroy(self);
         errdefer self.freeFields();
         try self.setStatement(p);
-        const table_sql = blk: {
-            const t = try mainTable(allocator, db, p, options.mutation) orelse return error.IndexChanged;
-            self.table = t.name;
-            break :blk t.sql;
-        };
+        const table_sql = try self.loadTable(p, &row);
         defer allocator.free(table_sql);
         try self.readLayout(p, table_sql);
 
@@ -811,12 +880,13 @@ pub const Build = struct {
         if (try indexStatement(allocator, db, self.name, self.table)) |stored| {
             self.stored_sql = stored;
             if (row.finishing) {
+                // A cancellation is `finishing` with a coverage: refused.
                 if (!std.mem.eql(u8, stored, self.target_sql) and options.mutation != .resume_finishing_any_sql) return error.IndexChanged;
                 kind = .cleanup;
             } else if (self.unique and std.mem.eql(u8, stored, self.full_sql)) {
                 kind = .checks;
             } else {
-                self.bound = try self.readBound(stored);
+                self.bound = try self.readBound(stored, options.mutation != .resume_skips_byte_check);
             }
         } else {
             // The index is gone: a stale row, for the cancellation.
@@ -869,11 +939,24 @@ pub const Build = struct {
         return self;
     }
 
+    /// The table of the target statement, as stored, and its statement
+    /// (owned). `IndexChanged` if it is gone or is not the row's table.
+    fn loadTable(self: *Build, p: *const Parsed, row: *const BuildRow) Error![]u8 {
+        const t = try mainTable(self.allocator, self.db, p, self.options.mutation) orelse return error.IndexChanged;
+        self.table = t.name;
+        if (!std.ascii.eqlIgnoreCase(row.table_name, t.name) and self.options.mutation != .row_identity_unchecked) {
+            self.allocator.free(t.sql);
+            return error.IndexChanged;
+        }
+        return t.sql;
+    }
+
     /// The bound in `stored`, the index's statement with a coverage: null
     /// for the coverage `0`. Each column's literal follows the first of its
     /// comparisons (`<column> COLLATE <c> <op> `), a column without one is
-    /// NULL; the bound must render the statement again byte for byte.
-    fn readBound(self: *Build, stored: []const u8) Error!?[][]u8 {
+    /// NULL; the bound must render the statement again byte for byte
+    /// (`check`; false only under a mutation).
+    fn readBound(self: *Build, stored: []const u8, check: bool) Error!?[][]u8 {
         const a = self.allocator;
         const zero = try self.render(writeCoverageSql, .{@as(?[]const []const u8, null)});
         defer a.free(zero);
@@ -910,7 +993,7 @@ pub const Build = struct {
                 from = end;
             } else bound[i] = try a.dupe(u8, "NULL");
         }
-        if (self.options.mutation != .resume_skips_byte_check) {
+        if (check) {
             const again = try self.render(writeCoverageSql, .{@as(?[]const []const u8, bound)});
             defer a.free(again);
             if (!std.mem.eql(u8, again, stored)) return error.IndexChanged;
@@ -934,6 +1017,141 @@ pub const Build = struct {
         }
         if (db.changes() != 1) return error.IndexChanged;
         try db.commit();
+    }
+
+    /// Cancel the build of index `name` that an earlier execution left, or
+    /// continue its cancellation after a failure or a kill (I3, #417).
+    /// `step` deletes the index's entries a batch at a time from the top,
+    /// each batch lowering the coverage to the entries left in the same
+    /// write transaction, so every committed state is a valid partial
+    /// index; then it drops the empty index, and the consumer, owned
+    /// tracking and the row go. Runs its own transactions; the caller has
+    /// none open.
+    ///
+    /// The row and the index's statement say where it is:
+    ///   building, a coverage, or the target without UNIQUE; finishing
+    ///   with the target: not cancelled yet. The first transaction sets
+    ///   `finishing`, releases the consumer (passing owned tracking to
+    ///   another build of the table first) and deletes the first batch.
+    ///   finishing with a coverage: a cancellation, recognized only if its
+    ///   bound renders the statement again byte for byte (`0` when the
+    ///   entries are all gone) and the consumer is released.
+    ///   no index of its name: the drop committed; cleanup only.
+    /// Anything else, a row whose table is not its target's, an index on
+    /// another table, is refused with `IndexChanged` before any write; no
+    /// row of that name, or a table outside main, with `InvalidArgument`.
+    pub fn cancelBuild(allocator: std.mem.Allocator, db: *sqlite.Database, tracker: *Tracker, name: []const u8, options: Options) Error!*Build {
+        try checkCall(db, options);
+        var poll: ShortPoll = undefined;
+        try poll.install(db, options.mutation);
+        defer poll.restore();
+        var row = (try BuildRow.read(allocator, db, name)) orelse return error.InvalidArgument;
+        defer row.deinit(allocator);
+        var parsed = try parseCreateIndex(allocator, row.target_sql);
+        defer parsed.deinit(allocator);
+        const p = &parsed;
+
+        const self = try create(allocator, db, tracker, options);
+        errdefer allocator.destroy(self);
+        errdefer self.freeFields();
+        try self.setStatement(p);
+        self.id = row.tracking_id;
+        // Owned tracking is the row's id while it exists, whatever the
+        // table is called now.
+        self.owns_tracking = row.owns_tracking and try self.trackingExists();
+        // Main only (#476), before the stale check: a row naming a table
+        // outside main is refused, never cleaned up.
+        if (try mainTable(allocator, db, p, options.mutation)) |t| {
+            allocator.free(t.name);
+            allocator.free(t.sql);
+        }
+
+        const stale = if (options.mutation == .cancel_stale_by_table) blk: {
+            const st = try indexStatement(allocator, db, self.name, row.table_name);
+            defer if (st) |t| allocator.free(t);
+            break :blk st == null;
+        } else try nameType(db, self.name) == null;
+        if (stale) {
+            self.table = try allocator.dupe(u8, row.table_name);
+            self.phase = .cleanup;
+            return self;
+        }
+
+        const table_sql = try self.loadTable(p, &row);
+        defer allocator.free(table_sql);
+        try self.readLayout(p, table_sql);
+        self.stored_sql = (try indexStatement(allocator, db, self.name, self.table)) orelse return error.IndexChanged;
+        try self.renderLists();
+        const stored = self.stored_sql;
+        const zero = try self.render(writeCoverageSql, .{@as(?[]const []const u8, null)});
+        defer allocator.free(zero);
+        self.cancel_first = true;
+        if (!row.finishing) {
+            if (std.mem.eql(u8, stored, zero)) {
+                self.extent = .empty;
+            } else if (self.unique and std.mem.eql(u8, stored, self.full_sql)) {
+                self.extent = .complete;
+            } else {
+                self.bound = try self.readBound(stored, options.mutation != .resume_skips_byte_check);
+                self.extent = .partial;
+            }
+        } else if (std.mem.eql(u8, stored, self.target_sql)) {
+            self.extent = .complete;
+        } else if (std.mem.eql(u8, stored, self.full_sql)) {
+            // A unique build stores this only in `building`.
+            if (options.mutation != .cancel_finishing_full_accepted) return error.IndexChanged;
+            self.extent = .complete;
+        } else {
+            // A cancellation, past its first transaction.
+            self.cancel_first = false;
+            if (std.mem.eql(u8, stored, zero)) {
+                self.extent = .empty;
+            } else {
+                self.bound = try self.readBound(stored, options.mutation != .cancel_skips_byte_check);
+                self.extent = .partial;
+            }
+            if (options.mutation != .cancel_consumer_unchecked and try self.consumerRegistered()) return error.IndexChanged;
+        }
+        self.phase = .cancel;
+        return self;
+    }
+
+    /// Cancel this build: its next steps delete the index as `cancelBuild`
+    /// does. Nothing is written until the next step. A build already done
+    /// or cleaning up has nothing to cancel.
+    pub fn cancel(self: *Build) Error!void {
+        if (self.done or self.phase == .cancel or self.phase == .cleanup) return;
+        const zero = try self.render(writeCoverageSql, .{@as(?[]const []const u8, null)});
+        defer self.allocator.free(zero);
+        self.extent = if (std.mem.eql(u8, self.stored_sql, zero))
+            .empty
+        else if (std.mem.eql(u8, self.stored_sql, self.full_sql) or std.mem.eql(u8, self.stored_sql, self.target_sql))
+            .complete
+        else
+            .partial;
+        self.phase = .cancel;
+        self.cancel_first = true;
+    }
+
+    /// Whether the build's tracking id still exists.
+    fn trackingExists(self: *Build) Error!bool {
+        var st = self.tracker.status(self.allocator, self.id) catch |err| switch (err) {
+            error.NotTracked => return false,
+            else => return err,
+        };
+        st.deinit(self.allocator);
+        return true;
+    }
+
+    /// Whether the build's consumer is registered on its tracking.
+    fn consumerRegistered(self: *Build) Error!bool {
+        var st = self.tracker.status(self.allocator, self.id) catch |err| switch (err) {
+            error.NotTracked => return false,
+            else => return err,
+        };
+        defer st.deinit(self.allocator);
+        for (st.consumers) |con| if (std.mem.eql(u8, con.name, self.consumer)) return true;
+        return false;
     }
 
     pub fn deinit(self: *Build) void {
@@ -978,9 +1196,9 @@ pub const Build = struct {
     /// outside any transaction, so a failure or a caller stopping between
     /// steps finds the build as between any two batches.
     pub fn step(self: *Build) Error!bool {
-        if (self.done) return true;
         if (self.refused) return error.Constraint;
-        if (self.exhausted) return error.Expired;
+        if (self.done) return true;
+        if (self.exhausted and self.phase != .cancel) return error.Expired;
         const now = monotonicNs();
         var paused: u64 = 0;
         var pause_at: u64 = 0;
@@ -997,6 +1215,7 @@ pub const Build = struct {
         try poll.install(self.db, self.options.mutation);
         defer poll.restore();
         if (self.phase == .cleanup) return self.finish();
+        if (self.phase == .cancel) return self.cancelStep();
         if (self.violation != null) return self.refuse();
         if (self.unique) {
             // The checks without the write lock. A consumer expiry during
@@ -1510,6 +1729,214 @@ pub const Build = struct {
         return hi == null;
     }
 
+    // ------------------------------------------------------------ cancel
+
+    /// One cancellation step: a batch, then (after the drop) the cleanup.
+    /// A refused unique build's last step fails with `Constraint`.
+    fn cancelStep(self: *Build) Error!bool {
+        const t0 = monotonicNs();
+        const dropped = try self.cancelOnce();
+        const elapsed = self.hold_ns;
+        self.stats.max_wait_ns = @max(self.stats.max_wait_ns, monotonicNs() - t0 - elapsed);
+        self.stats.batches += 1;
+        self.stats.cancel_batches += 1;
+        self.stats.total_batch_ns += elapsed;
+        self.stats.max_batch_ns = @max(self.stats.max_batch_ns, elapsed);
+        self.adapt(elapsed);
+        if (!dropped) {
+            // No log to tell whether writers wait: leave them the lock
+            // after every batch.
+            const d: u64 = self.options.max_duty_percent;
+            self.resume_ns = monotonicNs() + elapsed * (100 - d) / d;
+            return false;
+        }
+        _ = try self.finish();
+        if (self.refusing) {
+            self.refused = true;
+            return error.Constraint;
+        }
+        return true;
+    }
+
+    /// One cancellation batch, in one write transaction on main: the first
+    /// also sets `finishing` and releases the consumer. It deletes the top
+    /// `batch` entries and stores the coverage of the entries left (`0`
+    /// when none is), or drops the index once it is empty. True when the
+    /// index is dropped.
+    fn cancelOnce(self: *Build) Error!bool {
+        const db = self.db;
+        const a = self.allocator;
+        const mutation = self.options.mutation;
+        self.last = .{ .target = self.batch };
+        const asked = monotonicNs();
+        try db.beginDeclared(Footprint.main);
+        const held = monotonicNs();
+        self.last.wait_ns = held - asked;
+        self.last.held_at_ns = held;
+        var imposter = false;
+        errdefer {
+            db.rollback() catch {};
+            if (imposter) resetImposter(db);
+        }
+        // The index must be the one this execution last wrote: another
+        // execution's batch or cancellation stops this one.
+        const root = try self.indexRoot();
+        var owns = self.owns_tracking;
+        if (self.cancel_first) {
+            self.tracker.removeConsumer(self.id, self.consumer) catch |err| switch (err) {
+                error.NoConsumer, error.NotTracked => {},
+                else => return err,
+            };
+            owns = try self.writeState(self.consumed, true);
+        }
+        var extent = self.extent;
+        var dropped = false;
+        var stored: ?[]u8 = null;
+        errdefer if (stored) |t| a.free(t);
+        var deleted: usize = 0;
+        if (self.cancel_first and mutation == .cancel_first_batch_skipped) {
+            // Nothing deleted.
+        } else if (extent == .empty or mutation == .cancel_drop_nonempty) {
+            const sql = try self.render(writeDropIndexOnly, .{});
+            defer a.free(sql);
+            try db.exec(sql);
+            dropped = true;
+        } else {
+            try setImposter(db, self, root, &imposter);
+            const top = try self.deleteTop(self.batch);
+            deleted = top.deleted;
+            defer if (top.bound) |b| freeLiterals(a, b);
+            if (mutation == .cancel_bound_not_lowered) {
+                stored = try a.dupe(u8, self.stored_sql);
+            } else {
+                const coverage = try self.render(writeCoverage, .{@as(?[]const []const u8, top.bound)});
+                defer a.free(coverage);
+                stored = try self.setIndexSql(coverage, null);
+            }
+            extent = if (top.bound != null) .partial else .empty;
+        }
+        const t4 = monotonicNs();
+        try db.commit();
+        const t5 = monotonicNs();
+        if (imposter) resetImposter(db);
+        imposter = false;
+        self.hold_ns = t5 - held;
+        self.last.commit_ns = t5 - t4;
+        self.last.hold_ns = self.hold_ns;
+        self.last.entries = deleted;
+        self.stats.wait_total_ns += self.last.wait_ns;
+        self.stats.commit_ns += self.last.commit_ns;
+        self.stats.cancel_entries += deleted;
+        if (stored) |t| {
+            a.free(self.stored_sql);
+            self.stored_sql = t;
+            stored = null;
+        }
+        self.owns_tracking = owns;
+        self.cancel_first = false;
+        self.extent = extent;
+        return dropped;
+    }
+
+    const Top = struct {
+        deleted: usize,
+        /// The lowest entry deleted, as SQL literals: the new bound. Null
+        /// when no entry is left.
+        bound: ?[][]u8,
+    };
+
+    /// Delete the top `n` entries through the imposter: read the top n + 1
+    /// in reverse index order, then delete the first n one at a time by
+    /// their whole entry (NULL-safe, through the imposter's key). If there
+    /// were no more than n, all go.
+    fn deleteTop(self: *Build, n: u32) Error!Top {
+        const a = self.allocator;
+        const m = self.columns.len;
+        const want: usize = @as(usize, n) + 1;
+        var values: std.ArrayList(?*c.sqlite3_value) = .empty;
+        defer {
+            for (values.items) |v| c.sqlite3_value_free(v);
+            values.deinit(a);
+        }
+        var bound: ?[][]u8 = null;
+        errdefer if (bound) |b| freeLiterals(a, b);
+        var got: usize = 0;
+        {
+            const sql = try self.render(writeCancelTop, .{});
+            defer a.free(sql);
+            var stmt = try self.db.prepare(sql);
+            defer stmt.deinit();
+            try stmt.bindInt64(1, @intCast(want));
+            while (try stmt.step() == .row) : (got += 1) {
+                for (0..m) |i| {
+                    const v = c.sqlite3_value_dup(c.sqlite3_column_value(stmt.handle, @intCast(i))) orelse return error.OutOfMemory;
+                    values.append(a, v) catch |err| {
+                        c.sqlite3_value_free(v);
+                        return err;
+                    };
+                }
+                if (got + 1 == n) {
+                    const lits = try a.alloc([]u8, m);
+                    var filled: usize = 0;
+                    errdefer {
+                        for (lits[0..filled]) |l| a.free(l);
+                        a.free(lits);
+                    }
+                    while (filled < m) : (filled += 1) lits[filled] = try a.dupe(u8, stmt.columnText(@intCast(m + filled)));
+                    bound = lits;
+                }
+            }
+        }
+        // No more than n: every entry goes, and no bound is left.
+        if (got < want) {
+            if (bound) |b| freeLiterals(a, b);
+            bound = null;
+        }
+        const count = if (got < want or self.options.mutation == .cancel_deletes_below_bound) got else n;
+        const sql = try self.render(writeCancelDelete, .{});
+        defer a.free(sql);
+        var stmt = try self.db.prepare(sql);
+        defer stmt.deinit();
+        for (0..count) |r| {
+            for (0..m) |i| {
+                if (c.sqlite3_bind_value(stmt.handle, @intCast(i + 1), values.items[r * m + i]) != c.SQLITE_OK) return error.SqliteError;
+            }
+            try stmt.expectDone();
+            if (self.db.changes() != 1) return error.Corrupt;
+            try stmt.reset();
+        }
+        return .{ .deleted = count, .bound = bound };
+    }
+
+    /// Test-only: EXPLAIN QUERY PLAN of the cancellation's read and delete
+    /// (both go through the imposter's key, without a sort), in a read
+    /// transaction of its own.
+    pub fn cancelPlan(self: *Build, allocator: std.mem.Allocator) Error![]u8 {
+        try self.db.begin();
+        var imposter = false;
+        defer {
+            self.db.rollback() catch {};
+            if (imposter) resetImposter(self.db);
+        }
+        const root = try self.indexRoot();
+        try setImposter(self.db, self, root, &imposter);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        inline for (.{ writeCancelTop, writeCancelDelete }) |f| {
+            const inner = try self.render(f, .{});
+            defer self.allocator.free(inner);
+            const sql = try std.mem.concatWithSentinel(allocator, u8, &.{ "explain query plan ", inner }, 0);
+            defer allocator.free(sql);
+            var stmt = try self.db.prepare(sql);
+            defer stmt.deinit();
+            while (try stmt.step() == .row) {
+                try out.appendSlice(allocator, stmt.columnText(3));
+                try out.append(allocator, '\n');
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
     /// The consumer's window, in a write transaction that writes what it
     /// read. Only this execution moves its consumer, to no more than it
     /// consumed: a position past that is another execution's registration
@@ -1690,7 +2117,7 @@ pub const Build = struct {
     /// run; the final transaction (`declareOnce`) probes the rest.
     fn checkUnlocked(self: *Build) Error!Checked {
         switch (self.phase) {
-            .batches, .cleanup => return .locked,
+            .batches, .cleanup, .cancel => return .locked,
             .scan => {
                 if (try self.scanOnce()) |key| return .{ .duplicate = .{ .at = .scan, .key = key } };
                 return .round;
@@ -1841,46 +2268,26 @@ pub const Build = struct {
         self.late_window = 0;
     }
 
-    /// Refuse a unique build with `Constraint`: one write transaction drops
-    /// the index and the build state row (passing owned tracking to another
-    /// build of the table first); then the consumer and owned tracking go.
-    /// The drop frees the index's pages under the write lock, O(index
-    /// pages), and is not held to the batch budget; I3's bounded
-    /// cancellation replaces it (#417).
+    /// Refuse a unique build with `Constraint`: the build becomes its
+    /// cancellation, which deletes the index a batch at a time (`cancel`);
+    /// its last step fails with `Constraint`, and so does every step after.
+    /// A kill meanwhile leaves a cancellation for `cancelBuild`.
     fn refuse(self: *Build) Error!bool {
-        const db = self.db;
-        {
+        if (self.options.mutation == .unique_declared_on_violation) {
+            const db = self.db;
             try db.beginDeclared(Footprint.main);
             errdefer db.rollback() catch {};
             _ = try self.indexRoot();
             self.owns_tracking = try self.writeState(self.consumed, true);
-            if (self.options.mutation == .unique_declared_on_violation) {
-                try self.storeIndexSql(self.target_sql, null);
-            } else {
-                const sql = try self.render(writeDropIndexOnly, .{});
-                defer self.allocator.free(sql);
-                try db.exec(sql);
-            }
-            const sql = try self.render(writeFinish, .{});
-            defer self.allocator.free(sql);
-            try db.exec(sql);
+            try self.storeIndexSql(self.target_sql, null);
             try db.commit();
+            self.refused = true;
+            _ = try self.finish();
+            return error.Constraint;
         }
-        // As after a finished build's last batch: a failed cleanup is not
-        // tried again.
-        self.refused = true;
-        try self.dropTemp();
-        self.tracker.unregister(self.id, self.consumer) catch |err| switch (err) {
-            error.NoConsumer, error.NotTracked => {},
-            else => return err,
-        };
-        if (self.owns_tracking and !try self.othersConsume()) {
-            self.tracker.untrack(self.id) catch |err| switch (err) {
-                error.NotTracked => {},
-                else => return err,
-            };
-        }
-        return error.Constraint;
+        self.refusing = true;
+        try self.cancel();
+        return self.cancelStep();
     }
 
     /// The first duplicate key, as SQL literals: of the first snapshot's
@@ -2045,6 +2452,32 @@ pub const Build = struct {
             try self.writeKeyEqual(w, i, col.expr, std.fmt.bufPrint(&buf, "x.e{d}", .{i}) catch unreachable);
         }
         try w.writeAll(") > 1 limit 1");
+    }
+
+    /// The top ?1 entries in reverse index order, each with its columns as
+    /// SQL literals.
+    fn writeCancelTop(self: *Build, w: *std.Io.Writer) !void {
+        try w.writeAll("select ");
+        try writeList(w, "", 'e', self.columns.len);
+        for (0..self.columns.len) |i| {
+            var buf: [16]u8 = undefined;
+            try w.writeAll(", ");
+            try writeLiteralOf(w, std.fmt.bufPrint(&buf, "e{d}", .{i}) catch unreachable);
+        }
+        try w.print(" from main._zova_ib_imp_{x} order by ", .{self.tag});
+        for (0..self.columns.len) |i| {
+            if (i != 0) try w.writeAll(", ");
+            try self.writeX(w, "", i);
+            try self.writeColl(w, i);
+            if (!self.columns[i].desc) try w.writeAll(" DESC");
+        }
+        try w.writeAll(" limit ?1");
+    }
+
+    /// Delete the entry ?1, ?2, ...: equal in every column, NULL-safe.
+    fn writeCancelDelete(self: *Build, w: *std.Io.Writer) !void {
+        try w.print("delete from main._zova_ib_imp_{x} where ", .{self.tag});
+        for (0..self.columns.len) |i| try w.print("{s}e{d} IS ?{d}", .{ if (i == 0) "" else " AND ", i, i + 1 });
     }
 
     fn writeDropIndexOnly(self: *Build, w: *std.Io.Writer) !void {

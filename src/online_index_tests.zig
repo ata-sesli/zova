@@ -2263,7 +2263,22 @@ test "online index: a refusal that cannot take the write lock is tried again" {
     try testing.expectEqual(online.Violation.At.scan, build.violation.?.at);
     try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from sqlite_schema where name = 'ix'", .{}));
     try other.exec("commit");
-    try testing.expectError(error.Constraint, build.step());
+    const entries = try m.int("select count(*) from t", .{});
+    // The refusal deletes the index a batch at a time; every state between
+    // is a valid index.
+    var steps: usize = 0;
+    while (true) : (steps += 1) {
+        if (steps > 100) return error.TooManySteps;
+        const done = build.step() catch |err| {
+            try testing.expectEqual(error.Constraint, err);
+            break;
+        };
+        try testing.expect(!done);
+        try testing.expect(build.last.entries <= 16);
+        try testing.expect(try integrityOk(m.db));
+    }
+    try testing.expect(steps >= 200 / 16);
+    try testing.expectEqual(@as(u64, @intCast(entries)), build.stats.cancel_entries);
     try testing.expectError(error.Constraint, build.step());
     try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from sqlite_schema where name = 'ix'", .{}));
     try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from _zova_index_builds", .{}));
@@ -2400,7 +2415,7 @@ fn uniqueResumed(u: UniqueSpec, stop: UniqueStop, dup: bool, mutation: online.Mu
                 .batches => if (steps == 3) .batches else .scan,
                 .scan => .scan,
                 .late => .late,
-                .cleanup => unreachable,
+                .cleanup, .cancel => unreachable,
             };
             if (at == stop and (stop != .scan or build.phase == .scan)) break;
             try testing.expect(!try build.step());
@@ -2866,6 +2881,564 @@ test "online index: on CWAL, a prepare held on main makes a batch Busy at once; 
     try testing.expect(try equalsCopy(&m, specs[0]));
 }
 
+// ------------------------------------------------------------ cancel
+
+/// Where a build is when it is cancelled.
+const CancelAt = enum {
+    /// Right after its start: coverage `0`.
+    started,
+    /// After some batches: a coverage with a bound.
+    partial,
+    /// Stopped in `finishing` with the target, as its last batch leaves it.
+    complete,
+};
+
+const CancelCase = struct {
+    at: CancelAt = .partial,
+    rows: u32 = 400,
+    batch: u32 = 37,
+    writes: u32 = 8,
+    seed: u64 = 1,
+    pretracked: bool = false,
+    /// Cancel the running build (`cancel`) instead of a new execution
+    /// (`cancelBuild`).
+    live: bool = false,
+    /// Kill and cancel again (`cancelBuild`) before every this many steps.
+    /// 0: never.
+    again_every: u32 = 0,
+    mutation: online.Mutation = .none,
+};
+
+/// The entries of `main.ix`, 0 when it is gone.
+fn ixEntries(m: *Conn) !i64 {
+    const d = dumpIndex(testing.allocator, m.db, "main", "ix") catch |err| return if (err == error.NoIndex) 0 else err;
+    testing.allocator.free(d.text);
+    return d.count;
+}
+
+/// Cancel a build of `spec` under writes. False if a check failed: the
+/// index valid after every step (integrity_check compares it with the
+/// table under its coverage), no batch deleting more than a batch, the
+/// consumer gone after the first, and at the end the index, the row, the
+/// consumer and owned tracking gone.
+fn cancelCase(spec: Spec, cc: CancelCase) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(spec.shape));
+    var w: Workload = .{ .rng = .init(cc.seed), .shape = spec.shape, .rows = cc.rows };
+    if (spec.unique) try uniqueFill(&m, spec.shape, cc.rows) else try w.fill(&m);
+    const budgets: tracking.Budgets = .{ .keys = 1 << 30, .bytes = 1 << 40 };
+    if (cc.pretracked) _ = try m.tracker.track("t", budgets);
+    var sql_buf: [512]u8 = undefined;
+    const sql = try std.fmt.bufPrint(&sql_buf, "CREATE {s}INDEX ix ON t({s}){s}{s}", .{ if (spec.unique) "UNIQUE " else "", spec.cols, if (spec.where != null) " WHERE " else "", spec.where orelse "" });
+    const options: online.Options = .{ .initial_batch = cc.batch, .min_batch = cc.batch, .max_batch = cc.batch, .max_duty_percent = 100, .mutation = cc.mutation };
+    var current: ?*online.Build = null;
+    defer if (current) |b| b.deinit();
+    {
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, sql, options)).?;
+        current = build;
+        switch (cc.at) {
+            .started => {},
+            .partial => for (0..3) |_| {
+                try w.burst(&m, cc.writes);
+                try testing.expect(!try build.step());
+            },
+            // A unique build stops with its coverage complete, before its
+            // scan; another runs to the end.
+            .complete => if (spec.unique) {
+                while (build.phase == .batches) {
+                    try w.burst(&m, cc.writes);
+                    try testing.expect(!try build.step());
+                }
+            } else try build.run(),
+        }
+    }
+    if (cc.at == .complete and !spec.unique) {
+        current.?.deinit();
+        current = null;
+        try killedFinishing(&m, cc.pretracked);
+    }
+    if (cc.live and current != null) {
+        try current.?.cancel();
+    } else {
+        if (current) |b| b.deinit();
+        current = null;
+        try w.burst(&m, cc.writes);
+        current = try online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "ix", options);
+    }
+    if (!try integrityOk(m.db)) return false;
+    var steps: u32 = 0;
+    var deleted: u64 = 0;
+    while (true) : (steps += 1) {
+        if (steps > 10_000) return error.TooManyBatches;
+        if (cc.again_every != 0 and steps % cc.again_every == 0 and steps != 0) {
+            deleted += current.?.stats.cancel_entries;
+            current.?.deinit();
+            current = null;
+            try w.burst(&m, cc.writes);
+            if (!try integrityOk(m.db)) return false;
+            current = try online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "ix", options);
+        }
+        const build = current.?;
+        try w.burst(&m, cc.writes);
+        const done = try build.step();
+        if (!try integrityOk(m.db)) return false;
+        if (build.last.entries > cc.batch) return false;
+        // The first transaction released the consumer.
+        if (try m.int("select count(*) from _zova_ct_consumers", .{}) != 0) return false;
+        if (done) break;
+    }
+    deleted += current.?.stats.cancel_entries;
+    try w.burst(&m, cc.writes);
+    if (!try integrityOk(m.db)) return false;
+    if (try m.int("select count(*) from sqlite_schema where name = 'ix'", .{}) != 0) return false;
+    if (try m.int("select count(*) from _zova_index_builds", .{}) != 0) return false;
+    if (cc.pretracked) {
+        _ = try m.tracker.idOf("t");
+    } else {
+        try testing.expectError(error.NotTracked, m.tracker.idOf("t"));
+    }
+    // A complete index of a few hundred entries takes several batches.
+    if (cc.at == .complete and deleted <= cc.batch) return false;
+    return true;
+}
+
+/// After a build of `ix` ran to the end: the state a kill after its last
+/// batch (or its declaration), before the cleanup, leaves. The row in
+/// `finishing` with the index's statement, the consumer registered, and
+/// the tracking owned unless `pretracked`.
+fn killedFinishing(m: *Conn, pretracked: bool) !void {
+    const id = if (pretracked) try m.tracker.idOf("t") else try m.tracker.track("t", .{ .keys = 1 << 30, .bytes = 1 << 40 });
+    const target = try indexSql(testing.allocator, m.db, "main", "ix");
+    defer testing.allocator.free(target);
+    var row_buf: [256]u8 = undefined;
+    var stmt = try m.db.prepare(try std.fmt.bufPrintSentinel(&row_buf, "insert into _zova_index_builds values ('ix', 't', {d}, {d}, 'finishing', ?1, 0, 9)", .{ id, @intFromBool(!pretracked) }, 0));
+    defer stmt.deinit();
+    try stmt.bindText(1, target);
+    try stmt.expectDone();
+    _ = try m.tracker.register(id, "_zova_index_build:ix", .{}, 0);
+}
+
+test "online index: every shape's build cancels to nothing, a valid index at every batch, under writes" {
+    for (specs) |spec| {
+        for ([_]CancelAt{ .started, .partial, .complete }) |at| {
+            for ([_]u64{ 1, 2 }) |seed| {
+                testing.expect(try cancelCase(spec, .{ .at = at, .seed = seed, .pretracked = seed == 2, .live = seed == 2 })) catch |err| {
+                    std.debug.print("spec {s} at {s} seed {d} failed\n", .{ spec.name, @tagName(at), seed });
+                    return err;
+                };
+            }
+        }
+    }
+}
+
+test "online index: a cancellation killed and cancelled again, repeatedly, ends the same" {
+    for ([_]Spec{ specs[0], specs[1], specs[2], specs[4], specs[6], specs[7] }) |spec| {
+        for ([_]CancelAt{ .partial, .complete }) |at| {
+            for ([_]u32{ 1, 2 }) |every| {
+                testing.expect(try cancelCase(spec, .{ .at = at, .again_every = every, .rows = 250, .batch = 20, .pretracked = every == 2 })) catch |err| {
+                    std.debug.print("spec {s} at {s} every {d} failed\n", .{ spec.name, @tagName(at), every });
+                    return err;
+                };
+            }
+        }
+    }
+}
+
+test "online index: a unique build cancels from its batches, its checks or declared" {
+    for (unique_specs) |u| {
+        for ([_]CancelAt{ .started, .partial, .complete }) |at| {
+            testing.expect(try cancelCase(u.spec, .{ .at = at, .rows = 300, .writes = 0 })) catch |err| {
+                std.debug.print("{s} at {s} failed\n", .{ u.spec.name, @tagName(at) });
+                return err;
+            };
+        }
+        testing.expect(try declaredCancelled(u, .none)) catch |err| {
+            std.debug.print("{s} declared failed\n", .{u.spec.name});
+            return err;
+        };
+    }
+}
+
+/// A unique build stopped declared (`finishing`, the UNIQUE target, the
+/// consumer registered) and cancelled, killed after its first transaction,
+/// cancelled again: never resumable as a build after the first.
+fn declaredCancelled(u: UniqueSpec, mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(u.spec.shape));
+    try uniqueFill(&m, u.spec.shape, 300);
+    var sql_buf: [256]u8 = undefined;
+    const sql = try uniqueSql(&sql_buf, u.spec);
+    var options = fixed_25;
+    options.mutation = mutation;
+    {
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, sql, options)).?;
+        defer build.deinit();
+        try build.run();
+    }
+    // The state a kill after the declaration leaves.
+    try killedFinishing(&m, false);
+    {
+        const build = try online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "ix", options);
+        defer build.deinit();
+        try testing.expectEqual(online.Build.Extent.complete, build.extent);
+        if (try build.step()) return false;
+    }
+    if (!try integrityOk(m.db)) return false;
+    // Not the declared index any more: resume refuses it.
+    if (online.Build.resumeBuild(testing.allocator, m.db, m.tracker, "ix", options)) |b| {
+        b.deinit();
+        return false;
+    } else |err| if (err != error.IndexChanged) return err;
+    if (try m.int("select count(*) from _zova_ct_consumers", .{}) != 0) return false;
+    const build = try online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "ix", options);
+    defer build.deinit();
+    while (!try build.step()) if (!try integrityOk(m.db)) return false;
+    if (try m.int("select count(*) from sqlite_schema where name = 'ix'", .{}) != 0) return false;
+    if (try m.int("select count(*) from _zova_index_builds", .{}) != 0) return false;
+    try testing.expectError(error.NotTracked, m.tracker.idOf("t"));
+    return true;
+}
+
+test "online index: a cancellation deletes a batch per transaction, then drops the empty index" {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try uniqueFill(&m, .ipk, 200);
+    {
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, fixed_25)).?;
+        defer build.deinit();
+        for (0..4) |_| try testing.expect(!try build.step());
+    }
+    const entries = try ixEntries(&m);
+    try testing.expectEqual(@as(i64, 100), entries);
+    const build = try online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "ix", fixed_25);
+    defer build.deinit();
+    var left = entries;
+    while (!try build.step()) {
+        const now = try ixEntries(&m);
+        try testing.expectEqual(@max(left - 25, 0), now);
+        left = now;
+    }
+    // 100 entries: four batches of 25, the drop.
+    try testing.expectEqual(@as(u64, 100), build.stats.cancel_entries);
+    try testing.expectEqual(@as(u64, 5), build.stats.cancel_batches);
+    try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from sqlite_schema where name = 'ix'", .{}));
+}
+
+test "online index: the cancellation reads and deletes through the index key, without a sort" {
+    for (specs) |spec| {
+        var m = try Conn.memory();
+        defer m.deinit();
+        try m.db.exec(ddl(spec.shape));
+        var w: Workload = .{ .rng = .init(3), .shape = spec.shape, .rows = 100 };
+        try w.fill(&m);
+        var sql_buf: [512]u8 = undefined;
+        const sql = try std.fmt.bufPrint(&sql_buf, "CREATE INDEX ix ON t({s}){s}{s}", .{ spec.cols, if (spec.where != null) " WHERE " else "", spec.where orelse "" });
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, sql, fixed_25)).?;
+        defer build.deinit();
+        try testing.expect(!try build.step());
+        const plan = try build.cancelPlan(testing.allocator);
+        defer testing.allocator.free(plan);
+        testing.expect(std.mem.indexOf(u8, plan, "TEMP B-TREE") == null and std.mem.indexOf(u8, plan, "USING PRIMARY KEY (e0=?") != null) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ spec.name, plan });
+            return err;
+        };
+    }
+}
+
+/// Whether every refusal of `cancelBuild` refuses and writes nothing.
+fn cancelRefused(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try uniqueFill(&m, .ipk, 200);
+    try m.db.exec("CREATE TABLE t2(id INTEGER PRIMARY KEY, a INT, b TEXT, c REAL)");
+    var options = fixed_25;
+    options.mutation = mutation;
+    {
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
+        defer build.deinit();
+        for (0..3) |_| try testing.expect(!try build.step());
+    }
+    const Case = struct {
+        fn refused(cm: *Conn, opts: online.Options, name: []const u8, expected: anyerror) !bool {
+            var buf: [4096]u8 = undefined;
+            const was = try resumeState(cm, &buf);
+            if (online.Build.cancelBuild(testing.allocator, cm.db, cm.tracker, name, opts)) |b| {
+                // Accepted: run it, so that what it writes shows.
+                defer b.deinit();
+                b.run() catch {};
+                return false;
+            } else |err| if (err != expected) return err;
+            var now_buf: [4096]u8 = undefined;
+            try testing.expectEqualStrings(was, try resumeState(cm, &now_buf));
+            return true;
+        }
+    };
+    // No build of that name; an open transaction.
+    if (!try Case.refused(&m, options, "iy", error.InvalidArgument)) return false;
+    try m.db.exec("begin");
+    if (!try Case.refused(&m, options, "ix", error.InvalidArgument)) return false;
+    try m.db.exec("rollback");
+    // A building coverage it does not write.
+    const stored = try indexSql(testing.allocator, m.db, "main", "ix");
+    defer testing.allocator.free(stored);
+    {
+        const damaged = try std.mem.replaceOwned(u8, testing.allocator, stored, " OR ", " OR  ");
+        defer testing.allocator.free(damaged);
+        try setIxSql(&m, damaged);
+        if (!try Case.refused(&m, options, "ix", error.IndexChanged)) return false;
+        try setIxSql(&m, stored);
+    }
+    // The row's table is not its target's.
+    try m.db.exec("update _zova_index_builds set table_name = 't2'");
+    if (!try Case.refused(&m, options, "ix", error.IndexChanged)) return false;
+    try m.db.exec("update _zova_index_builds set table_name = 't'");
+    // A renamed table: no stale row.
+    try m.db.exec("alter table t rename to u");
+    if (!try Case.refused(&m, options, "ix", error.IndexChanged)) return false;
+    try m.db.exec("alter table u rename to t");
+    try setIxSql(&m, stored);
+    // A unique target's undeclared complete statement in `finishing`.
+    {
+        try m.db.exec("update _zova_index_builds set phase = 'finishing', target_sql = 'CREATE UNIQUE INDEX ix ON t(b COLLATE NOCASE DESC, a, c DESC)'");
+        try setIxSql(&m, ix_sql);
+        if (!try Case.refused(&m, options, "ix", error.IndexChanged)) return false;
+        try setIxSql(&m, stored);
+        try m.db.exec("update _zova_index_builds set phase = 'building', target_sql = '" ++ ix_sql ++ "'");
+    }
+    // An index of that name on another table.
+    {
+        try m.db.exec("alter table t rename to u");
+        try m.db.exec("alter table t2 rename to t");
+        if (!try Case.refused(&m, options, "ix", error.IndexChanged)) return false;
+        try m.db.exec("alter table t rename to t2");
+        try m.db.exec("alter table u rename to t");
+        // SQLite quotes the renamed table in the index's statement.
+        try setIxSql(&m, stored);
+    }
+    // A cancellation, past its first transaction: `finishing` with a
+    // coverage, the consumer released.
+    {
+        const build = try online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "ix", options);
+        defer build.deinit();
+        try testing.expect(!try build.step());
+    }
+    const cancelling = try indexSql(testing.allocator, m.db, "main", "ix");
+    defer testing.allocator.free(cancelling);
+    try testing.expect(!std.mem.eql(u8, cancelling, stored));
+    {
+        const damaged = try std.mem.replaceOwned(u8, testing.allocator, cancelling, " OR ", " OR  ");
+        defer testing.allocator.free(damaged);
+        try setIxSql(&m, damaged);
+        if (!try Case.refused(&m, options, "ix", error.IndexChanged)) return false;
+        try setIxSql(&m, cancelling);
+    }
+    // The consumer registered again.
+    {
+        const id = try m.int("select tracking_id from _zova_index_builds", .{});
+        _ = try m.tracker.register(id, "_zova_index_build:ix", .{}, 0);
+        if (!try Case.refused(&m, options, "ix", error.IndexChanged)) return false;
+        try m.tracker.unregister(id, "_zova_index_build:ix");
+    }
+    // And resume refuses the cancellation.
+    if (online.Build.resumeBuild(testing.allocator, m.db, m.tracker, "ix", options)) |b| {
+        b.deinit();
+        return false;
+    } else |err| if (err != error.IndexChanged) return err;
+    // Recognized, it ends.
+    const build = try online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "ix", options);
+    defer build.deinit();
+    try build.run();
+    return try integrityOk(m.db) and try m.int("select count(*) from sqlite_schema where name = 'ix'", .{}) == 0;
+}
+
+test "online index: cancellation refuses a state it did not write, and writes nothing" {
+    try testing.expect(try cancelRefused(.none));
+}
+
+// A stale row (the drop committed, the cleanup did not): the cancellation
+// only cleans up.
+test "online index: a cancellation after the drop only cleans up" {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try uniqueFill(&m, .ipk, 100);
+    {
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, fixed_25)).?;
+        defer build.deinit();
+        try testing.expect(!try build.step());
+    }
+    const id = try m.tracker.idOf("t");
+    try m.tracker.unregister(id, "_zova_index_build:ix");
+    try m.db.exec("update _zova_index_builds set phase = 'finishing'");
+    try m.db.exec("drop index ix");
+    const build = try online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "ix", fixed_25);
+    defer build.deinit();
+    try testing.expect(try build.step());
+    try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from _zova_index_builds", .{}));
+    try testing.expectError(error.NotTracked, m.tracker.idOf("t"));
+}
+
+/// A cancellation stopped with the table renamed: refused, or under
+/// `cancel-stale-by-table` the row is deleted and the index stays.
+fn renamedCancelRefused(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try uniqueFill(&m, .ipk, 100);
+    var options = fixed_25;
+    options.mutation = mutation;
+    {
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
+        defer build.deinit();
+        try testing.expect(!try build.step());
+    }
+    try m.db.exec("alter table t rename to u");
+    if (online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "ix", options)) |b| {
+        defer b.deinit();
+        b.run() catch {};
+    } else |err| if (err != error.IndexChanged) return err;
+    return try m.int("select count(*) from _zova_index_builds", .{}) == 1;
+}
+
+/// A cancellation's first transaction, killed: resume must not take the
+/// complete index for a finished build.
+fn firstBatchCounts(mutation: online.Mutation) !bool {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try uniqueFill(&m, .ipk, 100);
+    var options = fixed_25;
+    options.mutation = mutation;
+    {
+        const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
+        defer build.deinit();
+        try build.run();
+    }
+    try killedFinishing(&m, false);
+    {
+        const build = try online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "ix", options);
+        defer build.deinit();
+        try testing.expect(!try build.step());
+    }
+    if (online.Build.resumeBuild(testing.allocator, m.db, m.tracker, "ix", options)) |b| {
+        b.deinit();
+        return false;
+    } else |err| if (err != error.IndexChanged) return err;
+    return true;
+}
+
+test "online index: cancel mutations are detected" {
+    expecting_failure = true;
+    defer expecting_failure = false;
+    for ([_]online.Mutation{ .cancel_bound_not_lowered, .cancel_deletes_below_bound }) |mutation| {
+        const detected = if (cancelCase(specs[0], .{ .mutation = mutation, .rows = 200, .batch = 10 })) |ok| !ok else |_| true;
+        testing.expect(detected) catch |err| {
+            std.debug.print("mutation {s} not detected\n", .{@tagName(mutation)});
+            return err;
+        };
+    }
+    // The first batch dropping a complete index: one batch, no entry
+    // deleted in bounded batches.
+    try testing.expect(!try cancelCase(specs[0], .{ .at = .complete, .mutation = .cancel_drop_nonempty, .rows = 200 }));
+    try testing.expect(try firstBatchCounts(.none));
+    try testing.expect(!try firstBatchCounts(.cancel_first_batch_skipped));
+    for ([_]online.Mutation{ .cancel_skips_byte_check, .cancel_finishing_full_accepted, .cancel_consumer_unchecked, .row_identity_unchecked, .resume_skips_byte_check, .cancel_stale_by_table }) |mutation| {
+        const detected = if (cancelRefused(mutation)) |ok| !ok else |_| true;
+        testing.expect(detected) catch |err| {
+            std.debug.print("mutation {s} not detected\n", .{@tagName(mutation)});
+            return err;
+        };
+    }
+    try testing.expect(try renamedCancelRefused(.none));
+    try testing.expect(!try renamedCancelRefused(.cancel_stale_by_table));
+    try testing.expect(!try declaredCancelled(unique_specs[0], .cancel_first_batch_skipped));
+}
+
+test "online index: on CWAL, a cancellation under another handle's writes, killed and cancelled again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Spec{ specs[0], specs[2], specs[6] }) |spec| {
+        var w: Workload = .{ .rng = .init(23), .shape = spec.shape, .rows = 300 };
+        var s: CwalSet = undefined;
+        try s.init(spec.shape, &w);
+        defer s.deinit();
+        var m = s.conn();
+        var wc = s.writerConn();
+        var sql_buf: [512]u8 = undefined;
+        const sql = try std.fmt.bufPrint(&sql_buf, "CREATE INDEX ix ON t({s}){s}{s}", .{ spec.cols, if (spec.where != null) " WHERE " else "", spec.where orelse "" });
+        {
+            const build = (try online.Build.start(testing.allocator, m.db, m.tracker, sql, fixed_25)).?;
+            defer build.deinit();
+            for (0..4) |_| {
+                try w.burst(&wc, 8);
+                try testing.expect(!try build.step());
+            }
+        }
+        var current: ?*online.Build = try online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "ix", fixed_25);
+        defer if (current) |b| b.deinit();
+        var steps: usize = 0;
+        while (true) : (steps += 1) {
+            if (steps > 1000) return error.TooManySteps;
+            if (steps % 2 == 1) {
+                current.?.deinit();
+                current = null;
+                try w.burst(&wc, 8);
+                current = try online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "ix", fixed_25);
+            }
+            try w.burst(&wc, 8);
+            if (try current.?.step()) break;
+            try testing.expect(try integrityOk(m.db));
+        }
+        try testing.expect(try integrityOk(m.db));
+        try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from sqlite_schema where name = 'ix'", .{}));
+        try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from _zova_index_builds", .{}));
+    }
+}
+
+test "online index: on CWAL, a prepare held on main makes a cancellation batch Busy at once" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var w: Workload = .{ .rng = .init(24), .shape = .ipk, .rows = 300 };
+    var s: CwalSet = undefined;
+    try s.init(.ipk, &w);
+    defer s.deinit();
+    var m = s.conn();
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, fixed_25)).?;
+    defer build.deinit();
+    for (0..3) |_| try testing.expect(!try build.step());
+    try build.cancel();
+    try testing.expect(!try build.step());
+
+    // A prepare holding the store member: the batches go on.
+    const on_store: zova.PreparedXid = @splat(0x43);
+    try s.writer.beginPreparable(.{ .writes = &.{CwalSet.store_member} });
+    try s.writer.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
+    try s.writer.prepareTransaction(on_store);
+    try testing.expect(!try build.step());
+
+    // A prepare holding main: refused at once, nothing written.
+    const on_main: zova.PreparedXid = @splat(0x44);
+    try s.preparer.beginPreparable(.{ .writes = &.{.main} });
+    try s.preparer.exec("INSERT INTO t(id, a, b, c) VALUES (100000, 1, 'zz', 0.5)");
+    try s.preparer.prepareTransaction(on_main);
+    var before_buf: [4096]u8 = undefined;
+    const before = try resumeState(&m, &before_buf);
+    const t0 = nowNs();
+    try testing.expectError(error.Busy, build.step());
+    try testing.expect(nowNs() - t0 < std.time.ns_per_s);
+    var after_buf: [4096]u8 = undefined;
+    try testing.expectEqualStrings(before, try resumeState(&m, &after_buf));
+    try testing.expect(try integrityOk(m.db));
+
+    try testing.expect((try s.db.resolvePrepared(on_main, .commit)).recorded);
+    try testing.expect((try s.db.resolvePrepared(on_store, .commit)).recorded);
+    try build.run();
+    try testing.expect(try integrityOk(m.db));
+    try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from sqlite_schema where name = 'ix'", .{}));
+}
+
 // ------------------------------------------------------------ main only
 
 /// Every object, build row and consumer of the set, and the store's
@@ -2887,7 +3460,8 @@ fn setState(m: *Conn, schema: []const u8) ![]u8 {
 /// On a connection with a table `u` in `schema` only (a bound store or an
 /// attached database) and the build state in main: true if `start` (the
 /// index named or not in that schema) and `resumeBuild` of a row naming
-/// `u` refuse with `InvalidArgument` and write nothing.
+/// `u` refuse with `InvalidArgument` and write nothing; so does
+/// `cancelBuild` of that row.
 fn nonMainRefused(m: *Conn, schema: []const u8, mutation: online.Mutation) !bool {
     var options = fixed_25;
     options.mutation = mutation;
@@ -2908,6 +3482,17 @@ fn nonMainRefused(m: *Conn, schema: []const u8, mutation: online.Mutation) !bool
     }
     // A row naming `u`, as no start writes it, with its index there.
     if (online.Build.resumeBuild(testing.allocator, m.db, m.tracker, "iu", options)) |b| {
+        defer b.deinit();
+        b.run() catch {};
+        return false;
+    } else |err| if (err != error.InvalidArgument) return false;
+    {
+        const now = try setState(m, schema);
+        defer testing.allocator.free(now);
+        if (!std.mem.eql(u8, before, now)) return false;
+    }
+    // Nor cancelled: its row is not cleaned up as stale.
+    if (online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "iu", options)) |b| {
         defer b.deinit();
         b.run() catch {};
         return false;
@@ -2963,4 +3548,31 @@ test "online index: on CWAL, a table in a bound store is refused, writing nothin
     defer build.deinit();
     try build.run();
     try testing.expect(try equalsCopy(&m, specs[0]));
+}
+
+/// `cancelBuild` alone of a row naming `u` in an attached database: true
+/// if it refuses with `InvalidArgument` and the row stays (under
+/// `non-main-allowed` the row goes as stale).
+fn nonMainCancelRefused(mutation: online.Mutation) !bool {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/main.db", .{tmp.sub_path[0..]}, 0);
+    var m = try Conn.file(path);
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try m.execf("ATTACH '.zig-cache/tmp/{s}/aux.db' AS aux", .{tmp.sub_path[0..]});
+    try nonMainSetup(&m, "aux");
+    var options = fixed_25;
+    options.mutation = mutation;
+    if (online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "iu", options)) |b| {
+        defer b.deinit();
+        b.run() catch {};
+    } else |err| if (err != error.InvalidArgument) return err;
+    return try m.int("select count(*) from _zova_index_builds where name = 'iu'", .{}) == 1;
+}
+
+test "online index: a cancellation of a row naming a table outside main is refused" {
+    try testing.expect(try nonMainCancelRefused(.none));
+    try testing.expect(!try nonMainCancelRefused(.non_main_allowed));
 }
