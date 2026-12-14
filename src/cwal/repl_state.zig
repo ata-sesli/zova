@@ -60,8 +60,18 @@ pub const max_standbys = 32;
 pub const standby_len = 128;
 pub const max_standby_name = 64;
 pub const standbys_offset = header_len + max_members * member_len;
+/// The open set O at `durable_k` (#411, decisions 7.5 point 3): the
+/// prepared transactions whose holds were in state 2 in that cut's
+/// snapshot. A count, 4 bytes of zero, then the xids ascending.
+pub const open_offset = standbys_offset + max_standbys * standby_len;
+/// O is a subset of one snapshot's holds.
+pub const max_open = cwal.max_holds;
+pub const open_len = 8 + max_open * 16;
 comptime {
-    std.debug.assert(standbys_offset + max_standbys * standby_len <= crc_offset);
+    std.debug.assert(open_offset + open_len <= crc_offset);
+    // The stored cap is the engine's: a different `max_holds` changes the
+    // slot layout, which this assert makes a deliberate step.
+    std.debug.assert(max_open == 8);
 }
 pub const dir_suffix = "-repl";
 pub const file_name = "state";
@@ -170,6 +180,14 @@ pub const State = struct {
     /// `ReplicationBackpressure` while it is set.
     retention_full: bool = false,
     standbys: [max_standbys]Standby = @splat(.{}),
+    /// The open set at `durable_k` (#411), ascending, `open_count` used.
+    open_count: u32 = 0,
+    open: [max_open][16]u8 = @splat(@splat(0)),
+
+    /// The open set's xids.
+    pub fn openSet(state: *const State) []const [16]u8 {
+        return state.open[0..state.open_count];
+    }
 
     /// The record named `name`, if any.
     pub fn findStandby(state: *State, name: []const u8) ?*Standby {
@@ -227,6 +245,8 @@ pub fn encodeSlot(state: *const State, seq: u64, out: *[slot_len]u8) void {
         put64(out, off + 40, @bitCast(sb.time));
         @memcpy(out[off + 64 ..][0..max_standby_name], &sb.name);
     }
+    put32(out, open_offset, state.open_count);
+    for (state.openSet(), 0..) |xid, i| @memcpy(out[open_offset + 8 + i * 16 ..][0..16], &xid);
     put32(out, crc_offset, crc32c.hash(out[0..crc_offset]));
     if (std.debug.runtime_safety) {
         const decoded = decodeSlot(out) catch unreachable;
@@ -320,7 +340,18 @@ pub fn decodeSlot(bytes: *const [slot_len]u8) Error!Decoded {
             if (other.used() and std.mem.eql(u8, other.nameSlice(), sb.nameSlice())) return error.ReplicationStateCorrupt;
         }
     }
-    if (!std.mem.allEqual(u8, bytes[standbys_offset + max_standbys * standby_len .. crc_offset], 0)) return error.ReplicationStateCorrupt;
+    const count = get32(bytes, open_offset);
+    if (count > max_open or get32(bytes, open_offset + 4) != 0) return error.ReplicationStateCorrupt;
+    state.open_count = count;
+    for (0..count) |i| {
+        const xid = bytes[open_offset + 8 + i * 16 ..][0..16].*;
+        state.open[i] = xid;
+        if (cwal.hooks and cwal.fault.mutated("open-set-decode-lax")) continue;
+        // No all-zero id; ascending, so no duplicate.
+        if (std.mem.allEqual(u8, &xid, 0)) return error.ReplicationStateCorrupt;
+        if (i > 0 and std.mem.order(u8, &state.open[i - 1], &xid) != .lt) return error.ReplicationStateCorrupt;
+    }
+    if (!std.mem.allEqual(u8, bytes[open_offset + 8 + count * 16 .. crc_offset], 0)) return error.ReplicationStateCorrupt;
     return .{ .seq = seq, .state = state };
 }
 

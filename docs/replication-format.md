@@ -430,7 +430,10 @@ Slot (offsets in bytes):
 | 124 | 4 | reserved | 0 |
 | 128 | 31 × 64 | members | one record per member slot |
 | 2112 | 32 × 128 | standbys | one record per registered standby (#364); all zero when free |
-| 6208 | 1980 | reserved | 0 |
+| 6208 | 4 | `open_count` | prepared transactions open at cut `durable_k` (#411): 0 through 8, the hold slots |
+| 6212 | 4 | reserved | 0 |
+| 6216 | 8 × 16 | `open` | their ids, `open_count` of them ascending (compared as bytes), each nonzero; the rest 0 |
+| 6344 | 1844 | reserved | 0 |
 | 8188 | 4 | `crc` | `crc32c` of bytes 0 through 8187 |
 
 Member record:
@@ -464,7 +467,11 @@ Standby record (#364):
 
 The standby table and the fields at 112-123 were reserved and zero before
 #364, so a state written before it reads as a history with no registered
-standby. The storage format stays 16.
+standby. The open set was reserved and zero before #411, so a state written
+before it reads as a history with no open prepare, which it was: a
+replication-enabled set refused prepares until then. The open set is stored
+in the same slot as `durable_k`, so the two are always of the same cut. The
+storage format stays 16 and the slot's `format_version` stays 1.
 
 Rules:
 
