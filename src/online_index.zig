@@ -1,8 +1,9 @@
 //! Online index build (#412, I1): an ordinary SQLite index built in index
 //! key order while writers keep writing, driven by the table's change
-//! tracking log (#408), with deferred uniqueness (#415, I2). Internal: the
-//! public API is I4 (#419); CWAL, replication, crash resume and
-//! cancellation are I3 (#417).
+//! tracking log (#408), with deferred uniqueness (#415, I2), resumable from
+//! its durable state and built on CWAL sets (#417, I3a). Internal: the
+//! public API is I4 (#419); cancellation and replication are the rest of
+//! I3 (#417).
 //!
 //! The index exists from the start as a partial index whose predicate is the
 //! coverage `[W AND] entry < bound`: SQLite itself maintains every entry
@@ -67,9 +68,10 @@
 //! table, the tracking id, whether the build owns the table's tracking, the
 //! phase (`building`, then `finishing` from the last batch until the
 //! consumer and owned tracking are gone), the target statement, the log
-//! revision consumed and the batch count. Crash resume and cancellation
-//! read it (I3); a failed or interrupted build leaves its row and its valid
-//! partial index.
+//! revision consumed and the batch count. A failed or interrupted build
+//! leaves its row and its valid partial index; `Build.resumeBuild`
+//! continues it from the row and the index's statement alone, in any
+//! process, and the cancellation (I3) reads them too.
 //!
 //! Tracking (#408): the build tracks an untracked table itself and owns
 //! that tracking; on a tracked table it only adds its consumer, named
@@ -86,6 +88,12 @@
 //! up to the connection's busy timeout. Writers that hold the write lock
 //! without pause can still starve a build; its batch then fails with `Busy`
 //! and may be retried. The public build call (I4) must say so.
+//!
+//! CWAL: the build's write transactions are declared on main only, and
+//! wait in CWAL's own way (its polls up to the set's busy timeout; no
+//! `ShortPoll`). A prepared transaction holding main makes a batch `Busy`
+//! at once, whatever the timeout, and leaves the build as between batches;
+//! one holding another member does not stop it. Tables on main only.
 //!
 //! Pauses (`max_duty_percent`): after a batch that read writers' changes
 //! from the log, the next batch waits so that the build holds the write
@@ -245,6 +253,33 @@ pub const Mutation = enum {
     /// `expired-skips-snapshot`: an expired build consumer registers again
     /// without snapshotting again, so the changes it missed stay missing.
     expired_skips_snapshot,
+    /// `resume-skips-byte-check`: resume takes the bound it read from the
+    /// stored coverage without rendering it again and comparing.
+    resume_skips_byte_check,
+    /// `resume-bound-from-start`: a resumed build with a bound snapshots
+    /// from the first entry, as a build that has none.
+    resume_bound_from_start,
+    /// `resume-empty-refused`: resume refuses a build whose coverage is
+    /// still `0` (no batch yet).
+    resume_empty_refused,
+    /// `resume-complete-skips-checks`: a unique build resumed with its
+    /// coverage complete probes only the rows changed after the resume,
+    /// without the scan.
+    resume_complete_skips_checks,
+    /// `resume-finishing-skips-cleanup`: a build resumed in `finishing`
+    /// reports done without its cleanup.
+    resume_finishing_skips_cleanup,
+    /// `resume-stale-row-accepted`: resume of a row whose index is gone
+    /// cleans the row up and reports the build done.
+    resume_stale_row_accepted,
+    /// `resume-finishing-any-sql`: resume takes a row in `finishing` as
+    /// cleanup only whatever the index's statement.
+    resume_finishing_any_sql,
+    /// `consumer-takeover-unchecked`: a batch or the final transaction
+    /// reads the log from its consumer's position even when another
+    /// execution of the build registered the consumer again past this
+    /// one's.
+    consumer_takeover_unchecked,
 
     // Mutations of code outside a build, selected through `test_mutation`.
 
@@ -364,8 +399,10 @@ pub const Options = struct {
     /// expiry finds them spent, the build fails with `Expired` and leaves
     /// what any failed build leaves: its state row, its valid partial (or
     /// complete, not yet UNIQUE) index, its consumer and owned tracking,
-    /// for I3's cancellation (#417). Not stored: a new execution starts
-    /// with the whole budget.
+    /// for `Build.resumeBuild` or I3's cancellation (#417). Not stored:
+    /// every execution (a `start`, a `resumeBuild`, in any process) has
+    /// the whole budget, so Zova does not bound the snapshots of an
+    /// application that resumes again after `Expired`.
     max_snapshots: u32 = 8,
     mutation: Mutation = .none,
 };
@@ -503,7 +540,9 @@ pub const Build = struct {
     /// duplicate keys (`scan`, a read transaction), probes the rows changed
     /// since the scan (`late`, rounds in read transactions, then the final
     /// write transaction that declares UNIQUE).
-    pub const Phase = enum { batches, scan, late };
+    /// `cleanup`: a resumed build in `finishing` (`resumeBuild`), whose
+    /// consumer, owned tracking and state row are left to remove.
+    pub const Phase = enum { batches, scan, late, cleanup };
 
     /// Probe rounds before the final transaction probes what is left.
     pub const max_late_rounds = 16;
@@ -584,12 +623,7 @@ pub const Build = struct {
     /// main table. Null for IF NOT EXISTS when the index exists. Runs its
     /// own transactions; the caller has none open.
     pub fn start(allocator: std.mem.Allocator, db: *sqlite.Database, tracker: *Tracker, sql: []const u8, options: Options) Error!?*Build {
-        if (options.mutation != .no_autocommit_check and c.sqlite3_get_autocommit(db.handle) == 0) return error.InvalidArgument;
-        if (options.mutation != .no_option_check) {
-            if (options.min_batch == 0 or options.min_batch > options.max_batch or options.batch_budget_us == 0) return error.InvalidArgument;
-            if (options.max_duty_percent == 0 or options.max_duty_percent > 100) return error.InvalidArgument;
-            if (options.max_snapshots == 0) return error.InvalidArgument;
-        }
+        try checkCall(db, options);
         var poll: ShortPoll = undefined;
         try poll.install(db, options.mutation);
         defer poll.restore();
@@ -598,18 +632,8 @@ pub const Build = struct {
         const p = &parsed;
         if (p.schema) |s| if (options.mutation != .any_schema and !std.ascii.eqlIgnoreCase(s, "main")) return error.InvalidArgument;
 
-        const self = try allocator.create(Build);
+        const self = try create(allocator, db, tracker, options);
         errdefer allocator.destroy(self);
-        self.* = .{
-            .allocator = allocator,
-            .db = db,
-            .tracker = tracker,
-            .options = options,
-            .id = 0,
-            .owns_tracking = false,
-            .tag = @intFromPtr(self),
-            .batch = std.math.clamp(options.initial_batch, options.min_batch, options.max_batch),
-        };
         errdefer self.freeFields();
         const table_sql = blk: {
             const row = try tableRow(allocator, db, p.table) orelse return error.InvalidArgument;
@@ -627,14 +651,7 @@ pub const Build = struct {
                 return null;
             }
         }
-        self.name = try allocator.dupe(u8, p.name);
-        self.head_sql = try std.mem.concat(allocator, u8, &.{ "CREATE INDEX ", p.head });
-        self.full_sql = try std.mem.concat(allocator, u8, &.{ "CREATE INDEX ", p.full });
-        self.target_sql = try std.mem.concat(allocator, u8, &.{ if (p.unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ", p.full });
-        self.unique = p.unique;
-        self.keys = p.items.len;
-        if (p.where) |w| self.where = try allocator.dupe(u8, w);
-        self.consumer = try std.mem.concat(allocator, u8, &.{ consumer_prefix, p.name });
+        try self.setStatement(p);
 
         // Validate the statement and read the entry layout before anything
         // is created; the start transaction checks the table is unchanged.
@@ -659,14 +676,7 @@ pub const Build = struct {
         try self.createIndex(p, table_sql);
         self.stats.start_ns = monotonicNs() - t0;
         errdefer self.dropIndex() catch {};
-        {
-            const entry_list = try self.render(writeTempList, .{ 'e', self.columns.len });
-            errdefer allocator.free(entry_list);
-            const key_list = try self.render(writeTempList, .{ 'p', self.key.len });
-            self.entry_list = entry_list;
-            self.key_list = key_list;
-            self.lists_owned = true;
-        }
+        try self.renderLists();
 
         self.snapshots_taken = 1;
         try self.snapshot();
@@ -681,6 +691,241 @@ pub const Build = struct {
             }
         }
         return self;
+    }
+
+    fn checkCall(db: *sqlite.Database, options: Options) Error!void {
+        if (options.mutation != .no_autocommit_check and c.sqlite3_get_autocommit(db.handle) == 0) return error.InvalidArgument;
+        if (options.mutation != .no_option_check) {
+            if (options.min_batch == 0 or options.min_batch > options.max_batch or options.batch_budget_us == 0) return error.InvalidArgument;
+            if (options.max_duty_percent == 0 or options.max_duty_percent > 100) return error.InvalidArgument;
+            if (options.max_snapshots == 0) return error.InvalidArgument;
+        }
+    }
+
+    fn create(allocator: std.mem.Allocator, db: *sqlite.Database, tracker: *Tracker, options: Options) Error!*Build {
+        const self = try allocator.create(Build);
+        self.* = .{
+            .allocator = allocator,
+            .db = db,
+            .tracker = tracker,
+            .options = options,
+            .id = 0,
+            .owns_tracking = false,
+            .tag = @intFromPtr(self),
+            .batch = std.math.clamp(options.initial_batch, options.min_batch, options.max_batch),
+        };
+        return self;
+    }
+
+    /// The names and statements of `p`, the build's CREATE INDEX.
+    fn setStatement(self: *Build, p: *const Parsed) Error!void {
+        const a = self.allocator;
+        self.name = try a.dupe(u8, p.name);
+        self.head_sql = try std.mem.concat(a, u8, &.{ "CREATE INDEX ", p.head });
+        self.full_sql = try std.mem.concat(a, u8, &.{ "CREATE INDEX ", p.full });
+        self.target_sql = try std.mem.concat(a, u8, &.{ if (p.unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ", p.full });
+        self.unique = p.unique;
+        self.keys = p.items.len;
+        if (p.where) |w| self.where = try a.dupe(u8, w);
+        self.consumer = try std.mem.concat(a, u8, &.{ consumer_prefix, p.name });
+    }
+
+    fn renderLists(self: *Build) Error!void {
+        const entry_list = try self.render(writeTempList, .{ 'e', self.columns.len });
+        errdefer self.allocator.free(entry_list);
+        const key_list = try self.render(writeTempList, .{ 'p', self.key.len });
+        self.entry_list = entry_list;
+        self.key_list = key_list;
+        self.lists_owned = true;
+    }
+
+    /// Resume the build of index `name` that an earlier execution left (a
+    /// failed step, a caller that stopped, a process that exited), from
+    /// its durable state alone (I3, #417): its `_zova_index_builds` row and
+    /// the index's stored statement, whose coverage holds the bound. Runs
+    /// its own transactions; the caller has none open. Nothing resumes a
+    /// build by itself; while a build's row is there, `start` of its name
+    /// is refused with `AlreadyExists`.
+    ///
+    ///   bound    : phase `building` and a coverage the build writes: the
+    ///              consumer registers at the head again and the build
+    ///              snapshots from the bound (from the first entry for the
+    ///              coverage `0`), as after a consumer expiry. SQLite kept
+    ///              every entry below the bound meanwhile.
+    ///   checks   : a unique build in `building` with the target without
+    ///              UNIQUE: complete, uniqueness undecided. It registers
+    ///              at the head and scans and probes again.
+    ///   cleanup  : `finishing` with the target statement: only the
+    ///              consumer, owned tracking and the row are left.
+    ///
+    /// Anything else, a row whose index is gone or whose statement is not
+    /// one this build writes, is refused with `IndexChanged` before any
+    /// write; no row of that name, with `InvalidArgument`. A bound is read
+    /// from the statement and accepted only if rendering it again gives
+    /// the statement byte for byte.
+    ///
+    /// Tracking: the row's while the table's tracking has its id; tracking
+    /// gone is tracked again and owned, as `start` does; tracking that
+    /// replaced it is used, not owned. The row records the change.
+    /// `max_snapshots` counts from this call: every execution has the whole
+    /// budget, and a process restart starts one.
+    ///
+    /// A second execution of the same build (another resume while one
+    /// runs) registers the consumer again: the first one's next batch or
+    /// final transaction finds its consumer past what it consumed and
+    /// stops with `IndexChanged`; the identity check stops whichever
+    /// commits second.
+    pub fn resumeBuild(allocator: std.mem.Allocator, db: *sqlite.Database, tracker: *Tracker, name: []const u8, options: Options) Error!*Build {
+        try checkCall(db, options);
+        var poll: ShortPoll = undefined;
+        try poll.install(db, options.mutation);
+        defer poll.restore();
+        var row = (try BuildRow.read(allocator, db, name)) orelse return error.InvalidArgument;
+        defer row.deinit(allocator);
+        var parsed = try parseCreateIndex(allocator, row.target_sql);
+        defer parsed.deinit(allocator);
+        const p = &parsed;
+
+        const self = try create(allocator, db, tracker, options);
+        errdefer allocator.destroy(self);
+        errdefer self.freeFields();
+        try self.setStatement(p);
+        const table_sql = blk: {
+            const t = try tableRow(allocator, db, p.table) orelse return error.IndexChanged;
+            self.table = t.name;
+            break :blk t.sql;
+        };
+        defer allocator.free(table_sql);
+        try self.readLayout(p, table_sql);
+
+        const Resumed = enum { bound, checks, cleanup };
+        var kind: Resumed = .bound;
+        if (try indexStatement(allocator, db, self.name, self.table)) |stored| {
+            self.stored_sql = stored;
+            if (row.finishing) {
+                if (!std.mem.eql(u8, stored, self.target_sql) and options.mutation != .resume_finishing_any_sql) return error.IndexChanged;
+                kind = .cleanup;
+            } else if (self.unique and std.mem.eql(u8, stored, self.full_sql)) {
+                kind = .checks;
+            } else {
+                self.bound = try self.readBound(stored);
+            }
+        } else {
+            // The index is gone: a stale row, for the cancellation.
+            if (options.mutation != .resume_stale_row_accepted) return error.IndexChanged;
+            kind = .cleanup;
+        }
+
+        if (kind == .cleanup) {
+            self.id = row.tracking_id;
+            const current: ?tracking.Id = tracker.idOf(self.table) catch |err| switch (err) {
+                error.NotTracked => null,
+                else => return err,
+            };
+            self.owns_tracking = row.owns_tracking and current == row.tracking_id;
+            self.phase = .cleanup;
+            if (options.mutation == .resume_finishing_skips_cleanup) self.done = true;
+            return self;
+        }
+
+        try self.renderLists();
+        var tracked = false;
+        self.id = tracker.idOf(self.table) catch |err| switch (err) {
+            error.NotTracked => blk: {
+                const id = try tracker.track(self.table, options.budgets);
+                tracked = true;
+                break :blk id;
+            },
+            else => return err,
+        };
+        errdefer if (tracked) tracker.untrack(self.id) catch {};
+        self.owns_tracking = tracked or (self.id == row.tracking_id and row.owns_tracking);
+        if (self.id != row.tracking_id or self.owns_tracking != row.owns_tracking) try self.writeTracking(row.tracking_id);
+
+        self.snapshots_taken = 1;
+        switch (kind) {
+            .bound => {
+                if (options.mutation == .resume_bound_from_start) self.freeBound();
+                try self.snapshot();
+            },
+            .checks => {
+                self.consumed = try tracker.register(self.id, self.consumer, .{}, tracking_time.nowMs());
+                self.phase = .scan;
+                if (options.mutation == .resume_complete_skips_checks) {
+                    self.phase = .late;
+                    self.late_from = self.consumed;
+                }
+            },
+            .cleanup => unreachable,
+        }
+        return self;
+    }
+
+    /// The bound in `stored`, the index's statement with a coverage: null
+    /// for the coverage `0`. Each column's literal follows the first of its
+    /// comparisons (`<column> COLLATE <c> <op> `), a column without one is
+    /// NULL; the bound must render the statement again byte for byte.
+    fn readBound(self: *Build, stored: []const u8) Error!?[][]u8 {
+        const a = self.allocator;
+        const zero = try self.render(writeCoverageSql, .{@as(?[]const []const u8, null)});
+        defer a.free(zero);
+        if (std.mem.eql(u8, stored, zero)) {
+            if (self.options.mutation == .resume_empty_refused) return error.IndexChanged;
+            return null;
+        }
+        // The statement up to the coverage's `0`: the head, WHERE and W.
+        const prefix = zero[0 .. zero.len - 1];
+        if (!std.mem.startsWith(u8, stored, prefix)) return error.IndexChanged;
+        const less = stored[prefix.len..];
+        const m = self.columns.len;
+        const bound = try a.alloc([]u8, m);
+        var filled: usize = 0;
+        errdefer {
+            for (bound[0..filled]) |b| a.free(b);
+            a.free(bound);
+        }
+        var from: usize = 0;
+        while (filled < m) : (filled += 1) {
+            const i = filled;
+            const needle = try self.render(writeComparand, .{i});
+            defer a.free(needle);
+            var at = std.mem.indexOfPos(u8, less, from, needle);
+            while (at) |pos| {
+                const op = less[pos + needle.len ..];
+                if (op.len > 2 and (op[0] == '<' or op[0] == '>' or op[0] == '=') and op[1] == ' ') break;
+                at = std.mem.indexOfPos(u8, less, pos + 1, needle);
+            }
+            if (at) |pos| {
+                const lit = pos + needle.len + 2;
+                const end = try literalEnd(a, less, lit);
+                bound[i] = try a.dupe(u8, less[lit..end]);
+                from = end;
+            } else bound[i] = try a.dupe(u8, "NULL");
+        }
+        if (self.options.mutation != .resume_skips_byte_check) {
+            const again = try self.render(writeCoverageSql, .{@as(?[]const []const u8, bound)});
+            defer a.free(again);
+            if (!std.mem.eql(u8, again, stored)) return error.IndexChanged;
+        }
+        return bound;
+    }
+
+    /// Record the table's current tracking in the build's row.
+    fn writeTracking(self: *Build, old: tracking.Id) Error!void {
+        const db = self.db;
+        try db.beginDeclared(Footprint.main);
+        errdefer db.rollback() catch {};
+        {
+            var stmt = try db.prepare("update main._zova_index_builds set tracking_id = ?2, owns_tracking = ?3 where name = ?1 and tracking_id = ?4");
+            defer stmt.deinit();
+            try stmt.bindText(1, self.name);
+            try stmt.bindInt64(2, self.id);
+            try stmt.bindInt64(3, @intFromBool(self.owns_tracking));
+            try stmt.bindInt64(4, old);
+            try stmt.expectDone();
+        }
+        if (db.changes() != 1) return error.IndexChanged;
+        try db.commit();
     }
 
     pub fn deinit(self: *Build) void {
@@ -743,6 +988,7 @@ pub const Build = struct {
         var poll: ShortPoll = undefined;
         try poll.install(self.db, self.options.mutation);
         defer poll.restore();
+        if (self.phase == .cleanup) return self.finish();
         if (self.violation != null) return self.refuse();
         if (self.unique) {
             // The checks without the write lock. A consumer expiry during
@@ -826,6 +1072,13 @@ pub const Build = struct {
             }
             return false;
         }
+        return self.finish();
+    }
+
+    /// The end of a build: its temp tables, consumer, owned tracking and
+    /// state row go. A failed cleanup is not tried again by `step`; a
+    /// resume of the row does it (`Phase.cleanup`).
+    fn finish(self: *Build) Error!bool {
         self.done = true;
         try self.dropTemp();
         self.tracker.unregister(self.id, self.consumer) catch |err| switch (err) {
@@ -1089,18 +1342,23 @@ pub const Build = struct {
         try self.db.exec(sql);
     }
 
+    /// Drop the index and its row (a failed start), in a transaction on
+    /// main only: under CWAL, a held prepare on another member does not
+    /// stop it.
     fn dropIndex(self: *Build) Error!void {
         const sql = try self.render(writeDropIndex, .{});
         defer self.allocator.free(sql);
+        try self.db.beginDeclared(Footprint.main);
+        errdefer self.db.rollback() catch {};
         try self.db.exec(sql);
+        try self.db.commit();
     }
 
     fn writeDropIndex(self: *Build, w: *std.Io.Writer) !void {
-        try w.writeAll("begin immediate; drop index if exists main.");
+        try w.writeAll("drop index if exists main.");
         try writeIdent(w, self.name);
         try w.writeAll("; delete from main._zova_index_builds where name = ");
         try writeLiteral(w, self.name);
-        try w.writeAll("; commit");
     }
 
     // ------------------------------------------------------------- batch
@@ -1130,7 +1388,7 @@ pub const Build = struct {
         // the build's to write only then.
         const root = try self.indexRoot();
         const t1 = monotonicNs();
-        const window = try self.tracker.window(self.id, self.consumer);
+        const window = try self.ownWindow();
         const from = @max(self.consumed, window.pos);
         if (self.options.mutation != .skip_consume and window.head > from) {
             const sql = try self.render(writeConsume, .{});
@@ -1242,6 +1500,17 @@ pub const Build = struct {
         self.freeBound();
         self.bound = hi;
         return hi == null;
+    }
+
+    /// The consumer's window, in a write transaction that writes what it
+    /// read. Only this execution moves its consumer, to no more than it
+    /// consumed: a position past that is another execution's registration
+    /// (a second resume), after which the log no longer holds every change
+    /// this one has not read.
+    fn ownWindow(self: *Build) Error!Tracker.Window {
+        const window = try self.tracker.window(self.id, self.consumer);
+        if (window.pos > self.consumed and self.options.mutation != .consumer_takeover_unchecked) return error.IndexChanged;
+        return window;
     }
 
     /// The index's root page, if its catalog row is the one the build last
@@ -1413,7 +1682,7 @@ pub const Build = struct {
     /// run; the final transaction (`declareOnce`) probes the rest.
     fn checkUnlocked(self: *Build) Error!Checked {
         switch (self.phase) {
-            .batches => return .locked,
+            .batches, .cleanup => return .locked,
             .scan => {
                 if (try self.scanOnce()) |key| return .{ .duplicate = .{ .at = .scan, .key = key } };
                 return .round;
@@ -1496,7 +1765,7 @@ pub const Build = struct {
         errdefer if (open) db.rollback() catch {};
         _ = try self.indexRoot();
         const t1 = monotonicNs();
-        const window = try self.tracker.window(self.id, self.consumer);
+        const window = try self.ownWindow();
         const n = try self.lateCount(self.late_from, window.head);
         const key = try self.firstLate(self.late_from, window.head);
         const t2 = monotonicNs();
@@ -1856,6 +2125,21 @@ pub const Build = struct {
         if (bound) |b| try self.writeLess(w, null, b, 0) else try w.writeByte('0');
     }
 
+    /// The index's statement with the coverage of `bound`.
+    fn writeCoverageSql(self: *Build, w: *std.Io.Writer, bound: ?[]const []const u8) !void {
+        try w.writeAll(self.head_sql);
+        try w.writeAll(" WHERE ");
+        try self.writeCoverage(w, bound);
+    }
+
+    /// `<column i> COLLATE <c> `: what precedes each comparison with the
+    /// bound's column i in the coverage.
+    fn writeComparand(self: *Build, w: *std.Io.Writer, i: usize) !void {
+        try self.writeX(w, null, i);
+        try self.writeColl(w, i);
+        try w.writeByte(' ');
+    }
+
     fn writeOrder(self: *const Build, w: *std.Io.Writer, prefix: ?[]const u8) !void {
         for (0..self.columns.len) |i| {
             if (i != 0) try w.writeAll(", ");
@@ -2093,6 +2377,78 @@ fn staleOwner(db: *sqlite.Database, name: []const u8, id: tracking.Id) Error!boo
     return try stmt.step() == .row and stmt.columnInt64(0) == 1;
 }
 
+/// A build's `_zova_index_builds` row, for `resumeBuild`.
+const BuildRow = struct {
+    table_name: []u8,
+    tracking_id: tracking.Id,
+    owns_tracking: bool,
+    finishing: bool,
+    target_sql: []u8,
+
+    fn read(allocator: std.mem.Allocator, db: *sqlite.Database, name: []const u8) Error!?BuildRow {
+        var stmt = db.prepare("select table_name, tracking_id, owns_tracking, phase = 'finishing', target_sql from main._zova_index_builds where name = ?1") catch |err| switch (err) {
+            // No build state yet.
+            error.SqliteError => return null,
+            else => return err,
+        };
+        defer stmt.deinit();
+        try stmt.bindText(1, name);
+        if (try stmt.step() != .row) return null;
+        const table_name = try allocator.dupe(u8, stmt.columnText(0));
+        errdefer allocator.free(table_name);
+        return .{
+            .table_name = table_name,
+            .tracking_id = stmt.columnInt64(1),
+            .owns_tracking = stmt.columnInt64(2) == 1,
+            .finishing = stmt.columnInt64(3) == 1,
+            .target_sql = try allocator.dupe(u8, stmt.columnText(4)),
+        };
+    }
+
+    fn deinit(r: *BuildRow, allocator: std.mem.Allocator) void {
+        allocator.free(r.table_name);
+        allocator.free(r.target_sql);
+    }
+};
+
+/// The stored statement of index `name` on `table`, if there is one.
+fn indexStatement(allocator: std.mem.Allocator, db: *sqlite.Database, name: []const u8, table: []const u8) Error!?[]u8 {
+    var stmt = try db.prepare("select sql from main.sqlite_schema where type = 'index' and name = ?1 and tbl_name = ?2");
+    defer stmt.deinit();
+    try stmt.bindText(1, name);
+    try stmt.bindText(2, table);
+    if (try stmt.step() != .row or stmt.columnType(0) == .null) return null;
+    return try allocator.dupe(u8, stmt.columnText(0));
+}
+
+/// The end of the SQL literal at `start` in `text`, as the build writes
+/// them (`writeLiterals`): one token, a signed number, or
+/// `cast(x'..' as text)`. `IndexChanged` if there is none.
+fn literalEnd(allocator: std.mem.Allocator, text: []const u8, start: usize) Error!usize {
+    const toks = lex(allocator, text[start..]) catch |err| return if (err == error.OutOfMemory) err else error.IndexChanged;
+    defer allocator.free(toks);
+    if (toks.len == 0) return error.IndexChanged;
+    const rest = text[start..];
+    const first = rest[toks[0].start..toks[0].end];
+    if (toks[0].kind == .word and std.ascii.eqlIgnoreCase(first, "cast")) {
+        var depth: usize = 0;
+        for (toks[1..]) |t| switch (t.kind) {
+            .lp => depth += 1,
+            .rp => {
+                if (depth <= 1) return start + t.end;
+                depth -= 1;
+            },
+            else => {},
+        };
+        return error.IndexChanged;
+    }
+    if (toks[0].kind == .other and (std.mem.eql(u8, first, "-") or std.mem.eql(u8, first, "+"))) {
+        if (toks.len < 2) return error.IndexChanged;
+        return start + toks[1].end;
+    }
+    return start + toks[0].end;
+}
+
 const TableRow = struct { name: []u8, sql: []u8 };
 
 fn tableRow(allocator: std.mem.Allocator, db: *sqlite.Database, name: []const u8) Error!?TableRow {
@@ -2188,7 +2544,8 @@ fn writeLayoutIndexSql(w: *std.Io.Writer, p: *const Parsed, table: []const u8) !
 /// time starve a build either way. Each build call installs it and restores
 /// the busy timeout (`pragma busy_timeout`) before returning, so a custom
 /// busy handler (`sqlite3_busy_handler`) does not survive a build call. Not
-/// on a CWAL set, which waits in its own way (I3).
+/// on a CWAL set, which waits in its own way (its polls up to the set's
+/// busy timeout).
 const ShortPoll = struct {
     const poll_ns = 100 * std.time.ns_per_us;
 
