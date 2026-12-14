@@ -120,7 +120,24 @@ pub const Shared = extern struct {
     /// already contains its change (a cut that failed and was taken again
     /// under its number), and a wait on it must still end.
     want_k: u64,
+    /// Bootstrap export pins (#414): per pin slot, the floor (the k of the
+    /// export's cut) of the export that holds it, 0 when free. An export
+    /// owns slot i while it holds the OFD lock on byte `exportPinByte(i)`
+    /// of the producer lease file; a nonzero floor whose byte no
+    /// description holds is a dead export's, reclaimed under the history
+    /// lock. Written and read under the history lock, except an owner's
+    /// own release, which zeroes the floor before it drops the byte.
+    export_pins: [max_export_pins]u64,
 };
+
+/// Exports that may run at once on one history (#414).
+pub const max_export_pins = 8;
+
+/// The byte of the producer lease file (`producer_lease_name`) whose OFD
+/// lock owns export pin slot `i`; byte 0 is the producer's lease.
+pub fn exportPinByte(i: usize) i64 {
+    return 1 + @as(i64, @intCast(i));
+}
 
 comptime {
     std.debug.assert(@offsetOf(Shared, "standby_applied_k") == 280);
@@ -132,7 +149,8 @@ comptime {
     std.debug.assert(@offsetOf(Shared, "cut_history") == 560);
     std.debug.assert(@offsetOf(Shared, "cut_k") == 576);
     std.debug.assert(@offsetOf(Shared, "want_k") == 584);
-    std.debug.assert(@sizeOf(Shared) == 592);
+    std.debug.assert(@offsetOf(Shared, "export_pins") == 592);
+    std.debug.assert(@sizeOf(Shared) == 656);
 }
 
 /// The bytes a copy lag of `frames` frames stands for: what copying them

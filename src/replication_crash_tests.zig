@@ -35,6 +35,7 @@ const history_fx = @import("replication_history_tests.zig");
 const source_fx = @import("replication_source_tests.zig");
 const retention_fx = @import("replication_retention_tests.zig");
 const prepare_source_fx = @import("replication_prepare_source_tests.zig");
+const export_prepared_fx = @import("replication_export_prepared_tests.zig");
 const repl_state = if (cwal_set.available) @import("cwal/repl_state.zig") else struct {};
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
@@ -2712,5 +2713,60 @@ test "#411 recovery: a process killed at every point of a cut leaves the exact o
             std.debug.print("killed at {s}\n", .{at});
             return err;
         };
+    }
+}
+
+/// Decode a bootstrap's `prepared` file in a child with `mutation` on, as
+/// `decodeCaught` does an envelope.
+fn bootstrapPreparedCaught(mutation: []const u8, bytes: []const u8) bool {
+    const pid = std.c.fork();
+    if (pid < 0) @panic("fork");
+    if (pid == 0) {
+        cwal.fault.mutate = mutation;
+        _ = export_prepared_fx.decode(bytes) catch std.c._exit(0);
+        std.c._exit(3);
+    }
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    return status != 0;
+}
+
+test "#414 mutations: each check of a bootstrap's prepared file, turned off, is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (export_prepared_fx.mutation_cases) |case| {
+        const bytes = try case.build();
+        defer testing.allocator.free(bytes);
+        if (export_prepared_fx.decode(bytes)) |_| return error.DefectAccepted else |_| {}
+        // Control: a child without the mutation refuses them.
+        try testing.expect(!bootstrapPreparedCaught("", bytes));
+        if (!bootstrapPreparedCaught(case.mutation, bytes)) {
+            std.debug.print("mutation {s} not caught\n", .{case.mutation});
+            return error.MutationNotCaught;
+        }
+    }
+}
+
+test "#414 mutations: an export pinned late, a pin ignored, shared, kept or never reclaimed, an export without its open set, and an importer that accepts a missing prepared file or drops open prepares are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Each check passes without its mutation.
+    try export_prepared_fx.checkRacingResolution();
+    try export_prepared_fx.checkConcurrentExports();
+    try export_prepared_fx.checkExporterDeath();
+    try export_prepared_fx.checkPinRelease();
+    try export_prepared_fx.checkImport();
+    defer cwal.fault.mutate = "";
+    const cases = [_]struct { mutation: []const u8, check: *const fn () anyerror!void }{
+        .{ .mutation = "export-pin-late", .check = export_prepared_fx.checkRacingResolution },
+        .{ .mutation = "export-pin-ignored", .check = export_prepared_fx.checkRacingResolution },
+        .{ .mutation = "export-no-open-set", .check = export_prepared_fx.checkRacingResolution },
+        .{ .mutation = "export-pin-slot-shared", .check = export_prepared_fx.checkConcurrentExports },
+        .{ .mutation = "export-pin-no-reclaim", .check = export_prepared_fx.checkExporterDeath },
+        .{ .mutation = "export-pin-kept", .check = export_prepared_fx.checkPinRelease },
+        .{ .mutation = "bootprep-absent-ok", .check = export_prepared_fx.checkImport },
+        .{ .mutation = "bootprep-open-dropped", .check = export_prepared_fx.checkImport },
+    };
+    for (cases) |case| {
+        cwal.fault.mutate = case.mutation;
+        try expectCaught(case.mutation, case.check());
     }
 }

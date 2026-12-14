@@ -92,6 +92,12 @@ can read or write it:
 - A file copy of a replication-enabled set (taken with the set closed) must
   include every `-zwal` file and the `<main>-repl/` directory. `backupTo`
   and `compactTo` write ordinary plain files with no history.
+- A bootstrap directory (`exportBootstrap`) holds `position`, `prepared`
+  (#414: the transactions prepared at its cut, also when there are none)
+  and the member files; `Standby.create` refuses one without `prepared`.
+  Its layout is in [Replication envelope and segment format](replication-format.md#bootstrap-directory).
+  No file of the set changes: the export pins live only in the shared
+  page and in locks on `<main>-repl/producer`.
 
 Zova detects the layout once when it opens a file, from the raw header bytes.
 A set without replication, plain WAL or CWAL, keeps SQLite's own layout.
@@ -724,7 +730,7 @@ records that state in two places:
   before it releases the hold, so that a cut whose snapshot still holds the
   prepare can read its images (`docs/replication-format.md`). It is deleted
   once the history's durable open set no longer has the id and no hold has
-  it (with R3, also once no export pins it), by the cut that stores that
+  it and no live bootstrap export pins retired sidecars (#414), by the cut that stores that
   open set or by a writer's open; enabling, re-minting and disabling
   replication delete all of them. It is never a live sidecar: a read-write
   open, the installation check and the outstanding-prepare refusals ignore

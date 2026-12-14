@@ -89,6 +89,9 @@ pub const record_magic = "ZOVASAPP";
 /// with this magic and `seq` 1 (`Standby.create`).
 pub const bootstrap_magic = "ZOVABOOT";
 pub const bootstrap_position_name = "position";
+/// A bootstrap's `prepared` file (#414): its cut's open set
+/// (`replication_format.encodeBootstrapPrepared`). Required.
+pub const bootstrap_prepared_name = "prepared";
 pub const record_version: u32 = 1;
 pub const record_slot_len = 4096;
 pub const record_file_len = 2 * record_slot_len;

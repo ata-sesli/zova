@@ -4762,6 +4762,11 @@ test "c api standby handle: create, open, receive, apply, positions and the stan
     var position_bytes: [sidecar.record_slot_len]u8 = undefined;
     sidecar.encodeBootstrapPosition(&record, &position_bytes);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buffer, "{s}/position", .{bootstrap}), .data = &position_bytes });
+    // Its open set (#414): none.
+    const replication_format = @import("replication_format.zig");
+    var prepared_bytes: [replication_format.bootstrapPreparedLen(&.{})]u8 = undefined;
+    replication_format.encodeBootstrapPrepared(history_id, 0, &.{}, &prepared_bytes);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buffer, "{s}/prepared", .{bootstrap}), .data = &prepared_bytes });
 
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_create(&.{ .path = standby_path, .bootstrap_dir = bootstrap, .out_error_message = &message }));
     try std.testing.expectEqual(zova_status.DESTINATION_EXISTS, c_api_internal.zova_standby_create(&.{ .path = standby_path, .bootstrap_dir = bootstrap, .out_error_message = &message }));

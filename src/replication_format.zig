@@ -661,6 +661,86 @@ pub const SegmentReader = struct {
     }
 };
 
+// -- Bootstrap open set (#414) ----------------------------------------------
+
+/// A bootstrap's `prepared` file (#414, decisions 7.5 point 3): the open
+/// set O_k of the export's cut as `prepared` records in the envelope
+/// encoding, with the images of every transaction in it.
+///
+/// A 64-byte header: magic, version, 0, the file's length, history_id, k,
+/// the record count, zeros; then the records, ascending by xid; then a
+/// CRC-32C of everything before it. Every bootstrap has the file, also
+/// with no record.
+pub const bootstrap_prepared_magic = "ZOVABPRP";
+pub const bootstrap_prepared_version: u32 = 1;
+pub const bootstrap_prepared_header_len = 64;
+/// O_k has at most `cwal.max_holds` transactions.
+pub const max_bootstrap_prepared = 8;
+
+/// Bytes the `prepared` file of `records` takes.
+pub fn bootstrapPreparedLen(records: []const Record) usize {
+    return bootstrap_prepared_header_len + recordsLen(records) + crc_len;
+}
+
+/// Encode the `prepared` file of cut `k` of `history_id` into `out`, which
+/// must be `bootstrapPreparedLen(records)` bytes. `records` are `prepared`
+/// records, ascending by xid.
+pub fn encodeBootstrapPrepared(history_id: HistoryId, k: u64, records: []const Record, out: []u8) void {
+    std.debug.assert(out.len == bootstrapPreparedLen(records) and records.len <= max_bootstrap_prepared);
+    @memset(out[0..bootstrap_prepared_header_len], 0);
+    @memcpy(out[0..8], bootstrap_prepared_magic);
+    put32(out, 8, bootstrap_prepared_version);
+    put64(out, 16, out.len);
+    @memcpy(out[24..40], &history_id);
+    put64(out, 40, k);
+    put32(out, 48, @intCast(records.len));
+    const end = bootstrap_prepared_header_len + encodeRecords(records, out[bootstrap_prepared_header_len .. out.len - crc_len]);
+    put32(out, end, crc32c.hash(out[0..end]));
+}
+
+/// A checked `prepared` file that borrows its bytes.
+pub const BootstrapPreparedView = struct {
+    bytes: []const u8,
+    count: u32,
+
+    /// Its records, every one `prepared`.
+    pub fn records(view: BootstrapPreparedView) RecordIterator {
+        return .{ .bytes = view.bytes, .remaining = view.count, .off = bootstrap_prepared_header_len };
+    }
+};
+
+/// Check a bootstrap's `prepared` file against its `position`: cut `k` of
+/// `history_id`, whose members are `slots` (bit s for slot s) with page
+/// sizes `page_sizes`. Each record is a `prepared` record that passes the
+/// envelope decoder's record checks, ascending by xid; the file holds
+/// exactly its records. Another version is `UnsupportedZovaVersion`;
+/// anything else invalid is `ReplicationFormatCorrupt`.
+pub fn decodeBootstrapPrepared(bytes: []const u8, history_id: HistoryId, k: u64, slots: u32, page_sizes: *const [max_slot + 1]u32) Error!BootstrapPreparedView {
+    if ((bytes.len < bootstrap_prepared_header_len + crc_len or !std.mem.eql(u8, bytes[0..8], bootstrap_prepared_magic)) and !mutated("bootprep-magic")) return error.ReplicationFormatCorrupt;
+    if (get32(bytes, 8) != bootstrap_prepared_version and !mutated("bootprep-version")) return error.UnsupportedZovaVersion;
+    if (get64(bytes, 16) != bytes.len and !mutated("bootprep-length")) return error.ReplicationFormatCorrupt;
+    const body_len = bytes.len - crc_len;
+    if (crc32c.hash(bytes[0..body_len]) != get32(bytes, body_len) and !mutated("bootprep-crc")) return error.ReplicationFormatCorrupt;
+    if ((get32(bytes, 12) != 0 or !std.mem.allEqual(u8, bytes[52..bootstrap_prepared_header_len], 0)) and !mutated("bootprep-reserved")) return error.ReplicationFormatCorrupt;
+    if ((!std.mem.eql(u8, bytes[24..40], &history_id) or get64(bytes, 40) != k) and !mutated("bootprep-identity")) return error.ReplicationFormatCorrupt;
+    const count = get32(bytes, 48);
+    if (count > max_bootstrap_prepared and !mutated("bootprep-count-max")) return error.ReplicationFormatCorrupt;
+    var off: usize = bootstrap_prepared_header_len;
+    var previous_xid: ?Xid = null;
+    for (0..count) |_| {
+        if (body_len - off < prepared_header_len) return error.ReplicationFormatCorrupt;
+        if (get32(bytes, off) != @backingInt(RecordKind.prepared) and !mutated("bootprep-kind")) return error.ReplicationFormatCorrupt;
+        const xid = bytes[off + 8 ..][0..xid_len].*;
+        if (previous_xid) |p| {
+            if (std.mem.order(u8, &p, &xid) != .lt and !mutated("bootprep-xid-order")) return error.ReplicationFormatCorrupt;
+        }
+        previous_xid = xid;
+        off = try checkPrepared(bytes[0..body_len], off, slots, page_sizes);
+    }
+    if (off != body_len and !mutated("bootprep-trailing")) return error.ReplicationFormatCorrupt;
+    return .{ .bytes = bytes, .count = count };
+}
+
 fn get32(bytes: []const u8, off: usize) u32 {
     return std.mem.readInt(u32, bytes[off..][0..4], .little);
 }

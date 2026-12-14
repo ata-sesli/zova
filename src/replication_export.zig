@@ -20,6 +20,12 @@
 //! runs. A history invalidated (or re-minted) before `position` is written
 //! fails the export with the history's error, and no `position` is
 //! written.
+//!
+//! The export also writes `prepared` (#414) before `position`: a
+//! `prepared` record, with its images, for every transaction in the cut's
+//! open set O_k, also when there is none. The export pins its floor before
+//! its cut, so no cut deletes a retired sidecar it reads; the images are
+//! read after the history lock is released (`Conn.replExport`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -83,7 +89,8 @@ pub fn exportBootstrap(conn: *Conn, dest_dir: []const u8, standby_name: ?[]const
         if (member.slot != file.slot or member.page_size != file.page_size or member.db_pages != file.db_pages) return error.ReplicationStateCorrupt;
     }
 
-    // The member files' names are durable before `position` names them.
+    // The member files' and `prepared`'s names are durable before
+    // `position` names them.
     try sidecar_module.syncDir(dir);
     var position: [sidecar_module.record_slot_len]u8 = undefined;
     sidecar_module.encodeBootstrapPosition(&record, &position);
@@ -104,6 +111,7 @@ const Copier = struct {
     files: [sidecar_module.max_members]File = undefined,
     count: usize = 0,
     position_written: bool = false,
+    prepared_written: bool = false,
     cut_stored: bool = false,
 
     const File = struct { slot: u8, page_size: u32, db_pages: u32 };
@@ -137,6 +145,20 @@ const Copier = struct {
         }
     }
 
+    /// Called by `Conn.replExport` with a `prepared` record for every
+    /// transaction in O_k, ascending by xid: write `prepared` and fsync it.
+    pub fn prepared(self: *Copier, history_id: format.HistoryId, k: u64, records: []const format.Record) Error!void {
+        const bytes = std.heap.c_allocator.alloc(u8, format.bootstrapPreparedLen(records)) catch return error.NoMemory;
+        defer std.heap.c_allocator.free(bytes);
+        format.encodeBootstrapPrepared(history_id, k, records, bytes);
+        const fd = try self.create(sidecar_module.bootstrap_prepared_name);
+        self.prepared_written = true;
+        defer _ = sys.close(fd);
+        try sidecar_module.writeAll(fd, bytes, 0);
+        sidecar_module.crashPoint("export-prepared");
+        if (sidecar_module.syncDurably(fd, .full) != 0) return error.Io;
+    }
+
     fn create(self: *Copier, name: []const u8) Error!c_int {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ self.dir, name }, 0) catch return error.Io;
@@ -159,6 +181,11 @@ const Copier = struct {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         if (self.position_written) {
             if (std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_position_name, .{self.dir}, 0)) |path| {
+                _ = sys.unlink(path.ptr);
+            } else |_| {}
+        }
+        if (self.prepared_written) {
+            if (std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_prepared_name, .{self.dir}, 0)) |path| {
                 _ = sys.unlink(path.ptr);
             } else |_| {}
         }
