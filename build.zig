@@ -905,7 +905,7 @@ pub fn build(b: *std.Build) void {
         "test-online-index",
         "Run online index build tests",
         "src/test_online_index_root.zig",
-        &.{"online_index_tests"},
+        &.{ "online_index_tests", "online_index_api_tests" },
         target,
         optimize,
         zova_build_options,

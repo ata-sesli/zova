@@ -2229,6 +2229,80 @@ pub const Database = struct {
         return st;
     }
 
+    // ------------------------------------------------- online index builds
+
+    /// Online index builds (#419, docs/online-index.md): build an index on
+    /// a table of `main` while writers keep writing, a bounded batch at a
+    /// time, resumable after a stop or a crash.
+    pub const IndexBuild = index_build_api.IndexBuild;
+    pub const IndexBuildOptions = index_build_api.Options;
+    pub const IndexBuildProgress = index_build_api.Progress;
+    pub const IndexBuildViolation = index_build_api.Violation;
+    pub const IndexBuildState = index_build_api.State;
+    pub const IndexBuildStatus = index_build_api.Status;
+
+    /// Builds write: a read-only handle (a replication standby is one) is
+    /// refused before anything is written.
+    fn indexBuildTracker(self: *Database) Error!*change_tracking.Tracker {
+        if (comptime !change_tracking.available) return error.UnsupportedZovaVersion;
+        if (!online_index.mutated(.read_only_unchecked) and self.isReadOnly()) {
+            filesystem.setDetail(error.ReadOnly, "an online index build writes; open the database read-write", .{});
+            return error.ReadOnly;
+        }
+        return self.trackerFor();
+    }
+
+    /// Start building the index of `sql`, one CREATE [UNIQUE] INDEX
+    /// statement on a table of `main`. Null for IF NOT EXISTS when the
+    /// index exists. The start creates the empty index and the build's
+    /// state; `IndexBuild.step` does the rest. Runs its own transactions;
+    /// the caller has none open. A unique build refused at its first
+    /// snapshot fails with `Constraint` and leaves nothing; `violation`,
+    /// when given, then receives the duplicate key, which the caller frees
+    /// (`IndexBuildViolation.deinit` with `allocator`).
+    pub fn startIndexBuild(self: *Database, allocator: std.mem.Allocator, sql: []const u8, options: IndexBuildOptions, violation: ?*?IndexBuildViolation) Error!?*IndexBuild {
+        if (violation) |v| v.* = null;
+        const t = try self.indexBuildTracker();
+        var early: ?IndexBuildViolation = null;
+        errdefer if (early) |*v| {
+            if (violation) |out| out.* = v.* else v.deinit(allocator);
+        };
+        const build = (online_index.Build.startReporting(allocator, &self.sqlite_db, t, sql, options.engine(), &early) catch |err| return index_build_api.mapError(err)) orelse return null;
+        return try index_build_api.wrap(allocator, build);
+    }
+
+    /// Continue the build of index `name` that an earlier execution left
+    /// (a stop, a failure, a process exit), from its durable state.
+    pub fn resumeIndexBuild(self: *Database, allocator: std.mem.Allocator, name: []const u8, options: IndexBuildOptions) Error!*IndexBuild {
+        const t = try self.indexBuildTracker();
+        const build = online_index.Build.resumeBuild(allocator, &self.sqlite_db, t, name, options.engine()) catch |err| return index_build_api.mapError(err);
+        return index_build_api.wrap(allocator, build);
+    }
+
+    /// Cancel the build of index `name` that an earlier execution left, or
+    /// continue its interrupted cancellation: the handle's steps remove the
+    /// index a batch at a time, then the build's state.
+    pub fn cancelIndexBuild(self: *Database, allocator: std.mem.Allocator, name: []const u8, options: IndexBuildOptions) Error!*IndexBuild {
+        const t = try self.indexBuildTracker();
+        const build = online_index.Build.cancelBuild(allocator, &self.sqlite_db, t, name, options.engine()) catch |err| return index_build_api.mapError(err);
+        return index_build_api.wrap(allocator, build);
+    }
+
+    /// The durable status of the build of index `name`, from its state row
+    /// and the index's stored statement: what any handle or process sees.
+    /// Null if there is no such build. The caller frees it (`deinit`).
+    pub fn indexBuildStatus(self: *Database, allocator: std.mem.Allocator, name: []const u8) Error!?IndexBuildStatus {
+        if (comptime !change_tracking.available) return error.UnsupportedZovaVersion;
+        return online_index.describe(allocator, &self.sqlite_db, name) catch |err| index_build_api.mapError(err);
+    }
+
+    /// Every build's durable status, by name. The caller frees each entry
+    /// (`deinit`) and the slice.
+    pub fn listIndexBuilds(self: *Database, allocator: std.mem.Allocator) Error![]IndexBuildStatus {
+        if (comptime !change_tracking.available) return error.UnsupportedZovaVersion;
+        return online_index.describeAll(allocator, &self.sqlite_db) catch |err| index_build_api.mapError(err);
+    }
+
     fn beginReplicationTransition(self: *Database) Error!Reopen {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const reopen = self.reopen orelse return error.Misuse;
@@ -6129,6 +6203,8 @@ const cwal_set = @import("database/cwal_set.zig");
 const replication = @import("replication.zig");
 const change_tracking = @import("change_tracking.zig");
 const tracking_api = @import("database/tracking.zig");
+const online_index = @import("online_index.zig");
+const index_build_api = @import("database/index_build.zig");
 const validateCwalBoundStore = @import("database/bound_stores.zig").validateCwalBoundStore;
 const validateStandbyBoundStore = @import("database/bound_stores.zig").validateStandbyBoundStore;
 

@@ -434,6 +434,15 @@ pub const Mutation = enum {
     /// `snapshots-unbounded`: consumer expiries take snapshots beyond
     /// `max_snapshots`.
     snapshots_unbounded,
+    /// `early-violation-dropped`: a start refused at its first snapshot
+    /// reports no duplicate key.
+    early_violation_dropped,
+    /// `read-only-unchecked`: the public API starts, resumes or cancels a
+    /// build on a read-only handle.
+    read_only_unchecked,
+    /// `status-ignores-coverage`: durable status reports any `building`
+    /// row as incomplete, whatever its index's statement says.
+    status_ignores_coverage,
 };
 
 /// Test-only: the mutation of code that runs without a build's options
@@ -551,6 +560,12 @@ pub const Violation = struct {
     at: At,
     /// The duplicate key, as SQL literals (owned).
     key: [][]u8,
+
+    /// Free an owned violation (`Build.startReporting`'s).
+    pub fn deinit(self: *Violation, allocator: std.mem.Allocator) void {
+        freeLiterals(allocator, self.key);
+        self.key = &.{};
+    }
 };
 
 /// The latest batch's costs, for measurements (`Build.last`).
@@ -734,6 +749,16 @@ pub const Build = struct {
     /// main table. Null for IF NOT EXISTS when the index exists. Runs its
     /// own transactions; the caller has none open.
     pub fn start(allocator: std.mem.Allocator, db: *sqlite.Database, tracker: *Tracker, sql: []const u8, options: Options) Error!?*Build {
+        var early: ?Violation = null;
+        defer if (early) |*v| v.deinit(allocator);
+        return startReporting(allocator, db, tracker, sql, options, &early);
+    }
+
+    /// `start`, and when a unique build is refused at its first snapshot
+    /// (`Constraint`, nothing left behind), the duplicate key in
+    /// `early`, owned by the caller (`allocator`; `freeLiterals`) (#419).
+    pub fn startReporting(allocator: std.mem.Allocator, db: *sqlite.Database, tracker: *Tracker, sql: []const u8, options: Options, early: *?Violation) Error!?*Build {
+        early.* = null;
         try checkCall(db, options);
         var poll: ShortPoll = undefined;
         try poll.install(db, options.mutation);
@@ -797,7 +822,11 @@ pub const Build = struct {
         if (self.unique and options.mutation != .unique_early_skipped) {
             if (try self.firstDuplicate(.early)) |key| {
                 self.dropTemp() catch {};
-                self.violation = .{ .at = .early, .key = key };
+                if (options.mutation == .early_violation_dropped) {
+                    freeLiterals(allocator, key);
+                } else {
+                    early.* = .{ .at = .early, .key = key };
+                }
                 return error.Constraint;
             }
         }
@@ -2916,6 +2945,198 @@ const BuildRow = struct {
         allocator.free(r.target_sql);
     }
 };
+
+/// Where a build stands, from its durable state alone (#419, D5): its
+/// `_zova_index_builds` row and the index's stored statement, which any
+/// handle or process can read. The run's length is not stored, so there
+/// is no fraction; `Build.stats` has the in-process progress.
+pub const BuildState = enum {
+    /// A partial index: the coverage is the bound reached. `resumeBuild`
+    /// continues it.
+    incomplete,
+    /// A unique build whose coverage is complete and whose uniqueness is
+    /// still to validate: `resumeBuild` runs the checks.
+    validating,
+    /// The index is complete and declared with its target statement; the
+    /// build's consumer, owned tracking and row are left to remove
+    /// (`resumeBuild` does).
+    declared,
+    /// A cancellation past its first transaction: the index holds the
+    /// entries below its coverage. `cancelBuild` continues it.
+    cancelling,
+    /// No index of the build's name: a failed start, a dropped index or a
+    /// committed cancellation drop. `cancelBuild` removes what is left.
+    missing,
+    /// The index's statement or the table is not the build's: `resumeBuild`
+    /// and `cancelBuild` refuse it with `IndexChanged`.
+    changed,
+};
+
+pub const BuildStatus = struct {
+    name: []u8,
+    table: []u8,
+    /// The CREATE INDEX statement the build declares at the end.
+    target_sql: []u8,
+    /// The index's stored statement (its coverage while incomplete), or
+    /// null when there is no index of the name.
+    index_sql: ?[]u8,
+    unique: bool,
+    state: BuildState,
+    /// Batches committed, over every execution.
+    batches: i64,
+
+    pub fn deinit(self: *BuildStatus, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.table);
+        allocator.free(self.target_sql);
+        if (self.index_sql) |t| allocator.free(t);
+    }
+};
+
+/// The durable status of the build of index `name`, or null if there is
+/// none. Read in one transaction: the caller's, or a read of its own.
+pub fn describe(allocator: std.mem.Allocator, db: *sqlite.Database, name: []const u8) Error!?BuildStatus {
+    var scope = try StatusRead.begin(db);
+    defer scope.end();
+    return describeIn(allocator, db, name);
+}
+
+/// A status read: one transaction (the caller's, or a read of its own),
+/// with temp writes allowed. Recognizing a coverage needs the table's
+/// layout, which `readLayout` reads from a temp copy of the table; a
+/// read-only handle is `query_only`, and its main stays read-only by its
+/// open flags.
+const StatusRead = struct {
+    db: *sqlite.Database,
+    own: bool,
+    query_only: bool,
+
+    fn begin(db: *sqlite.Database) Error!StatusRead {
+        const query_only = blk: {
+            var stmt = try db.prepare("pragma query_only");
+            defer stmt.deinit();
+            break :blk try stmt.step() == .row and stmt.columnInt64(0) != 0;
+        };
+        if (query_only) try db.setQueryOnly(false);
+        errdefer if (query_only) db.setQueryOnly(true) catch {};
+        const own = c.sqlite3_get_autocommit(db.handle) != 0;
+        if (own) try db.beginDeclared(Footprint.readOf(0));
+        return .{ .db = db, .own = own, .query_only = query_only };
+    }
+
+    fn end(self: *StatusRead) void {
+        if (self.own) self.db.commit() catch {};
+        if (self.query_only) self.db.setQueryOnly(true) catch {};
+    }
+};
+
+/// The durable status of every build, by name. The caller frees each
+/// entry and the slice.
+pub fn describeAll(allocator: std.mem.Allocator, db: *sqlite.Database) Error![]BuildStatus {
+    var scope = try StatusRead.begin(db);
+    defer scope.end();
+    var list: std.ArrayList(BuildStatus) = .empty;
+    errdefer {
+        for (list.items) |*st| st.deinit(allocator);
+        list.deinit(allocator);
+    }
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+    {
+        var stmt = db.prepare("select name from main._zova_index_builds order by name") catch |err| switch (err) {
+            // No build state yet.
+            error.SqliteError => return list.toOwnedSlice(allocator),
+            else => return err,
+        };
+        defer stmt.deinit();
+        while (try stmt.step() == .row) {
+            const n = try allocator.dupe(u8, stmt.columnText(0));
+            names.append(allocator, n) catch |err| {
+                allocator.free(n);
+                return err;
+            };
+        }
+    }
+    try list.ensureTotalCapacity(allocator, names.items.len);
+    for (names.items) |n| {
+        if (try describeIn(allocator, db, n)) |st| list.appendAssumeCapacity(st);
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn describeIn(allocator: std.mem.Allocator, db: *sqlite.Database, name: []const u8) Error!?BuildStatus {
+    var row = (try BuildRow.read(allocator, db, name)) orelse return null;
+    defer row.deinit(allocator);
+    const batches = blk: {
+        var stmt = try db.prepare("select batches from main._zova_index_builds where name = ?1");
+        defer stmt.deinit();
+        try stmt.bindText(1, name);
+        break :blk if (try stmt.step() == .row) stmt.columnInt64(0) else 0;
+    };
+    var parsed = try parseCreateIndex(allocator, row.target_sql);
+    defer parsed.deinit(allocator);
+    const index_sql: ?[]u8 = if (try nameType(db, parsed.name) == .index) try indexSql(allocator, db, parsed.name) else null;
+    errdefer if (index_sql) |t| allocator.free(t);
+    const state: BuildState = if (index_sql) |stored| try classify(allocator, db, &parsed, &row, stored) else .missing;
+    const own_name = try allocator.dupe(u8, name);
+    errdefer allocator.free(own_name);
+    const table = try allocator.dupe(u8, row.table_name);
+    errdefer allocator.free(table);
+    return .{
+        .name = own_name,
+        .table = table,
+        .target_sql = try allocator.dupe(u8, row.target_sql),
+        .index_sql = index_sql,
+        .unique = parsed.unique,
+        .state = state,
+        .batches = batches,
+    };
+}
+
+/// The stored statement of the index `name` on any table.
+fn indexSql(allocator: std.mem.Allocator, db: *sqlite.Database, name: []const u8) Error!?[]u8 {
+    var stmt = try db.prepare("select sql from main.sqlite_schema where type = 'index' and name = ?1 collate nocase");
+    defer stmt.deinit();
+    try stmt.bindText(1, name);
+    if (try stmt.step() != .row or stmt.columnType(0) == .null) return null;
+    return try allocator.dupe(u8, stmt.columnText(0));
+}
+
+/// The state of a build whose index exists, as `resumeBuild` and
+/// `cancelBuild` recognize it: the statement must be the target, the
+/// complete coverage (unique builds) or a coverage whose bound renders it
+/// again byte for byte.
+fn classify(allocator: std.mem.Allocator, db: *sqlite.Database, p: *const Parsed, row: *const BuildRow, stored: []const u8) Error!BuildState {
+    const mutation: Mutation = if (builtin.is_test) test_mutation else .none;
+    if (!row.finishing and mutation == .status_ignores_coverage) return .incomplete;
+    // A reader of the layout only: no tracker, no build is run.
+    const self = try Build.create(allocator, db, undefined, .{ .mutation = mutation });
+    defer {
+        self.freeFields();
+        allocator.destroy(self);
+    }
+    try self.setStatement(p);
+    const table_sql = self.loadTable(p, row) catch |err| switch (err) {
+        error.IndexChanged => return .changed,
+        else => return err,
+    };
+    defer allocator.free(table_sql);
+    self.readLayout(p, table_sql) catch |err| switch (err) {
+        error.IndexChanged, error.InvalidArgument => return .changed,
+        else => return err,
+    };
+    if (row.finishing and std.mem.eql(u8, stored, self.target_sql)) return .declared;
+    if (!row.finishing and self.unique and std.mem.eql(u8, stored, self.full_sql)) return .validating;
+    if (std.mem.eql(u8, stored, self.full_sql) or std.mem.eql(u8, stored, self.target_sql)) return .changed;
+    self.bound = self.readBound(stored, true) catch |err| switch (err) {
+        error.IndexChanged => return .changed,
+        else => return err,
+    };
+    return if (row.finishing) .cancelling else .incomplete;
+}
 
 /// The stored statement of index `name` on `table`, if there is one.
 fn indexStatement(allocator: std.mem.Allocator, db: *sqlite.Database, name: []const u8, table: []const u8) Error!?[]u8 {
