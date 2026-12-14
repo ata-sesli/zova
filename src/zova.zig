@@ -195,9 +195,15 @@ pub fn inspectPreparedTransactions(allocator: std.mem.Allocator, path: []const u
     }
 }
 
-/// The temp sidecars of prepares that failed before their sidecar became
-/// durable, left in `<main>-prep/` until the next opener that has the set
-/// alone removes them (#410). For `zova info`.
+/// Retired prepared resources in `<main>-prep/` (#410, #411), for `zova
+/// info` and `zova doctor`: the ids that have a `.zprep.tmp` leftover (a
+/// prepare that failed before its sidecar became durable, removed by the
+/// next opener that has the set alone) or a `.zprep-retired` file (the
+/// sidecar of a resolved prepare on a replication-enabled set, kept until
+/// its history no longer needs it), each id counted once even if it has
+/// both. Live `.zprep` sidecars, the outstanding prepares, are never
+/// counted. The count is diagnostic only: no file is removed because of
+/// it.
 pub fn retiredPreparedSidecars(path: []const u8) Error!usize {
     return cwal_set.retiredPrepared(path);
 }

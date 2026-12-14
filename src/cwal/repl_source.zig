@@ -104,6 +104,22 @@ pub const Shared = extern struct {
     /// stored state, rebuilt from it by `publish` when the page is reset.
     retention_full: u32,
     reserved2: u32,
+    /// The history the cut announcement belongs to (#411): `history_id`
+    /// of the last published state. Changes only while one handle has the
+    /// set (enable, re-mint).
+    cut_history: [16]u8,
+    /// The highest cut number announced (#411): a cut stores its k here
+    /// under the snap page lock before it takes its snapshot, and
+    /// `publish` raises it to `durable_k`. A hold installed or released
+    /// under the same lock is in the snapshot of every cut numbered above
+    /// it, so its token names `cut_k + 1`.
+    cut_k: u64,
+    /// The highest token k handed out for a prepare or a resolution
+    /// (#411). The producer cuts while it is above `durable_k`, even when
+    /// nothing else changed: a token may name the cut after one that
+    /// already contains its change (a cut that failed and was taken again
+    /// under its number), and a wait on it must still end.
+    want_k: u64,
 };
 
 comptime {
@@ -113,7 +129,10 @@ comptime {
     std.debug.assert(@offsetOf(Shared, "policy") == 540);
     std.debug.assert(@offsetOf(Shared, "copy_lag_limit") == 544);
     std.debug.assert(@offsetOf(Shared, "retention_full") == 552);
-    std.debug.assert(@sizeOf(Shared) == 560);
+    std.debug.assert(@offsetOf(Shared, "cut_history") == 560);
+    std.debug.assert(@offsetOf(Shared, "cut_k") == 576);
+    std.debug.assert(@offsetOf(Shared, "want_k") == 584);
+    std.debug.assert(@sizeOf(Shared) == 592);
 }
 
 /// The bytes a copy lag of `frames` frames stands for: what copying them
@@ -414,6 +433,20 @@ pub const Source = struct {
         @atomicStore(u64, &sh.copy_lag_limit, src.state.copy_lag_limit_bytes, .seq_cst);
         @atomicStore(u32, &sh.retention_full, @intFromBool(src.state.retention_full and src.state.invalidation == null), .seq_cst);
         @atomicStore(u32, &sh.gated, gated, .seq_cst);
+        // The cut announcement (#411). Another history replaces it: only a
+        // handle that has the set alone starts one, so no prepare or cut
+        // races this. Otherwise `cut_k` only rises.
+        if (!std.mem.eql(u8, &sh.cut_history, &src.state.history_id)) {
+            sh.cut_history = src.state.history_id;
+            @atomicStore(u64, &sh.cut_k, src.state.durable_k, .seq_cst);
+            @atomicStore(u64, &sh.want_k, src.state.durable_k, .seq_cst);
+        } else _ = @atomicRmw(u64, &sh.cut_k, .Max, src.state.durable_k, .seq_cst);
+    }
+
+    /// Whether a cut is owed for a token (#411): a prepare's or a
+    /// resolution's token names a cut past `durable_k`.
+    pub fn tokenOwed(src: *const Source) bool {
+        return @atomicLoad(u64, &src.shared.want_k, .seq_cst) > src.state.durable_k;
     }
 
     /// Replace the policy and limits (`setReplicationOptions`), durably.

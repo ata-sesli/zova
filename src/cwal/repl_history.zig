@@ -39,6 +39,13 @@ const Error = repl_source.Error;
 const max_members = repl_source.max_members;
 const crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
+/// A cut's records (#411), as the envelope format encodes them.
+pub const Record = format.Record;
+pub const Prepared = format.Prepared;
+pub const PreparedMember = format.PreparedMember;
+pub const Page = format.Page;
+pub const RecordOutcome = format.Outcome;
+
 pub const segment_prefix = "segment-";
 pub const segment_digits = 20;
 /// A segment takes no further envelope once it reaches this size.
@@ -95,7 +102,12 @@ fn refuseInvalidated(src: *const Source) Error!void {
 ///
 /// `register`: a standby name to register at k in the same state store
 /// (the bootstrap export, #364), a retention floor only.
-pub fn cut(src: *Source, members: *const [max_members]?Member, register: ?[]const u8) Error!u64 {
+///
+/// `open`: the open set O_k, ascending; `records`: the changes against the
+/// open set at `durable_k`, ascending by xid (#411). The state store that
+/// makes envelope k count also stores O_k (decisions 7.5 point 3).
+pub fn cut(src: *Source, members: *const [max_members]?Member, register: ?[]const u8, open: []const [16]u8, records: []const Record) Error!u64 {
+    std.debug.assert(open.len <= repl_state.max_open and records.len <= format.max_records);
     std.debug.assert(src.depth > 0);
     try refuseInvalidated(src);
     if (register) |name| try checkRegistration(&src.state, name);
@@ -127,6 +139,8 @@ pub fn cut(src: *Source, members: *const [max_members]?Member, register: ?[]cons
         len += format.entry_header_len + @as(u64, p.page_count) * (4 + @as(u64, p.page_size));
         entry_count += 1;
     }
+    const records_len = format.recordsLen(records);
+    len += records_len;
 
     const cache = &src.history;
     errdefer cache.close();
@@ -144,9 +158,16 @@ pub fn cut(src: *Source, members: *const [max_members]?Member, register: ?[]cons
     @memcpy(head[16..32], &src.state.history_id);
     put64(&head, 32, k);
     put32(&head, 40, entry_count);
+    put32(&head, 44, @intCast(records.len));
     try out.write(&head);
     for (members, 0..) |maybe, s| {
         if (maybe) |m| try writeEntry(src, &out, s, m, &plans[s].?);
+    }
+    if (records.len != 0) {
+        const bytes = a.alloc(u8, records_len) catch return error.Io;
+        defer a.free(bytes);
+        _ = format.encodeRecords(records, bytes);
+        try out.write(bytes);
     }
     var crc_bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &crc_bytes, out.crc.final(), .little);
@@ -166,6 +187,11 @@ pub fn cut(src: *Source, members: *const [max_members]?Member, register: ?[]cons
     // The envelope is durable: count it, with the retention it allows.
     const before = src.state;
     src.state.durable_k = k;
+    if (!(cwal.hooks and cwal.fault.mutated("repl-no-open-set"))) {
+        src.state.open_count = @intCast(open.len);
+        src.state.open = @splat(@splat(0));
+        @memcpy(src.state.open[0..open.len], open);
+    }
     if (register) |name| registerStandby(&src.state, name, k);
     planRetention(src) catch |err| {
         src.state = before;
@@ -568,7 +594,11 @@ fn readEntries(src: *const Source, fd: c_int, first_k: u64, k: u64, prev: *[max_
         prev[slot] = .{ .incarnation = get64(&e, 16), .cumulative = get64(&e, 40), .db_pages = get32(&e, 12) };
         off += format.entry_header_len + @as(u64, get32(&e, 48)) * (4 + @as(u64, page_size));
     }
-    if (off + format.crc_len != last.off + last.len) return error.ReplicationStateCorrupt;
+    // Prepared-transaction records (#411) follow the entries; without
+    // records the entries end at the CRC.
+    const end = off + format.crc_len;
+    const has_records = get32(&h, 44) != 0;
+    if (if (has_records) end >= last.off + last.len else end != last.off + last.len) return error.ReplicationStateCorrupt;
     return .{ .off = last.off, .len = last.len };
 }
 

@@ -746,6 +746,16 @@ pub fn build(b: *std.Build) void {
     online_index_cmd.addPassthruArgs();
     b.step("bench-online-index", "Run bounded online index build measurements (#412 G4)").dependOn(&online_index_cmd.step);
 
+    const replicated_prepare_benchmark = b.addExecutable(.{
+        .name = "zova_replicated_prepare_benchmark",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/replicated_prepare_benchmark.zig"), .target = target, .optimize = optimize }),
+    });
+    addZovaBuildOptions(replicated_prepare_benchmark.root_module, zova_build_options);
+    addSqlite(replicated_prepare_benchmark.root_module, b, sqlite_lib);
+    const replicated_prepare_cmd = b.addRunArtifact(replicated_prepare_benchmark);
+    replicated_prepare_cmd.addPassthruArgs();
+    b.step("bench-replicated-prepare", "Run bounded G10 component measurements of prepares on a replication source (#411)").dependOn(&replicated_prepare_cmd.step);
+
     // 2.0 decision 2: statement-journal spill thresholds.
     // scripts/bench-stmt-journal.sh runs it.
     const stmt_journal_benchmark = b.addExecutable(.{
@@ -907,7 +917,7 @@ pub fn build(b: *std.Build) void {
         "test-replication",
         "Run replication format, identity, state file, source history, cuts, sidecar, standby, token, retention, export and protection tests",
         "src/test_replication_root.zig",
-        &.{ "replication_format_tests", "database_replication_identity_tests", "replication_state_tests", "replication_source_tests", "replication_history_tests", "replication_producer_tests", "replication_sidecar_tests", "replication_map_tests", "replication_standby_tests", "replication_token_tests", "replication_retention_tests", "replication_export_tests", "database_replication_protection_tests", "replication_node_state_tests" },
+        &.{ "replication_format_tests", "database_replication_identity_tests", "replication_state_tests", "replication_source_tests", "replication_history_tests", "replication_producer_tests", "replication_sidecar_tests", "replication_map_tests", "replication_standby_tests", "replication_token_tests", "replication_prepare_source_tests", "replication_retention_tests", "replication_export_tests", "database_replication_protection_tests", "replication_node_state_tests" },
         target,
         optimize,
         zova_build_options,

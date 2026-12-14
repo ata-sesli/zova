@@ -417,6 +417,9 @@ pub const File = struct {
     trace: ?*const fn (Event) void = null,
     /// Test fault injection: `store` fails with `Io` right after this event.
     fail_after: ?Event = null,
+    /// Test fault injection: `store` fails with `Io` before it writes the
+    /// slot (after any archive sync), so the stored state is not durable.
+    fail_before_write: bool = false,
     /// Test builds: the file's path, for CWAL's fault model (`writeSlot`).
     path: if (cwal.hooks) ?[:0]u8 else void = if (cwal.hooks) null else {},
 
@@ -559,6 +562,7 @@ pub const File = struct {
         var bytes: [slot_len]u8 = undefined;
         encodeSlot(state, self.seq + 1, &bytes);
         crashPoint("repl-state-write");
+        if (self.fail_before_write) return error.Io;
         try self.writeSlot(&bytes, @as(u64, next) * slot_len);
         try self.reached(.state_written);
         try self.syncSlot();

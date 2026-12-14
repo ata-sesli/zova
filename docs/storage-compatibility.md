@@ -702,6 +702,7 @@ records that state in two places:
 | --- | --- | --- |
 | `_zova_cwal_outcome` table | every member, created with its marker table | `create table _zova_cwal_outcome(xid blob primary key, outcome integer not null) without rowid` |
 | `<main>-prep/<xid>.zprep` | next to main, one file per outstanding prepare | ZPREP v1 sidecar (below) |
+| `<main>-prep/<xid>.zprep-retired` | next to main, replication-enabled sets only | a resolved prepare's ZPREP v1 sidecar, renamed (#411) |
 
 - An outcome row records a resolved id: `outcome` is `1` (committed) or `2`
   (aborted). A prepare inserts its committed row on its lowest write member
@@ -718,6 +719,21 @@ records that state in two places:
   ending in `.zprep.tmp` is a prepare that failed before its commit point and
   is removed by the next opener that has the set alone. A copy of a set taken
   with the set closed must include `<main>-prep/`.
+- On a replication-enabled set a resolution renames the sidecar to
+  `<xid>.zprep-retired` instead of removing it, after its outcome commit and
+  before it releases the hold, so that a cut whose snapshot still holds the
+  prepare can read its images (`docs/replication-format.md`). It is deleted
+  once the history's durable open set no longer has the id and no hold has
+  it (with R3, also once no export pins it), by the cut that stores that
+  open set or by a writer's open; enabling, re-minting and disabling
+  replication delete all of them. It is never a live sidecar: a read-write
+  open, the installation check and the outstanding-prepare refusals ignore
+  it.
+- `zova info` and `zova doctor` report `prepared_retired_sidecars`
+  (`retiredPreparedSidecars`): the ids with a `.zprep.tmp` or a
+  `.zprep-retired` file, each id once even if it has both, never counting a
+  live sidecar. The count is diagnostic only; deletion follows the rules
+  above, never the count.
 - A sidecar belongs to the installation of main it was prepared on: the
   device number, inode number and birth time in its header (the birth time
   tells a file created in place of main from main where the file system

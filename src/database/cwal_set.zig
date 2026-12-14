@@ -1655,8 +1655,9 @@ pub fn listPrepared(path: []const u8, out: []PreparedTransaction) Error!usize {
     return n;
 }
 
-/// The temp sidecars of prepares that failed before their rename, left for
-/// the next opener that has the set alone to remove (#410).
+/// Retired prepared resources (#410, #411): ids with a `.zprep.tmp`
+/// leftover or a `.zprep-retired` file, each once; never a live sidecar.
+/// Diagnostic only (`cwal.Conn.retiredSidecars`).
 pub fn retiredPrepared(path: []const u8) Error!usize {
     if (!available) return 0;
     return cwal.Conn.retiredSidecars(path) catch |err| mapError(err);
@@ -2013,6 +2014,8 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     // Until roadmap item R5, replication carries no prepared transaction
     // (#401, decisions 7.6).
     try refuseOutstandingPrepares(conn, "replication cannot be enabled");
+    // Retired sidecars of an earlier history (#411).
+    cwal.Conn.removeRetired(conn.paths[0]);
     var initial: repl_state.State = .{ .history_id = undefined };
     initial.policy = std.enums.fromInt(repl_state.Policy, settings.policy) orelse return error.InvalidArgument;
     initial.copy_lag_limit_bytes = settings.copy_lag_limit_bytes;
@@ -2153,6 +2156,25 @@ pub const ReplicationStatus = if (available) cwal.repl_source.Source.Status else
 pub fn replicationStatus(conn: *Conn) Error!?ReplicationStatus {
     if (!available) return null;
     return conn.replStatus() catch |err| mapError(err);
+}
+
+/// Whether the producer owes a cut for the open set or a token (#411,
+/// `cwal.Conn.replCutOwed`).
+pub fn replicationCutOwed(conn: *Conn) Error!bool {
+    if (!available) return false;
+    return conn.replCutOwed() catch |err| mapError(err);
+}
+
+/// The token of this handle's last prepare (`prep_token`) and of its last
+/// hold release (`resolve_token`), #411. Internal until R5 (#418).
+pub fn preparedToken(conn: *Conn) HistoryPosition {
+    if (!available) unreachable;
+    return .{ .history_id = conn.prep_token.history_id, .k = conn.prep_token.k };
+}
+
+pub fn resolvedToken(conn: *Conn) HistoryPosition {
+    if (!available) unreachable;
+    return .{ .history_id = conn.resolve_token.history_id, .k = conn.resolve_token.k };
 }
 
 /// Discontinuity detection at a writer's open (F10, #402 invariant H):
@@ -2448,6 +2470,9 @@ pub fn remintHistory(conn: *Conn, db: *sqlite.Database) Error!void {
     try writeNode(conn, &node);
     try stopAfter(db, .repl_remint_mint);
     conn.replRestart(node.current.?) catch |err| return mapError(err);
+    // The new history bootstraps every member; the old one's retired
+    // sidecars are no longer needed (#411).
+    cwal.Conn.removeRetired(conn.paths[0]);
 }
 
 /// Take the next cut of the source history and make its envelope durable
@@ -2584,6 +2609,8 @@ pub fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     defer conn.releaseAlone() catch {};
     if (try replicationLayout(conn, db) == .disabled) return;
     try rollBackReplication(conn, db);
+    // No history is left to need them (#411).
+    cwal.Conn.removeRetired(conn.paths[0]);
 }
 
 /// Roll back the interrupted enable or disable an open found

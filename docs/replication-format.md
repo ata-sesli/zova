@@ -130,9 +130,28 @@ A transaction prepared and resolved between two cuts has no record: the
 pages carry its outcome. Ids are never reused, so an `xid` appears at most
 once in an envelope and identifies one prepared transaction for good. A
 bootstrap export carries a `prepared` record for every transaction in `O_k`
-at its cut. Which cut emits a record, and how a standby stores and applies
-records, are the source's (#411) and the standby's (#416) rules; a standby
-applies an envelope's pages and records as one step.
+at its cut. How a standby stores and applies records is the standby's rule
+(#416); a standby applies an envelope's pages and records as one step.
+
+The source (#411) takes `O_k` from the holds in the cut's snapshot, stores it
+with `durable_k` in the state file (`open`), and compares it with the stored
+`O_(k-1)`. A `prepared` record's images come from the transaction's sidecar.
+A `resolved` record's outcome is the one the cut's snapshot reads from the
+outcome table: a resolution publishes its commit or abort before it releases
+the hold, so a cut without the hold sees the outcome and, for a commit, its
+pages. A resolution renames the sidecar to `<main>-prep/<xid>.zprep-retired`
+before it releases the hold, so a cut whose snapshot still holds the
+transaction can read its images. A retired sidecar is deleted, under the
+history lock, by the cut that stores an open set without it (or by a
+writer's open, which deletes any left by a crash) once no hold has it;
+enabling, re-minting and disabling replication delete all of them. R3
+(#414) adds the export pin to that rule.
+
+A prepare's token is the first cut whose snapshot follows the hold's
+install, and a resolution's the first cut after the hold's release. Each
+cut announces its number in the shared page before it takes its snapshot,
+and the token is the announced number plus one, so the cut it names
+contains the change. Tokens are internal until R5 (#418).
 
 Every record starts with `kind` and `xid` at the same offsets.
 
@@ -341,9 +360,13 @@ waits on the low 32 bits of `commit_seq` with a process-shared futex on
 Linux and a shared compare-and-wait ulock on macOS. An idle
 producer also checks the history once a second without a wake-up.
 
-The producer cuts only while there is something to cut (copy lag or
-archived frames past the last cut), and at most once per minimum cut
-interval: commits within it share one envelope. The interval is the
+The producer cuts only while there is something to cut (copy lag, archived
+frames past the last cut, a prepared hold set that differs from the stored
+open set, or a prepare or resolution token past `durable_k`), and at most
+once per minimum cut interval: commits within it share one envelope. A
+prepare wakes it like a commit (SQLite runs the commit hook after the prepare
+has installed its hold), and so does a hold's release, which comes after the
+resolution's commit (#411). The interval is the
 producer's own option when given, else the state file's
 `min_cut_interval_ms`, else 50 ms.
 
