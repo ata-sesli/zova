@@ -36,6 +36,7 @@ const Spec = struct {
     /// The CREATE INDEX column list and predicate.
     cols: []const u8,
     where: ?[]const u8 = null,
+    unique: bool = false,
 };
 
 const specs = [_]Spec{
@@ -191,7 +192,7 @@ fn equalsOffline(m: *Conn, spec: Spec) !bool {
     defer m.db.exec("detach o") catch {};
     try m.execf("CREATE TABLE o.{s}", .{ddl(spec.shape)["CREATE TABLE ".len..]});
     try m.db.exec(copySql(spec.shape));
-    try m.execf("CREATE INDEX o.ix ON t({s}){s}{s}", .{ spec.cols, if (spec.where != null) " WHERE " else "", spec.where orelse "" });
+    try m.execf("CREATE {s}INDEX o.ix ON t({s}){s}{s}", .{ if (spec.unique) "UNIQUE " else "", spec.cols, if (spec.where != null) " WHERE " else "", spec.where orelse "" });
 
     const online_dump = try dumpIndex(a, m.db, "main", "ix");
     defer a.free(online_dump.text);
@@ -458,8 +459,6 @@ test "online index: refusals leave nothing behind" {
     try m.db.exec(ddl(.ipk));
     try m.db.exec("insert into t values (1, 1, 'a', 0.5), (2, 2, 'b', 0.7)");
     const objects = try m.int("select count(*) from sqlite_schema", .{});
-    // Deferred uniqueness is I2 (#415).
-    try testing.expectError(error.Unsupported, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE UNIQUE INDEX u ON t(a)", .{}));
     try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX temp.x ON t(a)", .{}));
     try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON nope(a)", .{}));
     try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON t(nope)", .{}));
@@ -471,6 +470,15 @@ test "online index: refusals leave nothing behind" {
     try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON t(a)", .{}));
     try m.db.exec("rollback");
     try testing.expectEqual(objects, try m.int("select count(*) from sqlite_schema", .{}));
+    try testing.expectError(error.NotTracked, m.tracker.idOf("t"));
+    try testing.expect(try integrityOk(m.db));
+
+    // Both rows have the key 1: duplicates fail the start, as offline. The
+    // build's own objects (the build state table, tracking's state tables)
+    // may stay; nothing of the index, its build row or the tracking does.
+    try testing.expectError(error.Constraint, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE UNIQUE INDEX u ON t(c > 0)", .{}));
+    try testing.expectEqual(objects, try m.int("select count(*) from sqlite_schema where tbl_name not like '\\_zova\\_%' escape '\\' and name <> 'sqlite_sequence'", .{}));
+    try testing.expectEqual(0, try m.int("select count(*) from _zova_index_builds", .{}));
     try testing.expectError(error.NotTracked, m.tracker.idOf("t"));
     try testing.expect(try integrityOk(m.db));
 }
@@ -1222,6 +1230,7 @@ fn optionsRefused(mutation: online.Mutation) !bool {
         .{ .max_duty_percent = 101 },
         .{ .batch_budget_us = 0 },
         .{ .min_batch = 0 },
+        .{ .max_snapshots = 0 },
         .{ .min_batch = 8, .max_batch = 4 },
     };
     for (bad) |case| {
@@ -1488,7 +1497,6 @@ fn startRefused(mutation: online.Mutation, setup: [:0]const u8, sql: []const u8,
 test "online index: every start refusal has a mutation that starts the build" {
     const cases = [_]struct { mutation: online.Mutation, setup: [:0]const u8 = "", sql: []const u8, expected: anyerror }{
         // Deferred uniqueness is I2 (#415).
-        .{ .mutation = .unique_allowed, .sql = "CREATE UNIQUE INDEX u ON t(a)", .expected = error.Unsupported },
         .{ .mutation = .any_schema, .sql = "CREATE INDEX temp.x ON t(a)", .expected = error.InvalidArgument },
         .{ .mutation = .no_statement_validation, .sql = "CREATE INDEX x ON t(nope)", .expected = error.InvalidArgument },
         .{ .mutation = .virtual_table_allowed, .setup = "create virtual table v using fts5(a)", .sql = "CREATE INDEX x ON v(a)", .expected = error.Unsupported },
@@ -1606,4 +1614,677 @@ fn windowRefusesOrphan(mutation: tracking.Mutation) !bool {
 test "online index: the builder's window refuses a dropped table's history" {
     try testing.expect(try windowRefusesOrphan(.none));
     try testing.expect(!try windowRefusesOrphan(.window_allows_orphaned));
+}
+
+// ------------------------------------------------------- uniqueness (I2)
+//
+// A unique build is checked against the same CREATE UNIQUE INDEX run
+// offline on a copy of the table as it stands when the build decides:
+// a declared index must equal the offline one, and a refused build must be
+// one offline refuses too. Rows start with distinct keys; each case gives
+// rows duplicate keys at one point of the build.
+
+const UniqueSpec = struct {
+    spec: Spec,
+    /// Makes row ?1 a duplicate of row ?2: equal under the index's
+    /// collations, numeric comparison and predicate, not byte for byte
+    /// where the index has a collation.
+    dup: [:0]const u8,
+    /// Gives rows ?1 and ?2 keys that would be equal but for a NULL.
+    nulls: [:0]const u8,
+    /// Gives row ?1 row ?2's key, outside the predicate (partial only).
+    outside: ?[:0]const u8 = null,
+};
+
+const unique_specs = [_]UniqueSpec{
+    .{
+        .spec = .{ .name = "unique-composite", .shape = .ipk, .cols = "b COLLATE NOCASE DESC, a", .unique = true },
+        .dup = "UPDATE t SET (b, a) = (SELECT upper(b), a FROM t WHERE id = ?2) WHERE id = ?1",
+        .nulls = "UPDATE t SET (b, a) = (NULL, 0) WHERE id IN (?1, ?2)",
+    },
+    .{
+        .spec = .{ .name = "unique-partial", .shape = .ipk, .cols = "a", .where = "c > 0.5", .unique = true },
+        .dup = "UPDATE t SET a = (SELECT a FROM t WHERE id = ?2) WHERE id = ?1",
+        .nulls = "UPDATE t SET a = NULL WHERE id IN (?1, ?2)",
+        .outside = "UPDATE t SET (a, c) = (SELECT a, 0.25 FROM t WHERE id = ?2) WHERE id = ?1",
+    },
+    .{
+        .spec = .{ .name = "unique-expression", .shape = .without_rowid, .cols = "lower(b), a % 7", .unique = true },
+        .dup = "UPDATE t SET (b, a) = (SELECT upper(b), a + 7 FROM t WHERE k2 = ?2) WHERE k2 = ?1",
+        .nulls = "UPDATE t SET (b, a) = (NULL, 7) WHERE k2 IN (?1, ?2)",
+    },
+    .{
+        // An untyped column: 3.0 and 3 are the same key.
+        .spec = .{ .name = "unique-real", .shape = .mixed, .cols = "a", .unique = true },
+        .dup = "UPDATE t SET a = (SELECT a + 0.0 FROM t WHERE id = ?2) WHERE id = ?1",
+        .nulls = "UPDATE t SET a = NULL WHERE id IN (?1, ?2)",
+    },
+    .{
+        // A key column of the table, with its declared NOCASE.
+        .spec = .{ .name = "unique-table-key", .shape = .without_rowid, .cols = "a, k1", .unique = true },
+        .dup = "UPDATE t SET (a, k1) = (SELECT a, upper(k1) FROM t WHERE k2 = ?2) WHERE k2 = ?1",
+        .nulls = "UPDATE t SET (a, k1) = (NULL, 'kz') WHERE k2 IN (?1, ?2)",
+    },
+};
+
+/// The column naming a row by number.
+fn rowColumn(shape: Shape) []const u8 {
+    return if (shape == .without_rowid) "k2" else "id";
+}
+
+/// Rows 1..n with distinct keys for every unique spec.
+fn uniqueFill(m: *Conn, shape: Shape, n: u32) !void {
+    const series = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {d}) ";
+    switch (shape) {
+        .ipk => try m.execf(series ++ "INSERT INTO t(id, a, b, c) SELECT i, i, 'b' || i, i + 0.25 FROM s", .{n}),
+        .mixed => try m.execf(series ++ "INSERT INTO t(id, a, b, c) SELECT i, i, i, 'c' || i FROM s", .{n}),
+        .without_rowid => try m.execf(series ++ "INSERT INTO t(k1, k2, a, b, c) SELECT 'k' || i, i, i, 'b' || i, i + 0.25 FROM s", .{n}),
+        .rowid => unreachable,
+    }
+}
+
+fn exec2(db: *sqlite.Database, sql: [:0]const u8, x: i64, y: i64) !void {
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    try stmt.bindInt64(1, x);
+    try stmt.bindInt64(2, y);
+    while (try stmt.step() == .row) {}
+}
+
+/// A copy of row `of` under the new row number `as`: a duplicate for every
+/// unique spec.
+fn insertCopy(m: *Conn, shape: Shape, as: u32, of: u32) !void {
+    switch (shape) {
+        .ipk, .mixed => try m.execf("INSERT INTO t(id, a, b, c) SELECT {d}, a, b, c FROM t WHERE id = {d}", .{ as, of }),
+        .without_rowid => try m.execf("INSERT INTO t(k1, k2, a, b, c) SELECT k1, {d}, a, b, c FROM t WHERE k2 = {d}", .{ as, of }),
+        .rowid => unreachable,
+    }
+}
+
+/// Changes that leave every key as it is: one log row per row in [lo, hi].
+fn touch(m: *Conn, shape: Shape, lo: u32, hi: u32) !void {
+    try m.execf("UPDATE t SET c = c WHERE {s} BETWEEN {d} AND {d}", .{ rowColumn(shape), lo, hi });
+}
+
+/// Whether CREATE UNIQUE INDEX succeeds offline on a copy of the table.
+fn offlineUniqueOk(m: *Conn, spec: Spec) !bool {
+    try m.db.exec("attach ':memory:' as o");
+    defer m.db.exec("detach o") catch {};
+    try m.execf("CREATE TABLE o.{s}", .{ddl(spec.shape)["CREATE TABLE ".len..]});
+    try m.db.exec(copySql(spec.shape));
+    m.execf("CREATE UNIQUE INDEX o.ix ON t({s}){s}{s}", .{ spec.cols, if (spec.where != null) " WHERE " else "", spec.where orelse "" }) catch |err| {
+        if (err == error.Constraint) return false;
+        return err;
+    };
+    return true;
+}
+
+fn uniqueSql(buf: []u8, spec: Spec) ![]const u8 {
+    return std.fmt.bufPrint(buf, "CREATE UNIQUE INDEX ix ON t({s}){s}{s}", .{ spec.cols, if (spec.where != null) " WHERE " else "", spec.where orelse "" });
+}
+
+const Inject = enum {
+    none,
+    /// Before `start`: the early check refuses.
+    before_start,
+    /// Between batches: the scan refuses.
+    during_build,
+    /// After the scan, a window of one batch: the final transaction
+    /// refuses.
+    after_scan,
+    /// After the scan, a window above one batch: a probe round refuses.
+    late_round,
+    /// A duplicate row inserted between batches and deleted later.
+    inserted_then_deleted,
+    /// Keys equal but for a NULL, before `start` and between batches.
+    null_keys,
+    /// Equal keys, one row outside the predicate (partial only).
+    outside_where,
+    /// After a first probe round, a duplicate of a row unchanged since the
+    /// scan: the next round refuses.
+    between_rounds,
+    /// After a first probe round, a row that round validated takes another
+    /// row's key: the next round refuses.
+    validated_key_changed,
+    /// After the scan, a duplicate row inserted and deleted again, with a
+    /// window that takes a round.
+    late_inserted_then_deleted,
+    /// A row outside the predicate with another's key moves into it after
+    /// the scan (partial only): the final transaction refuses.
+    into_where,
+    /// A duplicate made between batches leaves the predicate before the
+    /// scan (partial only).
+    out_of_where,
+};
+
+const Outcome = union(enum) {
+    declared,
+    refused: online.Violation.At,
+};
+
+fn expectedOutcome(inject: Inject) Outcome {
+    return switch (inject) {
+        .before_start => .{ .refused = .early },
+        .during_build => .{ .refused = .scan },
+        .after_scan, .late_round, .between_rounds, .validated_key_changed, .into_where => .{ .refused = .late },
+        .none, .inserted_then_deleted, .null_keys, .outside_where, .late_inserted_then_deleted, .out_of_where => .declared,
+    };
+}
+
+/// Build `u` online with `inject`. True if the build reached the expected
+/// outcome, offline agrees, and what it leaves is right: a declared index
+/// equal to offline that SQLite enforces, or nothing of a refused one.
+fn uniqueCase(u: UniqueSpec, inject: Inject, mutation: online.Mutation) !bool {
+    const spec = u.spec;
+    const shape = spec.shape;
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(shape));
+    try uniqueFill(&m, shape, 200);
+    switch (inject) {
+        .before_start => try exec2(m.db, u.dup, 150, 3),
+        .null_keys => try exec2(m.db, u.nulls, 10, 20),
+        .outside_where, .into_where => try exec2(m.db, u.outside.?, 10, 20),
+        else => {},
+    }
+    var sql_buf: [256]u8 = undefined;
+    var options: online.Options = .{ .initial_batch = 16, .min_batch = 16, .max_batch = 16, .mutation = mutation };
+    options.mutation = mutation;
+    var outcome: Outcome = .declared;
+    var late_rounds: u64 = 0;
+    const started = online.Build.start(testing.allocator, m.db, m.tracker, try uniqueSql(&sql_buf, spec), options);
+    if (started) |maybe| {
+        const build = maybe.?;
+        defer build.deinit();
+        var injected = false;
+        var deleted = false;
+        var second = false;
+        while (true) {
+            const between = build.phase == .batches and build.stats.batches == 3;
+            switch (inject) {
+                .during_build => if (between and !injected) {
+                    try exec2(m.db, u.dup, 150, 3);
+                    injected = true;
+                },
+                .inserted_then_deleted => {
+                    if (between and !injected) {
+                        try insertCopy(&m, shape, 1000, 3);
+                        injected = true;
+                    }
+                    if (build.phase == .batches and build.stats.batches == 6 and !deleted) {
+                        try m.execf("DELETE FROM t WHERE {s} = 1000", .{rowColumn(shape)});
+                        deleted = true;
+                    }
+                },
+                .null_keys => if (between and !injected) {
+                    try exec2(m.db, u.nulls, 30, 40);
+                    injected = true;
+                },
+                .outside_where => if (between and !injected) {
+                    try exec2(m.db, u.outside.?, 30, 40);
+                    injected = true;
+                },
+                .after_scan => if (build.phase == .late and !injected) {
+                    try exec2(m.db, u.dup, 150, 3);
+                    injected = true;
+                },
+                .late_round => if (build.phase == .late and !injected) {
+                    try exec2(m.db, u.dup, 150, 3);
+                    try touch(&m, shape, 100, 140);
+                    injected = true;
+                },
+                .between_rounds, .validated_key_changed => {
+                    // A window of 100 rows (rows 1 to 100 validated), then
+                    // one of 41 with the duplicate.
+                    if (build.phase == .late and !injected) {
+                        try touch(&m, shape, 1, 100);
+                        injected = true;
+                    } else if (build.phase == .late and build.stats.late_rounds == 1 and !second) {
+                        if (inject == .between_rounds) try exec2(m.db, u.dup, 150, 3) else try exec2(m.db, u.dup, 3, 150);
+                        try touch(&m, shape, 101, 140);
+                        second = true;
+                    }
+                },
+                .late_inserted_then_deleted => if (build.phase == .late and !injected) {
+                    try insertCopy(&m, shape, 1000, 3);
+                    try touch(&m, shape, 1, 100);
+                    try m.execf("DELETE FROM t WHERE {s} = 1000", .{rowColumn(shape)});
+                    injected = true;
+                },
+                .into_where => if (build.phase == .late and !injected) {
+                    try m.db.exec("UPDATE t SET c = 0.75 WHERE id = 10");
+                    injected = true;
+                },
+                .out_of_where => {
+                    if (between and !injected) {
+                        try exec2(m.db, u.dup, 10, 20);
+                        injected = true;
+                    }
+                    if (build.phase == .batches and build.stats.batches == 6 and !deleted) {
+                        try m.db.exec("UPDATE t SET c = 0.25 WHERE id = 10");
+                        deleted = true;
+                    }
+                },
+                .none, .before_start => {},
+            }
+            const done = build.step() catch |err| {
+                if (err != error.Constraint) return err;
+                outcome = .{ .refused = build.violation.?.at };
+                // Every later step reports the refusal too.
+                try testing.expectError(error.Constraint, build.step());
+                break;
+            };
+            if (done) break;
+            if (build.stats.batches > 1000) return error.TooManyBatches;
+        }
+        late_rounds = build.stats.late_rounds;
+        if (outcome == .declared and mutation == .none) {
+            // The scan reads the index in its order: no sort.
+            const plan = try build.scanPlan(testing.allocator);
+            defer testing.allocator.free(plan);
+            try testing.expect(std.mem.indexOf(u8, plan, "INDEX ix") != null);
+            try testing.expect(std.mem.indexOf(u8, plan, "TEMP B-TREE") == null);
+        }
+    } else |err| {
+        if (err != error.Constraint) return err;
+        outcome = .{ .refused = .early };
+    }
+
+    const expected = expectedOutcome(inject);
+    var ok = std.meta.eql(outcome, expected);
+    if (inject == .late_round and late_rounds == 0) ok = false;
+    if (inject == .after_scan and late_rounds != 0) ok = false;
+    if ((inject == .between_rounds or inject == .validated_key_changed) and late_rounds != 2) ok = false;
+    if (inject == .late_inserted_then_deleted and late_rounds == 0) ok = false;
+    if (!try integrityOk(m.db)) ok = false;
+    if (try offlineUniqueOk(&m, spec) != (outcome == .declared)) ok = false;
+    switch (outcome) {
+        .declared => {
+            if (!try equalsOffline(&m, spec)) ok = false;
+            // SQLite enforces it: a new duplicate fails.
+            if (exec2(m.db, u.dup, 5, 6)) |_| {
+                ok = false;
+            } else |err| if (err != error.Constraint) return err;
+            if (!try integrityOk(m.db)) ok = false;
+        },
+        .refused => {
+            if (try m.int("select count(*) from sqlite_schema where name = 'ix'", .{}) != 0) ok = false;
+            if (try m.int("select count(*) from _zova_index_builds", .{}) != 0) ok = false;
+        },
+    }
+    if (m.tracker.idOf("t")) |_| {
+        ok = false;
+    } else |err| if (err != error.NotTracked) return err;
+    if (!ok and !expecting_failure) std.debug.print("{s} {s}: {any}, expected {any}, late rounds {d}\n", .{ spec.name, @tagName(inject), outcome, expected, late_rounds });
+    return ok;
+}
+
+test "online index: a unique build declares or refuses as offline CREATE UNIQUE INDEX" {
+    for (unique_specs) |u| {
+        for (std.enums.values(Inject)) |inject| {
+            const partial_only = inject == .outside_where or inject == .into_where or inject == .out_of_where;
+            if (partial_only and u.outside == null) continue;
+            testing.expect(try uniqueCase(u, inject, .none)) catch |err| {
+                std.debug.print("{s} {s} failed\n", .{ u.spec.name, @tagName(inject) });
+                return err;
+            };
+        }
+    }
+}
+
+test "online index: unique mutations are detected" {
+    const cases = [_]struct { mutation: online.Mutation, spec: usize, inject: Inject }{
+        .{ .mutation = .unique_early_skipped, .spec = 0, .inject = .before_start },
+        .{ .mutation = .unique_scan_skipped, .spec = 0, .inject = .during_build },
+        .{ .mutation = .unique_late_skipped, .spec = 0, .inject = .after_scan },
+        .{ .mutation = .unique_late_skipped, .spec = 2, .inject = .late_round },
+        .{ .mutation = .unique_nulls_counted, .spec = 0, .inject = .null_keys },
+        .{ .mutation = .unique_nulls_counted, .spec = 3, .inject = .null_keys },
+        .{ .mutation = .unique_ignores_where, .spec = 1, .inject = .outside_where },
+        .{ .mutation = .unique_binary_compare, .spec = 0, .inject = .during_build },
+        // The index's NOCASE over a BINARY column: in the probes too. (The
+        // table-key spec's NOCASE is the column's own, which a comparison
+        // without COLLATE uses anyway.)
+        .{ .mutation = .unique_binary_compare, .spec = 0, .inject = .after_scan },
+        .{ .mutation = .unique_declared_on_violation, .spec = 1, .inject = .during_build },
+        .{ .mutation = .unique_late_skipped, .spec = 0, .inject = .between_rounds },
+        .{ .mutation = .unique_late_skipped, .spec = 4, .inject = .validated_key_changed },
+        .{ .mutation = .unique_late_skipped, .spec = 1, .inject = .into_where },
+        .{ .mutation = .unique_ignores_where, .spec = 1, .inject = .into_where },
+    };
+    for (cases) |case| try testing.expect(try uniqueCase(unique_specs[case.spec], case.inject, .none));
+    expecting_failure = true;
+    defer expecting_failure = false;
+    for (cases) |case| {
+        const detected = if (uniqueCase(unique_specs[case.spec], case.inject, case.mutation)) |ok| !ok else |_| true;
+        testing.expect(detected) catch |err| {
+            std.debug.print("mutation {s} on {s} {s} not detected\n", .{ @tagName(case.mutation), unique_specs[case.spec].spec.name, @tagName(case.inject) });
+            return err;
+        };
+    }
+}
+
+/// Probe rounds while a writer changes rows: `burst(round)` rows before
+/// each step of the checks. Returns the build's stats; the index must be
+/// declared and equal offline.
+fn lateRounds(burst: *const fn (usize) u32, mutation: online.Mutation) !online.Stats {
+    const u = unique_specs[0];
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try uniqueFill(&m, .ipk, 2000);
+    var sql_buf: [256]u8 = undefined;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, try uniqueSql(&sql_buf, u.spec), .{ .initial_batch = 16, .min_batch = 16, .max_batch = 16, .mutation = mutation })).?;
+    defer build.deinit();
+    var round: usize = 0;
+    while (true) {
+        if (build.phase == .late) {
+            const n = burst(round);
+            if (n != 0) try touch(&m, .ipk, 1, n);
+            round += 1;
+        }
+        if (try build.step()) break;
+        if (round > 2 * online.Build.max_late_rounds) return error.TooManyRounds;
+    }
+    try testing.expect(try integrityOk(m.db));
+    try testing.expect(try equalsOffline(&m, u.spec));
+    // The final transaction is a batch: its probes are in the batch costs.
+    try testing.expect(build.stats.max_batch_ns >= build.last.hold_ns);
+    try testing.expect(build.last.reconcile_ns > 0);
+    return build.stats;
+}
+
+fn outpacing(round: usize) u32 {
+    return @intCast(@min(2000, 100 + 50 * round));
+}
+
+fn slowing(round: usize) u32 {
+    return @as(u32, 400) >> @intCast(@min(round, 8));
+}
+
+test "online index: probe rounds converge or the final transaction probes what is left" {
+    // A writer outpacing the probes: the window never shrinks, so the
+    // first round's successor goes to the final transaction.
+    const fast = try lateRounds(&outpacing, .none);
+    try testing.expectEqual(@as(u64, 1), fast.late_rounds);
+    try testing.expectEqual(@as(u64, 1), fast.late_forced);
+    // A writer slowing down: rounds until the window fits a batch.
+    const slow = try lateRounds(&slowing, .none);
+    try testing.expect(slow.late_rounds >= 3);
+    try testing.expect(slow.late_rounds <= online.Build.max_late_rounds);
+    try testing.expectEqual(@as(u64, 0), slow.late_forced);
+    // Without the cap and the no-shrink exit, rounds never end.
+    try testing.expectError(error.TooManyRounds, lateRounds(&outpacing, .unique_rounds_unbounded));
+}
+
+test "online index: statements prepared before the unique declaration enforce it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/unique.db", .{tmp.sub_path[0..]}, 0);
+    const u = unique_specs[0];
+    var m = try Conn.file(path);
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try uniqueFill(&m, .ipk, 200);
+    var other = try Conn.file(path);
+    defer other.deinit();
+    var sql_buf: [256]u8 = undefined;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, try uniqueSql(&sql_buf, u.spec), .{ .initial_batch = 16, .min_batch = 16, .max_batch = 16 })).?;
+    defer build.deinit();
+    try testing.expect(!try build.step());
+    // Prepared on the other connection while the index is partial: row 3's
+    // key under NOCASE, and a REPLACE of row 4's.
+    var insert = try other.db.prepare("INSERT INTO t(id, a, b, c) VALUES (1000, 3, 'B3', 9.25)");
+    defer insert.deinit();
+    var replace = try other.db.prepare("INSERT OR REPLACE INTO t(id, a, b, c) VALUES (1001, 4, 'B4', 9.5)");
+    defer replace.deinit();
+    while (!try build.step()) {}
+    try testing.expect(try equalsOffline(&m, u.spec));
+
+    // An offline unique index on a copy, to replay the REPLACE on.
+    try m.db.exec("attach ':memory:' as o");
+    defer m.db.exec("detach o") catch {};
+    try m.execf("CREATE TABLE o.{s}", .{ddl(.ipk)["CREATE TABLE ".len..]});
+    try m.db.exec(copySql(.ipk));
+    try m.execf("CREATE UNIQUE INDEX o.ix ON t({s})", .{u.spec.cols});
+
+    try testing.expectError(error.Constraint, insert.step());
+    try testing.expectEqual(sqlite.Step.done, try replace.step());
+    try m.db.exec("INSERT OR REPLACE INTO o.t(id, a, b, c) VALUES (1001, 4, 'B4', 9.5)");
+    try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from (select * from main.t except select * from o.t union all select * from o.t except select * from main.t)", .{}));
+    try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from main.t where id = 4", .{}));
+    const a = testing.allocator;
+    const online_dump = try dumpIndex(a, m.db, "main", "ix");
+    defer a.free(online_dump.text);
+    const offline_dump = try dumpIndex(a, m.db, "o", "ix");
+    defer a.free(offline_dump.text);
+    try testing.expectEqualStrings(offline_dump.text, online_dump.text);
+    try testing.expect(try integrityOk(m.db));
+    try testing.expect(try integrityOk(other.db));
+}
+
+/// Inserts a copy of row 3 from another connection when the build runs
+/// the statement containing `pattern` (its scan, or a round's probes):
+/// after that read transaction's log revision, before it ends.
+const ScanWriter = struct {
+    other: *Conn,
+    pattern: []const u8,
+    done: bool = false,
+    err: ?anyerror = null,
+
+    fn trace(_: c_uint, context: ?*anyopaque, _: ?*anyopaque, x: ?*anyopaque) callconv(.c) c_int {
+        const self: *ScanWriter = @ptrCast(@alignCast(context.?));
+        const sql = std.mem.span(@as([*:0]const u8, @ptrCast(x.?)));
+        if (!self.done and std.mem.indexOf(u8, sql, self.pattern) != null) {
+            self.done = true;
+            insertCopy(self.other, .ipk, 1000, 3) catch |err| {
+                self.err = err;
+            };
+        }
+        return 0;
+    }
+};
+
+/// True if a duplicate committed while the scan (`round`: a probe round)
+/// reads is refused.
+fn scanRaceRefused(mutation: online.Mutation, round: bool) !bool {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/scan.db", .{tmp.sub_path[0..]}, 0);
+    const u = unique_specs[0];
+    var m = try Conn.file(path);
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try uniqueFill(&m, .ipk, 200);
+    var other = try Conn.file(path);
+    defer other.deinit();
+    var sql_buf: [256]u8 = undefined;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, try uniqueSql(&sql_buf, u.spec), .{ .initial_batch = 16, .min_batch = 16, .max_batch = 16, .mutation = mutation })).?;
+    defer build.deinit();
+    var writer: ScanWriter = .{ .other = &other, .pattern = if (round) " l join (select " else "having count(*) > 1" };
+    var refused = false;
+    var touched = false;
+    while (true) {
+        // A round: a window of 100 rows after the scan.
+        if (round and build.phase == .late and !touched) {
+            try touch(&m, .ipk, 1, 100);
+            touched = true;
+        }
+        if (build.phase == (if (round) online.Build.Phase.late else .scan)) _ = c.sqlite3_trace_v2(m.db.handle, c.SQLITE_TRACE_STMT, ScanWriter.trace, &writer);
+        const done = build.step() catch |err| {
+            if (err != error.Constraint) return err;
+            refused = true;
+            break;
+        };
+        _ = c.sqlite3_trace_v2(m.db.handle, 0, null, null);
+        if (writer.err) |err| return err;
+        if (done) break;
+    }
+    _ = c.sqlite3_trace_v2(m.db.handle, 0, null, null);
+    try testing.expect(writer.done);
+    if (round and build.stats.late_rounds == 0) return false;
+    if (!refused) return false;
+    return build.violation.?.at == .late and !try offlineUniqueOk(&m, u.spec);
+}
+
+test "online index: the probes start at the scan's and each round's log revision" {
+    try testing.expect(try scanRaceRefused(.none, false));
+    try testing.expect(!try scanRaceRefused(.unique_late_from_head, false));
+    try testing.expect(try scanRaceRefused(.none, true));
+    try testing.expect(!try scanRaceRefused(.unique_round_from_head, true));
+}
+
+/// True if a consumer expiry after the scan scans again and finds the
+/// duplicate made before it.
+fn expiryRescans(mutation: online.Mutation) !bool {
+    const u = unique_specs[0];
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try uniqueFill(&m, .ipk, 200);
+    _ = try m.tracker.track("t", .{ .keys = 20, .bytes = 1 << 40, .retained_multiplier = 1000 });
+    var sql_buf: [256]u8 = undefined;
+    var options = fixed_25;
+    options.mutation = mutation;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, try uniqueSql(&sql_buf, u.spec), options)).?;
+    defer build.deinit();
+    var injected = false;
+    var refused = false;
+    while (true) {
+        if (build.phase == .late and !injected) {
+            // The duplicate, then enough changes to expire the consumer.
+            try exec2(m.db, u.dup, 150, 3);
+            try expireConsumers(&m);
+            injected = true;
+        }
+        const done = build.step() catch |err| {
+            if (err != error.Constraint) return err;
+            refused = true;
+            break;
+        };
+        if (done) break;
+    }
+    // The table's own tracking stays.
+    _ = try m.tracker.idOf("t");
+    if (!refused) return false;
+    return build.stats.unique_scans == 2 and build.violation.?.at == .scan and !try offlineUniqueOk(&m, u.spec);
+}
+
+test "online index: a consumer expiry during the checks scans again" {
+    try testing.expect(try expiryRescans(.none));
+    try testing.expect(!try expiryRescans(.unique_no_rescan_on_expiry));
+}
+
+test "online index: a refusal that cannot take the write lock is tried again" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/refuse.db", .{tmp.sub_path[0..]}, 0);
+    const u = unique_specs[0];
+    var m = try Conn.file(path);
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try uniqueFill(&m, .ipk, 200);
+    var sql_buf: [256]u8 = undefined;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, try uniqueSql(&sql_buf, u.spec), .{ .initial_batch = 16, .min_batch = 16, .max_batch = 16 })).?;
+    defer build.deinit();
+    while (build.phase != .scan) try testing.expect(!try build.step());
+    // The scan finds the duplicate; another connection holds the lock the
+    // drop needs.
+    try exec2(m.db, u.dup, 150, 3);
+    var other = try sqlite.Database.open(path);
+    defer other.deinit();
+    try other.exec("begin immediate");
+    try testing.expectError(error.Busy, build.step());
+    try testing.expectEqual(online.Violation.At.scan, build.violation.?.at);
+    try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from sqlite_schema where name = 'ix'", .{}));
+    try other.exec("commit");
+    try testing.expectError(error.Constraint, build.step());
+    try testing.expectError(error.Constraint, build.step());
+    try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from sqlite_schema where name = 'ix'", .{}));
+    try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from _zova_index_builds", .{}));
+    try testing.expectError(error.NotTracked, m.tracker.idOf("t"));
+    try testing.expect(try integrityOk(m.db));
+}
+
+// ------------------------------------------------------ snapshot budget
+
+/// Changes in three transactions, past a key budget of 20: enforcement
+/// advances the floor over the older revisions (never the newest) and
+/// expires the consumers it passes.
+fn expireConsumers(m: *Conn) !void {
+    try touch(m, .ipk, 1, 30);
+    try touch(m, .ipk, 31, 60);
+    try touch(m, .ipk, 61, 90);
+}
+
+/// Expire the build's consumer `expiries` times (writes before steps until
+/// it has: an I1 build's in its batches, a unique build's after its scan),
+/// with `max` snapshots. Null if the build finished; `Expired` if it ran out
+/// of snapshots, after checking what it left.
+fn snapshotBudget(unique: bool, max: u32, expiries: u32, mutation: online.Mutation) !?anyerror {
+    var m = try Conn.memory();
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try uniqueFill(&m, .ipk, 400);
+    // A small key budget (`expireConsumers`).
+    _ = try m.tracker.track("t", .{ .keys = 20, .bytes = 1 << 40, .retained_multiplier = 1000 });
+    var sql_buf: [256]u8 = undefined;
+    const sql = if (unique) try uniqueSql(&sql_buf, unique_specs[0].spec) else ix_sql;
+    var options = fixed_25;
+    options.max_snapshots = max;
+    options.mutation = mutation;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, sql, options)).?;
+    defer build.deinit();
+    var steps: usize = 0;
+    const failed: ?anyerror = while (true) : (steps += 1) {
+        if (steps > 1000) return error.TooManySteps;
+        const in_phase = if (unique) build.phase == .late else build.phase == .batches;
+        if (in_phase and build.snapshots_taken - 1 < expiries) try expireConsumers(&m);
+        if (build.step()) |done| {
+            if (done) break null;
+        } else |err| {
+            if (err != error.Expired) return err;
+            break err;
+        }
+    };
+    try testing.expect(try integrityOk(m.db));
+    if (failed == null) {
+        try testing.expectEqual(expiries + 1, build.snapshots_taken);
+        try testing.expect(try equalsOffline(&m, if (unique) unique_specs[0].spec else specs[0]));
+        return null;
+    }
+    try testing.expectEqual(expiries, build.snapshots_taken);
+    try testing.expect(build.exhausted);
+    try testing.expectError(error.Expired, build.step());
+    // Nothing published: the index keeps its last coverage, or stays
+    // without UNIQUE; the state row, the consumer and the tracking stay
+    // for I3's cancellation.
+    const stored = try indexSql(testing.allocator, m.db, "main", "ix");
+    defer testing.allocator.free(stored);
+    try testing.expect(!std.mem.eql(u8, stored, build.target_sql));
+    if (unique) try testing.expectEqualStrings(build.full_sql, stored);
+    try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from _zova_index_builds where name = 'ix' and phase = 'building'", .{}));
+    try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from _zova_ct_consumers", .{}));
+    _ = try m.tracker.idOf("t");
+    return @as(?anyerror, error.Expired);
+}
+
+test "online index: a build takes at most max_snapshots snapshots" {
+    for ([_]bool{ false, true }) |unique| {
+        // Within the budget, and exactly at it.
+        try testing.expectEqual(@as(?anyerror, null), try snapshotBudget(unique, 1, 0, .none));
+        try testing.expectEqual(@as(?anyerror, null), try snapshotBudget(unique, 3, 2, .none));
+        try testing.expectEqual(@as(?anyerror, null), try snapshotBudget(unique, 8, 7, .none));
+        // One expiry more.
+        try testing.expectEqual(@as(?anyerror, error.Expired), try snapshotBudget(unique, 3, 3, .none));
+        try testing.expectEqual(@as(?anyerror, error.Expired), try snapshotBudget(unique, 8, 8, .none));
+        try testing.expectEqual(@as(?anyerror, error.Expired), try snapshotBudget(unique, 1, 1, .none));
+        // snapshots-unbounded: the build goes on.
+        try testing.expectEqual(@as(?anyerror, null), try snapshotBudget(unique, 3, 3, .snapshots_unbounded));
+    }
+    // The default.
+    try testing.expectEqual(@as(u32, 8), (online.Options{}).max_snapshots);
 }
