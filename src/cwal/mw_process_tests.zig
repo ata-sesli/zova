@@ -1634,6 +1634,47 @@ fn fenceCase(comptime a_kill: [:0]const u8, comptime x_kill: ?[:0]const u8) fn (
     }.run;
 }
 
+/// #485: t1 w[0,1], the first commit into m0's empty WAL (new salts), is
+/// killed after publishing m0. A reader takes its cut while t1's window is
+/// open (m0: the window's header, sealed with the new salts and mxFrame 0)
+/// and pauses before opening its snapshots; w's begin recovers the fence
+/// and rolls m0 back to an empty WAL. The reader's snapshot must then be
+/// the live header itself: SQLite opens a snapshot that differs from an
+/// empty WAL's header with read lock 0, which its assertions
+/// (SQLITE_DEBUG) forbid, so with a different header the reader aborts.
+fn fenceEmptyWal(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "write-m1" }} });
+    const q = try s.proc("q", .{ .role = .reader, .env = &.{.{ "CWAL_PAUSE", "snap" }} });
+    const w = try s.proc("w", .{});
+
+    _ = a.begin(1, 0, 3, 'd');
+    _ = a.put(0, 0);
+    _ = a.put(1, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+
+    q.readAsync();
+    const paused = q.reached("snap");
+    s.note("q paused: {}", .{paused});
+    if (!paused) s.violation("HARNESS the reader did not pause at its snapshot open", .{});
+
+    const begun = w.begin(2, 0, 1, 'd');
+    s.note("w begin: {?s}", .{begun});
+    if (!isOk(begun)) s.violation("FENCE w's begin did not recover m0: {?s}", .{begun});
+    s.note("w rollback: {?s}", .{w.call("rollback", .{})});
+
+    q.go("snap");
+    const view = q.readDone();
+    s.note("q read: {?s}", .{view});
+    // t1 is dropped: each member's log holds the warm-up alone.
+    if (view == null or !std.mem.eql(u8, view.?, "ok 1:1000 1:1000")) s.violation("FENCE the reader's snapshot across the recovery: {?s}", .{view});
+}
+
+/// Whether the bundled SQLite has its assertions (`-Dsqlite-invariants`).
+fn sqliteAsserts() bool {
+    return c.sqlite3_compileoption_used("DEBUG") != 0;
+}
+
 // One-member sets (#294): a commit skips both page updates.
 
 /// t1 w[0] pauses at phase two: published, and nothing on the page names
@@ -1955,6 +1996,13 @@ test "mw F3 the recovering handle dies, torn commit" {
     try directed("F3 recoverer dies at fence-truncated-m0 (torn)", 3, fenceCase("write-m1", "fence-truncated-m0"), both, &.{});
     try directed("F3 recoverer dies at fence-member-m0 (torn)", 3, fenceCase("write-m1", "fence-member-m0"), both, &.{});
     try directed("F3 recoverer dies at fence-truncated-m1 (torn)", 3, fenceCase("write-m1", "fence-truncated-m1"), both, &.{});
+}
+
+test "mw F5 a reader's cut across fence recovery to an empty WAL (#485)" {
+    // The defect shows only as SQLite's assertion: the mutation is caught
+    // where the bundled SQLite has its assertions compiled in.
+    const defects: []const Run = if (sqliteAsserts()) &.{.{ .mode = .declared, .mutate = "fence-empty-bump" }} else &.{};
+    try directed("F5 reader cut across fence recovery to an empty WAL", 2, fenceEmptyWal, &.{.declared}, defects);
 }
 
 test "mw F4 the recovering handle dies, complete commit" {

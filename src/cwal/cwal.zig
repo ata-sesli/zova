@@ -8968,8 +8968,17 @@ pub const Conn = struct {
         const valid = readHeaderCopies(f, &live) orelse return error.ProtocolViolation;
         if (valid and std.mem.eql(u8, &live, &target)) return;
         // A new change counter makes every connection drop its page cache.
-        const change = std.mem.readInt(u32, (if (valid) &live else saved)[8..12], native_endian);
-        std.mem.writeInt(u32, target[8..12], change +% 1, native_endian);
+        // Not for an empty WAL (#485): its header is then exactly the one a
+        // reader's cut seals for the same state (`takeCut`: the window's
+        // header with mxFrame 0 and the WAL's salts), the database file
+        // alone, which the commit's frames never reached (the nBackfill
+        // check above), so no cache is stale. A different header would make
+        // SQLite open that reader's snapshot with read lock 0, which its
+        // assertions forbid.
+        if (target_mx != 0 or fault.mutated("fence-empty-bump")) {
+            const change = std.mem.readInt(u32, (if (valid) &live else saved)[8..12], native_endian);
+            std.mem.writeInt(u32, target[8..12], change +% 1, native_endian);
+        }
         hdrSeal(&target);
         for (target, 0..) |byte, k| shm[48 + k] = byte;
         realMethods(f).xShmBarrier.?(f.real);
