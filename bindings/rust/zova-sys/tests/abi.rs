@@ -304,8 +304,14 @@ fn abi_version_and_status_names_are_available() {
                 std::mem::size_of::<zova_sys::zova_database_tracking_status_request>(),
                 32,
             ),
-            (std::mem::size_of::<zova_sys::zova_index_build_options>(), 40),
-            (std::mem::size_of::<zova_sys::zova_index_build_violation>(), 32),
+            (
+                std::mem::size_of::<zova_sys::zova_index_build_options>(),
+                40,
+            ),
+            (
+                std::mem::size_of::<zova_sys::zova_index_build_violation>(),
+                32,
+            ),
             (
                 std::mem::size_of::<zova_sys::zova_database_start_index_build_request>(),
                 40,
@@ -314,7 +320,10 @@ fn abi_version_and_status_names_are_available() {
                 std::mem::size_of::<zova_sys::zova_database_index_build_request>(),
                 32,
             ),
-            (std::mem::size_of::<zova_sys::zova_index_build_progress>(), 56),
+            (
+                std::mem::size_of::<zova_sys::zova_index_build_progress>(),
+                56,
+            ),
             (std::mem::size_of::<zova_sys::zova_index_build_status>(), 48),
             (std::mem::size_of::<zova_sys::zova_index_build_list>(), 24),
             (
@@ -438,7 +447,10 @@ fn abi_version_and_status_names_are_available() {
             ),
             (zova_sys::ZOVA_TRACKING_ORPHANED, "ZOVA_TRACKING_ORPHANED"),
             (zova_sys::ZOVA_INDEX_CHANGED, "ZOVA_INDEX_CHANGED"),
-            (zova_sys::ZOVA_INDEX_BUILD_EXPIRED, "ZOVA_INDEX_BUILD_EXPIRED"),
+            (
+                zova_sys::ZOVA_INDEX_BUILD_EXPIRED,
+                "ZOVA_INDEX_BUILD_EXPIRED",
+            ),
             (zova_sys::ZOVA_INDEX_EXISTS, "ZOVA_INDEX_EXISTS"),
         ] {
             assert_eq!(

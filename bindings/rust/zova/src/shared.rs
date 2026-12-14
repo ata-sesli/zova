@@ -74,6 +74,16 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// One execution of an online index build on a [`SharedDatabase`]; see
+/// [`crate::IndexBuild`]. It keeps the shared handle open until dropped, and
+/// dropping it never cancels the build. Steps take the handle's lock, so
+/// other calls on the handle wait while a step runs.
+pub struct SharedIndexBuild {
+    raw: crate::index_build::RawIndexBuild,
+    inner: Arc<SharedDatabaseInner>,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
 /// Active fresh-build session on a [`SharedDatabase`].
 ///
 /// While it is active, every other call on the shared handle fails. Dropping
@@ -770,6 +780,94 @@ impl SharedDatabase {
     ) -> Result<crate::TrackingStatus> {
         let _guard = self.inner.enter()?;
         crate::tracking::raw_status(self.inner.raw_ptr(), table, physical_pages, &mut |s| {
+            self.inner.status_locked(s)
+        })
+    }
+
+    fn index_build(&self, raw: NonNull<zova_sys::zova_index_build>) -> SharedIndexBuild {
+        SharedIndexBuild {
+            raw: crate::index_build::RawIndexBuild::new(raw),
+            inner: Arc::clone(&self.inner),
+            _not_sync: PhantomData,
+        }
+    }
+
+    /// [`crate::Database::start_index_build`] for a shared handle.
+    pub fn start_index_build(
+        &self,
+        sql: &str,
+        options: crate::IndexBuildOptions,
+    ) -> Result<Option<SharedIndexBuild>> {
+        let _guard = self.inner.enter()?;
+        let raw =
+            crate::index_build::raw_start(self.inner.raw_ptr(), sql, options, None, &mut |s| {
+                self.inner.status_locked(s)
+            })?;
+        Ok(raw.map(|raw| self.index_build(raw)))
+    }
+
+    /// [`crate::Database::start_index_build_reporting`] for a shared handle.
+    pub fn start_index_build_reporting(
+        &self,
+        sql: &str,
+        options: crate::IndexBuildOptions,
+        violation: &mut Option<crate::IndexBuildViolation>,
+    ) -> Result<Option<SharedIndexBuild>> {
+        let _guard = self.inner.enter()?;
+        let raw = crate::index_build::raw_start(
+            self.inner.raw_ptr(),
+            sql,
+            options,
+            Some(violation),
+            &mut |s| self.inner.status_locked(s),
+        )?;
+        Ok(raw.map(|raw| self.index_build(raw)))
+    }
+
+    /// [`crate::Database::resume_index_build`] for a shared handle.
+    pub fn resume_index_build(
+        &self,
+        name: &str,
+        options: crate::IndexBuildOptions,
+    ) -> Result<SharedIndexBuild> {
+        let _guard = self.inner.enter()?;
+        let raw =
+            crate::index_build::raw_open(self.inner.raw_ptr(), name, options, false, &mut |s| {
+                self.inner.status_locked(s)
+            })?;
+        Ok(self.index_build(raw))
+    }
+
+    /// [`crate::Database::cancel_index_build`] for a shared handle.
+    pub fn cancel_index_build(
+        &self,
+        name: &str,
+        options: crate::IndexBuildOptions,
+    ) -> Result<SharedIndexBuild> {
+        let _guard = self.inner.enter()?;
+        let raw =
+            crate::index_build::raw_open(self.inner.raw_ptr(), name, options, true, &mut |s| {
+                self.inner.status_locked(s)
+            })?;
+        Ok(self.index_build(raw))
+    }
+
+    /// [`crate::Database::index_build_status`] for a shared handle.
+    pub fn index_build_status(&self, name: &str) -> Result<Option<crate::IndexBuildStatus>> {
+        let _guard = self.inner.enter()?;
+        Ok(
+            crate::index_build::raw_list(self.inner.raw_ptr(), Some(name), &mut |s| {
+                self.inner.status_locked(s)
+            })?
+            .into_iter()
+            .next(),
+        )
+    }
+
+    /// [`crate::Database::index_builds`] for a shared handle.
+    pub fn index_builds(&self) -> Result<Vec<crate::IndexBuildStatus>> {
+        let _guard = self.inner.enter()?;
+        crate::index_build::raw_list(self.inner.raw_ptr(), None, &mut |s| {
             self.inner.status_locked(s)
         })
     }
@@ -3903,6 +4001,55 @@ impl SharedFreshBuild {
         let _guard = self.inner.enter()?;
         let inner = &self.inner;
         self.session.abort(|status| inner.status_locked(status))
+    }
+}
+
+impl SharedIndexBuild {
+    /// [`crate::IndexBuild::step`]; holds the handle's lock for the step.
+    pub fn step(&mut self) -> Result<bool> {
+        let _guard = self.inner.enter()?;
+        let inner = &self.inner;
+        self.raw.step(&mut |s| inner.status_locked(s))
+    }
+
+    /// Step until done, releasing the handle's lock between steps.
+    pub fn run(&mut self) -> Result<()> {
+        while !self.step()? {}
+        Ok(())
+    }
+
+    /// [`crate::IndexBuild::cancel`].
+    pub fn cancel(&mut self) -> Result<()> {
+        let _guard = self.inner.enter()?;
+        let inner = &self.inner;
+        self.raw.cancel(&mut |s| inner.status_locked(s))
+    }
+
+    /// [`crate::IndexBuild::progress`].
+    pub fn progress(&mut self) -> Result<crate::IndexBuildProgress> {
+        let _guard = self.inner.lock();
+        let inner = &self.inner;
+        self.raw.progress(&mut |s| inner.status_locked(s))
+    }
+
+    /// [`crate::IndexBuild::violation`].
+    pub fn violation(&mut self) -> Result<Option<crate::IndexBuildViolation>> {
+        let _guard = self.inner.lock();
+        let inner = &self.inner;
+        self.raw.violation(&mut |s| inner.status_locked(s))
+    }
+}
+
+impl Drop for SharedIndexBuild {
+    fn drop(&mut self) {
+        let _guard = self.inner.lock();
+        self.raw.destroy();
+    }
+}
+
+impl fmt::Debug for SharedIndexBuild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedIndexBuild").finish_non_exhaustive()
     }
 }
 
