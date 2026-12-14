@@ -330,6 +330,9 @@ pub const Mutation = enum {
     /// `cancel-drop-nonempty`: a cancellation drops the index in its first
     /// transaction, whatever it holds.
     cancel_drop_nonempty,
+    /// `cancel-inherits-batch`: a running build's cancellation starts at
+    /// the batch size the build adapted to, not at `initial_batch`.
+    cancel_inherits_batch,
     /// `cancel-skips-byte-check`: a cancellation resumed in `finishing`
     /// takes the bound it read without rendering it again and comparing.
     cancel_skips_byte_check,
@@ -1140,6 +1143,11 @@ pub const Build = struct {
             .partial;
         self.phase = .cancel;
         self.cancel_first = true;
+        // A cancellation adapts from its own batches, as one by
+        // `cancelBuild` does: a delete through the imposter costs more per
+        // entry than the build's append (#417, G4 on CWAL).
+        if (self.options.mutation != .cancel_inherits_batch)
+            self.batch = std.math.clamp(self.options.initial_batch, self.options.min_batch, self.options.max_batch);
     }
 
     /// Whether the build's tracking id still exists.
