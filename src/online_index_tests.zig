@@ -739,9 +739,45 @@ fn nowNs() u64 {
 }
 
 /// Another connection holding the write lock for `hold_ms`.
+/// Counts the sleeps of connections opened while it is installed as the
+/// default VFS, which SQLite's default busy handler takes between tries:
+/// 1 ms, rising to 100 ms once 228 ms have passed.
+const VfsSleeps = struct {
+    var vfs: c.sqlite3_vfs = undefined;
+    var base: *c.sqlite3_vfs = undefined;
+    var any: std.atomic.Value(u32) = .init(0);
+    var long: std.atomic.Value(u32) = .init(0);
+
+    fn install() !void {
+        base = c.sqlite3_vfs_find(null) orelse return error.SqliteError;
+        vfs = base.*;
+        vfs.zName = "zova_test_sleeps";
+        vfs.xSleep = sleep;
+        any.store(0, .release);
+        long.store(0, .release);
+        if (c.sqlite3_vfs_register(&vfs, 1) != c.SQLITE_OK) return error.SqliteError;
+    }
+
+    /// After every connection opened with it is closed.
+    fn uninstall() void {
+        _ = c.sqlite3_vfs_register(base, 1);
+        _ = c.sqlite3_vfs_unregister(&vfs);
+    }
+
+    fn sleep(_: ?*c.sqlite3_vfs, us: c_int) callconv(.c) c_int {
+        if (us >= 100 * std.time.us_per_ms) _ = long.fetchAdd(1, .acq_rel);
+        _ = any.fetchAdd(1, .acq_rel);
+        return base.xSleep.?(base, us);
+    }
+};
+
 const LockHolder = struct {
     path: [:0]const u8,
     hold_ms: i64,
+    /// With `VfsSleeps` installed: if the waiting connection sleeps through
+    /// the VFS (SQLite's default busy handler), release when it starts a
+    /// 100 ms sleep instead, however long that takes.
+    in_long_sleep: bool = false,
     held: std.atomic.Value(bool) = .init(false),
     released_ns: std.atomic.Value(u64) = .init(0),
     err: ?anyerror = null,
@@ -758,7 +794,17 @@ const LockHolder = struct {
         defer db.deinit();
         try db.exec("begin immediate");
         h.held.store(true, .release);
-        std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(h.hold_ms), .clock = .awake }, std.Io.Threaded.global_single_threaded.io()) catch {};
+        if (h.in_long_sleep) {
+            const t0 = nowNs();
+            while (VfsSleeps.long.load(.acquire) == 0) {
+                const elapsed = nowNs() - t0;
+                if (VfsSleeps.any.load(.acquire) == 0 and elapsed >= @as(u64, @intCast(h.hold_ms)) * std.time.ns_per_ms) break;
+                if (elapsed >= 10 * std.time.ns_per_s) return error.Timeout;
+                std.Io.Clock.Duration.sleep(.{ .raw = .fromMicroseconds(100), .clock = .awake }, std.Io.Threaded.global_single_threaded.io()) catch {};
+            }
+        } else {
+            std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(h.hold_ms), .clock = .awake }, std.Io.Threaded.global_single_threaded.io()) catch {};
+        }
         try db.exec("commit");
         h.released_ns.store(nowNs(), .release);
     }
@@ -774,12 +820,18 @@ const LockWait = struct {
     step_ns: u64,
     /// The builder connection's busy timeout after the step.
     timeout_ms: i64,
+    /// The VFS sleeps the builder connection took, and those of 100 ms.
+    sleeps: u32,
+    long_sleeps: u32,
 };
 
 /// One build step while another connection holds the write lock for
-/// `hold_ms`, with the builder connection's busy timeout `timeout_ms`.
-/// The build then completes once the lock is free.
+/// `hold_ms`, with the builder connection's busy timeout `timeout_ms`; if
+/// the builder waits in SQLite's default busy handler, until that handler
+/// starts a 100 ms sleep. The build then completes once the lock is free.
 fn lockWait(mutation: online.Mutation, hold_ms: i64, timeout_ms: u32) !LockWait {
+    try VfsSleeps.install();
+    defer VfsSleeps.uninstall();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [256]u8 = undefined;
@@ -795,7 +847,7 @@ fn lockWait(mutation: online.Mutation, hold_ms: i64, timeout_ms: u32) !LockWait 
     const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, options)).?;
     defer build.deinit();
 
-    var holder: LockHolder = .{ .path = path, .hold_ms = hold_ms };
+    var holder: LockHolder = .{ .path = path, .hold_ms = hold_ms, .in_long_sleep = true };
     const thread = try std.Thread.spawn(.{}, LockHolder.run, .{&holder});
     while (!holder.held.load(.acquire)) std.atomic.spinLoopHint();
     if (holder.err) |err| {
@@ -812,20 +864,12 @@ fn lockWait(mutation: online.Mutation, hold_ms: i64, timeout_ms: u32) !LockWait 
         .after_release_ns = if (stepped) |_| build.last.held_at_ns -| holder.released_ns.load(.acquire) else |_| 0,
         .step_ns = end - t0,
         .timeout_ms = try m.int("pragma busy_timeout", .{}),
+        .sleeps = VfsSleeps.any.load(.acquire),
+        .long_sleeps = VfsSleeps.long.load(.acquire),
     };
     try build.run();
     try testing.expect(try equalsOffline(&m, specs[0]));
     return result;
-}
-
-/// Whether the VFS sleeps, which SQLite's default busy handler uses, last
-/// about as long as asked: ten 1 ms sleeps within 30 ms. Not on Windows by
-/// default, where `Sleep` rounds each one up to the scheduler tick
-/// (15.6 ms).
-fn preciseSleeps() bool {
-    const t0 = nowNs();
-    for (0..10) |_| _ = c.sqlite3_sleep(1);
-    return nowNs() - t0 < 30 * std.time.ns_per_ms;
 }
 
 test "online index: a build waiting for the write lock polls in short steps" {
@@ -833,14 +877,15 @@ test "online index: a build waiting for the write lock polls in short steps" {
     try testing.expectEqual(@as(?anyerror, null), short.err);
     try testing.expect(short.after_release_ns < 60 * std.time.ns_per_ms);
     try testing.expectEqual(@as(i64, 5000), short.timeout_ms);
+    try testing.expectEqual(@as(u32, 0), short.sleeps);
     const default = try lockWait(.busy_default, 240, 5000);
     try testing.expectEqual(@as(?anyerror, null), default.err);
-    // SQLite's default handler, past 228 ms of its sleeps, tries again
-    // only every 100 ms: a lock freed at 240 ms is taken about 90 ms late.
-    // Its schedule counts the sleeps it asks for, so where sleeps round up
-    // to a coarse tick, its tries fall elsewhere (on Windows about 265 ms)
-    // and this contrast does not hold.
-    if (preciseSleeps()) try testing.expect(default.after_release_ns >= 60 * std.time.ns_per_ms);
+    try testing.expect(default.long_sleeps >= 1);
+    // SQLite's default handler, once 228 ms of its sleeps have passed,
+    // tries again only every 100 ms. A lock freed as one of those sleeps
+    // starts is taken about 100 ms late, however long the sleeps before it
+    // took: the holder waits for that sleep, not for a time.
+    try testing.expect(default.after_release_ns >= 60 * std.time.ns_per_ms);
 }
 
 test "online index: the short poll keeps the busy timeout and restores it" {
