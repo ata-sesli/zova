@@ -157,13 +157,13 @@ pub fn zova_database_close(db: ?*zova_database) callconv(.c) zova_status {
         defer handle.mutex.unlock();
         return failDbStatusString(handle, .MISUSE, "the database handle belongs to a pool: release it with zova_pool_release and close the pool with zova_pool_close");
     }
-    if (handle.live_statements != 0 or handle.live_writers != 0 or handle.live_readers != 0 or handle.live_subscriptions != 0 or handle.fresh_build_active) {
+    if (handle.live_statements != 0 or handle.live_writers != 0 or handle.live_readers != 0 or handle.live_subscriptions != 0 or handle.live_index_builds != 0 or handle.fresh_build_active) {
         defer handle.mutex.unlock();
-        var message_buffer: [192]u8 = undefined;
+        var message_buffer: [256]u8 = undefined;
         const message = std.fmt.bufPrint(
             &message_buffer,
-            "cannot close database with live child handles: {d} statements, {d} object writers, {d} object readers, {d} subscriptions, fresh build active={}",
-            .{ handle.live_statements, handle.live_writers, handle.live_readers, handle.live_subscriptions, handle.fresh_build_active },
+            "cannot close database with live child handles: {d} statements, {d} object writers, {d} object readers, {d} subscriptions, {d} index builds, fresh build active={}",
+            .{ handle.live_statements, handle.live_writers, handle.live_readers, handle.live_subscriptions, handle.live_index_builds, handle.fresh_build_active },
         ) catch "cannot close database with live child handles";
         return failDbStatusString(handle, .MISUSE, message);
     }
@@ -383,12 +383,12 @@ pub fn zova_database_set_commit_protocol(request: ?*const zova_database_set_comm
 /// protocol change, enabling or disabling replication) while something still
 /// refers to the open one, or null when it may proceed.
 pub fn refuseReopen(handle: *DatabaseHandle, action: []const u8) ?zova_status {
-    if (handle.live_statements != 0 or handle.live_writers != 0 or handle.live_readers != 0 or handle.live_subscriptions != 0 or handle.fresh_build_active) {
+    if (handle.live_statements != 0 or handle.live_writers != 0 or handle.live_readers != 0 or handle.live_subscriptions != 0 or handle.live_index_builds != 0 or handle.fresh_build_active) {
         var message_buffer: [256]u8 = undefined;
         const message = std.fmt.bufPrint(
             &message_buffer,
-            "cannot {s} with live child handles: {d} statements, {d} object writers, {d} object readers, {d} subscriptions, fresh build active={}",
-            .{ action, handle.live_statements, handle.live_writers, handle.live_readers, handle.live_subscriptions, handle.fresh_build_active },
+            "cannot {s} with live child handles: {d} statements, {d} object writers, {d} object readers, {d} subscriptions, {d} index builds, fresh build active={}",
+            .{ action, handle.live_statements, handle.live_writers, handle.live_readers, handle.live_subscriptions, handle.live_index_builds, handle.fresh_build_active },
         ) catch "cannot reopen the database with live child handles";
         return failDbStatusString(handle, .MISUSE, message);
     }

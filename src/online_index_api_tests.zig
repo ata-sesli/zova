@@ -246,7 +246,7 @@ test "a dropped index stops the build with IndexChanged" {
     try testing.expect(!try build.step());
     try db.exec("drop index ix");
     try testing.expectError(error.IndexChanged, build.step());
-    try expectState(&db, "ix", .missing);
+    try expectState(&db, "ix", .index_missing);
     try testing.expectError(error.IndexChanged, db.resumeIndexBuild(testing.allocator, "ix", .{}));
     const cancelled = try db.cancelIndexBuild(testing.allocator, "ix", .{});
     defer cancelled.deinit();
@@ -254,7 +254,7 @@ test "a dropped index stops the build with IndexChanged" {
     try testing.expect((try status(&db, "ix")) == null);
 }
 
-test "durable status tells incomplete, validating, declared, cancelling, missing and changed apart (status-ignores-coverage)" {
+test "durable status tells incomplete, awaiting validation, declared, interrupted cancellation, missing and changed indexes apart (status-ignores-coverage)" {
     var db = try memory(10_000, 10_000);
     defer db.deinit();
     // Incomplete, then validating: a unique build stopped after its last
@@ -266,7 +266,7 @@ test "durable status tells incomplete, validating, declared, cancelling, missing
         try expectState(&db, "ux", .incomplete);
         try testing.expect(try stepTo(build, .validating));
     }
-    try expectState(&db, "ux", .validating);
+    try expectState(&db, "ux", .awaiting_validation);
     {
         online.test_mutation = .status_ignores_coverage;
         defer online.test_mutation = .none;
@@ -303,7 +303,7 @@ test "durable status tells incomplete, validating, declared, cancelling, missing
         try build.cancel();
         try testing.expect(!try build.step());
     }
-    try expectState(&db, "ix", .cancelling);
+    try expectState(&db, "ix", .cancel_interrupted);
     {
         const build = try db.cancelIndexBuild(testing.allocator, "ix", .{});
         defer build.deinit();
@@ -317,9 +317,9 @@ test "durable status tells incomplete, validating, declared, cancelling, missing
         try testing.expect(!try build.step());
     }
     try db.exec("drop index ix");
-    try expectState(&db, "ix", .missing);
+    try expectState(&db, "ix", .index_missing);
     try db.exec("create index ix on t(id, v)");
-    try expectState(&db, "ix", .changed);
+    try expectState(&db, "ix", .index_changed);
     try testing.expectError(error.IndexChanged, db.resumeIndexBuild(testing.allocator, "ix", .{}));
 
     // List, by name.
@@ -336,7 +336,7 @@ test "durable status tells incomplete, validating, declared, cancelling, missing
     try testing.expectEqualStrings("aa", list[0].name);
     try testing.expectEqual(Database.IndexBuildState.incomplete, list[0].state);
     try testing.expectEqualStrings("ix", list[1].name);
-    try testing.expectEqual(Database.IndexBuildState.changed, list[1].state);
+    try testing.expectEqual(Database.IndexBuildState.index_changed, list[1].state);
 }
 
 test "status and list are read from another handle" {

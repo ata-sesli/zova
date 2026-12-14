@@ -193,6 +193,9 @@ pub const ZOVA_TRACKING_NOT_TRACKED: zova_status = 116;
 pub const ZOVA_TRACKING_ALREADY_TRACKED: zova_status = 117;
 pub const ZOVA_TRACKING_CONSUMER_NOT_FOUND: zova_status = 118;
 pub const ZOVA_TRACKING_ORPHANED: zova_status = 119;
+pub const ZOVA_INDEX_CHANGED: zova_status = 120;
+pub const ZOVA_INDEX_BUILD_EXPIRED: zova_status = 121;
+pub const ZOVA_INDEX_EXISTS: zova_status = 122;
 
 #[repr(C)]
 pub struct zova_database {
@@ -226,6 +229,11 @@ pub struct zova_subscription {
 
 #[repr(C)]
 pub struct zova_fresh_build {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct zova_index_build {
     _private: [u8; 0],
 }
 
@@ -1466,6 +1474,98 @@ pub struct zova_database_tracking_status_request {
     pub table: *const c_char,
     pub physical_pages: u8,
     pub out_status: *mut zova_tracking_status,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct zova_index_build_options {
+    pub batch_budget_us: u32,
+    pub max_duty_percent: u32,
+    pub max_snapshots: u32,
+    pub reserved0: u32,
+    pub budgets: zova_tracking_budgets,
+}
+
+pub const ZOVA_INDEX_VIOLATION_NONE: u32 = 0;
+pub const ZOVA_INDEX_VIOLATION_EARLY: u32 = 1;
+pub const ZOVA_INDEX_VIOLATION_SCAN: u32 = 2;
+pub const ZOVA_INDEX_VIOLATION_LATE: u32 = 3;
+
+#[repr(C)]
+pub struct zova_index_build_violation {
+    pub at: u32,
+    pub reserved0: u32,
+    pub key: *const *const c_char,
+    pub key_len: usize,
+    pub internal: *mut c_void,
+}
+
+#[repr(C)]
+pub struct zova_database_start_index_build_request {
+    pub db: *mut zova_database,
+    pub sql: *const c_char,
+    pub options: *const zova_index_build_options,
+    pub out_build: *mut *mut zova_index_build,
+    pub out_violation: *mut zova_index_build_violation,
+}
+
+#[repr(C)]
+pub struct zova_database_index_build_request {
+    pub db: *mut zova_database,
+    pub name: *const c_char,
+    pub options: *const zova_index_build_options,
+    pub out_build: *mut *mut zova_index_build,
+}
+
+pub const ZOVA_INDEX_BUILD_BUILDING: u32 = 0;
+pub const ZOVA_INDEX_BUILD_VALIDATING: u32 = 1;
+pub const ZOVA_INDEX_BUILD_FINISHING: u32 = 2;
+pub const ZOVA_INDEX_BUILD_CANCELLING: u32 = 3;
+pub const ZOVA_INDEX_BUILD_DONE: u32 = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct zova_index_build_progress {
+    pub phase: u32,
+    pub unique: u8,
+    pub run_done: u64,
+    pub run_total: u64,
+    pub batches: u64,
+    pub snapshots: u64,
+    pub backlog_entries: u64,
+    pub cancel_entries: u64,
+}
+
+pub const ZOVA_INDEX_BUILD_INCOMPLETE: u32 = 0;
+pub const ZOVA_INDEX_BUILD_AWAITING_VALIDATION: u32 = 1;
+pub const ZOVA_INDEX_BUILD_DECLARED: u32 = 2;
+pub const ZOVA_INDEX_BUILD_CANCEL_INTERRUPTED: u32 = 3;
+pub const ZOVA_INDEX_BUILD_INDEX_MISSING: u32 = 4;
+pub const ZOVA_INDEX_BUILD_INDEX_CHANGED: u32 = 5;
+
+#[repr(C)]
+pub struct zova_index_build_status {
+    pub name: *const c_char,
+    pub table: *const c_char,
+    pub target_sql: *const c_char,
+    pub index_sql: *const c_char,
+    pub state: u32,
+    pub unique: u8,
+    pub batches: i64,
+}
+
+#[repr(C)]
+pub struct zova_index_build_list {
+    pub builds: *const zova_index_build_status,
+    pub len: usize,
+    pub internal: *mut c_void,
+}
+
+#[repr(C)]
+pub struct zova_database_list_index_builds_request {
+    pub db: *mut zova_database,
+    pub name: *const c_char,
+    pub out_list: *mut zova_index_build_list,
 }
 
 #[repr(C)]
@@ -2774,6 +2874,31 @@ extern "C" {
         request: *const zova_database_tracking_status_request,
     ) -> zova_status;
     pub fn zova_tracking_status_free(status: *mut zova_tracking_status);
+    pub fn zova_database_start_index_build(
+        request: *const zova_database_start_index_build_request,
+    ) -> zova_status;
+    pub fn zova_database_resume_index_build(
+        request: *const zova_database_index_build_request,
+    ) -> zova_status;
+    pub fn zova_database_cancel_index_build(
+        request: *const zova_database_index_build_request,
+    ) -> zova_status;
+    pub fn zova_index_build_step(build: *mut zova_index_build, out_done: *mut u8) -> zova_status;
+    pub fn zova_index_build_cancel(build: *mut zova_index_build) -> zova_status;
+    pub fn zova_index_build_get_progress(
+        build: *mut zova_index_build,
+        out_progress: *mut zova_index_build_progress,
+    ) -> zova_status;
+    pub fn zova_index_build_get_violation(
+        build: *mut zova_index_build,
+        out_violation: *mut zova_index_build_violation,
+    ) -> zova_status;
+    pub fn zova_index_build_violation_free(violation: *mut zova_index_build_violation);
+    pub fn zova_index_build_destroy(build: *mut zova_index_build) -> zova_status;
+    pub fn zova_database_list_index_builds(
+        request: *const zova_database_list_index_builds_request,
+    ) -> zova_status;
+    pub fn zova_index_build_list_free(list: *mut zova_index_build_list);
     pub fn zova_database_export_bootstrap(
         request: *const zova_database_export_bootstrap_request,
     ) -> zova_status;

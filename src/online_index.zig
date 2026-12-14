@@ -2956,20 +2956,20 @@ pub const BuildState = enum {
     incomplete,
     /// A unique build whose coverage is complete and whose uniqueness is
     /// still to validate: `resumeBuild` runs the checks.
-    validating,
+    awaiting_validation,
     /// The index is complete and declared with its target statement; the
     /// build's consumer, owned tracking and row are left to remove
     /// (`resumeBuild` does).
     declared,
     /// A cancellation past its first transaction: the index holds the
     /// entries below its coverage. `cancelBuild` continues it.
-    cancelling,
+    cancel_interrupted,
     /// No index of the build's name: a failed start, a dropped index or a
     /// committed cancellation drop. `cancelBuild` removes what is left.
-    missing,
+    index_missing,
     /// The index's statement or the table is not the build's: `resumeBuild`
     /// and `cancelBuild` refuse it with `IndexChanged`.
-    changed,
+    index_changed,
 };
 
 pub const BuildStatus = struct {
@@ -3080,7 +3080,7 @@ fn describeIn(allocator: std.mem.Allocator, db: *sqlite.Database, name: []const 
     defer parsed.deinit(allocator);
     const index_sql: ?[]u8 = if (try nameType(db, parsed.name) == .index) try indexSql(allocator, db, parsed.name) else null;
     errdefer if (index_sql) |t| allocator.free(t);
-    const state: BuildState = if (index_sql) |stored| try classify(allocator, db, &parsed, &row, stored) else .missing;
+    const state: BuildState = if (index_sql) |stored| try classify(allocator, db, &parsed, &row, stored) else .index_missing;
     const own_name = try allocator.dupe(u8, name);
     errdefer allocator.free(own_name);
     const table = try allocator.dupe(u8, row.table_name);
@@ -3120,22 +3120,22 @@ fn classify(allocator: std.mem.Allocator, db: *sqlite.Database, p: *const Parsed
     }
     try self.setStatement(p);
     const table_sql = self.loadTable(p, row) catch |err| switch (err) {
-        error.IndexChanged => return .changed,
+        error.IndexChanged => return .index_changed,
         else => return err,
     };
     defer allocator.free(table_sql);
     self.readLayout(p, table_sql) catch |err| switch (err) {
-        error.IndexChanged, error.InvalidArgument => return .changed,
+        error.IndexChanged, error.InvalidArgument => return .index_changed,
         else => return err,
     };
     if (row.finishing and std.mem.eql(u8, stored, self.target_sql)) return .declared;
-    if (!row.finishing and self.unique and std.mem.eql(u8, stored, self.full_sql)) return .validating;
-    if (std.mem.eql(u8, stored, self.full_sql) or std.mem.eql(u8, stored, self.target_sql)) return .changed;
+    if (!row.finishing and self.unique and std.mem.eql(u8, stored, self.full_sql)) return .awaiting_validation;
+    if (std.mem.eql(u8, stored, self.full_sql) or std.mem.eql(u8, stored, self.target_sql)) return .index_changed;
     self.bound = self.readBound(stored, true) catch |err| switch (err) {
-        error.IndexChanged => return .changed,
+        error.IndexChanged => return .index_changed,
         else => return err,
     };
-    return if (row.finishing) .cancelling else .incomplete;
+    return if (row.finishing) .cancel_interrupted else .incomplete;
 }
 
 /// The stored statement of index `name` on `table`, if there is one.

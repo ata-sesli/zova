@@ -5,6 +5,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const change_tracking = @import("../change_tracking.zig");
+const filesystem = @import("filesystem.zig");
 const online_index = @import("../online_index.zig");
 const tracking_api = @import("tracking.zig");
 const zova_error = @import("../zova_error.zig");
@@ -92,7 +93,10 @@ pub const IndexBuild = struct {
     /// complete (or cancelled): its index is declared (or gone) and its
     /// state removed. Runs its own transactions; the caller has none open.
     pub fn step(self: *IndexBuild) Error!bool {
-        return self.build.step() catch |err| mapError(err);
+        return self.build.step() catch |err| {
+            if (err == error.Constraint and self.build.violation != null) refusedDetail();
+            return mapError(err);
+        };
     }
 
     /// Step until done.
@@ -153,4 +157,10 @@ pub fn wrap(allocator: std.mem.Allocator, build: *online_index.Build) Error!*Ind
     };
     self.* = .{ .allocator = allocator, .build = build };
     return self;
+}
+
+/// The message of a unique build's refusal, which no SQLite statement
+/// reports.
+pub fn refusedDetail() void {
+    filesystem.setDetail(error.Constraint, "the unique index build was refused: a key is duplicated; the index and the build's state are removed; the build's violation names the key", .{});
 }

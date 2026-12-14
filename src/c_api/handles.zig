@@ -72,6 +72,8 @@ pub const DatabaseHandle = struct {
     live_writers: usize = 0,
     live_readers: usize = 0,
     live_subscriptions: usize = 0,
+    /// Online index build handles (#419); close refuses while any is live.
+    live_index_builds: usize = 0,
     fresh_build_active: bool = false,
     sql_functions: std.ArrayList(SqlFunctionRegistration) = .empty,
     // Connection-scoped diagnostic text. This mirrors SQLite's model closely:

@@ -86,6 +86,8 @@ typedef struct zova_object_seekable_reader zova_object_seekable_reader;
 typedef struct zova_statement zova_statement;
 typedef struct zova_subscription zova_subscription;
 typedef struct zova_fresh_build zova_fresh_build;
+/* Online index build handle (#419); see zova_database_start_index_build. */
+typedef struct zova_index_build zova_index_build;
 typedef struct zova_pool zova_pool;
 typedef struct zova_standby zova_standby;
 typedef struct zova_producer zova_producer;
@@ -257,6 +259,16 @@ typedef enum zova_status {
     /* The tracked table was dropped. Only zova_database_untrack_table, with
      * the name it was tracked under, removes its history. */
     ZOVA_TRACKING_ORPHANED = 119,
+    /* Online index builds (120-122, #419). The index under the build was
+     * dropped, replaced or renamed, or another execution of the same build
+     * took over. The build stops; zova_database_list_index_builds says what
+     * is left. */
+    ZOVA_INDEX_CHANGED = 120,
+    /* The build's execution spent its snapshot budget (max_snapshots). The
+     * build is left resumable: resume or cancel it. */
+    ZOVA_INDEX_BUILD_EXPIRED = 121,
+    /* An index or table of the requested name exists. */
+    ZOVA_INDEX_EXISTS = 122,
 } zova_status;
 
 typedef enum zova_vector_metric {
@@ -1825,6 +1837,143 @@ typedef struct zova_database_tracking_status_request {
 } zova_database_tracking_status_request;
 
 /*
+ * Online index builds (#419, docs/online-index.md): build an index on a
+ * table of main while writers keep writing, one bounded batch per step,
+ * resumable after a stop, a failure or a crash. Readers' queries use the
+ * partial index only where its coverage implies their WHERE; the index is
+ * complete, and UNIQUE, only when the build ends. Tables in another member
+ * (a bound store, an attached or temp database) return
+ * ZOVA_INVALID_ARGUMENT before anything is written; so does a call inside
+ * an open transaction. A read-only handle (a replication standby is one)
+ * returns ZOVA_READ_ONLY before anything is written. The browser build
+ * does not compile online index builds.
+ *
+ * A zova_index_build handle runs one execution. Steps run their own
+ * transactions; between steps the database handle is free for other work.
+ * A step holds the database handle's lock for its whole duration,
+ * including the pause it owes writers first, so calls on the same handle
+ * from other threads wait. zova_index_build_destroy releases the handle
+ * only: it never cancels, and the durable build stays for
+ * zova_database_resume_index_build or zova_database_cancel_index_build.
+ * zova_database_close returns ZOVA_MISUSE while a build handle is live.
+ * Destroying a handle while another thread uses it is undefined, as for
+ * every handle.
+ */
+
+/* Steps' options; 0 selects the default. budgets apply when the build
+ * starts the table's tracking; keys 0 selects the default budgets. */
+typedef struct zova_index_build_options {
+    uint32_t batch_budget_us;  /* target writer exclusion per batch; 0: 40000 */
+    uint32_t max_duty_percent; /* 1 to 100; 0: 50 */
+    uint32_t max_snapshots;    /* per execution; 0: 8 */
+    uint32_t reserved0;
+    zova_tracking_budgets budgets;
+} zova_index_build_options;
+
+typedef enum zova_index_violation_at {
+    ZOVA_INDEX_VIOLATION_NONE = 0,
+    ZOVA_INDEX_VIOLATION_EARLY = 1, /* the start's first snapshot */
+    ZOVA_INDEX_VIOLATION_SCAN = 2,  /* the scan of the complete index */
+    ZOVA_INDEX_VIOLATION_LATE = 3   /* a row changed after the scan */
+} zova_index_violation_at;
+
+/* The duplicate key that refused a unique build (ZOVA_CONSTRAINT): key_len
+ * SQL literals, one per key column. Owned by the caller; free with
+ * zova_index_build_violation_free. at is ZOVA_INDEX_VIOLATION_NONE when
+ * there is none. */
+typedef struct zova_index_build_violation {
+    uint32_t at; /* a zova_index_violation_at value */
+    uint32_t reserved0;
+    const char *const *key;
+    size_t key_len;
+    void *internal;
+} zova_index_build_violation;
+
+/* Start building the index of sql, one CREATE [UNIQUE] INDEX statement on
+ * a table of main. *out_build receives the handle, or NULL for IF NOT
+ * EXISTS when the index exists (ZOVA_OK). A name in use returns
+ * ZOVA_INDEX_EXISTS. A unique build that finds duplicate keys at its start
+ * returns ZOVA_CONSTRAINT and leaves nothing; out_violation, when not
+ * NULL, receives the key. options NULL: defaults. */
+typedef struct zova_database_start_index_build_request {
+    zova_database *db;
+    const char *sql;
+    const zova_index_build_options *options;
+    zova_index_build **out_build;
+    zova_index_build_violation *out_violation;
+} zova_database_start_index_build_request;
+
+/* zova_database_resume_index_build continues the build of index name that
+ * an earlier execution left; zova_database_cancel_index_build cancels it,
+ * or continues its interrupted cancellation (the handle's steps remove the
+ * index a batch at a time). No build of that name: ZOVA_INVALID_ARGUMENT. */
+typedef struct zova_database_index_build_request {
+    zova_database *db;
+    const char *name;
+    const zova_index_build_options *options;
+    zova_index_build **out_build;
+} zova_database_index_build_request;
+
+typedef enum zova_index_build_phase {
+    ZOVA_INDEX_BUILD_BUILDING = 0,   /* batches from the snapshot run and writers' backlog */
+    ZOVA_INDEX_BUILD_VALIDATING = 1, /* a unique build validates the complete index */
+    ZOVA_INDEX_BUILD_FINISHING = 2,  /* declared; the build's state goes */
+    ZOVA_INDEX_BUILD_CANCELLING = 3, /* entries, then the index and the state go */
+    ZOVA_INDEX_BUILD_DONE = 4        /* built, or cancelled */
+} zova_index_build_phase;
+
+/* In-process progress of a handle; nothing here is stored. run_done of
+ * run_total entries of the current snapshot run are appended. */
+typedef struct zova_index_build_progress {
+    uint32_t phase; /* a zova_index_build_phase value */
+    uint8_t unique;
+    uint64_t run_done;
+    uint64_t run_total;
+    uint64_t batches;
+    uint64_t snapshots;
+    uint64_t backlog_entries;
+    uint64_t cancel_entries;
+} zova_index_build_progress;
+
+typedef enum zova_index_build_state {
+    ZOVA_INDEX_BUILD_INCOMPLETE = 0,          /* partial coverage; resume continues */
+    ZOVA_INDEX_BUILD_AWAITING_VALIDATION = 1, /* complete coverage, uniqueness to validate */
+    ZOVA_INDEX_BUILD_DECLARED = 2,            /* declared complete; resume removes the state */
+    ZOVA_INDEX_BUILD_CANCEL_INTERRUPTED = 3,  /* a cancellation stopped; cancel continues */
+    ZOVA_INDEX_BUILD_INDEX_MISSING = 4,       /* no index of the name; cancel removes the rest */
+    ZOVA_INDEX_BUILD_INDEX_CHANGED = 5        /* not the build's index; resume and cancel refuse */
+} zova_index_build_state;
+
+/* A build's durable status, from its state row and the index's stored
+ * statement: what any handle or process sees. index_sql is the stored
+ * statement (its coverage while incomplete), NULL with no index. There is
+ * no fraction: the run's length is not stored. */
+typedef struct zova_index_build_status {
+    const char *name;
+    const char *table;
+    const char *target_sql;
+    const char *index_sql;
+    uint32_t state; /* a zova_index_build_state value */
+    uint8_t unique;
+    int64_t batches; /* committed, over every execution */
+} zova_index_build_status;
+
+/* Owned list, by name. Free with zova_index_build_list_free. */
+typedef struct zova_index_build_list {
+    const zova_index_build_status *builds;
+    size_t len;
+    void *internal;
+} zova_index_build_list;
+
+/* Every build's status, or only name's (an empty list when there is no
+ * such build), read in one transaction. */
+typedef struct zova_database_list_index_builds_request {
+    zova_database *db;
+    const char *name; /* NULL: every build */
+    zova_index_build_list *out_list;
+} zova_database_list_index_builds_request;
+
+/*
  * Bound stores: a main database can keep its objects, its vectors and its
  * graphs in separate store files, several of each kind. member names the kind
  * with a zova_progress_member value: ZOVA_PROGRESS_MEMBER_OBJECT_STORE,
@@ -3278,6 +3427,21 @@ zova_status zova_database_maintain_tracking(const zova_database_maintain_trackin
 zova_status zova_database_reset_tracking(zova_database *db, const char *table);
 zova_status zova_database_tracking_status(const zova_database_tracking_status_request *request);
 void zova_tracking_status_free(zova_tracking_status *status);
+zova_status zova_database_start_index_build(const zova_database_start_index_build_request *request);
+zova_status zova_database_resume_index_build(const zova_database_index_build_request *request);
+zova_status zova_database_cancel_index_build(const zova_database_index_build_request *request);
+/* One batch; *out_done is 1 when the build is complete or cancelled. A
+ * unique build refused returns ZOVA_CONSTRAINT after removing its index and
+ * state; zova_index_build_get_violation reads the key. */
+zova_status zova_index_build_step(zova_index_build *build, uint8_t *out_done);
+/* Switch the build to cancellation; the next steps remove the index. */
+zova_status zova_index_build_cancel(zova_index_build *build);
+zova_status zova_index_build_get_progress(zova_index_build *build, zova_index_build_progress *out_progress);
+zova_status zova_index_build_get_violation(zova_index_build *build, zova_index_build_violation *out_violation);
+void zova_index_build_violation_free(zova_index_build_violation *violation);
+zova_status zova_index_build_destroy(zova_index_build *build);
+zova_status zova_database_list_index_builds(const zova_database_list_index_builds_request *request);
+void zova_index_build_list_free(zova_index_build_list *list);
 zova_status zova_database_create_store(const zova_database_create_store_request *request);
 zova_status zova_database_bind_store(const zova_database_bind_store_request *request);
 zova_status zova_database_split_store(const zova_database_split_store_request *request);

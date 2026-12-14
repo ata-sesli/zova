@@ -2267,7 +2267,10 @@ pub const Database = struct {
         errdefer if (early) |*v| {
             if (violation) |out| out.* = v.* else v.deinit(allocator);
         };
-        const build = (online_index.Build.startReporting(allocator, &self.sqlite_db, t, sql, options.engine(), &early) catch |err| return index_build_api.mapError(err)) orelse return null;
+        const build = (online_index.Build.startReporting(allocator, &self.sqlite_db, t, sql, options.engine(), &early) catch |err| {
+            if (err == error.Constraint and early != null) index_build_api.refusedDetail();
+            return index_build_api.mapError(err);
+        }) orelse return null;
         return try index_build_api.wrap(allocator, build);
     }
 
