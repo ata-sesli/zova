@@ -8,6 +8,7 @@ mod error;
 mod fresh_build;
 mod graph;
 mod graph_keyed;
+mod index_build;
 mod object;
 mod pool;
 mod prepared;
