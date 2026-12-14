@@ -502,8 +502,20 @@ pub const Stats = struct {
     max_wait_ns: u64 = 0,
     /// Duration of the snapshot reads (no writer exclusion).
     snapshot_ns: u64 = 0,
-    /// The acks' total duration (a write transaction each, after a batch).
+    /// The acks' total duration (a write transaction each, after a batch),
+    /// and its parts (#417): acquiring the write lock; CWAL's automatic
+    /// checkpoint, which the begin runs under the member's write
+    /// reservation before acquiring (`cwal_set.autoCheckpointNs`; 0 in
+    /// plain WAL, where SQLite checkpoints inside the commit, in the work);
+    /// holding the lock with the commit (`Tracker.AckTimes`). The three
+    /// add up to `ack_ns`, within the timer calls.
     ack_ns: u64 = 0,
+    ack_wait_ns: u64 = 0,
+    ack_work_ns: u64 = 0,
+    ack_ckpt_ns: u64 = 0,
+    /// The part of the batches' lock waits (`wait_total_ns`) spent in
+    /// CWAL's automatic checkpoint, as `ack_ckpt_ns`.
+    batch_ckpt_ns: u64 = 0,
     /// Pauses between batches for writers, and their total.
     pauses: u64 = 0,
     pause_ns: u64 = 0,
@@ -552,8 +564,10 @@ pub const BatchCosts = struct {
     /// on the monotonic clock.
     held_at_ns: u64 = 0,
     pause_at_ns: u64 = 0,
-    /// Waiting for the write lock (`begin immediate`).
+    /// Waiting for the write lock (`begin immediate`), and the part of it
+    /// spent in CWAL's automatic checkpoint (`Stats.batch_ckpt_ns`).
     wait_ns: u64 = 0,
+    ckpt_ns: u64 = 0,
     /// Holding the lock: reading the tracking log and applying it to the
     /// backlog (reconcile); choosing the bound and writing the entries
     /// (construct); the identity check, catalog row and build state
@@ -564,8 +578,12 @@ pub const BatchCosts = struct {
     commit_ns: u64 = 0,
     /// From holding the lock to the end of the commit: the four above.
     hold_ns: u64 = 0,
-    /// Its ack (a write transaction of its own) and the pause before it.
+    /// Its ack (a write transaction of its own), the ack's parts (as in
+    /// `Stats`) and the pause before it.
     ack_ns: u64 = 0,
+    ack_wait_ns: u64 = 0,
+    ack_work_ns: u64 = 0,
+    ack_ckpt_ns: u64 = 0,
     pause_ns: u64 = 0,
     /// Backlog entries merged in; `merged` false: the run-only append.
     popped: i64 = 0,
@@ -1296,14 +1314,23 @@ pub const Build = struct {
         const checks_next = last and self.unique and self.phase == .batches;
         if (!last or checks_next) {
             const ack_t0 = monotonicNs();
-            self.tracker.ack(self.id, self.consumer, self.consumed, tracking_time.nowMs()) catch |err| switch (err) {
+            var times: tracking.Tracker.AckTimes = .{};
+            const ack_ckpt0 = cwal_set.autoCheckpointNs(self.db);
+            self.tracker.ackTimed(self.id, self.consumer, self.consumed, tracking_time.nowMs(), &times) catch |err| switch (err) {
                 error.Expired, error.IncarnationChanged => {},
                 else => return err,
             };
             const end = monotonicNs();
             const ack = end - ack_t0;
             self.stats.ack_ns += ack;
+            self.stats.ack_work_ns += times.work_ns;
+            const ack_ckpt = @min(cwal_set.autoCheckpointNs(self.db) - ack_ckpt0, times.wait_ns);
+            self.stats.ack_ckpt_ns += ack_ckpt;
+            self.stats.ack_wait_ns += times.wait_ns - ack_ckpt;
             self.last.ack_ns = ack;
+            self.last.ack_wait_ns = times.wait_ns - ack_ckpt;
+            self.last.ack_work_ns = times.work_ns;
+            self.last.ack_ckpt_ns = ack_ckpt;
             if (checks_next) {
                 // The scan holds no lock: no pause before it.
                 self.phase = .scan;
@@ -1616,10 +1643,12 @@ pub const Build = struct {
         const db = self.db;
         const a = self.allocator;
         self.last = .{ .target = self.batch };
+        const ckpt0 = cwal_set.autoCheckpointNs(db);
         const asked = monotonicNs();
         try db.beginDeclared(Footprint.main);
         const held = monotonicNs();
         self.last.wait_ns = held - asked;
+        self.last.ckpt_ns = cwal_set.autoCheckpointNs(db) - ckpt0;
         self.last.held_at_ns = held;
         if (self.pause_inside_ns != 0) {
             self.last.pause_at_ns = held;
@@ -1733,6 +1762,7 @@ pub const Build = struct {
         self.last.entries = @intCast(appended);
         self.last.changes = if (saw_writes) window.head - from else 0;
         self.stats.wait_total_ns += self.last.wait_ns;
+        self.stats.batch_ckpt_ns += self.last.ckpt_ns;
         self.stats.reconcile_ns += self.last.reconcile_ns;
         self.stats.construct_ns += self.last.construct_ns;
         self.stats.state_ns += self.last.state_ns;
@@ -1792,10 +1822,12 @@ pub const Build = struct {
         const a = self.allocator;
         const mutation = self.options.mutation;
         self.last = .{ .target = self.batch };
+        const ckpt0 = cwal_set.autoCheckpointNs(db);
         const asked = monotonicNs();
         try db.beginDeclared(Footprint.main);
         const held = monotonicNs();
         self.last.wait_ns = held - asked;
+        self.last.ckpt_ns = cwal_set.autoCheckpointNs(db) - ckpt0;
         self.last.held_at_ns = held;
         var imposter = false;
         errdefer {
@@ -1850,6 +1882,7 @@ pub const Build = struct {
         self.last.hold_ns = self.hold_ns;
         self.last.entries = deleted;
         self.stats.wait_total_ns += self.last.wait_ns;
+        self.stats.batch_ckpt_ns += self.last.ckpt_ns;
         self.stats.commit_ns += self.last.commit_ns;
         self.stats.cancel_entries += deleted;
         if (stored) |t| {
@@ -2218,10 +2251,12 @@ pub const Build = struct {
         const db = self.db;
         const a = self.allocator;
         self.last = .{ .target = self.batch };
+        const ckpt0 = cwal_set.autoCheckpointNs(db);
         const asked = monotonicNs();
         try db.beginDeclared(Footprint.main);
         const held = monotonicNs();
         self.last.wait_ns = held - asked;
+        self.last.ckpt_ns = cwal_set.autoCheckpointNs(db) - ckpt0;
         self.last.held_at_ns = held;
         var open = true;
         errdefer if (open) db.rollback() catch {};
@@ -2258,6 +2293,7 @@ pub const Build = struct {
         self.last.hold_ns = self.hold_ns;
         self.last.changes = n;
         self.stats.wait_total_ns += self.last.wait_ns;
+        self.stats.batch_ckpt_ns += self.last.ckpt_ns;
         self.stats.reconcile_ns += self.last.reconcile_ns;
         self.stats.state_ns += self.last.state_ns;
         self.stats.commit_ns += self.last.commit_ns;

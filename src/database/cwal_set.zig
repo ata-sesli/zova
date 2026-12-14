@@ -839,6 +839,18 @@ fn connFrom(context: *anyopaque) *Conn {
     return coordinationFrom(context).conn;
 }
 
+/// Instrumentation (#417): the total time `db`'s writing begins spent in
+/// CWAL's automatic checkpoint (`Conn.autoCheckpoint`), which runs under
+/// the member's write reservation before the begin takes its locks. 0 for
+/// a connection without a CWAL coordinator (plain WAL, where SQLite
+/// checkpoints inside the commit).
+pub fn autoCheckpointNs(db: *const sqlite.Database) u64 {
+    if (!available) return 0;
+    const co = db.coordinator() orelse return 0;
+    if (co.begin != &begin) return 0;
+    return connFrom(co.context).stats.auto_checkpoint_ns;
+}
+
 /// A failed CWAL step: the SQLite error it stopped on, when there is one.
 fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
     return switch (err) {

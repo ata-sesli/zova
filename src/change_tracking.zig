@@ -1195,7 +1195,25 @@ pub const Tracker = struct {
     /// Also expires consumers past their lag limit or lease, advances the
     /// floor to the lowest live position, and reclaims up to R rows.
     pub fn ack(self: *Tracker, id: Id, name: []const u8, upto: i64, now_ms: i64) Error!void {
+        var times: AckTimes = .{};
+        return self.ackTimed(id, name, upto, now_ms, &times);
+    }
+
+    /// The parts of one `ackTimed`.
+    pub const AckTimes = struct {
+        /// Taking the write lock: the begin, busy waits included.
+        wait_ns: u64 = 0,
+        /// Holding the lock, the commit (fsync) included.
+        work_ns: u64 = 0,
+    };
+
+    /// `ack`, also giving how long it waited for the write lock and how
+    /// long it held it (#417, G4 accounting).
+    pub fn ackTimed(self: *Tracker, id: Id, name: []const u8, upto: i64, now_ms: i64, times: *AckTimes) Error!void {
+        const asked = monotonicNs();
         try self.db.beginDeclared(Footprint.main);
+        const held = monotonicNs();
+        times.wait_ns = held - asked;
         errdefer self.db.rollback() catch {};
         const l = try self.live(id, name);
         if (upto > l.head and self.mutation != .ack_beyond_head) return error.InvalidArgument;
@@ -1210,6 +1228,7 @@ pub const Tracker = struct {
         }
         _ = try self.cleanup(id, now_ms);
         try self.db.commit();
+        times.work_ns = monotonicNs() - held;
     }
 
     pub const Progress = struct {
@@ -1710,4 +1729,9 @@ pub fn validateSchema(db: *sqlite.Database) sqlite.Error!bool {
     if (try objects.step() != .row) return false;
     for (0..5) |i| if (objects.columnInt64(@intCast(i)) != 0) return false;
     return true;
+}
+
+fn monotonicNs() u64 {
+    const ts = std.Io.Clock.now(.awake, std.Io.Threaded.global_single_threaded.io());
+    return @intCast(ts.nanoseconds);
 }
