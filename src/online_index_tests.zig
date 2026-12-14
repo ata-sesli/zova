@@ -2820,3 +2820,102 @@ test "online index: on CWAL, a prepare held on main makes a batch Busy at once; 
     try testing.expect(try integrityOk(m.db));
     try testing.expect(try equalsCopy(&m, specs[0]));
 }
+
+// ------------------------------------------------------------ main only
+
+/// Every object, build row and consumer of the set, and the store's
+/// objects: what a refused non-main build must leave as it was.
+fn setState(m: *Conn, schema: []const u8) ![]u8 {
+    var buf: [1024]u8 = undefined;
+    var stmt = try m.db.prepare(try std.fmt.bufPrintSentinel(&buf,
+        \\select coalesce((select group_concat(type || ' ' || name || ' ' || coalesce(sql, ''), '|') from (select * from main.sqlite_schema order by name)), '')
+        \\  || '#' || coalesce((select group_concat(type || ' ' || name || ' ' || coalesce(sql, ''), '|') from (select * from "{s}".sqlite_schema order by name)), '')
+        \\  || '#' || coalesce((select group_concat(name || ',' || table_name || ',' || phase || ',' || batches) from main._zova_index_builds), '')
+        \\  || '#' || coalesce((select group_concat(id || ',' || name || ',' || pos) from main._zova_ct_consumers), '')
+        \\  || '#' || (select count(*) from "{s}".u)
+    , .{ schema, schema }, 0));
+    defer stmt.deinit();
+    if (try stmt.step() != .row) return error.NoRow;
+    return testing.allocator.dupe(u8, stmt.columnText(0));
+}
+
+/// On a connection with a table `u` in `schema` only (a bound store or an
+/// attached database) and the build state in main: true if `start` (the
+/// index named or not in that schema) and `resumeBuild` of a row naming
+/// `u` refuse with `InvalidArgument` and write nothing.
+fn nonMainRefused(m: *Conn, schema: []const u8, mutation: online.Mutation) !bool {
+    var options = fixed_25;
+    options.mutation = mutation;
+    const before = try setState(m, schema);
+    defer testing.allocator.free(before);
+    var sql_buf: [256]u8 = undefined;
+    for ([_][]const u8{ "CREATE INDEX ix ON u(a, b)", try std.fmt.bufPrint(&sql_buf, "CREATE INDEX \"{s}\".ix ON u(a, b)", .{schema}) }) |sql| {
+        if (online.Build.start(testing.allocator, m.db, m.tracker, sql, options)) |b| {
+            if (b) |build| {
+                defer build.deinit();
+                build.run() catch {};
+            }
+            return false;
+        } else |err| if (err != error.InvalidArgument) return false;
+        const now = try setState(m, schema);
+        defer testing.allocator.free(now);
+        if (!std.mem.eql(u8, before, now)) return false;
+    }
+    // A row naming `u`, as no start writes it, with its index there.
+    if (online.Build.resumeBuild(testing.allocator, m.db, m.tracker, "iu", options)) |b| {
+        defer b.deinit();
+        b.run() catch {};
+        return false;
+    } else |err| if (err != error.InvalidArgument) return false;
+    const now = try setState(m, schema);
+    defer testing.allocator.free(now);
+    return std.mem.eql(u8, before, now);
+}
+
+/// `u` in `schema` with rows, the build state table in main with a row
+/// of a build of `iu` on it, and `iu` on `u` with the coverage `0`; main's
+/// `t` tracked.
+fn nonMainSetup(m: *Conn, schema: []const u8) !void {
+    try m.execf("CREATE TABLE \"{s}\".u(id INTEGER PRIMARY KEY, a INT, b TEXT)", .{schema});
+    try m.execf("INSERT INTO \"{s}\".u(a, b) WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 100) SELECT x % 7, 'b' || x FROM n", .{schema});
+    try m.execf("CREATE INDEX \"{s}\".iu ON u(a) WHERE 0", .{schema});
+    // Main's own table tracked: the tracking catalog exists.
+    _ = try m.tracker.track("t", .{ .keys = 1 << 30, .bytes = 1 << 40 });
+    try m.db.exec(online.builds_schema_sql);
+    try m.db.exec("insert into _zova_index_builds values ('iu', 'u', 1, 0, 'building', 'CREATE INDEX iu ON u(a)', 0, 1)");
+}
+
+test "online index: a table outside main is refused on an attached database, writing nothing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/main.db", .{tmp.sub_path[0..]}, 0);
+    var m = try Conn.file(path);
+    defer m.deinit();
+    try m.db.exec(ddl(.ipk));
+    try m.execf("ATTACH '.zig-cache/tmp/{s}/aux.db' AS aux", .{tmp.sub_path[0..]});
+    try nonMainSetup(&m, "aux");
+    expecting_failure = true;
+    defer expecting_failure = false;
+    try testing.expect(try nonMainRefused(&m, "aux", .none));
+    try testing.expect(!try nonMainRefused(&m, "aux", .non_main_allowed));
+}
+
+test "online index: on CWAL, a table in a bound store is refused, writing nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var w: Workload = .{ .rng = .init(25), .shape = .ipk, .rows = 50 };
+    var s: CwalSet = undefined;
+    try s.init(.ipk, &w);
+    defer s.deinit();
+    var m = s.conn();
+    try nonMainSetup(&m, "vector_store");
+    expecting_failure = true;
+    defer expecting_failure = false;
+    try testing.expect(try nonMainRefused(&m, "vector_store", .none));
+    try testing.expect(!try nonMainRefused(&m, "vector_store", .non_main_allowed));
+    // A main table of the set still builds.
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, ix_sql, fixed_25)).?;
+    defer build.deinit();
+    try build.run();
+    try testing.expect(try equalsCopy(&m, specs[0]));
+}

@@ -93,7 +93,13 @@
 //! wait in CWAL's own way (its polls up to the set's busy timeout; no
 //! `ShortPoll`). A prepared transaction holding main makes a batch `Busy`
 //! at once, whatever the timeout, and leaves the build as between batches;
-//! one holding another member does not stop it. Tables on main only.
+//! one holding another member does not stop it.
+//!
+//! Main only (#476): a build's table must be in main. An index named in
+//! another schema, or a table found only outside main (a bound store, an
+//! attached or temp database), is refused with `InvalidArgument` before
+//! anything is written, by `start` and `resumeBuild`. Tracking and the
+//! build state are main's (C3); other members' tables are post-2.0.
 //!
 //! Pauses (`max_duty_percent`): after a batch that read writers' changes
 //! from the log, the next batch waits so that the build holds the write
@@ -236,6 +242,9 @@ pub const Mutation = enum {
     /// `any-schema`: a build starts for an index named in a schema other
     /// than main, and builds it in main.
     any_schema,
+    /// `non-main-allowed`: a build starts or resumes on a table found only
+    /// outside main (a bound store, an attached or temp database).
+    non_main_allowed,
     /// `no-exists-check`: a build starts with the index name already taken.
     no_exists_check,
     /// `virtual-table-allowed`: a build starts on a table whose statement
@@ -630,13 +639,12 @@ pub const Build = struct {
         var parsed = try parseCreateIndex(allocator, sql);
         defer parsed.deinit(allocator);
         const p = &parsed;
-        if (p.schema) |s| if (options.mutation != .any_schema and !std.ascii.eqlIgnoreCase(s, "main")) return error.InvalidArgument;
 
         const self = try create(allocator, db, tracker, options);
         errdefer allocator.destroy(self);
         errdefer self.freeFields();
         const table_sql = blk: {
-            const row = try tableRow(allocator, db, p.table) orelse return error.InvalidArgument;
+            const row = try mainTable(allocator, db, p, options.mutation) orelse return error.InvalidArgument;
             self.table = row.name;
             break :blk row.sql;
         };
@@ -791,7 +799,7 @@ pub const Build = struct {
         errdefer self.freeFields();
         try self.setStatement(p);
         const table_sql = blk: {
-            const t = try tableRow(allocator, db, p.table) orelse return error.IndexChanged;
+            const t = try mainTable(allocator, db, p, options.mutation) orelse return error.IndexChanged;
             self.table = t.name;
             break :blk t.sql;
         };
@@ -2459,6 +2467,30 @@ fn tableRow(allocator: std.mem.Allocator, db: *sqlite.Database, name: []const u8
     const n = try allocator.dupe(u8, stmt.columnText(0));
     errdefer allocator.free(n);
     return .{ .name = n, .sql = try allocator.dupe(u8, stmt.columnText(1)) };
+}
+
+/// The table of `p`, which must be in main: Zova 2.0 builds indexes on
+/// main's tables only (#476). `InvalidArgument` for an index named in
+/// another schema or a table found only outside main (a bound store, an
+/// attached or temp database), before anything is written; null if there
+/// is no such table.
+fn mainTable(allocator: std.mem.Allocator, db: *sqlite.Database, p: *const Parsed, mutation: Mutation) Error!?TableRow {
+    if (p.schema) |s| if (mutation != .any_schema and !std.ascii.eqlIgnoreCase(s, "main")) return error.InvalidArgument;
+    if (try tableRow(allocator, db, p.table)) |t| return t;
+    var stmt = try db.prepare("select schema from pragma_table_list where name = ?1 collate nocase and schema <> 'main' order by schema = 'temp' desc limit 1");
+    defer stmt.deinit();
+    try stmt.bindText(1, p.table);
+    if (try stmt.step() != .row) return null;
+    if (mutation != .non_main_allowed) return error.InvalidArgument;
+    // The mutant takes that schema's table.
+    var buf: [512]u8 = undefined;
+    var other = try db.prepare(std.fmt.bufPrintSentinel(&buf, "select name, sql from \"{s}\".sqlite_schema where type = 'table' and name = ?1 collate nocase", .{stmt.columnText(0)}, 0) catch return error.InvalidArgument);
+    defer other.deinit();
+    try other.bindText(1, p.table);
+    if (try other.step() != .row or other.columnType(1) == .null) return null;
+    const n = try allocator.dupe(u8, other.columnText(0));
+    errdefer allocator.free(n);
+    return .{ .name = n, .sql = try allocator.dupe(u8, other.columnText(1)) };
 }
 
 const ObjectKind = enum { index, other };
