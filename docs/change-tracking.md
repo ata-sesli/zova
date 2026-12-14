@@ -219,6 +219,11 @@ database.
   duration and stops tracking it at the end, unless another build of the
   table still needs it or someone else registered a consumer meanwhile. On a
   tracked table it only adds its consumer, `_zova_index_build:<index>`.
+  Zova 2.0 builds online indexes on tables in main only, as it tracks only
+  main's tables: a build of a table in a bound store or an attached
+  database, or of an index named in another schema, is refused with
+  `InvalidArgument` and writes nothing (no build row, consumer, tracking or
+  index). Other members' tables are issue #476, after 2.0.
   While a build runs:
   - every connection that writes the table needs a tracker, that is a Zova
     2.0 handle, as for any tracked table;

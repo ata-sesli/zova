@@ -568,32 +568,45 @@ const interrupted = [_]struct { name: []const u8, table: []const u8 }{
     .{ .name = "user_settings_value_idx", .table = "user_settings" },
 };
 
-/// Resume (or cancel) both interrupted builds of a copy of the set through
-/// a 2.0 handle to the end, a batch of 1 so each takes several steps.
-fn finishInterrupted(copy: *const Copy, cancel: bool) !void {
-    var db = try copy.open();
-    defer db.deinit();
-    for (interrupted) |b| {
-        const opts: online.Options = .{ .initial_batch = 1, .min_batch = 1, .max_batch = 1, .max_duty_percent = 100 };
-        const build = if (cancel)
-            try online.Build.cancelBuild(testing.allocator, &db.sqlite_db, db.tracker.?, b.name, opts)
-        else
-            try online.Build.resumeBuild(testing.allocator, &db.sqlite_db, db.tracker.?, b.name, opts);
-        defer build.deinit();
-        var steps: usize = 0;
-        while (!try build.step()) : (steps += 1) {
-            if (steps > 1000) return error.TooManySteps;
-            try expectRows(&db.sqlite_db, "pragma main.integrity_check", "ok");
-        }
-        // A cancellation deletes one entry a batch, then drops the index.
-        if (cancel) try testing.expect(steps >= 2);
+/// The SHA-256 of every retained file of the set: the tests copy them and
+/// must never change them.
+fn fixtureDigest(comptime stem: []const u8, members: []const Member) ![32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    for (members) |member| {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "{s}/{s}{s}", .{ fixture_dir, stem, member.suffix });
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), name, testing.allocator, .unlimited);
+        defer testing.allocator.free(bytes);
+        h.update(name);
+        h.update(bytes);
     }
+    return h.finalResult();
 }
 
+/// Resume both interrupted builds of a copy of the set through a 2.0
+/// handle to the end, a batch of 1, integrity_check after every step; then
+/// each index equals offline CREATE INDEX with its target statement, no
+/// build row or consumer is left, owned tracking (`user_settings`, by its
+/// build) is gone and the table's own (`user_documents`, the application's
+/// consumer) stays. The retained files are unchanged.
 fn expectResumed(comptime stem: []const u8, members: []const Member) !void {
+    const digest = try fixtureDigest(stem, members);
     var copy = try Copy.init(stem, members);
     defer copy.deinit();
-    try finishInterrupted(&copy, false);
+    {
+        var db = try copy.open();
+        defer db.deinit();
+        for (interrupted) |b| {
+            const opts: online.Options = .{ .initial_batch = 1, .min_batch = 1, .max_batch = 1, .max_duty_percent = 100 };
+            const build = try online.Build.resumeBuild(testing.allocator, &db.sqlite_db, db.tracker.?, b.name, opts);
+            defer build.deinit();
+            var steps: usize = 0;
+            while (!try build.step()) : (steps += 1) {
+                if (steps > 1000) return error.TooManySteps;
+                try expectRows(&db.sqlite_db, "pragma main.integrity_check", "ok");
+            }
+        }
+    }
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
     var db = try sqlite.Database.open(try copy.path(&main_buffer, main_member));
     defer db.deinit();
@@ -601,29 +614,57 @@ fn expectResumed(comptime stem: []const u8, members: []const Member) !void {
     try expectRows(&db, indexes_sql, "user_documents_recent_idx|CREATE INDEX user_documents_recent_idx ON user_documents(created_at_unix DESC, title) WHERE word_count > 20;" ++
         "user_documents_words_idx|CREATE INDEX user_documents_words_idx ON user_documents(word_count DESC, title COLLATE NOCASE);" ++
         "user_settings_value_idx|CREATE INDEX user_settings_value_idx ON user_settings(value DESC)");
-    try expectRows(&db, "select count(*) from _zova_ct_consumers where name like '\\_zova\\_index\\_build:%' escape '\\'", "0");
+    try expectRows(&db, "select id || ',' || name from _zova_ct_consumers order by id, name", "1,app");
+    try expectRows(&db, "select id from _zova_ct_state order by id", "1");
     try db.exec("attach ':memory:' as o");
     for (interrupted) |b| try testing.expect(try expectIndexEqualOffline(&db, b.name, b.table) > 0);
     try db.exec("detach o");
     try expectRows(&db, "pragma integrity_check", "ok");
-}
-
-fn expectCancelled(comptime stem: []const u8, members: []const Member) !void {
-    var copy = try Copy.init(stem, members);
-    defer copy.deinit();
-    try finishInterrupted(&copy, true);
-    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var db = try sqlite.Database.open(try copy.path(&main_buffer, main_member));
-    defer db.deinit();
-    try expectRows(&db, build_rows_sql, "");
-    try expectRows(&db, indexes_sql, "user_documents_words_idx|CREATE INDEX user_documents_words_idx ON user_documents(word_count DESC, title COLLATE NOCASE)");
-    try expectRows(&db, "select count(*) from _zova_ct_consumers where name like '\\_zova\\_index\\_build:%' escape '\\'", "0");
-    try expectRows(&db, "pragma integrity_check", "ok");
+    try testing.expectEqual(digest, try fixtureDigest(stem, members));
 }
 
 test "format-16 state fixtures: a 2.0 handle resumes both interrupted builds to the offline index" {
     try expectResumed(set_b.stem, &set_b.members);
     if (cwal_set.available) try expectResumed(set_a.stem, &set_a.members);
+}
+
+/// Cancel both interrupted builds of a copy of the set through a 2.0
+/// handle, a batch of 1, integrity_check after every step: each index and
+/// row goes, no build consumer is left, owned tracking goes and the
+/// application's stays; the completed index and the retained files are
+/// unchanged.
+fn expectCancelled(comptime stem: []const u8, members: []const Member) !void {
+    const digest = try fixtureDigest(stem, members);
+    var copy = try Copy.init(stem, members);
+    defer copy.deinit();
+    {
+        var db = try copy.open();
+        defer db.deinit();
+        for (interrupted) |b| {
+            const opts: online.Options = .{ .initial_batch = 1, .min_batch = 1, .max_batch = 1, .max_duty_percent = 100 };
+            const build = try online.Build.cancelBuild(testing.allocator, &db.sqlite_db, db.tracker.?, b.name, opts);
+            defer build.deinit();
+            var steps: usize = 0;
+            while (!try build.step()) : (steps += 1) {
+                if (steps > 1000) return error.TooManySteps;
+                try expectRows(&db.sqlite_db, "pragma main.integrity_check", "ok");
+            }
+            // One entry a batch, then the drop.
+            try testing.expect(steps >= 2);
+        }
+    }
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var db = try sqlite.Database.open(try copy.path(&main_buffer, main_member));
+    defer db.deinit();
+    try expectRows(&db, build_rows_sql, "");
+    try expectRows(&db, indexes_sql, "user_documents_words_idx|CREATE INDEX user_documents_words_idx ON user_documents(word_count DESC, title COLLATE NOCASE)");
+    try expectRows(&db, "select id || ',' || name from _zova_ct_consumers order by id, name", "1,app");
+    try expectRows(&db, "select id from _zova_ct_state order by id", "1");
+    try db.exec("attach ':memory:' as o");
+    try testing.expectEqual(@as(i64, 14), try expectIndexEqualOffline(&db, "user_documents_words_idx", "user_documents"));
+    try db.exec("detach o");
+    try expectRows(&db, "pragma integrity_check", "ok");
+    try testing.expectEqual(digest, try fixtureDigest(stem, members));
 }
 
 test "format-16 state fixtures: a 2.0 handle cancels both interrupted builds a batch at a time" {

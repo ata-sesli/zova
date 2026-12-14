@@ -886,7 +886,9 @@ Lifecycle:
 
 An online index build (#412) keeps its durable state in one private table
 of main, created by the first build. It is part of format 16, not a format
-change:
+change. Builds are for tables in main only: a table in a bound store or an
+attached database is refused with `InvalidArgument` before anything is
+written (#476 tracks other members' tables, after 2.0).
 
 ```sql
 create table _zova_index_builds(
