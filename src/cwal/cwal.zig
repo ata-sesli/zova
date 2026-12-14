@@ -3074,8 +3074,10 @@ pub const Stats = struct {
     /// Times a writer's counter reset found another handle holding a
     /// member's checkpoint lock and waited.
     reset_waits: u64 = 0,
-    /// Checkpoints `autoCheckpoint` ran.
+    /// Checkpoints `autoCheckpoint` ran, and the time its checkpoint
+    /// attempts took, each under the member's R[m] EX (#417).
     auto_checkpoints: u64 = 0,
+    auto_checkpoint_ns: u64 = 0,
     /// WAL bytes past mxFrame this handle dropped (dead or failed commits).
     discarded_bytes: u64 = 0,
     /// Death checks: dead single-member commits finished or discarded, dead
@@ -5660,7 +5662,9 @@ pub const Conn = struct {
             const last = conn.auto_checkpoint_wal[m];
             if (wal.salt == last.salt and wal.frames -| last.frames < conn.autocheckpoint) continue;
             conn.auto_checkpoint_wal[m] = wal;
+            const t0 = monotonicNs();
             if (conn.checkpointMember(m) catch false) conn.stats.auto_checkpoints += 1;
+            conn.stats.auto_checkpoint_ns += monotonicNs() - t0;
         }
     }
 

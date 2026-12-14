@@ -16,7 +16,8 @@
 //! batch, target, entries, changes, then wait, reconcile, construct,
 //! state, commit, hold, ack and pause in ns, then popped, merged (0/1),
 //! bound, append and pop in ns, cache misses and hits, then the ack's
-//! wait and work in ns (`online_index.BatchCosts`). `trace` may be `-` to give a protocol
+//! wait and work, the ack's checkpoint and the batch's checkpoint in ns
+//! (`online_index.BatchCosts`). `trace` may be `-` to give a protocol
 //! without the trace.
 //!
 //! `protocol` is `wal` (a plain-WAL database) or `cwal` (#417 D9: a CWAL
@@ -93,16 +94,25 @@
 //! - w_dropped: schedule slots the paced writer skipped because it ran
 //!   more than one interval late;
 //! - w_ratio: w_tps over w_target;
-//! - ack_wait_ms, ack_work_ms: the acks' parts (ack_ms is their sum):
-//!   waiting for the write lock, and holding it, commit (fsync) included
-//!   (`Tracker.AckTimes`, #417);
-//! - lock_ms2, lock_amp2, sched2: the corrected accounting (#417): lock_ms2
-//!   is start + batches + ack_work_ms, the acks' lock waits moved out of
-//!   lock work; lock_amp2 is lock_ms2 over online0's lock_ms2; sched2 is
-//!   build_ms / (snap_ms + (lock_ms2 + ack_wait_ms) × 100 / duty +
-//!   wait_ms): the engine's pause after a batch scales with the whole
-//!   ack, its wait included, so the model keeps it in the paced term and
-//!   sched2 equals sched;
+//! - ack_wait_ms, ack_ckpt_ms, ack_work_ms: the acks' parts (#417), which
+//!   add up to ack_ms: acquiring the write lock; CWAL's automatic
+//!   checkpoint, which a writing begin runs under the member's write
+//!   reservation before acquiring (0 in plain WAL, where SQLite
+//!   checkpoints inside the commit, in the work); holding the lock, the
+//!   commit (fsync) included (`Tracker.AckTimes`);
+//! - batch_ckpt_ms: the part of the batches' lock waits (wait_ms, kept as
+//!   measured) spent in CWAL's automatic checkpoint, as ack_ckpt_ms;
+//! - lock_ms2, lock_amp2, sched2: the corrected accounting (#417):
+//!   lock_ms2 = start_ms + batches_ms + ack_work_ms + ack_ckpt_ms +
+//!   batch_ckpt_ms, lock work without the acks' lock acquisition and with
+//!   every checkpoint under a member lock, on both protocols and in
+//!   online0, counted once (a plain-WAL checkpoint is in the commits
+//!   already); lock_amp2 is lock_ms2 over online0's lock_ms2; sched2 =
+//!   build_ms / (snap_ms + (lock_ms2 - batch_ckpt_ms + ack_wait_ms) × 100
+//!   / duty + wait_ms): the engine's pause after a batch scales with the
+//!   batch's hold and the whole ack, so the model keeps the ack's
+//!   acquisition in the paced term and the batches' checkpoints in their
+//!   waits, and sched2 equals sched;
 //! - starved: 1 when the build did not finish: a batch's lock wait reached
 //!   the 60 s busy timeout, or the build ran past its cap (saturated: 60
 //!   s; paced: 300 s).
@@ -178,14 +188,14 @@ const saturation_windows = 3;
 const saturation_window_ms = 1000;
 
 const metric_names = [_][]const u8{
-    "build_ms",  "ratio",       "hold_max_ms",  "wait_max_ms", "batches",    "w_tps",
-    "w_p50_us",  "w_p99_us",    "w_max_ms",     "r_p50_us",    "r_p99_us",   "wal_amp",
-    "start_ms",  "snap_ms",     "batch_max_ms", "batches_ms",  "w_target",   "starved",
-    "pause_ms",  "ack_ms",      "lock_ms",      "log_rows",    "log_kb",     "wait_ms",
-    "recon_ms",  "constr_ms",   "state_ms",     "commit_ms",   "commit_p50", "commit_p99",
-    "rows_p50",  "hmax_commit", "lock_amp",     "sched",       "commit_max", "holds_100",
-    "w_dropped", "w_ratio",     "ack_wait_ms",  "ack_work_ms", "lock_ms2",   "lock_amp2",
-    "sched2",
+    "build_ms",  "ratio",       "hold_max_ms",   "wait_max_ms", "batches",    "w_tps",
+    "w_p50_us",  "w_p99_us",    "w_max_ms",      "r_p50_us",    "r_p99_us",   "wal_amp",
+    "start_ms",  "snap_ms",     "batch_max_ms",  "batches_ms",  "w_target",   "starved",
+    "pause_ms",  "ack_ms",      "lock_ms",       "log_rows",    "log_kb",     "wait_ms",
+    "recon_ms",  "constr_ms",   "state_ms",      "commit_ms",   "commit_p50", "commit_p99",
+    "rows_p50",  "hmax_commit", "lock_amp",      "sched",       "commit_max", "holds_100",
+    "w_dropped", "w_ratio",     "ack_wait_ms",   "ack_work_ms", "lock_ms2",   "lock_amp2",
+    "sched2",    "ack_ckpt_ms", "batch_ckpt_ms",
 };
 
 /// The index of metric `name`.
@@ -393,8 +403,10 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, pro
     var parts = [4]u64{ 0, 0, 0, 0 };
     var starved = false;
     var extra = [3]u64{ 0, 0, 0 };
-    // The acks' wait and work, and lock work without the acks' waits.
-    var ack_parts = [3]u64{ 0, 0, 0 };
+    // The acks' wait and work, lock work without the acks' acquisition
+    // (checkpoints counted as work), and the acks' and batches'
+    // checkpoints.
+    var ack_parts = [5]u64{ 0, 0, 0, 0, 0 };
     var log_rows: i64 = 0;
     var log_bytes: i64 = 0;
     // Time spent reading the log's size, left out of build_ns.
@@ -447,7 +459,7 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, pro
                     hmax = c.hold_ns;
                     hmax_commit = c.commit_ns;
                 }
-                if (trace) std.debug.print("T,{s},{s},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{ shape.name, @tagName(variant), pass, budget_ms, build.stats.batches, c.target, c.entries, c.changes, c.wait_ns, c.reconcile_ns, c.construct_ns, c.state_ns, c.commit_ns, c.hold_ns, c.ack_ns, c.pause_ns, c.popped, @intFromBool(c.merged), c.bound_ns, c.append_ns, c.pop_ns, c.cache_miss, c.cache_hit, c.ack_wait_ns, c.ack_work_ns });
+                if (trace) std.debug.print("T,{s},{s},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{ shape.name, @tagName(variant), pass, budget_ms, build.stats.batches, c.target, c.entries, c.changes, c.wait_ns, c.reconcile_ns, c.construct_ns, c.state_ns, c.commit_ns, c.hold_ns, c.ack_ns, c.pause_ns, c.popped, @intFromBool(c.merged), c.bound_ns, c.append_ns, c.pop_ns, c.cache_miss, c.cache_hit, c.ack_wait_ns, c.ack_work_ns, c.ack_ckpt_ns, c.ckpt_ns });
             }
             if (finished) break;
             // A cancellation releases its consumer at once: no log.
@@ -476,7 +488,9 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, pro
         if (cancelled == null) parts[2] = st.max_batch_ns;
         extra = .{ st.pause_ns - base.pause_ns, ack_ns, start_ns + total_ns + ack_ns };
         const ack_work = st.ack_work_ns - base.ack_work_ns;
-        ack_parts = .{ st.ack_wait_ns - base.ack_wait_ns, ack_work, start_ns + total_ns + ack_work };
+        const ack_ckpt = st.ack_ckpt_ns - base.ack_ckpt_ns;
+        const ckpt = st.batch_ckpt_ns - base.batch_ckpt_ns;
+        ack_parts = .{ st.ack_wait_ns - base.ack_wait_ns, ack_work, start_ns + total_ns + ack_work + ack_ckpt + ckpt, ack_ckpt, ckpt };
         costs = .{ st.wait_total_ns - base.wait_total_ns, st.reconcile_ns - base.reconcile_ns, st.construct_ns - base.construct_ns, st.state_ns - base.state_ns, st.commit_ns - base.commit_ns };
     }
     const build_ns = nowNs() - t0 - probe_ns;
@@ -556,6 +570,8 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, pro
         @as(f64, @floatFromInt(ack_parts[2])) / 1e6,
         0,
         0,
+        @as(f64, @floatFromInt(ack_parts[3])) / 1e6,
+        @as(f64, @floatFromInt(ack_parts[4])) / 1e6,
     };
 }
 
@@ -690,7 +706,7 @@ pub fn main(init: std.process.Init) !void {
                 r[comptime mi("lock_amp")][pass] = if (amp) r[lock][pass] / results[b][s][online0][lock][pass] else 0;
                 const lock2 = comptime mi("lock_ms2");
                 r[comptime mi("lock_amp2")][pass] = if (amp) r[lock2][pass] / results[b][s][online0][lock2][pass] else 0;
-                r[comptime mi("sched2")][pass] = if (builds) r[comptime mi("build_ms")][pass] / (r[comptime mi("snap_ms")][pass] + (r[lock2][pass] + r[comptime mi("ack_wait_ms")][pass]) * 100 / @as(f64, @floatFromInt(duty)) + r[comptime mi("wait_ms")][pass]) else 0;
+                r[comptime mi("sched2")][pass] = if (builds) r[comptime mi("build_ms")][pass] / (r[comptime mi("snap_ms")][pass] + (r[lock2][pass] - r[comptime mi("batch_ckpt_ms")][pass] + r[comptime mi("ack_wait_ms")][pass]) * 100 / @as(f64, @floatFromInt(duty)) + r[comptime mi("wait_ms")][pass]) else 0;
                 r[comptime mi("sched")][pass] = if (builds) r[comptime mi("build_ms")][pass] / (r[comptime mi("snap_ms")][pass] + r[lock][pass] * 100 / @as(f64, @floatFromInt(duty)) + r[comptime mi("wait_ms")][pass]) else 0;
             };
         };
