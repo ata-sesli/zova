@@ -15,8 +15,8 @@
 //! `trace` prints one `T,` line per batch: shape, variant, pass, budget,
 //! batch, target, entries, changes, then wait, reconcile, construct,
 //! state, commit, hold, ack and pause in ns, then popped, merged (0/1),
-//! bound, append and pop in ns, cache misses and hits
-//! (`online_index.BatchCosts`). `trace` may be `-` to give a protocol
+//! bound, append and pop in ns, cache misses and hits, then the ack's
+//! wait and work in ns (`online_index.BatchCosts`). `trace` may be `-` to give a protocol
 //! without the trace.
 //!
 //! `protocol` is `wal` (a plain-WAL database) or `cwal` (#417 D9: a CWAL
@@ -93,6 +93,16 @@
 //! - w_dropped: schedule slots the paced writer skipped because it ran
 //!   more than one interval late;
 //! - w_ratio: w_tps over w_target;
+//! - ack_wait_ms, ack_work_ms: the acks' parts (ack_ms is their sum):
+//!   waiting for the write lock, and holding it, commit (fsync) included
+//!   (`Tracker.AckTimes`, #417);
+//! - lock_ms2, lock_amp2, sched2: the corrected accounting (#417): lock_ms2
+//!   is start + batches + ack_work_ms, the acks' lock waits moved out of
+//!   lock work; lock_amp2 is lock_ms2 over online0's lock_ms2; sched2 is
+//!   build_ms / (snap_ms + (lock_ms2 + ack_wait_ms) × 100 / duty +
+//!   wait_ms): the engine's pause after a batch scales with the whole
+//!   ack, its wait included, so the model keeps it in the paced term and
+//!   sched2 equals sched;
 //! - starved: 1 when the build did not finish: a batch's lock wait reached
 //!   the 60 s busy timeout, or the build ran past its cap (saturated: 60
 //!   s; paced: 300 s).
@@ -106,7 +116,9 @@
 //!    pass's longest hold, its commit part, the slowest commit and the
 //!    holds over 100 ms are listed after the gates;
 //! c. sched ≤ 1.15 at the paced loads;
-//! d. lock_amp ≤ 4.5 at the paced loads;
+//! d. lock_amp ≤ 4.5 at the paced loads. Also printed as d* on lock_amp2,
+//!    the corrected accounting, under the same limit; the verdict is given
+//!    for both accountings;
 //! e. w_p99_us ≤ 100 ms at the paced loads.
 //! The cancellation rows gate b at cancel0 and cancel50, and c and e at
 //! cancel50; a and d compare a build with the offline one and do not
@@ -172,7 +184,8 @@ const metric_names = [_][]const u8{
     "pause_ms",  "ack_ms",      "lock_ms",      "log_rows",    "log_kb",     "wait_ms",
     "recon_ms",  "constr_ms",   "state_ms",     "commit_ms",   "commit_p50", "commit_p99",
     "rows_p50",  "hmax_commit", "lock_amp",     "sched",       "commit_max", "holds_100",
-    "w_dropped", "w_ratio",
+    "w_dropped", "w_ratio",     "ack_wait_ms",  "ack_work_ms", "lock_ms2",   "lock_amp2",
+    "sched2",
 };
 
 /// The index of metric `name`.
@@ -380,6 +393,8 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, pro
     var parts = [4]u64{ 0, 0, 0, 0 };
     var starved = false;
     var extra = [3]u64{ 0, 0, 0 };
+    // The acks' wait and work, and lock work without the acks' waits.
+    var ack_parts = [3]u64{ 0, 0, 0 };
     var log_rows: i64 = 0;
     var log_bytes: i64 = 0;
     // Time spent reading the log's size, left out of build_ns.
@@ -432,7 +447,7 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, pro
                     hmax = c.hold_ns;
                     hmax_commit = c.commit_ns;
                 }
-                if (trace) std.debug.print("T,{s},{s},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{ shape.name, @tagName(variant), pass, budget_ms, build.stats.batches, c.target, c.entries, c.changes, c.wait_ns, c.reconcile_ns, c.construct_ns, c.state_ns, c.commit_ns, c.hold_ns, c.ack_ns, c.pause_ns, c.popped, @intFromBool(c.merged), c.bound_ns, c.append_ns, c.pop_ns, c.cache_miss, c.cache_hit });
+                if (trace) std.debug.print("T,{s},{s},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{ shape.name, @tagName(variant), pass, budget_ms, build.stats.batches, c.target, c.entries, c.changes, c.wait_ns, c.reconcile_ns, c.construct_ns, c.state_ns, c.commit_ns, c.hold_ns, c.ack_ns, c.pause_ns, c.popped, @intFromBool(c.merged), c.bound_ns, c.append_ns, c.pop_ns, c.cache_miss, c.cache_hit, c.ack_wait_ns, c.ack_work_ns });
             }
             if (finished) break;
             // A cancellation releases its consumer at once: no log.
@@ -460,6 +475,8 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, pro
         parts = .{ start_ns, st.snapshot_ns - base.snapshot_ns, hold_ns, total_ns };
         if (cancelled == null) parts[2] = st.max_batch_ns;
         extra = .{ st.pause_ns - base.pause_ns, ack_ns, start_ns + total_ns + ack_ns };
+        const ack_work = st.ack_work_ns - base.ack_work_ns;
+        ack_parts = .{ st.ack_wait_ns - base.ack_wait_ns, ack_work, start_ns + total_ns + ack_work };
         costs = .{ st.wait_total_ns - base.wait_total_ns, st.reconcile_ns - base.reconcile_ns, st.construct_ns - base.construct_ns, st.state_ns - base.state_ns, st.commit_ns - base.commit_ns };
     }
     const build_ns = nowNs() - t0 - probe_ns;
@@ -534,6 +551,11 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, pro
         @floatFromInt(holds_100),
         @floatFromInt(if (target_tps > 0) dropped else 0),
         if (target_tps > 0) w_tps / target_tps else 0,
+        @as(f64, @floatFromInt(ack_parts[0])) / 1e6,
+        @as(f64, @floatFromInt(ack_parts[1])) / 1e6,
+        @as(f64, @floatFromInt(ack_parts[2])) / 1e6,
+        0,
+        0,
     };
 }
 
@@ -553,10 +575,16 @@ fn check(gate: []const u8, variant: Variant, metric: []const u8, value: f64, lim
 }
 
 /// G4's gates for one shape and budget, then every pass's outliers and
-/// load. True when every gate passes and the load is valid.
-fn gates(name: []const u8, budget_ms: u32, r: *const [variant_count][metric_names.len][max_passes]f64, passes: usize, loads: Loads) bool {
+/// load. For the original and the corrected accounting (gate d on
+/// lock_amp, then on lock_amp2): whether every gate passes and the load is
+/// valid.
+fn gates(name: []const u8, budget_ms: u32, r: *const [variant_count][metric_names.len][max_passes]f64, passes: usize, loads: Loads) [2]bool {
     std.debug.print("\nG4 gates, {s}, budget {d} ms (median over {d} passes):\n", .{ name, budget_ms, passes });
     var ok = true;
+    // Gate d under the corrected accounting, d*: the verdict is given for
+    // both.
+    var d_ok = true;
+    var d2_ok = true;
     const paced = [_]Variant{ .paced25, .paced50, .paced75 };
     ok = check("a", .online0, "ratio", median(r[@backingInt(Variant.online0)][comptime mi("ratio")][0..passes]), ratio_limit) and ok;
     for ([_]Variant{.online0} ++ paced) |v| if (included(v, loads)) {
@@ -564,7 +592,8 @@ fn gates(name: []const u8, budget_ms: u32, r: *const [variant_count][metric_name
     };
     if (loads != .none) {
         for (paced) |v| ok = check("c", v, "sched", median(r[@backingInt(v)][comptime mi("sched")][0..passes]), sched_limit) and ok;
-        for (paced) |v| ok = check("d", v, "lock_amp", median(r[@backingInt(v)][comptime mi("lock_amp")][0..passes]), lock_amp_limit) and ok;
+        for (paced) |v| d_ok = check("d", v, "lock_amp", median(r[@backingInt(v)][comptime mi("lock_amp")][0..passes]), lock_amp_limit) and d_ok;
+        for (paced) |v| d2_ok = check("d*", v, "lock_amp2", median(r[@backingInt(v)][comptime mi("lock_amp2")][0..passes]), lock_amp_limit) and d2_ok;
         for (paced) |v| ok = check("e", v, "w_p99_ms", median(r[@backingInt(v)][comptime mi("w_p99_us")][0..passes]) / 1e3, writer_p99_limit_ms) and ok;
         const sat = r[@backingInt(Variant.saturation)][comptime mi("w_tps")][0..passes];
         const m = median(sat);
@@ -589,13 +618,13 @@ fn gates(name: []const u8, budget_ms: u32, r: *const [variant_count][metric_name
             ok = false;
         };
     };
-    std.debug.print("  G4 {s}: {s}\n", .{ name, if (ok) "PASS" else "FAIL" });
+    std.debug.print("  G4 {s}: {s} (original accounting); {s} (corrected accounting, d*)\n", .{ name, if (ok and d_ok) "PASS" else "FAIL", if (ok and d2_ok) "PASS" else "FAIL" });
     std.debug.print("every pass: {s:<10} {s:>4} {s:>11} {s:>11} {s:>11} {s:>9} {s:>8} {s:>8} {s:>8} {s:>9} {s:>7}\n", .{ "variant", "pass", "hold_max_ms", "hold_commit", "commit_max", "holds_100", "w_tps", "w_target", "w_ratio", "w_dropped", "starved" });
     for ([_]Variant{.online0} ++ paced ++ [_]Variant{ .saturated, .cancel0, .cancel50 }) |v| if (included(v, loads)) {
         const x = &r[@backingInt(v)];
         for (0..passes) |p| std.debug.print("            {s:<10} {d:>4} {d:>11.1} {d:>11.1} {d:>11.1} {d:>9.0} {d:>8.1} {d:>8.1} {d:>8.2} {d:>9.0} {d:>7.0}\n", .{ @tagName(v), p + 1, x[comptime mi("hold_max_ms")][p], x[comptime mi("hmax_commit")][p], x[comptime mi("commit_max")][p], x[comptime mi("holds_100")][p], x[comptime mi("w_tps")][p], x[comptime mi("w_target")][p], x[comptime mi("w_ratio")][p], x[comptime mi("w_dropped")][p], x[comptime mi("starved")][p] });
     };
-    return ok;
+    return .{ ok and d_ok, ok and d2_ok };
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -630,6 +659,7 @@ pub fn main(init: std.process.Init) !void {
     const online0 = @backingInt(Variant.online0);
     var results: [max_budgets][shapes.len][variant_count][metric_names.len][max_passes]f64 = undefined;
     var all_pass = true;
+    var all_pass2 = true;
     std.debug.print("protocol {s}, rows {d}, passes {d}, batch budgets {any} ms, loads {s}, duty {d}%\n", .{ @tagName(protocol), rows, passes, budgets, @tagName(loads), duty });
     for (shapes, 0..) |shape, s| {
         if (args.len > 5 and !std.mem.eql(u8, args[5], "all") and !std.mem.eql(u8, args[5], shape.name)) continue;
@@ -658,6 +688,9 @@ pub fn main(init: std.process.Init) !void {
                 r[1][pass] = if (variants[v] == .saturation) 0 else r[0][pass] / results[b][s][offline][0][pass];
                 const lock = comptime mi("lock_ms");
                 r[comptime mi("lock_amp")][pass] = if (amp) r[lock][pass] / results[b][s][online0][lock][pass] else 0;
+                const lock2 = comptime mi("lock_ms2");
+                r[comptime mi("lock_amp2")][pass] = if (amp) r[lock2][pass] / results[b][s][online0][lock2][pass] else 0;
+                r[comptime mi("sched2")][pass] = if (builds) r[comptime mi("build_ms")][pass] / (r[comptime mi("snap_ms")][pass] + (r[lock2][pass] + r[comptime mi("ack_wait_ms")][pass]) * 100 / @as(f64, @floatFromInt(duty)) + r[comptime mi("wait_ms")][pass]) else 0;
                 r[comptime mi("sched")][pass] = if (builds) r[comptime mi("build_ms")][pass] / (r[comptime mi("snap_ms")][pass] + r[lock][pass] * 100 / @as(f64, @floatFromInt(duty)) + r[comptime mi("wait_ms")][pass]) else 0;
             };
         };
@@ -676,10 +709,12 @@ pub fn main(init: std.process.Init) !void {
                 }
                 std.debug.print("\n", .{});
             }
-            all_pass = gates(shape.name, budget_ms, &results[b][s], passes, loads) and all_pass;
+            const verdict = gates(shape.name, budget_ms, &results[b][s], passes, loads);
+            all_pass = verdict[0] and all_pass;
+            all_pass2 = verdict[1] and all_pass2;
         }
     }
-    std.debug.print("\nG4 overall: {s}\n", .{if (all_pass) "PASS" else "FAIL"});
+    std.debug.print("\nG4 overall: {s} (original accounting); {s} (corrected accounting, d*)\n", .{ if (all_pass) "PASS" else "FAIL", if (all_pass2) "PASS" else "FAIL" });
 }
 
 /// The first three fields of /proc/loadavg, or "?".

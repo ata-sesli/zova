@@ -502,8 +502,12 @@ pub const Stats = struct {
     max_wait_ns: u64 = 0,
     /// Duration of the snapshot reads (no writer exclusion).
     snapshot_ns: u64 = 0,
-    /// The acks' total duration (a write transaction each, after a batch).
+    /// The acks' total duration (a write transaction each, after a batch),
+    /// and its parts: waiting for the write lock, and holding it with the
+    /// commit (`Tracker.AckTimes`).
     ack_ns: u64 = 0,
+    ack_wait_ns: u64 = 0,
+    ack_work_ns: u64 = 0,
     /// Pauses between batches for writers, and their total.
     pauses: u64 = 0,
     pause_ns: u64 = 0,
@@ -564,8 +568,11 @@ pub const BatchCosts = struct {
     commit_ns: u64 = 0,
     /// From holding the lock to the end of the commit: the four above.
     hold_ns: u64 = 0,
-    /// Its ack (a write transaction of its own) and the pause before it.
+    /// Its ack (a write transaction of its own), the ack's parts (as in
+    /// `Stats`) and the pause before it.
     ack_ns: u64 = 0,
+    ack_wait_ns: u64 = 0,
+    ack_work_ns: u64 = 0,
     pause_ns: u64 = 0,
     /// Backlog entries merged in; `merged` false: the run-only append.
     popped: i64 = 0,
@@ -1296,14 +1303,19 @@ pub const Build = struct {
         const checks_next = last and self.unique and self.phase == .batches;
         if (!last or checks_next) {
             const ack_t0 = monotonicNs();
-            self.tracker.ack(self.id, self.consumer, self.consumed, tracking_time.nowMs()) catch |err| switch (err) {
+            var times: tracking.Tracker.AckTimes = .{};
+            self.tracker.ackTimed(self.id, self.consumer, self.consumed, tracking_time.nowMs(), &times) catch |err| switch (err) {
                 error.Expired, error.IncarnationChanged => {},
                 else => return err,
             };
             const end = monotonicNs();
             const ack = end - ack_t0;
             self.stats.ack_ns += ack;
+            self.stats.ack_wait_ns += times.wait_ns;
+            self.stats.ack_work_ns += times.work_ns;
             self.last.ack_ns = ack;
+            self.last.ack_wait_ns = times.wait_ns;
+            self.last.ack_work_ns = times.work_ns;
             if (checks_next) {
                 // The scan holds no lock: no pause before it.
                 self.phase = .scan;
