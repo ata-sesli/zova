@@ -4,9 +4,9 @@
 //! `<directory> [rows] [passes] [budget_ms] [shape] [loads] [duty] [trace]`
 //!
 //! Defaults: 1000000 rows, 3 passes, budget 40 ms (`Options`' default),
-//! both shapes, all loads, duty 50.
+//! every shape, all loads, duty 50.
 //!
-//! `shape` is `composite`, `partial` or `all`; `loads` is `none` (offline
+//! `shape` is `composite`, `partial`, `unique` or `all`; `loads` is `none` (offline
 //! and online0), `gate` (also saturation and the paced loads) or `all`
 //! (default; also the saturated stress row); `duty` is the build's
 //! `max_duty_percent` (default 50; 100 = no pause between batches).
@@ -38,7 +38,10 @@
 //! saturation.
 //!
 //! Index shapes: `composite` = `t(b, a)`; `partial` = an expression and a
-//! DESC column under a WHERE, `t(lower(b) desc, c) where a % 3 <> 0`.
+//! DESC column under a WHERE, `t(lower(b) desc, c) where a % 3 <> 0`;
+//! `unique` = `UNIQUE t(b, id)` (#415: the scan, probe rounds and final
+//! transaction after the batches; the writers' keys never collide, since
+//! `id` is in the key).
 //!
 //! Reported per variant, median over passes and spread (max - min):
 //! - build_ms: the whole build (offline: the statement; online: start,
@@ -108,6 +111,7 @@ const Shape = struct { name: []const u8, sql: [:0]const u8 };
 const shapes = [_]Shape{
     .{ .name = "composite", .sql = "create index ix on t(b, a)" },
     .{ .name = "partial", .sql = "create index ix on t(lower(b) desc, c) where a % 3 <> 0" },
+    .{ .name = "unique", .sql = "create unique index ix on t(b, id)" },
 };
 
 const Variant = enum { saturation, offline, online0, paced25, paced50, paced75, saturated };
