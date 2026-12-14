@@ -148,6 +148,7 @@ const builtin = @import("builtin");
 const sqlite = @import("sqlite.zig");
 const tracking = @import("change_tracking.zig");
 const tracking_time = @import("database/tracking.zig");
+const cwal_set = @import("database/cwal_set.zig");
 
 const c = sqlite.c;
 const Footprint = sqlite.Footprint;
@@ -438,6 +439,13 @@ pub threadlocal var test_mutation: if (builtin.is_test) Mutation else void = if 
 
 pub fn mutated(which: Mutation) bool {
     return builtin.is_test and test_mutation == which;
+}
+
+/// A named point of the process-kill tests (`CWAL_KILL`,
+/// src/online_index_crash_tests.zig): `oi-` and the name. Nothing without
+/// CWAL's test hooks.
+fn crashPoint(comptime name: []const u8) void {
+    cwal_set.hit("oi-" ++ name);
 }
 
 pub const Options = struct {
@@ -756,6 +764,7 @@ pub const Build = struct {
         const t0 = monotonicNs();
         try self.createIndex(p, table_sql);
         self.stats.start_ns = monotonicNs() - t0;
+        crashPoint("started");
         errdefer self.dropIndex() catch {};
         try self.renderLists();
 
@@ -1306,12 +1315,14 @@ pub const Build = struct {
     /// state row go. A failed cleanup is not tried again by `step`; a
     /// resume of the row does it (`Phase.cleanup`).
     fn finish(self: *Build) Error!bool {
+        crashPoint("finishing");
         self.done = true;
         try self.dropTemp();
         self.tracker.unregister(self.id, self.consumer) catch |err| switch (err) {
             error.NoConsumer, error.NotTracked => {},
             else => return err,
         };
+        crashPoint("unregistered");
         // The last batch passed ownership to another build of the table if
         // there is one. Tracking someone else registered a consumer on stays.
         if (self.owns_tracking and (self.options.mutation == .untrack_always or !try self.othersConsume())) {
@@ -1320,6 +1331,7 @@ pub const Build = struct {
                 else => return err,
             };
         }
+        crashPoint("untracked");
         {
             const sql = try self.render(writeFinish, .{});
             defer self.allocator.free(sql);
@@ -1558,6 +1570,7 @@ pub const Build = struct {
         try db.exec(sql);
         self.run_last = db.changes();
         try db.commit();
+        crashPoint("snapshot");
         self.run_pos = 1;
         self.stats.snapshots += 1;
         self.stats.snapshot_ns += monotonicNs() - t0;
@@ -1697,9 +1710,12 @@ pub const Build = struct {
         // A unique build's last batch leaves the phase `building`: the
         // checks still need its consumer.
         const owns = try self.writeState(consumed, hi == null and !self.unique);
+        crashPoint("batch-commit");
         const t4 = monotonicNs();
         try db.commit();
         const t5 = monotonicNs();
+        crashPoint("batch");
+        if (hi == null) crashPoint("last-batch");
         self.hold_ns = t5 - held;
         self.last.reconcile_ns = t2 - t1;
         self.last.construct_ns = t3 - t2;
@@ -1815,10 +1831,11 @@ pub const Build = struct {
             }
             extent = if (top.bound != null) .partial else .empty;
         }
+        if (dropped) crashPoint("cancel-drop") else crashPoint("cancel-commit");
         const t4 = monotonicNs();
         try db.commit();
         const t5 = monotonicNs();
-        if (imposter) resetImposter(db);
+        crashPoint("cancel-batch");
         imposter = false;
         self.hold_ns = t5 - held;
         self.last.commit_ns = t5 - t4;
@@ -2140,6 +2157,7 @@ pub const Build = struct {
         const key = if (self.options.mutation == .unique_scan_skipped) null else try self.firstDuplicate(.scan);
         errdefer if (key) |k| freeLiterals(self.allocator, k);
         try db.commit();
+        if (key == null) crashPoint("scanned");
         self.stats.unique_scans += 1;
         self.stats.unique_scan_ns += monotonicNs() - t0;
         if (key != null) return key;
@@ -2171,6 +2189,7 @@ pub const Build = struct {
         const key = try self.firstLate(self.late_from, window.head);
         errdefer if (key) |k| freeLiterals(self.allocator, k);
         try db.commit();
+        if (key == null) crashPoint("round");
         self.stats.late_rounds += 1;
         self.stats.late_probes += @intCast(n);
         self.stats.late_probe_ns += monotonicNs() - t0;
@@ -2216,12 +2235,14 @@ pub const Build = struct {
             try self.storeIndexSql(self.target_sql, null);
             owns = try self.writeState(window.head, true);
         }
+        if (key == null) crashPoint("declare-commit");
         const t4 = monotonicNs();
         if (key == null) {
             try db.commit();
             open = false;
         }
         const t5 = monotonicNs();
+        if (key == null) crashPoint("declared");
         self.hold_ns = t5 - held;
         self.last.reconcile_ns = t2 - t1;
         self.last.state_ns = (t1 - held) + (t4 - t2);
