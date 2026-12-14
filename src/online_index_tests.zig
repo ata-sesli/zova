@@ -943,6 +943,13 @@ fn commitsInPause(mutation: online.Mutation) !struct { commits: usize, pause_ns:
     const pause_ns = build.last.pause_ns;
     try testing.expect(pause_at != 0);
     const commits = eager.inside(pause_at + std.time.ns_per_ms, (pause_at + pause_ns) -| std.time.ns_per_ms);
+    // Finish without the mutation and without the pause owed. Under
+    // `pause-in-transaction` the pause falls inside the batch's lock time,
+    // so the next pause owed is 99 times it (`max_duty_percent = 1`): each
+    // step that still sees the eager writer's commits pauses 99 times
+    // longer than the one before, reaching hours (#470).
+    build.options.mutation = .none;
+    build.resume_ns = 0;
     while (!try build.step()) {}
     try testing.expect(try integrityOk(m.db));
     return .{ .commits = commits, .pause_ns = pause_ns };

@@ -70,6 +70,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ${{ matrix.os }}
+    # Hangs fail fast instead of at GitHub's six hours (#470). Each test pass
+    # takes at most about 50 minutes (macOS about 66); the whole job at most
+    # about 70 (macOS about 125), with the ReleaseSafe pass on pushes.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 200 || 120 }}
     strategy:
       fail-fast: false
       matrix:
@@ -87,6 +91,7 @@ jobs:
       - run: python3 -m unittest scripts/tests/test_graph_index_95_runner.py
         if: runner.os != 'Windows'
       - run: zig build test
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
       - run: zig build check-storage-compat
       - run: zig build e2e
       - run: zig build c-abi
@@ -96,6 +101,7 @@ jobs:
       # The same suite again under ReleaseSafe; pull requests run it once.
       - run: zig build test -Doptimize=ReleaseSafe
         if: github.event_name != 'pull_request'
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
       # CWAL is qualified only on Linux and macOS (x86_64, aarch64); a build
       # for any other target except Windows must fail to compile.
       - name: Reject a target outside the CWAL allowlist
