@@ -1,10 +1,10 @@
 //! Bounded online index build benchmark (#412, gate G4). Pass a directory
 //! for the database files, ideally on tmpfs, and run without eatmydata.
 //!
-//! `<directory> [rows] [passes] [budget_ms] [shape] [loads] [duty] [trace]`
+//! `<directory> [rows] [passes] [budget_ms] [shape] [loads] [duty] [trace] [protocol]`
 //!
 //! Defaults: 1000000 rows, 3 passes, budget 40 ms (`Options`' default),
-//! every shape, all loads, duty 50.
+//! every shape, all loads, duty 50, protocol `wal`.
 //!
 //! `shape` is `composite`, `partial`, `unique` or `all`; `loads` is `none` (offline
 //! and online0), `gate` (also saturation and the paced loads) or `all`
@@ -16,9 +16,16 @@
 //! batch, target, entries, changes, then wait, reconcile, construct,
 //! state, commit, hold, ack and pause in ns, then popped, merged (0/1),
 //! bound, append and pop in ns, cache misses and hits
-//! (`online_index.BatchCosts`).
+//! (`online_index.BatchCosts`). `trace` may be `-` to give a protocol
+//! without the trace.
 //!
-//! Each sample builds a fresh plain-WAL Zova database with `rows` rows in
+//! `protocol` is `wal` (a plain-WAL database) or `cwal` (#417 D9: a CWAL
+//! set of main and one bound vector store; the table and the index are in
+//! main, the build's batches and the writers' transactions declare main
+//! only, as an application writing one member does).
+//!
+//! Each sample builds a fresh Zova database of that protocol, in a
+//! directory of its own, with `rows` rows in
 //! `t(id integer primary key, a integer, b text, c real)`, checkpoints
 //! it, turns automatic checkpoints off, then builds one index:
 //! - saturation: no index; one writer thread on its own handle runs
@@ -32,7 +39,13 @@
 //!   and 75% of the pass's saturation (G4's qualification loads, user
 //!   decision 2026-12-13);
 //! - saturated: the build with one writer back to back, a stress row that
-//!   does not gate: such writers can starve a build. Stopped after 60 s.
+//!   does not gate: such writers can starve a build. Stopped after 60 s;
+//! - cancel0, cancel50: the cancellation (#417) of a build stopped once
+//!   90% of its snapshot run is in the index (earlier if its next batch
+//!   would end the run), with no writer and with one
+//!   writer paced at 50% of saturation. The build before the cancellation
+//!   runs with no writer and is not measured; the metrics are the
+//!   cancellation's: its delete batches and the final drop.
 //! Every sample also runs one reader thread on its own handle: point reads
 //! of `t` by id. The passes rotate the order of the variants after
 //! saturation.
@@ -95,7 +108,9 @@
 //! c. sched ≤ 1.15 at the paced loads;
 //! d. lock_amp ≤ 4.5 at the paced loads;
 //! e. w_p99_us ≤ 100 ms at the paced loads.
-//! A gated build that starved fails. The paced loads are valid when every
+//! The cancellation rows gate b at cancel0 and cancel50, and c and e at
+//! cancel50; a and d compare a build with the offline one and do not
+//! apply. A gated build that starved fails. The paced loads are valid when every
 //! pass's saturation is at least half the passes' median; the list also
 //! gives each pass's achieved rate over its target and dropped slots. The
 //! saturated stress row is listed, not gated.
@@ -114,13 +129,18 @@ const shapes = [_]Shape{
     .{ .name = "unique", .sql = "create unique index ix on t(b, id)" },
 };
 
-const Variant = enum { saturation, offline, online0, paced25, paced50, paced75, saturated };
+const Variant = enum { saturation, offline, online0, paced25, paced50, paced75, saturated, cancel0, cancel50 };
+const Protocol = enum { wal, cwal };
+
+fn cancels(v: Variant) bool {
+    return v == .cancel0 or v == .cancel50;
+}
 const Loads = enum { none, gate, all };
 
 fn writerCount(v: Variant) usize {
     return switch (v) {
-        .offline, .online0 => 0,
-        .saturation, .paced25, .paced50, .paced75, .saturated => 1,
+        .offline, .online0, .cancel0 => 0,
+        .saturation, .paced25, .paced50, .paced75, .saturated, .cancel50 => 1,
     };
 }
 
@@ -128,7 +148,7 @@ fn writerCount(v: Variant) usize {
 fn pacePercent(v: Variant) u64 {
     return switch (v) {
         .paced25 => 25,
-        .paced50 => 50,
+        .paced50, .cancel50 => 50,
         .paced75 => 75,
         else => 0,
     };
@@ -136,8 +156,8 @@ fn pacePercent(v: Variant) u64 {
 
 fn included(v: Variant, loads: Loads) bool {
     return switch (v) {
-        .offline, .online0 => true,
-        .saturation, .paced25, .paced50, .paced75 => loads != .none,
+        .offline, .online0, .cancel0 => true,
+        .saturation, .paced25, .paced50, .paced75, .cancel50 => loads != .none,
         .saturated => loads == .all,
     };
 }
@@ -183,6 +203,7 @@ fn nowNs() u64 {
 
 const Shared = struct {
     path: [:0]const u8,
+    protocol: Protocol,
     rows: i64,
     /// Writers start a transaction every `interval_ns`; 0 = back to back.
     interval_ns: u64 = 0,
@@ -249,7 +270,9 @@ fn workerRun(shared: *Shared, w: *Worker) !void {
             _ = try read.step();
             try read.reset();
         } else {
-            try raw.exec("begin immediate");
+            // On CWAL a writer of `t` declares main: SQL BEGIN IMMEDIATE
+            // would reserve every member.
+            if (shared.protocol == .cwal) try raw.beginDeclared(sqlite.Footprint.main) else try raw.exec("begin immediate");
             const op = r.uintLessThan(u8, 10);
             const stmt = if (op < 6) &update else if (op < 8) &insert else &delete;
             if (op >= 6 and op < 8) {
@@ -285,13 +308,22 @@ fn quantile(sorted: []const u64, q: usize) f64 {
     return @floatFromInt(sorted[@min(sorted.len - 1, sorted.len * q / 100)]);
 }
 
-fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, shape: Shape, variant: Variant, pass: usize, target_tps: f64, out: *Metrics) !void {
+fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, protocol: Protocol, shape: Shape, variant: Variant, pass: usize, target_tps: f64, out: *Metrics) !void {
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sample_dir = try std.fmt.bufPrint(&dir_buf, "{s}/oi-{s}-{s}-{s}-{d}", .{ dir, @tagName(protocol), shape.name, @tagName(variant), pass });
+    std.Io.Dir.cwd().deleteTree(io(), sample_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io(), sample_dir);
+    defer std.Io.Dir.cwd().deleteTree(io(), sample_dir) catch {};
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/oi-{s}-{s}-{d}.zova", .{ dir, shape.name, @tagName(variant), pass }, 0);
-    removeDb(path);
-    defer removeDb(path);
-    var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/main.zova", .{sample_dir}, 0);
+    var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = if (protocol == .cwal) .cwal else .plain_wal });
     defer db.deinit();
+    if (protocol == .cwal) {
+        var store_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const store = try std.fmt.bufPrintSentinel(&store_buf, "{s}/store.zova", .{sample_dir}, 0);
+        try zova.createVectorStore(store);
+        try db.bindVectorStore(store);
+    }
     const raw = &db.sqlite_db;
     errdefer std.debug.print("{s} {s}: {s}\n", .{ shape.name, @tagName(variant), raw.errorMessage() });
     try raw.setBusyTimeout(60_000);
@@ -303,10 +335,10 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, sha
             \\insert into t select i, i * 48271 % 1000003, printf('%X%x', i * 2654435761 % 4294967291, i % 97), i * 69621 % 2147483647 / 1e3 from n
         , .{rows}, 0));
     }
-    try raw.exec("pragma wal_checkpoint(truncate)");
+    if (protocol == .cwal) _ = try db.checkpoint(.truncate) else try raw.exec("pragma wal_checkpoint(truncate)");
     try raw.exec("pragma wal_autocheckpoint = 0");
 
-    var shared: Shared = .{ .path = path, .rows = rows, .interval_ns = if (target_tps > 0) @intFromFloat(1e9 / target_tps) else 0 };
+    var shared: Shared = .{ .path = path, .protocol = protocol, .rows = rows, .interval_ns = if (target_tps > 0) @intFromFloat(1e9 / target_tps) else 0 };
     const writers = writerCount(variant);
     var workers: [3]Worker = undefined;
     const count = writers + 1;
@@ -324,6 +356,21 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, sha
         for (workers[0..count]) |w| if (w.err) |err| return err;
         std.atomic.spinLoopHint();
     }
+    // A cancellation's build, unmeasured and with no writer running: until
+    // 90% of its snapshot run is in the index, or before the batch that
+    // would end the run.
+    const tracker = db.tracker orelse return error.NoTracker;
+    var cancelled: ?*online.Build = null;
+    defer if (cancelled) |b| b.deinit();
+    if (cancels(variant)) {
+        const b = (try online.Build.start(std.heap.c_allocator, raw, tracker, shape.sql, .{ .batch_budget_us = budget_ms * 1000, .max_duty_percent = duty })).?;
+        cancelled = b;
+        const run: u64 = @intCast(b.run_last);
+        while (b.stats.run_entries * 10 < run * 9 and b.stats.run_entries + b.batch < run) {
+            if (try b.step()) return error.BuildFinished;
+        }
+    }
+    const base: online.Stats = if (cancelled) |b| b.stats else .{};
     const wal_before = try walBytes(path);
     shared.go.store(true, .release);
     const t0 = nowNs();
@@ -360,9 +407,10 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, sha
         try raw.exec(shape.sql);
         hold_ns = nowNs() - t0;
     } else {
-        const tracker = db.tracker orelse return error.NoTracker;
-        const build = (try online.Build.start(std.heap.c_allocator, raw, tracker, shape.sql, .{ .batch_budget_us = budget_ms * 1000, .max_duty_percent = duty })).?;
-        defer build.deinit();
+        const build = cancelled orelse (try online.Build.start(std.heap.c_allocator, raw, tracker, shape.sql, .{ .batch_budget_us = budget_ms * 1000, .max_duty_percent = duty })).?;
+        defer if (cancelled == null) build.deinit();
+        if (cancelled != null) try build.cancel();
+        var wait_max: u64 = 0;
         const cap_ns = @as(u64, if (variant == .saturated) 60 else 300) * std.time.ns_per_s;
         while (true) {
             const before = build.stats.batches;
@@ -378,6 +426,7 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, sha
                 try commits.append(std.heap.c_allocator, c.commit_ns);
                 try sizes.append(std.heap.c_allocator, c.entries);
                 commit_max = @max(commit_max, c.commit_ns);
+                wait_max = @max(wait_max, c.wait_ns);
                 if (c.hold_ns > 100 * std.time.ns_per_ms) holds_100 += 1;
                 if (c.hold_ns >= hmax) {
                     hmax = c.hold_ns;
@@ -386,7 +435,8 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, sha
                 if (trace) std.debug.print("T,{s},{s},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{ shape.name, @tagName(variant), pass, budget_ms, build.stats.batches, c.target, c.entries, c.changes, c.wait_ns, c.reconcile_ns, c.construct_ns, c.state_ns, c.commit_ns, c.hold_ns, c.ack_ns, c.pause_ns, c.popped, @intFromBool(c.merged), c.bound_ns, c.append_ns, c.pop_ns, c.cache_miss, c.cache_hit });
             }
             if (finished) break;
-            {
+            // A cancellation releases its consumer at once: no log.
+            if (cancelled == null) {
                 const p0 = nowNs();
                 var st = try tracker.status(std.heap.c_allocator, build.id);
                 log_rows = @max(log_rows, st.rows_retained);
@@ -399,12 +449,18 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, sha
                 break;
             }
         }
-        hold_ns = @max(build.stats.max_batch_ns, build.stats.start_ns);
-        wait_ns = build.stats.max_wait_ns;
-        batches = build.stats.batches;
-        parts = .{ build.stats.start_ns, build.stats.snapshot_ns, build.stats.max_batch_ns, build.stats.total_batch_ns };
-        extra = .{ build.stats.pause_ns, build.stats.ack_ns, build.stats.start_ns + build.stats.total_batch_ns + build.stats.ack_ns };
-        costs = .{ build.stats.wait_total_ns, build.stats.reconcile_ns, build.stats.construct_ns, build.stats.state_ns, build.stats.commit_ns };
+        // A cancellation's: its own batches, after `base`.
+        const st = build.stats;
+        hold_ns = if (cancelled != null) hmax else @max(st.max_batch_ns, st.start_ns);
+        wait_ns = if (cancelled != null) wait_max else st.max_wait_ns;
+        batches = st.batches - base.batches;
+        const start_ns = st.start_ns - base.start_ns;
+        const total_ns = st.total_batch_ns - base.total_batch_ns;
+        const ack_ns = st.ack_ns - base.ack_ns;
+        parts = .{ start_ns, st.snapshot_ns - base.snapshot_ns, hold_ns, total_ns };
+        if (cancelled == null) parts[2] = st.max_batch_ns;
+        extra = .{ st.pause_ns - base.pause_ns, ack_ns, start_ns + total_ns + ack_ns };
+        costs = .{ st.wait_total_ns - base.wait_total_ns, st.reconcile_ns - base.reconcile_ns, st.construct_ns - base.construct_ns, st.state_ns - base.state_ns, st.commit_ns - base.commit_ns };
     }
     const build_ns = nowNs() - t0 - probe_ns;
     shared.stop.store(true, .release);
@@ -415,7 +471,8 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, sha
         return err;
     };
     const wal = try walBytes(path) - wal_before;
-    const index_bytes = if (variant == .saturation) 0 else try int(raw, "select sum(pgsize) from dbstat('main') where name = 'ix'");
+    const index_bytes = if (variant == .saturation or cancels(variant)) 0 else try int(raw, "select sum(pgsize) from dbstat('main') where name = 'ix'");
+    if (cancels(variant) and try int(raw, "select count(*) from sqlite_schema where name = 'ix'") != 0) return error.IndexLeft;
     if (variant != .offline and variant != .saturation) {
         var stmt = try raw.prepare("pragma integrity_check");
         defer stmt.deinit();
@@ -480,14 +537,6 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, sha
     };
 }
 
-fn removeDb(path: []const u8) void {
-    for ([_][]const u8{ "", "-wal", "-shm", "-journal" }) |suffix| {
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const p = std.fmt.bufPrint(&buf, "{s}{s}", .{ path, suffix }) catch continue;
-        std.Io.Dir.cwd().deleteFile(io(), p) catch {};
-    }
-}
-
 /// The median, leaving `values` in pass order.
 fn median(values: []const f64) f64 {
     var buf: [max_passes]f64 = undefined;
@@ -527,7 +576,14 @@ fn gates(name: []const u8, budget_ms: u32, r: *const [variant_count][metric_name
         }
         std.debug.print(" tps (median {d:.0}; valid at {d:.0}% of it or more)\n", .{ m, saturation_valid_share * 100 });
     }
-    for ([_]Variant{.online0} ++ paced) |v| if (included(v, loads)) {
+    for ([_]Variant{ .cancel0, .cancel50 }) |v| if (included(v, loads)) {
+        ok = check("b", v, "hold_max_ms", median(r[@backingInt(v)][comptime mi("hold_max_ms")][0..passes]), hold_limit_ms) and ok;
+    };
+    if (included(.cancel50, loads)) {
+        ok = check("c", .cancel50, "sched", median(r[@backingInt(Variant.cancel50)][comptime mi("sched")][0..passes]), sched_limit) and ok;
+        ok = check("e", .cancel50, "w_p99_ms", median(r[@backingInt(Variant.cancel50)][comptime mi("w_p99_us")][0..passes]) / 1e3, writer_p99_limit_ms) and ok;
+    }
+    for ([_]Variant{.online0} ++ paced ++ [_]Variant{ .cancel0, .cancel50 }) |v| if (included(v, loads)) {
         for (r[@backingInt(v)][comptime mi("starved")][0..passes]) |starved| if (starved != 0) {
             std.debug.print("  {s} starved\n", .{@tagName(v)});
             ok = false;
@@ -535,7 +591,7 @@ fn gates(name: []const u8, budget_ms: u32, r: *const [variant_count][metric_name
     };
     std.debug.print("  G4 {s}: {s}\n", .{ name, if (ok) "PASS" else "FAIL" });
     std.debug.print("every pass: {s:<10} {s:>4} {s:>11} {s:>11} {s:>11} {s:>9} {s:>8} {s:>8} {s:>8} {s:>9} {s:>7}\n", .{ "variant", "pass", "hold_max_ms", "hold_commit", "commit_max", "holds_100", "w_tps", "w_target", "w_ratio", "w_dropped", "starved" });
-    for ([_]Variant{.online0} ++ paced ++ [_]Variant{.saturated}) |v| if (included(v, loads)) {
+    for ([_]Variant{.online0} ++ paced ++ [_]Variant{ .saturated, .cancel0, .cancel50 }) |v| if (included(v, loads)) {
         const x = &r[@backingInt(v)];
         for (0..passes) |p| std.debug.print("            {s:<10} {d:>4} {d:>11.1} {d:>11.1} {d:>11.1} {d:>9.0} {d:>8.1} {d:>8.1} {d:>8.2} {d:>9.0} {d:>7.0}\n", .{ @tagName(v), p + 1, x[comptime mi("hold_max_ms")][p], x[comptime mi("hmax_commit")][p], x[comptime mi("commit_max")][p], x[comptime mi("holds_100")][p], x[comptime mi("w_tps")][p], x[comptime mi("w_target")][p], x[comptime mi("w_ratio")][p], x[comptime mi("w_dropped")][p], x[comptime mi("starved")][p] });
     };
@@ -545,7 +601,7 @@ fn gates(name: []const u8, budget_ms: u32, r: *const [variant_count][metric_name
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        std.debug.print("usage: {s} <directory> [rows] [passes] [budget_ms[,budget_ms...]] [composite|partial|all] [none|gate|all] [duty] [trace]\n", .{args[0]});
+        std.debug.print("usage: {s} <directory> [rows] [passes] [budget_ms[,budget_ms...]] [composite|partial|unique|all] [none|gate|all] [duty] [trace|-] [wal|cwal]\n", .{args[0]});
         return error.InvalidArgument;
     }
     const dir = args[1];
@@ -565,6 +621,7 @@ pub fn main(init: std.process.Init) !void {
     const trace = args.len > 8 and std.mem.eql(u8, args[8], "trace");
     const loads = if (args.len > 6) std.meta.stringToEnum(Loads, args[6]) orelse return error.InvalidArgument else .all;
     const duty = if (args.len > 7) try std.fmt.parseInt(u8, args[7], 10) else 50;
+    const protocol = if (args.len > 9) std.meta.stringToEnum(Protocol, args[9]) orelse return error.InvalidArgument else .wal;
     if (passes == 0 or passes > max_passes) return error.InvalidArgument;
     try std.Io.Dir.cwd().createDirPath(io(), dir);
     const variants = std.enums.values(Variant);
@@ -573,7 +630,7 @@ pub fn main(init: std.process.Init) !void {
     const online0 = @backingInt(Variant.online0);
     var results: [max_budgets][shapes.len][variant_count][metric_names.len][max_passes]f64 = undefined;
     var all_pass = true;
-    std.debug.print("rows {d}, passes {d}, batch budgets {any} ms, loads {s}, duty {d}%\n", .{ rows, passes, budgets, @tagName(loads), duty });
+    std.debug.print("protocol {s}, rows {d}, passes {d}, batch budgets {any} ms, loads {s}, duty {d}%\n", .{ @tagName(protocol), rows, passes, budgets, @tagName(loads), duty });
     for (shapes, 0..) |shape, s| {
         if (args.len > 5 and !std.mem.eql(u8, args[5], "all") and !std.mem.eql(u8, args[5], shape.name)) continue;
         for (0..passes) |pass| for (0..budgets.len) |turn| {
@@ -588,7 +645,7 @@ pub fn main(init: std.process.Init) !void {
                 if (!included(variant, loads)) continue;
                 const target = @as(f64, @floatFromInt(pacePercent(variant))) / 100 * saturation_tps;
                 var out: Metrics = undefined;
-                try sample(dir, rows, budget_ms, duty, trace, shape, variant, pass, target, &out);
+                try sample(dir, rows, budget_ms, duty, trace, protocol, shape, variant, pass, target, &out);
                 if (variant == .saturation) saturation_tps = out[5];
                 for (out, 0..) |value, m| results[b][s][v][m][pass] = value;
                 std.debug.print("  {s} pass {d}/{d} budget {d} {s}: build {d:.1} ms, hold max {d:.1} ms, writer {d:.0}/{d:.0} tps{s} | load {s}\n", .{ shape.name, pass + 1, passes, budget_ms, @tagName(variant), out[0], out[2], out[5], out[16], if (out[17] != 0) " STARVED" else "", loadavg() });
@@ -596,9 +653,11 @@ pub fn main(init: std.process.Init) !void {
             for (0..variants.len) |v| if (included(variants[v], loads)) {
                 const r = &results[b][s][v];
                 const builds = variants[v] != .saturation and variants[v] != .offline;
+                // A cancellation's lock work is not a build's: no lock_amp.
+                const amp = builds and !cancels(variants[v]);
                 r[1][pass] = if (variants[v] == .saturation) 0 else r[0][pass] / results[b][s][offline][0][pass];
                 const lock = comptime mi("lock_ms");
-                r[comptime mi("lock_amp")][pass] = if (builds) r[lock][pass] / results[b][s][online0][lock][pass] else 0;
+                r[comptime mi("lock_amp")][pass] = if (amp) r[lock][pass] / results[b][s][online0][lock][pass] else 0;
                 r[comptime mi("sched")][pass] = if (builds) r[comptime mi("build_ms")][pass] / (r[comptime mi("snap_ms")][pass] + r[lock][pass] * 100 / @as(f64, @floatFromInt(duty)) + r[comptime mi("wait_ms")][pass]) else 0;
             };
         };

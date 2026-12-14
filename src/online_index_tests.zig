@@ -19,7 +19,7 @@ const testing = std.testing;
 const Tracker = tracking.Tracker;
 
 /// Table shapes: the key the workload names rows by.
-const Shape = enum {
+pub const Shape = enum {
     /// `id INTEGER PRIMARY KEY`.
     ipk,
     /// A rowid table without a declared key.
@@ -30,7 +30,7 @@ const Shape = enum {
     mixed,
 };
 
-const Spec = struct {
+pub const Spec = struct {
     name: []const u8,
     shape: Shape,
     /// The CREATE INDEX column list and predicate.
@@ -39,7 +39,7 @@ const Spec = struct {
     unique: bool = false,
 };
 
-const specs = [_]Spec{
+pub const specs = [_]Spec{
     .{ .name = "composite", .shape = .ipk, .cols = "b COLLATE NOCASE DESC, a, c DESC" },
     .{ .name = "expression", .shape = .ipk, .cols = "lower(b), a % 7 DESC, substr(b, 1, 2) COLLATE NOCASE" },
     .{ .name = "partial", .shape = .ipk, .cols = "a, b", .where = "c > 0.5" },
@@ -51,7 +51,7 @@ const specs = [_]Spec{
     .{ .name = "single-desc", .shape = .ipk, .cols = "c DESC" },
 };
 
-fn ddl(shape: Shape) [:0]const u8 {
+pub fn ddl(shape: Shape) [:0]const u8 {
     return switch (shape) {
         .ipk => "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c REAL)",
         .rowid => "CREATE TABLE t(a INT, b TEXT, c REAL)",
@@ -68,7 +68,7 @@ fn copySql(shape: Shape) [:0]const u8 {
     };
 }
 
-const Conn = struct {
+pub const Conn = struct {
     db: *sqlite.Database,
     tracker: *Tracker,
 
@@ -81,7 +81,7 @@ const Conn = struct {
         return .{ .db = db, .tracker = tracker };
     }
 
-    fn file(path: [:0]const u8) !Conn {
+    pub fn file(path: [:0]const u8) !Conn {
         const db = try testing.allocator.create(sqlite.Database);
         errdefer testing.allocator.destroy(db);
         db.* = try sqlite.Database.open(path);
@@ -91,18 +91,18 @@ const Conn = struct {
         return .{ .db = db, .tracker = tracker };
     }
 
-    fn deinit(m: *Conn) void {
+    pub fn deinit(m: *Conn) void {
         m.tracker.deinit();
         m.db.deinit();
         testing.allocator.destroy(m.db);
     }
 
-    fn execf(m: *Conn, comptime fmt: []const u8, args: anytype) !void {
+    pub fn execf(m: *Conn, comptime fmt: []const u8, args: anytype) !void {
         var buf: [4096]u8 = undefined;
         try m.db.exec(try std.fmt.bufPrintSentinel(&buf, fmt, args, 0));
     }
 
-    fn int(m: *Conn, comptime fmt: []const u8, args: anytype) !i64 {
+    pub fn int(m: *Conn, comptime fmt: []const u8, args: anytype) !i64 {
         var buf: [4096]u8 = undefined;
         var stmt = try m.db.prepare(try std.fmt.bufPrintSentinel(&buf, fmt, args, 0));
         defer stmt.deinit();
@@ -112,9 +112,9 @@ const Conn = struct {
 };
 
 /// Set while a test expects checks to fail: no diagnostics then.
-var expecting_failure = false;
+pub var expecting_failure = false;
 
-fn integrityOk(db: *sqlite.Database) !bool {
+pub fn integrityOk(db: *sqlite.Database) !bool {
     var stmt = try db.prepare("pragma integrity_check");
     defer stmt.deinit();
     if (try stmt.step() != .row) return false;
@@ -125,7 +125,7 @@ fn integrityOk(db: *sqlite.Database) !bool {
 
 /// The index b-tree of `schema.index` in its own order: entry count and
 /// every entry (type, quoted value and bytes of each column).
-fn dumpIndex(allocator: std.mem.Allocator, db: *sqlite.Database, schema: [:0]const u8, index: []const u8) !struct { count: i64, text: []u8 } {
+pub fn dumpIndex(allocator: std.mem.Allocator, db: *sqlite.Database, schema: [:0]const u8, index: []const u8) !struct { count: i64, text: []u8 } {
     var create: std.Io.Writer.Allocating = .init(allocator);
     defer create.deinit();
     var select: std.Io.Writer.Allocating = .init(allocator);
@@ -215,7 +215,7 @@ fn equalsOffline(m: *Conn, spec: Spec) !bool {
 
 // ------------------------------------------------------------ workload
 
-const Workload = struct {
+pub const Workload = struct {
     rng: std.Random.DefaultPrng,
     shape: Shape,
     rows: u32,
@@ -328,7 +328,7 @@ const Workload = struct {
         }
     }
 
-    fn burst(w: *Workload, m: *Conn, count: u32) !void {
+    pub fn burst(w: *Workload, m: *Conn, count: u32) !void {
         var buf: [1024]u8 = undefined;
         var i: u32 = 0;
         while (i < count) : (i += 1) {
@@ -348,7 +348,7 @@ const Workload = struct {
         }
     }
 
-    fn fill(w: *Workload, m: *Conn) !void {
+    pub fn fill(w: *Workload, m: *Conn) !void {
         try m.db.exec("begin");
         var buf: [1024]u8 = undefined;
         var i: u32 = 0;
@@ -1686,7 +1686,7 @@ test "online index: the builder's window refuses a dropped table's history" {
 // one offline refuses too. Rows start with distinct keys; each case gives
 // rows duplicate keys at one point of the build.
 
-const UniqueSpec = struct {
+pub const UniqueSpec = struct {
     spec: Spec,
     /// Makes row ?1 a duplicate of row ?2: equal under the index's
     /// collations, numeric comparison and predicate, not byte for byte
@@ -1698,7 +1698,7 @@ const UniqueSpec = struct {
     outside: ?[:0]const u8 = null,
 };
 
-const unique_specs = [_]UniqueSpec{
+pub const unique_specs = [_]UniqueSpec{
     .{
         .spec = .{ .name = "unique-composite", .shape = .ipk, .cols = "b COLLATE NOCASE DESC, a", .unique = true },
         .dup = "UPDATE t SET (b, a) = (SELECT upper(b), a FROM t WHERE id = ?2) WHERE id = ?1",
@@ -1735,7 +1735,7 @@ fn rowColumn(shape: Shape) []const u8 {
 }
 
 /// Rows 1..n with distinct keys for every unique spec.
-fn uniqueFill(m: *Conn, shape: Shape, n: u32) !void {
+pub fn uniqueFill(m: *Conn, shape: Shape, n: u32) !void {
     const series = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {d}) ";
     switch (shape) {
         .ipk => try m.execf(series ++ "INSERT INTO t(id, a, b, c) SELECT i, i, 'b' || i, i + 0.25 FROM s", .{n}),
@@ -2721,6 +2721,9 @@ test "online index: resume mutations are detected" {
 // ------------------------------------------------------------------ CWAL
 
 const cwal_set = @import("database/cwal_set.zig");
+const replication = @import("replication.zig");
+const export_fx = @import("replication_export_tests.zig");
+const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
 /// A CWAL set (main and a vector store member) with the table of `shape`
 /// filled on main, and three handles: the builder's, a writer's and one
@@ -3575,4 +3578,139 @@ fn nonMainCancelRefused(mutation: online.Mutation) !bool {
 test "online index: a cancellation of a row naming a table outside main is refused" {
     try testing.expect(try nonMainCancelRefused(.none));
     try testing.expect(!try nonMainCancelRefused(.non_main_allowed));
+}
+
+// ------------------------------------------------------------ replication
+
+/// A replication-enabled CWAL set (main with `t` of `shape`, vector store
+/// `vec`) filled by `w`, and a standby created from its bootstrap.
+const ReplSet = struct {
+    tmp: std.testing.TmpDir,
+    set: export_fx.Set = .{},
+    db: zova.Database = undefined,
+    standby: replication.Standby = undefined,
+
+    fn init(r: *ReplSet, shape: Shape, w: *Workload) !void {
+        r.* = .{ .tmp = testing.tmpDir(.{}) };
+        errdefer r.tmp.cleanup();
+        const sub = r.tmp.sub_path[0..];
+        r.set.main = try testingDbPath(&r.set.buffers[0], sub, "main.zova");
+        r.set.store = try testingDbPath(&r.set.buffers[1], sub, "vec.zova");
+        r.set.bootstrap = try testingDbPath(&r.set.buffers[2], sub, "bootstrap");
+        r.set.standby = try testingDbPath(&r.set.buffers[3], sub, "standby.zova");
+        {
+            var db = try zova.Database.create(r.set.main);
+            defer db.deinit();
+            try db.exec(ddl(shape));
+            try zova.createVectorStore(r.set.store);
+            try db.bindNamedStore(.vector, "vec", r.set.store);
+            const view = try (try db.storeView(.vector, "vec")).vectors();
+            try view.createVectorCollection("vec", .{ .dimensions = 2, .metric = .l2 });
+            try db.enableReplication(.{});
+        }
+        r.db = try export_fx.open(r.set.main);
+        errdefer r.db.deinit();
+        var m = r.conn();
+        try w.fill(&m);
+        _ = try r.db.exportBootstrap(r.set.bootstrap, null);
+        try replication.Standby.create(r.set.standby, r.set.bootstrap);
+        r.standby = try replication.Standby.open(testing.allocator, r.set.standby);
+    }
+
+    fn deinit(r: *ReplSet) void {
+        r.standby.close();
+        r.db.deinit();
+        r.tmp.cleanup();
+    }
+
+    fn conn(r: *ReplSet) Conn {
+        return .{ .db = &r.db.sqlite_db, .tracker = r.db.tracker.? };
+    }
+
+    /// Cut, ship every envelope to the standby and apply them; then a
+    /// read-only open of the standby reads index `ix` as the source does:
+    /// its catalog row (the coverage) and its entries in order, and its
+    /// integrity_check passes.
+    fn shipAndCompare(r: *ReplSet) !void {
+        const a = testing.allocator;
+        _ = try export_fx.cut(&r.db);
+        try export_fx.follow(&r.db, &r.standby);
+        var reader = try zova.Database.openWithOptions(r.set.standby, .{ .read_only = true });
+        defer reader.deinit();
+        try testing.expect(try integrityOk(&reader.sqlite_db));
+        var m = r.conn();
+        const exists = try m.int("select count(*) from sqlite_schema where name = 'ix'", .{});
+        var rm: Conn = .{ .db = &reader.sqlite_db, .tracker = undefined };
+        try testing.expectEqual(exists, try rm.int("select count(*) from sqlite_schema where name = 'ix'", .{}));
+        if (exists == 0) return;
+        const want_sql = try indexSql(a, m.db, "main", "ix");
+        defer a.free(want_sql);
+        const got_sql = try indexSql(a, rm.db, "main", "ix");
+        defer a.free(got_sql);
+        try testing.expectEqualStrings(want_sql, got_sql);
+        const want = try dumpIndex(a, m.db, "main", "ix");
+        defer a.free(want.text);
+        const got = try dumpIndex(a, rm.db, "main", "ix");
+        defer a.free(got.text);
+        try testing.expectEqual(want.count, got.count);
+        try testing.expectEqualStrings(want.text, got.text);
+    }
+};
+
+test "online index: on a replication-enabled set, the standby replays every batch and cancellation to the source's index" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Spec{ specs[0], specs[6] }, 0..) |spec, i| {
+        for ([_]bool{ false, true }) |cancel| {
+            var w: Workload = .{ .rng = .init(31 + i), .shape = spec.shape, .rows = 300 };
+            var r: ReplSet = undefined;
+            try r.init(spec.shape, &w);
+            defer r.deinit();
+            var m = r.conn();
+            var buf: [512]u8 = undefined;
+            const sql = try std.fmt.bufPrint(&buf, "CREATE INDEX ix ON t({s}){s}{s}", .{ spec.cols, if (spec.where != null) " WHERE " else "", spec.where orelse "" });
+            const build = (try online.Build.start(testing.allocator, m.db, m.tracker, sql, fixed_25)).?;
+            defer build.deinit();
+            try r.shipAndCompare();
+            var steps: usize = 0;
+            while (true) : (steps += 1) {
+                if (cancel and steps == 6) try build.cancel();
+                try w.burst(&m, 3);
+                const done = try build.step();
+                try r.shipAndCompare();
+                if (done) break;
+            }
+            if (cancel) {
+                try testing.expectEqual(@as(i64, 0), try m.int("select count(*) from sqlite_schema where name = 'ix'", .{}));
+            } else {
+                try testing.expect(try equalsCopy(&m, spec));
+                // The copy oracle's table is gone again: one more cut.
+                try r.shipAndCompare();
+            }
+        }
+    }
+}
+
+test "online index: on a replication-enabled set, the standby replays a unique build's declaration" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const u = unique_specs[0];
+    var w: Workload = .{ .rng = .init(35), .shape = u.spec.shape, .rows = 0 };
+    var r: ReplSet = undefined;
+    try r.init(u.spec.shape, &w);
+    defer r.deinit();
+    var m = r.conn();
+    try uniqueFill(&m, u.spec.shape, 200);
+    var buf: [512]u8 = undefined;
+    const build = (try online.Build.start(testing.allocator, m.db, m.tracker, try uniqueSql(&buf, u.spec), fixed_25)).?;
+    defer build.deinit();
+    var steps: u32 = 0;
+    while (true) : (steps += 1) {
+        try touch(&m, u.spec.shape, 1 + steps * 7 % 150, 1 + steps * 7 % 150 + 30);
+        const done = try build.step();
+        try r.shipAndCompare();
+        if (done) break;
+    }
+    var sql_buf: [512]u8 = undefined;
+    const stored = try indexSql(testing.allocator, m.db, "main", "ix");
+    defer testing.allocator.free(stored);
+    try testing.expectEqualStrings(try uniqueSql(&sql_buf, u.spec), stored);
 }

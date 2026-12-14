@@ -1074,6 +1074,27 @@ pub fn build(b: *std.Build) void {
         repl_crash_step.dependOn(&b.addRunArtifact(repl_crash_tests).step);
         replication_test_step.dependOn(repl_crash_step);
 
+        // Online index process kills (#417): the same hooked sources, so a
+        // forked build is killed at a named point (CWAL_KILL=oi-<name>).
+        const oi_crash_module = b.createModule(.{
+            .root_source_file = b.path("src/test_online_index_crash_root.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        oi_crash_module.addOptions("zova_build_options", zova_build_options);
+        oi_crash_module.addImport("cwal_sys", cwal.sys);
+        oi_crash_module.addOptions("cwal_options", hooked_options);
+        oi_crash_module.addOptions("plugin_fixture_options", plugin_fixture_options);
+        addSqlite(oi_crash_module, b, sqlite_lib);
+        const oi_crash_tests = b.addTest(.{
+            .name = "test-online-index-crash",
+            .root_module = oi_crash_module,
+            .filters = &.{"online_index_crash_tests"},
+        });
+        const oi_crash_step = b.step("test-online-index-crash", "Run online index build process-kill tests (#417) with test hooks");
+        oi_crash_step.dependOn(&b.addRunArtifact(oi_crash_tests).step);
+        online_index_test_step.dependOn(oi_crash_step);
+
         // The process driver of prototypes/cwal/torture.py's membership
         // sections, with the same test hooks.
         const driver_module = b.createModule(.{
