@@ -252,6 +252,10 @@ fn writeBootstrap(dir: [:0]const u8, envelope: []const u8) !void {
     sidecar_module.encodeBootstrapPosition(&record, &bytes);
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try standby_fx.writeFile(try std.fmt.bufPrintSentinel(&buffer, "{s}/position", .{dir}, 0), &bytes);
+    // Its open set (#414): none.
+    var prepared: [format.bootstrapPreparedLen(&.{})]u8 = undefined;
+    format.encodeBootstrapPrepared(view.history_id, 1, &.{}, &prepared);
+    try standby_fx.writeFile(try std.fmt.bufPrintSentinel(&buffer, "{s}/prepared", .{dir}, 0), &prepared);
 }
 
 test "a source's token, sent as bytes, is reached by a standby of its history: at once on an idle source after a cut, else once received and applied" {

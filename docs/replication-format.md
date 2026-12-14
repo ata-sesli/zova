@@ -130,7 +130,7 @@ A transaction prepared and resolved between two cuts has no record: the
 pages carry its outcome. Ids are never reused, so an `xid` appears at most
 once in an envelope and identifies one prepared transaction for good. A
 bootstrap export carries a `prepared` record for every transaction in `O_k`
-at its cut. How a standby stores and applies records is the standby's rule
+at its cut, in the bootstrap's `prepared` file (see "Bootstrap directory"). How a standby stores and applies records is the standby's rule
 (#416); a standby applies an envelope's pages and records as one step.
 
 The source (#411) takes `O_k` from the holds in the cut's snapshot, stores it
@@ -143,9 +143,9 @@ pages. A resolution renames the sidecar to `<main>-prep/<xid>.zprep-retired`
 before it releases the hold, so a cut whose snapshot still holds the
 transaction can read its images. A retired sidecar is deleted, under the
 history lock, by the cut that stores an open set without it (or by a
-writer's open, which deletes any left by a crash) once no hold has it;
-enabling, re-minting and disabling replication delete all of them. R3
-(#414) adds the export pin to that rule.
+writer's open, which deletes any left by a crash) once no hold has it and
+no live bootstrap export holds a pin (see "Bootstrap export");
+enabling, re-minting and disabling replication delete all of them.
 
 A prepare's token is the first cut whose snapshot follows the hold's
 install, and a resolution's the first cut after the hold's release. Each
@@ -729,6 +729,7 @@ that carries its exact position:
 ```
 <bootstrap_dir>/
   position                      the history, k and the cut
+  prepared                      O_k: the transactions prepared at that cut
   <slot>.zova                   each member's file at that cut; main is 0.zova
 ```
 
@@ -737,6 +738,34 @@ magic `ZOVABOOT` and `seq` 1. Each `<slot>.zova` is exactly `db_pages` pages
 of `page_size` bytes, and its SQLite header names that page size. A missing
 or invalid `position`, or a missing member, is `ReplicationNeedsBootstrap`. A
 member of the wrong size or page size is `ReplicationFormatCorrupt`.
+
+`prepared` (#414) holds a `prepared` record, as in an envelope, for every
+transaction in `O_k`, ascending by `xid`. All integers are little-endian:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | magic `ZOVABPRP` |
+| 8 | 4 | version, 1 |
+| 12 | 4 | reserved, 0 |
+| 16 | 8 | length of the whole file, CRC included |
+| 24 | 16 | `history_id`, as in `position` |
+| 40 | 8 | `k`, as in `position` |
+| 48 | 4 | record count, at most 8 |
+| 52 | 12 | reserved, 0 |
+| 64 | ... | the records |
+| length - 4 | 4 | CRC-32C of every byte before it |
+
+Every record passes the envelope's record checks against the cut in
+`position` (its members and page sizes). An export writes `prepared` in every
+bootstrap, also with `O_k` empty (count 0), so its absence is never an empty
+open set. There is no legacy path for a bootstrap without it: no released
+Zova wrote a bootstrap (replication and format 16 are unreleased), and no
+retained fixture contains one. `Standby.create` refuses a bootstrap with `prepared`
+missing, damaged, of another version (`UnsupportedZovaVersion`) or of
+another history or cut with `ReplicationNeedsBootstrap`, before it creates
+anything. Until the standby keeps prepared records (#416), it also refuses a
+bootstrap whose `O_k` is not empty with `ReplicationNeedsBootstrap`, rather
+than drop outstanding prepares: export again once they are resolved.
 
 `path`, `path-wal`, `path-shm` and `<path>-standby` must not exist
 (`DestinationExists`). Creation then runs in this order (#302):
@@ -768,10 +797,13 @@ runs in this order (#363):
    `<slot>.zova`: pages 1 to its page count at cut k, read through SQLite's
    pager at the snapshot (WAL frames included; the pending-byte page reads
    as zeros), then `fsync` it;
-4. end the read transaction; fail with `ReplicationHistoryInvalidated` or
+4. write `prepared` with a record for every transaction in `O_k`, the open
+   set cut k stored, its images read from `<main>-prep/<xid>.zprep` or else
+   `<xid>.zprep-retired`, and `fsync` it;
+5. end the read transaction; fail with `ReplicationHistoryInvalidated` or
    `ReplicationHistoryDiscontinuity` if the history was invalidated or
    re-minted meanwhile;
-5. sync `dest_dir`, write `position` with the history, k, `cut_generation`
+6. sync `dest_dir`, write `position` with the history, k, `cut_generation`
    k and the members of envelope k's entries, `fsync` it, then sync
    `dest_dir` and its parent.
 
@@ -787,9 +819,22 @@ meanwhile: the WALs grow with the commits made during the export, and a
 RESTART or TRUNCATE checkpoint returns busy. Copy lag does not grow from
 the export while a producer runs, which keeps copying; the copy-lag
 policies apply as they do without an export. A history invalidated during
-the export fails it in step 4. A re-mint needs the set alone and returns
+the export fails it in step 5. A re-mint needs the set alone and returns
 `Busy` while the export's handle is open; a set with replication enabled
 binds and unbinds no stores, so the cut's members stay the members.
+
+A transaction in `O_k` may be resolved, and cut, while the export copies:
+its sidecar is then retired, and the export reads the retired one. Before it
+takes cut k the export takes an export pin under the history lock: a free
+slot of the shared page's `export_pins` (8 slots), owned through an
+open-file-description lock on byte `1 + slot` of `<main>-repl/producer`
+(byte 0 is the producer lease), holding a floor. While any slot has a floor
+whose byte a live descriptor holds, no cut deletes a retired sidecar. The
+export clears its floor and closes its descriptor when it returns or fails;
+a floor whose byte nobody holds is an export that died, and the next
+deletion clears it. Pins are not persisted: an opener that has the set alone
+clears the shared page, and with it every pin. With all 8 slots taken an
+export returns `Busy`.
 
 An export given a standby name registers it at k in the cut's own state
 store, so no later cut reclaims envelope k+1 onward before the standby

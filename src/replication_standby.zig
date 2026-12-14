@@ -109,6 +109,7 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const position_path = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_position_name, .{bootstrap_dir}, 0) catch return error.Io;
     const record = try readBootstrapPosition(position_path);
+    try checkBootstrapPrepared(bootstrap_dir, &record);
 
     for ([_][]const u8{ "", "-wal", "-shm" }) |suffix| {
         const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ main_path, suffix }, 0) catch return error.Io;
@@ -172,6 +173,47 @@ pub fn checkNode(main_path: []const u8) Error!void {
 fn refuseCopy(main_path: []const u8, why: []const u8) Error {
     filesystem.setDetail(error.ReplicationNeedsBootstrap, "{s} cannot open as a standby: {s}; create it again from a bootstrap", .{ main_path, why });
     return error.ReplicationNeedsBootstrap;
+}
+
+/// The bootstrap's `prepared` file (#414): required, also with no record.
+/// Every bootstrap an export writes has it, and no build without it
+/// shipped one, so a bootstrap without it is incomplete
+/// (`ReplicationNeedsBootstrap`), never one with no open prepare. It must
+/// name the position's history and k, and its records must pass the
+/// envelope's record checks against the position's cut. A standby keeps
+/// no records yet (#416), so a bootstrap whose open set is not empty is
+/// refused rather than imported without it.
+fn checkBootstrapPrepared(bootstrap_dir: []const u8, record: *const Record) Error!void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_prepared_name, .{bootstrap_dir}, 0) catch return error.Io;
+    const fd = sidecar_module.libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    if (fd < 0) {
+        if (std.c._errno().* != sys.ENOENT) return error.Io;
+        // Test mutation: a missing file read as an empty open set.
+        if (cwal.fault.mutated("bootprep-absent-ok")) return;
+        filesystem.setDetail(error.ReplicationNeedsBootstrap, "{s} has no {s} file: export the bootstrap again", .{ bootstrap_dir, sidecar_module.bootstrap_prepared_name });
+        return error.ReplicationNeedsBootstrap;
+    }
+    defer _ = sys.close(fd);
+    const size = sidecar_module.fileSize(fd) orelse return error.Io;
+    const bytes = std.heap.c_allocator.alloc(u8, std.math.cast(usize, size) orelse return error.NoMemory) catch return error.NoMemory;
+    defer std.heap.c_allocator.free(bytes);
+    try sidecar_module.readExact(fd, bytes, 0);
+    var slots: u32 = 0;
+    var page_sizes: [format.max_slot + 1]u32 = @splat(0);
+    for (record.cut.slice()) |member| {
+        slots |= @as(u32, 1) << @intCast(member.slot);
+        page_sizes[member.slot] = member.page_size;
+    }
+    const view = format.decodeBootstrapPrepared(bytes, record.history_id, record.k, slots, &page_sizes) catch |err| return switch (err) {
+        error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
+        error.ReplicationFormatCorrupt => error.ReplicationNeedsBootstrap,
+    };
+    // Test mutation: open prepares dropped at import.
+    if (view.count != 0 and !cwal.fault.mutated("bootprep-open-dropped")) {
+        filesystem.setDetail(error.ReplicationNeedsBootstrap, "{s} holds {d} open prepared transactions at its cut, which a standby cannot import yet: export again once they are resolved", .{ bootstrap_dir, view.count });
+        return error.ReplicationNeedsBootstrap;
+    }
 }
 
 fn readBootstrapPosition(path: [:0]const u8) Error!Record {

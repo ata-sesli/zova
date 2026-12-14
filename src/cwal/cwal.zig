@@ -2701,8 +2701,8 @@ const snap_page_size = 16384;
 /// (`pinWriteLock`); a build that still takes it would wait on every pin.
 /// 7: `repl` (#358), so that a build without replication never shares a
 /// replicated set's page. 8: `Data.holds` (#401). 9: the cut announcement
-/// and owed tokens in `repl` (#411).
-pub const snap_layout: u32 = 9;
+/// and owed tokens in `repl` (#411). 10: export pins in `repl` (#414).
+pub const snap_layout: u32 = 10;
 
 comptime {
     std.debug.assert(@sizeOf(Entry) == 32);
@@ -2724,7 +2724,7 @@ comptime {
     std.debug.assert(@offsetOf(Data, "holds") == 4792);
     std.debug.assert(@offsetOf(SnapPage, "stamps") == 10288);
     std.debug.assert(@offsetOf(SnapPage, "repl") == 12024);
-    std.debug.assert(@sizeOf(ReplShared) == 592);
+    std.debug.assert(@sizeOf(ReplShared) == 656);
     std.debug.assert(@offsetOf(SnapPage, "repl") + @offsetOf(ReplShared, "standby_applied_k") == 12304);
     std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
 }
@@ -4143,16 +4143,39 @@ pub const Conn = struct {
     /// fails. Preconditions as `replCut`; `copy` runs no SQL on this
     /// connection. `standby_name`: a standby name the cut's state store
     /// registers at k for retention (#364). Returns k.
+    ///
+    /// Then (#414, decisions 7.5 point 3) `context.prepared(history_id, k,
+    /// records)` with a `prepared` record for every transaction in O_k, the
+    /// open set the cut stored, ascending by xid, its images read from the
+    /// live sidecar or else the retired one. The export pins a floor of k
+    /// under the history lock before it takes the cut (`pinExport`), so no
+    /// cut deletes a retired sidecar the export still reads
+    /// (`deleteRetired`), and releases it when it returns or fails. The
+    /// images are read without the history lock. `Busy` while
+    /// `repl_source.max_export_pins` exports run.
     pub fn replExport(conn: *Conn, context: anytype, standby_name: ?[]const u8) !u64 {
         const r = conn.repl orelse return error.ProtocolViolation;
         if (conn.mode != .cwal or conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         _ = try r.lock(true);
         var locked = true;
         defer if (locked) r.unlock();
+        // Test mutation: pin after the cut, once the lock is released.
+        const pin_late = fault.mutated("export-pin-late");
+        var pin: ?ExportPin = null;
+        defer if (pin) |p| conn.unpinExport(r, p);
+        if (!pin_late) pin = try conn.pinExport(r, r.state.durable_k + 1);
         var members: [max_members]?repl_history.Member = @splat(null);
         const k = try conn.replCutOpen(r, &members, standby_name);
         defer conn.rollbackOpen();
         const history_id = r.state.history_id;
+        // O_k, as the cut stored it.
+        var open_set: [max_holds]Xid = undefined;
+        var open_count: usize = 0;
+        if (!fault.mutated("export-no-open-set")) {
+            const stored = r.state.openSet();
+            @memcpy(open_set[0..stored.len], stored);
+            open_count = stored.len;
+        }
         // The page size the cut wrote (its archive's): an empty WAL's
         // wal-index header carries none.
         var list: [max_members]ExportMember = undefined;
@@ -4164,9 +4187,94 @@ pub const Conn = struct {
         }
         r.unlock();
         locked = false;
+        test_delay.hit("export-cut-unlocked");
+        if (pin_late) {
+            _ = try r.lock(true);
+            defer r.unlock();
+            pin = try conn.pinExport(r, k);
+        }
 
         try context.copy(conn.db, history_id, k, list[0..n]);
+
+        test_delay.hit("export-before-images");
+        var records: CutRecords = .{};
+        defer records.deinit();
+        for (open_set[0..open_count], 0..) |*xid, i| {
+            const record = try conn.preparedRecord(xid, &records, i);
+            records.list.append(std.heap.c_allocator, .{ .prepared = record }) catch return error.Io;
+        }
+        try context.prepared(history_id, k, records.list.items);
         return k;
+    }
+
+    /// A bootstrap export's pin (#414): slot `slot` of
+    /// `repl_source.Shared.export_pins`, owned through the OFD lock that
+    /// `fd` holds on its byte of the producer lease file.
+    pub const ExportPin = struct { fd: c_int, slot: u8 };
+
+    fn leasePath(buf: []u8, r: *repl_source.Source) Error![:0]u8 {
+        return std.fmt.bufPrintSentinel(buf, "{s}/" ++ repl_source.producer_lease_name, .{r.dir}, 0) catch error.Io;
+    }
+
+    /// Under the history lock: take a free pin slot, one whose byte no
+    /// open file description holds (a slot a dead export left is free),
+    /// and publish `floor` in it. `Busy` when every slot is held.
+    fn pinExport(conn: *Conn, r: *repl_source.Source, floor: u64) ReplError!ExportPin {
+        _ = conn;
+        std.debug.assert(r.depth > 0 and floor != 0);
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const fd = repl_source.openFile(try leasePath(&buf, r), sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o644);
+        if (fd < 0) return error.Io;
+        for (0..repl_source.max_export_pins) |i| {
+            // Test mutation: take slot 0 without its lock.
+            if (fault.mutated("export-pin-slot-shared")) {
+                @atomicStore(u64, &r.shared.export_pins[0], floor, .seq_cst);
+                return .{ .fd = fd, .slot = 0 };
+            }
+            if (!ofd.tryLock(fd, repl_source.exportPinByte(i), .exclusive)) continue;
+            @atomicStore(u64, &r.shared.export_pins[i], floor, .seq_cst);
+            return .{ .fd = fd, .slot = @intCast(i) };
+        }
+        _ = sys.close(fd);
+        return error.Busy;
+    }
+
+    /// Release `pin`: zero its floor, then drop its byte (closing the
+    /// descriptor), so no later owner's floor is zeroed. Needs no lock.
+    fn unpinExport(conn: *Conn, r: *repl_source.Source, pin: ExportPin) void {
+        _ = conn;
+        // Test mutation: a pin never released.
+        if (fault.mutated("export-pin-kept")) return;
+        @atomicStore(u64, &r.shared.export_pins[pin.slot], 0, .seq_cst);
+        _ = sys.close(pin.fd);
+    }
+
+    /// Under the history lock: whether a live export holds a pin. A slot
+    /// with a floor whose byte no open file description holds belongs to
+    /// an export that died: its floor is zeroed. A failed query counts as
+    /// a live pin.
+    fn exportPinned(conn: *Conn, r: *repl_source.Source) bool {
+        _ = conn;
+        std.debug.assert(r.depth > 0);
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var fd: c_int = -1;
+        defer if (fd >= 0) {
+            _ = sys.close(fd);
+        };
+        for (0..repl_source.max_export_pins) |i| {
+            if (@atomicLoad(u64, &r.shared.export_pins[i], .seq_cst) == 0) continue;
+            if (fd < 0) {
+                const path = leasePath(&buf, r) catch return true;
+                fd = repl_source.openFile(path, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+                if (fd < 0) return true;
+            }
+            // A fresh description: this handle's own export counts as held.
+            if (ofd.heldElsewhere(fd, repl_source.exportPinByte(i))) return true;
+            // Test mutation: a dead export's pin is never reclaimed.
+            if (fault.mutated("export-pin-no-reclaim")) return true;
+            @atomicStore(u64, &r.shared.export_pins[i], 0, .seq_cst);
+        }
+        return false;
     }
 
     /// Envelope k of the source history, in `allocator`'s memory.
@@ -8532,11 +8640,16 @@ pub const Conn = struct {
     /// - the page has no hold of `xid`, read under the page lock: a hold
     ///   still there (a resolution between retiring and releasing it) is in
     ///   the snapshot of the next cut, which reads its images;
-    /// - (R3, #414: no pinned export has a floor at or before that
-    ///   envelope; `exportPinned` goes here.)
+    /// - no live export holds a pin (#414, `exportPinned`). Decisions 7.5
+    ///   keep the sidecar only from a pin whose floor is at or before the
+    ///   envelope that removed `xid`; which envelope that was is not
+    ///   recorded, so any live pin keeps every retired sidecar until it is
+    ///   released (a stricter form of the rule).
     /// Best effort: what stays is removed by a later call.
     pub fn deleteRetired(conn: *Conn, r: *repl_source.Source) void {
         std.debug.assert(r.depth > 0);
+        // Test mutation: deletion ignores export pins.
+        if (!fault.mutated("export-pin-ignored") and conn.exportPinned(r)) return;
         var ids: [64]Xid = undefined;
         const n = scanRetired(conn.paths[0], &ids) catch return;
         var removed = false;

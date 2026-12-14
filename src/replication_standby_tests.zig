@@ -168,6 +168,10 @@ const Source = struct {
         sidecar_module.encodeBootstrapPosition(&record, &bytes);
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         try writeFile(try std.fmt.bufPrintSentinel(&buffer, "{s}/position", .{dir}, 0), &bytes);
+        // Its open set (#414): none.
+        var prepared: [format.bootstrapPreparedLen(&.{})]u8 = undefined;
+        format.encodeBootstrapPrepared(history, source.k, &.{}, &prepared);
+        try writeFile(try std.fmt.bufPrintSentinel(&buffer, "{s}/prepared", .{dir}, 0), &prepared);
     }
 
     /// The cut at k = 0 for a standby made from main's current image.
