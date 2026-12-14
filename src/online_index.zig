@@ -1,8 +1,8 @@
 //! Online index build (#412, I1): an ordinary SQLite index built in index
 //! key order while writers keep writing, driven by the table's change
-//! tracking log (#408). Internal: the public API is I4 (#419); deferred
-//! uniqueness is I2 (#415); CWAL, replication, crash resume and cancellation
-//! are I3 (#417).
+//! tracking log (#408), with deferred uniqueness (#415, I2). Internal: the
+//! public API is I4 (#419); CWAL, replication, crash resume and
+//! cancellation are I3 (#417).
 //!
 //! The index exists from the start as a partial index whose predicate is the
 //! coverage `[W AND] entry < bound`: SQLite itself maintains every entry
@@ -23,7 +23,37 @@
 //!           [bound, hi) of rows not changed since the snapshot plus the
 //!           pending entries below `hi`, popped in entry order from the
 //!           backlog index, and widens the coverage to `hi`. The last batch
-//!           installs the target statement.
+//!           installs the target statement (for UNIQUE, without UNIQUE).
+//!
+//! Deferred uniqueness (CREATE UNIQUE INDEX): writers may add duplicate keys
+//! until the index is declared UNIQUE, so the build checks for them, as an
+//! offline CREATE UNIQUE INDEX does, and refuses with `Constraint`. A key
+//! with a NULL column is distinct from every other; keys compare with the
+//! index's collations; rows outside a partial index's WHERE do not count.
+//!
+//!   early : `start` checks the first snapshot's run for adjacent equal
+//!           keys: duplicates already there fail the start.
+//!   scan  : after the last batch (index complete, still not UNIQUE, phase
+//!           `building`, consumer kept), one read transaction reads the log
+//!           head V and groups the index, through itself in its order, for
+//!           a key with two entries. A duplicate is then either there at V
+//!           between rows unchanged since, which the scan finds, or has a
+//!           row changed after V.
+//!   late  : rounds in read transactions probe the rows changed since V or
+//!           the last round: each present row's key, counted in the index.
+//!           When the window left fits a batch, stops shrinking (writers
+//!           outpace the probes), or `max_late_rounds` rounds have run, the
+//!           final write transaction probes the rest and declares UNIQUE
+//!           (from then on SQLite enforces it). It is a batch for the
+//!           costs, pauses and state, and starts the `finishing` phase.
+//!   refuse: one write transaction drops the index and its state row, then
+//!           the consumer and owned tracking go. The drop frees the index's
+//!           pages under the write lock, O(index pages), not held to the
+//!           batch budget; I3's bounded cancellation replaces it (#417).
+//!
+//! A consumer expiry during the checks scans again. The durable state does
+//! not change: until the declaration, the row is in phase `building` with
+//! the UNIQUE target statement, and the index is a valid non-unique one.
 //!
 //! A changed row's run entry is stale, so the changed-row table keeps every
 //! row changed since the snapshot (popped or not) for the whole build. Its
@@ -46,7 +76,9 @@
 //! `_zova_index_build:<index>` (the public API refuses `_zova_` consumer
 //! names). Every writer of the table during a build needs a tracker (a Zova
 //! 2.0 handle). Untracking or resetting the table fails the build at its
-//! next batch; a consumer expiry (budgets, lag) only snapshots again. At
+//! next batch; a consumer expiry (budgets, lag) only snapshots again, up
+//! to `Options.max_snapshots` snapshots per execution, then fails the build
+//! with `Expired`. At
 //! the end, owned tracking passes to another build of the table, stays if
 //! someone else registered a consumer, and is removed otherwise.
 //!
@@ -193,9 +225,6 @@ pub const Mutation = enum {
     /// `no-index-row-check`: an index statement update may change no
     /// catalog row.
     no_index_row_check,
-    /// `unique-allowed`: a build starts for CREATE UNIQUE INDEX and builds
-    /// the index without its uniqueness.
-    unique_allowed,
     /// `any-schema`: a build starts for an index named in a schema other
     /// than main, and builds it in main.
     any_schema,
@@ -270,6 +299,39 @@ pub const Mutation = enum {
     /// `consumer-prefix-open`: an application may register a tracking
     /// consumer whose name starts with `_zova_`.
     consumer_prefix_open,
+    /// `unique-early-skipped`: `start` does not check the first snapshot
+    /// for duplicate keys; the scan after the last batch refuses them.
+    unique_early_skipped,
+    /// `unique-scan-skipped`: the scan after the last batch finds no
+    /// duplicate.
+    unique_scan_skipped,
+    /// `unique-late-skipped`: rows changed after the scan are not probed.
+    unique_late_skipped,
+    /// `unique-late-from-head`: the probes start at the log head read after
+    /// the scan, not at the scan's own revision.
+    unique_late_from_head,
+    /// `unique-nulls-counted`: keys with a NULL column count as equal.
+    unique_nulls_counted,
+    /// `unique-ignores-where`: the checks ignore a partial index's WHERE.
+    unique_ignores_where,
+    /// `unique-binary-compare`: the checks compare keys without the index's
+    /// collations.
+    unique_binary_compare,
+    /// `unique-declared-on-violation`: a refused build declares the index
+    /// UNIQUE anyway.
+    unique_declared_on_violation,
+    /// `unique-no-rescan-on-expiry`: a consumer expiry during the checks
+    /// re-registers and continues the probes instead of scanning again.
+    unique_no_rescan_on_expiry,
+    /// `unique-round-from-head`: a probe round's watermark is the log head
+    /// read after the round, not the round's own revision.
+    unique_round_from_head,
+    /// `unique-rounds-unbounded`: probe rounds go on while the window left
+    /// exceeds a batch, however many there are and whether it shrinks.
+    unique_rounds_unbounded,
+    /// `snapshots-unbounded`: consumer expiries take snapshots beyond
+    /// `max_snapshots`.
+    snapshots_unbounded,
 };
 
 /// Test-only: the mutation of code that runs without a build's options
@@ -296,6 +358,15 @@ pub const Options = struct {
     /// no lock held, where `lock` is the batch's and its ack's write-lock
     /// time. 100: no pause.
     max_duty_percent: u8 = 50,
+    /// Snapshots one execution of the build may take (at least 1): the
+    /// first, plus one per consumer expiry (an I1 snapshot from the bound,
+    /// or a unique build's scan again). Probe rounds take none. When an
+    /// expiry finds them spent, the build fails with `Expired` and leaves
+    /// what any failed build leaves: its state row, its valid partial (or
+    /// complete, not yet UNIQUE) index, its consumer and owned tracking,
+    /// for I3's cancellation (#417). Not stored: a new execution starts
+    /// with the whole budget.
+    max_snapshots: u32 = 8,
     mutation: Mutation = .none,
 };
 
@@ -327,6 +398,32 @@ pub const Stats = struct {
     construct_ns: u64 = 0,
     state_ns: u64 = 0,
     commit_ns: u64 = 0,
+    /// Deferred uniqueness: the scans of the complete index (one, plus one
+    /// per consumer expiry during the checks) and their read time; the
+    /// probe rounds in read transactions, the rounds cut short (the final
+    /// transaction probed a window that had not shrunk to a batch), and
+    /// the rows probed in rounds and in the final transaction.
+    unique_scans: u64 = 0,
+    unique_scan_ns: u64 = 0,
+    late_rounds: u64 = 0,
+    late_forced: u64 = 0,
+    late_probes: u64 = 0,
+    late_probe_ns: u64 = 0,
+};
+
+/// Where a unique build found duplicate keys.
+pub const Violation = struct {
+    pub const At = enum {
+        /// The first snapshot, in `start`.
+        early,
+        /// The scan of the complete index.
+        scan,
+        /// A row changed after the scan.
+        late,
+    };
+    at: At,
+    /// The duplicate key, as SQL literals (owned).
+    key: [][]u8,
 };
 
 /// The latest batch's costs, for measurements (`Build.last`).
@@ -402,6 +499,15 @@ const Affinity = enum {
 };
 
 pub const Build = struct {
+    /// A unique build, after its last batch, scans the complete index for
+    /// duplicate keys (`scan`, a read transaction), probes the rows changed
+    /// since the scan (`late`, rounds in read transactions, then the final
+    /// write transaction that declares UNIQUE).
+    pub const Phase = enum { batches, scan, late };
+
+    /// Probe rounds before the final transaction probes what is left.
+    pub const max_late_rounds = 16;
+
     allocator: std.mem.Allocator,
     db: *sqlite.Database,
     tracker: *Tracker,
@@ -417,6 +523,26 @@ pub const Build = struct {
     head_sql: []const u8 = "",
     /// The finished index's stored statement.
     target_sql: []const u8 = "",
+    /// What the last batch stores: the target without UNIQUE.
+    full_sql: []const u8 = "",
+    /// CREATE UNIQUE INDEX: declared only after the checks (`phase`).
+    unique: bool = false,
+    /// The index's key columns: the first `keys` of `columns`.
+    keys: usize = 0,
+    phase: Phase = .batches,
+    /// The scan's log revision, then the end of the last probe round.
+    late_from: i64 = 0,
+    /// The previous probe round's window (rows); 0 before the first.
+    late_window: i64 = 0,
+    /// The duplicate key that refuses a unique build.
+    violation: ?Violation = null,
+    /// The refused build's index and state are gone (`refuse`); until then
+    /// each step tries again.
+    refused: bool = false,
+    /// Snapshots taken against `Options.max_snapshots`.
+    snapshots_taken: u32 = 0,
+    /// The snapshots were spent: every step fails with `Expired`.
+    exhausted: bool = false,
     /// The index's statement as the build last stored it.
     stored_sql: []const u8 = "",
     /// The target's WHERE text.
@@ -462,6 +588,7 @@ pub const Build = struct {
         if (options.mutation != .no_option_check) {
             if (options.min_batch == 0 or options.min_batch > options.max_batch or options.batch_budget_us == 0) return error.InvalidArgument;
             if (options.max_duty_percent == 0 or options.max_duty_percent > 100) return error.InvalidArgument;
+            if (options.max_snapshots == 0) return error.InvalidArgument;
         }
         var poll: ShortPoll = undefined;
         try poll.install(db, options.mutation);
@@ -469,8 +596,6 @@ pub const Build = struct {
         var parsed = try parseCreateIndex(allocator, sql);
         defer parsed.deinit(allocator);
         const p = &parsed;
-        // Deferred uniqueness is I2 (#415).
-        if (p.unique and options.mutation != .unique_allowed) return error.Unsupported;
         if (p.schema) |s| if (options.mutation != .any_schema and !std.ascii.eqlIgnoreCase(s, "main")) return error.InvalidArgument;
 
         const self = try allocator.create(Build);
@@ -504,7 +629,10 @@ pub const Build = struct {
         }
         self.name = try allocator.dupe(u8, p.name);
         self.head_sql = try std.mem.concat(allocator, u8, &.{ "CREATE INDEX ", p.head });
-        self.target_sql = try std.mem.concat(allocator, u8, &.{ "CREATE INDEX ", p.full });
+        self.full_sql = try std.mem.concat(allocator, u8, &.{ "CREATE INDEX ", p.full });
+        self.target_sql = try std.mem.concat(allocator, u8, &.{ if (p.unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ", p.full });
+        self.unique = p.unique;
+        self.keys = p.items.len;
         if (p.where) |w| self.where = try allocator.dupe(u8, w);
         self.consumer = try std.mem.concat(allocator, u8, &.{ consumer_prefix, p.name });
 
@@ -540,7 +668,18 @@ pub const Build = struct {
             self.lists_owned = true;
         }
 
+        self.snapshots_taken = 1;
         try self.snapshot();
+        // Duplicate keys already there fail the start, as they fail an
+        // offline CREATE UNIQUE INDEX; the errdefers above drop the empty
+        // index, the consumer and owned tracking.
+        if (self.unique and options.mutation != .unique_early_skipped) {
+            if (try self.firstDuplicate(.early)) |key| {
+                self.dropTemp() catch {};
+                self.violation = .{ .at = .early, .key = key };
+                return error.Constraint;
+            }
+        }
         return self;
     }
 
@@ -557,7 +696,9 @@ pub const Build = struct {
         a.free(self.table);
         a.free(self.head_sql);
         a.free(self.target_sql);
+        a.free(self.full_sql);
         a.free(self.stored_sql);
+        if (self.violation) |v| freeLiterals(a, v.key);
         if (self.where) |w| a.free(w);
         freeColumns(a, self.columns);
         freeColumns(a, self.key);
@@ -585,6 +726,8 @@ pub const Build = struct {
     /// steps finds the build as between any two batches.
     pub fn step(self: *Build) Error!bool {
         if (self.done) return true;
+        if (self.refused) return error.Constraint;
+        if (self.exhausted) return error.Expired;
         const now = monotonicNs();
         var paused: u64 = 0;
         var pause_at: u64 = 0;
@@ -600,16 +743,42 @@ pub const Build = struct {
         var poll: ShortPoll = undefined;
         try poll.install(self.db, self.options.mutation);
         defer poll.restore();
+        if (self.violation != null) return self.refuse();
+        if (self.unique) {
+            // The checks without the write lock. A consumer expiry during
+            // them scans again: the log no longer holds every change since
+            // the scan.
+            const checked = self.checkUnlocked() catch |err| switch (err) {
+                error.Expired => {
+                    try self.checksExpired();
+                    return false;
+                },
+                else => return err,
+            };
+            switch (checked) {
+                .round => return false,
+                .duplicate => |found| {
+                    self.violation = .{ .at = found.at, .key = found.key };
+                    return self.refuse();
+                },
+                .locked => {},
+            }
+        }
         const t0 = monotonicNs();
-        const last = self.batchOnce() catch |err| switch (err) {
+        const last = (if (self.phase == .late) self.declareOnce() else self.batchOnce()) catch |err| switch (err) {
             // The consumer expired (budgets, lag): the log no longer holds
             // every change since the snapshot, so snapshot again from the
             // bound.
             error.Expired => {
+                if (self.phase != .batches) {
+                    try self.checksExpired();
+                    return false;
+                }
                 if (self.options.mutation == .expired_skips_snapshot) {
                     self.consumed = try self.tracker.register(self.id, self.consumer, .{}, tracking_time.nowMs());
                     return false;
                 }
+                try self.takeSnapshot();
                 try self.snapshot();
                 return false;
             },
@@ -630,8 +799,12 @@ pub const Build = struct {
         self.stats.total_batch_ns += elapsed;
         self.stats.max_batch_ns = @max(self.stats.max_batch_ns, elapsed);
         self.adapt(elapsed);
+        // The final transaction found a duplicate and rolled back.
+        if (self.violation != null) return self.refuse();
         // The batch's changes are in the index: release them for reclaim.
-        if (!last) {
+        // After a unique build's last batch the checks follow.
+        const checks_next = last and self.unique and self.phase == .batches;
+        if (!last or checks_next) {
             const ack_t0 = monotonicNs();
             self.tracker.ack(self.id, self.consumer, self.consumed, tracking_time.nowMs()) catch |err| switch (err) {
                 error.Expired, error.IncarnationChanged => {},
@@ -641,6 +814,11 @@ pub const Build = struct {
             const ack = end - ack_t0;
             self.stats.ack_ns += ack;
             self.last.ack_ns = ack;
+            if (checks_next) {
+                // The scan holds no lock: no pause before it.
+                self.phase = .scan;
+                return false;
+            }
             // Writers are active: leave them the lock for a while.
             if (self.saw_writes or self.options.mutation == .pause_always) {
                 const d: u64 = self.options.max_duty_percent;
@@ -1031,7 +1209,9 @@ pub const Build = struct {
             break :blk try self.setIndexSql(coverage, null);
         } else try self.setIndexSql(null, null);
         errdefer a.free(stored);
-        const owns = try self.writeState(consumed, hi == null);
+        // A unique build's last batch leaves the phase `building`: the
+        // checks still need its consumer.
+        const owns = try self.writeState(consumed, hi == null and !self.unique);
         const t4 = monotonicNs();
         try db.commit();
         const t5 = monotonicNs();
@@ -1149,7 +1329,11 @@ pub const Build = struct {
     }
 
     fn literalRow(self: *Build, stmt: *sqlite.Statement) Error![][]u8 {
-        const m = self.columns.len;
+        return self.literalColumns(stmt, self.columns.len);
+    }
+
+    /// The first `m` columns of `stmt`'s row (SQL literals), owned.
+    fn literalColumns(self: *Build, stmt: *sqlite.Statement, m: usize) Error![][]u8 {
         const out = try self.allocator.alloc([]u8, m);
         var filled: usize = 0;
         errdefer {
@@ -1175,11 +1359,19 @@ pub const Build = struct {
     }
 
     /// Store the index's statement: with coverage `coverage`, or the target
-    /// (null). Also moves its row to `table` when given. The schema version
-    /// bump makes every connection reparse.
+    /// without UNIQUE (null). Also moves its row to `table` when given.
     fn setIndexSql(self: *Build, coverage: ?[]const u8, table: ?[]const u8) Error![]u8 {
-        const db = self.db;
         const a = self.allocator;
+        const text = if (coverage) |cov| try std.mem.concat(a, u8, &.{ self.head_sql, " WHERE ", cov }) else try a.dupe(u8, self.full_sql);
+        errdefer a.free(text);
+        try self.storeIndexSql(text, table);
+        return text;
+    }
+
+    /// Store `text` as the index's statement. The schema version bump makes
+    /// every connection reparse.
+    fn storeIndexSql(self: *Build, text: []const u8, table: ?[]const u8) Error!void {
+        const db = self.db;
         var version: i64 = 0;
         {
             var stmt = try db.prepare("pragma main.schema_version");
@@ -1187,8 +1379,6 @@ pub const Build = struct {
             if (try stmt.step() != .row) return error.SqliteError;
             version = stmt.columnInt64(0);
         }
-        const text = if (coverage) |cov| try std.mem.concat(a, u8, &.{ self.head_sql, " WHERE ", cov }) else try a.dupe(u8, self.target_sql);
-        errdefer a.free(text);
         _ = c.sqlite3_db_config(db.handle, c.SQLITE_DBCONFIG_WRITABLE_SCHEMA, @as(c_int, 1), @as(?*c_int, null));
         defer _ = c.sqlite3_db_config(db.handle, c.SQLITE_DBCONFIG_WRITABLE_SCHEMA, @as(c_int, 0), @as(?*c_int, null));
         {
@@ -1203,7 +1393,386 @@ pub const Build = struct {
         var buf: [64]u8 = undefined;
         const bump = std.fmt.bufPrintSentinel(&buf, "pragma main.schema_version = {d}", .{version + 1}, 0) catch unreachable;
         try db.exec(bump);
-        return text;
+    }
+
+    // -------------------------------------------------------- uniqueness
+
+    const Checked = union(enum) {
+        /// The step's work is done, without the write lock.
+        round,
+        /// The step goes on to its write transaction.
+        locked,
+        duplicate: struct { at: Violation.At, key: [][]u8 },
+    };
+
+    /// A unique build's work without the write lock. After its last batch,
+    /// one step scans
+    /// the complete index; then each step probes, in a read transaction,
+    /// the rows changed since the scan or the last round, until the window
+    /// left fits a batch, stops shrinking, or `max_late_rounds` rounds have
+    /// run; the final transaction (`declareOnce`) probes the rest.
+    fn checkUnlocked(self: *Build) Error!Checked {
+        switch (self.phase) {
+            .batches => return .locked,
+            .scan => {
+                if (try self.scanOnce()) |key| return .{ .duplicate = .{ .at = .scan, .key = key } };
+                return .round;
+            },
+            .late => return self.lateRound(),
+        }
+    }
+
+    /// The scan: in one read transaction, the log head V and the first
+    /// duplicate key of the complete index. Every duplicate is then either
+    /// there at V between rows unchanged since, which the scan finds, or
+    /// has a row changed after V, which a probe finds.
+    fn scanOnce(self: *Build) Error!?[][]u8 {
+        const db = self.db;
+        const t0 = monotonicNs();
+        try db.begin();
+        errdefer db.rollback() catch {};
+        _ = try self.indexRoot();
+        const window = try self.tracker.window(self.id, self.consumer);
+        const key = if (self.options.mutation == .unique_scan_skipped) null else try self.firstDuplicate(.scan);
+        errdefer if (key) |k| freeLiterals(self.allocator, k);
+        try db.commit();
+        self.stats.unique_scans += 1;
+        self.stats.unique_scan_ns += monotonicNs() - t0;
+        if (key != null) return key;
+        self.late_from = window.head;
+        if (self.options.mutation == .unique_late_from_head) self.late_from = (try self.tracker.window(self.id, self.consumer)).head;
+        self.late_window = 0;
+        self.phase = .late;
+        return null;
+    }
+
+    /// One probe round in a read transaction, or `locked` when the final
+    /// transaction should probe what is left. A row whose last change a
+    /// round probed keeps its key, so a duplicate it is part of was there
+    /// at that round's snapshot.
+    fn lateRound(self: *Build) Error!Checked {
+        const db = self.db;
+        try db.begin();
+        errdefer db.rollback() catch {};
+        const window = try self.tracker.window(self.id, self.consumer);
+        const n = try self.lateCount(self.late_from, window.head);
+        const stalled = self.late_window != 0 and n >= self.late_window;
+        const capped = self.options.mutation != .unique_rounds_unbounded and (stalled or self.stats.late_rounds >= max_late_rounds);
+        if (n <= self.batch or capped) {
+            try db.commit();
+            if (n > self.batch) self.stats.late_forced += 1;
+            return .locked;
+        }
+        const t0 = monotonicNs();
+        const key = try self.firstLate(self.late_from, window.head);
+        errdefer if (key) |k| freeLiterals(self.allocator, k);
+        try db.commit();
+        self.stats.late_rounds += 1;
+        self.stats.late_probes += @intCast(n);
+        self.stats.late_probe_ns += monotonicNs() - t0;
+        if (key) |k| return .{ .duplicate = .{ .at = .late, .key = k } };
+        // Only through the changes the round's snapshot covered.
+        self.late_from = window.head;
+        if (self.options.mutation == .unique_round_from_head) self.late_from = (try self.tracker.window(self.id, self.consumer)).head;
+        self.late_window = n;
+        return .round;
+    }
+
+    /// The final transaction: probe the rows changed since the last round
+    /// and, without a duplicate, declare the index UNIQUE and start the
+    /// `finishing` phase, as an I1 build's last batch does. Its time is a
+    /// batch's (`hold_ns`, `BatchCosts`, the probes as reconcile). A
+    /// duplicate rolls it back and sets `violation`.
+    fn declareOnce(self: *Build) Error!bool {
+        const db = self.db;
+        const a = self.allocator;
+        self.last = .{ .target = self.batch };
+        const asked = monotonicNs();
+        try db.beginDeclared(Footprint.main);
+        const held = monotonicNs();
+        self.last.wait_ns = held - asked;
+        self.last.held_at_ns = held;
+        var open = true;
+        errdefer if (open) db.rollback() catch {};
+        _ = try self.indexRoot();
+        const t1 = monotonicNs();
+        const window = try self.tracker.window(self.id, self.consumer);
+        const n = try self.lateCount(self.late_from, window.head);
+        const key = try self.firstLate(self.late_from, window.head);
+        const t2 = monotonicNs();
+        var owns = self.owns_tracking;
+        if (key) |k| {
+            open = false;
+            db.rollback() catch |err| {
+                freeLiterals(a, k);
+                return err;
+            };
+            self.violation = .{ .at = .late, .key = k };
+        } else {
+            try self.storeIndexSql(self.target_sql, null);
+            owns = try self.writeState(window.head, true);
+        }
+        const t4 = monotonicNs();
+        if (key == null) {
+            try db.commit();
+            open = false;
+        }
+        const t5 = monotonicNs();
+        self.hold_ns = t5 - held;
+        self.last.reconcile_ns = t2 - t1;
+        self.last.state_ns = (t1 - held) + (t4 - t2);
+        self.last.commit_ns = t5 - t4;
+        self.last.hold_ns = self.hold_ns;
+        self.last.changes = n;
+        self.stats.wait_total_ns += self.last.wait_ns;
+        self.stats.reconcile_ns += self.last.reconcile_ns;
+        self.stats.state_ns += self.last.state_ns;
+        self.stats.commit_ns += self.last.commit_ns;
+        self.stats.late_probes += @intCast(n);
+        self.stats.late_probe_ns += t2 - t1;
+        self.saw_writes = n > 0;
+        if (key == null) {
+            const stored = try a.dupe(u8, self.target_sql);
+            a.free(self.stored_sql);
+            self.stored_sql = stored;
+            self.consumed = window.head;
+            self.owns_tracking = owns;
+        }
+        return true;
+    }
+
+    /// Count a snapshot replacing an expired one against `max_snapshots`;
+    /// `Expired` when they are spent.
+    fn takeSnapshot(self: *Build) Error!void {
+        if (self.snapshots_taken >= self.options.max_snapshots and self.options.mutation != .snapshots_unbounded) {
+            self.exhausted = true;
+            return error.Expired;
+        }
+        self.snapshots_taken += 1;
+    }
+
+    /// A consumer expiry during the checks: register again at the head and
+    /// scan again.
+    fn checksExpired(self: *Build) Error!void {
+        try self.takeSnapshot();
+        self.consumed = try self.tracker.register(self.id, self.consumer, .{}, tracking_time.nowMs());
+        if (self.options.mutation == .unique_no_rescan_on_expiry and self.phase == .late) {
+            self.late_from = self.consumed;
+            return;
+        }
+        self.phase = .scan;
+        self.late_window = 0;
+    }
+
+    /// Refuse a unique build with `Constraint`: one write transaction drops
+    /// the index and the build state row (passing owned tracking to another
+    /// build of the table first); then the consumer and owned tracking go.
+    /// The drop frees the index's pages under the write lock, O(index
+    /// pages), and is not held to the batch budget; I3's bounded
+    /// cancellation replaces it (#417).
+    fn refuse(self: *Build) Error!bool {
+        const db = self.db;
+        {
+            try db.beginDeclared(Footprint.main);
+            errdefer db.rollback() catch {};
+            _ = try self.indexRoot();
+            self.owns_tracking = try self.writeState(self.consumed, true);
+            if (self.options.mutation == .unique_declared_on_violation) {
+                try self.storeIndexSql(self.target_sql, null);
+            } else {
+                const sql = try self.render(writeDropIndexOnly, .{});
+                defer self.allocator.free(sql);
+                try db.exec(sql);
+            }
+            const sql = try self.render(writeFinish, .{});
+            defer self.allocator.free(sql);
+            try db.exec(sql);
+            try db.commit();
+        }
+        // As after a finished build's last batch: a failed cleanup is not
+        // tried again.
+        self.refused = true;
+        try self.dropTemp();
+        self.tracker.unregister(self.id, self.consumer) catch |err| switch (err) {
+            error.NoConsumer, error.NotTracked => {},
+            else => return err,
+        };
+        if (self.owns_tracking and !try self.othersConsume()) {
+            self.tracker.untrack(self.id) catch |err| switch (err) {
+                error.NotTracked => {},
+                else => return err,
+            };
+        }
+        return error.Constraint;
+    }
+
+    /// The first duplicate key, as SQL literals: of the first snapshot's
+    /// run (adjacent entries, in entry order) or of the complete index
+    /// (grouped through it, in index order). A key with a NULL column is
+    /// distinct from every other, as in SQLite.
+    fn firstDuplicate(self: *Build, at: Violation.At) Error!?[][]u8 {
+        const sql = if (at == .early) try self.render(writeEarlyCheck, .{}) else try self.render(writeScan, .{});
+        defer self.allocator.free(sql);
+        var stmt = try self.db.prepare(sql);
+        defer stmt.deinit();
+        if (try stmt.step() != .row) return null;
+        return try self.literalColumns(&stmt, self.keys);
+    }
+
+    /// The first row changed in log revisions (from, to] whose key has
+    /// another entry in the index, as SQL literals.
+    fn firstLate(self: *Build, from: i64, to: i64) Error!?[][]u8 {
+        if (self.options.mutation == .unique_late_skipped) return null;
+        const sql = try self.render(writeLate, .{});
+        defer self.allocator.free(sql);
+        var stmt = try self.db.prepare(sql);
+        defer stmt.deinit();
+        try stmt.bindInt64(1, from);
+        try stmt.bindInt64(2, to);
+        if (try stmt.step() != .row) return null;
+        return try self.literalColumns(&stmt, self.keys);
+    }
+
+    /// Log rows in revisions (from, to].
+    fn lateCount(self: *Build, from: i64, to: i64) Error!i64 {
+        var buf: [128]u8 = undefined;
+        const sql = std.fmt.bufPrintSentinel(&buf, "select count(*) from main." ++ tracking.log_table_prefix ++ "{d} where rev > ?1 and rev <= ?2", .{self.id}, 0) catch unreachable;
+        var stmt = try self.db.prepare(sql);
+        defer stmt.deinit();
+        try stmt.bindInt64(1, from);
+        try stmt.bindInt64(2, to);
+        if (try stmt.step() != .row) return error.SqliteError;
+        return stmt.columnInt64(0);
+    }
+
+    /// EXPLAIN QUERY PLAN of the scan (tests: it reads the index in order,
+    /// with no sort).
+    pub fn scanPlan(self: *Build, allocator: std.mem.Allocator) Error![]u8 {
+        const inner = try self.render(writeScan, .{});
+        defer self.allocator.free(inner);
+        const sql = try std.mem.concatWithSentinel(allocator, u8, &.{ "explain query plan ", inner }, 0);
+        defer allocator.free(sql);
+        var stmt = try self.db.prepare(sql);
+        defer stmt.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        while (try stmt.step() == .row) {
+            try out.appendSlice(allocator, stmt.columnText(3));
+            try out.append(allocator, '\n');
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// `expr` as an SQL literal, as `writeLiterals` writes one.
+    fn writeLiteralOf(w: *std.Io.Writer, expr: []const u8) !void {
+        try w.print("case when typeof({s}) = 'text' and instr(cast({s} as blob), x'00') then 'cast(x''' || hex({s}) || ''' as text)' else quote({s}) end", .{ expr, expr, expr, expr });
+    }
+
+    /// Key column `i` of `left` equals that of `right` as the index's
+    /// uniqueness compares them: under its collation, and never for NULL.
+    fn writeKeyEqual(self: *const Build, w: *std.Io.Writer, i: usize, left: []const u8, right: []const u8) !void {
+        const op = if (self.options.mutation == .unique_nulls_counted) " IS " else " = ";
+        try w.print("{s}{s}{s}", .{ left, op, right });
+        if (self.options.mutation != .unique_binary_compare) try self.writeColl(w, i);
+    }
+
+    /// Adjacent entries of the first snapshot's run with equal keys. One
+    /// INSERT in entry order fills the run, so its rowids are consecutive
+    /// in that order.
+    fn writeEarlyCheck(self: *Build, w: *std.Io.Writer) !void {
+        var lb: [16]u8 = undefined;
+        var rb: [16]u8 = undefined;
+        try w.writeAll("select ");
+        for (0..self.keys) |i| {
+            if (i != 0) try w.writeAll(", ");
+            try writeLiteralOf(w, std.fmt.bufPrint(&lb, "x.e{d}", .{i}) catch unreachable);
+        }
+        try w.print(" from temp._zova_ib_run_{x} x join temp._zova_ib_run_{x} y on y.rowid = x.rowid + 1 where ", .{ self.tag, self.tag });
+        for (0..self.keys) |i| {
+            if (i != 0) try w.writeAll(" and ");
+            try self.writeKeyEqual(w, i, std.fmt.bufPrint(&lb, "x.e{d}", .{i}) catch unreachable, std.fmt.bufPrint(&rb, "y.e{d}", .{i}) catch unreachable);
+        }
+        try w.writeAll(" limit 1");
+    }
+
+    /// `from main.<table> indexed by <index>`; without the index (and so
+    /// without the WHERE that lets SQLite use a partial index) under
+    /// `unique-ignores-where`.
+    fn writeFromIndex(self: *Build, w: *std.Io.Writer) !void {
+        try w.writeAll(" from main.");
+        try writeIdent(w, self.table);
+        if (self.options.mutation == .unique_ignores_where) return;
+        try w.writeAll(" indexed by ");
+        try writeIdent(w, self.name);
+    }
+
+    /// `(W) and ` for a partial index.
+    fn writeWhereAnd(self: *Build, w: *std.Io.Writer) !void {
+        if (self.options.mutation == .unique_ignores_where) return;
+        if (self.where) |wh| try w.print("({s}) and ", .{wh});
+    }
+
+    fn writeScan(self: *Build, w: *std.Io.Writer) !void {
+        try w.writeAll("select ");
+        for (self.columns[0..self.keys], 0..) |col, i| {
+            if (i != 0) try w.writeAll(", ");
+            try writeLiteralOf(w, col.expr);
+        }
+        try self.writeFromIndex(w);
+        try w.writeAll(" where ");
+        try self.writeWhereAnd(w);
+        if (self.options.mutation == .unique_nulls_counted) {
+            try w.writeByte('1');
+        } else for (self.columns[0..self.keys], 0..) |col, i| {
+            try w.print("{s}{s} is not null", .{ if (i == 0) "" else " and ", col.expr });
+        }
+        try w.writeAll(" group by ");
+        for (0..self.keys) |i| {
+            if (i != 0) try w.writeAll(", ");
+            try w.writeAll(self.columns[i].expr);
+            if (self.options.mutation != .unique_binary_compare) try self.writeColl(w, i);
+        }
+        try w.writeAll(" having count(*) > 1 limit 1");
+    }
+
+    /// Rows changed in log revisions (?1, ?2], present in the index, whose
+    /// key another index entry has too.
+    fn writeLate(self: *Build, w: *std.Io.Writer) !void {
+        var buf: [16]u8 = undefined;
+        const k = self.key.len;
+        try w.writeAll("select ");
+        for (0..self.keys) |i| {
+            if (i != 0) try w.writeAll(", ");
+            try writeLiteralOf(w, std.fmt.bufPrint(&buf, "x.e{d}", .{i}) catch unreachable);
+        }
+        try w.print(" from main." ++ tracking.log_table_prefix ++ "{d} l join (select ", .{self.id});
+        for (self.key, 0..) |col, i| try w.print("{s} as p{d}, ", .{ col.expr, i });
+        for (self.columns[0..self.keys], 0..) |col, i| try w.print("{s}{s} as e{d}", .{ if (i == 0) "" else ", ", col.expr, i });
+        try w.writeAll(" from main.");
+        try writeIdent(w, self.table);
+        if (self.options.mutation != .unique_ignores_where) {
+            if (self.where) |wh| try w.print(" where ({s})", .{wh});
+        }
+        try w.writeAll(") x on ");
+        for (0..k) |i| try w.print("{s}x.p{d} = l.k{d}", .{ if (i == 0) "" else " and ", i, i });
+        try w.writeAll(" where l.rev > ?1 and l.rev <= ?2");
+        if (self.options.mutation != .unique_nulls_counted) {
+            for (0..self.keys) |i| try w.print(" and x.e{d} is not null", .{i});
+        }
+        try w.writeAll(" and (select count(*)");
+        try self.writeFromIndex(w);
+        try w.writeAll(" where ");
+        try self.writeWhereAnd(w);
+        for (self.columns[0..self.keys], 0..) |col, i| {
+            if (i != 0) try w.writeAll(" and ");
+            try self.writeKeyEqual(w, i, col.expr, std.fmt.bufPrint(&buf, "x.e{d}", .{i}) catch unreachable);
+        }
+        try w.writeAll(") > 1 limit 1");
+    }
+
+    fn writeDropIndexOnly(self: *Build, w: *std.Io.Writer) !void {
+        try w.writeAll("drop index main.");
+        try writeIdent(w, self.name);
     }
 
     // --------------------------------------------------------------- SQL
