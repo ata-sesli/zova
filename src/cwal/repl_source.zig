@@ -176,6 +176,14 @@ fn seqWord(shared: *Shared) *u32 {
     return &words[if (builtin.cpu.arch.endian() == .little) 0 else 1];
 }
 
+/// Raise `*p` to `v` if it is lower. A compare-and-swap loop, not
+/// `@atomicRmw(.Max)`: generated C lowers that to `__atomic_fetch_max`,
+/// which GCC does not have.
+pub fn atomicMax(p: *u64, v: u64) void {
+    var cur = @atomicLoad(u64, p, .seq_cst);
+    while (cur < v) cur = @cmpxchgWeak(u64, p, cur, v, .seq_cst, .seq_cst) orelse return;
+}
+
 /// After a commit (SQLite's WAL hook): bump `commit_seq`, and wake the
 /// producer only when it registered as waiting. One atomic add and one
 /// load otherwise.
@@ -440,7 +448,7 @@ pub const Source = struct {
             sh.cut_history = src.state.history_id;
             @atomicStore(u64, &sh.cut_k, src.state.durable_k, .seq_cst);
             @atomicStore(u64, &sh.want_k, src.state.durable_k, .seq_cst);
-        } else _ = @atomicRmw(u64, &sh.cut_k, .Max, src.state.durable_k, .seq_cst);
+        } else atomicMax(&sh.cut_k, src.state.durable_k);
     }
 
     /// Whether a cut is owed for a token (#411): a prepare's or a

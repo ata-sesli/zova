@@ -4015,7 +4015,7 @@ pub const Conn = struct {
     fn announceCut(conn: *Conn, k: u64) void {
         conn.pageLock();
         defer conn.pageUnlock();
-        _ = @atomicRmw(u64, &conn.snap.?.repl.cut_k, .Max, k, .seq_cst);
+        repl_source.atomicMax(&conn.snap.?.repl.cut_k, k);
     }
 
     /// A cut's open set and records (#411), with the sidecars whose images
@@ -8651,7 +8651,7 @@ pub const Conn = struct {
         if (conn.repl == null) return .{ .history_id = @splat(0), .k = 0 };
         const sh = &conn.snap.?.repl;
         const k = @atomicLoad(u64, &sh.cut_k, .seq_cst) + 1;
-        if (!fault.mutated("token-no-want")) _ = @atomicRmw(u64, &sh.want_k, .Max, k, .seq_cst);
+        if (!fault.mutated("token-no-want")) repl_source.atomicMax(&sh.want_k, k);
         return .{ .history_id = sh.cut_history, .k = k };
     }
 
