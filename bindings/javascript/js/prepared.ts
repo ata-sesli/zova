@@ -85,7 +85,8 @@ const definitelyNotPrepared = new Set([
  * prepared. When false, the transaction may be prepared: ask
  * `preparedOutcome`. It speaks only about the attempt that threw `error`:
  * repeating an uncertain prepare throws `ZOVA_MISUSE`, although the first
- * attempt may be durable.
+ * attempt may be durable. Pass it no other call's error: `ZOVA_BUSY` from
+ * `preparedOutcome` is not a no vote.
  */
 export function isDefinitelyNotPrepared(error: unknown): boolean {
   return error instanceof ZovaError && definitelyNotPrepared.has(error.code);

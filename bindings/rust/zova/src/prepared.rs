@@ -114,7 +114,9 @@ pub struct PreparedTransaction {
 /// was prepared. When false, the transaction may be prepared: ask
 /// [`Database::prepared_outcome`]. It speaks only about the attempt that
 /// returned `error`: repeating an uncertain prepare returns
-/// [`Status::Misuse`], although the first attempt may be durable.
+/// [`Status::Misuse`], although the first attempt may be durable. Pass it
+/// no other call's error: [`Status::Busy`] from
+/// [`Database::prepared_outcome`] is not a no vote.
 pub fn is_definitely_not_prepared(error: &Error) -> bool {
     matches!(
         error.status(),
@@ -225,6 +227,12 @@ impl Database {
     }
 
     /// The outcome of `xid`. A read-only handle may ask.
+    ///
+    /// [`Status::Busy`] means that there is no answer yet, and is neither
+    /// vote: a prepare under this id is still running, or its process died
+    /// before it finished and this handle could not recover it. A writer
+    /// handle recovers it, waiting up to its busy timeout; a read-only
+    /// handle never does. Ask again, from a writer handle.
     pub fn prepared_outcome(&mut self, xid: &PreparedXid) -> Result<PreparedOutcome> {
         let db = self.raw_ptr();
         raw_prepared_outcome(db, xid, |status| self.status(status))

@@ -131,7 +131,8 @@ type PreparedTransaction struct {
 // that nothing was prepared. When false, the transaction may be prepared:
 // ask PreparedOutcome. It speaks only about the attempt that returned err:
 // repeating an uncertain prepare returns StatusMisuse, although the first
-// attempt may be durable.
+// attempt may be durable. Pass it no other call's error: StatusBusy from
+// DB.PreparedOutcome is not a no vote.
 func IsDefinitelyNotPrepared(err error) bool {
 	var zerr *Error
 	if !errors.As(err, &zerr) {
@@ -236,6 +237,13 @@ func (db *DB) ResolvePrepared(xid PreparedXID, decision PreparedDecision) (Prepa
 }
 
 // PreparedOutcome returns the outcome of xid. A read-only handle may ask.
+//
+// StatusBusy means that there is no answer yet, and is neither vote: a
+// prepare under this id is still running, or its process died before it
+// finished and this handle could not recover it. A writer handle recovers
+// it, waiting up to its busy timeout; a read-only handle never does. Ask
+// again, from a writer handle. The outcome returned with an error means
+// nothing.
 func (db *DB) PreparedOutcome(xid PreparedXID) (PreparedOutcome, error) {
 	outcome := PreparedOutcomeUnknown
 	err := db.withLock(func() error {

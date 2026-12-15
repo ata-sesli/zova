@@ -632,7 +632,15 @@ export class Database {
     return callNative(() => this.#native.resolvePrepared(xid, decision)) as PreparedResolution;
   }
 
-  /** Alpha (#410): the outcome of `xid`. A read-only handle may ask. */
+  /**
+   * Alpha (#410): the outcome of `xid`. A read-only handle may ask.
+   *
+   * `ZOVA_BUSY` means that there is no answer yet, and is neither vote: a
+   * prepare under this id is still running, or its process died before it
+   * finished and this handle could not recover it. A writer handle recovers
+   * it, waiting up to its busy timeout; a read-only handle never does. Ask
+   * again, from a writer handle.
+   */
   preparedOutcome(xid: Uint8Array): PreparedOutcome {
     return callNative(() => this.#native.preparedOutcome(xid)) as PreparedOutcome;
   }
