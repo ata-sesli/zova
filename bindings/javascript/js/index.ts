@@ -20,6 +20,15 @@ export { AsyncDatabase } from "./async-database.js";
 export { AsyncPool } from "./pool.js";
 export type { PoolOptions } from "./pool.js";
 export { ZovaError } from "./errors.js";
+export { IndexBuild, IndexBuildRefusedError } from "./index-build.js";
+export type {
+  IndexBuildOptions,
+  IndexBuildPhase,
+  IndexBuildProgress,
+  IndexBuildState,
+  IndexBuildStatus,
+  IndexBuildViolation,
+} from "./index-build.js";
 export { CommitToken, Producer, Standby } from "./replication.js";
 export { isDefinitelyNotPrepared } from "./prepared.js";
 export type {

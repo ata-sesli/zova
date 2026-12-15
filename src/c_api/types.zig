@@ -16,6 +16,8 @@ pub const zova_subscription = opaque {};
 
 pub const zova_fresh_build = opaque {};
 
+pub const zova_index_build = opaque {};
+
 pub const zova_pool = opaque {};
 
 pub const zova_standby = opaque {};
@@ -102,6 +104,9 @@ pub const zova_status = enum(c_int) {
     TRACKING_ALREADY_TRACKED = 117,
     TRACKING_CONSUMER_NOT_FOUND = 118,
     TRACKING_ORPHANED = 119,
+    INDEX_CHANGED = 120,
+    INDEX_BUILD_EXPIRED = 121,
+    INDEX_EXISTS = 122,
 };
 
 pub const zova_step_result = enum(c_int) {
@@ -992,6 +997,90 @@ pub const zova_database_tracking_status_request = extern struct {
     table: ?[*:0]const u8 = null,
     physical_pages: u8 = 0,
     out_status: ?*zova_tracking_status = null,
+};
+
+pub const ZOVA_INDEX_BUILD_BUILDING: u32 = 0;
+pub const ZOVA_INDEX_BUILD_VALIDATING: u32 = 1;
+pub const ZOVA_INDEX_BUILD_FINISHING: u32 = 2;
+pub const ZOVA_INDEX_BUILD_CANCELLING: u32 = 3;
+pub const ZOVA_INDEX_BUILD_DONE: u32 = 4;
+
+pub const ZOVA_INDEX_BUILD_INCOMPLETE: u32 = 0;
+pub const ZOVA_INDEX_BUILD_AWAITING_VALIDATION: u32 = 1;
+pub const ZOVA_INDEX_BUILD_DECLARED: u32 = 2;
+pub const ZOVA_INDEX_BUILD_CANCEL_INTERRUPTED: u32 = 3;
+pub const ZOVA_INDEX_BUILD_INDEX_MISSING: u32 = 4;
+pub const ZOVA_INDEX_BUILD_INDEX_CHANGED: u32 = 5;
+
+pub const ZOVA_INDEX_VIOLATION_NONE: u32 = 0;
+pub const ZOVA_INDEX_VIOLATION_EARLY: u32 = 1;
+pub const ZOVA_INDEX_VIOLATION_SCAN: u32 = 2;
+pub const ZOVA_INDEX_VIOLATION_LATE: u32 = 3;
+
+pub const zova_index_build_options = extern struct {
+    batch_budget_us: u32 = 0,
+    max_duty_percent: u32 = 0,
+    max_snapshots: u32 = 0,
+    reserved0: u32 = 0,
+    budgets: zova_tracking_budgets = .{},
+};
+
+/// Owned. Free with `zova_index_build_violation_free`.
+pub const zova_index_build_violation = extern struct {
+    at: u32 = ZOVA_INDEX_VIOLATION_NONE,
+    reserved0: u32 = 0,
+    key: ?[*]const [*:0]const u8 = null,
+    key_len: usize = 0,
+    internal: ?*anyopaque = null,
+};
+
+pub const zova_database_start_index_build_request = extern struct {
+    db: ?*zova_database = null,
+    sql: ?[*:0]const u8 = null,
+    options: ?*const zova_index_build_options = null,
+    out_build: ?*?*zova_index_build = null,
+    out_violation: ?*zova_index_build_violation = null,
+};
+
+pub const zova_database_index_build_request = extern struct {
+    db: ?*zova_database = null,
+    name: ?[*:0]const u8 = null,
+    options: ?*const zova_index_build_options = null,
+    out_build: ?*?*zova_index_build = null,
+};
+
+pub const zova_index_build_progress = extern struct {
+    phase: u32 = ZOVA_INDEX_BUILD_BUILDING,
+    unique: u8 = 0,
+    run_done: u64 = 0,
+    run_total: u64 = 0,
+    batches: u64 = 0,
+    snapshots: u64 = 0,
+    backlog_entries: u64 = 0,
+    cancel_entries: u64 = 0,
+};
+
+pub const zova_index_build_status = extern struct {
+    name: ?[*:0]const u8 = null,
+    table: ?[*:0]const u8 = null,
+    target_sql: ?[*:0]const u8 = null,
+    index_sql: ?[*:0]const u8 = null,
+    state: u32 = ZOVA_INDEX_BUILD_INCOMPLETE,
+    unique: u8 = 0,
+    batches: i64 = 0,
+};
+
+/// Owned. Free with `zova_index_build_list_free`.
+pub const zova_index_build_list = extern struct {
+    builds: ?[*]const zova_index_build_status = null,
+    len: usize = 0,
+    internal: ?*anyopaque = null,
+};
+
+pub const zova_database_list_index_builds_request = extern struct {
+    db: ?*zova_database = null,
+    name: ?[*:0]const u8 = null,
+    out_list: ?*zova_index_build_list = null,
 };
 
 pub const zova_database_replication_status_request = extern struct {

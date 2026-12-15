@@ -659,6 +659,110 @@ impl PyDatabase {
         crate::tracking::PyTrackingStatus::from_status(py, status)
     }
 
+    /// Start building the index of `sql`, one CREATE [UNIQUE] INDEX
+    /// statement on a table of main, outside a transaction. Returns an
+    /// `IndexBuild`, or None for IF NOT EXISTS when the index exists; a name
+    /// in use raises ZOVA_INDEX_EXISTS. A unique build refused at its start
+    /// raises ZOVA_CONSTRAINT with the key in the exception's `violation`
+    /// (an `IndexBuildViolation`); nothing is left. Options of 0 select the
+    /// defaults: `batch_budget_us` 40000, `max_duty_percent` 50,
+    /// `max_snapshots` 8, and `keys`/`bytes` the default tracking budgets
+    /// when the build starts the table's tracking.
+    #[pyo3(signature = (sql, *, batch_budget_us = 0, max_duty_percent = 0, max_snapshots = 0, keys = 0, bytes = 0))]
+    pub(crate) fn start_index_build(
+        &mut self,
+        py: Python<'_>,
+        sql: &str,
+        batch_budget_us: u32,
+        max_duty_percent: u32,
+        max_snapshots: u32,
+        keys: u64,
+        bytes: u64,
+    ) -> PyResult<Option<crate::index_build::PyIndexBuild>> {
+        let options = crate::index_build::options(
+            batch_budget_us,
+            max_duty_percent,
+            max_snapshots,
+            keys,
+            bytes,
+        );
+        let mut violation = None;
+        match self
+            .db_mut()?
+            .start_index_build_reporting(sql, options, &mut violation)
+        {
+            Ok(build) => Ok(build.map(crate::index_build::PyIndexBuild::new)),
+            Err(err) => {
+                let err = zova_error(err);
+                if let Some(violation) = violation {
+                    let violation =
+                        crate::index_build::PyIndexBuildViolation::from_violation(py, violation)?;
+                    err.value(py).setattr("violation", violation)?;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Continue the build of index `name` that an earlier execution left.
+    #[pyo3(signature = (name, *, batch_budget_us = 0, max_duty_percent = 0, max_snapshots = 0))]
+    pub(crate) fn resume_index_build(
+        &mut self,
+        name: &str,
+        batch_budget_us: u32,
+        max_duty_percent: u32,
+        max_snapshots: u32,
+    ) -> PyResult<crate::index_build::PyIndexBuild> {
+        let options =
+            crate::index_build::options(batch_budget_us, max_duty_percent, max_snapshots, 0, 0);
+        self.db_mut()?
+            .resume_index_build(name, options)
+            .map(crate::index_build::PyIndexBuild::new)
+            .map_err(zova_error)
+    }
+
+    /// Cancel the build of index `name`, or continue its interrupted
+    /// cancellation; the returned handle's steps do the work.
+    #[pyo3(signature = (name, *, batch_budget_us = 0, max_duty_percent = 0, max_snapshots = 0))]
+    pub(crate) fn cancel_index_build(
+        &mut self,
+        name: &str,
+        batch_budget_us: u32,
+        max_duty_percent: u32,
+        max_snapshots: u32,
+    ) -> PyResult<crate::index_build::PyIndexBuild> {
+        let options =
+            crate::index_build::options(batch_budget_us, max_duty_percent, max_snapshots, 0, 0);
+        self.db_mut()?
+            .cancel_index_build(name, options)
+            .map(crate::index_build::PyIndexBuild::new)
+            .map_err(zova_error)
+    }
+
+    /// The durable status of the build of index `name` as an
+    /// `IndexBuildStatus`, or None.
+    pub(crate) fn index_build_status(
+        &mut self,
+        name: &str,
+    ) -> PyResult<Option<crate::index_build::PyIndexBuildStatus>> {
+        Ok(self
+            .db_mut()?
+            .index_build_status(name)
+            .map_err(zova_error)?
+            .map(crate::index_build::PyIndexBuildStatus::from_status))
+    }
+
+    /// Every build's durable status, by name.
+    pub(crate) fn index_builds(&mut self) -> PyResult<Vec<crate::index_build::PyIndexBuildStatus>> {
+        Ok(self
+            .db_mut()?
+            .index_builds()
+            .map_err(zova_error)?
+            .into_iter()
+            .map(crate::index_build::PyIndexBuildStatus::from_status)
+            .collect())
+    }
+
     /// Alpha: the replication status of this set as a `ReplicationStatus`;
     /// `enabled` is False on a set without replication.
     pub(crate) fn replication_status(

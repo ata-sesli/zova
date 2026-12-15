@@ -57,6 +57,8 @@ test "cli version and help are successful" {
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "reclaim [--json] [--max-pages <n>] <file.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "replication standby status [--json] <standby.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "replication produce [--json] [--min-cut-interval <ms>] <main.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "index build [--json] <file.zova> <create-index-sql>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "index status [--json] <file.zova> [name]") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "restore [--json] [--no-verify] <backup.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "split (--objects | --vectors | --graphs) [--json] <main.zova> <store.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "doctor [--json] [--limit <n>] <file.zova>") != null);
@@ -3221,6 +3223,204 @@ test "cli replication set, status, produce and remint (#366)" {
     try expectContains(reminted.stdout, "replication remint: ok");
     try std.testing.expect(std.mem.indexOf(u8, reminted.stdout, start_id) == null);
     try expectContains(reminted.stdout, " 0\n");
+}
+
+/// SIGINT in this process. Windows has no sigaction, and a console Ctrl-C
+/// would reach the test runner too; its C runtime's `raise` runs the handler
+/// that a Ctrl-C runs.
+const StopSignal = struct {
+    previous: if (builtin.os.tag == .windows) ?*const anyopaque else std.posix.Sigaction,
+
+    const windows = struct {
+        extern "c" fn signal(sig: c_int, handler: ?*const anyopaque) ?*const anyopaque;
+        extern "c" fn raise(sig: c_int) c_int;
+        fn ignore(_: c_int) callconv(.c) void {}
+    };
+
+    fn ignore(_: std.posix.SIG) callconv(.c) void {}
+
+    /// Ignore SIGINT outside the command's own handler.
+    fn absorb() StopSignal {
+        if (builtin.os.tag == .windows) return .{ .previous = windows.signal(2, &windows.ignore) };
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = ignore },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        var self: StopSignal = undefined;
+        std.posix.sigaction(.INT, &action, &self.previous);
+        return self;
+    }
+
+    fn restore(self: *const StopSignal) void {
+        if (builtin.os.tag == .windows) {
+            _ = windows.signal(2, self.previous);
+        } else std.posix.sigaction(.INT, &self.previous, null);
+    }
+
+    fn raise() !void {
+        if (builtin.os.tag == .windows) {
+            try std.testing.expectEqual(@as(c_int, 0), windows.raise(2));
+        } else try std.posix.raise(.INT);
+    }
+};
+
+const CliIndexBuildRun = struct {
+    path: []const u8,
+    result: ?CliResult = null,
+    err: ?anyerror = null,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *CliIndexBuildRun) void {
+        defer self.done.store(true, .seq_cst);
+        self.result = runCli(&.{ "zova", "index", "build", "--json", self.path, "create index iv on t(v)" }) catch |err| blk: {
+            self.err = err;
+            break :blk null;
+        };
+    }
+};
+
+test "cli index build, status, resume, cancel and a stop signal (#419)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "index.zova");
+    {
+        var db = try createPlain(db_path);
+        defer db.deinit();
+        try db.exec(
+            \\create table t(id integer primary key, v integer);
+            \\with recursive s(i) as (select 1 union all select i + 1 from s where i < 500000)
+            \\insert into t select i, i % 1009 from s
+        );
+        // Index builds need change tracking (the Zova SQLite helpers).
+        db.trackTable("t", .{ .keys = 1 << 20, .bytes = 1 << 30 }) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
+        try db.untrackTable("t");
+    }
+
+    var built = try runCli(&.{ "zova", "index", "build", db_path, "create index ia on t(id, v)" });
+    defer built.deinit();
+    try expectCliCode(&built, 0);
+    try expectContains(built.stdout, "index build: ok\n");
+    var exists = try runCli(&.{ "zova", "index", "build", "--json", db_path, "create index if not exists ia on t(v)" });
+    defer exists.deinit();
+    try expectCliCode(&exists, 0);
+    var exists_json = try parseJson(exists.stdout);
+    defer exists_json.deinit();
+    try std.testing.expect(!exists_json.value.object.get("built").?.bool);
+    var taken = try runCli(&.{ "zova", "index", "build", db_path, "create index ia on t(v)" });
+    defer taken.deinit();
+    try expectContains(taken.stderr, "index build: operation failed: IndexExists");
+
+    var refused = try runCli(&.{ "zova", "index", "build", "--json", db_path, "create unique index uv on t(v)" });
+    defer refused.deinit();
+    try expectCliCode(&refused, 3);
+    var refused_json = try parseJson(refused.stderr);
+    defer refused_json.deinit();
+    try expectJsonString(refused_json.value.object, "error", "Constraint");
+    const violation = refused_json.value.object.get("violation").?.object;
+    try expectJsonString(violation, "at", "early");
+
+    {
+        // SIGINT stops `build` at a step boundary; the build stays resumable.
+        // The command's handler is installed before the start, whose row
+        // appears before its snapshot ends, so the signal arrives while the
+        // command runs. Our own handler absorbs a signal that arrives after
+        // the command restored it.
+        const absorbed = StopSignal.absorb();
+        defer absorbed.restore();
+
+        var db = try zova.Database.open(db_path);
+        defer db.deinit();
+        var running: CliIndexBuildRun = .{ .path = db_path };
+        const thread = try std.Thread.spawn(.{}, CliIndexBuildRun.run, .{&running});
+        var started = false;
+        while (!started and !running.done.load(.seq_cst)) {
+            if (try db.indexBuildStatus(std.testing.allocator, "iv")) |status| {
+                var owned = status;
+                owned.deinit(std.testing.allocator);
+                started = true;
+                try StopSignal.raise();
+            } else try std.Thread.yield();
+        }
+        thread.join();
+        try std.testing.expect(started);
+        if (running.err) |err| return err;
+        var stopped = running.result.?;
+        defer stopped.deinit();
+        try expectCliCode(&stopped, 3);
+        var stopped_json = try parseJson(stopped.stderr);
+        defer stopped_json.deinit();
+        try expectJsonString(stopped_json.value.object, "error", "Interrupted");
+    }
+
+    var status = try runCli(&.{ "zova", "index", "status", "--json", db_path });
+    defer status.deinit();
+    try expectCliCode(&status, 0);
+    var status_json = try parseJson(status.stdout);
+    defer status_json.deinit();
+    const builds = status_json.value.object.get("builds").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), builds.len);
+    try expectJsonString(builds[0].object, "name", "iv");
+    try expectJsonString(builds[0].object, "table", "t");
+    try expectJsonString(builds[0].object, "state", "incomplete");
+
+    var one = try runCli(&.{ "zova", "index", "status", db_path, "iv" });
+    defer one.deinit();
+    try expectCliCode(&one, 0);
+    try expectContains(one.stdout, "index: iv\n");
+    var missing = try runCli(&.{ "zova", "index", "status", db_path, "nope" });
+    defer missing.deinit();
+    try expectContains(missing.stderr, "index status: operation failed: NotFound");
+
+    var resumed = try runCli(&.{ "zova", "index", "resume", "--json", db_path, "iv" });
+    defer resumed.deinit();
+    try expectCliCode(&resumed, 0);
+    var resumed_json = try parseJson(resumed.stdout);
+    defer resumed_json.deinit();
+    try expectJsonString(resumed_json.value.object, "command", "index resume");
+    try std.testing.expect(resumed_json.value.object.get("built").?.bool);
+
+    // Cancel a build an earlier execution left.
+    {
+        var db = try zova.Database.open(db_path);
+        defer db.deinit();
+        const build = (try db.startIndexBuild(std.testing.allocator, "create index iw on t(v, id)", .{}, null)).?;
+        defer build.deinit();
+        _ = try build.step();
+    }
+    var cancelled = try runCli(&.{ "zova", "index", "cancel", db_path, "iw" });
+    defer cancelled.deinit();
+    try expectCliCode(&cancelled, 0);
+    try expectContains(cancelled.stdout, "index cancel: ok\n");
+    var none = try runCli(&.{ "zova", "index", "status", db_path });
+    defer none.deinit();
+    try expectContains(none.stdout, "builds: 0\n");
+    {
+        var db = try zova.Database.open(db_path);
+        defer db.deinit();
+        var stmt = try db.prepare("select group_concat(name, ',') from (select name from sqlite_schema where type = 'index' and tbl_name = 't' order by name)");
+        defer stmt.deinit();
+        _ = try stmt.step();
+        try std.testing.expectEqualStrings("ia,iv", stmt.columnText(0));
+    }
+
+    const bad_args = [_][]const []const u8{
+        &.{ "zova", "index" },
+        &.{ "zova", "index", "list", db_path },
+        &.{ "zova", "index", "build", db_path },
+        &.{ "zova", "index", "resume", db_path },
+        &.{ "zova", "index", "status" },
+        &.{ "zova", "index", "status", "--all", db_path },
+        &.{ "zova", "index", "status", db_path, "a", "b" },
+    };
+    for (bad_args) |args| {
+        var bad = try runCli(args);
+        defer bad.deinit();
+        try expectCliCode(&bad, 2);
+        try expectContains(bad.stderr, "index accepts build <file.zova> <create-index-sql>");
+    }
 }
 
 test "cli tracking status reports tracked tables (#413)" {

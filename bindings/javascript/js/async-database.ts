@@ -10,6 +10,8 @@ import type {
   TrackingStatus,
 } from "./tracking.js";
 import { CommitToken } from "./replication.js";
+import { IndexBuild, withRefusal } from "./index-build.js";
+import type { IndexBuildOptions, IndexBuildStatus } from "./index-build.js";
 import type {
   PreparedDecision,
   PreparedOutcome,
@@ -318,6 +320,55 @@ export class AsyncDatabase {
       async () =>
         (await this.#native.asyncTrackingStatus(table, physicalPages)) as TrackingStatus,
     );
+  }
+
+  /** `Database.startIndexBuild` on the worker thread pool. */
+  startIndexBuild(sql: string, options?: IndexBuildOptions): Promise<IndexBuild | null> {
+    return this.#enqueue(async () => {
+      let build: native.NativeIndexBuild | null;
+      try {
+        build = (await this.#native.asyncStartIndexBuild(sql, options)) ?? null;
+      } catch (error) {
+        throw withRefusal(this.#native, error);
+      }
+      return build === null ? null : new IndexBuild(build);
+    });
+  }
+
+  /** `Database.resumeIndexBuild` on the worker thread pool. */
+  resumeIndexBuild(name: string, options?: IndexBuildOptions): Promise<IndexBuild> {
+    return this.#enqueue(
+      async () => new IndexBuild(await this.#native.asyncResumeIndexBuild(name, options)),
+    );
+  }
+
+  /** `Database.cancelIndexBuild` on the worker thread pool. */
+  cancelIndexBuild(name: string, options?: IndexBuildOptions): Promise<IndexBuild> {
+    return this.#enqueue(
+      async () => new IndexBuild(await this.#native.asyncCancelIndexBuild(name, options)),
+    );
+  }
+
+  /**
+   * Step `build` until done on the worker thread pool, queued with this
+   * database's other operations: those called later start when the build is
+   * done. `build.runAsync` runs outside the queue. Aborting `signal` stops at the next step
+   * boundary and rejects with `ZOVA_INTERRUPTED`; the build stays resumable.
+   */
+  runIndexBuild(build: IndexBuild, options?: { readonly signal?: AbortSignal }): Promise<void> {
+    return this.#enqueue(() => build.runAsync(options));
+  }
+
+  /** `Database.indexBuildStatus`, queued after earlier operations. */
+  indexBuildStatus(name: string): Promise<IndexBuildStatus | null> {
+    return this.#enqueue(
+      async () => (this.#native.indexBuildStatus(name) ?? null) as IndexBuildStatus | null,
+    );
+  }
+
+  /** `Database.indexBuilds`, queued after earlier operations. */
+  indexBuilds(): Promise<IndexBuildStatus[]> {
+    return this.#enqueue(async () => this.#native.indexBuilds() as IndexBuildStatus[]);
   }
 
   /** `Database.replicationStatus` on the worker thread pool. */

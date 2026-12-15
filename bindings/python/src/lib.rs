@@ -4,6 +4,7 @@ mod extension;
 mod fresh_build;
 mod graph;
 mod graph_keyed;
+mod index_build;
 mod notification;
 mod object;
 mod pool;
@@ -117,6 +118,10 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTrackingEntry>()?;
     m.add_class::<PyTrackingPage>()?;
     m.add_class::<PyTrackingStatus>()?;
+    m.add_class::<index_build::PyIndexBuild>()?;
+    m.add_class::<index_build::PyIndexBuildProgress>()?;
+    m.add_class::<index_build::PyIndexBuildStatus>()?;
+    m.add_class::<index_build::PyIndexBuildViolation>()?;
     m.add_class::<PyProducer>()?;
     m.add_class::<PyReplicationStatus>()?;
     m.add_class::<prepared::PyPreparedResolution>()?;

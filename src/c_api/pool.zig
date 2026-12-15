@@ -243,13 +243,13 @@ pub fn zova_pool_release(request: ?*const zova_pool_release_request) callconv(.c
         handle.mutex.unlock();
         return .MISUSE;
     }
-    if (handle.live_statements != 0 or handle.live_writers != 0 or handle.live_readers != 0 or handle.live_subscriptions != 0 or handle.fresh_build_active) {
+    if (handle.live_statements != 0 or handle.live_writers != 0 or handle.live_readers != 0 or handle.live_subscriptions != 0 or handle.live_index_builds != 0 or handle.fresh_build_active) {
         defer handle.mutex.unlock();
-        var message_buffer: [192]u8 = undefined;
+        var message_buffer: [256]u8 = undefined;
         const message = std.fmt.bufPrint(
             &message_buffer,
-            "cannot release a pool handle with live child handles: {d} statements, {d} object writers, {d} object readers, {d} subscriptions, fresh build active={}",
-            .{ handle.live_statements, handle.live_writers, handle.live_readers, handle.live_subscriptions, handle.fresh_build_active },
+            "cannot release a pool handle with live child handles: {d} statements, {d} object writers, {d} object readers, {d} subscriptions, {d} index builds, fresh build active={}",
+            .{ handle.live_statements, handle.live_writers, handle.live_readers, handle.live_subscriptions, handle.live_index_builds, handle.fresh_build_active },
         ) catch "cannot release a pool handle with live child handles";
         return failDbStatusString(handle, .MISUSE, message);
     }

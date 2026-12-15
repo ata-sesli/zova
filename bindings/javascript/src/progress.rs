@@ -74,6 +74,12 @@ impl NativeCancelToken {
     }
 }
 
+impl NativeCancelToken {
+    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
+}
+
 /// Progress reporting and cancellation for one asynchronous task.
 pub(crate) struct TaskProgress {
     function: Option<ProgressFunction>,

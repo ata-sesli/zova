@@ -19,6 +19,7 @@ mod extension;
 mod fresh_build;
 mod graph;
 mod graph_keyed;
+mod index_build;
 mod kv;
 mod notification;
 mod object;
@@ -63,6 +64,10 @@ pub use graph_keyed::{
     GraphKeyedNode, GraphScanCursor, GraphScanOptions, GraphScanPage, GraphWalkDirectionOptions,
     GraphWalkProfile,
 };
+pub use index_build::{
+    IndexBuild, IndexBuildOptions, IndexBuildPhase, IndexBuildProgress, IndexBuildState,
+    IndexBuildStatus, IndexBuildViolation, IndexViolationAt,
+};
 pub use kv::{KvEntry, KvScanEntry, KvScanOptions, KvScanPage};
 pub use notification::{Notification, Subscription};
 pub use object::{
@@ -84,8 +89,8 @@ pub use replication::{
 };
 pub use shared::SharedObjectSeekableReader;
 pub use shared::{
-    SharedDatabase, SharedDatabaseGuard, SharedFreshBuild, SharedObjectReader, SharedObjectWriter,
-    SharedStatement, SharedSubscription,
+    SharedDatabase, SharedDatabaseGuard, SharedFreshBuild, SharedIndexBuild, SharedObjectReader,
+    SharedObjectWriter, SharedStatement, SharedSubscription,
 };
 pub use sql_function::{SqlFunctionFlags, SqlFunctionResult, SqlValue};
 pub use statement::{ColumnType, OwnedStatement, Statement, Step};
