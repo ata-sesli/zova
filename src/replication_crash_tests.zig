@@ -3187,6 +3187,8 @@ test "#411 mutations: an open set not stored, a late cut announcement, owed toke
     try prepare_source_fx.checkAnnounce();
     try prepare_source_fx.checkTokenWait(true);
     try prepare_source_fx.checkWake();
+    try prepare_source_fx.checkReleasedByOpen();
+    try prepare_source_fx.checkReleasedByOpenWake();
     try prepare_source_fx.checkSweep();
     try prepare_source_fx.checkRecoveredRelease();
     try prepare_source_fx.checkRecoveredHold();
@@ -3197,6 +3199,8 @@ test "#411 mutations: an open set not stored, a late cut announcement, owed toke
         .{ .mutation = "cut-announce-after-snap", .check = prepare_source_fx.checkAnnounce },
         .{ .mutation = "token-no-want", .check = checkTokenWaitRetry },
         .{ .mutation = "release-no-wake", .check = prepare_source_fx.checkWake },
+        .{ .mutation = "release-no-wake", .check = prepare_source_fx.checkReleasedByOpenWake },
+        .{ .mutation = "release-gone-no-token", .check = prepare_source_fx.checkReleasedByOpen },
         .{ .mutation = "wal-hook-before-hold", .check = prepare_source_fx.checkWake },
         .{ .mutation = "retire-unlinks", .check = prepare_source_fx.checkSweep },
         .{ .mutation = "retired-delete-early", .check = prepare_source_fx.checkSweep },
