@@ -924,6 +924,18 @@ pub fn build(b: *std.Build) void {
         plugin_fixture_options,
         sqlite_lib,
     );
+    _ = addZigTestSuite(
+        b,
+        "test-decision1",
+        "Run the #416 decision 1 base-hash reproduction",
+        "src/test_decision1_root.zig",
+        &.{"replication_decision1_tests"},
+        target,
+        optimize,
+        zova_build_options,
+        plugin_fixture_options,
+        sqlite_lib,
+    );
     const statement_cache_test_step = addZigTestSuite(
         b,
         "test-statement-cache",
