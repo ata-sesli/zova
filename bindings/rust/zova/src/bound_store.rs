@@ -40,12 +40,12 @@ impl StoreRole {
         }
     }
 
-    pub(crate) fn from_code(code: u32) -> Option<Self> {
+    pub(crate) fn from_code(code: u32) -> Result<Self> {
         match code {
-            zova_sys::ZOVA_PROGRESS_MEMBER_OBJECT_STORE => Some(Self::Object),
-            zova_sys::ZOVA_PROGRESS_MEMBER_VECTOR_STORE => Some(Self::Vector),
-            zova_sys::ZOVA_PROGRESS_MEMBER_GRAPH_STORE => Some(Self::Graph),
-            _ => None,
+            zova_sys::ZOVA_PROGRESS_MEMBER_OBJECT_STORE => Ok(Self::Object),
+            zova_sys::ZOVA_PROGRESS_MEMBER_VECTOR_STORE => Ok(Self::Vector),
+            zova_sys::ZOVA_PROGRESS_MEMBER_GRAPH_STORE => Ok(Self::Graph),
+            _ => Err(Error::unknown_code("store kind", code)),
         }
     }
 }
@@ -394,12 +394,7 @@ pub(crate) fn list_stores_raw(
             .iter()
             .map(|item| {
                 Ok(StoreEntry {
-                    role: StoreRole::from_code(item.member).ok_or_else(|| {
-                        Error::from_status(
-                            zova_sys::ZOVA_INVALID_ARGUMENT,
-                            Some(format!("unknown store kind code {}", item.member)),
-                        )
-                    })?,
+                    role: StoreRole::from_code(item.member)?,
                     name: string_from_parts(item.name, item.name_len)?,
                     slot: item.slot,
                     path: PathBuf::from(string_from_parts(item.path, item.path_len)?),
@@ -410,4 +405,22 @@ pub(crate) fn list_stores_raw(
     // SAFETY: list was filled by the call above and is freed once.
     unsafe { zova_sys::zova_store_list_free(&mut list) };
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_kinds_decode_and_an_unknown_one_is_an_error() {
+        for role in [StoreRole::Object, StoreRole::Vector, StoreRole::Graph] {
+            assert_eq!(StoreRole::from_code(role.code()), Ok(role));
+        }
+        for code in [0, 1, 77] {
+            assert_eq!(
+                StoreRole::from_code(code),
+                Err(Error::unknown_code("store kind", code))
+            );
+        }
+    }
 }

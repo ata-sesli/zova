@@ -55,6 +55,21 @@ const elementTypes = ["f32", "f16", "i8"];
 const targetTypes = ["none", "record", "object", "object-chunk", "vector", "entity", "fact", "concept", "external"];
 const directions = ["outgoing", "incoming"];
 const absent = 0xffffffff;
+// A result code this package does not know: an error where the value cannot be
+// used without knowing it, and its number as the name where it only informs.
+export const unknownCode = (what, raw) => Object.assign(
+  new Error(`unknown ${what} code ${raw} from the native library; the native call completed`),
+  { status: "ZOVA_UNKNOWN_CODE", statusCode: 0, what, rawCode: raw });
+export function decoded(names, raw, what) {
+  const name = names[raw];
+  if (name === undefined) throw unknownCode(what, raw);
+  return name;
+}
+export const named = (names, raw) => names[raw] === undefined ? `unknown(${raw})` : names[raw];
+export const isRow = raw => {
+  if (raw !== 1 && raw !== 2) throw unknownCode("step result", raw);
+  return raw === 1;
+};
 function code(names, value, label) {
   const index = names.indexOf(value);
   if (index < 0) throw invalid("Unknown " + label);
@@ -125,7 +140,7 @@ function request() {
   };
   return self;
 }
-function reply(bytes) {
+export function reply(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let at = 0;
   const take = size => { const start = at; at += Math.ceil(size / 4) * 4; return start; };
@@ -144,14 +159,32 @@ function reply(bytes) {
     list: read => Array.from({ length: self.u32() }, () => read(self)),
     values: () => {
       const type = self.u32();
+      const width = decoded([4, 2, 1], type, "vector element type");
       const length = self.u32();
-      const raw = self.raw(length * [4, 2, 1][type]).buffer;
+      const raw = self.raw(length * width).buffer;
       return type === 0 ? new Float32Array(raw) : type === 1 ? new Uint16Array(raw) : new Int8Array(raw);
     },
   };
   return self;
 }
-const readCollection = r => ({ name: r.str(), dimensions: r.u32(), metric: metrics[r.u32()], elementType: elementTypes[r.u32()], vectorCount: r.u64() });
+export const readCollection = r => ({ name: r.str(), dimensions: r.u32(), metric: decoded(metrics, r.u32(), "vector metric"),
+  elementType: decoded(elementTypes, r.u32(), "vector element type"), vectorCount: r.u64() });
+export const readTargetType = r => decoded(targetTypes, r.u32(), "graph target type");
+export const readReclaimed = r => ({ member: named(members, r.u32()), autoVacuum: named(autoVacuumModes, r.u32()), pageSize: r.u32(),
+  pagesReleased: Number(r.u64()), freePagesLeft: Number(r.u64()) });
+export const progressEvent = (phase, member, done, total) => ({ phase: named(phases, phase), member: named(members, member), done, total });
+export const readCompatibility = raw => decoded(compatibilities, raw, "format compatibility");
+export const readSqlArgument = r => {
+  const type = r.u32();
+  switch (type) {
+    case 0: return null;
+    case 1: return BigInt.asIntN(64, r.u64());
+    case 2: return r.f64();
+    case 3: return decoder.decode(r.raw(r.u32()));
+    case 4: return r.raw(r.u32());
+    default: throw new Error("SQL function argument has unknown value type " + type);
+  }
+};
 const readGraph = r => ({ name: r.str(), nodeCount: r.u64(), edgeCount: r.u64() });
 const readExtension = r => ({ name: r.str(), version: r.str(), storagePrefix: r.str(), zovaAbiMin: r.str(), capabilities: r.str(),
   required: r.u32() !== 0, installedAtUnix: BigInt.asIntN(64, r.u64()), manifestJson: r.str() });
@@ -315,7 +348,7 @@ export function serveWorker(createModule, port = globalThis) {
     const rows = [];
     while (rows.length < limit) {
       check(module._zw_step());
-      if (module._zw_number() === 2) return { rows, done: true };
+      if (!isRow(module._zw_number())) return { rows, done: true };
       const row = [];
       for (let index = 0; index < count; index++) {
         check(module._zw_column(index));
@@ -325,7 +358,7 @@ export function serveWorker(createModule, port = globalThis) {
           case 3: row.push(decoder.decode(readBytes())); break;
           case 4: row.push(readBytes()); break;
           case 5: row.push(null); break;
-          default: throw new Error("Unknown SQL column type");
+          default: throw unknownCode("column type", module._zw_number());
         }
       }
       rows.push(row);
@@ -397,7 +430,7 @@ export function serveWorker(createModule, port = globalThis) {
     graph_node_put_many: a => void call(35, request().each(a.nodes, writeNode)),
     graph_node_get: a => {
       const r = call(36, request().str(a.graphName).str(a.nodeId));
-      const node = { graphName: r.str(), nodeId: r.str(), kind: r.str(), targetType: targetTypes[r.u32()] };
+      const node = { graphName: r.str(), nodeId: r.str(), kind: r.str(), targetType: readTargetType(r) };
       const targetNamespace = r.str();
       const targetRef = r.str();
       if (targetNamespace !== undefined) node.targetNamespace = targetNamespace;
@@ -573,15 +606,7 @@ export function serveWorker(createModule, port = globalThis) {
     let value;
     try {
       const r = reply(module.HEAPU8.subarray(pointer, pointer + length));
-      const args = Array.from({ length: r.u32() }, () => {
-        switch (r.u32()) {
-          case 0: return null;
-          case 1: return BigInt.asIntN(64, r.u64());
-          case 2: return r.f64();
-          case 3: return decoder.decode(r.raw(r.u32()));
-          default: return r.raw(r.u32());
-        }
-      });
+      const args = Array.from({ length: r.u32() }, () => readSqlArgument(r));
       value = sqlFunctions.get(id)(...args);
     } catch (error) { return answer(5, 0n, 0, encoder.encode(String(error))); }
     if (value === null || value === undefined) return answer(0, 0n, 0);
@@ -601,7 +626,7 @@ export function serveWorker(createModule, port = globalThis) {
   const statementCall = (op, a, input) => { check(module._zw_select(a.handle)); return call(op, input); };
   const probe = () => {
     check(module._zw_probe());
-    return { formatVersion: Number(module._zw_integer()), compatibility: compatibilities[module._zw_number()], bytes: module._zw_float() };
+    return { formatVersion: Number(module._zw_integer()), compatibility: readCompatibility(module._zw_number()), bytes: module._zw_float() };
   };
   const progress = (phase, done, total) => port.postMessage({ id: currentId, progress: { phase, member: null, done, total } });
   const removeStaging = () => migrationStaging.forEach(name => pool.unlink(name));
@@ -756,7 +781,7 @@ export function serveWorker(createModule, port = globalThis) {
         if (args.name !== undefined) releaseOwnership = await acquireOwnership(args.name, args.maintenance ? Number(args.waitMs ?? 0) : 0);
         module = await createModule();
         module.zovaProgress = (phase, member, done, total) => {
-          port.postMessage({ id: currentId, progress: { phase: phases[phase], member: members[member], done, total } });
+          port.postMessage({ id: currentId, progress: progressEvent(phase, member, done, total) });
           return 0;
         };
         module.zovaSqlFunction = answerSqlFunction;
@@ -873,7 +898,7 @@ export function serveWorker(createModule, port = globalThis) {
       case "vacuum": return void call(90);
       case "reclaim":
         return call(91, request().u64(BigInt(count(args.maxPages ?? 0, "maxPages"))).u32(count(args.stepPages ?? 0, "stepPages")))
-          .list(r => ({ member: members[r.u32()], autoVacuum: autoVacuumModes[r.u32()], pageSize: r.u32(), pagesReleased: Number(r.u64()), freePagesLeft: Number(r.u64()) }));
+          .list(readReclaimed);
       // A verified copy to another persistent name, in requests the caller can
       // stop between: begin (own and check the target), stage (copy and verify
       // in this pool), publish (copy into the target pool) or discard.
@@ -1012,6 +1037,7 @@ export function serveWorker(createModule, port = globalThis) {
         if (fatal) state = "failed";
         port.postMessage({ id: request?.id, ok: false, fatal, error: {
           message: String(error.message ?? error), status: error.status, statusCode: error.statusCode,
+          what: error.what, rawCode: error.rawCode,
         } });
       } finally {
         if (module && state !== "failed") module._zw_release();

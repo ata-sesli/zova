@@ -8,6 +8,7 @@ use napi::{Env, Result, Task};
 use napi_derive::napi;
 
 use crate::error::{invalid_argument_error, misuse_error, zova_error};
+use crate::names;
 
 /// Options for `enableReplication`. A byte limit of 0 or unset selects the default limit.
 #[napi(object)]
@@ -67,7 +68,7 @@ fn interval_ms(value: Option<f64>) -> Result<u32> {
 #[napi(object)]
 pub struct NativeReplicationInvalidation {
     #[napi(
-        ts_type = "\"copy_lag\" | \"retention\" | \"discontinuity\" | \"manual\" | \"unknown\""
+        ts_type = "\"copy_lag\" | \"retention\" | \"discontinuity\" | \"manual\" | `unknown(${number})`"
     )]
     pub reason: String,
     pub last_valid_k: f64,
@@ -102,14 +103,7 @@ impl From<zova::ReplicationStatus> for NativeReplicationStatus {
             main_history_id: status.main_history_id,
             path_adoption_pending: status.path_adoption_pending,
             invalidation: status.invalidation.map(|i| NativeReplicationInvalidation {
-                reason: match i.reason {
-                    Some(zova::InvalidationReason::CopyLag) => "copy_lag",
-                    Some(zova::InvalidationReason::Retention) => "retention",
-                    Some(zova::InvalidationReason::Discontinuity) => "discontinuity",
-                    Some(zova::InvalidationReason::Manual) => "manual",
-                    _ => "unknown",
-                }
-                .to_owned(),
+                reason: names::invalidation_reason(i.reason),
                 last_valid_k: i.last_valid_k as f64,
                 time_ms: i.time_ms as f64,
             }),

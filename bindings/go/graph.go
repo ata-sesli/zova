@@ -277,7 +277,7 @@ func (db *DB) GetGraphNode(graphName, nodeID string) (GraphNode, error) {
 	if err != nil {
 		return GraphNode{}, err
 	}
-	return copyGraphNode(node), nil
+	return copyGraphNode(node)
 }
 
 // HasGraphNode reports whether a graph node exists.
@@ -644,15 +644,19 @@ func copyGraphList(list *C.zova_graph_list) []GraphInfo {
 	return out
 }
 
-func copyGraphNode(node *C.zova_graph_node) GraphNode {
+func copyGraphNode(node *C.zova_graph_node) (GraphNode, error) {
+	targetType, err := decodeGraphTargetType(int(node.target_type))
+	if err != nil {
+		return GraphNode{}, err
+	}
 	return GraphNode{
 		GraphName:       cStringN(node.graph_name, node.graph_name_len),
 		NodeID:          cStringN(node.node_id, node.node_id_len),
 		Kind:            cStringN(node.kind, node.kind_len),
-		TargetType:      GraphTargetType(node.target_type),
+		TargetType:      targetType,
 		TargetNamespace: optionalStringN(node.target_namespace, node.target_namespace_len, node.has_target_namespace),
 		TargetRef:       optionalStringN(node.target_ref, node.target_ref_len, node.has_target_ref),
-	}
+	}, nil
 }
 
 func copyGraphEdge(edge *C.zova_graph_edge) GraphEdge {

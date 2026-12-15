@@ -6,6 +6,8 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi::Status;
 use napi_derive::napi;
 
+use crate::names;
+
 /// One progress event, as delivered to JavaScript.
 #[napi(object)]
 pub struct NativeProgress {
@@ -18,26 +20,9 @@ pub struct NativeProgress {
 
 impl From<zova::Progress> for NativeProgress {
     fn from(progress: zova::Progress) -> Self {
-        let phase = match progress.phase {
-            zova::ProgressPhase::Copy => "copy",
-            zova::ProgressPhase::Migrate => "migrate",
-            zova::ProgressPhase::Verify => "verify",
-            zova::ProgressPhase::Publish => "publish",
-            _ => "unknown",
-        };
-        let member = progress.member.map(|member| {
-            match member {
-                zova::ProgressMember::Main => "main",
-                zova::ProgressMember::ObjectStore => "object_store",
-                zova::ProgressMember::VectorStore => "vector_store",
-                zova::ProgressMember::GraphStore => "graph_store",
-                _ => "unknown",
-            }
-            .to_owned()
-        });
         Self {
-            phase: phase.to_owned(),
-            member,
+            phase: names::progress_phase(progress.phase),
+            member: progress.member.map(names::progress_member),
             slot: progress.slot,
             done: progress.done as f64,
             total: progress.total as f64,

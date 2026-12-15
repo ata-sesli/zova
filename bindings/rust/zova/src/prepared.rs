@@ -143,12 +143,7 @@ impl PreparedOutcome {
             zova_sys::ZOVA_PREPARED_OUTCOME_PREPARED => Ok(Self::Prepared),
             zova_sys::ZOVA_PREPARED_OUTCOME_COMMITTED => Ok(Self::Committed),
             zova_sys::ZOVA_PREPARED_OUTCOME_ABORTED => Ok(Self::Aborted),
-            _ => Err(Error::from_status(
-                zova_sys::ZOVA_UNSUPPORTED_ZOVA_VERSION,
-                Some(format!(
-                    "unknown prepared transaction outcome {code} from the native library"
-                )),
-            )),
+            _ => Err(Error::unknown_code("prepared outcome", code)),
         }
     }
 
@@ -383,8 +378,8 @@ mod tests {
         }
         for code in [4, u32::MAX] {
             let error = PreparedOutcome::from_raw(code).unwrap_err();
-            assert_eq!(error.status(), Some(Status::UnsupportedZovaVersion));
-            assert!(error.to_string().contains(&code.to_string()), "{error}");
+            assert_eq!(error, Error::unknown_code("prepared outcome", code));
+            assert_eq!(error.status(), None);
             assert!(!is_definitely_not_prepared(&error));
         }
     }

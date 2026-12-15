@@ -20,7 +20,8 @@ type ReclaimOptions struct {
 	StepPages uint32
 }
 
-// AutoVacuum is the SQLite auto_vacuum mode of one member file.
+// AutoVacuum is the SQLite auto_vacuum mode of one member file. A value that
+// is none of the constants comes from a newer native library.
 type AutoVacuum uint32
 
 const (

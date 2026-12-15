@@ -57,7 +57,8 @@ func (options ReplicationOptions) toC() *C.zova_replication_options {
 	return out
 }
 
-// InvalidationReason says why a replication history was invalidated.
+// InvalidationReason says why a replication history was invalidated. A value
+// that is none of the constants comes from a newer native library.
 type InvalidationReason uint32
 
 const (

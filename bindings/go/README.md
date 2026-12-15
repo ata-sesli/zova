@@ -248,6 +248,12 @@ from a WAL transaction whose view predates another handle's commit fails with
 `StatusBusySnapshot` without waiting: roll back and run the transaction again.
 `docs/concurrency.md` lists, per lock error, whether to wait or retry.
 
+A result may hold a code this module does not know, from a newer native
+library. Where the value cannot be used without knowing it, the call returns an
+`*UnknownCodeError` (`What`, `Code`), which is not an `*Error`: the native call
+itself completed, and what it changed stays changed. A value that only informs
+is returned as its number, which is none of the type's constants.
+
 Use `LastInsertRowID`, `Changes`, `TotalChanges`, and `Stmt.ColumnName` for
 normal application SQL record helpers. They do not expose or stabilize Zova's
 private `_zova_*` tables.

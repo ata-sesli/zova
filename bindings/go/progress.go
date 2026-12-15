@@ -19,7 +19,8 @@ import (
 )
 
 // ProgressPhase is the stage of a backup, compact, or migration. It fixes
-// the unit of Progress.Done and Progress.Total.
+// the unit of Progress.Done and Progress.Total. A value that is none of the
+// constants comes from a newer native library.
 type ProgressPhase uint32
 
 const (
@@ -34,7 +35,8 @@ const (
 	ProgressPublish ProgressPhase = C.ZOVA_PROGRESS_PUBLISH
 )
 
-// ProgressMember is the member file a copy or migrate event refers to.
+// ProgressMember is the member file a copy or migrate event refers to. A value
+// that is none of the constants comes from a newer native library.
 type ProgressMember uint32
 
 const (

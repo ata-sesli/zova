@@ -15,6 +15,7 @@ use crate::graph_keyed::{
     py_walk_profile, walk_direction_options_from_py, PyGraphKeyedEdge, PyGraphKeyedNeighbor,
     PyGraphKeyedNode, PyGraphScanPage, PyGraphWalkProfile,
 };
+use crate::names;
 use crate::notification::PySubscription;
 use crate::object::{
     chunk_id_from_py, manifest_chunks_from_py, object_id_from_py, put_options_from_py, PyObjectId,
@@ -586,7 +587,7 @@ impl PyDatabase {
         &mut self,
         table: &str,
         consumer: &str,
-    ) -> PyResult<Option<&'static str>> {
+    ) -> PyResult<Option<String>> {
         Ok(crate::tracking::expiry_name(
             self.db_mut()?
                 .tracking_consumer_expiry(table, consumer)
@@ -2498,11 +2499,11 @@ impl From<zova_rust::SplitStoreCounts> for PySplitStoreCounts {
 #[pyclass(name = "ReclaimedMember", frozen, skip_from_py_object)]
 pub(crate) struct PyReclaimedMember {
     #[pyo3(get)]
-    member: &'static str,
+    member: String,
     #[pyo3(get)]
     slot: u32,
     #[pyo3(get)]
-    auto_vacuum: &'static str,
+    auto_vacuum: String,
     #[pyo3(get)]
     page_size: u32,
     #[pyo3(get)]
@@ -2530,29 +2531,13 @@ impl PyReclaimedMember {
 impl From<zova_rust::ReclaimedMember> for PyReclaimedMember {
     fn from(member: zova_rust::ReclaimedMember) -> Self {
         Self {
-            member: match member.member {
-                zova_rust::ProgressMember::Main => "main",
-                zova_rust::ProgressMember::ObjectStore => "object_store",
-                zova_rust::ProgressMember::VectorStore => "vector_store",
-                zova_rust::ProgressMember::GraphStore => "graph_store",
-                _ => "unknown",
-            },
+            member: names::progress_member(member.member),
             slot: member.slot,
-            auto_vacuum: member.auto_vacuum.name(),
+            auto_vacuum: names::auto_vacuum(member.auto_vacuum),
             page_size: member.page_size,
             pages_released: member.pages_released,
             free_pages_left: member.free_pages_left,
         }
-    }
-}
-
-fn progress_member_name(member: zova_rust::ProgressMember) -> &'static str {
-    match member {
-        zova_rust::ProgressMember::Main => "main",
-        zova_rust::ProgressMember::ObjectStore => "object_store",
-        zova_rust::ProgressMember::VectorStore => "vector_store",
-        zova_rust::ProgressMember::GraphStore => "graph_store",
-        _ => "unknown",
     }
 }
 
@@ -2563,7 +2548,7 @@ fn progress_member_name(member: zova_rust::ProgressMember) -> &'static str {
 #[pyclass(name = "CheckpointedMember", frozen, skip_from_py_object)]
 pub(crate) struct PyCheckpointedMember {
     #[pyo3(get)]
-    member: &'static str,
+    member: String,
     #[pyo3(get)]
     slot: u32,
     #[pyo3(get)]
@@ -2591,7 +2576,7 @@ impl PyCheckpointedMember {
 impl From<zova_rust::CheckpointedMember> for PyCheckpointedMember {
     fn from(member: zova_rust::CheckpointedMember) -> Self {
         Self {
-            member: progress_member_name(member.member),
+            member: names::progress_member(member.member),
             slot: member.slot,
             busy: member.busy,
             wal_frames: member.wal_frames,

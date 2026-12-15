@@ -33,7 +33,8 @@ func (options IndexBuildOptions) toC() C.zova_index_build_options {
 	}
 }
 
-// IndexViolationAt says where a unique build found the duplicate key.
+// IndexViolationAt says where a unique build found the duplicate key. A value
+// that is none of the constants comes from a newer native library.
 type IndexViolationAt uint32
 
 const (

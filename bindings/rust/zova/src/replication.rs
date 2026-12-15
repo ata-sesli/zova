@@ -98,6 +98,22 @@ pub enum InvalidationReason {
     Discontinuity,
     /// [`Database::remint_history`] gave up a valid history.
     Manual,
+    /// A code this binding does not know, from a newer native library.
+    Unknown(u32),
+}
+
+impl InvalidationReason {
+    /// The reason of an invalidated history. "None" is no reason here, so
+    /// its code stays visible too.
+    fn from_raw(code: u32) -> Self {
+        match code {
+            zova_sys::ZOVA_REPLICATION_REASON_COPY_LAG => Self::CopyLag,
+            zova_sys::ZOVA_REPLICATION_REASON_RETENTION => Self::Retention,
+            zova_sys::ZOVA_REPLICATION_REASON_DISCONTINUITY => Self::Discontinuity,
+            zova_sys::ZOVA_REPLICATION_REASON_MANUAL => Self::Manual,
+            _ => Self::Unknown(code),
+        }
+    }
 }
 
 /// The replication status of a set, from [`Database::replication_status`].
@@ -138,8 +154,7 @@ pub struct ReplicationStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Invalidation {
-    /// `None` for a reason this binding does not know.
-    pub reason: Option<InvalidationReason>,
+    pub reason: InvalidationReason,
     pub last_valid_k: u64,
     pub time_ms: i64,
 }
@@ -150,15 +165,7 @@ impl ReplicationStatus {
             return Self::default();
         }
         let invalidation = (raw.invalidated != 0).then(|| Invalidation {
-            reason: match raw.invalidation_reason {
-                zova_sys::ZOVA_REPLICATION_REASON_COPY_LAG => Some(InvalidationReason::CopyLag),
-                zova_sys::ZOVA_REPLICATION_REASON_RETENTION => Some(InvalidationReason::Retention),
-                zova_sys::ZOVA_REPLICATION_REASON_DISCONTINUITY => {
-                    Some(InvalidationReason::Discontinuity)
-                }
-                zova_sys::ZOVA_REPLICATION_REASON_MANUAL => Some(InvalidationReason::Manual),
-                _ => None,
-            },
+            reason: InvalidationReason::from_raw(raw.invalidation_reason),
             last_valid_k: raw.invalidation_last_valid_k,
             time_ms: raw.invalidation_time_ms,
         });
@@ -901,4 +908,29 @@ fn check(status: i32, message: &mut zova_sys::zova_message) -> Result<()> {
         return Ok(());
     }
     Err(Error::from_status(status, take_message(message)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidation_reasons_decode_and_unknown_ones_keep_their_number() {
+        for (code, reason) in [
+            (1, InvalidationReason::CopyLag),
+            (2, InvalidationReason::Retention),
+            (3, InvalidationReason::Discontinuity),
+            (4, InvalidationReason::Manual),
+            (0, InvalidationReason::Unknown(0)),
+            (77, InvalidationReason::Unknown(77)),
+        ] {
+            // SAFETY: the status holds integers only.
+            let mut raw: zova_sys::zova_replication_status = unsafe { std::mem::zeroed() };
+            raw.enabled = 1;
+            raw.invalidated = 1;
+            raw.invalidation_reason = code;
+            let status = ReplicationStatus::from_raw(&raw);
+            assert_eq!(status.invalidation.unwrap().reason, reason);
+        }
+    }
 }

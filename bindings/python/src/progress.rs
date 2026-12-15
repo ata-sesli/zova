@@ -3,6 +3,7 @@ use std::ops::ControlFlow;
 use pyo3::prelude::*;
 
 use crate::error::zova_error;
+use crate::names;
 
 /// One progress event from `backup_to`, `compact_to`, or `migrate_database`.
 ///
@@ -15,9 +16,9 @@ use crate::error::zova_error;
 #[pyclass(name = "Progress", frozen, skip_from_py_object)]
 pub(crate) struct PyProgress {
     #[pyo3(get)]
-    phase: &'static str,
+    phase: String,
     #[pyo3(get)]
-    member: Option<&'static str>,
+    member: Option<String>,
     #[pyo3(get)]
     slot: u32,
     #[pyo3(get)]
@@ -32,7 +33,9 @@ impl PyProgress {
         format!(
             "Progress(phase={:?}, member={}, slot={}, done={}, total={})",
             self.phase,
-            self.member.map_or("None".to_owned(), |m| format!("{m:?}")),
+            self.member
+                .as_ref()
+                .map_or("None".to_owned(), |m| format!("{m:?}")),
             self.slot,
             self.done,
             self.total
@@ -42,23 +45,9 @@ impl PyProgress {
 
 impl From<zova_rust::Progress> for PyProgress {
     fn from(progress: zova_rust::Progress) -> Self {
-        let phase = match progress.phase {
-            zova_rust::ProgressPhase::Copy => "copy",
-            zova_rust::ProgressPhase::Migrate => "migrate",
-            zova_rust::ProgressPhase::Verify => "verify",
-            zova_rust::ProgressPhase::Publish => "publish",
-            _ => "unknown",
-        };
-        let member = progress.member.map(|member| match member {
-            zova_rust::ProgressMember::Main => "main",
-            zova_rust::ProgressMember::ObjectStore => "object_store",
-            zova_rust::ProgressMember::VectorStore => "vector_store",
-            zova_rust::ProgressMember::GraphStore => "graph_store",
-            _ => "unknown",
-        });
         Self {
-            phase,
-            member,
+            phase: names::progress_phase(progress.phase),
+            member: progress.member.map(names::progress_member),
             slot: progress.slot,
             done: progress.done,
             total: progress.total,

@@ -444,7 +444,8 @@ EXPORTED int zw_column(int index) {
             return status;
         }
         case ZOVA_COLUMN_NULL: return ZOVA_OK;
-        default: return ZOVA_INVALID_ARGUMENT;
+        /* runtime.mjs reports the unknown type in `number`. */
+        default: return ZOVA_OK;
     }
 }
 EXPORTED int zw_kv(int operation, const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len, const uint8_t *value, size_t value_len) {
@@ -750,7 +751,8 @@ static int call_vector(int op, reader *r) {
             int status = zova_vector_get(&request);
             if (status == ZOVA_OK) {
                 size_t width = vector.element_type == ZOVA_VECTOR_ELEMENT_TYPE_F32 ? 4 :
-                    vector.element_type == ZOVA_VECTOR_ELEMENT_TYPE_F16 ? 2 : 1;
+                    vector.element_type == ZOVA_VECTOR_ELEMENT_TYPE_F16 ? 2 :
+                    vector.element_type == ZOVA_VECTOR_ELEMENT_TYPE_I8 ? 1 : 0; /* runtime.mjs refuses an unknown type */
                 const void *data = vector.element_type == ZOVA_VECTOR_ELEMENT_TYPE_F32 ? (const void *)vector.f32_values :
                     vector.element_type == ZOVA_VECTOR_ELEMENT_TYPE_F16 ? (const void *)vector.f16_values : (const void *)vector.i8_values;
                 wr_blob(vector.id, vector.id_len);
@@ -1826,7 +1828,7 @@ static void sql_call(void *user_data, const zova_sql_function_call *call, zova_s
         if (value->value_type == ZOVA_SQL_VALUE_TEXT || value->value_type == ZOVA_SQL_VALUE_BLOB) {
             if (value->data_len >= UINT32_MAX) return;
             size += 8 + ((value->data_len + 3) & ~(size_t)3);
-        } else size += value->value_type == ZOVA_SQL_VALUE_NULL ? 4 : 12;
+        } else size += value->value_type == ZOVA_SQL_VALUE_NULL ? 4 : 12; /* unknown: only its type is sent */
     }
     uint8_t *args = malloc(size);
     if (!args) return;
@@ -1839,7 +1841,7 @@ static void sql_call(void *user_data, const zova_sql_function_call *call, zova_s
         sql_put(args, &at, &type, 4);
         if (type == ZOVA_SQL_VALUE_INTEGER) sql_put(args, &at, &value->int64_value, 8);
         else if (type == ZOVA_SQL_VALUE_FLOAT) sql_put(args, &at, &value->double_value, 8);
-        else if (type != ZOVA_SQL_VALUE_NULL) {
+        else if (type == ZOVA_SQL_VALUE_TEXT || type == ZOVA_SQL_VALUE_BLOB) {
             uint32_t len = (uint32_t)value->data_len;
             sql_put(args, &at, &len, 4);
             sql_put(args, &at, value->data, len);

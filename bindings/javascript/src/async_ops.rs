@@ -1393,7 +1393,7 @@ impl NativeDatabase {
     }
 
     #[napi(
-        ts_return_type = "Promise<\"key_budget\" | \"byte_budget\" | \"lag_limit\" | \"lease\" | null>"
+        ts_return_type = "Promise<\"key_budget\" | \"byte_budget\" | \"lag_limit\" | \"lease\" | `unknown(${number})` | null>"
     )]
     pub fn async_tracking_consumer_expiry(
         &self,

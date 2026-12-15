@@ -1,4 +1,5 @@
 import type { LinkedPlugin } from "./extension.js";
+import type { UnknownName } from "./errors.js";
 import type { ProgressMember } from "./progress.js";
 
 export enum Step {
@@ -71,7 +72,7 @@ export interface FormatInfo {
 }
 
 /** SQLite `auto_vacuum` mode of one member file. */
-export type AutoVacuumMode = "none" | "full" | "incremental";
+export type AutoVacuumMode = "none" | "full" | "incremental" | UnknownName;
 
 /**
  * Options for `reclaimSpace`. `maxPages` bounds the pages released by the

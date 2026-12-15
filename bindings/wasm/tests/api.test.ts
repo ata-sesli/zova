@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { Database, ZovaError, ZovaWasmError } from "../src/index.ts";
+import { Database, UnknownCodeError, ZovaError, ZovaWasmError } from "../src/index.ts";
 
 const originalWorker = globalThis.Worker;
 class TestWorker extends EventTarget {
@@ -354,4 +354,21 @@ test("errors carry native zova-js fields, with deprecated aliases", async () => 
   const own = new ZovaError("ZOVA_BUSY", 10, "busy");
   expect([own.code, own.status, own.message]).toEqual(["ZOVA_BUSY", 10, "busy"]);
   await db.close();
+});
+
+test("a worker's unknown-code error keeps its kind and number", async () => {
+  class FailingWorker extends TestWorker {
+    postMessage(message: { id: number; operation: string }) {
+      const error = { message: "unknown column type code 77", status: "ZOVA_UNKNOWN_CODE", statusCode: 0, what: "column type", rawCode: 77 };
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", {
+        data: message.operation !== "open" && message.id > 1 ? { id: message.id, ok: false, error } : { id: message.id, ok: true },
+      })));
+    }
+  }
+  globalThis.Worker = FailingWorker as unknown as typeof Worker;
+  const db = await Database.createMemory();
+  const error = await db.query("select 1").catch((caught: unknown) => caught);
+  expect(error).toBeInstanceOf(UnknownCodeError);
+  expect(error).toBeInstanceOf(ZovaError);
+  expect(error).toMatchObject({ code: "ZOVA_UNKNOWN_CODE", status: 0, what: "column type", rawCode: 77 });
 });

@@ -147,7 +147,7 @@ func (db *DB) VectorCollectionInfo(name string) (VectorCollectionInfo, error) {
 	if err != nil {
 		return VectorCollectionInfo{}, err
 	}
-	return copyVectorCollectionInfo(info), nil
+	return copyVectorCollectionInfo(info)
 }
 
 // ListVectorCollections returns all vector collections sorted by name.
@@ -167,7 +167,7 @@ func (db *DB) ListVectorCollections() ([]VectorCollectionInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return copyVectorCollectionList(list), nil
+	return copyVectorCollectionList(list)
 }
 
 // DeleteVectorCollection deletes a vector collection and its private vector rows.
@@ -259,7 +259,7 @@ func (db *DB) GetVector(collectionName, vectorID string) (Vector, error) {
 	if err != nil {
 		return Vector{}, err
 	}
-	return copyVector(vector), nil
+	return copyVector(vector)
 }
 
 // HasVector reports whether a vector id exists in a collection.
@@ -730,21 +730,24 @@ func freeCVector(vector *C.zova_vector) {
 	C.free(unsafe.Pointer(vector))
 }
 
-func copyVector(vector *C.zova_vector) Vector {
-	values := VectorValues{ElementType: VectorElementType(vector.element_type)}
-	switch values.ElementType {
+func copyVector(vector *C.zova_vector) (Vector, error) {
+	elementType, err := decodeVectorElementType(int(vector.element_type))
+	if err != nil {
+		return Vector{}, err
+	}
+	values := VectorValues{ElementType: elementType}
+	switch elementType {
 	case VectorElementTypeF16:
 		values.F16 = copyUint16Array(vector.f16_values, vector.values_len)
 	case VectorElementTypeI8:
 		values.I8 = copyInt8Array(vector.i8_values, vector.values_len)
-	default:
-		values.ElementType = VectorElementTypeF32
+	case VectorElementTypeF32:
 		values.F32 = copyFloatArray(vector.f32_values, vector.values_len)
 	}
 	return Vector{
 		ID:     cStringN(vector.id, vector.id_len),
 		Values: values,
-	}
+	}, nil
 }
 
 func copyVectorSearchResults(results *C.zova_vector_search_results) []VectorSearchResult {
@@ -774,26 +777,37 @@ func freeCVectorCollectionInfo(info *C.zova_vector_collection_info) {
 	C.free(unsafe.Pointer(info))
 }
 
-func copyVectorCollectionInfo(info *C.zova_vector_collection_info) VectorCollectionInfo {
+func copyVectorCollectionInfo(info *C.zova_vector_collection_info) (VectorCollectionInfo, error) {
+	metric, err := decodeVectorMetric(int(info.metric))
+	if err != nil {
+		return VectorCollectionInfo{}, err
+	}
+	elementType, err := decodeVectorElementType(int(info.element_type))
+	if err != nil {
+		return VectorCollectionInfo{}, err
+	}
 	return VectorCollectionInfo{
 		Name:        cStringN(info.name, info.name_len),
 		Dimensions:  uint32(info.dimensions),
-		Metric:      VectorMetric(info.metric),
-		ElementType: VectorElementType(info.element_type),
+		Metric:      metric,
+		ElementType: elementType,
 		VectorCount: uint64(info.vector_count),
-	}
+	}, nil
 }
 
-func copyVectorCollectionList(list *C.zova_vector_collection_list) []VectorCollectionInfo {
+func copyVectorCollectionList(list *C.zova_vector_collection_list) ([]VectorCollectionInfo, error) {
 	if list == nil || list.len == 0 {
-		return []VectorCollectionInfo{}
+		return []VectorCollectionInfo{}, nil
 	}
 	items := unsafe.Slice(list.items, int(list.len))
 	out := make([]VectorCollectionInfo, len(items))
 	for i := range items {
-		out[i] = copyVectorCollectionInfo(&items[i])
+		var err error
+		if out[i], err = copyVectorCollectionInfo(&items[i]); err != nil {
+			return nil, err
+		}
 	}
-	return out
+	return out, nil
 }
 
 func cStringN(value *C.char, length C.size_t) string {

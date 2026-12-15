@@ -1,6 +1,6 @@
 import native = require("../index.js");
 
-import { callNative, normalizeNativeError } from "./errors.js";
+import { callNative, normalizeNativeError, type UnknownName } from "./errors.js";
 
 /** What a primary does when a standby falls behind its retention limits. */
 export type ReplicationPolicyName = "invalidate" | "retain" | "backpressure";
@@ -27,7 +27,7 @@ export type InvalidationReasonName =
   | "retention"
   | "discontinuity"
   | "manual"
-  | "unknown";
+  | UnknownName;
 
 export interface ReplicationInvalidation {
   reason: InvalidationReasonName;

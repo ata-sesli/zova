@@ -283,6 +283,12 @@ throws with `code === "ZOVA_BUSY_SNAPSHOT"` without waiting: roll back and run
 the transaction again. `docs/concurrency.md` lists, per lock error, whether to
 wait or retry.
 
+A result may hold a code this package does not know, from a newer native
+library. Where the value cannot be used without knowing it, the call throws
+`UnknownCodeError` (a `ZovaError` with code `"ZOVA_UNKNOWN_CODE"`, status 0,
+`what` and `rawCode`): the native call itself completed, and what it changed
+stays changed. A value that only informs is the string `"unknown(<code>)"`.
+
 ## Deferred capabilities
 
 - extension authoring

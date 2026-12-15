@@ -43,7 +43,8 @@ type TrackingConsumerOptions struct {
 	LeaseMs int64
 }
 
-// TrackingExpiry is why a consumer expired.
+// TrackingExpiry is why a consumer expired. A value that is none of the
+// constants comes from a newer native library: the consumer expired.
 type TrackingExpiry uint32
 
 const (
@@ -129,28 +130,6 @@ type TrackingStatus struct {
 	// PhysicalPages is -1 unless requested.
 	PhysicalPages int64
 	Consumers     []TrackingConsumerStatus
-}
-
-func trackingValues(raw *C.zova_sql_value, length C.size_t) []any {
-	if length == 0 || raw == nil {
-		return []any{}
-	}
-	values := make([]any, int(length))
-	for i, value := range unsafe.Slice(raw, int(length)) {
-		switch value.value_type {
-		case C.ZOVA_SQL_VALUE_INTEGER:
-			values[i] = int64(value.int64_value)
-		case C.ZOVA_SQL_VALUE_FLOAT:
-			values[i] = float64(value.double_value)
-		case C.ZOVA_SQL_VALUE_TEXT:
-			values[i] = C.GoStringN((*C.char)(value.data), C.int(value.data_len))
-		case C.ZOVA_SQL_VALUE_BLOB:
-			values[i] = C.GoBytes(value.data, C.int(value.data_len))
-		default:
-			values[i] = nil
-		}
-	}
-	return values
 }
 
 func (db *DB) trackingTableCall(table string, call func(*C.char) C.zova_status) error {
@@ -297,13 +276,19 @@ func (db *DB) ReadTrackingPage(table, consumer string, cursor []byte, options Tr
 	}
 	if out.len > 0 {
 		for i, entry := range unsafe.Slice(out.entries, int(out.len)) {
-			page.Entries[i] = TrackingEntry{
-				Revision: int64(entry.revision),
-				Key:      trackingValues(entry.key, entry.key_len),
-				RowState: TrackingRowState(entry.row_state),
+			state, err := decodeTrackingRowState(uint32(entry.row_state))
+			if err != nil {
+				return TrackingPage{}, err
 			}
-			if page.Entries[i].RowState == TrackingRowPresent {
-				page.Entries[i].Row = trackingValues(entry.row, out.column_count)
+			key, err := sqlValues(entry.key, entry.key_len)
+			if err != nil {
+				return TrackingPage{}, err
+			}
+			page.Entries[i] = TrackingEntry{Revision: int64(entry.revision), Key: key, RowState: state}
+			if state == TrackingRowPresent {
+				if page.Entries[i].Row, err = sqlValues(entry.row, out.column_count); err != nil {
+					return TrackingPage{}, err
+				}
 			}
 		}
 	}

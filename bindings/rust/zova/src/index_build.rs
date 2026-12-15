@@ -89,6 +89,8 @@ pub enum IndexViolationAt {
     Scan,
     /// A row changed after the scan.
     Late,
+    /// A code this binding does not know, from a newer native library.
+    Unknown(u32),
 }
 
 /// The duplicate key that refused a unique build: one SQL literal per key
@@ -113,8 +115,8 @@ pub enum IndexBuildPhase {
     Cancelling,
     /// Built, or cancelled.
     Done,
-    /// A phase code this binding does not know, from a newer native library.
-    Other(u32),
+    /// A code this binding does not know, from a newer native library.
+    Unknown(u32),
 }
 
 impl IndexBuildPhase {
@@ -125,7 +127,7 @@ impl IndexBuildPhase {
             zova_sys::ZOVA_INDEX_BUILD_FINISHING => Self::Finishing,
             zova_sys::ZOVA_INDEX_BUILD_CANCELLING => Self::Cancelling,
             zova_sys::ZOVA_INDEX_BUILD_DONE => Self::Done,
-            _ => Self::Other(code),
+            _ => Self::Unknown(code),
         }
     }
 }
@@ -162,8 +164,8 @@ pub enum IndexBuildState {
     IndexMissing,
     /// Not the build's index; resume and cancel refuse.
     IndexChanged,
-    /// A state code this binding does not know, from a newer native library.
-    Other(u32),
+    /// A code this binding does not know, from a newer native library.
+    Unknown(u32),
 }
 
 impl IndexBuildState {
@@ -175,7 +177,7 @@ impl IndexBuildState {
             zova_sys::ZOVA_INDEX_BUILD_CANCEL_INTERRUPTED => Self::CancelInterrupted,
             zova_sys::ZOVA_INDEX_BUILD_INDEX_MISSING => Self::IndexMissing,
             zova_sys::ZOVA_INDEX_BUILD_INDEX_CHANGED => Self::IndexChanged,
-            _ => Self::Other(code),
+            _ => Self::Unknown(code),
         }
     }
 }
@@ -220,10 +222,11 @@ fn empty_violation() -> zova_sys::zova_index_build_violation {
 /// Copy and free a violation the ABI filled.
 fn take_violation(raw: &mut zova_sys::zova_index_build_violation) -> Option<IndexBuildViolation> {
     let at = match raw.at {
+        zova_sys::ZOVA_INDEX_VIOLATION_NONE => None,
         zova_sys::ZOVA_INDEX_VIOLATION_EARLY => Some(IndexViolationAt::Early),
         zova_sys::ZOVA_INDEX_VIOLATION_SCAN => Some(IndexViolationAt::Scan),
         zova_sys::ZOVA_INDEX_VIOLATION_LATE => Some(IndexViolationAt::Late),
-        _ => None,
+        code => Some(IndexViolationAt::Unknown(code)),
     };
     // SAFETY: the ABI filled key_len strings, valid until freed below.
     let key = unsafe {
@@ -560,16 +563,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unknown_phase_and_state_codes_stay_unknown() {
-        assert_eq!(
-            IndexBuildPhase::from_raw(zova_sys::ZOVA_INDEX_BUILD_BUILDING),
-            IndexBuildPhase::Building
-        );
-        assert_eq!(
-            IndexBuildState::from_raw(zova_sys::ZOVA_INDEX_BUILD_INCOMPLETE),
-            IndexBuildState::Incomplete
-        );
-        assert_eq!(IndexBuildPhase::from_raw(99), IndexBuildPhase::Other(99));
-        assert_eq!(IndexBuildState::from_raw(99), IndexBuildState::Other(99));
+    fn phase_and_state_codes_decode_and_unknown_ones_keep_their_number() {
+        for (code, phase) in [
+            (
+                zova_sys::ZOVA_INDEX_BUILD_BUILDING,
+                IndexBuildPhase::Building,
+            ),
+            (
+                zova_sys::ZOVA_INDEX_BUILD_VALIDATING,
+                IndexBuildPhase::Validating,
+            ),
+            (
+                zova_sys::ZOVA_INDEX_BUILD_FINISHING,
+                IndexBuildPhase::Finishing,
+            ),
+            (
+                zova_sys::ZOVA_INDEX_BUILD_CANCELLING,
+                IndexBuildPhase::Cancelling,
+            ),
+            (zova_sys::ZOVA_INDEX_BUILD_DONE, IndexBuildPhase::Done),
+            (99, IndexBuildPhase::Unknown(99)),
+        ] {
+            assert_eq!(IndexBuildPhase::from_raw(code), phase);
+        }
+        for (code, state) in [
+            (
+                zova_sys::ZOVA_INDEX_BUILD_INCOMPLETE,
+                IndexBuildState::Incomplete,
+            ),
+            (
+                zova_sys::ZOVA_INDEX_BUILD_AWAITING_VALIDATION,
+                IndexBuildState::AwaitingValidation,
+            ),
+            (
+                zova_sys::ZOVA_INDEX_BUILD_DECLARED,
+                IndexBuildState::Declared,
+            ),
+            (
+                zova_sys::ZOVA_INDEX_BUILD_CANCEL_INTERRUPTED,
+                IndexBuildState::CancelInterrupted,
+            ),
+            (
+                zova_sys::ZOVA_INDEX_BUILD_INDEX_MISSING,
+                IndexBuildState::IndexMissing,
+            ),
+            (
+                zova_sys::ZOVA_INDEX_BUILD_INDEX_CHANGED,
+                IndexBuildState::IndexChanged,
+            ),
+            (99, IndexBuildState::Unknown(99)),
+        ] {
+            assert_eq!(IndexBuildState::from_raw(code), state);
+        }
+    }
+
+    #[test]
+    fn a_violation_of_an_unknown_kind_is_still_a_violation() {
+        for (code, at) in [
+            (0, None),
+            (1, Some(IndexViolationAt::Early)),
+            (2, Some(IndexViolationAt::Scan)),
+            (3, Some(IndexViolationAt::Late)),
+            (99, Some(IndexViolationAt::Unknown(99))),
+        ] {
+            let key = [c"7".as_ptr()];
+            let mut raw = empty_violation();
+            raw.at = code;
+            raw.key = key.as_ptr();
+            raw.key_len = 1;
+            let violation = take_violation(&mut raw);
+            assert_eq!(violation.as_ref().map(|v| v.at), at);
+            if let Some(violation) = violation {
+                assert_eq!(violation.key, ["7"]);
+            }
+        }
     }
 }

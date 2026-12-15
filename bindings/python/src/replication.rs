@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use crate::error::{closed_error, zova_error};
+use crate::names;
 
 pub(crate) fn parse_replication_policy(policy: &str) -> PyResult<zova_rust::ReplicationPolicy> {
     match policy {
@@ -59,7 +60,7 @@ pub(crate) struct PyReplicationStatus {
     #[pyo3(get)]
     invalidated: bool,
     #[pyo3(get)]
-    invalidation_reason: Option<&'static str>,
+    invalidation_reason: Option<String>,
     #[pyo3(get)]
     invalidation_last_valid_k: u64,
     #[pyo3(get)]
@@ -96,13 +97,7 @@ impl From<zova_rust::ReplicationStatus> for PyReplicationStatus {
             retained_bytes: status.retained_bytes,
             producer_running: status.producer_running,
             invalidated: invalidation.is_some(),
-            invalidation_reason: invalidation.map(|i| match i.reason {
-                Some(zova_rust::InvalidationReason::CopyLag) => "copy_lag",
-                Some(zova_rust::InvalidationReason::Retention) => "retention",
-                Some(zova_rust::InvalidationReason::Discontinuity) => "discontinuity",
-                Some(zova_rust::InvalidationReason::Manual) => "manual",
-                _ => "unknown",
-            }),
+            invalidation_reason: invalidation.map(|i| names::invalidation_reason(i.reason)),
             invalidation_last_valid_k: invalidation.map_or(0, |i| i.last_valid_k),
             invalidation_time_ms: invalidation.map_or(0, |i| i.time_ms),
             history_adoption_pending: status.history_adoption_pending,

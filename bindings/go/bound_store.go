@@ -278,8 +278,12 @@ func (db *DB) ListStores() ([]StoreEntry, error) {
 	items := unsafe.Slice(list.items, int(list.len))
 	stores := make([]StoreEntry, len(items))
 	for i := range items {
+		role, err := decodeStoreRole(uint32(items[i].member))
+		if err != nil {
+			return nil, err
+		}
 		stores[i] = StoreEntry{
-			Role: StoreRole(items[i].member),
+			Role: role,
 			Name: cStringN(items[i].name, items[i].name_len),
 			Slot: uint32(items[i].slot),
 			Path: cStringN(items[i].path, items[i].path_len),

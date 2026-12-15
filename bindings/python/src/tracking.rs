@@ -3,6 +3,8 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyFloat, PyInt, PyString, PyTuple};
 
+use crate::names;
+
 fn value_to_py(py: Python<'_>, value: &zova_rust::TrackingValue) -> Py<PyAny> {
     match value {
         zova_rust::TrackingValue::Null => py.None(),
@@ -17,14 +19,8 @@ fn values_to_py(py: Python<'_>, values: &[zova_rust::TrackingValue]) -> PyResult
     Ok(PyTuple::new(py, values.iter().map(|v| value_to_py(py, v)))?.unbind())
 }
 
-pub(crate) fn expiry_name(expiry: Option<zova_rust::TrackingExpiry>) -> Option<&'static str> {
-    expiry.map(|e| match e {
-        zova_rust::TrackingExpiry::KeyBudget => "key_budget",
-        zova_rust::TrackingExpiry::ByteBudget => "byte_budget",
-        zova_rust::TrackingExpiry::LagLimit => "lag_limit",
-        zova_rust::TrackingExpiry::Lease => "lease",
-        _ => "unknown",
-    })
+pub(crate) fn expiry_name(expiry: Option<zova_rust::TrackingExpiry>) -> Option<String> {
+    expiry.map(names::tracking_expiry)
 }
 
 /// One changed key at the revision of its latest change. `key` is a tuple
@@ -94,7 +90,7 @@ impl PyTrackingPage {
             let (row, deleted) = match &entry.row {
                 zova_rust::TrackingRow::Present(values) => (Some(values_to_py(py, values)?), false),
                 zova_rust::TrackingRow::Deleted => (None, true),
-                _ => (None, false),
+                zova_rust::TrackingRow::NotRead => (None, false),
             };
             entries.push(Py::new(
                 py,
@@ -128,7 +124,7 @@ pub(crate) struct PyTrackingConsumerStatus {
     #[pyo3(get)]
     lag: i64,
     #[pyo3(get)]
-    expiry: Option<&'static str>,
+    expiry: Option<String>,
     #[pyo3(get)]
     stale: bool,
 }
