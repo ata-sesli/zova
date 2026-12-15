@@ -669,12 +669,11 @@ test "prepare: a resolver killed at any point is finished by a retry (36 cases)"
 
 /// A prepare killed in its phase two: before its sidecar is durable it is
 /// rolled back and unknown; after, it is held and resolves as any other.
-const prepare_points = [_][]const u8{ "prep-before-rename", "prep-sidecar-durable", "prep-before-rollback", "prep-before-install" };
+const prepare_points = [_][]const u8{ "prep-before-rename", "prep-renamed", "prep-sidecar-durable", "prep-before-rollback", "prep-before-install" };
 
-fn prepareKillCase(point: []const u8, online: bool) !void {
-    var set: Set = undefined;
-    try set.init(base_rows);
-    defer set.deinit();
+/// Kill a child at `point` of a prepare of `xidOf(8)`. Returns the handle
+/// that had the set open meanwhile (`online`), else null.
+fn killPrepare(set: *const Set, point: []const u8, online: bool) !?*cwal.Conn {
     var fds: [2]c_int = undefined;
     if (std.c.pipe(&fds) != 0) return error.Unexpected;
     const pid = std.c.fork();
@@ -690,13 +689,22 @@ fn prepareKillCase(point: []const u8, online: bool) !void {
     }
     _ = std.c.close(fds[0]);
     const keeper: ?*cwal.Conn = if (online) try cwal.Conn.open(set.slice(), writer) else null;
-    defer if (keeper) |k| k.close();
+    errdefer if (keeper) |k| k.close();
     const byte: u8 = 1;
     _ = std.c.write(fds[1], @ptrCast(&byte), 1);
     _ = std.c.close(fds[1]);
     var status: c_int = 0;
     _ = std.c.waitpid(pid, &status, 0);
     if (status != 0) return error.TestUnexpectedResult;
+    return keeper;
+}
+
+fn prepareKillCase(point: []const u8, online: bool) !void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const keeper = try killPrepare(&set, point, online);
+    defer if (keeper) |k| k.close();
 
     const w = keeper orelse try cwal.Conn.open(set.slice(), writer);
     defer if (keeper == null) w.close();
@@ -704,10 +712,20 @@ fn prepareKillCase(point: []const u8, online: bool) !void {
     // Never visible before its resolution.
     try expectRows(w, .aborted);
     try std.testing.expect(try integrityOk(w));
-    // Durable: held. Not durable: in doubt (its reserved hold) until a
-    // resolver settles it.
-    const before = try w.lookupOutcome(xidOf(8));
-    if (durable or before != .unknown) try std.testing.expectEqual(cwal.Conn.Outcome.prepared, before);
+    // Durable: held. Not durable: never prepared. Its preparer left only a
+    // reserved hold: a reader cannot settle it and is refused, until this
+    // writer has.
+    var options = writer;
+    options.role = .reader;
+    const reader = try cwal.Conn.open(set.slice(), options);
+    defer reader.close();
+    const want: cwal.Conn.Outcome = if (durable) .prepared else .unknown;
+    if (reader.lookupOutcome(xidOf(8))) |o| try std.testing.expectEqual(want, o) else |err| {
+        try std.testing.expectEqual(error.Busy, err);
+        try std.testing.expect(online);
+    }
+    try std.testing.expectEqual(want, try w.lookupOutcome(xidOf(8)));
+    try std.testing.expectEqual(want, try reader.lookupOutcome(xidOf(8)));
     const r = try w.resolveOutcome(xidOf(8), true);
     try std.testing.expectEqual(r.outcome, try w.lookupOutcome(xidOf(8)));
     try std.testing.expectEqual(if (durable) cwal.Conn.Outcome.committed else .unknown, r.outcome);
@@ -732,9 +750,51 @@ fn prepareKills() anyerror!void {
     }
 }
 
-test "prepare: a prepare killed in its phase two is rolled back or held, never visible (8 cases)" {
+test "prepare: a prepare killed in its phase two is rolled back or held, never visible (10 cases)" {
     registerOnce();
     try prepareKills();
+}
+
+/// A prepare that died between its sidecar's rename and the directory's
+/// sync: the name can still be lost with the power, so whoever settles the
+/// hold syncs the directory first, and says nothing while it cannot.
+fn scenarioSettleSync() anyerror!void {
+    for ([_]bool{ true, false }) |online| {
+        var set: Set = undefined;
+        try set.init(base_rows);
+        defer set.deinit();
+        const keeper = try killPrepare(&set, "prep-renamed", online);
+        defer if (keeper) |k| k.close();
+        {
+            cwal.fault.fail_tag = "raw-dir-sync";
+            cwal.fault.fail_seen = 0;
+            cwal.fault.fail_at = 1;
+            cwal.fault.fail_sticky = true;
+            defer {
+                cwal.fault.fail_tag = null;
+                cwal.fault.fail_at = 0;
+                cwal.fault.fail_sticky = false;
+            }
+            if (keeper) |k| {
+                try std.testing.expectError(error.Io, k.lookupOutcome(xidOf(8)));
+            } else if (cwal.Conn.open(set.slice(), writer)) |w| {
+                w.close();
+                return error.TestUnexpectedResult;
+            } else |err| try std.testing.expectEqual(error.Io, err);
+            try std.testing.expect(cwal.fault.fail_seen != 0);
+        }
+        const w = keeper orelse try cwal.Conn.open(set.slice(), writer);
+        defer if (keeper == null) w.close();
+        try std.testing.expectEqual(cwal.Conn.Outcome.prepared, try w.lookupOutcome(xidOf(8)));
+        try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(8), true)).outcome);
+        try expectRows(w, .committed);
+    }
+}
+
+test "prepare: a dead prepare's sidecar is a vote only once its directory is synced (2 cases)" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioSettleSync();
 }
 
 // A lookup during a resolution's commit window reads at a cut: it sees
@@ -772,6 +832,94 @@ fn scenarioWindowLookup() anyerror!void {
 test "prepare: a lookup during a resolution's commit window reads at a cut" {
     registerOnce();
     try scenarioWindowLookup();
+}
+
+// A lookup's two reads, the recorded outcome and the holds, with a
+// resolution between them: whatever the order, it must not say `unknown`
+// of a transaction that commits (a coordinator reads that as never
+// prepared).
+var between_resolver: ?*cwal.Conn = null;
+var between_commit = true;
+
+fn resolveBetweenReads(name: []const u8) void {
+    if (!std.mem.eql(u8, name, "outcome-between-reads")) return;
+    const w = between_resolver orelse return;
+    between_resolver = null;
+    _ = w.resolveOutcome(xidOf(10), between_commit) catch |err| std.debug.panic("resolve between reads: {s}", .{@errorName(err)});
+}
+
+fn scenarioLookupRace() anyerror!void {
+    for ([_]bool{ true, false }) |commit_it| {
+        for ([_]cwal.Role{ .writer, .reader }) |role| {
+            var set: Set = undefined;
+            try set.init(base_rows);
+            defer set.deinit();
+            const w = try cwal.Conn.open(set.slice(), writer);
+            defer w.close();
+            var options = writer;
+            options.role = role;
+            const other = try cwal.Conn.open(set.slice(), options);
+            defer other.close();
+            try prepareRows(w, xidOf(10));
+            between_resolver = w;
+            between_commit = commit_it;
+            cwal.test_delay.point_hook = resolveBetweenReads;
+            const seen = other.lookupOutcome(xidOf(10));
+            cwal.test_delay.point_hook = null;
+            try std.testing.expect(between_resolver == null);
+            const want: cwal.Conn.Outcome = if (commit_it) .committed else .aborted;
+            const got = try seen;
+            if (got != .prepared) try std.testing.expectEqual(want, got);
+            try std.testing.expectEqual(want, try other.lookupOutcome(xidOf(10)));
+        }
+    }
+}
+
+test "prepare: a resolution between a lookup's two reads never reads as unknown (4 cases)" {
+    registerOnce();
+    try scenarioLookupRace();
+}
+
+// While a prepare runs, its hold is only reserved: it can still fail, so a
+// lookup by any handle is `Busy`, never `prepared` nor `unknown`.
+var live_handles: [2]*cwal.Conn = undefined;
+var live_point: []const u8 = "";
+var live_seen: [2]?anyerror!cwal.Conn.Outcome = .{ null, null };
+
+fn lookupDuringPrepare(name: []const u8) void {
+    if (!std.mem.eql(u8, name, live_point)) return;
+    live_point = "";
+    for (live_handles, &live_seen) |h, *seen| seen.* = h.lookupOutcome(xidOf(11));
+}
+
+fn scenarioLookupLive() anyerror!void {
+    for (prepare_points) |point| {
+        var set: Set = undefined;
+        try set.init(base_rows);
+        defer set.deinit();
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        const other = try cwal.Conn.open(set.slice(), writer);
+        defer other.close();
+        var options = writer;
+        options.role = .reader;
+        const reader = try cwal.Conn.open(set.slice(), options);
+        defer reader.close();
+        live_handles = .{ other, reader };
+        live_seen = .{ null, null };
+        live_point = point;
+        cwal.test_delay.point_hook = lookupDuringPrepare;
+        const r = prepareRows(w, xidOf(11));
+        cwal.test_delay.point_hook = null;
+        try r;
+        for (live_seen) |seen| try std.testing.expectError(error.Busy, seen orelse return error.TestUnexpectedResult);
+        for (live_handles) |h| try std.testing.expectEqual(cwal.Conn.Outcome.prepared, try h.lookupOutcome(xidOf(11)));
+    }
+}
+
+test "prepare: a lookup is Busy while its prepare still runs (5 cases)" {
+    registerOnce();
+    try scenarioLookupLive();
 }
 
 // -- Store slots, copies and the sweep (#407) -----------------------------------
@@ -1177,6 +1325,10 @@ const mutations = [_]struct { name: []const u8, scenario: *const fn () anyerror!
     .{ .name = "prep-no-abort-guard", .scenario = killMatrix },
     .{ .name = "prep-no-duplicate-check", .scenario = scenarioDuplicates },
     .{ .name = "outcome-raw-read", .scenario = scenarioWindowLookup },
+    .{ .name = "outcome-holds-late", .scenario = scenarioLookupRace },
+    .{ .name = "outcome-reserved-prepared", .scenario = scenarioLookupLive },
+    .{ .name = "outcome-reserved-prepared", .scenario = prepareKills },
+    .{ .name = "prep-settle-no-sync", .scenario = scenarioSettleSync },
     .{ .name = "outcome-unprotected", .scenario = scenarioCommit },
     .{ .name = "prep-no-base-check", .scenario = scenarioBaseChangedInPlace },
     .{ .name = "prep-no-base-check", .scenario = scenarioBaseChangedGrown },

@@ -481,7 +481,9 @@ size leaves the transaction in doubt.
    the holds. Any writer handle of the set can call it, in this process or
    another, including after a crash and reopen.
 4. `preparedOutcome(xid)` reports `prepared` (in doubt), `committed`,
-   `aborted` or `unknown`; a read-only handle may ask.
+   `aborted` or `unknown`; a read-only handle may ask. `Busy` means that a
+   prepare under this id is running or died unfinished, so there is no answer
+   yet: ask again, from a writer handle.
    `preparedTransactions()` lists the outstanding ids, and `zova info` and
    `zova doctor` show each with its state. `forgetPrepared(xid)` deletes a
    recorded outcome once the coordinator no longer needs it.
@@ -511,7 +513,11 @@ which case applies:
   `ZOVA_COMMIT_SET_BROKEN`. The prepare may have become durable before the
   failure. Ask `preparedOutcome(xid)`, from a new handle if this one is
   broken. `prepared` means it is in doubt and held: resolve it as the
-  coordinator decides. `unknown` means it never became durable.
+  coordinator decides. `unknown` means it never became durable. `Busy` is
+  neither: a prepare under this id is still running, or its process died and
+  this handle could not finish the recovery that decides whether it became
+  durable. A writer handle does that recovery, waiting up to its busy timeout;
+  a read-only handle never does. Ask again, and count `Busy` as neither vote.
 
 A status speaks only about the call that returned it. Repeating an uncertain
 prepare returns `Misuse`, since no transaction is open any more, although the
@@ -531,7 +537,8 @@ first call may have prepared the id: ask for its outcome instead.
   participant never decides an in-doubt transaction on its own, on a
   timeout or on reopen. A recovering coordinator resolves every id that
   `preparedTransactions()` lists; one it has no record of is presumed
-  aborted.
+  aborted. A listed id can belong to a prepare that is still running;
+  `preparedOutcome` then reports `Busy`.
 - `unknown` means the id is neither held nor recorded. It was never
   prepared, its prepare failed before it was durable, or its outcome was
   forgotten. Resolving an `unknown` id records nothing and returns
