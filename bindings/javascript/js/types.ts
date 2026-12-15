@@ -89,6 +89,8 @@ export interface ReclaimOptions {
  */
 export interface ReclaimedMember {
   readonly member: ProgressMember;
+  /** The bound store's slot (`listStores`), or 0 for the main database. */
+  readonly slot: number;
   readonly autoVacuum: AutoVacuumMode;
   readonly pageSize: number;
   readonly pagesReleased: number;
@@ -97,6 +99,7 @@ export interface ReclaimedMember {
 
 export function reclaimedMember(raw: {
   member: string;
+  slot: number;
   autoVacuum: string;
   pageSize: number;
   pagesReleased: number;
@@ -104,6 +107,7 @@ export function reclaimedMember(raw: {
 }): ReclaimedMember {
   return {
     member: raw.member as ProgressMember,
+    slot: raw.slot,
     autoVacuum: raw.autoVacuum as AutoVacuumMode,
     pageSize: raw.pageSize,
     pagesReleased: raw.pagesReleased,
@@ -161,6 +165,8 @@ export interface SplitStoreCounts {
  */
 export interface CheckpointedMember {
   readonly member: ProgressMember;
+  /** The bound store's slot (`listStores`), or 0 for the main database. */
+  readonly slot: number;
   readonly busy: boolean;
   readonly walFrames: number;
   readonly checkpointedFrames: number;
@@ -168,12 +174,14 @@ export interface CheckpointedMember {
 
 export function checkpointedMember(raw: {
   member: string;
+  slot: number;
   busy: boolean;
   walFrames: number;
   checkpointedFrames: number;
 }): CheckpointedMember {
   return {
     member: raw.member as ProgressMember,
+    slot: raw.slot,
     busy: raw.busy,
     walFrames: raw.walFrames,
     checkpointedFrames: raw.checkpointedFrames,

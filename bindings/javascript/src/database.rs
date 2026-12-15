@@ -193,6 +193,7 @@ fn extension_info(info: zova::ExtensionInfo) -> NativeExtensionInfo {
 #[napi(object)]
 pub struct NativeReclaimedMember {
     pub member: String,
+    pub slot: u32,
     pub auto_vacuum: String,
     pub page_size: u32,
     pub pages_released: f64,
@@ -210,6 +211,7 @@ impl From<zova::ReclaimedMember> for NativeReclaimedMember {
         };
         Self {
             member: name.to_owned(),
+            slot: member.slot,
             auto_vacuum: member.auto_vacuum.name().to_owned(),
             page_size: member.page_size,
             pages_released: member.pages_released as f64,
@@ -222,6 +224,7 @@ impl From<zova::ReclaimedMember> for NativeReclaimedMember {
 #[napi(object)]
 pub struct NativeCheckpointedMember {
     pub member: String,
+    pub slot: u32,
     pub busy: bool,
     pub wal_frames: f64,
     pub checkpointed_frames: f64,
@@ -231,6 +234,7 @@ impl From<zova::CheckpointedMember> for NativeCheckpointedMember {
     fn from(member: zova::CheckpointedMember) -> Self {
         Self {
             member: progress_member_name(member.member).to_owned(),
+            slot: member.slot,
             busy: member.busy,
             wal_frames: member.wal_frames as f64,
             checkpointed_frames: member.checkpointed_frames as f64,

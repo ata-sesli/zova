@@ -1698,7 +1698,7 @@ pub const Database = struct {
     /// State of a CWAL set as one handle sees it (`cwalState`).
     pub const CwalState = cwal_set.State;
 
-    /// Experimental (`-Dexperimental-cwal`): the CWAL state of the set this
+    /// The CWAL state of the set this
     /// handle has open, with every member's marker read at one commit. Null
     /// on a handle whose set is not in CWAL mode.
     pub fn cwalState(self: *Database) Error!?CwalState {
@@ -1708,7 +1708,7 @@ pub const Database = struct {
         return try cwal_set.setState(conn);
     }
 
-    /// Experimental, in `-Dexperimental-cwal` builds only (otherwise
+    /// In builds with CWAL (otherwise
     /// `UnsupportedZovaVersion`): switch the set this handle has open, main
     /// and its bound stores, to `protocol`, then open it again through this
     /// handle. Needs a read-write handle from `create` or `open`, outside a
@@ -1996,6 +1996,7 @@ pub const Database = struct {
     /// Another history: `ReplicationHistoryMismatch`. `Misuse` on a set
     /// without replication.
     pub fn readEnvelope(self: *Database, allocator: std.mem.Allocator, history_id: replication.HistoryId, k: u64) Error![]u8 {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const conn = self.cwal_conn orelse return error.Misuse;
         return cwal_set.readEnvelope(conn, allocator, history_id, k);
     }
@@ -2069,6 +2070,7 @@ pub const Database = struct {
     /// The source history's position: its id and the last cut (`k` 0
     /// before the first). `Misuse` on a set without replication.
     pub fn historyPosition(self: *Database) Error!replication.Position {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const conn = self.cwal_conn orelse return error.Misuse;
         const p = try cwal_set.historyPosition(conn);
         return .{ .history_id = p.history_id, .k = p.k };
@@ -2087,6 +2089,7 @@ pub const Database = struct {
     /// invalidated, `ReplicationHistoryInvalidated` or
     /// `ReplicationHistoryDiscontinuity`, since no further cut comes.
     pub fn commitToken(self: *Database) Error!replication.Token {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const conn = self.cwal_conn orelse return error.Misuse;
         if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
         const p = try cwal_set.commitToken(conn);
@@ -2501,10 +2504,12 @@ pub const Database = struct {
     // commit run by an external coordinator. docs/concurrency.md,
     // "Prepared transactions", is the contract.
 
-    /// The CWAL handle a prepared-transaction call runs on: `Misuse` on a
-    /// set without CWAL, `ReplicationStandby` on a standby. With `writes`,
+    /// The CWAL handle a prepared-transaction call runs on:
+    /// `UnsupportedZovaVersion` on a build without CWAL, `Misuse` on a set
+    /// without CWAL, `ReplicationStandby` on a standby. With `writes`,
     /// `ReadOnly` on a read-only handle.
     fn preparedConn(self: *Database, writes: bool) Error!*cwal_set.Conn {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const conn = self.cwal_conn orelse {
             filesystem.setDetail(error.Misuse, "prepared transactions need a CWAL set; enable CWAL first", .{});
             return error.Misuse;
@@ -2573,7 +2578,8 @@ pub const Database = struct {
     /// durable effects (change tracking included) apply with its commit.
     ///
     /// On an error it was rolled back. These errors mean that nothing was
-    /// prepared: `InvalidArgument` (an all-zero id), `Misuse` (no open
+    /// prepared: `UnsupportedZovaVersion` (a build without CWAL),
+    /// `InvalidArgument` (an all-zero id), `Misuse` (no open
     /// preparable transaction; it wrote nothing; or a member it wrote
     /// cannot take part: no outcome table, or no valid store id),
     /// `PreparedIdInUse`,
@@ -2586,6 +2592,7 @@ pub const Database = struct {
     /// is broken), and resolve a `prepared` one as the coordinator
     /// decides.
     pub fn prepareTransaction(self: *Database, xid: PreparedXid) Error!void {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const preparable = self.preparable;
         self.preparable = false;
         const conn = self.cwal_conn orelse return error.Misuse;

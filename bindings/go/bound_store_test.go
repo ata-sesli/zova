@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -145,6 +146,26 @@ func TestNamedStoresListAndViews(t *testing.T) {
 		stores[1] != (StoreEntry{Role: StoreRoleObject, Name: DefaultStoreName, Slot: 2, Path: objectsB}) ||
 		stores[2] != (StoreEntry{Role: StoreRoleGraph, Name: "social", Slot: 3, Path: graphs}) {
 		t.Fatalf("list stores: got %+v", stores)
+	}
+	// The slot tells the two object stores apart in per-member results.
+	type slot struct {
+		member ProgressMember
+		slot   uint32
+	}
+	want := []slot{{ProgressMemberMain, 0}, {ProgressMemberObjectStore, 1}, {ProgressMemberObjectStore, 2}, {ProgressMemberGraphStore, 3}}
+	checkpointed, err := db.Checkpoint(CheckpointPassive)
+	must(t, err)
+	reclaimed, err := db.ReclaimSpace()
+	must(t, err)
+	var fromCheckpoint, fromReclaim []slot
+	for _, member := range checkpointed {
+		fromCheckpoint = append(fromCheckpoint, slot{member.Member, member.Slot})
+	}
+	for _, member := range reclaimed {
+		fromReclaim = append(fromReclaim, slot{member.Member, member.Slot})
+	}
+	if !slices.Equal(fromCheckpoint, want) || !slices.Equal(fromReclaim, want) {
+		t.Fatalf("member slots: checkpoint %+v, reclaim %+v", fromCheckpoint, fromReclaim)
 	}
 	info, err := db.NamedStore(StoreRoleObject, "images")
 	must(t, err)

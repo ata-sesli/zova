@@ -62,8 +62,9 @@ ABI function. In JavaScript the low-level surfaces are on the synchronous
 
 Bound-store management (`zova_database_create_store`,
 `zova_database_bind_store`, `zova_database_split_store`,
-`zova_database_unbind_store` and `zova_database_bound_store_info`) is part of
-the stable contract for the object, vector and graph roles, and every native
+`zova_database_unbind_store`, `zova_database_bound_store_info`,
+`zova_database_list_stores` and `zova_database_store_view`) is part of the
+stable contract for the object, vector and graph roles, and every native
 binding wraps it. The browser package does not offer it: a named browser
 database is one file.
 
@@ -424,7 +425,7 @@ Named exceptions to native parity, each a browser constraint:
   them synchronously inside the worker.
 - One connection per name at a time; a database is not shared between
   workers or tabs. Notifications stay within one worker.
-- Bound stores are created only by the Zig API and CLI, and a named browser
+- The browser package does not create or bind stores, and a named browser
   database is one file, so a database with bound stores cannot be migrated
   (`ZOVA_BOUND_STORE_INVALID`).
 - `Step` is a constant object rather than a TypeScript enum,

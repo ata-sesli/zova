@@ -145,6 +145,10 @@ pub enum Status {
     IndexBuildExpired,
     /// An index or table of the requested name exists.
     IndexExists,
+    /// A key-value key, value or batch is over its size limit.
+    KvTooLarge,
+    /// Stored key-value data is corrupt.
+    KvCorrupt,
     Unknown(i32),
 }
 
@@ -233,6 +237,8 @@ impl Status {
             zova_sys::ZOVA_INDEX_CHANGED => Self::IndexChanged,
             zova_sys::ZOVA_INDEX_BUILD_EXPIRED => Self::IndexBuildExpired,
             zova_sys::ZOVA_INDEX_EXISTS => Self::IndexExists,
+            zova_sys::ZOVA_KV_TOO_LARGE => Self::KvTooLarge,
+            zova_sys::ZOVA_KV_CORRUPT => Self::KvCorrupt,
             other => Self::Unknown(other),
         }
     }
@@ -321,6 +327,8 @@ impl Status {
             Self::IndexChanged => zova_sys::ZOVA_INDEX_CHANGED,
             Self::IndexBuildExpired => zova_sys::ZOVA_INDEX_BUILD_EXPIRED,
             Self::IndexExists => zova_sys::ZOVA_INDEX_EXISTS,
+            Self::KvTooLarge => zova_sys::ZOVA_KV_TOO_LARGE,
+            Self::KvCorrupt => zova_sys::ZOVA_KV_CORRUPT,
             Self::Unknown(code) => code,
         }
     }
@@ -393,3 +401,25 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::Status;
+
+    /// Every status the ABI names has a variant, and both mappings agree.
+    #[test]
+    fn every_abi_status_has_a_variant() {
+        let mut named = 0;
+        for code in 1..1000 {
+            // The ABI names a code it does not define `ZOVA_UNKNOWN_STATUS`.
+            if Status::Unknown(code).name() == "ZOVA_UNKNOWN_STATUS" {
+                continue;
+            }
+            named += 1;
+            let status = Status::from_raw(code);
+            assert_ne!(status, Status::Unknown(code), "{}", status.name());
+            assert_eq!(status.raw(), code);
+        }
+        assert!(named > 80, "{named}");
+    }
+}

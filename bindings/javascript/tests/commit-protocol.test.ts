@@ -112,7 +112,7 @@ describe("checkpoint and commit protocol", () => {
     try {
       db.exec("pragma journal_mode=delete");
       const [rollback] = db.checkpoint();
-      expect(rollback).toEqual({ member: "main", busy: false, walFrames: 0, checkpointedFrames: 0 });
+      expect(rollback).toEqual({ member: "main", slot: 0, busy: false, walFrames: 0, checkpointedFrames: 0 });
       expectCode(() => db.checkpoint("bogus" as never), "ZOVA_INVALID_ARGUMENT");
 
       db.exec("pragma journal_mode=wal");

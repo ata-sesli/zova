@@ -14,6 +14,7 @@ const OutputFormat = @import("types.zig").OutputFormat;
 const argsContain = @import("parse.zig").argsContain;
 const cli_json_version = @import("common.zig").cli_json_version;
 const openDatabase = @import("common.zig").openDatabase;
+const openInspectionDatabase = @import("common.zig").openInspectionDatabase;
 const openErrorFormat = @import("render.zig").openErrorFormat;
 const operationalErrorFormat = @import("render.zig").operationalErrorFormat;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
@@ -82,7 +83,7 @@ pub fn indexCommand(
     // before its first step.
     const signals: ?StopSignals = if (parsed.action == .status) null else StopSignals.install();
     defer if (signals) |s| s.uninstall();
-    var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+    var db = (if (parsed.action == .status) openInspectionDatabase(ctx, path) else openDatabase(ctx, path)) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
     defer db.deinit();
 
     if (parsed.action == .status) return statusCommand(allocator, &db, parsed, stdout, stderr);

@@ -72,6 +72,7 @@ pub fn zova_database_set_tracking_budgets(request: ?*const types.zova_database_t
 
 pub fn zova_database_register_tracking_consumer(request: ?*const types.zova_database_register_tracking_consumer_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
+    if (req.out_revision) |out| out.* = 0;
     const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const table = text(req.table) orelse return failDb(handle, error.InvalidArgument);
