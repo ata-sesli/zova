@@ -832,7 +832,7 @@ impl PyDatabase {
         writes: Vec<Bound<'_, PyAny>>,
         reads: Option<Vec<Bound<'_, PyAny>>>,
     ) -> PyResult<()> {
-        let scope = zova_rust::Scope {
+        let scope = zova_rust::PreparableScope {
             reads: reads
                 .unwrap_or_default()
                 .iter()
@@ -886,9 +886,8 @@ impl PyDatabase {
     /// doubt), "committed" or "aborted". A read-only handle may ask.
     pub(crate) fn prepared_outcome(&mut self, xid: &[u8]) -> PyResult<&'static str> {
         let xid = crate::prepared::xid(xid)?;
-        Ok(crate::prepared::outcome_name(
-            self.db_mut()?.prepared_outcome(&xid).map_err(zova_error)?,
-        ))
+        let outcome = self.db_mut()?.prepared_outcome(&xid).map_err(zova_error)?;
+        Ok(outcome.name())
     }
 
     /// Alpha (#410): delete the recorded outcome of `xid`; True when there

@@ -64,7 +64,8 @@ func (e *IndexBuildRefusedError) Error() string { return e.Err.Error() }
 
 func (e *IndexBuildRefusedError) Unwrap() error { return e.Err }
 
-// IndexBuildPhase is what a build's handle is doing.
+// IndexBuildPhase is what a build's handle is doing. A value that is none of
+// the constants comes from a newer native library.
 type IndexBuildPhase uint32
 
 const (
@@ -95,7 +96,8 @@ type IndexBuildProgress struct {
 	CancelEntries  uint64
 }
 
-// IndexBuildState is a build's durable state.
+// IndexBuildState is a build's durable state. A value that is none of the
+// constants comes from a newer native library.
 type IndexBuildState uint32
 
 const (

@@ -138,6 +138,7 @@ pub struct TrackingReadOptions {
 
 /// One consumer in [`TrackingStatus`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TrackingConsumerStatus {
     pub name: String,
     /// The acknowledged revision.
@@ -150,6 +151,7 @@ pub struct TrackingConsumerStatus {
 
 /// A tracked table's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TrackingStatus {
     /// For diagnostics: a new id after untrack and track.
     pub id: i64,

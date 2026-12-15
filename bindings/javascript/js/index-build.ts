@@ -28,7 +28,8 @@ export interface IndexBuildViolation {
   readonly key: readonly string[];
 }
 
-export type IndexBuildPhase = "building" | "validating" | "finishing" | "cancelling" | "done";
+/** "unknown": a phase of a newer native library. */
+export type IndexBuildPhase = "building" | "validating" | "finishing" | "cancelling" | "done" | "unknown";
 
 /** A handle's in-process progress; nothing here is stored. */
 export interface IndexBuildProgress {
@@ -44,13 +45,15 @@ export interface IndexBuildProgress {
   readonly cancelEntries: number;
 }
 
+/** "unknown": a state of a newer native library. */
 export type IndexBuildState =
   | "incomplete"
   | "awaiting_validation"
   | "declared"
   | "cancel_interrupted"
   | "index_missing"
-  | "index_changed";
+  | "index_changed"
+  | "unknown";
 
 /** A build's durable status, as any handle or process sees it. */
 export interface IndexBuildStatus {

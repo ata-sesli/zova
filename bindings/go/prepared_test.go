@@ -1,6 +1,8 @@
 package zova
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -114,4 +116,20 @@ func TestPreparedTransactionsRoundTripAndBusyPoints(t *testing.T) {
 
 	must(t, db.EnableReplication(ReplicationOptions{}))
 	wantStatus(t, db.BeginPreparable(scope), StatusPrepareReplicated, "a replication-enabled set")
+}
+
+func TestUnknownPreparedOutcomeIsAnError(t *testing.T) {
+	for _, outcome := range []PreparedOutcome{PreparedOutcomeUnknown, PreparedOutcomePrepared, PreparedOutcomeCommitted, PreparedOutcomeAborted} {
+		if got, err := preparedOutcome(uint32(outcome)); err != nil || got != outcome {
+			t.Fatalf("outcome %d: got %d, %v", outcome, got, err)
+		}
+	}
+	_, err := preparedOutcome(4)
+	var zerr *Error
+	if !errors.As(err, &zerr) || zerr.Status != StatusUnsupportedZovaVersion || !strings.Contains(err.Error(), "outcome 4") {
+		t.Fatalf("unknown outcome: %v", err)
+	}
+	if IsDefinitelyNotPrepared(err) {
+		t.Fatal("an unknown outcome is not proof that nothing was prepared")
+	}
 }

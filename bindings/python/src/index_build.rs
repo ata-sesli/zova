@@ -13,17 +13,16 @@ pub(crate) fn options(
     keys: u64,
     bytes: u64,
 ) -> zova_rust::IndexBuildOptions {
-    zova_rust::IndexBuildOptions {
-        batch_budget_us,
-        max_duty_percent,
-        max_snapshots,
-        budgets: zova_rust::TrackingBudgets {
+    zova_rust::IndexBuildOptions::default()
+        .batch_budget_us(batch_budget_us)
+        .max_duty_percent(max_duty_percent)
+        .max_snapshots(max_snapshots)
+        .budgets(zova_rust::TrackingBudgets {
             keys,
             bytes,
             retained_multiplier: 0,
             reclaimable_multiplier: 0,
-        },
-    }
+        })
 }
 
 /// The duplicate key that refused a unique build. `at` is "early" (the

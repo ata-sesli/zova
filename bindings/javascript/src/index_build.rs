@@ -27,15 +27,15 @@ pub struct NativeIndexBuildOptions {
 
 fn options(options: Option<NativeIndexBuildOptions>) -> Result<zova::IndexBuildOptions> {
     let options = options.unwrap_or_default();
-    Ok(zova::IndexBuildOptions {
-        batch_budget_us: options.batch_budget_us.unwrap_or(0),
-        max_duty_percent: options.max_duty_percent.unwrap_or(0),
-        max_snapshots: options.max_snapshots.unwrap_or(0),
-        budgets: match options.budgets {
-            Some(budgets) => crate::tracking::budgets(budgets)?,
-            None => zova::TrackingBudgets::default(),
-        },
-    })
+    let budgets = match options.budgets {
+        Some(budgets) => crate::tracking::budgets(budgets)?,
+        None => zova::TrackingBudgets::default(),
+    };
+    Ok(zova::IndexBuildOptions::default()
+        .batch_budget_us(options.batch_budget_us.unwrap_or(0))
+        .max_duty_percent(options.max_duty_percent.unwrap_or(0))
+        .max_snapshots(options.max_snapshots.unwrap_or(0))
+        .budgets(budgets))
 }
 
 /// The duplicate key that refused a unique build. `at` is "early", "scan"

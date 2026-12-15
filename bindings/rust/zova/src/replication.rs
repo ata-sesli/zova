@@ -42,7 +42,12 @@ impl ReplicationPolicy {
 
 /// Options for [`Database::enable_replication`] and
 /// [`Database::set_replication_options`].
+///
+/// ```
+/// let options = zova::ReplicationOptions::default().min_cut_interval_ms(10);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct ReplicationOptions {
     pub policy: ReplicationPolicy,
     /// Copy lag limit in bytes; 0 selects the default limit.
@@ -52,6 +57,32 @@ pub struct ReplicationOptions {
     /// The producer's minimum time between cuts in milliseconds; commits
     /// within it share one envelope. 0 selects the default (50 ms).
     pub min_cut_interval_ms: u32,
+}
+
+impl ReplicationOptions {
+    /// Set [`Self::policy`](#structfield.policy).
+    pub fn policy(mut self, value: ReplicationPolicy) -> Self {
+        self.policy = value;
+        self
+    }
+
+    /// Set [`Self::copy_lag_limit_bytes`](#structfield.copy_lag_limit_bytes).
+    pub fn copy_lag_limit_bytes(mut self, value: u64) -> Self {
+        self.copy_lag_limit_bytes = value;
+        self
+    }
+
+    /// Set [`Self::retention_limit_bytes`](#structfield.retention_limit_bytes).
+    pub fn retention_limit_bytes(mut self, value: u64) -> Self {
+        self.retention_limit_bytes = value;
+        self
+    }
+
+    /// Set [`Self::min_cut_interval_ms`](#structfield.min_cut_interval_ms).
+    pub fn min_cut_interval_ms(mut self, value: u32) -> Self {
+        self.min_cut_interval_ms = value;
+        self
+    }
 }
 
 /// Why a replication history was invalidated.
@@ -70,6 +101,7 @@ pub enum InvalidationReason {
 
 /// The replication status of a set, from [`Database::replication_status`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub struct ReplicationStatus {
     /// Whether the set is replication-enabled. When false, every other field
     /// is empty or zero.
@@ -103,6 +135,7 @@ pub struct ReplicationStatus {
 
 /// An invalidation recorded in a [`ReplicationStatus`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Invalidation {
     /// `None` for a reason this binding does not know.
     pub reason: Option<InvalidationReason>,
@@ -257,6 +290,7 @@ impl CommitToken {
 
 /// Which position of a [`Standby`] [`Standby::wait`] waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum StandbyPosition {
     /// The envelope is durable in the standby's store.
     Received,

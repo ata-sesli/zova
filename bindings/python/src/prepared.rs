@@ -12,22 +12,13 @@ pub(crate) fn xid(bytes: &[u8]) -> PyResult<zova_rust::PreparedXid> {
         .map_err(|_| PyValueError::new_err("a prepared-transaction id is 16 bytes"))
 }
 
-pub(crate) fn decision(value: &str) -> PyResult<zova_rust::Decision> {
+pub(crate) fn decision(value: &str) -> PyResult<zova_rust::PreparedDecision> {
     match value {
-        "commit" => Ok(zova_rust::Decision::Commit),
-        "abort" => Ok(zova_rust::Decision::Abort),
+        "commit" => Ok(zova_rust::PreparedDecision::Commit),
+        "abort" => Ok(zova_rust::PreparedDecision::Abort),
         _ => Err(PyValueError::new_err(
             "decision must be 'commit' or 'abort'",
         )),
-    }
-}
-
-pub(crate) fn outcome_name(outcome: zova_rust::PreparedOutcome) -> &'static str {
-    match outcome {
-        zova_rust::PreparedOutcome::Prepared => "prepared",
-        zova_rust::PreparedOutcome::Committed => "committed",
-        zova_rust::PreparedOutcome::Aborted => "aborted",
-        _ => "unknown",
     }
 }
 
@@ -73,10 +64,10 @@ impl PyPreparedResolution {
     }
 }
 
-impl From<zova_rust::Resolution> for PyPreparedResolution {
-    fn from(resolution: zova_rust::Resolution) -> Self {
+impl From<zova_rust::PreparedResolution> for PyPreparedResolution {
+    fn from(resolution: zova_rust::PreparedResolution) -> Self {
         Self {
-            outcome: outcome_name(resolution.outcome),
+            outcome: resolution.outcome.name(),
             recorded: resolution.recorded,
         }
     }

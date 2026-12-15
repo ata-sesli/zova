@@ -18,7 +18,12 @@ use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
 /// Options for a build's steps. 0 selects the default.
+///
+/// ```
+/// let options = zova::IndexBuildOptions::default().batch_budget_us(20_000);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct IndexBuildOptions {
     /// Target writer exclusion per batch, in microseconds; 0 selects 40000.
     pub batch_budget_us: u32,
@@ -33,6 +38,30 @@ pub struct IndexBuildOptions {
 }
 
 impl IndexBuildOptions {
+    /// Set [`Self::batch_budget_us`](#structfield.batch_budget_us).
+    pub fn batch_budget_us(mut self, value: u32) -> Self {
+        self.batch_budget_us = value;
+        self
+    }
+
+    /// Set [`Self::max_duty_percent`](#structfield.max_duty_percent).
+    pub fn max_duty_percent(mut self, value: u32) -> Self {
+        self.max_duty_percent = value;
+        self
+    }
+
+    /// Set [`Self::max_snapshots`](#structfield.max_snapshots).
+    pub fn max_snapshots(mut self, value: u32) -> Self {
+        self.max_snapshots = value;
+        self
+    }
+
+    /// Set [`Self::budgets`](#structfield.budgets).
+    pub fn budgets(mut self, value: TrackingBudgets) -> Self {
+        self.budgets = value;
+        self
+    }
+
     pub(crate) fn to_raw(self) -> zova_sys::zova_index_build_options {
         zova_sys::zova_index_build_options {
             batch_budget_us: self.batch_budget_us,
@@ -83,10 +112,26 @@ pub enum IndexBuildPhase {
     Cancelling,
     /// Built, or cancelled.
     Done,
+    /// A phase code this binding does not know, from a newer native library.
+    Other(u32),
+}
+
+impl IndexBuildPhase {
+    fn from_raw(code: u32) -> Self {
+        match code {
+            zova_sys::ZOVA_INDEX_BUILD_BUILDING => Self::Building,
+            zova_sys::ZOVA_INDEX_BUILD_VALIDATING => Self::Validating,
+            zova_sys::ZOVA_INDEX_BUILD_FINISHING => Self::Finishing,
+            zova_sys::ZOVA_INDEX_BUILD_CANCELLING => Self::Cancelling,
+            zova_sys::ZOVA_INDEX_BUILD_DONE => Self::Done,
+            _ => Self::Other(code),
+        }
+    }
 }
 
 /// In-process progress of a handle; nothing here is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IndexBuildProgress {
     pub phase: IndexBuildPhase,
     pub unique: bool,
@@ -116,10 +161,27 @@ pub enum IndexBuildState {
     IndexMissing,
     /// Not the build's index; resume and cancel refuse.
     IndexChanged,
+    /// A state code this binding does not know, from a newer native library.
+    Other(u32),
+}
+
+impl IndexBuildState {
+    fn from_raw(code: u32) -> Self {
+        match code {
+            zova_sys::ZOVA_INDEX_BUILD_INCOMPLETE => Self::Incomplete,
+            zova_sys::ZOVA_INDEX_BUILD_AWAITING_VALIDATION => Self::AwaitingValidation,
+            zova_sys::ZOVA_INDEX_BUILD_DECLARED => Self::Declared,
+            zova_sys::ZOVA_INDEX_BUILD_CANCEL_INTERRUPTED => Self::CancelInterrupted,
+            zova_sys::ZOVA_INDEX_BUILD_INDEX_MISSING => Self::IndexMissing,
+            zova_sys::ZOVA_INDEX_BUILD_INDEX_CHANGED => Self::IndexChanged,
+            _ => Self::Other(code),
+        }
+    }
 }
 
 /// A build's durable status: what any handle or process sees.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IndexBuildStatus {
     pub name: String,
     pub table: String,
@@ -266,18 +328,7 @@ pub(crate) fn raw_list(
                     table: text(status.table).unwrap_or_default(),
                     target_sql: text(status.target_sql).unwrap_or_default(),
                     index_sql: text(status.index_sql),
-                    state: match status.state {
-                        zova_sys::ZOVA_INDEX_BUILD_AWAITING_VALIDATION => {
-                            IndexBuildState::AwaitingValidation
-                        }
-                        zova_sys::ZOVA_INDEX_BUILD_DECLARED => IndexBuildState::Declared,
-                        zova_sys::ZOVA_INDEX_BUILD_CANCEL_INTERRUPTED => {
-                            IndexBuildState::CancelInterrupted
-                        }
-                        zova_sys::ZOVA_INDEX_BUILD_INDEX_MISSING => IndexBuildState::IndexMissing,
-                        zova_sys::ZOVA_INDEX_BUILD_INDEX_CHANGED => IndexBuildState::IndexChanged,
-                        _ => IndexBuildState::Incomplete,
-                    },
+                    state: IndexBuildState::from_raw(status.state),
                     unique: status.unique != 0,
                     batches: status.batches,
                 })
@@ -325,13 +376,7 @@ impl RawIndexBuild {
         // SAFETY: the handle is live until destroy; raw outlives the call.
         check(unsafe { zova_sys::zova_index_build_get_progress(self.ptr(), &mut raw) })?;
         Ok(IndexBuildProgress {
-            phase: match raw.phase {
-                zova_sys::ZOVA_INDEX_BUILD_VALIDATING => IndexBuildPhase::Validating,
-                zova_sys::ZOVA_INDEX_BUILD_FINISHING => IndexBuildPhase::Finishing,
-                zova_sys::ZOVA_INDEX_BUILD_CANCELLING => IndexBuildPhase::Cancelling,
-                zova_sys::ZOVA_INDEX_BUILD_DONE => IndexBuildPhase::Done,
-                _ => IndexBuildPhase::Building,
-            },
+            phase: IndexBuildPhase::from_raw(raw.phase),
             unique: raw.unique != 0,
             run_done: raw.run_done,
             run_total: raw.run_total,
@@ -502,5 +547,24 @@ impl Database {
     pub fn index_builds(&mut self) -> Result<Vec<IndexBuildStatus>> {
         let db = self.raw_ptr();
         raw_list(db, None, &mut |status| self.status(status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_phase_and_state_codes_stay_unknown() {
+        assert_eq!(
+            IndexBuildPhase::from_raw(zova_sys::ZOVA_INDEX_BUILD_BUILDING),
+            IndexBuildPhase::Building
+        );
+        assert_eq!(
+            IndexBuildState::from_raw(zova_sys::ZOVA_INDEX_BUILD_INCOMPLETE),
+            IndexBuildState::Incomplete
+        );
+        assert_eq!(IndexBuildPhase::from_raw(99), IndexBuildPhase::Other(99));
+        assert_eq!(IndexBuildState::from_raw(99), IndexBuildState::Other(99));
     }
 }

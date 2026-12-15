@@ -11,9 +11,6 @@ pub(crate) fn closed_error(kind: &str) -> PyErr {
 
 pub(crate) fn zova_error(err: zova_rust::Error) -> PyErr {
     match &err {
-        zova_rust::Error::InteriorNul { .. }
-        | zova_rust::Error::NonUtf8Path
-        | zova_rust::Error::InvalidUtf8Text => PyValueError::new_err(err.to_string()),
         zova_rust::Error::Zova {
             status,
             status_name,
@@ -29,5 +26,7 @@ pub(crate) fn zova_error(err: zova_rust::Error) -> PyErr {
             let _ = exc.setattr("message", message.clone());
             PyErr::from_value(exc)
         }),
+        // A value the binding refused before the native call.
+        _ => PyValueError::new_err(err.to_string()),
     }
 }

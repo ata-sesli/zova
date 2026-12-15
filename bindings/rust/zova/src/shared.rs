@@ -903,7 +903,7 @@ impl SharedDatabase {
     }
 
     /// [`crate::Database::begin_preparable`] for a shared handle.
-    pub fn begin_preparable(&self, scope: &crate::Scope) -> Result<()> {
+    pub fn begin_preparable(&self, scope: &crate::PreparableScope) -> Result<()> {
         let _guard = self.inner.enter()?;
         crate::prepared::raw_begin_preparable(self.inner.raw_ptr(), scope, |status| {
             self.inner.status_locked(status)
@@ -922,8 +922,8 @@ impl SharedDatabase {
     pub fn resolve_prepared(
         &self,
         xid: &crate::PreparedXid,
-        decision: crate::Decision,
-    ) -> Result<crate::Resolution> {
+        decision: crate::PreparedDecision,
+    ) -> Result<crate::PreparedResolution> {
         let _guard = self.inner.enter()?;
         crate::prepared::raw_resolve_prepared(self.inner.raw_ptr(), xid, decision, |status| {
             self.inner.status_locked(status)

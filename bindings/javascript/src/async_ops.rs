@@ -272,14 +272,14 @@ pub struct PreparedTask {
 }
 
 enum PreparedOp {
-    Resolve(zova::Decision),
+    Resolve(zova::PreparedDecision),
     Outcome,
     Forget,
     List,
 }
 
 pub enum PreparedOutput {
-    Resolution(zova::Resolution),
+    Resolution(zova::PreparedResolution),
     Outcome(zova::PreparedOutcome),
     Forgotten(bool),
     List(Vec<zova::PreparedTransaction>),
@@ -309,7 +309,7 @@ impl Task for PreparedTask {
     fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
         Ok(match output {
             PreparedOutput::Resolution(resolution) => Either4::A(resolution.into()),
-            PreparedOutput::Outcome(outcome) => Either4::B(crate::prepared::outcome_name(outcome)),
+            PreparedOutput::Outcome(outcome) => Either4::B(outcome.name().to_owned()),
             PreparedOutput::Forgotten(forgotten) => Either4::C(forgotten),
             PreparedOutput::List(entries) => {
                 Either4::D(entries.into_iter().map(Into::into).collect())

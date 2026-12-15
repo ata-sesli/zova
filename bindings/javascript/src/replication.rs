@@ -28,21 +28,27 @@ pub(crate) fn replication_options(
     let Some(options) = options else {
         return Ok(zova::ReplicationOptions::default());
     };
-    Ok(zova::ReplicationOptions {
-        policy: match options.policy.as_deref() {
-            None | Some("invalidate") => zova::ReplicationPolicy::Invalidate,
-            Some("retain") => zova::ReplicationPolicy::Retain,
-            Some("backpressure") => zova::ReplicationPolicy::Backpressure,
-            Some(_) => {
-                return Err(invalid_argument_error(
-                    "replication policy must be \"invalidate\", \"retain\" or \"backpressure\"",
-                ))
-            }
-        },
-        copy_lag_limit_bytes: byte_limit(options.copy_lag_limit_bytes, "copyLagLimitBytes")?,
-        retention_limit_bytes: byte_limit(options.retention_limit_bytes, "retentionLimitBytes")?,
-        min_cut_interval_ms: interval_ms(options.min_cut_interval_ms)?,
-    })
+    let policy = match options.policy.as_deref() {
+        None | Some("invalidate") => zova::ReplicationPolicy::Invalidate,
+        Some("retain") => zova::ReplicationPolicy::Retain,
+        Some("backpressure") => zova::ReplicationPolicy::Backpressure,
+        Some(_) => {
+            return Err(invalid_argument_error(
+                "replication policy must be \"invalidate\", \"retain\" or \"backpressure\"",
+            ))
+        }
+    };
+    Ok(zova::ReplicationOptions::default()
+        .policy(policy)
+        .copy_lag_limit_bytes(byte_limit(
+            options.copy_lag_limit_bytes,
+            "copyLagLimitBytes",
+        )?)
+        .retention_limit_bytes(byte_limit(
+            options.retention_limit_bytes,
+            "retentionLimitBytes",
+        )?)
+        .min_cut_interval_ms(interval_ms(options.min_cut_interval_ms)?))
 }
 
 fn interval_ms(value: Option<f64>) -> Result<u32> {

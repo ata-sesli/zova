@@ -25,12 +25,11 @@ pub(crate) fn replication_options(
     retention_limit_bytes: u64,
     min_cut_interval_ms: u32,
 ) -> PyResult<zova_rust::ReplicationOptions> {
-    Ok(zova_rust::ReplicationOptions {
-        policy: parse_replication_policy(policy)?,
-        copy_lag_limit_bytes,
-        retention_limit_bytes,
-        min_cut_interval_ms,
-    })
+    Ok(zova_rust::ReplicationOptions::default()
+        .policy(parse_replication_policy(policy)?)
+        .copy_lag_limit_bytes(copy_lag_limit_bytes)
+        .retention_limit_bytes(retention_limit_bytes)
+        .min_cut_interval_ms(min_cut_interval_ms))
 }
 
 /// The replication status of a set, from `Database.replication_status()`.

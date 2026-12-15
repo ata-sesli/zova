@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use zova::{
-    is_definitely_not_prepared, CommitProtocol, Database, Decision, OpenOptions, PreparedMember,
-    PreparedOutcome, ReplicationOptions, Resolution, Scope, Standby, Status,
+    is_definitely_not_prepared, CommitProtocol, Database, OpenOptions, PreparableScope,
+    PreparedDecision, PreparedMember, PreparedOutcome, ReplicationOptions, Standby, Status,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -24,8 +24,8 @@ fn fail_if_cwal_required() {
     );
 }
 
-fn main_scope() -> Scope {
-    Scope {
+fn main_scope() -> PreparableScope {
+    PreparableScope {
         reads: Vec::new(),
         writes: vec![PreparedMember::Main],
     }
@@ -108,21 +108,13 @@ fn prepare_resolve_forget_and_the_busy_points() {
         Some(Status::Busy)
     );
 
-    assert_eq!(
-        db.resolve_prepared(&xid, Decision::Commit).unwrap(),
-        Resolution {
-            outcome: PreparedOutcome::Committed,
-            recorded: true
-        }
-    );
+    let resolution = db.resolve_prepared(&xid, PreparedDecision::Commit).unwrap();
+    assert_eq!(resolution.outcome, PreparedOutcome::Committed);
+    assert!(resolution.recorded);
     // The opposite decision returns the recorded outcome.
-    assert_eq!(
-        db.resolve_prepared(&xid, Decision::Abort).unwrap(),
-        Resolution {
-            outcome: PreparedOutcome::Committed,
-            recorded: false
-        }
-    );
+    let resolution = db.resolve_prepared(&xid, PreparedDecision::Abort).unwrap();
+    assert_eq!(resolution.outcome, PreparedOutcome::Committed);
+    assert!(!resolution.recorded);
     assert_eq!(
         other.exec("insert into t values (9)").unwrap_err().status(),
         Some(Status::Conflict)
@@ -190,7 +182,7 @@ fn replicated_prepares_stay_refused_with_every_bypass_candidate_set() {
             .status(),
         Some(Status::Misuse)
     );
-    db.resolve_prepared(&xid, Decision::Commit).unwrap();
+    db.resolve_prepared(&xid, PreparedDecision::Commit).unwrap();
     db.enable_replication(ReplicationOptions::default())
         .unwrap();
     assert_eq!(

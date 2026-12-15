@@ -9,6 +9,7 @@ import "C"
 
 import (
 	"errors"
+	"fmt"
 	"unsafe"
 )
 
@@ -98,6 +99,18 @@ const (
 	PreparedOutcomeCommitted PreparedOutcome = C.ZOVA_PREPARED_OUTCOME_COMMITTED
 	PreparedOutcomeAborted   PreparedOutcome = C.ZOVA_PREPARED_OUTCOME_ABORTED
 )
+
+// preparedOutcome returns the outcome the native library reported. A code
+// this binding does not know is an error, never PreparedOutcomeUnknown, which
+// a coordinator reads as "not prepared".
+func preparedOutcome(code uint32) (PreparedOutcome, error) {
+	switch outcome := PreparedOutcome(code); outcome {
+	case PreparedOutcomeUnknown, PreparedOutcomePrepared, PreparedOutcomeCommitted, PreparedOutcomeAborted:
+		return outcome, nil
+	}
+	return PreparedOutcomeUnknown, statusWithMessage(C.ZOVA_UNSUPPORTED_ZOVA_VERSION,
+		fmt.Sprintf("unknown prepared transaction outcome %d from the native library", code))
+}
 
 // PreparedResolution is what ResolvePrepared recorded: the outcome after
 // the call, and whether this call recorded it.
@@ -211,7 +224,11 @@ func (db *DB) ResolvePrepared(xid PreparedXID, decision PreparedDecision) (Prepa
 		if err := statusFromDB(db, C.zova_database_resolve_prepared(db.ptr, arena.preparedXID(xid), C.uint32_t(decision), out)); err != nil {
 			return err
 		}
-		resolution = PreparedResolution{Outcome: PreparedOutcome(out.outcome), Recorded: out.recorded != 0}
+		outcome, err := preparedOutcome(uint32(out.outcome))
+		if err != nil {
+			return err
+		}
+		resolution = PreparedResolution{Outcome: outcome, Recorded: out.recorded != 0}
 		return nil
 	})
 	return resolution, err
@@ -227,8 +244,9 @@ func (db *DB) PreparedOutcome(xid PreparedXID) (PreparedOutcome, error) {
 		if err := statusFromDB(db, C.zova_database_prepared_outcome(db.ptr, arena.preparedXID(xid), out)); err != nil {
 			return err
 		}
-		outcome = PreparedOutcome(*out)
-		return nil
+		var err error
+		outcome, err = preparedOutcome(uint32(*out))
+		return err
 	})
 	return outcome, err
 }

@@ -881,7 +881,7 @@ impl NativeDatabase {
         writes: Vec<crate::prepared::NativePreparedMember>,
         reads: Option<Vec<crate::prepared::NativePreparedMember>>,
     ) -> Result<()> {
-        let scope = zova::Scope {
+        let scope = zova::PreparableScope {
             reads: crate::prepared::members(reads.unwrap_or_default())?,
             writes: crate::prepared::members(writes)?,
         };
@@ -919,12 +919,12 @@ impl NativeDatabase {
     #[napi]
     pub fn prepared_outcome(&self, xid: Uint8Array) -> Result<String> {
         let xid = crate::prepared::xid(&xid)?;
-        Ok(crate::prepared::outcome_name(
-            self.state
-                .database()?
-                .prepared_outcome(&xid)
-                .map_err(zova_error)?,
-        ))
+        let outcome = self
+            .state
+            .database()?
+            .prepared_outcome(&xid)
+            .map_err(zova_error)?;
+        Ok(outcome.name().to_owned())
     }
 
     #[napi]

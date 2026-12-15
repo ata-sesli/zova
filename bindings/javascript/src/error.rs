@@ -9,9 +9,8 @@ pub(crate) fn zova_error(error: zova::Error) -> NapiError {
             status_name,
             ..
         } => encoded_error(status.raw(), status_name, error.to_string()),
-        zova::Error::InteriorNul { .. }
-        | zova::Error::NonUtf8Path
-        | zova::Error::InvalidUtf8Text => invalid_argument_error(error.to_string()),
+        // A value the binding refused before the native call.
+        _ => invalid_argument_error(error.to_string()),
     }
 }
 
