@@ -319,12 +319,15 @@ pub const Standby = struct {
     /// call `Database.enableReplication` on it, which mints a new history.
     ///
     /// `Busy` while a reader has the standby open; nothing changes then.
-    /// `DestinationExists` if `<path>-stores` exists. Promotion fences the
-    /// standby before it changes the set: from then on `receive` and
-    /// `apply` fail with `Misuse` and readers with `Busy`. After a crash or
-    /// an error, `open` the standby and `promote` again; if `open` finds
-    /// no standby (`ReplicationNeedsBootstrap`), the set at `path` is
-    /// already promoted.
+    /// `DestinationExists` if `<path>-stores` exists. `Misuse` while a
+    /// transaction prepared on the source is unresolved at the last received
+    /// position (#416): the standby stays one, with every received envelope
+    /// applied. Promotion fences the standby before it changes the set:
+    /// from then on `receive` and `apply` fail with `Misuse` and readers
+    /// with `Busy`. After a crash or an error, `open` the standby and
+    /// `promote` again; if `open` finds no standby
+    /// (`ReplicationNeedsBootstrap`), the set at `path` is already
+    /// promoted.
     pub fn promote(self: *Standby) Error!Position {
         if (!cwal_set.available) unreachable;
         // Release waits blocked in other threads before the fence.
@@ -381,7 +384,7 @@ fn mapError(err: anyerror) Error {
         error.MemberOwned => error.MemberOwned,
         error.WriterBusy, error.Busy, error.Retry, error.Rebuild, error.Stale => error.Busy,
         error.Conflict => error.Conflict,
-        error.Promoting => error.Misuse,
+        error.Promoting, error.PreparedOutstanding => error.Misuse,
         else => error.SqliteError,
     };
 }

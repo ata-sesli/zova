@@ -36,6 +36,7 @@ const source_fx = @import("replication_source_tests.zig");
 const retention_fx = @import("replication_retention_tests.zig");
 const prepare_source_fx = @import("replication_prepare_source_tests.zig");
 const export_prepared_fx = @import("replication_export_prepared_tests.zig");
+const record_store_fx = @import("replication_record_store_tests.zig");
 const repl_state = if (cwal_set.available) @import("cwal/repl_state.zig") else struct {};
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
@@ -77,11 +78,16 @@ const Job = struct {
     /// enable's TRUNCATE checkpoint: an enable writes no page of main
     /// itself (#402).
     write_first: bool = false,
+    /// What the process before this one wrote and did not sync, for the
+    /// power-loss model (`Unsynced`).
+    unsynced: Unsynced = .nothing,
 
     fn run(job: *const Job) !void {
         const a = std.heap.c_allocator;
         switch (job.kind) {
             .apply, .recover => {
+                try job.unsynced.mark(job.main);
+                defer if (job.unsynced != .nothing) sidecar_module.crashPoint("recovered");
                 var handle = try replication.Standby.open(a, job.main);
                 defer handle.close();
                 if (job.small_segments) handle.applier.sidecar.segment_limit = 1;
@@ -2255,7 +2261,13 @@ const CreateScenario = struct {
 /// from the first event, seed = the crash's number) until a run finishes;
 /// each time the files recover to a consistent state and the work goes on
 /// (`Scenario.check`). With `mutation`, in the child.
-fn sweepCellPowerLoss(comptime Scenario: type, fx: *Fixture, comptime label: []const u8, tags: [:0]const u8, mutation: [:0]const u8) !Stats {
+fn sweepCellPowerLoss(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8, mutation: [:0]const u8) !Stats {
+    return sweepCellPowerLossSeeded(Scenario, fx, label, tags, mutation, 0);
+}
+
+/// `sweepCellPowerLoss` with the seeds after `seed`: which unsynced
+/// operations each crash keeps.
+fn sweepCellPowerLossSeeded(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8, mutation: [:0]const u8, seed: u64) !Stats {
     var stats: Stats = .{};
     var at: u64 = 1;
     while (at <= max_runs) : (at += 1) {
@@ -2269,7 +2281,7 @@ fn sweepCellPowerLoss(comptime Scenario: type, fx: *Fixture, comptime label: []c
             .{ "CWAL_CRASH_TAG", tags },
             try crashAtEnv(&at_buffer, at),
             .{ "CWAL_POWERLOSS", "1" },
-            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0) },
+            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed + at}, 0) },
             .{ "CWAL_MUTATE", mutation },
         };
         const outcome = runChild(&env, &job);
@@ -2288,7 +2300,7 @@ fn sweepCellPowerLoss(comptime Scenario: type, fx: *Fixture, comptime label: []c
 /// injects none: each time the files recover to a consistent state and the
 /// work goes on (`Scenario.check`: the retry). Returns the failed
 /// operations.
-fn sweepCellFailures(comptime Scenario: type, fx: *Fixture, comptime label: []const u8, tags: [:0]const u8) !usize {
+fn sweepCellFailures(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8) !usize {
     var faults: usize = 0;
     for ([_]bool{ true, false }) |full| {
         var n: u64 = 1;
@@ -2339,10 +2351,21 @@ fn expectCellMutationCaught(comptime Scenario: type, comptime cell: []const u8, 
     var fx: Fixture = undefined;
     try withFixture(&fx);
     defer fx.deinit();
-    if (sweepCellPowerLoss(Scenario, &fx, "", cellTags(cell), mutation)) |_| {
-        std.debug.print("mutation {s} not caught\n", .{mutation});
-        return error.MutationNotCaught;
-    } else |err| if (err == error.SweepTooLong or err == error.ChildFailed) return err;
+    try expectPowerLossCaught(Scenario, &fx, cellTags(cell), mutation);
+}
+
+/// `mutation` makes a power-loss sweep fail. A crash that happens to keep
+/// the unsynced operations hides it, so up to 16 sweeps, each with its own
+/// seeds.
+fn expectPowerLossCaught(comptime Scenario: type, fx: anytype, tags: [:0]const u8, mutation: [:0]const u8) !void {
+    for (0..16) |set| {
+        if (sweepCellPowerLossSeeded(Scenario, fx, "", tags, mutation, set * max_runs)) |_| continue else |err| {
+            if (err == error.SweepTooLong or err == error.ChildFailed) return err;
+            return;
+        }
+    }
+    std.debug.print("mutation {s} not caught\n", .{mutation});
+    return error.MutationNotCaught;
 }
 
 test "A2 archives: power loss, ENOSPC or EIO at each archive operation of a copy and cut recover, and the source cuts again" {
@@ -2731,6 +2754,16 @@ fn bootstrapPreparedCaught(mutation: []const u8, bytes: []const u8) bool {
     return status != 0;
 }
 
+test "#414 kills: an export killed before its position leaves no bootstrap; one killed after it leaves a complete one, whose open prepare a standby imports" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (export_prepared_fx.export_kill_points) |at| {
+        export_prepared_fx.checkExportKill(at) catch |err| {
+            std.debug.print("killed at {s}\n", .{at});
+            return err;
+        };
+    }
+}
+
 test "#414 mutations: each check of a bootstrap's prepared file, turned off, is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     for (export_prepared_fx.mutation_cases) |case| {
@@ -2768,5 +2801,480 @@ test "#414 mutations: an export pinned late, a pin ignored, shared, kept or neve
     for (cases) |case| {
         cwal.fault.mutate = case.mutation;
         try expectCaught(case.mutation, case.check());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #416: the standby's record store of open prepares
+// ---------------------------------------------------------------------------
+
+const Stream = record_store_fx.Stream;
+
+/// A standby at cut `from` of a stream with prepares that receives every
+/// later envelope and applies them: record files written, named and
+/// deleted.
+const RecordApplyScenario = struct {
+    cell: Cell,
+    envelopes: []const []u8 = &.{},
+
+    fn init(s: *RecordApplyScenario, stream: *Stream) !void {
+        s.envelopes = stream.envelopes.items;
+        try s.cell.init();
+        errdefer s.cell.deinit();
+        try stream.create(s.cell.main);
+    }
+    fn deinit(s: *RecordApplyScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const RecordApplyScenario) Job {
+        return .{ .kind = .apply, .main = s.cell.main, .progress = s.cell.progress, .envelopes = s.envelopes };
+    }
+    /// Recovery reaches a cut no earlier than the run reported, with
+    /// exactly that cut's open prepares, and the standby goes on to the
+    /// end. Returns whether it applied past its start.
+    fn check(s: *RecordApplyScenario, stream: *Stream, complete: bool) !bool {
+        const n = try recoverStream(stream, s.cell.main, s.cell.progress);
+        if (complete) try testing.expectEqual(s.envelopes.len, n);
+        return n > 0;
+    }
+};
+
+/// Recover the standby at `main`, check it, and follow the stream to its
+/// end. Returns the envelopes the recovered standby had applied.
+fn recoverStream(stream: *Stream, main: [:0]const u8, progress: [:0]const u8) !usize {
+    const reported = try Reported.read(progress);
+    var handle = try replication.Standby.open(testing.allocator, main);
+    const positions = handle.positions();
+    handle.close();
+    try testing.expectEqual(positions.received.k, positions.applied.k);
+    try testing.expect(positions.applied.k >= reported.applied and positions.received.k >= reported.received);
+    const n: usize = @intCast(positions.applied.k - stream.bootstrap_k);
+    try stream.expectAt(main, n);
+    const end = stream.envelopes.items.len;
+    if (n < end) {
+        try stream.advance(main, n, end);
+        try stream.expectAt(main, end);
+    }
+    return n;
+}
+
+/// A standby's creation from a bootstrap with an open prepare.
+const RecordCreateScenario = struct {
+    cell: Cell,
+    bootstrap: [:0]const u8 = "",
+
+    fn init(s: *RecordCreateScenario, stream: *Stream) !void {
+        try s.cell.init();
+        s.bootstrap = stream.set.bootstrap;
+    }
+    fn deinit(s: *RecordCreateScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const RecordCreateScenario) Job {
+        return .{ .kind = .create, .main = s.cell.main, .progress = s.cell.progress, .bootstrap = s.bootstrap };
+    }
+    /// The standby is complete, with the imported prepare, or needs a
+    /// bootstrap: never one without its votes.
+    fn check(s: *RecordCreateScenario, stream: *Stream, complete: bool) !bool {
+        const cell = &s.cell;
+        var created = true;
+        if (replication.Standby.open(testing.allocator, cell.main)) |opened| {
+            var handle = opened;
+            handle.close();
+        } else |err| {
+            try testing.expectEqual(error.ReplicationNeedsBootstrap, err);
+            try testing.expect(!complete);
+            created = false;
+            var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            try cell.tmp.dir.deleteTree(std.testing.io, try std.fmt.bufPrint(&dir_buffer, "standby.zova{s}", .{sidecar_module.dir_suffix}));
+            for ([_][]const u8{ "standby.zova", "standby.zova-node", "standby.zova-node.new" }) |name| cell.tmp.dir.deleteFile(std.testing.io, name) catch |delete_err| switch (delete_err) {
+                error.FileNotFound => {},
+                else => return delete_err,
+            };
+            try stream.create(cell.main);
+        }
+        try stream.expectAt(cell.main, 0);
+        _ = try recoverStream(stream, cell.main, cell.progress);
+        return created;
+    }
+};
+
+/// Kill `Scenario`'s run at every event in turn until one finishes; with
+/// `pre`, kill the recovery of what a run killed at that point left.
+fn sweepKills(comptime Scenario: type, stream: *Stream, comptime label: []const u8, pre: ?[:0]const u8) !Stats {
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var scenario: Scenario = undefined;
+        try scenario.init(stream);
+        defer scenario.deinit();
+        var job = scenario.job();
+        if (pre) |point| {
+            // `<point>`, or `<point>:<n>`: the nth time.
+            if (runChild(&.{.{ "CWAL_KILL", point }}, &job) != .killed) return error.PointNotReached;
+            job = .{ .kind = .recover, .main = scenario.cell.main, .progress = scenario.cell.progress };
+        }
+        var at_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{try crashAtEnv(&at_buffer, at)}, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        const advanced = scenario.check(stream, outcome == .finished) catch |err| {
+            std.debug.print(label ++ "{s}{s}: killed at event {d}: {s}\n", .{ if (pre != null) " recovery after " else "", pre orelse "", at, @errorName(err) });
+            return err;
+        };
+        stats.add(outcome, @intFromBool(advanced), 0);
+        if (outcome == .finished) return stats;
+    }
+    return error.SweepTooLong;
+}
+
+const stream_inits = [_]*const fn (*Stream) anyerror!void{ Stream.init, Stream.initBind };
+
+test "#416 record store: an apply or a creation killed at every event recovers to a cut with exactly its open prepares" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (stream_inits, 0..) |init, i| {
+        var stream: Stream = undefined;
+        try init(&stream);
+        defer stream.deinit();
+        const applied = try sweepKills(RecordApplyScenario, &stream, "record store, apply", null);
+        std.debug.print("record store, apply: {d} runs, {d} killed, {d} at the start, {d} later\n", .{ applied.runs, applied.killed, applied.at_start, applied.advanced });
+        try testing.expect(applied.killed > 0 and applied.at_start > 0 and applied.advanced > 0);
+        if (i != 0) continue;
+        const created = try sweepKills(RecordCreateScenario, &stream, "record store, creation", null);
+        std.debug.print("record store, creation: {d} runs, {d} killed, {d} incomplete, {d} complete\n", .{ created.runs, created.killed, created.at_start, created.advanced });
+        try testing.expect(created.killed > 0 and created.at_start > 0);
+    }
+}
+
+test "#416 record store: a recovery from each step of the record store, killed at every event, converges" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    for ([_][:0]const u8{ "sidecar-prepared_written", "sidecar-prepared_durable", "standby-after_commit", "sidecar-prepared_deleted" }) |pre| {
+        const stats = try sweepRecordRecovery(&stream, pre);
+        std.debug.print("record store, recovery after {s}: {d} runs, {d} killed\n", .{ pre, stats.runs, stats.killed });
+        try testing.expect(stats.killed > 0);
+    }
+}
+
+/// As `sweepKills`, but the finished recovery need not have every envelope:
+/// the killed run had received them all, so redo applies them all.
+fn sweepRecordRecovery(stream: *Stream, pre: [:0]const u8) !Stats {
+    return sweepKills(RecordApplyScenario, stream, "record store", pre);
+}
+
+test "#416 record store: power loss, ENOSPC or EIO at each record store operation of a creation or an apply recover, and the standby goes on" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    const tags = comptime cellTags("prepared");
+    inline for (.{ RecordCreateScenario, RecordApplyScenario }, .{ "record store, creation", "record store, apply" }) |Scenario, label| {
+        const stats = try sweepCellPowerLoss(Scenario, &stream, label, tags, "");
+        const faults = try sweepCellFailures(Scenario, &stream, label, tags);
+        std.debug.print(label ++ ", power loss: {d} runs, {d} killed; {d} failed operations (ENOSPC and EIO)\n", .{ stats.runs, stats.killed, faults });
+        try testing.expect(stats.killed > 0 and faults > 0);
+    }
+    // The apply record's own writes, with ids in it.
+    const record = try sweepCellPowerLoss(RecordApplyScenario, &stream, "record store, apply record", comptime cellTags("record"), "");
+    try testing.expect(record.killed > 0);
+}
+
+/// What a process that died, or whose sync failed, left in a sidecar's
+/// files without making it durable. The next process reads it, but a power
+/// loss can still take it away.
+const Unsynced = enum {
+    nothing,
+    /// The newest apply record.
+    record,
+    record_failed,
+    /// The last stored envelope.
+    envelope,
+    envelope_failed,
+    /// A creation's sidecar directory, and its record file's second slot.
+    creation,
+
+    const torn: [sidecar_module.record_slot_len]u8 = @splat(0);
+
+    /// Tell this process's power-loss model, before it opens the standby.
+    fn mark(unsynced: Unsynced, main: [:0]const u8) !void {
+        const a = std.heap.c_allocator;
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        switch (unsynced) {
+            .nothing => {},
+            .record, .record_failed => {
+                const path = try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/" ++ sidecar_module.record_name, .{main}, 0);
+                const bytes = try fixtures.readFile(a, path);
+                const found = try sidecar_module.decodeRecordFile(bytes[0..sidecar_module.record_file_len]);
+                cwal.raw_file.leftUnsynced(path, @as(u64, found.index) * torn.len, &torn, bytes.len, unsynced == .record_failed);
+            },
+            .envelope, .envelope_failed => {
+                const path = try lastSegment(&buffer, main) orelse return;
+                const bytes = try fixtures.readFile(a, path);
+                var reader = try @import("replication_format.zig").SegmentReader.init(bytes);
+                var last: ?usize = null;
+                while (true) {
+                    const at = reader.off;
+                    if (try reader.next() != .envelope) break;
+                    last = at;
+                }
+                if (last) |at| cwal.raw_file.leftUnsynced(path, at, "", at, unsynced == .envelope_failed);
+            },
+            .creation => {
+                cwal.raw_file.leftUnsyncedDir(try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ sidecar_module.dir_suffix, .{main}, 0));
+                const path = try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/" ++ sidecar_module.record_name, .{main}, 0);
+                cwal.raw_file.leftUnsynced(path, torn.len, "", torn.len, true);
+            },
+        }
+    }
+};
+
+/// The last segment of the envelope store of the standby at `main`.
+fn lastSegment(buffer: []u8, main: [:0]const u8) !?[:0]u8 {
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&dir_buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/" ++ sidecar_module.envelopes_name, .{main});
+    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, path, .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var last: ?u64 = null;
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        if (entry.name.len < sidecar_module.segment_digits) continue;
+        last = @max(last orelse 0, try std.fmt.parseInt(u64, entry.name[0..sidecar_module.segment_digits], 10));
+    }
+    return try std.fmt.bufPrintSentinel(buffer, "{s}/{d:0>20}" ++ sidecar_module.segment_extension, .{ path, last orelse return null }, 0);
+}
+
+/// The events of a recovery at which losing power matters: every step of
+/// the sidecar's files, each redone commit, and its end.
+const recovery_loss_tags = cellTags("record") ++ "," ++ cellTags("store") ++ "," ++ cellTags("prepared") ++ ",standby-before_commit,standby-after_commit,recovered";
+
+/// Bring a standby to the `n`th time a run leaves `unsynced` behind: killed
+/// after the write, or with its sync failed. False if the run has no nth.
+fn leaveUnsynced(scenario: *RecordApplyScenario, unsynced: Unsynced, n: u64) !bool {
+    var job = scenario.job();
+    job.small_segments = true;
+    var buffer: [64]u8 = undefined;
+    switch (unsynced) {
+        .record, .envelope => {
+            const point = try std.fmt.bufPrintSentinel(&buffer, "sidecar-{s}_written:{d}", .{ if (unsynced == .record) "record" else "envelope", n }, 0);
+            return switch (runChild(&.{.{ "CWAL_KILL", point }}, &job)) {
+                .killed => true,
+                .finished => false,
+                .failed => error.ChildFailed,
+            };
+        },
+        .record_failed, .envelope_failed => {
+            const env = [_][2][:0]const u8{
+                .{ "CWAL_FAIL_TAG", if (unsynced == .record_failed) "record-file-sync" else "store-file-sync" },
+                .{ "CWAL_FAIL_AT", try std.fmt.bufPrintSentinel(&buffer, "{d}", .{n}, 0) },
+                .{ "CWAL_FAIL_KIND", "io" },
+            };
+            if (runChild(&env, &job) != .finished) return error.ChildFailed;
+            return (try Reported.read(job.progress)).failures != 0;
+        },
+        .nothing, .creation => unreachable,
+    }
+}
+
+/// Lose power at every event of the recovery from each `unsynced` state,
+/// its end included. Each time the standby recovers with exactly its cut's
+/// prepares, nothing the recovery reported is lost, and it follows the
+/// stream to its end.
+fn sweepUnsynced(stream: *Stream, unsynced: Unsynced, mutation: [:0]const u8) !Stats {
+    var stats: Stats = .{};
+    // A run's first record sync is its open's, over a durable record.
+    var n: u64 = if (unsynced == .record_failed) 2 else 1;
+    while (true) : (n += 1) {
+        var at: u64 = 1;
+        while (at <= max_runs) : (at += 1) {
+            var scenario: RecordApplyScenario = undefined;
+            try scenario.init(stream);
+            defer scenario.deinit();
+            if (!try leaveUnsynced(&scenario, unsynced, n)) return stats;
+            const job: Job = .{ .kind = .recover, .main = scenario.cell.main, .progress = scenario.cell.progress, .unsynced = unsynced };
+            var at_buffer: [24]u8 = undefined;
+            var seed_buffer: [24]u8 = undefined;
+            const outcome = runChild(&.{
+                .{ "CWAL_CRASH_TAG", recovery_loss_tags },
+                try crashAtEnv(&at_buffer, at),
+                .{ "CWAL_POWERLOSS", "1" },
+                .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0) },
+                .{ "CWAL_MUTATE", mutation },
+            }, &job);
+            if (outcome == .failed) return error.ChildFailed;
+            if (outcome == .finished) break;
+            const advanced = scenario.check(stream, false) catch |err| {
+                if (mutation.len == 0) std.debug.print("unsynced {t} {d}, power loss at event {d} of the recovery: {s}\n", .{ unsynced, n, at, @errorName(err) });
+                return err;
+            };
+            stats.add(outcome, @intFromBool(advanced), 0);
+        } else return error.SweepTooLong;
+    }
+}
+
+test "#416 record store: power lost during or after a recovery from an unsynced record or envelope loses nothing it relied on" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    var failed = false;
+    for ([_]Unsynced{ .record, .record_failed, .envelope, .envelope_failed }) |unsynced| {
+        const stats = sweepUnsynced(&stream, unsynced, "") catch {
+            failed = true;
+            continue;
+        };
+        std.debug.print("recovery from an unsynced {t}, power loss: {d} killed, {d} at the start, {d} later\n", .{ unsynced, stats.killed, stats.at_start, stats.advanced });
+        try testing.expect(stats.killed > 0);
+    }
+    try testing.expect(!failed);
+}
+
+/// The files in `name` of the sidecar of the standby at `main`.
+fn sidecarFiles(main: [:0]const u8, name: []const u8) !usize {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/{s}", .{ main, name });
+    var dir = std.Io.Dir.cwd().openDir(std.testing.io, path, .{ .iterate = true }) catch |err| return if (err == error.FileNotFound) 0 else err;
+    defer dir.close(std.testing.io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |_| count += 1;
+    return count;
+}
+
+test "#416 record store: a recovery that cannot make its record or its last envelope durable fails and deletes nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    const Step = struct { unsynced: Unsynced, tag: [:0]const u8 };
+    const steps = [_]Step{
+        .{ .unsynced = .record, .tag = "record-file-write" },
+        .{ .unsynced = .record, .tag = "record-file-sync" },
+        .{ .unsynced = .envelope, .tag = "store-file-write" },
+        .{ .unsynced = .envelope, .tag = "store-file-sync" },
+    };
+    for (steps) |step| for ([_][:0]const u8{ "full", "io" }) |kind| for ([_]bool{ false, true }) |power_loss| {
+        var n: u64 = 1;
+        while (true) : (n += 1) {
+            var scenario: RecordApplyScenario = undefined;
+            try scenario.init(&stream);
+            defer scenario.deinit();
+            const main = scenario.cell.main;
+            if (!try leaveUnsynced(&scenario, step.unsynced, n)) break;
+            const before = [_]usize{ try sidecarFiles(main, sidecar_module.envelopes_name), try sidecarFiles(main, sidecar_module.prepared_name) };
+            const job: Job = .{ .kind = .recover, .main = main, .progress = scenario.cell.progress, .unsynced = step.unsynced };
+            const env = [_][2][:0]const u8{
+                .{ "CWAL_FAIL_TAG", step.tag },
+                .{ "CWAL_FAIL_AT", "1" },
+                .{ "CWAL_FAIL_KIND", kind },
+                .{ "CWAL_CRASH_TAG", "recovered" },
+                .{ "CWAL_CRASH_AT", "1" },
+                .{ "CWAL_POWERLOSS", "1" },
+            };
+            // With `power_loss`, the power fails right after the open did.
+            const outcome = runChild(if (power_loss) &env else env[0..3], &job);
+            try testing.expectEqual(if (power_loss) Outcome.killed else .finished, outcome);
+            if (!power_loss) {
+                try testing.expectEqual(@as(u64, 1), (try Reported.read(job.progress)).failures);
+                try testing.expectEqual(before, [_]usize{ try sidecarFiles(main, sidecar_module.envelopes_name), try sidecarFiles(main, sidecar_module.prepared_name) });
+            }
+            _ = scenario.check(&stream, false) catch |err| {
+                std.debug.print("unsynced {t} {d}, {s} ({s}) in the recovery{s}: {s}\n", .{ step.unsynced, n, step.tag, kind, if (power_loss) ", then power loss" else "", @errorName(err) });
+                return err;
+            };
+        }
+        try testing.expect(n > 1);
+    };
+}
+
+/// Lose power at every event of the first open of a standby whose creation
+/// ended before it synced its files and directories. The standby is there with
+/// its prepare if that open finished, and needs a bootstrap otherwise.
+fn sweepUnsyncedCreation(stream: *Stream, mutation: [:0]const u8) !void {
+    const seeds = 8;
+    var run: u64 = seeds;
+    while (run <= max_runs) : (run += 1) {
+        const at = run / seeds;
+        var scenario: RecordCreateScenario = undefined;
+        try scenario.init(stream);
+        defer scenario.deinit();
+        if (runChild(&.{.{ "CWAL_KILL", "sidecar-record_created" }}, &scenario.job()) != .killed) return error.PointNotReached;
+        const job: Job = .{ .kind = .recover, .main = scenario.cell.main, .progress = scenario.cell.progress, .unsynced = .creation };
+        var at_buffer: [24]u8 = undefined;
+        var seed_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{
+            .{ "CWAL_CRASH_TAG", recovery_loss_tags },
+            try crashAtEnv(&at_buffer, at),
+            .{ "CWAL_POWERLOSS", "1" },
+            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{run}, 0) },
+            .{ "CWAL_MUTATE", mutation },
+        }, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        if (outcome == .finished) return testing.expect(at > 1);
+        const opened = (try Reported.read(job.progress)).applied != 0;
+        const created = try scenario.check(stream, false);
+        if (opened and !created) {
+            if (mutation.len == 0) std.debug.print("interrupted creation: the opened standby is gone after power loss at event {d}\n", .{at});
+            return error.StandbyLost;
+        }
+    }
+    return error.SweepTooLong;
+}
+
+test "#416 record store: power lost after the first open of an interrupted creation keeps the standby" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    try sweepUnsyncedCreation(&stream, "");
+}
+
+test "#416 mutations: each guard of the record store, the open set, its import and promotion, turned off, is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const cases = [_]struct { mutation: []const u8, check: *const fn () anyerror!void }{
+        .{ .mutation = "prep-sweep-skipped", .check = record_store_fx.checkUnlisted },
+        .{ .mutation = "prep-record-missing-ok", .check = record_store_fx.checkMissing },
+        .{ .mutation = "prep-record-xid", .check = record_store_fx.checkOtherXid },
+        .{ .mutation = "prep-record-k", .check = record_store_fx.checkLaterK },
+        .{ .mutation = "prep-record-count", .check = record_store_fx.checkTwoRecords },
+        .{ .mutation = "prep-open-unchecked", .check = record_store_fx.checkOpenSet },
+        .{ .mutation = "prep-open-max", .check = record_store_fx.checkOpenSetMax },
+        .{ .mutation = "prep-held-unchecked", .check = record_store_fx.checkHeld },
+        .{ .mutation = "prep-store-unchecked", .check = record_store_fx.checkStoreIdentity },
+        .{ .mutation = "apply-open-order", .check = record_store_fx.checkRecordOrder },
+        .{ .mutation = "apply-open-max", .check = record_store_fx.checkRecordMax },
+        .{ .mutation = "apply-open-rest", .check = record_store_fx.checkRecordRest },
+        .{ .mutation = "position-open-ok", .check = record_store_fx.checkPositionOpen },
+        .{ .mutation = "create-prep-leftover-ok", .check = record_store_fx.checkLeftoverSidecars },
+        .{ .mutation = "promote-open-prepares", .check = record_store_fx.checkPromote },
+    };
+    defer cwal.fault.mutate = "";
+    for (cases) |case| {
+        cwal.fault.mutate = "";
+        try case.check();
+        cwal.fault.mutate = case.mutation;
+        try expectCaught(case.mutation, case.check());
+    }
+    cwal.fault.mutate = "";
+    // A record file named before it is durable, lost with the power.
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    try expectPowerLossCaught(RecordApplyScenario, &stream, comptime cellTags("prepared"), "prep-record-unsynced");
+    // What an open relies on without making it durable.
+    const open_cases = [_]struct { [:0]const u8, Unsynced }{
+        .{ "open-record-unsynced", .record },
+        .{ "open-record-not-rewritten", .record_failed },
+        .{ "open-tail-unsynced", .envelope },
+        .{ "open-tail-not-rewritten", .envelope_failed },
+        .{ "open-dirs-unsynced", .creation },
+        .{ "open-record-not-rewritten", .creation },
+    };
+    for (open_cases) |case| {
+        const result: anyerror!void = if (case[1] == .creation) sweepUnsyncedCreation(&stream, case[0]) else if (sweepUnsynced(&stream, case[1], case[0])) |_| {} else |err| err;
+        if (result) |_| {
+            std.debug.print("mutation {s} not caught from {t}\n", .{ case[0], case[1] });
+            return error.MutationNotCaught;
+        } else |err| if (err == error.SweepTooLong or err == error.ChildFailed) return err;
     }
 }

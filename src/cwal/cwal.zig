@@ -483,7 +483,14 @@ const overlay = struct {
         created: bool = false,
         /// Deleted without a directory sync: the file, renamed aside.
         deleted: ?[:0]u8 = null,
+        /// What a dead process wrote and did not sync (`leftUnsynced`).
+        before: ?Before = null,
     };
+    /// A crash restores `data` at `offset` and the file's size `size`,
+    /// until a sync makes the later bytes durable. `clean`: that process's
+    /// sync failed and the kernel dropped the dirty state, so only a sync
+    /// after the bytes are written again does.
+    const Before = struct { offset: i64, data: []const u8, size: i64, clean: bool };
     var slots: std.ArrayList(Slot) = .empty;
     const allocator = std.heap.c_allocator;
     /// What the last power loss did, for CWAL_PL_LOG.
@@ -504,6 +511,9 @@ const overlay = struct {
 
     fn add(path: []const u8, offset: i64, bytes: []const u8) void {
         const slot = find(path, true).?;
+        if (slot.before) |*b| if (offset <= b.offset and offset + @as(i64, @intCast(bytes.len)) > b.offset) {
+            b.clean = false;
+        };
         const copy = allocator.dupe(u8, bytes) catch @panic("oom");
         slot.pending.append(allocator, .{ .offset = offset, .data = copy }) catch @panic("oom");
     }
@@ -539,6 +549,13 @@ const overlay = struct {
         _ = libc.pwrite(fd, bytes.ptr, bytes.len, offset);
     }
 
+    fn truncateRaw(path: [:0]const u8, size: i64) void {
+        const fd = libc.open(renamedTo(path).ptr, sys.O_WRONLY | sys.O_CLOEXEC, 0);
+        if (fd < 0) return;
+        defer _ = sys.close(fd);
+        _ = sys.ftruncate(fd, size);
+    }
+
     fn freeList(list: *std.ArrayList(Pending)) void {
         for (list.items) |p| allocator.free(p.data);
         list.clearRetainingCapacity();
@@ -560,6 +577,7 @@ const overlay = struct {
     /// rest stay visible to this process only.
     fn failSync(path: []const u8) void {
         const slot = find(path, false) orelse return;
+        if (slot.before) |*b| b.clean = true;
         for (slot.pending.items) |p| {
             if (fault.random() % 2 == 0) {
                 writeRaw(slot.path, p.offset, p.data);
@@ -578,6 +596,9 @@ const overlay = struct {
         if (find(path, false)) |slot| {
             if (slot.undo) |u| allocator.free(u.data);
             slot.undo = null;
+            if (slot.before) |b| if (!b.clean) {
+                slot.before = null;
+            };
         }
         if (dir_sync) dirSynced(path);
     }
@@ -922,6 +943,10 @@ const overlay = struct {
                 lost_entries += 1;
                 continue;
             }
+            if (slot.before) |b| {
+                writeRaw(slot.path, b.offset, b.data);
+                truncateRaw(slot.path, b.size);
+            }
             if (slot.undo) |u| {
                 if (fault.random() % 2 == 0) {
                     writeRaw(slot.path, u.offset, u.data);
@@ -1029,6 +1054,22 @@ pub const raw_file = struct {
         var buf: PathBuf = undefined;
         const p = modelPath(path, &buf);
         if (fault.powerLoss()) overlay.add(p, @intCast(offset), bytes[0..keep]) else overlay.writeRaw(p, @intCast(offset), bytes[0..keep]);
+    }
+
+    /// Under the power-loss model: a process that died left the bytes of
+    /// `path` from `offset` on unsynced, and before them the file held
+    /// `before` there and had `size` bytes. `clean`: its sync failed
+    /// (`overlay.Before`). `before` must outlive the process's use.
+    pub fn leftUnsynced(path: [:0]const u8, offset: u64, before: []const u8, size: u64, clean: bool) void {
+        var buf: PathBuf = undefined;
+        if (!fault.powerLoss()) return;
+        overlay.find(modelPath(path, &buf), true).?.before = .{ .offset = @intCast(offset), .data = before, .size = @intCast(size), .clean = clean };
+    }
+
+    /// As `leftUnsynced`, for directory `dir`'s own entry.
+    pub fn leftUnsyncedDir(dir: [:0]const u8) void {
+        var buf: PathBuf = undefined;
+        if (fault.powerLoss()) overlay.opDir(.mkdir, modelPath(dir, &buf));
     }
 
     /// Before the file's sync: the held writes reach the file.

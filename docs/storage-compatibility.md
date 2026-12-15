@@ -95,6 +95,10 @@ can read or write it:
 - A bootstrap directory (`exportBootstrap`) holds `position`, `prepared`
   (#414: the transactions prepared at its cut, also when there are none)
   and the member files; `Standby.create` refuses one without `prepared`.
+- A standby's apply record names the transactions prepared at its applied cut
+  in bytes that were reserved zeros, and `<main>-standby/prepared/<xid>` holds
+  each one's images (#416; `docs/replication-format.md`, "Record store"). A
+  build without #416 refuses a standby with one open.
   Its layout is in [Replication envelope and segment format](replication-format.md#bootstrap-directory).
   No file of the set changes: the export pins live only in the shared
   page and in locks on `<main>-repl/producer`.

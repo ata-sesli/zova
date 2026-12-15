@@ -297,6 +297,8 @@ pub const PreparedView = struct {
     wmask: u32,
     rmask: u32,
     member_count: u32,
+    /// The whole record, as encoded.
+    bytes: []const u8,
     /// The member records and their images.
     member_bytes: []const u8,
 
@@ -347,6 +349,7 @@ pub const RecordIterator = struct {
             .wmask = get32(it.bytes, at + 32),
             .rmask = get32(it.bytes, at + 36),
             .member_count = member_count,
+            .bytes = it.bytes[at..end],
             .member_bytes = it.bytes[at + prepared_header_len .. end],
         } };
     }
@@ -739,6 +742,46 @@ pub fn decodeBootstrapPrepared(bytes: []const u8, history_id: HistoryId, k: u64,
     }
     if (off != body_len and !mutated("bootprep-trailing")) return error.ReplicationFormatCorrupt;
     return .{ .bytes = bytes, .count = count };
+}
+
+// -- Standby record file (#416) ----------------------------------------------
+
+/// The header of a standby's record file (`<main>-standby/prepared/<xid>`):
+/// a bootstrap's `prepared` file with one record, of cut `k`, whose encoding
+/// is `record`. The record and the CRC (`preparedRecordCrc`) follow it.
+pub fn encodePreparedRecordHeader(history_id: HistoryId, k: u64, record: []const u8, out: *[bootstrap_prepared_header_len]u8) void {
+    @memset(out, 0);
+    @memcpy(out[0..8], bootstrap_prepared_magic);
+    put32(out, 8, bootstrap_prepared_version);
+    put64(out, 16, bootstrap_prepared_header_len + record.len + crc_len);
+    @memcpy(out[24..40], &history_id);
+    put64(out, 40, k);
+    put32(out, 48, 1);
+}
+
+pub fn preparedRecordCrc(header: *const [bootstrap_prepared_header_len]u8, record: []const u8) [crc_len]u8 {
+    var h = crc32c.init();
+    h.update(header);
+    h.update(record);
+    var out: [crc_len]u8 = undefined;
+    put32(&out, 0, h.final());
+    return out;
+}
+
+/// Check a standby's record file: the `prepared` record of `xid` alone, of a
+/// cut of `history_id` at or before `applied_k`, against the members of the
+/// applied cut (a held member stays in the cut). Errors as
+/// `decodeBootstrapPrepared`.
+pub fn decodePreparedRecordFile(bytes: []const u8, history_id: HistoryId, xid: *const Xid, applied_k: u64, slots: u32, page_sizes: *const [max_slot + 1]u32) Error!PreparedView {
+    if (bytes.len < bootstrap_prepared_header_len + crc_len) return error.ReplicationFormatCorrupt;
+    const k = get64(bytes, 40);
+    const view = try decodeBootstrapPrepared(bytes, history_id, k, slots, page_sizes);
+    if (k > applied_k and !mutated("prep-record-k")) return error.ReplicationFormatCorrupt;
+    if (view.count != 1 and !mutated("prep-record-count")) return error.ReplicationFormatCorrupt;
+    var it = view.records();
+    const record = (it.next() orelse return error.ReplicationFormatCorrupt).prepared;
+    if (!std.mem.eql(u8, &record.xid, xid) and !mutated("prep-record-xid")) return error.ReplicationFormatCorrupt;
+    return record;
 }
 
 fn get32(bytes: []const u8, off: usize) u32 {
