@@ -1537,8 +1537,9 @@ typedef struct zova_replication_token {
  * member written is read too. It waits up to the busy timeout for its
  * members and never ends in ZOVA_CONFLICT; a call that reaches a member
  * outside them fails. zova_database_commit and zova_database_rollback end
- * it as usual. ZOVA_MISUSE on a set without CWAL or inside an open
- * transaction; ZOVA_READ_ONLY; ZOVA_REPLICATION_STANDBY on a standby;
+ * it as usual. ZOVA_MISUSE on a set without CWAL;
+ * ZOVA_OBJECT_TRANSACTION_ACTIVE inside an open transaction;
+ * ZOVA_READ_ONLY; ZOVA_REPLICATION_STANDBY on a standby;
  * ZOVA_PREPARE_REPLICATED on a replication-enabled set.
  *
  * zova_database_prepare_transaction prepares it as xid, chosen by the
