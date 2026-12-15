@@ -1,4 +1,3 @@
-import os
 import signal
 import threading
 import time
@@ -110,11 +109,12 @@ def test_run_stops_at_a_step_boundary_on_keyboard_interrupt(tmp_path):
 
         def interrupt_once():
             # One SIGINT, once a batch is committed: `run` is stepping.
+            # Not os.kill, which terminates the process on Windows.
             with zova.Database.open(path) as watcher:
                 for _ in range(5000):
                     status = watcher.index_build_status("ix")
                     if status is not None and status.batches > 0:
-                        os.kill(os.getpid(), signal.SIGINT)
+                        signal.raise_signal(signal.SIGINT)
                         sent.set()
                         return
                     time.sleep(0.001)
