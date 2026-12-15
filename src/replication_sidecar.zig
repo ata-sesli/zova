@@ -14,6 +14,10 @@
 //! - `<main>-standby/envelopes/<first_k>.seg`: the envelope store, segment
 //!   files of role 2 (`replication_format.SegmentRole.standby`) holding the
 //!   received envelopes after the apply record's k, in order.
+//! - `<main>-standby/prepared/<xid>`: the record store (#416), one file per
+//!   transaction prepared at the applied cut, with its images. The apply
+//!   record names the open ids and is their only authority: a file it does
+//!   not name establishes nothing and is deleted at open.
 //!
 //! Durability:
 //! - Creation follows #302: the directories and the record file are created,
@@ -24,11 +28,15 @@
 //!   synced, and then its directory, before an envelope is appended to it.
 //! - A segment is deleted only after a durable apply record covers every
 //!   envelope in it.
+//! - A record file is synced, with its directory, before an apply record
+//!   names its id, and deleted only after a durable apply record no longer
+//!   does.
 //!
 //! Recovery fails closed. A missing sidecar, no valid record slot, a gap
-//! between the record and the stored envelopes, or a damaged segment other
-//! than a torn append at the very end is `ReplicationNeedsBootstrap`. A torn
-//! append at the end was never acknowledged and is truncated.
+//! between the record and the stored envelopes, a missing or damaged record
+//! file of an open id, or a damaged segment other than a torn append at the
+//! very end is `ReplicationNeedsBootstrap`. A torn append at the end was
+//! never acknowledged and is truncated.
 //!
 //! One `Sidecar` per standby: `open` takes `flock(LOCK_EX | LOCK_NB)` on the
 //! record file and returns `Busy` while another handle holds it. Readers of
@@ -56,7 +64,8 @@ pub const Error = error{
     /// The envelope's bytes are invalid, or it does not continue the
     /// standby's cut: a delta for a slot or incarnation the previous cut does
     /// not have, a page size change, a bootstrap of an unchanged
-    /// incarnation, or a cumulative count that goes back.
+    /// incarnation, a cumulative count that goes back, or a record that does
+    /// not continue the open set (`OpenSet.after`).
     ReplicationFormatCorrupt,
     /// The sidecar is missing or invalid: create the standby again from a
     /// bootstrap.
@@ -97,6 +106,12 @@ pub const record_slot_len = 4096;
 pub const record_file_len = 2 * record_slot_len;
 pub const record_header_len = 128;
 pub const record_member_len = 48;
+/// The open ids, after room for every member record (#416).
+pub const record_open_offset = record_header_len + max_members * record_member_len;
+/// The record store's directory (#416).
+pub const prepared_name = "prepared";
+/// A cut has at most `cwal.max_holds` open prepared transactions.
+pub const max_open = format.max_bootstrap_prepared;
 pub const record_crc_offset = record_slot_len - 4;
 pub const max_members = format.max_entries;
 
@@ -156,6 +171,16 @@ pub const Cut = struct {
         return true;
     }
 
+    /// The cut's slots, one bit each, and their page sizes.
+    pub fn slotsAndPageSizes(cut: *const Cut, slots: *u32, page_sizes: *[format.max_slot + 1]u32) void {
+        slots.* = 0;
+        page_sizes.* = @splat(0);
+        for (cut.slice()) |member| {
+            slots.* |= @as(u32, 1) << @intCast(member.slot);
+            page_sizes[member.slot] = member.page_size;
+        }
+    }
+
     /// The cut an envelope ends at.
     pub fn ofEnvelope(view: format.EnvelopeView) Cut {
         var cut: Cut = .{};
@@ -182,7 +207,92 @@ pub const Cut = struct {
     }
 };
 
-/// The applied position and the cut at it.
+/// The prepared transactions open at one cut, ascending by xid (#416).
+pub const OpenSet = struct {
+    len: u32 = 0,
+    xids: [max_open]format.Xid = @splat(@splat(0)),
+    /// The slots each one writes or reads. Not in the apply record: they
+    /// come from the record files and the envelopes.
+    held: [max_open]u32 = @splat(0),
+
+    pub fn slice(open: *const OpenSet) []const format.Xid {
+        return open.xids[0..open.len];
+    }
+
+    pub fn find(open: *const OpenSet, xid: *const format.Xid) ?usize {
+        for (open.slice(), 0..) |*x, i| if (std.mem.eql(u8, x, xid)) return i;
+        return null;
+    }
+
+    fn remove(open: *OpenSet, at: usize) void {
+        for (at..open.len - 1) |i| {
+            open.xids[i] = open.xids[i + 1];
+            open.held[i] = open.held[i + 1];
+        }
+        open.len -= 1;
+        open.xids[open.len] = @splat(0);
+        open.held[open.len] = 0;
+    }
+
+    fn insert(open: *OpenSet, xid: *const format.Xid, held: u32) void {
+        var at: usize = open.len;
+        while (at > 0 and std.mem.order(u8, xid, &open.xids[at - 1]) == .lt) : (at -= 1) {
+            open.xids[at] = open.xids[at - 1];
+            open.held[at] = open.held[at - 1];
+        }
+        open.xids[at] = xid.*;
+        open.held[at] = held;
+        open.len += 1;
+    }
+
+    /// The open set of the records in a bootstrap's `prepared` file.
+    pub fn ofBootstrap(view: format.BootstrapPreparedView) OpenSet {
+        var open: OpenSet = .{};
+        var it = view.records();
+        while (it.next()) |record| open.insert(&record.prepared.xid, record.prepared.wmask | record.prepared.rmask);
+        return open;
+    }
+
+    /// The open set after envelope `view`. `ReplicationFormatCorrupt` if
+    /// the envelope does not continue this one: it prepares an open id,
+    /// resolves one that is not open, opens more than `max_open`, or
+    /// replaces or removes a member that a transaction still open holds.
+    pub fn after(open: *const OpenSet, view: format.EnvelopeView) Error!OpenSet {
+        const checked = !cwal.fault.mutated("prep-open-unchecked");
+        var next = open.*;
+        var it = view.records();
+        while (it.next()) |record| switch (record) {
+            .prepared => {},
+            .resolved => |r| if (next.find(&r.xid)) |at| next.remove(at) else if (checked) return error.ReplicationFormatCorrupt,
+        };
+        var kept: u32 = 0;
+        var entries = view.entries();
+        while (entries.next()) |entry| {
+            if (entry.kind == .delta) kept |= @as(u32, 1) << @intCast(entry.slot);
+        }
+        if (!cwal.fault.mutated("prep-held-unchecked")) {
+            for (next.held[0..next.len]) |held| if (held & ~kept != 0) return error.ReplicationFormatCorrupt;
+        }
+        it = view.records();
+        while (it.next()) |record| switch (record) {
+            .resolved => {},
+            .prepared => |p| {
+                if (open.find(&p.xid) != null) {
+                    if (checked) return error.ReplicationFormatCorrupt;
+                    continue;
+                }
+                if (next.len == max_open) {
+                    if (cwal.fault.mutated("prep-open-max")) continue;
+                    return error.ReplicationFormatCorrupt;
+                }
+                next.insert(&p.xid, p.wmask | p.rmask);
+            },
+        };
+        return next;
+    }
+};
+
+/// The applied position, the cut at it and its open set.
 pub const Record = struct {
     history_id: HistoryId,
     k: u64,
@@ -190,14 +300,16 @@ pub const Record = struct {
     /// at most `k`.
     cut_generation: u64,
     cut: Cut,
+    open: OpenSet = .{},
 };
 
 pub fn encodeRecordSlot(record: *const Record, seq: u64, out: *[record_slot_len]u8) void {
     encodeSlot(record_magic, record, seq, out);
 }
 
-/// A bootstrap's `position` file.
+/// A bootstrap's `position` file. Its open set is in `prepared`.
 pub fn encodeBootstrapPosition(record: *const Record, out: *[record_slot_len]u8) void {
+    std.debug.assert(record.open.len == 0);
     encodeSlot(bootstrap_magic, record, 1, out);
 }
 
@@ -212,6 +324,8 @@ fn encodeSlot(magic: *const [8]u8, record: *const Record, seq: u64, out: *[recor
     put64(out, 40, record.k);
     put64(out, 48, record.cut_generation);
     put32(out, 56, record.cut.len);
+    put32(out, 60, record.open.len);
+    for (record.open.slice(), 0..) |xid, i| @memcpy(out[record_open_offset + i * format.xid_len ..][0..format.xid_len], &xid);
     for (record.cut.slice(), 0..) |member, i| {
         const off = record_header_len + i * record_member_len;
         put32(out, off, member.slot);
@@ -237,6 +351,7 @@ pub fn decodeRecordSlot(bytes: *const [record_slot_len]u8) Error!DecodedRecord {
 /// A bootstrap's `position` file; invalid is `ReplicationNeedsBootstrap`.
 pub fn decodeBootstrapPosition(bytes: *const [record_slot_len]u8) Error!Record {
     const decoded = try decodeSlot(bootstrap_magic, bytes);
+    if (decoded.record.open.len != 0 and !cwal.fault.mutated("position-open-ok")) return error.ReplicationNeedsBootstrap;
     if (decoded.seq != 1) return error.ReplicationNeedsBootstrap;
     return decoded.record;
 }
@@ -250,7 +365,17 @@ fn decodeSlot(magic: *const [8]u8, bytes: *const [record_slot_len]u8) Error!Deco
     var record: Record = .{ .history_id = bytes[24..40].*, .k = get64(bytes, 40), .cut_generation = get64(bytes, 48), .cut = .{} };
     const len = get32(bytes, 56);
     if (seq == 0 or len == 0 or len > max_members or record.cut_generation > record.k) return error.ReplicationNeedsBootstrap;
-    if (get32(bytes, 60) != 0 or !std.mem.allEqual(u8, bytes[64..record_header_len], 0)) return error.ReplicationNeedsBootstrap;
+    if (!std.mem.allEqual(u8, bytes[64..record_header_len], 0)) return error.ReplicationNeedsBootstrap;
+    if (get32(bytes, 60) > max_open and !cwal.fault.mutated("apply-open-max")) return error.ReplicationNeedsBootstrap;
+    const open_len: usize = @min(get32(bytes, 60), max_open);
+    var previous: format.Xid = @splat(0);
+    for (0..open_len) |i| {
+        const xid = bytes[record_open_offset + i * format.xid_len ..][0..format.xid_len].*;
+        if (std.mem.order(u8, &previous, &xid) != .lt and !cwal.fault.mutated("apply-open-order")) return error.ReplicationNeedsBootstrap;
+        record.open.xids[i] = xid;
+        previous = xid;
+    }
+    record.open.len = @intCast(open_len);
     for (0..len) |i| {
         const off = record_header_len + i * record_member_len;
         const slot = get32(bytes, off);
@@ -267,7 +392,8 @@ fn decodeSlot(magic: *const [8]u8, bytes: *const [record_slot_len]u8) Error!Deco
     }
     record.cut.len = len;
     if (!record.cut.valid()) return error.ReplicationNeedsBootstrap;
-    if (!std.mem.allEqual(u8, bytes[record_header_len + len * record_member_len .. record_crc_offset], 0)) return error.ReplicationNeedsBootstrap;
+    if (!std.mem.allEqual(u8, bytes[record_header_len + len * record_member_len .. record_open_offset], 0)) return error.ReplicationNeedsBootstrap;
+    if (!std.mem.allEqual(u8, bytes[record_open_offset + open_len * format.xid_len .. record_crc_offset], 0) and !cwal.fault.mutated("apply-open-rest")) return error.ReplicationNeedsBootstrap;
     return .{ .seq = seq, .record = record };
 }
 
@@ -302,6 +428,54 @@ pub fn checkContinues(previous: *const Cut, view: format.EnvelopeView) Error!voi
             },
         }
     }
+}
+
+/// Whether `bytes` are a standby's whole record store entry for `xid`, and
+/// the slots it holds. `ReplicationNeedsBootstrap` if not.
+fn checkPreparedFile(bytes: []const u8, record: *const Record, xid: *const format.Xid) Error!u32 {
+    var slots: u32 = undefined;
+    var page_sizes: [format.max_slot + 1]u32 = undefined;
+    record.cut.slotsAndPageSizes(&slots, &page_sizes);
+    const view = format.decodePreparedRecordFile(bytes, record.history_id, xid, record.k, slots, &page_sizes) catch |err| return switch (err) {
+        error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
+        error.ReplicationFormatCorrupt => error.ReplicationNeedsBootstrap,
+    };
+    return view.wmask | view.rmask;
+}
+
+/// `<dir>/prepared/<xid>`, the record file of `xid` in the sidecar
+/// directory `dir`.
+pub fn preparedPath(buffer: []u8, dir: []const u8, xid: *const format.Xid) Error![:0]u8 {
+    return std.fmt.bufPrintSentinel(buffer, "{s}/" ++ prepared_name ++ "/{x}", .{ dir, xid }, 0) catch error.Io;
+}
+
+/// Make the record files of `records`, prepared at cut `k` of `history_id`,
+/// durable in the sidecar directory `dir` (#416). No apply record may name
+/// their ids yet: what an earlier, interrupted attempt left is replaced.
+pub fn writePrepared(dir: [:0]const u8, history_id: HistoryId, k: u64, records: []const format.PreparedView) Error!void {
+    if (records.len == 0) return;
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const prepared_dir = std.fmt.bufPrintSentinel(&dir_buffer, "{s}/" ++ prepared_name, .{dir}, 0) catch return error.Io;
+    if (cellMkdir("prepared", prepared_dir) != 0 and std.c._errno().* != sys.EEXIST) return error.Io;
+    for (records) |record| {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try preparedPath(&buffer, dir, &record.xid);
+        if (sys.access(path.ptr, sys.F_OK) == 0) try cellUnlink("prepared", path);
+        const fd = try cellCreate("prepared", path);
+        defer _ = sys.close(fd);
+        var header: [format.bootstrap_prepared_header_len]u8 = undefined;
+        format.encodePreparedRecordHeader(history_id, k, record.bytes, &header);
+        try cellWrite("prepared", fd, &header, 0);
+        try cellWrite("prepared", fd, record.bytes, header.len);
+        try cellWrite("prepared", fd, &format.preparedRecordCrc(&header, record.bytes), header.len + record.bytes.len);
+        crashPoint("sidecar-prepared_written");
+        // Test mutation: the record file is left unsynced (#416).
+        if (!(cwal.hooks and cwal.fault.mutated("prep-record-unsynced"))) try cellSync("prepared", fd, .full);
+    }
+    try cellSyncDir("prepared", prepared_dir);
+    // `prepared/` itself may be new.
+    try cellSyncDir("prepared", dir);
+    crashPoint("sidecar-prepared_durable");
 }
 
 /// `<main>-standby`, the sidecar directory of the standby whose main file is
@@ -413,6 +587,8 @@ pub const Sidecar = struct {
     received_k: u64,
     /// The cut at `received_k`.
     received_cut: Cut,
+    /// The open set at `received_k`.
+    received_open: OpenSet,
     segment_limit: u64 = default_segment_limit,
     /// Set by a failed write: the bytes it wrote may be visible without being
     /// durable. Every later write is refused; the caller closes this handle
@@ -506,9 +682,13 @@ pub const Sidecar = struct {
             .record_seq = found.decoded.seq,
             .received_k = found.decoded.record.k,
             .received_cut = found.decoded.record.cut,
+            .received_open = .{},
         };
         errdefer sidecar.segments.deinit(allocator);
+        try sidecar.loadPrepared();
+        sidecar.received_open = sidecar.record.open;
         try sidecar.recoverStore();
+        try sidecar.sweepPrepared();
         return sidecar;
     }
 
@@ -532,6 +712,7 @@ pub const Sidecar = struct {
         if (view.k <= self.received_k) return false;
         if (view.k != self.received_k + 1) return error.ReplicationEnvelopeOutOfOrder;
         try checkContinues(&self.received_cut, view);
+        const open_after = try self.received_open.after(view);
         if (self.poisoned) return error.Io;
         errdefer self.poisoned = true;
 
@@ -552,11 +733,12 @@ pub const Sidecar = struct {
         tail.last_k = view.k;
         self.received_k = view.k;
         self.received_cut = Cut.ofEnvelope(view);
+        self.received_open = open_after;
         return true;
     }
 
-    /// Store `record` as the apply record, then delete the segments it
-    /// covers. `record.k` must be received, and not behind the current
+    /// Store `record` as the apply record, then delete the record files of
+    /// the ids it closes and the segments it covers. `record.k` must be received, and not behind the current
     /// record.
     pub fn writeRecord(self: *Sidecar, record: *const Record) Error!void {
         std.debug.assert(record.k >= self.record.k and record.k <= self.received_k);
@@ -573,8 +755,72 @@ pub const Sidecar = struct {
         try self.reached(.record_synced);
         self.record_index = next;
         self.record_seq += 1;
+        const closed = self.record.open;
         self.record = record.*;
+        for (closed.slice()) |*xid| if (record.open.find(xid) == null) try self.deletePrepared(xid);
         try self.prune();
+    }
+
+    /// Delete `xid`'s record file; a missing one is fine. Its id is in no
+    /// durable apply record an open could take.
+    fn deletePrepared(self: *Sidecar, xid: *const format.Xid) Error!void {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try preparedPath(&buffer, self.dir, xid);
+        if (sys.access(path.ptr, sys.F_OK) != 0) return;
+        try cellUnlink("prepared", path);
+        crashPoint("sidecar-prepared_deleted");
+    }
+
+    /// Open-time check of the record store: every id the record names has
+    /// its whole record file. Fills in `record.open.held`.
+    fn loadPrepared(self: *Sidecar) Error!void {
+        for (self.record.open.xids[0..self.record.open.len], self.record.open.held[0..self.record.open.len]) |*xid, *held| {
+            // Test mutation: an open id without its record.
+            if (cwal.fault.mutated("prep-record-missing-ok")) continue;
+            const bytes = try self.readPrepared(xid);
+            defer self.allocator.free(bytes);
+            held.* = try checkPreparedFile(bytes, &self.record, xid);
+        }
+    }
+
+    /// The record file of the open `xid`; the caller frees it. A missing
+    /// one is `ReplicationNeedsBootstrap`.
+    pub fn readPrepared(self: *const Sidecar, xid: *const format.Xid) Error![]u8 {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const fd = libc.open((try preparedPath(&buffer, self.dir, xid)).ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+        if (fd < 0) return if (std.c._errno().* == sys.ENOENT) error.ReplicationNeedsBootstrap else error.Io;
+        defer _ = sys.close(fd);
+        const size = fileSize(fd) orelse return error.Io;
+        const bytes = self.allocator.alloc(u8, std.math.cast(usize, size) orelse return error.NoMemory) catch return error.NoMemory;
+        errdefer self.allocator.free(bytes);
+        try readExact(fd, bytes, 0);
+        return bytes;
+    }
+
+    /// Delete the record files the record does not name: written by an
+    /// apply a crash stopped before its record, or closed by the record
+    /// and not deleted yet. Neither is a prepared vote.
+    fn sweepPrepared(self: *Sidecar) Error!void {
+        const io = defaultIo();
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ prepared_name, .{self.dir}, 0) catch return error.Io;
+        // Created with the first record.
+        if (sys.access(path.ptr, sys.F_OK) != 0 or cwal.fault.mutated("prep-sweep-skipped")) return;
+        var stale: std.ArrayList(format.Xid) = .empty;
+        defer stale.deinit(self.allocator);
+        {
+            var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return error.Io;
+            defer dir.close(io);
+            var iterator = dir.iterate();
+            while (iterator.next(io) catch return error.Io) |entry| {
+                // Other names are not the store's.
+                var xid: format.Xid = undefined;
+                if (entry.name.len != 2 * xid.len) continue;
+                _ = std.fmt.hexToBytes(&xid, entry.name) catch continue;
+                if (self.record.open.find(&xid) == null) stale.append(self.allocator, xid) catch return error.NoMemory;
+            }
+        }
+        for (stale.items) |*xid| try self.deletePrepared(xid);
     }
 
     /// Read the envelopes after `after_k` in order (for apply and redo).
@@ -756,6 +1002,7 @@ pub const Sidecar = struct {
                         if (view.k != self.received_k + 1) return error.ReplicationNeedsBootstrap;
                         checkContinues(&self.received_cut, view) catch return error.ReplicationNeedsBootstrap;
                         self.received_k = view.k;
+                        self.received_open = self.received_open.after(view) catch return error.ReplicationNeedsBootstrap;
                         self.received_cut = Cut.ofEnvelope(view);
                     },
                 }

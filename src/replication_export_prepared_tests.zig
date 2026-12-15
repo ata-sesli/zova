@@ -4,8 +4,8 @@
 //! `prepared` file, with images from the live or the retired sidecar, and
 //! releases the pin when it ends. While a live export holds a pin, no cut
 //! deletes a retired sidecar; a dead export's pin is reclaimed. A standby
-//! refuses a bootstrap without the file, with a file that does not match
-//! its position, or with open prepares (it keeps no records before #416).
+//! refuses a bootstrap without the file, or with a file that does not
+//! match its position, and imports the open prepares (#416).
 //!
 //! Prepares go through the internal API: the public one refuses a
 //! replication-enabled set until R5 (#418).
@@ -54,6 +54,14 @@ fn writeFile(path: [:0]const u8, bytes: []const u8) !void {
 
 fn pathIn(buffer: []u8, dir: []const u8, name: []const u8) ![:0]u8 {
     return std.fmt.bufPrintSentinel(buffer, "{s}/{s}", .{ dir, name }, 0);
+}
+
+/// The standby at `path` (closed) has exactly `want` open, in its apply
+/// record.
+fn expectStandbyOpen(path: [:0]const u8, want: []const Xid) !void {
+    const record = try sidecar_module.readRecord(path);
+    try testing.expectEqual(want.len, record.open.slice().len);
+    for (want, record.open.slice()) |w, got| try testing.expectEqualSlices(u8, &w, &got);
 }
 
 /// Every export pin slot of `db`'s history is free.
@@ -218,8 +226,16 @@ pub fn checkRacingResolution() !void {
     try testing.expectEqual(position.k, file.position.k);
     try expectSameRecord(&db, &file, opened_k, hook_xid);
 
-    // The standby keeps no records yet: the bootstrap is refused.
-    try testing.expectError(error.ReplicationNeedsBootstrap, replication.Standby.create(set.standby, set.bootstrap));
+    // A standby imports the prepare (#416), and the resolution's cut
+    // closes it.
+    try replication.Standby.create(set.standby, set.bootstrap);
+    try expectStandbyOpen(set.standby, &.{hook_xid});
+    {
+        var standby = try replication.Standby.open(testing.allocator, set.standby);
+        defer standby.close();
+        try fx.follow(&db, &standby);
+    }
+    try expectStandbyOpen(set.standby, &.{});
 
     // The pin is gone: the next cut deletes the retired sidecar.
     try testing.expect(try retiredExists(set.main, hook_xid));
@@ -497,9 +513,10 @@ test "export: the bootstrap's open set followed through the later envelopes is t
 // -- Import checks ----------------------------------------------------------
 
 /// `Standby.create` refuses a bootstrap without `prepared`
-/// (`bootprep-absent-ok` accepts it), with a damaged one, with one of
-/// another cut, and with open prepares (`bootprep-open-dropped` imports it
-/// without them); a bootstrap with an empty one is accepted.
+/// (`bootprep-absent-ok` accepts it), with a damaged one and with one of
+/// another cut; a bootstrap with an empty one is accepted, and one with
+/// open prepares is imported with them (`bootprep-open-dropped` drops
+/// them).
 pub fn checkImport() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -541,11 +558,13 @@ pub fn checkImport() !void {
     var open_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const with_open = try testingDbPath(&open_buffer, tmp.sub_path[0..], "bootstrap-open");
     _ = try db.exportBootstrap(with_open, null);
-    try testing.expectError(error.ReplicationNeedsBootstrap, replication.Standby.create(try testingDbPath(&buffer, tmp.sub_path[0..], "s-open.zova"), with_open));
+    const s_open = try testingDbPath(&buffer, tmp.sub_path[0..], "s-open.zova");
+    try replication.Standby.create(s_open, with_open);
+    try expectStandbyOpen(s_open, &.{xid});
     try src_fx.resolve(&other, xid, true);
 }
 
-test "standby create: refuses a bootstrap without its prepared file, with a damaged one or another cut's, and with open prepares" {
+test "standby create: refuses a bootstrap without its prepared file, with a damaged one or another cut's, and imports open prepares" {
     if (!cwal_set.available) return error.SkipZigTest;
     try checkImport();
 }

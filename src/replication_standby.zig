@@ -11,7 +11,9 @@
 //!
 //! Applying envelope k:
 //! 1. each bootstrap entry is written into its new member file, which no
-//!    open set lists yet, and synced with its directory;
+//!    open set lists yet, and synced with its directory; then each
+//!    `prepared` record, its stores checked, goes to the record store
+//!    (#416), synced, named by no apply record yet;
 //! 2. if the slots or incarnations changed, the connection is reopened on
 //!    the new members;
 //! 3. a declared transaction on exactly the members with page records or a
@@ -20,7 +22,9 @@
 //!    FULL);
 //! 4. `sqlite3_db_release_memory`, so no stale decoded page survives
 //!    (feasibility X5);
-//! 5. the apply record names k.
+//! 5. the apply record names k and the prepared transactions open at it,
+//!    which alone makes them this standby's; the record files of those k
+//!    resolved are deleted.
 //!
 //! Recovery (`open`): the connection opens on the record's members, and CWAL
 //! recovery ignores markers in replica mode; then every stored envelope
@@ -58,6 +62,8 @@ pub const Error = sidecar_module.Error || cwal.Error || error{
     /// `receive` or `apply` on a standby whose promotion started: call
     /// `promote` again to finish it.
     Promoting,
+    /// `promote` with prepared transactions open at the applied cut.
+    PreparedOutstanding,
 };
 
 pub const members_name = map_module.members_name;
@@ -101,18 +107,26 @@ pub const memberPath = map_module.memberPath;
 /// `<slot>.zova` for each member of the cut, main's being `0.zova`, each
 /// exactly `db_pages` pages of `page_size` bytes.
 ///
-/// Neither `main_path` (nor its `-wal` or `-shm`) nor `<main>-standby` may
-/// exist (`DestinationExists`). The files are copied and synced first, the
-/// apply record is written last (#302): a crash before it leaves a standby
-/// that needs a bootstrap, which the caller deletes and creates again.
+/// `prepared` holds the transactions prepared at the cut; the standby's
+/// record store gets them, and its apply record names them (#416).
+///
+/// Neither `main_path` (nor its `-wal`, `-shm` or prepared sidecars,
+/// `-prep`) nor `<main>-standby` may exist (`DestinationExists`). The files
+/// are copied and synced first, the apply record is written last (#302): a
+/// crash before it leaves a standby that needs a bootstrap, which the
+/// caller deletes and creates again.
 pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const position_path = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_position_name, .{bootstrap_dir}, 0) catch return error.Io;
-    const record = try readBootstrapPosition(position_path);
-    try checkBootstrapPrepared(bootstrap_dir, &record);
+    var record = try readBootstrapPosition(position_path);
+    var prepared = try BootstrapPrepared.read(bootstrap_dir, &record);
+    defer prepared.deinit();
+    record.open = prepared.open;
 
-    for ([_][]const u8{ "", "-wal", "-shm" }) |suffix| {
+    for ([_][]const u8{ "", "-wal", "-shm", cwal.Conn.sidecar_dir_suffix }) |suffix| {
         const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ main_path, suffix }, 0) catch return error.Io;
+        // Test mutation: sidecars of an older set at this path are kept.
+        if (std.mem.eql(u8, suffix, cwal.Conn.sidecar_dir_suffix) and cwal.fault.mutated("create-prep-leftover-ok")) continue;
         if (sys.access(name.ptr, sys.F_OK) == 0) return error.DestinationExists;
     }
     try Sidecar.createDir(main_path);
@@ -131,6 +145,7 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
         try syncDir(members_dir);
     }
     try syncDir(sidecar_dir);
+    try sidecar_module.writePrepared(sidecar_dir, record.history_id, record.k, prepared.records[0..prepared.len]);
     var main_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try copyBootstrapMember(bootstrap_dir, record.cut.members[0], try memberPath(&main_buffer, main_path, 0, record.cut.members[0].incarnation));
     sidecar_module.crashPoint("create-main");
@@ -179,41 +194,95 @@ fn refuseCopy(main_path: []const u8, why: []const u8) Error {
 /// Every bootstrap an export writes has it, and no build without it
 /// shipped one, so a bootstrap without it is incomplete
 /// (`ReplicationNeedsBootstrap`), never one with no open prepare. It must
-/// name the position's history and k, and its records must pass the
-/// envelope's record checks against the position's cut. A standby keeps
-/// no records yet (#416), so a bootstrap whose open set is not empty is
-/// refused rather than imported without it.
-fn checkBootstrapPrepared(bootstrap_dir: []const u8, record: *const Record) Error!void {
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_prepared_name, .{bootstrap_dir}, 0) catch return error.Io;
-    const fd = sidecar_module.libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-    if (fd < 0) {
-        if (std.c._errno().* != sys.ENOENT) return error.Io;
-        // Test mutation: a missing file read as an empty open set.
-        if (cwal.fault.mutated("bootprep-absent-ok")) return;
-        filesystem.setDetail(error.ReplicationNeedsBootstrap, "{s} has no {s} file: export the bootstrap again", .{ bootstrap_dir, sidecar_module.bootstrap_prepared_name });
-        return error.ReplicationNeedsBootstrap;
+/// name the position's history and k, its records must pass the envelope's
+/// record checks against the position's cut, and each must be of the
+/// stores the bootstrap has (#416).
+const BootstrapPrepared = struct {
+    bytes: []u8 = &.{},
+    records: [sidecar_module.max_open]format.PreparedView = undefined,
+    len: usize = 0,
+    open: sidecar_module.OpenSet = .{},
+
+    fn read(bootstrap_dir: []const u8, record: *const Record) Error!BootstrapPrepared {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_prepared_name, .{bootstrap_dir}, 0) catch return error.Io;
+        const fd = sidecar_module.libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+        if (fd < 0) {
+            if (std.c._errno().* != sys.ENOENT) return error.Io;
+            // Test mutation: a missing file read as an empty open set.
+            if (cwal.fault.mutated("bootprep-absent-ok")) return .{};
+            filesystem.setDetail(error.ReplicationNeedsBootstrap, "{s} has no {s} file: export the bootstrap again", .{ bootstrap_dir, sidecar_module.bootstrap_prepared_name });
+            return error.ReplicationNeedsBootstrap;
+        }
+        defer _ = sys.close(fd);
+        const size = sidecar_module.fileSize(fd) orelse return error.Io;
+        const bytes = std.heap.c_allocator.alloc(u8, std.math.cast(usize, size) orelse return error.NoMemory) catch return error.NoMemory;
+        var out: BootstrapPrepared = .{ .bytes = bytes };
+        errdefer out.deinit();
+        try sidecar_module.readExact(fd, bytes, 0);
+        var slots: u32 = undefined;
+        var page_sizes: [format.max_slot + 1]u32 = undefined;
+        record.cut.slotsAndPageSizes(&slots, &page_sizes);
+        const view = format.decodeBootstrapPrepared(bytes, record.history_id, record.k, slots, &page_sizes) catch |err| return switch (err) {
+            error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
+            error.ReplicationFormatCorrupt => error.ReplicationNeedsBootstrap,
+        };
+        // Test mutation: open prepares dropped at import.
+        if (cwal.fault.mutated("bootprep-open-dropped")) return out;
+        var it = view.records();
+        while (it.next()) |r| {
+            out.records[out.len] = r.prepared;
+            out.len += 1;
+            var members = r.prepared.members();
+            while (members.next()) |m| {
+                var member_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                const member_path = std.fmt.bufPrintSentinel(&member_buffer, "{s}/{d}.zova", .{ bootstrap_dir, m.slot }, 0) catch return error.Io;
+                try checkStore(m, record.cut.find(m.slot).?.incarnation, if (m.slot == 0) null else fileStoreId(member_path));
+            }
+        }
+        out.open = .ofBootstrap(view);
+        return out;
     }
-    defer _ = sys.close(fd);
-    const size = sidecar_module.fileSize(fd) orelse return error.Io;
-    const bytes = std.heap.c_allocator.alloc(u8, std.math.cast(usize, size) orelse return error.NoMemory) catch return error.NoMemory;
-    defer std.heap.c_allocator.free(bytes);
-    try sidecar_module.readExact(fd, bytes, 0);
-    var slots: u32 = 0;
-    var page_sizes: [format.max_slot + 1]u32 = @splat(0);
-    for (record.cut.slice()) |member| {
-        slots |= @as(u32, 1) << @intCast(member.slot);
-        page_sizes[member.slot] = member.page_size;
+
+    fn deinit(self: *BootstrapPrepared) void {
+        std.heap.c_allocator.free(self.bytes);
+        self.* = undefined;
     }
-    const view = format.decodeBootstrapPrepared(bytes, record.history_id, record.k, slots, &page_sizes) catch |err| return switch (err) {
-        error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
-        error.ReplicationFormatCorrupt => error.ReplicationNeedsBootstrap,
-    };
-    // Test mutation: open prepares dropped at import.
-    if (view.count != 0 and !cwal.fault.mutated("bootprep-open-dropped")) {
-        filesystem.setDetail(error.ReplicationNeedsBootstrap, "{s} holds {d} open prepared transactions at its cut, which a standby cannot import yet: export again once they are resolved", .{ bootstrap_dir, view.count });
-        return error.ReplicationNeedsBootstrap;
-    }
+};
+
+/// A `prepared` record's member is of the store the standby has in its
+/// slot: the record's identity (#407) is the one of `store_id` (null:
+/// unreadable) at the cut's incarnation, and main's is zero.
+/// `ReplicationNeedsBootstrap` if not: the record could never be resolved
+/// here, and dropping it would drop a vote.
+fn checkStore(m: format.PreparedMemberView, incarnation: u64, store_id: ?[32]u8) Error!void {
+    const want: ?[16]u8 = if (m.slot == 0) @splat(0) else if (store_id) |id| cwal.storeIdentity(&id, incarnation) else null;
+    if (want != null and std.mem.eql(u8, &want.?, &m.store)) return;
+    if (cwal.fault.mutated("prep-store-unchecked")) return;
+    filesystem.setDetail(error.ReplicationNeedsBootstrap, "a prepared transaction in the replication stream names another store than the standby has in slot {d}", .{m.slot});
+    return error.ReplicationNeedsBootstrap;
+}
+
+/// The store id in the member file at `path`, which no connection has open
+/// (closing a file drops this process's locks on it); null if unreadable.
+fn fileStoreId(path: [:0]const u8) ?[32]u8 {
+    var db = filesystem.openImmutable(path) catch return null;
+    defer db.deinit();
+    return storeIdIn(db.handle, "main");
+}
+
+fn storeIdIn(db: ?*c.sqlite3, schema: []const u8) ?[32]u8 {
+    var sql_buffer: [96]u8 = undefined;
+    const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select value from \"{s}\"._zova_meta where key = 'store_id'", .{schema}, 0) catch return null;
+    var statement: ?*c.sqlite3_stmt = null;
+    defer _ = c.sqlite3_finalize(statement);
+    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return null;
+    if (c.sqlite3_step(statement) != c.SQLITE_ROW) return null;
+    const text = columnText(statement, 0);
+    var id: [32]u8 = undefined;
+    if (text.len != 2 * id.len) return null;
+    _ = std.fmt.hexToBytes(&id, text) catch return null;
+    return id;
 }
 
 fn readBootstrapPosition(path: [:0]const u8) Error!Record {
@@ -387,6 +456,12 @@ pub const Applier = struct {
     /// history it followed, that the set's contents are.
     pub fn promote(self: *Applier) Error!Position {
         if (!self.promoting) _ = try self.applyStored(0);
+        // Their records would stay behind: an ordinary set keeps prepares in
+        // `<main>-prep` (#416). Promotion does not move them there yet.
+        if (self.applied.open.len != 0 and !cwal.fault.mutated("promote-open-prepares")) {
+            filesystem.setDetail(error.Misuse, "the standby cannot be promoted while {d} prepared transaction(s) are open at its applied position", .{self.applied.open.len});
+            return error.PreparedOutstanding;
+        }
         const promoted = self.appliedPosition();
         const conn = self.conn.?;
         if (!try conn.holdAlone()) return error.Busy;
@@ -496,7 +571,11 @@ pub const Applier = struct {
         const cut = Cut.ofEnvelope(view);
         // Main's file is the standby's main path for the whole history.
         if (cut.members[0].incarnation != self.applied.cut.members[0].incarnation) return error.ReplicationNeedsBootstrap;
+        // `receive` checked this already.
+        const open_after = self.applied.open.after(view) catch return error.ReplicationNeedsBootstrap;
 
+        // The slots whose member file this call wrote.
+        var written: u32 = 0;
         var entries = view.entries();
         while (entries.next()) |entry| {
             if (entry.kind != .bootstrap) continue;
@@ -504,8 +583,10 @@ pub const Applier = struct {
             // handle may have it attached.
             if (self.map.records.has(view.k, entry.slot, entry.incarnation)) continue;
             try self.writeMemberFile(entry);
+            written |= @as(u32, 1) << @intCast(entry.slot);
         }
         try self.failAt(.after_bootstrap, view.k);
+        try self.storePrepared(view, &cut, written);
 
         const conn = self.conn.?;
         const db = conn.db;
@@ -601,9 +682,48 @@ pub const Applier = struct {
             .k = view.k,
             .cut_generation = if (membership_changed) view.k else self.applied.cut_generation,
             .cut = cut,
+            .open = open_after,
         };
         try self.sidecar.writeRecord(&next);
         self.applied = next;
+    }
+
+    /// Put the envelope's `prepared` records in the record store, once each
+    /// is known to be of the stores of `cut`, before anything of the
+    /// envelope is visible. `written`: the slots whose file this call
+    /// wrote, which no connection has open.
+    fn storePrepared(self: *Applier, view: format.EnvelopeView, cut: *const Cut, written: u32) Error!void {
+        var records: [sidecar_module.max_open]format.PreparedView = undefined;
+        var len: usize = 0;
+        var it = view.records();
+        while (it.next()) |record| {
+            if (record != .prepared) continue;
+            if (len == records.len) return error.ReplicationNeedsBootstrap;
+            records[len] = record.prepared;
+            len += 1;
+            var members = record.prepared.members();
+            while (members.next()) |m| {
+                const incarnation = cut.find(m.slot).?.incarnation;
+                const bit = @as(u32, 1) << @intCast(m.slot);
+                const store_id: ?[32]u8 = if (m.slot == 0) null else if (written & bit != 0) from_file: {
+                    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                    break :from_file fileStoreId(try memberPath(&buffer, self.main_path, m.slot, incarnation));
+                } else if (self.applied.cut.find(m.slot)) |have| attached: {
+                    // A file the map lists already for this envelope: an
+                    // interrupted attempt checked the same record before
+                    // it listed the file.
+                    if (have.incarnation != incarnation) continue;
+                    var schema_buffer: [16]u8 = undefined;
+                    const conn = self.conn.?;
+                    const was_internal = conn.internal;
+                    conn.internal = true;
+                    defer conn.internal = was_internal;
+                    break :attached storeIdIn(conn.db, schemaName(&schema_buffer, m.slot));
+                } else continue;
+                try checkStore(m, incarnation, store_id);
+            }
+        }
+        try sidecar_module.writePrepared(self.sidecar.dir, view.history_id, view.k, records[0..len]);
     }
 
     const MembershipChange = struct {
@@ -891,6 +1011,9 @@ fn removeSidecarFiles(stores_dir: [:0]const u8) void {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const envelopes = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.envelopes_name, .{stores_dir}, 0) catch return;
     removeEnvelopeStore(envelopes);
+    // Empty: promotion refuses open prepares.
+    const prepared = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.prepared_name, .{stores_dir}, 0) catch return;
+    _ = sys.rmdir(prepared.ptr);
     syncDir(stores_dir) catch {};
 }
 

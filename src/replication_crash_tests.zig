@@ -36,6 +36,7 @@ const source_fx = @import("replication_source_tests.zig");
 const retention_fx = @import("replication_retention_tests.zig");
 const prepare_source_fx = @import("replication_prepare_source_tests.zig");
 const export_prepared_fx = @import("replication_export_prepared_tests.zig");
+const record_store_fx = @import("replication_record_store_tests.zig");
 const repl_state = if (cwal_set.available) @import("cwal/repl_state.zig") else struct {};
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
@@ -2255,7 +2256,7 @@ const CreateScenario = struct {
 /// from the first event, seed = the crash's number) until a run finishes;
 /// each time the files recover to a consistent state and the work goes on
 /// (`Scenario.check`). With `mutation`, in the child.
-fn sweepCellPowerLoss(comptime Scenario: type, fx: *Fixture, comptime label: []const u8, tags: [:0]const u8, mutation: [:0]const u8) !Stats {
+fn sweepCellPowerLoss(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8, mutation: [:0]const u8) !Stats {
     var stats: Stats = .{};
     var at: u64 = 1;
     while (at <= max_runs) : (at += 1) {
@@ -2288,7 +2289,7 @@ fn sweepCellPowerLoss(comptime Scenario: type, fx: *Fixture, comptime label: []c
 /// injects none: each time the files recover to a consistent state and the
 /// work goes on (`Scenario.check`: the retry). Returns the failed
 /// operations.
-fn sweepCellFailures(comptime Scenario: type, fx: *Fixture, comptime label: []const u8, tags: [:0]const u8) !usize {
+fn sweepCellFailures(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8) !usize {
     var faults: usize = 0;
     for ([_]bool{ true, false }) |full| {
         var n: u64 = 1;
@@ -2769,4 +2770,217 @@ test "#414 mutations: an export pinned late, a pin ignored, shared, kept or neve
         cwal.fault.mutate = case.mutation;
         try expectCaught(case.mutation, case.check());
     }
+}
+
+// ---------------------------------------------------------------------------
+// #416: the standby's record store of open prepares
+// ---------------------------------------------------------------------------
+
+const Stream = record_store_fx.Stream;
+
+/// A standby at cut `from` of a stream with prepares that receives every
+/// later envelope and applies them: record files written, named and
+/// deleted.
+const RecordApplyScenario = struct {
+    cell: Cell,
+    envelopes: []const []u8 = &.{},
+
+    fn init(s: *RecordApplyScenario, stream: *Stream) !void {
+        s.envelopes = stream.envelopes.items;
+        try s.cell.init();
+        errdefer s.cell.deinit();
+        try stream.create(s.cell.main);
+    }
+    fn deinit(s: *RecordApplyScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const RecordApplyScenario) Job {
+        return .{ .kind = .apply, .main = s.cell.main, .progress = s.cell.progress, .envelopes = s.envelopes };
+    }
+    /// Recovery reaches a cut no earlier than the run reported, with
+    /// exactly that cut's open prepares, and the standby goes on to the
+    /// end. Returns whether it applied past its start.
+    fn check(s: *RecordApplyScenario, stream: *Stream, complete: bool) !bool {
+        const n = try recoverStream(stream, s.cell.main, s.cell.progress);
+        if (complete) try testing.expectEqual(s.envelopes.len, n);
+        return n > 0;
+    }
+};
+
+/// Recover the standby at `main`, check it, and follow the stream to its
+/// end. Returns the envelopes the recovered standby had applied.
+fn recoverStream(stream: *Stream, main: [:0]const u8, progress: [:0]const u8) !usize {
+    const reported = try Reported.read(progress);
+    var handle = try replication.Standby.open(testing.allocator, main);
+    const positions = handle.positions();
+    handle.close();
+    try testing.expectEqual(positions.received.k, positions.applied.k);
+    try testing.expect(positions.applied.k >= reported.applied and positions.received.k >= reported.received);
+    const n: usize = @intCast(positions.applied.k - stream.bootstrap_k);
+    try stream.expectAt(main, n);
+    const end = stream.envelopes.items.len;
+    if (n < end) {
+        try stream.advance(main, n, end);
+        try stream.expectAt(main, end);
+    }
+    return n;
+}
+
+/// A standby's creation from a bootstrap with an open prepare.
+const RecordCreateScenario = struct {
+    cell: Cell,
+    bootstrap: [:0]const u8 = "",
+
+    fn init(s: *RecordCreateScenario, stream: *Stream) !void {
+        try s.cell.init();
+        s.bootstrap = stream.set.bootstrap;
+    }
+    fn deinit(s: *RecordCreateScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const RecordCreateScenario) Job {
+        return .{ .kind = .create, .main = s.cell.main, .progress = s.cell.progress, .bootstrap = s.bootstrap };
+    }
+    /// The standby is complete, with the imported prepare, or needs a
+    /// bootstrap: never one without its votes.
+    fn check(s: *RecordCreateScenario, stream: *Stream, complete: bool) !bool {
+        const cell = &s.cell;
+        var created = true;
+        if (replication.Standby.open(testing.allocator, cell.main)) |opened| {
+            var handle = opened;
+            handle.close();
+        } else |err| {
+            try testing.expectEqual(error.ReplicationNeedsBootstrap, err);
+            try testing.expect(!complete);
+            created = false;
+            var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            try cell.tmp.dir.deleteTree(std.testing.io, try std.fmt.bufPrint(&dir_buffer, "standby.zova{s}", .{sidecar_module.dir_suffix}));
+            for ([_][]const u8{ "standby.zova", "standby.zova-node", "standby.zova-node.new" }) |name| cell.tmp.dir.deleteFile(std.testing.io, name) catch |delete_err| switch (delete_err) {
+                error.FileNotFound => {},
+                else => return delete_err,
+            };
+            try stream.create(cell.main);
+        }
+        try stream.expectAt(cell.main, 0);
+        _ = try recoverStream(stream, cell.main, cell.progress);
+        return created;
+    }
+};
+
+/// Kill `Scenario`'s run at every event in turn until one finishes; with
+/// `pre`, kill the recovery of what a run killed at that point left.
+fn sweepKills(comptime Scenario: type, stream: *Stream, comptime label: []const u8, pre: ?[:0]const u8) !Stats {
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var scenario: Scenario = undefined;
+        try scenario.init(stream);
+        defer scenario.deinit();
+        var job = scenario.job();
+        if (pre) |point| {
+            // `<point>`, or `<point>:<n>`: the nth time.
+            if (runChild(&.{.{ "CWAL_KILL", point }}, &job) != .killed) return error.PointNotReached;
+            job = .{ .kind = .recover, .main = scenario.cell.main, .progress = scenario.cell.progress };
+        }
+        var at_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{try crashAtEnv(&at_buffer, at)}, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        const advanced = scenario.check(stream, outcome == .finished) catch |err| {
+            std.debug.print(label ++ "{s}{s}: killed at event {d}: {s}\n", .{ if (pre != null) " recovery after " else "", pre orelse "", at, @errorName(err) });
+            return err;
+        };
+        stats.add(outcome, @intFromBool(advanced), 0);
+        if (outcome == .finished) return stats;
+    }
+    return error.SweepTooLong;
+}
+
+const stream_inits = [_]*const fn (*Stream) anyerror!void{ Stream.init, Stream.initBind };
+
+test "#416 record store: an apply or a creation killed at every event recovers to a cut with exactly its open prepares" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (stream_inits, 0..) |init, i| {
+        var stream: Stream = undefined;
+        try init(&stream);
+        defer stream.deinit();
+        const applied = try sweepKills(RecordApplyScenario, &stream, "record store, apply", null);
+        std.debug.print("record store, apply: {d} runs, {d} killed, {d} at the start, {d} later\n", .{ applied.runs, applied.killed, applied.at_start, applied.advanced });
+        try testing.expect(applied.killed > 0 and applied.at_start > 0 and applied.advanced > 0);
+        if (i != 0) continue;
+        const created = try sweepKills(RecordCreateScenario, &stream, "record store, creation", null);
+        std.debug.print("record store, creation: {d} runs, {d} killed, {d} incomplete, {d} complete\n", .{ created.runs, created.killed, created.at_start, created.advanced });
+        try testing.expect(created.killed > 0 and created.at_start > 0);
+    }
+}
+
+test "#416 record store: a recovery from each step of the record store, killed at every event, converges" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    for ([_][:0]const u8{ "sidecar-prepared_written", "sidecar-prepared_durable", "standby-after_commit", "sidecar-prepared_deleted" }) |pre| {
+        const stats = try sweepRecordRecovery(&stream, pre);
+        std.debug.print("record store, recovery after {s}: {d} runs, {d} killed\n", .{ pre, stats.runs, stats.killed });
+        try testing.expect(stats.killed > 0);
+    }
+}
+
+/// As `sweepKills`, but the finished recovery need not have every envelope:
+/// the killed run had received them all, so redo applies them all.
+fn sweepRecordRecovery(stream: *Stream, pre: [:0]const u8) !Stats {
+    return sweepKills(RecordApplyScenario, stream, "record store", pre);
+}
+
+test "#416 record store: power loss, ENOSPC or EIO at each record store operation of a creation or an apply recover, and the standby goes on" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    const tags = comptime cellTags("prepared");
+    inline for (.{ RecordCreateScenario, RecordApplyScenario }, .{ "record store, creation", "record store, apply" }) |Scenario, label| {
+        const stats = try sweepCellPowerLoss(Scenario, &stream, label, tags, "");
+        const faults = try sweepCellFailures(Scenario, &stream, label, tags);
+        std.debug.print(label ++ ", power loss: {d} runs, {d} killed; {d} failed operations (ENOSPC and EIO)\n", .{ stats.runs, stats.killed, faults });
+        try testing.expect(stats.killed > 0 and faults > 0);
+    }
+    // The apply record's own writes, with ids in it.
+    const record = try sweepCellPowerLoss(RecordApplyScenario, &stream, "record store, apply record", comptime cellTags("record"), "");
+    try testing.expect(record.killed > 0);
+}
+
+test "#416 mutations: each guard of the record store, the open set, its import and promotion, turned off, is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const cases = [_]struct { mutation: []const u8, check: *const fn () anyerror!void }{
+        .{ .mutation = "prep-sweep-skipped", .check = record_store_fx.checkUnlisted },
+        .{ .mutation = "prep-record-missing-ok", .check = record_store_fx.checkMissing },
+        .{ .mutation = "prep-record-xid", .check = record_store_fx.checkOtherXid },
+        .{ .mutation = "prep-record-k", .check = record_store_fx.checkLaterK },
+        .{ .mutation = "prep-record-count", .check = record_store_fx.checkTwoRecords },
+        .{ .mutation = "prep-open-unchecked", .check = record_store_fx.checkOpenSet },
+        .{ .mutation = "prep-open-max", .check = record_store_fx.checkOpenSetMax },
+        .{ .mutation = "prep-held-unchecked", .check = record_store_fx.checkHeld },
+        .{ .mutation = "prep-store-unchecked", .check = record_store_fx.checkStoreIdentity },
+        .{ .mutation = "apply-open-order", .check = record_store_fx.checkRecordOrder },
+        .{ .mutation = "apply-open-max", .check = record_store_fx.checkRecordMax },
+        .{ .mutation = "apply-open-rest", .check = record_store_fx.checkRecordRest },
+        .{ .mutation = "position-open-ok", .check = record_store_fx.checkPositionOpen },
+        .{ .mutation = "create-prep-leftover-ok", .check = record_store_fx.checkLeftoverSidecars },
+        .{ .mutation = "promote-open-prepares", .check = record_store_fx.checkPromote },
+    };
+    defer cwal.fault.mutate = "";
+    for (cases) |case| {
+        cwal.fault.mutate = "";
+        try case.check();
+        cwal.fault.mutate = case.mutation;
+        try expectCaught(case.mutation, case.check());
+    }
+    cwal.fault.mutate = "";
+    // A record file named before it is durable, lost with the power.
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    if (sweepCellPowerLoss(RecordApplyScenario, &stream, "", comptime cellTags("prepared"), "prep-record-unsynced")) |_| {
+        std.debug.print("mutation prep-record-unsynced not caught\n", .{});
+        return error.MutationNotCaught;
+    } else |err| if (err == error.SweepTooLong or err == error.ChildFailed) return err;
 }

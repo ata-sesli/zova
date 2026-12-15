@@ -50,6 +50,10 @@ test "replication_export_prepared_tests suite" {
     _ = @import("replication_export_prepared_tests.zig");
 }
 
+test "replication_record_store_tests suite" {
+    _ = @import("replication_record_store_tests.zig");
+}
+
 test "replication_map_tests suite" {
     _ = @import("replication_map_tests.zig");
 }
