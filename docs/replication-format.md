@@ -755,6 +755,14 @@ record.
 - A segment is deleted once a durable apply record covers every envelope in
   it, except the last segment. Segments that a record covers and that a
   crash left behind are deleted at open.
+- An open can read bytes that a process that died, or whose sync failed,
+  never made durable. Before it deletes anything, it writes the record it takes
+  again, in the same slot and with the same bytes, and syncs it. For a record
+  with `seq` 1 it writes the whole file, and also syncs `<main>-standby` and
+  the parent directory. A sync alone is not enough: after a failed sync the
+  kernel may keep the bytes as clean and not write them. If any of these steps
+  fails, the open fails and deletes none of the files the record makes
+  unnecessary.
 - One standby handle owns the sidecar: it holds `flock(LOCK_EX)` on `apply`.
   Readers read the record without the lock.
 - Creation follows #302: the directory `<main>-standby` must not exist; it and

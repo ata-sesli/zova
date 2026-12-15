@@ -31,6 +31,11 @@
 //! - A record file is synced, with its directory, before an apply record
 //!   names its id, and deleted only after a durable apply record no longer
 //!   does.
+//! - An open can read what a process that died, or whose sync failed, never
+//!   made durable. It makes the record it takes durable before it deletes
+//!   anything. It writes the same bytes again and syncs them: after a
+//!   failed sync the kernel may hold them as clean, and a sync alone would
+//!   not write them. If that fails, the open fails.
 //!
 //! Recovery fails closed. A missing sidecar, no valid record slot, a gap
 //! between the record and the stored envelopes, a missing or damaged record
@@ -654,7 +659,8 @@ pub const Sidecar = struct {
 
     /// Open the sidecar and recover it: load the newest valid record, check
     /// the stored envelopes after it, truncate a torn append at the end and
-    /// delete segments the record covers.
+    /// delete segments the record covers. What it relies on is durable
+    /// first (see the module comment).
     pub fn open(allocator: std.mem.Allocator, main_path: []const u8) Error!Sidecar {
         var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const dir = allocator.dupeSentinel(u8, try dirPath(&dir_buffer, main_path), 0) catch return error.NoMemory;
@@ -687,9 +693,29 @@ pub const Sidecar = struct {
         errdefer sidecar.segments.deinit(allocator);
         try sidecar.loadPrepared();
         sidecar.received_open = sidecar.record.open;
+        // Before `recoverStore` and `sweepPrepared` delete what the record
+        // makes unnecessary.
+        try sidecar.syncRecord(&bytes);
         try sidecar.recoverStore();
         try sidecar.sweepPrepared();
         return sidecar;
+    }
+
+    /// Open-time: make the record durable. `bytes` is the record file.
+    fn syncRecord(self: *Sidecar, bytes: *const [record_file_len]u8) Error!void {
+        // The first record's creation may have ended before it synced the
+        // file and the directories: the whole file then, and they, are made
+        // durable. A later record was written by a handle whose open did.
+        const first = self.record_seq == 1;
+        const at = if (first) 0 else @as(usize, self.record_index) * record_slot_len;
+        const len: usize = if (first) record_file_len else record_slot_len;
+        // Test mutations: the record is not written again, or not synced.
+        if (!(cwal.hooks and cwal.fault.mutated("open-record-not-rewritten"))) try cellWrite("record", self.record_fd, bytes[at..][0..len], at);
+        if (!(cwal.hooks and cwal.fault.mutated("open-record-unsynced"))) try cellSync("record", self.record_fd, .full);
+        if (!first or (cwal.hooks and cwal.fault.mutated("open-dirs-unsynced"))) return;
+        try cellSyncDir("record", self.dir);
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try cellSyncDir("record", parentOf(std.fmt.bufPrintSentinel(&buffer, "{s}", .{self.dir}, 0) catch return error.Io));
     }
 
     pub fn close(self: *Sidecar) void {
@@ -738,8 +764,8 @@ pub const Sidecar = struct {
     }
 
     /// Store `record` as the apply record, then delete the record files of
-    /// the ids it closes and the segments it covers. `record.k` must be received, and not behind the current
-    /// record.
+    /// the ids it closes and the segments it covers. `record.k` must be
+    /// received, and not behind the current record.
     pub fn writeRecord(self: *Sidecar, record: *const Record) Error!void {
         std.debug.assert(record.k >= self.record.k and record.k <= self.received_k);
         std.debug.assert(std.mem.eql(u8, &record.history_id, &self.record.history_id));

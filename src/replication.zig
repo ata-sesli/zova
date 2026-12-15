@@ -322,11 +322,12 @@ pub const Standby = struct {
     /// `DestinationExists` if `<path>-stores` exists. `Misuse` while a
     /// transaction prepared on the source is unresolved at the last received
     /// position (#416): the standby stays one, with every received envelope
-    /// applied. Promotion fences the standby before it changes the set: from then on `receive` and
-    /// `apply` fail with `Misuse` and readers with `Busy`. After a crash or
-    /// an error, `open` the standby and `promote` again; if `open` finds
-    /// no standby (`ReplicationNeedsBootstrap`), the set at `path` is
-    /// already promoted.
+    /// applied. Promotion fences the standby before it changes the set:
+    /// from then on `receive` and `apply` fail with `Misuse` and readers
+    /// with `Busy`. After a crash or an error, `open` the standby and
+    /// `promote` again; if `open` finds no standby
+    /// (`ReplicationNeedsBootstrap`), the set at `path` is already
+    /// promoted.
     pub fn promote(self: *Standby) Error!Position {
         if (!cwal_set.available) unreachable;
         // Release waits blocked in other threads before the fence.
