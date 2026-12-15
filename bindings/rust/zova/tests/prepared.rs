@@ -174,8 +174,8 @@ fn replicated_prepares_stay_refused_with_every_bypass_candidate_set() {
     let mut db = Database::create(&path).unwrap();
     db.exec("create table t(x)").unwrap();
     match db.begin_preparable(&main_scope()) {
-        // Plain WAL: this build has no CWAL.
-        Err(err) if err.status() == Some(Status::Misuse) => {
+        // A build without CWAL (Windows) refuses prepared transactions.
+        Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
             fail_if_cwal_required();
             return;
         }

@@ -116,7 +116,9 @@ type PreparedTransaction struct {
 
 // IsDefinitelyNotPrepared reports whether a PrepareTransaction error means
 // that nothing was prepared. When false, the transaction may be prepared:
-// ask PreparedOutcome.
+// ask PreparedOutcome. It speaks only about the attempt that returned err:
+// repeating an uncertain prepare returns StatusMisuse, although the first
+// attempt may be durable.
 func IsDefinitelyNotPrepared(err error) bool {
 	var zerr *Error
 	if !errors.As(err, &zerr) {

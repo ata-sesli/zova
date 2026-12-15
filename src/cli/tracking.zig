@@ -9,7 +9,7 @@ const ExitCode = @import("common.zig").ExitCode;
 const OutputFormat = @import("types.zig").OutputFormat;
 const argsContain = @import("parse.zig").argsContain;
 const cli_json_version = @import("common.zig").cli_json_version;
-const openDatabase = @import("common.zig").openDatabase;
+const openInspectionDatabase = @import("common.zig").openInspectionDatabase;
 const openErrorFormat = @import("render.zig").openErrorFormat;
 const operationalErrorFormat = @import("render.zig").operationalErrorFormat;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
@@ -86,7 +86,7 @@ pub fn trackingCommand(
     };
     const path = try allocator.dupeSentinel(u8, parsed.path, 0);
     defer allocator.free(path);
-    var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+    var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
     defer db.deinit();
 
     var statuses: std.ArrayList(zova.Database.TrackingStatus) = .empty;

@@ -15,12 +15,12 @@
  * Threading:
  * - A single zova_database handle may be called from multiple threads. Calls
  *   on the same handle are internally serialized and execute one at a time.
- * - Statements, object writers, and notification subscriptions are child
- *   handles of their parent database; their calls use the same parent
- *   serialization boundary.
+ * - Statements, object writers and readers, notification subscriptions and
+ *   index builds are child handles of their parent database; their calls use
+ *   the same parent serialization boundary.
  * - zova_database_close fails with ZOVA_MISUSE while live statements, object
- *   writers, subscriptions, or a fresh-build session still exist. Finalize/destroy/close child
- *   handles before closing.
+ *   writers or readers, subscriptions, index builds, or a fresh-build session
+ *   still exist. Finalize/destroy/close child handles before closing.
  * - After a successful close, statement finalize, or writer destroy, that C
  *   pointer is invalid and must not be used again. Coordinate these terminal
  *   calls so no other thread can still call through the same pointer.
@@ -43,6 +43,8 @@
  *   database handle; it is valid until the next call on that handle or close.
  *   Another thread's next serialized call on the same handle may replace it, so
  *   bindings should copy diagnostics immediately.
+ * - Read an output only after ZOVA_OK, unless the call says otherwise: a
+ *   failed call may have reset it or left it unchanged.
  *
  * Scope:
  * - This ABI exposes database lifecycle, SQL exec, prepared statements,
@@ -52,7 +54,10 @@
  *   the cross-file commit protocol (CWAL),
  *   conversion, backup, compact copy, restore-to-new-file, in-memory
  *   databases, objects, chunks, manifests, range reads, assembly,
- *   ObjectWriter, native vectors, and native graph relationships.
+ *   object writers and readers, native vectors, native graph relationships,
+ *   key-value namespaces, fresh builds, SQL functions and extensions,
+ *   connection pools, replication, prepared transactions, change tracking
+ *   and online index builds.
  * - Vector metadata remains application-owned in user SQL tables. Vector search
  *   returns vector ids and distances only.
  * - zova_database connections register read-only SQL vector helpers:
@@ -1215,7 +1220,8 @@ typedef struct zova_database_set_commit_protocol_request {
  * preconditions are those of zova_database_set_commit_protocol (read-write
  * handle on a file, outside a transaction, no other handle on the set, no
  * live child handles or registered SQL functions). A plain WAL set returns
- * ZOVA_MISUSE (enable CWAL first). On an enabled set it does nothing.
+ * ZOVA_MISUSE (enable CWAL first), and so does a set with an outstanding
+ * prepared transaction. On an enabled set it does nothing.
  * options.policy is a zova_replication_policy value, 0 meaning
  * ZOVA_REPLICATION_POLICY_INVALIDATE; any other value is
  * ZOVA_INVALID_ARGUMENT. copy_lag_limit_bytes and retention_limit_bytes 0
@@ -1251,8 +1257,9 @@ typedef struct zova_database_set_commit_protocol_request {
  * new one with a new history id. Existing standbys cannot continue against
  * the new history and must bootstrap again. It is the way out of
  * ZOVA_REPLICATION_HISTORY_DISCONTINUITY and of an invalidation. It needs a
- * read-write handle outside a transaction, and no other handle or producer
- * may have the set open (ZOVA_BUSY).
+ * read-write handle outside a transaction, no outstanding prepared
+ * transaction (ZOVA_MISUSE), and no other handle or producer may have the
+ * set open (ZOVA_BUSY).
  *
  * zova_database_history_position sets the history id and the last cut k (0
  * before the first). zova_database_read_envelope returns envelope k of
@@ -1316,8 +1323,10 @@ typedef struct zova_database_set_commit_protocol_request {
  * ZOVA_REPLICATION_HISTORY_DISCONTINUITY once the history is invalidated,
  * or the status of the failed cut. zova_producer_stop may be called from any
  * thread, also before run. Calling run while it runs, or close while it
- * runs, returns ZOVA_MISUSE. The producer keeps the set open, so enabling,
- * disabling or reminting waits for zova_producer_close.
+ * runs, returns ZOVA_MISUSE. A successful close frees the producer: make
+ * sure that no other thread still calls run or stop on it. The producer
+ * keeps the set open, so enabling, disabling or reminting waits for
+ * zova_producer_close.
  *
  * A standby is a replica of a replication-enabled set, written only through
  * its own zova_standby handle. zova_standby_create makes one at path from a
@@ -1547,7 +1556,9 @@ typedef struct zova_replication_token {
  * zova_database_prepared_outcome(xid), from a new handle if this one
  * reports ZOVA_COMMIT_SET_BROKEN, and resolve a prepared one as the
  * coordinator decides. Ending the local transaction never means that no
- * durable prepare exists.
+ * durable prepare exists. A status speaks only about the call that returned
+ * it: repeating an uncertain prepare returns ZOVA_MISUSE, since no
+ * transaction is open, although the first call may have prepared xid.
  *
  * While a prepared transaction holds a member:
  * - A prepared-member write refusal returns ZOVA_BUSY immediately,
@@ -1594,7 +1605,11 @@ typedef struct zova_replication_token {
  * preparable one), ZOVA_INVALID_ARGUMENT for a NULL or all-zero xid,
  * ZOVA_MISUSE on a set without CWAL and ZOVA_REPLICATION_STANDBY on a
  * standby. Prepared transactions need a CWAL set and are not available in
- * the browser build.
+ * the browser build; a native build without CWAL (Windows) returns
+ * ZOVA_UNSUPPORTED_ZOVA_VERSION. On a store view (zova_database_store_view),
+ * zova_database_begin_preparable and zova_database_prepare_transaction act
+ * on the view's database, as the other transaction calls do; the rest return
+ * ZOVA_MISUSE.
  */
 #define ZOVA_PREPARED_XID_LEN 16
 
@@ -1861,7 +1876,9 @@ typedef struct zova_database_tracking_status_request {
  */
 
 /* Steps' options; 0 selects the default. budgets apply when the build
- * starts the table's tracking; keys 0 selects the default budgets. */
+ * starts the table's tracking; all 0 selects the default budgets, and keys 0
+ * with another budget set returns ZOVA_INVALID_ARGUMENT, as reserved0 other
+ * than 0 does. */
 typedef struct zova_index_build_options {
     uint32_t batch_budget_us;  /* target writer exclusion per batch; 0: 40000 */
     uint32_t max_duty_percent; /* 1 to 100; 0: 50 */
@@ -2014,10 +2031,9 @@ typedef struct zova_database_list_index_builds_request {
  *
  * Bind, split and unbind need a read-write main database handle
  * (ZOVA_READ_ONLY) outside an explicit transaction
- * (ZOVA_OBJECT_TRANSACTION_ACTIVE) whose commit protocol is NONE
- * (ZOVA_MISUSE). Changing
- * an object store also needs no live object writers or readers on the
- * handle (ZOVA_MISUSE).
+ * (ZOVA_OBJECT_TRANSACTION_ACTIVE), under either commit protocol, on a set
+ * without replication (ZOVA_MISUSE). Changing an object store also needs no
+ * live object writers or readers on the handle (ZOVA_MISUSE).
  *
  * zova_database_bound_store_info reports the binding of the store name of
  * member's kind, or returns ZOVA_BOUND_STORE_NOT_FOUND when there is none.

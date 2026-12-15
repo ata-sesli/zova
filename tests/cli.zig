@@ -2104,6 +2104,43 @@ test "cli inspects a CWAL set as a reader beside its writer" {
     try expectCwalReport(closed_json.value.object, false);
 }
 
+test "cli status commands of a CWAL set need no free writer slot" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "slots.zova");
+    {
+        var db = try createPlain(db_path);
+        defer db.deinit();
+        try db.exec("create table t(id integer primary key, v)");
+        db.setCommitProtocol(.cwal) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
+        try db.trackTable("t", .{ .keys = 1000, .bytes = 1 << 20 });
+    }
+    var enable = try runCli(&.{ "zova", "replication", "enable", db_path });
+    defer enable.deinit();
+    try expectCliCode(&enable, 0);
+
+    // The application holds every writer slot.
+    var writers: [64]zova.Database = undefined;
+    var open: usize = 0;
+    defer for (writers[0..open]) |*writer| writer.deinit();
+    while (open < writers.len) : (open += 1) writers[open] = try zova.Database.open(db_path);
+    try std.testing.expectError(error.Busy, zova.Database.open(db_path));
+
+    for ([_][]const []const u8{
+        &.{ "zova", "replication", "status", db_path },
+        &.{ "zova", "replication", "token", db_path },
+        &.{ "zova", "tracking", "status", db_path },
+        &.{ "zova", "tracking", "status", db_path, "t" },
+        &.{ "zova", "index", "status", db_path },
+    }) |args| {
+        var result = try runCli(args);
+        defer result.deinit();
+        try expectCliCode(&result, 0);
+    }
+}
+
 test "cli inspects extensions of a CWAL set as a reader beside its writer" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

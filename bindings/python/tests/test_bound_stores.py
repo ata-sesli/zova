@@ -96,6 +96,15 @@ def test_named_stores_are_listed_and_reached_through_store_views(tmp_path):
         ]
         assert isinstance(stores[0], zova.StoreEntry)
         assert "StoreEntry(role='object'" in repr(stores[0])
+        # The slot tells the two object stores apart in per-member results.
+        for members in (db.checkpoint(), db.reclaim_space()):
+            assert [(m.member, m.slot) for m in members] == [
+                ("main", 0),
+                ("object_store", 1),
+                ("object_store", 2),
+                ("graph_store", 3),
+            ]
+            assert "member='object_store', slot=2," in repr(members[2])
         assert db.bound_store("object", name="images").path == objects_a
 
         images = db.store("objects", "images")

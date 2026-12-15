@@ -41,10 +41,14 @@ fn text(value: ?[*:0]const u8) ?[]const u8 {
     return if (value) |v| std.mem.span(v) else null;
 }
 
+const bad_options = "max_duty_percent must be 1 to 100 (0 selects the default), reserved0 must be 0, and budgets without keys must be all 0";
+
 fn optionsFromAbi(options: ?*const zova_index_build_options) ?Database.IndexBuildOptions {
     var out: Database.IndexBuildOptions = .{};
     const o = options orelse return out;
-    if (o.max_duty_percent > 100) return null;
+    if (o.max_duty_percent > 100 or o.reserved0 != 0) return null;
+    // Keys 0 selects the default budgets, all of them.
+    if (o.budgets.keys == 0 and (o.budgets.bytes != 0 or o.budgets.retained_multiplier != 0 or o.budgets.reclaimable_multiplier != 0)) return null;
     if (o.batch_budget_us != 0) out.batch_budget_us = o.batch_budget_us;
     if (o.max_duty_percent != 0) out.max_duty_percent = @intCast(o.max_duty_percent);
     if (o.max_snapshots != 0) out.max_snapshots = o.max_snapshots;
@@ -112,7 +116,7 @@ pub fn zova_database_start_index_build(request: ?*const types.zova_database_star
     out.* = null;
     if (req.out_violation) |v| v.* = .{};
     const sql = text(req.sql) orelse return failDb(handle, error.InvalidArgument);
-    const options = optionsFromAbi(req.options) orelse return failDbStatusString(handle, .INVALID_ARGUMENT, "max_duty_percent must be 1 to 100; 0 selects the default");
+    const options = optionsFromAbi(req.options) orelse return failDbStatusString(handle, .INVALID_ARGUMENT, bad_options);
     var early: ?Database.IndexBuildViolation = null;
     defer if (early) |*v| v.deinit(allocator);
     const build = handle.db.startIndexBuild(allocator, sql, options, &early) catch |err| {
@@ -133,7 +137,7 @@ fn openBuild(request: ?*const types.zova_database_index_build_request, comptime 
     const out = req.out_build orelse return failDb(handle, error.InvalidArgument);
     out.* = null;
     const name = text(req.name) orelse return failDb(handle, error.InvalidArgument);
-    const options = optionsFromAbi(req.options) orelse return failDbStatusString(handle, .INVALID_ARGUMENT, "max_duty_percent must be 1 to 100; 0 selects the default");
+    const options = optionsFromAbi(req.options) orelse return failDbStatusString(handle, .INVALID_ARGUMENT, bad_options);
     const build = (if (cancel)
         handle.db.cancelIndexBuild(allocator, name, options)
     else

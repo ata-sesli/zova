@@ -308,7 +308,9 @@ func (db *DB) ReadEnvelope(historyID string, k uint64) ([]byte, error) {
 		if err := statusFromDB(db, C.zova_database_read_envelope(&request)); err != nil {
 			return err
 		}
-		envelope = C.GoBytes(unsafe.Pointer(buffer.data), C.int(buffer.len))
+		// An envelope holds one cut's pages, so it can exceed 2 GiB, the
+		// most C.GoBytes copies.
+		envelope = append([]byte{}, unsafe.Slice((*byte)(unsafe.Pointer(buffer.data)), int(buffer.len))...)
 		return nil
 	})
 	return envelope, err
@@ -327,14 +329,20 @@ func (db *DB) ReadEnvelope(historyID string, k uint64) ([]byte, error) {
 func (db *DB) ExportBootstrap(destDir, standbyName string) (ReplicationPosition, error) {
 	var position ReplicationPosition
 	err := db.withLock(func() error {
-		dir := C.CString(destDir)
-		defer C.free(unsafe.Pointer(dir))
+		dir, err := cString("destination directory", destDir)
+		if err != nil {
+			return err
+		}
+		defer freeCString(dir)
 		out := (*C.zova_replication_position)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_replication_position{}))))
 		defer C.free(unsafe.Pointer(out))
 		request := C.zova_database_export_bootstrap_request{db: db.ptr, dest_dir: dir, out_position: out}
 		if standbyName != "" {
-			name := C.CString(standbyName)
-			defer C.free(unsafe.Pointer(name))
+			name, err := cString("standby name", standbyName)
+			if err != nil {
+				return err
+			}
+			defer freeCString(name)
 			request.standby_name = name
 		}
 		if err := statusFromDB(db, C.zova_database_export_bootstrap(&request)); err != nil {
@@ -362,8 +370,11 @@ func (db *DB) Acknowledge(standbyName string, received, applied ReplicationPosit
 		return statusWithMessage(C.ZOVA_INVALID_ARGUMENT, "history id must be 32 hexadecimal characters")
 	}
 	return db.withLock(func() error {
-		name := C.CString(standbyName)
-		defer C.free(unsafe.Pointer(name))
+		name, err := cString("standby name", standbyName)
+		if err != nil {
+			return err
+		}
+		defer freeCString(name)
 		request := C.zova_database_acknowledge_request{db: db.ptr, standby_name: name, received: positionToC(received), applied: positionToC(applied)}
 		return statusFromDB(db, C.zova_database_acknowledge(&request))
 	})
@@ -374,8 +385,11 @@ func (db *DB) Acknowledge(standbyName string, received, applied ReplicationPosit
 // read-write handle outside a transaction.
 func (db *DB) ForgetStandby(standbyName string) error {
 	return db.withLock(func() error {
-		name := C.CString(standbyName)
-		defer C.free(unsafe.Pointer(name))
+		name, err := cString("standby name", standbyName)
+		if err != nil {
+			return err
+		}
+		defer freeCString(name)
 		return statusFromDB(db, C.zova_database_forget_standby(db.ptr, name))
 	})
 }
