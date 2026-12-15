@@ -626,7 +626,12 @@ export class Database {
    * retry returns the recorded outcome with `recorded` false, also after
    * the other decision. A commit may throw `ZOVA_PREPARED_MEMBER_CHANGED`:
    * an invariant violation, not a retryable conflict; nothing was applied
-   * and the transaction stays prepared.
+   * and the transaction stays prepared. Either decision may throw
+   * `ZOVA_CANT_OPEN` (the prepare file of `xid` cannot be read now: retry)
+   * or `ZOVA_COMMIT_SET_NEEDS_REPAIR` (that file is damaged, or gone with no
+   * outcome recorded: restore it); the transaction stays prepared and held.
+   * `ZOVA_BUSY` means that a prepare under `xid` is still running, or ended
+   * during the call; nothing changed. Retry; it never proves an outcome.
    */
   resolvePrepared(xid: Uint8Array, decision: PreparedDecision): PreparedResolution {
     return callNative(() => this.#native.resolvePrepared(xid, decision)) as PreparedResolution;

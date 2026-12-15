@@ -1651,7 +1651,15 @@ typedef struct zova_replication_token {
  * retry returns the recorded outcome with recorded 0, also when the other
  * decision was recorded first, which changes nothing. An unknown xid
  * records nothing and returns outcome ZOVA_PREPARED_OUTCOME_UNKNOWN. A
- * commit may return ZOVA_PREPARED_MEMBER_CHANGED (see the status).
+ * commit may return ZOVA_PREPARED_MEMBER_CHANGED (see the status). Either
+ * decision may return:
+ * - ZOVA_CANT_OPEN: the prepare file of xid cannot be read now. The
+ *   transaction stays prepared and held. Retry.
+ * - ZOVA_COMMIT_SET_NEEDS_REPAIR: that file is damaged, or gone with no
+ *   outcome recorded. The transaction stays prepared and held until the file
+ *   is restored.
+ * - ZOVA_BUSY: a prepare under xid is still running, or ended during the
+ *   call. Nothing changed. Retry; it never proves an outcome.
  *
  * zova_database_prepared_outcome sets *out_outcome: UNKNOWN (never
  * prepared, a prepare that failed before it was durable, or forgotten),

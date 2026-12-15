@@ -203,6 +203,15 @@ func (db *DB) PrepareTransaction(xid PreparedXID) error {
 // decision. An unknown id records nothing. A commit may fail with
 // StatusPreparedMemberChanged: an invariant violation, not a retryable
 // conflict; nothing was applied and the transaction stays prepared.
+//
+// Either decision may fail with:
+//   - StatusCantOpen: the prepare file of xid cannot be read now. The
+//     transaction stays prepared and held. Retry.
+//   - StatusCommitSetNeedsRepair: that file is damaged, or gone with no
+//     outcome recorded. The transaction stays prepared and held until the
+//     file is restored.
+//   - StatusBusy: a prepare under xid is still running, or ended during the
+//     call. Nothing changed. Retry; it never proves an outcome.
 func (db *DB) ResolvePrepared(xid PreparedXID, decision PreparedDecision) (PreparedResolution, error) {
 	var resolution PreparedResolution
 	err := db.withLock(func() error {
