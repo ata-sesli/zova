@@ -640,10 +640,12 @@ envelopes and the apply record. `src/replication_sidecar.zig` implements it.
   envelopes/<first_k>.seg       the envelope store: segment files of role 2
   members/<slot>-<incarnation>.zova
                                 the standby's member files, except main
+  prepared/<xid>                the record store: one file per open prepare
   promote                       the promotion fence, while promoting
 ```
 
-Promotion renames the directory `<main>-stores` (see "Promotion" below).
+Promotion renames the directory `<main>-stores` (see "Promotion" below). It
+is refused (`Misuse`) while the apply record names an open prepare.
 
 `<first_k>` is the segment's `first_k` in decimal, zero-padded to 20 digits.
 Other names in `envelopes/` are ignored.
@@ -673,9 +675,16 @@ Slot:
 | 40 | 8 | `k` | the applied cut; 0 is the start of the history |
 | 48 | 8 | `cut_generation` | the `k` whose apply last changed which slots and incarnations exist; at most `k` |
 | 56 | 4 | `member_count` | 1 through 31 |
-| 60 | 68 | reserved | 0 |
+| 60 | 4 | `open_count` | transactions prepared and unresolved at cut `k`, at most 8 (#416) |
+| 64 | 64 | reserved | 0 |
 | 128 | 31 × 48 | members | `member_count` records, ascending by slot, slot 0 first; the rest 0 |
+| 1616 | 8 × 16 | `open` | `open_count` transaction ids, strictly ascending; the rest 0 |
+| 1744 | 2348 | reserved | 0 |
 | 4092 | 4 | `crc` | `crc32c` of bytes 0 through 4091 |
+
+`open_count` and `open` were reserved zeros before #416, so a record written
+before it has an empty open set. A bootstrap's `position` has `open_count` 0:
+its open set is in `prepared`.
 
 Member record (the member at cut `k`, as the envelope entry that brought it
 there describes it):
@@ -690,6 +699,36 @@ there describes it):
 | 24 | 8 | `generation` |
 | 32 | 8 | `cumulative` |
 | 40 | 8 | reserved, 0 |
+
+### Record store
+
+`prepared/<xid>` (#416; the id in lowercase hex) holds the `prepared` record
+of one transaction, with its images, as a file of the layout of a bootstrap's
+`prepared` (see "Bootstrap directory") with exactly one record. `history_id`
+is the apply record's and `k` the cut whose envelope or bootstrap carried the
+record.
+
+- **The apply record is the only authority for the open set.** A file in
+  `prepared/` whose id it does not name establishes no prepare and no hold;
+  opening the standby deletes it.
+- Every id the apply record names must have its file, valid, of that id and
+  history, and with `k` at most the applied `k`. Otherwise the standby needs
+  a bootstrap (`ReplicationNeedsBootstrap`): a vote is never dropped.
+- Applying an envelope follows the open set through its records: a
+  `prepared` record opens an id that is not open, a `resolved` record closes
+  one that is, and at most 8 are open. No entry may remove a member an open
+  prepare holds. `receive` checks the same against the received envelopes
+  and refuses one that does not continue them (`ReplicationFormatCorrupt`)
+  before it is acknowledged.
+- Each member of a `prepared` record must name the store the standby has in
+  that slot: the store identity (`docs/storage-compatibility.md`) of the
+  store id in the member file and the cut's incarnation, or zero for main. A
+  mismatch is `ReplicationNeedsBootstrap`.
+- Order of an apply: the new member files; then the files of the envelope's
+  `prepared` records, each with `fsync`, then `prepared/` and
+  `<main>-standby`; the page transaction; the apply record, which names the
+  open set at `k`; then the files of closed ids are deleted. A file an
+  interrupted attempt left is written again.
 
 ### Envelope store
 
@@ -716,6 +755,15 @@ there describes it):
 - A segment is deleted once a durable apply record covers every envelope in
   it, except the last segment. Segments that a record covers and that a
   crash left behind are deleted at open.
+- An open can read bytes that a process that died, or whose sync failed,
+  never made durable. Before it deletes anything, it writes the record it takes
+  again, in the same slot and with the same bytes, and syncs it. For a record
+  with `seq` 1 it writes the whole file, and also syncs `<main>-standby` and
+  the parent directory. It does the same with the last stored envelope, if the
+  record does not cover it, before it reports it as received. A sync alone is
+  not enough: after a failed sync the kernel may keep the bytes as clean and
+  not write them. If any of these steps fails, the open fails and deletes none
+  of the files the record makes unnecessary.
 - One standby handle owns the sidecar: it holds `flock(LOCK_EX)` on `apply`.
   Readers read the record without the lock.
 - Creation follows #302: the directory `<main>-standby` must not exist; it and
@@ -764,20 +812,20 @@ open set. There is no legacy path for a bootstrap without it: no released
 Zova wrote a bootstrap (replication and format 16 are unreleased), and no
 retained fixture contains one. `Standby.create` refuses a bootstrap with `prepared`
 missing, damaged, of another version (`UnsupportedZovaVersion`) or of
-another history or cut with `ReplicationNeedsBootstrap`, before it creates
-anything. Until the standby keeps prepared records (#416), it also refuses a
-bootstrap whose `O_k` is not empty with `ReplicationNeedsBootstrap`, rather
-than drop outstanding prepares: export again once they are resolved.
+another history or cut, or with a record of another store than the
+bootstrap's, with `ReplicationNeedsBootstrap`, before it creates anything.
 
-`path`, `path-wal`, `path-shm` and `<path>-standby` must not exist
+`path`, `path-wal`, `path-shm`, `path-prep` and `<path>-standby` must not exist
 (`DestinationExists`). Creation then runs in this order (#302):
 
 1. create `<path>-standby/`;
 2. copy each non-main member to `members/<slot>-<incarnation>.zova` and
    `fsync` it, then sync `members/` and `<path>-standby/`;
-3. copy main to `path` and `fsync` it, then sync the parent directory;
-4. write the apply record as `Sidecar.create` does, with the bootstrap's
-   cut, `k` and `cut_generation`.
+3. write a record store file for every transaction in `O_k`, synced as an
+   apply does;
+4. copy main to `path` and `fsync` it, then sync the parent directory;
+5. write the apply record as `Sidecar.create` does, with the bootstrap's
+   cut, `k` and `cut_generation`, and the ids in `O_k`.
 
 The apply record is the commit point. A crash before it leaves a standby
 that `Standby.open` refuses with `ReplicationNeedsBootstrap`, and that

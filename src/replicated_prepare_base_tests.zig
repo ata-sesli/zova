@@ -82,8 +82,8 @@ fn run(commits: u32, change: ?[:0]const u8) !Result {
         try db.beginPreparable(.{ .writes = &.{.main} });
         try grow(&db, 99);
         try db.prepareTransaction(xid);
-        _ = try fx.cut(&db);
-        try fx.follow(&db, &standby);
+        // The standby stops at the cut before the prepare, which changes no
+        // page: promotion refuses open prepares (#416).
         _ = try standby.promote();
 
         var sc = cwal.Conn.readSidecar(set.main, &xid).?;
