@@ -570,3 +570,35 @@ test "commit token: never misses a commit behind a half-written wal-index header
     if (!cwal_set.available) return error.SkipZigTest;
     try checkTornHeader();
 }
+
+test "unreadable history state: the first call and a retry resolve, the retry without a token" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    var db = try f.init();
+    defer f.deinit();
+    defer db.deinit();
+    const xid = xidOf(48);
+    _ = try prepare(&db, xid, 714);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, "{s}-repl/state", .{f.set.main});
+    const io = testing.io;
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, path, testing.allocator, .unlimited);
+    defer testing.allocator.free(saved);
+    const garbage = try testing.allocator.alloc(u8, saved.len);
+    defer testing.allocator.free(garbage);
+    @memset(garbage, 0xff);
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+    defer file.close(io);
+    try file.writePositionalAll(io, garbage, 0);
+    const first = db.resolvePrepared(xid, .commit);
+    const retry = db.resolvePrepared(xid, .commit);
+    const token = db.commitToken();
+    try file.writePositionalAll(io, saved, 0);
+    try testing.expect((try first).recorded);
+    const found = try available((try first).token);
+    try testing.expectEqual(zova.PreparedOutcome.committed, (try retry).outcome);
+    try expectState(.unavailable, (try retry).token);
+    try testing.expect(std.meta.isError(token));
+    try testing.expectEqual(found, try available((try db.resolvePrepared(xid, .commit)).token));
+    try f.expectCovers(&db, found, xid, .committed);
+}

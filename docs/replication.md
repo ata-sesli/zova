@@ -186,7 +186,10 @@ finished on the set before it was taken, on any handle. It is portable: store
 it or send it to another process or machine. Taking one adds no work to
 commits. Right after an enable, a token already names envelope 1: the
 enable's reopen adopts the new history in main, and that adoption is the
-history's first commit.
+history's first commit. A token also covers every prepare and resolution
+finished before it (docs/concurrency.md, "With replication"). Taking one fails
+with `ZOVA_BUSY` in the rare case that another process stopped in the middle
+of a commit: ask again.
 
 On the standby, `zova_standby_wait` waits until the received or applied
 position reaches the token, or until a timeout. Any thread can wait while

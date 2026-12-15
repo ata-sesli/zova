@@ -2610,6 +2610,10 @@ pub const Database = struct {
     /// commit delivers no notifications, in this process or any other. Its
     /// durable effects (change tracking included) apply with its commit.
     ///
+    /// The result is the prepare's token (`PreparedToken`, #418). It never
+    /// fails the prepare: once the prepare is durable the call succeeds,
+    /// also where no token covers it.
+    ///
     /// On an error it was rolled back. These errors mean that nothing was
     /// prepared: `UnsupportedZovaVersion` (a build without CWAL),
     /// `InvalidArgument` (an all-zero id), `Misuse` (no open
@@ -2648,6 +2652,12 @@ pub const Database = struct {
     /// holds (#410). A retry is safe: it returns the recorded outcome with
     /// `recorded` false, also when the other decision was recorded first
     /// (which changes nothing). An `unknown` id records nothing.
+    ///
+    /// `token` covers the recorded outcome, also on a retry (#418), and never
+    /// changes the result: the resolution stands where it is `unavailable`,
+    /// as on an invalidated history. A retry's token may name an earlier cut
+    /// than the first call's, or one of a newer history. An `unknown` id has
+    /// none, since nothing was resolved.
     ///
     /// A commit first checks every member it writes: if one is another
     /// store, another incarnation of it, or no longer at the prepare's
