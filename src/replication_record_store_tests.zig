@@ -113,7 +113,8 @@ pub const Stream = struct {
         self.* = .{ .arena = .init(a), .tmp = testing.tmpDir(.{}), .set = .{}, .buffers = undefined, .bootstrap_k = 0, .envelopes = .empty, .cuts = .empty };
         errdefer self.deinit();
         const keep = self.arena.allocator();
-        self.bound = undefined;
+        // A plain `undefined` would leave the optional's own flag undefined.
+        self.bound = @as(standby_fx.ZovaStandby, undefined);
         standby_fx.ZovaStandby.init(&self.bound.?, false) catch |err| {
             self.bound = null;
             return err;
