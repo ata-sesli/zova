@@ -1239,7 +1239,7 @@ pub struct zova_database_total_changes_request {
 #[repr(C)]
 pub struct zova_database_has_changed_request {
     pub db: *mut zova_database,
-    pub out_changed: *mut c_int,
+    pub out_changed: *mut u8,
 }
 
 #[repr(C)]
@@ -1585,6 +1585,12 @@ pub struct zova_producer_open_request {
 }
 
 #[repr(C)]
+pub struct zova_producer_run_request {
+    pub producer: *mut zova_producer,
+    pub out_error_message: *mut zova_message,
+}
+
+#[repr(C)]
 pub struct zova_standby_create_request {
     pub path: *const c_char,
     pub bootstrap_dir: *const c_char,
@@ -1657,14 +1663,15 @@ pub struct zova_database_begin_preparable_request {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct zova_prepared_resolution {
     pub outcome: u32,
-    pub recorded: c_int,
+    pub recorded: u8,
+    pub reserved: [u8; 3],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct zova_prepared_transaction {
     pub xid: zova_prepared_xid,
-    pub installed: c_int,
+    pub installed: u8,
 }
 
 pub const ZOVA_STANDBY_RECEIVED: u32 = 0;
@@ -1677,7 +1684,7 @@ pub struct zova_standby_wait_request {
     pub token: *const zova_replication_token,
     pub which: u32,
     pub timeout_ms: u32,
-    pub out_reached: *mut c_int,
+    pub out_reached: *mut u8,
     pub out_error_message: *mut zova_message,
 }
 
@@ -1697,7 +1704,7 @@ pub struct zova_database_export_bootstrap_request {
 }
 
 #[repr(C)]
-pub struct zova_database_acknowledge_request {
+pub struct zova_database_acknowledge_standby_request {
     pub db: *mut zova_database,
     pub standby_name: *const c_char,
     pub received: zova_replication_position,
@@ -2787,7 +2794,7 @@ extern "C" {
         request: *const zova_database_read_envelope_request,
     ) -> zova_status;
     pub fn zova_producer_open(request: *const zova_producer_open_request) -> zova_status;
-    pub fn zova_producer_run(producer: *mut zova_producer) -> zova_status;
+    pub fn zova_producer_run(request: *const zova_producer_run_request) -> zova_status;
     pub fn zova_producer_stop(producer: *mut zova_producer) -> zova_status;
     pub fn zova_producer_close(producer: *mut zova_producer) -> zova_status;
     pub fn zova_standby_create(request: *const zova_standby_create_request) -> zova_status;
@@ -2831,7 +2838,7 @@ extern "C" {
     pub fn zova_database_forget_prepared(
         db: *mut zova_database,
         xid: *const zova_prepared_xid,
-        out_forgotten: *mut c_int,
+        out_forgotten: *mut u8,
     ) -> zova_status;
     pub fn zova_database_prepared_list(
         db: *mut zova_database,
@@ -2902,8 +2909,8 @@ extern "C" {
     pub fn zova_database_export_bootstrap(
         request: *const zova_database_export_bootstrap_request,
     ) -> zova_status;
-    pub fn zova_database_acknowledge(
-        request: *const zova_database_acknowledge_request,
+    pub fn zova_database_acknowledge_standby(
+        request: *const zova_database_acknowledge_standby_request,
     ) -> zova_status;
     pub fn zova_database_forget_standby(
         db: *mut zova_database,

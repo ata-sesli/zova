@@ -739,7 +739,7 @@ func (db *DB) TotalChanges() (int64, error) {
 // handle, another handle, or another process. The first call reports true.
 // Inside a transaction, commits by others show up after it ends.
 func (db *DB) HasChanged() (bool, error) {
-	value := (*C.int)(C.calloc(1, C.size_t(unsafe.Sizeof(C.int(0)))))
+	value := (*C.uint8_t)(C.calloc(1, 1))
 	defer C.free(unsafe.Pointer(value))
 	err := db.withLock(func() error {
 		request := C.zova_database_has_changed_request{db: db.ptr, out_changed: value}

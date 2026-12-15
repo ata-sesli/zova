@@ -375,8 +375,8 @@ func (db *DB) Acknowledge(standbyName string, received, applied ReplicationPosit
 			return err
 		}
 		defer freeCString(name)
-		request := C.zova_database_acknowledge_request{db: db.ptr, standby_name: name, received: positionToC(received), applied: positionToC(applied)}
-		return statusFromDB(db, C.zova_database_acknowledge(&request))
+		request := C.zova_database_acknowledge_standby_request{db: db.ptr, standby_name: name, received: positionToC(received), applied: positionToC(applied)}
+		return statusFromDB(db, C.zova_database_acknowledge_standby(&request))
 	})
 }
 
@@ -453,8 +453,11 @@ func (p *Producer) Run() error {
 	if p.ptr == nil {
 		return closedError("producer")
 	}
-	if status := C.zova_producer_run(p.ptr); status != C.ZOVA_OK {
-		return statusWithMessage(status, "")
+	message := newCMessage()
+	defer freeCMessage(message)
+	request := C.zova_producer_run_request{producer: p.ptr, out_error_message: message}
+	if status := C.zova_producer_run(&request); status != C.ZOVA_OK {
+		return statusWithMessage(status, takeMessage(message))
 	}
 	return nil
 }
@@ -633,7 +636,7 @@ func (s *Standby) Wait(token CommitToken, which StandbyPosition, timeout time.Du
 	}
 	raw := token.toC()
 	defer C.free(unsafe.Pointer(raw))
-	reached := (*C.int)(C.calloc(1, C.size_t(unsafe.Sizeof(C.int(0)))))
+	reached := (*C.uint8_t)(C.calloc(1, 1))
 	defer C.free(unsafe.Pointer(reached))
 	message := newCMessage()
 	defer freeCMessage(message)

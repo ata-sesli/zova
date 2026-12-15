@@ -332,7 +332,7 @@ The costs that follow from the design are:
 | Last position | `zova_database_history_position` | `Database.historyPosition` | — |
 | Read an envelope | `zova_database_read_envelope` | `Database.readEnvelope` | — |
 | Export a bootstrap | `zova_database_export_bootstrap` | `Database.exportBootstrap` | `export` |
-| Acknowledge | `zova_database_acknowledge` | `Database.acknowledge` | `ack` |
+| Acknowledge | `zova_database_acknowledge_standby` | `Database.acknowledge` | `ack` |
 | Forget a standby | `zova_database_forget_standby` | `Database.forgetStandby` | `forget` |
 | Commit token | `zova_database_commit_token` | `Database.commitToken` | `token` |
 | Decode a token | `zova_replication_token_position` | `replication.Token.decode` | — |

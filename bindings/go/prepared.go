@@ -241,7 +241,7 @@ func (db *DB) ForgetPrepared(xid PreparedXID) (bool, error) {
 	err := db.withLock(func() error {
 		var arena cArena
 		defer arena.free()
-		out := (*C.int)(arena.alloc(1, unsafe.Sizeof(C.int(0))))
+		out := (*C.uint8_t)(arena.alloc(1, 1))
 		if err := statusFromDB(db, C.zova_database_forget_prepared(db.ptr, arena.preparedXID(xid), out)); err != nil {
 			return err
 		}

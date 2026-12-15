@@ -22,7 +22,7 @@ const refuseReopen = @import("database.zig").refuseReopen;
 const emptyBuffer = @import("results.zig").emptyBuffer;
 const types = @import("types.zig");
 const zova_database = types.zova_database;
-const zova_database_acknowledge_request = types.zova_database_acknowledge_request;
+const zova_database_acknowledge_standby_request = types.zova_database_acknowledge_standby_request;
 const zova_database_enable_replication_request = types.zova_database_enable_replication_request;
 const zova_database_export_bootstrap_request = types.zova_database_export_bootstrap_request;
 const zova_database_read_envelope_request = types.zova_database_read_envelope_request;
@@ -30,6 +30,7 @@ const zova_database_replication_status_request = types.zova_database_replication
 const zova_database_set_replication_options_request = types.zova_database_set_replication_options_request;
 const zova_producer = types.zova_producer;
 const zova_producer_open_request = types.zova_producer_open_request;
+const zova_producer_run_request = types.zova_producer_run_request;
 const zova_replication_status = types.zova_replication_status;
 const zova_replication_options = types.zova_replication_options;
 const zova_replication_position = types.zova_replication_position;
@@ -178,7 +179,7 @@ pub fn zova_database_export_bootstrap(request: ?*const zova_database_export_boot
     return okDb(handle);
 }
 
-pub fn zova_database_acknowledge(request: ?*const zova_database_acknowledge_request) callconv(.c) zova_status {
+pub fn zova_database_acknowledge_standby(request: ?*const zova_database_acknowledge_standby_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
@@ -239,11 +240,13 @@ pub fn zova_producer_open(request: ?*const zova_producer_open_request) callconv(
     return .OK;
 }
 
-pub fn zova_producer_run(producer: ?*zova_producer) callconv(.c) zova_status {
-    const handle = producerHandle(producer) orelse return .INVALID_ARGUMENT;
-    if (handle.running.swap(true, .acq_rel)) return .MISUSE;
+pub fn zova_producer_run(request: ?*const zova_producer_run_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    clearMessage(req.out_error_message);
+    const handle = producerHandle(req.producer) orelse return failMessage(req.out_error_message, error.InvalidArgument);
+    if (handle.running.swap(true, .acq_rel)) return failMessageStatusString(req.out_error_message, .MISUSE, "the producer is already running or is being closed");
     defer handle.running.store(false, .release);
-    handle.producer.run() catch |err| return failMessage(null, err);
+    handle.producer.run() catch |err| return failMessage(req.out_error_message, err);
     return .OK;
 }
 

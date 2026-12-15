@@ -143,7 +143,7 @@ var raced: ?status = null;
 fn runWhileClosing(producer: *abi.zova_producer) void {
     // Stopped, a run that is let through returns at once.
     _ = abi.zova_producer_stop(producer);
-    raced = abi.zova_producer_run(producer);
+    raced = abi.zova_producer_run(&.{ .producer = producer });
 }
 
 test "a closing producer refuses a run that starts at the same moment" {
@@ -182,7 +182,7 @@ test "calls that need CWAL say so on a build without it" {
     try testing.expectEqual(unsupported, abi.zova_database_commit_token(set.db, &token));
     try testing.expectEqual(unsupported, abi.zova_database_read_envelope(&.{ .db = set.db, .history_id = @splat('0'), .k = 1, .out_buffer = &envelope }));
     try testing.expectEqual(unsupported, abi.zova_database_export_bootstrap(&.{ .db = set.db, .dest_dir = "unused", .out_position = &position }));
-    try testing.expectEqual(unsupported, abi.zova_database_acknowledge(&.{ .db = set.db, .standby_name = "s" }));
+    try testing.expectEqual(unsupported, abi.zova_database_acknowledge_standby(&.{ .db = set.db, .standby_name = "s" }));
     try testing.expectEqual(unsupported, abi.zova_database_forget_standby(set.db, "s"));
     try testing.expectEqual(unsupported, abi.zova_database_enable_replication(&.{ .db = set.db }));
     try testing.expectEqual(unsupported, abi.zova_database_disable_replication(set.db));

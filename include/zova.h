@@ -35,6 +35,11 @@
  * - Vector input/output floats are expected to be IEEE-754 single precision.
  * - A null pointer with a non-zero length is invalid.
  *
+ * Booleans:
+ * - Every boolean is a uint8_t, in structs and behind output pointers. Zova
+ *   writes exactly 0 (false) or 1 (true). In an input, 0 is false and any
+ *   other value is true. Enum-like values and counts are not booleans.
+ *
  * Ownership:
  * - Buffers/messages/manifests/vectors/search results returned by Zova are
  *   library-owned and must be released with the matching zova_*_free function.
@@ -43,6 +48,17 @@
  *   database handle; it is valid until the next call on that handle or close.
  *   Another thread's next serialized call on the same handle may replace it, so
  *   bindings should copy diagnostics immediately.
+ * - out_error_message in a request is optional; NULL means no text is wanted.
+ *   The caller owns the zova_message and must zero it ({0}) before its first
+ *   use. The call first frees and zeroes what the message holds, so one
+ *   message may be reused, then on a failure stores a new NUL-terminated text
+ *   in it. After ZOVA_OK, and when memory for the text runs out, data is NULL
+ *   and len 0. A call that returns ZOVA_INVALID_ARGUMENT for a NULL request
+ *   touches no message.
+ * - That text is a copy that refers to no handle: it stays valid after other
+ *   calls, from any thread, and after the handle is closed, until
+ *   zova_message_free or the next call that gets the same message. Calls that
+ *   run at the same time need a message each.
  * - Read an output only after ZOVA_OK, unless the call says otherwise: a
  *   failed call may have reset it or left it unchanged.
  *
@@ -1285,12 +1301,12 @@ typedef struct zova_database_set_commit_protocol_request {
  * history keeps every envelope after k until the standby acknowledges or is
  * forgotten. A registration is a retention floor, not an acknowledgement
  * of receipt. With a NULL name, register the standby with
- * zova_database_acknowledge before a later cut starts a new segment. After
+ * zova_database_acknowledge_standby before a later cut starts a new segment. After
  * an error the files it wrote are removed; a crash leaves dest_dir without
  * its position file, which zova_standby_create refuses
  * (ZOVA_REPLICATION_NEEDS_BOOTSTRAP): delete it and export again.
  *
- * zova_database_acknowledge reports that standby standby_name received
+ * zova_database_acknowledge_standby reports that standby standby_name received
  * every envelope through received and applied every one through applied.
  * The history keeps every envelope after the lowest received position (or
  * export registration) of its registered standbys, up to
@@ -1325,12 +1341,14 @@ typedef struct zova_database_set_commit_protocol_request {
  * envelopes and blocks until zova_producer_stop, then returns ZOVA_OK; it
  * returns ZOVA_REPLICATION_HISTORY_INVALIDATED or
  * ZOVA_REPLICATION_HISTORY_DISCONTINUITY once the history is invalidated,
- * or the status of the failed cut. zova_producer_stop may be called from any
- * thread, also before run. Calling run while it runs, or close while it
- * runs, returns ZOVA_MISUSE. A successful close frees the producer: make
- * sure that no other thread still calls run or stop on it. The producer
- * keeps the set open, so enabling, disabling or reminting waits for
- * zova_producer_close.
+ * or the status of the failed cut, with its text in out_error_message.
+ * zova_producer_stop and zova_producer_close give no text: they return only
+ * ZOVA_INVALID_ARGUMENT for a NULL handle and, for close, ZOVA_MISUSE.
+ * zova_producer_stop may be called from any thread, also before run. Calling
+ * run while it runs, or close while it runs, returns ZOVA_MISUSE. A
+ * successful close frees the producer: make sure that no other thread still
+ * calls run or stop on it. The producer keeps the set open, so enabling,
+ * disabling or reminting waits for zova_producer_close.
  *
  * A standby is a replica of a replication-enabled set, written only through
  * its own zova_standby handle. zova_standby_create makes one at path from a
@@ -1479,12 +1497,12 @@ typedef struct zova_database_export_bootstrap_request {
     zova_replication_position *out_position;
 } zova_database_export_bootstrap_request;
 
-typedef struct zova_database_acknowledge_request {
+typedef struct zova_database_acknowledge_standby_request {
     zova_database *db;
     const char *standby_name;
     zova_replication_position received;
     zova_replication_position applied;
-} zova_database_acknowledge_request;
+} zova_database_acknowledge_standby_request;
 
 typedef struct zova_producer_open_request {
     const char *path;
@@ -1492,6 +1510,11 @@ typedef struct zova_producer_open_request {
     zova_producer **out_producer;
     zova_message *out_error_message;
 } zova_producer_open_request;
+
+typedef struct zova_producer_run_request {
+    zova_producer *producer;
+    zova_message *out_error_message;
+} zova_producer_run_request;
 
 typedef struct zova_standby_create_request {
     const char *path;
@@ -1646,12 +1669,13 @@ typedef struct zova_database_begin_preparable_request {
 
 typedef struct zova_prepared_resolution {
     uint32_t outcome;
-    int recorded;
+    uint8_t recorded;
+    uint8_t reserved[3];
 } zova_prepared_resolution;
 
 typedef struct zova_prepared_transaction {
     zova_prepared_xid xid;
-    int installed;
+    uint8_t installed;
 } zova_prepared_transaction;
 
 #define ZOVA_STANDBY_RECEIVED 0u
@@ -1663,7 +1687,7 @@ typedef struct zova_standby_wait_request {
     const zova_replication_token *token;
     uint32_t which;
     uint32_t timeout_ms;
-    int *out_reached;
+    uint8_t *out_reached;
     zova_message *out_error_message;
 } zova_standby_wait_request;
 
@@ -2226,7 +2250,7 @@ typedef struct zova_database_total_changes_request {
  */
 typedef struct zova_database_has_changed_request {
     zova_database *db;
-    int *out_changed;
+    uint8_t *out_changed;
 } zova_database_has_changed_request;
 
 typedef struct zova_database_notify_request {
@@ -3420,10 +3444,10 @@ zova_status zova_database_remint_history(zova_database *db);
 zova_status zova_database_history_position(zova_database *db, zova_replication_position *out_position);
 zova_status zova_database_read_envelope(const zova_database_read_envelope_request *request);
 zova_status zova_database_export_bootstrap(const zova_database_export_bootstrap_request *request);
-zova_status zova_database_acknowledge(const zova_database_acknowledge_request *request);
+zova_status zova_database_acknowledge_standby(const zova_database_acknowledge_standby_request *request);
 zova_status zova_database_forget_standby(zova_database *db, const char *standby_name);
 zova_status zova_producer_open(const zova_producer_open_request *request);
-zova_status zova_producer_run(zova_producer *producer);
+zova_status zova_producer_run(const zova_producer_run_request *request);
 zova_status zova_producer_stop(zova_producer *producer);
 zova_status zova_producer_close(zova_producer *producer);
 zova_status zova_standby_create(const zova_standby_create_request *request);
@@ -3440,7 +3464,7 @@ zova_status zova_database_begin_preparable(const zova_database_begin_preparable_
 zova_status zova_database_prepare_transaction(zova_database *db, const zova_prepared_xid *xid);
 zova_status zova_database_resolve_prepared(zova_database *db, const zova_prepared_xid *xid, uint32_t decision, zova_prepared_resolution *out_resolution);
 zova_status zova_database_prepared_outcome(zova_database *db, const zova_prepared_xid *xid, uint32_t *out_outcome);
-zova_status zova_database_forget_prepared(zova_database *db, const zova_prepared_xid *xid, int *out_forgotten);
+zova_status zova_database_forget_prepared(zova_database *db, const zova_prepared_xid *xid, uint8_t *out_forgotten);
 zova_status zova_database_prepared_list(zova_database *db, zova_prepared_transaction *out_transactions, size_t capacity, size_t *out_count);
 zova_status zova_database_track_table(const zova_database_tracking_budgets_request *request);
 zova_status zova_database_untrack_table(zova_database *db, const char *table);

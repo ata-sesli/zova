@@ -1102,6 +1102,11 @@ pub const zova_producer_open_request = extern struct {
     out_error_message: ?*zova_message = null,
 };
 
+pub const zova_producer_run_request = extern struct {
+    producer: ?*zova_producer = null,
+    out_error_message: ?*zova_message = null,
+};
+
 pub const zova_standby_create_request = extern struct {
     path: ?[*:0]const u8 = null,
     bootstrap_dir: ?[*:0]const u8 = null,
@@ -1164,12 +1169,13 @@ pub const zova_database_begin_preparable_request = extern struct {
 
 pub const zova_prepared_resolution = extern struct {
     outcome: u32 = ZOVA_PREPARED_OUTCOME_UNKNOWN,
-    recorded: c_int = 0,
+    recorded: u8 = 0,
+    reserved: [3]u8 = @splat(0),
 };
 
 pub const zova_prepared_transaction = extern struct {
     xid: zova_prepared_xid = .{},
-    installed: c_int = 0,
+    installed: u8 = 0,
 };
 
 pub const ZOVA_STANDBY_RECEIVED: u32 = 0;
@@ -1181,7 +1187,7 @@ pub const zova_standby_wait_request = extern struct {
     token: ?*const zova_replication_token = null,
     which: u32 = ZOVA_STANDBY_RECEIVED,
     timeout_ms: u32 = 0,
-    out_reached: ?*c_int = null,
+    out_reached: ?*u8 = null,
     out_error_message: ?*zova_message = null,
 };
 
@@ -1199,7 +1205,7 @@ pub const zova_database_export_bootstrap_request = extern struct {
     out_position: ?*zova_replication_position = null,
 };
 
-pub const zova_database_acknowledge_request = extern struct {
+pub const zova_database_acknowledge_standby_request = extern struct {
     db: ?*zova_database = null,
     standby_name: ?[*:0]const u8 = null,
     received: zova_replication_position = .{},
@@ -1333,7 +1339,7 @@ pub const zova_database_total_changes_request = extern struct {
 
 pub const zova_database_has_changed_request = extern struct {
     db: ?*zova_database,
-    out_changed: ?*c_int,
+    out_changed: ?*u8,
 };
 
 pub const zova_database_notify_request = extern struct {

@@ -103,7 +103,7 @@ pub fn zova_database_prepared_outcome(db: ?*zova_database, xid: ?*const zova_pre
     return okDb(handle);
 }
 
-pub fn zova_database_forget_prepared(db: ?*zova_database, xid: ?*const zova_prepared_xid, out_forgotten: ?*c_int) callconv(.c) zova_status {
+pub fn zova_database_forget_prepared(db: ?*zova_database, xid: ?*const zova_prepared_xid, out_forgotten: ?*u8) callconv(.c) zova_status {
     const handle = lockDatabaseHandle(db) orelse return lockFailure(db);
     defer handle.mutex.unlock();
     if (out_forgotten) |out| out.* = 0;

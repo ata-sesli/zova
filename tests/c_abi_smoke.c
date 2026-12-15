@@ -4063,7 +4063,7 @@ int main(int argc, char **argv) {
         zova_subscription *pool_subscription = NULL;
         expect_status(zova_pool_listen(&(zova_pool_listen_request){.pool = pool, .channel = "pool", .out_subscription = &pool_subscription}),
                       ZOVA_OK, "pool listen");
-        int changed = -1;
+        uint8_t changed = 7;
         expect_status(zova_database_has_changed(&(zova_database_has_changed_request){.db = pool_reader, .out_changed = &changed}),
                       ZOVA_OK, "pool reader has_changed");
         expect_status(zova_database_begin(&(zova_database_simple_request){.db = pool_writer}), ZOVA_OK, "pool writer begin");

@@ -530,14 +530,14 @@ pub(crate) fn raw_acknowledge(
     check: impl FnOnce(i32) -> Result<()>,
 ) -> Result<()> {
     let name = cstring(standby_name, "standby name")?;
-    let request = zova_sys::zova_database_acknowledge_request {
+    let request = zova_sys::zova_database_acknowledge_standby_request {
         db,
         standby_name: name.as_ptr(),
         received: received.to_raw()?,
         applied: applied.to_raw()?,
     };
     // SAFETY: the request and name outlive the synchronous call.
-    check(unsafe { zova_sys::zova_database_acknowledge(&request) })
+    check(unsafe { zova_sys::zova_database_acknowledge_standby(&request) })
 }
 
 pub(crate) fn raw_forget_standby(
@@ -627,9 +627,15 @@ impl Producer {
     /// is invalidated, or with the error of a failed cut. A second
     /// concurrent `run` fails with [`crate::Status::Misuse`].
     pub fn run(&self) -> Result<()> {
-        // SAFETY: the handle stays valid while `self` is borrowed.
-        let status = unsafe { zova_sys::zova_producer_run(self.raw.as_ptr()) };
-        check(status, &mut empty_message())
+        let mut message = empty_message();
+        let request = zova_sys::zova_producer_run_request {
+            producer: self.raw.as_ptr(),
+            out_error_message: &mut message,
+        };
+        // SAFETY: the request and message outlive the call, and the handle
+        // stays valid while `self` is borrowed.
+        let status = unsafe { zova_sys::zova_producer_run(&request) };
+        check(status, &mut message)
     }
 
     /// Make [`Producer::run`] return; also before it starts. Safe from any
@@ -790,7 +796,7 @@ impl Standby {
         };
         let token = token.raw();
         let mut message = empty_message();
-        let mut reached: std::os::raw::c_int = 0;
+        let mut reached = 0u8;
         let request = zova_sys::zova_standby_wait_request {
             standby: self.raw.as_ptr(),
             token: &token,

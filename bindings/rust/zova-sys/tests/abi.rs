@@ -350,6 +350,15 @@ fn abi_version_and_status_names_are_available() {
                 std::mem::size_of::<zova_sys::zova_producer_open_request>(),
                 32,
             ),
+            (
+                std::mem::size_of::<zova_sys::zova_producer_run_request>(),
+                16,
+            ),
+            (std::mem::size_of::<zova_sys::zova_prepared_resolution>(), 8),
+            (
+                std::mem::size_of::<zova_sys::zova_prepared_transaction>(),
+                17,
+            ),
             (std::mem::size_of::<zova_sys::zova_replication_token>(), 64),
             (
                 std::mem::size_of::<zova_sys::zova_standby_wait_request>(),
@@ -364,7 +373,7 @@ fn abi_version_and_status_names_are_available() {
                 32,
             ),
             (
-                std::mem::size_of::<zova_sys::zova_database_acknowledge_request>(),
+                std::mem::size_of::<zova_sys::zova_database_acknowledge_standby_request>(),
                 96,
             ),
         ] {
