@@ -1998,9 +1998,13 @@ pub const Database = struct {
             .last_k = st.last_k,
             .copy_lag_bytes = st.copy_lag_bytes,
             .retained_bytes = st.retained_bytes,
+            .open_prepared_records = st.open_count,
             .producer_running = cwal_set.producerRunning(conn),
             .main_history_id = try replication_identity.read(&self.sqlite_db),
         };
+        const path = try self.mainPathAlloc();
+        defer std.heap.c_allocator.free(path);
+        out.retired_prepared_sidecars = std.math.cast(u32, try cwal_set.retiredPrepared(path)) orelse std.math.maxInt(u32);
         if (try cwal_set.nodeState(conn)) |node| {
             out.history_adoption_pending = node.history_adoption_pending;
             out.path_adoption_pending = node.path_adoption_pending;
@@ -2113,7 +2117,10 @@ pub const Database = struct {
     /// transaction (its writes are not committed) and on a set without
     /// replication. A read-only handle may ask too. Once the history is
     /// invalidated, `ReplicationHistoryInvalidated` or
-    /// `ReplicationHistoryDiscontinuity`, since no further cut comes.
+    /// `ReplicationHistoryDiscontinuity`, since no further cut comes. It
+    /// covers prepares and resolutions finished before the call too (#418).
+    /// `Busy` if a member's WAL-index header stays half-written for 100 ms:
+    /// ask again.
     pub fn commitToken(self: *Database) Error!replication.Token {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const conn = self.cwal_conn orelse return error.Misuse;

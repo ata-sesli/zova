@@ -1727,19 +1727,31 @@ pub fn prepare(conn: *Conn, xid: [16]u8) Error!PreparedToken {
         error.Misuse => error.Misuse,
         else => mapError(err),
     };
-    // TODO(#418): the prepare's token.
-    return if (conn.repl == null) .not_replicated else .unavailable;
+    return tokenAt(conn, conn.prep_token);
 }
 
-/// Commit or abort prepared transaction `xid` (`cwal.Conn.resolveOutcome`).
+/// The public form of a prepare's or a resolution's token (#418).
+fn tokenAt(conn: *Conn, at: anytype) PreparedToken {
+    if (conn.repl == null) return .not_replicated;
+    const p = at orelse return .unavailable;
+    return .{ .available = .{ .history_id = p.history_id, .k = p.k } };
+}
+
+/// Commit or abort prepared transaction `xid` (`cwal.Conn.resolveOutcome`),
+/// with the token that covers the resolution, also on a retry.
 pub fn resolvePrepared(conn: *Conn, xid: [16]u8, commit_it: bool) Error!PreparedResolution {
     if (!available) return error.UnsupportedZovaVersion;
     const r = conn.resolveOutcome(xid, commit_it) catch |err| return mapError(err);
-    // TODO(#418): the resolution's token, on a retry too.
     return .{
         .outcome = publicOutcome(r.outcome),
         .recorded = r.recorded,
-        .token = if (conn.repl == null) .not_replicated else .unavailable,
+        // Nothing was resolved by `unknown`, so no token covers it.
+        .token = tokenAt(conn, if (r.recorded)
+            conn.resolve_token
+        else if (r.outcome == .committed or r.outcome == .aborted or mutated("token-unknown-ok"))
+            conn.replResolvedToken(&xid)
+        else
+            null),
     };
 }
 
@@ -2369,15 +2381,18 @@ pub fn replicationCutOwed(conn: *Conn) Error!bool {
 }
 
 /// The token of this handle's last prepare (`prep_token`) and of its last
-/// hold release (`resolve_token`), #411. Internal until R5 (#418).
+/// hold release (`resolve_token`), #411; (none, 0) when no token covers it.
+/// For tests and benchmarks: `prepare` and `resolvePrepared` return both.
 pub fn preparedToken(conn: *Conn) HistoryPosition {
     if (!available) unreachable;
-    return .{ .history_id = conn.prep_token.history_id, .k = conn.prep_token.k };
+    const p = conn.prep_token orelse return .{ .history_id = @splat(0), .k = 0 };
+    return .{ .history_id = p.history_id, .k = p.k };
 }
 
 pub fn resolvedToken(conn: *Conn) HistoryPosition {
     if (!available) unreachable;
-    return .{ .history_id = conn.resolve_token.history_id, .k = conn.resolve_token.k };
+    const p = conn.resolve_token orelse return .{ .history_id = @splat(0), .k = 0 };
+    return .{ .history_id = p.history_id, .k = p.k };
 }
 
 /// Discontinuity detection at a writer's open (F10, #402 invariant H):

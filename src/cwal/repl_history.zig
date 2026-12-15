@@ -888,14 +888,18 @@ pub fn position(src: *Source) Error!Position {
 /// (`lives[s]`: slot s's live WAL) and none has copied frames past its
 /// count in envelope `durable_k` (archived but uncut), else `durable_k + 1`:
 /// the next cut takes this lock before the read it cuts at, and is the cut
-/// a producer takes next, since it cuts while either is nonzero. 0 means
+/// a producer takes next, since it cuts while either is nonzero. `owed`:
+/// the producer owes a cut that no frame asks for (`Conn.replCutOwed`), a
+/// prepare or a resolution since cut `durable_k` (#418); `durable_k + 1`
+/// then too. 0 means
 /// no envelope is needed yet. Takes the state lock and writes nothing, so
 /// any handle may ask; the history's stable error once it is invalidated.
-pub fn tokenPosition(src: *Source, lives: *const [max_members]?repl_source.Live) Error!Position {
+pub fn tokenPosition(src: *Source, lives: *const [max_members]?repl_source.Live, owed: bool) Error!Position {
     _ = try src.lock(true);
     defer src.unlock();
     try refuseInvalidated(src);
     const k = src.state.durable_k;
+    if (owed) return .{ .history_id = src.state.history_id, .k = k + 1 };
     for (src.state.members, 0..) |m, s| {
         if (m.status != .streaming) continue;
         if (lives[s]) |live| if (src.copyLag(s, live) != 0) return .{ .history_id = src.state.history_id, .k = k + 1 };

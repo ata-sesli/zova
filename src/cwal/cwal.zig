@@ -3373,11 +3373,11 @@ pub const Conn = struct {
     prep_dir_synced: bool = false,
     /// The token of the last prepare's hold install, and of the last
     /// resolution's hold release, on a replication-enabled set (#411):
-    /// (history, k), every cut at or after k contains the change. (none,
-    /// 0) without a source history, after a prepare that failed, and after
-    /// a resolution that failed or found no hold (it recorded nothing).
-    prep_token: repl_history.Position = .{ .history_id = @splat(0), .k = 0 },
-    resolve_token: repl_history.Position = .{ .history_id = @splat(0), .k = 0 },
+    /// (history, k), every cut at or after k contains the change. Null
+    /// when no token covers it (`holdToken`), after a prepare that failed,
+    /// and after a resolution that failed or found no hold.
+    prep_token: ?repl_history.Position = null,
+    resolve_token: ?repl_history.Position = null,
     resolve_xid: ?Xid = null,
     hold_exempt: bool = false,
     page_apply_registered: bool = false,
@@ -4438,7 +4438,12 @@ pub const Conn = struct {
         const r = conn.repl orelse return false;
         _ = try r.lock(true);
         defer r.unlock();
-        if (r.tokenOwed()) return true;
+        return conn.cutOwed(r);
+    }
+
+    /// `replCutOwed` under the history lock.
+    fn cutOwed(conn: *Conn, r: *repl_source.Source) bool {
+        if (r.tokenOwed() and !fault.mutated("token-ignores-want")) return true;
         if (fault.mutated("producer-ignores-holds")) return false;
         var now: [max_holds]Xid = undefined;
         var n: usize = 0;
@@ -4454,15 +4459,62 @@ pub const Conn = struct {
         return false;
     }
 
+    /// Whether member m takes part in the history's cuts.
+    fn replicates(conn: *const Conn, m: usize) bool {
+        return conn.has(m) and conn.pending & slotBit(m) == 0;
+    }
+
     /// The cut a commit token names (#364): `repl_history.tokenPosition`
-    /// with this handle's view of every member's live WAL.
+    /// with this handle's view of every member's live WAL, and the cut the
+    /// producer owes for a prepare or a resolution (#418).
     pub fn replToken(conn: *Conn) ReplError!repl_history.Position {
         const r = conn.repl orelse return error.ProtocolViolation;
+        const lives = conn.tokenLives() orelse return error.Busy;
+        _ = try r.lock(true);
+        defer r.unlock();
+        return repl_history.tokenPosition(r, &lives, conn.tokenCutOwed(r));
+    }
+
+    /// Every member's live WAL, for a token. A header that another handle is
+    /// writing reads as unknown for an instant, and that member may have
+    /// commits to cut: wait it out. Null if one stays unknown (its writer
+    /// stopped or died there): a token without it could miss a commit.
+    fn tokenLives(conn: *Conn) ?[max_members]?repl_source.Live {
         var lives: [max_members]?repl_source.Live = @splat(null);
         for (0..max_members) |m| {
-            if (conn.has(m)) lives[m] = conn.replLive(m);
+            if (!conn.has(m)) continue;
+            lives[m] = conn.replLive(m);
+            if (!conn.replicates(m) or fault.mutated("token-live-unknown-ok")) continue;
+            var waited_ms: u32 = 0;
+            while (lives[m] == null) : (waited_ms += 1) {
+                if (waited_ms == 100) return null;
+                _ = sys.usleep(1000);
+                lives[m] = conn.replLive(m);
+            }
         }
-        return repl_history.tokenPosition(r, &lives);
+        return lives;
+    }
+
+    fn tokenCutOwed(conn: *Conn, r: *repl_source.Source) bool {
+        return !fault.mutated("token-ignores-owed") and conn.cutOwed(r);
+    }
+
+    /// The token of `xid`'s resolution after its outcome was found recorded
+    /// (#418): the cut `replToken` names now, taken after that outcome was
+    /// read. Null when it cannot be shown to cover the resolution: the
+    /// history is invalidated or unreadable, a member has no stream in it or
+    /// its WAL cannot be read, or `xid` is still held.
+    pub fn replResolvedToken(conn: *Conn, xid: *const Xid) ?repl_history.Position {
+        const r = conn.repl orelse return null;
+        const lives = conn.tokenLives() orelse return null;
+        _ = r.lock(true) catch return null;
+        defer r.unlock();
+        if (!fault.mutated("token-unstreamed-ok")) for (0..max_members) |m| {
+            if (conn.replicates(m) and r.state.members[m].status != .streaming) return null;
+        };
+        const holds = conn.holdsNow();
+        if (holdOf(&holds, xid) != null and !fault.mutated("token-held-ok")) return null;
+        return repl_history.tokenPosition(r, &lives, conn.tokenCutOwed(r)) catch null;
     }
 
     /// Record a standby's acknowledged positions (#364):
@@ -8595,7 +8647,7 @@ pub const Conn = struct {
     /// (`BaseIdentity`, #405), which a commit resolution checks before it
     /// applies anything.
     pub fn prepare(conn: *Conn, xid: Xid) PrepareError!void {
-        conn.prep_token = .{ .history_id = @splat(0), .k = 0 };
+        conn.prep_token = null;
         if (c.sqlite3_get_autocommit(conn.db) != 0) return error.Misuse;
         errdefer if (c.sqlite3_get_autocommit(conn.db) == 0) {
             conn.rollbackOpen();
@@ -8841,7 +8893,7 @@ pub const Conn = struct {
     /// (`ProtocolViolation`) (#416). None of these is `unknown`. `Busy`
     /// while a prepare of `xid` runs: ask again.
     pub fn resolveOutcome(conn: *Conn, xid: Xid, commit_it: bool) Error!Resolution {
-        conn.resolve_token = .{ .history_id = @splat(0), .k = 0 };
+        conn.resolve_token = null;
         if (conn.mode != .cwal or conn.role != .writer or conn.replica or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         try conn.settleHold(&xid);
         test_delay.hit("resolve-settled");
@@ -9234,10 +9286,18 @@ pub const Conn = struct {
     /// announced itself before this point may have taken its snapshot
     /// before the change; cut `cut_k + 1` announces after it, so its
     /// snapshot, and every later one, contains it. The producer owes that
-    /// cut (`want_k`). (none, 0) without a source history.
-    fn holdToken(conn: *Conn) repl_history.Position {
-        if (conn.repl == null) return .{ .history_id = @splat(0), .k = 0 };
+    /// cut (`want_k`). Null without a source history, and when no cut can
+    /// contain the change (#418): the history is invalidated, or a member
+    /// has no stream in it. Both show in the page, so the caller, whose
+    /// prepare or resolution is already decided, neither waits for the
+    /// history nor fails because of it.
+    fn holdToken(conn: *Conn) ?repl_history.Position {
+        if (conn.repl == null) return null;
         const sh = &conn.snap.?.repl;
+        const gated = @atomicLoad(u32, &sh.gated, .seq_cst);
+        if (!fault.mutated("token-invalidated-ok")) for (0..max_members) |m| {
+            if (conn.replicates(m) and gated & slotBit(m) == 0) return null;
+        };
         const k = @atomicLoad(u64, &sh.cut_k, .seq_cst) + 1;
         if (!fault.mutated("token-no-want")) repl_source.atomicMax(&sh.want_k, k);
         return .{ .history_id = sh.cut_history, .k = k };

@@ -25,7 +25,7 @@ const Footprint = @import("sqlite.zig").Footprint;
 const Database = zova.Database;
 const Xid = [16]u8;
 
-fn xidOf(n: u8) Xid {
+pub fn xidOf(n: u8) Xid {
     var x: Xid = @splat(0);
     x[0] = 0x5a;
     x[15] = n;
@@ -135,7 +135,7 @@ fn indexOf(set: []const Xid, xid: Xid) ?usize {
 /// `prepared` only outside the open set and with images, a `resolved` only
 /// inside it and with a known outcome. Returns whether `xid` is open after
 /// envelope `upto`.
-fn openAt(db: *Database, upto: u64, xid: Xid) !bool {
+pub fn openAt(db: *Database, upto: u64, xid: Xid) !bool {
     var open: [8]Xid = undefined;
     var n: usize = 0;
     var k: u64 = 1;
@@ -181,7 +181,7 @@ fn retiredExists(main: [:0]const u8, xid: Xid) !bool {
     return exists(try cwal.Conn.retiredSidecarPath(&buf, main, &xid));
 }
 
-fn cut(db: *Database) !u64 {
+pub fn cut(db: *Database) !u64 {
     return cwal_set.replicationCut(db.cwal_conn.?);
 }
 
@@ -391,7 +391,7 @@ fn hookPoint(name: []const u8) void {
     };
 }
 
-fn arm(at: []const u8, run: *const fn () anyerror!void) void {
+pub fn arm(at: []const u8, run: *const fn () anyerror!void) void {
     hook_at = at;
     hook_err = null;
     hook_run = run;
@@ -399,7 +399,7 @@ fn arm(at: []const u8, run: *const fn () anyerror!void) void {
 }
 
 /// Disarm; fail if the hook ran into an error or did not run.
-fn disarm() !void {
+pub fn disarm() !void {
     cwal.test_delay.point_hook = null;
     const missed = hook_run != null;
     hook_run = null;
@@ -875,7 +875,7 @@ fn exitAt(name: []const u8) void {
 
 /// Run `body` in a child that exits at `at` (or at its end, with no
 /// handle closed); fail unless it exited 0.
-fn inChild(main: [:0]const u8, at: []const u8, body: *const fn (main: [:0]const u8) anyerror!void) !void {
+pub fn inChild(main: [:0]const u8, at: []const u8, body: *const fn (main: [:0]const u8) anyerror!void) !void {
     const pid = std.c.fork();
     if (pid < 0) return error.Fork;
     if (pid == 0) {
