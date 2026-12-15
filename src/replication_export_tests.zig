@@ -490,7 +490,7 @@ fn expectFullWidth(node: *const node_state.State) !void {
 }
 
 /// The vector store `vec` of `db` is a file under `<main>-stores/members/`.
-fn expectStoreUnder(db: *Database, main: [:0]const u8) !void {
+pub fn expectStoreUnder(db: *Database, main: [:0]const u8) !void {
     var info = (try db.namedStoreInfo(testing.allocator, .vector, "vec")).?;
     defer info.deinit(testing.allocator);
     var real: [std.c.PATH_MAX]u8 = undefined;
