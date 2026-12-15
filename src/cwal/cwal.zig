@@ -58,6 +58,18 @@ const libc = struct {
 /// False in every build except CWAL's own tests.
 pub const hooks = @import("cwal_options").test_hooks;
 
+/// Test-only (#416): a replication-enabled set prepares, and replication is
+/// enabled over outstanding prepares, before R5 (#418) lifts both refusals.
+/// On only where build.zig's replicated-prepare modules declare the option;
+/// every other build lacks it, and nothing sets it at run time. A function
+/// evaluated at compile time, so that no build without the bypass emits the
+/// option's name (scripts/check-generated-c.sh). Separate from `hooks`, so
+/// that those tests can run mutations.
+pub fn replicatedPreparesOption() bool {
+    const options = @import("cwal_options");
+    return @hasDecl(options, "replicated_prepares_bypass") and options.replicated_prepares_bypass;
+}
+
 fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) std.fmt.BufPrintError![:0]u8 {
     return std.fmt.bufPrintSentinel(buf, fmt, args, 0);
 }

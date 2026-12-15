@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use zova::{
     is_definitely_not_prepared, CommitProtocol, Database, Decision, OpenOptions, PreparedMember,
-    PreparedOutcome, ReplicationOptions, Resolution, Scope, Status,
+    PreparedOutcome, ReplicationOptions, Resolution, Scope, Standby, Status,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -153,5 +153,65 @@ fn prepare_resolve_forget_and_the_busy_points() {
     assert_eq!(
         db.begin_preparable(&main_scope()).unwrap_err().status(),
         Some(Status::PrepareReplicated)
+    );
+}
+
+/// A package build refuses prepared transactions on a replication-enabled
+/// set and a standby, and an enable over an outstanding prepare, whatever
+/// the environment says (#416): the engine's test-only bypass is not in it.
+#[test]
+fn replicated_prepares_stay_refused_with_every_bypass_candidate_set() {
+    // Nextest runs each test in a process of its own.
+    std::env::set_var("CWAL_MUTATE", "prep-replicated-ok");
+    for name in [
+        "REPLICATED_PREPARES_BYPASS",
+        "CWAL_REPLICATED_PREPARES_BYPASS",
+        "ZOVA_REPLICATED_PREPARES_BYPASS",
+    ] {
+        std::env::set_var(name, "1");
+    }
+    let path = temp_path("exposure");
+    let mut db = Database::create(&path).unwrap();
+    db.exec("create table t(x)").unwrap();
+    match db.begin_preparable(&main_scope()) {
+        // Plain WAL: this build has no CWAL.
+        Err(err) if err.status() == Some(Status::Misuse) => {
+            fail_if_cwal_required();
+            return;
+        }
+        other => other.unwrap(),
+    }
+    db.exec("insert into t values (1)").unwrap();
+    let xid = [0x51; 16];
+    db.prepare_transaction(&xid).unwrap();
+    assert_eq!(
+        db.enable_replication(ReplicationOptions::default())
+            .unwrap_err()
+            .status(),
+        Some(Status::Misuse)
+    );
+    db.resolve_prepared(&xid, Decision::Commit).unwrap();
+    db.enable_replication(ReplicationOptions::default())
+        .unwrap();
+    assert_eq!(
+        db.begin_preparable(&main_scope()).unwrap_err().status(),
+        Some(Status::PrepareReplicated)
+    );
+
+    let bootstrap = temp_path("exposure-bootstrap");
+    let standby_path = temp_path("exposure-standby");
+    db.export_bootstrap(&bootstrap, None).unwrap();
+    Standby::create(&standby_path, &bootstrap).unwrap();
+    let mut reader = Database::open_with_options(
+        &standby_path,
+        OpenOptions {
+            read_only: true,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        reader.begin_preparable(&main_scope()).unwrap_err().status(),
+        Some(Status::ReplicationStandby)
     );
 }

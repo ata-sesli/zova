@@ -1638,6 +1638,21 @@ pub const Step = enum {
 /// Test builds only: stop the next transition after this step.
 pub var test_stop: ?Step = null;
 
+/// Whether the refusals that R5 (#418) lifts hold: preparing on a
+/// replication-enabled set, and enabling replication over outstanding
+/// prepares. Always true outside the replicated-prepare tests
+/// (`cwal.replicatedPreparesOption`, #416).
+pub fn refusesReplicatedPrepares() bool {
+    if (comptime available and cwal.replicatedPreparesOption()) return !replicatedPreparesBypass();
+    return true;
+}
+
+/// Compiled only with the bypass. scripts/check-generated-c.sh looks for
+/// its name in the generated C, where it must not be.
+noinline fn replicatedPreparesBypass() bool {
+    return true;
+}
+
 /// `Misuse`, with a detail naming how many, while the set has a prepared
 /// transaction outstanding: a hold or a live sidecar (#401).
 pub fn refuseOutstandingPrepares(conn: *Conn, comptime what: []const u8) Error!void {
@@ -2025,7 +2040,7 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     }
     // Until roadmap item R5, replication carries no prepared transaction
     // (#401, decisions 7.6).
-    try refuseOutstandingPrepares(conn, "replication cannot be enabled");
+    if (refusesReplicatedPrepares()) try refuseOutstandingPrepares(conn, "replication cannot be enabled");
     // Retired sidecars of an earlier history (#411).
     cwal.Conn.removeRetired(conn.paths[0]);
     var initial: repl_state.State = .{ .history_id = undefined };
