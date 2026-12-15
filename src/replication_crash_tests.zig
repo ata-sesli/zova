@@ -2262,6 +2262,12 @@ const CreateScenario = struct {
 /// each time the files recover to a consistent state and the work goes on
 /// (`Scenario.check`). With `mutation`, in the child.
 fn sweepCellPowerLoss(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8, mutation: [:0]const u8) !Stats {
+    return sweepCellPowerLossSeeded(Scenario, fx, label, tags, mutation, 0);
+}
+
+/// `sweepCellPowerLoss` with the seeds after `seed`: which unsynced
+/// operations each crash keeps.
+fn sweepCellPowerLossSeeded(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8, mutation: [:0]const u8, seed: u64) !Stats {
     var stats: Stats = .{};
     var at: u64 = 1;
     while (at <= max_runs) : (at += 1) {
@@ -2275,7 +2281,7 @@ fn sweepCellPowerLoss(comptime Scenario: type, fx: anytype, comptime label: []co
             .{ "CWAL_CRASH_TAG", tags },
             try crashAtEnv(&at_buffer, at),
             .{ "CWAL_POWERLOSS", "1" },
-            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0) },
+            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed + at}, 0) },
             .{ "CWAL_MUTATE", mutation },
         };
         const outcome = runChild(&env, &job);
@@ -2345,10 +2351,21 @@ fn expectCellMutationCaught(comptime Scenario: type, comptime cell: []const u8, 
     var fx: Fixture = undefined;
     try withFixture(&fx);
     defer fx.deinit();
-    if (sweepCellPowerLoss(Scenario, &fx, "", cellTags(cell), mutation)) |_| {
-        std.debug.print("mutation {s} not caught\n", .{mutation});
-        return error.MutationNotCaught;
-    } else |err| if (err == error.SweepTooLong or err == error.ChildFailed) return err;
+    try expectPowerLossCaught(Scenario, &fx, cellTags(cell), mutation);
+}
+
+/// `mutation` makes a power-loss sweep fail. A crash that happens to keep
+/// the unsynced operations hides it, so up to 16 sweeps, each with its own
+/// seeds.
+fn expectPowerLossCaught(comptime Scenario: type, fx: anytype, tags: [:0]const u8, mutation: [:0]const u8) !void {
+    for (0..16) |set| {
+        if (sweepCellPowerLossSeeded(Scenario, fx, "", tags, mutation, set * max_runs)) |_| continue else |err| {
+            if (err == error.SweepTooLong or err == error.ChildFailed) return err;
+            return;
+        }
+    }
+    std.debug.print("mutation {s} not caught\n", .{mutation});
+    return error.MutationNotCaught;
 }
 
 test "A2 archives: power loss, ENOSPC or EIO at each archive operation of a copy and cut recover, and the source cuts again" {
@@ -3243,10 +3260,7 @@ test "#416 mutations: each guard of the record store, the open set, its import a
     var stream: Stream = undefined;
     try stream.init();
     defer stream.deinit();
-    if (sweepCellPowerLoss(RecordApplyScenario, &stream, "", comptime cellTags("prepared"), "prep-record-unsynced")) |_| {
-        std.debug.print("mutation prep-record-unsynced not caught\n", .{});
-        return error.MutationNotCaught;
-    } else |err| if (err == error.SweepTooLong or err == error.ChildFailed) return err;
+    try expectPowerLossCaught(RecordApplyScenario, &stream, comptime cellTags("prepared"), "prep-record-unsynced");
     // What an open relies on without making it durable.
     const open_cases = [_]struct { [:0]const u8, Unsynced }{
         .{ "open-record-unsynced", .record },
