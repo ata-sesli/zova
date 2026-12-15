@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { AsyncDatabase, Database, ZovaError, isDefinitelyNotPrepared } from "../js/index.js";
+import { preparedToken } from "../js/prepared.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -55,7 +56,7 @@ test("prepared transactions: prepare, outcome, list, resolve with retries, forge
     db.beginPreparable({ writes: ["main"] });
     db.exec("insert into t values (1)");
     const xid = new Uint8Array(16).fill(0x51);
-    db.prepareTransaction(xid);
+    expect(db.prepareTransaction(xid)).toEqual({ state: "not_replicated" });
     expect(count(db)).toBe(0);
     expect(db.preparedOutcome(xid)).toBe("prepared");
     const listed = db.preparedTransactions();
@@ -73,8 +74,8 @@ test("prepared transactions: prepare, outcome, list, resolve with retries, forge
       expect(caught(() => other.exec("insert into t values (9)")).code).toBe("ZOVA_BUSY");
       expect(caught(() => db.forgetPrepared(xid)).code).toBe("ZOVA_BUSY");
 
-      expect(db.resolvePrepared(xid, "commit")).toEqual({ outcome: "committed", recorded: true });
-      expect(db.resolvePrepared(xid, "abort")).toEqual({ outcome: "committed", recorded: false });
+      expect(db.resolvePrepared(xid, "commit")).toEqual({ outcome: "committed", recorded: true, token: { state: "not_replicated" } });
+      expect(db.resolvePrepared(xid, "abort")).toEqual({ outcome: "committed", recorded: false, token: { state: "not_replicated" } });
       expect(caught(() => other.exec("insert into t values (9)")).code).toBe("ZOVA_CONFLICT");
       other.rollback();
       other.exec("insert into t values (9)");
@@ -129,7 +130,7 @@ test("prepared transactions: AsyncDatabase resolves, asks, lists and forgets", a
     const listed = await resolver.preparedTransactions();
     expect(listed.map((entry) => [Array.from(entry.xid), entry.installed])).toEqual([[Array.from(xid()), true]]);
     await expect(resolver.forgetPrepared(xid())).rejects.toMatchObject({ code: "ZOVA_BUSY" });
-    expect(await resolver.resolvePrepared(xid(), "abort")).toEqual({ outcome: "aborted", recorded: true });
+    expect(await resolver.resolvePrepared(xid(), "abort")).toEqual({ outcome: "aborted", recorded: true, token: { state: "not_replicated" } });
     expect(await resolver.preparedTransactions()).toEqual([]);
     expect(await resolver.forgetPrepared(xid())).toBe(true);
   } finally {
@@ -139,4 +140,15 @@ test("prepared transactions: AsyncDatabase resolves, asks, lists and forgets", a
   function xid(): Uint8Array {
     return new Uint8Array(16).fill(0x52);
   }
+});
+
+test("a token from a completed prepare never throws, even one this version cannot read", () => {
+  const bytes = new Uint8Array(64).fill(9);
+  const token = preparedToken({ state: "available", token: bytes });
+  if (token.state !== "available") throw new Error(token.state);
+  expect(token.token.toBytes()).toEqual(bytes);
+  // Reading it is a call of its own, and may fail.
+  expect(caught(() => token.token.position()).code).toBe("ZOVA_INVALID_ARGUMENT");
+  expect(preparedToken({ state: "unavailable" })).toEqual({ state: "unavailable" });
+  expect(preparedToken({ state: "not_replicated" })).toEqual({ state: "not_replicated" });
 });

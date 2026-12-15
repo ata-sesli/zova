@@ -101,6 +101,9 @@ pub fn zova_database_replication_status(request: ?*const zova_database_replicati
 }
 
 pub fn statusToAbi(st: zova.Database.ReplicationStatus) zova_replication_status {
+    // R5 (#418), until the engine counts them: both stay 0, which is true
+    // while a replicating set refuses prepares.
+    if (@hasField(zova.Database.ReplicationStatus, "open_prepared_records")) @compileError("the engine counts prepared records: report them");
     return .{
         .enabled = @intFromBool(st.enabled),
         .producer_running = @intFromBool(st.producer_running),
@@ -400,6 +403,17 @@ pub fn zova_standby_positions(standby: ?*zova_standby, out_received: ?*zova_repl
     const positions = handle.standby.positions();
     if (out_received) |out| out.* = positionToAbi(positions.received);
     if (out_applied) |out| out.* = positionToAbi(positions.applied);
+    return .OK;
+}
+
+pub fn zova_standby_open_prepared_records(standby: ?*zova_standby, out_count: ?*u32) callconv(.c) zova_status {
+    const handle = standbyHandle(standby) orelse return .INVALID_ARGUMENT;
+    const out = out_count orelse return .INVALID_ARGUMENT;
+    handle.mutex.lock();
+    defer handle.mutex.unlock();
+    // R5 (#418), until the engine counts them: no source set can prepare.
+    if (@hasDecl(replication.Standby, "openPreparedRecords")) @compileError("the engine counts prepared records: report them");
+    out.* = 0;
     return .OK;
 }
 

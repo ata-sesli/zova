@@ -19,6 +19,7 @@ const zova_prepared_member = types.zova_prepared_member;
 const zova_prepared_resolution = types.zova_prepared_resolution;
 const zova_prepared_transaction = types.zova_prepared_transaction;
 const zova_prepared_xid = types.zova_prepared_xid;
+const zova_replication_token = types.zova_replication_token;
 const zova_status = types.zova_status;
 
 /// The most members a preparable transaction can name: main and every
@@ -57,13 +58,35 @@ pub fn zova_database_begin_preparable(request: ?*const zova_database_begin_prepa
     return okDb(handle);
 }
 
-pub fn zova_database_prepare_transaction(db: ?*zova_database, xid: ?*const zova_prepared_xid) callconv(.c) zova_status {
+/// A `token_state` and its token.
+const Token = struct {
+    state: u32,
+    token: zova_replication_token = .{},
+
+    /// Also what a failed call reports: 0 would claim that the set has no
+    /// history, which a failure does not show.
+    const unavailable: Token = .{ .state = types.ZOVA_PREPARED_TOKEN_UNAVAILABLE };
+};
+
+/// R5 (#418), until the engine returns tokens: a set without a history has
+/// none to give; any other has one that this build cannot name.
+fn placeholderToken(db: *const zova.Database) Token {
+    if (@hasField(zova.PreparedResolution, "token")) @compileError("the engine returns prepare and resolution tokens: use them");
+    return if (db.replicationEnabled()) .unavailable else .{ .state = types.ZOVA_PREPARED_TOKEN_NOT_REPLICATED };
+}
+
+pub fn zova_database_prepare_transaction(db: ?*zova_database, xid: ?*const zova_prepared_xid, out_token: ?*zova_replication_token, out_token_state: ?*u32) callconv(.c) zova_status {
+    if (out_token) |out| out.* = .{};
+    if (out_token_state) |out| out.* = Token.unavailable.state;
     const handle = lockParentHandle(db) orelse return lockFailure(db);
     defer handle.mutex.unlock();
     // A NULL id is an all-zero one: InvalidArgument, and the transaction
     // ends as on any failed prepare.
     const bytes: zova.PreparedXid = if (xid) |id| id.bytes else @splat(0);
     handle.db.prepareTransaction(bytes) catch |err| return failDb(handle, err);
+    const token = placeholderToken(&handle.db);
+    if (out_token) |out| out.* = token.token;
+    if (out_token_state) |out| out.* = token.state;
     return okDb(handle);
 }
 
@@ -92,11 +115,17 @@ pub fn zova_database_resolve_prepared(db: ?*zova_database, xid: ?*const zova_pre
         sized.callerSize(zova_prepared_resolution, out) orelse return failDbStatusString(handle, .INVALID_ARGUMENT, sized.refusal(zova_prepared_resolution))
     else
         0;
-    if (out_resolution) |out| sized.write(zova_prepared_resolution, out, size, .{});
+    if (out_resolution) |out| sized.write(zova_prepared_resolution, out, size, .{ .token_state = Token.unavailable.state });
     const id = xid orelse return failDb(handle, error.InvalidArgument);
     const which = decision(decision_code) orelse return failDb(handle, error.InvalidArgument);
     const resolution = handle.db.resolvePrepared(id.bytes, which) catch |err| return failDb(handle, err);
-    if (out_resolution) |out| sized.write(zova_prepared_resolution, out, size, .{ .outcome = outcomeCode(resolution.outcome), .recorded = @intFromBool(resolution.recorded) });
+    const token = placeholderToken(&handle.db);
+    if (out_resolution) |out| sized.write(zova_prepared_resolution, out, size, .{
+        .outcome = outcomeCode(resolution.outcome),
+        .recorded = @intFromBool(resolution.recorded),
+        .token_state = token.state,
+        .token = token.token,
+    });
     return okDb(handle);
 }
 

@@ -65,10 +65,14 @@ static_assert(std::is_same<decltype(zova_prepared_resolution::recorded), uint8_t
                   std::is_same<decltype(zova_standby_wait_request::out_reached), uint8_t *>::value &&
                   std::is_same<decltype(zova_database_has_changed_request::out_changed), uint8_t *>::value,
               "every boolean is a uint8_t");
-static_assert(sizeof(zova_prepared_resolution) == 12 && offsetof(zova_prepared_resolution, outcome) == 4 &&
+static_assert(sizeof(zova_prepared_resolution) == 80 && offsetof(zova_prepared_resolution, outcome) == 4 &&
                   offsetof(zova_prepared_resolution, recorded) == 8 &&
+                  offsetof(zova_prepared_resolution, token_state) == 12 && offsetof(zova_prepared_resolution, token) == 16 &&
                   sizeof(zova_prepared_transaction) == 17 && offsetof(zova_prepared_transaction, installed) == 16,
               "prepared-transaction result layouts are stable");
+static_assert(ZOVA_PREPARED_TOKEN_NOT_REPLICATED == 0 && ZOVA_PREPARED_TOKEN_AVAILABLE == 1 &&
+                  ZOVA_PREPARED_TOKEN_UNAVAILABLE == 2,
+              "prepared-transaction token states are stable");
 static_assert(ZOVA_PREPARED_XID_LEN == 16 && sizeof(zova_prepared_xid) == 16, "prepared-transaction ids are 16 bytes");
 static_assert(ZOVA_PREPARED_OUTCOME_UNKNOWN == 0 && ZOVA_PREPARED_OUTCOME_PREPARED == 1 &&
                   ZOVA_PREPARED_OUTCOME_COMMITTED == 2 && ZOVA_PREPARED_OUTCOME_ABORTED == 3 &&
@@ -109,13 +113,15 @@ static_assert(ZOVA_REPLICATION_REASON_NONE == 0 && ZOVA_REPLICATION_REASON_COPY_
 static_assert(sizeof(zova_database_set_replication_options_request) == 16 &&
                   offsetof(zova_database_set_replication_options_request, options) == 8,
               "set replication options request layout is stable");
-static_assert(sizeof(zova_replication_status) == 128 && offsetof(zova_replication_status, enabled) == 4 &&
+static_assert(sizeof(zova_replication_status) == 136 && offsetof(zova_replication_status, enabled) == 4 &&
                   offsetof(zova_replication_status, invalidation_reason) == 8 &&
                   offsetof(zova_replication_status, history_id) == 16 && offsetof(zova_replication_status, last_k) == 48 &&
                   offsetof(zova_replication_status, invalidation_time_ms) == 80 &&
                   offsetof(zova_replication_status, history_adoption_pending) == 88 &&
                   offsetof(zova_replication_status, path_adoption_pending) == 92 &&
-                  offsetof(zova_replication_status, main_history_id) == 96,
+                  offsetof(zova_replication_status, main_history_id) == 96 &&
+                  offsetof(zova_replication_status, open_prepared_records) == 128 &&
+                  offsetof(zova_replication_status, retired_prepared_sidecars) == 132,
               "replication status layout is stable");
 static_assert(sizeof(zova_database_replication_status_request) == 16 &&
                   offsetof(zova_database_replication_status_request, out_status) == 8,
@@ -319,11 +325,12 @@ int main() {
         zova_standby_receive(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_standby_apply(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_standby_positions(nullptr, nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_standby_open_prepared_records(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_standby_wait(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_standby_promote(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_commit_token(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_begin_preparable(nullptr) != ZOVA_INVALID_ARGUMENT ||
-        zova_database_prepare_transaction(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_prepare_transaction(nullptr, nullptr, nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_resolve_prepared(nullptr, nullptr, ZOVA_PREPARED_COMMIT, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_prepared_outcome(nullptr, nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_forget_prepared(nullptr, nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||

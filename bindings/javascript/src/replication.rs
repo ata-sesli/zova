@@ -88,6 +88,8 @@ pub struct NativeReplicationStatus {
     pub history_adoption_pending: bool,
     pub main_history_id: Option<String>,
     pub path_adoption_pending: u32,
+    pub open_prepared_records: u32,
+    pub retired_prepared_sidecars: u32,
 }
 
 impl From<zova::ReplicationStatus> for NativeReplicationStatus {
@@ -102,6 +104,8 @@ impl From<zova::ReplicationStatus> for NativeReplicationStatus {
             history_adoption_pending: status.history_adoption_pending,
             main_history_id: status.main_history_id,
             path_adoption_pending: status.path_adoption_pending,
+            open_prepared_records: status.open_prepared_records,
+            retired_prepared_sidecars: status.retired_prepared_sidecars,
             invalidation: status.invalidation.map(|i| NativeReplicationInvalidation {
                 reason: names::invalidation_reason(i.reason),
                 last_valid_k: i.last_valid_k as f64,
@@ -239,6 +243,11 @@ impl NativeStandby {
             received: positions.received.into(),
             applied: positions.applied.into(),
         })
+    }
+
+    #[napi]
+    pub fn open_prepared_records(&self) -> Result<u32> {
+        self.standby()?.open_prepared_records().map_err(zova_error)
     }
 
     /// Waits on the worker thread pool until `which` (`"received"` or

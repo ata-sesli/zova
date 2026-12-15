@@ -148,6 +148,12 @@ pub struct ReplicationStatus {
     /// Store slots whose file the node state routes elsewhere than main's
     /// binding row, until main adopts the path.
     pub path_adoption_pending: u32,
+    /// Prepared transactions open, neither committed nor aborted, in the
+    /// history at `last_k` (at most 8); not how many are held now, which
+    /// [`Database::prepared_transactions`] lists.
+    pub open_prepared_records: u32,
+    /// Prepare files of resolved transactions that wait to be removed.
+    pub retired_prepared_sidecars: u32,
 }
 
 /// An invalidation recorded in a [`ReplicationStatus`].
@@ -181,6 +187,8 @@ impl ReplicationStatus {
             main_history_id: (raw.has_main_history_id != 0)
                 .then(|| history_id_string(&raw.main_history_id)),
             path_adoption_pending: raw.path_adoption_pending,
+            open_prepared_records: raw.open_prepared_records,
+            retired_prepared_sidecars: raw.retired_prepared_sidecars,
         }
     }
 }
@@ -289,6 +297,10 @@ impl CommitToken {
             ));
         }
         Ok(ReplicationPosition::from_raw(&raw))
+    }
+
+    pub(crate) fn from_raw(raw: zova_sys::zova_replication_token) -> Self {
+        Self { bytes: raw.bytes }
     }
 
     fn raw(&self) -> zova_sys::zova_replication_token {
@@ -516,6 +528,8 @@ pub(crate) fn raw_replication_status(
         reserved2: [0; 2],
         path_adoption_pending: 0,
         main_history_id: [0; zova_sys::ZOVA_REPLICATION_HISTORY_ID_LEN],
+        open_prepared_records: 0,
+        retired_prepared_sidecars: 0,
     };
     let request = zova_sys::zova_database_replication_status_request {
         db,
@@ -545,7 +559,7 @@ pub(crate) fn raw_commit_token(
     };
     // SAFETY: the output outlives the synchronous call.
     check(unsafe { zova_sys::zova_database_commit_token(db, &mut raw) })?;
-    Ok(CommitToken { bytes: raw.bytes })
+    Ok(CommitToken::from_raw(raw))
 }
 
 pub(crate) fn raw_export_bootstrap(
@@ -822,6 +836,18 @@ impl Standby {
             received: ReplicationPosition::from_raw(&received),
             applied: ReplicationPosition::from_raw(&applied),
         })
+    }
+
+    /// How many prepared transactions are open, neither committed nor
+    /// aborted, in the history at the applied position (at most 8): those
+    /// that a promotion there leaves in doubt.
+    pub fn open_prepared_records(&self) -> Result<u32> {
+        let mut count = 0;
+        // SAFETY: the output outlives the synchronous call.
+        let status =
+            unsafe { zova_sys::zova_standby_open_prepared_records(self.raw.as_ptr(), &mut count) };
+        check(status, &mut empty_message())?;
+        Ok(count)
     }
 
     /// Wait until the standby's `which` position reaches `token`, or

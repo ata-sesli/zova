@@ -38,6 +38,7 @@ export type {
   PreparedMember,
   PreparedOutcome,
   PreparedResolution,
+  PreparedToken,
   PreparedTransaction,
 } from "./prepared.js";
 export type {

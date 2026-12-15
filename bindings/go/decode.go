@@ -67,6 +67,13 @@ func decodePreparedOutcome(code uint32) (PreparedOutcome, error) {
 		PreparedOutcomeUnknown, PreparedOutcomePrepared, PreparedOutcomeCommitted, PreparedOutcomeAborted)
 }
 
+// decodePreparedTokenState never turns an unknown code into
+// PreparedTokenNotReplicated, which would drop the wait.
+func decodePreparedTokenState(code uint32) (PreparedTokenState, error) {
+	return knownCode("prepared token state", PreparedTokenState(code),
+		PreparedTokenNotReplicated, PreparedTokenAvailable, PreparedTokenUnavailable)
+}
+
 func decodeTrackingRowState(code uint32) (TrackingRowState, error) {
 	return knownCode("tracking row state", TrackingRowState(code), TrackingRowNotRead, TrackingRowPresent, TrackingRowDeleted)
 }

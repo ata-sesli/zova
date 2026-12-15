@@ -872,8 +872,10 @@ pub const zova_replication_status = extern struct {
     reserved2: [2]u8 = @splat(0),
     path_adoption_pending: u32 = 0,
     main_history_id: [ZOVA_REPLICATION_HISTORY_ID_LEN]u8 = @splat('0'),
+    open_prepared_records: u32 = 0,
+    retired_prepared_sidecars: u32 = 0,
 
-    pub const first_release_last_field = "main_history_id";
+    pub const first_release_last_field = "retired_prepared_sidecars";
 };
 
 pub const zova_tracking_budgets = extern struct {
@@ -1178,6 +1180,11 @@ pub const ZOVA_PREPARED_OUTCOME_PREPARED: u32 = 1;
 pub const ZOVA_PREPARED_OUTCOME_COMMITTED: u32 = 2;
 pub const ZOVA_PREPARED_OUTCOME_ABORTED: u32 = 3;
 
+/// Whether a prepare or a resolution came with a replication token (#418).
+pub const ZOVA_PREPARED_TOKEN_NOT_REPLICATED: u32 = 0;
+pub const ZOVA_PREPARED_TOKEN_AVAILABLE: u32 = 1;
+pub const ZOVA_PREPARED_TOKEN_UNAVAILABLE: u32 = 2;
+
 pub const ZOVA_PREPARED_COMMIT: u32 = 1;
 pub const ZOVA_PREPARED_ABORT: u32 = 2;
 
@@ -1199,8 +1206,10 @@ pub const zova_prepared_resolution = extern struct {
     outcome: u32 = ZOVA_PREPARED_OUTCOME_UNKNOWN,
     recorded: u8 = 0,
     reserved: [3]u8 = @splat(0),
+    token_state: u32 = ZOVA_PREPARED_TOKEN_NOT_REPLICATED,
+    token: zova_replication_token = .{},
 
-    pub const first_release_last_field = "reserved";
+    pub const first_release_last_field = "token";
 };
 
 pub const zova_prepared_transaction = extern struct {

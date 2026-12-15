@@ -145,7 +145,7 @@ fn filled(comptime T: type, byte: u8) T {
 
 test "minimum sizes are those of the first release" {
     if (@sizeOf(usize) != 8) return error.SkipZigTest;
-    const released = .{ 32, 40, 128, 144, 64, 12 };
+    const released = .{ 32, 40, 136, 144, 64, 80 };
     inline for (caller_sized, released) |T, size| try testing.expectEqual(@as(usize, size), minimum(T));
     inline for (elements, .{ 40, 56 }) |T, size| try testing.expectEqual(@as(usize, size), minimum(T));
 }

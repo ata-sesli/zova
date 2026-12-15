@@ -9,6 +9,7 @@ import type {
   TrackingReadOptions,
   TrackingStatus,
 } from "./tracking.js";
+import { preparedResolution } from "./prepared.js";
 import { CommitToken } from "./replication.js";
 import { IndexBuild, withRefusal } from "./index-build.js";
 import type { IndexBuildOptions, IndexBuildStatus } from "./index-build.js";
@@ -397,7 +398,7 @@ export class AsyncDatabase {
    * resolve, ask and list here.
    */
   async resolvePrepared(xid: Uint8Array, decision: PreparedDecision): Promise<PreparedResolution> {
-    return (await this.#enqueue(() => this.#native.asyncResolvePrepared(xid, decision))) as PreparedResolution;
+    return preparedResolution(await this.#enqueue(() => this.#native.asyncResolvePrepared(xid, decision)));
   }
 
   /**

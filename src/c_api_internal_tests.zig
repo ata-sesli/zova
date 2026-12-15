@@ -4781,6 +4781,11 @@ test "c api standby handle: create, open, receive, apply, positions and the stan
         var received: c_api_internal.zova_replication_position = .{};
         var applied: c_api_internal.zova_replication_position = .{};
         try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_standby_positions(standby, null, null));
+        var open_records: u32 = 99;
+        try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_standby_open_prepared_records(null, &open_records));
+        try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_standby_open_prepared_records(standby, null));
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_open_prepared_records(standby, &open_records));
+        try std.testing.expectEqual(@as(u32, 0), open_records);
         try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_positions(standby, &received, &applied));
         try std.testing.expectEqualStrings("0123456789abcdeffedcba9876543210", &received.history_id);
         try std.testing.expectEqualStrings("0123456789abcdeffedcba9876543210", &applied.history_id);
@@ -4838,10 +4843,12 @@ test "c api prepared transactions (#410)" {
     const zero: c_api_internal.zova_prepared_xid = .{};
     var outcome: u32 = 99;
     var resolution: c_api_internal.zova_prepared_resolution = .{};
+    var token: c_api_internal.zova_replication_token = .{ .bytes = @splat(7) };
+    var token_state: u32 = 99;
     var forgotten: u8 = 7;
     var count: usize = 0;
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_begin_preparable(null));
-    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_prepare_transaction(null, &xid));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_prepare_transaction(null, &xid, &token, &token_state));
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_resolve_prepared(null, &xid, c_api_internal.ZOVA_PREPARED_COMMIT, null));
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_prepared_outcome(null, &xid, &outcome));
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_forget_prepared(null, &xid, null));
@@ -4875,18 +4882,22 @@ test "c api prepared transactions (#410)" {
     const missing_store = [_]c_api_internal.zova_prepared_member{.{ .member = c_api_internal.ZOVA_PROGRESS_MEMBER_VECTOR_STORE, .name = "nowhere" }};
     try std.testing.expectEqual(zova_status.BOUND_STORE_NOT_FOUND, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &missing_store, .write_count = 1 }));
     // Prepare needs a preparable transaction.
-    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_prepare_transaction(db, &xid));
+    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_prepare_transaction(db, &xid, &token, &token_state));
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_TOKEN_UNAVAILABLE, token_state);
 
     // An all-zero id ends the transaction with nothing prepared.
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &main_member, .write_count = 1 }));
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(1)" }));
-    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_prepare_transaction(db, &zero));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_prepare_transaction(db, &zero, null, null));
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepared_list(db, null, 0, &count));
     try std.testing.expectEqual(@as(usize, 0), count);
 
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &main_member, .write_count = 1 }));
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(2)" }));
-    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepare_transaction(db, &xid));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepare_transaction(db, &xid, &token, &token_state));
+    // No history: nothing to wait for.
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_TOKEN_NOT_REPLICATED, token_state);
+    try std.testing.expectEqual(c_api_internal.zova_replication_token{}, token);
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepared_outcome(db, &xid, &outcome));
     try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_OUTCOME_PREPARED, outcome);
     var listed: [2]c_api_internal.zova_prepared_transaction = undefined;
@@ -4901,9 +4912,12 @@ test "c api prepared transactions (#410)" {
     try std.testing.expectEqual(zova_status.BUSY, c_api_internal.zova_database_forget_prepared(db, &xid, &forgotten));
 
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_resolve_prepared(db, &xid, 0, &resolution));
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_TOKEN_UNAVAILABLE, resolution.token_state);
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_resolve_prepared(db, &xid, c_api_internal.ZOVA_PREPARED_COMMIT, &resolution));
     try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_OUTCOME_COMMITTED, resolution.outcome);
     try std.testing.expectEqual(@as(u8, 1), resolution.recorded);
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_TOKEN_NOT_REPLICATED, resolution.token_state);
+    try std.testing.expectEqual(c_api_internal.zova_replication_token{}, resolution.token);
     // The opposite decision changes nothing and returns the recorded one.
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_resolve_prepared(db, &xid, c_api_internal.ZOVA_PREPARED_ABORT, &resolution));
     try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_OUTCOME_COMMITTED, resolution.outcome);
@@ -4912,7 +4926,7 @@ test "c api prepared transactions (#410)" {
     // A recorded id is in use.
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &main_member, .write_count = 1 }));
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(4)" }));
-    try std.testing.expectEqual(zova_status.PREPARED_ID_IN_USE, c_api_internal.zova_database_prepare_transaction(db, &xid));
+    try std.testing.expectEqual(zova_status.PREPARED_ID_IN_USE, c_api_internal.zova_database_prepare_transaction(db, &xid, null, null));
 
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_forget_prepared(db, &xid, &forgotten));
     try std.testing.expectEqual(@as(u8, 1), forgotten);

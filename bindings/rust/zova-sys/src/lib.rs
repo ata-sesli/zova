@@ -1326,6 +1326,8 @@ pub struct zova_replication_status {
     pub reserved2: [u8; 2],
     pub path_adoption_pending: u32,
     pub main_history_id: [c_char; ZOVA_REPLICATION_HISTORY_ID_LEN],
+    pub open_prepared_records: u32,
+    pub retired_prepared_sidecars: u32,
 }
 
 #[repr(C)]
@@ -1654,6 +1656,9 @@ pub const ZOVA_PREPARED_OUTCOME_UNKNOWN: u32 = 0;
 pub const ZOVA_PREPARED_OUTCOME_PREPARED: u32 = 1;
 pub const ZOVA_PREPARED_OUTCOME_COMMITTED: u32 = 2;
 pub const ZOVA_PREPARED_OUTCOME_ABORTED: u32 = 3;
+pub const ZOVA_PREPARED_TOKEN_NOT_REPLICATED: u32 = 0;
+pub const ZOVA_PREPARED_TOKEN_AVAILABLE: u32 = 1;
+pub const ZOVA_PREPARED_TOKEN_UNAVAILABLE: u32 = 2;
 pub const ZOVA_PREPARED_COMMIT: u32 = 1;
 pub const ZOVA_PREPARED_ABORT: u32 = 2;
 
@@ -1674,12 +1679,14 @@ pub struct zova_database_begin_preparable_request {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct zova_prepared_resolution {
     pub struct_size: u32,
     pub outcome: u32,
     pub recorded: u8,
     pub reserved: [u8; 3],
+    pub token_state: u32,
+    pub token: zova_replication_token,
 }
 
 #[repr(C)]
@@ -2822,6 +2829,10 @@ extern "C" {
         out_received: *mut zova_replication_position,
         out_applied: *mut zova_replication_position,
     ) -> zova_status;
+    pub fn zova_standby_open_prepared_records(
+        standby: *mut zova_standby,
+        out_count: *mut u32,
+    ) -> zova_status;
     pub fn zova_standby_wait(request: *const zova_standby_wait_request) -> zova_status;
     pub fn zova_standby_promote(request: *const zova_standby_promote_request) -> zova_status;
     pub fn zova_database_commit_token(
@@ -2838,6 +2849,8 @@ extern "C" {
     pub fn zova_database_prepare_transaction(
         db: *mut zova_database,
         xid: *const zova_prepared_xid,
+        out_token: *mut zova_replication_token,
+        out_token_state: *mut u32,
     ) -> zova_status;
     pub fn zova_database_resolve_prepared(
         db: *mut zova_database,

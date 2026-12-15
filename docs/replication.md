@@ -344,6 +344,7 @@ and set `struct_size` in it and in `zova_replication_status`.
 | Open or close a standby | `zova_standby_open`, `zova_standby_close` | `replication.Standby.open`, `.close` | — |
 | Receive, apply | `zova_standby_receive`, `zova_standby_apply` | `Standby.receive`, `Standby.apply` | — |
 | Standby positions | `zova_standby_positions` | `Standby.positions` | `standby status` |
+| Open prepared transactions | `zova_standby_open_prepared_records` | `Standby.openPreparedRecords` | `standby status` |
 | Wait for a token | `zova_standby_wait` | `Standby.wait` | — |
 | Promote | `zova_standby_promote` | `Standby.promote` | `standby promote` |
 

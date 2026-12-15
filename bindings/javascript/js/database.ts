@@ -50,12 +50,13 @@ import type {
 import { CommitToken } from "./replication.js";
 import { IndexBuild, withRefusal } from "./index-build.js";
 import type { IndexBuildOptions, IndexBuildStatus } from "./index-build.js";
-import { nativeMembers } from "./prepared.js";
+import { nativeMembers, preparedResolution, preparedToken } from "./prepared.js";
 import type {
   PreparableScope,
   PreparedDecision,
   PreparedOutcome,
   PreparedResolution,
+  PreparedToken,
   PreparedTransaction,
 } from "./prepared.js";
 import type {
@@ -616,9 +617,13 @@ export class Database {
    * bytes); the transaction ends whatever the result. An error for which
    * `isDefinitelyNotPrepared` is false may follow a durable prepare: ask
    * `preparedOutcome(xid)`.
+   *
+   * Returns the prepare's replication token. A prepare never fails because of
+   * its token. `UnknownCodeError` means that a newer native library returned
+   * a token state this binding does not know: the transaction is prepared.
    */
-  prepareTransaction(xid: Uint8Array): void {
-    callNative(() => this.#native.prepareTransaction(xid));
+  prepareTransaction(xid: Uint8Array): PreparedToken {
+    return preparedToken(callNative(() => this.#native.prepareTransaction(xid)));
   }
 
   /**
@@ -632,9 +637,11 @@ export class Database {
    * outcome recorded: restore it); the transaction stays prepared and held.
    * `ZOVA_BUSY` means that a prepare under `xid` is still running, or ended
    * during the call; nothing changed. Retry; it never proves an outcome.
+   * `UnknownCodeError` means that a newer native library returned a code this
+   * binding does not know: the call completed. Ask `preparedOutcome`.
    */
   resolvePrepared(xid: Uint8Array, decision: PreparedDecision): PreparedResolution {
-    return callNative(() => this.#native.resolvePrepared(xid, decision)) as PreparedResolution;
+    return preparedResolution(callNative(() => this.#native.resolvePrepared(xid, decision)));
   }
 
   /**

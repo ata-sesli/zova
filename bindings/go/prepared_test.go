@@ -43,7 +43,11 @@ func TestPreparedTransactionsRoundTripAndBusyPoints(t *testing.T) {
 	must(t, db.BeginPreparable(scope))
 	must(t, db.Exec("insert into t values (1)"))
 	xid := PreparedXID{0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51}
-	must(t, db.PrepareTransaction(xid))
+	token, err := db.PrepareTransaction(xid)
+	must(t, err)
+	if token != (PreparedToken{State: PreparedTokenNotReplicated}) {
+		t.Fatalf("token of a set without replication: %+v", token)
+	}
 	if got := queryInt(t, db, "select count(*) from t"); got != 0 {
 		t.Fatalf("a prepared row is visible: %d", got)
 	}
@@ -93,7 +97,7 @@ func TestPreparedTransactionsRoundTripAndBusyPoints(t *testing.T) {
 	// A recorded id is in use: nothing prepared.
 	must(t, db.BeginPreparable(scope))
 	must(t, db.Exec("insert into t values (2)"))
-	err = db.PrepareTransaction(xid)
+	_, err = db.PrepareTransaction(xid)
 	wantStatus(t, err, StatusPreparedIDInUse, "a reused id")
 	if !IsDefinitelyNotPrepared(err) {
 		t.Fatalf("a reused id may be prepared")

@@ -276,6 +276,7 @@ describe("replication", () => {
       standby.apply();
       expect(await applied).toBe(true);
 
+      expect(standby.openPreparedRecords()).toBe(0);
       const positions = standby.positions();
       expect(positions.applied).toEqual(last);
       db.acknowledge("s1", positions.received, positions.applied);

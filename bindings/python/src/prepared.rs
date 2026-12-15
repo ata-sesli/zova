@@ -42,24 +42,75 @@ pub(crate) fn member(value: &Bound<'_, PyAny>) -> PyResult<zova_rust::PreparedMe
     })
 }
 
+/// The replication token of a prepare or a resolution that succeeded.
+/// `state` is one of:
+///
+/// - "not_replicated": the set has no source history. It never replicated,
+///   stopped, or was promoted and not enabled again. There is nothing to
+///   wait for.
+/// - "available": `token`, a `CommitToken`, covers the operation: wait for it
+///   with `Standby.wait`, or compare its position. It alone proves no
+///   standby receipt and no durability on the source: the envelope it names
+///   may not exist yet.
+/// - "unavailable": the set replicates, but no token can be shown to cover
+///   the operation. Not a failure or an abort, and no statement about
+///   replication: the call's own result stands. `Database.commit_token()`
+///   says why, or gives a token later.
+///
+/// `token` is None unless `state` is "available".
+#[pyclass(name = "PreparedToken", frozen, skip_from_py_object)]
+#[derive(Clone)]
+pub(crate) struct PyPreparedToken {
+    inner: zova_rust::PreparedToken,
+}
+
+#[pymethods]
+impl PyPreparedToken {
+    #[getter]
+    fn state(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    #[getter]
+    fn token(&self) -> Option<crate::replication::PyCommitToken> {
+        self.inner.token().map(Into::into)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("PreparedToken(state='{}')", self.inner.name())
+    }
+}
+
+impl From<zova_rust::PreparedToken> for PyPreparedToken {
+    fn from(inner: zova_rust::PreparedToken) -> Self {
+        Self { inner }
+    }
+}
+
 /// What `Database.resolve_prepared` recorded: `outcome` ("unknown",
-/// "prepared", "committed" or "aborted") after the call, and whether this
-/// call `recorded` it.
+/// "prepared", "committed" or "aborted") after the call, whether this call
+/// `recorded` it, and the `token` that covers it, a `PreparedToken`. A
+/// retry's token may be lower than the first call's. An unknown id leaves
+/// nothing to cover: its state is "unavailable", or "not_replicated" without
+/// a history.
 #[pyclass(name = "PreparedResolution", frozen, skip_from_py_object)]
 pub(crate) struct PyPreparedResolution {
     #[pyo3(get)]
     outcome: &'static str,
     #[pyo3(get)]
     recorded: bool,
+    #[pyo3(get)]
+    token: PyPreparedToken,
 }
 
 #[pymethods]
 impl PyPreparedResolution {
     fn __repr__(&self) -> String {
         format!(
-            "PreparedResolution(outcome='{}', recorded={})",
+            "PreparedResolution(outcome='{}', recorded={}, token={})",
             self.outcome,
-            if self.recorded { "True" } else { "False" }
+            if self.recorded { "True" } else { "False" },
+            self.token.__repr__()
         )
     }
 }
@@ -69,6 +120,7 @@ impl From<zova_rust::PreparedResolution> for PyPreparedResolution {
         Self {
             outcome: resolution.outcome.name(),
             recorded: resolution.recorded,
+            token: resolution.token.into(),
         }
     }
 }

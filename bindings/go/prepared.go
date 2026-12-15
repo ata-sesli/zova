@@ -99,11 +99,58 @@ const (
 	PreparedOutcomeAborted   PreparedOutcome = C.ZOVA_PREPARED_OUTCOME_ABORTED
 )
 
+// PreparedTokenState says whether a prepare or a resolution that succeeded
+// came with a replication token.
+type PreparedTokenState uint32
+
+const (
+	// PreparedTokenNotReplicated: the set has no source history. It never
+	// replicated, stopped, or was promoted and not enabled again. There is
+	// nothing to wait for.
+	PreparedTokenNotReplicated PreparedTokenState = C.ZOVA_PREPARED_TOKEN_NOT_REPLICATED
+	// PreparedTokenAvailable: the token covers the operation: wait for it
+	// with Standby.Wait, or compare its position. It alone proves no standby
+	// receipt and no durability on the source: the envelope it names may not
+	// exist yet.
+	PreparedTokenAvailable PreparedTokenState = C.ZOVA_PREPARED_TOKEN_AVAILABLE
+	// PreparedTokenUnavailable: the set replicates, but no token can be shown
+	// to cover the operation. Not a failure or an abort, and no statement
+	// about replication: the call's own result stands. DB.CommitToken says
+	// why, or gives a token later.
+	PreparedTokenUnavailable PreparedTokenState = C.ZOVA_PREPARED_TOKEN_UNAVAILABLE
+)
+
+// PreparedToken is the replication token of a prepare or a resolution that
+// succeeded. Token is set only when State is PreparedTokenAvailable. One
+// returned with an error means nothing.
+type PreparedToken struct {
+	State PreparedTokenState
+	Token CommitToken
+}
+
+func preparedTokenFromC(state C.uint32_t, raw *C.zova_replication_token) (PreparedToken, error) {
+	// With an error the state must not read as "not replicated".
+	token := PreparedToken{State: PreparedTokenUnavailable}
+	known, err := decodePreparedTokenState(uint32(state))
+	if err != nil {
+		return token, err
+	}
+	token.State = known
+	if known == PreparedTokenAvailable {
+		C.memcpy(unsafe.Pointer(&token.Token[0]), unsafe.Pointer(&raw.bytes[0]), CommitTokenLen)
+	}
+	return token, nil
+}
+
 // PreparedResolution is what ResolvePrepared recorded: the outcome after
-// the call, and whether this call recorded it.
+// the call, whether this call recorded it, and the token that covers it. A
+// retry's token may be lower than the first call's. An unknown id leaves
+// nothing to cover: PreparedTokenUnavailable, or PreparedTokenNotReplicated
+// without a history.
 type PreparedResolution struct {
 	Outcome  PreparedOutcome
 	Recorded bool
+	Token    PreparedToken
 }
 
 // PreparedTransaction is an outstanding prepared transaction. Installed is
@@ -190,12 +237,26 @@ func (db *DB) BeginPreparable(scope PreparableScope) error {
 
 // PrepareTransaction prepares the open preparable transaction as xid; the
 // transaction ends whatever the result. See IsDefinitelyNotPrepared.
-func (db *DB) PrepareTransaction(xid PreparedXID) error {
-	return db.withLock(func() error {
+//
+// It returns the prepare's replication token. A prepare never fails because
+// of its token. An *UnknownCodeError means that a newer native library
+// returned a token state this binding does not know: the transaction is
+// prepared.
+func (db *DB) PrepareTransaction(xid PreparedXID) (PreparedToken, error) {
+	token := PreparedToken{State: PreparedTokenUnavailable}
+	err := db.withLock(func() error {
 		var arena cArena
 		defer arena.free()
-		return statusFromDB(db, C.zova_database_prepare_transaction(db.ptr, arena.preparedXID(xid)))
+		raw := (*C.zova_replication_token)(arena.alloc(1, unsafe.Sizeof(C.zova_replication_token{})))
+		state := (*C.uint32_t)(arena.alloc(1, unsafe.Sizeof(C.uint32_t(0))))
+		if err := statusFromDB(db, C.zova_database_prepare_transaction(db.ptr, arena.preparedXID(xid), raw, state)); err != nil {
+			return err
+		}
+		var err error
+		token, err = preparedTokenFromC(*state, raw)
+		return err
 	})
+	return token, err
 }
 
 // ResolvePrepared records decision for xid and releases its holds. A retry
@@ -212,8 +273,12 @@ func (db *DB) PrepareTransaction(xid PreparedXID) error {
 //     file is restored.
 //   - StatusBusy: a prepare under xid is still running, or ended during the
 //     call. Nothing changed. Retry; it never proves an outcome.
+//
+// An *UnknownCodeError means that a newer native library returned a code this
+// binding does not know: the call completed. Ask PreparedOutcome. The
+// resolution returned with an error means nothing.
 func (db *DB) ResolvePrepared(xid PreparedXID, decision PreparedDecision) (PreparedResolution, error) {
-	var resolution PreparedResolution
+	resolution := PreparedResolution{Token: PreparedToken{State: PreparedTokenUnavailable}}
 	err := db.withLock(func() error {
 		var arena cArena
 		defer arena.free()
@@ -226,7 +291,11 @@ func (db *DB) ResolvePrepared(xid PreparedXID, decision PreparedDecision) (Prepa
 		if err != nil {
 			return err
 		}
-		resolution = PreparedResolution{Outcome: outcome, Recorded: out.recorded != 0}
+		token, err := preparedTokenFromC(out.token_state, &out.token)
+		if err != nil {
+			return err
+		}
+		resolution = PreparedResolution{Outcome: outcome, Recorded: out.recorded != 0, Token: token}
 		return nil
 	})
 	return resolution, err

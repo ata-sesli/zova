@@ -305,7 +305,7 @@ test "a refused struct_size leaves a prepared transaction in doubt" {
     const xid: abi.zova_prepared_xid = .{ .bytes = @splat(7) };
     try testing.expectEqual(status.OK, abi.zova_database_begin_preparable(&.{ .db = set.db, .writes = &main_member, .write_count = 1 }));
     try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "insert into t(v) values(1)" }));
-    try testing.expectEqual(status.OK, abi.zova_database_prepare_transaction(set.db, &xid));
+    try testing.expectEqual(status.OK, abi.zova_database_prepare_transaction(set.db, &xid, null, null));
 
     var buffer: Guarded(abi.zova_prepared_resolution) = .{};
     var outcome: u32 = 99;
@@ -322,6 +322,8 @@ test "a refused struct_size leaves a prepared transaction in doubt" {
     try testing.expectEqual(status.OK, abi.zova_database_resolve_prepared(set.db, &xid, abi.ZOVA_PREPARED_COMMIT, later));
     try testing.expectEqual(abi.ZOVA_PREPARED_OUTCOME_COMMITTED, later.outcome);
     try testing.expectEqual(@as(u8, 1), later.recorded);
+    try testing.expectEqual(abi.ZOVA_PREPARED_TOKEN_NOT_REPLICATED, later.token_state);
+    try testing.expectEqual(abi.zova_replication_token{}, later.token);
     try testing.expect(buffer.tailUntouched());
 }
 
@@ -357,7 +359,7 @@ test "calls that need CWAL say so on a build without it" {
     var outcome: u32 = 0;
     var count: usize = 0;
     try testing.expectEqual(unsupported, abi.zova_database_begin_preparable(&.{ .db = set.db, .writes = &main_member, .write_count = 1 }));
-    try testing.expectEqual(unsupported, abi.zova_database_prepare_transaction(set.db, &xid));
+    try testing.expectEqual(unsupported, abi.zova_database_prepare_transaction(set.db, &xid, null, null));
     try testing.expectEqual(unsupported, abi.zova_database_resolve_prepared(set.db, &xid, abi.ZOVA_PREPARED_COMMIT, null));
     try testing.expectEqual(unsupported, abi.zova_database_prepared_outcome(set.db, &xid, &outcome));
     try testing.expectEqual(unsupported, abi.zova_database_forget_prepared(set.db, &xid, null));

@@ -42,7 +42,11 @@ pub(crate) fn replication_options(
 /// commit that never waits; a busy main or a prepared transaction holding
 /// it defers it); `main_history_id` is main's own id, None when it has none.
 /// `path_adoption_pending` is a mask of store slots whose file the node
-/// state routes elsewhere than main's binding row.
+/// state routes elsewhere than main's binding row. `open_prepared_records`
+/// is how many prepared transactions are open, neither committed nor aborted,
+/// in the history at `last_k` (at most 8); not how many are held now, which
+/// `Database.prepared_transactions()` lists. `retired_prepared_sidecars` is
+/// how many prepare files of resolved transactions wait to be removed.
 #[pyclass(name = "ReplicationStatus", frozen, skip_from_py_object)]
 pub(crate) struct PyReplicationStatus {
     #[pyo3(get)]
@@ -71,6 +75,10 @@ pub(crate) struct PyReplicationStatus {
     main_history_id: Option<String>,
     #[pyo3(get)]
     path_adoption_pending: u32,
+    #[pyo3(get)]
+    open_prepared_records: u32,
+    #[pyo3(get)]
+    retired_prepared_sidecars: u32,
 }
 
 #[pymethods]
@@ -103,6 +111,8 @@ impl From<zova_rust::ReplicationStatus> for PyReplicationStatus {
             history_adoption_pending: status.history_adoption_pending,
             main_history_id: status.main_history_id,
             path_adoption_pending: status.path_adoption_pending,
+            open_prepared_records: status.open_prepared_records,
+            retired_prepared_sidecars: status.retired_prepared_sidecars,
         }
     }
 }
@@ -339,6 +349,13 @@ impl PyStandby {
     fn positions(&self) -> PyResult<(PyReplicationPosition, PyReplicationPosition)> {
         let positions = self.standby()?.positions().map_err(zova_error)?;
         Ok((positions.received.into(), positions.applied.into()))
+    }
+
+    /// How many prepared transactions are open, neither committed nor
+    /// aborted, in the history at the applied position (at most 8): those
+    /// that a promotion there leaves in doubt.
+    fn open_prepared_records(&self) -> PyResult<u32> {
+        self.standby()?.open_prepared_records().map_err(zova_error)
     }
 
     /// Wait until the standby's `which` position (`"received"` or

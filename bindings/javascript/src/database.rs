@@ -876,12 +876,17 @@ impl NativeDatabase {
     }
 
     #[napi]
-    pub fn prepare_transaction(&self, xid: Uint8Array) -> Result<()> {
+    pub fn prepare_transaction(
+        &self,
+        xid: Uint8Array,
+    ) -> Result<crate::prepared::NativePreparedToken> {
         let xid = crate::prepared::xid(&xid)?;
-        self.state
+        Ok(self
+            .state
             .database()?
             .prepare_transaction(&xid)
-            .map_err(zova_error)
+            .map_err(zova_error)?
+            .into())
     }
 
     #[napi]

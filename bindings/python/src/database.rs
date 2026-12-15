@@ -857,9 +857,21 @@ impl PyDatabase {
     /// `is_definitely_not_prepared` is False may follow a prepare that
     /// became durable: ask `prepared_outcome(xid)` (from a new handle after
     /// `ZOVA_COMMIT_SET_BROKEN`) and resolve a prepared one.
-    pub(crate) fn prepare_transaction(&mut self, xid: &[u8]) -> PyResult<()> {
+    ///
+    /// Returns the prepare's replication token, a `PreparedToken`. A prepare
+    /// never fails because of its token. `UnknownCodeError` means that a
+    /// newer native library returned a token state this binding does not
+    /// know: the transaction is prepared.
+    pub(crate) fn prepare_transaction(
+        &mut self,
+        xid: &[u8],
+    ) -> PyResult<crate::prepared::PyPreparedToken> {
         let xid = crate::prepared::xid(xid)?;
-        self.db_mut()?.prepare_transaction(&xid).map_err(zova_error)
+        Ok(self
+            .db_mut()?
+            .prepare_transaction(&xid)
+            .map_err(zova_error)?
+            .into())
     }
 
     /// Alpha (#410): record `decision` ("commit" or "abort") for `xid` and
@@ -874,7 +886,9 @@ impl PyDatabase {
     /// outcome recorded: restore it); the transaction stays prepared and
     /// held. `ZOVA_BUSY` means that a prepare under `xid` is still running,
     /// or ended during the call; nothing changed. Retry; it never proves an
-    /// outcome.
+    /// outcome. `UnknownCodeError` means that a newer native library returned
+    /// a code this binding does not know: the call completed. Ask
+    /// `prepared_outcome`.
     pub(crate) fn resolve_prepared(
         &mut self,
         xid: &[u8],

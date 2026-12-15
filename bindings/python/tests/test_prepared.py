@@ -36,7 +36,8 @@ def test_prepared_transaction_round_trip_and_busy_points(tmp_path):
         db.begin_preparable(["main"])
         db.exec("insert into t values (1)")
         xid = bytes([0x51]) * 16
-        db.prepare_transaction(xid)
+        token = db.prepare_transaction(xid)
+        assert (token.state, token.token) == ("not_replicated", None)
         assert _count(db) == 0
         assert db.prepared_outcome(xid) == "prepared"
         listed = db.prepared_transactions()
@@ -55,6 +56,7 @@ def test_prepared_transaction_round_trip_and_busy_points(tmp_path):
 
             first = db.resolve_prepared(xid, "commit")
             assert (first.outcome, first.recorded) == ("committed", True)
+            assert (first.token.state, first.token.token) == ("not_replicated", None)
             retry = db.resolve_prepared(xid, "abort")
             assert (retry.outcome, retry.recorded) == ("committed", False)
             # After resolution the same OCC transaction conflicts; a new one
