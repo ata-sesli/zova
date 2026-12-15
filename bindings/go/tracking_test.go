@@ -37,6 +37,11 @@ func TestTrackingPagesAcknowledgeASafeBoundary(t *testing.T) {
 	must(t, db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"))
 	must(t, db.TrackTable("t", testTrackingBudgets))
 	wantStatus(t, db.TrackTable("t", testTrackingBudgets), StatusTrackingAlreadyTracked, "track twice")
+	unread, err := db.TrackingStatus("t", false)
+	must(t, err)
+	if len(unread.Consumers) != 0 {
+		t.Fatalf("consumers before any registered: %#v", unread.Consumers)
+	}
 	revision, err := db.RegisterTrackingConsumer("t", "c", TrackingConsumerOptions{})
 	must(t, err)
 	if revision != 0 {

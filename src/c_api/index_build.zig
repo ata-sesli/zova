@@ -14,6 +14,7 @@ const lockDatabaseCallInTurn = @import("handles.zig").lockDatabaseCallInTurn;
 const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
 const lockFailure = @import("handles.zig").lockFailure;
 const okDb = @import("errors.zig").okDb;
+const sized = @import("sized.zig");
 const types = @import("types.zig");
 const zova_index_build = types.zova_index_build;
 const zova_index_build_list = types.zova_index_build_list;
@@ -41,14 +42,17 @@ fn text(value: ?[*:0]const u8) ?[]const u8 {
     return if (value) |v| std.mem.span(v) else null;
 }
 
-const bad_options = "max_duty_percent must be 1 to 100 (0 selects the default), reserved0 must be 0, and budgets without keys must be all 0";
+const bad_options = "max_duty_percent must be 1 to 100 (0 selects the default), and budgets without keys must be all 0";
 
-fn optionsFromAbi(options: ?*const zova_index_build_options) ?Database.IndexBuildOptions {
+fn optionsFromAbi(handle: *DatabaseHandle, options: ?*const zova_index_build_options) error{Refused}!Database.IndexBuildOptions {
     var out: Database.IndexBuildOptions = .{};
-    const o = options orelse return out;
-    if (o.max_duty_percent > 100 or o.reserved0 != 0) return null;
+    const o = sized.read(zova_index_build_options, options orelse return out) catch |err| return refuseOptions(handle, switch (err) {
+        error.Size => sized.refusal(zova_index_build_options),
+        error.UnknownFields => sized.unknownFields(zova_index_build_options),
+    });
+    if (o.max_duty_percent > 100) return refuseOptions(handle, bad_options);
     // Keys 0 selects the default budgets, all of them.
-    if (o.budgets.keys == 0 and (o.budgets.bytes != 0 or o.budgets.retained_multiplier != 0 or o.budgets.reclaimable_multiplier != 0)) return null;
+    if (o.budgets.keys == 0 and (o.budgets.bytes != 0 or o.budgets.retained_multiplier != 0 or o.budgets.reclaimable_multiplier != 0)) return refuseOptions(handle, bad_options);
     if (o.batch_budget_us != 0) out.batch_budget_us = o.batch_budget_us;
     if (o.max_duty_percent != 0) out.max_duty_percent = @intCast(o.max_duty_percent);
     if (o.max_snapshots != 0) out.max_snapshots = o.max_snapshots;
@@ -59,6 +63,11 @@ fn optionsFromAbi(options: ?*const zova_index_build_options) ?Database.IndexBuil
         .reclaimable_multiplier = if (o.budgets.reclaimable_multiplier == 0) 1 else o.budgets.reclaimable_multiplier,
     };
     return out;
+}
+
+fn refuseOptions(handle: *DatabaseHandle, message: []const u8) error{Refused} {
+    _ = failDbStatusString(handle, .INVALID_ARGUMENT, message);
+    return error.Refused;
 }
 
 fn violationAt(at: Database.IndexBuildViolation.At) u32 {
@@ -116,7 +125,7 @@ pub fn zova_database_start_index_build(request: ?*const types.zova_database_star
     out.* = null;
     if (req.out_violation) |v| v.* = .{};
     const sql = text(req.sql) orelse return failDb(handle, error.InvalidArgument);
-    const options = optionsFromAbi(req.options) orelse return failDbStatusString(handle, .INVALID_ARGUMENT, bad_options);
+    const options = optionsFromAbi(handle, req.options) catch return .INVALID_ARGUMENT;
     var early: ?Database.IndexBuildViolation = null;
     defer if (early) |*v| v.deinit(allocator);
     const build = handle.db.startIndexBuild(allocator, sql, options, &early) catch |err| {
@@ -137,7 +146,7 @@ fn openBuild(request: ?*const types.zova_database_index_build_request, comptime 
     const out = req.out_build orelse return failDb(handle, error.InvalidArgument);
     out.* = null;
     const name = text(req.name) orelse return failDb(handle, error.InvalidArgument);
-    const options = optionsFromAbi(req.options) orelse return failDbStatusString(handle, .INVALID_ARGUMENT, bad_options);
+    const options = optionsFromAbi(handle, req.options) catch return .INVALID_ARGUMENT;
     const build = (if (cancel)
         handle.db.cancelIndexBuild(allocator, name, options)
     else
@@ -177,8 +186,9 @@ pub fn zova_index_build_get_progress(build: ?*zova_index_build, out_progress: ?*
     lockDatabaseCall(h.db);
     defer h.db.mutex.unlock();
     const out = out_progress orelse return failDb(h.db, error.InvalidArgument);
+    const size = sized.callerSize(zova_index_build_progress, out) orelse return failDbStatusString(h.db, .INVALID_ARGUMENT, sized.refusal(zova_index_build_progress));
     const p = h.build.progress();
-    out.* = .{
+    sized.write(zova_index_build_progress, out, size, .{
         .phase = switch (p.phase) {
             .building => types.ZOVA_INDEX_BUILD_BUILDING,
             .validating => types.ZOVA_INDEX_BUILD_VALIDATING,
@@ -193,7 +203,7 @@ pub fn zova_index_build_get_progress(build: ?*zova_index_build, out_progress: ?*
         .snapshots = p.snapshots,
         .backlog_entries = p.backlog_entries,
         .cancel_entries = p.cancel_entries,
-    };
+    });
     return okDb(h.db);
 }
 
@@ -231,24 +241,39 @@ fn stateToAbi(state: Database.IndexBuildState) u32 {
     };
 }
 
-/// A list's strings and array, in an arena.
+/// What a list owns: the array, its elements and every string.
 const ListBox = struct {
     arena: std.heap.ArenaAllocator,
+
+    fn destroy(box: *ListBox) void {
+        const gpa = box.arena.child_allocator;
+        box.arena.deinit();
+        gpa.destroy(box);
+    }
 };
 
-fn listToAbi(box: *ListBox, list: []const Database.IndexBuildStatus) !zova_index_build_list {
+fn listToAbi(gpa: std.mem.Allocator, list: []const Database.IndexBuildStatus) std.mem.Allocator.Error!zova_index_build_list {
+    // An empty list owns nothing.
+    if (list.len == 0) return .{};
+    const box = try gpa.create(ListBox);
+    box.* = .{ .arena = .init(gpa) };
+    errdefer box.destroy();
     const arena = box.arena.allocator();
-    const builds = try arena.alloc(zova_index_build_status, @max(list.len, 1));
-    for (list, builds[0..list.len]) |st, *o| o.* = .{
-        .name = (try arena.dupeSentinel(u8, st.name, 0)).ptr,
-        .table = (try arena.dupeSentinel(u8, st.table, 0)).ptr,
-        .target_sql = (try arena.dupeSentinel(u8, st.target_sql, 0)).ptr,
-        .index_sql = if (st.index_sql) |t| (try arena.dupeSentinel(u8, t, 0)).ptr else null,
-        .state = stateToAbi(st.state),
-        .unique = @intFromBool(st.unique),
-        .batches = st.batches,
-    };
-    return .{ .builds = builds.ptr, .len = list.len, .internal = box };
+    const builds = try arena.alloc(*const zova_index_build_status, list.len);
+    for (list, builds) |st, *slot| {
+        const element = try arena.create(zova_index_build_status);
+        element.* = .{
+            .name = (try arena.dupeSentinel(u8, st.name, 0)).ptr,
+            .table = (try arena.dupeSentinel(u8, st.table, 0)).ptr,
+            .target_sql = (try arena.dupeSentinel(u8, st.target_sql, 0)).ptr,
+            .index_sql = if (st.index_sql) |t| (try arena.dupeSentinel(u8, t, 0)).ptr else null,
+            .state = stateToAbi(st.state),
+            .unique = @intFromBool(st.unique),
+            .batches = st.batches,
+        };
+        slot.* = element;
+    }
+    return .{ .builds = builds.ptr, .len = builds.len, .internal = box };
 }
 
 pub fn zova_database_list_index_builds(request: ?*const types.zova_database_list_index_builds_request) callconv(.c) zova_status {
@@ -270,13 +295,7 @@ pub fn zova_database_list_index_builds(request: ?*const types.zova_database_list
         for (list) |*st| st.deinit(allocator);
         if (req.name == null) allocator.free(list);
     }
-    const box = allocator.create(ListBox) catch |err| return failDb(handle, err);
-    box.* = .{ .arena = .init(allocator) };
-    out.* = listToAbi(box, list) catch |err| {
-        box.arena.deinit();
-        allocator.destroy(box);
-        return failDb(handle, err);
-    };
+    out.* = listToAbi(allocator, list) catch |err| return failDb(handle, err);
     return okDb(handle);
 }
 
@@ -284,8 +303,36 @@ pub fn zova_index_build_list_free(list: ?*zova_index_build_list) callconv(.c) vo
     const l = list orelse return;
     if (l.internal) |internal| {
         const box: *ListBox = @ptrCast(@alignCast(internal));
-        box.arena.deinit();
-        allocator.destroy(box);
+        box.destroy();
     }
     l.* = .{};
+}
+
+test "an index build list is released whole, also when memory runs out" {
+    const Build = struct {
+        fn run(gpa: std.mem.Allocator, list: []const Database.IndexBuildStatus) !void {
+            const out = try listToAbi(gpa, list);
+            const box: *ListBox = @ptrCast(@alignCast(out.internal.?));
+            defer box.destroy();
+            try std.testing.expectEqual(list.len, out.len);
+            for (list, out.builds.?[0..out.len]) |st, element| {
+                try std.testing.expectEqual(@as(u32, @sizeOf(zova_index_build_status)), element.struct_size);
+                try std.testing.expectEqualStrings(st.name, std.mem.span(element.name.?));
+                try std.testing.expectEqual(st.index_sql == null, element.index_sql == null);
+            }
+        }
+    };
+    var list: [40]Database.IndexBuildStatus = undefined;
+    for (&list, 0..) |*st, i| st.* = .{
+        .name = @constCast("an index with a name of some length"),
+        .table = @constCast("rows"),
+        .target_sql = @constCast("create index i on rows(v)"),
+        .index_sql = if (i % 2 == 0) @constCast("create index i on rows(v) where id <= 9") else null,
+        .state = .incomplete,
+        .unique = false,
+        .batches = 1,
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Build.run, .{@as([]const Database.IndexBuildStatus, &list)});
+    const empty = try listToAbi(std.testing.allocator, &.{});
+    try std.testing.expectEqual(zova_index_build_list{}, empty);
 }

@@ -44,6 +44,7 @@
 use crate::bound_store::StoreKind;
 use crate::database::cstring;
 use crate::error::{Error, Result, Status};
+use crate::sized::struct_size;
 use crate::Database;
 use std::ffi::CString;
 use std::ptr;
@@ -286,7 +287,10 @@ pub(crate) fn raw_resolve_prepared(
         PreparedDecision::Commit => zova_sys::ZOVA_PREPARED_COMMIT,
         PreparedDecision::Abort => zova_sys::ZOVA_PREPARED_ABORT,
     };
-    let mut out = zova_sys::zova_prepared_resolution::default();
+    let mut out = zova_sys::zova_prepared_resolution {
+        struct_size: struct_size::<zova_sys::zova_prepared_resolution>(),
+        ..Default::default()
+    };
     // SAFETY: the id and the output outlive the synchronous call.
     check(unsafe { zova_sys::zova_database_resolve_prepared(db, &raw, code, &mut out) })?;
     Ok(PreparedResolution {

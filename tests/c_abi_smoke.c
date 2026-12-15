@@ -4103,6 +4103,89 @@ int main(int argc, char **argv) {
                       ZOVA_INVALID_ARGUMENT, "pool refuses in-memory databases");
     }
 
+    /* Structs that can grow: the caller's size decides what is written, and a
+     * list is an array of pointers that one free releases. */
+    {
+        zova_database *mem = NULL;
+        expect_status(zova_database_create_memory(&(zova_database_create_memory_request){
+                          .out_db = &mem,
+                          .out_error_message = &open_message,
+                      }),
+                      ZOVA_OK,
+                      "create database for sized structs");
+        expect_status(zova_database_exec(&(zova_database_exec_request){
+                          .db = mem,
+                          .sql = "create table t(id integer primary key, v text)",
+                      }),
+                      ZOVA_OK,
+                      "create tracked table");
+        expect_status(zova_database_track_table(&(zova_database_tracking_budgets_request){
+                          .db = mem,
+                          .table = "t",
+                          .budgets = {.keys = 1000, .bytes = 1 << 20},
+                      }),
+                      ZOVA_OK,
+                      "track table");
+
+        struct {
+            zova_tracking_status status;
+            unsigned char guard[16];
+        } larger;
+        memset(&larger, 0, sizeof(larger));
+        memset(larger.guard, 0x5a, sizeof(larger.guard));
+        const zova_database_tracking_status_request request = {
+            .db = mem,
+            .table = "t",
+            .out_status = &larger.status,
+        };
+        zova_tracking_status_free(&larger.status); /* zeroed: nothing to free */
+        larger.status.struct_size = sizeof(zova_tracking_status) - 1;
+        expect_status(zova_database_tracking_status(&request), ZOVA_INVALID_ARGUMENT, "tracking status below the minimum size");
+        zova_tracking_status_free(&larger.status); /* refused: nothing to free */
+        larger.status.struct_size = sizeof(larger);
+        expect_status(zova_database_tracking_status(&request), ZOVA_OK, "tracking status in a larger struct");
+        if (larger.status.struct_size != sizeof(larger) || larger.status.consumers != NULL ||
+            larger.status.consumer_count != 0 || strcmp(larger.status.table, "t") != 0) {
+            fprintf(stderr, "tracking status without consumers: wrong fields\n");
+            return 1;
+        }
+        for (size_t i = 0; i < sizeof(larger.guard); i++) {
+            if (larger.guard[i] != 0x5a) {
+                fprintf(stderr, "tracking status wrote past its own fields\n");
+                return 1;
+            }
+        }
+        zova_tracking_status_free(&larger.status);
+
+        const char *names[] = {"a", "b"};
+        for (size_t i = 0; i < 2; i++) {
+            int64_t revision = -1;
+            expect_status(zova_database_register_tracking_consumer(&(zova_database_register_tracking_consumer_request){
+                              .db = mem,
+                              .table = "t",
+                              .consumer = names[i],
+                              .out_revision = &revision,
+                          }),
+                          ZOVA_OK,
+                          "register consumer");
+        }
+        expect_status(zova_database_tracking_status(&request), ZOVA_OK, "tracking status with consumers");
+        if (larger.status.consumer_count != 2) {
+            fprintf(stderr, "tracking status: wrong consumer count\n");
+            return 1;
+        }
+        for (size_t i = 0; i < 2; i++) {
+            const zova_tracking_consumer_status *consumer = larger.status.consumers[i];
+            if (consumer->struct_size != sizeof(*consumer) || strcmp(consumer->name, names[i]) != 0) {
+                fprintf(stderr, "tracking status: wrong consumer\n");
+                return 1;
+            }
+        }
+        zova_tracking_status_free(&larger.status);
+        zova_tracking_status_free(&larger.status); /* again: nothing to free */
+        expect_status(zova_database_close(mem), ZOVA_OK, "close database for sized structs");
+    }
+
     /* In-memory mode: create_memory is fully usable and backup can persist it. */
     {
         zova_database *mem = NULL;

@@ -322,6 +322,9 @@ The costs that follow from the design are:
 
 ## API names
 
+In C, pass `zova_replication_options` by pointer (NULL selects every default)
+and set `struct_size` in it and in `zova_replication_status`.
+
 | Operation | C ABI | Zig | CLI (`zova replication ...`) |
 |---|---|---|---|
 | Enable | `zova_database_enable_replication` | `Database.enableReplication` | `enable` |

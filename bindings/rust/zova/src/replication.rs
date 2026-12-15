@@ -9,6 +9,7 @@
 use crate::database::{cstring, empty_message, path_to_cstring, take_message};
 use crate::error::{Error, Result};
 use crate::object::{empty_buffer, take_buffer};
+use crate::sized::struct_size;
 use crate::Database;
 use std::path::Path;
 use std::ptr::{self, NonNull};
@@ -310,8 +311,10 @@ pub struct StandbyPositions {
 impl ReplicationOptions {
     pub(crate) fn to_raw(self) -> zova_sys::zova_replication_options {
         zova_sys::zova_replication_options {
+            struct_size: struct_size::<zova_sys::zova_replication_options>(),
             policy: self.policy.code(),
             min_cut_interval_ms: self.min_cut_interval_ms,
+            reserved0: 0,
             copy_lag_limit_bytes: self.copy_lag_limit_bytes,
             retention_limit_bytes: self.retention_limit_bytes,
         }
@@ -330,11 +333,12 @@ impl Database {
     /// plain WAL set fails with [`crate::Status::Misuse`] (enable CWAL first).
     /// An enabled set is left as it is.
     pub fn enable_replication(&mut self, options: ReplicationOptions) -> Result<()> {
+        let options = options.to_raw();
         let request = zova_sys::zova_database_enable_replication_request {
             db: self.raw_ptr(),
-            options: options.to_raw(),
+            options: &options,
         };
-        // SAFETY: the request outlives the synchronous call.
+        // SAFETY: the request and options outlive the synchronous call.
         self.status(unsafe { zova_sys::zova_database_enable_replication(&request) })
     }
 
@@ -473,11 +477,12 @@ pub(crate) fn raw_set_replication_options(
     options: ReplicationOptions,
     check: impl FnOnce(i32) -> Result<()>,
 ) -> Result<()> {
+    let options = options.to_raw();
     let request = zova_sys::zova_database_set_replication_options_request {
         db,
-        options: options.to_raw(),
+        options: &options,
     };
-    // SAFETY: the request outlives the synchronous call.
+    // SAFETY: the request and options outlive the synchronous call.
     check(unsafe { zova_sys::zova_database_set_replication_options(&request) })
 }
 
@@ -486,11 +491,13 @@ pub(crate) fn raw_replication_status(
     check: impl FnOnce(i32) -> Result<()>,
 ) -> Result<ReplicationStatus> {
     let mut raw = zova_sys::zova_replication_status {
+        struct_size: struct_size::<zova_sys::zova_replication_status>(),
         enabled: 0,
         producer_running: 0,
         invalidated: 0,
         reserved0: 0,
         invalidation_reason: 0,
+        reserved1: 0,
         history_id: [0; zova_sys::ZOVA_REPLICATION_HISTORY_ID_LEN],
         last_k: 0,
         copy_lag_bytes: 0,
@@ -499,7 +506,7 @@ pub(crate) fn raw_replication_status(
         invalidation_time_ms: 0,
         history_adoption_pending: 0,
         has_main_history_id: 0,
-        reserved1: [0; 2],
+        reserved2: [0; 2],
         path_adoption_pending: 0,
         main_history_id: [0; zova_sys::ZOVA_REPLICATION_HISTORY_ID_LEN],
     };

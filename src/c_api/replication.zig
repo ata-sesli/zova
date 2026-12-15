@@ -18,6 +18,7 @@ const failMessageStatusString = @import("errors.zig").failMessageStatusString;
 const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
 const lockFailure = @import("handles.zig").lockFailure;
 const okDb = @import("errors.zig").okDb;
+const sized = @import("sized.zig");
 const refuseReopen = @import("database.zig").refuseReopen;
 const emptyBuffer = @import("results.zig").emptyBuffer;
 const types = @import("types.zig");
@@ -92,9 +93,10 @@ pub fn zova_database_replication_status(request: ?*const zova_database_replicati
     const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const out = req.out_status orelse return failDb(handle, error.InvalidArgument);
-    out.* = .{};
+    const size = sized.callerSize(zova_replication_status, out) orelse return failDbStatusString(handle, .INVALID_ARGUMENT, sized.refusal(zova_replication_status));
+    sized.write(zova_replication_status, out, size, .{});
     const st = handle.db.replicationStatus(allocator) catch |err| return failDb(handle, err);
-    out.* = statusToAbi(st);
+    sized.write(zova_replication_status, out, size, statusToAbi(st));
     return okDb(handle);
 }
 
@@ -267,7 +269,18 @@ pub fn zova_producer_close(producer: ?*zova_producer) callconv(.c) zova_status {
     return .OK;
 }
 
-fn optionsFromAbi(handle: *DatabaseHandle, options: zova_replication_options) error{Refused}!zova.Database.ReplicationOptions {
+fn optionsFromAbi(handle: *DatabaseHandle, in: ?*const zova_replication_options) error{Refused}!zova.Database.ReplicationOptions {
+    const options = sized.read(zova_replication_options, in orelse return .{}) catch |err| {
+        _ = failDbStatusString(handle, .INVALID_ARGUMENT, switch (err) {
+            error.Size => sized.refusal(zova_replication_options),
+            error.UnknownFields => sized.unknownFields(zova_replication_options),
+        });
+        return error.Refused;
+    };
+    if (options.reserved0 != 0) {
+        _ = failDbStatusString(handle, .INVALID_ARGUMENT, "reserved0 of zova_replication_options must be 0");
+        return error.Refused;
+    }
     const policy: zova.Database.ReplicationPolicy = switch (options.policy) {
         0, types.ZOVA_REPLICATION_POLICY_INVALIDATE => .invalidate,
         types.ZOVA_REPLICATION_POLICY_RETAIN => .retain,

@@ -62,6 +62,40 @@
  * - Read an output only after ZOVA_OK, unless the call says otherwise: a
  *   failed call may have reset it or left it unchanged.
  *
+ * Structs that can grow:
+ * - zova_replication_options, zova_replication_status, zova_tracking_status,
+ *   zova_tracking_consumer_status, zova_index_build_options,
+ *   zova_index_build_progress, zova_index_build_status and
+ *   zova_prepared_resolution begin with uint32_t struct_size. Later versions
+ *   add fields at their end only. No other struct grows, and structs nested
+ *   in these do not either.
+ * - The caller zeroes such a struct, then sets struct_size to its sizeof
+ *   before every call: zova_replication_status status = {0};
+ *   status.struct_size = sizeof(status); Zova never changes struct_size in a
+ *   struct the caller allocated.
+ * - Served sizes run from the struct's size in 2.0.0 to 4096. Any other,
+ *   0 included, returns ZOVA_INVALID_ARGUMENT before the call has any effect
+ *   and leaves the struct as it was; zova_database_last_error_message names
+ *   the struct and the size it needs.
+ * - A field is present when it lies wholly inside struct_size. Zova reads and
+ *   writes present fields only, and no byte at or past struct_size.
+ * - Outputs: fields of a larger struct that this version does not know keep
+ *   what the caller put there, so zeros read as "not reported" in every
+ *   field added later. A call that fails after it accepted the size resets
+ *   the present fields to their empty values: 0 and NULL, '0' characters in
+ *   history ids, and -1 in physical_pages. Zova allocates nothing for an
+ *   output field that is not present, so the matching free function always
+ *   releases everything.
+ * - Inputs: a field that is not present acts as 0, and 0 always selects what
+ *   the call did before the field existed. Bytes of a larger struct past the
+ *   fields this version knows must be 0: anything else asks for something
+ *   this version cannot do and returns ZOVA_INVALID_ARGUMENT. Reserved
+ *   fields must be 0.
+ * - Structs that Zova allocates, the elements of lists, carry the size Zova
+ *   gave them. Read a field of an element only when it lies inside that
+ *   element's struct_size. Lists are arrays of pointers, so an element's
+ *   size never matters for reaching the next one.
+ *
  * Scope:
  * - This ABI exposes database lifecycle, SQL exec, prepared statements,
  *   explicit transactions, explicit vacuum, in-place free-page reclaim,
@@ -1242,7 +1276,8 @@ typedef struct zova_database_set_commit_protocol_request {
  * live child handles or registered SQL functions). A plain WAL set returns
  * ZOVA_MISUSE (enable CWAL first), and so does a set with an outstanding
  * prepared transaction. On an enabled set it does nothing.
- * options.policy is a zova_replication_policy value, 0 meaning
+ * options NULL selects every default. options->policy is a
+ * zova_replication_policy value, 0 meaning
  * ZOVA_REPLICATION_POLICY_INVALIDATE; any other value is
  * ZOVA_INVALID_ARGUMENT. copy_lag_limit_bytes and retention_limit_bytes 0
  * select the default limit. min_cut_interval_ms is the producer's minimum
@@ -1255,7 +1290,8 @@ typedef struct zova_database_set_commit_protocol_request {
  * ZOVA_MISUSE.
  *
  * zova_database_set_replication_options replaces the policy and limits of an
- * enabled set durably; every handle of the set applies them from its next
+ * enabled set durably, all of them: a field that is 0, or options NULL,
+ * restores defaults. Every handle of the set applies them from its next
  * write or checkpoint. It needs a read-write handle (ZOVA_READ_ONLY) and an
  * enabled set (ZOVA_MISUSE).
  *
@@ -1427,16 +1463,20 @@ typedef enum zova_replication_policy {
     ZOVA_REPLICATION_POLICY_BACKPRESSURE = 3
 } zova_replication_policy;
 
+/* Sized by the caller ("Structs that can grow"). 0 selects the default in
+ * every field: ZOVA_REPLICATION_POLICY_INVALIDATE, 50 ms, 1 GiB, 4 GiB. */
 typedef struct zova_replication_options {
-    uint32_t policy;
+    uint32_t struct_size;
+    uint32_t policy; /* a zova_replication_policy value */
     uint32_t min_cut_interval_ms;
+    uint32_t reserved0;
     uint64_t copy_lag_limit_bytes;
     uint64_t retention_limit_bytes;
 } zova_replication_options;
 
 typedef struct zova_database_enable_replication_request {
     zova_database *db;
-    zova_replication_options options;
+    const zova_replication_options *options; /* NULL: every default */
 } zova_database_enable_replication_request;
 
 #define ZOVA_REPLICATION_HISTORY_ID_LEN 32
@@ -1448,7 +1488,7 @@ typedef struct zova_replication_position {
 
 typedef struct zova_database_set_replication_options_request {
     zova_database *db;
-    zova_replication_options options;
+    const zova_replication_options *options; /* NULL: every default */
 } zova_database_set_replication_options_request;
 
 typedef enum zova_replication_invalidation_reason {
@@ -1459,12 +1499,15 @@ typedef enum zova_replication_invalidation_reason {
     ZOVA_REPLICATION_REASON_MANUAL = 4
 } zova_replication_invalidation_reason;
 
+/* Sized by the caller ("Structs that can grow"). */
 typedef struct zova_replication_status {
+    uint32_t struct_size;
     uint8_t enabled;
     uint8_t producer_running;
     uint8_t invalidated;
     uint8_t reserved0;
     uint32_t invalidation_reason;
+    uint32_t reserved1;
     char history_id[ZOVA_REPLICATION_HISTORY_ID_LEN];
     uint64_t last_k;
     uint64_t copy_lag_bytes;
@@ -1473,7 +1516,7 @@ typedef struct zova_replication_status {
     int64_t invalidation_time_ms;
     uint8_t history_adoption_pending;
     uint8_t has_main_history_id;
-    uint8_t reserved1[2];
+    uint8_t reserved2[2];
     uint32_t path_adoption_pending;
     char main_history_id[ZOVA_REPLICATION_HISTORY_ID_LEN];
 } zova_replication_status;
@@ -1602,7 +1645,8 @@ typedef struct zova_replication_token {
  *
  * zova_database_resolve_prepared records decision (ZOVA_PREPARED_COMMIT or
  * ZOVA_PREPARED_ABORT) and releases the holds. *out_resolution (optional)
- * gets the outcome after the call and whether this call recorded it. A
+ * gets the outcome after the call and whether this call recorded it; one
+ * with a refused struct_size leaves the transaction in doubt. A
  * retry returns the recorded outcome with recorded 0, also when the other
  * decision was recorded first, which changes nothing. An unknown xid
  * records nothing and returns outcome ZOVA_PREPARED_OUTCOME_UNKNOWN. A
@@ -1667,7 +1711,9 @@ typedef struct zova_database_begin_preparable_request {
     size_t write_count;
 } zova_database_begin_preparable_request;
 
+/* Sized by the caller ("Structs that can grow"). */
 typedef struct zova_prepared_resolution {
+    uint32_t struct_size;
     uint32_t outcome;
     uint8_t recorded;
     uint8_t reserved[3];
@@ -1849,17 +1895,36 @@ typedef struct zova_database_maintain_tracking_request {
     uint8_t *out_more;
 } zova_database_maintain_tracking_request;
 
+/* One consumer in a zova_tracking_status. Zova allocates it and sets
+ * struct_size ("Structs that can grow"). */
 typedef struct zova_tracking_consumer_status {
+    uint32_t struct_size;
+    uint32_t expiry;  /* a zova_tracking_expiry value */
     const char *name;
     int64_t revision; /* acknowledged */
     int64_t lag;      /* head - revision */
-    uint32_t expiry;  /* a zova_tracking_expiry value */
     uint8_t stale;    /* registered before the last reset */
+    uint8_t reserved0[7];
 } zova_tracking_consumer_status;
 
-/* Owned status, read in one transaction. Free with
- * zova_tracking_status_free. */
+/* Status of a tracked table, read in one transaction. The caller sizes the
+ * struct ("Structs that can grow").
+ *
+ * The status owns everything it points to: table, the consumers array, each
+ * element and its name. zova_tracking_status_free releases all of it at
+ * once; never free a part, and use no pointer taken from the status after
+ * it. Until then the pointers stay valid, whatever happens to the database
+ * handle. consumers is NULL when consumer_count is 0.
+ *
+ * The free function resets the struct and keeps struct_size, so freeing
+ * twice, or after a failed call, or a zeroed struct, does nothing. Free a
+ * status before passing the struct to a call again: the call overwrites
+ * what it holds without releasing it. */
 typedef struct zova_tracking_status {
+    uint32_t struct_size;
+    uint8_t enforcement_behind;
+    uint8_t oversized_revision;
+    uint8_t reserved0[2];
     int64_t id;            /* diagnostics: a new id after untrack and track */
     const char *table;     /* NULL: orphaned (the table was dropped) */
     int64_t incarnation;   /* changes at each reset */
@@ -1870,11 +1935,9 @@ typedef struct zova_tracking_status {
     int64_t rows_reclaimable;
     int64_t bytes_reclaimable;
     zova_tracking_budgets budgets;
-    uint8_t enforcement_behind;
-    uint8_t oversized_revision;
     uint64_t refused;        /* writes refused by backpressure on this handle */
     int64_t physical_pages;  /* -1 unless requested */
-    const zova_tracking_consumer_status *consumers;
+    const zova_tracking_consumer_status *const *consumers; /* consumer_count pointers */
     size_t consumer_count;
     void *internal;
 } zova_tracking_status;
@@ -1911,15 +1974,15 @@ typedef struct zova_database_tracking_status_request {
  * every handle.
  */
 
-/* Steps' options; 0 selects the default. budgets apply when the build
- * starts the table's tracking; all 0 selects the default budgets, and keys 0
- * with another budget set returns ZOVA_INVALID_ARGUMENT, as reserved0 other
- * than 0 does. */
+/* Steps' options, sized by the caller ("Structs that can grow"); 0 selects
+ * the default in every field. budgets apply when the build starts the
+ * table's tracking; all 0 selects the default budgets, and keys 0 with
+ * another budget set returns ZOVA_INVALID_ARGUMENT. */
 typedef struct zova_index_build_options {
+    uint32_t struct_size;
     uint32_t batch_budget_us;  /* target writer exclusion per batch; 0: 40000 */
     uint32_t max_duty_percent; /* 1 to 100; 0: 50 */
     uint32_t max_snapshots;    /* per execution; 0: 8 */
-    uint32_t reserved0;
     zova_tracking_budgets budgets;
 } zova_index_build_options;
 
@@ -1976,10 +2039,13 @@ typedef enum zova_index_build_phase {
 } zova_index_build_phase;
 
 /* In-process progress of a handle; nothing here is stored. run_done of
- * run_total entries of the current snapshot run are appended. */
+ * run_total entries of the current snapshot run are appended. Sized by the
+ * caller ("Structs that can grow"). */
 typedef struct zova_index_build_progress {
+    uint32_t struct_size;
     uint32_t phase; /* a zova_index_build_phase value */
     uint8_t unique;
+    uint8_t reserved0[7];
     uint64_t run_done;
     uint64_t run_total;
     uint64_t batches;
@@ -2000,20 +2066,31 @@ typedef enum zova_index_build_state {
 /* A build's durable status, from its state row and the index's stored
  * statement: what any handle or process sees. index_sql is the stored
  * statement (its coverage while incomplete), NULL with no index. There is
- * no fraction: the run's length is not stored. */
+ * no fraction: the run's length is not stored. Zova allocates it and sets
+ * struct_size ("Structs that can grow"). */
 typedef struct zova_index_build_status {
+    uint32_t struct_size;
+    uint32_t state; /* a zova_index_build_state value */
     const char *name;
     const char *table;
     const char *target_sql;
     const char *index_sql;
-    uint32_t state; /* a zova_index_build_state value */
-    uint8_t unique;
     int64_t batches; /* committed, over every execution */
+    uint8_t unique;
+    uint8_t reserved0[7];
 } zova_index_build_status;
 
-/* Owned list, by name. Free with zova_index_build_list_free. */
+/* Builds, by name. The list owns everything it points to: the builds array,
+ * each element and its strings. zova_index_build_list_free releases all of
+ * it at once; never free a part, and use no pointer taken from the list
+ * after it. Until then the pointers stay valid, whatever happens to the
+ * database handle. builds is NULL when len is 0.
+ *
+ * The free function zeroes the list, so freeing twice, or after a failed
+ * call, or a zeroed list, does nothing. Free a list before passing it to a
+ * call again: the call overwrites what it holds without releasing it. */
 typedef struct zova_index_build_list {
-    const zova_index_build_status *builds;
+    const zova_index_build_status *const *builds; /* len pointers */
     size_t len;
     void *internal;
 } zova_index_build_list;

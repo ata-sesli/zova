@@ -32,6 +32,11 @@ while (status == ZOVA_OK && !done) status = zova_index_build_step(build, &done);
 zova_index_build_destroy(build);
 ```
 
+In C, set `struct_size` in `zova_index_build_options` and
+`zova_index_build_progress` before each call. `zova_index_build_list.builds`
+is an array of pointers, NULL when there are no builds, and everything the
+list points to goes with `zova_index_build_list_free`.
+
 - The statement may have a `WHERE` clause, expressions and collations, as
   `CREATE INDEX` allows.
 - `IF NOT EXISTS` with an index of that name present returns no handle (NULL,

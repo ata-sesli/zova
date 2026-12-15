@@ -12,6 +12,7 @@ const failDbStatusString = @import("errors.zig").failDbStatusString;
 const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
 const lockFailure = @import("handles.zig").lockFailure;
 const okDb = @import("errors.zig").okDb;
+const sized = @import("sized.zig");
 const types = @import("types.zig");
 const zova_database = types.zova_database;
 const zova_status = types.zova_status;
@@ -230,21 +231,34 @@ pub fn zova_database_reset_tracking(db: ?*zova_database, table: ?[*:0]const u8) 
     return okDb(handle);
 }
 
-/// A status's strings and consumer array.
+/// What a status owns: the consumer array, its elements and every string.
 const StatusBox = struct {
     arena: std.heap.ArenaAllocator,
+
+    fn destroy(box: *StatusBox) void {
+        const gpa = box.arena.child_allocator;
+        box.arena.deinit();
+        gpa.destroy(box);
+    }
 };
 
-fn statusToAbi(box: *StatusBox, st: *const zova.Database.TrackingStatus) !zova_tracking_status {
+fn statusToAbi(gpa: std.mem.Allocator, st: *const zova.Database.TrackingStatus) std.mem.Allocator.Error!zova_tracking_status {
+    const box = try gpa.create(StatusBox);
+    box.* = .{ .arena = .init(gpa) };
+    errdefer box.destroy();
     const arena = box.arena.allocator();
-    const consumers = try arena.alloc(zova_tracking_consumer_status, @max(st.consumers.len, 1));
-    for (st.consumers, consumers[0..st.consumers.len]) |con, *o| o.* = .{
-        .name = (try arena.dupeSentinel(u8, con.name, 0)).ptr,
-        .revision = con.pos,
-        .lag = con.lag,
-        .expiry = expiryToAbi(con.expired),
-        .stale = @intFromBool(con.stale),
-    };
+    const consumers = try arena.alloc(*const zova_tracking_consumer_status, st.consumers.len);
+    for (st.consumers, consumers) |con, *slot| {
+        const element = try arena.create(zova_tracking_consumer_status);
+        element.* = .{
+            .name = (try arena.dupeSentinel(u8, con.name, 0)).ptr,
+            .revision = con.pos,
+            .lag = con.lag,
+            .expiry = expiryToAbi(con.expired),
+            .stale = @intFromBool(con.stale),
+        };
+        slot.* = element;
+    }
     return .{
         .id = st.id,
         .table = if (st.name) |n| (try arena.dupeSentinel(u8, n, 0)).ptr else null,
@@ -265,8 +279,8 @@ fn statusToAbi(box: *StatusBox, st: *const zova.Database.TrackingStatus) !zova_t
         .oversized_revision = @intFromBool(st.oversized_revision),
         .refused = st.refused,
         .physical_pages = st.physical_pages orelse -1,
-        .consumers = consumers.ptr,
-        .consumer_count = st.consumers.len,
+        .consumers = if (consumers.len == 0) null else consumers.ptr,
+        .consumer_count = consumers.len,
         .internal = box,
     };
 }
@@ -276,26 +290,46 @@ pub fn zova_database_tracking_status(request: ?*const types.zova_database_tracki
     const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const out = req.out_status orelse return failDb(handle, error.InvalidArgument);
-    out.* = .{};
+    const size = sized.callerSize(zova_tracking_status, out) orelse return failDbStatusString(handle, .INVALID_ARGUMENT, sized.refusal(zova_tracking_status));
+    sized.write(zova_tracking_status, out, size, .{});
     const table = text(req.table) orelse return failDb(handle, error.InvalidArgument);
     var st = handle.db.trackingStatus(allocator, table, .{ .physical_pages = req.physical_pages != 0 }) catch |err| return failDb(handle, err);
     defer st.deinit(allocator);
-    const box = allocator.create(StatusBox) catch |err| return failDb(handle, err);
-    box.* = .{ .arena = .init(allocator) };
-    out.* = statusToAbi(box, &st) catch |err| {
-        box.arena.deinit();
-        allocator.destroy(box);
-        return failDb(handle, err);
-    };
+    sized.write(zova_tracking_status, out, size, statusToAbi(allocator, &st) catch |err| return failDb(handle, err));
     return okDb(handle);
 }
 
 pub fn zova_tracking_status_free(status: ?*zova_tracking_status) callconv(.c) void {
     const s = status orelse return;
+    // A struct without a served size never held a status.
+    const size = sized.callerSize(zova_tracking_status, s) orelse return;
     if (s.internal) |internal| {
         const box: *StatusBox = @ptrCast(@alignCast(internal));
-        box.arena.deinit();
-        allocator.destroy(box);
+        box.destroy();
     }
-    s.* = .{};
+    sized.write(zova_tracking_status, s, size, .{});
+}
+
+test "a tracking status is released whole, also when memory runs out" {
+    const Build = struct {
+        fn run(gpa: std.mem.Allocator, st: *const zova.Database.TrackingStatus) !void {
+            const out = try statusToAbi(gpa, st);
+            const box: *StatusBox = @ptrCast(@alignCast(out.internal.?));
+            defer box.destroy();
+            try std.testing.expectEqual(st.consumers.len, out.consumer_count);
+            try std.testing.expectEqual(st.consumers.len == 0, out.consumers == null);
+            for (st.consumers, 0..) |con, i| {
+                const element = out.consumers.?[i];
+                try std.testing.expectEqual(@as(u32, @sizeOf(zova_tracking_consumer_status)), element.struct_size);
+                try std.testing.expectEqualStrings(con.name, std.mem.span(element.name.?));
+            }
+        }
+    };
+    var consumers: [40]zova.Database.TrackingConsumer = undefined;
+    for (&consumers) |*con| con.* = .{ .name = @constCast("a consumer with a name of some length"), .pos = 1, .lag = 2, .expired = null, .stale = false };
+    var st: zova.Database.TrackingStatus = undefined;
+    st = std.mem.zeroInit(zova.Database.TrackingStatus, .{ .name = @constCast("rows"), .consumers = &consumers });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Build.run, .{&st});
+    st.consumers = &.{};
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Build.run, .{&st});
 }
