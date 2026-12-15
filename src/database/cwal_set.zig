@@ -1245,7 +1245,7 @@ pub fn isWriter(conn: *Conn) bool {
 /// Checkpoint the member in `slot` on a writer handle through the engine,
 /// which runs it under a non-blocking R[slot] EX (a checkpoint outside one
 /// is refused by the VFS). A member the engine could not lock, or whose
-/// checkpoint could not finish, reports `busy`.
+/// checkpoint could not finish within the busy timeout, reports `busy`.
 pub fn checkpoint(conn: *Conn, slot: u8, mode: sqlite.Database.WalCheckpointMode) Error!sqlite.Database.WalCheckpoint {
     if (!available) unreachable;
     const result = conn.checkpointMemberMode(slot, @backingInt(mode)) catch |err| return mapError(err);

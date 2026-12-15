@@ -186,6 +186,76 @@ test "a cross-file commit writes both members and their markers" {
     try std.testing.expectEqualStrings("none", cwal.last_recovery);
 }
 
+var ckpt_writer: *cwal.Conn = undefined;
+var ckpt_reader: *cwal.Conn = undefined;
+var ckpt_waits: u32 = 0;
+var ckpt_result: anyerror!void = {};
+
+/// At the first wait of a checkpoint for `ckpt_writer`'s read: the writer
+/// reserves the member and commits, and another handle's read opens
+/// snapshots at a cut.
+fn whileCheckpointWaits(name: []const u8) void {
+    if (!std.mem.eql(u8, name, "ckpt-wait")) return;
+    ckpt_waits += 1;
+    if (ckpt_waits == 1) ckpt_result = commitDuringCheckpoint();
+}
+
+fn commitDuringCheckpoint() !void {
+    ckpt_reader.full_cut = true;
+    try ckpt_reader.beginRead(0);
+    const seen = try count(ckpt_reader, "select count(*) from main.t");
+    try ckpt_reader.exec("rollback");
+    try std.testing.expectEqual(@as(i64, 1), seen);
+    try ckpt_writer.exec("insert into main.t values (2, 'b')");
+    try ckpt_writer.commit();
+}
+
+/// A checkpoint that waits for readers lets go of the member meanwhile: the
+/// reader may be an optimistic writer whose first write waits for it, and
+/// both would wait out their busy timeouts. Every snapshot open of any
+/// handle is refused that long, too.
+fn scenarioCheckpointWait(mode: c_int) anyerror!void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "m1.db"));
+    var options = writer;
+    options.busy_timeout_ms = 2000;
+    const w = try cwal.Conn.open(paths.slice(), options);
+    defer w.close();
+    const ckpt = try cwal.Conn.open(paths.slice(), options);
+    defer ckpt.close();
+    options.role = .reader;
+    const r = try cwal.Conn.open(paths.slice(), options);
+    defer r.close();
+    try w.autocommit("insert into main.t values (1, 'a')");
+    try w.beginOcc();
+    defer if (w.txn != .none) w.rollbackOpen();
+    try std.testing.expectEqual(@as(i64, 1), try count(w, "select count(*) from main.t"));
+    ckpt_writer = w;
+    ckpt_reader = r;
+    ckpt_waits = 0;
+    ckpt_result = error.CheckpointHeldItsMember;
+    cwal.test_delay.point_hook = whileCheckpointWaits;
+    const done = ckpt.checkpointMemberMode(0, mode);
+    cwal.test_delay.point_hook = null;
+    try ckpt_result;
+    try std.testing.expect((try done).ran);
+    try std.testing.expectEqual(@as(i64, 2), try count(r, "select count(*) from main.t"));
+}
+
+test "a checkpoint that waits for a reader lets an optimistic writer reserve the member and commit" {
+    registerOnce();
+    try scenarioCheckpointWait(c.SQLITE_CHECKPOINT_RESTART);
+    try scenarioCheckpointWait(c.SQLITE_CHECKPOINT_TRUNCATE);
+    if (!cwal.hooks) return;
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "ckpt-wait-held";
+    try std.testing.expectError(error.CheckpointHeldItsMember, scenarioCheckpointWait(c.SQLITE_CHECKPOINT_TRUNCATE));
+}
+
 test "a one-member set commits beside a reader, checkpoints, and reopens clean (#294)" {
     registerOnce();
     var tmp = std.testing.tmpDir(.{});
