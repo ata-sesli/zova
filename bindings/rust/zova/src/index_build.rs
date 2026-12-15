@@ -9,6 +9,7 @@
 
 use crate::database::{cstring, db_status, DatabaseInner};
 use crate::error::{Error, Result};
+use crate::sized::{read_element, struct_size};
 use crate::tracking::TrackingBudgets;
 use crate::Database;
 use std::ffi::CStr;
@@ -35,10 +36,10 @@ pub struct IndexBuildOptions {
 impl IndexBuildOptions {
     pub(crate) fn to_raw(self) -> zova_sys::zova_index_build_options {
         zova_sys::zova_index_build_options {
+            struct_size: struct_size::<zova_sys::zova_index_build_options>(),
             batch_budget_us: self.batch_budget_us,
             max_duty_percent: self.max_duty_percent,
             max_snapshots: self.max_snapshots,
-            reserved0: 0,
             budgets: zova_sys::zova_tracking_budgets {
                 keys: self.budgets.keys,
                 bytes: self.budgets.bytes,
@@ -261,6 +262,7 @@ pub(crate) fn raw_list(
         } else {
             std::slice::from_raw_parts(list.builds, list.len)
                 .iter()
+                .map(|&status| read_element(status))
                 .map(|status| IndexBuildStatus {
                     name: text(status.name).unwrap_or_default(),
                     table: text(status.table).unwrap_or_default(),
@@ -321,7 +323,10 @@ impl RawIndexBuild {
     }
 
     pub(crate) fn progress(&mut self, check: Check<'_>) -> Result<IndexBuildProgress> {
-        let mut raw = zova_sys::zova_index_build_progress::default();
+        let mut raw = zova_sys::zova_index_build_progress {
+            struct_size: struct_size::<zova_sys::zova_index_build_progress>(),
+            ..Default::default()
+        };
         // SAFETY: the handle is live until destroy; raw outlives the call.
         check(unsafe { zova_sys::zova_index_build_get_progress(self.ptr(), &mut raw) })?;
         Ok(IndexBuildProgress {

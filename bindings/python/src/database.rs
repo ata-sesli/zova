@@ -867,7 +867,13 @@ impl PyDatabase {
     /// decision. An unknown id records nothing. A commit may raise
     /// `ZOVA_PREPARED_MEMBER_CHANGED`: an invariant violation, not a
     /// retryable conflict; nothing was applied and the transaction stays
-    /// prepared.
+    /// prepared. Either decision may raise `ZOVA_CANT_OPEN` (the prepare
+    /// file of `xid` cannot be read now: retry) or
+    /// `ZOVA_COMMIT_SET_NEEDS_REPAIR` (that file is damaged, or gone with no
+    /// outcome recorded: restore it); the transaction stays prepared and
+    /// held. `ZOVA_BUSY` means that a prepare under `xid` is still running,
+    /// or ended during the call; nothing changed. Retry; it never proves an
+    /// outcome.
     pub(crate) fn resolve_prepared(
         &mut self,
         xid: &[u8],

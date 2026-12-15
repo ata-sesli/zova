@@ -818,16 +818,21 @@ pub const ZOVA_REPLICATION_POLICY_INVALIDATE: u32 = 1;
 pub const ZOVA_REPLICATION_POLICY_RETAIN: u32 = 2;
 pub const ZOVA_REPLICATION_POLICY_BACKPRESSURE: u32 = 3;
 
+/// `struct_size` and `first_release_last_field`: see sized.zig.
 pub const zova_replication_options = extern struct {
+    struct_size: u32 = @sizeOf(zova_replication_options),
     policy: u32 = 0,
     min_cut_interval_ms: u32 = 0,
+    reserved0: u32 = 0,
     copy_lag_limit_bytes: u64 = 0,
     retention_limit_bytes: u64 = 0,
+
+    pub const first_release_last_field = "retention_limit_bytes";
 };
 
 pub const zova_database_enable_replication_request = extern struct {
     db: ?*zova_database = null,
-    options: zova_replication_options = .{},
+    options: ?*const zova_replication_options = null,
 };
 
 pub const ZOVA_REPLICATION_HISTORY_ID_LEN = 32;
@@ -839,7 +844,7 @@ pub const zova_replication_position = extern struct {
 
 pub const zova_database_set_replication_options_request = extern struct {
     db: ?*zova_database = null,
-    options: zova_replication_options = .{},
+    options: ?*const zova_replication_options = null,
 };
 
 pub const ZOVA_REPLICATION_REASON_NONE: u32 = 0;
@@ -849,11 +854,13 @@ pub const ZOVA_REPLICATION_REASON_DISCONTINUITY: u32 = 3;
 pub const ZOVA_REPLICATION_REASON_MANUAL: u32 = 4;
 
 pub const zova_replication_status = extern struct {
+    struct_size: u32 = @sizeOf(zova_replication_status),
     enabled: u8 = 0,
     producer_running: u8 = 0,
     invalidated: u8 = 0,
     reserved0: u8 = 0,
     invalidation_reason: u32 = 0,
+    reserved1: u32 = 0,
     history_id: [ZOVA_REPLICATION_HISTORY_ID_LEN]u8 = @splat('0'),
     last_k: u64 = 0,
     copy_lag_bytes: u64 = 0,
@@ -862,9 +869,11 @@ pub const zova_replication_status = extern struct {
     invalidation_time_ms: i64 = 0,
     history_adoption_pending: u8 = 0,
     has_main_history_id: u8 = 0,
-    reserved1: [2]u8 = @splat(0),
+    reserved2: [2]u8 = @splat(0),
     path_adoption_pending: u32 = 0,
     main_history_id: [ZOVA_REPLICATION_HISTORY_ID_LEN]u8 = @splat('0'),
+
+    pub const first_release_last_field = "main_history_id";
 };
 
 pub const zova_tracking_budgets = extern struct {
@@ -964,15 +973,23 @@ pub const zova_database_maintain_tracking_request = extern struct {
 };
 
 pub const zova_tracking_consumer_status = extern struct {
+    struct_size: u32 = @sizeOf(zova_tracking_consumer_status),
+    expiry: u32 = ZOVA_TRACKING_EXPIRY_NONE,
     name: ?[*:0]const u8 = null,
     revision: i64 = 0,
     lag: i64 = 0,
-    expiry: u32 = ZOVA_TRACKING_EXPIRY_NONE,
     stale: u8 = 0,
+    reserved0: [7]u8 = @splat(0),
+
+    pub const first_release_last_field = "reserved0";
 };
 
 /// Owned status. Free with `zova_tracking_status_free`.
 pub const zova_tracking_status = extern struct {
+    struct_size: u32 = @sizeOf(zova_tracking_status),
+    enforcement_behind: u8 = 0,
+    oversized_revision: u8 = 0,
+    reserved0: [2]u8 = @splat(0),
     id: i64 = 0,
     table: ?[*:0]const u8 = null,
     incarnation: i64 = 0,
@@ -983,13 +1000,13 @@ pub const zova_tracking_status = extern struct {
     rows_reclaimable: i64 = 0,
     bytes_reclaimable: i64 = 0,
     budgets: zova_tracking_budgets = .{},
-    enforcement_behind: u8 = 0,
-    oversized_revision: u8 = 0,
     refused: u64 = 0,
     physical_pages: i64 = -1,
-    consumers: ?[*]const zova_tracking_consumer_status = null,
+    consumers: ?[*]const *const zova_tracking_consumer_status = null,
     consumer_count: usize = 0,
     internal: ?*anyopaque = null,
+
+    pub const first_release_last_field = "internal";
 };
 
 pub const zova_database_tracking_status_request = extern struct {
@@ -1018,11 +1035,13 @@ pub const ZOVA_INDEX_VIOLATION_SCAN: u32 = 2;
 pub const ZOVA_INDEX_VIOLATION_LATE: u32 = 3;
 
 pub const zova_index_build_options = extern struct {
+    struct_size: u32 = @sizeOf(zova_index_build_options),
     batch_budget_us: u32 = 0,
     max_duty_percent: u32 = 0,
     max_snapshots: u32 = 0,
-    reserved0: u32 = 0,
     budgets: zova_tracking_budgets = .{},
+
+    pub const first_release_last_field = "budgets";
 };
 
 /// Owned. Free with `zova_index_build_violation_free`.
@@ -1050,29 +1069,37 @@ pub const zova_database_index_build_request = extern struct {
 };
 
 pub const zova_index_build_progress = extern struct {
+    struct_size: u32 = @sizeOf(zova_index_build_progress),
     phase: u32 = ZOVA_INDEX_BUILD_BUILDING,
     unique: u8 = 0,
+    reserved0: [7]u8 = @splat(0),
     run_done: u64 = 0,
     run_total: u64 = 0,
     batches: u64 = 0,
     snapshots: u64 = 0,
     backlog_entries: u64 = 0,
     cancel_entries: u64 = 0,
+
+    pub const first_release_last_field = "cancel_entries";
 };
 
 pub const zova_index_build_status = extern struct {
+    struct_size: u32 = @sizeOf(zova_index_build_status),
+    state: u32 = ZOVA_INDEX_BUILD_INCOMPLETE,
     name: ?[*:0]const u8 = null,
     table: ?[*:0]const u8 = null,
     target_sql: ?[*:0]const u8 = null,
     index_sql: ?[*:0]const u8 = null,
-    state: u32 = ZOVA_INDEX_BUILD_INCOMPLETE,
-    unique: u8 = 0,
     batches: i64 = 0,
+    unique: u8 = 0,
+    reserved0: [7]u8 = @splat(0),
+
+    pub const first_release_last_field = "reserved0";
 };
 
 /// Owned. Free with `zova_index_build_list_free`.
 pub const zova_index_build_list = extern struct {
-    builds: ?[*]const zova_index_build_status = null,
+    builds: ?[*]const *const zova_index_build_status = null,
     len: usize = 0,
     internal: ?*anyopaque = null,
 };
@@ -1099,6 +1126,11 @@ pub const zova_producer_open_request = extern struct {
     path: ?[*:0]const u8 = null,
     min_cut_interval_ms: u32 = 0,
     out_producer: ?*?*zova_producer = null,
+    out_error_message: ?*zova_message = null,
+};
+
+pub const zova_producer_run_request = extern struct {
+    producer: ?*zova_producer = null,
     out_error_message: ?*zova_message = null,
 };
 
@@ -1163,13 +1195,17 @@ pub const zova_database_begin_preparable_request = extern struct {
 };
 
 pub const zova_prepared_resolution = extern struct {
+    struct_size: u32 = @sizeOf(zova_prepared_resolution),
     outcome: u32 = ZOVA_PREPARED_OUTCOME_UNKNOWN,
-    recorded: c_int = 0,
+    recorded: u8 = 0,
+    reserved: [3]u8 = @splat(0),
+
+    pub const first_release_last_field = "reserved";
 };
 
 pub const zova_prepared_transaction = extern struct {
     xid: zova_prepared_xid = .{},
-    installed: c_int = 0,
+    installed: u8 = 0,
 };
 
 pub const ZOVA_STANDBY_RECEIVED: u32 = 0;
@@ -1181,7 +1217,7 @@ pub const zova_standby_wait_request = extern struct {
     token: ?*const zova_replication_token = null,
     which: u32 = ZOVA_STANDBY_RECEIVED,
     timeout_ms: u32 = 0,
-    out_reached: ?*c_int = null,
+    out_reached: ?*u8 = null,
     out_error_message: ?*zova_message = null,
 };
 
@@ -1199,7 +1235,7 @@ pub const zova_database_export_bootstrap_request = extern struct {
     out_position: ?*zova_replication_position = null,
 };
 
-pub const zova_database_acknowledge_request = extern struct {
+pub const zova_database_acknowledge_standby_request = extern struct {
     db: ?*zova_database = null,
     standby_name: ?[*:0]const u8 = null,
     received: zova_replication_position = .{},
@@ -1333,7 +1369,7 @@ pub const zova_database_total_changes_request = extern struct {
 
 pub const zova_database_has_changed_request = extern struct {
     db: ?*zova_database,
-    out_changed: ?*c_int,
+    out_changed: ?*u8,
 };
 
 pub const zova_database_notify_request = extern struct {

@@ -44,6 +44,7 @@
 use crate::bound_store::StoreKind;
 use crate::database::cstring;
 use crate::error::{Error, Result, Status};
+use crate::sized::struct_size;
 use crate::Database;
 use std::ffi::CString;
 use std::ptr;
@@ -195,6 +196,15 @@ impl Database {
     /// [`Status::PreparedMemberChanged`]: an invariant violation, not a
     /// retryable conflict; nothing was applied and the transaction stays
     /// prepared.
+    ///
+    /// Either decision may fail with:
+    /// - [`Status::CantOpen`]: the prepare file of `xid` cannot be read now.
+    ///   The transaction stays prepared and held. Retry.
+    /// - [`Status::CommitSetNeedsRepair`]: that file is damaged, or gone with
+    ///   no outcome recorded. The transaction stays prepared and held until
+    ///   the file is restored.
+    /// - [`Status::Busy`]: a prepare under `xid` is still running, or ended
+    ///   during the call. Nothing changed. Retry; it never proves an outcome.
     pub fn resolve_prepared(
         &mut self,
         xid: &PreparedXid,
@@ -273,7 +283,10 @@ pub(crate) fn raw_resolve_prepared(
         Decision::Commit => zova_sys::ZOVA_PREPARED_COMMIT,
         Decision::Abort => zova_sys::ZOVA_PREPARED_ABORT,
     };
-    let mut out = zova_sys::zova_prepared_resolution::default();
+    let mut out = zova_sys::zova_prepared_resolution {
+        struct_size: struct_size::<zova_sys::zova_prepared_resolution>(),
+        ..Default::default()
+    };
     // SAFETY: the id and the output outlive the synchronous call.
     check(unsafe { zova_sys::zova_database_resolve_prepared(db, &raw, code, &mut out) })?;
     Ok(Resolution {

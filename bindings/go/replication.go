@@ -44,13 +44,17 @@ type ReplicationOptions struct {
 	MinCutIntervalMs uint32
 }
 
-func (options ReplicationOptions) toC() C.zova_replication_options {
-	return C.zova_replication_options{
+// toC returns the options in C memory, which the caller frees.
+func (options ReplicationOptions) toC() *C.zova_replication_options {
+	out := (*C.zova_replication_options)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_replication_options{}))))
+	*out = C.zova_replication_options{
+		struct_size:           C.uint32_t(unsafe.Sizeof(*out)),
 		policy:                C.uint32_t(options.Policy),
 		min_cut_interval_ms:   C.uint32_t(options.MinCutIntervalMs),
 		copy_lag_limit_bytes:  C.uint64_t(options.CopyLagLimitBytes),
 		retention_limit_bytes: C.uint64_t(options.RetentionLimitBytes),
 	}
+	return out
 }
 
 // InvalidationReason says why a replication history was invalidated.
@@ -129,11 +133,10 @@ type StandbyPositions struct {
 // is left as it is. Only libraries for Linux and macOS support it; others fail
 // with StatusUnsupportedZovaVersion.
 func (db *DB) EnableReplication(options ReplicationOptions) error {
+	cOptions := options.toC()
+	defer C.free(unsafe.Pointer(cOptions))
 	return db.withLock(func() error {
-		request := C.zova_database_enable_replication_request{
-			db:      db.ptr,
-			options: options.toC(),
-		}
+		request := C.zova_database_enable_replication_request{db: db.ptr, options: cOptions}
 		return statusFromDB(db, C.zova_database_enable_replication(&request))
 	})
 }
@@ -152,8 +155,10 @@ func (db *DB) DisableReplication() error {
 // set applies them from its next write or checkpoint. A set without
 // replication fails with StatusMisuse.
 func (db *DB) SetReplicationOptions(options ReplicationOptions) error {
+	cOptions := options.toC()
+	defer C.free(unsafe.Pointer(cOptions))
 	return db.withLock(func() error {
-		request := C.zova_database_set_replication_options_request{db: db.ptr, options: options.toC()}
+		request := C.zova_database_set_replication_options_request{db: db.ptr, options: cOptions}
 		return statusFromDB(db, C.zova_database_set_replication_options(&request))
 	})
 }
@@ -164,6 +169,7 @@ func (db *DB) ReplicationStatus() (ReplicationStatus, error) {
 	var status ReplicationStatus
 	err := db.withLock(func() error {
 		out := (*C.zova_replication_status)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_replication_status{}))))
+		out.struct_size = C.uint32_t(unsafe.Sizeof(*out))
 		defer C.free(unsafe.Pointer(out))
 		request := C.zova_database_replication_status_request{db: db.ptr, out_status: out}
 		if err := statusFromDB(db, C.zova_database_replication_status(&request)); err != nil {
@@ -375,8 +381,8 @@ func (db *DB) Acknowledge(standbyName string, received, applied ReplicationPosit
 			return err
 		}
 		defer freeCString(name)
-		request := C.zova_database_acknowledge_request{db: db.ptr, standby_name: name, received: positionToC(received), applied: positionToC(applied)}
-		return statusFromDB(db, C.zova_database_acknowledge(&request))
+		request := C.zova_database_acknowledge_standby_request{db: db.ptr, standby_name: name, received: positionToC(received), applied: positionToC(applied)}
+		return statusFromDB(db, C.zova_database_acknowledge_standby(&request))
 	})
 }
 
@@ -453,8 +459,11 @@ func (p *Producer) Run() error {
 	if p.ptr == nil {
 		return closedError("producer")
 	}
-	if status := C.zova_producer_run(p.ptr); status != C.ZOVA_OK {
-		return statusWithMessage(status, "")
+	message := newCMessage()
+	defer freeCMessage(message)
+	request := C.zova_producer_run_request{producer: p.ptr, out_error_message: message}
+	if status := C.zova_producer_run(&request); status != C.ZOVA_OK {
+		return statusWithMessage(status, takeMessage(message))
 	}
 	return nil
 }
@@ -633,7 +642,7 @@ func (s *Standby) Wait(token CommitToken, which StandbyPosition, timeout time.Du
 	}
 	raw := token.toC()
 	defer C.free(unsafe.Pointer(raw))
-	reached := (*C.int)(C.calloc(1, C.size_t(unsafe.Sizeof(C.int(0)))))
+	reached := (*C.uint8_t)(C.calloc(1, 1))
 	defer C.free(unsafe.Pointer(reached))
 	message := newCMessage()
 	defer freeCMessage(message)

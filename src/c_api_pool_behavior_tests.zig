@@ -419,16 +419,16 @@ test "c abi has_changed reports commits from another handle" {
     const reader = try acquire(pool, false, 0);
     defer std.testing.expectEqual(zova_status.OK, release(pool, reader)) catch unreachable;
 
-    var changed: c_int = -1;
+    var changed: u8 = 7;
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, internal.zova_database_has_changed(&.{ .db = reader, .out_changed = null }));
     try std.testing.expectEqual(zova_status.OK, internal.zova_database_has_changed(&.{ .db = reader, .out_changed = &changed }));
-    try std.testing.expectEqual(@as(c_int, 1), changed);
+    try std.testing.expectEqual(@as(u8, 1), changed);
     try std.testing.expectEqual(zova_status.OK, internal.zova_database_has_changed(&.{ .db = reader, .out_changed = &changed }));
-    try std.testing.expectEqual(@as(c_int, 0), changed);
+    try std.testing.expectEqual(@as(u8, 0), changed);
 
     const writer = try acquire(pool, true, 0);
     try std.testing.expectEqual(zova_status.OK, exec(writer, "insert into records(body) values('changed')"));
     try std.testing.expectEqual(zova_status.OK, release(pool, writer));
     try std.testing.expectEqual(zova_status.OK, internal.zova_database_has_changed(&.{ .db = reader, .out_changed = &changed }));
-    try std.testing.expectEqual(@as(c_int, 1), changed);
+    try std.testing.expectEqual(@as(u8, 1), changed);
 }

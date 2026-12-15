@@ -65,7 +65,7 @@
     "zova_database_commit_token": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_replication_token_position": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_database_export_bootstrap": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
-    "zova_database_acknowledge": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_database_acknowledge_standby": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_database_forget_standby": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_database_begin_preparable": "prepared transactions need CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_database_prepare_transaction": "prepared transactions need CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",

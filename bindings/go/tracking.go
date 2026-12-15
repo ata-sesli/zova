@@ -345,6 +345,7 @@ func (db *DB) ResetTracking(table string) error {
 func (db *DB) TrackingStatus(table string, physicalPages bool) (TrackingStatus, error) {
 	var status TrackingStatus
 	out := (*C.zova_tracking_status)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_tracking_status{}))))
+	out.struct_size = C.uint32_t(unsafe.Sizeof(*out))
 	defer C.free(unsafe.Pointer(out))
 	err := db.trackingTableCall(table, func(cTable *C.char) C.zova_status {
 		var pages C.uint8_t
@@ -384,7 +385,8 @@ func (db *DB) TrackingStatus(table string, physicalPages bool) (TrackingStatus, 
 		status.Table = C.GoString(out.table)
 	}
 	if out.consumer_count > 0 {
-		for i, consumer := range unsafe.Slice(out.consumers, int(out.consumer_count)) {
+		for i, element := range unsafe.Slice(out.consumers, int(out.consumer_count)) {
+			consumer := readElement(element)
 			status.Consumers[i] = TrackingConsumerStatus{
 				Name:     C.GoString(consumer.name),
 				Revision: int64(consumer.revision),

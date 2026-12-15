@@ -1239,7 +1239,7 @@ pub struct zova_database_total_changes_request {
 #[repr(C)]
 pub struct zova_database_has_changed_request {
     pub db: *mut zova_database,
-    pub out_changed: *mut c_int,
+    pub out_changed: *mut u8,
 }
 
 #[repr(C)]
@@ -1272,8 +1272,10 @@ pub const ZOVA_REPLICATION_HISTORY_ID_LEN: usize = 32;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct zova_replication_options {
+    pub struct_size: u32,
     pub policy: u32,
     pub min_cut_interval_ms: u32,
+    pub reserved0: u32,
     pub copy_lag_limit_bytes: u64,
     pub retention_limit_bytes: u64,
 }
@@ -1281,7 +1283,7 @@ pub struct zova_replication_options {
 #[repr(C)]
 pub struct zova_database_enable_replication_request {
     pub db: *mut zova_database,
-    pub options: zova_replication_options,
+    pub options: *const zova_replication_options,
 }
 
 #[repr(C)]
@@ -1294,7 +1296,7 @@ pub struct zova_replication_position {
 #[repr(C)]
 pub struct zova_database_set_replication_options_request {
     pub db: *mut zova_database,
-    pub options: zova_replication_options,
+    pub options: *const zova_replication_options,
 }
 
 pub const ZOVA_REPLICATION_REASON_NONE: u32 = 0;
@@ -1306,11 +1308,13 @@ pub const ZOVA_REPLICATION_REASON_MANUAL: u32 = 4;
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct zova_replication_status {
+    pub struct_size: u32,
     pub enabled: u8,
     pub producer_running: u8,
     pub invalidated: u8,
     pub reserved0: u8,
     pub invalidation_reason: u32,
+    pub reserved1: u32,
     pub history_id: [c_char; ZOVA_REPLICATION_HISTORY_ID_LEN],
     pub last_k: u64,
     pub copy_lag_bytes: u64,
@@ -1319,7 +1323,7 @@ pub struct zova_replication_status {
     pub invalidation_time_ms: i64,
     pub history_adoption_pending: u8,
     pub has_main_history_id: u8,
-    pub reserved1: [u8; 2],
+    pub reserved2: [u8; 2],
     pub path_adoption_pending: u32,
     pub main_history_id: [c_char; ZOVA_REPLICATION_HISTORY_ID_LEN],
 }
@@ -1439,16 +1443,23 @@ pub struct zova_database_maintain_tracking_request {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct zova_tracking_consumer_status {
+    pub struct_size: u32,
+    pub expiry: u32,
     pub name: *const c_char,
     pub revision: i64,
     pub lag: i64,
-    pub expiry: u32,
     pub stale: u8,
+    pub reserved0: [u8; 7],
 }
 
 #[repr(C)]
 pub struct zova_tracking_status {
+    pub struct_size: u32,
+    pub enforcement_behind: u8,
+    pub oversized_revision: u8,
+    pub reserved0: [u8; 2],
     pub id: i64,
     pub table: *const c_char,
     pub incarnation: i64,
@@ -1459,11 +1470,9 @@ pub struct zova_tracking_status {
     pub rows_reclaimable: i64,
     pub bytes_reclaimable: i64,
     pub budgets: zova_tracking_budgets,
-    pub enforcement_behind: u8,
-    pub oversized_revision: u8,
     pub refused: u64,
     pub physical_pages: i64,
-    pub consumers: *const zova_tracking_consumer_status,
+    pub consumers: *const *const zova_tracking_consumer_status,
     pub consumer_count: usize,
     pub internal: *mut c_void,
 }
@@ -1479,10 +1488,10 @@ pub struct zova_database_tracking_status_request {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct zova_index_build_options {
+    pub struct_size: u32,
     pub batch_budget_us: u32,
     pub max_duty_percent: u32,
     pub max_snapshots: u32,
-    pub reserved0: u32,
     pub budgets: zova_tracking_budgets,
 }
 
@@ -1526,8 +1535,10 @@ pub const ZOVA_INDEX_BUILD_DONE: u32 = 4;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct zova_index_build_progress {
+    pub struct_size: u32,
     pub phase: u32,
     pub unique: u8,
+    pub reserved0: [u8; 7],
     pub run_done: u64,
     pub run_total: u64,
     pub batches: u64,
@@ -1544,19 +1555,22 @@ pub const ZOVA_INDEX_BUILD_INDEX_MISSING: u32 = 4;
 pub const ZOVA_INDEX_BUILD_INDEX_CHANGED: u32 = 5;
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct zova_index_build_status {
+    pub struct_size: u32,
+    pub state: u32,
     pub name: *const c_char,
     pub table: *const c_char,
     pub target_sql: *const c_char,
     pub index_sql: *const c_char,
-    pub state: u32,
-    pub unique: u8,
     pub batches: i64,
+    pub unique: u8,
+    pub reserved0: [u8; 7],
 }
 
 #[repr(C)]
 pub struct zova_index_build_list {
-    pub builds: *const zova_index_build_status,
+    pub builds: *const *const zova_index_build_status,
     pub len: usize,
     pub internal: *mut c_void,
 }
@@ -1581,6 +1595,12 @@ pub struct zova_producer_open_request {
     pub path: *const c_char,
     pub min_cut_interval_ms: u32,
     pub out_producer: *mut *mut zova_producer,
+    pub out_error_message: *mut zova_message,
+}
+
+#[repr(C)]
+pub struct zova_producer_run_request {
+    pub producer: *mut zova_producer,
     pub out_error_message: *mut zova_message,
 }
 
@@ -1656,15 +1676,17 @@ pub struct zova_database_begin_preparable_request {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct zova_prepared_resolution {
+    pub struct_size: u32,
     pub outcome: u32,
-    pub recorded: c_int,
+    pub recorded: u8,
+    pub reserved: [u8; 3],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct zova_prepared_transaction {
     pub xid: zova_prepared_xid,
-    pub installed: c_int,
+    pub installed: u8,
 }
 
 pub const ZOVA_STANDBY_RECEIVED: u32 = 0;
@@ -1677,7 +1699,7 @@ pub struct zova_standby_wait_request {
     pub token: *const zova_replication_token,
     pub which: u32,
     pub timeout_ms: u32,
-    pub out_reached: *mut c_int,
+    pub out_reached: *mut u8,
     pub out_error_message: *mut zova_message,
 }
 
@@ -1697,7 +1719,7 @@ pub struct zova_database_export_bootstrap_request {
 }
 
 #[repr(C)]
-pub struct zova_database_acknowledge_request {
+pub struct zova_database_acknowledge_standby_request {
     pub db: *mut zova_database,
     pub standby_name: *const c_char,
     pub received: zova_replication_position,
@@ -2787,7 +2809,7 @@ extern "C" {
         request: *const zova_database_read_envelope_request,
     ) -> zova_status;
     pub fn zova_producer_open(request: *const zova_producer_open_request) -> zova_status;
-    pub fn zova_producer_run(producer: *mut zova_producer) -> zova_status;
+    pub fn zova_producer_run(request: *const zova_producer_run_request) -> zova_status;
     pub fn zova_producer_stop(producer: *mut zova_producer) -> zova_status;
     pub fn zova_producer_close(producer: *mut zova_producer) -> zova_status;
     pub fn zova_standby_create(request: *const zova_standby_create_request) -> zova_status;
@@ -2831,7 +2853,7 @@ extern "C" {
     pub fn zova_database_forget_prepared(
         db: *mut zova_database,
         xid: *const zova_prepared_xid,
-        out_forgotten: *mut c_int,
+        out_forgotten: *mut u8,
     ) -> zova_status;
     pub fn zova_database_prepared_list(
         db: *mut zova_database,
@@ -2902,8 +2924,8 @@ extern "C" {
     pub fn zova_database_export_bootstrap(
         request: *const zova_database_export_bootstrap_request,
     ) -> zova_status;
-    pub fn zova_database_acknowledge(
-        request: *const zova_database_acknowledge_request,
+    pub fn zova_database_acknowledge_standby(
+        request: *const zova_database_acknowledge_standby_request,
     ) -> zova_status;
     pub fn zova_database_forget_standby(
         db: *mut zova_database,

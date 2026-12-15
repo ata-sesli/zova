@@ -203,12 +203,22 @@ func (db *DB) PrepareTransaction(xid PreparedXID) error {
 // decision. An unknown id records nothing. A commit may fail with
 // StatusPreparedMemberChanged: an invariant violation, not a retryable
 // conflict; nothing was applied and the transaction stays prepared.
+//
+// Either decision may fail with:
+//   - StatusCantOpen: the prepare file of xid cannot be read now. The
+//     transaction stays prepared and held. Retry.
+//   - StatusCommitSetNeedsRepair: that file is damaged, or gone with no
+//     outcome recorded. The transaction stays prepared and held until the
+//     file is restored.
+//   - StatusBusy: a prepare under xid is still running, or ended during the
+//     call. Nothing changed. Retry; it never proves an outcome.
 func (db *DB) ResolvePrepared(xid PreparedXID, decision PreparedDecision) (PreparedResolution, error) {
 	var resolution PreparedResolution
 	err := db.withLock(func() error {
 		var arena cArena
 		defer arena.free()
 		out := (*C.zova_prepared_resolution)(arena.alloc(1, unsafe.Sizeof(C.zova_prepared_resolution{})))
+		out.struct_size = C.uint32_t(unsafe.Sizeof(*out))
 		if err := statusFromDB(db, C.zova_database_resolve_prepared(db.ptr, arena.preparedXID(xid), C.uint32_t(decision), out)); err != nil {
 			return err
 		}
@@ -249,7 +259,7 @@ func (db *DB) ForgetPrepared(xid PreparedXID) (bool, error) {
 	err := db.withLock(func() error {
 		var arena cArena
 		defer arena.free()
-		out := (*C.int)(arena.alloc(1, unsafe.Sizeof(C.int(0))))
+		out := (*C.uint8_t)(arena.alloc(1, 1))
 		if err := statusFromDB(db, C.zova_database_forget_prepared(db.ptr, arena.preparedXID(xid), out)); err != nil {
 			return err
 		}

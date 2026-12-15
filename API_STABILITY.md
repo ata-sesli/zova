@@ -91,10 +91,17 @@ platform limits above apply, and the browser package does not offer it. Every
 native binding wraps it; in JavaScript, `AsyncDatabase` offers every database
 call, `Producer.run` works on the worker thread pool, and `Standby` is
 synchronous.
-Replication state is node-local (#402): `zova_replication_status` grew from
-80 to 120 bytes in the 2.0 pre-releases, adding `history_adoption_pending`,
-`has_main_history_id`, `path_adoption_pending` and `main_history_id` after
-`invalidation_time_ms`; the earlier fields keep their offsets.
+
+Eight C structs can gain fields in 2.x: `zova_replication_options`,
+`zova_replication_status`, `zova_tracking_status`,
+`zova_tracking_consumer_status`, `zova_index_build_options`,
+`zova_index_build_progress`, `zova_index_build_status` and
+`zova_prepared_resolution`. Each begins with `struct_size`. New fields go at
+the end, 0 in a new input field selects the earlier behavior, and the size a
+struct has in 2.0.0 stays accepted. Every other C struct keeps its layout.
+`include/zova.h`, "Structs that can grow", has the full rule. Earlier 2.0
+pre-releases had other layouts for these structs; code built against them must
+be rebuilt.
 
 Prepared transactions (`zova_database_begin_preparable`,
 `_prepare_transaction`, `_resolve_prepared`, `_prepared_outcome`,

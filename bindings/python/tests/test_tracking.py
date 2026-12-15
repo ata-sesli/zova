@@ -19,6 +19,7 @@ def test_pages_carry_rows_deletions_and_a_safe_acknowledgement(tmp_path):
         db.exec("create table t(id integer primary key, v text)")
         db.track_table("t", keys=1000, bytes=1 << 20)
         _expect_status(lambda: db.track_table("t", keys=1000, bytes=1 << 20), "ZOVA_TRACKING_ALREADY_TRACKED")
+        assert db.tracking_status("t").consumers == []
         assert db.register_tracking_consumer("t", "c") == 0
         db.exec("insert into t values (1, 'one'), (2, 'two')")
         db.exec("delete from t where id = 2")

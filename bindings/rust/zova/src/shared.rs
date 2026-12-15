@@ -634,11 +634,12 @@ impl SharedDatabase {
     /// [`crate::Database::enable_replication`] for a shared handle.
     pub fn enable_replication(&self, options: crate::ReplicationOptions) -> Result<()> {
         let _guard = self.inner.enter()?;
+        let options = options.to_raw();
         let request = zova_sys::zova_database_enable_replication_request {
             db: self.inner.raw_ptr(),
-            options: options.to_raw(),
+            options: &options,
         };
-        // SAFETY: the request outlives the synchronous call.
+        // SAFETY: the request and options outlive the synchronous call.
         self.inner
             .status_locked(unsafe { zova_sys::zova_database_enable_replication(&request) })
     }

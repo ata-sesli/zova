@@ -40,6 +40,7 @@ describe("change tracking (#413)", () => {
       expect(caught(() => database.trackTable("t", budgets)).code).toBe(
         "ZOVA_TRACKING_ALREADY_TRACKED",
       );
+      expect(database.trackingStatus("t").consumers).toEqual([]);
       expect(database.registerTrackingConsumer("t", "c")).toBe(0);
       database.exec("INSERT INTO t(id, v) VALUES (1, 'a'), (2, 'b')");
       database.exec("DELETE FROM t WHERE id = 1");
