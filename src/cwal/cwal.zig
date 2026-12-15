@@ -3371,10 +3371,11 @@ pub const Conn = struct {
     prep_err: ?Error = null,
     /// This handle has synced the entry of `<main>-prep` (`writeSidecar`).
     prep_dir_synced: bool = false,
-    /// The token of the last prepare's hold install, and of the last hold
-    /// release (a resolution's), on a replication-enabled set (#411):
+    /// The token of the last prepare's hold install, and of the last
+    /// resolution's hold release, on a replication-enabled set (#411):
     /// (history, k), every cut at or after k contains the change. (none,
-    /// 0) without a source history.
+    /// 0) without a source history, after a prepare that failed, and after
+    /// a resolution that failed or found no hold (it recorded nothing).
     prep_token: repl_history.Position = .{ .history_id = @splat(0), .k = 0 },
     resolve_token: repl_history.Position = .{ .history_id = @splat(0), .k = 0 },
     resolve_xid: ?Xid = null,
@@ -9203,20 +9204,28 @@ pub const Conn = struct {
         conn.deleteRetired(r);
     }
 
+    /// Release `xid`'s hold after its resolution, and take the token of the
+    /// release. Another handle (a writer's open, another resolver) may have
+    /// released the hold first, and another prepare may have it by now:
+    /// nothing is left to release, but a cut announced from here on still
+    /// contains that release and the resolution's commit, so its token is
+    /// this one's too.
     fn releaseHold(conn: *Conn, idx: usize, xid: *const Xid) Error!void {
         {
             conn.pageLock();
             defer conn.pageUnlock();
             const v = conn.view();
-            if (v.holds[idx].state != 2 or !std.mem.eql(u8, &v.holds[idx].xid, xid)) return;
-            const d = conn.pageBegin();
-            d.holds[idx] = .{};
-            recomputeHoldMask(d);
-            conn.pageCommit(false);
+            if (v.holds[idx].state == 2 and std.mem.eql(u8, &v.holds[idx].xid, xid)) {
+                const d = conn.pageBegin();
+                d.holds[idx] = .{};
+                recomputeHoldMask(d);
+                conn.pageCommit(false);
+            } else if (fault.mutated("release-gone-no-token")) return;
             conn.resolve_token = conn.holdToken();
         }
         // The release changes the history's open set (#411), after the
-        // resolution's commit and its WAL hook: wake the producer.
+        // resolution's commit and its WAL hook: wake the producer. After
+        // another handle's release it may owe a cut for this token only.
         conn.wakeProducer("release-no-wake");
     }
 
