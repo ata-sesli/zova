@@ -1603,8 +1603,9 @@ typedef struct zova_replication_token {
  * member written is read too. It waits up to the busy timeout for its
  * members and never ends in ZOVA_CONFLICT; a call that reaches a member
  * outside them fails. zova_database_commit and zova_database_rollback end
- * it as usual. ZOVA_MISUSE on a set without CWAL or inside an open
- * transaction; ZOVA_READ_ONLY; ZOVA_REPLICATION_STANDBY on a standby;
+ * it as usual. ZOVA_MISUSE on a set without CWAL;
+ * ZOVA_OBJECT_TRANSACTION_ACTIVE inside an open transaction;
+ * ZOVA_READ_ONLY; ZOVA_REPLICATION_STANDBY on a standby;
  * ZOVA_PREPARE_REPLICATED on a replication-enabled set.
  *
  * zova_database_prepare_transaction prepares it as xid, chosen by the
@@ -1650,7 +1651,15 @@ typedef struct zova_replication_token {
  * retry returns the recorded outcome with recorded 0, also when the other
  * decision was recorded first, which changes nothing. An unknown xid
  * records nothing and returns outcome ZOVA_PREPARED_OUTCOME_UNKNOWN. A
- * commit may return ZOVA_PREPARED_MEMBER_CHANGED (see the status).
+ * commit may return ZOVA_PREPARED_MEMBER_CHANGED (see the status). Either
+ * decision may return:
+ * - ZOVA_CANT_OPEN: the prepare file of xid cannot be read now. The
+ *   transaction stays prepared and held. Retry.
+ * - ZOVA_COMMIT_SET_NEEDS_REPAIR: that file is damaged, or gone with no
+ *   outcome recorded. The transaction stays prepared and held until the file
+ *   is restored.
+ * - ZOVA_BUSY: a prepare under xid is still running, or ended during the
+ *   call. Nothing changed. Retry; it never proves an outcome.
  *
  * zova_database_prepared_outcome sets *out_outcome: UNKNOWN (never
  * prepared, a prepare that failed before it was durable, or forgotten),

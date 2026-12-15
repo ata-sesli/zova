@@ -212,6 +212,15 @@ impl Database {
     /// [`Status::PreparedMemberChanged`]: an invariant violation, not a
     /// retryable conflict; nothing was applied and the transaction stays
     /// prepared.
+    ///
+    /// Either decision may fail with:
+    /// - [`Status::CantOpen`]: the prepare file of `xid` cannot be read now.
+    ///   The transaction stays prepared and held. Retry.
+    /// - [`Status::CommitSetNeedsRepair`]: that file is damaged, or gone with
+    ///   no outcome recorded. The transaction stays prepared and held until
+    ///   the file is restored.
+    /// - [`Status::Busy`]: a prepare under `xid` is still running, or ended
+    ///   during the call. Nothing changed. Retry; it never proves an outcome.
     pub fn resolve_prepared(
         &mut self,
         xid: &PreparedXid,

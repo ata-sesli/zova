@@ -1245,7 +1245,7 @@ pub fn isWriter(conn: *Conn) bool {
 /// Checkpoint the member in `slot` on a writer handle through the engine,
 /// which runs it under a non-blocking R[slot] EX (a checkpoint outside one
 /// is refused by the VFS). A member the engine could not lock, or whose
-/// checkpoint could not finish, reports `busy`.
+/// checkpoint could not finish within the busy timeout, reports `busy`.
 pub fn checkpoint(conn: *Conn, slot: u8, mode: sqlite.Database.WalCheckpointMode) Error!sqlite.Database.WalCheckpoint {
     if (!available) unreachable;
     const result = conn.checkpointMemberMode(slot, @backingInt(mode)) catch |err| return mapError(err);
@@ -1682,10 +1682,18 @@ pub fn listPrepared(path: []const u8, out: []PreparedTransaction) Error!usize {
     if (replication_sidecar.exists(path) and !mutated("standby-prep-listed")) return 0;
     var ids: [cwal.max_holds + 1]cwal.Xid = undefined;
     const n = cwal.Conn.liveSidecars(path, &ids, false) catch |err| return mapError(err);
-    for (ids[0..@min(n, ids.len, out.len)], out[0..@min(n, ids.len, out.len)]) |*xid, *entry| {
-        entry.* = .{ .xid = xid.*, .installed = cwal.Conn.sidecarInstalled(path, xid) };
+    var resolved: usize = 0;
+    var listed: usize = 0;
+    for (ids[0..@min(n, ids.len, out.len)]) |*xid| {
+        const installed = (cwal.Conn.sidecarInstalled(path, xid) catch |err| return mapError(err)) orelse {
+            // Resolved since the directory was read.
+            resolved += 1;
+            continue;
+        };
+        out[listed] = .{ .xid = xid.*, .installed = installed };
+        listed += 1;
     }
-    return n;
+    return n - resolved;
 }
 
 /// Retired prepared resources (#410, #411): ids with a `.zprep.tmp`
@@ -1730,7 +1738,8 @@ pub fn resolvePrepared(conn: *Conn, xid: [16]u8, commit_it: bool) Error!Prepared
 /// whether this call recorded it.
 pub const PreparedResolution = struct { outcome: PreparedOutcome, recorded: bool };
 
-/// `xid`'s outcome (`cwal.Conn.lookupOutcome`), in autocommit.
+/// `xid`'s outcome (`cwal.Conn.lookupOutcome`), in autocommit. `Busy` while
+/// its hold is only reserved and this handle cannot settle it.
 pub fn preparedOutcome(conn: *Conn, xid: [16]u8) Error!PreparedOutcome {
     if (!available) return error.UnsupportedZovaVersion;
     return publicOutcome(conn.lookupOutcome(xid) catch |err| return mapError(err));
@@ -2108,7 +2117,12 @@ fn checkOutstandingPrepares(conn: *Conn) Error!void {
         defer conn.rollbackOpen();
         // The outcome first: a resolved prepare's members may have changed.
         if ((conn.recordedOutcome(hold.xid) catch |err| return mapError(err)) != .unknown and !mutated("reenable-outcome-late")) continue;
-        const checked = if (cwal.Conn.readSidecar(conn.paths[0], &hold.xid)) |found| blk: {
+        // A damaged or missing file could never commit. One that cannot be
+        // read now says nothing about the prepare.
+        const checked = if (cwal.Conn.readSidecar(conn.paths[0], &hold.xid) catch |err| switch (err) {
+            error.Io => return mapError(err),
+            error.ProtocolViolation => null,
+        }) |found| blk: {
             var sc = found;
             defer sc.deinit();
             break :blk conn.checkPrepared(&sc);
@@ -2177,17 +2191,17 @@ fn translatePrepare(conn: *Conn, xid: *const cwal.Xid, wmask: u32) !void {
     // Again under the reservations: another handle may have resolved it.
     const found = openPrepareStores(conn, xid) catch |err| return if (err == error.Retry) error.Io else err;
     if (found != .original) return;
-    var sc = cwal.Conn.readSidecar(conn.paths[0], xid) orelse return error.Io;
+    var sc = try cwal.Conn.readSidecar(conn.paths[0], xid) orelse return error.Io;
     defer sc.deinit();
     try conn.restampSidecar(&sc);
     try replication_sidecar.writePrepareFile(conn.paths[0], xid, sc.bytes);
 }
 
 /// The stores prepare `xid`'s file records, in the open transaction; null
-/// if it is resolved, `Retry` if it has no readable file.
+/// if it is resolved, `Retry` if it has no file.
 fn openPrepareStores(conn: *Conn, xid: *const cwal.Xid) !?cwal.Conn.SidecarStores {
     if (try conn.recordedOutcome(xid.*) != .unknown) return null;
-    var sc = cwal.Conn.readSidecar(conn.paths[0], xid) orelse return error.Retry;
+    var sc = try cwal.Conn.readSidecar(conn.paths[0], xid) orelse return error.Retry;
     defer sc.deinit();
     return try conn.sidecarStores(&sc);
 }
@@ -2203,55 +2217,73 @@ fn freshNode(conn: *Conn) Error!node_state.State {
 /// Stale overrides are removed first (`pruneOverrides`).
 fn writeNode(conn: *Conn, node: *const node_state.State) Error!void {
     var pruned = node.*;
-    try pruneOverrides(conn.db.?, &pruned);
+    try pruneOverrides(conn, &pruned);
     try store_routing.storeNode(conn.db.?, conn.paths[0], &pruned);
 }
 
-/// Stale-override removal (#406, r3-decisions 7.6): drop every override
-/// whose binding row is gone or no longer matches its key (an unbind, or a
-/// rebind, which gives the slot a new store id), and every one whose row
-/// already holds its path (a path adoption whose node-state write a crash
-/// or a busy gate stopped). Neither routes anything: the first is inert
-/// and the second resolves to the file main names. Runs at every node-state
-/// write of a handle (`writeNode`); a reader never writes the node state.
-fn pruneOverrides(db: *sqlite.c.sqlite3, node: *node_state.State) Error!void {
+/// Override removal (#406, r3-decisions 7.6): drop every override that
+/// routes nothing any more, as main's database file has it. Either no row of
+/// the file matches its key (an unbind, or a rebind, which gives the slot a
+/// new store id), or the row that does holds its path (an adopted path).
+///
+/// The file decides, not what SQL sees through main's WAL (#416): the next
+/// opener lists the stores from the file before it recovers anything
+/// (`readMembers`), so while the file still holds the old path, only the
+/// override keeps it from the old file. The file counts only while it holds
+/// main's whole WAL, synced (`cwal.Conn.mainSettled`); otherwise every
+/// override stays, which changes no route. Runs at every node-state write of
+/// a handle (`writeNode`); a reader never writes the node state.
+fn pruneOverrides(conn: *Conn, node: *node_state.State) Error!void {
     if (node.override_count == 0) return;
     if (mutated("prune-keeps-stale")) return;
-    const routing = try store_routing.forConnection(db);
+    const routing = try store_routing.forConnection(conn.db.?);
+    const settled = conn.mainSettled();
+    if (settled == null and !mutated("path-adopt-unsettled") and !mutated("path-adopt-drop-early")) return;
+    var file = openImmutable(conn.paths[0]) catch |err| return if (err == error.NoMemory) err else {};
+    defer file.deinit();
+    const source = if (mutated("path-adopt-drop-early")) conn.db.? else file.handle;
+    var pruned = node.*;
+    for (node.overrideSlice()) |*o| {
+        const row = overrideRow(source, routing, o) catch return;
+        if (row != .other_path) pruned.dropOverride(o.slot);
+    }
+    if (!mutated("path-adopt-unsettled") and !mutated("path-adopt-drop-early") and !std.meta.eql(settled, conn.mainSettled())) return;
+    node.* = pruned;
+}
+
+/// What main's binding rows, read through `db`, hold for the override `o`.
+const OverrideRow = enum {
+    /// No row matches its key.
+    none,
+    /// The row that matches it holds another path.
+    other_path,
+    /// The row that matches it holds the override's path.
+    its_path,
+};
+
+fn overrideRow(db: *sqlite.c.sqlite3, routing: *const store_routing.Routing, o: *const node_state.Override) Error!OverrideRow {
     var statement: ?*sqlite.c.sqlite3_stmt = null;
     defer _ = sqlite.c.sqlite3_finalize(statement);
-    const has_rows = sqlite.c.sqlite3_prepare_v2(db, "select role, name, store_id, bound_set_id, path from main._zova_bound_stores where slot = ?1", -1, &statement, null) == sqlite.c.SQLITE_OK;
-    if (!has_rows and !std.mem.startsWith(u8, std.mem.span(sqlite.c.sqlite3_errmsg(db)), "no such table")) return error.SqliteError;
-    var slots: [node_state.max_overrides]u8 = undefined;
-    var count: usize = 0;
-    for (node.overrideSlice()) |*o| {
-        slots[count] = o.slot;
-        count += 1;
+    if (sqlite.c.sqlite3_prepare_v2(db, "select role, name, store_id, bound_set_id, path from main._zova_bound_stores where slot = ?1", -1, &statement, null) != sqlite.c.SQLITE_OK) {
+        if (std.mem.startsWith(u8, std.mem.span(sqlite.c.sqlite3_errmsg(db)), "no such table")) return .none;
+        return error.SqliteError;
     }
-    for (slots[0..count]) |slot| {
-        const o = node.findOverride(slot).?;
-        const keep = blk: {
-            if (!has_rows) break :blk false;
-            _ = sqlite.c.sqlite3_reset(statement);
-            _ = sqlite.c.sqlite3_bind_int64(statement, 1, slot);
-            const rc = sqlite.c.sqlite3_step(statement);
-            if (rc == sqlite.c.SQLITE_DONE) break :blk false;
-            if (rc != sqlite.c.SQLITE_ROW) return error.SqliteError;
-            const row: store_routing.Row = .{
-                .slot = slot,
-                .role = columnText(statement, 0),
-                .name = columnText(statement, 1),
-                .store_id = columnText(statement, 2),
-                .bound_set_id = columnText(statement, 3),
-                .path = columnText(statement, 4),
-            };
-            if (!store_routing.keyMatches(o, row)) break :blk false;
-            var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const routed = try store_routing.overridePath(routing, o, &path_buffer);
-            break :blk !std.mem.eql(u8, routed, row.path);
-        };
-        if (!keep) node.dropOverride(slot);
-    }
+    _ = sqlite.c.sqlite3_bind_int64(statement, 1, o.slot);
+    const rc = sqlite.c.sqlite3_step(statement);
+    if (rc == sqlite.c.SQLITE_DONE) return .none;
+    if (rc != sqlite.c.SQLITE_ROW) return error.SqliteError;
+    const row: store_routing.Row = .{
+        .slot = o.slot,
+        .role = columnText(statement, 0),
+        .name = columnText(statement, 1),
+        .store_id = columnText(statement, 2),
+        .bound_set_id = columnText(statement, 3),
+        .path = columnText(statement, 4),
+    };
+    if (!store_routing.keyMatches(o, row)) return .none;
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const routed = try store_routing.overridePath(routing, o, &path_buffer);
+    return if (std.mem.eql(u8, routed, row.path)) .its_path else .other_path;
 }
 
 /// The mint rule (r3-decisions 7.2): a new current history id; the base is
@@ -2415,14 +2447,20 @@ pub fn adoptHistory(conn: *Conn, db: *sqlite.Database) Error!void {
 }
 
 /// Path adoption (#406, r3-decisions 7.6): rewrite main's binding row of
-/// each overridden slot to the override's path, then drop the override
-/// from the node state. Invariant P: the resolver returns the same file
-/// before, during and after, since the row and the override name the same
-/// file (`store_routing.overridePath`, the same string too). Durable order:
-/// the {main} commit first, the node state second. A crash in between
-/// leaves an override whose row already holds its path, which routes to the
-/// same file and is removed at the next node-state write
-/// (`pruneOverrides`); dropping it first would route to main's old path.
+/// each overridden slot to the override's path, then, once main's database
+/// file holds the row, drop the override from the node state. Invariant P:
+/// the resolver returns the same file before, during and after, since the
+/// row and the override name the same file (`store_routing.overridePath`,
+/// the same string too). Durable order: the {main} commit, a checkpoint of
+/// main, the node state. An opener lists the stores from main's database
+/// file, so the override, and its pending flag, stay until the file holds
+/// the new path (`pruneOverrides`, #416): dropped at the commit, a crash
+/// before the checkpoint would route to the old path, and to the old file if
+/// one is still there.
+///
+/// The checkpoint is one PASSIVE attempt, which a reader of an older
+/// snapshot or a commit in flight can stop; later calls try again. A slot
+/// whose row already holds the path is not committed again.
 ///
 /// Like history adoption it never waits and never blocks a transition: a
 /// writer handle only, outside any transaction, no busy timeout; a busy
@@ -2457,6 +2495,7 @@ pub fn adoptPaths(conn: *Conn, db: *sqlite.Database) Error!void {
         const bit = @as(u32, 1) << @intCast(o.slot);
         if (cached.path_adoption_pending & bit == 0) continue;
         if (!conn.has(o.slot)) continue;
+        if (try overrideRow(conn.db.?, routing, o) != .other_path and !mutated("path-adopt-any-row")) continue;
         if (!mutated("path-adopt-no-identity")) {
             var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const routed = try store_routing.overridePath(routing, o, &path_buffer);
@@ -2468,8 +2507,7 @@ pub fn adoptPaths(conn: *Conn, db: *sqlite.Database) Error!void {
         }
         adopt |= bit;
     }
-    if (adopt == 0) return;
-    if (mutated("path-adopt-drop-first")) {
+    if (adopt != 0 and mutated("path-adopt-drop-first")) {
         var node = cached;
         for (cached.overrideSlice()) |*o| {
             if (adopt & (@as(u32, 1) << @intCast(o.slot)) != 0) node.dropOverride(o.slot);
@@ -2480,19 +2518,27 @@ pub fn adoptPaths(conn: *Conn, db: *sqlite.Database) Error!void {
     const wait_ms = conn.wait_ms;
     if (!mutated("path-adopt-blocks")) conn.setBusyTimeout(0);
     defer conn.setBusyTimeout(@intCast(wait_ms));
-    pathCommit(db, routing, &cached, adopt) catch |err| switch (err) {
-        error.Busy, error.ReplicationBackpressure => return,
-        else => return err,
-    };
-    hit("path-adopt-committed");
+    if (adopt != 0) {
+        pathCommit(db, routing, &cached, adopt) catch |err| switch (err) {
+            error.Busy, error.ReplicationBackpressure => return,
+            else => return err,
+        };
+        hit("path-adopt-committed");
+    }
+    if (conn.mainSettled() == null and !mutated("path-adopt-drop-early")) _ = conn.checkpointMember(0) catch false;
+    hit("path-adopt-checkpointed");
+    var pruned = cached;
+    try pruneOverrides(conn, &pruned);
+    if (pruned.override_count == cached.override_count) return;
     conn.lockGate() catch |err| switch (err) {
         error.Busy => return,
         else => return mapError(err),
     };
     defer conn.unlockGate();
     var node = (try store_routing.reloadNode(conn.db.?)) orelse return;
-    // `writeNode` drops the adopted overrides: their rows hold their paths.
+    // `writeNode` drops the overrides main's database file no longer needs.
     try writeNode(conn, &node);
+    hit("path-adopt-dropped");
 }
 
 /// Path adoption's {main} commit: per slot in `adopt`, the row's path

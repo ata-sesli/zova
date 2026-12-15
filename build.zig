@@ -1098,6 +1098,16 @@ pub fn build(b: *std.Build) void {
         const repl_crash_step = b.step("test-replication-crash", "Run replication standby and transition process-kill tests (#363, #359) with test hooks");
         repl_crash_step.dependOn(&b.addRunArtifact(repl_crash_tests).step);
         if (crash_suites) replication_test_step.dependOn(repl_crash_step);
+        // The same tests in two halves, which CI runs in two jobs.
+        for (0..2) |part| {
+            const part_tests = b.addTest(.{
+                .name = b.fmt("test-replication-crash-{d}", .{part + 1}),
+                .root_module = repl_crash_module,
+                .filters = replicationCrashPart(b, part),
+            });
+            const part_step = b.step(b.fmt("test-replication-crash-{d}", .{part + 1}), b.fmt("Run half {d} of 2 of test-replication-crash", .{part + 1}));
+            part_step.dependOn(&b.addRunArtifact(part_tests).step);
+        }
 
         // Prepared transactions on a replication-enabled set (#416), with
         // the test-only bypass of the refusals that R5 (#418) lifts. No
@@ -1118,7 +1128,7 @@ pub fn build(b: *std.Build) void {
         const replicated_prepare_tests = b.addTest(.{
             .name = "test-replicated-prepare",
             .root_module = replicated_prepare_module,
-            .filters = &.{ "replicated_prepare_tests", "replicated_prepare_base_tests", "replicated_prepare_reenable_tests" },
+            .filters = &.{ "replicated_prepare_tests", "replicated_prepare_base_tests", "replicated_prepare_reenable_tests", "replicated_prepare_process_tests" },
         });
         const replicated_prepare_step = b.step("test-replicated-prepare", "Run prepared transactions on replication-enabled sets (#416) with the test-only bypass");
         replicated_prepare_step.dependOn(&b.addRunArtifact(replicated_prepare_tests).step);
@@ -1475,4 +1485,24 @@ fn addEmbeddedSqlite(module: *std.Build.Module, b: *std.Build, sqlite_c_flags: [
 
 fn packageVersion(_: *std.Build) []const u8 {
     return @import("src/version.zig").package_version;
+}
+
+/// The filters of half `part` (0 or 1) of test-replication-crash: every
+/// second test of the suite, by its place in the source file, so that each
+/// test is in exactly one half and a new one needs no entry anywhere.
+fn replicationCrashPart(b: *std.Build, part: usize) []const []const u8 {
+    const source = @embedFile("src/replication_crash_tests.zig");
+    var filters: std.ArrayList([]const u8) = .empty;
+    // The root's test, which brings in the file.
+    filters.append(b.allocator, "replication_crash_tests suite") catch @panic("OOM");
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    var index: usize = 0;
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "test ")) continue;
+        const name = std.mem.cutSuffix(u8, std.mem.trimEnd(u8, line, "\r"), "\" {") orelse @panic("a test of replication_crash_tests.zig has no name on its first line");
+        const start = std.mem.cutPrefix(u8, name, "test \"") orelse @panic("a test of replication_crash_tests.zig has no name on its first line");
+        if (index % 2 == part) filters.append(b.allocator, b.fmt("replication_crash_tests.test.{s}", .{start})) catch @panic("OOM");
+        index += 1;
+    }
+    return filters.items;
 }

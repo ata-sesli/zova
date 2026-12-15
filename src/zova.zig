@@ -1877,7 +1877,10 @@ pub const Database = struct {
         /// Main's `history_id`, which equals `history_id` once adopted.
         main_history_id: ?[16]u8 = null,
         /// The slots whose store file the node state routes elsewhere than
-        /// main's row names, until main adopts the path (#406).
+        /// main's row names, until main adopts the path (#406). A slot's
+        /// bit stays set until a checkpoint has copied the adopted path into
+        /// main's database file, which a reader of an older snapshot can
+        /// delay (#416).
         path_adoption_pending: u32 = 0,
     };
 
@@ -2643,6 +2646,12 @@ pub const Database = struct {
     /// to investigate, not a retryable conflict. Nothing is applied and the
     /// transaction stays prepared and held; an abort still resolves it.
     ///
+    /// Either decision fails, and the transaction stays prepared and held,
+    /// if its prepare file cannot be read now (`CantOpen`: retry), or is
+    /// damaged or gone with no outcome recorded (`CommitSetNeedsRepair`)
+    /// (#416). `Busy`, never `prepared`, while a prepare under this id
+    /// runs, or if it ended during the call: retry.
+    ///
     /// `ObjectTransactionActive` inside an open transaction, `ReadOnly` on a read-only
     /// handle, `InvalidArgument` for an all-zero id.
     pub fn resolvePrepared(self: *Database, xid: PreparedXid, decision: PreparedDecision) Error!PreparedResolution {
@@ -2661,6 +2670,11 @@ pub const Database = struct {
     /// The outcome of prepared transaction `xid` (#410), read at one cut.
     /// A read-only handle may ask. `ObjectTransactionActive` inside an open
     /// transaction.
+    ///
+    /// `Busy`, never `prepared` or `unknown`, while a prepare under this id
+    /// runs, and after one died unfinished until a writer has recovered it:
+    /// a writer's call does so itself, waiting up to the busy timeout; a
+    /// read-only handle's cannot. Ask again; it is no vote (#416).
     pub fn preparedOutcome(self: *Database, xid: PreparedXid) Error!PreparedOutcome {
         const conn = try self.preparedConn(false);
         try self.refuseActiveTransaction();
@@ -2689,7 +2703,9 @@ pub const Database = struct {
 
     /// The prepared transactions outstanding on the set this handle has
     /// open (#410), from their sidecars: the ids a recovering coordinator
-    /// resolves. Free the slice with `allocator`.
+    /// resolves. The preparer of a listed id may still be running, or have
+    /// died before its prepare was durable; `preparedOutcome` and
+    /// `resolvePrepared` tell. Free the slice with `allocator`.
     pub fn preparedTransactions(self: *Database, allocator: std.mem.Allocator) Error![]PreparedTransaction {
         _ = try self.preparedConn(false);
         const path = try self.mainPathAlloc();

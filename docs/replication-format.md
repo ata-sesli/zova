@@ -447,9 +447,12 @@ the next:
 
 Every later read-write open repeats step 6, so a crash or a failed write there
 leaves valid files of both kinds, every hold in place, and the rest for the
-next open. It does not depend on the history being valid. If the history is
-invalidated before its streams start, the stores are still at incarnation 0
-and the files are right as they are.
+next open. Such an open fails, and can be repeated: with `CantOpen` if a prepare
+file could not be read or written, and with `Busy` if a resolver or another
+handle had the prepare's members past the busy timeout. Step 6 does not depend
+on the history being valid. If the history is invalidated before its streams
+start, the stores are still at incarnation 0 and the files are right as they
+are.
 
 A file with a member whose identity is neither is never translated, not even
 in part. It and its hold stay, its resolution fails with
@@ -624,7 +627,7 @@ The file is a 160-byte header, then one record per override, then a CRC-32C
 | 40 | 8 | install ino | inode of main's file |
 | 48 | 4 | role | 0 disabled, 1 enabling, 2 enabled, 3 disabling, 4 standby, 5 promoting, 6 promoted |
 | 52 | 4 | flags | bit 0 history adoption pending, bit 1 current set, bit 2 base set, bit 3 ended set |
-| 56 | 4 | path adoption pending | mask of override slots main's binding row does not hold yet |
+| 56 | 4 | path adoption pending | mask of override slots whose path main's database file may not hold yet |
 | 60 | 4 | override count | at most 30 |
 | 64 | 16 | current | the history this node produces (enabled) or follows (standby) |
 | 80 | 16 | base | main's `history_id` when `current` was minted; only while adoption is pending |
@@ -660,17 +663,30 @@ the end of a prepared transaction's resolution. A slot is adopted only when the
 handle attached the file at the override's path; the commit rewrites the row's
 path to that file's absolute path (main's directory resolved, then the
 override's relative path, the string the resolver returned) only where the row
-still matches the override's key. Then the node state drops the overrides.
-Every path routes to the same file before, during and after adoption, and a
-crash between the commit and the node-state write leaves an override and a row
-that name the same file. Any node-state write also removes an override whose
-row no longer matches.
+still matches the override's key. Every path routes to the same file before,
+during and after adoption.
 
-Relocation. Only a slot whose adoption is still pending routes relative to
-main's directory: a set moved as a whole before then keeps its routing, and the
-next writer adopts the new location. After adoption the slot has no override,
-and its row's absolute path routes it, as for any bound store: a set moved
-after adoption needs its bindings repaired like any other moved set.
+An override, with its pending bit, stays until main's database file itself
+holds the adopted path (#416). The next opener lists the stores from that file,
+before it reads the WAL, so an override dropped at the commit would, after a
+crash, send it to the old path, and to the old source's store if that is still
+there. After the commit the handle makes one attempt to checkpoint main that
+waits for nobody. It drops the override only where the file holds all of main's
+WAL, synced, and its row holds the path. A reader of an older snapshot, or
+another handle's commit, can stop the checkpoint. Then the override stays, the
+row and the override name the same file, and a later adoption opportunity tries
+again without writing the row again. The pending mask in the replication status
+therefore stays set until main's checkpoint, not only until the commit.
+
+Any node-state write also removes an override whose key no row of main's
+database file matches, under the same condition.
+
+Relocation. Only a slot whose adoption is still pending (its override is kept)
+routes relative to main's directory: a set moved as a whole before then keeps
+its routing, and the next writer adopts the new location. After adoption the
+slot has no override, and its row's absolute path routes it, as for any bound
+store: a set moved after adoption needs its bindings repaired like any other
+moved set.
 
 History adoption. An enable or a re-mint names a new history as `current`
 and sets the pending flag; main's `history_id` at that moment becomes `base`.
