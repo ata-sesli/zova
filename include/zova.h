@@ -1655,6 +1655,13 @@ typedef struct zova_replication_token {
  * zova_database_prepared_outcome sets *out_outcome: UNKNOWN (never
  * prepared, a prepare that failed before it was durable, or forgotten),
  * PREPARED (in doubt), COMMITTED or ABORTED. A read-only handle may ask.
+ * ZOVA_BUSY means that there is no answer yet: a prepare under this xid is
+ * still running, or its process died before it finished and this handle
+ * could not recover it. A writer handle recovers it, waiting up to its busy
+ * timeout; a read-only handle never does. Ask again, from a writer handle.
+ * This ZOVA_BUSY is neither vote, unlike one that
+ * zova_database_prepare_transaction returns. *out_outcome holds an answer
+ * only after ZOVA_OK; after any other status its UNKNOWN means nothing.
  *
  * zova_database_forget_prepared deletes the recorded outcome of xid once
  * its coordinator needs it no more; *out_forgotten (optional) is 1 when

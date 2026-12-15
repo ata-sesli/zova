@@ -122,7 +122,8 @@ impl From<zova_rust::PreparedTransaction> for PyPreparedTransaction {
 /// that nothing was prepared. When False, the transaction may be prepared:
 /// ask `Database.prepared_outcome`. It speaks only about the attempt that
 /// raised the error: repeating an uncertain prepare raises `ZOVA_MISUSE`,
-/// although the first attempt may be durable.
+/// although the first attempt may be durable. Pass it no other call's
+/// error: `ZOVA_BUSY` from `Database.prepared_outcome` is not a no vote.
 #[pyfunction]
 pub(crate) fn is_definitely_not_prepared(error: &Bound<'_, PyAny>) -> bool {
     let Ok(status) = error.getattr("status").and_then(|s| s.extract::<i32>()) else {

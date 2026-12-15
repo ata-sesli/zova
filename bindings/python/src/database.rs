@@ -884,6 +884,12 @@ impl PyDatabase {
 
     /// Alpha (#410): the outcome of `xid`: "unknown", "prepared" (in
     /// doubt), "committed" or "aborted". A read-only handle may ask.
+    ///
+    /// `ZOVA_BUSY` means that there is no answer yet, and is neither vote: a
+    /// prepare under this id is still running, or its process died before it
+    /// finished and this handle could not recover it. A writer handle
+    /// recovers it, waiting up to its busy timeout; a read-only handle never
+    /// does. Ask again, from a writer handle.
     pub(crate) fn prepared_outcome(&mut self, xid: &[u8]) -> PyResult<&'static str> {
         let xid = crate::prepared::xid(xid)?;
         Ok(crate::prepared::outcome_name(
