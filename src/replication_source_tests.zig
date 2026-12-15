@@ -829,3 +829,28 @@ test "backpressure: at the copy-lag limit new writes fail with ReplicationBackpr
     try db.setReplicationOptions(.{ .policy = .retain, .copy_lag_limit_bytes = 1 });
     try insertRows(&other, 50, 1);
 }
+
+/// An invalidation whose record did not become durable must not release the
+/// WAL later in the same hold of the state lock (#493): a checkpoint asks
+/// the gate more than once.
+pub fn checkNestedAfterFailedStore() !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var engine: Engine = .{};
+    const live: repl_source.Live = .{ .salts = s1, .mx = 3, .page_size = page };
+    try engine.init(&tmp, .{ .salts = s1, .mx = 0, .page_size = page });
+    defer engine.deinit();
+    const src = engine.src;
+    _ = try src.lock(true);
+    {
+        defer src.unlock();
+        src.file.fail_after = .state_written;
+        try testing.expectError(error.Io, src.invalidate(.discontinuity, 0));
+        try testing.expect(!src.gate(0, live));
+    }
+}
+
+test "#493: a failed store refuses the gate for the rest of the hold" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkNestedAfterFailedStore();
+}

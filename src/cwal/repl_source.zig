@@ -103,7 +103,13 @@ pub const Shared = extern struct {
     /// retention (#364): `repl_state.State.retention_full` of the last
     /// stored state, rebuilt from it by `publish` when the page is reset.
     retention_full: u32,
-    reserved2: u32,
+    /// The low half of the sequence of the state slot known to be durable
+    /// (#493); 0: none known (a reset page). Set under the state lock, after
+    /// a slot's sync only. A handle that loads a slot of another sequence
+    /// makes it durable before it relies on it (`loadDurable`). Equality,
+    /// not order: a value an earlier history left in the page never covers
+    /// a later slot, because every store follows a load that replaced it.
+    synced_seq: u32,
     /// The history the cut announcement belongs to (#411): `history_id`
     /// of the last published state. Changes only while one handle has the
     /// set (enable, re-mint).
@@ -378,7 +384,7 @@ pub const Source = struct {
         };
         errdefer file.close();
         _ = try file.lock(true);
-        const state = file.load();
+        const state = loadDurable(&file, shared);
         file.unlock();
         const loaded = try state;
         const src = a.create(Source) catch return error.Io;
@@ -400,12 +406,15 @@ pub const Source = struct {
     /// observation) returns false while another handle holds it.
     pub fn lock(src: *Source, block: bool) Error!bool {
         if (src.depth > 0) {
+            // After a failed store `state` is neither the stored nor the
+            // durable state, so nothing more may rely on it in this hold.
+            if (src.file.poisoned and !(cwal.hooks and cwal.fault.mutated("repl-nested-poisoned-ok"))) return error.Io;
             src.depth += 1;
             return true;
         }
         if (src.file.poisoned) try src.reopen();
         if (!try src.file.lock(block)) return false;
-        src.state = src.file.load() catch |err| {
+        src.state = loadDurable(&src.file, src.shared) catch |err| {
             src.file.unlock();
             return err;
         };
@@ -415,6 +424,22 @@ pub const Source = struct {
             src.archives_k = src.state.durable_k;
         }
         return true;
+    }
+
+    /// Load the state and make its slot durable unless the page says it is
+    /// (`Shared.synced_seq`), so that nothing is shipped, deleted,
+    /// reclaimed or reported on the strength of a state a power loss can
+    /// take back (#493). Locked. Costs a sync only after a page reset, a
+    /// failed store, or a writer's death between its sync and its publish.
+    fn loadDurable(file: *repl_state.File, shared: *Shared) Error!repl_state.State {
+        const state = try file.load();
+        if (cwal.hooks and cwal.fault.mutated("repl-state-unsettled")) return state;
+        const known = @atomicLoad(u32, &shared.synced_seq, .seq_cst);
+        if (known == 0 or known != @as(u32, @truncate(file.seq))) {
+            try file.settle();
+            @atomicStore(u32, &shared.synced_seq, @truncate(file.seq), .seq_cst);
+        }
+        return state;
     }
 
     fn closeArchives(src: *Source) void {
@@ -440,7 +465,10 @@ pub const Source = struct {
 
     pub fn store(src: *Source, archive: ?c_int) Error!void {
         const fds: []const c_int = if (archive) |fd| &.{fd} else &.{};
+        // Test mutation: the slot counts as durable before its sync.
+        if (cwal.hooks and cwal.fault.mutated("repl-synced-early")) @atomicStore(u32, &src.shared.synced_seq, @truncate(src.file.seq + 1), .seq_cst);
         try src.file.store(&src.state, fds);
+        @atomicStore(u32, &src.shared.synced_seq, @truncate(src.file.seq), .seq_cst);
         src.publish();
     }
 

@@ -67,7 +67,7 @@ const Outcome = enum { finished, failed, killed };
 /// the WAL after an invalidation, `F<n>` n injected failures. A write
 /// survives the kill.
 const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable, source_cut, source_invalidate, source_retain, promote, export_bootstrap, open },
+    kind: enum { apply, recover, ship, create, enable, disable, source_cut, source_invalidate, source_retain, source_state, promote, export_bootstrap, open },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
@@ -82,6 +82,8 @@ const Job = struct {
     /// What the process before this one wrote and did not sync, for the
     /// power-loss model (`Unsynced`).
     unsynced: Unsynced = .nothing,
+    /// A `source_state` run (#493).
+    state: StateJob = .{},
 
     fn run(job: *const Job) !void {
         const a = std.heap.c_allocator;
@@ -160,6 +162,7 @@ const Job = struct {
                 }
             },
             .source_retain => try job.retain(),
+            .source_state => try job.sourceState(),
             .source_invalidate => job.invalidate() catch |err| {
                 // An injected failure (CWAL_FAIL_TAG) may fail any state
                 // store, the open's too: fail closed is a pass, so long as
@@ -228,6 +231,93 @@ const Job = struct {
         job.note('X', 1);
     }
 
+    /// Leave a state slot that is not durable (`StateJob`), then serve,
+    /// acknowledge and checkpoint on the strength of it.
+    fn sourceState(job: *const Job) !void {
+        const state = job.state;
+        if (state.who == .reopened) {
+            try job.unsynced.mark(job.main);
+            var db = try history_fx.open(job.main);
+            defer db.deinit();
+            return job.serve(&db);
+        }
+        var db = try history_fx.open(job.main);
+        defer db.deinit();
+        var other = if (state.who == .second) try history_fx.open(job.main) else null;
+        defer if (other) |*o| o.deinit();
+        db.cwal_conn.?.repl.?.rotate_bytes = 1;
+        // The power-loss model is on from the start: only what is synced
+        // counts as durable.
+        var buffer: [24]u8 = undefined;
+        var at_buffer: [24]u8 = undefined;
+        _ = setenv("CWAL_POWERLOSS", "1", 1);
+        _ = setenv("CWAL_FAIL_TAG", if (job.unsynced == .state_failed) "repl-state-sync" else "repl-state-unsynced", 1);
+        _ = setenv("CWAL_FAIL_AT", try std.fmt.bufPrintSentinel(&buffer, "{d}", .{state.fail_at}, 0), 1);
+        const at = try std.fmt.bufPrintSentinel(&at_buffer, "{d}", .{state.loss_at}, 0);
+        var seed_buffer: [24]u8 = undefined;
+        _ = setenv("CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{state.seed + state.loss_at}, 0), 1);
+        _ = setenv("CWAL_FAIL_ALSO", state.settle_fail orelse "", 1);
+        cwal.reloadHooks();
+        job.stateWork(&db) catch |err| if (cwal.fault.failureCount() == 0) return err;
+        if (cwal.fault.failureCount() == 0) return;
+        job.note('F', 1);
+        // The work may have tried, and failed, to make the slot durable.
+        const settling = state.settle_fail != null and cwal.fault.failureCount() == 1;
+        // Count the crash events from here on.
+        _ = setenv("CWAL_FAIL_AT", "0", 1);
+        _ = setenv("CWAL_CRASH_TAG", state_loss_tags, 1);
+        _ = setenv("CWAL_CRASH_AT", at, 1);
+        if (!settling) _ = setenv("CWAL_FAIL_ALSO", "", 1);
+        cwal.reloadHooks();
+        const handle = if (other) |*o| o else &db;
+        if (settling) {
+            // A state that cannot be made durable is not served.
+            if (handle.historyPosition()) |_| return error.ServedNonDurableState else |err| if (cwal.fault.failureCount() == 0) return err;
+            repl_state.crashPoint("served");
+        }
+        try job.serve(handle);
+    }
+
+    /// `rounds` cuts, each shipped and acknowledged: every kind of state
+    /// store of a source (copy, seal, generation, cut, retention).
+    fn stateWork(job: *const Job, db: *Database) !void {
+        const id = (try db.historyPosition()).history_id;
+        for (0..job.state.rounds) |i| {
+            try history_fx.a3Txn(db, 0, 1 + i);
+            const k = try history_fx.cut(db);
+            if (cwal.fault.failureCount() != 0) return;
+            try job.shipOne(db, id, k);
+            try db.acknowledge("b", .{ .history_id = id, .k = k }, .{ .history_id = id, .k = k });
+            _ = try db.checkpoint(.truncate);
+            if (cwal.fault.failureCount() != 0) return;
+        }
+    }
+
+    /// Ship envelope k: `<progress>-<k>` and `S<k>`.
+    fn shipOne(job: *const Job, db: *Database, history_id: replication.HistoryId, k: u64) !void {
+        const bytes = try db.readEnvelope(std.heap.c_allocator, history_id, k);
+        defer std.heap.c_allocator.free(bytes);
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buffer, "{s}-{d}", .{ job.progress, k });
+        try std.Io.Dir.cwd().writeFile(std.Io.Threaded.global_single_threaded.io(), .{ .sub_path = path, .data = bytes });
+        job.note('S', k);
+    }
+
+    /// Ship every envelope the history holds, then let it reclaim them and
+    /// the WAL.
+    fn serve(job: *const Job, db: *Database) !void {
+        const position = try db.historyPosition();
+        var k: u64 = 2;
+        while (k <= position.k) : (k += 1) {
+            job.shipOne(db, position.history_id, k) catch |err| if (err != error.ReplicationHistoryUnavailable) return err;
+        }
+        repl_state.crashPoint("served");
+        try db.acknowledge("b", position, position);
+        repl_state.crashPoint("served");
+        _ = try db.checkpoint(.truncate);
+        repl_state.crashPoint("served");
+    }
+
     fn note(job: *const Job, what: u8, k: u64) void {
         const fd = std.c.open(job.progress.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(c_uint, 0o644));
         if (fd < 0) return;
@@ -280,6 +370,7 @@ const Reported = struct {
     acknowledged: u64 = 0,
     forgot: bool = false,
     expired: bool = false,
+    shipped: u64 = 0,
 
     fn read(path: [:0]const u8) !Reported {
         var out: Reported = .{};
@@ -300,6 +391,7 @@ const Reported = struct {
                 'B' => out.acknowledged = @max(out.acknowledged, k),
                 'G' => out.forgot = true,
                 'X' => out.expired = true,
+                'S' => out.shipped = @max(out.shipped, k),
                 else => return error.BadProgress,
             }
         }
@@ -2992,22 +3084,33 @@ const Unsynced = enum {
     /// The last stored envelope.
     envelope,
     envelope_failed,
+    /// A source's newest state slot (#493). `state_failed` only within the
+    /// process whose sync failed (`StateJob`).
+    state,
+    state_failed,
     /// A creation's sidecar directory, and its record file's second slot.
     creation,
 
     const torn: [sidecar_module.record_slot_len]u8 = @splat(0);
+    const torn_state: [repl_state.slot_len]u8 = @splat(0);
 
     /// Tell this process's power-loss model, before it opens the standby.
     fn mark(unsynced: Unsynced, main: [:0]const u8) !void {
         const a = std.heap.c_allocator;
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         switch (unsynced) {
-            .nothing => {},
+            .nothing, .state_failed => {},
             .record, .record_failed => {
                 const path = try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/" ++ sidecar_module.record_name, .{main}, 0);
                 const bytes = try fixtures.readFile(a, path);
                 const found = try sidecar_module.decodeRecordFile(bytes[0..sidecar_module.record_file_len]);
                 cwal.raw_file.leftUnsynced(path, @as(u64, found.index) * torn.len, &torn, bytes.len, unsynced == .record_failed);
+            },
+            .state => {
+                const path = try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ repl_state.dir_suffix ++ "/" ++ repl_state.file_name, .{main}, 0);
+                const bytes = try fixtures.readFile(a, path);
+                const found = try repl_state.decodeFile(bytes[0..repl_state.file_len]);
+                cwal.raw_file.leftUnsynced(path, @as(u64, found.index) * repl_state.slot_len, &torn_state, bytes.len, false);
             },
             .envelope, .envelope_failed => {
                 const path = try lastSegment(&buffer, main) orelse return;
@@ -3073,7 +3176,7 @@ fn leaveUnsynced(scenario: *RecordApplyScenario, unsynced: Unsynced, n: u64) !bo
             if (runChild(&env, &job) != .finished) return error.ChildFailed;
             return (try Reported.read(job.progress)).failures != 0;
         },
-        .nothing, .creation => unreachable,
+        .nothing, .state, .state_failed, .creation => unreachable,
     }
 }
 
@@ -3432,4 +3535,241 @@ test "#416 mutations: each guard of a promotion with open prepares, turned off, 
         std.debug.print("mutation promote-prep-unsynced not caught\n", .{});
         return error.MutationNotCaught;
     } else |err| if (err == error.SweepTooLong or err == error.ChildFailed) return err;
+}
+
+// ---------------------------------------------------------------------------
+// The source's state file (#493)
+// ---------------------------------------------------------------------------
+
+const StateJob = struct {
+    /// Which handle relies on the state slot that is not durable: the one
+    /// whose store left it, another live one, or one that opens after the
+    /// process died.
+    who: enum { same, second, reopened } = .same,
+    /// Cuts of the work. The second also adopts a new WAL generation and
+    /// reclaims the envelope the first one shipped.
+    rounds: usize = 1,
+    /// The state store that fails after its write.
+    fail_at: u64 = 0,
+    /// The event after it at which the power is lost.
+    loss_at: u64 = 0,
+    /// Added to `loss_at`: which unsynced writes the power loss keeps.
+    seed: u64 = 0,
+    /// The step of making the slot durable that fails once.
+    settle_fail: ?[:0]const u8 = null,
+};
+
+/// The events at which losing the state slot matters: after it was served,
+/// before a segment removal, and with the next slot or the rewritten one
+/// unsynced.
+const state_loss_tags = "segment-dir-op,repl-state_written,repl-state_rewritten,served";
+
+/// A source of main and store `vec` with segments of one envelope each, and
+/// a standby "b" created from its bootstrap.
+const StateRun = struct {
+    tmp: testing.TmpDir,
+    set: history_fx.Set = .{},
+    buffers: [3][std.fs.max_path_bytes]u8 = undefined,
+    progress: [:0]const u8 = undefined,
+    standby_main: [:0]const u8 = undefined,
+
+    fn init(run: *StateRun) !void {
+        run.* = .{ .tmp = testing.tmpDir(.{}) };
+        errdefer run.tmp.cleanup();
+        try run.set.create(&run.tmp, true);
+        run.progress = try testingDbPath(&run.buffers[0], run.tmp.sub_path[0..], "progress");
+        run.standby_main = try testingDbPath(&run.buffers[1], run.tmp.sub_path[0..], "standby.zova");
+        const bootstrap = try testingDbPath(&run.buffers[2], run.tmp.sub_path[0..], "bootstrap");
+        {
+            var db = try history_fx.open(run.set.main);
+            defer db.deinit();
+            try history_fx.a3Txn(&db, 2, 0);
+            const at = try db.exportBootstrap(bootstrap, "b");
+            try testing.expectEqual(@as(u64, 1), at.k);
+        }
+        try replication.Standby.create(run.standby_main, bootstrap);
+    }
+
+    fn deinit(run: *StateRun) void {
+        run.tmp.cleanup();
+    }
+
+    fn rows(db: *Database) ![]const u8 {
+        var stmt = try db.prepare("select group_concat(x || hex(y)) from (select x, y from t order by x)");
+        defer stmt.deinit();
+        _ = try stmt.step();
+        return testing.allocator.dupe(u8, stmt.columnText(0));
+    }
+
+    /// After a killed, power-lost or finished run: the standby receives
+    /// what the source shipped, the source commits other work and cuts
+    /// past it, and the standby follows. It must hold the source's rows,
+    /// every shipped envelope must be the source's, and the history is
+    /// whole: not invalidated, and readable from `first_k`.
+    fn check(run: *StateRun) !void {
+        const a = testing.allocator;
+        const reported = try Reported.read(run.progress);
+        var follower = try replication.Standby.open(a, run.standby_main);
+        var closed = false;
+        defer if (!closed) follower.close();
+        var db = try history_fx.open(run.set.main);
+        defer db.deinit();
+        const position = try db.historyPosition();
+        var k: u64 = 2;
+        while (k <= reported.shipped) : (k += 1) {
+            const bytes = try run.shipped(k);
+            defer a.free(bytes);
+            try follower.receive(bytes);
+        }
+        _ = try follower.apply(0);
+        try testing.expect(!(try db.replicationStatus(a)).invalidated);
+        var n: usize = 0;
+        while (n < 3) : (n += 1) {
+            try history_fx.a3Txn(&db, 1, n);
+            _ = try history_fx.cut(&db);
+        }
+        const last = (try db.historyPosition()).k;
+        k = 2;
+        while (k <= reported.shipped) : (k += 1) {
+            const bytes = try run.shipped(k);
+            defer a.free(bytes);
+            const own = db.readEnvelope(a, position.history_id, k) catch |err| if (err == error.ReplicationHistoryUnavailable) continue else return err;
+            defer a.free(own);
+            if (!std.mem.eql(u8, own, bytes)) return error.EnvelopeReused;
+        }
+        k = follower.positions().received.k + 1;
+        while (k <= last) : (k += 1) {
+            const bytes = try db.readEnvelope(a, position.history_id, k);
+            defer a.free(bytes);
+            try follower.receive(bytes);
+        }
+        _ = try follower.apply(0);
+        follower.close();
+        closed = true;
+        var reader = try Database.openWithOptions(run.standby_main, .{ .read_only = true });
+        defer reader.deinit();
+        const theirs = try rows(&reader);
+        defer a.free(theirs);
+        const ours = try rows(&db);
+        defer a.free(ours);
+        if (!std.mem.eql(u8, ours, theirs)) return error.StandbyDiverged;
+        if (position.k < reported.shipped) return error.ShippedEnvelopeLost;
+        k = (try source_fx.loadState(run.set.main)).first_k;
+        while (k <= last) : (k += 1) a.free(try db.readEnvelope(a, position.history_id, k));
+    }
+
+    fn shipped(run: *const StateRun, k: u64) ![]u8 {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        return fixtures.readFile(testing.allocator, try std.fmt.bufPrintSentinel(&buffer, "{s}-{d}", .{ run.progress, k }, 0));
+    }
+};
+
+const StateCase = struct { who: @FieldType(StateJob, "who"), unsynced: Unsynced, rounds: usize = 1 };
+const state_cases = [_]StateCase{
+    .{ .who = .same, .unsynced = .state },
+    .{ .who = .same, .unsynced = .state_failed },
+    .{ .who = .second, .unsynced = .state },
+    .{ .who = .second, .unsynced = .state_failed, .rounds = 2 },
+    .{ .who = .reopened, .unsynced = .state, .rounds = 2 },
+};
+
+/// Leave each state store of a source's work unsynced in turn (its writer
+/// died before the sync, or the sync failed), then lose the power at each
+/// later event, the end included. Returns the losses.
+fn sweepSourceState(case: StateCase, settle_fail: ?[:0]const u8, kind: [:0]const u8, mutation: [:0]const u8, seed: u64) !usize {
+    var losses: usize = 0;
+    var n: u64 = 1;
+    while (n <= max_runs) : (n += 1) {
+        var at: u64 = 1;
+        while (at <= max_runs) : (at += 1) {
+            var run: StateRun = undefined;
+            try run.init();
+            defer run.deinit();
+            var job: Job = .{ .kind = .source_state, .main = run.set.main, .progress = run.progress, .unsynced = case.unsynced, .state = .{ .who = case.who, .rounds = case.rounds, .fail_at = n, .loss_at = at, .seed = seed, .settle_fail = settle_fail } };
+            var n_buffer: [40]u8 = undefined;
+            var at_buffer: [24]u8 = undefined;
+            var seed_buffer: [24]u8 = undefined;
+            var outcome: Outcome = undefined;
+            if (case.who == .reopened) {
+                var first = job;
+                first.state = .{ .who = .same, .rounds = case.rounds };
+                const point = try std.fmt.bufPrintSentinel(&n_buffer, "repl-state_written:{d}", .{n}, 0);
+                switch (runChild(&.{.{ "CWAL_KILL", point }}, &first)) {
+                    .killed => {},
+                    .finished => return losses,
+                    .failed => return error.ChildFailed,
+                }
+                const at_env = try crashAtEnv(&at_buffer, at);
+                outcome = runChild(&.{
+                    .{ "CWAL_CRASH_TAG", state_loss_tags },
+                    at_env,
+                    .{ "CWAL_POWERLOSS", "1" },
+                    .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed + at}, 0) },
+                    .{ "CWAL_MUTATE", mutation },
+                }, &job);
+            } else {
+                outcome = runChild(&.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_FAIL_KIND", kind } }, &job);
+                if (outcome == .finished and (try Reported.read(run.progress)).failures == 0) return losses;
+            }
+            if (outcome == .failed) return error.ChildFailed;
+            if (outcome == .killed) losses += 1;
+            run.check() catch |err| {
+                if (mutation.len == 0) std.debug.print("source state, {t} handle, {t}: store {d}, power loss at event {d}: {s}\n", .{ case.who, case.unsynced, n, at, @errorName(err) });
+                return err;
+            };
+            if (outcome == .finished) break;
+        } else return error.SweepTooLong;
+    }
+    return error.SweepTooLong;
+}
+
+test "#493 source state: power lost after a handle relied on an unsynced state slot never reuses a shipped envelope or loses history" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var failed = false;
+    for (state_cases) |case| {
+        const losses = sweepSourceState(case, null, "io", "", 0) catch {
+            failed = true;
+            continue;
+        };
+        std.debug.print("source state, {t} handle, {t}: {d} power losses\n", .{ case.who, case.unsynced, losses });
+        try testing.expect(losses > 0);
+    }
+    try testing.expect(!failed);
+}
+
+test "#493 source state: a state slot that cannot be made durable is not served, and the retry serves it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][2][:0]const u8{ .{ "repl-state-rewrite", "full" }, .{ "repl-state-resync", "io" } }) |step| {
+        for ([_]@FieldType(StateJob, "who"){ .same, .second }) |who| {
+            const losses = try sweepSourceState(.{ .who = who, .unsynced = .state_failed }, step[0], step[1], "", 0);
+            try testing.expect(losses > 0);
+        }
+    }
+}
+
+test "#493 mutations: a state slot served without its rewrite or sync, or counted durable early, and a nested lock after a failed store are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const failed: StateCase = .{ .who = .second, .unsynced = .state_failed };
+    const cases = [_]struct { [:0]const u8, StateCase }{
+        .{ "repl-state-unsettled", .{ .who = .same, .unsynced = .state_failed } },
+        .{ "repl-state-unsettled", state_cases[4] },
+        .{ "repl-state-not-rewritten", failed },
+        .{ "repl-state-not-resynced", failed },
+        .{ "repl-synced-early", failed },
+    };
+    for (cases) |case| {
+        // Which writes a power loss keeps is the seed's: one set of seeds
+        // may keep the very slot the mutation leaves at risk.
+        const caught = for (0..16) |set| {
+            _ = sweepSourceState(case[1], null, "io", case[0], set * 1000) catch |err| break err;
+        } else {
+            std.debug.print("mutation {s} not caught\n", .{case[0]});
+            return error.MutationNotCaught;
+        };
+        if (caught == error.SweepTooLong or caught == error.ChildFailed) return caught;
+        std.debug.print("mutation {s} ({t} handle): {s}\n", .{ case[0], case[1].who, @errorName(caught) });
+    }
+    defer cwal.fault.mutate = "";
+    cwal.fault.mutate = "repl-nested-poisoned-ok";
+    try expectCaught("repl-nested-poisoned-ok", source_fx.checkNestedAfterFailedStore());
 }
