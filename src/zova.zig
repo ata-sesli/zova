@@ -1896,7 +1896,7 @@ pub const Database = struct {
         // Refused while a prepared transaction is outstanding (#401). The
         // transition checks again with the set alone; this check leaves
         // the handle writable.
-        try cwal_set.refuseOutstandingPrepares(self.cwal_conn.?, "replication cannot be enabled");
+        if (cwal_set.refusesReplicatedPrepares()) try cwal_set.refuseOutstandingPrepares(self.cwal_conn.?, "replication cannot be enabled");
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
         cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings()) catch |err| {
@@ -2441,7 +2441,7 @@ pub const Database = struct {
     }
 
     fn refuseReplicated(conn: *cwal_set.Conn) Error!void {
-        if (!cwal_set.replicationEnabled(conn) or cwal_set.mutated("prep-replicated-ok")) return;
+        if (!cwal_set.replicationEnabled(conn) or !cwal_set.refusesReplicatedPrepares() or cwal_set.mutated("prep-replicated-ok")) return;
         filesystem.setDetail(error.PrepareReplicated, "prepared transactions are not available on a replication-enabled set", .{});
         return error.PrepareReplicated;
     }

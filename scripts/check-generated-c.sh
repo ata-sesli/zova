@@ -54,6 +54,28 @@ echo "generated C size:"
 wc -l "$BUNDLE/zova_c.c"
 wc -c "$BUNDLE/zova_c.c"
 
+# The test-only bypass of #416 is compiled out of every shipped build: its
+# option (replicated_prepares_bypass) and its function
+# (replicatedPreparesBypass) are in no generated C, no library and no
+# binding snapshot. The control, built with the bypass, must match.
+BYPASS_PATTERN='replicated_*prepares_*bypass'
+echo "building the bypass control"
+zig build replicated-prepare-control-c -p "$TMP/control"
+if ! grep -a -i -q "$BYPASS_PATTERN" "$TMP/control/zova_bypass_control.c"; then
+    echo "the bypass check is broken: it does not find the bypass in its control" >&2
+    exit 1
+fi
+find "$ROOT/bindings" -name node_modules -prune -o -name target -prune -o \
+    -type f -name zova_c.c -print >"$TMP/snapshots.txt"
+echo "checking that the test-only bypass is absent (binding snapshots present: $(wc -l <"$TMP/snapshots.txt"))"
+printf '%s\n' "$BUNDLE/zova_c.c" zig-out/lib/libzova_c.a >>"$TMP/snapshots.txt"
+while IFS= read -r file; do
+    if grep -a -i -q "$BYPASS_PATTERN" "$file"; then
+        echo "the test-only replicated-prepare bypass (#416) is in $file" >&2
+        exit 1
+    fi
+done <"$TMP/snapshots.txt"
+
 echo "compiling generated C with clang"
 clang -std=c11 \
     -Werror \

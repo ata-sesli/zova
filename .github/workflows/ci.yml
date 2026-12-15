@@ -197,6 +197,12 @@ jobs:
         with:
           version: 0.17.0
       - run: python3 -m unittest scripts/tests/test_generated_c_header.py
+      # The check also searches the binding snapshots for the test-only
+      # bypass of #416, so generate them first.
+      - name: Generate the binding snapshots
+        run: |
+          sh bindings/rust/zova-sys/tools/sync-native-source.sh
+          sh bindings/python/tools/sync-rust-source.sh
       - run: scripts/check-generated-c.sh
         env:
           ZOVA_GENERATED_C_REQUIRE_GCC: ${{ runner.os == 'Linux' && '1' || '0' }}
