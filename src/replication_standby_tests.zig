@@ -1314,7 +1314,7 @@ test "promotion: the node state's marker floor keeps commits above the source's 
 }
 
 /// Promotion's repair (#406): with node state `promoting` and the standby
-/// renamed (a crash between steps 5 and 6), a reader is refused with
+/// renamed (a crash between steps 6 and 7), a reader is refused with
 /// `CommitSetNeedsRepair` and a writer that has the set alone finishes the
 /// promotion; then a reader opens.
 pub fn checkPromotingRepair(main: [:0]const u8) !void {

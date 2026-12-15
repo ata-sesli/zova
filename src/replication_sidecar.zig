@@ -478,6 +478,56 @@ pub fn writePrepared(dir: [:0]const u8, history_id: HistoryId, k: u64, records: 
     crashPoint("sidecar-prepared_durable");
 }
 
+/// Make `bytes` the prepare file of `xid` in `<main>-prep` (#416), durable
+/// on return. One an interrupted promotion left is replaced.
+pub fn writePrepareFile(main_path: []const u8, xid: *const format.Xid, bytes: []const u8) Error!void {
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = cwal.Conn.sidecarDir(&dir_buffer, main_path) catch return error.Io;
+    if (cellMkdir("prep", dir) != 0 and std.c._errno().* != sys.EEXIST) return error.Io;
+    var tmp_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp = cwal.Conn.sidecarPath(&tmp_buffer, main_path, xid, true) catch return error.Io;
+    if (sys.access(tmp.ptr, sys.F_OK) == 0) try cellUnlink("prep", tmp);
+    {
+        const fd = try cellCreate("prep", tmp);
+        defer _ = sys.close(fd);
+        try cellWrite("prep", fd, bytes, 0);
+        // Test mutation: the file is published unsynced.
+        if (!(cwal.hooks and cwal.fault.mutated("promote-prep-unsynced"))) try cellSync("prep", fd, .full);
+    }
+    crashPoint("promote-prep-written");
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = cwal.Conn.sidecarPath(&buffer, main_path, xid, false) catch return error.Io;
+    if ((if (cwal.hooks) cwal.raw_file.Cell("prep").rename(tmp, path) else sys.rename(tmp.ptr, path.ptr)) != 0) return error.Io;
+    crashPoint("promote-prep-renamed");
+    try cellSyncDir("prep", dir);
+    // `<main>-prep` itself may be new, also when an attempt that failed
+    // before this sync made it.
+    try cellSyncDir("prep", parentOf(dir));
+}
+
+/// Delete the prepare files in `<main>-prep` whose ids are not in `open`
+/// (#416): on a standby the apply record says what is prepared, a file
+/// alone does not.
+pub fn removeUnlistedPrepares(main_path: []const u8, open: *const OpenSet) Error!void {
+    var removed = false;
+    while (true) {
+        var ids: [2 * max_open]format.Xid = undefined;
+        const n = cwal.Conn.liveSidecars(main_path, &ids, false) catch return error.Io;
+        var progress = false;
+        for (ids[0..@min(n, ids.len)]) |*xid| {
+            if (open.find(xid) != null) continue;
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            try cellUnlink("prep", cwal.Conn.sidecarPath(&buffer, main_path, xid, false) catch return error.Io);
+            progress = true;
+        }
+        removed = removed or progress;
+        if (!progress or n <= ids.len) break;
+    }
+    if (!removed) return;
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try cellSyncDir("prep", cwal.Conn.sidecarDir(&dir_buffer, main_path) catch return error.Io);
+}
+
 /// `<main>-standby`, the sidecar directory of the standby whose main file is
 /// `main_path`.
 pub fn dirPath(buffer: []u8, main_path: []const u8) Error![:0]u8 {

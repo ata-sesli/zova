@@ -4,10 +4,9 @@
 //! (docs/replication-format.md), so a base hash that read them refused
 //! every prepare whose images include page 1.
 //!
-//! Promotion does not convert records yet (#416), so the tests make the
-//! promoted node's sidecar by hand: the source's, with main's installation
-//! identity replaced. It writes only main, whose store identity is the
-//! same on every node.
+//! The prepare writes only main, whose store identity is the same on every
+//! node, so the file promotion makes is the source's with main's
+//! installation identity and the checksum replaced.
 
 const std = @import("std");
 const testing = std.testing;
@@ -55,7 +54,7 @@ const Result = struct { counter_differs: bool, err: ?anyerror, rows: i64 };
 
 /// `commits` commits to main's page 1 in one cut, then a prepare that grows
 /// main, then the promotion and the prepare's commit on the promoted node.
-/// `change` runs on the promoted node before the sidecar is there, as a
+/// `change` runs on the promoted node with its prepare file moved away, as a
 /// write outside the hold.
 fn run(commits: u32, change: ?[:0]const u8) !Result {
     var tmp = testing.tmpDir(.{});
@@ -82,8 +81,8 @@ fn run(commits: u32, change: ?[:0]const u8) !Result {
         try db.beginPreparable(.{ .writes = &.{.main} });
         try grow(&db, 99);
         try db.prepareTransaction(xid);
-        // The standby stops at the cut before the prepare, which changes no
-        // page: promotion refuses open prepares (#416).
+        _ = try fx.cut(&db);
+        try fx.follow(&db, &standby);
         _ = try standby.promote();
 
         var sc = cwal.Conn.readSidecar(set.main, &xid).?;
@@ -127,23 +126,32 @@ fn run(commits: u32, change: ?[:0]const u8) !Result {
     try testing.expectEqualSlices(u8, &want_hash, &hashes[0]);
     try testing.expectEqual(!differs or !cwal_set.mutated("base-hash-raw-counters"), std.mem.eql(u8, &want_hash, &hashes[1]));
 
-    if (change) |sql| {
-        var db = try fx.open(set.standby);
-        defer db.deinit();
-        try db.exec(sql);
-    }
-
-    // The promoted node's sidecar.
+    // The promoted node's file.
     const id = cwal.fileId(set.standby).?;
     std.mem.writeInt(u64, bytes[56..64], id.dev, .little);
     std.mem.writeInt(u64, bytes[64..72], id.ino, .little);
     std.mem.writeInt(u64, bytes[72..80], id.btime, .little);
     std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.crc.@"CRC-32/ISCSI".hash(bytes[0 .. bytes.len - 4]), .little);
-    var buf: [1100]u8 = undefined;
-    const io = testing.io;
-    const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, try cwal.Conn.sidecarDir(&buf, set.standby));
-    try cwd.writeFile(io, .{ .sub_path = try cwal.Conn.sidecarPath(&buf, set.standby, &xid, false), .data = bytes });
+    {
+        var sc = cwal.Conn.readSidecar(set.standby, &xid).?;
+        defer sc.deinit();
+        try testing.expectEqualSlices(u8, bytes, sc.bytes);
+    }
+
+    if (change) |sql| {
+        const cwd = std.Io.Dir.cwd();
+        var buf: [1100]u8 = undefined;
+        var away: [1100]u8 = undefined;
+        const path = try cwal.Conn.sidecarPath(&buf, set.standby, &xid, false);
+        const aside = try std.fmt.bufPrint(&away, "{s}-aside", .{set.standby});
+        try cwd.rename(path, cwd, aside, testing.io);
+        {
+            var db = try fx.open(set.standby);
+            defer db.deinit();
+            try db.exec(sql);
+        }
+        try cwd.rename(aside, cwd, path, testing.io);
+    }
 
     var db = try fx.open(set.standby);
     defer db.deinit();

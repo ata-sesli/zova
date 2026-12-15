@@ -31,7 +31,7 @@ const a = testing.allocator;
 const io = testing.io;
 
 /// Ids whose order is not the order they are prepared in.
-fn xidOf(n: u8) Xid {
+pub fn xidOf(n: u8) Xid {
     var x: Xid = @splat(0x77);
     x[0] = n *% 0x9d;
     x[15] = n;
@@ -266,7 +266,7 @@ pub const Stream = struct {
         }
     }
 
-    fn pathOf(self: *const Stream, buffer: []u8, name: []const u8) ![:0]const u8 {
+    pub fn pathOf(self: *const Stream, buffer: []u8, name: []const u8) ![:0]const u8 {
         return testingDbPath(buffer, self.tmp.sub_path[0..], name);
     }
 };
@@ -310,13 +310,13 @@ fn storeFiles(main: [:0]const u8) !usize {
     return n;
 }
 
-fn reseal(bytes: []u8) void {
+pub fn reseal(bytes: []u8) void {
     const end = bytes.len - format.crc_len;
     std.mem.writeInt(u32, bytes[end..][0..4], std.hash.crc.@"CRC-32/ISCSI".hash(bytes[0..end]), .little);
 }
 
 /// `bytes` with every `from` replaced by `to`, resealed.
-fn replaced(bytes: []const u8, from: []const u8, to: []const u8) ![]u8 {
+pub fn replaced(bytes: []const u8, from: []const u8, to: []const u8) ![]u8 {
     const out = try a.dupe(u8, bytes);
     errdefer a.free(out);
     var off: usize = 0;
@@ -765,42 +765,4 @@ pub fn checkLeftoverSidecars() !void {
 test "record store: a standby is not created beside another set's prepared sidecars" {
     if (!cwal_set.available) return error.SkipZigTest;
     try checkLeftoverSidecars();
-}
-
-/// Promotion with an open prepare is refused and the standby goes on
-/// (`promote-open-prepares` promotes without its vote); with none open it
-/// promotes.
-pub fn checkPromote() !void {
-    var stream: Stream = undefined;
-    try stream.init();
-    defer stream.deinit();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const main = try stream.pathOf(&buffer, "s.zova");
-    try stream.create(main);
-    {
-        var handle = try replication.Standby.open(a, main);
-        // Received and not applied yet: promotion applies it first.
-        handle.receive(stream.envelopes.items[0]) catch |err| {
-            handle.close();
-            return err;
-        };
-        try testing.expectError(error.Misuse, handle.promote());
-    }
-    try stream.expectAt(main, 1);
-    const n = stream.envelopes.items.len;
-    try stream.advance(main, 1, n);
-    try stream.expectAt(main, n);
-    var handle = try replication.Standby.open(a, main);
-    _ = try handle.promote();
-    var db = try Database.open(main);
-    defer db.deinit();
-    try testing.expectEqual(@as(usize, 0), try cwal_set.listPrepared(main, &.{}));
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const left = try std.fmt.bufPrint(&path_buffer, "{s}" ++ standby_module.promoted_dir_suffix ++ "/" ++ sidecar_module.prepared_name, .{main});
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, left, .{}));
-}
-
-test "record store: a standby with an open prepare is not promoted, and goes on" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    try checkPromote();
 }

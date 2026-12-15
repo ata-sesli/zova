@@ -245,6 +245,10 @@ returns `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, the set is already promoted. If a
 read-only open returns `ZOVA_COMMIT_SET_NEEDS_REPAIR`, open the set read-write
 once, with no other handle open, to finish the promotion.
 
+A transaction prepared on the source and unresolved at the promoted position
+is prepared on the promoted set too, under the same id. It holds its members
+there until it is resolved as its coordinator decided.
+
 Until that first read-write open, the promoted set can be moved as a whole
 directory. After it, the stores' paths in main are absolute, as for any bound
 store.

@@ -1671,9 +1671,11 @@ pub const PreparedTransaction = struct { xid: [16]u8, installed: bool };
 
 /// The live prepared sidecars of the set whose main file is `path`, read
 /// from the files without opening the set, at most `out.len`; returns how
-/// many there are.
+/// many there are. None on a standby, whose files are an unfinished
+/// promotion's (#416): its apply record says what is prepared.
 pub fn listPrepared(path: []const u8, out: []PreparedTransaction) Error!usize {
     if (!available) return 0;
+    if (replication_sidecar.exists(path) and !mutated("standby-prep-listed")) return 0;
     var ids: [cwal.max_holds + 1]cwal.Xid = undefined;
     const n = cwal.Conn.liveSidecars(path, &ids, false) catch |err| return mapError(err);
     for (ids[0..@min(n, ids.len, out.len)], out[0..@min(n, ids.len, out.len)]) |*xid, *entry| {
@@ -2419,8 +2421,10 @@ fn pathCommit(db: *sqlite.Database, routing: *const store_routing.Routing, node:
 }
 
 /// Finish a promotion a crash stopped after it renamed the standby (#406,
-/// `replication_standby.Applier.promote` step 6): node state `promoting`
+/// `replication_standby.Applier.promote` step 7): node state `promoting`
 /// becomes `promoted`, by a writer with the set alone (`Busy` otherwise).
+/// Only the node state changes, so the holds of the prepares it brought
+/// (#416) stay and do not stop it.
 /// A reader is refused (`CommitSetNeedsRepair`) and writes nothing.
 pub fn finishPromotion(conn: *Conn) Error!void {
     if (!available) return;
@@ -2430,7 +2434,7 @@ pub fn finishPromotion(conn: *Conn) Error!void {
         filesystem.setDetail(error.CommitSetNeedsRepair, "a promotion of {s} was interrupted; open the set read-write once, with no other handle open, to finish it", .{conn.paths[0]});
         return error.CommitSetNeedsRepair;
     }
-    if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
+    if (!(conn.holdAloneOverPrepares() catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
     var node = (try store_routing.reloadNode(conn.db.?)) orelse return;
     if (node.role != .promoting) return;

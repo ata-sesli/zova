@@ -95,13 +95,14 @@ can read or write it:
 - A bootstrap directory (`exportBootstrap`) holds `position`, `prepared`
   (#414: the transactions prepared at its cut, also when there are none)
   and the member files; `Standby.create` refuses one without `prepared`.
-- A standby's apply record names the transactions prepared at its applied cut
-  in bytes that were reserved zeros, and `<main>-standby/prepared/<xid>` holds
-  each one's images (#416; `docs/replication-format.md`, "Record store"). A
-  build without #416 refuses a standby with one open.
   Its layout is in [Replication envelope and segment format](replication-format.md#bootstrap-directory).
   No file of the set changes: the export pins live only in the shared
   page and in locks on `<main>-repl/producer`.
+- A standby's apply record names the transactions prepared at its applied cut
+  in bytes that were reserved zeros, and `<main>-standby/prepared/<xid>` holds
+  each one's images (#416; `docs/replication-format.md`, "Record store"). A
+  build without #416 refuses a standby with one open. Promotion writes them
+  as ZPREP v1 sidecars in `<main>-prep`.
 
 Zova detects the layout once when it opens a file, from the raw header bytes.
 A set without replication, plain WAL or CWAL, keeps SQLite's own layout.
@@ -816,11 +817,11 @@ incarnation of the same store, or a store ID that can no longer be read
 refuses the resolution with `PreparedMemberChanged`
 (`ZOVA_PREPARED_MEMBER_CHANGED`, `111`); nothing is applied, and
 the sidecar, the hold and any earlier record stay, so a retry once the
-original store is back resolves it. A replication promotion or a history
-remint that gives a member a new incarnation must therefore carry the
-outstanding prepares across in a verified, crash-safe identity transition;
-until one exists, the mismatch is a defensive refusal, not the intended
-result of a successful promotion. Store identities are never regenerated
+original store is back resolves it. A replication promotion writes each
+outstanding prepare's sidecar with the store identities of the promoted set,
+after it has verified the source's (#416; `docs/replication-format.md`,
+"Promotion"). A history re-mint is refused while a prepare is outstanding.
+Store identities are never regenerated
 from whichever store occupies a slot.
 
 The base identity describes
