@@ -1245,7 +1245,7 @@ pub fn isWriter(conn: *Conn) bool {
 /// Checkpoint the member in `slot` on a writer handle through the engine,
 /// which runs it under a non-blocking R[slot] EX (a checkpoint outside one
 /// is refused by the VFS). A member the engine could not lock, or whose
-/// checkpoint could not finish, reports `busy`.
+/// checkpoint could not finish within the busy timeout, reports `busy`.
 pub fn checkpoint(conn: *Conn, slot: u8, mode: sqlite.Database.WalCheckpointMode) Error!sqlite.Database.WalCheckpoint {
     if (!available) unreachable;
     const result = conn.checkpointMemberMode(slot, @backingInt(mode)) catch |err| return mapError(err);
@@ -1682,10 +1682,18 @@ pub fn listPrepared(path: []const u8, out: []PreparedTransaction) Error!usize {
     if (replication_sidecar.exists(path) and !mutated("standby-prep-listed")) return 0;
     var ids: [cwal.max_holds + 1]cwal.Xid = undefined;
     const n = cwal.Conn.liveSidecars(path, &ids, false) catch |err| return mapError(err);
-    for (ids[0..@min(n, ids.len, out.len)], out[0..@min(n, ids.len, out.len)]) |*xid, *entry| {
-        entry.* = .{ .xid = xid.*, .installed = cwal.Conn.sidecarInstalled(path, xid) };
+    var resolved: usize = 0;
+    var listed: usize = 0;
+    for (ids[0..@min(n, ids.len, out.len)]) |*xid| {
+        const installed = (cwal.Conn.sidecarInstalled(path, xid) catch |err| return mapError(err)) orelse {
+            // Resolved since the directory was read.
+            resolved += 1;
+            continue;
+        };
+        out[listed] = .{ .xid = xid.*, .installed = installed };
+        listed += 1;
     }
-    return n;
+    return n - resolved;
 }
 
 /// Retired prepared resources (#410, #411): ids with a `.zprep.tmp`
@@ -2109,7 +2117,12 @@ fn checkOutstandingPrepares(conn: *Conn) Error!void {
         defer conn.rollbackOpen();
         // The outcome first: a resolved prepare's members may have changed.
         if ((conn.recordedOutcome(hold.xid) catch |err| return mapError(err)) != .unknown and !mutated("reenable-outcome-late")) continue;
-        const checked = if (cwal.Conn.readSidecar(conn.paths[0], &hold.xid)) |found| blk: {
+        // A damaged or missing file could never commit. One that cannot be
+        // read now says nothing about the prepare.
+        const checked = if (cwal.Conn.readSidecar(conn.paths[0], &hold.xid) catch |err| switch (err) {
+            error.Io => return mapError(err),
+            error.ProtocolViolation => null,
+        }) |found| blk: {
             var sc = found;
             defer sc.deinit();
             break :blk conn.checkPrepared(&sc);
@@ -2178,17 +2191,17 @@ fn translatePrepare(conn: *Conn, xid: *const cwal.Xid, wmask: u32) !void {
     // Again under the reservations: another handle may have resolved it.
     const found = openPrepareStores(conn, xid) catch |err| return if (err == error.Retry) error.Io else err;
     if (found != .original) return;
-    var sc = cwal.Conn.readSidecar(conn.paths[0], xid) orelse return error.Io;
+    var sc = try cwal.Conn.readSidecar(conn.paths[0], xid) orelse return error.Io;
     defer sc.deinit();
     try conn.restampSidecar(&sc);
     try replication_sidecar.writePrepareFile(conn.paths[0], xid, sc.bytes);
 }
 
 /// The stores prepare `xid`'s file records, in the open transaction; null
-/// if it is resolved, `Retry` if it has no readable file.
+/// if it is resolved, `Retry` if it has no file.
 fn openPrepareStores(conn: *Conn, xid: *const cwal.Xid) !?cwal.Conn.SidecarStores {
     if (try conn.recordedOutcome(xid.*) != .unknown) return null;
-    var sc = cwal.Conn.readSidecar(conn.paths[0], xid) orelse return error.Retry;
+    var sc = try cwal.Conn.readSidecar(conn.paths[0], xid) orelse return error.Retry;
     defer sc.deinit();
     return try conn.sidecarStores(&sc);
 }

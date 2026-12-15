@@ -320,7 +320,16 @@ pub const fault = struct {
     /// "outcome-reserved-prepared" (a lookup takes a hold that is only
     /// reserved for a prepare, #416), "prep-settle-no-sync" (a dead
     /// prepare's hold is kept without syncing its sidecar's directory,
-    /// #416).
+    /// #416), "prep-unreadable-absent" (a sidecar that cannot be read counts
+    /// as one that is not there), "prep-install-unread-here" (one whose
+    /// header cannot be read counts as this installation's),
+    /// "prep-lost-released" (a resolution releases a hold that has neither
+    /// sidecar nor outcome), "prep-settle-unread-drops" (a dead prepare's
+    /// hold goes when its sidecar cannot be read), "prep-unlink-late" (a
+    /// failed prepare's hold goes before its sidecar), "prep-unlink-unchecked"
+    /// (and goes even if the sidecar could not be removed),
+    /// "prep-dir-unsynced" (a prepare does not sync the entry of a
+    /// `<main>-prep` it did not make) (all #416).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -366,7 +375,9 @@ pub const fault = struct {
     /// discard-truncate, discard-fsync, rollback-truncate, rollback-fsync,
     /// prep-sidecar-fsync (a prepare's sidecar sync, before its rename),
     /// prep-rollback (a prepare's rollback of a member after its sidecar
-    /// was written, #410).
+    /// was written, #410), prep-sidecar-open (EMFILE), prep-sidecar-read and
+    /// prep-sidecar-alloc (reading a sidecar, #416). A prepare's directory
+    /// steps are raw-dir-sync and prep-dir-op (`raw_file.Cell`).
     pub fn shouldFail(tag: []const u8) bool {
         if (!hooks) return false;
         if (fail_also) |also| {
@@ -3358,6 +3369,8 @@ pub const Conn = struct {
     prep_xid: ?Xid = null,
     prep_index: ?usize = null,
     prep_err: ?Error = null,
+    /// This handle has synced the entry of `<main>-prep` (`writeSidecar`).
+    prep_dir_synced: bool = false,
     /// The token of the last prepare's hold install, and of the last hold
     /// release (a resolution's), on a replication-enabled set (#411):
     /// (history, k), every cut at or after k contains the change. (none,
@@ -4183,12 +4196,13 @@ pub const Conn = struct {
         const a = out.arena.allocator();
         var buf: [1100]u8 = undefined;
         const live = try sidecarPath(&buf, conn.paths[0], xid, false);
-        const sc_found = readSidecarAt(live, xid) orelse blk: {
+        // Only a live one that is gone has been retired.
+        const sc_found = try readSidecarAt(live, xid) orelse blk: {
             const retired = try retiredSidecarPath(&buf, conn.paths[0], xid);
-            break :blk readSidecarAt(retired, xid);
+            break :blk try readSidecarAt(retired, xid);
         };
         out.sidecars[at] = sc_found orelse {
-            conn.log("cut: prepared {x} has no readable sidecar", .{xid});
+            conn.log("cut: prepared {x} has no sidecar", .{xid});
             return error.Io;
         };
         const sc = &out.sidecars[at].?;
@@ -6095,13 +6109,38 @@ pub const Conn = struct {
         ran: bool = false,
         log_frames: c_int = -1,
         checkpointed_frames: c_int = -1,
+        /// What to wait for, if it did not run: the handle that has R[m],
+        /// or the readers (or another checkpoint) SQLite met.
+        wait: enum { none, reservation, readers } = .none,
     };
 
     /// `checkpointMember` in any SQLite checkpoint mode. A mode that waits
-    /// for readers (FULL, RESTART, TRUNCATE) does so under R[m] EX, up to
-    /// the busy timeout, and reports `ran = false` if it could not finish.
+    /// for readers (FULL, RESTART, TRUNCATE) tries again up to the busy
+    /// timeout, releasing R[m] between attempts (`checkpointPolled` says
+    /// why), and reports `ran = false` if it could not finish. It does not
+    /// wait for a member it cannot reserve at first.
     /// Any SQLite failure other than `SQLITE_BUSY` is `Io`.
     pub fn checkpointMemberMode(conn: *Conn, m: usize, mode: c_int) Error!Checkpointed {
+        if (mode == c.SQLITE_CHECKPOINT_PASSIVE or fault.mutated("ckpt-wait-held")) return conn.checkpointAttempt(m, mode);
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        _ = c.sqlite3_busy_timeout(conn.db, 0);
+        defer _ = c.sqlite3_busy_timeout(conn.db, std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int));
+        var out = try conn.checkpointAttempt(m, mode);
+        if (out.wait != .readers) return out;
+        while (monotonicNs() <= deadline) {
+            test_delay.hit("ckpt-wait");
+            _ = sys.usleep(@intCast(500 + conn.nextRandom() % 1000));
+            const again = try conn.checkpointAttempt(m, mode);
+            // An attempt that did not get R[m] has no frame counts.
+            if (again.wait == .reservation) continue;
+            out = again;
+            if (out.wait == .none) return out;
+        }
+        return out;
+    }
+
+    /// One attempt of `checkpointMemberMode`, under a non-blocking R[m] EX.
+    fn checkpointAttempt(conn: *Conn, m: usize, mode: c_int) Error!Checkpointed {
         var out: Checkpointed = .{};
         if (conn.mode != .cwal) return error.ProtocolViolation;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return error.ProtocolViolation;
@@ -6112,7 +6151,11 @@ pub const Conn = struct {
         defer conn.hold_exempt = false;
         while (true) : (tries += 1) {
             conn.acquireR(m, true, false) catch |err| switch (err) {
-                error.Busy, error.Rebuild => return out,
+                error.Busy => {
+                    out.wait = .reservation;
+                    return out;
+                },
+                error.Rebuild => return out,
                 error.Fenced => {
                     if (fault.mutated("ckpt-ignores-fence")) {
                         if (!conn.tryR(m, true)) return out;
@@ -6143,6 +6186,7 @@ pub const Conn = struct {
         const rc = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, mode, &out.log_frames, &out.checkpointed_frames);
         if (rc != c.SQLITE_OK and rc != c.SQLITE_BUSY) return error.Io;
         out.ran = rc == c.SQLITE_OK;
+        if (!out.ran) out.wait = .readers;
         if (m == 0) conn.releaseRetained();
         return out;
     }
@@ -6569,7 +6613,7 @@ pub const Conn = struct {
         _ = c.sqlite3_busy_timeout(conn.db, 0);
         defer _ = c.sqlite3_busy_timeout(conn.db, std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int));
         while (true) {
-            const done = try conn.checkpointMemberMode(m, mode);
+            const done = try conn.checkpointAttempt(m, mode);
             if (done.ran and done.log_frames == done.checkpointed_frames) return true;
             if (monotonicNs() > deadline) return false;
             _ = sys.usleep(@intCast(500 + conn.nextRandom() % 1000));
@@ -7940,34 +7984,61 @@ pub const Conn = struct {
         return bufPrintZ(buf, "{s}" ++ sidecar_dir_suffix ++ "/{s}" ++ sidecar_ext ++ "{s}", .{ main_path, @as([]const u8, &hex), if (tmp) ".tmp" else "" }) catch error.Io;
     }
 
-    /// Read and check the sidecar of `xid`. Null if it does not exist or
-    /// is not a valid ZPREP v1 file for that id.
-    pub fn readSidecar(main_path: []const u8, xid: *const Xid) ?Sidecar {
+    /// Why a sidecar that may exist was not read (#416). `Io`: it could not
+    /// be read now (no descriptor, no memory, an I/O error), which says
+    /// nothing about the prepare: ask again. `ProtocolViolation`: the file
+    /// is there and is not a valid ZPREP v1 file for its id.
+    pub const SidecarError = error{ Io, ProtocolViolation };
+
+    /// Read and check the sidecar of `xid`. Null only if there is no such
+    /// file. Nobody may take an error for that: an unreadable sidecar is
+    /// still a vote.
+    pub fn readSidecar(main_path: []const u8, xid: *const Xid) SidecarError!?Sidecar {
         var buf: [1100]u8 = undefined;
-        const path = sidecarPath(&buf, main_path, xid, false) catch return null;
+        const path = sidecarPath(&buf, main_path, xid, false) catch return error.Io;
         return readSidecarAt(path, xid);
     }
 
-    fn readSidecarAt(path: [:0]const u8, xid: ?*const Xid) ?Sidecar {
-        const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-        if (fd < 0) return null;
+    fn readSidecarAt(path: [:0]const u8, xid: ?*const Xid) SidecarError!?Sidecar {
+        return readSidecarFile(path, xid) catch |err| {
+            // Test mutation: every failure reads as "no such file".
+            if (fault.mutated("prep-unreadable-absent")) return null;
+            return err;
+        };
+    }
+
+    /// Open a sidecar to read it. Tests fail it as a process out of
+    /// descriptors.
+    fn openSidecar(path: [:0]const u8) c_int {
+        if (fault.shouldFail("prep-sidecar-open")) {
+            std.c._errno().* = sys.EMFILE;
+            return -1;
+        }
+        return libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    }
+
+    fn readSidecarFile(path: [:0]const u8, xid: ?*const Xid) SidecarError!?Sidecar {
+        const fd = openSidecar(path);
+        if (fd < 0) return if (std.c._errno().* == sys.ENOENT) null else error.Io;
         defer _ = sys.close(fd);
-        const size = fileSize(fd) orelse return null;
-        if (size < sidecar_header_size + 4) return null;
-        const bytes = std.heap.c_allocator.alloc(u8, @intCast(size)) catch return null;
+        const size = fileSize(fd) orelse return error.Io;
+        if (size < sidecar_header_size + 4) return error.ProtocolViolation;
+        if (fault.shouldFail("prep-sidecar-alloc")) return error.Io;
+        const bytes = std.heap.c_allocator.alloc(u8, @intCast(size)) catch return error.Io;
         var ok = false;
         defer if (!ok) std.heap.c_allocator.free(bytes);
         var done: usize = 0;
         while (done < bytes.len) {
-            const n = libc.pread(fd, bytes[done..].ptr, bytes.len - done, done);
-            if (n <= 0) return null;
+            const n = if (fault.shouldFail("prep-sidecar-read")) -1 else libc.pread(fd, bytes[done..].ptr, bytes.len - done, done);
+            if (n < 0) return error.Io;
+            if (n == 0) return error.ProtocolViolation;
             done += @intCast(n);
         }
         const body = bytes[0 .. bytes.len - 4];
-        if (std.hash.crc.@"CRC-32/ISCSI".hash(body) != std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little)) return null;
-        if (!std.mem.eql(u8, body[0..8], sidecar_magic)) return null;
-        if (std.mem.readInt(u32, body[8..12], .little) != sidecar_version) return null;
-        if (std.mem.readInt(u32, body[12..16], .little) != sidecar_header_size) return null;
+        if (std.hash.crc.@"CRC-32/ISCSI".hash(body) != std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little)) return error.ProtocolViolation;
+        if (!std.mem.eql(u8, body[0..8], sidecar_magic)) return error.ProtocolViolation;
+        if (std.mem.readInt(u32, body[8..12], .little) != sidecar_version) return error.ProtocolViolation;
+        if (std.mem.readInt(u32, body[12..16], .little) != sidecar_header_size) return error.ProtocolViolation;
         var sc: Sidecar = .{
             .xid = body[16..32].*,
             .num = std.mem.readInt(u64, body[32..40], .little),
@@ -7978,12 +8049,12 @@ pub const Conn = struct {
             .install_btime = std.mem.readInt(u64, body[72..80], .little),
             .bytes = bytes,
         };
-        if (xid) |want| if (!std.mem.eql(u8, &sc.xid, want)) return null;
+        if (xid) |want| if (!std.mem.eql(u8, &sc.xid, want)) return error.ProtocolViolation;
         const n = std.mem.readInt(u32, body[48..52], .little);
-        if (n != @popCount(sc.wmask) or n == 0) return null;
+        if (n != @popCount(sc.wmask) or n == 0) return error.ProtocolViolation;
         var off: usize = sidecar_header_size;
         for (0..n) |k| {
-            if (off + sidecar_member_size > body.len) return null;
+            if (off + sidecar_member_size > body.len) return error.ProtocolViolation;
             const r = body[off..][0..sidecar_member_size];
             const m: SidecarMember = .{
                 .slot = std.mem.readInt(u32, r[0..4], .little),
@@ -7994,14 +8065,14 @@ pub const Conn = struct {
                 .store = r[16..32].*,
                 .base = BaseIdentity.load(r),
             };
-            if (m.slot >= max_members or sc.wmask & slotBit(m.slot) == 0 or m.page_size < 512 or m.page_size > 65536) return null;
-            if (k > 0 and m.slot <= sc.members[k - 1].slot) return null;
+            if (m.slot >= max_members or sc.wmask & slotBit(m.slot) == 0 or m.page_size < 512 or m.page_size > 65536) return error.ProtocolViolation;
+            if (k > 0 and m.slot <= sc.members[k - 1].slot) return error.ProtocolViolation;
             off = m.offset + @as(usize, m.npages) * (4 + @as(usize, m.page_size));
-            if (off > body.len) return null;
+            if (off > body.len) return error.ProtocolViolation;
             sc.members[k] = m;
         }
         sc.nmembers = n;
-        if (off != body.len) return null;
+        if (off != body.len) return error.ProtocolViolation;
         ok = true;
         return sc;
     }
@@ -8072,24 +8143,30 @@ pub const Conn = struct {
 
     /// Whether `xid`'s live sidecar was prepared on main's installation as
     /// it is now: the device, inode and birth time its header records are
-    /// main's. A header that cannot be read is left to the opener that
-    /// rebuilds the holds, which refuses an invalid sidecar. A file-level
+    /// main's. Null if there is no such file. `Io` if the header or main's
+    /// identity cannot be read now. An invalid header is left to the opener
+    /// that rebuilds the holds, which refuses an invalid sidecar. A file-level
     /// copy of the set, a restore, or a move across file systems changes
     /// main's identity; a rename of its directory does not. The birth time
     /// tells a file created in place of main from main where the file
     /// system reuses the inode number at once, as ext4 does.
-    pub fn sidecarInstalled(main_path: []const u8, xid: *const Xid) bool {
+    pub fn sidecarInstalled(main_path: []const u8, xid: *const Xid) error{Io}!?bool {
         var buf: [1100]u8 = undefined;
-        const path = sidecarPath(&buf, main_path, xid, false) catch return true;
-        const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-        if (fd < 0) return true;
+        const path = sidecarPath(&buf, main_path, xid, false) catch return error.Io;
+        const fd = openSidecar(path);
+        if (fd < 0) {
+            if (std.c._errno().* == sys.ENOENT) return null;
+            return if (fault.mutated("prep-install-unread-here")) true else error.Io;
+        }
         defer _ = sys.close(fd);
         var head: [sidecar_header_size]u8 = undefined;
-        if (libc.pread(fd, &head, head.len, 0) != head.len) return true;
+        const n = libc.pread(fd, &head, head.len, 0);
+        if (n < 0) return error.Io;
+        if (n != head.len) return true;
         if (!std.mem.eql(u8, head[0..8], sidecar_magic) or std.mem.readInt(u32, head[8..12], .little) != sidecar_version) return true;
         var mbuf: [1100]u8 = undefined;
-        const main_z = bufPrintZ(&mbuf, "{s}", .{main_path}) catch return true;
-        const id = fileId(main_z.ptr) orelse return false;
+        const main_z = bufPrintZ(&mbuf, "{s}", .{main_path}) catch return error.Io;
+        const id = fileId(main_z.ptr) orelse return error.Io;
         const btime_same = std.mem.readInt(u64, head[72..80], .little) == id.btime or fault.mutated("prep-install-no-btime");
         return std.mem.readInt(u64, head[56..64], .little) == id.dev and std.mem.readInt(u64, head[64..72], .little) == id.ino and btime_same;
     }
@@ -8106,7 +8183,7 @@ pub const Conn = struct {
         // installation's either: those not read count as foreign.
         var count: usize = 0;
         for (ids[0..@min(n, ids.len)]) |xid| {
-            if (sidecarInstalled(main_path, &xid)) continue;
+            if (try sidecarInstalled(main_path, &xid) orelse continue) continue;
             if (count < out.len) out[count] = xid;
             count += 1;
         }
@@ -8140,25 +8217,43 @@ pub const Conn = struct {
         if (fault.mutated("prep-settle-no-sync")) return;
         var buf: [1100]u8 = undefined;
         const dir = try sidecarDir(&buf, conn.paths[0]);
-        if (sys.access(dir.ptr, sys.F_OK) != 0) return;
+        if (sys.access(dir.ptr, sys.F_OK) != 0) return if (std.c._errno().* == sys.ENOENT) {} else error.Io;
         try protect.syncParent(dir);
         try protect.syncParent(try sidecarPath(&buf, conn.paths[0], &@as(Xid, @splat(0)), false));
     }
 
-    /// Under a page update, after `syncSidecars`: a dead prepare's hold
-    /// reserved with marker number `num` becomes a hold if its sidecar is
-    /// durable, else goes.
-    fn settleReserved(conn: *Conn, d: *Data, num: u64) void {
+    /// The holds a dead prepare left reserved with marker number `num`
+    /// whose sidecar is a vote, by hold slot; the others with that number
+    /// have none. After `syncSidecars`, before the page update that settles
+    /// them (`settleReserved`), with the prepare's members reserved. An
+    /// error settles nothing: the fence record stays, so the members stay
+    /// refused and the next recovery asks again.
+    fn votedHolds(conn: *Conn, num: u64) Error!u32 {
+        var voted: u32 = 0;
+        for (conn.holdsNow(), 0..) |h, i| {
+            if (h.state != 1 or h.num != num) continue;
+            var sc = (readSidecar(conn.paths[0], &h.xid) catch |err| {
+                if (fault.mutated("prep-settle-unread-drops")) continue;
+                conn.log("prepare {x}: the sidecar a dead owner left is {s}", .{ &h.xid, if (err == error.Io) "not readable" else "not valid" });
+                return err;
+            }) orelse continue;
+            defer sc.deinit();
+            if (sc.num != num) return error.ProtocolViolation;
+            voted |= @as(u32, 1) << @intCast(i);
+        }
+        return voted;
+    }
+
+    /// Under a page update: a dead prepare's hold reserved with marker
+    /// number `num` becomes a hold if it is in `voted` (`votedHolds`), else
+    /// goes.
+    fn settleReserved(conn: *Conn, d: *Data, num: u64, voted: u32) void {
         for (&d.holds, 0..) |*h, i| {
             if (h.state != 1 or h.num != num) continue;
-            if (readSidecar(conn.paths[0], &h.xid)) |sc_const| {
-                var sc = sc_const;
-                defer sc.deinit();
-                if (sc.num == num) {
-                    h.state = 2;
-                    conn.log("prepare: hold {d} kept after its owner died", .{i});
-                    continue;
-                }
+            if (voted & (@as(u32, 1) << @intCast(i)) != 0) {
+                h.state = 2;
+                conn.log("prepare: hold {d} kept after its owner died", .{i});
+                continue;
             }
             var buf: [1100]u8 = undefined;
             if (sidecarPath(&buf, conn.paths[0], &h.xid, true)) |tmp| _ = sys.unlink(tmp.ptr) else |_| {}
@@ -8179,20 +8274,25 @@ pub const Conn = struct {
             conn.log("recovery: {d} prepared sidecars, at most {d} holds", .{ n, max_holds });
             return error.ProtocolViolation;
         }
-        if (n != 0) try conn.syncSidecars();
+        // Also with none left: a removal its process did not live to sync
+        // could still be undone by a power loss, after the id read as
+        // `unknown` or its outcome was forgotten (#416).
+        try conn.syncSidecars();
         var max_num: u64 = 0;
         var k: usize = 0;
         for (ids[0..n]) |xid| {
             // A writer never opens a set with another installation's
             // sidecar; a reader rebuilds no hold for one (#407).
-            if (!fault.mutated("prep-no-install-check") and !sidecarInstalled(conn.paths[0], &xid)) {
+            if (!fault.mutated("prep-no-install-check") and !(try sidecarInstalled(conn.paths[0], &xid) orelse return error.Io)) {
                 conn.log("recovery: prepared sidecar {x} is of another installation of main: no hold", .{&xid});
                 continue;
             }
-            var sc = readSidecar(conn.paths[0], &xid) orelse {
-                conn.log("recovery: prepared sidecar {x} is not valid", .{&xid});
-                return error.ProtocolViolation;
-            };
+            // The set is this handle's alone, so a listed file is still
+            // there.
+            var sc = (readSidecar(conn.paths[0], &xid) catch |err| {
+                conn.log("recovery: prepared sidecar {x} is {s}", .{ &xid, if (err == error.Io) "not readable" else "not valid" });
+                return err;
+            }) orelse return error.Io;
             defer sc.deinit();
             d.holds[k] = .{ .state = 2, .wmask = sc.wmask, .rmask = sc.rmask, .num = sc.num, .xid = xid };
             k += 1;
@@ -8264,12 +8364,17 @@ pub const Conn = struct {
         }
     }
 
-    fn writeSidecar(conn: *Conn, xid: *const Xid, bytes: []const u8) Error!void {
+    /// Write `xid`'s sidecar, durable on return. `named` is set before the
+    /// rename: from then on a failure may leave the sidecar under its name.
+    fn writeSidecar(conn: *Conn, xid: *const Xid, bytes: []const u8, named: *bool) Error!void {
         var dbuf: [1100]u8 = undefined;
         const dir = try sidecarDir(&dbuf, conn.paths[0]);
-        if (std.c.mkdir(dir.ptr, 0o755) == 0) {
-            try protect.syncParent(dir);
-        } else if (std.c._errno().* != sys.EEXIST) return error.Io;
+        const made = (if (hooks) raw_file.Cell("prep").mkdir(dir) else std.c.mkdir(dir.ptr, 0o755)) == 0;
+        if (!made and std.c._errno().* != sys.EEXIST) return error.Io;
+        // The directory's own entry, also when another process made it: that
+        // one may have died before its sync (#416). Once per handle.
+        if (made or (!conn.prep_dir_synced and !fault.mutated("prep-dir-unsynced"))) try protect.syncParent(dir);
+        conn.prep_dir_synced = true;
         var tbuf: [1100]u8 = undefined;
         var fbuf: [1100]u8 = undefined;
         const tmp = try sidecarPath(&tbuf, conn.paths[0], xid, true);
@@ -8289,11 +8394,25 @@ pub const Conn = struct {
             if (syncDurably(fd) != 0) return error.Io;
         }
         test_delay.hit("prep-before-rename");
-        if (sys.rename(tmp.ptr, final.ptr) != 0) return error.Io;
+        named.* = true;
+        if ((if (hooks) raw_file.Cell("prep").rename(tmp, final) else sys.rename(tmp.ptr, final.ptr)) != 0) return error.Io;
         test_delay.hit("prep-renamed");
         try protect.syncParent(final);
         fault.event("prep-sidecar-durable");
         test_delay.hit("prep-sidecar-durable");
+    }
+
+    /// Take back the sidecar of a prepare that failed after it may have got
+    /// its name, durably, before its hold goes (#416): a sidecar without a
+    /// hold would be a prepare again at the next lone open, after the id
+    /// read as `unknown`.
+    fn takeBackSidecar(conn: *Conn, xid: *const Xid) Error!void {
+        var buf: [1100]u8 = undefined;
+        const path = try sidecarPath(&buf, conn.paths[0], xid, false);
+        test_delay.hit("prep-failed");
+        if ((if (hooks) raw_file.Cell("prep").unlink(path) else sys.unlink(path.ptr)) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+        test_delay.hit("prep-failed-unlinked");
+        try protect.syncParent(path);
     }
 
     /// Phase two of a prepare (see the section comment).
@@ -8324,7 +8443,7 @@ pub const Conn = struct {
         conn.pageUnlock();
         conn.prep_index = idx;
         var err: ?Error = if (idx == null) error.Busy else null;
-        var wrote = false;
+        var named = false;
         if (err == null) {
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(gpa);
@@ -8350,8 +8469,7 @@ pub const Conn = struct {
                 };
             }
             if (err == null) {
-                wrote = true;
-                conn.writeSidecar(&xid, out.items) catch |e| {
+                conn.writeSidecar(&xid, out.items, &named) catch |e| {
                     err = e;
                 };
             }
@@ -8374,12 +8492,23 @@ pub const Conn = struct {
                 };
             }
         }
+        if (err != null and rolled) {
+            const late = fault.mutated("prep-unlink-late");
+            if (named and !late) conn.takeBackSidecar(&xid) catch |e| {
+                conn.log("prepare {x}: its sidecar could not be taken back: {s}", .{ &xid, @errorName(e) });
+                if (!fault.mutated("prep-unlink-unchecked")) rolled = false;
+            };
+            var buf: [1100]u8 = undefined;
+            if (sidecarPath(&buf, conn.paths[0], &xid, true)) |path| _ = sys.unlink(path.ptr) else |_| {}
+        }
         test_delay.hit("prep-before-install");
         conn.pageLock();
         const d = conn.pageBegin();
         if (!rolled) {
-            // Fence recovery rolls it back; the hold settles by its
-            // sidecar. The prepare reports a failure either way.
+            // A member was not rolled back, or a failed prepare's sidecar
+            // may still be there. Fence recovery finishes the rollback, and
+            // the hold settles by its sidecar: prepared if it is there, else
+            // gone. The prepare reports a failure either way.
             recordFence(d, .{ .active = 1, .wmask = w, .rmask = conn.hook_ro, .op = prep_flag, .tid = conn.tid, .num = conn.marker_num }, foot);
             if (err == null) err = error.Fenced;
         } else {
@@ -8399,15 +8528,7 @@ pub const Conn = struct {
         // prepare is a SQLite commit whose frames go to its sidecar, and
         // SQLite runs the WAL hook (`replWalHook`, which wakes the
         // producer) after the statement, so after this phase two.
-        if (err != null and rolled and wrote) {
-            // A sidecar may have become durable before the failure; its
-            // hold is gone, so it must not come back at a restart.
-            var buf: [1100]u8 = undefined;
-            if (sidecarPath(&buf, conn.paths[0], &xid, false)) |path| {
-                if (sys.unlink(path.ptr) == 0) protect.syncParent(path) catch {};
-            } else |_| {}
-            if (sidecarPath(&buf, conn.paths[0], &xid, true)) |path| _ = sys.unlink(path.ptr) else |_| {}
-        }
+        if (err != null and named and fault.mutated("prep-unlink-late")) conn.takeBackSidecar(&xid) catch {};
         conn.prep_err = err;
         conn.log("prepare {x}: hold {?d} err={?}", .{ &xid, idx, err });
         conn.commitEnded();
@@ -8506,6 +8627,7 @@ pub const Conn = struct {
             var buf: [1100]u8 = undefined;
             const path = try sidecarPath(&buf, conn.paths[0], &xid, false);
             if (sys.access(path.ptr, sys.F_OK) == 0) return error.Duplicate;
+            if (std.c._errno().* != sys.ENOENT) return error.Io;
             for (0..max_members) |m| {
                 if (written & slotBit(m) != 0 and try conn.outcomeOn(m, &xid) != .unknown) return error.Duplicate;
             }
@@ -8681,6 +8803,16 @@ pub const Conn = struct {
         if (holdOf(&holds, xid)) |i| if (holds[i].state != 2) return error.Busy;
     }
 
+    /// `resolveOutcome`'s answer for an id it found no hold of: the
+    /// recorded outcome, or `unknown`. `Busy` if a prepare of the id has
+    /// ended since: it is there to resolve, and this call has not.
+    fn resolvedBefore(conn: *Conn, xid: Xid) Error!Resolution {
+        test_delay.hit("resolve-not-held");
+        const o = try conn.lookupOutcome(xid);
+        if (o == .prepared and !fault.mutated("prep-resolve-prepared")) return error.Busy;
+        return .{ .outcome = o, .recorded = false };
+    }
+
     /// Commit (`commit_it`) or abort prepared transaction `xid`, from any
     /// writer handle of the set. The decision is recorded durably on the
     /// prepare's lowest write member before the sidecar and then the hold
@@ -8702,16 +8834,41 @@ pub const Conn = struct {
     /// or another incarnation of it, refuses the resolution the same way
     /// (`Stats.identity_mismatches`, `MemberChanged`, nothing applied,
     /// the sidecar and the hold kept).
+    ///
+    /// The hold also stays when its sidecar cannot be read (`Io`: ask again)
+    /// and when the sidecar is damaged, or gone with no outcome recorded
+    /// (`ProtocolViolation`) (#416). None of these is `unknown`. `Busy`
+    /// while a prepare of `xid` runs: ask again.
     pub fn resolveOutcome(conn: *Conn, xid: Xid, commit_it: bool) Error!Resolution {
         conn.resolve_token = .{ .history_id = @splat(0), .k = 0 };
         if (conn.mode != .cwal or conn.role != .writer or conn.replica or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         try conn.settleHold(&xid);
+        test_delay.hit("resolve-settled");
         const holds = conn.holdsNow();
-        const idx = holdOf(&holds, &xid) orelse return .{ .outcome = try conn.lookupOutcome(xid), .recorded = false };
-        // A hold without its sidecar: a resolver died between the unlink
-        // and the release, after recording the outcome.
-        var sc = readSidecar(conn.paths[0], &xid) orelse {
+        const idx = holdOf(&holds, &xid) orelse return conn.resolvedBefore(xid);
+        // A prepare of this id reserved its hold since: no vote yet, and
+        // its sidecar is not this call's to read.
+        if (holds[idx].state != 2 and !fault.mutated("prep-resolve-reserved")) return error.Busy;
+        test_delay.hit("resolve-held");
+        // An unreadable or invalid sidecar is still the prepare's: the hold
+        // stays and the call fails.
+        var sc = try readSidecar(conn.paths[0], &xid) orelse {
+            // A hold without its sidecar: a resolver died between the unlink
+            // and the release, after recording the outcome, or one runs now
+            // and has released the hold since.
             const o = (try conn.lookupOutcomeAt(&xid))[0];
+            if (o == .unknown and !fault.mutated("prep-lost-released")) {
+                const left = conn.holdsNow();
+                const i = holdOf(&left, &xid) orelse return conn.resolvedBefore(xid);
+                if (left[i].state != 2 and !fault.mutated("prep-resolve-reserved-late")) return error.Busy;
+                // Only something outside Zova removes the sidecar of a hold
+                // without an outcome. The vote cannot be carried out, and it
+                // is not `unknown`.
+                conn.log("resolve {x}: held, with no sidecar and no outcome", .{&xid});
+                return error.ProtocolViolation;
+            }
+            // The dead resolver may not have synced the removal.
+            try conn.syncSidecars();
             try conn.releaseHold(idx, &xid);
             return .{ .outcome = o, .recorded = false };
         };
@@ -8735,7 +8892,7 @@ pub const Conn = struct {
             if (holdOf(&now_holds, &xid) != idx or now_holds[idx].state != 2) {
                 conn.rollbackOpen();
                 conn.endCommit();
-                return .{ .outcome = try conn.lookupOutcome(xid), .recorded = false };
+                return conn.resolvedBefore(xid);
             }
             const before = try conn.outcomeOn(lowest, &xid);
             const ignore_record = fault.mutated("prep-always-apply") or (!commit_it and fault.mutated("prep-no-abort-guard"));
@@ -8935,6 +9092,7 @@ pub const Conn = struct {
             const retired = try retiredSidecarPath(&rbuf, conn.paths[0], xid);
             if (sys.rename(path.ptr, retired.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
         } else if (sys.unlink(path.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+        test_delay.hit("resolve-unlinked");
         try protect.syncParent(path);
     }
 
@@ -9192,7 +9350,11 @@ pub const Conn = struct {
             try conn.rollBackMember(s, &saved[s], deadline);
             test_delay.hitm("fence-member-m", s);
         }
-        if (rec.op & prep_flag != 0) try conn.syncSidecars();
+        var voted: u32 = 0;
+        if (rec.op & prep_flag != 0) {
+            try conn.syncSidecars();
+            voted = try conn.votedHolds(rec.num);
+        }
         conn.pageLock();
         {
             const cur = conn.view();
@@ -9203,7 +9365,7 @@ pub const Conn = struct {
                 d.fenced[i] = .{};
                 // A dead prepare's reserved hold stays if its sidecar is
                 // durable, else goes (#401).
-                if (rec.op & prep_flag != 0) conn.settleReserved(d, rec.num);
+                if (rec.op & prep_flag != 0) conn.settleReserved(d, rec.num, voted);
                 conn.pageCommit(false);
             }
         }

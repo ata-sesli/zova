@@ -550,6 +550,14 @@ first call may have prepared the id: ask for its outcome instead.
   investigate, not an ordinary retryable conflict and not an abort. Once
   the original store is back, a retry resolves the transaction. An abort
   still resolves it.
+- A resolution that cannot read the transaction's prepare file fails with
+  `ZOVA_CANT_OPEN`, and one that finds it damaged or removed, with no recorded
+  outcome, with `ZOVA_COMMIT_SET_NEEDS_REPAIR`. The transaction stays prepared
+  and held, and the call never answers `unknown` for it. Repeat the first. The
+  second needs the file restored.
+- A resolution that meets a prepare of its id still running, or one that ended
+  during the call, fails with `ZOVA_BUSY` and changes nothing. It never reports
+  success with the outcome `prepared`. Repeat it.
 
 ### No reuse after forget
 

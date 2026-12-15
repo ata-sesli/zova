@@ -2646,6 +2646,12 @@ pub const Database = struct {
     /// to investigate, not a retryable conflict. Nothing is applied and the
     /// transaction stays prepared and held; an abort still resolves it.
     ///
+    /// Either decision fails, and the transaction stays prepared and held,
+    /// if its prepare file cannot be read now (`CantOpen`: retry), or is
+    /// damaged or gone with no outcome recorded (`CommitSetNeedsRepair`)
+    /// (#416). `Busy`, never `prepared`, while a prepare under this id
+    /// runs, or if it ended during the call: retry.
+    ///
     /// `ObjectTransactionActive` inside an open transaction, `ReadOnly` on a read-only
     /// handle, `InvalidArgument` for an all-zero id.
     pub fn resolvePrepared(self: *Database, xid: PreparedXid, decision: PreparedDecision) Error!PreparedResolution {
