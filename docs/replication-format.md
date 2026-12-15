@@ -447,9 +447,12 @@ the next:
 
 Every later read-write open repeats step 6, so a crash or a failed write there
 leaves valid files of both kinds, every hold in place, and the rest for the
-next open. It does not depend on the history being valid. If the history is
-invalidated before its streams start, the stores are still at incarnation 0
-and the files are right as they are.
+next open. Such an open fails, and can be repeated: with `CantOpen` if a prepare
+file could not be read or written, and with `Busy` if a resolver or another
+handle had the prepare's members past the busy timeout. Step 6 does not depend
+on the history being valid. If the history is invalidated before its streams
+start, the stores are still at incarnation 0 and the files are right as they
+are.
 
 A file with a member whose identity is neither is never translated, not even
 in part. It and its hold stay, its resolution fails with

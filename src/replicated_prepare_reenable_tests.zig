@@ -193,7 +193,7 @@ const Set = struct {
                 continue;
             }
             if (state == null) state = try source_fx.loadState(set.main);
-            var sc = cwal.Conn.readSidecar(set.main, &xid) orelse return error.PrepareFileInvalid;
+            var sc = try cwal.Conn.readSidecar(set.main, &xid) orelse return error.PrepareFileInvalid;
             defer sc.deinit();
             const masked = try a.dupe(u8, bytes);
             defer a.free(masked);
@@ -251,7 +251,7 @@ const Set = struct {
     /// Replace the identity of member `store` in the file of `xid` with
     /// one of no store.
     fn spoil(set: *const Set, xid: *const Xid, store: Store) !void {
-        var sc = cwal.Conn.readSidecar(set.main, xid) orelse return error.PrepareFileInvalid;
+        var sc = try cwal.Conn.readSidecar(set.main, xid) orelse return error.PrepareFileInvalid;
         defer sc.deinit();
         const slot = set.slots[@backingInt(store)];
         for (sc.members[0..sc.nmembers]) |*m| {
@@ -371,6 +371,74 @@ fn checkPreflight() !void {
 test "enable: a prepare that no longer matches its members refuses it before anything changes" {
     if (!cwal_set.available) return error.SkipZigTest;
     try checkPreflight();
+}
+
+fn failRead(at: u64) void {
+    cwal.fault.fail_seen = 0;
+    cwal.fault.fail_at = at;
+    cwal.fault.fail_tag = "prep-sidecar-open";
+}
+
+fn failNoRead() void {
+    cwal.fault.fail_tag = null;
+    cwal.fault.fail_at = 0;
+}
+
+/// A prepare file that cannot be opened at one of the reads of an enable,
+/// or of the open that goes on with a partly translated one (`partly`):
+/// the call fails as one to repeat, never as a changed member or a
+/// discontinuity, and the repeat completes with every hold and vote.
+fn checkUnreadable(partly: bool) !void {
+    var at: u64 = 1;
+    while (true) : (at += 1) {
+        errdefer std.debug.print("prepare file read {d} failed, partly={}\n", .{ at, partly });
+        var set: Set = undefined;
+        try set.init();
+        defer set.deinit();
+        if (partly) try set.enablePartly();
+        var failed = false;
+        {
+            defer failNoRead();
+            if (partly) failRead(at);
+            if (set.open()) |opened| {
+                var db = opened;
+                defer db.deinit();
+                if (!partly) {
+                    failRead(at);
+                    db.enableReplication(.{}) catch |err| {
+                        try testing.expectEqual(error.CantOpen, err);
+                        failed = true;
+                    };
+                }
+            } else |err| {
+                try testing.expectEqual(error.CantOpen, err);
+                failed = true;
+            }
+            // Past the last read: every one has failed once.
+            if (cwal.fault.fail_seen < at) {
+                try testing.expect(!failed and at > xids.len);
+                return;
+            }
+        }
+        try testing.expect(failed);
+        var db = try set.open();
+        defer db.deinit();
+        if (!cwal_set.replicationEnabled(db.cwal_conn.?)) try db.enableReplication(.{});
+        try testing.expect(!try invalidated(&db));
+        try expectHeld(&db);
+        try set.expectOriginals(0);
+        try resolveAll(&db);
+    }
+}
+
+test "enable: a prepare file that cannot be read fails the enable or the open, which can be repeated" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkUnreadable(false);
+    try checkUnreadable(true);
+}
+
+fn checkUnreadableEnable() !void {
+    try checkUnreadable(false);
 }
 
 /// A resolver that died after its commit leaves the hold and a file whose
@@ -645,7 +713,7 @@ test "outstanding prepares: an enabled set without its state file or with an unp
         try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(set.main, .{ .read_only = true }));
         try testing.expectEqual(node_state.Role.enabled, (try node_state.read(set.main)).?.role);
         for (&xids) |*xid| {
-            var sc = cwal.Conn.readSidecar(set.main, xid) orelse return error.PrepareFileInvalid;
+            var sc = try cwal.Conn.readSidecar(set.main, xid) orelse return error.PrepareFileInvalid;
             sc.deinit();
         }
         if (state_gone) try std.Io.Dir.cwd().rename(away, std.Io.Dir.cwd(), state, io) else try protect.protect(free_store);
@@ -1077,6 +1145,7 @@ test "enable mutations: no preflight, a late outcome check, an enable or checkpo
         .{ "reenable-untranslated", checkEnable },
         .{ "reenable-no-preflight", checkPreflight },
         .{ "reenable-outcome-late", checkOutcomeFirst },
+        .{ "prep-unreadable-absent", checkUnreadableEnable },
         .{ "reenable-cut-untranslated", checkReader },
         .{ "reenable-before-rollback", checkRolledBack },
         .{ "reenable-partial-file", checkBadIdentity },

@@ -49,7 +49,7 @@ pub fn expectFiles(stream: *const Stream, main: [:0]const u8, n: usize) !void {
     for (want) |w| {
         var it: format.RecordIterator = .{ .bytes = w.record, .remaining = 1, .off = 0 };
         const record = it.next().?.prepared;
-        var got = cwal.Conn.readSidecar(main, &w.xid) orelse return error.PrepareFileInvalid;
+        var got = try cwal.Conn.readSidecar(main, &w.xid) orelse return error.PrepareFileInvalid;
         defer got.deinit();
         try testing.expectEqualSlices(u8, &record.xid, &got.xid);
         try testing.expectEqual(record.number, got.num);

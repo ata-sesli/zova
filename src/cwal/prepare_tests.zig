@@ -261,7 +261,7 @@ fn scenarioReopen() anyerror!void {
     try std.testing.expectEqual(cwal.Conn.Outcome.prepared, try w.lookupOutcome(xidOf(4)));
     try expectRows(w, .aborted);
     try std.testing.expectError(error.Busy, w.autocommit("insert into main.t(v) values (1)"));
-    var sc = cwal.Conn.readSidecar(set.paths[0], &xidOf(4)) orelse return error.TestUnexpectedResult;
+    var sc = try cwal.Conn.readSidecar(set.paths[0], &xidOf(4)) orelse return error.TestUnexpectedResult;
     const num = sc.num;
     sc.deinit();
     try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(4), true)).outcome);
@@ -554,6 +554,23 @@ test "prepare: a prepare that truncates a member, and one that grows it, commit 
     try std.testing.expect(try integrityOk(w));
 }
 
+// -- Injected failures ----------------------------------------------------------
+
+/// Fail the `at`th operation tagged `tags` from now on (`fault.shouldFail`),
+/// and every later one if `sticky`.
+fn failFrom(tags: []const u8, at: u64, sticky: bool) void {
+    cwal.fault.fail_seen = 0;
+    cwal.fault.fail_at = at;
+    cwal.fault.fail_sticky = sticky;
+    cwal.fault.fail_tag = tags;
+}
+
+fn failNone() void {
+    cwal.fault.fail_tag = null;
+    cwal.fault.fail_at = 0;
+    cwal.fault.fail_sticky = false;
+}
+
 // -- Kill matrix --------------------------------------------------------------
 
 var kill_point: []const u8 = "";
@@ -568,17 +585,19 @@ const kill_cases = [_]Case{
     .{ .commit = true, .point = "sync-m1" },
     .{ .commit = true, .point = "phase2" },
     .{ .commit = true, .point = "resolve-before-unlink" },
+    .{ .commit = true, .point = "resolve-unlinked" },
     .{ .commit = true, .point = "resolve-before-release" },
     .{ .commit = false, .point = "resolve-before-commit" },
     .{ .commit = false, .point = "sync-m0" },
     .{ .commit = false, .point = "resolve-before-unlink" },
+    .{ .commit = false, .point = "resolve-unlinked" },
     .{ .commit = false, .point = "resolve-before-release" },
 };
 
 /// Once the child's resolution reaches its commit point, the outcome is
 /// decided; a retry, either way, must return it.
 fn decidedAt(case: Case) bool {
-    return std.mem.eql(u8, case.point, "resolve-before-unlink") or std.mem.eql(u8, case.point, "resolve-before-release");
+    return std.mem.eql(u8, case.point, "resolve-before-unlink") or std.mem.eql(u8, case.point, "resolve-unlinked") or std.mem.eql(u8, case.point, "resolve-before-release");
 }
 
 fn runChild(set: *Set, case: Case, go: c_int) noreturn {
@@ -662,7 +681,7 @@ fn killMatrix() anyerror!void {
     }
 }
 
-test "prepare: a resolver killed at any point is finished by a retry (36 cases)" {
+test "prepare: a resolver killed at any point is finished by a retry (44 cases)" {
     registerOnce();
     try killMatrix();
 }
@@ -670,6 +689,9 @@ test "prepare: a resolver killed at any point is finished by a retry (36 cases)"
 /// A prepare killed in its phase two: before its sidecar is durable it is
 /// rolled back and unknown; after, it is held and resolves as any other.
 const prepare_points = [_][]const u8{ "prep-before-rename", "prep-renamed", "prep-sidecar-durable", "prep-before-rollback", "prep-before-install" };
+
+/// The failure `killPrepare`'s child has from its prepare on.
+var child_fail: ?struct { tag: []const u8, at: u64 } = null;
 
 /// Kill a child at `point` of a prepare of `xidOf(8)`. Returns the handle
 /// that had the set open meanwhile (`online`), else null.
@@ -684,6 +706,7 @@ fn killPrepare(set: *const Set, point: []const u8, online: bool) !?*cwal.Conn {
         const w = cwal.Conn.open(set.slice(), writer) catch std.c._exit(3);
         kill_point = point;
         cwal.test_delay.point_hook = killAt;
+        if (child_fail) |f| failFrom(f.tag, f.at, false);
         prepareRows(w, xidOf(8)) catch std.c._exit(4);
         std.c._exit(6);
     }
@@ -766,15 +789,8 @@ fn scenarioSettleSync() anyerror!void {
         const keeper = try killPrepare(&set, "prep-renamed", online);
         defer if (keeper) |k| k.close();
         {
-            cwal.fault.fail_tag = "raw-dir-sync";
-            cwal.fault.fail_seen = 0;
-            cwal.fault.fail_at = 1;
-            cwal.fault.fail_sticky = true;
-            defer {
-                cwal.fault.fail_tag = null;
-                cwal.fault.fail_at = 0;
-                cwal.fault.fail_sticky = false;
-            }
+            failFrom("raw-dir-sync", 1, true);
+            defer failNone();
             if (keeper) |k| {
                 try std.testing.expectError(error.Io, k.lookupOutcome(xidOf(8)));
             } else if (cwal.Conn.open(set.slice(), writer)) |w| {
@@ -1059,7 +1075,7 @@ fn scenarioBirthTime() anyerror!void {
     if (btime == 0) return error.SkipZigTest;
     try std.testing.expectEqual(cwal.fileId(set.paths[0].ptr).?.btime, btime);
     try rewriteBirthTime(path, bytes, btime +% 1);
-    try std.testing.expect(!cwal.Conn.sidecarInstalled(set.paths[0], &xidOf(14)));
+    try std.testing.expect(!(try cwal.Conn.sidecarInstalled(set.paths[0], &xidOf(14))).?);
     try expectOpenRefused(set.slice());
     try rewriteBirthTime(path, bytes, btime);
     const w = try cwal.Conn.open(set.slice(), writer);
@@ -1082,6 +1098,28 @@ test "prepare: a sidecar records main's birth time; another birth time is anothe
     try scenarioBirthTime();
 }
 
+/// Kill a child at `point` of its commit of `xidOf(7)`. Returns the handle
+/// that had the set open meanwhile (`online`), else null.
+fn killResolver(set: *Set, point: []const u8, online: bool) !?*cwal.Conn {
+    var fds: [2]c_int = undefined;
+    if (std.c.pipe(&fds) != 0) return error.Unexpected;
+    const pid = std.c.fork();
+    if (pid == 0) {
+        _ = std.c.close(fds[1]);
+        runChild(set, .{ .commit = true, .point = point }, fds[0]);
+    }
+    _ = std.c.close(fds[0]);
+    const keeper: ?*cwal.Conn = if (online) try cwal.Conn.open(set.slice(), writer) else null;
+    errdefer if (keeper) |k| k.close();
+    const byte: u8 = 1;
+    _ = std.c.write(fds[1], @ptrCast(&byte), 1);
+    _ = std.c.close(fds[1]);
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    if (status != 0) return error.TestUnexpectedResult;
+    return keeper;
+}
+
 /// A resolver killed after its outcome commit, before its unlink or its
 /// release: the next writer's open releases the hold (and removes the
 /// sidecar) with no resolution call.
@@ -1089,22 +1127,8 @@ fn sweepCase(point: []const u8, online: bool) !void {
     var set: Set = undefined;
     try set.init(base_rows);
     defer set.deinit();
-    var fds: [2]c_int = undefined;
-    if (std.c.pipe(&fds) != 0) return error.Unexpected;
-    const pid = std.c.fork();
-    if (pid == 0) {
-        _ = std.c.close(fds[1]);
-        runChild(&set, .{ .commit = true, .point = point }, fds[0]);
-    }
-    _ = std.c.close(fds[0]);
-    const keeper: ?*cwal.Conn = if (online) try cwal.Conn.open(set.slice(), writer) else null;
+    const keeper = try killResolver(&set, point, online);
     defer if (keeper) |k| k.close();
-    const byte: u8 = 1;
-    _ = std.c.write(fds[1], @ptrCast(&byte), 1);
-    _ = std.c.close(fds[1]);
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    if (status != 0) return error.TestUnexpectedResult;
 
     const w = try cwal.Conn.open(set.slice(), writer);
     defer w.close();
@@ -1144,6 +1168,350 @@ test "prepare: an open releases the holds whose outcome a killed resolver record
     try sweepCases();
 }
 
+// -- Sidecars that cannot be read, or go missing (#416) --------------------------
+
+const read_failures = [_][]const u8{ "prep-sidecar-open", "prep-sidecar-read", "prep-sidecar-alloc" };
+
+/// Expect `xid` still prepared and its members held, as `conn` sees them.
+fn expectStillHeld(conn: *cwal.Conn, xid: cwal.Xid) !void {
+    try std.testing.expectEqual(@as(usize, 1), holdCount(conn));
+    try std.testing.expectEqual(cwal.Conn.Outcome.prepared, try conn.lookupOutcome(xid));
+    try std.testing.expectError(error.Busy, conn.autocommit("insert into main.t(v) values (1)"));
+    try std.testing.expectError(error.Busy, conn.autocommit("insert into m1.t(v) values (1)"));
+}
+
+/// A sidecar that cannot be read now (no descriptor, an I/O error, no
+/// memory) fails the resolution and keeps the prepare; so does an open,
+/// which cannot rebuild the hold. Once it can be read, all is as before.
+fn scenarioUnreadable() anyerror!void {
+    for (read_failures) |tag| {
+        for ([_]bool{ true, false }) |commit_it| {
+            var set: Set = undefined;
+            try set.init(base_rows);
+            defer set.deinit();
+            {
+                const w = try cwal.Conn.open(set.slice(), writer);
+                defer w.close();
+                const other = try cwal.Conn.open(set.slice(), writer);
+                defer other.close();
+                try prepareRows(w, xidOf(12));
+                {
+                    failFrom(tag, 1, true);
+                    defer failNone();
+                    try std.testing.expectError(error.Io, other.resolveOutcome(xidOf(12), commit_it));
+                    try std.testing.expect(cwal.fault.fail_seen != 0);
+                }
+                try expectStillHeld(other, xidOf(12));
+                try expectStillHeld(w, xidOf(12));
+            }
+            {
+                failFrom(tag, 1, true);
+                defer failNone();
+                try expectOpenFails(&set, error.Io);
+                // Listed without opening the set: no guess either.
+                if (std.mem.eql(u8, tag, "prep-sidecar-open")) try std.testing.expectError(error.Io, cwal.Conn.sidecarInstalled(set.paths[0], &xidOf(12)));
+            }
+            const w = try cwal.Conn.open(set.slice(), writer);
+            defer w.close();
+            try expectStillHeld(w, xidOf(12));
+            const want: cwal.Conn.Outcome = if (commit_it) .committed else .aborted;
+            try std.testing.expectEqual(cwal.Conn.Resolution{ .outcome = want, .recorded = true }, try w.resolveOutcome(xidOf(12), commit_it));
+            try expectRows(w, want);
+        }
+    }
+}
+
+fn expectOpenFails(set: *const Set, want: anyerror) !void {
+    if (cwal.Conn.open(set.slice(), writer)) |w| {
+        w.close();
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(want, err);
+}
+
+/// A writer open that cannot read which installation a sidecar is of does
+/// not go on as if it were this one.
+fn scenarioUnreadInstall() anyerror!void {
+    var set: Set = undefined;
+    try set.init(10);
+    defer set.deinit();
+    {
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        try prepareRows(w, xidOf(12));
+    }
+    failFrom("prep-sidecar-open", 1, false);
+    defer failNone();
+    try expectOpenFails(&set, error.Io);
+}
+
+/// Flip one bit of the file at `path`, at `offset`.
+fn flipBit(path: [:0]const u8, offset: u64) !void {
+    const io = std.testing.io;
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+    defer file.close(io);
+    var byte: [1]u8 = undefined;
+    if (try file.readPositionalAll(io, &byte, offset) != 1) return error.TestUnexpectedResult;
+    byte[0] ^= 1;
+    try file.writePositionalAll(io, &byte, offset);
+}
+
+/// A damaged sidecar keeps its hold and refuses every resolution and every
+/// open, before a restart and after it.
+fn scenarioDamaged() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    var buf: [1100]u8 = undefined;
+    const path = try cwal.Conn.sidecarPath(&buf, set.paths[0], &xidOf(12), false);
+    {
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        try prepareRows(w, xidOf(12));
+        try flipBit(path, 300);
+        for ([_]bool{ true, false }) |commit_it| {
+            try std.testing.expectError(error.ProtocolViolation, w.resolveOutcome(xidOf(12), commit_it));
+            try expectStillHeld(w, xidOf(12));
+        }
+    }
+    try expectOpenFails(&set, error.ProtocolViolation);
+    try flipBit(path, 300);
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    try expectStillHeld(w, xidOf(12));
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(12), true)).outcome);
+    try expectRows(w, .committed);
+}
+
+/// A hold whose sidecar something outside Zova took away, with no outcome
+/// recorded: a resolution neither answers `unknown` nor releases it.
+fn scenarioLost() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    try prepareRows(w, xidOf(12));
+    var buf: [1100]u8 = undefined;
+    const path = try cwal.Conn.sidecarPath(&buf, set.paths[0], &xidOf(12), false);
+    var aside_buf: [1100]u8 = undefined;
+    const aside = try std.fmt.bufPrintSentinel(&aside_buf, "{s}.aside", .{set.paths[0]}, 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.rename(path.ptr, aside.ptr));
+    for ([_]bool{ true, false }) |commit_it| {
+        try std.testing.expectError(error.ProtocolViolation, w.resolveOutcome(xidOf(12), commit_it));
+        try expectStillHeld(w, xidOf(12));
+    }
+    try std.testing.expectEqual(@as(c_int, 0), std.c.rename(aside.ptr, path.ptr));
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(12), true)).outcome);
+    try expectRows(w, .committed);
+}
+
+/// A dead prepare whose sidecar is durable but cannot be read now, or is
+/// damaged: recovery settles nothing, and its members stay refused.
+fn scenarioSettleUnread() anyerror!void {
+    for (read_failures ++ [_][]const u8{"damaged"}) |tag| {
+        const damaged = std.mem.eql(u8, tag, "damaged");
+        const want: anyerror = if (damaged) error.ProtocolViolation else error.Io;
+        var set: Set = undefined;
+        try set.init(base_rows);
+        defer set.deinit();
+        const w = (try killPrepare(&set, "prep-sidecar-durable", true)).?;
+        defer w.close();
+        var buf: [1100]u8 = undefined;
+        const path = try cwal.Conn.sidecarPath(&buf, set.paths[0], &xidOf(8), false);
+        {
+            if (damaged) try flipBit(path, 300) else failFrom(tag, 1, true);
+            defer failNone();
+            try std.testing.expectError(want, w.lookupOutcome(xidOf(8)));
+            try std.testing.expectError(want, w.resolveOutcome(xidOf(8), true));
+            if (w.autocommit("insert into main.t(v) values (1)")) |_| return error.TestUnexpectedResult else |_| {}
+            try std.testing.expectEqual(@as(usize, 1), holdCount(w));
+        }
+        if (damaged) try flipBit(path, 300);
+        try std.testing.expectEqual(cwal.Conn.Outcome.prepared, try w.lookupOutcome(xidOf(8)));
+        try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(8), true)).outcome);
+        try expectRows(w, .committed);
+    }
+}
+
+/// `xid` answers `want` on `conn`, and again after every handle closed
+/// (closing `conn`); then it resolves, or can be prepared again.
+fn expectSameAfterRestart(set: *const Set, conn: *cwal.Conn, xid: cwal.Xid, want: cwal.Conn.Outcome) !void {
+    {
+        defer conn.close();
+        try std.testing.expectEqual(want, try conn.lookupOutcome(xid));
+        try expectRows(conn, .aborted);
+    }
+    try std.testing.expectEqual(@as(usize, if (want == .prepared) 1 else 0), try set.sidecars());
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    try std.testing.expectEqual(want, try w.lookupOutcome(xid));
+    if (want == .unknown) {
+        try std.testing.expectEqual(cwal.Conn.Outcome.unknown, (try w.resolveOutcome(xid, false)).outcome);
+        try prepareRows(w, xid);
+    }
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xid, true)).outcome);
+    try expectRows(w, .committed);
+    try std.testing.expect(try integrityOk(w));
+}
+
+/// A prepare that fails at each of its directory steps, once or from there
+/// on: it leaves a prepare that resolves, or nothing, and the id's answer
+/// is the same after a restart. The steps: the directory made (1) and its
+/// entry synced (2), the sidecar renamed (3) and synced (4), and taken back
+/// (5) and that synced (6).
+fn scenarioFailedPrepare() anyerror!void {
+    for (1..6) |at| {
+        for ([_]bool{ false, true }) |sticky| {
+            errdefer std.debug.print("prepare failing at step {d} sticky={}\n", .{ at, sticky });
+            var set: Set = undefined;
+            try set.init(base_rows);
+            defer set.deinit();
+            const w = try cwal.Conn.open(set.slice(), writer);
+            var w_open = true;
+            defer if (w_open) w.close();
+            failFrom("prep-dir-op,raw-dir-sync", at, sticky);
+            defer failNone();
+            const r = prepareRows(w, xidOf(13));
+            // Nothing has answered for it yet, and nothing may while its
+            // sidecar is not known to be gone or to stay.
+            const left = sticky and (at == 3 or at == 4);
+            if (left) try std.testing.expectError(error.Io, w.lookupOutcome(xidOf(13)));
+            failNone();
+            if (at == 5) try r else try std.testing.expectError(error.Io, r);
+            const want: cwal.Conn.Outcome = if (at == 5 or (at == 4 and sticky)) .prepared else .unknown;
+            w_open = false;
+            try expectSameAfterRestart(&set, w, xidOf(13), want);
+        }
+    }
+}
+
+/// A prepare that failed at its directory's sync and was killed while it
+/// took its sidecar back.
+fn failedPrepareKills() anyerror!void {
+    child_fail = .{ .tag = "raw-dir-sync", .at = 2 };
+    defer child_fail = null;
+    for ([_][]const u8{ "prep-failed", "prep-failed-unlinked", "prep-before-install" }) |point| {
+        for ([_]bool{ true, false }) |online| {
+            errdefer std.debug.print("failed prepare killed at {s} online={}\n", .{ point, online });
+            var set: Set = undefined;
+            try set.init(base_rows);
+            defer set.deinit();
+            const keeper = try killPrepare(&set, point, online);
+            var keeper_open = keeper != null;
+            defer if (keeper_open) keeper.?.close();
+            {
+                // The dead process may not have synced the removal: no
+                // answer until this one has.
+                failFrom("raw-dir-sync", 1, true);
+                defer failNone();
+                if (keeper) |k| try std.testing.expectError(error.Io, k.lookupOutcome(xidOf(8))) else try expectOpenFails(&set, error.Io);
+            }
+            const w = keeper orelse try cwal.Conn.open(set.slice(), writer);
+            keeper_open = false;
+            const want: cwal.Conn.Outcome = if (std.mem.eql(u8, point, "prep-failed")) .prepared else .unknown;
+            try expectSameAfterRestart(&set, w, xidOf(8), want);
+        }
+    }
+}
+
+/// A resolver killed between its unlink and the directory's sync: the next
+/// one syncs it before the hold goes.
+fn scenarioUnlinkUnsynced() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const w = (try killResolver(&set, "resolve-unlinked", true)).?;
+    defer w.close();
+    {
+        failFrom("raw-dir-sync", 1, true);
+        defer failNone();
+        try std.testing.expectError(error.Io, w.resolveOutcome(xidOf(7), true));
+        try std.testing.expectError(error.Busy, w.forgetOutcome(xidOf(7)));
+        try std.testing.expectEqual(@as(usize, 1), holdCount(w));
+    }
+    try std.testing.expectEqual(cwal.Conn.Resolution{ .outcome = .committed, .recorded = false }, try w.resolveOutcome(xidOf(7), true));
+    try std.testing.expectEqual(@as(usize, 0), holdCount(w));
+    try expectRows(w, .committed);
+}
+
+/// The directory `<main>-prep` made by a process that died before it synced
+/// its entry: a prepare in it survives a power loss.
+fn scenarioDirUnsynced() anyerror!void {
+    for (0..8) |seed| {
+        var set: Set = undefined;
+        try set.init(50);
+        defer set.deinit();
+        var buf: [1100]u8 = undefined;
+        const dir = try cwal.Conn.sidecarDir(&buf, set.paths[0]);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.mkdir(dir.ptr, 0o755));
+        const pid = std.c.fork();
+        if (pid == 0) {
+            for (0..seed) |_| _ = cwal.fault.random();
+            cwal.fault.powerloss = true;
+            const w = cwal.Conn.open(set.slice(), writer) catch std.c._exit(3);
+            // The first commit syncs the new WALs' entries, in the same
+            // directory. The other process makes `<main>-prep` after it.
+            w.beginDeclared(0b11, 0b11) catch std.c._exit(4);
+            w.exec("insert into main.t(v) values (1)") catch std.c._exit(4);
+            w.exec("insert into m1.t(v) values (1)") catch std.c._exit(4);
+            w.commit() catch std.c._exit(4);
+            w.beginDeclared(0b11, 0b11) catch std.c._exit(4);
+            cwal.raw_file.leftUnsyncedDir(dir);
+            w.exec("insert into main.t(v) values (1)") catch std.c._exit(4);
+            w.exec("insert into m1.t(v) values (1)") catch std.c._exit(4);
+            w.prepare(xidOf(13)) catch std.c._exit(5);
+            cwal.fault.crash();
+        }
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+        // Killed by the crash, not an exit code.
+        try std.testing.expectEqual(@as(c_int, 9), status & 0x7f);
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        try std.testing.expectEqual(cwal.Conn.Outcome.prepared, try w.lookupOutcome(xidOf(13)));
+        try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(13), true)).outcome);
+        try std.testing.expectEqual(@as(i64, 52), try count(w, "select count(*) from main.t"));
+    }
+}
+
+test "prepare: a sidecar that cannot be read keeps its prepare, and the call can be retried (6 cases)" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioUnreadable();
+    try scenarioUnreadInstall();
+}
+
+test "prepare: a damaged or missing sidecar keeps its hold and is never unknown" {
+    registerOnce();
+    try scenarioDamaged();
+    try scenarioLost();
+}
+
+test "prepare: a dead prepare whose sidecar cannot be read is not settled (4 cases)" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioSettleUnread();
+}
+
+test "prepare: a prepare that fails at any directory step, or is killed taking its sidecar back, answers the same after a restart (16 cases)" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioFailedPrepare();
+    try failedPrepareKills();
+}
+
+test "prepare: a sidecar's removal is durable before its hold goes" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioUnlinkUnsynced();
+}
+
+test "prepare: a prepare in a directory another process left unsynced survives a power loss (8 cases)" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioDirUnsynced();
+}
+
 // -- Store identity (#407) ------------------------------------------------------
 
 /// The store ids a managed test set reports, per slot (`Options.store_id`);
@@ -1165,7 +1533,7 @@ fn bumpIncarnation(s: usize, incarnation: u64) u64 {
 
 /// Member m's recorded store identity in `xid`'s sidecar.
 fn recordedStore(set: *const Set, xid: cwal.Xid, m: u32) ![16]u8 {
-    var sc = cwal.Conn.readSidecar(set.paths[0], &xid) orelse return error.TestUnexpectedResult;
+    var sc = try cwal.Conn.readSidecar(set.paths[0], &xid) orelse return error.TestUnexpectedResult;
     defer sc.deinit();
     for (sc.members[0..sc.nmembers]) |member| {
         if (member.slot == m) return member.store;
@@ -1329,6 +1697,17 @@ const mutations = [_]struct { name: []const u8, scenario: *const fn () anyerror!
     .{ .name = "outcome-reserved-prepared", .scenario = scenarioLookupLive },
     .{ .name = "outcome-reserved-prepared", .scenario = prepareKills },
     .{ .name = "prep-settle-no-sync", .scenario = scenarioSettleSync },
+    .{ .name = "prep-settle-no-sync", .scenario = failedPrepareKills },
+    .{ .name = "prep-settle-no-sync", .scenario = scenarioUnlinkUnsynced },
+    .{ .name = "prep-unreadable-absent", .scenario = scenarioUnreadable },
+    .{ .name = "prep-unreadable-absent", .scenario = scenarioDamaged },
+    .{ .name = "prep-unreadable-absent", .scenario = scenarioSettleUnread },
+    .{ .name = "prep-install-unread-here", .scenario = scenarioUnreadInstall },
+    .{ .name = "prep-lost-released", .scenario = scenarioLost },
+    .{ .name = "prep-settle-unread-drops", .scenario = scenarioSettleUnread },
+    .{ .name = "prep-unlink-unchecked", .scenario = scenarioFailedPrepare },
+    .{ .name = "prep-unlink-late", .scenario = failedPrepareKills },
+    .{ .name = "prep-dir-unsynced", .scenario = scenarioDirUnsynced },
     .{ .name = "outcome-unprotected", .scenario = scenarioCommit },
     .{ .name = "prep-no-base-check", .scenario = scenarioBaseChangedInPlace },
     .{ .name = "prep-no-base-check", .scenario = scenarioBaseChangedGrown },
