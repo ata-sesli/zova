@@ -219,7 +219,8 @@ fn envU64(name: [*:0]const u8) ?u64 {
 
 pub const fault = struct {
     var events: u64 = 0;
-    var crash_at: u64 = 0;
+    /// Crash at this event (`CWAL_CRASH_AT`). Tests may set it from a point.
+    pub var crash_at: u64 = 0;
     var crash_tag: ?[]const u8 = null;
     var tagged: u64 = 0;
     var trace: bool = false;
@@ -313,7 +314,13 @@ pub const fault = struct {
     /// members without checking their store identity, #407),
     /// "prep-forget-held-ok" (a forget deletes the outcome record of a
     /// held id, #410), "prep-replicated-ok" (Zova's prepared-transaction
-    /// calls skip their refusal on a replication-enabled set, #410).
+    /// calls skip their refusal on a replication-enabled set, #410),
+    /// "outcome-holds-late" (a lookup reads the holds after the recorded
+    /// outcome, so a resolution in between looks like `unknown`, #416),
+    /// "outcome-reserved-prepared" (a lookup takes a hold that is only
+    /// reserved for a prepare, #416), "prep-settle-no-sync" (a dead
+    /// prepare's hold is kept without syncing its sidecar's directory,
+    /// #416).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -323,13 +330,13 @@ pub const fault = struct {
     /// SQLITE_FULL (ENOSPC) instead of SQLITE_IOERR_WRITE (EIO).
     /// CWAL_FAIL_ALSO (a comma-separated list of tags) fails the first
     /// operation with each of those tags as well, independently.
-    var fail_tag: ?[]const u8 = null;
+    pub var fail_tag: ?[]const u8 = null;
     var fail_also: ?[]const u8 = null;
     var also_done: u64 = 0;
-    var fail_at: u64 = 0;
-    var fail_sticky: bool = false;
+    pub var fail_at: u64 = 0;
+    pub var fail_sticky: bool = false;
     pub var fail_full: bool = false;
-    var fail_seen: u64 = 0;
+    pub var fail_seen: u64 = 0;
     var failures: u64 = 0;
     /// Test-only (CWAL_DEBUG=1): protocol decisions appended to
     /// `<main>-cwal-debug`.
@@ -6472,6 +6479,25 @@ pub const Conn = struct {
         return backfill >= hdrMx(&r.hdr);
     }
 
+    /// A point of main's WAL at which its database file holds, synced, every
+    /// commit (`mainSettled`).
+    pub const Settled = struct { salts: [8]u8, mx: u32 };
+
+    /// Main's live WAL if a checkpoint has copied all of it and synced the
+    /// database file (nBackfill, set only after that sync), else null. Equal
+    /// values before and after a read of the file mean that nothing wrote
+    /// the file in between and that a power loss keeps what was read: a new
+    /// commit moves mxFrame or the salts, and without one no checkpoint has
+    /// anything to copy.
+    pub fn mainSettled(conn: *Conn) ?Settled {
+        const f = conn.member_db[0] orelse return null;
+        const live = liveOf(f) orelse return null;
+        const shm: [*]u8 = @ptrCast(f.shm0 orelse return null);
+        const backfill = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 96))), .seq_cst);
+        if (backfill < live.mx) return null;
+        return .{ .salts = live.salts, .mx = live.mx };
+    }
+
     /// Give up each retained ownership main's database file no longer
     /// needs.
     pub fn releaseRetained(conn: *Conn) void {
@@ -8106,8 +8132,22 @@ pub const Conn = struct {
         return n;
     }
 
-    /// Under a page update: a dead prepare's hold reserved with marker
-    /// number `num` becomes a hold if its sidecar is durable, else goes.
+    /// Make the sidecars in `<main>-prep` as durable as they look: a
+    /// prepare that died between its sidecar's rename and the directory's
+    /// sync left a name that a power loss can still take back, and only a
+    /// durable sidecar is a vote.
+    fn syncSidecars(conn: *Conn) Error!void {
+        if (fault.mutated("prep-settle-no-sync")) return;
+        var buf: [1100]u8 = undefined;
+        const dir = try sidecarDir(&buf, conn.paths[0]);
+        if (sys.access(dir.ptr, sys.F_OK) != 0) return;
+        try protect.syncParent(dir);
+        try protect.syncParent(try sidecarPath(&buf, conn.paths[0], &@as(Xid, @splat(0)), false));
+    }
+
+    /// Under a page update, after `syncSidecars`: a dead prepare's hold
+    /// reserved with marker number `num` becomes a hold if its sidecar is
+    /// durable, else goes.
     fn settleReserved(conn: *Conn, d: *Data, num: u64) void {
         for (&d.holds, 0..) |*h, i| {
             if (h.state != 1 or h.num != num) continue;
@@ -8139,6 +8179,7 @@ pub const Conn = struct {
             conn.log("recovery: {d} prepared sidecars, at most {d} holds", .{ n, max_holds });
             return error.ProtocolViolation;
         }
+        if (n != 0) try conn.syncSidecars();
         var max_num: u64 = 0;
         var k: usize = 0;
         for (ids[0..n]) |xid| {
@@ -8249,6 +8290,7 @@ pub const Conn = struct {
         }
         test_delay.hit("prep-before-rename");
         if (sys.rename(tmp.ptr, final.ptr) != 0) return error.Io;
+        test_delay.hit("prep-renamed");
         try protect.syncParent(final);
         fault.event("prep-sidecar-durable");
         test_delay.hit("prep-sidecar-durable");
@@ -8501,7 +8543,8 @@ pub const Conn = struct {
     }
 
     /// A prepared transaction's outcome as `lookupOutcome` reports it.
-    /// `prepared`: held, with no outcome visible at the lookup's cut; in
+    /// `prepared`: held in state 2 (its sidecar is durable), with no outcome
+    /// visible at the lookup's cut; in
     /// doubt until `resolveOutcome` settles it (a resolver may have died
     /// past its commit point). `unknown`: neither held nor recorded (never
     /// prepared, rolled back before its sidecar was durable, or forgotten).
@@ -8532,11 +8575,36 @@ pub const Conn = struct {
         return .{ .unknown, 0 };
     }
 
-    /// The recorded outcome of prepared transaction `xid` (see `Outcome`).
+    /// The outcome of prepared transaction `xid` (see `Outcome`).
+    ///
+    /// The holds are read first and the recorded outcome second: a resolver
+    /// records the outcome, then releases the hold, so an id that is not
+    /// held here was never prepared or has its outcome visible to the
+    /// second read. In the other order a resolution between the two reads
+    /// would look like `unknown`.
+    ///
+    /// A hold still in state 1 is no vote yet: its prepare runs, or its
+    /// preparer died. A writer settles it first, as a resolution does
+    /// (`settleHold`), waiting for the members at most the busy timeout.
+    /// `Busy` while the preparer lives, and for a handle that cannot settle
+    /// (a reader).
     pub fn lookupOutcome(conn: *Conn, xid: Xid) Error!Outcome {
-        const o = (try conn.lookupOutcomeAt(&xid))[0];
-        const holds = conn.holdsNow();
-        return if (o == .unknown and holdOf(&holds, &xid) != null) .prepared else o;
+        const late = fault.mutated("outcome-holds-late");
+        for (0..2) |attempt| {
+            var holds = conn.holdsNow();
+            if (!late) test_delay.hit("outcome-between-reads");
+            const o = (try conn.lookupOutcomeAt(&xid))[0];
+            if (late) {
+                test_delay.hit("outcome-between-reads");
+                holds = conn.holdsNow();
+            }
+            if (o != .unknown) return o;
+            const i = holdOf(&holds, &xid) orelse return .unknown;
+            if (holds[i].state == 2 or fault.mutated("outcome-reserved-prepared")) return .prepared;
+            if (attempt != 0 or conn.role != .writer or conn.replica) break;
+            try conn.settleHold(&xid);
+        }
+        return error.Busy;
     }
 
     /// `xid`'s recorded outcome (`committed`, `aborted` or `unknown`),
@@ -9124,6 +9192,7 @@ pub const Conn = struct {
             try conn.rollBackMember(s, &saved[s], deadline);
             test_delay.hitm("fence-member-m", s);
         }
+        if (rec.op & prep_flag != 0) try conn.syncSidecars();
         conn.pageLock();
         {
             const cur = conn.view();
