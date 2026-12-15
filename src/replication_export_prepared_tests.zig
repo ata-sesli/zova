@@ -577,7 +577,8 @@ pub const export_kill_points = [_][]const u8{ "export-member", "export-prepared"
 
 /// An export killed at `at`, with a prepare open: before `position` the
 /// bootstrap is refused; at `export-position` (written) it is complete,
-/// with the open prepare in `prepared` (and so refused until #416).
+/// and a standby imports its open prepare (#416). Needs CWAL's test hooks:
+/// src/replication_crash_tests.zig runs it.
 pub fn checkExportKill(at: []const u8) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -607,19 +608,10 @@ pub fn checkExportKill(at: []const u8) !void {
         var file = try Prepared.read(set.bootstrap);
         defer file.deinit();
         try testing.expectEqual(@as(u32, 1), file.view.count);
-    }
-    try testing.expectError(error.ReplicationNeedsBootstrap, replication.Standby.create(set.standby, set.bootstrap));
+        try replication.Standby.create(set.standby, set.bootstrap);
+        try expectStandbyOpen(set.standby, &.{xid});
+    } else try testing.expectError(error.ReplicationNeedsBootstrap, replication.Standby.create(set.standby, set.bootstrap));
     try src_fx.resolve(&other, xid, true);
-}
-
-test "kills: an export killed before its position leaves no bootstrap; one killed after it leaves a complete one" {
-    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
-    for (export_kill_points) |at| {
-        checkExportKill(at) catch |err| {
-            std.debug.print("killed at {s}\n", .{at});
-            return err;
-        };
-    }
 }
 
 // -- Format -----------------------------------------------------------------

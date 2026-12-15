@@ -2732,6 +2732,16 @@ fn bootstrapPreparedCaught(mutation: []const u8, bytes: []const u8) bool {
     return status != 0;
 }
 
+test "#414 kills: an export killed before its position leaves no bootstrap; one killed after it leaves a complete one, whose open prepare a standby imports" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (export_prepared_fx.export_kill_points) |at| {
+        export_prepared_fx.checkExportKill(at) catch |err| {
+            std.debug.print("killed at {s}\n", .{at});
+            return err;
+        };
+    }
+}
+
 test "#414 mutations: each check of a bootstrap's prepared file, turned off, is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     for (export_prepared_fx.mutation_cases) |case| {
