@@ -62,8 +62,6 @@ pub const Error = sidecar_module.Error || cwal.Error || error{
     /// `receive` or `apply` on a standby whose promotion started: call
     /// `promote` again to finish it.
     Promoting,
-    /// `promote` with prepared transactions open at the applied cut.
-    PreparedOutstanding,
 };
 
 pub const members_name = map_module.members_name;
@@ -422,32 +420,41 @@ pub const Applier = struct {
     /// Promotion writes no member, main included: the node state carries
     /// it. Steps, each durable before the next:
     /// 1. Apply every received envelope; hold the set alone
-    ///    (`cwal.Conn.holdAlone`).
+    ///    (`cwal.Conn.holdAlone`). Each prepared transaction open at the
+    ///    applied cut must be of the stores the cut has (#416); if not,
+    ///    `ReplicationNeedsBootstrap`, with nothing else changed.
     /// 2. The fence: `<main>-standby/promote`. From here on the standby
     ///    takes and applies no envelope and opens no reader.
-    /// 3. Node state `promoting`, the promotion's commit point: the ended
+    /// 3. Each of those transactions' prepare file in `<main>-prep`, with
+    ///    the id, marker number, masks, images and base identities of its
+    ///    record, main's installation, and each store's identity as this
+    ///    node resolves it (`preparedStore`).
+    /// 4. Node state `promoting`, the promotion's commit point: the ended
     ///    history and the last applied position, one routing override per
     ///    binding row (the row's key, the cut's incarnation, and the path
     ///    `<main>-stores/members/<slot>-<inc>.zova` relative to main's
     ///    directory), path adoption pending for each, and the marker floor,
-    ///    the newest marker number in the members (the source's).
-    /// 4. The page's marker counter passes the floor (`raiseMarkerCounter`);
+    ///    the newest marker number in the members (the source's) and in the
+    ///    open prepares.
+    /// 5. The page's marker counter passes the floor (`raiseMarkerCounter`);
     ///    the connection closes.
-    /// 5. `<main>-standby` is renamed `<main>-stores`, which ends the replica
-    ///    role, and the parent directory is synced.
-    /// 6. Node state `promoted`.
-    /// 7. The sidecar's own files (`apply`, the fence, the envelope store,
-    ///    the map) are removed from `<main>-stores`. A crash here leaves
-    ///    them; nothing reads them.
+    /// 6. `<main>-standby` is renamed `<main>-stores`, which ends the replica
+    ///    role, and the parent directory is synced. The next open has the
+    ///    set alone and rebuilds the prepares' holds from their files.
+    /// 7. Node state `promoted`.
+    /// 8. The sidecar's own files (`apply`, the fence, the envelope store,
+    ///    the record store, the map) are removed from `<main>-stores`. A
+    ///    crash here leaves them; nothing reads them.
     ///
     /// Main keeps its rows' paths (the source's), its history id and any
     /// pending-bind value (another node's, so inert here, #402). The
     /// overrides route the stores until path adoption rewrites the rows
     /// (`cwal_set.adoptPaths`).
     ///
-    /// A crash before step 5 leaves a fenced standby: `promote` (after
+    /// A crash before step 6 leaves a fenced standby: `promote` (after
     /// `open`) does step 3 and the rest again, from the same cut, and before the
-    /// fence the standby can also go on applying. A crash after step 5
+    /// fence the standby can also go on applying. Until step 6 the apply
+    /// record says what is prepared, not the prepare files. A crash after step 6
     /// leaves node state `promoting` with no standby: the next writer open
     /// with the set alone writes `promoted`; a reader is refused
     /// (`CommitSetNeedsRepair`) until then.
@@ -455,13 +462,9 @@ pub const Applier = struct {
     /// Returns the promoted cut: the standby's applied position, in the
     /// history it followed, that the set's contents are.
     pub fn promote(self: *Applier) Error!Position {
+        // As `open`: never as a copy of the standby that created the files.
+        if (!cwal.fault.mutated("promote-copy-ok")) try checkNode(self.main_path);
         if (!self.promoting) _ = try self.applyStored(0);
-        // Their records would stay behind: an ordinary set keeps prepares in
-        // `<main>-prep` (#416). Promotion does not move them there yet.
-        if (self.applied.open.len != 0 and !cwal.fault.mutated("promote-open-prepares")) {
-            filesystem.setDetail(error.Misuse, "the standby cannot be promoted while {d} prepared transaction(s) are open at its applied position", .{self.applied.open.len});
-            return error.PreparedOutstanding;
-        }
         const promoted = self.appliedPosition();
         const conn = self.conn.?;
         if (!try conn.holdAlone()) return error.Busy;
@@ -471,17 +474,22 @@ pub const Applier = struct {
         var stores_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const stores_dir = try promotedDir(&stores_buffer, self.main_path);
         if (sys.access(stores_dir.ptr, sys.F_OK) == 0) return error.DestinationExists;
+        var node = try self.promotedNode(promoted, try newestMarker(conn));
+        try self.checkPrepares(&node);
         if (!self.promoting) {
             try self.writeFence();
             self.promoting = true;
         }
         sidecar_module.crashPoint("promote-fence");
 
-        const floor = try newestMarker(conn);
-        try self.markPromoting(promoted, floor);
+        const late = cwal.fault.mutated("promote-prep-late");
+        if (!late) try self.writePrepares(&node);
+        sidecar_module.crashPoint("promote-prepares");
+        node_state.write(self.main_path, &node) catch return error.Io;
         if (cwal.fault.mutated("promote-writes-main")) try writeMainAsBefore(conn);
         sidecar_module.crashPoint("promote-state");
-        raiseMarkerCounter(conn, floor);
+        if (late) try self.writePrepares(&node);
+        raiseMarkerCounter(conn, node.marker_floor);
         alone = false;
         try conn.releaseAlone();
         conn.close();
@@ -498,10 +506,10 @@ pub const Applier = struct {
         return promoted;
     }
 
-    /// Step 3 of `promote`: node state `promoting`, with the routing
+    /// Step 4 of `promote`: node state `promoting`, with the routing
     /// overrides of the promoted cut. Computed from the cut and main's rows
     /// alone, so a promotion done again after a crash writes the same.
-    fn markPromoting(self: *Applier, promoted: Position, floor: u64) Error!void {
+    fn promotedNode(self: *Applier, promoted: Position, floor: u64) Error!node_state.State {
         var node = (node_state.read(self.main_path) catch return error.Io) orelse return error.Io;
         node.role = if (cwal.fault.mutated("promote-skip-promoting")) .promoted else .promoting;
         node.current = null;
@@ -512,7 +520,106 @@ pub const Applier = struct {
         node.override_count = 0;
         node.path_adoption_pending = 0;
         try self.promotedOverrides(&node);
-        node_state.write(self.main_path, &node) catch return error.Io;
+        return node;
+    }
+
+    /// The record of open prepare `xid`; its bytes are in `*bytes`, which
+    /// the caller frees with the sidecar's allocator.
+    fn openPrepare(self: *const Applier, xid: *const format.Xid, bytes: *[]u8) Error!format.PreparedView {
+        bytes.* = try self.sidecar.readPrepared(xid);
+        errdefer self.sidecar.allocator.free(bytes.*);
+        var slots: u32 = undefined;
+        var page_sizes: [format.max_slot + 1]u32 = undefined;
+        self.applied.cut.slotsAndPageSizes(&slots, &page_sizes);
+        return format.decodePreparedRecordFile(bytes.*, self.applied.history_id, xid, self.applied.k, slots, &page_sizes) catch |err| switch (err) {
+            error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
+            error.ReplicationFormatCorrupt => error.ReplicationNeedsBootstrap,
+        };
+    }
+
+    /// Every open prepare can be moved to the promoted node `node`, whose
+    /// marker floor rises to their numbers. Changes nothing else.
+    fn checkPrepares(self: *const Applier, node: *node_state.State) Error!void {
+        for (self.applied.open.slice()) |*xid| {
+            var bytes: []u8 = undefined;
+            const record = try self.openPrepare(xid, &bytes);
+            defer self.sidecar.allocator.free(bytes);
+            if (!cwal.fault.mutated("promote-floor-no-prepares")) node.marker_floor = @max(node.marker_floor, record.number);
+            var members = record.members();
+            while (members.next()) |m| _ = try self.preparedStore(node, m);
+        }
+    }
+
+    /// The store identity (#407) of record member `m` on the promoted node,
+    /// which does not replicate: incarnation 0. It replaces the record's only
+    /// once that one is proven to be the slot's: the digest of the store id
+    /// in main's replicated binding row and of the cut's incarnation (both in
+    /// the slot's override), and the attached file is that store.
+    /// `ReplicationNeedsBootstrap` if not (decision 5).
+    fn preparedStore(self: *const Applier, node: *const node_state.State, m: format.PreparedMemberView) Error![16]u8 {
+        // Main's is zero on every node.
+        if (m.slot == 0) {
+            try checkStore(m, 0, null);
+            return @splat(0);
+        }
+        const o = node.findOverride(@intCast(m.slot)) orelse {
+            filesystem.setDetail(error.ReplicationNeedsBootstrap, "a prepared transaction writes slot {d}, which has no store in main's bindings", .{m.slot});
+            return error.ReplicationNeedsBootstrap;
+        };
+        if (!cwal.fault.mutated("promote-store-unchecked")) try checkStore(m, o.incarnation, o.store_id);
+        var schema_buffer: [16]u8 = undefined;
+        const file_id = storeIdIn(self.conn.?.db, schemaName(&schema_buffer, m.slot));
+        if ((file_id == null or !std.mem.eql(u8, &file_id.?, &o.store_id)) and !cwal.fault.mutated("promote-occupant-unchecked")) {
+            filesystem.setDetail(error.ReplicationNeedsBootstrap, "the standby's file in slot {d}, which a prepared transaction writes, is not the store main's bindings name", .{m.slot});
+            return error.ReplicationNeedsBootstrap;
+        }
+        if (cwal.fault.mutated("promote-store-untranslated")) return m.store;
+        return cwal.storeIdentity(&o.store_id, 0);
+    }
+
+    /// Step 3 of `promote`: the open prepares' files in `<main>-prep`, and
+    /// no others.
+    fn writePrepares(self: *const Applier, node: *const node_state.State) Error!void {
+        if (!cwal.fault.mutated("promote-prep-unlisted-ok")) try sidecar_module.removeUnlistedPrepares(self.main_path, &self.applied.open);
+        if (cwal.fault.mutated("promote-prep-dropped")) return;
+        for (self.applied.open.slice()) |*xid| {
+            var bytes: []u8 = undefined;
+            const record = try self.openPrepare(xid, &bytes);
+            defer self.sidecar.allocator.free(bytes);
+            const file = try self.encodePrepare(node, record);
+            defer self.allocator.free(file);
+            try sidecar_module.writePrepareFile(self.main_path, xid, file);
+        }
+    }
+
+    /// `record` as a ZPREP v1 file of this installation; the caller frees it.
+    fn encodePrepare(self: *const Applier, node: *const node_state.State, record: format.PreparedView) Error![]u8 {
+        const Conn = cwal.Conn;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        var head: [Conn.sidecar_header_size]u8 = undefined;
+        Conn.encodeSidecarHead(&head, &record.xid, record.number, record.wmask, record.rmask, cwal.fileId(self.main_path.ptr) orelse return error.Io);
+        out.appendSlice(self.allocator, &head) catch return error.NoMemory;
+        var members = record.members();
+        while (members.next()) |m| {
+            var member: [Conn.sidecar_member_size]u8 = undefined;
+            Conn.encodeSidecarMember(&member, &.{
+                .slot = m.slot,
+                .page_size = m.page_size,
+                .ntrunc = m.ntrunc,
+                .npages = m.page_count,
+                .offset = 0,
+                .store = try self.preparedStore(node, m),
+                .base = .{ .pages = m.base.pages, .trunk = m.base.trunk, .free = m.base.free, .cookie = m.base.cookie, .hash = m.base.hash },
+            });
+            out.appendSlice(self.allocator, &member) catch return error.NoMemory;
+            // The same bytes in both formats: each page's number, then the page.
+            out.appendSlice(self.allocator, m.page_bytes) catch return error.NoMemory;
+        }
+        var crc: [4]u8 = undefined;
+        std.mem.writeInt(u32, &crc, std.hash.crc.@"CRC-32/ISCSI".hash(out.items), .little);
+        out.appendSlice(self.allocator, &crc) catch return error.NoMemory;
+        return out.toOwnedSlice(self.allocator) catch error.NoMemory;
     }
 
     /// One override per binding row: its key, the cut's incarnation of its
@@ -925,8 +1032,8 @@ pub fn recoverForReader(main_path: []const u8) Error!?Applier {
     };
 }
 
-/// Step 6 of `promote`, and the repair of a promotion a crash stopped
-/// after step 5 (`cwal_set.finishPromotion`): node state `promoted`.
+/// Step 7 of `promote`, and the repair of a promotion a crash stopped
+/// after step 6 (`cwal_set.finishPromotion`): node state `promoted`.
 pub fn finishPromotion(main_path: []const u8) Error!void {
     var node = (node_state.read(main_path) catch return error.Io) orelse return error.Io;
     if (node.role != .promoting) return;
@@ -948,7 +1055,8 @@ fn writeMainAsBefore(conn: *cwal.Conn) Error!void {
 
 /// The newest marker number in the members, with the set held alone.
 /// Those are the source's, which applies copied in with the pages; a
-/// replica takes no marker number. It is the promoted node's marker floor.
+/// replica takes no marker number. The promoted node's marker floor is this
+/// or the highest number of an open prepare.
 fn newestMarker(conn: *cwal.Conn) Error!u64 {
     var newest: u64 = 0;
     const was_internal = conn.internal;
@@ -971,9 +1079,9 @@ fn newestMarker(conn: *cwal.Conn) Error!u64 {
     return newest;
 }
 
-/// Step 4 of `promote`, with the set held alone: put the page's marker
-/// counter past `floor`, every marker number in the members. A cross-file
-/// commit of the promoted set must take a number above them all, or
+/// Step 5 of `promote`, with the set held alone: put the page's marker
+/// counter past `floor`, every marker number in the members and the open
+/// prepares. A cross-file commit of the promoted set must take a number above them all, or
 /// recovery, which handles numbers newest first, would take a member's old
 /// source marker for a torn commit. The node state keeps the floor too, for
 /// an open that recovers the set alone (`cwal.Options.ctr_floor`).
@@ -1000,7 +1108,7 @@ fn promotedDir(buffer: []u8, main_path: []const u8) Error![:0]u8 {
     return std.fmt.bufPrintSentinel(buffer, "{s}{s}{s}" ++ promoted_dir_suffix, .{ std.mem.span(dir), sep, base }, 0) catch error.Io;
 }
 
-/// Step 6 of `promote`: what is left of the sidecar in `<main>-stores`.
+/// Step 8 of `promote`: what is left of the sidecar in `<main>-stores`.
 /// Best effort: nothing reads these files any more.
 fn removeSidecarFiles(stores_dir: [:0]const u8) void {
     for ([_][]const u8{ sidecar_module.record_name, fence_name, members_name ++ "/" ++ map_module.file_name }) |name| {
@@ -1010,14 +1118,15 @@ fn removeSidecarFiles(stores_dir: [:0]const u8) void {
     }
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const envelopes = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.envelopes_name, .{stores_dir}, 0) catch return;
-    removeEnvelopeStore(envelopes);
-    // Empty: promotion refuses open prepares.
+    removeFlatDir(envelopes);
+    // The open prepares are in `<main>-prep` now.
     const prepared = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.prepared_name, .{stores_dir}, 0) catch return;
-    _ = sys.rmdir(prepared.ptr);
+    removeFlatDir(prepared);
     syncDir(stores_dir) catch {};
 }
 
-fn removeEnvelopeStore(dir: [:0]const u8) void {
+/// Delete `dir` and the files in it.
+fn removeFlatDir(dir: [:0]const u8) void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return;
     defer handle.close(io);

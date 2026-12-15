@@ -650,8 +650,8 @@ envelopes and the apply record. `src/replication_sidecar.zig` implements it.
   promote                       the promotion fence, while promoting
 ```
 
-Promotion renames the directory `<main>-stores` (see "Promotion" below). It
-is refused (`Misuse`) while the apply record names an open prepare.
+Promotion renames the directory `<main>-stores` and moves the open prepares
+to `<main>-prep` (see "Promotion" below).
 
 `<first_k>` is the segment's `first_k` in decimal, zero-padded to 20 digits.
 Other names in `envelopes/` are ignored.
@@ -931,37 +931,66 @@ Each step is durable before the next:
 1. Every received envelope is applied, and the applier holds the set alone.
    While a reader has the standby open, promotion fails with `Busy` and
    changes nothing. If `<main>-stores` exists, it fails with
-   `DestinationExists`.
+   `DestinationExists`. Each transaction prepared and unresolved at the
+   applied cut is checked (see "Open prepares" below).
 2. The fence `<main>-standby/promote` is created and synced with its
    directory. While it exists the standby receives and applies nothing,
    ordinary read-only opens fail with `Busy`, and only `promote` continues.
-3. The node state is written with role `promoting`: no current history, the
+3. The prepare file of each of those transactions is written to
+   `<main>-prep/<xid>.zprep`: a temporary file, synced, then renamed, then
+   `<main>-prep` and its parent directory synced.
+4. The node state is written with role `promoting`: no current history, the
    ended history and its last applied envelope, the marker floor (the highest
-   `_zova_cwal_marker.txn` in the members), and one override per store naming
+   `_zova_cwal_marker.txn` in the members or marker number of an open
+   prepare), and one override per store naming
    `<main>-stores/members/<slot>-<incarnation>.zova` relative to main's
    directory, its path adoption pending (see "Node state").
-4. CWAL's marker counter is raised to the floor. Those numbers are the
+5. CWAL's marker counter is raised to the floor. Those numbers are the
    source's: a replica takes none, and an open after a clean close does not
    read them. Without the raise, the promoted set's first cross-file commits
    would get lower numbers, and a later crash recovery would take a member's
    source marker for a torn commit. A handle that recovers the set alone
    raises the counter to the floor too, so a lost shared page cannot undo it.
-5. `<main>-standby` is renamed `<main>-stores`, and the parent directory is
-   synced. From here on, the overrides route each store to its file.
-6. The node state's role becomes `promoted`.
-7. `apply`, the fence, `envelopes/` and `members/map` are removed from
-   `<main>-stores`. A crash can leave them behind, and nothing reads them.
+6. `<main>-standby` is renamed `<main>-stores`, and the parent directory is
+   synced. From here on, the overrides route each store to its file, and the
+   files in `<main>-prep` are the set's prepared transactions.
+7. The node state's role becomes `promoted`.
+8. `apply`, the fence, `envelopes/`, `prepared/` and `members/map` are
+   removed from `<main>-stores`. A crash can leave them behind, and nothing reads them.
 
 `promote` returns the promoted cut: the standby's applied position, in the
 history it followed, after the final apply.
 
-A crash before step 5 leaves a standby: `Standby.open` followed by `promote`
-finishes the promotion, and writes the same node state. Before the fence, the
-standby can also go on receiving and applying. A crash between steps 5 and 6
+A crash before step 6 leaves a standby: `Standby.open` followed by `promote`
+finishes the promotion, and writes the same prepare files and node state. Before the fence, the
+standby can also go on receiving and applying. A crash between steps 6 and 7
 leaves role `promoting` with the standby renamed: a reader's open fails with
 `CommitSetNeedsRepair`, and a read-write open that has the set alone sets the
-role `promoted`. After step 6, `Standby.open` fails with
-`ReplicationNeedsBootstrap` because the set is already promoted.
+role `promoted`, with the prepares' holds in place. After step 7,
+`Standby.open` fails with `ReplicationNeedsBootstrap` because the set is
+already promoted.
+
+Open prepares (#416). A transaction prepared and unresolved at the promoted
+cut is prepared on the promoted set, under the same id, and is resolved there
+as its coordinator decided. Its file is a ZPREP v1 sidecar
+(`docs/storage-compatibility.md`) with the record's id, marker number, masks,
+page sizes, final sizes, page images and base identities unchanged, main's
+installation identity, and for each store the identity at incarnation 0, which
+is that of a set that does not replicate. That identity replaces the record's
+only after the record's is proven to be the slot's: it must be the identity of
+the store id in main's replicated binding row at the cut's incarnation, and
+the file in the slot must be of that store id. Main's identity is zero on
+every node. If a check fails, `promote` fails with `ReplicationNeedsBootstrap`
+before the fence, with the received envelopes applied and nothing else changed.
+
+The apply record says what is prepared until step 6. Files in `<main>-prep`
+beside `<main>-standby` establish no prepare and no hold; a promotion deletes
+those the apply record does not name and writes the others again.
+
+`promote` checks main's installation identity again, as `Standby.open` does: a
+file-level copy of a standby is refused with `ReplicationNeedsBootstrap`. A
+copy of a promoted set with an open prepare is refused like any other copy
+with a prepared sidecar.
 
 A promoted set does not continue the history the standby followed, and
 promotion mints no new one. Main keeps the `history_id` and any pending bind's

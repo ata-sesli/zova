@@ -54,6 +54,10 @@ test "replication_record_store_tests suite" {
     _ = @import("replication_record_store_tests.zig");
 }
 
+test "replication_promote_prepares_tests suite" {
+    _ = @import("replication_promote_prepares_tests.zig");
+}
+
 test "replication_map_tests suite" {
     _ = @import("replication_map_tests.zig");
 }

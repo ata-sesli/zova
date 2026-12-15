@@ -37,6 +37,7 @@ const retention_fx = @import("replication_retention_tests.zig");
 const prepare_source_fx = @import("replication_prepare_source_tests.zig");
 const export_prepared_fx = @import("replication_export_prepared_tests.zig");
 const record_store_fx = @import("replication_record_store_tests.zig");
+const promote_fx = @import("replication_promote_prepares_tests.zig");
 const repl_state = if (cwal_set.available) @import("cwal/repl_state.zig") else struct {};
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
@@ -3332,7 +3333,7 @@ test "#416 record store: power lost after the first open of an interrupted creat
     try sweepUnsyncedCreation(&stream, "");
 }
 
-test "#416 mutations: each guard of the record store, the open set, its import and promotion, turned off, is caught" {
+test "#416 mutations: each guard of the record store, the open set and its import, turned off, is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     const cases = [_]struct { mutation: []const u8, check: *const fn () anyerror!void }{
         .{ .mutation = "prep-sweep-skipped", .check = record_store_fx.checkUnlisted },
@@ -3349,7 +3350,6 @@ test "#416 mutations: each guard of the record store, the open set, its import a
         .{ .mutation = "apply-open-rest", .check = record_store_fx.checkRecordRest },
         .{ .mutation = "position-open-ok", .check = record_store_fx.checkPositionOpen },
         .{ .mutation = "create-prep-leftover-ok", .check = record_store_fx.checkLeftoverSidecars },
-        .{ .mutation = "promote-open-prepares", .check = record_store_fx.checkPromote },
     };
     defer cwal.fault.mutate = "";
     for (cases) |case| {
@@ -3380,6 +3380,161 @@ test "#416 mutations: each guard of the record store, the open set, its import a
             return error.MutationNotCaught;
         } else |err| if (err == error.SweepTooLong or err == error.ChildFailed) return err;
     }
+}
+
+// ---------------------------------------------------------------------------
+// #416: promotion with open prepares
+// ---------------------------------------------------------------------------
+
+/// A standby with two prepares open once it applies the one envelope the
+/// run receives, then promotes.
+const PromotePreparesScenario = struct {
+    cell: Cell,
+    envelopes: []const []u8 = &.{},
+
+    fn init(s: *PromotePreparesScenario, stream: *Stream) !void {
+        s.envelopes = stream.envelopes.items[0..1];
+        try s.cell.init();
+        errdefer s.cell.deinit();
+        try stream.create(s.cell.main);
+    }
+    fn deinit(s: *PromotePreparesScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const PromotePreparesScenario) Job {
+        return .{ .kind = .promote, .main = s.cell.main, .progress = s.cell.progress, .envelopes = s.envelopes };
+    }
+    /// Node state `promoting` or later means that every open prepare's
+    /// file is durable and valid. Before the rename the files are no votes
+    /// and the promotion runs again; then both prepares hold and resolve.
+    /// Returns whether it was already renamed.
+    fn check(s: *PromotePreparesScenario, stream: *Stream, complete: bool) !bool {
+        const main = s.cell.main;
+        const is_standby = sidecar_module.exists(main);
+        if (complete) try testing.expect(!is_standby);
+        const node = (try node_state.read(main)).?;
+        if (node.role != .standby) try promote_fx.expectFiles(stream, main, 1);
+        if (is_standby) {
+            try testing.expectEqual(@as(usize, 0), try cwal_set.listPrepared(main, &.{}));
+            const fenced = standby.promoting(main);
+            if (node.role == .promoting) try testing.expect(fenced);
+            var handle = try replication.Standby.open(testing.allocator, main);
+            if (!fenced and handle.positions().received.k == stream.bootstrap_k) handle.receive(s.envelopes[0]) catch |err| {
+                handle.close();
+                return err;
+            };
+            _ = try handle.promote();
+        } else try testing.expect(node.role != .standby);
+        try promote_fx.expectFiles(stream, main, 1);
+        try promote_fx.expectResolves(stream, main, true);
+        return !is_standby;
+    }
+};
+
+test "#416 promotion: killed at every event with prepares open, it promotes again or is promoted, and each prepare resolves" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    const stats = try sweepKills(PromotePreparesScenario, &stream, "promotion with prepares", null);
+    std.debug.print("promotion with prepares: {d} runs, {d} killed, {d} still a standby, {d} promoted\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.at_start > 0 and stats.advanced > 0);
+}
+
+/// What a promotion killed at `point` left, then `kind` (the promotion
+/// again, or the writer open that finishes it) killed at every event.
+fn sweepPromoteAfter(stream: *Stream, point: [:0]const u8, kind: @FieldType(Job, "kind"), mutation: [:0]const u8) !Stats {
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var scenario: PromotePreparesScenario = undefined;
+        try scenario.init(stream);
+        defer scenario.deinit();
+        const first = scenario.job();
+        if (runChild(&.{ .{ "CWAL_KILL", point }, .{ "CWAL_MUTATE", mutation } }, &first) != .killed) return error.PointNotReached;
+        if (kind == .promote) try testing.expect(standby.promoting(scenario.cell.main));
+        const again: Job = .{ .kind = kind, .main = scenario.cell.main, .progress = scenario.cell.progress };
+        var at_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{ try crashAtEnv(&at_buffer, at), .{ "CWAL_MUTATE", mutation } }, &again);
+        if (outcome == .failed) return error.ChildFailed;
+        const advanced = scenario.check(stream, outcome == .finished) catch |err| {
+            if (mutation.len == 0) std.debug.print("after {s}: killed at event {d}: {s}\n", .{ point, at, @errorName(err) });
+            return err;
+        };
+        stats.add(outcome, @intFromBool(advanced), 0);
+        if (outcome == .finished) return stats;
+    }
+    return error.SweepTooLong;
+}
+
+test "#416 promotion: killed at each step with prepares open, its repair killed at every event converges" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    const cases = [_]struct { [:0]const u8, @FieldType(Job, "kind") }{
+        .{ "promote-fence", .promote },    .{ "promote-prep-written", .promote }, .{ "promote-prep-renamed", .promote },
+        .{ "promote-prepares", .promote }, .{ "promote-state", .promote },        .{ "promote-retire", .open },
+        .{ "promote-promoted", .open },
+    };
+    for (cases) |case| {
+        const stats = try sweepPromoteAfter(&stream, case[0], case[1], "");
+        std.debug.print("promotion with prepares, repair after {s}: {d} runs, {d} killed\n", .{ case[0], stats.runs, stats.killed });
+        try testing.expect(stats.killed > 0);
+    }
+}
+
+/// The prepare files' operations and the steps after them, where the node
+/// state already vouches for the files.
+const promote_loss_tags = cellTags("prep") ++ ",promote-prepares,node-state-written,node-state-renamed,promote-state,promote-retire,promote-promoted";
+
+test "#416 promotion: power loss at each step from the first prepare file on, and ENOSPC or EIO at each prepare file operation, leaves a standby that promotes again or the promoted set" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    const stats = try sweepCellPowerLoss(PromotePreparesScenario, &stream, "promotion with prepares", promote_loss_tags, "");
+    const faults = try sweepCellFailures(PromotePreparesScenario, &stream, "promotion with prepares", comptime cellTags("prep"));
+    std.debug.print("promotion with prepares, power loss: {d} runs, {d} killed; {d} failed operations (ENOSPC and EIO)\n", .{ stats.runs, stats.killed, faults });
+    try testing.expect(stats.advanced > 0 and faults > 0);
+}
+
+test "#416 mutations: each guard of a promotion with open prepares, turned off, is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const cases = [_]struct { mutation: []const u8, check: *const fn () anyerror!void }{
+        .{ .mutation = "promote-prep-dropped", .check = promote_fx.checkPromote },
+        .{ .mutation = "promote-store-untranslated", .check = promote_fx.checkPromote },
+        .{ .mutation = "promote-floor-no-prepares", .check = promote_fx.checkPromote },
+        .{ .mutation = "promote-store-unchecked", .check = promote_fx.checkStoreIdentity },
+        .{ .mutation = "promote-occupant-unchecked", .check = promote_fx.checkOccupant },
+        .{ .mutation = "promote-copy-ok", .check = promote_fx.checkCopiedStandby },
+        .{ .mutation = "promote-prep-unlisted-ok", .check = promote_fx.checkUnlistedFiles },
+        .{ .mutation = "standby-prep-listed", .check = promote_fx.checkUnlistedFiles },
+        .{ .mutation = "replica-prep-holds", .check = promote_fx.checkUnlistedFiles },
+        .{ .mutation = "alone-prepares-refused", .check = promote_fx.checkRepair },
+        .{ .mutation = "alone-write-held-ok", .check = promote_fx.checkAloneWrite },
+    };
+    defer cwal.fault.mutate = "";
+    for (cases) |case| {
+        cwal.fault.mutate = "";
+        try case.check();
+        cwal.fault.mutate = case.mutation;
+        try expectCaught(case.mutation, case.check());
+    }
+    cwal.fault.mutate = "";
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    // The files written after node state `promoting`.
+    if (sweepPromoteAfter(&stream, "promote-state", .promote, "promote-prep-late")) |_| {
+        std.debug.print("mutation promote-prep-late not caught\n", .{});
+        return error.MutationNotCaught;
+    } else |err| if (err == error.SweepTooLong or err == error.ChildFailed or err == error.PointNotReached) return err;
+    // A file named before it is durable, lost with the power.
+    if (sweepCellPowerLoss(PromotePreparesScenario, &stream, "", promote_loss_tags, "promote-prep-unsynced")) |_| {
+        std.debug.print("mutation promote-prep-unsynced not caught\n", .{});
+        return error.MutationNotCaught;
+    } else |err| if (err == error.SweepTooLong or err == error.ChildFailed) return err;
 }
 
 // ---------------------------------------------------------------------------

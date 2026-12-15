@@ -3723,7 +3723,20 @@ pub const Conn = struct {
     /// changed, when another handle has the set open. Runs under the gate,
     /// because a flock(2) conversion drops the old lock first and only gate
     /// holders may take `-alive` exclusively.
+    ///
+    /// `Busy` while a prepared transaction holds a member.
     pub fn holdAlone(conn: *Conn) Error!bool {
+        return conn.takeAlone(false);
+    }
+
+    /// `holdAlone` over outstanding prepared transactions (#416), for a
+    /// transition that writes no held member: every hold stays and every
+    /// other check runs, and `gateWrite` refuses a write of a held member.
+    pub fn holdAloneOverPrepares(conn: *Conn) Error!bool {
+        return conn.takeAlone(true);
+    }
+
+    fn takeAlone(conn: *Conn, over_prepares: bool) Error!bool {
         if (conn.mode != .cwal) return error.ProtocolViolation;
         if (!lock(conn.gate_fd, sys.LOCK_EX)) return error.Io;
         defer _ = sys.flock(conn.gate_fd, sys.LOCK_UN);
@@ -3731,7 +3744,11 @@ pub const Conn = struct {
             if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
             return false;
         }
-        conn.acquireDeclared(conn.present, conn.present) catch |err| {
+        const exempt_was = conn.hold_exempt;
+        conn.hold_exempt = exempt_was or (over_prepares and !fault.mutated("alone-prepares-refused"));
+        const acquired = conn.acquireDeclared(conn.present, conn.present);
+        conn.hold_exempt = exempt_was;
+        acquired catch |err| {
             _ = lock(conn.alive_fd, sys.LOCK_SH);
             return err;
         };
@@ -5683,10 +5700,25 @@ pub const Conn = struct {
 
     // -- VFS gate ---------------------------------------------------------------
 
+    /// `gateWrite` with the set held alone, which takes no reservation: a
+    /// prepared transaction's hold still refuses a write of its members
+    /// (#416). A checkpoint and a wal-index rebuild write no page content.
+    fn aloneWrite(conn: *Conn, m: u8) bool {
+        if (conn.ckpt_member != null or !conn.shmHeaderValid(m) or fault.mutated("alone-write-held-ok")) return true;
+        conn.pageLock();
+        const held = conn.heldByPrepare(m) != .free;
+        conn.pageUnlock();
+        if (!held) return true;
+        conn.stats.gate_refusals += 1;
+        conn.refused = .held;
+        return false;
+    }
+
     /// SQLite asks for member m's WAL write lock.
     fn gateWrite(conn: *Conn, m: u8) bool {
         conn.refused = .none;
-        if (conn.alone_held or fault.mutated("no-gate")) return true;
+        if (fault.mutated("no-gate")) return true;
+        if (conn.alone_held) return conn.aloneWrite(m);
         // A wal-index rebuild only reads the member.
         if (conn.declared != null and conn.outsideFootprint(m, conn.shmHeaderValid(m))) return false;
         const b = slotBit(m);
@@ -7559,8 +7591,8 @@ pub const Conn = struct {
     // then its images.
     pub const sidecar_magic = "ZOVAPREP";
     pub const sidecar_version: u32 = 1;
-    const sidecar_header_size = 96;
-    const sidecar_member_size = 64;
+    pub const sidecar_header_size = 96;
+    pub const sidecar_member_size = 64;
     pub const sidecar_dir_suffix = "-prep";
     pub const sidecar_ext = ".zprep";
 
@@ -7583,6 +7615,33 @@ pub const Conn = struct {
         }
     };
     pub const SidecarMember = struct { slot: u32, page_size: u32, ntrunc: u32, npages: u32, offset: usize, store: [16]u8 = @splat(0), base: BaseIdentity = .{} };
+
+    /// A ZPREP v1 header: `wmask` has one member record per bit, and
+    /// `install` is main's installation.
+    pub fn encodeSidecarHead(out: *[sidecar_header_size]u8, xid: *const Xid, num: u64, wmask: u32, rmask: u32, install: FileId) void {
+        @memset(out, 0);
+        @memcpy(out[0..8], sidecar_magic);
+        std.mem.writeInt(u32, out[8..12], sidecar_version, .little);
+        std.mem.writeInt(u32, out[12..16], sidecar_header_size, .little);
+        @memcpy(out[16..32], xid);
+        std.mem.writeInt(u64, out[32..40], num, .little);
+        std.mem.writeInt(u32, out[40..44], wmask, .little);
+        std.mem.writeInt(u32, out[44..48], rmask, .little);
+        std.mem.writeInt(u32, out[48..52], @popCount(wmask), .little);
+        std.mem.writeInt(u64, out[56..64], install.dev, .little);
+        std.mem.writeInt(u64, out[64..72], install.ino, .little);
+        std.mem.writeInt(u64, out[72..80], install.btime, .little);
+    }
+
+    /// A ZPREP v1 member record; `m.offset` is not part of it.
+    pub fn encodeSidecarMember(out: *[sidecar_member_size]u8, m: *const SidecarMember) void {
+        std.mem.writeInt(u32, out[0..4], m.slot, .little);
+        std.mem.writeInt(u32, out[4..8], m.page_size, .little);
+        std.mem.writeInt(u32, out[8..12], m.ntrunc, .little);
+        std.mem.writeInt(u32, out[12..16], m.npages, .little);
+        @memcpy(out[16..32], &m.store);
+        m.base.store(out);
+    }
 
     /// A write member's base identity (#405, X2, decision D-3): a check
     /// that a prepare's images still fit the base they were taken on, not
@@ -8034,8 +8093,11 @@ pub const Conn = struct {
     }
 
     /// `recoverAlone`: the holds, from the live sidecars. Returns the
-    /// highest marker number they carry.
+    /// highest marker number they carry. None on a standby: files there are
+    /// an unfinished promotion's (#416), which writes them again, and only
+    /// its apply record says what is prepared.
     fn rebuildHolds(conn: *Conn, d: *Data) Error!u64 {
+        if (conn.replica and !fault.mutated("replica-prep-holds")) return 0;
         var ids: [max_holds + 1]Xid = undefined;
         const n = try liveSidecars(conn.paths[0], &ids, true);
         if (n > max_holds) {
@@ -8103,14 +8165,16 @@ pub const Conn = struct {
             if (e.key_ptr.* <= ntrunc) pgnos.append(gpa, e.key_ptr.*) catch return error.Io;
         }
         std.mem.sort(u32, pgnos.items, {}, std.sort.asc(u32));
-        var rec: [sidecar_member_size]u8 = @splat(0);
-        std.mem.writeInt(u32, rec[0..4], @intCast(m), .little);
-        std.mem.writeInt(u32, rec[4..8], page_size, .little);
-        std.mem.writeInt(u32, rec[8..12], ntrunc, .little);
-        std.mem.writeInt(u32, rec[12..16], @intCast(pgnos.items.len), .little);
-        @memcpy(rec[16..32], &conn.prep_store[m]);
-        const base = try conn.baseIdentityAt(m, saved, hdrSaltsEqual(&live, saved), fd, page_size, pgnos.items, ntrunc);
-        base.store(&rec);
+        var rec: [sidecar_member_size]u8 = undefined;
+        encodeSidecarMember(&rec, &.{
+            .slot = @intCast(m),
+            .page_size = page_size,
+            .ntrunc = ntrunc,
+            .npages = @intCast(pgnos.items.len),
+            .offset = 0,
+            .store = conn.prep_store[m],
+            .base = try conn.baseIdentityAt(m, saved, hdrSaltsEqual(&live, saved), fd, page_size, pgnos.items, ntrunc),
+        });
         out.appendSlice(gpa, &rec) catch return error.Io;
         for (pgnos.items) |pgno| {
             const frame = latest.get(pgno).?;
@@ -8188,18 +8252,8 @@ pub const Conn = struct {
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(gpa);
             var head: [sidecar_header_size]u8 = @splat(0);
-            @memcpy(head[0..8], sidecar_magic);
-            std.mem.writeInt(u32, head[8..12], sidecar_version, .little);
-            std.mem.writeInt(u32, head[12..16], sidecar_header_size, .little);
-            @memcpy(head[16..32], &xid);
-            std.mem.writeInt(u64, head[32..40], conn.marker_num, .little);
-            std.mem.writeInt(u32, head[40..44], w, .little);
-            std.mem.writeInt(u32, head[44..48], conn.hook_ro, .little);
-            std.mem.writeInt(u32, head[48..52], @popCount(w), .little);
             if (fileId(conn.paths[0])) |id| {
-                std.mem.writeInt(u64, head[56..64], id.dev, .little);
-                std.mem.writeInt(u64, head[64..72], id.ino, .little);
-                std.mem.writeInt(u64, head[72..80], id.btime, .little);
+                encodeSidecarHead(&head, &xid, conn.marker_num, w, conn.hook_ro, id);
             } else err = error.Io;
             out.appendSlice(gpa, &head) catch {
                 err = error.Io;
