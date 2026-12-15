@@ -901,6 +901,10 @@ fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlit
     if (conn.retained.items.len != 0 and sqlite.c.sqlite3_get_autocommit(conn.db) != 0) conn.releaseRetained();
     var db = connection(conn);
     if (immediate and conn.role != .writer) return error.ReadOnly;
+    // Inside the caller's open transaction, SQLite refuses the begin. Let it
+    // do so before anything changes: the protocol's begins end a transaction
+    // they find open when they fail, which would be the caller's (#496).
+    if (conn.statement_read == null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return db.exec("begin");
     coordination.savepoints = .{};
     const declared: ?Conn.Masks = if (footprint) |f| .{ .read = f.read, .write = f.write } else null;
     if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {

@@ -2440,9 +2440,9 @@ pub const Database = struct {
     /// CWAL writer it is optimistic: it may end in `error.Conflict`, after
     /// which the caller rolls back and runs the whole transaction again.
     pub fn begin(self: *Database) Error!void {
-        self.preparable = false;
         if (self.immediate_begin and self.cwal_conn == null) return self.beginImmediate();
         try self.sqlite_db.begin();
+        self.preparable = false;
         self.notifications.begin() catch |err| {
             self.sqlite_db.rollback() catch {};
             return err;
@@ -2451,8 +2451,8 @@ pub const Database = struct {
 
     /// Start an immediate SQLite transaction and notification delivery scope.
     pub fn beginImmediate(self: *Database) Error!void {
-        self.preparable = false;
         try self.sqlite_db.beginImmediate();
+        self.preparable = false;
         self.notifications.begin() catch |err| {
             self.sqlite_db.rollback() catch {};
             return err;
@@ -2465,7 +2465,6 @@ pub const Database = struct {
     /// its graph and vector loads route to. Ordinary calls are refused while
     /// a session is open, so no other member is reached.
     pub fn beginFreshBuild(self: *Database) Error!void {
-        self.preparable = false;
         var footprint: Footprint = .main;
         // With no default store of a kind, the session's loads of that kind
         // fail and reach no member.
@@ -2477,6 +2476,7 @@ pub const Database = struct {
             footprint.write |= member.write;
         }
         try self.sqlite_db.beginDeclared(footprint);
+        self.preparable = false;
         self.notifications.begin() catch |err| {
             self.sqlite_db.rollback() catch {};
             return err;
@@ -6259,6 +6259,7 @@ comptime {
         _ = @import("database_cwal_default_tests.zig");
         _ = @import("database_footprint_tests.zig");
         _ = @import("database_cwal_strategy_tests.zig");
+        _ = @import("database_nested_begin_tests.zig");
         _ = @import("database_filesystem_tests.zig");
         _ = @import("database_journal_mode_tests.zig");
         _ = @import("database/filesystem.zig");
