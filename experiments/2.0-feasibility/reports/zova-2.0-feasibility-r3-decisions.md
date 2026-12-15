@@ -768,3 +768,47 @@ Until R5 lifts the restrictions, which happens only after R4 and the
   sidecar, with a stable error naming the outstanding count.
 
 The enable refusal lands in P1, because holds can exist from then on.
+
+## 8. Amendments approved 2026-12-15 (R4, #416)
+
+The user approved these exceptions to the frozen text above, which stays as
+it was approved. Each changes only what it names. No package, ABI, format,
+envelope or SQLite version changes.
+
+### 8.1 Base hash: page 1's counter bytes (amends 4 and 7.3)
+
+- H reads page 1's bytes 24-27 (file change counter) and 92-99
+  (version-valid-for and SQLite version number) as zeros, at prepare and at
+  resolution. Exactly these 12 bytes; every other byte of page 1 and every
+  byte of every other page is hashed as it is.
+- Reason: a standby's apply sets its own values there, so the raw hash
+  broke 7.3's acceptance "a promoted standby computes the same identity as
+  the source at the same cut". Reproduced at 696b8bf with one commit
+  between the bootstrap and the prepare.
+- The page count, freelist trunk and count, schema cookie, the pages
+  covered and their numbers are unchanged.
+- Development builds: resolve outstanding prepares with the build that
+  prepared them before upgrading. A coordinator's durable decision is never
+  reversed because of the change.
+
+### 8.2 Standby record store (specifies 5.6)
+
+- One record file per xid. The apply record names the committed open set
+  and is its only authority: a record file alone never establishes a
+  prepared vote.
+- Creating a record, applying an envelope, importing a bootstrap's records
+  and removing a record are crash-consistent.
+
+### 8.3 Sidecar immutability: verified identity translation (amends 7.5, item 2)
+
+- A live sidecar's content stays immutable after the prepare's fsync, with
+  one exception: when replication is enabled over outstanding prepares, the
+  store identities are translated to the new incarnations, after the old
+  ones are verified. The xid, marker number, masks, images and base
+  identity never change.
+- The whole transition is recoverable after a crash at any point, including
+  a partially translated set of sidecars, node state and history
+  publication. Replacing each file atomically is not enough by itself.
+- Outstanding holds are kept throughout. The transition does not wait for
+  them, bypass them or discard a prepare, and neither a resolution nor the
+  producer sees inconsistent identities.
