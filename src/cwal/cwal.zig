@@ -3369,12 +3369,12 @@ pub const Conn = struct {
     prep_xid: ?Xid = null,
     prep_index: ?usize = null,
     prep_err: ?Error = null,
+    /// This handle has synced the entry of `<main>-prep` (`writeSidecar`).
+    prep_dir_synced: bool = false,
     /// The token of the last prepare's hold install, and of the last hold
     /// release (a resolution's), on a replication-enabled set (#411):
     /// (history, k), every cut at or after k contains the change. (none,
     /// 0) without a source history.
-    /// This handle has synced the entry of `<main>-prep` (`writeSidecar`).
-    prep_dir_synced: bool = false,
     prep_token: repl_history.Position = .{ .history_id = @splat(0), .k = 0 },
     resolve_token: repl_history.Position = .{ .history_id = @splat(0), .k = 0 },
     resolve_xid: ?Xid = null,
@@ -8773,6 +8773,16 @@ pub const Conn = struct {
         if (holdOf(&holds, xid)) |i| if (holds[i].state != 2) return error.Busy;
     }
 
+    /// `resolveOutcome`'s answer for an id it found no hold of: the
+    /// recorded outcome, or `unknown`. `Busy` if a prepare of the id has
+    /// ended since: it is there to resolve, and this call has not.
+    fn resolvedBefore(conn: *Conn, xid: Xid) Error!Resolution {
+        test_delay.hit("resolve-not-held");
+        const o = try conn.lookupOutcome(xid);
+        if (o == .prepared and !fault.mutated("prep-resolve-prepared")) return error.Busy;
+        return .{ .outcome = o, .recorded = false };
+    }
+
     /// Commit (`commit_it`) or abort prepared transaction `xid`, from any
     /// writer handle of the set. The decision is recorded durably on the
     /// prepare's lowest write member before the sidecar and then the hold
@@ -8797,13 +8807,19 @@ pub const Conn = struct {
     ///
     /// The hold also stays when its sidecar cannot be read (`Io`: ask again)
     /// and when the sidecar is damaged, or gone with no outcome recorded
-    /// (`ProtocolViolation`) (#416). None of these is `unknown`.
+    /// (`ProtocolViolation`) (#416). None of these is `unknown`. `Busy`
+    /// while a prepare of `xid` runs: ask again.
     pub fn resolveOutcome(conn: *Conn, xid: Xid, commit_it: bool) Error!Resolution {
         conn.resolve_token = .{ .history_id = @splat(0), .k = 0 };
         if (conn.mode != .cwal or conn.role != .writer or conn.replica or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         try conn.settleHold(&xid);
+        test_delay.hit("resolve-settled");
         const holds = conn.holdsNow();
-        const idx = holdOf(&holds, &xid) orelse return .{ .outcome = try conn.lookupOutcome(xid), .recorded = false };
+        const idx = holdOf(&holds, &xid) orelse return conn.resolvedBefore(xid);
+        // A prepare of this id reserved its hold since: no vote yet, and
+        // its sidecar is not this call's to read.
+        if (holds[idx].state != 2 and !fault.mutated("prep-resolve-reserved")) return error.Busy;
+        test_delay.hit("resolve-held");
         // An unreadable or invalid sidecar is still the prepare's: the hold
         // stays and the call fails.
         var sc = try readSidecar(conn.paths[0], &xid) orelse {
@@ -8813,7 +8829,8 @@ pub const Conn = struct {
             const o = (try conn.lookupOutcomeAt(&xid))[0];
             if (o == .unknown and !fault.mutated("prep-lost-released")) {
                 const left = conn.holdsNow();
-                if (holdOf(&left, &xid) == null) return .{ .outcome = try conn.lookupOutcome(xid), .recorded = false };
+                const i = holdOf(&left, &xid) orelse return conn.resolvedBefore(xid);
+                if (left[i].state != 2 and !fault.mutated("prep-resolve-reserved-late")) return error.Busy;
                 // Only something outside Zova removes the sidecar of a hold
                 // without an outcome. The vote cannot be carried out, and it
                 // is not `unknown`.
@@ -8845,7 +8862,7 @@ pub const Conn = struct {
             if (holdOf(&now_holds, &xid) != idx or now_holds[idx].state != 2) {
                 conn.rollbackOpen();
                 conn.endCommit();
-                return .{ .outcome = try conn.lookupOutcome(xid), .recorded = false };
+                return conn.resolvedBefore(xid);
             }
             const before = try conn.outcomeOn(lowest, &xid);
             const ignore_record = fault.mutated("prep-always-apply") or (!commit_it and fault.mutated("prep-no-abort-guard"));

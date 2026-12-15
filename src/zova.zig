@@ -2625,7 +2625,8 @@ pub const Database = struct {
     /// Either decision fails, and the transaction stays prepared and held,
     /// if its prepare file cannot be read now (`CantOpen`: retry), or is
     /// damaged or gone with no outcome recorded (`CommitSetNeedsRepair`)
-    /// (#416).
+    /// (#416). `Busy`, never `prepared`, while a prepare under this id
+    /// runs, or if it ended during the call: retry.
     ///
     /// `Misuse` inside an open transaction, `ReadOnly` on a read-only
     /// handle, `InvalidArgument` for an all-zero id.

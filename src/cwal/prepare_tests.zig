@@ -1474,6 +1474,190 @@ fn scenarioDirUnsynced() anyerror!void {
     }
 }
 
+/// A child process whose prepare of `xidOf(13)` starts when a point of the
+/// parent's resolution says so, and stops at `point` until `finish`.
+const LivePrepare = struct {
+    pid: c_int,
+    start: c_int,
+    reached: c_int,
+
+    var child: LivePrepare = undefined;
+    var child_point: []const u8 = "";
+
+    /// Forks: no handle of the set may be open in this process yet.
+    fn init(set: *const Set, point: []const u8) !LivePrepare {
+        var down: [2]c_int = undefined;
+        var up: [2]c_int = undefined;
+        if (std.c.pipe(&down) != 0) return error.Unexpected;
+        if (std.c.pipe(&up) != 0) return error.Unexpected;
+        const pid = std.c.fork();
+        if (pid == 0) {
+            _ = std.c.close(down[1]);
+            _ = std.c.close(up[0]);
+            child = .{ .pid = 0, .start = down[0], .reached = up[1] };
+            child_point = point;
+            const w = cwal.Conn.open(set.slice(), writer) catch std.c._exit(3);
+            waitByte(child.start) catch std.c._exit(2);
+            cwal.test_delay.point_hook = atPoint;
+            prepareRows(w, xidOf(13)) catch std.c._exit(4);
+            w.close();
+            std.c._exit(0);
+        }
+        _ = std.c.close(down[0]);
+        _ = std.c.close(up[1]);
+        if (pid < 0) return error.Unexpected;
+        return .{ .pid = pid, .start = down[1], .reached = up[0] };
+    }
+    fn atPoint(name: []const u8) void {
+        if (!std.mem.eql(u8, name, child_point)) return;
+        child_point = "";
+        sendByte(child.reached) catch std.c._exit(5);
+        waitByte(child.start) catch std.c._exit(2);
+    }
+    /// Ends when the other side closes or dies, too.
+    fn waitByte(fd: c_int) !void {
+        var byte: u8 = 0;
+        if (std.c.read(fd, @ptrCast(&byte), 1) != 1) return error.ChildDied;
+    }
+    fn sendByte(fd: c_int) !void {
+        const byte: u8 = 1;
+        if (std.c.write(fd, @ptrCast(&byte), 1) != 1) return error.ChildDied;
+    }
+    /// The child's prepare runs, and has reached its point.
+    fn run(self: *const LivePrepare) !void {
+        try sendByte(self.start);
+        try waitByte(self.reached);
+    }
+    /// Let the prepare end, and the child with it.
+    fn finish(self: *LivePrepare) !void {
+        const pid = self.pid;
+        self.pid = 0;
+        sendByte(self.start) catch {};
+        _ = std.c.close(self.start);
+        _ = std.c.close(self.reached);
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+        if (status != 0) return error.ChildFailed;
+    }
+    fn deinit(self: *LivePrepare) void {
+        if (self.pid != 0) self.finish() catch {};
+    }
+};
+
+/// What happens at `race_point` of a resolution.
+var race_point: []const u8 = "";
+var race_child: ?*const LivePrepare = null;
+var race_other: ?*cwal.Conn = null;
+var race_result: anyerror!void = {};
+
+fn raceAt(name: []const u8) void {
+    if (!std.mem.eql(u8, name, race_point)) return;
+    race_point = "";
+    race_result = race();
+}
+
+fn race() !void {
+    if (race_other) |o| {
+        if (race_child == null) return prepareRows(o, xidOf(13));
+        // Resolved and forgotten, so that the id can be prepared again
+        // (which its coordinator must not do).
+        _ = try o.resolveOutcome(xidOf(13), false);
+        if (!try o.forgetOutcome(xidOf(13))) return error.TestUnexpectedResult;
+    }
+    try race_child.?.run();
+}
+
+/// `w`'s resolution of `xidOf(13)` with `race` at `point`.
+fn resolveRaced(w: *cwal.Conn, commit_it: bool, point: []const u8, child: ?*const LivePrepare, other: ?*cwal.Conn) !cwal.Conn.Resolution {
+    race_point = point;
+    race_child = child;
+    race_other = other;
+    race_result = error.PointNotReached;
+    cwal.test_delay.point_hook = raceAt;
+    const r = w.resolveOutcome(xidOf(13), commit_it);
+    cwal.test_delay.point_hook = null;
+    failNone();
+    try race_result;
+    return r;
+}
+
+/// A prepare that reserves its hold after the resolution looked for one to
+/// settle: `Busy`, whatever its sidecar's state, and nothing is released.
+fn scenarioResolveReserved() anyerror!void {
+    // Without a sidecar yet; with one that is no vote yet, and must not even
+    // be read.
+    for ([_][]const u8{ "prep-before-rename", "prep-renamed" }) |point| {
+        for ([_]bool{ true, false }) |commit_it| {
+            var set: Set = undefined;
+            try set.init(base_rows);
+            defer set.deinit();
+            var child = try LivePrepare.init(&set, point);
+            defer child.deinit();
+            const w = try cwal.Conn.open(set.slice(), writer);
+            defer w.close();
+            if (cwal.hooks and std.mem.eql(u8, point, "prep-renamed")) failFrom("prep-sidecar-open", 1, true);
+            try std.testing.expectError(error.Busy, resolveRaced(w, commit_it, "resolve-settled", &child, null));
+            try std.testing.expectEqual(@as(usize, 1), holdCount(w));
+            try child.finish();
+            try std.testing.expectEqual(cwal.Conn.Outcome.prepared, try w.lookupOutcome(xidOf(13)));
+            const want: cwal.Conn.Outcome = if (commit_it) .committed else .aborted;
+            try std.testing.expectEqual(want, (try w.resolveOutcome(xidOf(13), commit_it)).outcome);
+            try expectRows(w, want);
+        }
+    }
+}
+
+/// The same after the resolution saw a vote: another handle resolves and
+/// forgets it, and the id is prepared again.
+fn scenarioResolveReservedLate() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    var child = try LivePrepare.init(&set, "prep-before-rename");
+    defer child.deinit();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    const other = try cwal.Conn.open(set.slice(), writer);
+    defer other.close();
+    try prepareRows(w, xidOf(13));
+    try std.testing.expectError(error.Busy, resolveRaced(w, true, "resolve-held", &child, other));
+    try std.testing.expectEqual(@as(usize, 1), holdCount(w));
+    try child.finish();
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(13), true)).outcome);
+    try expectRows(w, .committed);
+}
+
+/// A prepare that ends after the resolution found no hold: `Busy`, not a
+/// success that resolved nothing.
+fn scenarioResolvePrepared() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    const other = try cwal.Conn.open(set.slice(), writer);
+    defer other.close();
+    try std.testing.expectError(error.Busy, resolveRaced(w, true, "resolve-not-held", null, other));
+    try expectStillHeld(w, xidOf(13));
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(13), true)).outcome);
+    try expectRows(w, .committed);
+}
+
+test "prepare: a resolution that meets a prepare of its id still running is Busy (4 cases)" {
+    registerOnce();
+    try scenarioResolveReserved();
+}
+
+test "prepare: a resolution whose vote was resolved, forgotten and prepared again meanwhile is Busy" {
+    registerOnce();
+    try scenarioResolveReservedLate();
+}
+
+test "prepare: a resolution never answers prepared" {
+    registerOnce();
+    try scenarioResolvePrepared();
+}
+
 test "prepare: a sidecar that cannot be read keeps its prepare, and the call can be retried (6 cases)" {
     if (!cwal.hooks) return error.SkipZigTest;
     registerOnce();
@@ -1704,6 +1888,9 @@ const mutations = [_]struct { name: []const u8, scenario: *const fn () anyerror!
     .{ .name = "prep-unreadable-absent", .scenario = scenarioSettleUnread },
     .{ .name = "prep-install-unread-here", .scenario = scenarioUnreadInstall },
     .{ .name = "prep-lost-released", .scenario = scenarioLost },
+    .{ .name = "prep-resolve-reserved", .scenario = scenarioResolveReserved },
+    .{ .name = "prep-resolve-reserved-late", .scenario = scenarioResolveReservedLate },
+    .{ .name = "prep-resolve-prepared", .scenario = scenarioResolvePrepared },
     .{ .name = "prep-settle-unread-drops", .scenario = scenarioSettleUnread },
     .{ .name = "prep-unlink-unchecked", .scenario = scenarioFailedPrepare },
     .{ .name = "prep-unlink-late", .scenario = failedPrepareKills },
