@@ -30,6 +30,8 @@ What landed, and where it differs from the draft below:
   installed before the database opens, so a signal during the start stops
   the build before its first step; the command reports `Interrupted` (exit
   code 3) and the build stays resumable.
+  On Windows the C runtime's SIGINT and SIGBREAK (Ctrl-C and Ctrl-Break) do
+  the same; the test raises SIGINT through the runtime, not a console event.
 - **Docs.** `docs/online-index.md`, `API_STABILITY.md` and the browser
   README; the WASM ABI allow-list names the 11 functions.
 

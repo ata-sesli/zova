@@ -198,6 +198,7 @@ zova index status [--json] <file.zova> [name]
 ```
 
 `build`, `resume` and `cancel` run to completion with the default options.
-SIGINT (Ctrl-C) or SIGTERM stops them at the next step boundary: they report
-`Interrupted`, and the build stays resumable. A unique build's refusal
+SIGINT (Ctrl-C) or SIGTERM, and on Windows Ctrl-C or Ctrl-Break, stops them at
+the next step boundary: they report `Interrupted`, and the build stays
+resumable. Ending the process any other way leaves it resumable too. A unique build's refusal
 reports the duplicate key. `status` prints every build, or the named one.

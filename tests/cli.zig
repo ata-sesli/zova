@@ -3225,14 +3225,54 @@ test "cli replication set, status, produce and remint (#366)" {
     try expectContains(reminted.stdout, " 0\n");
 }
 
-fn ignoreSignal(_: std.posix.SIG) callconv(.c) void {}
+/// SIGINT in this process. Windows has no sigaction, and a console Ctrl-C
+/// would reach the test runner too; its C runtime's `raise` runs the handler
+/// that a Ctrl-C runs.
+const StopSignal = struct {
+    previous: if (builtin.os.tag == .windows) ?*const anyopaque else std.posix.Sigaction,
+
+    const windows = struct {
+        extern "c" fn signal(sig: c_int, handler: ?*const anyopaque) ?*const anyopaque;
+        extern "c" fn raise(sig: c_int) c_int;
+        fn ignore(_: c_int) callconv(.c) void {}
+    };
+
+    fn ignore(_: std.posix.SIG) callconv(.c) void {}
+
+    /// Ignore SIGINT outside the command's own handler.
+    fn absorb() StopSignal {
+        if (builtin.os.tag == .windows) return .{ .previous = windows.signal(2, &windows.ignore) };
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = ignore },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        var self: StopSignal = undefined;
+        std.posix.sigaction(.INT, &action, &self.previous);
+        return self;
+    }
+
+    fn restore(self: *const StopSignal) void {
+        if (builtin.os.tag == .windows) {
+            _ = windows.signal(2, self.previous);
+        } else std.posix.sigaction(.INT, &self.previous, null);
+    }
+
+    fn raise() !void {
+        if (builtin.os.tag == .windows) {
+            try std.testing.expectEqual(@as(c_int, 0), windows.raise(2));
+        } else try std.posix.raise(.INT);
+    }
+};
 
 const CliIndexBuildRun = struct {
     path: []const u8,
     result: ?CliResult = null,
     err: ?anyerror = null,
+    done: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *CliIndexBuildRun) void {
+        defer self.done.store(true, .seq_cst);
         self.result = runCli(&.{ "zova", "index", "build", "--json", self.path, "create index iv on t(v)" }) catch |err| blk: {
             self.err = err;
             break :blk null;
@@ -3241,7 +3281,6 @@ const CliIndexBuildRun = struct {
 };
 
 test "cli index build, status, resume, cancel and a stop signal (#419)" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -3289,30 +3328,21 @@ test "cli index build, status, resume, cancel and a stop signal (#419)" {
         // appears before its snapshot ends, so the signal arrives while the
         // command runs. Our own handler absorbs a signal that arrives after
         // the command restored it.
-        const absorb: std.posix.Sigaction = .{
-            .handler = .{ .handler = ignoreSignal },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        };
-        var previous: std.posix.Sigaction = undefined;
-        std.posix.sigaction(.INT, &absorb, &previous);
-        defer std.posix.sigaction(.INT, &previous, null);
+        const absorbed = StopSignal.absorb();
+        defer absorbed.restore();
 
         var db = try zova.Database.open(db_path);
         defer db.deinit();
         var running: CliIndexBuildRun = .{ .path = db_path };
         const thread = try std.Thread.spawn(.{}, CliIndexBuildRun.run, .{&running});
         var started = false;
-        var attempt: usize = 0;
-        while (attempt < 10000 and !started) : (attempt += 1) {
+        while (!started and !running.done.load(.seq_cst)) {
             if (try db.indexBuildStatus(std.testing.allocator, "iv")) |status| {
                 var owned = status;
                 owned.deinit(std.testing.allocator);
                 started = true;
-                try std.posix.raise(.INT);
-            } else {
-                _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100 * std.time.ns_per_us }, null);
-            }
+                try StopSignal.raise();
+            } else try std.Thread.yield();
         }
         thread.join();
         try std.testing.expect(started);

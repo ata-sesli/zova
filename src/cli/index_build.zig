@@ -1,8 +1,8 @@
 //! `zova index build|resume|cancel|status`: run an online index build,
 //! continue or cancel one an earlier execution left, and report builds'
-//! durable status (#419, docs/online-index.md). SIGINT and SIGTERM stop a
-//! running build at the next step boundary; the build stays resumable and
-//! is never cancelled implicitly.
+//! durable status (#419, docs/online-index.md). SIGINT and SIGTERM (on
+//! Windows, Ctrl-C and Ctrl-Break) stop a running build at the next step
+//! boundary; the build stays resumable and is never cancelled implicitly.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -121,38 +121,66 @@ pub fn indexCommand(
     return ExitCode.ok;
 }
 
-/// Set by SIGINT and SIGTERM while a build runs; an atomic store is safe in
-/// a handler.
+/// Set by a stop signal while a build runs; an atomic store is safe in a
+/// handler.
 var stop_requested = std.atomic.Value(bool).init(false);
 
-fn requestStop(_: std.posix.SIG) callconv(.c) void {
-    stop_requested.store(true, .seq_cst);
-}
+const StopSignals = if (builtin.os.tag == .windows) WindowsStopSignals else PosixStopSignals;
 
-const StopSignals = struct {
-    previous_int: if (builtin.os.tag == .windows) void else std.posix.Sigaction = if (builtin.os.tag == .windows) {} else undefined,
-    previous_term: if (builtin.os.tag == .windows) void else std.posix.Sigaction = if (builtin.os.tag == .windows) {} else undefined,
+const PosixStopSignals = struct {
+    previous_int: std.posix.Sigaction,
+    previous_term: std.posix.Sigaction,
 
-    fn install() StopSignals {
+    fn handle(_: std.posix.SIG) callconv(.c) void {
+        stop_requested.store(true, .seq_cst);
+    }
+
+    fn install() PosixStopSignals {
         stop_requested.store(false, .seq_cst);
-        var signals: StopSignals = .{};
-        if (builtin.os.tag != .windows) {
-            const action: std.posix.Sigaction = .{
-                .handler = .{ .handler = requestStop },
-                .mask = std.posix.sigemptyset(),
-                .flags = 0,
-            };
-            std.posix.sigaction(.INT, &action, &signals.previous_int);
-            std.posix.sigaction(.TERM, &action, &signals.previous_term);
-        }
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = handle },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        var signals: PosixStopSignals = undefined;
+        std.posix.sigaction(.INT, &action, &signals.previous_int);
+        std.posix.sigaction(.TERM, &action, &signals.previous_term);
         return signals;
     }
 
-    fn uninstall(self: *const StopSignals) void {
-        if (builtin.os.tag != .windows) {
-            std.posix.sigaction(.INT, &self.previous_int, null);
-            std.posix.sigaction(.TERM, &self.previous_term, null);
-        }
+    fn uninstall(self: *const PosixStopSignals) void {
+        std.posix.sigaction(.INT, &self.previous_int, null);
+        std.posix.sigaction(.TERM, &self.previous_term, null);
+    }
+};
+
+/// The C runtime turns the console's Ctrl-C into SIGINT and Ctrl-Break into
+/// SIGBREAK, and runs the handler on a thread of its own. Windows never
+/// delivers SIGTERM.
+const WindowsStopSignals = struct {
+    previous_int: ?*const anyopaque,
+    previous_break: ?*const anyopaque,
+
+    const sigint = 2;
+    const sigbreak = 21;
+
+    extern "c" fn signal(sig: c_int, handler: ?*const anyopaque) ?*const anyopaque;
+
+    fn handle(sig: c_int) callconv(.c) void {
+        // The runtime resets the signal to its default, which ends the
+        // process, before it calls the handler.
+        _ = signal(sig, &handle);
+        stop_requested.store(true, .seq_cst);
+    }
+
+    fn install() WindowsStopSignals {
+        stop_requested.store(false, .seq_cst);
+        return .{ .previous_int = signal(sigint, &handle), .previous_break = signal(sigbreak, &handle) };
+    }
+
+    fn uninstall(self: *const WindowsStopSignals) void {
+        _ = signal(sigint, self.previous_int);
+        _ = signal(sigbreak, self.previous_break);
     }
 };
 
