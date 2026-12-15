@@ -1774,6 +1774,14 @@ fn checkpointTruncate(db: *sqlite.Database, schema: [:0]const u8) Error!void {
     if (result.busy or result.log_frames != 0) return error.Busy;
 }
 
+/// Every member's WAL into its file, main's first, with the set held alone,
+/// over outstanding prepares too (#416).
+fn checkpointAll(conn: *Conn) Error!void {
+    for (0..cwal.max_members) |slot| {
+        if (conn.has(slot) and !(conn.checkpointAlone(slot) catch |err| return mapError(err))) return error.Busy;
+    }
+}
+
 fn execPrint(db: *sqlite.Database, comptime fmt: []const u8, args: anytype) Error!void {
     var buffer: [256]u8 = undefined;
     const sql = std.fmt.bufPrintSentinel(&buffer, fmt, args, 0) catch return error.Misuse;
@@ -1992,17 +2000,6 @@ fn mapProtectError(err: anyerror) Error {
     };
 }
 
-/// The attached members' schemas, main first, as `disable` lists them.
-fn memberSchemas(conn: *Conn, buffer: *[max_set_members][:0]const u8) []const [:0]const u8 {
-    var count: usize = 0;
-    for (0..cwal.max_members) |slot| {
-        if (!conn.has(slot)) continue;
-        buffer[count] = conn.schemas[slot];
-        count += 1;
-    }
-    return buffer[0..count];
-}
-
 fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error!void {
     const path = conn.paths[slot];
     if (on) protect.protect(path) catch |err| return mapProtectError(err) else protect.unprotect(path) catch |err| return mapProtectError(err);
@@ -2015,8 +2012,10 @@ fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error
 /// it adopts the new history later (`adopt`). Steps, each durable before
 /// the next:
 ///
-/// 1. Hold `-alive` exclusively (`Conn.holdAlone`); undo an interrupted
-///    transition (`rollBackReplication`); remove a `<main>-repl/` a crashed
+/// 1. Hold `-alive` exclusively (`Conn.holdAloneOverPrepares`); undo an
+///    interrupted transition (`rollBackReplication`); check every
+///    outstanding prepare (`checkOutstandingPrepares`, #416), which the
+///    enable carries along with its hold; remove a `<main>-repl/` a crashed
 ///    enable or disable left, never reusing it.
 /// 2. Node state: role `enabling`, a fresh current history id, and main's
 ///    history id as the base with history adoption pending (`mint`).
@@ -2028,12 +2027,18 @@ fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error
 /// 5. Create the replication state file (`repl_state.File.create`, #302).
 /// 6. Node state: role `enabled`. This is the commit point.
 ///
+/// The writer open that follows starts every member's stream in one state
+/// store and then gives each outstanding prepare its stores' new identities
+/// (`translatePrepares`), before any handle can resolve, cut or export.
+///
 /// An open that finds any state before step 6's end rolls it back
-/// (`ReplicationLayout.interrupted`).
+/// (`ReplicationLayout.interrupted`). No prepare file has changed by then,
+/// so the holds and the prepares stay as they were.
 pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: ReplicationSettings) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.role != .writer) return error.ReadOnly;
-    if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
+    // Writes no held member, and a write of one is still refused.
+    if (!(conn.holdAloneOverPrepares() catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
     switch (try replicationLayout(conn, db)) {
         .enabled => return,
@@ -2043,6 +2048,7 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     // Until roadmap item R5, replication carries no prepared transaction
     // (#401, decisions 7.6).
     if (refusesReplicatedPrepares()) try refuseOutstandingPrepares(conn, "replication cannot be enabled");
+    try checkOutstandingPrepares(conn);
     // Retired sidecars of an earlier history (#411).
     cwal.Conn.removeRetired(conn.paths[0]);
     var initial: repl_state.State = .{ .history_id = undefined };
@@ -2061,9 +2067,7 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     try writeNode(conn, &node);
     try stopAfter(db, .repl_enable_switch);
 
-    var schema_buffer: [max_set_members][:0]const u8 = undefined;
-    const schemas = memberSchemas(conn, &schema_buffer);
-    for (schemas) |schema| checkpointTruncate(db, schema) catch |err| {
+    checkpointAll(conn) catch |err| {
         rollBackReplication(conn, db) catch {};
         return err;
     };
@@ -2083,6 +2087,105 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
 
     node.role = .enabled;
     try writeNode(conn, &node);
+}
+
+/// The preflight of an enable over outstanding prepares (#416), with the
+/// set alone: each one not resolved yet must pass the checks its commit
+/// will run, so that none is carried into a history in which it could never
+/// commit. Changes nothing; `PreparedMemberChanged` names the first that
+/// fails.
+fn checkOutstandingPrepares(conn: *Conn) Error!void {
+    if (mutated("reenable-no-preflight")) return;
+    for (conn.holdsNow()) |hold| {
+        if (hold.state == 0) continue;
+        // With the set alone every reservation's death check has run.
+        if (hold.state != 2) return error.Busy;
+        conn.beginRead(0) catch |err| return mapError(err);
+        defer conn.rollbackOpen();
+        // The outcome first: a resolved prepare's members may have changed.
+        if ((conn.recordedOutcome(hold.xid) catch |err| return mapError(err)) != .unknown and !mutated("reenable-outcome-late")) continue;
+        const checked = if (cwal.Conn.readSidecar(conn.paths[0], &hold.xid)) |found| blk: {
+            var sc = found;
+            defer sc.deinit();
+            break :blk conn.checkPrepared(&sc);
+        } else error.MemberChanged;
+        checked catch |err| {
+            if (err == error.MemberChanged) filesystem.setDetail(error.PreparedMemberChanged, "prepared transaction {x} does not match its members, so replication cannot be enabled; abort it or repair the set first", .{&hold.xid});
+            return mapError(err);
+        };
+    }
+}
+
+/// Give the prepares made before the source history the store identities of
+/// their members in it (#416, decision 6), at each writer's open of a
+/// replication-enabled set, under the gate, once the streams have started
+/// and any interrupted transition is rolled back. Only the file's recorded
+/// identities decide, so an open after a crash, a failed write or an
+/// invalidation of the history goes on where the last one stopped:
+///
+/// - already the identity now: nothing to do;
+/// - the store's at incarnation 0: the file is replaced by the same one
+///   with the identity now (`writePrepareFile`: synced, then renamed), under
+///   the prepare's reservations, so no resolver runs meanwhile. Its hold
+///   stands throughout, and before and after the rename the file is a valid
+///   vote;
+/// - neither, for any member: never translated. The file and its hold stay,
+///   its commit is refused (`PreparedMemberChanged`), and the history
+///   records a discontinuity before anything can be cut from it.
+///
+/// A resolved prepare is left to the sweep.
+pub fn translatePrepares(conn: *Conn) Error!void {
+    if (!available) return;
+    if (conn.role != .writer or conn.replica or conn.repl == null) return;
+    for (conn.holdsNow()) |hold| {
+        if (hold.state == 2) break;
+    } else return;
+    conn.lockGate() catch |err| return mapError(err);
+    defer conn.unlockGate();
+    for (conn.holdsNow()) |hold| {
+        if (hold.state == 2) translatePrepare(conn, &hold.xid, hold.wmask) catch |err| return mapError(err);
+    }
+}
+
+fn translatePrepare(conn: *Conn, xid: *const cwal.Xid, wmask: u32) !void {
+    {
+        try conn.beginRead(0);
+        defer conn.rollbackOpen();
+        // A file gone under an outcome this read does not see yet
+        // (`error.Retry`) has a resolver at work: the reservations below
+        // wait for it.
+        if (openPrepareStores(conn, xid)) |found| switch (found orelse return) {
+            .current => return,
+            .original => if (mutated("reenable-untranslated")) return,
+            .other => {
+                if (mutated("reenable-bad-silent")) return;
+                return conn.replInvalidateDiscontinuity();
+            },
+        } else |err| if (err != error.Retry) return err;
+    }
+    conn.resolve_xid = xid.*;
+    defer conn.resolve_xid = null;
+    try conn.beginDeclared(0, wmask);
+    defer {
+        conn.rollbackOpen();
+        conn.endCommit();
+    }
+    // Again under the reservations: another handle may have resolved it.
+    const found = openPrepareStores(conn, xid) catch |err| return if (err == error.Retry) error.Io else err;
+    if (found != .original) return;
+    var sc = cwal.Conn.readSidecar(conn.paths[0], xid) orelse return error.Io;
+    defer sc.deinit();
+    try conn.restampSidecar(&sc);
+    try replication_sidecar.writePrepareFile(conn.paths[0], xid, sc.bytes);
+}
+
+/// The stores prepare `xid`'s file records, in the open transaction; null
+/// if it is resolved, `Retry` if it has no readable file.
+fn openPrepareStores(conn: *Conn, xid: *const cwal.Xid) !?cwal.Conn.SidecarStores {
+    if (try conn.recordedOutcome(xid.*) != .unknown) return null;
+    var sc = cwal.Conn.readSidecar(conn.paths[0], xid) orelse return error.Retry;
+    defer sc.deinit();
+    return try conn.sidecarStores(&sc);
 }
 
 /// A node state for a set that has none: a new node id and main's
@@ -2647,10 +2750,16 @@ pub fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
 /// Roll back the interrupted enable or disable an open found
 /// (`ReplicationLayout.interrupted`), on a writer handle while no other
 /// handle has the set open (`Busy` otherwise; nothing changes then).
+/// Outstanding prepares do not stop the rollback of an enable, which had
+/// not changed them (#416). Under role `enabled` the layout is damaged and
+/// their files may name the history that a rollback would remove, so there
+/// they do (`Busy`).
 pub fn finishReplicationTransition(conn: *Conn, db: *sqlite.Database) Error!void {
     if (!available) unreachable;
     if (conn.role != .writer) return error.CommitSetNeedsRepair;
-    if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
+    const node = try store_routing.nodeOf(conn.db.?);
+    const unfinished = node != null and (node.?.role == .enabling or node.?.role == .disabling);
+    if (!((if (unfinished) conn.holdAloneOverPrepares() else conn.holdAlone()) catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
     if (try replicationLayout(conn, db) != .interrupted) return;
     try rollBackReplication(conn, db);
@@ -2686,8 +2795,7 @@ fn rollBackReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     protect.removeStateDir(main_path, repl_state.dir_suffix, repl_state.file_name) catch |err| return mapProtectError(err);
     try stopAfter(db, .repl_disable_state);
 
-    var schema_buffer: [max_set_members][:0]const u8 = undefined;
-    for (memberSchemas(conn, &schema_buffer)) |schema| try checkpointTruncate(db, schema);
+    try checkpointAll(conn);
     try stopAfter(db, .repl_disable_checkpoints);
 
     for (1..cwal.max_members) |slot| {

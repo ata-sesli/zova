@@ -3745,7 +3745,7 @@ pub const Conn = struct {
             return false;
         }
         const exempt_was = conn.hold_exempt;
-        conn.hold_exempt = exempt_was or (over_prepares and !fault.mutated("alone-prepares-refused"));
+        conn.hold_exempt = exempt_was or (over_prepares and !fault.mutated("alone-prepares-refused")) or fault.mutated("alone-over-prepares");
         const acquired = conn.acquireDeclared(conn.present, conn.present);
         conn.hold_exempt = exempt_was;
         acquired catch |err| {
@@ -4185,6 +4185,7 @@ pub const Conn = struct {
             return error.Io;
         };
         const sc = &out.sidecars[at].?;
+        try conn.checkCutStores(sc);
         const members = a.alloc(repl_history.PreparedMember, sc.nmembers) catch return error.Io;
         for (sc.members[0..sc.nmembers], members) |sm, *pm| {
             const pages = a.alloc(repl_history.Page, sm.npages) catch return error.Io;
@@ -4203,6 +4204,23 @@ pub const Conn = struct {
             };
         }
         return .{ .xid = xid.*, .number = sc.num, .wmask = sc.wmask, .rmask = sc.rmask, .members = members };
+    }
+
+    /// A prepare enters the history only with the identities its stores
+    /// have in it (#416). One made before the history and not translated
+    /// yet is `Busy`: the next writer's open translates it
+    /// (cwal_set.zig `translatePrepares`), and a reader can be here before
+    /// that. One of other stores is a discontinuity.
+    fn checkCutStores(conn: *Conn, sc: *const Sidecar) ReplError!void {
+        if (fault.mutated("reenable-cut-untranslated")) return;
+        switch (try conn.sidecarStores(sc)) {
+            .current => {},
+            .original => return error.Busy,
+            .other => {
+                try conn.replInvalidateDiscontinuity();
+                return error.ReplicationHistoryDiscontinuity;
+            },
+        }
     }
 
     /// `xid`'s outcome in the cut's pages, for its `resolved` record:
@@ -6120,6 +6138,21 @@ pub const Conn = struct {
         out.ran = rc == c.SQLITE_OK;
         if (m == 0) conn.releaseRetained();
         return out;
+    }
+
+    /// TRUNCATE checkpoint of member m with the set held alone: whether its
+    /// database file now holds everything and its WAL is empty. It copies
+    /// committed pages only, so a prepared transaction's hold does not
+    /// refuse it (#401, `aloneWrite`).
+    pub fn checkpointAlone(conn: *Conn, m: usize) Error!bool {
+        if (!conn.alone_held) return error.ProtocolViolation;
+        if (!fault.mutated("alone-checkpoint-held")) conn.ckpt_member = @intCast(m);
+        defer conn.ckpt_member = null;
+        var frames: c_int = -1;
+        var copied: c_int = -1;
+        const rc = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, c.SQLITE_CHECKPOINT_TRUNCATE, &frames, &copied);
+        if (rc != c.SQLITE_OK and rc != c.SQLITE_BUSY) return error.Io;
+        return rc == c.SQLITE_OK and frames == 0;
     }
 
     /// SQLite takes a shared checkpoint lock around each snapshot open (two
@@ -8691,6 +8724,13 @@ pub const Conn = struct {
     /// managed store's id is missing or unreadable, or the digest is the
     /// zero sentinel.
     fn storeIdentityNow(conn: *Conn, s: usize) ?[16]u8 {
+        return conn.storeIdentityIn(s, true);
+    }
+
+    /// `storeIdentityNow`, at the slot's incarnation in the source history
+    /// or, without `replicated`, at incarnation 0: what a prepare on a set
+    /// that does not replicate records.
+    fn storeIdentityIn(conn: *Conn, s: usize, replicated: bool) ?[16]u8 {
         const read = conn.store_id orelse return @splat(0);
         if (s == 0) return @splat(0);
         var id: [32]u8 = undefined;
@@ -8700,15 +8740,69 @@ pub const Conn = struct {
         conn.internal = was_internal;
         if (!ok) return null;
         var incarnation: u64 = 0;
-        if (conn.repl) |r| {
+        if (conn.repl) |r| if (replicated) {
             _ = r.lock(true) catch return null;
             defer r.unlock();
             incarnation = r.member(s).incarnation;
-        }
+        };
         if (test_delay.incarnation_hook) |f| incarnation = f(s, incarnation);
         const digest = storeIdentity(&id, incarnation);
         if (std.mem.allEqual(u8, &digest, 0)) return null;
         return digest;
+    }
+
+    /// Which of its stores' identities a sidecar records (#416).
+    pub const SidecarStores = enum {
+        /// Every member's identity now: it can resolve.
+        current,
+        /// Every member's is its store's now or at incarnation 0, and at
+        /// least one is not the one now: prepared before the history.
+        original,
+        /// A member's is neither, or the set has no such member.
+        other,
+    };
+
+    /// Compare every member of `sc` with the stores attached now, in the
+    /// open transaction. `Io` if a store's id cannot be read, which says
+    /// nothing about the prepare.
+    pub fn sidecarStores(conn: *Conn, sc: *const Sidecar) Error!SidecarStores {
+        var found: SidecarStores = .current;
+        for (sc.members[0..sc.nmembers]) |m| {
+            if (!conn.has(m.slot)) {
+                conn.log("prepared {x}: the set has no member {d}", .{ &sc.xid, m.slot });
+                return .other;
+            }
+            const now = conn.storeIdentityIn(m.slot, true) orelse return error.Io;
+            if (std.mem.eql(u8, &now, &m.store)) continue;
+            const original = conn.storeIdentityIn(m.slot, false) orelse return error.Io;
+            if (std.mem.eql(u8, &original, &m.store)) {
+                found = .original;
+            } else if (!fault.mutated("reenable-partial-file")) {
+                conn.log("prepared {x}: member {d} is not the store it was prepared on", .{ &sc.xid, m.slot });
+                return .other;
+            }
+        }
+        return found;
+    }
+
+    /// Record in `sc`'s bytes the identity each of its stores has now, and
+    /// seal them again; everything else in the file stays (#416). In the
+    /// open transaction, for a sidecar whose stores are `original`.
+    pub fn restampSidecar(conn: *Conn, sc: *Sidecar) Error!void {
+        for (sc.members[0..sc.nmembers]) |*m| {
+            m.store = conn.storeIdentityIn(m.slot, true) orelse return error.Io;
+            @memcpy(sc.bytes[m.offset - sidecar_member_size ..][16..32], &m.store);
+        }
+        const body = sc.bytes[0 .. sc.bytes.len - 4];
+        std.mem.writeInt(u32, sc.bytes[body.len..][0..4], std.hash.crc.@"CRC-32/ISCSI".hash(body), .little);
+    }
+
+    /// Whether the open prepare `sc` would pass the checks of a commit now:
+    /// its stores, then its bases (#416). In the open transaction; its hold
+    /// keeps both unchanged afterwards. `MemberChanged` if not.
+    pub fn checkPrepared(conn: *Conn, sc: *const Sidecar) Error!void {
+        try conn.checkStores(sc, sc.wmask);
+        try conn.checkBase(sc);
     }
 
     /// Each member of `sc` in `mask` still has its recorded store identity.

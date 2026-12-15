@@ -410,6 +410,57 @@ id also differs from main's) until `remintHistory` runs again; a crash
 after step 3 leaves an unstarted history, whose streams the next read-write
 open starts.
 
+While a prepared transaction is outstanding, `remintHistory` fails with
+`Misuse` at once, without waiting for it, and changes nothing. An invalidated
+history therefore produces no envelopes until every outstanding prepare is
+resolved and the history is re-minted. Invalidation never keeps a prepare
+from being resolved, and never stops writes to members it does not hold.
+
+### Enabling over outstanding prepares
+
+Released builds refuse `enableReplication` while a prepare is outstanding
+(`Misuse`). This section specifies the transition for when that refusal is
+lifted (#416).
+
+A prepare made before the history names its stores at incarnation 0; in the
+history each store has an incarnation of its own. Enabling keeps every hold
+and gives the prepare files the new identities. Each step is durable before
+the next:
+
+1. The handle holds the set alone. Holds do not prevent that, and stay.
+   Every outstanding prepare without a recorded outcome must pass the checks
+   its commit will run: its stores' identities, then its base. One that does
+   not fails the enable with `PreparedMemberChanged` before anything changes.
+2. The node state's role becomes `enabling`, with the new history's id.
+3. Every member is checkpointed (TRUNCATE) and protected, and
+   `<main>-repl/state` is created.
+4. The role becomes `enabled`. This is the commit point: an open that finds
+   an earlier state rolls it back, with the prepare files as they were.
+5. The read-write open that follows starts every member's stream, all in one
+   write of the state file, then checks main's installation.
+6. Still in that open, under the gate and the prepare's own reservations,
+   each prepare file that names its stores at incarnation 0 is replaced by
+   the same file with their identities in the history: a temporary file,
+   synced, renamed, and its directory synced. The id, marker number, masks,
+   images and base identities do not change. The handle is returned after
+   the last one.
+
+Every later read-write open repeats step 6, so a crash or a failed write there
+leaves valid files of both kinds, every hold in place, and the rest for the
+next open. It does not depend on the history being valid. If the history is
+invalidated before its streams start, the stores are still at incarnation 0
+and the files are right as they are.
+
+A file with a member whose identity is neither is never translated, not even
+in part. It and its hold stay, its resolution fails with
+`PreparedMemberChanged`, and the open succeeds and records a discontinuity
+unless the history is invalidated already. Every other prepare resolves.
+
+A read-only open does not translate. A cut or an export that meets a file not
+translated yet fails with `Busy`, and one that meets a file of another store
+records the discontinuity, so no envelope or bootstrap carries an identity
+from before the history.
+
 ## Replication state file
 
 A replication-enabled set keeps the state that decides whether WAL frames may
