@@ -67,7 +67,7 @@ pub const Outcome = enum { finished, failed, killed };
 /// the WAL after an invalidation, `F<n>` n injected failures. A write
 /// survives the kill.
 pub const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable, source_cut, source_invalidate, source_retain, source_state, promote, export_bootstrap, open },
+    kind: enum { apply, recover, ship, create, enable, disable, source_cut, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
@@ -84,6 +84,9 @@ pub const Job = struct {
     unsynced: Unsynced = .nothing,
     /// A `source_state` run (#493).
     state: StateJob = .{},
+    /// An `adopt` run: killed at this many events after path adoption's
+    /// commit of main (0: at the commit's point).
+    after: u64 = 0,
 
     fn run(job: *const Job) !void {
         const a = std.heap.c_allocator;
@@ -127,6 +130,23 @@ pub const Job = struct {
             },
             .create => try replication.Standby.create(job.main, job.bootstrap),
             // A writer's open, which adopts pending paths (#406).
+            .adopt => {
+                adopt_after = job.after;
+                cwal.test_delay.point_hook = adoptPoint;
+                var db = try Database.open(job.main);
+                db.deinit();
+                return error.NoAdoption;
+            },
+            .adopt_enable => {
+                // A reader of an older snapshot keeps the adopted path out
+                // of main's database file until it ends.
+                var pin = try Pin.init(job.main);
+                var db = try Database.open(job.main);
+                defer db.deinit();
+                pin.deinit();
+                if (try keptOverrides(job.main) != 1) return error.OverrideNotKept;
+                try db.enableReplication(.{});
+            },
             .open => {
                 var db = try Database.open(job.main);
                 db.deinit();
@@ -2260,6 +2280,338 @@ test "path adoption killed between its main commit and its node-state write keep
 fn killedOpen(main: [:0]const u8, point: [:0]const u8) !void {
     const job: Job = .{ .kind = .open, .main = main };
     try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", point }}, &job));
+}
+
+// ---------------------------------------------------------------------------
+// Path adoption while the old source's store is still at its old path (#416)
+// ---------------------------------------------------------------------------
+
+var adopt_after: u64 = 0;
+
+/// An `adopt` job's points: kill at event `adopt_after` from the commit;
+/// stop once the override is dropped, without syncing anything more.
+fn adoptPoint(name: []const u8) void {
+    if (std.mem.eql(u8, name, "path-adopt-committed")) {
+        if (adopt_after == 0) cwal.fault.crash();
+        cwal.fault.crash_at = cwal.fault.count() + adopt_after;
+    } else if (std.mem.eql(u8, name, "path-adopt-dropped")) std.c._exit(0);
+}
+
+/// A reader whose open transaction keeps main's WAL from being copied past
+/// its snapshot.
+const Pin = struct {
+    db: Database,
+
+    fn init(main: [:0]const u8) !Pin {
+        var pin: Pin = .{ .db = try Database.openWithOptions(main, .{ .read_only = true }) };
+        errdefer pin.db.deinit();
+        try pin.db.exec("begin");
+        _ = try queryInt(&pin.db, "select count(*) from t");
+        return pin;
+    }
+    fn deinit(pin: *Pin) void {
+        pin.db.exec("rollback") catch {};
+        pin.db.deinit();
+    }
+};
+
+/// The overrides of the set at `main`, each of them with its path adoption
+/// pending.
+fn keptOverrides(main: [:0]const u8) !usize {
+    const node = (try node_state.read(main)).?;
+    if (@popCount(node.path_adoption_pending) != node.override_count) return error.PendingMismatch;
+    return node.override_count;
+}
+
+extern "c" fn inotify_init1(flags: c_int) c_int;
+extern "c" fn inotify_add_watch(fd: c_int, path: [*:0]const u8, mask: u32) c_int;
+
+/// The directory of a source whose promoted standby must leave it alone:
+/// every file's name and bytes, and on Linux any file opened for writing,
+/// changed, created, renamed or removed there by any process.
+const OldSource = struct {
+    dir: [:0]const u8,
+    sum: u64,
+    watch: c_int = -1,
+
+    fn init(dir: [:0]const u8) !OldSource {
+        var self: OldSource = .{ .dir = dir, .sum = try sumDir(dir) };
+        if (comptime @import("builtin").os.tag == .linux) {
+            // IN_MODIFY, IN_ATTRIB, IN_CLOSE_WRITE, IN_MOVED_*, IN_CREATE, IN_DELETE
+            const mask: u32 = 0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200;
+            self.watch = inotify_init1(0o4000 | 0o2000000);
+            if (self.watch < 0 or inotify_add_watch(self.watch, dir.ptr, mask) < 0) return error.Watch;
+        }
+        return self;
+    }
+    fn deinit(self: *OldSource) void {
+        if (self.watch >= 0) _ = std.c.close(self.watch);
+    }
+
+    fn sumDir(path: [:0]const u8) !u64 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+        defer dir.close(io);
+        var sum: u64 = 0;
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            const bytes = try dir.readFileAlloc(io, entry.name, testing.allocator, .unlimited);
+            defer testing.allocator.free(bytes);
+            sum +%= std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, entry.name), bytes);
+        }
+        return sum;
+    }
+
+    fn expectUntouched(self: *const OldSource) !void {
+        if (self.watch >= 0) {
+            var buffer: [4096]u8 align(8) = undefined;
+            const n = std.c.read(self.watch, &buffer, buffer.len);
+            if (n > 0) {
+                const mask = std.mem.readInt(u32, buffer[4..8], @import("builtin").cpu.arch.endian());
+                const name = std.mem.sliceTo(buffer[16..@intCast(n)], 0);
+                std.debug.print("the old source's {s} was touched (inotify mask {x})\n", .{ name, mask });
+                return error.OldSourceTouched;
+            }
+        }
+        if (try sumDir(self.dir) != self.sum) return error.OldSourceChanged;
+    }
+};
+
+/// A set promoted from a standby of the source in `source/`, whose files are
+/// all still there. No handle is open.
+const AdoptFixture = struct {
+    tmp: std.testing.TmpDir,
+    set: export_tests.Set,
+    buffers: [2][std.fs.max_path_bytes]u8,
+    main: [:0]const u8,
+    old: OldSource,
+
+    fn init(self: *AdoptFixture) !void {
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        const io = std.Io.Threaded.global_single_threaded.io();
+        try self.tmp.dir.createDirPath(io, "source");
+        var sub: [64]u8 = undefined;
+        self.set = .{};
+        try self.set.create(try std.fmt.bufPrint(&sub, "{s}/source", .{self.tmp.sub_path}));
+        self.main = try testingDbPath(&self.buffers[0], &self.tmp.sub_path, "standby.zova");
+        const bootstrap = try testingDbPath(&self.buffers[1], &self.tmp.sub_path, "bootstrap");
+        {
+            var db = try export_tests.open(self.set.main);
+            defer db.deinit();
+            try export_tests.write(&db, 0);
+            _ = try export_tests.cut(&db);
+            _ = try db.exportBootstrap(bootstrap, null);
+        }
+        try replication.Standby.create(self.main, bootstrap);
+        var handle = try replication.Standby.open(testing.allocator, self.main);
+        _ = try handle.promote();
+        const dir = try std.fmt.bufPrintSentinel(&self.buffers[1], "{s}", .{std.fs.path.dirname(self.set.main).?}, 0);
+        self.old = try OldSource.init(dir);
+    }
+    fn deinit(self: *AdoptFixture) void {
+        self.old.deinit();
+        self.tmp.cleanup();
+    }
+
+    /// `db` has the promoted set's own store, with the vector of round 0.
+    fn expectOwnStore(self: *AdoptFixture, db: *Database) !void {
+        try export_tests.expectStoreUnder(db, self.main);
+        const view = try (try db.storeView(.vector, "vec")).vectors();
+        try testing.expect(try view.hasVector("vec", "r0"));
+    }
+
+    fn open(self: *AdoptFixture, read_only: bool) !void {
+        var db = try Database.openWithOptions(self.main, .{ .read_only = read_only });
+        defer db.deinit();
+        try self.expectOwnStore(&db);
+        if (!read_only) {
+            const view = try (try db.storeView(.vector, "vec")).vectors();
+            try view.putVector("vec", "after", .{ .f32 = &.{ 7, 7 } });
+        }
+    }
+
+    /// After a kill: the set opens on its own store for a reader and a
+    /// writer, in either order, the writer drops the override, and the old
+    /// source is untouched all along.
+    fn check(self: *AdoptFixture, reader_first: bool) !void {
+        if (reader_first) try self.open(true);
+        try self.old.expectUntouched();
+        try self.open(false);
+        try self.old.expectUntouched();
+        try testing.expectEqual(@as(usize, 0), try keptOverrides(self.main));
+        try self.open(true);
+        try self.open(false);
+        try self.old.expectUntouched();
+    }
+};
+
+/// A writer's open killed at each event from path adoption's commit until
+/// the override is dropped, with `mutation` in the killed process. With
+/// `power_loss`, the writes it had not synced are lost or torn.
+fn sweepAdoption(power_loss: bool, reader_first: bool, mutation: [:0]const u8) !usize {
+    var after: u64 = 0;
+    while (after <= max_runs) : (after += 1) {
+        var fixture: AdoptFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const job: Job = .{ .kind = .adopt, .main = fixture.main, .after = after };
+        var seed: [24]u8 = undefined;
+        const outcome = runChild(&.{
+            .{ "CWAL_MUTATE", mutation },
+            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed, "{d}", .{after + 1}, 0) },
+            .{ if (power_loss) "CWAL_POWERLOSS" else "CWAL_UNUSED", "1" },
+        }, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        fixture.check(reader_first) catch |err| {
+            if (mutation.len == 0) std.debug.print("path adoption killed {d} events after its commit (power loss {}): {s}\n", .{ after, power_loss, @errorName(err) });
+            return err;
+        };
+        if (outcome == .finished) return after;
+    }
+    return error.SweepTooLong;
+}
+
+test "path adoption killed at every event from its commit to the dropped override never routes to the old source's store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const writer = try sweepAdoption(false, false, "");
+    const reader = try sweepAdoption(false, true, "");
+    const loss = try sweepAdoption(true, false, "");
+    const loss_reader = try sweepAdoption(true, true, "");
+    std.debug.print("path adoption: {d} and {d} kills, {d} and {d} power losses\n", .{ writer, reader, loss, loss_reader });
+    try testing.expect(writer > 5 and reader > 5 and loss > 5 and loss_reader > 5);
+}
+
+/// The second open of an interrupted adoption has about 200 events.
+const second_kill_step = 3;
+
+test "path adoption interrupted twice never routes to the old source's store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{ "path-adopt-committed", "path-adopt-checkpointed" }) |point| {
+        var killed: usize = 0;
+        var at: u64 = 1;
+        while (at <= max_runs) : (at += second_kill_step) {
+            var fixture: AdoptFixture = undefined;
+            try fixture.init();
+            defer fixture.deinit();
+            const job: Job = .{ .kind = .open, .main = fixture.main };
+            try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", point }}, &job));
+            try testing.expectEqual(@as(usize, 1), try keptOverrides(fixture.main));
+            var at_buffer: [24]u8 = undefined;
+            const outcome = runChild(&.{try crashAtEnv(&at_buffer, at)}, &job);
+            if (outcome == .failed) return error.ChildFailed;
+            fixture.check(at % 2 == 0) catch |err| {
+                std.debug.print("path adoption killed at {s}, then at event {d}: {s}\n", .{ point, at, @errorName(err) });
+                return err;
+            };
+            if (outcome == .finished) break;
+            killed += 1;
+        } else return error.SweepTooLong;
+        std.debug.print("path adoption killed at {s}: the next open killed at {d} events\n", .{ point, killed });
+        try testing.expect(killed > 0);
+    }
+}
+
+/// The override, and its pending flag, stay while main's WAL holds a commit
+/// its database file lacks, even if the file already has the path; the next
+/// open after main is checkpointed drops it.
+fn checkOverrideUntilSettled() !void {
+    var fixture: AdoptFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const promoted = (try node_state.read(fixture.main)).?;
+    try fixture.open(false);
+    try testing.expectEqual(@as(usize, 0), try keptOverrides(fixture.main));
+    {
+        var writer = try export_tests.open(fixture.main);
+        defer writer.deinit();
+        var pin = try Pin.init(fixture.main);
+        defer pin.deinit();
+        try export_tests.write(&writer, 1);
+        try node_state.write(fixture.main, &promoted);
+        try fixture.open(false);
+        try testing.expectEqual(@as(usize, 1), try keptOverrides(fixture.main));
+    }
+    try fixture.open(false);
+    try testing.expectEqual(@as(usize, 0), try keptOverrides(fixture.main));
+    try fixture.old.expectUntouched();
+}
+
+test "path adoption: an override stays pending until main's database file holds its whole WAL" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkOverrideUntilSettled();
+}
+
+test "path adoption: an enable while an override is kept, killed at each step, keeps the set's own store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{ "", "repl_enable_switch", "repl_enable_checkpoints", "repl_enable_protect_store", "repl_enable_protect_main", "repl_enable_state" }) |point| {
+        var fixture: AdoptFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const job: Job = .{ .kind = .adopt_enable, .main = fixture.main };
+        try testing.expectEqual(if (point.len == 0) Outcome.finished else Outcome.killed, runChild(&.{.{ "CWAL_KILL", point }}, &job));
+        try fixture.check(false);
+    }
+}
+
+test "path adoption: a second promotion while an override is kept gives each set its own store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: AdoptFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const promoted = (try node_state.read(fixture.main)).?;
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const second = try testingDbPath(&buffers[0], &fixture.tmp.sub_path, "second.zova");
+    const bootstrap = try testingDbPath(&buffers[1], &fixture.tmp.sub_path, "bootstrap-2");
+    {
+        var db = try export_tests.open(fixture.main);
+        defer db.deinit();
+        try db.enableReplication(.{});
+    }
+    {
+        var writer = try export_tests.open(fixture.main);
+        defer writer.deinit();
+        var pin = try Pin.init(fixture.main);
+        defer pin.deinit();
+        try export_tests.write(&writer, 1);
+        // The state of an adoption whose checkpoint the reader stopped.
+        var node = (try node_state.read(fixture.main)).?;
+        node.putOverride(promoted.overrideSlice()[0]);
+        node.path_adoption_pending = promoted.path_adoption_pending;
+        try node_state.write(fixture.main, &node);
+
+        var db = try export_tests.open(fixture.main);
+        defer db.deinit();
+        try testing.expectEqual(@as(usize, 1), try keptOverrides(fixture.main));
+        _ = try export_tests.cut(&db);
+        _ = try db.exportBootstrap(bootstrap, null);
+        try replication.Standby.create(second, bootstrap);
+        var handle = try replication.Standby.open(testing.allocator, second);
+        _ = try handle.promote();
+        try testing.expectEqual(@as(usize, 1), try keptOverrides(fixture.main));
+        try fixture.expectOwnStore(&db);
+    }
+    // The second set's old path is the first set's store, which is there.
+    const job: Job = .{ .kind = .open, .main = second };
+    try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "path-adopt-committed" }}, &job));
+    for ([_]bool{ true, false }) |read_only| {
+        var db = try Database.openWithOptions(second, .{ .read_only = read_only });
+        defer db.deinit();
+        try export_tests.expectStoreUnder(&db, second);
+    }
+    try testing.expectEqual(@as(usize, 0), try keptOverrides(second));
+    try fixture.check(true);
+}
+
+test "#416 mutations: an override dropped at the adoption's commit, or before main's database file is settled, is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    if (sweepAdoption(false, false, "path-adopt-drop-early")) |_| {
+        return error.MutationNotCaught;
+    } else |err| std.debug.print("path-adopt-drop-early caught: {s}\n", .{@errorName(err)});
+    defer cwal.fault.mutate = "";
+    cwal.fault.mutate = "path-adopt-unsettled";
+    try expectCaught("path-adopt-unsettled", checkOverrideUntilSettled());
 }
 
 // ---------------------------------------------------------------------------
