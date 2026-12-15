@@ -464,7 +464,11 @@ pub const Source = struct {
     }
 
     pub fn store(src: *Source, archive: ?c_int) Error!void {
-        const fds: []const c_int = if (archive) |fd| &.{fd} else &.{};
+        return src.storeArchives(if (archive) |fd| &.{fd} else &.{});
+    }
+
+    /// Sync the archives `fds`, then store the state.
+    fn storeArchives(src: *Source, fds: []const c_int) Error!void {
         // Test mutation: the slot counts as durable before its sync.
         if (cwal.hooks and cwal.fault.mutated("repl-synced-early")) @atomicStore(u32, &src.shared.synced_seq, @truncate(src.file.seq + 1), .seq_cst);
         try src.file.store(&src.state, fds);
@@ -687,27 +691,46 @@ pub const Source = struct {
         return true;
     }
 
-    /// Start slot s's stream at its live WAL position: a new incarnation in
-    /// generation 1, nothing copied, with a new empty archive. Frames up to
-    /// `live.mx` are history's origin (the first cut bootstraps the member
-    /// from its pages, #360 part 2). Used by enable (#359) and bind.
-    pub fn startMember(src: *Source, s: usize, live: Live, page_size: u32) Error!void {
-        if (page_size < 512 or page_size > 65536 or !std.math.isPowerOfTwo(page_size)) return error.Io;
+    /// Where slot s's stream starts: its live WAL position.
+    pub const Start = struct { live: Live, page_size: u32 };
+
+    /// Start the stream of every slot in `starts` at its live WAL position:
+    /// a new incarnation in generation 1, nothing copied, with a new empty
+    /// archive. Frames up to `live.mx` are history's origin (the first cut
+    /// bootstraps the member from its pages, #360 part 2). Used by enable
+    /// (#359) and re-mint. One state store starts them all: a history with
+    /// some streams started is not `unstarted`, so a crash between two
+    /// stores would leave the rest without one for good (#416).
+    pub fn startMembers(src: *Source, starts: *const [max_members]?Start) Error!void {
+        for (starts) |start| if (start) |st| {
+            if (st.page_size < 512 or st.page_size > 65536 or !std.math.isPowerOfTwo(st.page_size)) return error.Io;
+        };
         _ = try src.lock(true);
         defer src.unlock();
-        var incarnation: u64 = 0;
-        while (incarnation == 0) c.sqlite3_randomness(@sizeOf(u64), &incarnation);
-        const fd = try src.createArchive(s, incarnation, page_size, 0);
-        src.state.members[s] = .{
-            .status = .streaming,
-            .incarnation = incarnation,
-            .generation = 1,
-            .frame = live.mx,
-            .cumulative = 0,
-            .salts = live.salts,
-        };
-        try src.store(fd);
-        @atomicStore(u64, &src.shared.seen[s], @as(u64, seenTag(live.salts)) << 32 | live.mx, .seq_cst);
+        var fds: [max_members]c_int = undefined;
+        var n: usize = 0;
+        for (starts, 0..) |start, s| {
+            const st = start orelse continue;
+            var incarnation: u64 = 0;
+            while (incarnation == 0) c.sqlite3_randomness(@sizeOf(u64), &incarnation);
+            fds[n] = try src.createArchive(s, incarnation, st.page_size, 0);
+            n += 1;
+            src.state.members[s] = .{
+                .status = .streaming,
+                .incarnation = incarnation,
+                .generation = 1,
+                .frame = st.live.mx,
+                .cumulative = 0,
+                .salts = st.live.salts,
+            };
+            if (cwal.hooks and cwal.fault.mutated("repl-start-each")) try src.store(fds[n - 1]);
+        }
+        if (n == 0) return;
+        try src.storeArchives(fds[0..n]);
+        for (starts, 0..) |start, s| {
+            const st = start orelse continue;
+            @atomicStore(u64, &src.shared.seen[s], @as(u64, seenTag(st.live.salts)) << 32 | st.live.mx, .seq_cst);
+        }
     }
 
     /// End slot s's stream (the member left the set).

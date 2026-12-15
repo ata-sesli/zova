@@ -767,7 +767,10 @@ records that state in two places:
   cannot be re-minted while a prepared transaction is outstanding (`Misuse`,
   with a detail naming how many).
 
-A ZPREP v1 sidecar is little endian and immutable once renamed into place:
+A ZPREP v1 sidecar is little endian and immutable once renamed into place,
+with one exception: enabling replication replaces the store identities, and
+so the checksum, of an outstanding prepare's sidecar (#416;
+`docs/replication-format.md`, "Enabling over outstanding prepares"):
 
 | Offset | Size | Field |
 | --- | --- | --- |
@@ -820,8 +823,9 @@ the sidecar, the hold and any earlier record stay, so a retry once the
 original store is back resolves it. A replication promotion writes each
 outstanding prepare's sidecar with the store identities of the promoted set,
 after it has verified the source's (#416; `docs/replication-format.md`,
-"Promotion"). A history re-mint is refused while a prepare is outstanding.
-Store identities are never regenerated
+"Promotion"). Enabling replication replaces identities at incarnation 0 with
+those in the new history, after it has verified them. A history re-mint is
+refused while a prepare is outstanding. Store identities are never regenerated
 from whichever store occupies a slot.
 
 The base identity describes

@@ -226,7 +226,10 @@ producer and envelope reads fail, and no standby can continue.
 
 `zova replication remint main.zova` starts a new history with a new id; it
 needs the set alone. Every standby must then be created again from a new
-bootstrap.
+bootstrap. While a prepared transaction is outstanding, remint is refused at
+once (`ZOVA_MISUSE`) and changes nothing, so an invalidated history stays
+unavailable to standbys until every prepared transaction is resolved.
+Resolving them does not need a valid history.
 
 ## Promoting a standby
 

@@ -59,14 +59,14 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 // Forked jobs
 // ---------------------------------------------------------------------------
 
-const Outcome = enum { finished, failed, killed };
+pub const Outcome = enum { finished, failed, killed };
 
 /// What a forked process does. Progress lines go to `progress`: `O<k>`
 /// opened (and recovered) with k applied, `R<k>` received through k, `A<k>`
 /// applied through k; at a source, `C<k>` cut k, `I1` the gate released
 /// the WAL after an invalidation, `F<n>` n injected failures. A write
 /// survives the kill.
-const Job = struct {
+pub const Job = struct {
     kind: enum { apply, recover, ship, create, enable, disable, source_cut, source_invalidate, source_retain, source_state, promote, export_bootstrap, open },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
@@ -330,7 +330,7 @@ const Job = struct {
 
 /// Run `job` in a forked process with `env` set and CWAL's hooks reloaded.
 /// No SQLite connection of this process is open across the fork.
-fn runChild(env: []const [2][:0]const u8, job: *const Job) Outcome {
+pub fn runChild(env: []const [2][:0]const u8, job: *const Job) Outcome {
     const pid = std.c.fork();
     if (pid < 0) @panic("fork");
     if (pid == 0) {
@@ -356,12 +356,12 @@ fn runChild(env: []const [2][:0]const u8, job: *const Job) Outcome {
     return if ((status >> 8) & 0xff == 0) .finished else .failed;
 }
 
-fn crashAtEnv(buffer: []u8, at: u64) ![2][:0]const u8 {
+pub fn crashAtEnv(buffer: []u8, at: u64) ![2][:0]const u8 {
     return .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(buffer, "{d}", .{at}, 0) };
 }
 
 /// The most a killed process reported (`Job.note`).
-const Reported = struct {
+pub const Reported = struct {
     received: u64 = 0,
     applied: u64 = 0,
     cut: u64 = 0,
@@ -504,14 +504,14 @@ fn continueFrom(fx: *Fixture, cell: *const Cell, k: u64) !void {
 }
 
 /// What a sweep did, for the summary line.
-const Stats = struct {
+pub const Stats = struct {
     runs: usize = 0,
     killed: usize = 0,
     /// Recoveries that ended at the run's starting cut, and later.
     at_start: usize = 0,
     advanced: usize = 0,
 
-    fn add(stats: *Stats, outcome: Outcome, applied: u64, from: u64) void {
+    pub fn add(stats: *Stats, outcome: Outcome, applied: u64, from: u64) void {
         stats.runs += 1;
         if (outcome == .killed) stats.killed += 1;
         if (applied == from) stats.at_start += 1 else stats.advanced += 1;
@@ -978,12 +978,12 @@ fn bindReader(main: [:0]const u8, go: c_int) !void {
     if (!try (try (try db.storeView(.vector, "two")).vectors()).hasVectorCollection("two")) return error.StoreMissing;
 }
 
-fn touch(path: [:0]const u8) void {
+pub fn touch(path: [:0]const u8) void {
     const fd = std.c.open(path.ptr, .{ .CREAT = true, .ACCMODE = .WRONLY }, @as(c_uint, 0o644));
     if (fd >= 0) _ = std.c.close(fd);
 }
 
-fn waitForFile(path: [:0]const u8) !void {
+pub fn waitForFile(path: [:0]const u8) !void {
     var tries: usize = 0;
     while (std.c.access(path.ptr, std.c.F_OK) != 0) : (tries += 1) {
         if (tries == 10_000) return error.Timeout;
@@ -1542,6 +1542,51 @@ test "an enable and a disable killed at each named step" {
         };
         try testing.expectEqual(p[2], enabled);
     }
+}
+
+/// Kill an enable's reopen at each store of the state that starts the
+/// streams, before and after its sync. The next writer open starts every
+/// stream that is missing: a member left without one would be changed
+/// outside the history for good, since only a history without any stream
+/// is started (#416). Returns the kills.
+fn sweepStart(mutation: [:0]const u8) !usize {
+    var kills: usize = 0;
+    for ([_][]const u8{ "repl-state_written", "repl-state_synced" }) |point| {
+        var n: u64 = 1;
+        while (n <= max_runs) : (n += 1) {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var paths: SetPaths = .{};
+            try paths.init(&tmp);
+            try createSet(&paths, false);
+            const job: Job = .{ .kind = .enable, .main = paths.main };
+            var point_buffer: [40]u8 = undefined;
+            const at = try std.fmt.bufPrintSentinel(&point_buffer, "{s}:{d}", .{ point, n }, 0);
+            const outcome = runChild(&.{ .{ "CWAL_KILL", at }, .{ "CWAL_MUTATE", mutation } }, &job);
+            if (outcome == .failed) return error.ChildFailed;
+            var db = try Database.open(paths.main);
+            defer db.deinit();
+            const state = try source_fx.loadState(paths.main);
+            for (0..2) |slot| {
+                if (state.members[slot].status != .streaming) {
+                    if (mutation.len == 0) std.debug.print("start killed at {s}: slot {d} has no stream\n", .{ at, slot });
+                    return error.MemberNotStarted;
+                }
+            }
+            try testing.expect(state.invalidation == null);
+            try db.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
+            try testing.expectEqual(@as(u64, 1), try history_fx.cut(&db));
+            if (outcome == .finished) break;
+            kills += 1;
+        } else return error.SweepTooLong;
+    }
+    return kills;
+}
+
+test "#416 enable: killed at each state store that starts the streams, every member has one after the next open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expect(try sweepStart("") > 0);
+    try testing.expectError(error.MemberNotStarted, sweepStart("repl-start-each"));
 }
 
 /// An enable interrupted inside the state file's creation, before its
@@ -2224,7 +2269,7 @@ fn killedOpen(main: [:0]const u8, point: [:0]const u8) !void {
 /// The fault tags of one durable-file cell (cwal.zig `raw_file.Cell`):
 /// its files' creations, writes, syncs and truncations, its directory
 /// entries, and its directory syncs.
-fn cellTags(comptime cell: []const u8) [:0]const u8 {
+pub fn cellTags(comptime cell: []const u8) [:0]const u8 {
     return cell ++ "-file-create," ++ cell ++ "-file-write," ++ cell ++ "-file-sync," ++ cell ++ "-file-truncate," ++ cell ++ "-dir-op," ++ cell ++ "-dir-sync";
 }
 
@@ -2354,7 +2399,7 @@ const CreateScenario = struct {
 /// from the first event, seed = the crash's number) until a run finishes;
 /// each time the files recover to a consistent state and the work goes on
 /// (`Scenario.check`). With `mutation`, in the child.
-fn sweepCellPowerLoss(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8, mutation: [:0]const u8) !Stats {
+pub fn sweepCellPowerLoss(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8, mutation: [:0]const u8) !Stats {
     return sweepCellPowerLossSeeded(Scenario, fx, label, tags, mutation, 0);
 }
 
@@ -2393,7 +2438,7 @@ fn sweepCellPowerLossSeeded(comptime Scenario: type, fx: anytype, comptime label
 /// injects none: each time the files recover to a consistent state and the
 /// work goes on (`Scenario.check`: the retry). Returns the failed
 /// operations.
-fn sweepCellFailures(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8) !usize {
+pub fn sweepCellFailures(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8) !usize {
     var faults: usize = 0;
     for ([_]bool{ true, false }) |full| {
         var n: u64 = 1;
@@ -2450,7 +2495,7 @@ fn expectCellMutationCaught(comptime Scenario: type, comptime cell: []const u8, 
 /// `mutation` makes a power-loss sweep fail. A crash that happens to keep
 /// the unsynced operations hides it, so up to 16 sweeps, each with its own
 /// seeds.
-fn expectPowerLossCaught(comptime Scenario: type, fx: anytype, tags: [:0]const u8, mutation: [:0]const u8) !void {
+pub fn expectPowerLossCaught(comptime Scenario: type, fx: anytype, tags: [:0]const u8, mutation: [:0]const u8) !void {
     for (0..16) |set| {
         if (sweepCellPowerLossSeeded(Scenario, fx, "", tags, mutation, set * max_runs)) |_| continue else |err| {
             if (err == error.SweepTooLong or err == error.ChildFailed) return err;
@@ -2645,7 +2690,7 @@ fn checkRemintPrepares() !void {
     try testing.expectError(error.Misuse, db.remintHistory());
 }
 
-fn expectCaught(mutation: []const u8, result: anyerror!void) !void {
+pub fn expectCaught(mutation: []const u8, result: anyerror!void) !void {
     if (result) |_| {
         std.debug.print("mutation {s} not caught\n", .{mutation});
         return error.MutationNotCaught;

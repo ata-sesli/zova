@@ -392,7 +392,9 @@ const Engine = struct {
         self.path = try testingDbPath(&self.buffer, tmp.sub_path[0..], "engine.zova");
         try repl_state.File.create(self.path, &.{ .history_id = history });
         self.src = (try repl_source.Source.open(self.path, &self.shared)).?;
-        try self.src.startMember(0, start, page);
+        var starts: [repl_source.max_members]?repl_source.Source.Start = @splat(null);
+        starts[0] = .{ .live = start, .page_size = page };
+        try self.src.startMembers(&starts);
     }
 
     fn deinit(self: *Engine) void {
