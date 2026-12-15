@@ -592,8 +592,8 @@ export class Database {
   /**
    * Alpha: a `CommitToken` for every commit finished on the set so far, on
    * any handle. Adds no work to commits; a read-only handle may take one.
-   * Throws `ZOVA_MISUSE` inside an open transaction or on a set without
-   * replication, and `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
+   * Throws `ZOVA_OBJECT_TRANSACTION_ACTIVE` inside an open transaction,
+   * `ZOVA_MISUSE` on a set without replication, and `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
    * `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` on an invalidated history.
    */
   commitToken(): CommitToken {
@@ -673,7 +673,8 @@ export class Database {
    * bytes) also registers that standby for retention at the cut; without
    * one, register it with `acknowledge` before a later cut starts a new
    * segment. Needs a read-write handle (`ZOVA_READ_ONLY`) outside a
-   * transaction, on a set with replication (`ZOVA_MISUSE`).
+   * transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), on a set with
+   * replication (`ZOVA_MISUSE`).
    */
   exportBootstrap(destDir: string, standbyName?: string): ReplicationPosition {
     return callNative(() => this.#native.exportBootstrap(destDir, standbyName));

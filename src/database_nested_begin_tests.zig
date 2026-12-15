@@ -1,11 +1,13 @@
 //! A begin inside an open transaction (#496): it fails as in SQLite, under
 //! plain WAL and CWAL alike, and leaves the open transaction as it was: its
 //! writes, its savepoints, its strategy, its footprint and its locks. The
-//! same holds for every Zova call that begins a transaction of its own.
+//! same holds for every other Zova call that needs none open; those fail
+//! with `ObjectTransactionActive` (#418).
 
 const std = @import("std");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const filesystem = @import("database/filesystem.zig");
 const sqlite = @import("sqlite.zig");
 const test_support = @import("zova_test_support.zig");
 
@@ -15,7 +17,7 @@ const Database = zova.Database;
 const protocols = [_]Database.CommitProtocol{ .plain_wal, .cwal };
 const budgets: Database.TrackingBudgets = .{ .keys = 1_000, .bytes = 1_000_000 };
 
-/// A call that begins a transaction.
+/// A call that needs no transaction open.
 const Call = enum {
     begin,
     begin_immediate,
@@ -29,7 +31,38 @@ const Call = enum {
     maintain,
     reset,
     status,
+    index_start,
+    index_resume,
+    index_cancel,
     index_step,
+    vacuum,
+    compact,
+    // On a CWAL set only.
+    begin_preparable,
+    resolve_prepared,
+    prepared_outcome,
+    forget_prepared,
+    // On a set with replication only.
+    commit_token,
+    export_bootstrap,
+    acknowledge_standby,
+    forget_standby,
+
+    /// A plain nested begin, which SQLite refuses.
+    fn isBegin(self: Call) bool {
+        return switch (self) {
+            .begin, .begin_immediate, .sql_begin => true,
+            else => false,
+        };
+    }
+
+    fn runsOn(self: Call, db: *Database) bool {
+        return switch (self) {
+            .begin_preparable, .resolve_prepared, .prepared_outcome, .forget_prepared => db.cwal_conn != null and !db.replicationEnabled(),
+            .commit_token, .export_bootstrap, .acknowledge_standby, .forget_standby => db.replicationEnabled(),
+            else => true,
+        };
+    }
 
     fn run(self: Call, db: *Database, build: *Database.IndexBuild) !void {
         switch (self) {
@@ -48,10 +81,38 @@ const Call = enum {
                 var st = try db.trackingStatus(testing.allocator, "tracked", .{});
                 st.deinit(testing.allocator);
             },
+            .index_start => {
+                const other = try db.startIndexBuild(testing.allocator, "create index ix2 on indexed(v)", .{}, null);
+                other.?.deinit();
+            },
+            .index_resume => {
+                const other = try db.resumeIndexBuild(testing.allocator, "ix", .{});
+                other.deinit();
+            },
+            .index_cancel => {
+                const other = try db.cancelIndexBuild(testing.allocator, "ix", .{});
+                other.deinit();
+            },
             .index_step => _ = try build.step(),
+            .vacuum => try db.vacuum(),
+            .compact => try db.compactTo(unused_path, .{}),
+            .begin_preparable => try db.beginPreparable(.{ .writes = &.{.main} }),
+            .resolve_prepared => _ = try db.resolvePrepared(@splat(9), .commit),
+            .prepared_outcome => _ = try db.preparedOutcome(@splat(9)),
+            .forget_prepared => _ = try db.forgetPrepared(@splat(9)),
+            .commit_token => _ = try db.commitToken(),
+            .export_bootstrap => _ = try db.exportBootstrap(unused_path, null),
+            .acknowledge_standby => {
+                const at = try db.historyPosition();
+                try db.acknowledge("s", at, at);
+            },
+            .forget_standby => try db.forgetStandby("s"),
         }
     }
 };
+
+/// A destination that no refused call creates.
+const unused_path = ".zig-cache/tmp/nested-begin-unused.zova";
 
 /// How the caller's transaction starts.
 const Start = enum {
@@ -100,6 +161,15 @@ const Open = struct {
     }
 };
 
+fn expectCallRefused(db: *Database, call: Call, result: anyerror!void) !void {
+    if (call.isBegin()) return expectRefused(db, result);
+    try testing.expectError(error.ObjectTransactionActive, result);
+    try testing.expect(inTransaction(db));
+    const detail = filesystem.takeDetail(error.ObjectTransactionActive) orelse return error.TestExpectedDetail;
+    try testing.expect(std.mem.indexOf(u8, detail, "inside an open transaction") != null);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, unused_path, .{}));
+}
+
 fn expectRefused(db: *Database, result: anyerror!void) !void {
     try testing.expectError(error.SqliteError, result);
     try testing.expect(inTransaction(db));
@@ -119,8 +189,9 @@ fn createTables(path: [:0]const u8, protocol: Database.CommitProtocol) !Database
     return db;
 }
 
-test "a call that begins a transaction leaves the caller's open one intact" {
-    for (protocols) |protocol| {
+test "a call that needs no transaction open leaves the caller's intact" {
+    for ([_]struct { Database.CommitProtocol, bool }{ .{ .plain_wal, false }, .{ .cwal, false }, .{ .cwal, true } }) |set| {
+        const protocol, const replicated = set;
         if (protocol == .cwal and !cwal_set.available) continue;
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -128,12 +199,14 @@ test "a call that begins a transaction leaves the caller's open one intact" {
         const path = try test_support.testingDbPath(&buffer, tmp.sub_path[0..], "nested.zova");
         var db = try createTables(path, protocol);
         defer db.deinit();
+        if (replicated) try db.enableReplication(.{});
         var other = try Database.open(path);
         defer other.deinit();
         try other.setBusyTimeout(1);
 
         for (std.enums.values(Start)) |start| for (std.enums.values(Call)) |call| {
-            errdefer std.debug.print("{s}: {s} inside {s}\n", .{ @tagName(protocol), @tagName(call), @tagName(start) });
+            if (!call.runsOn(&db)) continue;
+            errdefer std.debug.print("{s}, replicated {}: {s} inside {s}\n", .{ @tagName(protocol), replicated, @tagName(call), @tagName(start) });
             try db.exec("delete from t");
             const build = (try db.startIndexBuild(testing.allocator, "create index ix on indexed(v)", .{}, null)).?;
             defer build.deinit();
@@ -144,7 +217,7 @@ test "a call that begins a transaction leaves the caller's open one intact" {
             try db.exec("insert into t values (2)");
             const before: Open = .of(&db);
 
-            try expectRefused(&db, call.run(&db, build));
+            try expectCallRefused(&db, call, call.run(&db, build));
             try testing.expectEqualDeep(before, Open.of(&db));
             // The transaction still holds main against another writer.
             try testing.expectError(error.Busy, other.beginImmediate());
@@ -241,7 +314,7 @@ test "a refused begin on a reader keeps its snapshot" {
             if (protocol == .cwal and call == .begin_immediate)
                 try testing.expectError(error.ReadOnly, refused)
             else
-                try expectRefused(&reader, refused);
+                try expectCallRefused(&reader, call, refused);
             try writer.exec("insert into t values (1)");
             try testing.expectEqual(@as(i64, 0), try test_support.testingCount(&reader, "select count(*) from t"));
             try start.commit(&reader);
@@ -291,4 +364,32 @@ test "a transaction can still be prepared after a refused begin" {
     try db.prepareTransaction(xid);
     _ = try db.resolvePrepared(xid, .commit);
     try testing.expectEqual(@as(i64, 1), try test_support.testingCount(&db, "select count(*) from t"));
+}
+
+// A query that runs in autocommit mode is not an open transaction, although
+// on a CWAL set SQLite's autocommit flag is off while it runs. A call that
+// writes then returns `Misuse` there: it cannot begin inside the query's read.
+test "a query running in autocommit mode is not reported as a transaction" {
+    for (protocols) |protocol| {
+        if (protocol == .cwal and !cwal_set.available) continue;
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try test_support.testingDbPath(&buffer, tmp.sub_path[0..], "query.zova");
+        var db = try createTables(path, protocol);
+        defer db.deinit();
+        // UNIQUE: the first step does not end the build. SQLite refuses the
+        // last one, which drops a temp table, while a query runs.
+        const build = (try db.startIndexBuild(testing.allocator, "create unique index ix on indexed(v)", .{}, null)).?;
+        defer build.deinit();
+        for ([_]Call{ .set_budgets, .status, .index_step }) |call| {
+            errdefer std.debug.print("{s}: {s}\n", .{ @tagName(protocol), @tagName(call) });
+            var query = try db.prepare("select v from indexed order by id");
+            defer query.deinit();
+            try testing.expectEqual(sqlite.Step.row, try query.step());
+            if (protocol == .cwal and call != .status) {
+                try testing.expectError(error.Misuse, call.run(&db, build));
+            } else try call.run(&db, build);
+        }
+    }
 }

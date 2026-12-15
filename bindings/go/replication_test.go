@@ -228,7 +228,7 @@ func TestCommitTokensRoundTripAndNameTheHistory(t *testing.T) {
 	}
 	must(t, db.Exec("begin; insert into rows values (2)"))
 	_, err = db.CommitToken()
-	wantStatus(t, err, StatusMisuse, "a token inside a transaction")
+	wantStatus(t, err, StatusObjectTransactionActive, "a token inside a transaction")
 	must(t, db.Exec("commit"))
 }
 

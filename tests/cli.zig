@@ -3687,6 +3687,16 @@ test "cli replication token and standby promote (#366)" {
     var create = try runCli(&.{ "zova", "replication", "standby", "create", standby_path, bootstrap });
     defer create.deinit();
     try std.testing.expectEqual(@as(u8, 0), create.code);
+    // The status commands on a standby: change tracking is the source's.
+    for ([_][]const []const u8{ &.{ "zova", "tracking", "status", standby_path }, &.{ "zova", "tracking", "status", standby_path, "t" } }) |args| {
+        var tracking = try runCli(args);
+        defer tracking.deinit();
+        try std.testing.expect(tracking.code != 0);
+        try expectContains(tracking.stderr, "tracking status: operation failed: ReplicationStandby");
+    }
+    var builds = try runCli(&.{ "zova", "index", "status", standby_path });
+    defer builds.deinit();
+    try std.testing.expectEqual(@as(u8, 0), builds.code);
     var promoted = try runCli(&.{ "zova", "replication", "standby", "promote", "--json", standby_path });
     defer promoted.deinit();
     try std.testing.expectEqual(@as(u8, 0), promoted.code);

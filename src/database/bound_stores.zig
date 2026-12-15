@@ -531,6 +531,22 @@ pub fn hasActiveTransaction(db: *sqlite.Database) bool {
         sqlite.c.sqlite3_txn_state(db.handle, null) != sqlite.c.SQLITE_TXN_NONE;
 }
 
+/// Whether the caller has a transaction open. The read a CWAL set opens for
+/// a query in autocommit mode is not the caller's.
+pub fn inCallerTransaction(db: *sqlite.Database) bool {
+    return sqlite.c.sqlite3_get_autocommit(db.handle) == 0 and !sqlite.inStatementRead(db.handle);
+}
+
+/// The refusal of a Zova call that cannot run while `db` has a transaction
+/// open, the caller's or a running query's.
+pub fn transactionActive(db: *sqlite.Database) error{ObjectTransactionActive} {
+    if (inCallerTransaction(db))
+        filesystem.setDetail(error.ObjectTransactionActive, "this call cannot run inside an open transaction; commit or roll back first", .{})
+    else
+        filesystem.setDetail(error.ObjectTransactionActive, "this call cannot run while a query is running on this handle; reset or finish it first", .{});
+    return error.ObjectTransactionActive;
+}
+
 pub fn rejectReservedZovaNames(db: *sqlite.Database) Error!void {
     var objects = try db.prepare("select name from sqlite_master where name is not null");
     defer objects.deinit();

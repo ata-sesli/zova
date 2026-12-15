@@ -1039,6 +1039,10 @@ typedef struct zova_database_compact_request {
 /*
  * zova_database_backup and zova_database_compact plus progress (see
  * zova_progress_fn). progress may be NULL, which equals the plain call.
+ *
+ * Inside an open transaction zova_database_vacuum, and zova_database_compact
+ * on a set without bound stores, return ZOVA_OBJECT_TRANSACTION_ACTIVE and
+ * change nothing.
  */
 typedef struct zova_database_backup_progress_request {
     zova_database *db;
@@ -1303,8 +1307,8 @@ typedef struct zova_database_set_commit_protocol_request {
  * segments only it held are reclaimed. An unknown name is not an error.
  *
  * Export, acknowledge and forget need a read-write handle (ZOVA_READ_ONLY)
- * outside a transaction (ZOVA_MISUSE) on a set with replication
- * (ZOVA_MISUSE). Retention is bounded by retention_limit_bytes (0: 4 GiB)
+ * outside a transaction (ZOVA_OBJECT_TRANSACTION_ACTIVE) on a set with
+ * replication (ZOVA_MISUSE). Retention is bounded by retention_limit_bytes (0: 4 GiB)
  * and reclaims whole 64 MiB segments: under the invalidate policy the
  * history keeps at most the limit or the segment holding the last cut,
  * whichever is more, and expires the standbys that still need older
@@ -1362,9 +1366,9 @@ typedef struct zova_database_set_commit_protocol_request {
  * It is ZOVA_REPLICATION_TOKEN_LEN opaque, portable bytes: a token taken in
  * one process can be stored or sent to another process or machine and
  * waited on by any standby of the same history. Taking a token adds no
- * work to commits. A read-only handle may take one; inside an open
- * transaction, or on a set without replication, the call returns
- * ZOVA_MISUSE. On an invalidated history it returns
+ * work to commits. A read-only handle may take one. Inside an open
+ * transaction the call returns ZOVA_OBJECT_TRANSACTION_ACTIVE, and on a set
+ * without replication ZOVA_MISUSE. On an invalidated history it returns
  * ZOVA_REPLICATION_HISTORY_INVALIDATED or
  * ZOVA_REPLICATION_HISTORY_DISCONTINUITY. k 0 means no replication envelope
  * is needed yet; right after an enable k is 1, since the enable's reopen
@@ -1600,11 +1604,13 @@ typedef struct zova_replication_token {
  * refused while it exists and only the original installation can resolve
  * it.
  *
- * Every call but prepared_outcome and prepared_list needs a writer handle;
- * all return ZOVA_MISUSE inside an open transaction (prepare: outside a
- * preparable one), ZOVA_INVALID_ARGUMENT for a NULL or all-zero xid,
- * ZOVA_MISUSE on a set without CWAL and ZOVA_REPLICATION_STANDBY on a
- * standby. Prepared transactions need a CWAL set and are not available in
+ * Every call but prepared_outcome and prepared_list needs a writer handle.
+ * Inside an open transaction begin_preparable, resolve_prepared,
+ * prepared_outcome and forget_prepared return
+ * ZOVA_OBJECT_TRANSACTION_ACTIVE; prepare_transaction returns ZOVA_MISUSE
+ * without an open preparable one. The calls return ZOVA_INVALID_ARGUMENT
+ * for a NULL or all-zero xid, ZOVA_MISUSE on a set without CWAL and
+ * ZOVA_REPLICATION_STANDBY on a standby. Prepared transactions need a CWAL set and are not available in
  * the browser build; a native build without CWAL (Windows) returns
  * ZOVA_UNSUPPORTED_ZOVA_VERSION. On a store view (zova_database_store_view),
  * zova_database_begin_preparable and zova_database_prepare_transaction act
@@ -1675,6 +1681,11 @@ typedef struct zova_standby_promote_request {
  * handle except a replication standby tracks the writes it makes; a plain
  * SQLite connection cannot write a tracked table. The browser build does
  * not compile change tracking.
+ *
+ * On a replication standby every call returns ZOVA_REPLICATION_STANDBY: read
+ * the history on the source. Every call but read_tracking_page and
+ * tracking_consumer_expiry runs a transaction of its own; inside the
+ * caller's it returns ZOVA_OBJECT_TRANSACTION_ACTIVE and changes nothing.
  *
  * Budgets bound the retained history: past one, the oldest revisions are
  * dropped and the consumers still needing them expire
@@ -1858,8 +1869,9 @@ typedef struct zova_database_tracking_status_request {
  * partial index only where its coverage implies their WHERE; the index is
  * complete, and UNIQUE, only when the build ends. Tables in another member
  * (a bound store, an attached or temp database) return
- * ZOVA_INVALID_ARGUMENT before anything is written; so does a call inside
- * an open transaction. A read-only handle (a replication standby is one)
+ * ZOVA_INVALID_ARGUMENT before anything is written. Inside an open
+ * transaction start, resume, cancel_index_build and a step return
+ * ZOVA_OBJECT_TRANSACTION_ACTIVE and write nothing. A read-only handle (a replication standby is one)
  * returns ZOVA_READ_ONLY before anything is written. The browser build
  * does not compile online index builds.
  *

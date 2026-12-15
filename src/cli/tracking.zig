@@ -98,6 +98,9 @@ pub fn trackingCommand(
         const status = db.trackingStatus(allocator, table, .{}) catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
         try statuses.append(allocator, status);
     } else {
+        // Refused on a standby with or without a table, tracked or not.
+        const standby = zova.replication.Standby.readPositions(allocator, path) catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+        if (standby != null) return operationalErrorFormat(stderr, command, parsed.format, error.ReplicationStandby);
         const names = trackedTables(allocator, &db) catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
         defer {
             for (names) |name| allocator.free(name);

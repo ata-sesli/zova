@@ -292,7 +292,7 @@ fn commit_tokens_round_trip_and_name_the_history() {
     db.exec("begin; insert into rows values (2)").unwrap();
     assert_eq!(
         db.commit_token().unwrap_err().status(),
-        Some(Status::Misuse)
+        Some(Status::ObjectTransactionActive)
     );
     db.exec("commit").unwrap();
 }

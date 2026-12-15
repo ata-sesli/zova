@@ -211,7 +211,7 @@ describe("replication", () => {
       db.exec("insert into rows values (1)");
       expect(db.commitToken().position().k).toBe(1);
       db.exec("begin; insert into rows values (2)");
-      expect(caught(() => db.commitToken()).code).toBe("ZOVA_MISUSE");
+      expect(caught(() => db.commitToken()).code).toBe("ZOVA_OBJECT_TRANSACTION_ACTIVE");
       db.exec("commit");
     } finally {
       db.close();

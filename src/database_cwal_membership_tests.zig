@@ -1557,8 +1557,8 @@ test "public prepared transactions: prepare, outcome, list, resolve with retries
     try std.testing.expectError(error.Misuse, db.prepareTransaction(never));
     try db.begin();
     try std.testing.expectError(error.Misuse, db.prepareTransaction(never));
-    try std.testing.expectError(error.Misuse, db.resolvePrepared(never, .commit));
-    try std.testing.expectError(error.Misuse, db.beginPreparable(.{ .writes = &.{.main} }));
+    try std.testing.expectError(error.ObjectTransactionActive, db.resolvePrepared(never, .commit));
+    try std.testing.expectError(error.ObjectTransactionActive, db.beginPreparable(.{ .writes = &.{.main} }));
     try db.rollback();
     try std.testing.expectError(error.InvalidArgument, db.beginPreparable(.{ .reads = &.{.main} }));
     try std.testing.expectError(error.BoundStoreNotFound, db.beginPreparable(.{ .writes = &.{.{ .store = .{ .kind = .graph, .name = "nowhere" } }} }));

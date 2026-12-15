@@ -352,8 +352,9 @@ impl Database {
 
     /// A [`CommitToken`] for every commit finished on the set so far, on any
     /// handle. Adds no work to commits; a read-only handle may take one.
-    /// Inside an open transaction, or on a set without replication, fails
-    /// with [`crate::Status::Misuse`]; on an invalidated history with
+    /// Inside an open transaction, fails with
+    /// [`crate::Status::ObjectTransactionActive`]; on a set without
+    /// replication with [`crate::Status::Misuse`]; on an invalidated history with
     /// [`crate::Status::ReplicationHistoryInvalidated`] or
     /// [`crate::Status::ReplicationHistoryDiscontinuity`].
     pub fn commit_token(&mut self) -> Result<CommitToken> {
@@ -382,7 +383,8 @@ impl Database {
     /// forgotten; without one, register it with [`Database::acknowledge`]
     /// before a later cut starts a new segment. After an error the files it
     /// wrote are removed. Needs a read-write handle
-    /// ([`crate::Status::ReadOnly`]) outside a transaction, on a set with
+    /// ([`crate::Status::ReadOnly`]) outside a transaction
+    /// ([`crate::Status::ObjectTransactionActive`]), on a set with
     /// replication ([`crate::Status::Misuse`]).
     pub fn export_bootstrap(
         &mut self,

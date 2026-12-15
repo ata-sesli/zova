@@ -8,6 +8,7 @@ const std = @import("std");
 const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const filesystem = @import("database/filesystem.zig");
 const replication = @import("replication.zig");
 const replication_export = if (cwal_set.available) @import("replication_export.zig") else struct {};
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
@@ -201,7 +202,7 @@ test "export: refusals; a failed export leaves nothing" {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const other = try testingDbPath(&buffer, tmp.sub_path[0..], "other");
     try db.exec("begin");
-    try testing.expectError(error.Misuse, db.exportBootstrap(other, null));
+    try testing.expectError(error.ObjectTransactionActive, db.exportBootstrap(other, null));
     try db.exec("rollback");
     try testing.expect(!exists(other));
     // A read-only handle.
@@ -250,6 +251,44 @@ fn commitAndWaitForProducer() anyerror!void {
         sleepMs(5);
     }
     hook_k = before + 1;
+}
+
+test "every tracking call on a standby fails with ReplicationStandby" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp.sub_path);
+    {
+        var source = try open(set.main);
+        defer source.deinit();
+        _ = try source.exportBootstrap(set.bootstrap, null);
+    }
+    try replication.Standby.create(set.standby, set.bootstrap);
+    var db = try Database.openWithOptions(set.standby, .{ .read_only = true });
+    defer db.deinit();
+    const refused = error.ReplicationStandby;
+    const a = testing.allocator;
+    for ([_]bool{ false, true }) |in_transaction| {
+        if (in_transaction) try db.begin();
+        try testing.expectError(refused, db.trackTable("t", .{ .keys = 1, .bytes = 1 }));
+        const detail = filesystem.takeDetail(refused) orelse return error.TestExpectedDetail;
+        try testing.expect(std.mem.indexOf(u8, detail, "use the source") != null);
+        try testing.expectError(refused, db.untrackTable("t"));
+        try testing.expectError(refused, db.setTrackingBudgets("t", .{ .keys = 1, .bytes = 1 }));
+        try testing.expectError(refused, db.registerTrackingConsumer("t", "c", .{}));
+        try testing.expectError(refused, db.unregisterTrackingConsumer("t", "c"));
+        try testing.expectError(refused, db.trackingConsumerExpiry("t", "c"));
+        try testing.expectError(refused, db.readTrackingPage(a, "t", "c", null, .{}));
+        try testing.expectError(refused, db.acknowledgeTracking("t", "c", 0));
+        try testing.expectError(refused, db.maintainTracking("t"));
+        try testing.expectError(refused, db.resetTracking("t"));
+        try testing.expectError(refused, db.trackingStatus(a, "t", .{}));
+        // A build writes, and its status is an ordinary read.
+        try testing.expectError(error.ReadOnly, db.startIndexBuild(a, "create index ix on t(x)", .{}, null));
+        try testing.expectEqual(@as(usize, 0), (try db.listIndexBuilds(a)).len);
+        if (in_transaction) try db.commit();
+    }
 }
 
 test "export: a producer cuts k+1 while the export copies; the standby receives k+1 onward" {

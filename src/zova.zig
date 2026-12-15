@@ -1728,7 +1728,7 @@ pub const Database = struct {
         }
         const reopen = self.reopen orelse return error.Misuse;
         if (reopen.options.read_only) return error.ReadOnly;
-        if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return error.ObjectTransactionActive;
+        if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
         self.kv_statements.deinit();
         self.kv_statements = .{};
         self.idle_statements.deinit();
@@ -2019,13 +2019,14 @@ pub const Database = struct {
     /// the standby with `acknowledge` before a later cut starts a new
     /// segment. After an error the files it wrote are removed; a crash leaves `dest_dir` without `position`, which
     /// `Standby.create` refuses (`ReplicationNeedsBootstrap`): delete it
-    /// and export again. Autocommit only (`Misuse` inside a transaction);
-    /// `ReadOnly` on a read-only handle; `Misuse` on a set without
+    /// and export again. Autocommit only (`ObjectTransactionActive` inside a
+    /// transaction); `ReadOnly` on a read-only handle; `Misuse` on a set without
     /// replication.
     pub fn exportBootstrap(self: *Database, dest_dir: []const u8, standby_name: ?[]const u8) Error!replication.Position {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         if (self.reopen) |reopen| if (reopen.options.read_only) return error.ReadOnly;
         const conn = self.cwal_conn orelse return error.Misuse;
+        try self.refuseActiveTransaction();
         const p = try cwal_set.exportBootstrap(conn, dest_dir, standby_name);
         return .{ .history_id = p.history_id, .k = p.k };
     }
@@ -2044,26 +2045,26 @@ pub const Database = struct {
     /// when retention expired the standby or the history no longer holds
     /// the envelope after `received` (bootstrap it again, or
     /// `forgetStandby`); `InvalidArgument` for a position past the last cut,
-    /// `applied` past `received`, a bad name, or a 33rd name. `Misuse`
-    /// inside a transaction or on a set without replication; `ReadOnly` on
-    /// a read-only handle.
+    /// `applied` past `received`, a bad name, or a 33rd name.
+    /// `ObjectTransactionActive` inside a transaction; `Misuse` on a set
+    /// without replication; `ReadOnly` on a read-only handle.
     pub fn acknowledge(self: *Database, standby_name: []const u8, received: replication.Position, applied: replication.Position) Error!void {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         if (self.reopen) |reopen| if (reopen.options.read_only) return error.ReadOnly;
         const conn = self.cwal_conn orelse return error.Misuse;
-        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        try self.refuseActiveTransaction();
         try cwal_set.acknowledge(conn, standby_name, .{ .history_id = received.history_id, .k = received.k }, .{ .history_id = applied.history_id, .k = applied.k });
     }
 
     /// Stop retaining history for standby `standby_name` (#364); the
     /// segments only it held are reclaimed. An unknown name changes
-    /// nothing. `Misuse` inside a transaction or on a set without
-    /// replication; `ReadOnly` on a read-only handle.
+    /// nothing. `ObjectTransactionActive` inside a transaction; `Misuse` on
+    /// a set without replication; `ReadOnly` on a read-only handle.
     pub fn forgetStandby(self: *Database, standby_name: []const u8) Error!void {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         if (self.reopen) |reopen| if (reopen.options.read_only) return error.ReadOnly;
         const conn = self.cwal_conn orelse return error.Misuse;
-        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        try self.refuseActiveTransaction();
         try cwal_set.forgetStandby(conn, standby_name);
     }
 
@@ -2083,15 +2084,15 @@ pub const Database = struct {
     /// history's state lock; nothing is recorded per commit. `k` 0 means
     /// no replication envelope is needed yet; right after an enable `k` is
     /// 1, since the enable's reopen adopts the new history in main, the
-    /// history's first commit (#402). `Misuse` inside an open
-    /// transaction (its writes are not committed) and on a set without
-    /// replication. A read-only handle may ask too. Once the history is
+    /// history's first commit (#402). `ObjectTransactionActive` inside an
+    /// open transaction (its writes are not committed); `Misuse` on a set
+    /// without replication. A read-only handle may ask too. Once the history is
     /// invalidated, `ReplicationHistoryInvalidated` or
     /// `ReplicationHistoryDiscontinuity`, since no further cut comes.
     pub fn commitToken(self: *Database) Error!replication.Token {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const conn = self.cwal_conn orelse return error.Misuse;
-        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        try self.refuseActiveTransaction();
         const p = try cwal_set.commitToken(conn);
         return .{ .history_id = p.history_id, .k = p.k };
     }
@@ -2122,10 +2123,21 @@ pub const Database = struct {
 
     fn trackerFor(self: *Database) Error!*change_tracking.Tracker {
         if (comptime !change_tracking.available) return error.UnsupportedZovaVersion;
+        if (self.cwal_conn) |conn| if (cwal_set.isStandby(conn)) {
+            filesystem.setDetail(error.ReplicationStandby, "change tracking is not available on a replication standby: use the source", .{});
+            return error.ReplicationStandby;
+        };
         if (self.tracker) |t| return t;
         if (self.tracker_error) |err| return err;
         filesystem.setDetail(error.Misuse, "change tracking is detached from this handle", .{});
         return error.Misuse;
+    }
+
+    /// The tracker, for a call that runs a transaction of its own.
+    fn trackerOutsideTransaction(self: *Database) Error!*change_tracking.Tracker {
+        const t = try self.trackerFor();
+        try self.refuseCallerTransaction();
+        return t;
     }
 
     fn trackedId(self: *Database, t: *change_tracking.Tracker, table: []const u8) Error!change_tracking.Id {
@@ -2134,16 +2146,20 @@ pub const Database = struct {
     }
 
     /// Start tracking `table` in `main`: every committed change to it from
-    /// now on is logged by key. Runs its own transaction.
+    /// now on is logged by key. Runs its own transaction, as every tracking
+    /// call but a page and an expiry read does: inside the caller's, these
+    /// fail with `ObjectTransactionActive` and change nothing. On a
+    /// replication standby every tracking call fails with
+    /// `ReplicationStandby`.
     pub fn trackTable(self: *Database, table: []const u8, budgets: TrackingBudgets) Error!void {
-        const t = try self.trackerFor();
+        const t = try self.trackerOutsideTransaction();
         _ = t.track(table, budgets) catch |err| return tracking_api.mapError(err);
     }
 
     /// Stop tracking `table`, removing its history and consumers. Also
     /// removes an orphan's history, named by the name it was tracked under.
     pub fn untrackTable(self: *Database, table: []const u8) Error!void {
-        const t = try self.trackerFor();
+        const t = try self.trackerOutsideTransaction();
         const id = try self.trackedId(t, table);
         t.untrack(id) catch |err| return tracking_api.mapError(err);
     }
@@ -2151,7 +2167,7 @@ pub const Database = struct {
     /// Replace `table`'s budgets; they are enforced at once, within the
     /// bounded cleanup, and by every later transaction.
     pub fn setTrackingBudgets(self: *Database, table: []const u8, budgets: TrackingBudgets) Error!void {
-        const t = try self.trackerFor();
+        const t = try self.trackerOutsideTransaction();
         const id = try self.trackedId(t, table);
         t.setBudgets(id, budgets, tracking_api.nowMs()) catch |err| return tracking_api.mapError(err);
     }
@@ -2162,14 +2178,14 @@ pub const Database = struct {
     /// consumer to the head and invalidates its cursors.
     pub fn registerTrackingConsumer(self: *Database, table: []const u8, consumer: []const u8, options: TrackingConsumerOptions) Error!i64 {
         try tracking_api.checkConsumer(consumer);
-        const t = try self.trackerFor();
+        const t = try self.trackerOutsideTransaction();
         const id = try self.trackedId(t, table);
         return t.register(id, consumer, options, tracking_api.nowMs()) catch |err| tracking_api.mapError(err);
     }
 
     pub fn unregisterTrackingConsumer(self: *Database, table: []const u8, consumer: []const u8) Error!void {
         try tracking_api.checkConsumer(consumer);
-        const t = try self.trackerFor();
+        const t = try self.trackerOutsideTransaction();
         const id = try self.trackedId(t, table);
         t.unregister(id, consumer) catch |err| return tracking_api.mapError(err);
     }
@@ -2198,7 +2214,7 @@ pub const Database = struct {
     /// or lease and reclaims history no consumer needs, within bounds.
     pub fn acknowledgeTracking(self: *Database, table: []const u8, consumer: []const u8, revision: i64) Error!void {
         try tracking_api.checkConsumer(consumer);
-        const t = try self.trackerFor();
+        const t = try self.trackerOutsideTransaction();
         const id = try self.trackedId(t, table);
         t.ack(id, consumer, revision, tracking_api.nowMs()) catch |err| return tracking_api.mapError(err);
     }
@@ -2207,7 +2223,7 @@ pub const Database = struct {
     /// expiry, budget enforcement and reclamation. Returns whether more
     /// work remains.
     pub fn maintainTracking(self: *Database, table: []const u8) Error!bool {
-        const t = try self.trackerFor();
+        const t = try self.trackerOutsideTransaction();
         const id = try self.trackedId(t, table);
         const progress = t.maintain(id, tracking_api.nowMs()) catch |err| return tracking_api.mapError(err);
         return progress.more;
@@ -2216,7 +2232,7 @@ pub const Database = struct {
     /// Discard `table`'s history: a new incarnation; every consumer must
     /// register again (`TrackingIncarnationChanged`).
     pub fn resetTracking(self: *Database, table: []const u8) Error!void {
-        const t = try self.trackerFor();
+        const t = try self.trackerOutsideTransaction();
         const id = try self.trackedId(t, table);
         t.reset(id) catch |err| return tracking_api.mapError(err);
     }
@@ -2224,7 +2240,7 @@ pub const Database = struct {
     /// `table`'s tracking status, read in one transaction. The caller
     /// frees it (`deinit`).
     pub fn trackingStatus(self: *Database, allocator: std.mem.Allocator, table: []const u8, options: TrackingStatusOptions) Error!TrackingStatus {
-        const t = try self.trackerFor();
+        const t = try self.trackerOutsideTransaction();
         const id = try self.trackedId(t, table);
         var st = t.status(allocator, id) catch |err| return tracking_api.mapError(err);
         errdefer st.deinit(allocator);
@@ -2258,8 +2274,9 @@ pub const Database = struct {
     /// Start building the index of `sql`, one CREATE [UNIQUE] INDEX
     /// statement on a table of `main`. Null for IF NOT EXISTS when the
     /// index exists. The start creates the empty index and the build's
-    /// state; `IndexBuild.step` does the rest. Runs its own transactions;
-    /// the caller has none open. A unique build refused at its first
+    /// state; `IndexBuild.step` does the rest. Runs its own transactions:
+    /// inside the caller's, it fails with `ObjectTransactionActive`, as do a
+    /// resume, a cancel and a step. A unique build refused at its first
     /// snapshot fails with `Constraint` and leaves nothing; `violation`,
     /// when given, then receives the duplicate key, which the caller frees
     /// (`IndexBuildViolation.deinit` with `allocator`).
@@ -2317,7 +2334,7 @@ pub const Database = struct {
             filesystem.setDetail(error.Misuse, "replication needs a CWAL set; enable CWAL first", .{});
             return error.Misuse;
         }
-        if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return error.ObjectTransactionActive;
+        if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
         self.kv_statements.deinit();
         self.kv_statements = .{};
         self.idle_statements.deinit();
@@ -2542,8 +2559,8 @@ pub const Database = struct {
     /// outside `scope` fails. Inside it, ordinary Zova calls and SQL run
     /// as in any transaction; `commit` and `rollback` end it as usual.
     ///
-    /// `Misuse` on a set without CWAL or inside an open transaction,
-    /// `ReadOnly` on a read-only handle, `ReplicationStandby` on a standby,
+    /// `Misuse` on a set without CWAL, `ObjectTransactionActive` inside an
+    /// open transaction, `ReadOnly` on a read-only handle, `ReplicationStandby` on a standby,
     /// `PrepareReplicated` on a replication-enabled set (until R5),
     /// `InvalidArgument` without a write, and `BoundStoreNotFound` for a
     /// store that is not bound.
@@ -2551,7 +2568,7 @@ pub const Database = struct {
         const conn = try self.preparedConn(true);
         try refuseReplicated(conn);
         if (scope.writes.len == 0) return error.InvalidArgument;
-        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        try self.refuseActiveTransaction();
         var footprint: Footprint = .{};
         for (scope.writes) |member| {
             const f = Footprint.member(try self.preparedSlot(member));
@@ -2621,11 +2638,11 @@ pub const Database = struct {
     /// to investigate, not a retryable conflict. Nothing is applied and the
     /// transaction stays prepared and held; an abort still resolves it.
     ///
-    /// `Misuse` inside an open transaction, `ReadOnly` on a read-only
+    /// `ObjectTransactionActive` inside an open transaction, `ReadOnly` on a read-only
     /// handle, `InvalidArgument` for an all-zero id.
     pub fn resolvePrepared(self: *Database, xid: PreparedXid, decision: PreparedDecision) Error!PreparedResolution {
         const conn = try self.preparedConn(true);
-        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        try self.refuseActiveTransaction();
         if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
         const resolution = try cwal_set.resolvePrepared(conn, xid, decision == .commit);
         // A hold on main deferred history adoption (#402); the resolution
@@ -2637,10 +2654,11 @@ pub const Database = struct {
     }
 
     /// The outcome of prepared transaction `xid` (#410), read at one cut.
-    /// A read-only handle may ask. `Misuse` inside an open transaction.
+    /// A read-only handle may ask. `ObjectTransactionActive` inside an open
+    /// transaction.
     pub fn preparedOutcome(self: *Database, xid: PreparedXid) Error!PreparedOutcome {
         const conn = try self.preparedConn(false);
-        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        try self.refuseActiveTransaction();
         if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
         return cwal_set.preparedOutcome(conn, xid);
     }
@@ -2659,7 +2677,7 @@ pub const Database = struct {
     /// resolution of the old transaction could not be told apart.
     pub fn forgetPrepared(self: *Database, xid: PreparedXid) Error!bool {
         const conn = try self.preparedConn(true);
-        if (hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        try self.refuseActiveTransaction();
         if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
         return cwal_set.forgetPrepared(conn, xid);
     }
@@ -2729,8 +2747,10 @@ pub const Database = struct {
     /// This method is a thin SQLite wrapper for applications that deliberately
     /// want SQLite to rebuild the database file and potentially shrink it.
     /// On a CWAL set it rebuilds main only, as one single-file commit, and
-    /// fails with `ReadOnly` on a reader.
+    /// fails with `ReadOnly` on a reader. `ObjectTransactionActive` inside a
+    /// transaction.
     pub fn vacuum(self: *Database) Error!void {
+        try self.refuseCallerTransaction();
         const conn = self.cwal_conn orelse return self.exec("vacuum");
         try cwal_set.beginVacuum(conn, false);
         defer cwal_set.endVacuum(conn);
@@ -3073,6 +3093,7 @@ pub const Database = struct {
             return;
         }
 
+        try self.refuseCallerTransaction();
         // `VACUUM INTO` cannot report pages as it copies: report its start and end.
         const pages = try schemaPageCount(&self.sqlite_db, "main");
         try ProgressCallback.emit(options.progress, .{ .phase = .copy, .member = .main, .done = 0, .total = pages });
@@ -3112,7 +3133,7 @@ pub const Database = struct {
     /// call owns its step boundaries.
     pub fn reclaimSpace(self: *Database, options: ReclaimOptions) Error!ReclaimResult {
         if (options.step_pages == 0) return error.InvalidArgument;
-        if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return error.ObjectTransactionActive;
+        if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
 
         const reclaim = @import("database/reclaim.zig");
         var budget = reclaim.Budget.init(options.max_pages);
@@ -3132,7 +3153,7 @@ pub const Database = struct {
     /// `busy` instead of failing the call. Fails with
     /// `ObjectTransactionActive` inside a transaction.
     pub fn checkpoint(self: *Database, mode: CheckpointMode) Error!CheckpointResult {
-        if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return error.ObjectTransactionActive;
+        if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
         var buffer: [max_set_members]wal_mode.Member = undefined;
         var result: CheckpointResult = .{};
         // A CWAL writer checkpoints through the engine; a CWAL reader's
@@ -3872,10 +3893,17 @@ pub const Database = struct {
         }
     }
 
-    fn rejectBoundStoreManagementInsideMainTransaction(self: *Database) Error!void {
-        if (hasActiveTransaction(&self.sqlite_db)) {
-            return error.ObjectTransactionActive;
-        }
+    /// Refuse a call that cannot run while the handle has a transaction or
+    /// a running query open. The transaction stays as it is.
+    fn refuseActiveTransaction(self: *Database) Error!void {
+        if (hasActiveTransaction(&self.sqlite_db)) return transactionActive(&self.sqlite_db);
+    }
+
+    /// Refuse a call that runs transactions of its own inside the caller's.
+    /// A query running in autocommit mode does not stop it, although a CWAL
+    /// set holds a read transaction open for one.
+    fn refuseCallerTransaction(self: *Database) Error!void {
+        if (inCallerTransaction(&self.sqlite_db)) return transactionActive(&self.sqlite_db);
     }
 
     /// A copy of a CWAL set holds every store inline, so it is a plain
@@ -3997,7 +4025,7 @@ pub const Database = struct {
     /// while disabled, §7), no transaction, a read-write main database.
     fn beginStoreManagement(self: *Database) Error!void {
         if (self.cwal_conn != null) return error.Misuse;
-        try self.rejectBoundStoreManagementInsideMainTransaction();
+        try self.refuseActiveTransaction();
         try ensureMainDatabaseRole(&self.sqlite_db);
         try ensureBoundStoreTable(&self.sqlite_db);
         if (sqlite.c.sqlite3_db_readonly(self.sqlite_db.handle, "main") == 1) return error.ReadOnly;
@@ -4135,7 +4163,7 @@ pub const Database = struct {
     /// mutates the store file.
     fn unbindStore(self: *Database, comptime kind: StoreKind, name: []const u8) Error!void {
         if (self.cwal_conn != null) return self.unbindStoreCwal(kind, name);
-        try self.rejectBoundStoreManagementInsideMainTransaction();
+        try self.refuseActiveTransaction();
         var row = (try loadBoundStoreRow(std.heap.c_allocator, &self.sqlite_db, kind, name)) orelse return error.BoundStoreNotFound;
         defer row.deinit(std.heap.c_allocator);
 
@@ -4189,7 +4217,7 @@ pub const Database = struct {
         const storage = StoreStorage(kind);
         // Step 1.
         try self.rejectReplicatedMembershipChange();
-        try self.rejectBoundStoreManagementInsideMainTransaction();
+        try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
         if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;
         try ensureMainDatabaseRole(&self.sqlite_db);
@@ -4310,7 +4338,7 @@ pub const Database = struct {
         const conn = self.cwal_conn.?;
         // Step 1.
         try self.rejectReplicatedMembershipChange();
-        try self.rejectBoundStoreManagementInsideMainTransaction();
+        try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
         if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;
         // Step 2.
@@ -5976,6 +6004,8 @@ const sqliteI64ToU64 = @import("database/metadata.zig").sqliteI64ToU64;
 const copyStoreId = @import("database/bound_stores.zig").copyStoreId;
 
 const hasActiveTransaction = @import("database/bound_stores.zig").hasActiveTransaction;
+const inCallerTransaction = @import("database/bound_stores.zig").inCallerTransaction;
+const transactionActive = @import("database/bound_stores.zig").transactionActive;
 
 const rejectReservedZovaNames = @import("database/bound_stores.zig").rejectReservedZovaNames;
 

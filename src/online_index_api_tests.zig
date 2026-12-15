@@ -109,7 +109,7 @@ test "a target outside main and invalid options are refused before any write" {
     }
     // Inside a caller's transaction.
     try db.begin();
-    try testing.expectError(error.InvalidArgument, db.startIndexBuild(testing.allocator, "create index ix on t(v)", .{}, null));
+    try testing.expectError(error.ObjectTransactionActive, db.startIndexBuild(testing.allocator, "create index ix on t(v)", .{}, null));
     try db.rollback();
     try testing.expectEqual(@as(i64, 0), try int(&db, "select count(*) from sqlite_schema where name = '_zova_index_builds' or name like '_zova_ct_%'"));
     try testing.expectEqual(@as(usize, 0), (try db.listIndexBuilds(testing.allocator)).len);
