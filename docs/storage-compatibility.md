@@ -826,18 +826,24 @@ count, the freelist trunk, freelist count and schema cookie from page 1
 (header offsets 32, 36 and 40), and the first 16 bytes of a BLAKE3 hash. The
 hash covers every page the images replace or the final size removes, in
 ascending page order: first the bytes of each page, then each page's number
-(4, little endian) in the same order. Pages past the base page count, and
+(4, little endian) in the same order. In page 1, bytes 24-27 (file change
+counter) and 92-99 (version-valid-for and SQLite version number) are hashed
+as zeros: a standby's copy may differ from its source in exactly these 12
+bytes (`docs/replication-format.md`), so a promoted standby computes the same
+hash as the source. Every other byte of page 1, and every byte of every other
+page, is hashed as it is. Pages past the base page count, and
 SQLite's pending-byte page, are not hashed. These digests are permanent test
 vectors (4096-byte pages):
 
 | Pages hashed | Base hash |
 | --- | --- |
 | none | `af1349b9f5f9a1a6a0404dea36dcc949` |
-| page 1 with byte `i` = `i mod 251`, then page 7 with every byte `5a` | `90b7aa25eb78c565254069a05ab823da` |
+| page 1 with byte `i` = `i mod 251`, then page 7 with every byte `5a` | `c7186b86f5b9292435770a0cc4782948` |
 
 A sidecar records the hash its prepare computed, and its resolution
-recomputes it, so both must use this layout. Format 16 is unreleased; an
-earlier development build hashed each page's number before its bytes.
+recomputes it, so both must use this layout. Format 16 is unreleased; two
+earlier development layouts differ: one hashed each page's number before its
+bytes, and the next hashed page 1 with its 12 counter bytes (until #416).
 
 Upgrade restriction for development builds: resolve every outstanding
 prepare before replacing a build that predates this layout. A sidecar left

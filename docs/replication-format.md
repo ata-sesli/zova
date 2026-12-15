@@ -107,6 +107,8 @@ whole envelope is published.
 Page 1 bytes 24-27 (file change counter) and 92-99 (version-valid-for and
 SQLite version number) may differ between a source member and its standby copy
 after apply; every other byte is identical (replication report, P-R7, H7).
+The base hash of a prepared transaction reads these 12 bytes as zeros, so
+both nodes compute the same one (`docs/storage-compatibility.md`).
 
 An envelope may carry no page record at all: every entry is a delta without
 page records. Its only change is then its records, or nothing.
@@ -181,7 +183,7 @@ images:
 | 36 | 4 | `base_trunk` | Base identity: page 1's first freelist trunk page |
 | 40 | 4 | `base_free` | Base identity: page 1's freelist page count |
 | 44 | 4 | `base_cookie` | Base identity: page 1's schema cookie |
-| 48 | 16 | `base_hash` | Base identity: the 128-bit hash of the base pages the images replace or remove |
+| 48 | 16 | `base_hash` | Base identity: the 128-bit hash of the base pages the images replace or remove, without page 1's 12 counter bytes |
 | 64 | ... | pages | `page_count` page records, ascending by `pgno` within `1..ntrunc` |
 
 The store and base identities are data: any value is valid here, and the
