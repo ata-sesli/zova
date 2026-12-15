@@ -454,7 +454,7 @@ test "prepare: checkpoints of any mode between prepare and resolution keep the b
 
 fn baseHash(pages: []const []const u8, pgnos: []const u32) [16]u8 {
     var h: cwal.Conn.BaseHasher = .{};
-    for (pages) |p| h.page(p);
+    for (pages, pgnos) |p, pgno| h.page(pgno, p);
     var out: [16]u8 = undefined;
     h.final(pgnos, &out);
     return out;
@@ -478,10 +478,13 @@ test "prepare: the base identity hash is the pages, then their numbers" {
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49 }, &baseHash(&.{}, &.{}));
     // Pages 1 (bytes i % 251) and 7 (all 0x5a).
     const v1 = baseHash(&.{ a, b }, &.{ 1, 7 });
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x90, 0xb7, 0xaa, 0x25, 0xeb, 0x78, 0xc5, 0x65, 0x25, 0x40, 0x69, 0xa0, 0x5a, 0xb8, 0x23, 0xda }, &v1);
-    // The same as one BLAKE3 over a || b || le32(1) || le32(7).
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xc7, 0x18, 0x6b, 0x86, 0xf5, 0xb9, 0x29, 0x24, 0x35, 0x77, 0x0a, 0x0c, 0xc4, 0x78, 0x29, 0x48 }, &v1);
+    // The same as one BLAKE3 over a || b || le32(1) || le32(7), with
+    // bytes 24-27 and 92-99 of page 1 zeroed.
     var flat: [2 * 4096 + 8]u8 = undefined;
     @memcpy(flat[0..4096], a);
+    @memset(flat[24..28], 0);
+    @memset(flat[92..100], 0);
     @memcpy(flat[4096..8192], b);
     std.mem.writeInt(u32, flat[8192..8196], 1, .little);
     std.mem.writeInt(u32, flat[8196..8200], 7, .little);
@@ -491,6 +494,31 @@ test "prepare: the base identity hash is the pages, then their numbers" {
     // Page numbers and order are covered, not only the bytes.
     try std.testing.expect(!std.mem.eql(u8, &v1, &baseHash(&.{ a, b }, &.{ 1, 8 })));
     try std.testing.expect(!std.mem.eql(u8, &v1, &baseHash(&.{ b, a }, &.{ 1, 7 })));
+}
+
+fn isCounterByte(i: usize) bool {
+    return (i >= 24 and i < 28) or (i >= 92 and i < 100);
+}
+
+test "prepare: the base hash ignores exactly page 1's 12 counter bytes" {
+    // The smallest page size, and one larger than a BLAKE3 chunk.
+    for ([_]usize{ 512, 4096 }) |size| {
+        var page: [4096]u8 = vectorPages()[0];
+        const p = page[0..size];
+        const one = baseHash(&.{p}, &.{1});
+        const two = baseHash(&.{p}, &.{2});
+        var ignored: usize = 0;
+        for (p, 0..) |*b, i| {
+            b.* ^= 0xff;
+            defer b.* ^= 0xff;
+            const same = std.mem.eql(u8, &one, &baseHash(&.{p}, &.{1}));
+            try std.testing.expectEqual(isCounterByte(i), same);
+            if (same) ignored += 1;
+            // On any other page the same offsets are data.
+            if (isCounterByte(i)) try std.testing.expect(!std.mem.eql(u8, &two, &baseHash(&.{p}, &.{2})));
+        }
+        try std.testing.expectEqual(@as(usize, 12), ignored);
+    }
 }
 
 test "prepare: without the page numbers, the base hash misses a page moved to another number" {

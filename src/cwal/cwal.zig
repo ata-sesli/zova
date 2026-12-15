@@ -7537,7 +7537,8 @@ pub const Conn = struct {
     /// schema cookie; and a 128-bit hash (BLAKE3, truncated) over the base
     /// content of every page the images replace or remove, in ascending
     /// order, each as its page number (4 bytes, little endian) and its
-    /// bytes (`basePages`). Pages past the base count (newly allocated)
+    /// bytes (`basePages`), page 1 without its change counter fields
+    /// (`BaseHasher`). Pages past the base count (newly allocated)
     /// have no base and are not hashed: resolution requires the count
     /// unchanged. Every field is logical page content (the newest
     /// committed version, through SQLite's pager or the CWAL VFS), so
@@ -7604,11 +7605,26 @@ pub const Conn = struct {
     /// The pages come first so that each starts on a BLAKE3 chunk
     /// boundary: a number before each page made hashing about 3x slower
     /// (#450).
+    ///
+    /// Page 1's bytes 24-27 (file change counter) and 92-99
+    /// (version-valid-for and SQLite version number) count as zero: they
+    /// say which connection wrote last, and a standby's apply sets its own
+    /// (docs/replication-format.md), so a promoted standby would refuse a
+    /// prepare whose base it holds (#416, decision 1). Every other byte is
+    /// hashed as it is.
     pub const BaseHasher = struct {
         h: std.crypto.hash.Blake3 = .init(.{}),
 
-        pub fn page(b: *BaseHasher, bytes: []const u8) void {
-            b.h.update(bytes);
+        pub fn page(b: *BaseHasher, pgno: u32, bytes: []const u8) void {
+            if (pgno != 1 or fault.mutated("base-hash-raw-counters")) return b.h.update(bytes);
+            // One BLAKE3 chunk, so that the rest starts on a boundary.
+            var head: [1024]u8 = undefined;
+            const n = @min(head.len, bytes.len);
+            @memcpy(head[0..n], bytes[0..n]);
+            @memset(head[24..28], 0);
+            @memset(head[92..100], 0);
+            b.h.update(head[0..n]);
+            b.h.update(bytes[n..]);
         }
 
         /// `pgnos`: the numbers of the pages passed to `page`, in order.
@@ -7648,7 +7664,7 @@ pub const Conn = struct {
         var header_read = false;
         for (set.items) |p| {
             try conn.readBase(f, saved, same_gen, wal_fd, p, page);
-            h.page(page);
+            h.page(p, page);
             if (p == 1) {
                 id.setHeader(page);
                 header_read = true;
@@ -7698,7 +7714,7 @@ pub const Conn = struct {
         var h: BaseHasher = .{};
         for (set.items) |p| {
             if (zova_page_read(conn.db, schema.ptr, p, page.ptr, @intCast(page.len)) != c.SQLITE_OK) return error.Io;
-            h.page(page);
+            h.page(p, page);
         }
         h.final(set.items, &id.hash);
         if (id.pages > 0) {
