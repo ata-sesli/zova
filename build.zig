@@ -1118,7 +1118,7 @@ pub fn build(b: *std.Build) void {
         const replicated_prepare_tests = b.addTest(.{
             .name = "test-replicated-prepare",
             .root_module = replicated_prepare_module,
-            .filters = &.{ "replicated_prepare_tests", "replicated_prepare_base_tests" },
+            .filters = &.{ "replicated_prepare_tests", "replicated_prepare_base_tests", "replicated_prepare_reenable_tests" },
         });
         const replicated_prepare_step = b.step("test-replicated-prepare", "Run prepared transactions on replication-enabled sets (#416) with the test-only bypass");
         replicated_prepare_step.dependOn(&b.addRunArtifact(replicated_prepare_tests).step);

@@ -59,10 +59,9 @@ test "bypass: a replication-enabled set prepares and commits, and a standby foll
     try testing.expectEqual(@as(i64, 1), try rows(&reader));
 }
 
-// The bypass lifts the refusal (`Misuse`), but not yet the transition's need
-// to reserve every member, which the prepare's hold denies: enabling over an
-// outstanding prepare is engine work of its own (#416).
-test "bypass: an enable over a prepare passes the refusal, is Busy on the hold and changes nothing" {
+// Without the bypass an enable over an outstanding prepare is `Misuse`.
+// What it does to the prepare: `replicated_prepare_reenable_tests.zig`.
+test "bypass: an enable over a prepare passes the refusal, and the prepare resolves afterwards" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -73,12 +72,10 @@ test "bypass: an enable over a prepare passes the refusal, is Busy on the hold a
     try db.exec("create table t(x, y)");
     const xid: zova.PreparedXid = @splat(0x12);
     try prepare(&db, xid);
-    try testing.expectError(error.Busy, db.enableReplication(.{}));
-    try testing.expect(!cwal_set.replicationEnabled(db.cwal_conn.?));
+    try db.enableReplication(.{});
+    try testing.expect(cwal_set.replicationEnabled(db.cwal_conn.?));
     try testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(xid));
     try testing.expectEqual(@as(i64, 0), try rows(&db));
     try testing.expectEqual(zova.PreparedOutcome.committed, (try db.resolvePrepared(xid, .commit)).outcome);
     try testing.expectEqual(@as(i64, 1), try rows(&db));
-    try db.enableReplication(.{});
-    try testing.expect(cwal_set.replicationEnabled(db.cwal_conn.?));
 }

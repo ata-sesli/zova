@@ -1616,6 +1616,7 @@ pub const Database = struct {
                 filesystem.setDetail(error.CommitSetNeedsRepair, "an enable or disable of replication was interrupted; open the set read-write once, with no other handle open, to roll it back", .{});
                 return error.CommitSetNeedsRepair;
             }
+            if (cwal_set.mutated("reenable-before-rollback")) try cwal_set.translatePrepares(conn);
             try cwal_set.finishReplicationTransition(conn, &raw);
         }
 
@@ -1624,6 +1625,9 @@ pub const Database = struct {
         if (!cwal_set.isStandby(conn)) try cwal_set.finishPromotion(conn);
         // A copied, restored or moved set is a new node (#402).
         try cwal_set.checkInstallation(conn);
+        // Prepares made before the history take its identities (#416),
+        // before this handle can resolve, cut or export.
+        try cwal_set.translatePrepares(conn);
         try enableForeignKeys(&raw);
         // Validate in one read transaction: outside one, each statement
         // would begin its own read of every member (#303).
@@ -1900,7 +1904,8 @@ pub const Database = struct {
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
         cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings()) catch |err| {
-            if (err != error.Busy) self.sqlite_db.setQueryOnly(true) catch {};
+            // Refused before anything changed: the handle stays writable.
+            if (err != error.Busy and err != error.PreparedMemberChanged) self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
         try self.reopenAfterTransition(path, reopen);
