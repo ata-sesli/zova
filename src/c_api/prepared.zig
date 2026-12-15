@@ -66,14 +66,15 @@ const Token = struct {
     /// Also what a failed call reports: 0 would claim that the set has no
     /// history, which a failure does not show.
     const unavailable: Token = .{ .state = types.ZOVA_PREPARED_TOKEN_UNAVAILABLE };
-};
 
-/// R5 (#418), until the engine returns tokens: a set without a history has
-/// none to give; any other has one that this build cannot name.
-fn placeholderToken(db: *const zova.Database) Token {
-    if (@hasField(zova.PreparedResolution, "token")) @compileError("the engine returns prepare and resolution tokens: use them");
-    return if (db.replicationEnabled()) .unavailable else .{ .state = types.ZOVA_PREPARED_TOKEN_NOT_REPLICATED };
-}
+    fn of(token: zova.PreparedToken) Token {
+        return switch (token) {
+            .not_replicated => .{ .state = types.ZOVA_PREPARED_TOKEN_NOT_REPLICATED },
+            .available => |t| .{ .state = types.ZOVA_PREPARED_TOKEN_AVAILABLE, .token = .{ .bytes = t.encode() } },
+            .unavailable => .unavailable,
+        };
+    }
+};
 
 pub fn zova_database_prepare_transaction(db: ?*zova_database, xid: ?*const zova_prepared_xid, out_token: ?*zova_replication_token, out_token_state: ?*u32) callconv(.c) zova_status {
     if (out_token) |out| out.* = .{};
@@ -83,8 +84,7 @@ pub fn zova_database_prepare_transaction(db: ?*zova_database, xid: ?*const zova_
     // A NULL id is an all-zero one: InvalidArgument, and the transaction
     // ends as on any failed prepare.
     const bytes: zova.PreparedXid = if (xid) |id| id.bytes else @splat(0);
-    handle.db.prepareTransaction(bytes) catch |err| return failDb(handle, err);
-    const token = placeholderToken(&handle.db);
+    const token = Token.of(handle.db.prepareTransaction(bytes) catch |err| return failDb(handle, err));
     if (out_token) |out| out.* = token.token;
     if (out_token_state) |out| out.* = token.state;
     return okDb(handle);
@@ -119,7 +119,7 @@ pub fn zova_database_resolve_prepared(db: ?*zova_database, xid: ?*const zova_pre
     const id = xid orelse return failDb(handle, error.InvalidArgument);
     const which = decision(decision_code) orelse return failDb(handle, error.InvalidArgument);
     const resolution = handle.db.resolvePrepared(id.bytes, which) catch |err| return failDb(handle, err);
-    const token = placeholderToken(&handle.db);
+    const token = Token.of(resolution.token);
     if (out_resolution) |out| sized.write(zova_prepared_resolution, out, size, .{
         .outcome = outcomeCode(resolution.outcome),
         .recorded = @intFromBool(resolution.recorded),

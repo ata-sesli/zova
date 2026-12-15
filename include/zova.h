@@ -1311,7 +1311,7 @@ typedef struct zova_database_set_commit_protocol_request {
  * committed nor aborted, in the history at last_k (at most 8); it is not how
  * many are held now, which zova_database_prepared_list returns.
  * retired_prepared_sidecars is how many prepare files of resolved
- * transactions wait to be removed.
+ * transactions wait to be removed. Both are 0 when enabled is 0.
  *
  * zova_database_remint_history gives up the current history (recording the
  * invalidation reason MANUAL unless it is invalidated already) and starts a
@@ -1691,8 +1691,9 @@ typedef struct zova_replication_token {
  * UNAVAILABLE and means nothing. Any other value comes from a later version:
  * the call completed, so never read it as NOT_REPLICATED or as a failure. A
  * retried resolution returns a token that covers the recorded outcome, which
- * may be lower than the first call's. Outcome UNKNOWN leaves no operation to
- * cover: the state is UNAVAILABLE, or NOT_REPLICATED without a history.
+ * may be lower than the first call's, or in a newer history. Outcome UNKNOWN
+ * leaves no operation to cover: the state is UNAVAILABLE, or NOT_REPLICATED
+ * without a history.
  *
  * zova_database_prepared_outcome sets *out_outcome: UNKNOWN (never
  * prepared, a prepare that failed before it was durable, or forgotten),

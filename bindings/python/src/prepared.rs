@@ -90,7 +90,7 @@ impl From<zova_rust::PreparedToken> for PyPreparedToken {
 /// What `Database.resolve_prepared` recorded: `outcome` ("unknown",
 /// "prepared", "committed" or "aborted") after the call, whether this call
 /// `recorded` it, and the `token` that covers it, a `PreparedToken`. A
-/// retry's token may be lower than the first call's. An unknown id leaves
+/// retry's token may be lower than the first call's, or in a newer history. An unknown id leaves
 /// nothing to cover: its state is "unavailable", or "not_replicated" without
 /// a history.
 #[pyclass(name = "PreparedResolution", frozen, skip_from_py_object)]

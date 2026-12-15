@@ -25,7 +25,7 @@ const Footprint = @import("sqlite.zig").Footprint;
 const Database = zova.Database;
 const Xid = [16]u8;
 
-fn xidOf(n: u8) Xid {
+pub fn xidOf(n: u8) Xid {
     var x: Xid = @splat(0);
     x[0] = 0x5a;
     x[15] = n;
@@ -66,7 +66,7 @@ pub fn prepare(db: *Database, member: Member, xid: Xid, value: u32) !void {
             try view.putVector("vec", try std.fmt.bufPrint(&key, "p{d}", .{value}), .{ .f32 = &.{ @floatFromInt(value), 2 } });
         },
     }
-    try cwal_set.prepare(db.cwal_conn.?, xid);
+    _ = try cwal_set.prepare(db.cwal_conn.?, xid);
 }
 
 pub fn resolve(db: *Database, xid: Xid, commit_it: bool) !void {
@@ -135,7 +135,7 @@ fn indexOf(set: []const Xid, xid: Xid) ?usize {
 /// `prepared` only outside the open set and with images, a `resolved` only
 /// inside it and with a known outcome. Returns whether `xid` is open after
 /// envelope `upto`.
-fn openAt(db: *Database, upto: u64, xid: Xid) !bool {
+pub fn openAt(db: *Database, upto: u64, xid: Xid) !bool {
     var open: [8]Xid = undefined;
     var n: usize = 0;
     var k: u64 = 1;
@@ -181,7 +181,7 @@ fn retiredExists(main: [:0]const u8, xid: Xid) !bool {
     return exists(try cwal.Conn.retiredSidecarPath(&buf, main, &xid));
 }
 
-fn cut(db: *Database) !u64 {
+pub fn cut(db: *Database) !u64 {
     return cwal_set.replicationCut(db.cwal_conn.?);
 }
 
@@ -391,7 +391,7 @@ fn hookPoint(name: []const u8) void {
     };
 }
 
-fn arm(at: []const u8, run: *const fn () anyerror!void) void {
+pub fn arm(at: []const u8, run: *const fn () anyerror!void) void {
     hook_at = at;
     hook_err = null;
     hook_run = run;
@@ -399,7 +399,7 @@ fn arm(at: []const u8, run: *const fn () anyerror!void) void {
 }
 
 /// Disarm; fail if the hook ran into an error or did not run.
-fn disarm() !void {
+pub fn disarm() !void {
     cwal.test_delay.point_hook = null;
     const missed = hook_run != null;
     hook_run = null;
@@ -608,6 +608,128 @@ test "producer: a prepare and a release wake an idle producer" {
     try checkWake();
 }
 
+var hook_path: [:0]const u8 = "";
+/// What `releaseByOpen` does after the release: prepare `hook_other_xid`
+/// in the freed hold, and cut.
+var hook_reuse = false;
+const hook_other_xid = xidOf(13);
+
+/// A writer opens while a resolver is between its commit and its own
+/// release: the open's sweep releases the hold.
+fn releaseByOpen() anyerror!void {
+    var opened = try fx.open(hook_path);
+    defer opened.deinit();
+    try testing.expectEqual(@as(u64, 1), opened.cwal_conn.?.stats.swept);
+    if (!hook_reuse) return;
+    try prepare(&opened, .vec, hook_other_xid, 601);
+    // In the same hold as the resolved one.
+    try testing.expectEqualSlices(u8, &hook_other_xid, &hook_db.cwal_conn.?.holdsNow()[0].xid);
+    _ = try cut(&opened);
+}
+
+/// A resolution whose hold another writer's open released first still has
+/// a token, of a cut that contains the resolution, also when another
+/// prepare has the hold by then and a cut was taken (`release-gone-no-token`:
+/// no history and k 0).
+pub fn checkReleasedByOpen() !void {
+    for ([_][]const u8{ "resolve-before-unlink", "resolve-before-release" }) |at| {
+        for ([_]bool{ true, false }) |commit_it| {
+            for ([_]bool{ false, true }) |reuse| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var set: fx.Set = .{};
+                try set.create(tmp.sub_path[0..]);
+                var db = try fx.open(set.main);
+                defer db.deinit();
+                const conn = db.cwal_conn.?;
+                const xid = xidOf(12);
+                try prepare(&db, .main, xid, 600);
+                try testing.expectEqualSlices(u8, &xid, &conn.holdsNow()[0].xid);
+                _ = try cut(&db);
+                hook_db = &db;
+                hook_path = set.main;
+                hook_reuse = reuse;
+                arm(at, releaseByOpen);
+                const resolved = resolve(&db, xid, commit_it);
+                try disarm();
+                try resolved;
+                const token = cwal_set.resolvedToken(conn);
+                try testing.expectEqualSlices(u8, &(try db.historyPosition()).history_id, &token.history_id);
+                // Cutting it takes one cut, and that one is owed.
+                try testing.expect(try cwal_set.replicationCutOwed(conn));
+                try testing.expectEqual(token.k, try cut(&db));
+                try testing.expect(!try openAt(&db, token.k, xid));
+                try testing.expectEqual(reuse, try openAt(&db, token.k, hook_other_xid));
+                const outcome: format.Outcome = if (commit_it) .committed else .aborted;
+                const first = if (reuse) token.k - 1 else token.k;
+                var recs: [4]Rec = undefined;
+                const n = try records(&db, first, &recs);
+                try testing.expectEqual(@as(usize, if (reuse) 2 else 1), n);
+                try testing.expectEqualSlices(u8, &xid, &recs[0].xid);
+                try testing.expectEqual(outcome, recs[0].outcome);
+                try testing.expect(!try cwal_set.replicationCutOwed(conn));
+            }
+        }
+    }
+}
+
+/// A writer's open releases the hold, the producer cuts the release and
+/// goes idle: it owes nothing when the resolver takes its own token.
+fn releaseByOpenThenIdle() anyerror!void {
+    try releaseByOpen();
+    const start = monotonicMs();
+    while (try cwal_set.replicationCutOwed(hook_db.cwal_conn.?)) {
+        if (monotonicMs() - start > 5000) return error.ReleaseNotCut;
+        sleepMs(1);
+    }
+    try idle_gate.hold(3000);
+}
+
+/// The token of a resolution whose hold was released first wakes an idle
+/// producer too (`release-no-wake`).
+pub fn checkReleasedByOpenWake() !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: fx.Set = .{};
+    try set.create(tmp.sub_path[0..]);
+    var db = try fx.open(set.main);
+    defer db.deinit();
+    const xid = xidOf(14);
+    try prepare(&db, .main, xid, 602);
+    var p = try replication.Producer.open(set.main, .{ .min_cut_interval_ms = 20 });
+    defer p.close();
+    var runner: Runner = .{ .producer = &p };
+    runner.thread = try std.Thread.spawn(.{}, Runner.main, .{&runner});
+    defer {
+        idle_gate.open();
+        cwal.test_delay.point_hook = null;
+        p.stop();
+        runner.thread.join();
+    }
+    hook_db = &db;
+    hook_path = set.main;
+    hook_reuse = false;
+    arm("resolve-before-release", releaseByOpenThenIdle);
+    const resolved = resolve(&db, xid, true);
+    idle_gate.open();
+    try disarm();
+    try resolved;
+    const token = cwal_set.resolvedToken(db.cwal_conn.?);
+    try waitFor(&db, token.k, 500);
+    try testing.expect(!try openAt(&db, token.k, xid));
+    try testing.expectEqual(@as(?anyerror, null), runner.result);
+}
+
+test "producer: the token of a resolution whose hold was released first wakes an idle producer" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkReleasedByOpenWake();
+}
+
+test "tokens: a resolution whose hold another writer's open released first names a cut that contains it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkReleasedByOpen();
+}
+
 fn resolveAndSweep() anyerror!void {
     try resolve(hook_other, hook_xid, true);
     hook_third.cwal_conn.?.sweepRetired();
@@ -753,7 +875,7 @@ fn exitAt(name: []const u8) void {
 
 /// Run `body` in a child that exits at `at` (or at its end, with no
 /// handle closed); fail unless it exited 0.
-fn inChild(main: [:0]const u8, at: []const u8, body: *const fn (main: [:0]const u8) anyerror!void) !void {
+pub fn inChild(main: [:0]const u8, at: []const u8, body: *const fn (main: [:0]const u8) anyerror!void) !void {
     const pid = std.c.fork();
     if (pid < 0) return error.Fork;
     if (pid == 0) {

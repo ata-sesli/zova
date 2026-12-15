@@ -23,7 +23,7 @@ fn rows(db: *Database) !i64 {
 fn prepare(db: *Database, xid: zova.PreparedXid) !void {
     try db.beginPreparable(main_scope);
     try db.exec("insert into t values (7, 'p')");
-    try db.prepareTransaction(xid);
+    _ = try db.prepareTransaction(xid);
 }
 
 test "bypass: a replication-enabled set prepares and commits, and a standby follows; a standby still refuses" {

@@ -35,6 +35,7 @@ const history_fx = @import("replication_history_tests.zig");
 const source_fx = @import("replication_source_tests.zig");
 const retention_fx = @import("replication_retention_tests.zig");
 const prepare_source_fx = @import("replication_prepare_source_tests.zig");
+const prepare_token_fx = @import("replication_prepare_token_tests.zig");
 const export_prepared_fx = @import("replication_export_prepared_tests.zig");
 const record_store_fx = @import("replication_record_store_tests.zig");
 const promote_fx = @import("replication_promote_prepares_tests.zig");
@@ -3187,6 +3188,8 @@ test "#411 mutations: an open set not stored, a late cut announcement, owed toke
     try prepare_source_fx.checkAnnounce();
     try prepare_source_fx.checkTokenWait(true);
     try prepare_source_fx.checkWake();
+    try prepare_source_fx.checkReleasedByOpen();
+    try prepare_source_fx.checkReleasedByOpenWake();
     try prepare_source_fx.checkSweep();
     try prepare_source_fx.checkRecoveredRelease();
     try prepare_source_fx.checkRecoveredHold();
@@ -3197,6 +3200,8 @@ test "#411 mutations: an open set not stored, a late cut announcement, owed toke
         .{ .mutation = "cut-announce-after-snap", .check = prepare_source_fx.checkAnnounce },
         .{ .mutation = "token-no-want", .check = checkTokenWaitRetry },
         .{ .mutation = "release-no-wake", .check = prepare_source_fx.checkWake },
+        .{ .mutation = "release-no-wake", .check = prepare_source_fx.checkReleasedByOpenWake },
+        .{ .mutation = "release-gone-no-token", .check = prepare_source_fx.checkReleasedByOpen },
         .{ .mutation = "wal-hook-before-hold", .check = prepare_source_fx.checkWake },
         .{ .mutation = "retire-unlinks", .check = prepare_source_fx.checkSweep },
         .{ .mutation = "retired-delete-early", .check = prepare_source_fx.checkSweep },
@@ -3212,6 +3217,28 @@ test "#411 mutations: an open set not stored, a late cut announcement, owed toke
         if (std.mem.eql(u8, case.mutation, "wal-hook-before-hold")) {
             try testing.expectError(error.WakeBeforeHold, result);
         } else try expectCaught(case.mutation, result);
+    }
+}
+
+test "#418 mutations: tokens that ignore owed cuts, holds, an invalidated history, a member without a stream, a held id, an unknown outcome and a half-written header are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const cases = [_]struct { mutation: []const u8, check: *const fn () anyerror!void }{
+        .{ .mutation = "token-ignores-owed", .check = prepare_token_fx.checkCommitTokenPrepared },
+        .{ .mutation = "producer-ignores-holds", .check = prepare_token_fx.checkCommitTokenPrepared },
+        .{ .mutation = "token-ignores-want", .check = prepare_token_fx.checkFailedCut },
+        .{ .mutation = "token-invalidated-ok", .check = prepare_token_fx.checkInvalidated },
+        .{ .mutation = "token-invalidated-ok", .check = prepare_token_fx.checkNotShown },
+        .{ .mutation = "token-unstreamed-ok", .check = prepare_token_fx.checkNotShown },
+        .{ .mutation = "token-held-ok", .check = prepare_token_fx.checkNotShown },
+        .{ .mutation = "token-unknown-ok", .check = prepare_token_fx.checkUnknown },
+        .{ .mutation = "token-live-unknown-ok", .check = prepare_token_fx.checkTornHeader },
+    };
+    // Each check passes without its mutation.
+    for (cases) |case| try case.check();
+    defer cwal.fault.mutate = "";
+    for (cases) |case| {
+        cwal.fault.mutate = case.mutation;
+        try expectCaught(case.mutation, case.check());
     }
 }
 

@@ -3247,6 +3247,11 @@ test "cli replication set, status, produce and remint (#366)" {
         try std.testing.expect(root.get("last_k").?.integer >= 1);
         try std.testing.expect(root.get("invalidation").? == .null);
         try expectJsonString(root, "history_id", start_id);
+        try expectJsonInt(root, "open_prepared_records", 0);
+        try expectJsonInt(root, "retired_prepared_sidecars", 0);
+        var status_text = try runCli(&.{ "zova", "replication", "status", db_path });
+        defer status_text.deinit();
+        try expectContains(status_text.stdout, "\nopen prepared records: 0\nretired prepared sidecars: 0\n");
 
         // Remint needs no other handle on the set.
         var busy = try runCli(&.{ "zova", "replication", "remint", db_path });
@@ -3768,6 +3773,7 @@ test "cli info and doctor report a replication source and a standby (#366)" {
         try expectContains(source_text.stdout, "replication: source\n");
         try expectContains(source_text.stdout, history_id);
         try expectContains(source_text.stdout, "replication_copy_lag_bytes: ");
+        try expectContains(source_text.stdout, "replication_open_prepared_records: 0\n");
         try expectContains(source_text.stdout, "replication_invalidated: no\n");
 
         var source_json_run = try runCli(&.{ "zova", command, "--json", db_path });
@@ -3780,6 +3786,7 @@ test "cli info and doctor report a replication source and a standby (#366)" {
         try expectJsonString(source, "history_id", history_id);
         try expectJsonInt(source, "last_k", k);
         try std.testing.expect(source.get("copy_lag_bytes").? == .integer);
+        try expectJsonInt(source, "open_prepared_records", 0);
         try std.testing.expect(source.get("invalidation").? == .null);
 
         var standby_text = try runCli(&.{ "zova", command, standby_path });
@@ -3802,6 +3809,17 @@ test "cli info and doctor report a replication source and a standby (#366)" {
             try expectJsonInt(position, "k", k);
         }
     }
+
+    var status_text = try runCli(&.{ "zova", "replication", "standby", "status", standby_path });
+    defer status_text.deinit();
+    try std.testing.expectEqual(@as(u8, 0), status_text.code);
+    try expectContains(status_text.stdout, "\nopen prepared records: 0\n");
+    var status_json_run = try runCli(&.{ "zova", "replication", "standby", "status", "--json", standby_path });
+    defer status_json_run.deinit();
+    try std.testing.expectEqual(@as(u8, 0), status_json_run.code);
+    var status_json = try parseJson(status_json_run.stdout);
+    defer status_json.deinit();
+    try expectJsonInt(status_json.value.object, "open_prepared_records", 0);
 }
 
 test "cli reclaim releases free pages in bounded steps" {

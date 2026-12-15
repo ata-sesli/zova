@@ -144,9 +144,36 @@ fn prepare_resolve_forget_and_the_busy_points() {
     );
     drop(other);
 
-    // A replication-enabled set refuses.
+    // Resolved before the set replicated: its retry then has a token of the
+    // new history. An unknown id has none.
+    let earlier = [0x52u8; 16];
+    db.begin_preparable(&main_scope()).unwrap();
+    db.exec("insert into t values (3)").unwrap();
+    db.prepare_transaction(&earlier).unwrap();
+    db.resolve_prepared(&earlier, PreparedDecision::Commit)
+        .unwrap();
     db.enable_replication(ReplicationOptions::default())
         .unwrap();
+    let retry = db
+        .resolve_prepared(&earlier, PreparedDecision::Abort)
+        .unwrap();
+    assert_eq!(retry.outcome, PreparedOutcome::Committed);
+    assert!(!retry.recorded);
+    assert_eq!(
+        retry
+            .token
+            .token()
+            .expect("an available token")
+            .position()
+            .unwrap()
+            .history_id,
+        db.history_position().unwrap().history_id
+    );
+    let unknown = db.resolve_prepared(&xid, PreparedDecision::Abort).unwrap();
+    assert_eq!(unknown.outcome, PreparedOutcome::Unknown);
+    assert_eq!(unknown.token, PreparedToken::Unavailable);
+
+    // A replication-enabled set refuses.
     assert_eq!(
         db.begin_preparable(&main_scope()).unwrap_err().status(),
         Some(Status::PrepareReplicated)

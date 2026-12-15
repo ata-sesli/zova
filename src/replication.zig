@@ -344,6 +344,13 @@ pub const Standby = struct {
         return positionsOf(&self.applier);
     }
 
+    /// How many prepared transactions are open at the applied position
+    /// (#418): a promotion there leaves them prepared.
+    pub fn openPreparedRecords(self: *const Standby) u32 {
+        if (!cwal_set.available) unreachable;
+        return @intCast(self.applier.applied.open.len);
+    }
+
     /// The positions of the standby at `path`, read without taking its
     /// handle's lock and without recovery, so they can be read while a
     /// `Standby` handle has it open; null when `path` has no standby

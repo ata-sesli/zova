@@ -61,7 +61,7 @@ test "exposure: the Zig API refuses prepares on a replicated set and a standby, 
     const xid: zova.PreparedXid = @splat(0x22);
     try other.beginPreparable(main_scope);
     try other.exec("insert into t values (1)");
-    try other.prepareTransaction(xid);
+    _ = try other.prepareTransaction(xid);
     try testing.expectError(error.Misuse, other.enableReplication(.{}));
     _ = try other.resolvePrepared(xid, .abort);
     try other.enableReplication(.{});

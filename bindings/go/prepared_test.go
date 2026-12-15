@@ -116,6 +116,32 @@ func TestPreparedTransactionsRoundTripAndBusyPoints(t *testing.T) {
 	wantStatus(t, err, StatusInvalidArgument, "an all-zero id")
 	must(t, other.Close())
 
+	// Resolved before the set replicated: its retry then has a token of the
+	// new history. An unknown id has none.
+	earlier := PreparedXID{0x52}
+	must(t, db.BeginPreparable(scope))
+	must(t, db.Exec("insert into t values (3)"))
+	_, err = db.PrepareTransaction(earlier)
+	must(t, err)
+	_, err = db.ResolvePrepared(earlier, PreparedCommit)
+	must(t, err)
 	must(t, db.EnableReplication(ReplicationOptions{}))
+	resolution, err = db.ResolvePrepared(earlier, PreparedAbort)
+	must(t, err)
+	if resolution.Outcome != PreparedOutcomeCommitted || resolution.Recorded || resolution.Token.State != PreparedTokenAvailable {
+		t.Fatalf("a retry on a replicating set: %+v", resolution)
+	}
+	covered, err := resolution.Token.Token.Position()
+	must(t, err)
+	source, err := db.HistoryPosition()
+	must(t, err)
+	if covered.HistoryID != source.HistoryID {
+		t.Fatalf("token history: got %q, want %q", covered.HistoryID, source.HistoryID)
+	}
+	resolution, err = db.ResolvePrepared(xid, PreparedAbort)
+	must(t, err)
+	if resolution != (PreparedResolution{Outcome: PreparedOutcomeUnknown, Token: PreparedToken{State: PreparedTokenUnavailable}}) {
+		t.Fatalf("an unknown id on a replicating set: %+v", resolution)
+	}
 	wantStatus(t, db.BeginPreparable(scope), StatusPrepareReplicated, "a replication-enabled set")
 }

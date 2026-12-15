@@ -144,7 +144,7 @@ func preparedTokenFromC(state C.uint32_t, raw *C.zova_replication_token) (Prepar
 
 // PreparedResolution is what ResolvePrepared recorded: the outcome after
 // the call, whether this call recorded it, and the token that covers it. A
-// retry's token may be lower than the first call's. An unknown id leaves
+// retry's token may be lower than the first call's, or in a newer history. An unknown id leaves
 // nothing to cover: PreparedTokenUnavailable, or PreparedTokenNotReplicated
 // without a history.
 type PreparedResolution struct {

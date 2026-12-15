@@ -112,7 +112,7 @@ pub enum PreparedToken {
 
 /// What [`Database::resolve_prepared`] recorded: the outcome after the
 /// call, whether this call recorded it, and the token that covers it. A
-/// retry's token may be lower than the first call's. An unknown id leaves
+/// retry's token may be lower than the first call's, or in a newer history. An unknown id leaves
 /// nothing to cover: [`PreparedToken::Unavailable`], or
 /// [`PreparedToken::NotReplicated`] without a history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

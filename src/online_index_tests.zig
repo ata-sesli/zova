@@ -2853,7 +2853,7 @@ test "online index: on CWAL, a prepare held on main makes a batch Busy at once; 
     const on_store: zova.PreparedXid = @splat(0x41);
     try s.writer.beginPreparable(.{ .writes = &.{CwalSet.store_member} });
     try s.writer.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
-    try s.writer.prepareTransaction(on_store);
+    _ = try s.writer.prepareTransaction(on_store);
     try testing.expect(!try build.step());
     try testing.expect(!try build.step());
     // A failed start drops its index in a transaction on main only.
@@ -2866,7 +2866,7 @@ test "online index: on CWAL, a prepare held on main makes a batch Busy at once; 
     const on_main: zova.PreparedXid = @splat(0x42);
     try s.preparer.beginPreparable(.{ .writes = &.{.main} });
     try s.preparer.exec("INSERT INTO t(id, a, b, c) VALUES (100000, 1, 'zz', 0.5)");
-    try s.preparer.prepareTransaction(on_main);
+    _ = try s.preparer.prepareTransaction(on_main);
     var before_buf: [4096]u8 = undefined;
     const before = try resumeState(&m, &before_buf);
     const t0 = nowNs();
@@ -3444,14 +3444,14 @@ test "online index: on CWAL, a prepare held on main makes a cancellation batch B
     const on_store: zova.PreparedXid = @splat(0x43);
     try s.writer.beginPreparable(.{ .writes = &.{CwalSet.store_member} });
     try s.writer.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
-    try s.writer.prepareTransaction(on_store);
+    _ = try s.writer.prepareTransaction(on_store);
     try testing.expect(!try build.step());
 
     // A prepare holding main: refused at once, nothing written.
     const on_main: zova.PreparedXid = @splat(0x44);
     try s.preparer.beginPreparable(.{ .writes = &.{.main} });
     try s.preparer.exec("INSERT INTO t(id, a, b, c) VALUES (100000, 1, 'zz', 0.5)");
-    try s.preparer.prepareTransaction(on_main);
+    _ = try s.preparer.prepareTransaction(on_main);
     var before_buf: [4096]u8 = undefined;
     const before = try resumeState(&m, &before_buf);
     const t0 = nowNs();

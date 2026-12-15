@@ -83,7 +83,7 @@ export type PreparedToken =
 /**
  * What `resolvePrepared` recorded: the outcome after the call, whether this
  * call recorded it, and the token that covers it. A retry's token may be
- * lower than the first call's. An unknown id leaves nothing to cover: its
+ * lower than the first call's, or in a newer history. An unknown id leaves nothing to cover: its
  * state is `"unavailable"`, or `"not_replicated"` without a history.
  */
 export interface PreparedResolution {

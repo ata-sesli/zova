@@ -93,7 +93,23 @@ test("prepared transactions: prepare, outcome, list, resolve with retries, forge
     expect(db.preparedOutcome(xid)).toBe("unknown");
     expect(caught(() => db.preparedOutcome(new Uint8Array(16))).code).toBe("ZOVA_INVALID_ARGUMENT");
 
+    // Resolved before the set replicated: its retry then has a token of the
+    // new history. An unknown id has none.
+    const earlier = new Uint8Array(16).fill(0x52);
+    db.beginPreparable({ writes: ["main"] });
+    db.exec("insert into t values (3)");
+    db.prepareTransaction(earlier);
+    db.resolvePrepared(earlier, "commit");
     db.enableReplication();
+    const replicated = db.resolvePrepared(earlier, "abort");
+    expect([replicated.outcome, replicated.recorded]).toEqual(["committed", false]);
+    if (replicated.token.state !== "available") throw new Error(replicated.token.state);
+    expect(replicated.token.token.position().historyId).toBe(db.historyPosition().historyId);
+    expect(db.resolvePrepared(xid, "abort")).toEqual({
+      outcome: "unknown",
+      recorded: false,
+      token: { state: "unavailable" },
+    });
     expect(caught(() => db.beginPreparable({ writes: ["main"] })).code).toBe("ZOVA_PREPARE_REPLICATED");
   } finally {
     db.close();

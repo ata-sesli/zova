@@ -123,7 +123,7 @@ fn visible(db: *Database, kind: Kind, seq: u32) !bool {
     }
 }
 
-fn prepare(db: *Database, kind: Kind, seq: u32, xid: Xid) !void {
+fn prepare(db: *Database, kind: Kind, seq: u32, xid: Xid) !zova.PreparedToken {
     const writes: []const zova.PreparedMember = switch (kind) {
         .one => &.{set_fx.member(.a)},
         .two => &.{ set_fx.member(.b), set_fx.member(.c) },
@@ -134,7 +134,7 @@ fn prepare(db: *Database, kind: Kind, seq: u32, xid: Xid) !void {
         db.rollback() catch {};
         return err;
     };
-    try db.prepareTransaction(xid);
+    return db.prepareTransaction(xid);
 }
 
 // -- The source's writer -----------------------------------------------------------
@@ -155,43 +155,36 @@ const Reply = extern struct {
     k: u64 = 0,
 };
 
-/// A token for whatever finished before the call, also for an operation an
-/// earlier process finished: the open set of the last cut is the holds' and
-/// no token is owed, so the next commit token covers it. The producer runs.
-fn settledToken(db: *Database, reply: *Reply) !void {
-    const conn = db.cwal_conn.?;
-    if (!db.replicationEnabled()) return;
-    const deadline = nowMs() + limit_ms;
-    while (try cwal_set.replicationCutOwed(conn)) {
-        if (nowMs() > deadline) return error.CutStillOwed;
-        sleepMs(1);
-    }
-    const token = try db.commitToken();
-    reply.* = .{ .outcome = reply.outcome, .replicated = 1, .history = token.history_id, .k = token.k };
+/// The operation's own token. An `unknown` outcome has none: nothing was
+/// resolved, and `commitToken` names a cut that has whatever finished
+/// before.
+fn setToken(db: *Database, reply: *Reply, token: zova.PreparedToken) !void {
+    const t: replication.Token = switch (token) {
+        .not_replicated => return testing.expect(!db.replicationEnabled()),
+        .available => |t| t,
+        .unavailable => if (reply.outcome == .unknown) try db.commitToken() else return error.TokenUnavailable,
+    };
+    reply.* = .{ .outcome = reply.outcome, .replicated = 1, .history = t.history_id, .k = t.k };
 }
 
 fn run(db: *Database, command: *const Command) !Reply {
-    const conn = db.cwal_conn.?;
     var reply: Reply = .{};
     switch (command.op) {
         .prepare => {
-            try prepare(db, command.kind, command.seq, command.xid);
+            const token = try prepare(db, command.kind, command.seq, command.xid);
             reply.outcome = .prepared;
-            const token = cwal_set.preparedToken(conn);
-            if (db.replicationEnabled()) reply = .{ .outcome = .prepared, .replicated = 1, .history = token.history_id, .k = token.k };
+            try setToken(db, &reply, token);
         },
         .resolve => {
             const r = try db.resolvePrepared(command.xid, if (command.commit == 1) .commit else .abort);
             reply.outcome = r.outcome;
-            const token = cwal_set.resolvedToken(conn);
-            if (r.recorded and db.replicationEnabled()) {
-                reply = .{ .outcome = r.outcome, .replicated = 1, .history = token.history_id, .k = token.k };
-            } else try settledToken(db, &reply);
+            try setToken(db, &reply, r.token);
         },
         .forget => _ = try db.forgetPrepared(command.xid),
         .outcome => {
             reply.outcome = try db.preparedOutcome(command.xid);
-            try settledToken(db, &reply);
+            // A lost reply's token (C2).
+            if (db.replicationEnabled()) try setToken(db, &reply, .{ .available = try db.commitToken() });
         },
         .local => {
             var buffer: [16]u8 = undefined;

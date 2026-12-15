@@ -529,6 +529,8 @@ pub const Source = struct {
         copy_lag_bytes: u64,
         /// The archives' record bytes.
         retained_bytes: u64,
+        /// Prepared transactions open at `last_k` (#418).
+        open_count: u32,
         invalidation: ?repl_state.Invalidation,
         /// The producer's minimum time between cuts (#362).
         min_cut_interval_ms: u32,
@@ -544,6 +546,7 @@ pub const Source = struct {
             .last_k = src.state.durable_k,
             .copy_lag_bytes = 0,
             .retained_bytes = 0,
+            .open_count = @intCast(src.state.openSet().len),
             .invalidation = src.state.invalidation,
             .min_cut_interval_ms = src.state.min_cut_interval_ms,
         };

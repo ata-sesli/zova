@@ -4936,8 +4936,32 @@ test "c api prepared transactions (#410)" {
     try std.testing.expectEqual(@as(u8, 0), forgotten);
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_prepared_outcome(db, &zero, &outcome));
 
-    // Replication-enabled sets refuse.
+    // Resolved before the set replicated.
+    const earlier: c_api_internal.zova_prepared_xid = .{ .bytes = @splat(0x42) };
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &main_member, .write_count = 1 }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(5)" }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepare_transaction(db, &earlier, null, null));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_resolve_prepared(db, &earlier, c_api_internal.ZOVA_PREPARED_COMMIT, &resolution));
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_TOKEN_NOT_REPLICATED, resolution.token_state);
+
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_enable_replication(&.{ .db = db }));
+    // Its retry now has a token of the new history.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_resolve_prepared(db, &earlier, c_api_internal.ZOVA_PREPARED_ABORT, &resolution));
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_OUTCOME_COMMITTED, resolution.outcome);
+    try std.testing.expectEqual(@as(u8, 0), resolution.recorded);
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_TOKEN_AVAILABLE, resolution.token_state);
+    var covered: c_api_internal.zova_replication_position = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_replication_token_position(&resolution.token, &covered));
+    var source: c_api_internal.zova_replication_position = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_history_position(db, &source));
+    try std.testing.expectEqualStrings(&source.history_id, &covered.history_id);
+    // An unknown id resolved nothing, so no token covers it.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_resolve_prepared(db, &xid, c_api_internal.ZOVA_PREPARED_ABORT, &resolution));
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_OUTCOME_UNKNOWN, resolution.outcome);
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_TOKEN_UNAVAILABLE, resolution.token_state);
+    try std.testing.expectEqual(c_api_internal.zova_replication_token{}, resolution.token);
+
+    // Replication-enabled sets refuse.
     try std.testing.expectEqual(zova_status.PREPARE_REPLICATED, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &main_member, .write_count = 1 }));
 }
 

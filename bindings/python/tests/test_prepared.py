@@ -80,5 +80,19 @@ def test_prepared_transaction_round_trip_and_busy_points(tmp_path):
         with pytest.raises(ValueError):
             db.begin_preparable(["nowhere"])
 
+        # Resolved before the set replicated: its retry then has a token of
+        # the new history. An unknown id has none.
+        earlier = bytes([0x52]) * 16
+        db.begin_preparable(["main"])
+        db.exec("insert into t values (3)")
+        db.prepare_transaction(earlier)
+        db.resolve_prepared(earlier, "commit")
         db.enable_replication()
+        retry = db.resolve_prepared(earlier, "abort")
+        assert (retry.outcome, retry.recorded) == ("committed", False)
+        assert retry.token.state == "available"
+        assert retry.token.token.position().history_id == db.history_position().history_id
+        unknown = db.resolve_prepared(xid, "abort")
+        assert (unknown.outcome, unknown.recorded) == ("unknown", False)
+        assert (unknown.token.state, unknown.token.token) == ("unavailable", None)
         _expect_status(lambda: db.begin_preparable(["main"]), "ZOVA_PREPARE_REPLICATED")

@@ -287,7 +287,7 @@ pub fn replicationCommand(
         .standby_status => {
             var standby = zova.replication.Standby.open(allocator, parsed.path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
             defer standby.close();
-            try writeStandbyStatus(stdout, parsed.format, parsed.path, standby.positions());
+            try writeStandbyStatus(stdout, parsed.format, parsed.path, standby.positions(), standby.openPreparedRecords());
         },
         .standby_promote => {
             var standby = zova.replication.Standby.open(allocator, parsed.path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
@@ -319,7 +319,7 @@ fn writeToggleSuccess(stdout: *std.Io.Writer, format: OutputFormat, command: []c
     }
 }
 
-fn writeStandbyStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []const u8, positions: zova.replication.Positions) !void {
+fn writeStandbyStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []const u8, positions: zova.replication.Positions, open_prepared: u32) !void {
     const received = std.fmt.bytesToHex(positions.received.history_id, .lower);
     const applied = std.fmt.bytesToHex(positions.applied.history_id, .lower);
     switch (format) {
@@ -328,6 +328,7 @@ fn writeStandbyStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []cons
             try stdout.print("path: {s}\n", .{path});
             try stdout.print("received: {s} {d}\n", .{ &received, positions.received.k });
             try stdout.print("applied: {s} {d}\n", .{ &applied, positions.applied.k });
+            try stdout.print("open prepared records: {d}\n", .{open_prepared});
         },
         .json => {
             try stdout.writeAll("{\n");
@@ -337,7 +338,8 @@ fn writeStandbyStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []cons
             try stdout.writeAll("  \"path\": ");
             try writeJsonString(stdout, path);
             try stdout.print(",\n  \"received\": {{\"history_id\": \"{s}\", \"k\": {d}}}", .{ &received, positions.received.k });
-            try stdout.print(",\n  \"applied\": {{\"history_id\": \"{s}\", \"k\": {d}}}\n}}\n", .{ &applied, positions.applied.k });
+            try stdout.print(",\n  \"applied\": {{\"history_id\": \"{s}\", \"k\": {d}}}", .{ &applied, positions.applied.k });
+            try stdout.print(",\n  \"open_prepared_records\": {d}\n}}\n", .{open_prepared});
         },
     }
 }
@@ -442,6 +444,8 @@ fn writeReplicationStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []
                 try stdout.writeAll("history adoption: done\n");
             }
             try stdout.print("path adoption pending: {d}\n", .{status.path_adoption_pending});
+            try stdout.print("open prepared records: {d}\n", .{status.open_prepared_records});
+            try stdout.print("retired prepared sidecars: {d}\n", .{status.retired_prepared_sidecars});
             if (status.invalidated) {
                 try stdout.print("invalidated: {s} (last valid {d}, at {d} ms)\n", .{ reason, status.invalidation_last_valid_k, status.invalidation_time_ms });
             } else {
@@ -466,6 +470,7 @@ fn writeReplicationStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []
                 try stdout.writeAll(",\n  \"main_history_id\": null");
             }
             try stdout.print(",\n  \"path_adoption_pending\": {d}", .{status.path_adoption_pending});
+            try stdout.print(",\n  \"open_prepared_records\": {d},\n  \"retired_prepared_sidecars\": {d}", .{ status.open_prepared_records, status.retired_prepared_sidecars });
             if (status.invalidated) {
                 try stdout.print(",\n  \"invalidation\": {{\"reason\": \"{s}\", \"last_valid_k\": {d}, \"time_ms\": {d}}}\n}}\n", .{ reason, status.invalidation_last_valid_k, status.invalidation_time_ms });
             } else {
