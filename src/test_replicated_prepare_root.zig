@@ -5,4 +5,5 @@ test "replicated_prepare_tests suite" {
     _ = @import("replicated_prepare_tests.zig");
     _ = @import("replicated_prepare_base_tests.zig");
     _ = @import("replicated_prepare_reenable_tests.zig");
+    _ = @import("replicated_prepare_process_tests.zig");
 }

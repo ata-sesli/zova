@@ -29,26 +29,26 @@ const Xid = zova.PreparedXid;
 const a = testing.allocator;
 const io = testing.io;
 
-const Store = enum { a, b, c, d };
-const stores = std.enums.values(Store);
+pub const Store = enum { a, b, c, d };
+pub const stores = std.enums.values(Store);
 
 /// The prepares of a `Set`: `on_one` writes store a, `on_two` writes b and
 /// c, `on_main` writes main. Store d has no hold.
 const on_one = store_fx.xidOf(1);
 const on_two = store_fx.xidOf(2);
 const on_main = store_fx.xidOf(3);
-const xids = [_]Xid{ on_one, on_two, on_main };
+pub const xids = [_]Xid{ on_one, on_two, on_main };
 
-fn member(store: Store) zova.PreparedMember {
+pub fn member(store: Store) zova.PreparedMember {
     return .{ .store = .{ .kind = .vector, .name = @tagName(store) } };
 }
 
-fn put(db: *Database, store: Store, key: []const u8) !void {
+pub fn put(db: *Database, store: Store, key: []const u8) !void {
     const view = try (try db.storeView(.vector, @tagName(store))).vectors();
     try view.putVector("v", key, .{ .f32 = &.{ 1, 2 } });
 }
 
-fn has(db: *Database, store: Store, key: []const u8) !bool {
+pub fn has(db: *Database, store: Store, key: []const u8) !bool {
     const view = try (try db.storeView(.vector, @tagName(store))).vectors();
     return view.hasVector("v", key);
 }
@@ -58,7 +58,7 @@ fn insert(db: *Database, value: u32) !void {
     try db.exec(try std.fmt.bufPrintSentinel(&sql, "insert into t values ({d})", .{value}, 0));
 }
 
-fn count(db: *Database, value: u32) !i64 {
+pub fn count(db: *Database, value: u32) !i64 {
     var sql: [64]u8 = undefined;
     var stmt = try db.sqlite_db.prepare(try std.fmt.bufPrintSentinel(&sql, "select count(*) from t where x = {d}", .{value}, 0));
     defer stmt.deinit();
@@ -122,7 +122,7 @@ fn freeFiles(files: *const Files) void {
 }
 
 /// A CWAL set of main and four stores with `xids` prepared, closed.
-const Set = struct {
+pub const Set = struct {
     tmp: testing.TmpDir,
     buffers: [4][std.fs.max_path_bytes]u8 = undefined,
     main: [:0]const u8 = undefined,
@@ -132,7 +132,7 @@ const Set = struct {
     /// The prepare files as the prepares wrote them.
     original: Files = undefined,
 
-    fn init(set: *Set) !void {
+    pub fn init(set: *Set) !void {
         set.* = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
         errdefer set.tmp.cleanup();
         set.main = try set.path(&set.buffers[0], "main.zova");
@@ -156,12 +156,12 @@ const Set = struct {
         set.original = try set.files();
     }
 
-    fn deinit(set: *Set) void {
+    pub fn deinit(set: *Set) void {
         freeFiles(&set.original);
         set.tmp.cleanup();
     }
 
-    fn path(set: *const Set, buffer: []u8, name: []const u8) ![:0]const u8 {
+    pub fn path(set: *const Set, buffer: []u8, name: []const u8) ![:0]const u8 {
         return std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/{s}", .{ set.tmp.sub_path, name }, 0);
     }
 
