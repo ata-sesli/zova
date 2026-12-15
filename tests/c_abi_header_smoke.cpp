@@ -65,7 +65,8 @@ static_assert(std::is_same<decltype(zova_prepared_resolution::recorded), uint8_t
                   std::is_same<decltype(zova_standby_wait_request::out_reached), uint8_t *>::value &&
                   std::is_same<decltype(zova_database_has_changed_request::out_changed), uint8_t *>::value,
               "every boolean is a uint8_t");
-static_assert(sizeof(zova_prepared_resolution) == 8 && offsetof(zova_prepared_resolution, recorded) == 4 &&
+static_assert(sizeof(zova_prepared_resolution) == 12 && offsetof(zova_prepared_resolution, outcome) == 4 &&
+                  offsetof(zova_prepared_resolution, recorded) == 8 &&
                   sizeof(zova_prepared_transaction) == 17 && offsetof(zova_prepared_transaction, installed) == 16,
               "prepared-transaction result layouts are stable");
 static_assert(ZOVA_PREPARED_XID_LEN == 16 && sizeof(zova_prepared_xid) == 16, "prepared-transaction ids are 16 bytes");
@@ -76,11 +77,19 @@ static_assert(ZOVA_PREPARED_OUTCOME_UNKNOWN == 0 && ZOVA_PREPARED_OUTCOME_PREPAR
 static_assert(ZOVA_REPLICATION_POLICY_INVALIDATE == 1 && ZOVA_REPLICATION_POLICY_RETAIN == 2 &&
                   ZOVA_REPLICATION_POLICY_BACKPRESSURE == 3,
               "replication policy values are stable");
-static_assert(sizeof(zova_replication_options) == 24 && offsetof(zova_replication_options, min_cut_interval_ms) == 4 &&
-                  offsetof(zova_replication_options, copy_lag_limit_bytes) == 8 &&
-                  offsetof(zova_replication_options, retention_limit_bytes) == 16,
+// Structs that can grow: these are their 2.0.0 sizes, the smallest that
+// callers may pass. They never change once 2.0.0 is released.
+static_assert(offsetof(zova_replication_options, struct_size) == 0 && offsetof(zova_replication_status, struct_size) == 0 &&
+                  offsetof(zova_tracking_status, struct_size) == 0 && offsetof(zova_tracking_consumer_status, struct_size) == 0 &&
+                  offsetof(zova_index_build_options, struct_size) == 0 && offsetof(zova_index_build_progress, struct_size) == 0 &&
+                  offsetof(zova_index_build_status, struct_size) == 0 && offsetof(zova_prepared_resolution, struct_size) == 0,
+              "struct_size comes first");
+static_assert(sizeof(zova_replication_options) == 32 && offsetof(zova_replication_options, policy) == 4 &&
+                  offsetof(zova_replication_options, min_cut_interval_ms) == 8 &&
+                  offsetof(zova_replication_options, copy_lag_limit_bytes) == 16 &&
+                  offsetof(zova_replication_options, retention_limit_bytes) == 24,
               "replication options layout is stable");
-static_assert(sizeof(zova_database_enable_replication_request) == 32 &&
+static_assert(sizeof(zova_database_enable_replication_request) == 16 &&
                   offsetof(zova_database_enable_replication_request, options) == 8,
               "enable replication request layout is stable");
 static_assert(sizeof(zova_replication_position) == 40 && offsetof(zova_replication_position, k) == 32,
@@ -97,15 +106,16 @@ static_assert(ZOVA_REPLICATION_REASON_NONE == 0 && ZOVA_REPLICATION_REASON_COPY_
                   ZOVA_REPLICATION_REASON_RETENTION == 2 && ZOVA_REPLICATION_REASON_DISCONTINUITY == 3 &&
                   ZOVA_REPLICATION_REASON_MANUAL == 4,
               "replication invalidation reason values are stable");
-static_assert(sizeof(zova_database_set_replication_options_request) == 32 &&
+static_assert(sizeof(zova_database_set_replication_options_request) == 16 &&
                   offsetof(zova_database_set_replication_options_request, options) == 8,
               "set replication options request layout is stable");
-static_assert(sizeof(zova_replication_status) == 120 && offsetof(zova_replication_status, invalidation_reason) == 4 &&
-                  offsetof(zova_replication_status, history_id) == 8 && offsetof(zova_replication_status, last_k) == 40 &&
-                  offsetof(zova_replication_status, invalidation_time_ms) == 72 &&
-                  offsetof(zova_replication_status, history_adoption_pending) == 80 &&
-                  offsetof(zova_replication_status, path_adoption_pending) == 84 &&
-                  offsetof(zova_replication_status, main_history_id) == 88,
+static_assert(sizeof(zova_replication_status) == 128 && offsetof(zova_replication_status, enabled) == 4 &&
+                  offsetof(zova_replication_status, invalidation_reason) == 8 &&
+                  offsetof(zova_replication_status, history_id) == 16 && offsetof(zova_replication_status, last_k) == 48 &&
+                  offsetof(zova_replication_status, invalidation_time_ms) == 80 &&
+                  offsetof(zova_replication_status, history_adoption_pending) == 88 &&
+                  offsetof(zova_replication_status, path_adoption_pending) == 92 &&
+                  offsetof(zova_replication_status, main_history_id) == 96,
               "replication status layout is stable");
 static_assert(sizeof(zova_database_replication_status_request) == 16 &&
                   offsetof(zova_database_replication_status_request, out_status) == 8,
@@ -159,10 +169,12 @@ static_assert(sizeof(zova_database_acknowledge_tracking_request) == 32 &&
                   offsetof(zova_database_acknowledge_tracking_request, revision) == 24 &&
                   sizeof(zova_database_maintain_tracking_request) == 24,
               "acknowledge and maintain tracking request layouts are stable");
-static_assert(sizeof(zova_tracking_consumer_status) == 32 && offsetof(zova_tracking_consumer_status, stale) == 28,
+static_assert(sizeof(zova_tracking_consumer_status) == 40 && offsetof(zova_tracking_consumer_status, expiry) == 4 &&
+                  offsetof(zova_tracking_consumer_status, name) == 8 && offsetof(zova_tracking_consumer_status, stale) == 32,
               "tracking consumer status layout is stable");
-static_assert(sizeof(zova_tracking_status) == 144 && offsetof(zova_tracking_status, budgets) == 72 &&
-                  offsetof(zova_tracking_status, enforcement_behind) == 96 && offsetof(zova_tracking_status, refused) == 104 &&
+static_assert(sizeof(zova_tracking_status) == 144 && offsetof(zova_tracking_status, enforcement_behind) == 4 &&
+                  offsetof(zova_tracking_status, id) == 8 && offsetof(zova_tracking_status, budgets) == 80 &&
+                  offsetof(zova_tracking_status, refused) == 104 &&
                   offsetof(zova_tracking_status, consumers) == 120 && offsetof(zova_tracking_status, internal) == 136,
               "tracking status layout is stable");
 static_assert(sizeof(zova_database_tracking_status_request) == 32 &&
@@ -180,7 +192,8 @@ static_assert(ZOVA_INDEX_BUILD_INCOMPLETE == 0 && ZOVA_INDEX_BUILD_AWAITING_VALI
 static_assert(ZOVA_INDEX_VIOLATION_NONE == 0 && ZOVA_INDEX_VIOLATION_EARLY == 1 && ZOVA_INDEX_VIOLATION_SCAN == 2 &&
                   ZOVA_INDEX_VIOLATION_LATE == 3,
               "index violation values are stable");
-static_assert(sizeof(zova_index_build_options) == 40 && offsetof(zova_index_build_options, budgets) == 16,
+static_assert(sizeof(zova_index_build_options) == 40 && offsetof(zova_index_build_options, batch_budget_us) == 4 &&
+                  offsetof(zova_index_build_options, budgets) == 16,
               "index build options layout is stable");
 static_assert(sizeof(zova_index_build_violation) == 32 && offsetof(zova_index_build_violation, key) == 8 &&
                   offsetof(zova_index_build_violation, key_len) == 16 && offsetof(zova_index_build_violation, internal) == 24,
@@ -190,12 +203,13 @@ static_assert(sizeof(zova_database_start_index_build_request) == 40 &&
                   sizeof(zova_database_index_build_request) == 32 &&
                   offsetof(zova_database_index_build_request, out_build) == 24,
               "index build request layouts are stable");
-static_assert(sizeof(zova_index_build_progress) == 56 && offsetof(zova_index_build_progress, unique) == 4 &&
-                  offsetof(zova_index_build_progress, run_done) == 8 &&
-                  offsetof(zova_index_build_progress, cancel_entries) == 48,
+static_assert(sizeof(zova_index_build_progress) == 64 && offsetof(zova_index_build_progress, phase) == 4 &&
+                  offsetof(zova_index_build_progress, unique) == 8 && offsetof(zova_index_build_progress, run_done) == 16 &&
+                  offsetof(zova_index_build_progress, cancel_entries) == 56,
               "index build progress layout is stable");
-static_assert(sizeof(zova_index_build_status) == 48 && offsetof(zova_index_build_status, state) == 32 &&
-                  offsetof(zova_index_build_status, unique) == 36 && offsetof(zova_index_build_status, batches) == 40,
+static_assert(sizeof(zova_index_build_status) == 56 && offsetof(zova_index_build_status, state) == 4 &&
+                  offsetof(zova_index_build_status, name) == 8 && offsetof(zova_index_build_status, batches) == 40 &&
+                  offsetof(zova_index_build_status, unique) == 48,
               "index build status layout is stable");
 static_assert(sizeof(zova_index_build_list) == 24 && sizeof(zova_database_list_index_builds_request) == 24 &&
                   offsetof(zova_database_list_index_builds_request, out_list) == 16,

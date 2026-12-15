@@ -208,6 +208,7 @@ func (db *DB) ResolvePrepared(xid PreparedXID, decision PreparedDecision) (Prepa
 		var arena cArena
 		defer arena.free()
 		out := (*C.zova_prepared_resolution)(arena.alloc(1, unsafe.Sizeof(C.zova_prepared_resolution{})))
+		out.struct_size = C.uint32_t(unsafe.Sizeof(*out))
 		if err := statusFromDB(db, C.zova_database_resolve_prepared(db.ptr, arena.preparedXID(xid), C.uint32_t(decision), out)); err != nil {
 			return err
 		}

@@ -4668,7 +4668,7 @@ test "c api enables and disables replication and validates the request (#366)" {
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_enable_replication(&.{ .db = null }));
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_disable_replication(null));
     // Option validation comes first, on any set.
-    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_enable_replication(&.{ .db = db, .options = .{ .policy = 4 } }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_enable_replication(&.{ .db = db, .options = &.{ .policy = 4 } }));
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(db)), "unknown replication policy") != null);
 
     if (!@import("database/cwal_set.zig").available) {
@@ -4693,7 +4693,7 @@ test "c api enables and disables replication and validates the request (#366)" {
     try std.testing.expectEqual(zova_status.OK, zova_statement_finalize(stmt));
     try std.testing.expect(!handle.db.replicationEnabled());
 
-    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_enable_replication(&.{ .db = db, .options = .{ .policy = c_api_internal.ZOVA_REPLICATION_POLICY_RETAIN, .copy_lag_limit_bytes = 1 << 20 } }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_enable_replication(&.{ .db = db, .options = &.{ .policy = c_api_internal.ZOVA_REPLICATION_POLICY_RETAIN, .copy_lag_limit_bytes = 1 << 20 } }));
     try std.testing.expect(handle.db.replicationEnabled());
     // Enabling an enabled set does nothing.
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_enable_replication(&.{ .db = db }));
@@ -5137,7 +5137,7 @@ test "c api replication options, status, producer, envelopes, invalidation and r
 
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_commit_protocol(&.{ .db = db, .protocol = c_api_internal.ZOVA_COMMIT_PROTOCOL_CWAL }));
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "create table rows(x); insert into rows values(1)" }));
-    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_enable_replication(&.{ .db = db, .options = .{ .min_cut_interval_ms = 5 } }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_enable_replication(&.{ .db = db, .options = &.{ .min_cut_interval_ms = 5 } }));
 
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_replication_status(&.{ .db = db, .out_status = &status }));
     try std.testing.expectEqual(@as(u8, 1), status.enabled);
@@ -5151,8 +5151,8 @@ test "c api replication options, status, producer, envelopes, invalidation and r
     const first_history = position.history_id;
 
     // Options: an unknown policy is refused; the cut interval is accepted.
-    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_set_replication_options(&.{ .db = db, .options = .{ .policy = 7 } }));
-    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_replication_options(&.{ .db = db, .options = .{ .policy = c_api_internal.ZOVA_REPLICATION_POLICY_RETAIN, .min_cut_interval_ms = 5 } }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_set_replication_options(&.{ .db = db, .options = &.{ .policy = 7 } }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_replication_options(&.{ .db = db, .options = &.{ .policy = c_api_internal.ZOVA_REPLICATION_POLICY_RETAIN, .min_cut_interval_ms = 5 } }));
 
     // Envelope reads before the first cut and with bad ids.
     var buffer: zova_buffer = .{ .data = null, .len = 0 };
@@ -5204,7 +5204,7 @@ test "c api replication options, status, producer, envelopes, invalidation and r
     // An invalidation: the status names it, a producer run ends with it, and
     // remint starts a new history.
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(3)" }));
-    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_replication_options(&.{ .db = db, .options = .{ .policy = c_api_internal.ZOVA_REPLICATION_POLICY_INVALIDATE, .copy_lag_limit_bytes = 1 } }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_set_replication_options(&.{ .db = db, .options = &.{ .policy = c_api_internal.ZOVA_REPLICATION_POLICY_INVALIDATE, .copy_lag_limit_bytes = 1 } }));
     databaseHandleRaw(db).?.db.cwal_conn.?.repl.?.fail_copy = true;
     var checkpoint: c_api_internal.zova_checkpoint_result = .{};
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_checkpoint(&.{ .db = db, .mode = c_api_internal.ZOVA_CHECKPOINT_TRUNCATE, .out_result = &checkpoint }));

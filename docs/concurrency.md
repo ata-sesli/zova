@@ -464,7 +464,9 @@ reports what it recorded. It does not log decisions for the coordinator.
 The names below are the Zig and JavaScript ones; the C ABI
 (`zova_database_begin_preparable`, `_prepare_transaction`,
 `_resolve_prepared`, `_prepared_outcome`, `_forget_prepared`,
-`_prepared_list`), Rust, Python and Go wrap the same calls.
+`_prepared_list`), Rust, Python and Go wrap the same calls. In C, set
+`zova_prepared_resolution.struct_size` before resolving: a call with a refused
+size leaves the transaction in doubt.
 
 1. `beginPreparable(scope)` starts a transaction that declares the members
    it reads and the members it writes (at least one): main, or a bound store

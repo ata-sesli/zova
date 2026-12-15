@@ -77,6 +77,7 @@ fn pages_carry_rows_and_deletions_and_acknowledgements_move_the_consumer() {
         status_of(db.untrack_table("u")),
         Some(Status::TrackingNotTracked)
     );
+    assert!(db.tracking_status("t", false).unwrap().consumers.is_empty());
     assert_eq!(
         db.register_tracking_consumer("t", "c", TrackingConsumerOptions::default())
             .unwrap(),

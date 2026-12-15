@@ -7,6 +7,7 @@
 
 use crate::database::cstring;
 use crate::error::{Error, Result};
+use crate::sized::{read_element, struct_size};
 use crate::Database;
 use std::ffi::CStr;
 use std::ptr;
@@ -432,6 +433,10 @@ pub(crate) fn raw_status(
 ) -> Result<TrackingStatus> {
     let table = cstring(table, "table")?;
     let mut raw = zova_sys::zova_tracking_status {
+        struct_size: struct_size::<zova_sys::zova_tracking_status>(),
+        enforcement_behind: 0,
+        oversized_revision: 0,
+        reserved0: [0; 2],
         id: 0,
         table: ptr::null(),
         incarnation: 0,
@@ -442,8 +447,6 @@ pub(crate) fn raw_status(
         rows_reclaimable: 0,
         bytes_reclaimable: 0,
         budgets: zova_sys::zova_tracking_budgets::default(),
-        enforcement_behind: 0,
-        oversized_revision: 0,
         refused: 0,
         physical_pages: -1,
         consumers: ptr::null(),
@@ -465,6 +468,7 @@ pub(crate) fn raw_status(
         } else {
             std::slice::from_raw_parts(raw.consumers, raw.consumer_count)
                 .iter()
+                .map(|&consumer| read_element(consumer))
                 .map(|consumer| TrackingConsumerStatus {
                     name: text(consumer.name).unwrap_or_default(),
                     revision: consumer.revision,

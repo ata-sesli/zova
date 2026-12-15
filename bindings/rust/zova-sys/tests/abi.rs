@@ -238,11 +238,11 @@ fn abi_version_and_status_names_are_available() {
             ),
             (
                 std::mem::size_of::<zova_sys::zova_replication_options>(),
-                24,
+                32,
             ),
             (
                 std::mem::size_of::<zova_sys::zova_database_enable_replication_request>(),
-                32,
+                16,
             ),
             (
                 std::mem::size_of::<zova_sys::zova_replication_position>(),
@@ -297,7 +297,7 @@ fn abi_version_and_status_names_are_available() {
             ),
             (
                 std::mem::size_of::<zova_sys::zova_tracking_consumer_status>(),
-                32,
+                40,
             ),
             (std::mem::size_of::<zova_sys::zova_tracking_status>(), 144),
             (
@@ -322,9 +322,9 @@ fn abi_version_and_status_names_are_available() {
             ),
             (
                 std::mem::size_of::<zova_sys::zova_index_build_progress>(),
-                56,
+                64,
             ),
-            (std::mem::size_of::<zova_sys::zova_index_build_status>(), 48),
+            (std::mem::size_of::<zova_sys::zova_index_build_status>(), 56),
             (std::mem::size_of::<zova_sys::zova_index_build_list>(), 24),
             (
                 std::mem::size_of::<zova_sys::zova_database_list_index_builds_request>(),
@@ -332,11 +332,11 @@ fn abi_version_and_status_names_are_available() {
             ),
             (
                 std::mem::size_of::<zova_sys::zova_database_set_replication_options_request>(),
-                32,
+                16,
             ),
             (
                 std::mem::size_of::<zova_sys::zova_replication_status>(),
-                120,
+                128,
             ),
             (
                 std::mem::size_of::<zova_sys::zova_database_replication_status_request>(),
@@ -354,7 +354,10 @@ fn abi_version_and_status_names_are_available() {
                 std::mem::size_of::<zova_sys::zova_producer_run_request>(),
                 16,
             ),
-            (std::mem::size_of::<zova_sys::zova_prepared_resolution>(), 8),
+            (
+                std::mem::size_of::<zova_sys::zova_prepared_resolution>(),
+                12,
+            ),
             (
                 std::mem::size_of::<zova_sys::zova_prepared_transaction>(),
                 17,

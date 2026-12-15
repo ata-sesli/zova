@@ -118,12 +118,11 @@ test "outputs are reset when a call fails" {
     try testing.expectEqual(@as(i64, 0), revision);
 }
 
-test "index build options refuse reserved and ignored fields" {
+test "index build options refuse ignored fields" {
     var set = try Set.create(plain);
     defer set.deinit();
     var build: ?*abi.zova_index_build = null;
     const refused = [_]abi.zova_index_build_options{
-        .{ .reserved0 = 77 },
         // Without keys the default budgets apply, all of them.
         .{ .budgets = .{ .bytes = 5 } },
         .{ .budgets = .{ .retained_multiplier = 3 } },
@@ -135,6 +134,195 @@ test "index build options refuse reserved and ignored fields" {
     }
     try testing.expectEqual(status.OK, abi.zova_database_start_index_build(&.{ .db = set.db, .sql = "create index ix on t(v)", .options = &.{ .budgets = .{ .keys = 100, .bytes = 100_000 } }, .out_build = &build }));
     try testing.expectEqual(status.OK, abi.zova_index_build_destroy(build));
+}
+
+/// A struct that can grow, at the start of a guarded buffer.
+fn Guarded(comptime T: type) type {
+    return struct {
+        const tail = 16;
+        bytes: [@sizeOf(T) + tail]u8 align(16) = @splat(0xA5),
+
+        fn at(self: *@This(), size: u32) *T {
+            self.bytes = @splat(0xA5);
+            const ptr: *T = @ptrCast(&self.bytes);
+            ptr.struct_size = size;
+            return ptr;
+        }
+
+        fn untouched(self: *const @This()) bool {
+            return std.mem.allEqual(u8, self.bytes[4..], 0xA5);
+        }
+
+        fn tailUntouched(self: *const @This()) bool {
+            return std.mem.allEqual(u8, self.bytes[@sizeOf(T)..], 0xA5);
+        }
+    };
+}
+
+fn refusedSizes(comptime T: type) [4]u32 {
+    return .{ 0, @sizeOf(T) - 1, 4097, std.math.maxInt(u32) };
+}
+
+test "outputs with a refused struct_size are left alone" {
+    var set = try Set.create(plain);
+    defer set.deinit();
+    try testing.expectEqual(status.OK, abi.zova_database_track_table(&.{ .db = set.db, .table = "t", .budgets = .{ .keys = 10, .bytes = 1 << 20 } }));
+    var build: ?*abi.zova_index_build = null;
+    try testing.expectEqual(status.OK, abi.zova_database_start_index_build(&.{ .db = set.db, .sql = "create index ix on t(v)", .out_build = &build }));
+    defer _ = abi.zova_index_build_destroy(build);
+
+    const Call = enum { replication_status, tracking_status, progress };
+    inline for (.{
+        .{ Call.replication_status, abi.zova_replication_status },
+        .{ Call.tracking_status, abi.zova_tracking_status },
+        .{ Call.progress, abi.zova_index_build_progress },
+    }) |case| {
+        const T = case[1];
+        const run = struct {
+            fn run(db: ?*zova_database, b: ?*abi.zova_index_build, out: *T) status {
+                return switch (case[0]) {
+                    .replication_status => abi.zova_database_replication_status(&.{ .db = db, .out_status = out }),
+                    .tracking_status => abi.zova_database_tracking_status(&.{ .db = db, .table = "t", .out_status = out }),
+                    .progress => abi.zova_index_build_get_progress(b, out),
+                };
+            }
+        }.run;
+        var buffer: Guarded(T) = .{};
+        for (refusedSizes(T)) |size| {
+            try testing.expectEqual(status.INVALID_ARGUMENT, run(set.db, build, buffer.at(size)));
+            try testing.expect(buffer.untouched());
+            try testing.expect(std.mem.indexOf(u8, set.message(), "struct_size of zova_") != null);
+        }
+        // The exact size and a later, larger struct.
+        for ([_]u32{ @sizeOf(T), @sizeOf(T) + 8 }) |size| {
+            const out = buffer.at(size);
+            try testing.expectEqual(status.OK, run(set.db, build, out));
+            try testing.expectEqual(size, out.struct_size);
+            try testing.expect(buffer.tailUntouched());
+            if (case[0] == .tracking_status) abi.zova_tracking_status_free(out);
+            try testing.expect(buffer.tailUntouched());
+        }
+    }
+}
+
+test "a tracking status is safe to free whenever the caller sized or zeroed it" {
+    var set = try Set.create(plain);
+    defer set.deinit();
+    abi.zova_tracking_status_free(null);
+    var out = std.mem.zeroes(abi.zova_tracking_status);
+    abi.zova_tracking_status_free(&out);
+
+    // A refused size, then a failure after the size was accepted.
+    try testing.expectEqual(status.INVALID_ARGUMENT, abi.zova_database_tracking_status(&.{ .db = set.db, .table = "t", .out_status = &out }));
+    abi.zova_tracking_status_free(&out);
+    out.struct_size = @sizeOf(abi.zova_tracking_status);
+    try testing.expectEqual(status.TRACKING_NOT_TRACKED, abi.zova_database_tracking_status(&.{ .db = set.db, .table = "t", .out_status = &out }));
+    try testing.expectEqual(abi.zova_tracking_status{}, out);
+    abi.zova_tracking_status_free(&out);
+
+    // Success: freed once, then empty. A table without consumers has a NULL
+    // array.
+    try testing.expectEqual(status.OK, abi.zova_database_track_table(&.{ .db = set.db, .table = "t", .budgets = .{ .keys = 10, .bytes = 1 << 20 } }));
+    try testing.expectEqual(status.OK, abi.zova_database_tracking_status(&.{ .db = set.db, .table = "t", .out_status = &out }));
+    try testing.expect(out.table != null and out.consumers == null and out.consumer_count == 0);
+    for (0..2) |_| {
+        abi.zova_tracking_status_free(&out);
+        try testing.expectEqual(abi.zova_tracking_status{}, out);
+    }
+}
+
+test "an empty index build list has a NULL array" {
+    var set = try Set.create(plain);
+    defer set.deinit();
+    var list: abi.zova_index_build_list = .{};
+    try testing.expectEqual(status.OK, abi.zova_database_list_index_builds(&.{ .db = set.db, .out_list = &list }));
+    try testing.expectEqual(abi.zova_index_build_list{}, list);
+    for (0..2) |_| abi.zova_index_build_list_free(&list);
+}
+
+test "option structs are checked before anything happens" {
+    var set = try Set.create(plain);
+    defer set.deinit();
+    var build: ?*abi.zova_index_build = null;
+    var buffer: Guarded(abi.zova_index_build_options) = .{};
+    const start = struct {
+        fn start(db: ?*zova_database, options: ?*const abi.zova_index_build_options, out: *?*abi.zova_index_build) status {
+            return abi.zova_database_start_index_build(&.{ .db = db, .sql = "create index ix on t(v)", .options = options, .out_build = out });
+        }
+    }.start;
+    for (refusedSizes(abi.zova_index_build_options)) |size| {
+        try testing.expectEqual(status.INVALID_ARGUMENT, start(set.db, buffer.at(size), &build));
+        try testing.expect(std.mem.indexOf(u8, set.message(), "struct_size of zova_index_build_options") != null);
+    }
+    // A later, larger struct: only zeros may follow the fields known here.
+    const later = buffer.at(@sizeOf(abi.zova_index_build_options) + 8);
+    @memset(buffer.bytes[4..][0 .. @sizeOf(abi.zova_index_build_options) + 4], 0);
+    buffer.bytes[@sizeOf(abi.zova_index_build_options) + 7] = 1;
+    try testing.expectEqual(status.INVALID_ARGUMENT, start(set.db, later, &build));
+    try testing.expect(std.mem.indexOf(u8, set.message(), "zova_index_build_options sets a field") != null);
+    try testing.expect(build == null);
+    var list: abi.zova_index_build_list = .{};
+    try testing.expectEqual(status.OK, abi.zova_database_list_index_builds(&.{ .db = set.db, .out_list = &list }));
+    try testing.expectEqual(@as(usize, 0), list.len);
+    buffer.bytes[@sizeOf(abi.zova_index_build_options) + 7] = 0;
+    try testing.expectEqual(status.OK, start(set.db, later, &build));
+    try testing.expectEqual(status.OK, abi.zova_index_build_destroy(build));
+}
+
+test "replication options: a refused struct changes nothing, NULL is the defaults" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.create(abi.ZOVA_COMMIT_PROTOCOL_CWAL);
+    defer set.deinit();
+    const Options = abi.zova_replication_options;
+    var later: [2]Options = .{ .{ .struct_size = 2 * @sizeOf(Options) }, .{ .struct_size = 0, .policy = 1 } };
+    const refused = [_]*const Options{
+        &.{ .struct_size = 0 },
+        &.{ .struct_size = @sizeOf(Options) - 1 },
+        &.{ .struct_size = 4097 },
+        &.{ .reserved0 = 1 },
+        &.{ .policy = 4 },
+        &later[0],
+    };
+    var repl: abi.zova_replication_status = .{};
+    for (refused) |options| {
+        try testing.expectEqual(status.INVALID_ARGUMENT, abi.zova_database_enable_replication(&.{ .db = set.db, .options = options }));
+        try testing.expectEqual(status.OK, abi.zova_database_replication_status(&.{ .db = set.db, .out_status = &repl }));
+        try testing.expectEqual(@as(u8, 0), repl.enabled);
+    }
+    try testing.expectEqual(status.OK, abi.zova_database_enable_replication(&.{ .db = set.db }));
+    for (refused) |options|
+        try testing.expectEqual(status.INVALID_ARGUMENT, abi.zova_database_set_replication_options(&.{ .db = set.db, .options = options }));
+    later[1].policy = 0;
+    for ([_]?*const Options{ null, &.{}, &later[0] }) |options|
+        try testing.expectEqual(status.OK, abi.zova_database_set_replication_options(&.{ .db = set.db, .options = options }));
+}
+
+test "a refused struct_size leaves a prepared transaction in doubt" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.create(abi.ZOVA_COMMIT_PROTOCOL_CWAL);
+    defer set.deinit();
+    const main_member = [_]abi.zova_prepared_member{.{ .member = abi.ZOVA_PROGRESS_MEMBER_MAIN }};
+    const xid: abi.zova_prepared_xid = .{ .bytes = @splat(7) };
+    try testing.expectEqual(status.OK, abi.zova_database_begin_preparable(&.{ .db = set.db, .writes = &main_member, .write_count = 1 }));
+    try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "insert into t(v) values(1)" }));
+    try testing.expectEqual(status.OK, abi.zova_database_prepare_transaction(set.db, &xid));
+
+    var buffer: Guarded(abi.zova_prepared_resolution) = .{};
+    var outcome: u32 = 99;
+    for (refusedSizes(abi.zova_prepared_resolution)) |size| {
+        for ([_]u32{ abi.ZOVA_PREPARED_COMMIT, abi.ZOVA_PREPARED_ABORT }) |decision| {
+            try testing.expectEqual(status.INVALID_ARGUMENT, abi.zova_database_resolve_prepared(set.db, &xid, decision, buffer.at(size)));
+            try testing.expect(buffer.untouched());
+            try testing.expect(std.mem.indexOf(u8, set.message(), "struct_size of zova_prepared_resolution") != null);
+            try testing.expectEqual(status.OK, abi.zova_database_prepared_outcome(set.db, &xid, &outcome));
+            try testing.expectEqual(abi.ZOVA_PREPARED_OUTCOME_PREPARED, outcome);
+        }
+    }
+    const later = buffer.at(@sizeOf(abi.zova_prepared_resolution) + 8);
+    try testing.expectEqual(status.OK, abi.zova_database_resolve_prepared(set.db, &xid, abi.ZOVA_PREPARED_COMMIT, later));
+    try testing.expectEqual(abi.ZOVA_PREPARED_OUTCOME_COMMITTED, later.outcome);
+    try testing.expectEqual(@as(u8, 1), later.recorded);
+    try testing.expect(buffer.tailUntouched());
 }
 
 /// What `zova_producer_run` returned when it started while the producer closed.

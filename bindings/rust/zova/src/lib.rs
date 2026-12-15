@@ -28,6 +28,7 @@ mod prepared;
 mod progress;
 mod replication;
 mod shared;
+mod sized;
 mod sql_function;
 mod statement;
 mod store_view;

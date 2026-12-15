@@ -321,4 +321,7 @@ zova tracking status --json orders.zova orders
 
 In JavaScript, `AsyncDatabase` offers every call on the worker thread pool.
 In Rust, `SharedDatabase` offers them too. C pages and statuses are owned and
-freed with `zova_tracking_page_free` and `zova_tracking_status_free`.
+freed with `zova_tracking_page_free` and `zova_tracking_status_free`. Set
+`zova_tracking_status.struct_size` before the call; `consumers` is an array of
+pointers, NULL without consumers, and everything the status points to goes
+with its one free.
