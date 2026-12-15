@@ -812,3 +812,65 @@ envelope or SQLite version changes.
 - Outstanding holds are kept throughout. The transition does not wait for
   them, bypass them or discard a prepare, and neither a resolution nor the
   producer sees inconsistent identities.
+
+### 8.4 Re-mint over outstanding prepares (amends 3.2 and 3.3) [user, 2026-12-15]
+
+- Re-mint **refuses at once** while a prepared transaction is outstanding.
+  It does not wait for the holds and changes no persistent state. This
+  replaces 3.2's "promotion, re-enable and re-mint never wait for a hold on
+  main" and 3.3's list "enable, re-mint, disable, promotion" for re-mint:
+  it does not wait, because it refuses. Promotion and re-enable still run
+  over holds.
+- Availability limitation: a history that is invalidated while a prepare is
+  outstanding cuts and serves nothing until every prepare is resolved and
+  the history is re-minted. Local writes to members that are not held go on.
+- Invalidation never prevents an otherwise valid prepare from being
+  resolved, also when it interrupts 8.3's translation. Resolution does not
+  depend on a re-mint.
+- Re-mint over outstanding prepares is a post-2.0 enhancement. It is not
+  scheduled.
+
+### 8.5 Enable over outstanding prepares: the steps (specifies 8.3)
+
+Each step is durable before the next.
+
+1. Hold the set alone. Only the hold check is exempt: the death checks,
+   fence recovery and the window and fence refusals stay. Disable, re-mint,
+   unbind and the protocol change have no exemption. The rollback of an
+   interrupted enable has it, since no prepare file has changed by then.
+2. Preflight: for each outstanding prepare, its recorded outcome first (a
+   resolved one is skipped), then its stores' identities, then its base. A
+   failure is `PreparedMemberChanged` and changes nothing.
+3. Node state: role `enabling`, the new current history, the base.
+4. TRUNCATE checkpoint of every member, held ones included; protection.
+5. Create `-repl/state`.
+6. Node state: role `enabled`. **The commit point.** Any earlier state is
+   rolled back by the next writer open.
+7. The writer open that follows: every member's stream starts in one state
+   store; then an interrupted enable, disable or promotion is finished or
+   rolled back; then the installation check.
+8. **Translation**, in the same open, before the handle is returned: each
+   file whose stores are all the current ones or at incarnation 0 gets the
+   current identities (temporary file, fsync, rename, directory fsync),
+   under the gate and the prepare's reservations. It comes after the
+   rollback in step 7 because the new incarnations are gone if the enable is
+   rolled back.
+
+Rules:
+- Step 8 runs at every writer open and decides from the files alone. There
+  is no new stored byte. A crash, ENOSPC or EIO in it leaves every hold and
+  vote, and the next open does the rest.
+- Invalidated before the streams started: the stores are at incarnation 0,
+  so the files match and resolve untranslated. Invalidated later: step 8
+  runs as usual.
+- An identity that is neither: the file is checked in full first and left
+  whole, with its hold. The open succeeds and records a discontinuity unless
+  the history is invalidated already. That prepare's resolution is
+  `PreparedMemberChanged`; every other one resolves, and members it does not
+  hold stay writable.
+- A leftover `.zprep.tmp` is no vote and no hold.
+- A cut or an export that meets a file not translated yet is `Busy`; one
+  that meets another store's records a discontinuity. A read-only handle can
+  be open between steps 6 and 8, and neither resolves, cuts nor exports.
+- Role `enabled` without `-repl/state` is damage, not an interrupted enable.
+  Over outstanding prepares it is not rolled back.
