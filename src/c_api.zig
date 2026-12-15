@@ -14,6 +14,7 @@ else
     @import("std").debug.FullPanic(@import("std").debug.defaultPanic);
 pub const zova_database = internal.zova_database;
 pub const zova_fresh_build = internal.zova_fresh_build;
+pub const zova_index_build = internal.zova_index_build;
 pub const zova_object_writer = internal.zova_object_writer;
 pub const zova_object_reader = internal.zova_object_reader;
 pub const zova_object_seekable_reader = internal.zova_object_seekable_reader;
@@ -156,6 +157,14 @@ pub const zova_database_maintain_tracking_request = internal.zova_database_maint
 pub const zova_tracking_consumer_status = internal.zova_tracking_consumer_status;
 pub const zova_tracking_status = internal.zova_tracking_status;
 pub const zova_database_tracking_status_request = internal.zova_database_tracking_status_request;
+pub const zova_index_build_options = internal.zova_index_build_options;
+pub const zova_index_build_violation = internal.zova_index_build_violation;
+pub const zova_database_start_index_build_request = internal.zova_database_start_index_build_request;
+pub const zova_database_index_build_request = internal.zova_database_index_build_request;
+pub const zova_index_build_progress = internal.zova_index_build_progress;
+pub const zova_index_build_status = internal.zova_index_build_status;
+pub const zova_index_build_list = internal.zova_index_build_list;
+pub const zova_database_list_index_builds_request = internal.zova_database_list_index_builds_request;
 pub const ZOVA_TRACKING_EXPIRY_NONE = internal.ZOVA_TRACKING_EXPIRY_NONE;
 pub const ZOVA_TRACKING_EXPIRY_KEY_BUDGET = internal.ZOVA_TRACKING_EXPIRY_KEY_BUDGET;
 pub const ZOVA_TRACKING_EXPIRY_BYTE_BUDGET = internal.ZOVA_TRACKING_EXPIRY_BYTE_BUDGET;
@@ -163,6 +172,21 @@ pub const ZOVA_TRACKING_EXPIRY_LAG_LIMIT = internal.ZOVA_TRACKING_EXPIRY_LAG_LIM
 pub const ZOVA_TRACKING_EXPIRY_LEASE = internal.ZOVA_TRACKING_EXPIRY_LEASE;
 pub const ZOVA_TRACKING_ROW_NOT_READ = internal.ZOVA_TRACKING_ROW_NOT_READ;
 pub const ZOVA_TRACKING_ROW_PRESENT = internal.ZOVA_TRACKING_ROW_PRESENT;
+pub const ZOVA_INDEX_BUILD_BUILDING = internal.ZOVA_INDEX_BUILD_BUILDING;
+pub const ZOVA_INDEX_BUILD_VALIDATING = internal.ZOVA_INDEX_BUILD_VALIDATING;
+pub const ZOVA_INDEX_BUILD_FINISHING = internal.ZOVA_INDEX_BUILD_FINISHING;
+pub const ZOVA_INDEX_BUILD_CANCELLING = internal.ZOVA_INDEX_BUILD_CANCELLING;
+pub const ZOVA_INDEX_BUILD_DONE = internal.ZOVA_INDEX_BUILD_DONE;
+pub const ZOVA_INDEX_BUILD_INCOMPLETE = internal.ZOVA_INDEX_BUILD_INCOMPLETE;
+pub const ZOVA_INDEX_BUILD_AWAITING_VALIDATION = internal.ZOVA_INDEX_BUILD_AWAITING_VALIDATION;
+pub const ZOVA_INDEX_BUILD_DECLARED = internal.ZOVA_INDEX_BUILD_DECLARED;
+pub const ZOVA_INDEX_BUILD_CANCEL_INTERRUPTED = internal.ZOVA_INDEX_BUILD_CANCEL_INTERRUPTED;
+pub const ZOVA_INDEX_BUILD_INDEX_MISSING = internal.ZOVA_INDEX_BUILD_INDEX_MISSING;
+pub const ZOVA_INDEX_BUILD_INDEX_CHANGED = internal.ZOVA_INDEX_BUILD_INDEX_CHANGED;
+pub const ZOVA_INDEX_VIOLATION_NONE = internal.ZOVA_INDEX_VIOLATION_NONE;
+pub const ZOVA_INDEX_VIOLATION_EARLY = internal.ZOVA_INDEX_VIOLATION_EARLY;
+pub const ZOVA_INDEX_VIOLATION_SCAN = internal.ZOVA_INDEX_VIOLATION_SCAN;
+pub const ZOVA_INDEX_VIOLATION_LATE = internal.ZOVA_INDEX_VIOLATION_LATE;
 pub const ZOVA_TRACKING_ROW_DELETED = internal.ZOVA_TRACKING_ROW_DELETED;
 pub const zova_database_read_envelope_request = internal.zova_database_read_envelope_request;
 pub const zova_producer_open_request = internal.zova_producer_open_request;
@@ -795,6 +819,50 @@ pub fn zova_database_tracking_status(request: ?*const zova_database_tracking_sta
 
 pub fn zova_tracking_status_free(status: ?*zova_tracking_status) callconv(.c) void {
     return internal.zova_tracking_status_free(status);
+}
+
+pub fn zova_database_start_index_build(request: ?*const zova_database_start_index_build_request) callconv(.c) zova_status {
+    return internal.zova_database_start_index_build(request);
+}
+
+pub fn zova_database_resume_index_build(request: ?*const zova_database_index_build_request) callconv(.c) zova_status {
+    return internal.zova_database_resume_index_build(request);
+}
+
+pub fn zova_database_cancel_index_build(request: ?*const zova_database_index_build_request) callconv(.c) zova_status {
+    return internal.zova_database_cancel_index_build(request);
+}
+
+pub fn zova_index_build_step(build: ?*zova_index_build, out_done: ?*u8) callconv(.c) zova_status {
+    return internal.zova_index_build_step(build, out_done);
+}
+
+pub fn zova_index_build_cancel(build: ?*zova_index_build) callconv(.c) zova_status {
+    return internal.zova_index_build_cancel(build);
+}
+
+pub fn zova_index_build_get_progress(build: ?*zova_index_build, out_progress: ?*zova_index_build_progress) callconv(.c) zova_status {
+    return internal.zova_index_build_get_progress(build, out_progress);
+}
+
+pub fn zova_index_build_get_violation(build: ?*zova_index_build, out_violation: ?*zova_index_build_violation) callconv(.c) zova_status {
+    return internal.zova_index_build_get_violation(build, out_violation);
+}
+
+pub fn zova_index_build_violation_free(violation: ?*zova_index_build_violation) callconv(.c) void {
+    return internal.zova_index_build_violation_free(violation);
+}
+
+pub fn zova_index_build_destroy(build: ?*zova_index_build) callconv(.c) zova_status {
+    return internal.zova_index_build_destroy(build);
+}
+
+pub fn zova_database_list_index_builds(request: ?*const zova_database_list_index_builds_request) callconv(.c) zova_status {
+    return internal.zova_database_list_index_builds(request);
+}
+
+pub fn zova_index_build_list_free(list: ?*zova_index_build_list) callconv(.c) void {
+    return internal.zova_index_build_list_free(list);
 }
 
 pub fn zova_database_export_bootstrap(request: ?*const zova_database_export_bootstrap_request) callconv(.c) zova_status {

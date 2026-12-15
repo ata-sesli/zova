@@ -85,6 +85,17 @@
     "zova_database_maintain_tracking": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
     "zova_database_reset_tracking": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
     "zova_database_tracking_status": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
-    "zova_tracking_status_free": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile"
+    "zova_tracking_status_free": "change tracking needs the Zova SQLite helpers (zova_sqlite.c), which the browser build does not compile",
+    "zova_database_start_index_build": "online index builds need change tracking, which needs the Zova SQLite helpers (zova_sqlite.c) that the browser build does not compile",
+    "zova_database_resume_index_build": "online index builds need change tracking, which needs the Zova SQLite helpers (zova_sqlite.c) that the browser build does not compile",
+    "zova_database_cancel_index_build": "online index builds need change tracking, which needs the Zova SQLite helpers (zova_sqlite.c) that the browser build does not compile",
+    "zova_index_build_step": "online index builds need change tracking, which needs the Zova SQLite helpers (zova_sqlite.c) that the browser build does not compile",
+    "zova_index_build_cancel": "online index builds need change tracking, which needs the Zova SQLite helpers (zova_sqlite.c) that the browser build does not compile",
+    "zova_index_build_get_progress": "online index builds need change tracking, which needs the Zova SQLite helpers (zova_sqlite.c) that the browser build does not compile",
+    "zova_index_build_get_violation": "online index builds need change tracking, which needs the Zova SQLite helpers (zova_sqlite.c) that the browser build does not compile",
+    "zova_index_build_violation_free": "online index builds need change tracking, which needs the Zova SQLite helpers (zova_sqlite.c) that the browser build does not compile",
+    "zova_index_build_destroy": "online index builds need change tracking, which needs the Zova SQLite helpers (zova_sqlite.c) that the browser build does not compile",
+    "zova_database_list_index_builds": "online index builds need change tracking, which needs the Zova SQLite helpers (zova_sqlite.c) that the browser build does not compile",
+    "zova_index_build_list_free": "online index builds need change tracking, which needs the Zova SQLite helpers (zova_sqlite.c) that the browser build does not compile"
   }
 }

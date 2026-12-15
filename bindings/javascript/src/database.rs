@@ -16,6 +16,8 @@ struct DatabaseStateInner {
 
 pub(crate) struct DatabaseState {
     inner: Mutex<DatabaseStateInner>,
+    /// The violation of the last index build start this database refused.
+    index_build_refusal: Mutex<Option<zova::IndexBuildViolation>>,
 }
 
 impl DatabaseState {
@@ -25,7 +27,22 @@ impl DatabaseState {
                 database: Some(database),
                 live_children: 0,
             }),
+            index_build_refusal: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn set_index_build_refusal(&self, violation: Option<zova::IndexBuildViolation>) {
+        *self
+            .index_build_refusal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = violation;
+    }
+
+    pub(crate) fn take_index_build_refusal(&self) -> Option<zova::IndexBuildViolation> {
+        self.index_build_refusal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     pub(crate) fn database(&self) -> Result<zova::SharedDatabase> {
