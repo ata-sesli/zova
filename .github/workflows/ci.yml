@@ -90,7 +90,8 @@ jobs:
       - run: zig test bench/graph_index_ddl_95.zig
       - run: python3 -m unittest scripts/tests/test_graph_index_95_runner.py
         if: runner.os != 'Windows'
-      - run: zig build test
+      # Without the process-kill suites, which the zig-crash job runs.
+      - run: zig build test -Dcrash-suites=false --summary all
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
       - run: zig build check-storage-compat
       - run: zig build e2e
@@ -99,7 +100,7 @@ jobs:
       - run: zig build bench-notifications-c
       - run: zig build cli-test
       # The same suite again under ReleaseSafe; pull requests run it once.
-      - run: zig build test -Doptimize=ReleaseSafe
+      - run: zig build test -Dcrash-suites=false -Doptimize=ReleaseSafe --summary all
         if: github.event_name != 'pull_request'
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
       # CWAL is qualified only on Linux and macOS (x86_64, aarch64); a build
@@ -112,6 +113,30 @@ jobs:
             exit 1
           fi
           grep -F "CWAL is not qualified on x86_64-freebsd" "$RUNNER_TEMP/freebsd.log"
+
+  # The process-kill suites that the zig job leaves out of its test passes, on
+  # the same systems except Windows: they need CWAL, which a Windows build does
+  # not have, so build.zig does not define their steps there.
+  zig-crash:
+    name: Zig crash suites (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 200 || 120 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: zig build test-cwal-membership test-replication-crash test-online-index-crash --summary all
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
+      - run: zig build test-cwal-membership test-replication-crash test-online-index-crash -Doptimize=ReleaseSafe --summary all
+        if: github.event_name != 'pull_request'
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
 
   windows-extensions:
     name: Windows dynamic extensions
