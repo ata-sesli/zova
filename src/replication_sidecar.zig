@@ -33,7 +33,8 @@
 //!   does.
 //! - An open can read what a process that died, or whose sync failed, never
 //!   made durable. It makes the record it takes durable before it deletes
-//!   anything. It writes the same bytes again and syncs them: after a
+//!   anything, and the last stored envelope before it counts it as
+//!   received. It writes the same bytes again and syncs them: after a
 //!   failed sync the kernel may hold them as clean, and a sync alone would
 //!   not write them. If that fails, the open fails.
 //!
@@ -1006,6 +1007,7 @@ pub const Sidecar = struct {
                 if (first_k != previous.last_k + 1) return error.ReplicationNeedsBootstrap;
             }
             var segment: Segment = .{ .first_k = first_k, .last_k = first_k - 1, .len = format.segment_header_len };
+            var tail: []const u8 = &.{};
             while (true) {
                 const item = reader.next() catch |err| switch (err) {
                     error.UnsupportedZovaVersion => return err,
@@ -1024,6 +1026,7 @@ pub const Sidecar = struct {
                     .envelope => |view| {
                         segment.last_k = view.k;
                         segment.len = reader.off;
+                        tail = view.bytes;
                         if (view.k <= self.record.k) continue;
                         if (view.k != self.received_k + 1) return error.ReplicationNeedsBootstrap;
                         checkContinues(&self.received_cut, view) catch return error.ReplicationNeedsBootstrap;
@@ -1039,6 +1042,15 @@ pub const Sidecar = struct {
                 var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
                 try cellUnlink("store", try self.segmentPath(&buffer, first_k));
                 continue;
+            }
+            // Only the last append can be unsynced: a handle whose write or
+            // sync failed appends nothing more, and a record covers only
+            // durable envelopes.
+            if (last and segment.last_k > self.record.k) {
+                // Test mutations: the envelope is not written again, or not
+                // synced.
+                if (!(cwal.hooks and cwal.fault.mutated("open-tail-not-rewritten"))) try cellWrite("store", fd, tail, segment.len - tail.len);
+                if (!(cwal.hooks and cwal.fault.mutated("open-tail-unsynced"))) try cellSync("store", fd, .full);
             }
             self.segments.append(self.allocator, segment) catch return error.NoMemory;
         }

@@ -3095,13 +3095,13 @@ fn sweepUnsynced(stream: *Stream, unsynced: Unsynced, mutation: [:0]const u8) !S
     }
 }
 
-test "#416 record store: power lost during or after a recovery from an unsynced record loses nothing it relied on" {
+test "#416 record store: power lost during or after a recovery from an unsynced record or envelope loses nothing it relied on" {
     if (!cwal_set.available) return error.SkipZigTest;
     var stream: Stream = undefined;
     try stream.init();
     defer stream.deinit();
     var failed = false;
-    for ([_]Unsynced{ .record, .record_failed }) |unsynced| {
+    for ([_]Unsynced{ .record, .record_failed, .envelope, .envelope_failed }) |unsynced| {
         const stats = sweepUnsynced(&stream, unsynced, "") catch {
             failed = true;
             continue;
@@ -3124,7 +3124,7 @@ fn sidecarFiles(main: [:0]const u8, name: []const u8) !usize {
     return count;
 }
 
-test "#416 record store: a recovery that cannot make its record durable fails and deletes nothing" {
+test "#416 record store: a recovery that cannot make its record or its last envelope durable fails and deletes nothing" {
     if (!cwal_set.available) return error.SkipZigTest;
     var stream: Stream = undefined;
     try stream.init();
@@ -3133,6 +3133,8 @@ test "#416 record store: a recovery that cannot make its record durable fails an
     const steps = [_]Step{
         .{ .unsynced = .record, .tag = "record-file-write" },
         .{ .unsynced = .record, .tag = "record-file-sync" },
+        .{ .unsynced = .envelope, .tag = "store-file-write" },
+        .{ .unsynced = .envelope, .tag = "store-file-sync" },
     };
     for (steps) |step| for ([_][:0]const u8{ "full", "io" }) |kind| for ([_]bool{ false, true }) |power_loss| {
         var n: u64 = 1;
@@ -3249,6 +3251,8 @@ test "#416 mutations: each guard of the record store, the open set, its import a
     const open_cases = [_]struct { [:0]const u8, Unsynced }{
         .{ "open-record-unsynced", .record },
         .{ "open-record-not-rewritten", .record_failed },
+        .{ "open-tail-unsynced", .envelope },
+        .{ "open-tail-not-rewritten", .envelope_failed },
         .{ "open-dirs-unsynced", .creation },
         .{ "open-record-not-rewritten", .creation },
     };
