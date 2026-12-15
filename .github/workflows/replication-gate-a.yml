@@ -67,8 +67,9 @@ jobs:
           "$RUNNER_TEMP/v16/zova-v1.6.0-linux-$arch-cli/bin/zova" --version | tee -a "$LOGS/host.txt"
       - name: Replication suite
         run: zig build test-replication -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee "$LOGS/test-replication.log"
-      - name: CWAL membership suite
-        run: zig build test-cwal-membership -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee "$LOGS/test-cwal-membership.log"
+      # Includes test-cwal-membership and the prepare process-kill tests (#401).
+      - name: CWAL suites
+        run: zig build test-cwal -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee "$LOGS/test-cwal.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

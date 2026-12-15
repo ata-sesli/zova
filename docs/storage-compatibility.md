@@ -730,6 +730,18 @@ records that state in two places:
   ending in `.zprep.tmp` is a prepare that failed before its commit point and
   is removed by the next opener that has the set alone. A copy of a set taken
   with the set closed must include `<main>-prep/`.
+- Only a sidecar that does not exist counts as absent (#416). One that cannot
+  be read now (no descriptor, no memory, an I/O error) fails the call with
+  `CantOpen` and changes nothing; repeat the call. One that is damaged fails
+  it with `CommitSetNeedsRepair`, a read-write open of the closed set
+  included. In both cases the hold stays. So it does when the sidecar of a
+  held, unresolved prepare is removed by something other than Zova: while the
+  set stays open the id reads as `prepared` and its resolution fails with
+  `CommitSetNeedsRepair`. Once every handle has closed, nothing is left to
+  show that the prepare existed.
+- A sidecar is removed, and its directory synced, before its hold goes. A
+  failed prepare that cannot remove its sidecar keeps its hold, and recovery
+  then decides by the file: prepared if it is there, else never prepared.
 - On a replication-enabled set a resolution renames the sidecar to
   `<xid>.zprep-retired` instead of removing it, after its outcome commit and
   before it releases the hold, so that a cut whose snapshot still holds the

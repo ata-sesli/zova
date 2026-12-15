@@ -29,26 +29,26 @@ const Xid = zova.PreparedXid;
 const a = testing.allocator;
 const io = testing.io;
 
-const Store = enum { a, b, c, d };
-const stores = std.enums.values(Store);
+pub const Store = enum { a, b, c, d };
+pub const stores = std.enums.values(Store);
 
 /// The prepares of a `Set`: `on_one` writes store a, `on_two` writes b and
 /// c, `on_main` writes main. Store d has no hold.
 const on_one = store_fx.xidOf(1);
 const on_two = store_fx.xidOf(2);
 const on_main = store_fx.xidOf(3);
-const xids = [_]Xid{ on_one, on_two, on_main };
+pub const xids = [_]Xid{ on_one, on_two, on_main };
 
-fn member(store: Store) zova.PreparedMember {
+pub fn member(store: Store) zova.PreparedMember {
     return .{ .store = .{ .kind = .vector, .name = @tagName(store) } };
 }
 
-fn put(db: *Database, store: Store, key: []const u8) !void {
+pub fn put(db: *Database, store: Store, key: []const u8) !void {
     const view = try (try db.storeView(.vector, @tagName(store))).vectors();
     try view.putVector("v", key, .{ .f32 = &.{ 1, 2 } });
 }
 
-fn has(db: *Database, store: Store, key: []const u8) !bool {
+pub fn has(db: *Database, store: Store, key: []const u8) !bool {
     const view = try (try db.storeView(.vector, @tagName(store))).vectors();
     return view.hasVector("v", key);
 }
@@ -58,7 +58,7 @@ fn insert(db: *Database, value: u32) !void {
     try db.exec(try std.fmt.bufPrintSentinel(&sql, "insert into t values ({d})", .{value}, 0));
 }
 
-fn count(db: *Database, value: u32) !i64 {
+pub fn count(db: *Database, value: u32) !i64 {
     var sql: [64]u8 = undefined;
     var stmt = try db.sqlite_db.prepare(try std.fmt.bufPrintSentinel(&sql, "select count(*) from t where x = {d}", .{value}, 0));
     defer stmt.deinit();
@@ -122,7 +122,7 @@ fn freeFiles(files: *const Files) void {
 }
 
 /// A CWAL set of main and four stores with `xids` prepared, closed.
-const Set = struct {
+pub const Set = struct {
     tmp: testing.TmpDir,
     buffers: [4][std.fs.max_path_bytes]u8 = undefined,
     main: [:0]const u8 = undefined,
@@ -132,7 +132,7 @@ const Set = struct {
     /// The prepare files as the prepares wrote them.
     original: Files = undefined,
 
-    fn init(set: *Set) !void {
+    pub fn init(set: *Set) !void {
         set.* = .{ .tmp = testing.tmpDir(.{ .iterate = true }) };
         errdefer set.tmp.cleanup();
         set.main = try set.path(&set.buffers[0], "main.zova");
@@ -156,12 +156,12 @@ const Set = struct {
         set.original = try set.files();
     }
 
-    fn deinit(set: *Set) void {
+    pub fn deinit(set: *Set) void {
         freeFiles(&set.original);
         set.tmp.cleanup();
     }
 
-    fn path(set: *const Set, buffer: []u8, name: []const u8) ![:0]const u8 {
+    pub fn path(set: *const Set, buffer: []u8, name: []const u8) ![:0]const u8 {
         return std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/{s}", .{ set.tmp.sub_path, name }, 0);
     }
 
@@ -193,7 +193,7 @@ const Set = struct {
                 continue;
             }
             if (state == null) state = try source_fx.loadState(set.main);
-            var sc = cwal.Conn.readSidecar(set.main, &xid) orelse return error.PrepareFileInvalid;
+            var sc = try cwal.Conn.readSidecar(set.main, &xid) orelse return error.PrepareFileInvalid;
             defer sc.deinit();
             const masked = try a.dupe(u8, bytes);
             defer a.free(masked);
@@ -251,7 +251,7 @@ const Set = struct {
     /// Replace the identity of member `store` in the file of `xid` with
     /// one of no store.
     fn spoil(set: *const Set, xid: *const Xid, store: Store) !void {
-        var sc = cwal.Conn.readSidecar(set.main, xid) orelse return error.PrepareFileInvalid;
+        var sc = try cwal.Conn.readSidecar(set.main, xid) orelse return error.PrepareFileInvalid;
         defer sc.deinit();
         const slot = set.slots[@backingInt(store)];
         for (sc.members[0..sc.nmembers]) |*m| {
@@ -371,6 +371,74 @@ fn checkPreflight() !void {
 test "enable: a prepare that no longer matches its members refuses it before anything changes" {
     if (!cwal_set.available) return error.SkipZigTest;
     try checkPreflight();
+}
+
+fn failRead(at: u64) void {
+    cwal.fault.fail_seen = 0;
+    cwal.fault.fail_at = at;
+    cwal.fault.fail_tag = "prep-sidecar-open";
+}
+
+fn failNoRead() void {
+    cwal.fault.fail_tag = null;
+    cwal.fault.fail_at = 0;
+}
+
+/// A prepare file that cannot be opened at one of the reads of an enable,
+/// or of the open that goes on with a partly translated one (`partly`):
+/// the call fails as one to repeat, never as a changed member or a
+/// discontinuity, and the repeat completes with every hold and vote.
+fn checkUnreadable(partly: bool) !void {
+    var at: u64 = 1;
+    while (true) : (at += 1) {
+        errdefer std.debug.print("prepare file read {d} failed, partly={}\n", .{ at, partly });
+        var set: Set = undefined;
+        try set.init();
+        defer set.deinit();
+        if (partly) try set.enablePartly();
+        var failed = false;
+        {
+            defer failNoRead();
+            if (partly) failRead(at);
+            if (set.open()) |opened| {
+                var db = opened;
+                defer db.deinit();
+                if (!partly) {
+                    failRead(at);
+                    db.enableReplication(.{}) catch |err| {
+                        try testing.expectEqual(error.CantOpen, err);
+                        failed = true;
+                    };
+                }
+            } else |err| {
+                try testing.expectEqual(error.CantOpen, err);
+                failed = true;
+            }
+            // Past the last read: every one has failed once.
+            if (cwal.fault.fail_seen < at) {
+                try testing.expect(!failed and at > xids.len);
+                return;
+            }
+        }
+        try testing.expect(failed);
+        var db = try set.open();
+        defer db.deinit();
+        if (!cwal_set.replicationEnabled(db.cwal_conn.?)) try db.enableReplication(.{});
+        try testing.expect(!try invalidated(&db));
+        try expectHeld(&db);
+        try set.expectOriginals(0);
+        try resolveAll(&db);
+    }
+}
+
+test "enable: a prepare file that cannot be read fails the enable or the open, which can be repeated" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkUnreadable(false);
+    try checkUnreadable(true);
+}
+
+fn checkUnreadableEnable() !void {
+    try checkUnreadable(false);
 }
 
 /// A resolver that died after its commit leaves the hold and a file whose
@@ -645,7 +713,7 @@ test "outstanding prepares: an enabled set without its state file or with an unp
         try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(set.main, .{ .read_only = true }));
         try testing.expectEqual(node_state.Role.enabled, (try node_state.read(set.main)).?.role);
         for (&xids) |*xid| {
-            var sc = cwal.Conn.readSidecar(set.main, xid) orelse return error.PrepareFileInvalid;
+            var sc = try cwal.Conn.readSidecar(set.main, xid) orelse return error.PrepareFileInvalid;
             sc.deinit();
         }
         if (state_gone) try std.Io.Dir.cwd().rename(away, std.Io.Dir.cwd(), state, io) else try protect.protect(free_store);
@@ -1077,6 +1145,7 @@ test "enable mutations: no preflight, a late outcome check, an enable or checkpo
         .{ "reenable-untranslated", checkEnable },
         .{ "reenable-no-preflight", checkPreflight },
         .{ "reenable-outcome-late", checkOutcomeFirst },
+        .{ "prep-unreadable-absent", checkUnreadableEnable },
         .{ "reenable-cut-untranslated", checkReader },
         .{ "reenable-before-rollback", checkRolledBack },
         .{ "reenable-partial-file", checkBadIdentity },
