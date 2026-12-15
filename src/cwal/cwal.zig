@@ -3935,12 +3935,14 @@ pub const Conn = struct {
         const r = conn.repl orelse return error.ProtocolViolation;
         _ = r.lock(true) catch return error.Io;
         defer r.unlock();
+        var starts: [max_members]?repl_source.Source.Start = @splat(null);
         for (0..max_members) |m| {
             if (!conn.has(m) or r.member(m).status != .absent) continue;
             const page_size = try conn.pageSize(m);
             const live = conn.replLive(m) orelse repl_source.Live{ .salts = @splat(0), .mx = 0, .page_size = page_size };
-            r.startMember(m, live, page_size) catch return error.Io;
+            starts[m] = .{ .live = live, .page_size = page_size };
         }
+        r.startMembers(&starts) catch return error.Io;
     }
 
     /// Discontinuity detection at a writer's open (F10,

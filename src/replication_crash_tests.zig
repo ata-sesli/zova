@@ -1544,6 +1544,51 @@ test "an enable and a disable killed at each named step" {
     }
 }
 
+/// Kill an enable's reopen at each store of the state that starts the
+/// streams, before and after its sync. The next writer open starts every
+/// stream that is missing: a member left without one would be changed
+/// outside the history for good, since only a history without any stream
+/// is started (#416). Returns the kills.
+fn sweepStart(mutation: [:0]const u8) !usize {
+    var kills: usize = 0;
+    for ([_][]const u8{ "repl-state_written", "repl-state_synced" }) |point| {
+        var n: u64 = 1;
+        while (n <= max_runs) : (n += 1) {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var paths: SetPaths = .{};
+            try paths.init(&tmp);
+            try createSet(&paths, false);
+            const job: Job = .{ .kind = .enable, .main = paths.main };
+            var point_buffer: [40]u8 = undefined;
+            const at = try std.fmt.bufPrintSentinel(&point_buffer, "{s}:{d}", .{ point, n }, 0);
+            const outcome = runChild(&.{ .{ "CWAL_KILL", at }, .{ "CWAL_MUTATE", mutation } }, &job);
+            if (outcome == .failed) return error.ChildFailed;
+            var db = try Database.open(paths.main);
+            defer db.deinit();
+            const state = try source_fx.loadState(paths.main);
+            for (0..2) |slot| {
+                if (state.members[slot].status != .streaming) {
+                    if (mutation.len == 0) std.debug.print("start killed at {s}: slot {d} has no stream\n", .{ at, slot });
+                    return error.MemberNotStarted;
+                }
+            }
+            try testing.expect(state.invalidation == null);
+            try db.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
+            try testing.expectEqual(@as(u64, 1), try history_fx.cut(&db));
+            if (outcome == .finished) break;
+            kills += 1;
+        } else return error.SweepTooLong;
+    }
+    return kills;
+}
+
+test "#416 enable: killed at each state store that starts the streams, every member has one after the next open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expect(try sweepStart("") > 0);
+    try testing.expectError(error.MemberNotStarted, sweepStart("repl-start-each"));
+}
+
 /// An enable interrupted inside the state file's creation, before its
 /// commit point (#369 A2): killed after the directory's creation, killed
 /// before the file's first write reached it, power lost after the write
