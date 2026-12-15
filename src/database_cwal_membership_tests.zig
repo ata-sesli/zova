@@ -1461,7 +1461,7 @@ fn preparePublic(db: *Database, xid: zova.PreparedXid, value: i64) !void {
     try db.beginPreparable(.{ .writes = &.{.main} });
     var buf: [64]u8 = undefined;
     try db.exec(try std.fmt.bufPrintSentinel(&buf, "insert into t values ({d})", .{value}, 0));
-    try db.prepareTransaction(xid);
+    _ = try db.prepareTransaction(xid);
 }
 
 fn nowNs() u64 {
@@ -1506,7 +1506,7 @@ test "public prepared transactions: prepare, outcome, list, resolve with retries
     try db.beginPreparable(.{ .writes = &.{.main} });
     try db.exec("insert into t values (1)");
     try db.notify("c", "prepared");
-    try db.prepareTransaction(xid);
+    _ = try db.prepareTransaction(xid);
     try std.testing.expect(!db.preparable);
     // Invisible until resolved, and its notification is discarded.
     try std.testing.expectEqual(@as(i64, 0), try countRows(&db));
@@ -1618,7 +1618,7 @@ test "public prepared transactions: the five Busy points, a read-hold no vote, a
     // A store member: prepared, then committed from the other handle.
     try other.beginPreparable(.{ .writes = &.{store} });
     try other.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
-    try other.prepareTransaction(voter);
+    _ = try other.prepareTransaction(voter);
     try std.testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(voter));
     try std.testing.expectEqual(zova.PreparedOutcome.committed, (try db.resolvePrepared(voter, .commit)).outcome);
     var vector = try db.getVector(gpa, "v", "b");

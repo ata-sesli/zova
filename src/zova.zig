@@ -161,6 +161,17 @@ pub const PreparedOutcome = cwal_set.PreparedOutcome;
 /// recorded then.
 pub const PreparedResolution = cwal_set.PreparedResolution;
 
+/// The commit token of a prepare or a resolution (#418), or why there is
+/// none. `available`: a standby whose received position reaches the token
+/// has the operation; its cut may not exist yet, so the token alone is no
+/// durability, no standby receipt and no failover-safe acknowledgement.
+/// `not_replicated`: the set has no source history. `unavailable`: the set
+/// replicates, but no token can be shown to cover the operation; that is no
+/// failure, no abort and no replication evidence. The call's own result
+/// stands in every state; `Database.commitToken` may give a token later.
+pub const PreparedToken = cwal_set.PreparedToken;
+pub const PreparedTokenState = cwal_set.PreparedTokenState;
+
 /// A coordinator's decision for a prepared transaction (#410).
 pub const PreparedDecision = enum { commit, abort };
 
@@ -1882,6 +1893,13 @@ pub const Database = struct {
         /// main's database file, which a reader of an older snapshot can
         /// delay (#416).
         path_adoption_pending: u32 = 0,
+        /// Prepared transactions open in the history at `last_k` (#418):
+        /// what a standby that applied it holds, not what is held now
+        /// (`preparedTransactions`).
+        open_prepared_records: u32 = 0,
+        /// Retired prepared resources of the set (`retiredPreparedSidecars`).
+        /// Diagnostic only.
+        retired_prepared_sidecars: u32 = 0,
     };
 
     /// Enable replication on the CWAL set this handle has open: name a new
@@ -2599,7 +2617,7 @@ pub const Database = struct {
     /// `preparedOutcome(xid)` (after reopening the set if this handle
     /// is broken), and resolve a `prepared` one as the coordinator
     /// decides.
-    pub fn prepareTransaction(self: *Database, xid: PreparedXid) Error!void {
+    pub fn prepareTransaction(self: *Database, xid: PreparedXid) Error!PreparedToken {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const preparable = self.preparable;
         self.preparable = false;
@@ -2609,8 +2627,9 @@ pub const Database = struct {
         if (self.sqlite_db.conflicted()) return error.Conflict;
         if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
         try refuseReplicated(conn);
-        try cwal_set.prepare(conn, xid);
+        const token = try cwal_set.prepare(conn, xid);
         self.notifications.rollback();
+        return token;
     }
 
     fn endPreparable(self: *Database) void {

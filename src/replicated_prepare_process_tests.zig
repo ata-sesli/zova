@@ -134,7 +134,7 @@ fn prepare(db: *Database, kind: Kind, seq: u32, xid: Xid) !void {
         db.rollback() catch {};
         return err;
     };
-    try db.prepareTransaction(xid);
+    _ = try db.prepareTransaction(xid);
 }
 
 // -- The source's writer -----------------------------------------------------------

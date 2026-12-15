@@ -70,14 +70,14 @@ pub fn count(db: *Database, value: u32) !i64 {
 fn prepareAll(db: *Database) !void {
     try db.beginPreparable(.{ .writes = &.{member(.a)} });
     try put(db, .a, "prepared");
-    try db.prepareTransaction(on_one);
+    _ = try db.prepareTransaction(on_one);
     try db.beginPreparable(.{ .writes = &.{ member(.b), member(.c) } });
     try put(db, .b, "prepared");
     try put(db, .c, "prepared");
-    try db.prepareTransaction(on_two);
+    _ = try db.prepareTransaction(on_two);
     try db.beginPreparable(.{ .writes = &.{.main} });
     try insert(db, 100);
-    try db.prepareTransaction(on_main);
+    _ = try db.prepareTransaction(on_main);
 }
 
 /// Every held member refuses a write and the others take one; the prepared

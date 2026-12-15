@@ -66,7 +66,7 @@ pub fn prepare(db: *Database, member: Member, xid: Xid, value: u32) !void {
             try view.putVector("vec", try std.fmt.bufPrint(&key, "p{d}", .{value}), .{ .f32 = &.{ @floatFromInt(value), 2 } });
         },
     }
-    try cwal_set.prepare(db.cwal_conn.?, xid);
+    _ = try cwal_set.prepare(db.cwal_conn.?, xid);
 }
 
 pub fn resolve(db: *Database, xid: Xid, commit_it: bool) !void {

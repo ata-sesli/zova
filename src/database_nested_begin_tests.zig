@@ -288,7 +288,7 @@ test "a transaction can still be prepared after a refused begin" {
     try expectRefused(&db, db.begin());
     try expectRefused(&db, db.beginImmediate());
     try expectRefused(&db, db.beginFreshBuild());
-    try db.prepareTransaction(xid);
+    _ = try db.prepareTransaction(xid);
     _ = try db.resolvePrepared(xid, .commit);
     try testing.expectEqual(@as(i64, 1), try test_support.testingCount(&db, "select count(*) from t"));
 }

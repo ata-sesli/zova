@@ -385,6 +385,7 @@ pub fn memberSchemaName(buffer: []u8, role: []const u8, name: []const u8) ?[]con
 
 const filesystem = @import("filesystem.zig");
 const replication_identity = @import("replication_identity.zig");
+const replication = @import("../replication.zig");
 const store_routing = @import("store_routing.zig");
 const node_state = store_routing.node_state;
 const repl_state = if (available) @import("../cwal/repl_state.zig") else struct {};
@@ -1717,26 +1718,60 @@ fn publicOutcome(o: anytype) PreparedOutcome {
 }
 
 /// Prepare the open declared transaction as `xid` (`cwal.Conn.prepare`);
-/// it ends either way. A duplicate id is `PreparedIdInUse`.
-pub fn prepare(conn: *Conn, xid: [16]u8) Error!void {
+/// it ends either way. A duplicate id is `PreparedIdInUse`. Returns the
+/// prepare's token; its absence never fails the prepare.
+pub fn prepare(conn: *Conn, xid: [16]u8) Error!PreparedToken {
     if (!available) return error.UnsupportedZovaVersion;
     conn.prepare(xid) catch |err| return switch (err) {
         error.Duplicate => error.PreparedIdInUse,
         error.Misuse => error.Misuse,
         else => mapError(err),
     };
+    // TODO(#418): the prepare's token.
+    return if (conn.repl == null) .not_replicated else .unavailable;
 }
 
 /// Commit or abort prepared transaction `xid` (`cwal.Conn.resolveOutcome`).
 pub fn resolvePrepared(conn: *Conn, xid: [16]u8, commit_it: bool) Error!PreparedResolution {
     if (!available) return error.UnsupportedZovaVersion;
     const r = conn.resolveOutcome(xid, commit_it) catch |err| return mapError(err);
-    return .{ .outcome = publicOutcome(r.outcome), .recorded = r.recorded };
+    // TODO(#418): the resolution's token, on a retry too.
+    return .{
+        .outcome = publicOutcome(r.outcome),
+        .recorded = r.recorded,
+        .token = if (conn.repl == null) .not_replicated else .unavailable,
+    };
 }
 
-/// What a resolution recorded (#410): the outcome after the call, and
-/// whether this call recorded it.
-pub const PreparedResolution = struct { outcome: PreparedOutcome, recorded: bool };
+/// Whether a commit token covers a prepare or a resolution (#418). It never
+/// says or changes what became of the transaction. The numbers are the C
+/// ABI's.
+pub const PreparedTokenState = enum(u32) {
+    /// The set has no source history, so there is nothing to wait for.
+    not_replicated = 0,
+    /// Every standby whose received position reaches the token has the
+    /// operation. Its cut may not exist yet: this is no durability, no
+    /// standby receipt and no failover safety.
+    available = 1,
+    /// The set replicates, but no token can be shown to cover the
+    /// operation. Not a failure, not an abort, and no replication evidence.
+    unavailable = 2,
+};
+
+/// The token of a prepare or a resolution (#418), or why there is none.
+pub const PreparedToken = union(PreparedTokenState) {
+    not_replicated,
+    available: replication.Token,
+    unavailable,
+};
+
+/// What a resolution recorded (#410): the outcome after the call, whether
+/// this call recorded it, and the token that covers it (#418).
+pub const PreparedResolution = struct {
+    outcome: PreparedOutcome,
+    recorded: bool,
+    token: PreparedToken = .not_replicated,
+};
 
 /// `xid`'s outcome (`cwal.Conn.lookupOutcome`), in autocommit. `Busy` while
 /// its hold is only reserved and this handle cannot settle it.

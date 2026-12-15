@@ -80,7 +80,7 @@ fn run(commits: u32, change: ?[:0]const u8) !Result {
 
         try db.beginPreparable(.{ .writes = &.{.main} });
         try grow(&db, 99);
-        try db.prepareTransaction(xid);
+        _ = try db.prepareTransaction(xid);
         _ = try fx.cut(&db);
         try fx.follow(&db, &standby);
         _ = try standby.promote();
