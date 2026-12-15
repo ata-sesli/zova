@@ -456,6 +456,14 @@ in part. It and its hold stay, its resolution fails with
 `PreparedMemberChanged`, and the open succeeds and records a discontinuity
 unless the history is invalidated already. Every other prepare resolves.
 
+Role `enabled` with the state file missing, or with a member that is not
+protected, is damage done outside Zova: no step of Zova, an invalidation
+included, leaves it. With a prepare outstanding Zova does not turn replication
+off to repair it, since the prepare files may name the lost history. A
+read-write open fails with `Busy` and a read-only one with
+`CommitSetNeedsRepair`, and neither changes anything, until the missing state
+file or the original member file is put back. Then every prepare resolves.
+
 A read-only open does not translate. A cut or an export that meets a file not
 translated yet fails with `Busy`, and one that meets a file of another store
 records the discontinuity, so no envelope or bootstrap carries an identity

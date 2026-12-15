@@ -21,6 +21,7 @@ const store_fx = @import("replication_record_store_tests.zig");
 const standby_fx = @import("replication_standby_tests.zig");
 const source_fx = @import("replication_source_tests.zig");
 const fx = @import("replication_export_tests.zig");
+const protect = if (cwal_set.available) @import("cwal/protect.zig") else struct {};
 const replication_identity = @import("database/replication_identity.zig");
 
 const Database = zova.Database;
@@ -619,9 +620,12 @@ test "outstanding prepares: disabling CWAL or replication, a re-mint and an unbi
     try checkOthersRefuse();
 }
 
-// Role `enabled` without its state file is damage, not an interrupted
-// enable: the prepare files may name the history a rollback would remove.
-test "outstanding prepares: an enabled set without its state file is not rolled back" {
+// Role `enabled` without its state file, or with a member that is not
+// protected, is damage, not an interrupted enable: the prepare files may
+// name the history a rollback would remove. Zova itself never leads there,
+// also not by an invalidation, which writes a slot of the state file in
+// place. The set stays closed until the file is back; then all resolve.
+test "outstanding prepares: an enabled set without its state file or with an unprotected member is not rolled back, and opens once repaired" {
     if (!cwal_set.available) return error.SkipZigTest;
     var set: Set = undefined;
     try set.init();
@@ -631,21 +635,29 @@ test "outstanding prepares: an enabled set without its state file is not rolled 
         defer db.deinit();
         try db.enableReplication(.{});
     }
-    var buffers: [2][std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buffers: [3][std.Io.Dir.max_path_bytes]u8 = undefined;
     const state = try std.fmt.bufPrintSentinel(&buffers[0], "{s}" ++ repl_state.dir_suffix ++ "/" ++ repl_state.file_name, .{set.main}, 0);
     const away = try set.path(&buffers[1], "away");
-    try std.Io.Dir.cwd().rename(state, std.Io.Dir.cwd(), away, io);
-    if (set.open()) |opened| {
-        var db = opened;
-        db.deinit();
-        return error.DamagedSetOpened;
-    } else |_| {}
-    try testing.expectEqual(node_state.Role.enabled, (try node_state.read(set.main)).?.role);
-    try std.Io.Dir.cwd().rename(away, std.Io.Dir.cwd(), state, io);
+    const free_store = try set.path(&buffers[2], "d.zova");
+    for ([_]bool{ true, false }) |state_gone| {
+        if (state_gone) try std.Io.Dir.cwd().rename(state, std.Io.Dir.cwd(), away, io) else try protect.unprotect(free_store);
+        try testing.expectError(error.Busy, set.open());
+        try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(set.main, .{ .read_only = true }));
+        try testing.expectEqual(node_state.Role.enabled, (try node_state.read(set.main)).?.role);
+        for (&xids) |*xid| {
+            var sc = cwal.Conn.readSidecar(set.main, xid) orelse return error.PrepareFileInvalid;
+            sc.deinit();
+        }
+        if (state_gone) try std.Io.Dir.cwd().rename(away, std.Io.Dir.cwd(), state, io) else try protect.protect(free_store);
+        var db = try set.open();
+        defer db.deinit();
+        try expectHeld(&db);
+        try testing.expect(!try invalidated(&db));
+    }
     var db = try set.open();
     defer db.deinit();
-    try expectHeld(&db);
     try resolveAll(&db);
+    _ = try fx.cut(&db);
 }
 
 // -- Invalidation --------------------------------------------------------------
