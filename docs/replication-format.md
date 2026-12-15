@@ -530,6 +530,12 @@ Rules:
 - A failed store can leave its slot visible to other readers without being
   durable. The handle that failed never stores again; its owner reopens the
   file and loads it before the next store.
+- So can a writer that dies between the write and the sync. A handle that
+  loads a slot not known to be durable writes the same bytes to it again and
+  syncs it before it serves an envelope, deletes a segment, lets a WAL be
+  reclaimed or reports a position from it. The set's shared memory names the
+  last slot known to be durable, so a load after a completed store needs no
+  sync. If the write or the sync fails, the load fails.
 - Creation follows #302: the directory `<main>-repl` must not exist; the file
   is created exclusively, written in full (slot 0 with `seq` 1, slot 1 zero),
   synced with `fsync`, and then the new directory and its parent directory

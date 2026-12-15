@@ -531,12 +531,30 @@ pub const File = struct {
     /// Read the current state. Fails closed (`decodeFile`).
     pub fn load(self: *File) Error!State {
         var bytes: [file_len]u8 = undefined;
-        try readAll(self.fd, &bytes, 0);
+        try self.readSlots(&bytes, 0);
         const found = try decodeFile(&bytes);
         self.current = found.index;
         self.seq = found.decoded.seq;
         self.loaded = self.locked;
         return found.decoded.state;
+    }
+
+    /// Make the slot of the last `load` durable. It may be one a failed store
+    /// left or whose writer died before its sync: visible, but a power loss
+    /// can bring the older slot back (#493). The slot is written again before
+    /// the sync, because after a failed sync the kernel may hold its pages as
+    /// clean. The bytes do not change, so a torn write leaves what was there.
+    /// Needs the lock, held since the `load`. A failure poisons this handle.
+    pub fn settle(self: *File) Error!void {
+        std.debug.assert(self.locked and self.loaded);
+        if (self.poisoned) return error.Io;
+        errdefer self.poisoned = true;
+        const offset = @as(u64, self.current) * slot_len;
+        var bytes: [slot_len]u8 = undefined;
+        try self.readSlots(&bytes, offset);
+        if (!(cwal.hooks and cwal.fault.mutated("repl-state-not-rewritten"))) try self.writeSlot(&bytes, offset, "repl-state-rewrite");
+        crashPoint("repl-state_rewritten");
+        if (!(cwal.hooks and cwal.fault.mutated("repl-state-not-resynced"))) try self.syncSlot("repl-state-resync");
     }
 
     /// Store `state` as the next state. Needs the lock, held since the
@@ -563,9 +581,11 @@ pub const File = struct {
         encodeSlot(state, self.seq + 1, &bytes);
         crashPoint("repl-state-write");
         if (self.fail_before_write) return error.Io;
-        try self.writeSlot(&bytes, @as(u64, next) * slot_len);
+        try self.writeSlot(&bytes, @as(u64, next) * slot_len, "repl-state-write");
         try self.reached(.state_written);
-        try self.syncSlot();
+        // Test builds: the store ends here, as if its writer had died.
+        if (cwal.hooks and cwal.fault.shouldFail("repl-state-unsynced")) return error.Io;
+        try self.syncSlot("repl-state-sync");
         try self.reached(.state_synced);
         self.current = next;
         self.seq += 1;
@@ -579,12 +599,18 @@ pub const File = struct {
         if (self.fail_after == event) return error.Io;
     }
 
-    /// Write a slot. Test builds: `CWAL_FAIL_TAG=repl-state-write` fails it
-    /// after a torn prefix, and the power-loss model holds it until the
+    /// Read from the file, as every handle sees it.
+    fn readSlots(self: *File, bytes: []u8, offset: u64) Error!void {
+        try readAll(self.fd, bytes, offset);
+        if (cwal.hooks) if (self.path) |p| cwal.raw_file.view(p, offset, bytes);
+    }
+
+    /// Write a slot. Test builds: `CWAL_FAIL_TAG=<tag>` fails it after a
+    /// torn prefix, and the power-loss model holds it until the
     /// sync (#361 A2).
-    fn writeSlot(self: *File, bytes: []const u8, offset: u64) Error!void {
+    fn writeSlot(self: *File, bytes: []const u8, offset: u64, tag: []const u8) Error!void {
         if (cwal.hooks) if (self.path) |p| {
-            if (cwal.fault.shouldFail("repl-state-write")) {
+            if (cwal.fault.shouldFail(tag)) {
                 cwal.raw_file.writeFailed(p, offset, bytes);
                 return error.Io;
             }
@@ -593,12 +619,11 @@ pub const File = struct {
         try writeAll(self.fd, bytes, offset);
     }
 
-    /// Sync the written slot. Test builds: `CWAL_FAIL_TAG=repl-state-sync`
-    /// fails it, and the power-loss model counts the slot durable only
+    /// Sync the written slot. Test builds: `CWAL_FAIL_TAG=<tag>` fails it, and the power-loss model counts the slot durable only
     /// after it.
-    fn syncSlot(self: *File) Error!void {
+    fn syncSlot(self: *File, tag: []const u8) Error!void {
         if (cwal.hooks) if (self.path) |p| {
-            if (cwal.fault.shouldFail("repl-state-sync")) {
+            if (cwal.fault.shouldFail(tag)) {
                 cwal.raw_file.syncFailed(p);
                 return error.Io;
             }

@@ -514,6 +514,15 @@ const overlay = struct {
         if (slot.before) |*b| if (offset <= b.offset and offset + @as(i64, @intCast(bytes.len)) > b.offset) {
             b.clean = false;
         };
+        // A new write replaces what a failed sync left of the same bytes.
+        var i: usize = 0;
+        while (i < slot.ghosts.items.len) {
+            const g = slot.ghosts.items[i];
+            if (g.offset >= offset and g.offset + @as(i64, @intCast(g.data.len)) <= offset + @as(i64, @intCast(bytes.len))) {
+                allocator.free(g.data);
+                _ = slot.ghosts.orderedRemove(i);
+            } else i += 1;
+        }
         const copy = allocator.dupe(u8, bytes) catch @panic("oom");
         slot.pending.append(allocator, .{ .offset = offset, .data = copy }) catch @panic("oom");
     }
@@ -1043,6 +1052,14 @@ pub const raw_file = struct {
         var buf: PathBuf = undefined;
         overlay.add(modelPath(path, &buf), @intCast(offset), bytes);
         return true;
+    }
+
+    /// After reading `bytes` at `offset`: this process's unsynced writes
+    /// there, which the page cache would show every handle (#493).
+    pub fn view(path: [:0]const u8, offset: u64, bytes: []u8) void {
+        if (!fault.powerLoss()) return;
+        var buf: PathBuf = undefined;
+        if (overlay.find(modelPath(path, &buf), false)) |slot| overlay.applyTo(slot, bytes, @intCast(offset));
     }
 
     /// An injected write failure (ENOSPC, EIO): a prefix of whole sectors
