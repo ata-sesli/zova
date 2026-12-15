@@ -119,6 +119,18 @@ on plain WAL and CWAL; the browser package does not. Every native binding
 wraps it; in JavaScript, `AsyncDatabase` offers every call. Cursors are
 opaque bytes: their contents are not part of the contract.
 
+Online index builds (`zova_database_start_index_build`,
+`_resume_index_build`, `_cancel_index_build` and `_list_index_builds`,
+`zova_index_build_step`, `_cancel`, `_get_progress`, `_get_violation`,
+`_violation_free` and `_destroy`, `zova_index_build_list_free`, the statuses
+120–122 and `zova index build|resume|cancel|status`) are an alpha surface in
+the 2.0 pre-releases; [Online index builds](docs/online-index.md) describes
+them. Names and shapes may still change until 2.0.0-beta.1 freezes them.
+Every native build offers them, on plain WAL and CWAL, for tables of main
+only; the browser package does not. Every native binding wraps them; in
+JavaScript, `AsyncDatabase` offers every call and steps a build on the worker
+thread pool.
+
 ## Errors and statuses
 
 - C status numbers and their meanings are stable throughout 1.x. New statuses
@@ -189,6 +201,12 @@ opaque bytes: their contents are not part of the contract.
     (116), `_ALREADY_TRACKED` (117), `_CONSUMER_NOT_FOUND` (118) and
     `_ORPHANED` (119: the table was dropped). `docs/change-tracking.md`
     documents the reaction to each one.
+  - Online index build statuses (alpha, numbered 120–122):
+    `ZOVA_INDEX_CHANGED` (120: the build's index was dropped, replaced or
+    renamed, or another execution of the build won), `ZOVA_INDEX_BUILD_EXPIRED`
+    (121: the execution spent its snapshot budget; the build is resumable)
+    and `ZOVA_INDEX_EXISTS` (122: an index or table of the name exists).
+    `docs/online-index.md` documents the reaction to each one.
 
   Each reaches the caller with a message: SQLite's, recorded when the call
   failed, or a fixed Zova message when SQLite reported nothing.

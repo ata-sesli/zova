@@ -3997,8 +3997,10 @@ int main(int argc, char **argv) {
         strcmp(zova_status_name(ZOVA_REPLICATION_STANDBY), "ZOVA_REPLICATION_STANDBY") != 0 ||
         strcmp(zova_status_name(ZOVA_REPLICATION_ENVELOPE_CORRUPT), "ZOVA_REPLICATION_ENVELOPE_CORRUPT") != 0 ||
         strcmp(zova_status_name(ZOVA_TRACKING_BACKPRESSURE), "ZOVA_TRACKING_BACKPRESSURE") != 0 ||
-        strcmp(zova_status_name(ZOVA_TRACKING_ORPHANED), "ZOVA_TRACKING_ORPHANED") != 0) {
-        fprintf(stderr, "busy-snapshot, CWAL, replication and tracking status names: unexpected\n");
+        strcmp(zova_status_name(ZOVA_TRACKING_ORPHANED), "ZOVA_TRACKING_ORPHANED") != 0 ||
+        strcmp(zova_status_name(ZOVA_INDEX_CHANGED), "ZOVA_INDEX_CHANGED") != 0 ||
+        strcmp(zova_status_name(ZOVA_INDEX_EXISTS), "ZOVA_INDEX_EXISTS") != 0) {
+        fprintf(stderr, "busy-snapshot, CWAL, replication, tracking and index build status names: unexpected\n");
         return 1;
     }
     /* The database stays in WAL mode: open refuses a native file out of it. */

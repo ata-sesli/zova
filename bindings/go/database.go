@@ -28,6 +28,8 @@ type DB struct {
 	seekableReaders map[*ObjectSeekableReader]struct{}
 	// freshBuilds is created lazily by DB.BeginFreshBuild.
 	freshBuilds map[*FreshBuild]struct{}
+	// indexBuilds is created lazily by the online index build calls.
+	indexBuilds map[*IndexBuild]struct{}
 
 	// pool is set for a handle checked out of a Pool: Close hands it back
 	// and returns its token to poolTokens.
@@ -448,6 +450,9 @@ func (db *DB) closeViewLocked() {
 func (db *DB) releaseLocked() {
 	for build := range db.freshBuilds {
 		build.destroyLocked(db)
+	}
+	for build := range db.indexBuilds {
+		_ = build.destroyLocked(db)
 	}
 	for stmt := range db.statements {
 		if !stmt.closed && stmt.ptr != nil {

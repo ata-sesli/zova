@@ -246,7 +246,7 @@ pub fn zova_fresh_build_begin(request: ?*const zova_fresh_build_begin_request) c
     const database = databaseHandleRaw(req.db) orelse return .INVALID_ARGUMENT;
     lockDatabaseCall(database);
     defer database.mutex.unlock();
-    if (database.fresh_build_active or database.live_statements != 0 or database.live_writers != 0) return failDb(database, error.InvalidArgument);
+    if (database.fresh_build_active or database.live_statements != 0 or database.live_writers != 0 or database.live_index_builds != 0) return failDb(database, error.InvalidArgument);
     const start = freshBuildTimestamp();
     const foreign_keys_enforced = freshBuildForeignKeysEnabled(database) catch |err| return failDb(database, err);
     if (!foreign_keys_enforced) return failDb(database, error.InvalidArgument);

@@ -48,6 +48,8 @@ import type {
   TrackingStatus,
 } from "./tracking.js";
 import { CommitToken } from "./replication.js";
+import { IndexBuild, withRefusal } from "./index-build.js";
+import type { IndexBuildOptions, IndexBuildStatus } from "./index-build.js";
 import { nativeMembers } from "./prepared.js";
 import type {
   PreparableScope,
@@ -530,6 +532,46 @@ export class Database {
   /** The table's tracking state; `physicalPages` counts the history's pages. */
   trackingStatus(table: string, physicalPages = false): TrackingStatus {
     return callNative(() => this.#native.trackingStatus(table, physicalPages)) as TrackingStatus;
+  }
+
+  /**
+   * Start building the index of `sql`, one `CREATE [UNIQUE] INDEX` statement
+   * on a table of main, outside a transaction. Returns null for
+   * `IF NOT EXISTS` when the index exists; a name in use throws
+   * `ZOVA_INDEX_EXISTS`. A unique build refused at its start throws an
+   * `IndexBuildRefusedError` naming the key; nothing is left.
+   */
+  startIndexBuild(sql: string, options?: IndexBuildOptions): IndexBuild | null {
+    let build: native.NativeIndexBuild | null;
+    try {
+      build = this.#native.startIndexBuild(sql, options) ?? null;
+    } catch (error) {
+      throw withRefusal(this.#native, error);
+    }
+    return build === null ? null : new IndexBuild(build);
+  }
+
+  /** Continue the build of index `name` that an earlier execution left. */
+  resumeIndexBuild(name: string, options?: IndexBuildOptions): IndexBuild {
+    return new IndexBuild(callNative(() => this.#native.resumeIndexBuild(name, options)));
+  }
+
+  /**
+   * Cancel the build of index `name`, or continue its interrupted
+   * cancellation; the returned handle's steps do the work.
+   */
+  cancelIndexBuild(name: string, options?: IndexBuildOptions): IndexBuild {
+    return new IndexBuild(callNative(() => this.#native.cancelIndexBuild(name, options)));
+  }
+
+  /** The durable status of the build of index `name`, or null. */
+  indexBuildStatus(name: string): IndexBuildStatus | null {
+    return (callNative(() => this.#native.indexBuildStatus(name)) ?? null) as IndexBuildStatus | null;
+  }
+
+  /** Every build's durable status, by name. */
+  indexBuilds(): IndexBuildStatus[] {
+    return callNative(() => this.#native.indexBuilds()) as IndexBuildStatus[];
   }
 
   /** Alpha: the replication status of this set; `enabled` is false without replication. */

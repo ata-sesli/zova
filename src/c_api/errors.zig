@@ -187,6 +187,9 @@ fn fixedMessage(err: anyerror) ?[]const u8 {
         error.TrackingAlreadyTracked => "the table is already tracked",
         error.TrackingConsumerNotFound => "no tracking consumer of that name is registered for the table",
         error.TrackingOrphaned => "the tracked table was dropped; untrack it by the name it was tracked under",
+        error.IndexChanged => "the index under the build was dropped, replaced or renamed, or another execution of the build took over; its status says what is left",
+        error.IndexBuildExpired => "the index build spent its snapshot budget; it is left resumable: resume or cancel it",
+        error.IndexExists => "an index or table of that name exists",
         else => null,
     };
 }
@@ -274,6 +277,9 @@ fn statusFromError(err: anyerror) zova_status {
         error.TrackingAlreadyTracked => .TRACKING_ALREADY_TRACKED,
         error.TrackingConsumerNotFound => .TRACKING_CONSUMER_NOT_FOUND,
         error.TrackingOrphaned => .TRACKING_ORPHANED,
+        error.IndexChanged => .INDEX_CHANGED,
+        error.IndexBuildExpired => .INDEX_BUILD_EXPIRED,
+        error.IndexExists => .INDEX_EXISTS,
         error.InvalidArgument => .INVALID_ARGUMENT,
         else => .SQLITE_ERROR,
     };
@@ -376,6 +382,9 @@ fn statusName(status: c_int) [*:0]const u8 {
         @backingInt(zova_status.TRACKING_ALREADY_TRACKED) => "ZOVA_TRACKING_ALREADY_TRACKED",
         @backingInt(zova_status.TRACKING_CONSUMER_NOT_FOUND) => "ZOVA_TRACKING_CONSUMER_NOT_FOUND",
         @backingInt(zova_status.TRACKING_ORPHANED) => "ZOVA_TRACKING_ORPHANED",
+        @backingInt(zova_status.INDEX_CHANGED) => "ZOVA_INDEX_CHANGED",
+        @backingInt(zova_status.INDEX_BUILD_EXPIRED) => "ZOVA_INDEX_BUILD_EXPIRED",
+        @backingInt(zova_status.INDEX_EXISTS) => "ZOVA_INDEX_EXISTS",
         else => "ZOVA_UNKNOWN_STATUS",
     };
 }

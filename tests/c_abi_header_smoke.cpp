@@ -157,6 +157,38 @@ static_assert(sizeof(zova_tracking_status) == 144 && offsetof(zova_tracking_stat
 static_assert(sizeof(zova_database_tracking_status_request) == 32 &&
                   offsetof(zova_database_tracking_status_request, out_status) == 24,
               "tracking status request layout is stable");
+static_assert(ZOVA_INDEX_CHANGED == 120 && ZOVA_INDEX_BUILD_EXPIRED == 121 && ZOVA_INDEX_EXISTS == 122,
+              "online index build status values are stable");
+static_assert(ZOVA_INDEX_BUILD_BUILDING == 0 && ZOVA_INDEX_BUILD_VALIDATING == 1 && ZOVA_INDEX_BUILD_FINISHING == 2 &&
+                  ZOVA_INDEX_BUILD_CANCELLING == 3 && ZOVA_INDEX_BUILD_DONE == 4,
+              "index build phases are stable");
+static_assert(ZOVA_INDEX_BUILD_INCOMPLETE == 0 && ZOVA_INDEX_BUILD_AWAITING_VALIDATION == 1 && ZOVA_INDEX_BUILD_DECLARED == 2 &&
+                  ZOVA_INDEX_BUILD_CANCEL_INTERRUPTED == 3 && ZOVA_INDEX_BUILD_INDEX_MISSING == 4 &&
+                  ZOVA_INDEX_BUILD_INDEX_CHANGED == 5,
+              "index build states are stable");
+static_assert(ZOVA_INDEX_VIOLATION_NONE == 0 && ZOVA_INDEX_VIOLATION_EARLY == 1 && ZOVA_INDEX_VIOLATION_SCAN == 2 &&
+                  ZOVA_INDEX_VIOLATION_LATE == 3,
+              "index violation values are stable");
+static_assert(sizeof(zova_index_build_options) == 40 && offsetof(zova_index_build_options, budgets) == 16,
+              "index build options layout is stable");
+static_assert(sizeof(zova_index_build_violation) == 32 && offsetof(zova_index_build_violation, key) == 8 &&
+                  offsetof(zova_index_build_violation, key_len) == 16 && offsetof(zova_index_build_violation, internal) == 24,
+              "index build violation layout is stable");
+static_assert(sizeof(zova_database_start_index_build_request) == 40 &&
+                  offsetof(zova_database_start_index_build_request, out_violation) == 32 &&
+                  sizeof(zova_database_index_build_request) == 32 &&
+                  offsetof(zova_database_index_build_request, out_build) == 24,
+              "index build request layouts are stable");
+static_assert(sizeof(zova_index_build_progress) == 56 && offsetof(zova_index_build_progress, unique) == 4 &&
+                  offsetof(zova_index_build_progress, run_done) == 8 &&
+                  offsetof(zova_index_build_progress, cancel_entries) == 48,
+              "index build progress layout is stable");
+static_assert(sizeof(zova_index_build_status) == 48 && offsetof(zova_index_build_status, state) == 32 &&
+                  offsetof(zova_index_build_status, unique) == 36 && offsetof(zova_index_build_status, batches) == 40,
+              "index build status layout is stable");
+static_assert(sizeof(zova_index_build_list) == 24 && sizeof(zova_database_list_index_builds_request) == 24 &&
+                  offsetof(zova_database_list_index_builds_request, out_list) == 16,
+              "index build list layouts are stable");
 static_assert(sizeof(zova_commit_protocol) == 4, "commit protocol is a 32-bit value");
 static_assert(sizeof(zova_database_set_commit_protocol_request) == 16, "set commit protocol request is fixed layout");
 static_assert(offsetof(zova_database_set_commit_protocol_request, protocol) == 8, "set commit protocol request layout is stable");
@@ -288,6 +320,15 @@ int main() {
         zova_database_maintain_tracking(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_reset_tracking(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_tracking_status(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_start_index_build(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_resume_index_build(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_cancel_index_build(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_index_build_step(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_index_build_cancel(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_index_build_get_progress(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_index_build_get_violation(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_index_build_destroy(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_list_index_builds(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_remint_history(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_history_position(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_read_envelope(nullptr) != ZOVA_INVALID_ARGUMENT ||

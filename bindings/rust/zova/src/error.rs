@@ -136,6 +136,15 @@ pub enum Status {
     /// The tracked table was dropped; untrack it by the name it was tracked
     /// under.
     TrackingOrphaned,
+    /// The index under an online build was dropped, replaced or renamed, or
+    /// another execution of the build took over. The build stops; its status
+    /// says what is left.
+    IndexChanged,
+    /// The online build's execution spent its snapshot budget
+    /// (`max_snapshots`). The build is left resumable: resume or cancel it.
+    IndexBuildExpired,
+    /// An index or table of the requested name exists.
+    IndexExists,
     Unknown(i32),
 }
 
@@ -221,6 +230,9 @@ impl Status {
             zova_sys::ZOVA_TRACKING_ALREADY_TRACKED => Self::TrackingAlreadyTracked,
             zova_sys::ZOVA_TRACKING_CONSUMER_NOT_FOUND => Self::TrackingConsumerNotFound,
             zova_sys::ZOVA_TRACKING_ORPHANED => Self::TrackingOrphaned,
+            zova_sys::ZOVA_INDEX_CHANGED => Self::IndexChanged,
+            zova_sys::ZOVA_INDEX_BUILD_EXPIRED => Self::IndexBuildExpired,
+            zova_sys::ZOVA_INDEX_EXISTS => Self::IndexExists,
             other => Self::Unknown(other),
         }
     }
@@ -306,6 +318,9 @@ impl Status {
             Self::TrackingAlreadyTracked => zova_sys::ZOVA_TRACKING_ALREADY_TRACKED,
             Self::TrackingConsumerNotFound => zova_sys::ZOVA_TRACKING_CONSUMER_NOT_FOUND,
             Self::TrackingOrphaned => zova_sys::ZOVA_TRACKING_ORPHANED,
+            Self::IndexChanged => zova_sys::ZOVA_INDEX_CHANGED,
+            Self::IndexBuildExpired => zova_sys::ZOVA_INDEX_BUILD_EXPIRED,
+            Self::IndexExists => zova_sys::ZOVA_INDEX_EXISTS,
             Self::Unknown(code) => code,
         }
     }

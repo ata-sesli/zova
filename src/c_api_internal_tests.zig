@@ -5420,3 +5420,229 @@ test "c api tracks a table, reads pages, acknowledges and reports status (#413)"
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_untrack_table(db, "t"));
     try std.testing.expectEqual(zova_status.TRACKING_NOT_TRACKED, c_api_internal.zova_database_tracking_status(&.{ .db = db, .table = "t", .out_status = &status }));
 }
+
+test "c api names every online index build status (#419)" {
+    const names = [_]struct { zova_status, []const u8 }{
+        .{ .INDEX_CHANGED, "ZOVA_INDEX_CHANGED" },
+        .{ .INDEX_BUILD_EXPIRED, "ZOVA_INDEX_BUILD_EXPIRED" },
+        .{ .INDEX_EXISTS, "ZOVA_INDEX_EXISTS" },
+    };
+    for (names, 120..) |entry, value| {
+        try std.testing.expectEqual(@as(c_int, @intCast(value)), @backingInt(entry[0]));
+        try std.testing.expectEqualStrings(entry[1], std.mem.span(c_api_internal.zova_status_name(@backingInt(entry[0]))));
+    }
+}
+
+fn indexBuildDb(rows: u32, distinct: u32) !?*zova_database {
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_create_memory(&.{ .out_db = &db, .out_error_message = null }));
+    var buf: [192]u8 = undefined;
+    const sql = try std.fmt.bufPrintSentinel(&buf, "create table t(id integer primary key, v integer); with recursive s(i) as (select 1 union all select i + 1 from s where i < {d}) insert into t select i, i % {d} from s", .{ rows, distinct }, 0);
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = sql }));
+    return db;
+}
+
+fn listIndexBuilds(db: ?*zova_database, name: ?[*:0]const u8) !c_api_internal.zova_index_build_list {
+    var list: c_api_internal.zova_index_build_list = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_list_index_builds(&.{ .db = db, .name = name, .out_list = &list }));
+    return list;
+}
+
+test "c api starts, steps, lists, resumes and cancels an online index build (#419)" {
+    const db = try indexBuildDb(10_000, 97);
+    defer _ = zova_database_close(db);
+
+    // Request validation.
+    var build: ?*c_api_internal.zova_index_build = null;
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_start_index_build(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = "create index ix on t(v)" }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = null, .out_build = &build }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = "create index ix on t(v)", .options = &.{ .max_duty_percent = 101 }, .out_build = &build }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_resume_index_build(&.{ .db = db, .name = "ix", .out_build = &build }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_index_build_step(null, null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_list_index_builds(&.{ .db = db }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "create temp table w(a)" }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = "create index wx on w(a)", .out_build = &build }));
+    try std.testing.expect(build == null);
+
+    // Start and one step; the database refuses to close meanwhile.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = "create index ix on t(v)", .options = &.{ .batch_budget_us = 40_000 }, .out_build = &build }));
+    var done: u8 = 1;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_step(build, &done));
+    try std.testing.expectEqual(@as(u8, 0), done);
+    var progress: c_api_internal.zova_index_build_progress = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_get_progress(build, &progress));
+    try std.testing.expectEqual(c_api_internal.ZOVA_INDEX_BUILD_BUILDING, progress.phase);
+    try std.testing.expectEqual(@as(u64, 10_000), progress.run_total);
+    try std.testing.expect(progress.run_done > 0 and progress.run_done < progress.run_total);
+    try std.testing.expectEqual(zova_status.MISUSE, zova_database_close(db));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(db)), "1 index builds") != null);
+    var violation: c_api_internal.zova_index_build_violation = .{ .at = 9 };
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_get_violation(build, &violation));
+    try std.testing.expectEqual(c_api_internal.ZOVA_INDEX_VIOLATION_NONE, violation.at);
+
+    // Destroy releases the handle only: the build stays, incomplete.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_destroy(build));
+    {
+        var list = try listIndexBuilds(db, null);
+        defer c_api_internal.zova_index_build_list_free(&list);
+        try std.testing.expectEqual(@as(usize, 1), list.len);
+        const st = list.builds.?[0];
+        try std.testing.expectEqualStrings("ix", std.mem.span(st.name.?));
+        try std.testing.expectEqualStrings("t", std.mem.span(st.table.?));
+        try std.testing.expectEqualStrings("CREATE INDEX ix on t(v)", std.mem.span(st.target_sql.?));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.span(st.index_sql.?), " WHERE ") != null);
+        try std.testing.expectEqual(c_api_internal.ZOVA_INDEX_BUILD_INCOMPLETE, st.state);
+        try std.testing.expectEqual(@as(u8, 0), st.unique);
+        try std.testing.expectEqual(@as(i64, 1), st.batches);
+    }
+    {
+        var none = try listIndexBuilds(db, "nothing");
+        defer c_api_internal.zova_index_build_list_free(&none);
+        try std.testing.expectEqual(@as(usize, 0), none.len);
+    }
+    try std.testing.expectEqual(zova_status.INDEX_EXISTS, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = "create index ix on t(id)", .out_build = &build }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = "create index if not exists ix on t(id)", .out_build = &build }));
+    try std.testing.expect(build == null);
+
+    // Resume from two threads at once: steps serialize on the database.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_resume_index_build(&.{ .db = db, .name = "ix", .out_build = &build }));
+    const Stepper = struct {
+        fn run(b: ?*c_api_internal.zova_index_build, out: *zova_status) void {
+            var d: u8 = 0;
+            while (d == 0) {
+                out.* = c_api_internal.zova_index_build_step(b, &d);
+                if (out.* != .OK) return;
+            }
+        }
+    };
+    var results = [2]zova_status{ .OK, .OK };
+    var threads: [2]std.Thread = undefined;
+    for (&threads, &results) |*t, *r| t.* = try std.Thread.spawn(.{}, Stepper.run, .{ build, r });
+    for (threads) |t| t.join();
+    try std.testing.expectEqual([2]zova_status{ .OK, .OK }, results);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_get_progress(build, &progress));
+    try std.testing.expectEqual(c_api_internal.ZOVA_INDEX_BUILD_DONE, progress.phase);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_destroy(build));
+    {
+        var list = try listIndexBuilds(db, null);
+        defer c_api_internal.zova_index_build_list_free(&list);
+        try std.testing.expectEqual(@as(usize, 0), list.len);
+    }
+
+    // A running build cancelled; a leftover cancelled; a dropped index.
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = "create index iy on t(v)", .out_build = &build }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_step(build, &done));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_cancel(build));
+    done = 0;
+    while (done == 0) try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_step(build, &done));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_get_progress(build, &progress));
+    try std.testing.expect(progress.cancel_entries > 0);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_destroy(build));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = "create index iy on t(v)", .out_build = &build }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_step(build, &done));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "drop index iy" }));
+    try std.testing.expectEqual(zova_status.INDEX_CHANGED, c_api_internal.zova_index_build_step(build, &done));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_destroy(build));
+    {
+        var list = try listIndexBuilds(db, "iy");
+        defer c_api_internal.zova_index_build_list_free(&list);
+        try std.testing.expectEqual(c_api_internal.ZOVA_INDEX_BUILD_INDEX_MISSING, list.builds.?[0].state);
+        try std.testing.expect(list.builds.?[0].index_sql == null);
+    }
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_cancel_index_build(&.{ .db = db, .name = "iy", .out_build = &build }));
+    done = 0;
+    while (done == 0) try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_step(build, &done));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_destroy(build));
+    var empty = try listIndexBuilds(db, null);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    c_api_internal.zova_index_build_list_free(&empty);
+}
+
+test "c api reports a unique build's violation, early and late (#419)" {
+    {
+        const db = try indexBuildDb(100, 50);
+        defer _ = zova_database_close(db);
+        var build: ?*c_api_internal.zova_index_build = null;
+        var violation: c_api_internal.zova_index_build_violation = .{};
+        try std.testing.expectEqual(zova_status.CONSTRAINT, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = "create unique index ux on t(v)", .out_build = &build, .out_violation = &violation }));
+        try std.testing.expect(build == null);
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(db)), "unique index build was refused") != null);
+        try std.testing.expectEqual(c_api_internal.ZOVA_INDEX_VIOLATION_EARLY, violation.at);
+        try std.testing.expectEqual(@as(usize, 1), violation.key_len);
+        try std.testing.expectEqualStrings("0", std.mem.span(violation.key.?[0]));
+        c_api_internal.zova_index_build_violation_free(&violation);
+        try std.testing.expect(violation.key == null);
+        c_api_internal.zova_index_build_violation_free(&violation);
+        // Without out_violation.
+        try std.testing.expectEqual(zova_status.CONSTRAINT, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = "create unique index ux on t(v)", .out_build = &build }));
+    }
+    const db = try indexBuildDb(10_000, 10_000);
+    defer _ = zova_database_close(db);
+    var build: ?*c_api_internal.zova_index_build = null;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = "create unique index ux on t(v)", .out_build = &build }));
+    defer _ = c_api_internal.zova_index_build_destroy(build);
+    var done: u8 = 0;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_step(build, &done));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "update t set v = 5 where id = 1" }));
+    var status: zova_status = .OK;
+    while (status == .OK and done == 0) status = c_api_internal.zova_index_build_step(build, &done);
+    try std.testing.expectEqual(zova_status.CONSTRAINT, status);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(db)), "unique index build was refused") != null);
+    var violation: c_api_internal.zova_index_build_violation = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_get_violation(build, &violation));
+    defer c_api_internal.zova_index_build_violation_free(&violation);
+    try std.testing.expect(violation.at == c_api_internal.ZOVA_INDEX_VIOLATION_SCAN or violation.at == c_api_internal.ZOVA_INDEX_VIOLATION_LATE);
+    try std.testing.expectEqualStrings("5", std.mem.span(violation.key.?[0]));
+    var list = try listIndexBuilds(db, null);
+    defer c_api_internal.zova_index_build_list_free(&list);
+    try std.testing.expectEqual(@as(usize, 0), list.len);
+}
+
+/// Steps `build` without a break on its own thread, at most `max_steps`.
+const IndexBuildStepper = struct {
+    const max_steps = 200;
+
+    build: ?*c_api_internal.zova_index_build,
+    steps: std.atomic.Value(u32) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    ended: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *IndexBuildStepper) void {
+        defer self.ended.store(true, .seq_cst);
+        var done: u8 = 0;
+        while (done == 0 and !self.stop.load(.seq_cst) and self.steps.load(.seq_cst) < max_steps) {
+            if (c_api_internal.zova_index_build_step(self.build, &done) != .OK) return;
+            _ = self.steps.fetchAdd(1, .seq_cst);
+        }
+    }
+};
+
+test "a call on a stepping build's database runs before the next step" {
+    const db = try indexBuildDb(100_000, 997);
+    defer _ = zova_database_close(db);
+    var build: ?*c_api_internal.zova_index_build = null;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = "create index ix on t(v)", .options = &.{ .batch_budget_us = 1000 }, .out_build = &build }));
+    defer _ = c_api_internal.zova_index_build_destroy(build);
+
+    var stepper: IndexBuildStepper = .{ .build = build };
+    const thread = try std.Thread.spawn(.{}, IndexBuildStepper.run, .{&stepper});
+    defer thread.join();
+    defer stepper.stop.store(true, .seq_cst);
+    while (stepper.steps.load(.seq_cst) < 3 and !stepper.ended.load(.seq_cst)) try std.Thread.yield();
+
+    // The step in progress, and one more if it ended before the call began
+    // to wait. The smallest of several waits leaves out those in which this
+    // thread did not run. A starved call returns when the stepping ended.
+    var fewest: u32 = std.math.maxInt(u32);
+    for (0..6) |i| {
+        const before = stepper.steps.load(.seq_cst);
+        if (i % 2 == 0) {
+            var progress: c_api_internal.zova_index_build_progress = .{};
+            try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_get_progress(build, &progress));
+        } else try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "select 1" }));
+        fewest = @min(fewest, stepper.steps.load(.seq_cst) - before);
+        try std.testing.expect(!stepper.ended.load(.seq_cst));
+    }
+    try std.testing.expect(fewest <= 2);
+}

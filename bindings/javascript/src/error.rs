@@ -27,6 +27,10 @@ pub(crate) fn misuse_error(message: impl Into<String>) -> NapiError {
     encoded_error(zova_sys::ZOVA_MISUSE, "ZOVA_MISUSE", message)
 }
 
+pub(crate) fn interrupted_error(message: impl Into<String>) -> NapiError {
+    encoded_error(zova_sys::ZOVA_INTERRUPTED, "ZOVA_INTERRUPTED", message)
+}
+
 fn encoded_error(status: i32, status_name: &str, message: impl Into<String>) -> NapiError {
     NapiError::new(
         NapiStatus::GenericFailure,
@@ -128,6 +132,9 @@ mod tests {
             zova::Status::TrackingAlreadyTracked,
             zova::Status::TrackingConsumerNotFound,
             zova::Status::TrackingOrphaned,
+            zova::Status::IndexChanged,
+            zova::Status::IndexBuildExpired,
+            zova::Status::IndexExists,
             zova::Status::Unknown(-91),
         ];
 

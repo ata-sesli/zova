@@ -142,5 +142,14 @@ pub const Error = sqlite.Error || error{
     /// Change tracking (#413): the tracked table was dropped; only
     /// `untrackTable` (by its old name) removes its history.
     TrackingOrphaned,
+    /// Online index builds (#419): the index under the build was dropped,
+    /// replaced or renamed, or another execution of the same build took
+    /// over. The build stops; `indexBuildStatus` says what is left.
+    IndexChanged,
+    /// Online index builds (#419): the execution spent its snapshot budget.
+    /// The build is left resumable: resume or cancel it.
+    IndexBuildExpired,
+    /// Online index builds (#419): an index or table of the name exists.
+    IndexExists,
     OutOfMemory,
 };

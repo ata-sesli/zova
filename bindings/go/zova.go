@@ -108,6 +108,9 @@ const (
 	StatusTrackingAlreadyTracked     Status = C.ZOVA_TRACKING_ALREADY_TRACKED
 	StatusTrackingConsumerNotFound   Status = C.ZOVA_TRACKING_CONSUMER_NOT_FOUND
 	StatusTrackingOrphaned           Status = C.ZOVA_TRACKING_ORPHANED
+	StatusIndexChanged               Status = C.ZOVA_INDEX_CHANGED
+	StatusIndexBuildExpired          Status = C.ZOVA_INDEX_BUILD_EXPIRED
+	StatusIndexExists                Status = C.ZOVA_INDEX_EXISTS
 )
 
 // Step is the result of advancing a prepared statement.
