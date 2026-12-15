@@ -540,11 +540,13 @@ fn expectHoldInstalled() anyerror!void {
     return error.WakeBeforeHold;
 }
 
+/// The position before the resolution that `holdIdleProducer` runs in.
+var hook_before: u64 = 0;
+
 fn holdIdleProducer() anyerror!void {
     // The producer cuts the resolution's commit and is held idle before
-    // the hold is released.
-    const at = (try hook_db.historyPosition()).k;
-    try waitFor(hook_db, at + 1, 3000);
+    // the hold is released. It may have cut it before this runs.
+    try waitFor(hook_db, hook_before + 1, 3000);
     try idle_gate.hold(3000);
 }
 
@@ -590,6 +592,7 @@ pub fn checkWake() !void {
     idle_gate.open();
     try waitFor(&db, cwal_set.preparedToken(db.cwal_conn.?).k, 500);
 
+    hook_before = (try db.historyPosition()).k;
     arm("resolve-before-release", holdIdleProducer);
     const resolved = resolve(&db, xid, true);
     idle_gate.open();
