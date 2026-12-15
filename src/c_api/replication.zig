@@ -137,6 +137,7 @@ pub fn zova_database_read_envelope(request: ?*const zova_database_read_envelope_
 }
 
 pub fn zova_database_history_position(db: ?*zova_database, out_position: ?*zova_replication_position) callconv(.c) zova_status {
+    if (out_position) |out| out.* = .{};
     const handle = lockDatabaseHandle(db) orelse return lockFailure(db);
     defer handle.mutex.unlock();
     const out = out_position orelse return failDb(handle, error.InvalidArgument);
@@ -146,6 +147,7 @@ pub fn zova_database_history_position(db: ?*zova_database, out_position: ?*zova_
 }
 
 pub fn zova_database_commit_token(db: ?*zova_database, out_token: ?*zova_replication_token) callconv(.c) zova_status {
+    if (out_token) |out| out.* = .{};
     const handle = lockDatabaseHandle(db) orelse return lockFailure(db);
     defer handle.mutex.unlock();
     const out = out_token orelse return failDb(handle, error.InvalidArgument);
@@ -155,6 +157,7 @@ pub fn zova_database_commit_token(db: ?*zova_database, out_token: ?*zova_replica
 }
 
 pub fn zova_replication_token_position(token: ?*const zova_replication_token, out_position: ?*zova_replication_position) callconv(.c) zova_status {
+    if (out_position) |out| out.* = .{};
     const in = token orelse return .INVALID_ARGUMENT;
     const out = out_position orelse return .INVALID_ARGUMENT;
     const decoded = replication.Token.decode(&in.bytes) catch return .INVALID_ARGUMENT;
@@ -164,6 +167,7 @@ pub fn zova_replication_token_position(token: ?*const zova_replication_token, ou
 
 pub fn zova_database_export_bootstrap(request: ?*const zova_database_export_bootstrap_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
+    if (req.out_position) |out| out.* = .{};
     const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const dest_dir = req.dest_dir orelse return failDb(handle, error.InvalidArgument);
@@ -203,12 +207,15 @@ pub fn historyIdFromAbi(hex: [types.ZOVA_REPLICATION_HISTORY_ID_LEN]u8) ?replica
 }
 
 /// A `zova_producer`: `run` blocks on one thread while `stop` may come from
-/// another, so the handle has no mutex; `running` refuses a `close` during
-/// `run`.
+/// another, so the handle has no mutex; `running`, which `run` and `close`
+/// both claim, refuses either during the other.
 pub const ProducerHandle = struct {
     producer: replication.Producer,
     running: std.atomic.Value(bool) = .init(false),
 };
+
+/// Test hook: runs inside `zova_producer_close` once it decided to close.
+pub var closing_hook: ?*const fn (producer: *zova_producer) void = null;
 
 fn producerHandle(producer: ?*zova_producer) ?*ProducerHandle {
     const ptr = producer orelse return null;
@@ -248,7 +255,10 @@ pub fn zova_producer_stop(producer: ?*zova_producer) callconv(.c) zova_status {
 
 pub fn zova_producer_close(producer: ?*zova_producer) callconv(.c) zova_status {
     const handle = producerHandle(producer) orelse return .INVALID_ARGUMENT;
-    if (handle.running.load(.acquire)) return .MISUSE;
+    // Claimed as a run claims it: one that starts now is refused, and does
+    // not cut on a producer being closed.
+    if (handle.running.swap(true, .acq_rel)) return .MISUSE;
+    if (@import("builtin").is_test) if (closing_hook) |hook| hook(producer.?);
     handle.producer.close();
     allocator.destroy(handle);
     return .OK;

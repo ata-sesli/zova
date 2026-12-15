@@ -214,7 +214,7 @@ database.
   copies user objects only, so a salvaged database has no tracking.
 - **Replication**: a standby applies the source's history with its pages. Read
   the history on the source.
-- **Online index builds** (internal until the public build API, #419) use
+- **Online index builds** ([online-index.md](online-index.md)) use
   change tracking: a build tracks an untracked table itself for its
   duration and stops tracking it at the end, unless another build of the
   table still needs it or someone else registered a consumer meanwhile. On a

@@ -734,11 +734,13 @@ pub const Database = struct {
         return std.mem.span(c.sqlite3_errmsg(self.handle));
     }
 
-    /// Record this connection's failures in `failure`, starting empty. The
+    /// Record this connection's failures in `failure`, starting empty, with
+    /// no message left from an earlier call in `errorMessage`. The
     /// connection keeps the pointer, so `failure` must outlive it. Best
     /// effort: if SQLite cannot store the pointer, failures are not recorded.
     pub fn recordFailures(self: *Database, failure: *Failure) void {
         failure.err = null;
+        if (c.sqlite3_errcode(self.handle) != c.SQLITE_OK) _ = c.sqlite3_set_errmsg(self.handle, c.SQLITE_OK, null);
         if (failureOf(self.handle) == failure) return;
         _ = c.sqlite3_set_clientdata(self.handle, failure_key, failure, null);
     }

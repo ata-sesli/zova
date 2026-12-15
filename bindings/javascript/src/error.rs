@@ -68,6 +68,7 @@ mod tests {
             zova::Status::Corrupt,
             zova::Status::Misuse,
             zova::Status::SqliteError,
+            zova::Status::Interrupted,
             zova::Status::NotZovaPath,
             zova::Status::NotZovaDatabase,
             zova::Status::UnsupportedZovaVersion,
@@ -83,6 +84,7 @@ mod tests {
             zova::Status::ObjectTooLarge,
             zova::Status::ObjectTransactionActive,
             zova::Status::ObjectWriterClosed,
+            zova::Status::ObjectReaderClosed,
             zova::Status::BoundStoreExists,
             zova::Status::BoundStoreNotFound,
             zova::Status::BoundStoreInvalid,
@@ -135,6 +137,8 @@ mod tests {
             zova::Status::IndexChanged,
             zova::Status::IndexBuildExpired,
             zova::Status::IndexExists,
+            zova::Status::KvTooLarge,
+            zova::Status::KvCorrupt,
             zova::Status::Unknown(-91),
         ];
 

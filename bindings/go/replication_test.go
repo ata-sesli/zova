@@ -248,6 +248,14 @@ func TestExportShipWaitAcknowledgeAndPromote(t *testing.T) {
 	must(t, db.Exec("create table rows(x); insert into rows values (1)"))
 	_, err = db.ExportBootstrap(bootstrap, "")
 	wantStatus(t, err, StatusMisuse, "an export without replication")
+	// C would read these up to the NUL: another directory or standby.
+	zeros := ReplicationPosition{HistoryID: strings.Repeat("0", 32)}
+	_, err = db.ExportBootstrap(bootstrap+"\x00x", "")
+	wantStatus(t, err, StatusInvalidArgument, "a NUL in the directory")
+	_, err = db.ExportBootstrap(bootstrap, "s1\x00x")
+	wantStatus(t, err, StatusInvalidArgument, "a NUL in the exported standby's name")
+	wantStatus(t, db.Acknowledge("s1\x00x", zeros, zeros), StatusInvalidArgument, "a NUL in an acknowledgement's name")
+	wantStatus(t, db.ForgetStandby("s1\x00x"), StatusInvalidArgument, "a NUL in a forgotten name")
 	must(t, db.EnableReplication(ReplicationOptions{MinCutIntervalMs: 5}))
 	exported, err := db.ExportBootstrap(bootstrap, "s1")
 	must(t, err)

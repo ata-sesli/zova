@@ -129,6 +129,15 @@ describe("bound stores", () => {
         { role: "graph", name: "social", slot: 3, path: graphs },
       ]);
       expect(db.boundStore("object", "images")?.path).toBe(objectsA);
+      // The slot tells the two object stores apart in per-member results.
+      for (const members of [db.checkpoint(), db.reclaimSpace()]) {
+        expect(members.map(({ member, slot }) => [member, slot])).toEqual([
+          ["main", 0],
+          ["object_store", 1],
+          ["object_store", 2],
+          ["graph_store", 3],
+        ]);
+      }
 
       const images = db.store("objects", "images");
       const inImages = images.putObject(encoder.encode("image bytes"));

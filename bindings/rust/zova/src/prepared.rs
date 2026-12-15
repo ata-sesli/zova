@@ -109,7 +109,9 @@ pub struct PreparedTransaction {
 
 /// Whether a failed [`Database::prepare_transaction`] means that nothing
 /// was prepared. When false, the transaction may be prepared: ask
-/// [`Database::prepared_outcome`].
+/// [`Database::prepared_outcome`]. It speaks only about the attempt that
+/// returned `error`: repeating an uncertain prepare returns
+/// [`Status::Misuse`], although the first attempt may be durable.
 pub fn is_definitely_not_prepared(error: &Error) -> bool {
     matches!(
         error.status(),
