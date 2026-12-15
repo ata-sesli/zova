@@ -6095,13 +6095,38 @@ pub const Conn = struct {
         ran: bool = false,
         log_frames: c_int = -1,
         checkpointed_frames: c_int = -1,
+        /// What to wait for, if it did not run: the handle that has R[m],
+        /// or the readers (or another checkpoint) SQLite met.
+        wait: enum { none, reservation, readers } = .none,
     };
 
     /// `checkpointMember` in any SQLite checkpoint mode. A mode that waits
-    /// for readers (FULL, RESTART, TRUNCATE) does so under R[m] EX, up to
-    /// the busy timeout, and reports `ran = false` if it could not finish.
+    /// for readers (FULL, RESTART, TRUNCATE) tries again up to the busy
+    /// timeout, releasing R[m] between attempts (`checkpointPolled` says
+    /// why), and reports `ran = false` if it could not finish. It does not
+    /// wait for a member it cannot reserve at first.
     /// Any SQLite failure other than `SQLITE_BUSY` is `Io`.
     pub fn checkpointMemberMode(conn: *Conn, m: usize, mode: c_int) Error!Checkpointed {
+        if (mode == c.SQLITE_CHECKPOINT_PASSIVE or fault.mutated("ckpt-wait-held")) return conn.checkpointAttempt(m, mode);
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        _ = c.sqlite3_busy_timeout(conn.db, 0);
+        defer _ = c.sqlite3_busy_timeout(conn.db, std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int));
+        var out = try conn.checkpointAttempt(m, mode);
+        if (out.wait != .readers) return out;
+        while (monotonicNs() <= deadline) {
+            test_delay.hit("ckpt-wait");
+            _ = sys.usleep(@intCast(500 + conn.nextRandom() % 1000));
+            const again = try conn.checkpointAttempt(m, mode);
+            // An attempt that did not get R[m] has no frame counts.
+            if (again.wait == .reservation) continue;
+            out = again;
+            if (out.wait == .none) return out;
+        }
+        return out;
+    }
+
+    /// One attempt of `checkpointMemberMode`, under a non-blocking R[m] EX.
+    fn checkpointAttempt(conn: *Conn, m: usize, mode: c_int) Error!Checkpointed {
         var out: Checkpointed = .{};
         if (conn.mode != .cwal) return error.ProtocolViolation;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return error.ProtocolViolation;
@@ -6112,7 +6137,11 @@ pub const Conn = struct {
         defer conn.hold_exempt = false;
         while (true) : (tries += 1) {
             conn.acquireR(m, true, false) catch |err| switch (err) {
-                error.Busy, error.Rebuild => return out,
+                error.Busy => {
+                    out.wait = .reservation;
+                    return out;
+                },
+                error.Rebuild => return out,
                 error.Fenced => {
                     if (fault.mutated("ckpt-ignores-fence")) {
                         if (!conn.tryR(m, true)) return out;
@@ -6143,6 +6172,7 @@ pub const Conn = struct {
         const rc = c.sqlite3_wal_checkpoint_v2(conn.db, conn.schemas[m].ptr, mode, &out.log_frames, &out.checkpointed_frames);
         if (rc != c.SQLITE_OK and rc != c.SQLITE_BUSY) return error.Io;
         out.ran = rc == c.SQLITE_OK;
+        if (!out.ran) out.wait = .readers;
         if (m == 0) conn.releaseRetained();
         return out;
     }
@@ -6569,7 +6599,7 @@ pub const Conn = struct {
         _ = c.sqlite3_busy_timeout(conn.db, 0);
         defer _ = c.sqlite3_busy_timeout(conn.db, std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int));
         while (true) {
-            const done = try conn.checkpointMemberMode(m, mode);
+            const done = try conn.checkpointAttempt(m, mode);
             if (done.ran and done.log_frames == done.checkpointed_frames) return true;
             if (monotonicNs() > deadline) return false;
             _ = sys.usleep(@intCast(500 + conn.nextRandom() % 1000));
