@@ -486,6 +486,9 @@ The names below are the Zig and JavaScript ones; the C ABI
    `zova doctor` show each with its state. `forgetPrepared(xid)` deletes a
    recorded outcome once the coordinator no longer needs it.
 
+Beginning a preparable transaction, resolving, forgetting and asking for an
+outcome fail with `ObjectTransactionActive` inside an open transaction.
+
 Prepared transactions are refused on plain-WAL sets (`Misuse`), on read-only
 handles (`ReadOnly`), on replication-enabled sets
 (`ZOVA_PREPARE_REPLICATED`) and on standbys (`ZOVA_REPLICATION_STANDBY`).

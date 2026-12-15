@@ -798,8 +798,8 @@ impl PyDatabase {
 
     /// Alpha: a `CommitToken` for every commit finished on the set so far,
     /// on any handle. Adds no work to commits; a read-only handle may take
-    /// one. Raises `ZOVA_MISUSE` inside an open transaction or on a set
-    /// without replication, and `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
+    /// one. Raises `ZOVA_OBJECT_TRANSACTION_ACTIVE` inside an open
+    /// transaction, `ZOVA_MISUSE` on a set without replication, and `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
     /// `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` on an invalidated history.
     pub(crate) fn commit_token(&mut self) -> PyResult<crate::replication::PyCommitToken> {
         Ok(self.db_mut()?.commit_token().map_err(zova_error)?.into())
@@ -884,6 +884,12 @@ impl PyDatabase {
 
     /// Alpha (#410): the outcome of `xid`: "unknown", "prepared" (in
     /// doubt), "committed" or "aborted". A read-only handle may ask.
+    ///
+    /// `ZOVA_BUSY` means that there is no answer yet, and is neither vote: a
+    /// prepare under this id is still running, or its process died before it
+    /// finished and this handle could not recover it. A writer handle
+    /// recovers it, waiting up to its busy timeout; a read-only handle never
+    /// does. Ask again, from a writer handle.
     pub(crate) fn prepared_outcome(&mut self, xid: &[u8]) -> PyResult<&'static str> {
         let xid = crate::prepared::xid(xid)?;
         Ok(crate::prepared::outcome_name(
@@ -939,7 +945,8 @@ impl PyDatabase {
     /// bytes) also registers that standby for retention at the cut;
     /// without one, register it with `acknowledge` before a later cut starts
     /// a new segment. Needs a read-write handle (`ZOVA_READ_ONLY`) outside a
-    /// transaction, on a set with replication (`ZOVA_MISUSE`).
+    /// transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), on a set with
+    /// replication (`ZOVA_MISUSE`).
     #[pyo3(signature = (dest_dir, standby_name = None))]
     pub(crate) fn export_bootstrap(
         &mut self,

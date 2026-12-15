@@ -269,8 +269,8 @@ func (t CommitToken) toC() *C.zova_replication_token {
 
 // CommitToken returns a token for every commit finished on the set so far,
 // on any handle. It adds no work to commits, and a read-only handle may take
-// one. Inside an open transaction, or on a set without replication, it fails
-// with StatusMisuse; on an invalidated history with
+// one. Inside an open transaction it fails with StatusObjectTransactionActive;
+// on a set without replication with StatusMisuse; on an invalidated history with
 // StatusReplicationHistoryInvalidated or
 // StatusReplicationHistoryDiscontinuity.
 func (db *DB) CommitToken() (CommitToken, error) {
@@ -324,8 +324,8 @@ func (db *DB) ReadEnvelope(historyID string, k uint64) ([]byte, error) {
 // it until the standby acknowledges or is forgotten; with an empty name,
 // register it with Acknowledge before a later cut starts a new segment. After
 // an error the files it wrote are removed. It needs a read-write handle
-// (StatusReadOnly) outside a transaction, on a set with replication
-// (StatusMisuse).
+// (StatusReadOnly) outside a transaction (StatusObjectTransactionActive), on a
+// set with replication (StatusMisuse).
 func (db *DB) ExportBootstrap(destDir, standbyName string) (ReplicationPosition, error) {
 	var position ReplicationPosition
 	err := db.withLock(func() error {

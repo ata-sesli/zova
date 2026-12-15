@@ -151,7 +151,14 @@ quickly and apply later. After any other error from receive or apply, close
 the handle and open the standby again; opening runs recovery.
 
 Ordinary handles open a standby's path read-only and see the last applied
-envelope. A read-write open returns `ZOVA_REPLICATION_STANDBY`.
+envelope. A read-write open returns `ZOVA_REPLICATION_STANDBY`. On such a
+read-only handle:
+
+| Calls | Result |
+|---|---|
+| Queries, gets, scans and searches; index build status | Read the last applied envelope |
+| Every change-tracking call, and every prepared-transaction call | `ZOVA_REPLICATION_STANDBY` |
+| Any other call that writes, an online index build, enabling or re-minting replication | `ZOVA_READ_ONLY` |
 
 ## Positions and acknowledgements
 

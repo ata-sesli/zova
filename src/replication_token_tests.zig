@@ -128,10 +128,10 @@ test "commit token: durable_k with nothing to cut, the next cut while frames are
     try testing.expectEqual(@as(u64, 3), try cut(&db));
     try testing.expectEqual(@as(u64, 3), (try db.commitToken()).k);
 
-    // Inside an open transaction, its writes are not committed: misuse.
+    // Inside an open transaction, its writes are not committed.
     try db.exec("begin");
     try db.exec("insert into t values (2, 'b')");
-    try testing.expectError(error.Misuse, db.commitToken());
+    try testing.expectError(error.ObjectTransactionActive, db.commitToken());
     try db.exec("rollback");
     try testing.expectEqual(@as(u64, 3), (try db.commitToken()).k);
 
@@ -147,7 +147,7 @@ test "commit token: durable_k with nothing to cut, the next cut while frames are
         try testing.expectEqual(@as(u64, 4), try cut(&db));
         try testing.expectEqual(@as(u64, 4), (try reader.commitToken()).k);
         try reader.exec("begin");
-        try testing.expectError(error.Misuse, reader.commitToken());
+        try testing.expectError(error.ObjectTransactionActive, reader.commitToken());
         try reader.exec("rollback");
     }
 

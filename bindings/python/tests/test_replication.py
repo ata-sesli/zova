@@ -161,7 +161,7 @@ def test_commit_tokens_round_trip_and_name_the_history(tmp_path):
         db.exec("insert into rows values (1)")
         assert db.commit_token().position().k == 1
         db.exec("begin; insert into rows values (2)")
-        _expect_status(db.commit_token, "ZOVA_MISUSE")
+        _expect_status(db.commit_token, "ZOVA_OBJECT_TRANSACTION_ACTIVE")
         db.exec("commit")
 
 

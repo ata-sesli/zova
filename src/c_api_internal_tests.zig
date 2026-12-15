@@ -4974,7 +4974,7 @@ test "c api commit tokens, standby waits and promotion (#364, #365, #366)" {
     try std.testing.expectEqualStrings(&source_position.history_id, &position.history_id);
     // Inside an open transaction a token would not cover its writes.
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "begin; insert into rows values(2)" }));
-    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_commit_token(db, &token));
+    try std.testing.expectEqual(zova_status.OBJECT_TRANSACTION_ACTIVE, c_api_internal.zova_database_commit_token(db, &token));
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "commit" }));
 
     // The bootstrap: a cut of the live source, registering standby "s1".
@@ -4984,7 +4984,7 @@ test "c api commit tokens, standby waits and promotion (#364, #365, #366)" {
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_export_bootstrap(null));
     try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_database_export_bootstrap(&.{ .db = db, .dest_dir = bootstrap, .out_position = null }));
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "begin" }));
-    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_export_bootstrap(&.{ .db = db, .dest_dir = bootstrap, .standby_name = "s1", .out_position = &exported }));
+    try std.testing.expectEqual(zova_status.OBJECT_TRANSACTION_ACTIVE, c_api_internal.zova_database_export_bootstrap(&.{ .db = db, .dest_dir = bootstrap, .standby_name = "s1", .out_position = &exported }));
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "commit" }));
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_export_bootstrap(&.{ .db = db, .dest_dir = bootstrap, .standby_name = "s1", .out_position = &exported }));
     try std.testing.expectEqualStrings(&source_position.history_id, &exported.history_id);

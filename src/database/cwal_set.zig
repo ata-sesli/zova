@@ -2660,13 +2660,13 @@ pub fn remintHistory(conn: *Conn, db: *sqlite.Database) Error!void {
 }
 
 /// Take the next cut of the source history and make its envelope durable
-/// (#360 part 2; the producer, #362, calls it). Autocommit only (`Misuse`
-/// inside a transaction); `Misuse` on a set without replication. Returns
-/// the envelope's k.
+/// (#360 part 2; the producer, #362, calls it). Autocommit only
+/// (`ObjectTransactionActive` inside a transaction); `Misuse` on a set
+/// without replication. Returns the envelope's k.
 pub fn replicationCut(conn: *Conn) Error!u64 {
     if (!available) return error.UnsupportedZovaVersion;
-    if (conn.repl == null or conn.txn != .none) return error.Misuse;
-    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.Misuse;
+    if (conn.repl == null) return error.Misuse;
+    if (conn.txn != .none or sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.ObjectTransactionActive;
     return conn.replCut() catch |err| mapError(err);
 }
 
@@ -2732,13 +2732,14 @@ pub fn readEnvelope(conn: *Conn, out_allocator: std.mem.Allocator, history_id: [
 pub const HistoryPosition = struct { history_id: [16]u8, k: u64 };
 
 /// Write a bootstrap of the source history at a new cut to `dest_dir`
-/// (`Database.exportBootstrap`, #363). Autocommit only (`Misuse` inside a
-/// transaction); `Misuse` on a set without replication. `standby_name`:
-/// registered for retention at the export's cut (#364).
+/// (`Database.exportBootstrap`, #363). Autocommit only
+/// (`ObjectTransactionActive` inside a transaction); `Misuse` on a set
+/// without replication. `standby_name`: registered for retention at the
+/// export's cut (#364).
 pub fn exportBootstrap(conn: *Conn, dest_dir: []const u8, standby_name: ?[]const u8) Error!HistoryPosition {
     if (!available) return error.UnsupportedZovaVersion;
-    if (conn.repl == null or conn.txn != .none) return error.Misuse;
-    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.Misuse;
+    if (conn.repl == null) return error.Misuse;
+    if (conn.txn != .none or sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.ObjectTransactionActive;
     const p = replication_export.exportBootstrap(conn, dest_dir, standby_name) catch |err| return switch (err) {
         error.DestinationExists => error.DestinationExists,
         error.NoMemory => error.NoMemory,
@@ -2752,7 +2753,8 @@ pub fn exportBootstrap(conn: *Conn, dest_dir: []const u8, standby_name: ?[]const
 /// replication.
 pub fn acknowledge(conn: *Conn, standby_name: []const u8, received: HistoryPosition, applied: HistoryPosition) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
-    if (conn.repl == null or conn.txn != .none) return error.Misuse;
+    if (conn.repl == null) return error.Misuse;
+    if (conn.txn != .none) return error.ObjectTransactionActive;
     conn.replAcknowledge(standby_name, .{ .history_id = received.history_id, .k = received.k }, .{ .history_id = applied.history_id, .k = applied.k }) catch |err| return mapError(err);
 }
 
@@ -2761,7 +2763,8 @@ pub fn acknowledge(conn: *Conn, standby_name: []const u8, received: HistoryPosit
 /// replication.
 pub fn forgetStandby(conn: *Conn, standby_name: []const u8) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
-    if (conn.repl == null or conn.txn != .none) return error.Misuse;
+    if (conn.repl == null) return error.Misuse;
+    if (conn.txn != .none) return error.ObjectTransactionActive;
     conn.replForgetStandby(standby_name) catch |err| return mapError(err);
 }
 
@@ -2778,7 +2781,8 @@ pub fn historyPosition(conn: *Conn) Error!HistoryPosition {
 /// open; `Misuse` on a set without replication.
 pub fn commitToken(conn: *Conn) Error!HistoryPosition {
     if (!available) return error.UnsupportedZovaVersion;
-    if (conn.repl == null or conn.txn != .none) return error.Misuse;
+    if (conn.repl == null) return error.Misuse;
+    if (conn.txn != .none) return error.ObjectTransactionActive;
     const p = conn.replToken() catch |err| return mapError(err);
     return .{ .history_id = p.history_id, .k = p.k };
 }

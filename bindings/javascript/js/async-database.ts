@@ -400,7 +400,10 @@ export class AsyncDatabase {
     return (await this.#enqueue(() => this.#native.asyncResolvePrepared(xid, decision))) as PreparedResolution;
   }
 
-  /** `Database.preparedOutcome` on the worker thread pool. */
+  /**
+   * `Database.preparedOutcome` on the worker thread pool. `ZOVA_BUSY` is
+   * neither vote: ask again, from a writer handle.
+   */
   async preparedOutcome(xid: Uint8Array): Promise<PreparedOutcome> {
     return (await this.#enqueue(() => this.#native.asyncPreparedOutcome(xid))) as PreparedOutcome;
   }

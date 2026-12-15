@@ -73,6 +73,28 @@ test "a Zova refusal does not carry SQLite's text from an earlier call" {
     try testing.expectEqualStrings("UNIQUE constraint failed: t.id", set.message());
 }
 
+test "a call refused inside a transaction names the reason and keeps the transaction" {
+    for ([_]u32{ plain, cwal }) |protocol| {
+        if (protocol == cwal and !cwal_set.available) continue;
+        var set = try Set.create(protocol);
+        defer set.deinit();
+        try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "begin; insert into t values (1, 1)" }));
+        var build: ?*abi.zova_index_build = null;
+        const calls = [_]status{
+            abi.zova_database_track_table(&.{ .db = set.db, .table = "t", .budgets = .{ .keys = 10, .bytes = 1000 } }),
+            abi.zova_database_start_index_build(&.{ .db = set.db, .sql = "create index ix on t(v)", .out_build = &build }),
+            @import("c_api/database.zig").zova_database_vacuum(&.{ .db = set.db }),
+        };
+        for (calls) |result| try testing.expectEqual(status.OBJECT_TRANSACTION_ACTIVE, result);
+        try testing.expect(std.mem.indexOf(u8, set.message(), "inside an open transaction") != null);
+        // A plain nested begin stays SQLite's own error.
+        try testing.expectEqual(status.SQLITE_ERROR, exec(&.{ .db = set.db, .sql = "begin" }));
+        try testing.expectEqualStrings("cannot start a transaction within a transaction", set.message());
+        try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "commit" }));
+        try testing.expectEqual(status.CONSTRAINT, exec(&.{ .db = set.db, .sql = "insert into t values (1, 2)" }));
+    }
+}
+
 test "outputs are reset when a call fails" {
     var set = try Set.create(plain);
     defer set.deinit();

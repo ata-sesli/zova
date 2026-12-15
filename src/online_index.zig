@@ -150,12 +150,15 @@ const tracking = @import("change_tracking.zig");
 const tracking_time = @import("database/tracking.zig");
 const cwal_set = @import("database/cwal_set.zig");
 
+const bound_stores = @import("database/bound_stores.zig");
 const c = sqlite.c;
 const Footprint = sqlite.Footprint;
 const Tracker = tracking.Tracker;
 
 pub const Error = tracking.Error || error{
     InvalidArgument,
+    /// The caller has a transaction open; the build runs its own.
+    ObjectTransactionActive,
     /// An index or table of the requested name exists.
     AlreadyExists,
     /// The index's catalog row is not the one the build wrote: dropped,
@@ -834,7 +837,7 @@ pub const Build = struct {
     }
 
     fn checkCall(db: *sqlite.Database, options: Options) Error!void {
-        if (options.mutation != .no_autocommit_check and c.sqlite3_get_autocommit(db.handle) == 0) return error.InvalidArgument;
+        if (options.mutation != .no_autocommit_check and c.sqlite3_get_autocommit(db.handle) == 0) return bound_stores.transactionActive(db);
         if (options.mutation != .no_option_check) {
             if (options.min_batch == 0 or options.min_batch > options.max_batch or options.batch_budget_us == 0) return error.InvalidArgument;
             if (options.max_duty_percent == 0 or options.max_duty_percent > 100) return error.InvalidArgument;
@@ -1263,6 +1266,7 @@ pub const Build = struct {
         if (self.refused) return error.Constraint;
         if (self.done) return true;
         if (self.exhausted and self.phase != .cancel) return error.Expired;
+        if (self.options.mutation != .no_autocommit_check and bound_stores.inCallerTransaction(self.db)) return bound_stores.transactionActive(self.db);
         const now = monotonicNs();
         var paused: u64 = 0;
         var pause_at: u64 = 0;

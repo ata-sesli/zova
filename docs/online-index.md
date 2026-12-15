@@ -43,7 +43,7 @@ zova_index_build_destroy(build);
   only read-only (a writable open fails with `ZOVA_REPLICATION_STANDBY`).
 - Start, resume, cancel and every step run their own transactions. Calling
   one while the database handle has a transaction open fails with
-  `ZOVA_INVALID_ARGUMENT` and writes nothing. Between steps the database
+  `ZOVA_OBJECT_TRANSACTION_ACTIVE` and writes nothing. Between steps the database
   handle is free for the application's own work.
 
 ### Options
