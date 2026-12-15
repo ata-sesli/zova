@@ -116,9 +116,11 @@ jobs:
 
   # The process-kill suites that the zig job leaves out of its test passes, on
   # the same systems except Windows: they need CWAL, which a Windows build does
-  # not have, so build.zig does not define their steps there.
+  # not have, so build.zig does not define their steps there. Two jobs per
+  # system: the replication suite alone nears a step's time limit on a slow
+  # runner, so each job runs half of it.
   zig-crash:
-    name: Zig crash suites (${{ matrix.os }})
+    name: Zig crash suites ${{ matrix.part }} (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ${{ matrix.os }}
@@ -126,15 +128,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        part: [1, 2]
         os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - run: zig build test-cwal-membership test-replication-crash test-online-index-crash --summary all
+      - run: zig build ${{ matrix.part == 1 && 'test-replication-crash-1' || 'test-replication-crash-2 test-cwal-membership test-online-index-crash' }} --summary all
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
-      - run: zig build test-cwal-membership test-replication-crash test-online-index-crash -Doptimize=ReleaseSafe --summary all
+      - run: zig build ${{ matrix.part == 1 && 'test-replication-crash-1' || 'test-replication-crash-2 test-cwal-membership test-online-index-crash' }} -Doptimize=ReleaseSafe --summary all
         if: github.event_name != 'pull_request'
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
 
