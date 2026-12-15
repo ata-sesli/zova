@@ -131,7 +131,7 @@ fails until the build is closed.
 
 | Status | Meaning |
 |---|---|
-| `ZOVA_INDEX_CHANGED` (120) | The index was dropped, replaced or renamed under the build, or another execution of the same build won. `indexBuildStatus` tells which; cancel the build to remove what is left. |
+| `ZOVA_INDEX_CHANGED` (120) | The index was dropped, replaced or renamed under the build, or another execution of the same build won. `indexBuildStatus` tells which. While its state is `index_changed`, resume and cancel return this status too: drop the other index, then cancel the build. |
 | `ZOVA_INDEX_BUILD_EXPIRED` (121) | The execution spent `max_snapshots`. Resume it. |
 | `ZOVA_INDEX_EXISTS` (122) | An index or table of the name exists. |
 | `ZOVA_CONSTRAINT` | A unique build found a duplicate key; see [Unique indexes](#unique-indexes). |
@@ -160,7 +160,7 @@ during a build.
 | `declared` | The target statement is installed; cleanup remains. | Resume (finishes the cleanup) or cancel. |
 | `cancel_interrupted` | A cancellation stopped part way. | Cancel. |
 | `index_missing` | The build's index is gone. | Cancel. |
-| `index_changed` | The index is not this build's. | Cancel. |
+| `index_changed` | The index is not this build's. | Drop that index, then cancel. |
 
 A handle's `progress()` reports what only the running execution knows: the
 phase (`building`, `validating`, `finishing`, `cancelling` or `done`), the

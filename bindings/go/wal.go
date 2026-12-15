@@ -55,6 +55,9 @@ func (protocol CommitProtocol) String() string {
 // CheckpointedMember reports what Checkpoint did for one member file.
 type CheckpointedMember struct {
 	Member ProgressMember
+	// Slot is the bound store's slot (ListStores), or 0 for the main
+	// database.
+	Slot uint32
 	// Busy is true when another handle kept the checkpoint from finishing.
 	Busy bool
 	// WALFrames is the number of frames in the WAL file after the
@@ -92,6 +95,7 @@ func (db *DB) Checkpoint(mode CheckpointMode) ([]CheckpointedMember, error) {
 		entry := result.members[i]
 		members[i] = CheckpointedMember{
 			Member:             ProgressMember(entry.member),
+			Slot:               uint32(entry.slot),
 			Busy:               entry.busy != 0,
 			WALFrames:          uint64(entry.wal_frames),
 			CheckpointedFrames: uint64(entry.checkpointed_frames),

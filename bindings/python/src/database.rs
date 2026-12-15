@@ -2485,13 +2485,16 @@ impl From<zova_rust::SplitStoreCounts> for PySplitStoreCounts {
 
 /// What `Database.reclaim_space` did for one member file.
 ///
-/// `member` is "main", "object_store", "vector_store", or "graph_store";
+/// `member` is "main", "object_store", "vector_store", or "graph_store", and
+/// `slot` the bound store's slot (`list_stores`), 0 for the main database.
 /// `auto_vacuum` is "none", "full", or "incremental". When it is "none", the
 /// member releases nothing and only `compact_to` drops its free pages.
 #[pyclass(name = "ReclaimedMember", frozen, skip_from_py_object)]
 pub(crate) struct PyReclaimedMember {
     #[pyo3(get)]
     member: &'static str,
+    #[pyo3(get)]
+    slot: u32,
     #[pyo3(get)]
     auto_vacuum: &'static str,
     #[pyo3(get)]
@@ -2506,9 +2509,10 @@ pub(crate) struct PyReclaimedMember {
 impl PyReclaimedMember {
     fn __repr__(&self) -> String {
         format!(
-            "ReclaimedMember(member='{}', auto_vacuum='{}', page_size={}, \
+            "ReclaimedMember(member='{}', slot={}, auto_vacuum='{}', page_size={}, \
              pages_released={}, free_pages_left={})",
             self.member,
+            self.slot,
             self.auto_vacuum,
             self.page_size,
             self.pages_released,
@@ -2527,6 +2531,7 @@ impl From<zova_rust::ReclaimedMember> for PyReclaimedMember {
                 zova_rust::ProgressMember::GraphStore => "graph_store",
                 _ => "unknown",
             },
+            slot: member.slot,
             auto_vacuum: member.auto_vacuum.name(),
             page_size: member.page_size,
             pages_released: member.pages_released,
@@ -2545,13 +2550,16 @@ fn progress_member_name(member: zova_rust::ProgressMember) -> &'static str {
     }
 }
 
-/// What `Database.checkpoint` did for one member file. `busy` is true when
+/// What `Database.checkpoint` did for one member file. `slot` is the bound
+/// store's slot, 0 for the main database. `busy` is true when
 /// another handle kept the checkpoint from finishing; the frame counts are 0
 /// when the member is not in WAL mode.
 #[pyclass(name = "CheckpointedMember", frozen, skip_from_py_object)]
 pub(crate) struct PyCheckpointedMember {
     #[pyo3(get)]
     member: &'static str,
+    #[pyo3(get)]
+    slot: u32,
     #[pyo3(get)]
     busy: bool,
     #[pyo3(get)]
@@ -2564,8 +2572,9 @@ pub(crate) struct PyCheckpointedMember {
 impl PyCheckpointedMember {
     fn __repr__(&self) -> String {
         format!(
-            "CheckpointedMember(member='{}', busy={}, wal_frames={}, checkpointed_frames={})",
+            "CheckpointedMember(member='{}', slot={}, busy={}, wal_frames={}, checkpointed_frames={})",
             self.member,
+            self.slot,
             if self.busy { "True" } else { "False" },
             self.wal_frames,
             self.checkpointed_frames
@@ -2577,6 +2586,7 @@ impl From<zova_rust::CheckpointedMember> for PyCheckpointedMember {
     fn from(member: zova_rust::CheckpointedMember) -> Self {
         Self {
             member: progress_member_name(member.member),
+            slot: member.slot,
             busy: member.busy,
             wal_frames: member.wal_frames,
             checkpointed_frames: member.checkpointed_frames,

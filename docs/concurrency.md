@@ -508,6 +508,10 @@ which case applies:
   broken. `prepared` means it is in doubt and held: resolve it as the
   coordinator decides. `unknown` means it never became durable.
 
+A status speaks only about the call that returned it. Repeating an uncertain
+prepare returns `Misuse`, since no transaction is open any more, although the
+first call may have prepared the id: ask for its outcome instead.
+
 ### Coordinator contract
 
 - One coordinator decides each id. It must make its decision durable in its

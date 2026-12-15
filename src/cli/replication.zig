@@ -13,6 +13,7 @@ const OutputFormat = @import("types.zig").OutputFormat;
 const argsContain = @import("parse.zig").argsContain;
 const cli_json_version = @import("common.zig").cli_json_version;
 const openDatabase = @import("common.zig").openDatabase;
+const openInspectionDatabase = @import("common.zig").openInspectionDatabase;
 const openErrorFormat = @import("render.zig").openErrorFormat;
 const operationalErrorFormat = @import("render.zig").operationalErrorFormat;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
@@ -237,7 +238,7 @@ pub fn replicationCommand(
         .status => {
             const path = try allocator.dupeSentinel(u8, parsed.path, 0);
             defer allocator.free(path);
-            var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+            var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
             defer db.deinit();
             const status = db.replicationStatus(allocator) catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
             try writeReplicationStatus(stdout, parsed.format, parsed.path, status);
@@ -245,7 +246,7 @@ pub fn replicationCommand(
         .token => {
             const path = try allocator.dupeSentinel(u8, parsed.path, 0);
             defer allocator.free(path);
-            var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+            var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
             defer db.deinit();
             const token = db.commitToken() catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
             try writeToken(stdout, parsed.format, parsed.path, token);

@@ -100,20 +100,27 @@ pub fn failMessageStatusString(message: ?*zova_message, status: zova_status, tex
 }
 
 // Prefer the message SQLite gave when the call failed, then Zova's fixed
-// message for a failure SQLite did not report, then SQLite's current
-// connection error; fall back to the Zig error name for other Zova-native
+// message for a failure SQLite did not report, then SQLite's current error
+// when this call caused it; fall back to the Zig error name for other Zova-native
 // failures or argument validation.
 
 fn setLastError(handle: *DatabaseHandle, err: anyerror) void {
     if (filesystem.takeDetail(err)) |message| return setLastErrorString(handle, message);
     if (handle.sqlite_failure.message(err)) |message| return setLastErrorString(handle, message);
     if (fixedMessage(err)) |message| return setLastErrorString(handle, message);
-    const sqlite_message = handle.db.errorMessage();
-    if (!std.mem.eql(u8, sqlite_message, "not an error") and sqlite_message.len > 0) {
-        setLastErrorString(handle, sqlite_message);
-    } else {
-        setLastErrorString(handle, @errorName(err));
+    setLastErrorString(handle, currentSqliteError(handle) orelse @errorName(err));
+}
+
+/// The message of the failure SQLite last reported in this call
+/// (`Database.recordFailures` clears an earlier call's). Null after a success,
+/// for which SQLite has texts too ("no more rows available").
+fn currentSqliteError(handle: *DatabaseHandle) ?[]const u8 {
+    switch (sqlite.c.sqlite3_errcode(handle.db.sqlite_db.handle)) {
+        sqlite.c.SQLITE_OK, sqlite.c.SQLITE_ROW, sqlite.c.SQLITE_DONE => return null,
+        else => {},
     }
+    const message = handle.db.errorMessage();
+    return if (message.len != 0) message else null;
 }
 
 fn setLastErrorString(handle: *DatabaseHandle, message: []const u8) void {

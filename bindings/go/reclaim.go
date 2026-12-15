@@ -31,7 +31,10 @@ const (
 
 // ReclaimedMember reports what ReclaimSpace did for one member file.
 type ReclaimedMember struct {
-	Member     ProgressMember
+	Member ProgressMember
+	// Slot is the bound store's slot (ListStores), or 0 for the main
+	// database.
+	Slot       uint32
 	AutoVacuum AutoVacuum
 	PageSize   uint32
 	// PagesReleased is the number of free pages released back to the
@@ -80,6 +83,7 @@ func (db *DB) ReclaimSpace(options ...ReclaimOptions) ([]ReclaimedMember, error)
 		entry := result.members[i]
 		members[i] = ReclaimedMember{
 			Member:        ProgressMember(entry.member),
+			Slot:          uint32(entry.slot),
 			AutoVacuum:    AutoVacuum(entry.auto_vacuum),
 			PageSize:      uint32(entry.page_size),
 			PagesReleased: uint64(entry.pages_released),
