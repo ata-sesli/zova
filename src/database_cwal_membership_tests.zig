@@ -1420,7 +1420,7 @@ test "a prepare records each bound store's identity from its store id, and refus
     const xid: cwal.Xid = @splat(0x47);
     const s = try prepareStoreWrite(&db, xid, "insert into \"{s}\"._zova_meta(key, value) values ('p5', 'x')");
     {
-        var sc = cwal.Conn.readSidecar(main, &xid) orelse return error.TestUnexpectedResult;
+        var sc = try cwal.Conn.readSidecar(main, &xid) orelse return error.TestUnexpectedResult;
         defer sc.deinit();
         try std.testing.expectEqual(@as(usize, 1), sc.nmembers);
         try std.testing.expectEqual(@as(u32, @intCast(s)), sc.members[0].slot);
@@ -1433,7 +1433,7 @@ test "a prepare records each bound store's identity from its store id, and refus
     const missing: cwal.Xid = @splat(0x48);
     try std.testing.expectError(error.Misuse, prepareStoreWrite(&db, missing, "delete from \"{s}\"._zova_meta where key = 'store_id'"));
     try std.testing.expectEqual(@as(usize, 0), try conn.preparedOutstanding());
-    try std.testing.expect(cwal.Conn.readSidecar(main, &missing) == null);
+    try std.testing.expect(try cwal.Conn.readSidecar(main, &missing) == null);
     try expectHealthy(&db);
 }
 

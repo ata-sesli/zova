@@ -85,7 +85,7 @@ fn run(commits: u32, change: ?[:0]const u8) !Result {
         try fx.follow(&db, &standby);
         _ = try standby.promote();
 
-        var sc = cwal.Conn.readSidecar(set.main, &xid).?;
+        var sc = (try cwal.Conn.readSidecar(set.main, &xid)).?;
         defer sc.deinit();
         try testing.expectEqual(@as(usize, 1), sc.nmembers);
         const m = &sc.members[0];
@@ -133,7 +133,7 @@ fn run(commits: u32, change: ?[:0]const u8) !Result {
     std.mem.writeInt(u64, bytes[72..80], id.btime, .little);
     std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.crc.@"CRC-32/ISCSI".hash(bytes[0 .. bytes.len - 4]), .little);
     {
-        var sc = cwal.Conn.readSidecar(set.standby, &xid).?;
+        var sc = (try cwal.Conn.readSidecar(set.standby, &xid)).?;
         defer sc.deinit();
         try testing.expectEqualSlices(u8, bytes, sc.bytes);
     }
