@@ -45,6 +45,8 @@ pub fn build(b: *std.Build) void {
         diagnostic_flags,
         if (sqlite_invariants) &.{"-DSQLITE_DEBUG"} else &.{},
     }) catch @panic("out of memory");
+    // CI runs these suites in a job of their own (.github/workflows/ci.yml).
+    const crash_suites = b.option(bool, "crash-suites", "Include test-cwal-membership, test-replication-crash and test-online-index-crash in test and the other steps that run them (default true)") orelse true;
     const package_version = packageVersion(b);
     const enable_dynamic_extensions = b.option(bool, "enable-dynamic-extensions", "Enable dynamic .zovaext loading") orelse true;
     // Portable C/C++ plugin fixtures load on every native dynamic-loading
@@ -1073,7 +1075,7 @@ pub fn build(b: *std.Build) void {
         });
         const membership_step = b.step("test-cwal-membership", "Run CWAL live-membership tests (#295) with test hooks");
         membership_step.dependOn(&b.addRunArtifact(membership_tests).step);
-        cwal_test_step.dependOn(membership_step);
+        if (crash_suites) cwal_test_step.dependOn(membership_step);
 
         // Replication process kills (#363, #359): the same hooked sources,
         // so a forked standby or transition can be killed at every event
@@ -1095,7 +1097,7 @@ pub fn build(b: *std.Build) void {
         });
         const repl_crash_step = b.step("test-replication-crash", "Run replication standby and transition process-kill tests (#363, #359) with test hooks");
         repl_crash_step.dependOn(&b.addRunArtifact(repl_crash_tests).step);
-        replication_test_step.dependOn(repl_crash_step);
+        if (crash_suites) replication_test_step.dependOn(repl_crash_step);
 
         // Prepared transactions on a replication-enabled set (#416), with
         // the test-only bypass of the refusals that R5 (#418) lifts. No
@@ -1161,7 +1163,7 @@ pub fn build(b: *std.Build) void {
         });
         const oi_crash_step = b.step("test-online-index-crash", "Run online index build process-kill tests (#417) with test hooks");
         oi_crash_step.dependOn(&b.addRunArtifact(oi_crash_tests).step);
-        online_index_test_step.dependOn(oi_crash_step);
+        if (crash_suites) online_index_test_step.dependOn(oi_crash_step);
 
         // The process driver of prototypes/cwal/torture.py's membership
         // sections, with the same test hooks.
