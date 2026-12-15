@@ -19,7 +19,7 @@ import {
 
 // `zova_plugin_descriptor_v1` from include/zova_plugin.h on a 64-bit target:
 // u32 struct_size, u32 abi_version, u64 flags, five string pointers, four
-// hook pointers. Module-level so the memory outlives every database.
+// hook pointers.
 const strings = ["linked_test", "1.0.0", "_zova_ext_linked_test_", "2.0.0"].map(
   (text) => new TextEncoder().encode(`${text}\0`),
 );
@@ -31,8 +31,13 @@ const descriptor = new Uint8Array(88);
   strings.forEach((bytes, index) => view.setBigUint64(16 + 8 * index, BigInt(ptr(bytes)), true));
 }
 
+// The descriptor holds bare addresses, and a module variable that no function
+// uses can be collected once the module has run. `linked` keeps this object,
+// and with it the strings, alive.
+const plugin = { descriptor, strings };
+
 function linked(): LinkedPlugin {
-  return LinkedPlugin.fromAddress(ptr(descriptor));
+  return LinkedPlugin.fromAddress(ptr(plugin.descriptor));
 }
 
 const temporaryDirectories: string[] = [];
