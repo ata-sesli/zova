@@ -127,8 +127,9 @@ export class IndexBuild {
   }
 
   /**
-   * Step until done on the worker thread pool; `progress` and `cancel` work
-   * between steps. Aborting `signal` stops at the next step boundary and
+   * Step until done on the worker thread pool. `progress`, `cancel` and calls
+   * on the same `Database` wait for the step in progress, blocking this
+   * thread, and run before the next step. Aborting `signal` stops at the next step boundary and
    * rejects with `ZOVA_INTERRUPTED`; the build stays resumable.
    */
   async runAsync(options?: { readonly signal?: AbortSignal }): Promise<void> {

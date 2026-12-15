@@ -25,15 +25,28 @@ const zova_status = @import("types.zig").zova_status;
 // always retain per-handle serialization.
 pub const AbiMutex = if (@import("builtin").os.tag == .emscripten) struct {
     pub fn lock(_: *@This()) void {}
+    pub fn lockInTurn(_: *@This()) void {}
     pub fn unlock(_: *@This()) void {}
 } else struct {
     state: std.Io.Mutex = .init,
+    /// Held by the one caller next in line for `state`. The mutex is not
+    /// fair: a thread that unlocks and locks it again at once beats the
+    /// waiter it woke. `lockInTurn` waits behind a caller that waits.
+    turn: std.Io.Mutex = .init,
     // Per-mutex scheduling hook for deterministic concurrency tests only.
     before_lock: if (@import("builtin").is_test) ?*const fn (?*anyopaque) void else void = if (@import("builtin").is_test) null else {},
     before_lock_context: if (@import("builtin").is_test) ?*anyopaque else void = if (@import("builtin").is_test) null else {},
 
     pub fn lock(self: *AbiMutex) void {
         if (@import("builtin").is_test) if (self.before_lock) |hook| hook(self.before_lock_context);
+        if (!self.state.tryLock()) self.lockInTurn();
+    }
+
+    /// `lock` for a call that its caller repeats in a loop, such as a build
+    /// step: a caller already waiting goes first.
+    pub fn lockInTurn(self: *AbiMutex) void {
+        std.Io.Threaded.mutexLockUncancelable(&self.turn);
+        defer std.Io.Threaded.mutexUnlock(&self.turn);
         std.Io.Threaded.mutexLockUncancelable(&self.state);
     }
 
@@ -319,6 +332,17 @@ fn lockOrdinary(handle: *DatabaseHandle) ?*DatabaseHandle {
 /// store-view route.
 pub fn lockDatabaseCall(handle: *DatabaseHandle) void {
     handle.mutex.lock();
+    beginCall(handle);
+}
+
+/// `lockDatabaseCall` for a call repeated in a loop; see
+/// `AbiMutex.lockInTurn`.
+pub fn lockDatabaseCallInTurn(handle: *DatabaseHandle) void {
+    handle.mutex.lockInTurn();
+    beginCall(handle);
+}
+
+fn beginCall(handle: *DatabaseHandle) void {
     handle.db.sqlite_db.recordFailures(&handle.sqlite_failure);
     handle.db.call_route = null;
 }

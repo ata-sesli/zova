@@ -3432,7 +3432,9 @@ zova_status zova_database_resume_index_build(const zova_database_index_build_req
 zova_status zova_database_cancel_index_build(const zova_database_index_build_request *request);
 /* One batch; *out_done is 1 when the build is complete or cancelled. A
  * unique build refused returns ZOVA_CONSTRAINT after removing its index and
- * state; zova_index_build_get_violation reads the key. */
+ * state; zova_index_build_get_violation reads the key. The step holds the
+ * database handle's lock, pause included; calls from other threads that wait
+ * for the handle run before the next step. */
 zova_status zova_index_build_step(zova_index_build *build, uint8_t *out_done);
 /* Switch the build to cancellation; the next steps remove the index. */
 zova_status zova_index_build_cancel(zova_index_build *build);

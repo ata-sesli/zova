@@ -5598,3 +5598,51 @@ test "c api reports a unique build's violation, early and late (#419)" {
     defer c_api_internal.zova_index_build_list_free(&list);
     try std.testing.expectEqual(@as(usize, 0), list.len);
 }
+
+/// Steps `build` without a break on its own thread, at most `max_steps`.
+const IndexBuildStepper = struct {
+    const max_steps = 200;
+
+    build: ?*c_api_internal.zova_index_build,
+    steps: std.atomic.Value(u32) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    ended: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *IndexBuildStepper) void {
+        defer self.ended.store(true, .seq_cst);
+        var done: u8 = 0;
+        while (done == 0 and !self.stop.load(.seq_cst) and self.steps.load(.seq_cst) < max_steps) {
+            if (c_api_internal.zova_index_build_step(self.build, &done) != .OK) return;
+            _ = self.steps.fetchAdd(1, .seq_cst);
+        }
+    }
+};
+
+test "a call on a stepping build's database runs before the next step" {
+    const db = try indexBuildDb(100_000, 997);
+    defer _ = zova_database_close(db);
+    var build: ?*c_api_internal.zova_index_build = null;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_start_index_build(&.{ .db = db, .sql = "create index ix on t(v)", .options = &.{ .batch_budget_us = 1000 }, .out_build = &build }));
+    defer _ = c_api_internal.zova_index_build_destroy(build);
+
+    var stepper: IndexBuildStepper = .{ .build = build };
+    const thread = try std.Thread.spawn(.{}, IndexBuildStepper.run, .{&stepper});
+    defer thread.join();
+    defer stepper.stop.store(true, .seq_cst);
+    while (stepper.steps.load(.seq_cst) < 3 and !stepper.ended.load(.seq_cst)) try std.Thread.yield();
+
+    // The step in progress, and one more if it ended before the call began
+    // to wait. The smallest of several waits leaves out those in which this
+    // thread did not run. A starved call returns when the stepping ended.
+    var fewest: u32 = std.math.maxInt(u32);
+    for (0..6) |i| {
+        const before = stepper.steps.load(.seq_cst);
+        if (i % 2 == 0) {
+            var progress: c_api_internal.zova_index_build_progress = .{};
+            try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_index_build_get_progress(build, &progress));
+        } else try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "select 1" }));
+        fewest = @min(fewest, stepper.steps.load(.seq_cst) - before);
+        try std.testing.expect(!stepper.ended.load(.seq_cst));
+    }
+    try std.testing.expect(fewest <= 2);
+}

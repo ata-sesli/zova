@@ -241,3 +241,52 @@ fn a_shared_build_steps_on_another_thread() {
     drop(writer);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn a_call_on_a_running_builds_database_runs_before_the_next_step() {
+    let path = temp_path("fair");
+    {
+        let mut db = Database::create(&path).unwrap();
+        fill(&mut db, 100_000, 997);
+    }
+    let db = SharedDatabase::open(&path).unwrap();
+    let mut build = db
+        .start_index_build(
+            "create index ix on t(v)",
+            IndexBuildOptions {
+                batch_budget_us: 1000,
+                ..IndexBuildOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let worker = std::thread::spawn(move || build.run());
+    // `None` once the build is done: a starved call returns only then.
+    let batches = || {
+        db.index_build_status("ix")
+            .unwrap()
+            .expect("the call waited for the whole build")
+            .batches
+    };
+    let start = batches();
+    while batches() < start + 3 {
+        std::thread::yield_now();
+    }
+    // Each call waits for the step in progress, and one more if that step
+    // ended before the call began to wait. The smallest of several waits
+    // leaves out those in which this thread did not run.
+    let mut fewest = i64::MAX;
+    for _ in 0..5 {
+        let before = batches();
+        db.exec("select 1").unwrap();
+        fewest = fewest.min(batches() - before);
+    }
+    assert!(fewest <= 4, "{fewest} batches during two calls");
+    db.exec("drop index ix").unwrap();
+    assert_eq!(
+        status_of(worker.join().unwrap()),
+        Some(Status::IndexChanged)
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}

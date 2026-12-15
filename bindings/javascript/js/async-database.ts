@@ -351,7 +351,8 @@ export class AsyncDatabase {
 
   /**
    * Step `build` until done on the worker thread pool, queued with this
-   * database's other operations. Aborting `signal` stops at the next step
+   * database's other operations: those called later start when the build is
+   * done. `build.runAsync` runs outside the queue. Aborting `signal` stops at the next step
    * boundary and rejects with `ZOVA_INTERRUPTED`; the build stays resumable.
    */
   runIndexBuild(build: IndexBuild, options?: { readonly signal?: AbortSignal }): Promise<void> {

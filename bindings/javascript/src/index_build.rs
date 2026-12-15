@@ -130,10 +130,23 @@ impl From<zova::IndexBuildStatus> for NativeIndexBuildStatus {
     }
 }
 
-type SharedBuild = Arc<Mutex<Option<zova::SharedIndexBuild>>>;
+/// A build shared by its handle and a running `asyncRun`.
+pub struct BuildCell {
+    build: Mutex<Option<zova::SharedIndexBuild>>,
+    /// Held by the one caller next in line for `build`. The mutex is not
+    /// fair: without this, `asyncRun` would beat every waiting call to the
+    /// next step.
+    turn: Mutex<()>,
+}
 
-fn lock(build: &SharedBuild) -> MutexGuard<'_, Option<zova::SharedIndexBuild>> {
-    build
+type SharedBuild = Arc<BuildCell>;
+
+fn lock(cell: &BuildCell) -> MutexGuard<'_, Option<zova::SharedIndexBuild>> {
+    let _turn = cell
+        .turn
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cell.build
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -191,8 +204,8 @@ impl NativeIndexBuild {
         Ok(self.with(|build| build.violation())?.map(Into::into))
     }
 
-    /// Step until done on the worker thread pool, one step per lock, so
-    /// `progress` and `cancel` run between steps. Aborting `cancel` stops at
+    /// Step until done on the worker thread pool, one step per lock: a call
+    /// waiting for the build or its database runs before the next step. Aborting `cancel` stops at
     /// the next step boundary with `ZOVA_INTERRUPTED`; the build stays
     /// resumable.
     #[napi(ts_return_type = "Promise<void>")]
@@ -276,7 +289,10 @@ fn open(
         Open::Cancel(name) => database.cancel_index_build(name, options).map(Some),
     };
     match result {
-        Ok(Some(build)) => Ok(Some(Arc::new(Mutex::new(Some(build))))),
+        Ok(Some(build)) => Ok(Some(Arc::new(BuildCell {
+            build: Mutex::new(Some(build)),
+            turn: Mutex::new(()),
+        }))),
         Ok(None) => {
             state.child_closed();
             Ok(None)

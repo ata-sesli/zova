@@ -195,3 +195,25 @@ func TestIndexBuildLateDuplicateCancelAndIndexChanged(t *testing.T) {
 		t.Fatalf("builds %#v (%v)", builds, err)
 	}
 }
+
+func TestACallOnARunningBuildsDatabaseRunsBeforeTheBuildEnds(t *testing.T) {
+	db, err := CreateMemory()
+	must(t, err)
+	defer db.Close()
+	fillIndexBuildTable(t, db, 100_000, 997)
+	build, err := db.StartIndexBuild("create index ix on t(v)", IndexBuildOptions{BatchBudgetUs: 1000})
+	must(t, err)
+	result := make(chan error, 1)
+	go func() { result <- build.Run() }()
+	for i := 0; i < 5; i++ {
+		must(t, db.Exec("select 1"))
+		progress, err := build.Progress()
+		must(t, err)
+		if progress.Phase != IndexBuildBuilding {
+			t.Fatalf("call %d waited for the whole build", i)
+		}
+	}
+	must(t, db.Exec("drop index ix"))
+	wantStatus(t, <-result, StatusIndexChanged, "dropped index")
+	must(t, build.Close())
+}

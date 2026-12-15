@@ -70,6 +70,9 @@ appends the rest in key order and widens the bound with each batch.
 - **Writers.** Writes to the table continue during the build. Each batch
   holds the write lock for about `batch_budget_us`, and `max_duty_percent`
   bounds the build's share of time while writers are active.
+- **The database handle.** A step holds its database handle for its whole
+  duration, the pause included. Calls on the same handle from other threads
+  wait for the step in progress and run before the next one.
 - **Lock waits.** A batch waits for the write lock up to the connection's
   busy timeout. A writer that holds the write lock without pause can starve
   the build; the step then fails with `ZOVA_BUSY`, and the build can be
@@ -186,7 +189,7 @@ consumer expiry (its budgets) makes the build take a new snapshot, up to
 | Rust | `Database::start_index_build` (`start_index_build_reporting` returns an early violation), `resume_index_build`, `cancel_index_build`, `index_build_status`, `index_builds`; `IndexBuild`; the same on `SharedDatabase` with `SharedIndexBuild` |
 | Python | `Database.start_index_build` (an early violation is the exception's `violation`), `resume_index_build`, `cancel_index_build`, `index_build_status`, `index_builds`; `IndexBuild`, a context manager. `step` and `run` release the GIL; `run` checks for signals between steps, so Ctrl-C stops it at a step boundary. |
 | Go | `DB.StartIndexBuild` (an early violation is an `*IndexBuildRefusedError`), `ResumeIndexBuild`, `CancelIndexBuild`, `IndexBuildStatus`, `IndexBuilds`; `IndexBuild` |
-| JavaScript | `Database` and `AsyncDatabase` `startIndexBuild` (an early violation is an `IndexBuildRefusedError`), `resumeIndexBuild`, `cancelIndexBuild`, `indexBuildStatus`, `indexBuilds`; `IndexBuild`. `AsyncDatabase.runIndexBuild(build, { signal })` steps on the worker thread pool; aborting stops at a step boundary with `ZOVA_INTERRUPTED`. |
+| JavaScript | `Database` and `AsyncDatabase` `startIndexBuild` (an early violation is an `IndexBuildRefusedError`), `resumeIndexBuild`, `cancelIndexBuild`, `indexBuildStatus`, `indexBuilds`; `IndexBuild`. `AsyncDatabase.runIndexBuild(build, { signal })` steps on the worker thread pool; aborting stops at a step boundary with `ZOVA_INTERRUPTED`. It is queued with the database's other operations, so later ones start when the build is done; `IndexBuild.runAsync` is the same outside the queue. |
 
 ## Command line
 

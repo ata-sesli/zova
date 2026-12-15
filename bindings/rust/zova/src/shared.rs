@@ -72,12 +72,13 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 /// One execution of an online index build on a [`SharedDatabase`]; see
 /// [`crate::IndexBuild`]. It keeps the shared handle open until dropped, and
 /// dropping it never cancels the build. Steps take the handle's lock, so
-/// other calls on the handle wait while a step runs.
+/// other calls on the handle wait while a step runs; they run before the next
+/// step.
 pub struct SharedIndexBuild {
     raw: crate::index_build::RawIndexBuild,
     inner: Arc<SharedDatabaseInner>,
@@ -161,6 +162,11 @@ pub struct SharedGuardStatement<'db> {
 pub(crate) struct SharedDatabaseInner {
     raw: NonNull<zova_sys::zova_database>,
     mutex: Mutex<()>,
+    /// Held by the one caller next in line for `mutex`. The mutex is not
+    /// fair: a thread that unlocks and locks it again at once beats the
+    /// waiter it woke. [`Self::lock_in_turn`] waits behind a caller that
+    /// waits.
+    turn: Mutex<()>,
     /// Set when a transaction or savepoint could not be unwound during
     /// panic cleanup. The native transaction state is then unknown, so the
     /// handle is never used for further work.
@@ -1128,6 +1134,7 @@ impl SharedDatabase {
             inner: Arc::new(SharedDatabaseInner {
                 raw,
                 mutex: Mutex::new(()),
+                turn: Mutex::new(()),
                 cleanup_failed: AtomicBool::new(false),
                 parent: Some(self.inner.root_arc(&self.inner)),
             }),
@@ -2616,6 +2623,7 @@ impl SharedDatabase {
             inner: Arc::new(SharedDatabaseInner {
                 raw,
                 mutex: Mutex::new(()),
+                turn: Mutex::new(()),
                 cleanup_failed: AtomicBool::new(false),
                 parent: None,
             }),
@@ -3723,8 +3731,22 @@ impl SharedDatabaseInner {
     }
 
     fn lock(&self) -> MutexGuard<'_, ()> {
-        self.root()
-            .mutex
+        match self.root().mutex.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => self.lock_in_turn(),
+        }
+    }
+
+    /// [`Self::lock`] for a call repeated in a loop, such as a build step: a
+    /// caller already waiting goes first.
+    fn lock_in_turn(&self) -> MutexGuard<'_, ()> {
+        let root = self.root();
+        let _turn = root
+            .turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        root.mutex
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -4006,13 +4028,15 @@ impl SharedFreshBuild {
 
 impl SharedIndexBuild {
     /// [`crate::IndexBuild::step`]; holds the handle's lock for the step.
+    /// Calls already waiting for the handle run first.
     pub fn step(&mut self) -> Result<bool> {
-        let _guard = self.inner.enter()?;
+        let _guard = self.inner.lock_in_turn();
+        self.inner.ensure_usable()?;
         let inner = &self.inner;
         self.raw.step(&mut |s| inner.status_locked(s))
     }
 
-    /// Step until done, releasing the handle's lock between steps.
+    /// Step until done. Between steps, calls waiting for the handle run.
     pub fn run(&mut self) -> Result<()> {
         while !self.step()? {}
         Ok(())

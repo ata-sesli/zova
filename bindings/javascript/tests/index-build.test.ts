@@ -128,6 +128,51 @@ describe("online index builds (#419)", () => {
     }
   });
 
+  test("calls during runAsync run before the next step; cancel and abort take effect", async () => {
+    const database = Database.create(databasePath());
+    try {
+      database.exec(fill(100_000, 997));
+      const build = database.startIndexBuild("CREATE INDEX ix ON t(v)", { batchBudgetUs: 1000 })!;
+      const controller = new AbortController();
+      const aborted = build
+        .runAsync({ signal: controller.signal })
+        .then(() => null, (error: unknown) => error as ZovaError);
+      const first = build.progress().batches;
+      while (build.progress().batches < first + 3) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      // Each call waits for the step in progress, and one more if that step
+      // ended before the call began to wait; the smallest of several waits
+      // leaves out those in which this thread did not run. Starved calls
+      // return when the build is done.
+      let fewest = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < 5; i += 1) {
+        const before = build.progress().batches;
+        database.exec("SELECT 1");
+        const after = build.progress();
+        expect(after.phase).toBe("building");
+        fewest = Math.min(fewest, after.batches - before);
+      }
+      expect(fewest).toBeLessThanOrEqual(4);
+      controller.abort();
+      expect((await aborted)?.code).toBe("ZOVA_INTERRUPTED");
+      expect(build.progress().phase).toBe("building");
+
+      const run = build.runAsync();
+      const resumed = build.progress().batches;
+      while (build.progress().batches < resumed + 1) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      build.cancel();
+      await run;
+      expect(build.progress().cancelEntries).toBeGreaterThan(0);
+      build.close();
+      expect(database.indexBuilds()).toEqual([]);
+    } finally {
+      database.close();
+    }
+  });
+
   test("AsyncDatabase runs a build on the worker and stops on abort", async () => {
     const database = AsyncDatabase.create(databasePath());
     try {

@@ -10,6 +10,7 @@ const allocator = @import("values.zig").allocator;
 const failDb = @import("errors.zig").failDb;
 const failDbStatusString = @import("errors.zig").failDbStatusString;
 const lockDatabaseCall = @import("handles.zig").lockDatabaseCall;
+const lockDatabaseCallInTurn = @import("handles.zig").lockDatabaseCallInTurn;
 const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
 const lockFailure = @import("handles.zig").lockFailure;
 const okDb = @import("errors.zig").okDb;
@@ -150,7 +151,8 @@ pub fn zova_database_cancel_index_build(request: ?*const types.zova_database_ind
 
 pub fn zova_index_build_step(build: ?*zova_index_build, out_done: ?*u8) callconv(.c) zova_status {
     const h = buildHandle(build) orelse return .INVALID_ARGUMENT;
-    lockDatabaseCall(h.db);
+    // Callers step in a loop: a call waiting for the database goes first.
+    lockDatabaseCallInTurn(h.db);
     defer h.db.mutex.unlock();
     if (out_done) |out| out.* = 0;
     const done = h.build.step() catch |err| return failDb(h.db, err);
