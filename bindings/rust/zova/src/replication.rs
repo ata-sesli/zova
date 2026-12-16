@@ -9,6 +9,7 @@
 use crate::database::{cstring, empty_message, path_to_cstring, take_message};
 use crate::error::{Error, Result};
 use crate::object::{empty_buffer, take_buffer};
+use crate::sized::struct_size;
 use crate::Database;
 use std::path::Path;
 use std::ptr::{self, NonNull};
@@ -42,7 +43,12 @@ impl ReplicationPolicy {
 
 /// Options for [`Database::enable_replication`] and
 /// [`Database::set_replication_options`].
+///
+/// ```
+/// let options = zova::ReplicationOptions::default().min_cut_interval_ms(10);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct ReplicationOptions {
     pub policy: ReplicationPolicy,
     /// Copy lag limit in bytes; 0 selects the default limit.
@@ -52,6 +58,32 @@ pub struct ReplicationOptions {
     /// The producer's minimum time between cuts in milliseconds; commits
     /// within it share one envelope. 0 selects the default (50 ms).
     pub min_cut_interval_ms: u32,
+}
+
+impl ReplicationOptions {
+    /// Set [`Self::policy`](#structfield.policy).
+    pub fn policy(mut self, value: ReplicationPolicy) -> Self {
+        self.policy = value;
+        self
+    }
+
+    /// Set [`Self::copy_lag_limit_bytes`](#structfield.copy_lag_limit_bytes).
+    pub fn copy_lag_limit_bytes(mut self, value: u64) -> Self {
+        self.copy_lag_limit_bytes = value;
+        self
+    }
+
+    /// Set [`Self::retention_limit_bytes`](#structfield.retention_limit_bytes).
+    pub fn retention_limit_bytes(mut self, value: u64) -> Self {
+        self.retention_limit_bytes = value;
+        self
+    }
+
+    /// Set [`Self::min_cut_interval_ms`](#structfield.min_cut_interval_ms).
+    pub fn min_cut_interval_ms(mut self, value: u32) -> Self {
+        self.min_cut_interval_ms = value;
+        self
+    }
 }
 
 /// Why a replication history was invalidated.
@@ -66,10 +98,27 @@ pub enum InvalidationReason {
     Discontinuity,
     /// [`Database::remint_history`] gave up a valid history.
     Manual,
+    /// A code this binding does not know, from a newer native library.
+    Unknown(u32),
+}
+
+impl InvalidationReason {
+    /// The reason of an invalidated history. "None" is no reason here, so
+    /// its code stays visible too.
+    fn from_raw(code: u32) -> Self {
+        match code {
+            zova_sys::ZOVA_REPLICATION_REASON_COPY_LAG => Self::CopyLag,
+            zova_sys::ZOVA_REPLICATION_REASON_RETENTION => Self::Retention,
+            zova_sys::ZOVA_REPLICATION_REASON_DISCONTINUITY => Self::Discontinuity,
+            zova_sys::ZOVA_REPLICATION_REASON_MANUAL => Self::Manual,
+            _ => Self::Unknown(code),
+        }
+    }
 }
 
 /// The replication status of a set, from [`Database::replication_status`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub struct ReplicationStatus {
     /// Whether the set is replication-enabled. When false, every other field
     /// is empty or zero.
@@ -103,9 +152,9 @@ pub struct ReplicationStatus {
 
 /// An invalidation recorded in a [`ReplicationStatus`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Invalidation {
-    /// `None` for a reason this binding does not know.
-    pub reason: Option<InvalidationReason>,
+    pub reason: InvalidationReason,
     pub last_valid_k: u64,
     pub time_ms: i64,
 }
@@ -116,15 +165,7 @@ impl ReplicationStatus {
             return Self::default();
         }
         let invalidation = (raw.invalidated != 0).then(|| Invalidation {
-            reason: match raw.invalidation_reason {
-                zova_sys::ZOVA_REPLICATION_REASON_COPY_LAG => Some(InvalidationReason::CopyLag),
-                zova_sys::ZOVA_REPLICATION_REASON_RETENTION => Some(InvalidationReason::Retention),
-                zova_sys::ZOVA_REPLICATION_REASON_DISCONTINUITY => {
-                    Some(InvalidationReason::Discontinuity)
-                }
-                zova_sys::ZOVA_REPLICATION_REASON_MANUAL => Some(InvalidationReason::Manual),
-                _ => None,
-            },
+            reason: InvalidationReason::from_raw(raw.invalidation_reason),
             last_valid_k: raw.invalidation_last_valid_k,
             time_ms: raw.invalidation_time_ms,
         });
@@ -257,6 +298,7 @@ impl CommitToken {
 
 /// Which position of a [`Standby`] [`Standby::wait`] waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum StandbyPosition {
     /// The envelope is durable in the standby's store.
     Received,
@@ -276,8 +318,10 @@ pub struct StandbyPositions {
 impl ReplicationOptions {
     pub(crate) fn to_raw(self) -> zova_sys::zova_replication_options {
         zova_sys::zova_replication_options {
+            struct_size: struct_size::<zova_sys::zova_replication_options>(),
             policy: self.policy.code(),
             min_cut_interval_ms: self.min_cut_interval_ms,
+            reserved0: 0,
             copy_lag_limit_bytes: self.copy_lag_limit_bytes,
             retention_limit_bytes: self.retention_limit_bytes,
         }
@@ -296,11 +340,12 @@ impl Database {
     /// plain WAL set fails with [`crate::Status::Misuse`] (enable CWAL first).
     /// An enabled set is left as it is.
     pub fn enable_replication(&mut self, options: ReplicationOptions) -> Result<()> {
+        let options = options.to_raw();
         let request = zova_sys::zova_database_enable_replication_request {
             db: self.raw_ptr(),
-            options: options.to_raw(),
+            options: &options,
         };
-        // SAFETY: the request outlives the synchronous call.
+        // SAFETY: the request and options outlive the synchronous call.
         self.status(unsafe { zova_sys::zova_database_enable_replication(&request) })
     }
 
@@ -352,8 +397,9 @@ impl Database {
 
     /// A [`CommitToken`] for every commit finished on the set so far, on any
     /// handle. Adds no work to commits; a read-only handle may take one.
-    /// Inside an open transaction, or on a set without replication, fails
-    /// with [`crate::Status::Misuse`]; on an invalidated history with
+    /// Inside an open transaction, fails with
+    /// [`crate::Status::ObjectTransactionActive`]; on a set without
+    /// replication with [`crate::Status::Misuse`]; on an invalidated history with
     /// [`crate::Status::ReplicationHistoryInvalidated`] or
     /// [`crate::Status::ReplicationHistoryDiscontinuity`].
     pub fn commit_token(&mut self) -> Result<CommitToken> {
@@ -382,7 +428,8 @@ impl Database {
     /// forgotten; without one, register it with [`Database::acknowledge`]
     /// before a later cut starts a new segment. After an error the files it
     /// wrote are removed. Needs a read-write handle
-    /// ([`crate::Status::ReadOnly`]) outside a transaction, on a set with
+    /// ([`crate::Status::ReadOnly`]) outside a transaction
+    /// ([`crate::Status::ObjectTransactionActive`]), on a set with
     /// replication ([`crate::Status::Misuse`]).
     pub fn export_bootstrap(
         &mut self,
@@ -437,11 +484,12 @@ pub(crate) fn raw_set_replication_options(
     options: ReplicationOptions,
     check: impl FnOnce(i32) -> Result<()>,
 ) -> Result<()> {
+    let options = options.to_raw();
     let request = zova_sys::zova_database_set_replication_options_request {
         db,
-        options: options.to_raw(),
+        options: &options,
     };
-    // SAFETY: the request outlives the synchronous call.
+    // SAFETY: the request and options outlive the synchronous call.
     check(unsafe { zova_sys::zova_database_set_replication_options(&request) })
 }
 
@@ -450,11 +498,13 @@ pub(crate) fn raw_replication_status(
     check: impl FnOnce(i32) -> Result<()>,
 ) -> Result<ReplicationStatus> {
     let mut raw = zova_sys::zova_replication_status {
+        struct_size: struct_size::<zova_sys::zova_replication_status>(),
         enabled: 0,
         producer_running: 0,
         invalidated: 0,
         reserved0: 0,
         invalidation_reason: 0,
+        reserved1: 0,
         history_id: [0; zova_sys::ZOVA_REPLICATION_HISTORY_ID_LEN],
         last_k: 0,
         copy_lag_bytes: 0,
@@ -463,7 +513,7 @@ pub(crate) fn raw_replication_status(
         invalidation_time_ms: 0,
         history_adoption_pending: 0,
         has_main_history_id: 0,
-        reserved1: [0; 2],
+        reserved2: [0; 2],
         path_adoption_pending: 0,
         main_history_id: [0; zova_sys::ZOVA_REPLICATION_HISTORY_ID_LEN],
     };
@@ -528,14 +578,14 @@ pub(crate) fn raw_acknowledge(
     check: impl FnOnce(i32) -> Result<()>,
 ) -> Result<()> {
     let name = cstring(standby_name, "standby name")?;
-    let request = zova_sys::zova_database_acknowledge_request {
+    let request = zova_sys::zova_database_acknowledge_standby_request {
         db,
         standby_name: name.as_ptr(),
         received: received.to_raw()?,
         applied: applied.to_raw()?,
     };
     // SAFETY: the request and name outlive the synchronous call.
-    check(unsafe { zova_sys::zova_database_acknowledge(&request) })
+    check(unsafe { zova_sys::zova_database_acknowledge_standby(&request) })
 }
 
 pub(crate) fn raw_forget_standby(
@@ -625,9 +675,15 @@ impl Producer {
     /// is invalidated, or with the error of a failed cut. A second
     /// concurrent `run` fails with [`crate::Status::Misuse`].
     pub fn run(&self) -> Result<()> {
-        // SAFETY: the handle stays valid while `self` is borrowed.
-        let status = unsafe { zova_sys::zova_producer_run(self.raw.as_ptr()) };
-        check(status, &mut empty_message())
+        let mut message = empty_message();
+        let request = zova_sys::zova_producer_run_request {
+            producer: self.raw.as_ptr(),
+            out_error_message: &mut message,
+        };
+        // SAFETY: the request and message outlive the call, and the handle
+        // stays valid while `self` is borrowed.
+        let status = unsafe { zova_sys::zova_producer_run(&request) };
+        check(status, &mut message)
     }
 
     /// Make [`Producer::run`] return; also before it starts. Safe from any
@@ -788,7 +844,7 @@ impl Standby {
         };
         let token = token.raw();
         let mut message = empty_message();
-        let mut reached: std::os::raw::c_int = 0;
+        let mut reached = 0u8;
         let request = zova_sys::zova_standby_wait_request {
             standby: self.raw.as_ptr(),
             token: &token,
@@ -852,4 +908,29 @@ fn check(status: i32, message: &mut zova_sys::zova_message) -> Result<()> {
         return Ok(());
     }
     Err(Error::from_status(status, take_message(message)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidation_reasons_decode_and_unknown_ones_keep_their_number() {
+        for (code, reason) in [
+            (1, InvalidationReason::CopyLag),
+            (2, InvalidationReason::Retention),
+            (3, InvalidationReason::Discontinuity),
+            (4, InvalidationReason::Manual),
+            (0, InvalidationReason::Unknown(0)),
+            (77, InvalidationReason::Unknown(77)),
+        ] {
+            // SAFETY: the status holds integers only.
+            let mut raw: zova_sys::zova_replication_status = unsafe { std::mem::zeroed() };
+            raw.enabled = 1;
+            raw.invalidated = 1;
+            raw.invalidation_reason = code;
+            let status = ReplicationStatus::from_raw(&raw);
+            assert_eq!(status.invalidation.unwrap().reason, reason);
+        }
+    }
 }

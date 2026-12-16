@@ -5,6 +5,7 @@ mod fresh_build;
 mod graph;
 mod graph_keyed;
 mod index_build;
+mod names;
 mod notification;
 mod object;
 mod pool;
@@ -22,7 +23,7 @@ use database::{
     restore_backup_to_memory, PyBoundStoreInfo, PyCheckpointedMember, PyDatabase, PyFormatInfo,
     PyReclaimedMember, PySavepointContext, PySplitStoreCounts, PyStoreEntry,
 };
-use error::{ClosedHandleError, ZovaError};
+use error::{ClosedHandleError, UnknownCodeError, ZovaError};
 use extension::{
     trust_extension_bundle, untrust_extension_bundle, verify_extension_bundle, PyExtensionInfo,
     PyLinkedPlugin,
@@ -58,6 +59,7 @@ use vector::{
 #[pymodule]
 fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ZovaError", py.get_type::<ZovaError>())?;
+    m.add("UnknownCodeError", py.get_type::<UnknownCodeError>())?;
     m.add("ClosedHandleError", py.get_type::<ClosedHandleError>())?;
     m.add_class::<PyDatabase>()?;
     m.add_class::<store_view::PyObjectStoreView>()?;

@@ -248,8 +248,8 @@ test "acknowledge refuses another history, positions past the last cut, applied 
     try db.acknowledge("s2", try at(&db, 3), try at(&db, 3));
 
     try db.exec("begin");
-    try testing.expectError(error.Misuse, db.acknowledge("s2", try at(&db, 3), try at(&db, 3)));
-    try testing.expectError(error.Misuse, db.forgetStandby("s2"));
+    try testing.expectError(error.ObjectTransactionActive, db.acknowledge("s2", try at(&db, 3), try at(&db, 3)));
+    try testing.expectError(error.ObjectTransactionActive, db.forgetStandby("s2"));
     try db.exec("rollback");
     {
         var reader = try Database.openWithOptions(set.main, .{ .read_only = true });

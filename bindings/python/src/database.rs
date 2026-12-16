@@ -15,6 +15,7 @@ use crate::graph_keyed::{
     py_walk_profile, walk_direction_options_from_py, PyGraphKeyedEdge, PyGraphKeyedNeighbor,
     PyGraphKeyedNode, PyGraphScanPage, PyGraphWalkProfile,
 };
+use crate::names;
 use crate::notification::PySubscription;
 use crate::object::{
     chunk_id_from_py, manifest_chunks_from_py, object_id_from_py, put_options_from_py, PyObjectId,
@@ -586,7 +587,7 @@ impl PyDatabase {
         &mut self,
         table: &str,
         consumer: &str,
-    ) -> PyResult<Option<&'static str>> {
+    ) -> PyResult<Option<String>> {
         Ok(crate::tracking::expiry_name(
             self.db_mut()?
                 .tracking_consumer_expiry(table, consumer)
@@ -798,8 +799,8 @@ impl PyDatabase {
 
     /// Alpha: a `CommitToken` for every commit finished on the set so far,
     /// on any handle. Adds no work to commits; a read-only handle may take
-    /// one. Raises `ZOVA_MISUSE` inside an open transaction or on a set
-    /// without replication, and `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
+    /// one. Raises `ZOVA_OBJECT_TRANSACTION_ACTIVE` inside an open
+    /// transaction, `ZOVA_MISUSE` on a set without replication, and `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
     /// `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` on an invalidated history.
     pub(crate) fn commit_token(&mut self) -> PyResult<crate::replication::PyCommitToken> {
         Ok(self.db_mut()?.commit_token().map_err(zova_error)?.into())
@@ -832,7 +833,7 @@ impl PyDatabase {
         writes: Vec<Bound<'_, PyAny>>,
         reads: Option<Vec<Bound<'_, PyAny>>>,
     ) -> PyResult<()> {
-        let scope = zova_rust::Scope {
+        let scope = zova_rust::PreparableScope {
             reads: reads
                 .unwrap_or_default()
                 .iter()
@@ -867,7 +868,13 @@ impl PyDatabase {
     /// decision. An unknown id records nothing. A commit may raise
     /// `ZOVA_PREPARED_MEMBER_CHANGED`: an invariant violation, not a
     /// retryable conflict; nothing was applied and the transaction stays
-    /// prepared.
+    /// prepared. Either decision may raise `ZOVA_CANT_OPEN` (the prepare
+    /// file of `xid` cannot be read now: retry) or
+    /// `ZOVA_COMMIT_SET_NEEDS_REPAIR` (that file is damaged, or gone with no
+    /// outcome recorded: restore it); the transaction stays prepared and
+    /// held. `ZOVA_BUSY` means that a prepare under `xid` is still running,
+    /// or ended during the call; nothing changed. Retry; it never proves an
+    /// outcome.
     pub(crate) fn resolve_prepared(
         &mut self,
         xid: &[u8],
@@ -884,11 +891,16 @@ impl PyDatabase {
 
     /// Alpha (#410): the outcome of `xid`: "unknown", "prepared" (in
     /// doubt), "committed" or "aborted". A read-only handle may ask.
+    ///
+    /// `ZOVA_BUSY` means that there is no answer yet, and is neither vote: a
+    /// prepare under this id is still running, or its process died before it
+    /// finished and this handle could not recover it. A writer handle
+    /// recovers it, waiting up to its busy timeout; a read-only handle never
+    /// does. Ask again, from a writer handle.
     pub(crate) fn prepared_outcome(&mut self, xid: &[u8]) -> PyResult<&'static str> {
         let xid = crate::prepared::xid(xid)?;
-        Ok(crate::prepared::outcome_name(
-            self.db_mut()?.prepared_outcome(&xid).map_err(zova_error)?,
-        ))
+        let outcome = self.db_mut()?.prepared_outcome(&xid).map_err(zova_error)?;
+        Ok(outcome.name())
     }
 
     /// Alpha (#410): delete the recorded outcome of `xid`; True when there
@@ -939,7 +951,8 @@ impl PyDatabase {
     /// bytes) also registers that standby for retention at the cut;
     /// without one, register it with `acknowledge` before a later cut starts
     /// a new segment. Needs a read-write handle (`ZOVA_READ_ONLY`) outside a
-    /// transaction, on a set with replication (`ZOVA_MISUSE`).
+    /// transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), on a set with
+    /// replication (`ZOVA_MISUSE`).
     #[pyo3(signature = (dest_dir, standby_name = None))]
     pub(crate) fn export_bootstrap(
         &mut self,
@@ -2492,11 +2505,11 @@ impl From<zova_rust::SplitStoreCounts> for PySplitStoreCounts {
 #[pyclass(name = "ReclaimedMember", frozen, skip_from_py_object)]
 pub(crate) struct PyReclaimedMember {
     #[pyo3(get)]
-    member: &'static str,
+    member: String,
     #[pyo3(get)]
     slot: u32,
     #[pyo3(get)]
-    auto_vacuum: &'static str,
+    auto_vacuum: String,
     #[pyo3(get)]
     page_size: u32,
     #[pyo3(get)]
@@ -2524,29 +2537,13 @@ impl PyReclaimedMember {
 impl From<zova_rust::ReclaimedMember> for PyReclaimedMember {
     fn from(member: zova_rust::ReclaimedMember) -> Self {
         Self {
-            member: match member.member {
-                zova_rust::ProgressMember::Main => "main",
-                zova_rust::ProgressMember::ObjectStore => "object_store",
-                zova_rust::ProgressMember::VectorStore => "vector_store",
-                zova_rust::ProgressMember::GraphStore => "graph_store",
-                _ => "unknown",
-            },
+            member: names::progress_member(member.member),
             slot: member.slot,
-            auto_vacuum: member.auto_vacuum.name(),
+            auto_vacuum: names::auto_vacuum(member.auto_vacuum),
             page_size: member.page_size,
             pages_released: member.pages_released,
             free_pages_left: member.free_pages_left,
         }
-    }
-}
-
-fn progress_member_name(member: zova_rust::ProgressMember) -> &'static str {
-    match member {
-        zova_rust::ProgressMember::Main => "main",
-        zova_rust::ProgressMember::ObjectStore => "object_store",
-        zova_rust::ProgressMember::VectorStore => "vector_store",
-        zova_rust::ProgressMember::GraphStore => "graph_store",
-        _ => "unknown",
     }
 }
 
@@ -2557,7 +2554,7 @@ fn progress_member_name(member: zova_rust::ProgressMember) -> &'static str {
 #[pyclass(name = "CheckpointedMember", frozen, skip_from_py_object)]
 pub(crate) struct PyCheckpointedMember {
     #[pyo3(get)]
-    member: &'static str,
+    member: String,
     #[pyo3(get)]
     slot: u32,
     #[pyo3(get)]
@@ -2585,7 +2582,7 @@ impl PyCheckpointedMember {
 impl From<zova_rust::CheckpointedMember> for PyCheckpointedMember {
     fn from(member: zova_rust::CheckpointedMember) -> Self {
         Self {
-            member: progress_member_name(member.member),
+            member: names::progress_member(member.member),
             slot: member.slot,
             busy: member.busy,
             wal_frames: member.wal_frames,

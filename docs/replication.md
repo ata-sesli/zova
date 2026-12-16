@@ -151,7 +151,14 @@ quickly and apply later. After any other error from receive or apply, close
 the handle and open the standby again; opening runs recovery.
 
 Ordinary handles open a standby's path read-only and see the last applied
-envelope. A read-write open returns `ZOVA_REPLICATION_STANDBY`.
+envelope. A read-write open returns `ZOVA_REPLICATION_STANDBY`. On such a
+read-only handle:
+
+| Calls | Result |
+|---|---|
+| Queries, gets, scans and searches; index build status | Read the last applied envelope |
+| Every change-tracking call, and every prepared-transaction call | `ZOVA_REPLICATION_STANDBY` |
+| Any other call that writes, an online index build, enabling or re-minting replication | `ZOVA_READ_ONLY` |
 
 ## Positions and acknowledgements
 
@@ -318,6 +325,9 @@ The costs that follow from the design are:
 
 ## API names
 
+In C, pass `zova_replication_options` by pointer (NULL selects every default)
+and set `struct_size` in it and in `zova_replication_status`.
+
 | Operation | C ABI | Zig | CLI (`zova replication ...`) |
 |---|---|---|---|
 | Enable | `zova_database_enable_replication` | `Database.enableReplication` | `enable` |
@@ -328,7 +338,7 @@ The costs that follow from the design are:
 | Last position | `zova_database_history_position` | `Database.historyPosition` | — |
 | Read an envelope | `zova_database_read_envelope` | `Database.readEnvelope` | — |
 | Export a bootstrap | `zova_database_export_bootstrap` | `Database.exportBootstrap` | `export` |
-| Acknowledge | `zova_database_acknowledge` | `Database.acknowledge` | `ack` |
+| Acknowledge | `zova_database_acknowledge_standby` | `Database.acknowledge` | `ack` |
 | Forget a standby | `zova_database_forget_standby` | `Database.forgetStandby` | `forget` |
 | Commit token | `zova_database_commit_token` | `Database.commitToken` | `token` |
 | Decode a token | `zova_replication_token_position` | `replication.Token.decode` | — |

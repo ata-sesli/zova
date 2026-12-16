@@ -41,7 +41,10 @@ func (s *Stmt) Step() (Step, error) {
 		}
 		return statusFromDB(db, C.zova_statement_step(&request))
 	})
-	return Step(*result), err
+	if err != nil {
+		return 0, err
+	}
+	return decodeStep(int(*result))
 }
 
 // Reset resets the statement while preserving bindings.
@@ -235,13 +238,13 @@ func (s *Stmt) ColumnType(index int) (ColumnType, error) {
 	if err != nil {
 		return 0, err
 	}
-	var value C.zova_column_type
+	var value ColumnType
 	err = s.withLock(func(db *DB) error {
 		var err error
 		value, err = s.columnTypeLocked(db, cIndex)
 		return err
 	})
-	return ColumnType(value), err
+	return value, err
 }
 
 // ColumnInt64 reads a column as int64.
@@ -340,7 +343,7 @@ func (s *Stmt) ColumnBlob(index int) (value []byte, ok bool, err error) {
 			if err != nil {
 				return err
 			}
-			if ColumnType(columnType) == ColumnNull {
+			if columnType == ColumnNull {
 				value = nil
 				ok = false
 				return nil
@@ -382,7 +385,7 @@ func (s *Stmt) withLock(fn func(*DB) error) error {
 	return fn(db)
 }
 
-func (s *Stmt) columnTypeLocked(db *DB, index C.int) (C.zova_column_type, error) {
+func (s *Stmt) columnTypeLocked(db *DB, index C.int) (ColumnType, error) {
 	out := (*C.zova_column_type)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_column_type(0)))))
 	defer C.free(unsafe.Pointer(out))
 	request := C.zova_statement_column_type_request{
@@ -390,6 +393,8 @@ func (s *Stmt) columnTypeLocked(db *DB, index C.int) (C.zova_column_type, error)
 		index:     index,
 		out_type:  out,
 	}
-	err := statusFromDB(db, C.zova_statement_column_type(&request))
-	return *out, err
+	if err := statusFromDB(db, C.zova_statement_column_type(&request)); err != nil {
+		return 0, err
+	}
+	return decodeColumnType(int(*out))
 }

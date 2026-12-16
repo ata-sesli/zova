@@ -62,6 +62,7 @@ from ._native import (
     TrackingEntry,
     TrackingPage,
     TrackingStatus,
+    UnknownCodeError,
     Vector,
     VectorCollectionInfo,
     VectorCollectionOptions,

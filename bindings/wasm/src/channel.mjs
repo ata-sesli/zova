@@ -26,7 +26,7 @@ export class WorkerChannel {
 
   #error(info) {
     return Object.assign(new Error(info?.message || "Worker operation failed"), {
-      status: info?.status, statusCode: info?.statusCode,
+      status: info?.status, statusCode: info?.statusCode, what: info?.what, rawCode: info?.rawCode,
     });
   }
 

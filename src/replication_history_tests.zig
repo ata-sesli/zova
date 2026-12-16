@@ -289,7 +289,7 @@ test "segments: rotation, a torn tail and a segment past durable_k are recovered
     try images.expectMatches(0, set.main);
 }
 
-test "cuts: misuse inside a transaction or without replication; an invalidated history refuses cuts and later envelopes" {
+test "cuts: refused inside a transaction or without replication; an invalidated history refuses cuts and later envelopes" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -300,7 +300,7 @@ test "cuts: misuse inside a transaction or without replication; an invalidated h
     defer db.deinit();
     try db.exec("insert into t values (1, 2)");
     try db.exec("begin");
-    try testing.expectError(error.Misuse, cut(&db));
+    try testing.expectError(error.ObjectTransactionActive, cut(&db));
     try db.exec("commit");
     try testing.expectEqual(@as(u64, 1), try cut(&db));
 

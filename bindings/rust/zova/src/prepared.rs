@@ -44,6 +44,7 @@
 use crate::bound_store::StoreKind;
 use crate::database::cstring;
 use crate::error::{Error, Result, Status};
+use crate::sized::struct_size;
 use crate::Database;
 use std::ffi::CString;
 use std::ptr;
@@ -64,14 +65,14 @@ pub enum PreparedMember {
 /// The members a preparable transaction reads and writes. A member it
 /// writes is read too. At least one write.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Scope {
+pub struct PreparableScope {
     pub reads: Vec<PreparedMember>,
     pub writes: Vec<PreparedMember>,
 }
 
 /// A coordinator's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Decision {
+pub enum PreparedDecision {
     Commit,
     Abort,
 }
@@ -92,7 +93,8 @@ pub enum PreparedOutcome {
 /// What [`Database::resolve_prepared`] recorded: the outcome after the
 /// call, and whether this call recorded it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Resolution {
+#[non_exhaustive]
+pub struct PreparedResolution {
     pub outcome: PreparedOutcome,
     pub recorded: bool,
 }
@@ -100,6 +102,7 @@ pub struct Resolution {
 /// An outstanding prepared transaction, from
 /// [`Database::prepared_transactions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct PreparedTransaction {
     pub xid: PreparedXid,
     /// False: prepared on another installation of the set (a file-level
@@ -111,7 +114,9 @@ pub struct PreparedTransaction {
 /// was prepared. When false, the transaction may be prepared: ask
 /// [`Database::prepared_outcome`]. It speaks only about the attempt that
 /// returned `error`: repeating an uncertain prepare returns
-/// [`Status::Misuse`], although the first attempt may be durable.
+/// [`Status::Misuse`], although the first attempt may be durable. Pass it
+/// no other call's error: [`Status::Busy`] from
+/// [`Database::prepared_outcome`] is not a no vote.
 pub fn is_definitely_not_prepared(error: &Error) -> bool {
     matches!(
         error.status(),
@@ -129,12 +134,26 @@ pub fn is_definitely_not_prepared(error: &Error) -> bool {
 }
 
 impl PreparedOutcome {
-    fn from_raw(code: u32) -> Self {
+    /// The outcome the native library reported, or an error naming a code
+    /// this binding does not know: never [`Self::Unknown`], which a
+    /// coordinator reads as "not prepared".
+    fn from_raw(code: u32) -> Result<Self> {
         match code {
-            zova_sys::ZOVA_PREPARED_OUTCOME_PREPARED => Self::Prepared,
-            zova_sys::ZOVA_PREPARED_OUTCOME_COMMITTED => Self::Committed,
-            zova_sys::ZOVA_PREPARED_OUTCOME_ABORTED => Self::Aborted,
-            _ => Self::Unknown,
+            zova_sys::ZOVA_PREPARED_OUTCOME_UNKNOWN => Ok(Self::Unknown),
+            zova_sys::ZOVA_PREPARED_OUTCOME_PREPARED => Ok(Self::Prepared),
+            zova_sys::ZOVA_PREPARED_OUTCOME_COMMITTED => Ok(Self::Committed),
+            zova_sys::ZOVA_PREPARED_OUTCOME_ABORTED => Ok(Self::Aborted),
+            _ => Err(Error::unknown_code("prepared outcome", code)),
+        }
+    }
+
+    /// Stable machine-readable name shared by every Zova binding.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Prepared => "prepared",
+            Self::Committed => "committed",
+            Self::Aborted => "aborted",
         }
     }
 }
@@ -174,7 +193,7 @@ impl Database {
     /// the busy timeout for them and never ends in [`Status::Conflict`];
     /// a call that reaches a member outside `scope` fails.
     /// [`Database::commit`] and [`Database::rollback`] end it as usual.
-    pub fn begin_preparable(&mut self, scope: &Scope) -> Result<()> {
+    pub fn begin_preparable(&mut self, scope: &PreparableScope) -> Result<()> {
         let db = self.raw_ptr();
         raw_begin_preparable(db, scope, |status| self.status(status))
     }
@@ -193,16 +212,31 @@ impl Database {
     /// [`Status::PreparedMemberChanged`]: an invariant violation, not a
     /// retryable conflict; nothing was applied and the transaction stays
     /// prepared.
+    ///
+    /// Either decision may fail with:
+    /// - [`Status::CantOpen`]: the prepare file of `xid` cannot be read now.
+    ///   The transaction stays prepared and held. Retry.
+    /// - [`Status::CommitSetNeedsRepair`]: that file is damaged, or gone with
+    ///   no outcome recorded. The transaction stays prepared and held until
+    ///   the file is restored.
+    /// - [`Status::Busy`]: a prepare under `xid` is still running, or ended
+    ///   during the call. Nothing changed. Retry; it never proves an outcome.
     pub fn resolve_prepared(
         &mut self,
         xid: &PreparedXid,
-        decision: Decision,
-    ) -> Result<Resolution> {
+        decision: PreparedDecision,
+    ) -> Result<PreparedResolution> {
         let db = self.raw_ptr();
         raw_resolve_prepared(db, xid, decision, |status| self.status(status))
     }
 
     /// The outcome of `xid`. A read-only handle may ask.
+    ///
+    /// [`Status::Busy`] means that there is no answer yet, and is neither
+    /// vote: a prepare under this id is still running, or its process died
+    /// before it finished and this handle could not recover it. A writer
+    /// handle recovers it, waiting up to its busy timeout; a read-only
+    /// handle never does. Ask again, from a writer handle.
     pub fn prepared_outcome(&mut self, xid: &PreparedXid) -> Result<PreparedOutcome> {
         let db = self.raw_ptr();
         raw_prepared_outcome(db, xid, |status| self.status(status))
@@ -226,7 +260,7 @@ impl Database {
 
 pub(crate) fn raw_begin_preparable(
     db: *mut zova_sys::zova_database,
-    scope: &Scope,
+    scope: &PreparableScope,
     check: impl FnOnce(i32) -> Result<()>,
 ) -> Result<()> {
     let mut names = Vec::new();
@@ -257,19 +291,22 @@ pub(crate) fn raw_prepare_transaction(
 pub(crate) fn raw_resolve_prepared(
     db: *mut zova_sys::zova_database,
     xid: &PreparedXid,
-    decision: Decision,
+    decision: PreparedDecision,
     check: impl FnOnce(i32) -> Result<()>,
-) -> Result<Resolution> {
+) -> Result<PreparedResolution> {
     let raw = raw_xid(xid);
     let code = match decision {
-        Decision::Commit => zova_sys::ZOVA_PREPARED_COMMIT,
-        Decision::Abort => zova_sys::ZOVA_PREPARED_ABORT,
+        PreparedDecision::Commit => zova_sys::ZOVA_PREPARED_COMMIT,
+        PreparedDecision::Abort => zova_sys::ZOVA_PREPARED_ABORT,
     };
-    let mut out = zova_sys::zova_prepared_resolution::default();
+    let mut out = zova_sys::zova_prepared_resolution {
+        struct_size: struct_size::<zova_sys::zova_prepared_resolution>(),
+        ..Default::default()
+    };
     // SAFETY: the id and the output outlive the synchronous call.
     check(unsafe { zova_sys::zova_database_resolve_prepared(db, &raw, code, &mut out) })?;
-    Ok(Resolution {
-        outcome: PreparedOutcome::from_raw(out.outcome),
+    Ok(PreparedResolution {
+        outcome: PreparedOutcome::from_raw(out.outcome)?,
         recorded: out.recorded != 0,
     })
 }
@@ -283,7 +320,7 @@ pub(crate) fn raw_prepared_outcome(
     let mut out = zova_sys::ZOVA_PREPARED_OUTCOME_UNKNOWN;
     // SAFETY: the id and the output outlive the synchronous call.
     check(unsafe { zova_sys::zova_database_prepared_outcome(db, &raw, &mut out) })?;
-    Ok(PreparedOutcome::from_raw(out))
+    PreparedOutcome::from_raw(out)
 }
 
 pub(crate) fn raw_forget_prepared(
@@ -330,5 +367,29 @@ pub(crate) fn raw_prepared_transactions(
                 installed: entry.installed != 0,
             })
             .collect());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_outcome_code_is_an_error() {
+        for (code, outcome, name) in [
+            (0, PreparedOutcome::Unknown, "unknown"),
+            (1, PreparedOutcome::Prepared, "prepared"),
+            (2, PreparedOutcome::Committed, "committed"),
+            (3, PreparedOutcome::Aborted, "aborted"),
+        ] {
+            assert_eq!(PreparedOutcome::from_raw(code).unwrap(), outcome);
+            assert_eq!(outcome.name(), name);
+        }
+        for code in [4, u32::MAX] {
+            let error = PreparedOutcome::from_raw(code).unwrap_err();
+            assert_eq!(error, Error::unknown_code("prepared outcome", code));
+            assert_eq!(error.status(), None);
+            assert!(!is_definitely_not_prepared(&error));
+        }
     }
 }

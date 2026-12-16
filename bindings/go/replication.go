@@ -44,16 +44,21 @@ type ReplicationOptions struct {
 	MinCutIntervalMs uint32
 }
 
-func (options ReplicationOptions) toC() C.zova_replication_options {
-	return C.zova_replication_options{
+// toC returns the options in C memory, which the caller frees.
+func (options ReplicationOptions) toC() *C.zova_replication_options {
+	out := (*C.zova_replication_options)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_replication_options{}))))
+	*out = C.zova_replication_options{
+		struct_size:           C.uint32_t(unsafe.Sizeof(*out)),
 		policy:                C.uint32_t(options.Policy),
 		min_cut_interval_ms:   C.uint32_t(options.MinCutIntervalMs),
 		copy_lag_limit_bytes:  C.uint64_t(options.CopyLagLimitBytes),
 		retention_limit_bytes: C.uint64_t(options.RetentionLimitBytes),
 	}
+	return out
 }
 
-// InvalidationReason says why a replication history was invalidated.
+// InvalidationReason says why a replication history was invalidated. A value
+// that is none of the constants comes from a newer native library.
 type InvalidationReason uint32
 
 const (
@@ -129,11 +134,10 @@ type StandbyPositions struct {
 // is left as it is. Only libraries for Linux and macOS support it; others fail
 // with StatusUnsupportedZovaVersion.
 func (db *DB) EnableReplication(options ReplicationOptions) error {
+	cOptions := options.toC()
+	defer C.free(unsafe.Pointer(cOptions))
 	return db.withLock(func() error {
-		request := C.zova_database_enable_replication_request{
-			db:      db.ptr,
-			options: options.toC(),
-		}
+		request := C.zova_database_enable_replication_request{db: db.ptr, options: cOptions}
 		return statusFromDB(db, C.zova_database_enable_replication(&request))
 	})
 }
@@ -152,8 +156,10 @@ func (db *DB) DisableReplication() error {
 // set applies them from its next write or checkpoint. A set without
 // replication fails with StatusMisuse.
 func (db *DB) SetReplicationOptions(options ReplicationOptions) error {
+	cOptions := options.toC()
+	defer C.free(unsafe.Pointer(cOptions))
 	return db.withLock(func() error {
-		request := C.zova_database_set_replication_options_request{db: db.ptr, options: options.toC()}
+		request := C.zova_database_set_replication_options_request{db: db.ptr, options: cOptions}
 		return statusFromDB(db, C.zova_database_set_replication_options(&request))
 	})
 }
@@ -164,6 +170,7 @@ func (db *DB) ReplicationStatus() (ReplicationStatus, error) {
 	var status ReplicationStatus
 	err := db.withLock(func() error {
 		out := (*C.zova_replication_status)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_replication_status{}))))
+		out.struct_size = C.uint32_t(unsafe.Sizeof(*out))
 		defer C.free(unsafe.Pointer(out))
 		request := C.zova_database_replication_status_request{db: db.ptr, out_status: out}
 		if err := statusFromDB(db, C.zova_database_replication_status(&request)); err != nil {
@@ -269,8 +276,8 @@ func (t CommitToken) toC() *C.zova_replication_token {
 
 // CommitToken returns a token for every commit finished on the set so far,
 // on any handle. It adds no work to commits, and a read-only handle may take
-// one. Inside an open transaction, or on a set without replication, it fails
-// with StatusMisuse; on an invalidated history with
+// one. Inside an open transaction it fails with StatusObjectTransactionActive;
+// on a set without replication with StatusMisuse; on an invalidated history with
 // StatusReplicationHistoryInvalidated or
 // StatusReplicationHistoryDiscontinuity.
 func (db *DB) CommitToken() (CommitToken, error) {
@@ -324,8 +331,8 @@ func (db *DB) ReadEnvelope(historyID string, k uint64) ([]byte, error) {
 // it until the standby acknowledges or is forgotten; with an empty name,
 // register it with Acknowledge before a later cut starts a new segment. After
 // an error the files it wrote are removed. It needs a read-write handle
-// (StatusReadOnly) outside a transaction, on a set with replication
-// (StatusMisuse).
+// (StatusReadOnly) outside a transaction (StatusObjectTransactionActive), on a
+// set with replication (StatusMisuse).
 func (db *DB) ExportBootstrap(destDir, standbyName string) (ReplicationPosition, error) {
 	var position ReplicationPosition
 	err := db.withLock(func() error {
@@ -375,8 +382,8 @@ func (db *DB) Acknowledge(standbyName string, received, applied ReplicationPosit
 			return err
 		}
 		defer freeCString(name)
-		request := C.zova_database_acknowledge_request{db: db.ptr, standby_name: name, received: positionToC(received), applied: positionToC(applied)}
-		return statusFromDB(db, C.zova_database_acknowledge(&request))
+		request := C.zova_database_acknowledge_standby_request{db: db.ptr, standby_name: name, received: positionToC(received), applied: positionToC(applied)}
+		return statusFromDB(db, C.zova_database_acknowledge_standby(&request))
 	})
 }
 
@@ -453,8 +460,11 @@ func (p *Producer) Run() error {
 	if p.ptr == nil {
 		return closedError("producer")
 	}
-	if status := C.zova_producer_run(p.ptr); status != C.ZOVA_OK {
-		return statusWithMessage(status, "")
+	message := newCMessage()
+	defer freeCMessage(message)
+	request := C.zova_producer_run_request{producer: p.ptr, out_error_message: message}
+	if status := C.zova_producer_run(&request); status != C.ZOVA_OK {
+		return statusWithMessage(status, takeMessage(message))
 	}
 	return nil
 }
@@ -633,7 +643,7 @@ func (s *Standby) Wait(token CommitToken, which StandbyPosition, timeout time.Du
 	}
 	raw := token.toC()
 	defer C.free(unsafe.Pointer(raw))
-	reached := (*C.int)(C.calloc(1, C.size_t(unsafe.Sizeof(C.int(0)))))
+	reached := (*C.uint8_t)(C.calloc(1, 1))
 	defer C.free(unsafe.Pointer(reached))
 	message := newCMessage()
 	defer freeCMessage(message)

@@ -57,11 +57,13 @@ impl CommitProtocol {
         }
     }
 
-    fn from_code(code: u32) -> Option<Self> {
+    /// The protocol the native library reported, or an error naming a code
+    /// this binding does not know.
+    pub(crate) fn from_code(code: u32) -> crate::Result<Self> {
         match code {
-            zova_sys::ZOVA_COMMIT_PROTOCOL_CWAL => Some(Self::Cwal),
-            zova_sys::ZOVA_COMMIT_PROTOCOL_PLAIN_WAL => Some(Self::PlainWal),
-            _ => None,
+            zova_sys::ZOVA_COMMIT_PROTOCOL_CWAL => Ok(Self::Cwal),
+            zova_sys::ZOVA_COMMIT_PROTOCOL_PLAIN_WAL => Ok(Self::PlainWal),
+            _ => Err(crate::Error::unknown_code("commit protocol", code)),
         }
     }
 }
@@ -80,43 +82,61 @@ pub struct CheckpointedMember {
     pub checkpointed_frames: u64,
 }
 
-/// The protocol the native library reported, or an error naming a code this
-/// binding does not know.
-pub(crate) fn commit_protocol_from_code(code: u32) -> crate::Result<CommitProtocol> {
-    CommitProtocol::from_code(code).ok_or_else(|| {
-        crate::Error::from_status(
-            zova_sys::ZOVA_UNSUPPORTED_ZOVA_VERSION,
-            Some(format!(
-                "unknown commit protocol {code} from the native library"
-            )),
-        )
-    })
-}
-
-fn member_from_code(code: u32) -> Option<ProgressMember> {
-    match code {
-        zova_sys::ZOVA_PROGRESS_MEMBER_MAIN => Some(ProgressMember::Main),
-        zova_sys::ZOVA_PROGRESS_MEMBER_OBJECT_STORE => Some(ProgressMember::ObjectStore),
-        zova_sys::ZOVA_PROGRESS_MEMBER_VECTOR_STORE => Some(ProgressMember::VectorStore),
-        zova_sys::ZOVA_PROGRESS_MEMBER_GRAPH_STORE => Some(ProgressMember::GraphStore),
-        _ => None,
-    }
-}
-
 pub(crate) fn checkpointed_members(
     raw: &zova_sys::zova_checkpoint_result,
 ) -> Vec<CheckpointedMember> {
     let count = raw.member_count.min(raw.members.len());
     raw.members[..count]
         .iter()
-        .filter_map(|entry| {
-            Some(CheckpointedMember {
-                member: member_from_code(entry.member)?,
-                slot: entry.slot,
-                busy: entry.busy != 0,
-                wal_frames: entry.wal_frames,
-                checkpointed_frames: entry.checkpointed_frames,
-            })
+        .map(|entry| CheckpointedMember {
+            member: ProgressMember::from_raw(entry.member),
+            slot: entry.slot,
+            busy: entry.busy != 0,
+            wal_frames: entry.wal_frames,
+            checkpointed_frames: entry.checkpointed_frames,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocols_decode_and_an_unknown_one_is_an_error() {
+        for protocol in [CommitProtocol::Cwal, CommitProtocol::PlainWal] {
+            assert_eq!(CommitProtocol::from_code(protocol.code()), Ok(protocol));
+        }
+        assert_eq!(
+            CommitProtocol::from_code(77),
+            Err(crate::Error::unknown_code("commit protocol", 77u32))
+        );
+    }
+
+    /// The checkpoint already ran, so a member of an unknown kind is
+    /// reported, neither dropped nor an error.
+    #[test]
+    fn a_checkpointed_member_of_an_unknown_kind_is_reported() {
+        // SAFETY: the result holds integers only.
+        let mut raw: zova_sys::zova_checkpoint_result = unsafe { std::mem::zeroed() };
+        raw.member_count = 3;
+        for (index, code) in [1, 77, 4].into_iter().enumerate() {
+            raw.members[index].member = code;
+            raw.members[index].slot = index as u32;
+            raw.members[index].wal_frames = 9;
+        }
+        let members = checkpointed_members(&raw);
+        assert_eq!(
+            members
+                .iter()
+                .map(|m| (m.member, m.slot))
+                .collect::<Vec<_>>(),
+            [
+                (ProgressMember::Main, 0),
+                (ProgressMember::Unknown(77), 1),
+                (ProgressMember::GraphStore, 2),
+            ]
+        );
+        assert!(members.iter().all(|m| m.wal_frames == 9));
+    }
 }

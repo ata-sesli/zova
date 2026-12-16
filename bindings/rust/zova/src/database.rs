@@ -8,10 +8,7 @@ use crate::notification::{listen_raw, notify_raw, Subscription};
 use crate::pool::PoolInner;
 use crate::progress::{Progress, ProgressBridge, ProgressMember};
 use crate::statement::{OwnedStatement, Statement};
-use crate::wal::{
-    checkpointed_members, commit_protocol_from_code, CheckpointMode, CheckpointedMember,
-    CommitProtocol,
-};
+use crate::wal::{checkpointed_members, CheckpointMode, CheckpointedMember, CommitProtocol};
 use std::ffi::{c_char, CStr, CString};
 use std::fmt;
 use std::marker::PhantomData;
@@ -175,12 +172,13 @@ pub enum FormatCompatibility {
 }
 
 impl FormatCompatibility {
-    pub(crate) fn from_raw(code: i32) -> Self {
+    pub(crate) fn from_raw(code: i32) -> Result<Self> {
         match code {
-            zova_sys::ZOVA_FORMAT_MIGRATABLE => Self::Migratable,
-            zova_sys::ZOVA_FORMAT_UNSUPPORTED_LEGACY => Self::UnsupportedLegacy,
-            zova_sys::ZOVA_FORMAT_UNSUPPORTED_FUTURE => Self::UnsupportedFuture,
-            _ => Self::Current,
+            zova_sys::ZOVA_FORMAT_CURRENT => Ok(Self::Current),
+            zova_sys::ZOVA_FORMAT_MIGRATABLE => Ok(Self::Migratable),
+            zova_sys::ZOVA_FORMAT_UNSUPPORTED_LEGACY => Ok(Self::UnsupportedLegacy),
+            zova_sys::ZOVA_FORMAT_UNSUPPORTED_FUTURE => Ok(Self::UnsupportedFuture),
+            _ => Err(Error::unknown_code("format compatibility", code)),
         }
     }
 
@@ -230,15 +228,28 @@ pub enum AutoVacuum {
     None,
     Full,
     Incremental,
+    /// A code this binding does not know, from a newer native library.
+    Unknown(u32),
 }
 
 impl AutoVacuum {
-    /// Stable machine-readable name shared by every Zova binding.
+    fn from_raw(code: u32) -> Self {
+        match code {
+            zova_sys::ZOVA_AUTO_VACUUM_NONE => Self::None,
+            zova_sys::ZOVA_AUTO_VACUUM_FULL => Self::Full,
+            zova_sys::ZOVA_AUTO_VACUUM_INCREMENTAL => Self::Incremental,
+            _ => Self::Unknown(code),
+        }
+    }
+
+    /// Stable machine-readable name shared by every Zova binding; "unknown"
+    /// for [`Self::Unknown`].
     pub fn name(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Full => "full",
             Self::Incremental => "incremental",
+            Self::Unknown(_) => "unknown",
         }
     }
 }
@@ -275,28 +286,13 @@ pub(crate) fn reclaimed_members(raw: &zova_sys::zova_reclaim_result) -> Vec<Recl
     let count = raw.member_count.min(raw.members.len());
     raw.members[..count]
         .iter()
-        .filter_map(|entry| {
-            let member = match entry.member {
-                zova_sys::ZOVA_PROGRESS_MEMBER_MAIN => ProgressMember::Main,
-                zova_sys::ZOVA_PROGRESS_MEMBER_OBJECT_STORE => ProgressMember::ObjectStore,
-                zova_sys::ZOVA_PROGRESS_MEMBER_VECTOR_STORE => ProgressMember::VectorStore,
-                zova_sys::ZOVA_PROGRESS_MEMBER_GRAPH_STORE => ProgressMember::GraphStore,
-                _ => return None,
-            };
-            let auto_vacuum = match entry.auto_vacuum {
-                zova_sys::ZOVA_AUTO_VACUUM_NONE => AutoVacuum::None,
-                zova_sys::ZOVA_AUTO_VACUUM_FULL => AutoVacuum::Full,
-                zova_sys::ZOVA_AUTO_VACUUM_INCREMENTAL => AutoVacuum::Incremental,
-                _ => return None,
-            };
-            Some(ReclaimedMember {
-                member,
-                slot: entry.slot,
-                auto_vacuum,
-                page_size: entry.page_size,
-                pages_released: entry.pages_released,
-                free_pages_left: entry.free_pages_left,
-            })
+        .map(|entry| ReclaimedMember {
+            member: ProgressMember::from_raw(entry.member),
+            slot: entry.slot,
+            auto_vacuum: AutoVacuum::from_raw(entry.auto_vacuum),
+            page_size: entry.page_size,
+            pages_released: entry.pages_released,
+            free_pages_left: entry.free_pages_left,
         })
         .collect()
 }
@@ -883,7 +879,7 @@ impl Database {
         let db = self.raw_ptr();
         // SAFETY: `code` outlives the synchronous call.
         self.status(unsafe { zova_sys::zova_database_commit_protocol(db, &mut code) })?;
-        commit_protocol_from_code(code)
+        CommitProtocol::from_code(code)
     }
 
     /// Whether this handle cannot write: it was opened read-only, or a
@@ -1393,7 +1389,7 @@ pub fn probe_format(path: impl AsRef<Path>) -> Result<FormatInfo> {
     }
     Ok(FormatInfo {
         format_version: info.format_version,
-        compatibility: FormatCompatibility::from_raw(info.compatibility),
+        compatibility: FormatCompatibility::from_raw(info.compatibility)?,
     })
 }
 
@@ -1660,4 +1656,57 @@ fn extension_bundle_call(
         return Err(Error::from_status(status, take_message(&mut message)));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compatibilities_decode_and_an_unknown_one_is_an_error() {
+        for (code, compatibility) in [
+            (0, FormatCompatibility::Current),
+            (1, FormatCompatibility::Migratable),
+            (2, FormatCompatibility::UnsupportedLegacy),
+            (3, FormatCompatibility::UnsupportedFuture),
+        ] {
+            assert_eq!(FormatCompatibility::from_raw(code), Ok(compatibility));
+        }
+        for code in [-1, 77] {
+            assert_eq!(
+                FormatCompatibility::from_raw(code),
+                Err(Error::unknown_code("format compatibility", code))
+            );
+        }
+    }
+
+    /// The pages are already released, so a member with unknown codes is
+    /// reported, neither dropped nor an error.
+    #[test]
+    fn a_reclaimed_member_with_unknown_codes_is_reported() {
+        // SAFETY: the result holds integers only.
+        let mut raw: zova_sys::zova_reclaim_result = unsafe { std::mem::zeroed() };
+        let codes = [(1, 0), (2, 1), (3, 2), (4, 77), (78, 0)];
+        raw.member_count = codes.len();
+        for (index, (member, auto_vacuum)) in codes.into_iter().enumerate() {
+            raw.members[index].member = member;
+            raw.members[index].auto_vacuum = auto_vacuum;
+            raw.members[index].pages_released = 9;
+        }
+        let members = reclaimed_members(&raw);
+        assert_eq!(
+            members
+                .iter()
+                .map(|m| (m.member, m.auto_vacuum))
+                .collect::<Vec<_>>(),
+            [
+                (ProgressMember::Main, AutoVacuum::None),
+                (ProgressMember::ObjectStore, AutoVacuum::Full),
+                (ProgressMember::VectorStore, AutoVacuum::Incremental),
+                (ProgressMember::GraphStore, AutoVacuum::Unknown(77)),
+                (ProgressMember::Unknown(78), AutoVacuum::None),
+            ]
+        );
+        assert!(members.iter().all(|m| m.pages_released == 9));
+    }
 }

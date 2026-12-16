@@ -215,9 +215,9 @@ export interface AbiVersionParts {
 }
 
 /** The stage of a migration; fixes the unit of `done` and `total`. */
-export type ProgressPhase = "copy" | "migrate" | "verify" | "publish";
+export type ProgressPhase = "copy" | "migrate" | "verify" | "publish" | UnknownName;
 /** The member file a copy or migrate event refers to. */
-export type ProgressMember = "main" | "object_store" | "vector_store" | "graph_store";
+export type ProgressMember = "main" | "object_store" | "vector_store" | "graph_store" | UnknownName;
 /**
  * One progress event, as in native Zova. `copy` counts SQLite pages, `migrate`
  * format steps, `verify` stored items, and `publish` files. Events for one
@@ -270,7 +270,7 @@ export interface ReclaimOptions {
   readonly maxPages?: number;
   readonly stepPages?: number;
 }
-export type AutoVacuumMode = "none" | "full" | "incremental";
+export type AutoVacuumMode = "none" | "full" | "incremental" | UnknownName;
 /** What `reclaimSpace` did for one member file, as in native `zova-js`. */
 export interface ReclaimedMember {
   readonly member: ProgressMember;
@@ -307,6 +307,26 @@ export class ZovaError extends Error {
   /** @deprecated Use `status`. */
   get statusCode(): number { return this.status; }
 }
+/**
+ * The native call completed, but its result holds a code this package does not
+ * know, as native `zova-js`'s `UnknownCodeError`. It is not a failure of the
+ * operation: what the call changed stays changed. `what` names the kind of
+ * code and `rawCode` is the number; `code` is `"ZOVA_UNKNOWN_CODE"` and
+ * `status` 0.
+ */
+export class UnknownCodeError extends ZovaError {
+  readonly what: string;
+  readonly rawCode: number;
+
+  constructor(what: string, rawCode: number, message: string) {
+    super("ZOVA_UNKNOWN_CODE", 0, message);
+    this.name = "UnknownCodeError";
+    this.what = what;
+    this.rawCode = rawCode;
+  }
+}
+/** The name of a code this package does not know, with its number. */
+export type UnknownName = `unknown(${number})`;
 /** @deprecated Use `ZovaError`; this is the same class. */
 export const ZovaWasmError = ZovaError;
 /** @deprecated Use `ZovaError`. */
@@ -315,7 +335,10 @@ export type ZovaWasmError = ZovaError;
 // Worker replies carry the status name as `status` and its number as `statusCode`.
 function failure(error: unknown): ZovaError {
   if (error instanceof ZovaError) return error;
-  const value = error as { message?: unknown; status?: unknown; statusCode?: unknown } | null;
+  const value = error as { message?: unknown; status?: unknown; statusCode?: unknown; what?: unknown; rawCode?: unknown } | null;
+  if (typeof value?.what === "string" && typeof value.rawCode === "number") {
+    return new UnknownCodeError(value.what, value.rawCode, String(value.message));
+  }
   return new ZovaError(
     typeof value?.status === "string" ? value.status : "ZOVA_MISUSE",
     typeof value?.statusCode === "number" ? value.statusCode : 16,

@@ -19,7 +19,8 @@ export {
 export { AsyncDatabase } from "./async-database.js";
 export { AsyncPool } from "./pool.js";
 export type { PoolOptions } from "./pool.js";
-export { ZovaError } from "./errors.js";
+export { UnknownCodeError, ZovaError } from "./errors.js";
+export type { UnknownName } from "./errors.js";
 export { IndexBuild, IndexBuildRefusedError } from "./index-build.js";
 export type {
   IndexBuildOptions,

@@ -955,10 +955,10 @@ test "vacuum on the writer rebuilds main as one single-file commit" {
         try std.testing.expect(try queryCount(&db, "pragma main.freelist_count") > 0);
 
         try std.testing.expectError(error.ReadOnly, reader.vacuum());
-        // Inside a transaction SQLite refuses VACUUM; the next commit still
-        // goes through the commit hook.
+        // Inside a transaction VACUUM is refused; the next commit still goes
+        // through the commit hook.
         try db.begin();
-        try std.testing.expectError(error.SqliteError, db.vacuum());
+        try std.testing.expectError(error.ObjectTransactionActive, db.vacuum());
         try db.rollback();
         try crossCommit(&db, 4);
 

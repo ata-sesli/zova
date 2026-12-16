@@ -56,10 +56,7 @@ use crate::vector::{
     take_vector, vector_inputs, Vector, VectorCollectionInfo, VectorCollectionOptions, VectorInput,
     VectorMultiI8SearchOptions, VectorSearchResult, VectorValues,
 };
-use crate::wal::{
-    checkpointed_members, commit_protocol_from_code, CheckpointMode, CheckpointedMember,
-    CommitProtocol,
-};
+use crate::wal::{checkpointed_members, CheckpointMode, CheckpointedMember, CommitProtocol};
 use crate::{
     ExtensionOptions, GraphFreshEdgePayloadInput as FreshEdgeInput,
     GraphFreshNodeInput as FreshNodeInput, OpenOptions,
@@ -605,7 +602,7 @@ impl SharedDatabase {
         self.inner.status_locked(unsafe {
             zova_sys::zova_database_commit_protocol(self.inner.raw_ptr(), &mut code)
         })?;
-        commit_protocol_from_code(code)
+        CommitProtocol::from_code(code)
     }
 
     /// [`crate::Database::is_read_only`] for a shared handle.
@@ -634,11 +631,12 @@ impl SharedDatabase {
     /// [`crate::Database::enable_replication`] for a shared handle.
     pub fn enable_replication(&self, options: crate::ReplicationOptions) -> Result<()> {
         let _guard = self.inner.enter()?;
+        let options = options.to_raw();
         let request = zova_sys::zova_database_enable_replication_request {
             db: self.inner.raw_ptr(),
-            options: options.to_raw(),
+            options: &options,
         };
-        // SAFETY: the request outlives the synchronous call.
+        // SAFETY: the request and options outlive the synchronous call.
         self.inner
             .status_locked(unsafe { zova_sys::zova_database_enable_replication(&request) })
     }
@@ -903,7 +901,7 @@ impl SharedDatabase {
     }
 
     /// [`crate::Database::begin_preparable`] for a shared handle.
-    pub fn begin_preparable(&self, scope: &crate::Scope) -> Result<()> {
+    pub fn begin_preparable(&self, scope: &crate::PreparableScope) -> Result<()> {
         let _guard = self.inner.enter()?;
         crate::prepared::raw_begin_preparable(self.inner.raw_ptr(), scope, |status| {
             self.inner.status_locked(status)
@@ -922,8 +920,8 @@ impl SharedDatabase {
     pub fn resolve_prepared(
         &self,
         xid: &crate::PreparedXid,
-        decision: crate::Decision,
-    ) -> Result<crate::Resolution> {
+        decision: crate::PreparedDecision,
+    ) -> Result<crate::PreparedResolution> {
         let _guard = self.inner.enter()?;
         crate::prepared::raw_resolve_prepared(self.inner.raw_ptr(), xid, decision, |status| {
             self.inner.status_locked(status)
@@ -4207,11 +4205,7 @@ fn statement_step(
         out_result: &mut result,
     };
     inner.status_locked(unsafe { zova_sys::zova_statement_step(&request) })?;
-    match result {
-        zova_sys::ZOVA_STEP_ROW => Ok(Step::Row),
-        zova_sys::ZOVA_STEP_DONE => Ok(Step::Done),
-        _ => Err(Error::from_status(zova_sys::ZOVA_MISUSE, None)),
-    }
+    Step::from_raw(result)
 }
 
 fn statement_reset(
@@ -4276,14 +4270,7 @@ fn statement_column_type(
         out_type: &mut value,
     };
     inner.status_locked(unsafe { zova_sys::zova_statement_column_type(&request) })?;
-    match value {
-        zova_sys::ZOVA_COLUMN_INTEGER => Ok(ColumnType::Integer),
-        zova_sys::ZOVA_COLUMN_FLOAT => Ok(ColumnType::Float),
-        zova_sys::ZOVA_COLUMN_TEXT => Ok(ColumnType::Text),
-        zova_sys::ZOVA_COLUMN_BLOB => Ok(ColumnType::Blob),
-        zova_sys::ZOVA_COLUMN_NULL => Ok(ColumnType::Null),
-        _ => Err(Error::from_status(zova_sys::ZOVA_MISUSE, None)),
-    }
+    ColumnType::from_raw(value)
 }
 
 fn statement_column_i64(

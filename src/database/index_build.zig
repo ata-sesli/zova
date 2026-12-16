@@ -77,6 +77,7 @@ pub fn mapError(err: online_index.Error) Error {
         // The snapshot budget; the consumer's own expiry restarts from a
         // snapshot inside the build.
         error.Expired => error.IndexBuildExpired,
+        error.ObjectTransactionActive => error.ObjectTransactionActive,
         else => |e| tracking_api.mapError(e),
     };
 }
@@ -91,7 +92,8 @@ pub const IndexBuild = struct {
 
     /// One batch, after the pause owed to writers. True when the build is
     /// complete (or cancelled): its index is declared (or gone) and its
-    /// state removed. Runs its own transactions; the caller has none open.
+    /// state removed. Runs its own transactions: inside the caller's, it
+    /// fails with `ObjectTransactionActive` and changes nothing.
     pub fn step(self: *IndexBuild) Error!bool {
         return self.build.step() catch |err| {
             if (err == error.Constraint and self.build.violation != null) refusedDetail();

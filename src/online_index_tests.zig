@@ -484,7 +484,7 @@ test "online index: refusals leave nothing behind" {
     try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON t(a); DROP TABLE t", .{}));
     try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON _zova_ct_state(a)", .{}));
     try m.db.exec("begin");
-    try testing.expectError(error.InvalidArgument, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON t(a)", .{}));
+    try testing.expectError(error.ObjectTransactionActive, online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX x ON t(a)", .{}));
     try m.db.exec("rollback");
     try testing.expectEqual(objects, try m.int("select count(*) from sqlite_schema", .{}));
     try testing.expectError(error.NotTracked, m.tracker.idOf("t"));
@@ -1321,7 +1321,7 @@ fn refusedInTransaction(mutation: online.Mutation) !bool {
     if (started) |build| {
         build.?.deinit();
         return false;
-    } else |err| return err == error.InvalidArgument;
+    } else |err| return err == error.ObjectTransactionActive;
 }
 
 /// Whether `start` refuses a table named like Zova's private objects
@@ -2541,7 +2541,7 @@ fn resumeRefused(mutation: online.Mutation) !bool {
     // No build of that name; an open transaction.
     if (!try Case.refused(&m, options, "iy", error.InvalidArgument, before)) return false;
     try m.db.exec("begin");
-    if (!try Case.refused(&m, options, "ix", error.InvalidArgument, before)) return false;
+    if (!try Case.refused(&m, options, "ix", error.ObjectTransactionActive, before)) return false;
     try m.db.exec("rollback");
     // A statement with the build's bound that it does not write.
     const stored = try indexSql(testing.allocator, m.db, "main", "ix");
@@ -3183,7 +3183,7 @@ fn cancelRefused(mutation: online.Mutation) !bool {
     // No build of that name; an open transaction.
     if (!try Case.refused(&m, options, "iy", error.InvalidArgument)) return false;
     try m.db.exec("begin");
-    if (!try Case.refused(&m, options, "ix", error.InvalidArgument)) return false;
+    if (!try Case.refused(&m, options, "ix", error.ObjectTransactionActive)) return false;
     try m.db.exec("rollback");
     // A building coverage it does not write.
     const stored = try indexSql(testing.allocator, m.db, "main", "ix");

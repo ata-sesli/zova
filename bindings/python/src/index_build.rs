@@ -2,6 +2,7 @@
 //! durable status as Python objects.
 
 use crate::error::{closed_error, zova_error};
+use crate::names;
 use crate::pool::without_gil;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -13,17 +14,16 @@ pub(crate) fn options(
     keys: u64,
     bytes: u64,
 ) -> zova_rust::IndexBuildOptions {
-    zova_rust::IndexBuildOptions {
-        batch_budget_us,
-        max_duty_percent,
-        max_snapshots,
-        budgets: zova_rust::TrackingBudgets {
+    zova_rust::IndexBuildOptions::default()
+        .batch_budget_us(batch_budget_us)
+        .max_duty_percent(max_duty_percent)
+        .max_snapshots(max_snapshots)
+        .budgets(zova_rust::TrackingBudgets {
             keys,
             bytes,
             retained_multiplier: 0,
             reclaimable_multiplier: 0,
-        },
-    }
+        })
 }
 
 /// The duplicate key that refused a unique build. `at` is "early" (the
@@ -33,7 +33,7 @@ pub(crate) fn options(
 #[pyclass(name = "IndexBuildViolation", frozen, skip_from_py_object)]
 pub(crate) struct PyIndexBuildViolation {
     #[pyo3(get)]
-    at: &'static str,
+    at: String,
     #[pyo3(get)]
     key: Py<PyTuple>,
 }
@@ -59,12 +59,7 @@ impl PyIndexBuildViolation {
         violation: zova_rust::IndexBuildViolation,
     ) -> PyResult<Self> {
         Ok(Self {
-            at: match violation.at {
-                zova_rust::IndexViolationAt::Early => "early",
-                zova_rust::IndexViolationAt::Scan => "scan",
-                zova_rust::IndexViolationAt::Late => "late",
-                _ => "unknown",
-            },
+            at: names::index_violation_at(violation.at),
             key: PyTuple::new(py, violation.key)?.unbind(),
         })
     }
@@ -77,7 +72,7 @@ impl PyIndexBuildViolation {
 #[pyclass(name = "IndexBuildProgress", frozen, skip_from_py_object)]
 pub(crate) struct PyIndexBuildProgress {
     #[pyo3(get)]
-    phase: &'static str,
+    phase: String,
     #[pyo3(get)]
     unique: bool,
     #[pyo3(get)]
@@ -119,7 +114,7 @@ pub(crate) struct PyIndexBuildStatus {
     #[pyo3(get)]
     index_sql: Option<String>,
     #[pyo3(get)]
-    state: &'static str,
+    state: String,
     #[pyo3(get)]
     unique: bool,
     #[pyo3(get)]
@@ -143,15 +138,7 @@ impl PyIndexBuildStatus {
             table: status.table,
             target_sql: status.target_sql,
             index_sql: status.index_sql,
-            state: match status.state {
-                zova_rust::IndexBuildState::Incomplete => "incomplete",
-                zova_rust::IndexBuildState::AwaitingValidation => "awaiting_validation",
-                zova_rust::IndexBuildState::Declared => "declared",
-                zova_rust::IndexBuildState::CancelInterrupted => "cancel_interrupted",
-                zova_rust::IndexBuildState::IndexMissing => "index_missing",
-                zova_rust::IndexBuildState::IndexChanged => "index_changed",
-                _ => "unknown",
-            },
+            state: names::index_build_state(status.state),
             unique: status.unique,
             batches: status.batches,
         }
@@ -214,14 +201,7 @@ impl PyIndexBuild {
     fn progress(&mut self) -> PyResult<PyIndexBuildProgress> {
         let progress = self.build_mut()?.progress().map_err(zova_error)?;
         Ok(PyIndexBuildProgress {
-            phase: match progress.phase {
-                zova_rust::IndexBuildPhase::Building => "building",
-                zova_rust::IndexBuildPhase::Validating => "validating",
-                zova_rust::IndexBuildPhase::Finishing => "finishing",
-                zova_rust::IndexBuildPhase::Cancelling => "cancelling",
-                zova_rust::IndexBuildPhase::Done => "done",
-                _ => "unknown",
-            },
+            phase: names::index_build_phase(progress.phase),
             unique: progress.unique,
             run_done: progress.run_done,
             run_total: progress.run_total,

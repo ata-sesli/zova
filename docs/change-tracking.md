@@ -52,6 +52,11 @@ first. Such connections can still read them and rename tables or columns.
 `untrackTable(table)` removes the log, its history and its consumers. Tracking
 the table again starts a new, empty history.
 
+Every tracking call except reading a page and asking for a consumer's expiry
+runs a transaction of its own. Inside an open transaction these calls fail with
+`ZOVA_OBJECT_TRANSACTION_ACTIVE` and change nothing; the open transaction stays
+as it was.
+
 ## Consumers
 
 `registerTrackingConsumer(table, consumer, options)` registers a consumer
@@ -212,8 +217,9 @@ database.
   cursor, until they are registered again.
 - **Backup and restore** copy the history with the database. `zova salvage`
   copies user objects only, so a salvaged database has no tracking.
-- **Replication**: a standby applies the source's history with its pages. Read
-  the history on the source.
+- **Replication**: a standby applies the source's history with its pages.
+  Every tracking call on one fails with `ZOVA_REPLICATION_STANDBY`: read the
+  history on the source.
 - **Online index builds** ([online-index.md](online-index.md)) use
   change tracking: a build tracks an untracked table itself for its
   duration and stops tracking it at the end, unless another build of the
@@ -315,4 +321,7 @@ zova tracking status --json orders.zova orders
 
 In JavaScript, `AsyncDatabase` offers every call on the worker thread pool.
 In Rust, `SharedDatabase` offers them too. C pages and statuses are owned and
-freed with `zova_tracking_page_free` and `zova_tracking_status_free`.
+freed with `zova_tracking_page_free` and `zova_tracking_status_free`. Set
+`zova_tracking_status.struct_size` before the call; `consumers` is an array of
+pointers, NULL without consumers, and everything the status points to goes
+with its one free.

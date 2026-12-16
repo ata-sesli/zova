@@ -1,6 +1,6 @@
 import native = require("../index.js");
 
-import { callNative, normalizeNativeError, ZovaError } from "./errors.js";
+import { callNative, normalizeNativeError, type UnknownName, ZovaError } from "./errors.js";
 import type { TrackingBudgets } from "./tracking.js";
 
 /**
@@ -24,11 +24,11 @@ export interface IndexBuildOptions {
  * literal per key column.
  */
 export interface IndexBuildViolation {
-  readonly at: "early" | "scan" | "late";
+  readonly at: "early" | "scan" | "late" | UnknownName;
   readonly key: readonly string[];
 }
 
-export type IndexBuildPhase = "building" | "validating" | "finishing" | "cancelling" | "done";
+export type IndexBuildPhase = "building" | "validating" | "finishing" | "cancelling" | "done" | UnknownName;
 
 /** A handle's in-process progress; nothing here is stored. */
 export interface IndexBuildProgress {
@@ -50,7 +50,8 @@ export type IndexBuildState =
   | "declared"
   | "cancel_interrupted"
   | "index_missing"
-  | "index_changed";
+  | "index_changed"
+  | UnknownName;
 
 /** A build's durable status, as any handle or process sees it. */
 export interface IndexBuildStatus {

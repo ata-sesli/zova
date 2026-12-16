@@ -116,6 +116,12 @@ commit raises `ZovaError` with `status_name == "ZOVA_BUSY_SNAPSHOT"` without
 waiting: roll back and run the transaction again. `docs/concurrency.md` lists,
 per lock error, whether to wait or retry.
 
+A result may hold a code this package does not know, from a newer native
+library. Where the value cannot be used without knowing it, the call raises
+`UnknownCodeError` (a `ZovaError` with `what`, `code` and `status` 0): the
+native call itself completed, and what it changed stays changed. A value that
+only informs is the string `"unknown(<code>)"`.
+
 Use `Database.last_insert_rowid()`, `Database.changes()`,
 `Database.total_changes()`, and `Statement.column_name(index)` for normal
 application SQL record helpers. They do not expose or stabilize Zova's private

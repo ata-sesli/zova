@@ -25,6 +25,7 @@ type IndexBuildOptions struct {
 
 func (options IndexBuildOptions) toC() C.zova_index_build_options {
 	return C.zova_index_build_options{
+		struct_size:      C.uint32_t(unsafe.Sizeof(C.zova_index_build_options{})),
 		batch_budget_us:  C.uint32_t(options.BatchBudgetUs),
 		max_duty_percent: C.uint32_t(options.MaxDutyPercent),
 		max_snapshots:    C.uint32_t(options.MaxSnapshots),
@@ -32,7 +33,8 @@ func (options IndexBuildOptions) toC() C.zova_index_build_options {
 	}
 }
 
-// IndexViolationAt says where a unique build found the duplicate key.
+// IndexViolationAt says where a unique build found the duplicate key. A value
+// that is none of the constants comes from a newer native library.
 type IndexViolationAt uint32
 
 const (
@@ -64,7 +66,8 @@ func (e *IndexBuildRefusedError) Error() string { return e.Err.Error() }
 
 func (e *IndexBuildRefusedError) Unwrap() error { return e.Err }
 
-// IndexBuildPhase is what a build's handle is doing.
+// IndexBuildPhase is what a build's handle is doing. A value that is none of
+// the constants comes from a newer native library.
 type IndexBuildPhase uint32
 
 const (
@@ -95,7 +98,8 @@ type IndexBuildProgress struct {
 	CancelEntries  uint64
 }
 
-// IndexBuildState is a build's durable state.
+// IndexBuildState is a build's durable state. A value that is none of the
+// constants comes from a newer native library.
 type IndexBuildState uint32
 
 const (
@@ -261,7 +265,8 @@ func (db *DB) listIndexBuilds(name *string) ([]IndexBuildStatus, error) {
 	defer C.zova_index_build_list_free(out)
 	builds := make([]IndexBuildStatus, 0, int(out.len))
 	if out.len > 0 {
-		for _, raw := range unsafe.Slice(out.builds, int(out.len)) {
+		for _, element := range unsafe.Slice(out.builds, int(out.len)) {
+			raw := readElement(element)
 			status := IndexBuildStatus{
 				Name:      C.GoString(raw.name),
 				Table:     C.GoString(raw.table),
@@ -342,6 +347,7 @@ func (b *IndexBuild) Cancel() error {
 // Progress returns the handle's in-process progress.
 func (b *IndexBuild) Progress() (IndexBuildProgress, error) {
 	out := (*C.zova_index_build_progress)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_index_build_progress{}))))
+	out.struct_size = C.uint32_t(unsafe.Sizeof(*out))
 	defer C.free(unsafe.Pointer(out))
 	err := b.withLock(func(db *DB) error {
 		return statusFromDB(db, C.zova_index_build_get_progress(b.ptr, out))

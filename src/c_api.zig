@@ -190,6 +190,7 @@ pub const ZOVA_INDEX_VIOLATION_LATE = internal.ZOVA_INDEX_VIOLATION_LATE;
 pub const ZOVA_TRACKING_ROW_DELETED = internal.ZOVA_TRACKING_ROW_DELETED;
 pub const zova_database_read_envelope_request = internal.zova_database_read_envelope_request;
 pub const zova_producer_open_request = internal.zova_producer_open_request;
+pub const zova_producer_run_request = internal.zova_producer_run_request;
 pub const ZOVA_REPLICATION_REASON_NONE = internal.ZOVA_REPLICATION_REASON_NONE;
 pub const ZOVA_REPLICATION_TOKEN_LEN = internal.ZOVA_REPLICATION_TOKEN_LEN;
 pub const ZOVA_STANDBY_RECEIVED = internal.ZOVA_STANDBY_RECEIVED;
@@ -207,7 +208,7 @@ pub const zova_standby_apply_request = internal.zova_standby_apply_request;
 pub const zova_standby_wait_request = internal.zova_standby_wait_request;
 pub const zova_standby_promote_request = internal.zova_standby_promote_request;
 pub const zova_database_export_bootstrap_request = internal.zova_database_export_bootstrap_request;
-pub const zova_database_acknowledge_request = internal.zova_database_acknowledge_request;
+pub const zova_database_acknowledge_standby_request = internal.zova_database_acknowledge_standby_request;
 pub const zova_replication_token = internal.zova_replication_token;
 pub const zova_prepared_xid = internal.zova_prepared_xid;
 pub const ZOVA_PREPARED_XID_LEN = internal.ZOVA_PREPARED_XID_LEN;
@@ -693,8 +694,8 @@ pub fn zova_producer_open(request: ?*const zova_producer_open_request) callconv(
     return internal.zova_producer_open(request);
 }
 
-pub fn zova_producer_run(producer: ?*zova_producer) callconv(.c) zova_status {
-    return internal.zova_producer_run(producer);
+pub fn zova_producer_run(request: ?*const zova_producer_run_request) callconv(.c) zova_status {
+    return internal.zova_producer_run(request);
 }
 
 pub fn zova_producer_stop(producer: ?*zova_producer) callconv(.c) zova_status {
@@ -753,7 +754,7 @@ pub fn zova_database_prepared_outcome(db: ?*zova_database, xid: ?*const zova_pre
     return internal.zova_database_prepared_outcome(db, xid, out_outcome);
 }
 
-pub fn zova_database_forget_prepared(db: ?*zova_database, xid: ?*const zova_prepared_xid, out_forgotten: ?*c_int) callconv(.c) zova_status {
+pub fn zova_database_forget_prepared(db: ?*zova_database, xid: ?*const zova_prepared_xid, out_forgotten: ?*u8) callconv(.c) zova_status {
     return internal.zova_database_forget_prepared(db, xid, out_forgotten);
 }
 
@@ -869,8 +870,8 @@ pub fn zova_database_export_bootstrap(request: ?*const zova_database_export_boot
     return internal.zova_database_export_bootstrap(request);
 }
 
-pub fn zova_database_acknowledge(request: ?*const zova_database_acknowledge_request) callconv(.c) zova_status {
-    return internal.zova_database_acknowledge(request);
+pub fn zova_database_acknowledge_standby(request: ?*const zova_database_acknowledge_standby_request) callconv(.c) zova_status {
+    return internal.zova_database_acknowledge_standby(request);
 }
 
 pub fn zova_database_forget_standby(db: ?*zova_database, standby_name: ?[*:0]const u8) callconv(.c) zova_status {

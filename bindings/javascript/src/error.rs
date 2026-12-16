@@ -9,9 +9,13 @@ pub(crate) fn zova_error(error: zova::Error) -> NapiError {
             status_name,
             ..
         } => encoded_error(status.raw(), status_name, error.to_string()),
-        zova::Error::InteriorNul { .. }
-        | zova::Error::NonUtf8Path
-        | zova::Error::InvalidUtf8Text => invalid_argument_error(error.to_string()),
+        // Not an invalid argument: the call completed. js/errors.ts reads the
+        // two fields before the message.
+        zova::Error::UnknownCode { what, code } => {
+            encoded_error(0, "ZOVA_UNKNOWN_CODE", format!("{what}:{code}:{error}"))
+        }
+        // A value the binding refused before the native call.
+        _ => invalid_argument_error(error.to_string()),
     }
 }
 
@@ -52,6 +56,21 @@ mod tests {
 
         let error = misuse_error("closed");
         assert!(error.reason.contains(":ZOVA_MISUSE:closed"));
+    }
+
+    #[test]
+    fn an_unknown_code_is_no_invalid_argument() {
+        let error = zova_error(zova::Error::UnknownCode {
+            what: "prepared outcome",
+            code: 77,
+        });
+        assert_eq!(
+            error.reason,
+            format!(
+                "{ERROR_PREFIX}:0:ZOVA_UNKNOWN_CODE:prepared outcome:77:unknown prepared outcome \
+                 code 77 from the native library; the native call completed"
+            )
+        );
     }
 
     #[test]

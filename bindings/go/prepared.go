@@ -118,7 +118,8 @@ type PreparedTransaction struct {
 // that nothing was prepared. When false, the transaction may be prepared:
 // ask PreparedOutcome. It speaks only about the attempt that returned err:
 // repeating an uncertain prepare returns StatusMisuse, although the first
-// attempt may be durable.
+// attempt may be durable. Pass it no other call's error: StatusBusy from
+// DB.PreparedOutcome is not a no vote.
 func IsDefinitelyNotPrepared(err error) bool {
 	var zerr *Error
 	if !errors.As(err, &zerr) {
@@ -202,22 +203,43 @@ func (db *DB) PrepareTransaction(xid PreparedXID) error {
 // decision. An unknown id records nothing. A commit may fail with
 // StatusPreparedMemberChanged: an invariant violation, not a retryable
 // conflict; nothing was applied and the transaction stays prepared.
+//
+// Either decision may fail with:
+//   - StatusCantOpen: the prepare file of xid cannot be read now. The
+//     transaction stays prepared and held. Retry.
+//   - StatusCommitSetNeedsRepair: that file is damaged, or gone with no
+//     outcome recorded. The transaction stays prepared and held until the
+//     file is restored.
+//   - StatusBusy: a prepare under xid is still running, or ended during the
+//     call. Nothing changed. Retry; it never proves an outcome.
 func (db *DB) ResolvePrepared(xid PreparedXID, decision PreparedDecision) (PreparedResolution, error) {
 	var resolution PreparedResolution
 	err := db.withLock(func() error {
 		var arena cArena
 		defer arena.free()
 		out := (*C.zova_prepared_resolution)(arena.alloc(1, unsafe.Sizeof(C.zova_prepared_resolution{})))
+		out.struct_size = C.uint32_t(unsafe.Sizeof(*out))
 		if err := statusFromDB(db, C.zova_database_resolve_prepared(db.ptr, arena.preparedXID(xid), C.uint32_t(decision), out)); err != nil {
 			return err
 		}
-		resolution = PreparedResolution{Outcome: PreparedOutcome(out.outcome), Recorded: out.recorded != 0}
+		outcome, err := decodePreparedOutcome(uint32(out.outcome))
+		if err != nil {
+			return err
+		}
+		resolution = PreparedResolution{Outcome: outcome, Recorded: out.recorded != 0}
 		return nil
 	})
 	return resolution, err
 }
 
 // PreparedOutcome returns the outcome of xid. A read-only handle may ask.
+//
+// StatusBusy means that there is no answer yet, and is neither vote: a
+// prepare under this id is still running, or its process died before it
+// finished and this handle could not recover it. A writer handle recovers
+// it, waiting up to its busy timeout; a read-only handle never does. Ask
+// again, from a writer handle. The outcome returned with an error means
+// nothing.
 func (db *DB) PreparedOutcome(xid PreparedXID) (PreparedOutcome, error) {
 	outcome := PreparedOutcomeUnknown
 	err := db.withLock(func() error {
@@ -227,8 +249,9 @@ func (db *DB) PreparedOutcome(xid PreparedXID) (PreparedOutcome, error) {
 		if err := statusFromDB(db, C.zova_database_prepared_outcome(db.ptr, arena.preparedXID(xid), out)); err != nil {
 			return err
 		}
-		outcome = PreparedOutcome(*out)
-		return nil
+		var err error
+		outcome, err = decodePreparedOutcome(uint32(*out))
+		return err
 	})
 	return outcome, err
 }
@@ -241,7 +264,7 @@ func (db *DB) ForgetPrepared(xid PreparedXID) (bool, error) {
 	err := db.withLock(func() error {
 		var arena cArena
 		defer arena.free()
-		out := (*C.int)(arena.alloc(1, unsafe.Sizeof(C.int(0))))
+		out := (*C.uint8_t)(arena.alloc(1, 1))
 		if err := statusFromDB(db, C.zova_database_forget_prepared(db.ptr, arena.preparedXID(xid), out)); err != nil {
 			return err
 		}

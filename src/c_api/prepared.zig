@@ -6,10 +6,12 @@ const std = @import("std");
 const zova = @import("../zova.zig");
 
 const failDb = @import("errors.zig").failDb;
+const failDbStatusString = @import("errors.zig").failDbStatusString;
 const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
 const lockFailure = @import("handles.zig").lockFailure;
 const lockParentHandle = @import("handles.zig").lockParentHandle;
 const okDb = @import("errors.zig").okDb;
+const sized = @import("sized.zig");
 const types = @import("types.zig");
 const zova_database = types.zova_database;
 const zova_database_begin_preparable_request = types.zova_database_begin_preparable_request;
@@ -85,11 +87,16 @@ fn outcomeCode(outcome: zova.PreparedOutcome) u32 {
 pub fn zova_database_resolve_prepared(db: ?*zova_database, xid: ?*const zova_prepared_xid, decision_code: u32, out_resolution: ?*zova_prepared_resolution) callconv(.c) zova_status {
     const handle = lockDatabaseHandle(db) orelse return lockFailure(db);
     defer handle.mutex.unlock();
-    if (out_resolution) |out| out.* = .{};
+    // A refused size must leave the transaction as it was.
+    const size = if (out_resolution) |out|
+        sized.callerSize(zova_prepared_resolution, out) orelse return failDbStatusString(handle, .INVALID_ARGUMENT, sized.refusal(zova_prepared_resolution))
+    else
+        0;
+    if (out_resolution) |out| sized.write(zova_prepared_resolution, out, size, .{});
     const id = xid orelse return failDb(handle, error.InvalidArgument);
     const which = decision(decision_code) orelse return failDb(handle, error.InvalidArgument);
     const resolution = handle.db.resolvePrepared(id.bytes, which) catch |err| return failDb(handle, err);
-    if (out_resolution) |out| out.* = .{ .outcome = outcomeCode(resolution.outcome), .recorded = @intFromBool(resolution.recorded) };
+    if (out_resolution) |out| sized.write(zova_prepared_resolution, out, size, .{ .outcome = outcomeCode(resolution.outcome), .recorded = @intFromBool(resolution.recorded) });
     return okDb(handle);
 }
 
@@ -103,7 +110,7 @@ pub fn zova_database_prepared_outcome(db: ?*zova_database, xid: ?*const zova_pre
     return okDb(handle);
 }
 
-pub fn zova_database_forget_prepared(db: ?*zova_database, xid: ?*const zova_prepared_xid, out_forgotten: ?*c_int) callconv(.c) zova_status {
+pub fn zova_database_forget_prepared(db: ?*zova_database, xid: ?*const zova_prepared_xid, out_forgotten: ?*u8) callconv(.c) zova_status {
     const handle = lockDatabaseHandle(db) orelse return lockFailure(db);
     defer handle.mutex.unlock();
     if (out_forgotten) |out| out.* = 0;

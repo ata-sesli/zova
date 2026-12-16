@@ -109,10 +109,7 @@ fn refused_and_invalid_builds_leave_nothing() {
         ("select 1", IndexBuildOptions::default()),
         (
             "create index ix on t(v)",
-            IndexBuildOptions {
-                max_duty_percent: 101,
-                ..IndexBuildOptions::default()
-            },
+            IndexBuildOptions::default().max_duty_percent(101),
         ),
     ] {
         assert_eq!(
@@ -253,10 +250,7 @@ fn a_call_on_a_running_builds_database_runs_before_the_next_step() {
     let mut build = db
         .start_index_build(
             "create index ix on t(v)",
-            IndexBuildOptions {
-                batch_budget_us: 1000,
-                ..IndexBuildOptions::default()
-            },
+            IndexBuildOptions::default().batch_budget_us(1000),
         )
         .unwrap()
         .unwrap();

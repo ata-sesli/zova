@@ -277,9 +277,9 @@ export interface AbiVersionParts {
     readonly patch: number;
 }
 /** The stage of a migration; fixes the unit of `done` and `total`. */
-export type ProgressPhase = "copy" | "migrate" | "verify" | "publish";
+export type ProgressPhase = "copy" | "migrate" | "verify" | "publish" | UnknownName;
 /** The member file a copy or migrate event refers to. */
-export type ProgressMember = "main" | "object_store" | "vector_store" | "graph_store";
+export type ProgressMember = "main" | "object_store" | "vector_store" | "graph_store" | UnknownName;
 /**
  * One progress event, as in native Zova. `copy` counts SQLite pages, `migrate`
  * format steps, `verify` stored items, and `publish` files. Events for one
@@ -332,7 +332,7 @@ export interface ReclaimOptions {
     readonly maxPages?: number;
     readonly stepPages?: number;
 }
-export type AutoVacuumMode = "none" | "full" | "incremental";
+export type AutoVacuumMode = "none" | "full" | "incremental" | UnknownName;
 /** What `reclaimSpace` did for one member file, as in native `zova-js`. */
 export interface ReclaimedMember {
     readonly member: ProgressMember;
@@ -361,6 +361,20 @@ export declare class ZovaError extends Error {
     /** @deprecated Use `status`. */
     get statusCode(): number;
 }
+/**
+ * The native call completed, but its result holds a code this package does not
+ * know, as native `zova-js`'s `UnknownCodeError`. It is not a failure of the
+ * operation: what the call changed stays changed. `what` names the kind of
+ * code and `rawCode` is the number; `code` is `"ZOVA_UNKNOWN_CODE"` and
+ * `status` 0.
+ */
+export declare class UnknownCodeError extends ZovaError {
+    readonly what: string;
+    readonly rawCode: number;
+    constructor(what: string, rawCode: number, message: string);
+}
+/** The name of a code this package does not know, with its number. */
+export type UnknownName = `unknown(${number})`;
 /** @deprecated Use `ZovaError`; this is the same class. */
 export declare const ZovaWasmError: typeof ZovaError;
 /** @deprecated Use `ZovaError`. */

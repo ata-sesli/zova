@@ -592,8 +592,8 @@ export class Database {
   /**
    * Alpha: a `CommitToken` for every commit finished on the set so far, on
    * any handle. Adds no work to commits; a read-only handle may take one.
-   * Throws `ZOVA_MISUSE` inside an open transaction or on a set without
-   * replication, and `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
+   * Throws `ZOVA_OBJECT_TRANSACTION_ACTIVE` inside an open transaction,
+   * `ZOVA_MISUSE` on a set without replication, and `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
    * `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` on an invalidated history.
    */
   commitToken(): CommitToken {
@@ -626,13 +626,26 @@ export class Database {
    * retry returns the recorded outcome with `recorded` false, also after
    * the other decision. A commit may throw `ZOVA_PREPARED_MEMBER_CHANGED`:
    * an invariant violation, not a retryable conflict; nothing was applied
-   * and the transaction stays prepared.
+   * and the transaction stays prepared. Either decision may throw
+   * `ZOVA_CANT_OPEN` (the prepare file of `xid` cannot be read now: retry)
+   * or `ZOVA_COMMIT_SET_NEEDS_REPAIR` (that file is damaged, or gone with no
+   * outcome recorded: restore it); the transaction stays prepared and held.
+   * `ZOVA_BUSY` means that a prepare under `xid` is still running, or ended
+   * during the call; nothing changed. Retry; it never proves an outcome.
    */
   resolvePrepared(xid: Uint8Array, decision: PreparedDecision): PreparedResolution {
     return callNative(() => this.#native.resolvePrepared(xid, decision)) as PreparedResolution;
   }
 
-  /** Alpha (#410): the outcome of `xid`. A read-only handle may ask. */
+  /**
+   * Alpha (#410): the outcome of `xid`. A read-only handle may ask.
+   *
+   * `ZOVA_BUSY` means that there is no answer yet, and is neither vote: a
+   * prepare under this id is still running, or its process died before it
+   * finished and this handle could not recover it. A writer handle recovers
+   * it, waiting up to its busy timeout; a read-only handle never does. Ask
+   * again, from a writer handle.
+   */
   preparedOutcome(xid: Uint8Array): PreparedOutcome {
     return callNative(() => this.#native.preparedOutcome(xid)) as PreparedOutcome;
   }
@@ -673,7 +686,8 @@ export class Database {
    * bytes) also registers that standby for retention at the cut; without
    * one, register it with `acknowledge` before a later cut starts a new
    * segment. Needs a read-write handle (`ZOVA_READ_ONLY`) outside a
-   * transaction, on a set with replication (`ZOVA_MISUSE`).
+   * transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), on a set with
+   * replication (`ZOVA_MISUSE`).
    */
   exportBootstrap(destDir: string, standbyName?: string): ReplicationPosition {
     return callNative(() => this.#native.exportBootstrap(destDir, standbyName));

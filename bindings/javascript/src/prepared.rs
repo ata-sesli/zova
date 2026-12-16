@@ -35,24 +35,14 @@ pub(crate) fn xid(bytes: &Uint8Array) -> Result<zova::PreparedXid> {
         .map_err(|_| invalid_argument_error("a prepared-transaction id is 16 bytes"))
 }
 
-pub(crate) fn decision(value: &str) -> Result<zova::Decision> {
+pub(crate) fn decision(value: &str) -> Result<zova::PreparedDecision> {
     match value {
-        "commit" => Ok(zova::Decision::Commit),
-        "abort" => Ok(zova::Decision::Abort),
+        "commit" => Ok(zova::PreparedDecision::Commit),
+        "abort" => Ok(zova::PreparedDecision::Abort),
         _ => Err(invalid_argument_error(
             "decision must be \"commit\" or \"abort\"",
         )),
     }
-}
-
-pub(crate) fn outcome_name(outcome: zova::PreparedOutcome) -> String {
-    match outcome {
-        zova::PreparedOutcome::Prepared => "prepared",
-        zova::PreparedOutcome::Committed => "committed",
-        zova::PreparedOutcome::Aborted => "aborted",
-        _ => "unknown",
-    }
-    .to_owned()
 }
 
 pub(crate) fn members(values: Vec<NativePreparedMember>) -> Result<Vec<zova::PreparedMember>> {
@@ -72,10 +62,10 @@ pub(crate) fn members(values: Vec<NativePreparedMember>) -> Result<Vec<zova::Pre
         .collect()
 }
 
-impl From<zova::Resolution> for NativePreparedResolution {
-    fn from(resolution: zova::Resolution) -> Self {
+impl From<zova::PreparedResolution> for NativePreparedResolution {
+    fn from(resolution: zova::PreparedResolution) -> Self {
         Self {
-            outcome: outcome_name(resolution.outcome),
+            outcome: resolution.outcome.name().to_owned(),
             recorded: resolution.recorded,
         }
     }

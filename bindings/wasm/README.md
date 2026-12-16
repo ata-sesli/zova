@@ -115,7 +115,8 @@ number in `statusCode`; `ZovaWasmError` and `statusCode` remain as deprecated
 aliases, but `status` is now the number. `ZOVA_BUSY` means another owner is active: wait for it to close,
 then retry with a bounded delay. Worker termination releases locks asynchronously;
 do not spin or try to steal them. `ZOVA_CANT_OPEN` can indicate missing storage or
-locking support. Invalid names produce `ZOVA_INVALID_ARGUMENT`.
+locking support. Invalid names produce `ZOVA_INVALID_ARGUMENT`. `UnknownCodeError`
+is raised, and `"unknown(<code>)"` returned, as in native `zova-js`.
 
 Format/schema errors are not a request to recreate or delete the database.
 Opening never migrates; `ZOVA_MIGRATION_REQUIRED` means an older stored format
@@ -564,6 +565,7 @@ name is missing from the first column.
 | `packageVersion`, `formatVersion`, `sqliteVersion` | same constants |
 | `abiVersion`, `abiVersionParts` | async functions |
 | `ZovaError` (`code`, `status`) | same; `ZovaWasmError` and `statusCode` are deprecated aliases |
+| `UnknownCodeError` (`what`, `rawCode`) | same |
 | `Database.create(path)`, `Database.open(path, { readOnly, busyTimeoutMs })`, `createWithOptions` | `openPersistent(name, options)` opens a name or creates it |
 | `createMemory` | same, with `{ pageSize }` |
 | `Database.openForExtensionUpgrade` | `openPersistentForExtensionUpgrade` |

@@ -345,6 +345,7 @@ impl Status {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     Zova {
         status: Status,
@@ -356,9 +357,24 @@ pub enum Error {
     },
     NonUtf8Path,
     InvalidUtf8Text,
+    /// The native call completed, but its result holds a code this binding
+    /// does not know, from a newer native library: `code` is the number and
+    /// `what` names its kind. It is not a failure of the operation: what the
+    /// call changed stays changed. [`Error::status`] is `None`.
+    UnknownCode {
+        what: &'static str,
+        code: i64,
+    },
 }
 
 impl Error {
+    pub(crate) fn unknown_code(what: &'static str, code: impl Into<i64>) -> Self {
+        Self::UnknownCode {
+            what,
+            code: code.into(),
+        }
+    }
+
     pub(crate) fn from_status(code: i32, message: Option<String>) -> Self {
         let status = Status::from_raw(code);
         Self::Zova {
@@ -396,6 +412,10 @@ impl fmt::Display for Error {
             Self::InteriorNul { context } => write!(f, "{context} contains an interior NUL byte"),
             Self::NonUtf8Path => write!(f, "path is not valid UTF-8"),
             Self::InvalidUtf8Text => write!(f, "SQL text column is not valid UTF-8"),
+            Self::UnknownCode { what, code } => write!(
+                f,
+                "unknown {what} code {code} from the native library; the native call completed"
+            ),
         }
     }
 }
@@ -404,7 +424,28 @@ impl std::error::Error for Error {}
 
 #[cfg(test)]
 mod tests {
-    use super::Status;
+    use super::{Error, Status};
+
+    #[test]
+    fn an_unknown_status_stays_an_error_with_its_number() {
+        for code in [-91, 999] {
+            let error = Error::from_status(code, None);
+            assert_eq!(error.status(), Some(Status::Unknown(code)));
+            assert_eq!(error.status().unwrap().raw(), code);
+            assert!(!crate::is_definitely_not_prepared(&error));
+        }
+    }
+
+    #[test]
+    fn an_unknown_code_is_no_operation_failure() {
+        let error = Error::unknown_code("prepared outcome", 77u32);
+        assert_eq!(error.status(), None);
+        assert!(!crate::is_definitely_not_prepared(&error));
+        assert_eq!(
+            error.to_string(),
+            "unknown prepared outcome code 77 from the native library; the native call completed"
+        );
+    }
 
     /// Every status the ABI names has a variant, and both mappings agree.
     #[test]

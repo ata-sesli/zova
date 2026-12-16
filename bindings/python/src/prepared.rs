@@ -12,22 +12,13 @@ pub(crate) fn xid(bytes: &[u8]) -> PyResult<zova_rust::PreparedXid> {
         .map_err(|_| PyValueError::new_err("a prepared-transaction id is 16 bytes"))
 }
 
-pub(crate) fn decision(value: &str) -> PyResult<zova_rust::Decision> {
+pub(crate) fn decision(value: &str) -> PyResult<zova_rust::PreparedDecision> {
     match value {
-        "commit" => Ok(zova_rust::Decision::Commit),
-        "abort" => Ok(zova_rust::Decision::Abort),
+        "commit" => Ok(zova_rust::PreparedDecision::Commit),
+        "abort" => Ok(zova_rust::PreparedDecision::Abort),
         _ => Err(PyValueError::new_err(
             "decision must be 'commit' or 'abort'",
         )),
-    }
-}
-
-pub(crate) fn outcome_name(outcome: zova_rust::PreparedOutcome) -> &'static str {
-    match outcome {
-        zova_rust::PreparedOutcome::Prepared => "prepared",
-        zova_rust::PreparedOutcome::Committed => "committed",
-        zova_rust::PreparedOutcome::Aborted => "aborted",
-        _ => "unknown",
     }
 }
 
@@ -73,10 +64,10 @@ impl PyPreparedResolution {
     }
 }
 
-impl From<zova_rust::Resolution> for PyPreparedResolution {
-    fn from(resolution: zova_rust::Resolution) -> Self {
+impl From<zova_rust::PreparedResolution> for PyPreparedResolution {
+    fn from(resolution: zova_rust::PreparedResolution) -> Self {
         Self {
-            outcome: outcome_name(resolution.outcome),
+            outcome: resolution.outcome.name(),
             recorded: resolution.recorded,
         }
     }
@@ -122,7 +113,8 @@ impl From<zova_rust::PreparedTransaction> for PyPreparedTransaction {
 /// that nothing was prepared. When False, the transaction may be prepared:
 /// ask `Database.prepared_outcome`. It speaks only about the attempt that
 /// raised the error: repeating an uncertain prepare raises `ZOVA_MISUSE`,
-/// although the first attempt may be durable.
+/// although the first attempt may be durable. Pass it no other call's
+/// error: `ZOVA_BUSY` from `Database.prepared_outcome` is not a no vote.
 #[pyfunction]
 pub(crate) fn is_definitely_not_prepared(error: &Bound<'_, PyAny>) -> bool {
     let Ok(status) = error.getattr("status").and_then(|s| s.extract::<i32>()) else {

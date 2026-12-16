@@ -107,11 +107,11 @@ fn enable_and_disable_replication_on_a_cwal_set() {
     db.exec("create table rows(x); insert into rows values (1)")
         .unwrap();
     db.disable_replication().unwrap();
-    db.enable_replication(ReplicationOptions {
-        policy: ReplicationPolicy::Retain,
-        copy_lag_limit_bytes: 1 << 20,
-        ..ReplicationOptions::default()
-    })
+    db.enable_replication(
+        ReplicationOptions::default()
+            .policy(ReplicationPolicy::Retain)
+            .copy_lag_limit_bytes(1 << 20),
+    )
     .unwrap();
     // An enabled set is left as it is, and stays writable.
     db.enable_replication(ReplicationOptions::default())
@@ -165,16 +165,13 @@ fn producer_cuts_envelopes_and_remint_starts_a_new_history() {
     }
     db.exec("create table rows(x); insert into rows values (1)")
         .unwrap();
-    db.enable_replication(ReplicationOptions {
-        min_cut_interval_ms: 5,
-        ..ReplicationOptions::default()
-    })
-    .unwrap();
-    db.set_replication_options(ReplicationOptions {
-        policy: ReplicationPolicy::Retain,
-        min_cut_interval_ms: 5,
-        ..ReplicationOptions::default()
-    })
+    db.enable_replication(ReplicationOptions::default().min_cut_interval_ms(5))
+        .unwrap();
+    db.set_replication_options(
+        ReplicationOptions::default()
+            .policy(ReplicationPolicy::Retain)
+            .min_cut_interval_ms(5),
+    )
     .unwrap();
     let status = db.replication_status().unwrap();
     assert!(status.enabled && !status.producer_running && status.invalidation.is_none());
@@ -292,7 +289,7 @@ fn commit_tokens_round_trip_and_name_the_history() {
     db.exec("begin; insert into rows values (2)").unwrap();
     assert_eq!(
         db.commit_token().unwrap_err().status(),
-        Some(Status::Misuse)
+        Some(Status::ObjectTransactionActive)
     );
     db.exec("commit").unwrap();
 }
@@ -329,11 +326,8 @@ fn export_ship_wait_acknowledge_and_promote() {
         db.export_bootstrap(&bootstrap, None).unwrap_err().status(),
         Some(Status::Misuse)
     );
-    db.enable_replication(ReplicationOptions {
-        min_cut_interval_ms: 5,
-        ..ReplicationOptions::default()
-    })
-    .unwrap();
+    db.enable_replication(ReplicationOptions::default().min_cut_interval_ms(5))
+        .unwrap();
     assert_eq!(
         db.export_bootstrap(&bootstrap, Some("a\0b"))
             .unwrap_err()

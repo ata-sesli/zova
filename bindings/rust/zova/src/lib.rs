@@ -28,6 +28,7 @@ mod prepared;
 mod progress;
 mod replication;
 mod shared;
+mod sized;
 mod sql_function;
 mod statement;
 mod store_view;
@@ -78,8 +79,8 @@ pub use object::{
 pub use object::{ObjectSeekableReader, OwnedObjectSeekableReader};
 pub use pool::{Pool, PoolOptions, PoolReader, PoolSubscription, PoolWriter};
 pub use prepared::{
-    is_definitely_not_prepared, Decision, PreparedMember, PreparedOutcome, PreparedTransaction,
-    PreparedXid, Resolution, Scope,
+    is_definitely_not_prepared, PreparableScope, PreparedDecision, PreparedMember, PreparedOutcome,
+    PreparedResolution, PreparedTransaction, PreparedXid,
 };
 pub use progress::{Progress, ProgressMember, ProgressPhase};
 pub use replication::{

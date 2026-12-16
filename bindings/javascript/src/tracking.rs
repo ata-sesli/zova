@@ -6,6 +6,7 @@ use napi_derive::napi;
 
 use crate::database::NativeDatabase;
 use crate::error::{invalid_argument_error, zova_error};
+use crate::names;
 
 /// A key or row value: null, a 64-bit integer, a float, text or bytes.
 pub type NativeTrackingValue = Option<Either4<BigInt, f64, String, Uint8Array>>;
@@ -67,7 +68,9 @@ pub struct NativeTrackingConsumerStatus {
     pub name: String,
     pub revision: f64,
     pub lag: f64,
-    #[napi(ts_type = "\"key_budget\" | \"byte_budget\" | \"lag_limit\" | \"lease\" | null")]
+    #[napi(
+        ts_type = "\"key_budget\" | \"byte_budget\" | \"lag_limit\" | \"lease\" | `unknown(${number})` | null"
+    )]
     pub expiry: Option<String>,
     pub stale: bool,
 }
@@ -144,16 +147,7 @@ pub(crate) fn revision(value: f64) -> Result<i64> {
 }
 
 pub(crate) fn expiry_name(expiry: Option<zova::TrackingExpiry>) -> Option<String> {
-    expiry.map(|e| {
-        match e {
-            zova::TrackingExpiry::KeyBudget => "key_budget",
-            zova::TrackingExpiry::ByteBudget => "byte_budget",
-            zova::TrackingExpiry::LagLimit => "lag_limit",
-            zova::TrackingExpiry::Lease => "lease",
-            _ => "unknown",
-        }
-        .to_owned()
-    })
+    expiry.map(names::tracking_expiry)
 }
 
 fn value(value: zova::TrackingValue) -> NativeTrackingValue {
@@ -178,7 +172,7 @@ impl From<zova::TrackingPage> for NativeTrackingPage {
                             (Some(values.into_iter().map(value).collect()), false)
                         }
                         zova::TrackingRow::Deleted => (None, true),
-                        _ => (None, false),
+                        zova::TrackingRow::NotRead => (None, false),
                     };
                     NativeTrackingEntry {
                         revision: entry.revision as f64,
@@ -289,7 +283,9 @@ impl NativeDatabase {
             .map_err(zova_error)
     }
 
-    #[napi(ts_return_type = "\"key_budget\" | \"byte_budget\" | \"lag_limit\" | \"lease\" | null")]
+    #[napi(
+        ts_return_type = "\"key_budget\" | \"byte_budget\" | \"lag_limit\" | \"lease\" | `unknown(${number})` | null"
+    )]
     pub fn tracking_consumer_expiry(
         &self,
         table: String,
