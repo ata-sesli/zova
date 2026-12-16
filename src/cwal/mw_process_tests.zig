@@ -2055,6 +2055,62 @@ fn liveCheckpoint(s: *Scenario) !void {
     try expectRecovery(s, d, .refuses, &before, null);
 }
 
+/// K2, stopped earlier: the checkpoint has read t1's head and scanned the
+/// read marks, and has not recorded how far it will copy. A recovery that
+/// ran now would put m1's head back under it. A read that then opens there
+/// finds its cut unchanged, yet the checkpoint copies past it, what t9 wrote
+/// where t1 was. `snapshot`: the read opens a snapshot, as it does beside
+/// t3's window on m0 and m2; otherwise it pins m1 normally. m1 is padded, so
+/// the WAL has frames before t1, on other pages.
+fn scannedCheckpoint(comptime snapshot: bool) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const d = try s.proc("d", .{ .wait_ms = 300 });
+            s.note("pad m1: {?s}", .{d.call("pad 1", .{})});
+            const b = try s.proc("b", .{ .env = &.{.{ "CWAL_PAUSE", "write-m2" }} });
+            const r = try s.proc("q", .{ .role = .reader });
+            const before = try deadCommit(s, d, .intact);
+            const o = try stopCheckpoint(s, .stop_scanned);
+            const start = try WalIndex.of(s, "before the recovery");
+            var kept: Kept = .{};
+            const res = kept.of(d.begin(8, 2, 1, 'd'));
+            s.note("d begin during the checkpoint: {s}", .{res});
+            d.abort();
+            if (isOk(res)) {
+                s.violation("KILL recovery ran beside a checkpoint", .{});
+                if (snapshot) {
+                    _ = b.begin(3, 0, 5, 'd');
+                    _ = b.put(0, 0);
+                    _ = b.put(2, 0);
+                    b.commitAsync();
+                    if (!b.reached("write-m2")) s.violation("HARNESS t3 did not reach write-m2", .{});
+                }
+                s.note("r begin: {?s}", .{r.begin(50, 0, 0, null)});
+                var k: Kept = .{};
+                const row = k.of(r.get(1, 1));
+                _ = d.begin(9, 0, 2, 'd');
+                _ = d.put(1, 0);
+                s.note("t9 commit: {?s}", .{d.commit(15_000)});
+                continueCheckpoint(s, o);
+                const log = r.call("top 1", .{});
+                s.note("r at the restored header: row {s}, then log {?s}", .{ row, log });
+                if (!eq(log, "ok 0")) s.violation("KILL m1 moved under r: log {?s}", .{log});
+                r.abort();
+                if (snapshot) {
+                    b.go("write-m2");
+                    s.note("t3 commit: {?s}", .{b.commitDone(15_000)});
+                }
+                return;
+            }
+            if (!eq(res, "err Busy")) s.violation("KILL d begin: {s}", .{res});
+            const w = try WalIndex.of(s, "after d's begin");
+            if (w.mx != start.mx) s.violation("KILL the head moved under the checkpoint", .{});
+            continueCheckpoint(s, o);
+            try expectRecovery(s, d, .refuses, &before, null);
+        }
+    }.run;
+}
+
 /// K3: the dead commit shrank m1, and the checkpoint died right after it
 /// cut the database file. Every page it copied has an earlier frame. The
 /// page it cut off, half of a kept row, has none.
@@ -3056,6 +3112,8 @@ test "mw K1 an outside checkpoint of a dead commit is killed (#416)" {
 
 test "mw K2 fence recovery beside a live checkpoint from outside (#416)" {
     try directed("K2 live checkpoint", 3, liveCheckpoint, &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
+    try directed("K2 scanned checkpoint", 3, scannedCheckpoint(false), &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
+    try directed("K2 scanned checkpoint, snapshot read", 3, scannedCheckpoint(true), &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
 }
 
 test "mw K3 an outside checkpoint of a dead commit cut the file (#416)" {
