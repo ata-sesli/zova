@@ -60,17 +60,16 @@ mod tests {
 
     #[test]
     fn an_unknown_code_is_no_invalid_argument() {
-        let error = zova_error(zova::Error::UnknownCode {
-            what: "prepared outcome",
-            code: 77,
-        });
-        assert_eq!(
-            error.reason,
-            format!(
-                "{ERROR_PREFIX}:0:ZOVA_UNKNOWN_CODE:prepared outcome:77:unknown prepared outcome \
-                 code 77 from the native library; the native call completed"
-            )
-        );
+        for what in ["prepared outcome", "prepared token state"] {
+            let error = zova_error(zova::Error::UnknownCode { what, code: 77 });
+            assert_eq!(
+                error.reason,
+                format!(
+                    "{ERROR_PREFIX}:0:ZOVA_UNKNOWN_CODE:{what}:77:unknown {what} code 77 from \
+                     the native library; the native call completed"
+                )
+            );
+        }
     }
 
     #[test]
