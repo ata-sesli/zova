@@ -675,7 +675,11 @@ fn chain(rounds_each: usize, count_early: bool) !void {
 
 test "processes: a coordinator's prepares survive kills, two failovers and two enables over open prepares, and every decision holds" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try chain(6, false);
+    chain(6, false) catch |err| {
+        // A ReleaseSafe CI log names no error otherwise.
+        std.debug.print("chain failed: {t}\n", .{err});
+        return err;
+    };
 }
 
 test "processes: a vote counted before the standby received it, and prepares a promotion drops, are caught" {
