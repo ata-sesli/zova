@@ -260,13 +260,26 @@ next write after a full backfill.
     the value belongs to this index: it is the window's saved header, or the
     empty one of the dead commit's own WAL restart. Not for a single-member
     commit: the raised value makes the next read finish it.
+  - A rebuild writes the header before `nBackfillAttempted`. One that dies in
+    between, over an index made anew, leaves a 0 that says nothing. An index
+    can be made anew while the set is open: opens hold the gate until every
+    member is mapped, but a handle that attaches a store late
+    (`attachMember`, also from `recoverFence`) maps its index outside it. A
+    checkpoint from outside can then set the read marks, and the value, so
+    neither shows this. The header does: a rebuild writes change counter 0,
+    each commit raises it, and no commit follows the dead one on its member.
+    While the first header copy has counter 0 and counts the dead frames, or
+    is not valid, the value is not known (`attemptedKnown`): recovery, in a
+    live set and a closed one, compares every frame the header counts, and a
+    snapshot at the saved header does not open until a check passed. The
+    check is recorded by setting the counter to 1 (`vouchRebuilt`).
   - An unchanged rewrite can look like a copy: recovery then refuses a set
     that has no damage. In a live set it needs a torn header, a reader that
     died between SQLite's rebuild and that step, and a commit whose lowest
-    page without an earlier frame is unchanged. Recovery of a set with no
-    live handle always compares, so there any header will do
-    (`takenForCopy` in the tests; counts in
-    cwal-fence-recovery-416-qualification.md).
+    page without an earlier frame is unchanged; or an index made anew, as
+    above, and such a commit. Recovery of a set with no live handle always
+    compares, so there any header will do (`takenForCopy` in the tests;
+    counts in cwal-fence-recovery-416-qualification.md).
 - **N3:** a transaction that holds `R[s]` SH and finds the member's
   wal-index needing a rebuild is refused with `SQLITE_BUSY_RECOVERY`; the
   engine rebuilds outside the transaction and restarts the begin, at most 8

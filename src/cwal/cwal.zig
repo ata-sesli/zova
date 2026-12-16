@@ -330,7 +330,11 @@ pub const fault = struct {
     /// "no-cut-check" (a database file cut short goes unnoticed). A rebuild
     /// in a dead commit's window (#416): "rebuild-forgets" (the raised value
     /// stays), "rebuild-keeps-solo" (restored for a single-member commit
-    /// too), "rebuild-any-index" (restored from an index made anew). The
+    /// too), "rebuild-any-index" (restored from an index made anew),
+    /// "unfinished-rebuild-trusted" (recovery takes the value of one whose
+    /// rebuild may have died before it wrote it), "unfinished-rebuild-read"
+    /// (a snapshot opens on it), "rebuild-no-vouch" (the header does not
+    /// record that the value was checked). The
     /// comparison with the database file (#416): "whole-page-only" (a page
     /// copied in part counts as not copied), "read-error-differs" (so does
     /// one that cannot be read).
@@ -2410,8 +2414,9 @@ fn backfilledPast(head: ?ShmHead, wal_fd: c_int, keep: i64) Error!bool {
 /// frames past byte offset keep. SQLite sets nBackfillAttempted before the
 /// first copy. Only a WAL restart lowers it, with new salts, and recovery,
 /// after its check; a rebuild sets it to the last frame. Not known without
-/// a valid header for this WAL, or in an index made anew whose rebuild died
-/// between the header and that value: its read marks are still 0.
+/// a valid header for this WAL, or in an index made anew whose rebuild may
+/// have died between the header and that value: its read marks are still 0,
+/// or a checkpoint that died as well has set them (`attemptedKnown`).
 fn noneAttemptedPast(head: ?ShmHead, wal_fd: c_int, keep: i64) bool {
     const shm = head orelse return false;
     if (!hdrValid(shm[0..48], shm[0..48]) or std.mem.readInt(u32, shm[108..112], native_endian) == 0) return false;
@@ -2419,7 +2424,9 @@ fn noneAttemptedPast(head: ?ShmHead, wal_fd: c_int, keep: i64) bool {
     if (libc.pread(wal_fd, &header, header.len, 0) != header.len) return false;
     if (!std.mem.eql(u8, shm[32..40], header[16..24])) return false;
     const frame_size: i64 = wal_frame_header_size + @as(i64, std.mem.readInt(u32, header[8..12], .big));
-    return std.mem.readInt(u32, shm[128..132], native_endian) <= @divTrunc(keep - wal_header_size, frame_size);
+    const kept: u32 = @intCast(@divTrunc(keep - wal_header_size, frame_size));
+    if (!attemptedKnown(shm[0..48], kept) and !fault.mutated("unfinished-rebuild-trusted")) return false;
+    return std.mem.readInt(u32, shm[128..132], native_endian) <= kept;
 }
 
 /// A member's commit marker as SQLite sees the file (database plus valid
@@ -2965,6 +2972,30 @@ fn publishedSince(live: *const [48]u8, saved: *const [48]u8) bool {
     const mx = hdrMx(live);
     if (mx == 0) return false;
     return !hdrSaltsEqual(live, saved) or mx > hdrMx(saved);
+}
+
+/// Whether nBackfillAttempted can be trusted about the frames past `end` of
+/// a dead or fenced commit, from the first copy of the wal-index header.
+/// A rebuild replaces the header before it sets the value, so one that died
+/// in between, over an index made anew, leaves a 0 that says nothing. This
+/// can happen while the set is open: a handle that attaches a store late
+/// (`attachMember`) maps its wal-index outside the gate.
+///
+/// SQLite writes the first copy last, and a new index is all zeros. A
+/// rebuild's header has change counter 0; each commit raises the counter,
+/// and the commit in question is the member's last one. So counter 0 with
+/// frames past `end` is a rebuild that nobody has checked yet, whatever the
+/// read marks and the value are by now. `vouchRebuilt` records the check.
+///
+/// A commit after an unfinished rebuild raises the counter over a 0 that
+/// nobody wrote. If that commit dies, its own `end` is past every frame the
+/// rebuild saw, and a checkpoint that copies a later one sets the value
+/// first, so 0 is then right. A counter that wraps to 0 costs a comparison.
+/// Not covered: a write from outside the protocol on top of the dead commit,
+/// which the write-lock pin keeps out only while a live handle has it.
+fn attemptedKnown(first: *const [48]u8, end: u32) bool {
+    if (!hdrValid(first, first)) return false;
+    return std.mem.readInt(u32, first[8..12], native_endian) != 0 or hdrMx(first) <= end;
 }
 
 /// Whether a wal-index header is one SQLite accepts (walIndexTryHdr): both
@@ -6960,6 +6991,17 @@ pub const Conn = struct {
                 conn.stats.snapshot_retries += 1;
                 return error.Retry;
             }
+            // SQLite compared the cut with nBackfillAttempted, which a
+            // rebuild that died may not have written.
+            if (conn.cut_win & slotBit(m) != 0 and !fault.mutated("unfinished-rebuild-read")) {
+                const first = conn.firstHeader(m) orelse return error.ProtocolViolation;
+                if (!attemptedKnown(&first, hdrMx(&conn.cut[m]))) {
+                    conn.log("snapshot member {d}: rebuilt index not checked", .{m});
+                    conn.failed_open = @intCast(m);
+                    conn.stats.snapshot_retries += 1;
+                    return error.Retry;
+                }
+            }
         }
         if (conn.ckpt_race) return error.Retry;
         for (0..max_members) |m| {
@@ -7023,7 +7065,38 @@ pub const Conn = struct {
         var live: [48]u8 = undefined;
         if (!(readHeaderCopies(f, &live) orelse false)) return false;
         const end = if (hdrSaltsEqual(&live, saved)) hdrMx(saved) else 0;
-        return conn.undoAttempted(m, end, if (end == 0) wal_header_size else frameEnd(saved)) catch false;
+        if (!(conn.undoAttempted(m, end, if (end == 0) wal_header_size else frameEnd(saved)) catch false)) return false;
+        return attemptedKnown(&live, end) or conn.vouchRebuilt(m);
+    }
+
+    /// Record that m's nBackfillAttempted was checked since SQLite rebuilt
+    /// the wal-index: set the change counter of the live header, 0 after a
+    /// rebuild, to 1 (`attemptedKnown`). The caller holds R[m] EX and
+    /// SQLite's checkpoint lock, or the locks of the rebuild. A death
+    /// between the copies makes the next user rebuild, unchecked again.
+    /// For a connection that has the old header this is a commit that
+    /// changed nothing: it drops its page cache and reads again.
+    fn vouchRebuilt(conn: *Conn, m: usize) bool {
+        if (fault.mutated("rebuild-no-vouch")) return true;
+        const f = conn.walWriteLock(m, 0) catch return false;
+        var h: [48]u8 = undefined;
+        if (!(readHeaderCopies(f, &h) orelse false)) return false;
+        std.mem.writeInt(u32, h[8..12], 1, native_endian);
+        hdrSeal(&h);
+        const shm = shmOf(f) orelse return false;
+        for (h, 0..) |byte, k| shm[48 + k] = byte;
+        realMethods(f).xShmBarrier.?(f.real);
+        for (h, 0..) |byte, k| shm[k] = byte;
+        realMethods(f).xShmBarrier.?(f.real);
+        return true;
+    }
+
+    /// The first copy of m's wal-index header; null before it is mapped.
+    fn firstHeader(conn: *Conn, m: usize) ?[48]u8 {
+        const shm = shmOf(conn.member_db[m] orelse return null) orelse return null;
+        var h: [48]u8 = undefined;
+        for (&h, 0..) |*byte, i| byte.* = shm[i];
+        return h;
     }
 
     /// Before m goes back to frame `end` (WAL offset `start`) of a torn
@@ -7039,7 +7112,9 @@ pub const Conn = struct {
     /// `close`). A connection outside the protocol may have, with a passive
     /// checkpoint:
     /// - SQLite sets nBackfillAttempted before the first copy. At or below
-    ///   `end`, none was made. A wal-index rebuild raises it too.
+    ///   `end`, none was made. A wal-index rebuild raises it too, but one
+    ///   that died first leaves a value that says nothing: then every frame
+    ///   the header counts is compared (`attemptedKnown`).
     /// - A checkpoint that finished set nBackfill past `end`.
     /// - One that died before is found by its copies
     ///   (`tornPageCheckpointed`), and by the database file if it cut the
@@ -7052,8 +7127,19 @@ pub const Conn = struct {
         const value = @atomicLoad(u32, attempted, .seq_cst);
         const backfill: *u32 = @ptrFromInt(@intFromPtr(attempted) - 128 + 96);
         if (@atomicLoad(u32, backfill, .seq_cst) > end and !fault.mutated("fence-no-backfill-check")) return false;
-        if (value <= end) return true;
-        if (!fault.mutated("attempted-unchecked") and try conn.tornFramesCopied(m, start, value)) {
+        var last = value;
+        const first = conn.firstHeader(m) orelse return false;
+        if (!attemptedKnown(&first, end) and !fault.mutated("unfinished-rebuild-trusted")) {
+            // One copy is whole, whoever died writing the other.
+            const shm = shmOf(conn.member_db[m].?) orelse return false;
+            var second: [48]u8 = undefined;
+            for (&second, 0..) |*byte, i| byte.* = shm[48 + i];
+            const whole = if (hdrValid(&first, &first)) &first else &second;
+            if (!hdrValid(whole, whole)) return false;
+            last = @max(value, hdrMx(whole));
+        }
+        if (last <= end) return true;
+        if (!fault.mutated("attempted-unchecked") and try conn.tornFramesCopied(m, start, last)) {
             conn.log("member {d}: a torn commit's frames were copied, nBackfillAttempted stays {d}", .{ m, value });
             return false;
         }
@@ -7061,7 +7147,7 @@ pub const Conn = struct {
         // First: a death between the two must not leave a value that says
         // nothing was copied.
         if (!fault.mutated("fence-keep-backfill")) @atomicStore(u32, backfill, 0, .seq_cst);
-        if (!fault.mutated("no-attempted-rollback")) @atomicStore(u32, attempted, end, .seq_cst);
+        if (value > end and !fault.mutated("no-attempted-rollback")) @atomicStore(u32, attempted, end, .seq_cst);
         conn.log("member {d}: nBackfillAttempted {d} -> {d}", .{ m, value, end });
         return true;
     }
@@ -7087,7 +7173,8 @@ pub const Conn = struct {
     /// rebuild writes a header that counts the dead commit's frames, and an
     /// index made anew is all zeros (`walIndexRecover`, `walRestartHdr`,
     /// `unixLockSharedMemory` in sqlite3.c). At or below the end in that
-    /// copy, it says that no checkpoint copied the commit.
+    /// copy, it says that no checkpoint copied the commit. The header then
+    /// records that (`vouchRebuilt`).
     ///
     /// Not for a single-member commit, which is finished, not rolled back:
     /// the raised value makes the next read do it (`healFailedOpen`).
@@ -7110,6 +7197,7 @@ pub const Conn = struct {
         if (start.attempted > end or @atomicLoad(u32, attempted, .seq_cst) <= end) return;
         test_delay.hitm("rebuild-kept-m", m);
         @atomicStore(u32, attempted, end, .seq_cst);
+        _ = conn.vouchRebuilt(m);
     }
 
     /// Whether a checkpoint of m's WAL up to frame `last` copied a page of

@@ -2109,11 +2109,85 @@ fn remadeIndex(s: *Scenario) !void {
     try expectRecovery(s, d, .refuses, &before, null);
 }
 
+/// How far a rebuild of an index made anew got before it died (K9), and
+/// what happened to the index since.
+const Unfinished = enum {
+    /// The second header copy is written, the first is still zeros.
+    one_copy,
+    /// Both are; nBackfillAttempted and the read marks are still 0.
+    header,
+    /// Then another checkpoint from outside set the read marks, and died
+    /// before it set nBackfillAttempted.
+    marked,
+    /// Or a reader at the cut held it back, and it set nBackfillAttempted
+    /// to the saved end.
+    limited,
+};
+
+/// K9: make m1's wal-index anew as in K6, but with a rebuild that died
+/// before it set nBackfillAttempted. SQLite calls nothing in between, so
+/// this writes the state over a finished rebuild. `end`: the saved end.
+fn leaveUnfinished(s: *Scenario, state: Unfinished, end: u32) !void {
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db-shm", .{s.dir}, 0);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    const zeros: [4096]u8 = @splat(0);
+    for (0..8) |i| if (std.c.pwrite(fd, &zeros, zeros.len, @intCast(i * zeros.len)) != zeros.len) return error.WriteFailed;
+    const o = try s.proc("o", .{ .role = .reader, .wait_ms = 300, .env = unhealed });
+    s.note("o reads: {?s}", .{o.read()});
+    o.kill();
+    var head: [136]u8 = undefined;
+    if (std.c.pread(fd, &head, head.len, 0) != head.len) return error.ReadFailed;
+    const native = @import("builtin").cpu.arch.endian();
+    if (!std.mem.eql(u8, head[0..48], head[48..96]) or std.mem.readInt(u32, head[8..12], native) != 0) s.violation("HARNESS not a rebuilt header", .{});
+    @memset(head[96..120], 0);
+    @memset(head[128..136], 0);
+    if (state == .one_copy) @memset(head[0..48], 0);
+    if (state == .marked or state == .limited) {
+        head[104..108].* = head[16..20].*;
+        @memset(head[108..120], 0xff);
+    }
+    if (state == .limited) {
+        std.mem.writeInt(u32, head[104..108], end, native);
+        std.mem.writeInt(u32, head[96..100], end, native);
+        std.mem.writeInt(u32, head[128..132], end, native);
+    }
+    if (std.c.pwrite(fd, &head, head.len, 0) != head.len) return error.WriteFailed;
+    s.note("a rebuild died: {s}", .{@tagName(state)});
+}
+
+/// K9: the value says that nothing was copied although `pages` were.
+fn unfinishedRebuild(comptime state: Unfinished, comptime pages: u64) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const d = try s.proc("d", .{ .wait_ms = 500 });
+            const q = try s.proc("q", .{ .role = .reader, .wait_ms = 300 });
+            const before = try deadCommit(s, d, if (state == .limited) .backfilled else .intact);
+            const end = if (state == .limited) (try WalIndex.of(s, "before the checkpoint")).attempted else 0;
+            if ((state == .limited) != (end != 0)) s.violation("HARNESS saved end {d}", .{end});
+            if (pages != 0) try killCheckpoint(s, .kill, pages);
+            try leaveUnfinished(s, state, end);
+            const want: Outcome = if (pages == 0) .recovers else .refuses;
+            // Not with one copy: a read would rebuild, and finish.
+            if (state != .one_copy) {
+                if (want == .refuses) expectBusy(s, q, "over the unfinished rebuild") else {
+                    expectView(s, q, "over the unfinished rebuild", &before);
+                    expectView(s, q, "again", &before);
+                }
+            }
+            try expectRecovery(s, d, want, &before, if (state == .limited) 20 else 0);
+        }
+    }.run;
+}
+
 /// K7: pages of 8 KiB, and the checkpoint dies within the first one it
 /// writes: a kernel ends a killed process's write between two pages of its
 /// cache. Half the page is the dead commit's, and no earlier frame has it.
-/// With `closed`, every handle dies too and the next open recovers.
-fn halfPage(comptime closed: bool) fn (*Scenario) anyerror!void {
+/// With `closed`, every handle dies too and the next open recovers. With
+/// `unfinished`, that happens after a rebuild died (K9).
+fn halfPage(comptime then: enum { open, closed, unfinished }) fn (*Scenario) anyerror!void {
     return struct {
         fn run(s: *Scenario) anyerror!void {
             {
@@ -2138,7 +2212,8 @@ fn halfPage(comptime closed: bool) fn (*Scenario) anyerror!void {
             try killCheckpoint(s, .kill_half, 1);
             const w = try WalIndex.of(s, "after the checkpoint died");
             if (w.attempted != w.mx or w.backfill != 0) s.violation("HARNESS the checkpoint did not die copying", .{});
-            if (!closed) return expectRecovery(s, d, .refuses, &before, null);
+            if (then == .open) return expectRecovery(s, d, .refuses, &before, null);
+            if (then == .unfinished) try leaveUnfinished(s, .marked, 0);
             d.kill();
             const n = try s.proc("n", .{ .wait_ms = 500, .wait_ready = false });
             const open = n.reply(15_000);
@@ -3258,13 +3333,25 @@ test "mw K6 a wal-index made anew over a copied dead commit (#416)" {
     try directed("K6 remade index", 3, remadeIndex, &.{.declared}, &.{.{ .mode = .declared, .mutate = "rebuild-any-index" }});
 }
 
+test "mw K9 a rebuild of a wal-index made anew is killed over a dead commit (#416)" {
+    const recovery: []const Run = &.{.{ .mode = .declared, .mutate = "unfinished-rebuild-trusted" }};
+    const either: []const Run = &.{ .{ .mode = .declared, .mutate = "unfinished-rebuild-trusted" }, .{ .mode = .declared, .mutate = "unfinished-rebuild-read" } };
+    try directed("K9 one header copy", 3, unfinishedRebuild(.one_copy, 1), &.{.declared}, recovery);
+    try directed("K9 header only", 3, unfinishedRebuild(.header, 1), &.{.declared}, either);
+    try directed("K9 read marks set", 3, unfinishedRebuild(.marked, 1), &.{.declared}, either);
+    try directed("K9 half a page, closed set", 3, halfPage(.unfinished), &.{.declared}, recovery);
+    try directed("K9 limited checkpoint", 3, unfinishedRebuild(.limited, 3), &.{.declared}, either);
+    try directed("K9 header only, nothing copied", 3, unfinishedRebuild(.header, 0), &.{.declared}, &.{.{ .mode = .declared, .mutate = "rebuild-no-vouch" }});
+    try directed("K9 limited checkpoint, nothing copied", 3, unfinishedRebuild(.limited, 0), &.{.declared}, &.{});
+}
+
 test "mw K3 an outside checkpoint of a dead commit cut the file (#416)" {
     try directed("K3 cut file", 3, cutFile, &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-cut-check" }});
 }
 
 test "mw K7 an outside checkpoint of a dead commit is killed within a page (#416)" {
-    try directed("K7 half a page", 3, halfPage(false), &.{.declared}, &.{.{ .mode = .declared, .mutate = "whole-page-only" }});
-    try directed("K7 half a page, closed set", 3, halfPage(true), &.{.declared}, &.{.{ .mode = .declared, .mutate = "whole-page-only" }});
+    try directed("K7 half a page", 3, halfPage(.open), &.{.declared}, &.{.{ .mode = .declared, .mutate = "whole-page-only" }});
+    try directed("K7 half a page, closed set", 3, halfPage(.closed), &.{.declared}, &.{.{ .mode = .declared, .mutate = "whole-page-only" }});
 }
 
 test "mw K8 recovery cannot read the database file (#416)" {
