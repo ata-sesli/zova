@@ -1,5 +1,5 @@
 //! Replication enabled while prepared transactions are outstanding (#416,
-//! decision 6), in the only build that allows it before R5 (#418). An enable
+//! decision 6). An enable
 //! checks every prepare first and carries its hold along; the writer open
 //! after the commit point gives each prepare file the identities its stores
 //! have in the new history, one atomic replacement per file. A crash, a

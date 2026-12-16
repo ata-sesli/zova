@@ -6,8 +6,8 @@
 //! record that does not continue the open set is never acknowledged; one of
 //! another store than the standby has is never applied.
 //!
-//! Prepares go through the internal API: the public one refuses a
-//! replication-enabled set until R5 (#418). The kills, power losses and
+//! Prepares go through the internal API; prepare_exposure_tests.zig has the
+//! public one. The kills, power losses and
 //! failed writes of the same stream are in src/replication_crash_tests.zig.
 
 const std = @import("std");

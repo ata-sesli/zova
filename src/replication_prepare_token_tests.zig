@@ -6,8 +6,8 @@
 //! replicating set answers `unavailable`, and a set without a source
 //! history `not_replicated`.
 //!
-//! Prepares go through the internal API: the public one refuses a
-//! replication-enabled set until the restrictions are lifted.
+//! Prepares go through the internal API; prepare_exposure_tests.zig has the
+//! public one.
 
 const std = @import("std");
 const testing = std.testing;

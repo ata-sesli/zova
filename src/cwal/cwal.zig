@@ -58,18 +58,6 @@ const libc = struct {
 /// False in every build except CWAL's own tests.
 pub const hooks = @import("cwal_options").test_hooks;
 
-/// Test-only (#416): a replication-enabled set prepares, and replication is
-/// enabled over outstanding prepares, before R5 (#418) lifts both refusals.
-/// On only where build.zig's replicated-prepare modules declare the option;
-/// every other build lacks it, and nothing sets it at run time. A function
-/// evaluated at compile time, so that no build without the bypass emits the
-/// option's name (scripts/check-generated-c.sh). Separate from `hooks`, so
-/// that those tests can run mutations.
-pub fn replicatedPreparesOption() bool {
-    const options = @import("cwal_options");
-    return @hasDecl(options, "replicated_prepares_bypass") and options.replicated_prepares_bypass;
-}
-
 fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) std.fmt.BufPrintError![:0]u8 {
     return std.fmt.bufPrintSentinel(buf, fmt, args, 0);
 }
@@ -313,8 +301,7 @@ pub const fault = struct {
     /// is recorded, #407), "prep-no-store-check" (a resolution writes
     /// members without checking their store identity, #407),
     /// "prep-forget-held-ok" (a forget deletes the outcome record of a
-    /// held id, #410), "prep-replicated-ok" (Zova's prepared-transaction
-    /// calls skip their refusal on a replication-enabled set, #410),
+    /// held id, #410),
     /// "outcome-holds-late" (a lookup reads the holds after the recorded
     /// outcome, so a resolution in between looks like `unknown`, #416),
     /// "outcome-reserved-prepared" (a lookup takes a hold that is only

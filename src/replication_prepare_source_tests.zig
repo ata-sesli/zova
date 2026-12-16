@@ -9,8 +9,8 @@
 //! `.zprep-retired`; the cut that stores an open set without it, or a
 //! writer's open, deletes it.
 //!
-//! Prepares go through the internal API: the public one refuses a
-//! replication-enabled set until R5 (#418).
+//! Prepares go through the internal API; prepare_exposure_tests.zig has the
+//! public one.
 
 const std = @import("std");
 const testing = std.testing;

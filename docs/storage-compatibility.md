@@ -775,9 +775,9 @@ records that state in two places:
   the sidecar first.
 - A membership change cannot remove a slot a prepared transaction writes or
   reads, nor detach one it writes (`Busy`) until the prepare is resolved.
-- CWAL cannot be disabled, replication cannot be enabled and its history
-  cannot be re-minted while a prepared transaction is outstanding (`Misuse`,
-  with a detail naming how many).
+- CWAL cannot be disabled and a replication history cannot be re-minted while
+  a prepared transaction is outstanding (`Misuse`, with a detail naming how
+  many), nor can replication be disabled (`Busy`).
 
 A ZPREP v1 sidecar is little endian and immutable once renamed into place,
 with one exception: enabling replication replaces the store identities, and
