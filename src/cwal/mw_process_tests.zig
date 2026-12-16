@@ -299,6 +299,11 @@ const Child = struct {
             ch.out("ok {d} {d}", .{ LockCount.all, LockCount.ckpt });
             LockCount.all = 0;
             LockCount.ckpt = 0;
+        } else if (std.mem.eql(u8, cmd, "queries")) {
+            // Liveness queries of its begins (`settledCut`) since the last
+            // `queries`.
+            ch.out("ok {d}", .{ch.conn.stats.solo_queries});
+            ch.conn.stats.solo_queries = 0;
         } else if (std.mem.eql(u8, cmd, "sql")) {
             var sb: [512]u8 = undefined;
             const sql = std.fmt.bufPrintSentinel(&sb, "{s}", .{line["sql ".len..]}, 0) catch unreachable;
@@ -2629,6 +2634,143 @@ fn openLocks(s: *Scenario) !void {
 }
 
 // ---------------------------------------------------------------------------
+// R: reads beside a commit that writes a single member (#416)
+// ---------------------------------------------------------------------------
+
+/// t1 alone writes m1 and is killed once it is durable and published, with
+/// its window open: the next begin sees it, whichever kind it is. `first`:
+/// a read-only handle's read, a writer's read, or an optimistic transaction,
+/// whose own write and commit then work.
+fn deadSoloCommit(comptime first: enum { reader, writer, occ }) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "phase2" }} });
+            const b = try s.proc("b", .{});
+            const r = try s.proc("r", .{ .role = .reader });
+            const before = View.of(r.read());
+            _ = a.begin(1, 0, 2, 'd');
+            _ = a.put(1, 0);
+            s.note("t1 commit: {?s}", .{a.commit(3000)});
+            a.kill();
+            if (first == .occ) {
+                s.note("t2 begin: {?s}", .{b.begin(2, 0, 0, 'o')});
+                const got = b.get(1, 0);
+                if (!eq(got, "ok 1")) s.violation("SOLO t2 does not see t1: {?s}", .{got});
+                const put = b.put(1, 0);
+                const done = b.commit(15_000);
+                if (!isOk(put) or !isOk(done)) s.violation("SOLO t2: put {?s}, commit {?s}", .{ put, done });
+            }
+            const seen = View.of(if (first == .writer) b.read() else r.read());
+            s.note("first read: {s}", .{seen.slice()});
+            if (!isOk(seen.slice()) or std.mem.eql(u8, seen.slice(), before.slice())) s.violation("SOLO a read does not see t1: {s}", .{seen.slice()});
+            expectView(s, r, "again", &seen);
+            expectView(s, b, "again", &seen);
+            const q = b.call("queries", .{});
+            _ = b.read();
+            const more = b.call("queries", .{});
+            s.note("queries of b: {?s}, then {?s}", .{ q, more });
+            if (!eq(more, "ok 0")) s.violation("SOLO a query after t1 was finished: {?s}", .{more});
+        }
+    }.run;
+}
+
+/// A live t1 that alone writes m1: a read keeps the state before it, waits
+/// for nothing, and asks once whether t1's writer is alive, only after t1
+/// published. A commit that writes several members costs no query.
+fn liveSoloCommit(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "write-m1,phase2" }} });
+    const x = try s.proc("x", .{ .env = &.{.{ "CWAL_PAUSE", "phase2" }} });
+    const r = try s.proc("r", .{ .role = .reader });
+    const before = View.of(r.read());
+    const t = struct {
+        fn old(sc: *Scenario, p: *Proc, comptime when: []const u8, want: *const View, queries: []const u8) void {
+            _ = p.call("queries", .{});
+            p.beginAsync(50, 0, 0, null);
+            if (p.beginWaits()) sc.violation("SOLO a read waits, {s}", .{when});
+            _ = p.beginDone(15_000);
+            p.abort();
+            const n = p.call("queries", .{});
+            if (!eq(n, queries)) sc.violation("SOLO queries, {s}: {?s}, want {s}", .{ when, n, queries });
+            expectView(sc, p, when, want);
+        }
+    }.old;
+    t(s, r, "no window", &before, "ok 0");
+    _ = a.begin(1, 0, 2, 'd');
+    _ = a.put(1, 0);
+    a.commitAsync();
+    if (!a.reached("write-m1")) s.violation("HARNESS t1 did not reach write-m1", .{});
+    t(s, r, "t1 not published", &before, "ok 0");
+    a.go("write-m1");
+    if (!a.reached("phase2")) s.violation("HARNESS t1 did not reach phase2", .{});
+    t(s, r, "t1 published", &before, "ok 1");
+    a.go("phase2");
+    const done = a.commitDone(15_000);
+    if (!isOk(done)) s.violation("SOLO t1 commit: {?s}", .{done});
+    const after = View.of(r.read());
+    if (std.mem.eql(u8, after.slice(), before.slice())) s.violation("SOLO a read after t1 does not see it", .{});
+    _ = x.begin(2, 0, 5, 'd');
+    _ = x.put(0, 0);
+    _ = x.put(2, 0);
+    x.commitAsync();
+    if (!x.reached("phase2")) s.violation("HARNESS t2 did not reach phase2", .{});
+    t(s, r, "t2 on two members published", &after, "ok 0");
+    x.go("phase2");
+    s.note("t2 commit: {?s}", .{x.commitDone(15_000)});
+}
+
+/// t1 alone on m0 is live, t2 alone on m2 is dead, both published: a read
+/// sees t2 and not t1.
+fn liveAndDeadSolo(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "phase2" }} });
+    const k = try s.proc("k", .{ .env = &.{.{ "CWAL_KILL", "phase2" }} });
+    const r = try s.proc("r", .{ .role = .reader });
+    _ = a.begin(1, 0, 1, 'd');
+    _ = a.put(0, 0);
+    a.commitAsync();
+    if (!a.reached("phase2")) s.violation("HARNESS t1 did not reach phase2", .{});
+    _ = k.begin(2, 0, 4, 'd');
+    _ = k.put(2, 0);
+    s.note("t2 commit: {?s}", .{k.commit(3000)});
+    k.kill();
+    _ = r.begin(50, 0, 0, null);
+    var kept: Kept = .{};
+    const m0 = kept.of(r.get(0, 0));
+    const m2 = r.get(2, 0);
+    if (!eq(m0, "ok 0") or !eq(m2, "ok 2")) s.violation("SOLO r sees m0 {s}, m2 {?s}", .{ m0, m2 });
+    r.abort();
+    a.go("phase2");
+    s.note("t1 commit: {?s}", .{a.commitDone(15_000)});
+}
+
+/// t1's window closes between a read's cut and its query, which then finds
+/// R[m1] free. The page has changed, so the read takes a new cut and never
+/// R[m1]: a writer's next transaction on m1 is not disturbed.
+fn soloClosedBeforeQuery(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "phase2" }} });
+    const b = try s.proc("b", .{ .wait_ms = 300 });
+    const r = try s.proc("r", .{ .role = .reader, .env = &.{.{ "CWAL_PAUSE", "solo-cut-m1,rsh-m1" }} });
+    _ = a.begin(1, 0, 2, 'd');
+    _ = a.put(1, 0);
+    a.commitAsync();
+    if (!a.reached("phase2")) s.violation("HARNESS t1 did not reach phase2", .{});
+    r.beginAsync(50, 0, 0, null);
+    if (!r.reached("solo-cut-m1")) s.violation("HARNESS r did not reach solo-cut-m1", .{});
+    a.go("phase2");
+    s.note("t1 commit: {?s}", .{a.commitDone(15_000)});
+    r.go("solo-cut-m1");
+    const took = r.beginWaits();
+    s.note("t2 begin: {?s}", .{b.begin(2, 0, 2, null)});
+    const put = b.put(1, 0);
+    const done = b.commit(15_000);
+    if (!isOk(put) or !isOk(done)) s.violation("SOLO a read disturbed t2: put {?s}, commit {?s}", .{ put, done });
+    if (took) r.go("rsh-m1");
+    s.note("r begin: {?s}", .{r.beginDone(15_000)});
+    const got = r.get(1, 0);
+    if (!took and !eq(got, "ok 1")) s.violation("SOLO r sees {?s}, not t1", .{got});
+    r.abort();
+}
+
+// ---------------------------------------------------------------------------
 // X6: OCC progress under declared contention (#315 section 5)
 // ---------------------------------------------------------------------------
 
@@ -3213,7 +3355,7 @@ test "mw H1 reads after a commit died between two header copies (#416)" {
 }
 
 test "mw H2 reads after a single-member commit died between two header copies (#416)" {
-    try directed("H2 solo commit", 3, healSolo, &.{.declared}, &.{ .{ .mode = .declared, .mutate = "no-attempted-heal" }, .{ .mode = .declared, .mutate = "rebuild-keeps-solo" } });
+    try directed("H2 solo commit", 3, healSolo, &.{.declared}, &.{ .{ .mode = .declared, .mutate = "no-attempted-heal,solo-cut-unsettled" }, .{ .mode = .declared, .mutate = "rebuild-keeps-solo,solo-cut-unsettled" } });
 }
 
 test "mw H3 a rebuilt nBackfillAttempted left by another handle (#416)" {
@@ -3321,6 +3463,25 @@ test "mw S4 an outside checkpoint does not copy a live commit (#416)" {
 
 test "mw S5 checkpoint locks of a read (#416)" {
     try directed("S5 locks", 3, openLocks, &.{.declared}, &.{.{ .mode = .declared, .mutate = "ckpt-past-cut" }});
+}
+
+test "mw R1 a dead single-member commit is seen by the next begin (#416)" {
+    const defects = &.{Run{ .mode = .declared, .mutate = "solo-cut-unsettled" }};
+    try directed("R1 a reader reads first", 3, deadSoloCommit(.reader), &.{.declared}, defects);
+    try directed("R1 a writer reads first", 3, deadSoloCommit(.writer), &.{.declared}, defects);
+    try directed("R1 an optimistic transaction first", 3, deadSoloCommit(.occ), &.{.declared}, defects);
+}
+
+test "mw R2 reads beside a live single-member commit (#416)" {
+    try directed("R2 live", 3, liveSoloCommit, &.{.declared}, &.{});
+    try directed("R2 live and dead", 3, liveAndDeadSolo, &.{.declared}, &.{.{ .mode = .declared, .mutate = "solo-cut-unsettled" }});
+}
+
+test "mw R3 a single-member commit ends before a read asks for its writer (#416)" {
+    try directed("R3 closed", 3, soloClosedBeforeQuery, both, &.{
+        .{ .mode = .declared, .mutate = "solo-cut-no-recheck" },
+        .{ .mode = .occ, .mutate = "solo-cut-no-recheck" },
+    });
 }
 
 test "mw X6 occ progress under declared contention" {

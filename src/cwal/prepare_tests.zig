@@ -1168,6 +1168,138 @@ test "prepare: an open releases the holds whose outcome a killed resolver record
     try sweepCases();
 }
 
+// -- A resolution or a forget on one member, killed once published (#416) ---------
+
+/// Prepare `xid`: one row for m1 alone.
+fn prepareOne(conn: *cwal.Conn, xid: cwal.Xid) cwal.Conn.PrepareError!void {
+    try conn.beginDeclared(0, 0b10);
+    try conn.exec("insert into m1.t(v) values (1)");
+    try conn.prepare(xid);
+}
+
+const SoloStep = enum { prepare, commit, abort, forget };
+
+/// A child runs `step` for `xidOf(9)`, prepared on m1 alone, and is killed
+/// at `point`, with m1 published and its window open. Returns a handle that
+/// was open meanwhile.
+fn killSolo(set: *const Set, step: SoloStep, point: []const u8) !*cwal.Conn {
+    var fds: [2]c_int = undefined;
+    if (std.c.pipe(&fds) != 0) return error.Unexpected;
+    const pid = std.c.fork();
+    if (pid == 0) {
+        _ = std.c.close(fds[1]);
+        var byte: u8 = 0;
+        if (std.c.read(fds[0], @ptrCast(&byte), 1) != 1) std.c._exit(2);
+        const w = cwal.Conn.open(set.slice(), writer) catch std.c._exit(3);
+        kill_point = point;
+        if (step == .prepare) cwal.test_delay.point_hook = killAt;
+        prepareOne(w, xidOf(9)) catch std.c._exit(4);
+        if (step == .forget) _ = w.resolveOutcome(xidOf(9), true) catch std.c._exit(5);
+        cwal.test_delay.point_hook = killAt;
+        _ = (if (step == .forget) w.forgetOutcome(xidOf(9)) else if (w.resolveOutcome(xidOf(9), step == .commit)) |_| true else |err| err) catch std.c._exit(6);
+        std.c._exit(7);
+    }
+    _ = std.c.close(fds[0]);
+    const keeper = try cwal.Conn.open(set.slice(), writer);
+    errdefer keeper.close();
+    const byte: u8 = 1;
+    _ = std.c.write(fds[1], @ptrCast(&byte), 1);
+    _ = std.c.close(fds[1]);
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    if (status != 0) {
+        std.debug.print("solo {s} at {s}: child status {d}\n", .{ @tagName(step), point, status });
+        return error.TestUnexpectedResult;
+    }
+    return keeper;
+}
+
+/// A lookup reads a durable resolution whose resolver died, and the next
+/// writer's open releases its hold. Until then the hold keeps refusing
+/// writes and a forget.
+fn scenarioSoloResolved(commit: bool) !void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const k = try killSolo(&set, if (commit) .commit else .abort, "phase2");
+    defer k.close();
+    const want: cwal.Conn.Outcome = if (commit) .committed else .aborted;
+    try std.testing.expectEqual(want, try k.lookupOutcome(xidOf(9)));
+    try std.testing.expectEqual([2]i64{ base_rows, base_rows + @as(i64, @intFromBool(commit)) }, try rows(k));
+    try std.testing.expectEqual(@as(usize, 1), holdCount(k));
+    try std.testing.expectError(error.Busy, k.autocommit("insert into m1.t(v) values (2)"));
+    try std.testing.expectError(error.Busy, k.forgetOutcome(xidOf(9)));
+
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    try std.testing.expectEqual(@as(u64, 1), w.stats.swept);
+    try std.testing.expectEqual(@as(usize, 0), holdCount(k));
+    try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
+    try k.autocommit("insert into m1.t(v) values (2)");
+    try std.testing.expect(try k.forgetOutcome(xidOf(9)));
+    try std.testing.expectEqual(cwal.Conn.Outcome.unknown, try w.lookupOutcome(xidOf(9)));
+    try std.testing.expect(try integrityOk(w));
+}
+
+fn scenarioSoloCommitted() anyerror!void {
+    try scenarioSoloResolved(true);
+}
+
+fn scenarioSoloAborted() anyerror!void {
+    try scenarioSoloResolved(false);
+}
+
+/// The same with no lookup first: the open's own read finds the outcome.
+fn scenarioSoloSwept() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const k = try killSolo(&set, .commit, "phase2");
+    defer k.close();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    try std.testing.expectEqual(@as(u64, 1), w.stats.swept);
+    try k.autocommit("insert into m1.t(v) values (2)");
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, try k.lookupOutcome(xidOf(9)));
+}
+
+/// A durable forget whose caller died: the next lookup finds no outcome.
+fn scenarioSoloForgotten() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const k = try killSolo(&set, .forget, "phase2");
+    defer k.close();
+    try std.testing.expectEqual(cwal.Conn.Outcome.unknown, try k.lookupOutcome(xidOf(9)));
+    try std.testing.expect(!try k.forgetOutcome(xidOf(9)));
+    try std.testing.expectEqual([2]i64{ base_rows, base_rows + 1 }, try rows(k));
+}
+
+/// A prepare killed while its frames on its one member are published is
+/// never finished by a read: the row stays invisible, and a read takes no
+/// query for it.
+fn scenarioSoloPrepare() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const k = try killSolo(&set, .prepare, "prep-before-rollback");
+    defer k.close();
+    try std.testing.expectEqual([2]i64{ base_rows, base_rows }, try rows(k));
+    try std.testing.expectEqual(@as(u64, 0), k.stats.solo_queries);
+    try std.testing.expectEqual(cwal.Conn.Outcome.prepared, try k.lookupOutcome(xidOf(9)));
+    try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try k.resolveOutcome(xidOf(9), true)).outcome);
+    try std.testing.expectEqual([2]i64{ base_rows, base_rows + 1 }, try rows(k));
+}
+
+test "prepare: a killed resolution, forget or prepare on one member, as the next reads see it (5 cases)" {
+    registerOnce();
+    try scenarioSoloCommitted();
+    try scenarioSoloAborted();
+    try scenarioSoloSwept();
+    try scenarioSoloForgotten();
+    try scenarioSoloPrepare();
+}
+
 // -- Sidecars that cannot be read, or go missing (#416) --------------------------
 
 const read_failures = [_][]const u8{ "prep-sidecar-open", "prep-sidecar-read", "prep-sidecar-alloc" };
@@ -1902,6 +2034,11 @@ const mutations = [_]struct { name: []const u8, scenario: *const fn () anyerror!
     .{ .name = "prep-no-install-check", .scenario = scenarioCopied },
     .{ .name = "prep-install-no-btime", .scenario = scenarioBirthTime },
     .{ .name = "prep-no-sweep", .scenario = sweepCases },
+    .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloCommitted },
+    .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloAborted },
+    .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloSwept },
+    .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloForgotten },
+    .{ .name = "prep-no-flag", .scenario = scenarioSoloPrepare },
     .{ .name = "prep-no-store-check", .scenario = scenarioStoreCommit },
     .{ .name = "prep-no-store-check", .scenario = scenarioStoreAbort },
 };
