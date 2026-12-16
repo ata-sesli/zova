@@ -526,7 +526,7 @@ test "a call refused at the handle lock names its own reason" {
 
     // Nor can a view be closed, or released to its handle's pool.
     try Stale.leave(set.db);
-    try testing.expectEqual(status.INVALID_ARGUMENT, close(view));
+    try testing.expectEqual(status.MISUSE, close(view));
     try testing.expect(std.mem.indexOf(u8, set.message(), "store view") != null);
     {
         const pools = @import("c_api/pool.zig");
@@ -536,16 +536,30 @@ test "a call refused at the handle lock names its own reason" {
         request.reader_count = 1;
         request.out_pool = &pool;
         try testing.expectEqual(status.OK, pools.zova_pool_open(&request));
-        defer testing.expectEqual(status.OK, pools.zova_pool_close(pool)) catch @panic("the pool did not close");
+        defer _ = pools.zova_pool_close(pool);
         var reader: ?*zova_database = null;
         try testing.expectEqual(status.OK, pools.zova_pool_acquire_reader(&.{ .pool = pool, .timeout_ms = 0, .out_db = &reader }));
         var pooled: ?*zova_database = null;
         try testing.expectEqual(status.OK, abi.zova_database_store_view(reader, member, "images", &pooled));
         defer abi.zova_database_store_view_free(pooled);
         try Stale.leave(reader);
-        try testing.expectEqual(status.INVALID_ARGUMENT, pools.zova_pool_release(&.{ .pool = pool, .db = pooled }));
+        try testing.expectEqual(status.MISUSE, pools.zova_pool_release(&.{ .pool = pool, .db = pooled }));
         try testing.expect(std.mem.indexOf(u8, std.mem.span(lastError(reader)), "store view") != null);
         try testing.expectEqual(status.OK, pools.zova_pool_release(&.{ .pool = pool, .db = reader }));
+
+        // A view outlives its handle, whether a database or a pool closed it.
+        var other: ?*zova_database = null;
+        try testing.expectEqual(status.OK, abi.zova_database_open(&.{ .path = set.path, .out_db = &other, .out_error_message = null }));
+        var detached: ?*zova_database = null;
+        try testing.expectEqual(status.OK, abi.zova_database_store_view(other, member, "images", &detached));
+        defer abi.zova_database_store_view_free(detached);
+        try testing.expectEqual(status.MISUSE, pools.zova_pool_release(&.{ .pool = pool, .db = detached }));
+        try testing.expectEqual(status.OK, close(other));
+        try testing.expectEqual(status.BOUND_STORE_NOT_FOUND, close(detached));
+        try testing.expectEqual(status.BOUND_STORE_NOT_FOUND, pools.zova_pool_release(&.{ .pool = pool, .db = detached }));
+        try testing.expectEqual(status.OK, pools.zova_pool_close(pool));
+        pool = null;
+        try testing.expectEqual(status.BOUND_STORE_NOT_FOUND, close(pooled));
     }
 
     // Ordinary calls while a fresh build is active, through the handle and

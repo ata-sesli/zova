@@ -57,6 +57,7 @@ const fillBoundStoreInfo = @import("results.zig").fillBoundStoreInfo;
 const fillStoreList = @import("results.zig").fillStoreList;
 const zova_database_list_stores_request = @import("types.zig").zova_database_list_stores_request;
 const StoreViewHandle = @import("handles.zig").StoreViewHandle;
+const detachViews = @import("handles.zig").detachViews;
 const refuseView = @import("handles.zig").refuseView;
 const storeViewAbi = @import("handles.zig").storeViewAbi;
 const storeViewHandle = @import("handles.zig").storeViewHandle;
@@ -154,7 +155,7 @@ pub fn zova_database_open_for_extension_upgrade(request: ?*const zova_database_o
 pub fn zova_database_close(db: ?*zova_database) callconv(.c) zova_status {
     const handle = databaseHandleRaw(db) orelse {
         if (storeViewHandle(db)) |view| _ = refuseView(view);
-        return .INVALID_ARGUMENT;
+        return lockFailure(db);
     };
     handle.mutex.lock();
     if (handle.pool != null) {
@@ -172,8 +173,7 @@ pub fn zova_database_close(db: ?*zova_database) callconv(.c) zova_status {
         return failDbStatusString(handle, .MISUSE, message);
     }
     clearLastError(handle);
-    for (handle.views.items) |view| view.parent = null;
-    handle.views.deinit(allocator);
+    detachViews(handle);
     handle.db.deinit();
     if (handle.extension_registry) |*registry| registry.deinit();
     if (handle.dynamic_extensions) |*dynamic_extensions| dynamic_extensions.deinit();

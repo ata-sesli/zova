@@ -24,6 +24,8 @@ const failOpenMessage = @import("errors.zig").failOpenMessage;
 const failMessageStatusString = @import("errors.zig").failMessageStatusString;
 const objectCompressionFromAbi = @import("values.zig").objectCompressionFromAbi;
 const pluginSlice = @import("database.zig").pluginSlice;
+const detachViews = @import("handles.zig").detachViews;
+const lockFailure = @import("handles.zig").lockFailure;
 const poolHandle = @import("handles.zig").poolHandle;
 const refuseView = @import("handles.zig").refuseView;
 const storeViewHandle = @import("handles.zig").storeViewHandle;
@@ -145,6 +147,7 @@ fn destroyPool(pool: *PoolHandle, opened: usize) void {
         const handle = pool.member(index);
         handle.mutex.lock();
         clearLastError(handle);
+        detachViews(handle);
         handle.db.deinit();
         deinitSqlFunctionRegistrations(handle);
         handle.mutex.unlock();
@@ -240,7 +243,7 @@ pub fn zova_pool_release(request: ?*const zova_pool_release_request) callconv(.c
     const pool = poolHandle(req.pool) orelse return .INVALID_ARGUMENT;
     const handle = databaseHandleRaw(req.db) orelse {
         if (storeViewHandle(req.db)) |view| _ = refuseView(view);
-        return .INVALID_ARGUMENT;
+        return lockFailure(req.db);
     };
     if (handle.pool != pool) return .INVALID_ARGUMENT;
     handle.mutex.lock();

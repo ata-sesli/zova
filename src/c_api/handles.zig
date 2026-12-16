@@ -332,6 +332,12 @@ fn lockOrdinary(handle: *DatabaseHandle) ?*DatabaseHandle {
     return handle;
 }
 
+/// Detach the live store views of a handle that is about to be freed.
+pub fn detachViews(handle: *DatabaseHandle) void {
+    for (handle.views.items) |view| view.parent = null;
+    handle.views.deinit(allocator);
+}
+
 /// Refuse a call that `view` does not accept.
 pub fn refuseView(view: *StoreViewHandle) ?*DatabaseHandle {
     const handle = view.parent orelse return null;
