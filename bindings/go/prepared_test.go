@@ -147,7 +147,7 @@ func TestPreparedTransactionsRoundTripAndBusyPoints(t *testing.T) {
 	replicated := PreparedXID{0x53}
 	must(t, db.BeginPreparable(scope))
 	must(t, db.Exec("insert into t values (4)"))
-	token, err := db.PrepareTransaction(replicated)
+	token, err = db.PrepareTransaction(replicated)
 	must(t, err)
 	if token.State != PreparedTokenAvailable {
 		t.Fatalf("a prepare on a replicating set: %+v", token)
