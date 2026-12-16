@@ -144,9 +144,9 @@ func preparedTokenFromC(state C.uint32_t, raw *C.zova_replication_token) (Prepar
 
 // PreparedResolution is what ResolvePrepared recorded: the outcome after
 // the call, whether this call recorded it, and the token that covers it. A
-// retry's token may be lower than the first call's, or in a newer history. An unknown id leaves
-// nothing to cover: PreparedTokenUnavailable, or PreparedTokenNotReplicated
-// without a history.
+// retry's token may be lower than the first call's, or in a newer history.
+// An unknown id leaves nothing to cover: PreparedTokenUnavailable, or
+// PreparedTokenNotReplicated without a history.
 type PreparedResolution struct {
 	Outcome  PreparedOutcome
 	Recorded bool
@@ -328,6 +328,11 @@ func (db *DB) PreparedOutcome(xid PreparedXID) (PreparedOutcome, error) {
 // ForgetPrepared deletes the recorded outcome of xid; true when there was
 // one. StatusBusy while xid is held: an unresolved prepared transaction is
 // never discarded. The id must still never be reused.
+//
+// On a set that replicates, neither call it nor let the coordinator forget
+// its decision before every standby that may be promoted has received the
+// resolution's token: one promoted without the resolution still has xid
+// prepared. Without a token, see "With replication" in docs/concurrency.md.
 func (db *DB) ForgetPrepared(xid PreparedXID) (bool, error) {
 	forgotten := false
 	err := db.withLock(func() error {

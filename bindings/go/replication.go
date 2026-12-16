@@ -284,8 +284,10 @@ func (t CommitToken) toC() *C.zova_replication_token {
 }
 
 // CommitToken returns a token for every commit finished on the set so far,
-// on any handle. It adds no work to commits, and a read-only handle may take
-// one. Inside an open transaction it fails with StatusObjectTransactionActive;
+// and every prepare and resolution of a prepared transaction, on any handle.
+// It adds no work to commits, and a read-only handle may take one.
+// StatusBusy is rare: another process stopped in the middle of a commit. Ask
+// again. Inside an open transaction it fails with StatusObjectTransactionActive;
 // on a set without replication with StatusMisuse; on an invalidated history with
 // StatusReplicationHistoryInvalidated or
 // StatusReplicationHistoryDiscontinuity.

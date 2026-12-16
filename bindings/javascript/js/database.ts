@@ -591,8 +591,10 @@ export class Database {
   }
 
   /**
-   * Alpha: a `CommitToken` for every commit finished on the set so far, on
-   * any handle. Adds no work to commits; a read-only handle may take one.
+   * Alpha: a `CommitToken` for every commit finished on the set so far, and
+   * every prepare and resolution of a prepared transaction, on any handle.
+   * Adds no work to commits; a read-only handle may take one. `ZOVA_BUSY` is
+   * rare: another process stopped in the middle of a commit. Ask again.
    * Throws `ZOVA_OBJECT_TRANSACTION_ACTIVE` inside an open transaction,
    * `ZOVA_MISUSE` on a set without replication, and `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
    * `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` on an invalidated history.
@@ -661,6 +663,11 @@ export class Database {
    * Alpha (#410): delete the recorded outcome of `xid`; true when there was
    * one. Throws `ZOVA_BUSY` while `xid` is held: an unresolved prepared
    * transaction is never discarded. The id must still never be reused.
+   *
+   * On a set that replicates, neither call it nor let the coordinator forget
+   * its decision before every standby that may be promoted has received the
+   * resolution's token: one promoted without the resolution still has `xid`
+   * prepared. Without a token, see "With replication" in docs/concurrency.md.
    */
   forgetPrepared(xid: Uint8Array): boolean {
     return callNative(() => this.#native.forgetPrepared(xid));

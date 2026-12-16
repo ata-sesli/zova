@@ -407,8 +407,11 @@ impl Database {
         raw_history_position(db, |status| self.status(status))
     }
 
-    /// A [`CommitToken`] for every commit finished on the set so far, on any
+    /// A [`CommitToken`] for every commit finished on the set so far, and
+    /// every prepare and resolution of a prepared transaction, on any
     /// handle. Adds no work to commits; a read-only handle may take one.
+    /// [`crate::Status::Busy`] is rare: another process stopped in the
+    /// middle of a commit. Ask again.
     /// Inside an open transaction, fails with
     /// [`crate::Status::ObjectTransactionActive`]; on a set without
     /// replication with [`crate::Status::Misuse`]; on an invalidated history with

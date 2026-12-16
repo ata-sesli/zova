@@ -112,8 +112,8 @@ pub enum PreparedToken {
 
 /// What [`Database::resolve_prepared`] recorded: the outcome after the
 /// call, whether this call recorded it, and the token that covers it. A
-/// retry's token may be lower than the first call's, or in a newer history. An unknown id leaves
-/// nothing to cover: [`PreparedToken::Unavailable`], or
+/// retry's token may be lower than the first call's, or in a newer history.
+/// An unknown id leaves nothing to cover: [`PreparedToken::Unavailable`], or
 /// [`PreparedToken::NotReplicated`] without a history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -318,6 +318,12 @@ impl Database {
     /// Delete the recorded outcome of `xid`; true when there was one.
     /// [`Status::Busy`] while `xid` is held: an unresolved prepared
     /// transaction is never discarded. The id must still never be reused.
+    ///
+    /// On a set that replicates, neither call it nor let the coordinator
+    /// forget its decision before every standby that may be promoted has
+    /// received the resolution's token: one promoted without the resolution
+    /// still has `xid` prepared. Without a token, see "With replication" in
+    /// docs/concurrency.md.
     pub fn forget_prepared(&mut self, xid: &PreparedXid) -> Result<bool> {
         let db = self.raw_ptr();
         raw_forget_prepared(db, xid, |status| self.status(status))

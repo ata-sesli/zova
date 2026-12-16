@@ -1434,7 +1434,10 @@ typedef struct zova_database_set_commit_protocol_request {
  * transaction the call returns ZOVA_OBJECT_TRANSACTION_ACTIVE, and on a set
  * without replication ZOVA_MISUSE. On an invalidated history it returns
  * ZOVA_REPLICATION_HISTORY_INVALIDATED or
- * ZOVA_REPLICATION_HISTORY_DISCONTINUITY. k 0 means no replication envelope
+ * ZOVA_REPLICATION_HISTORY_DISCONTINUITY. The token also covers every
+ * prepare and resolution of a prepared transaction that finished before the
+ * call. ZOVA_BUSY is rare: another process stopped in the middle of a
+ * commit. Ask again. k 0 means no replication envelope
  * is needed yet; right after an enable k is 1, since the enable's reopen
  * adopts the new history in main, the history's first commit.
  * zova_replication_token_position decodes a token into its
@@ -1710,7 +1713,11 @@ typedef struct zova_replication_token {
  * its coordinator needs it no more; *out_forgotten (optional) is 1 when
  * there was one. ZOVA_BUSY while xid is held: an unresolved prepared
  * transaction is never discarded. A forgotten xid reads UNKNOWN and must
- * still never be reused.
+ * still never be reused. On a set that replicates, neither call it nor let
+ * the coordinator forget its decision before every standby that may be
+ * promoted has received the resolution's token: one promoted without the
+ * resolution still has xid prepared. Without a token, see "With replication"
+ * in docs/concurrency.md.
  *
  * zova_database_prepared_list copies up to capacity outstanding prepared
  * transactions into out_transactions (NULL when capacity is 0) and sets
