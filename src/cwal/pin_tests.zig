@@ -1,7 +1,7 @@
 //! The write-lock pin (`pinWriteLock` in cwal.zig): the set's handles never
 //! take SQLite's WAL write lock through the unix VFS, and instead hold it
-//! SHARED from their first write-lock request until they unmap the
-//! wal-index. These tests check that the pin keeps every connection outside
+//! SHARED from when they map a wal-index (the rebuild of the set's first
+//! handle included) until they unmap it. These tests check that the pin keeps every connection outside
 //! the protocol from writing a member or taking the write lock, in this
 //! process (SQLite's per-file lock counts) and in another one (the fcntl
 //! lock), that PASSIVE checkpoints and reads still run, and that a close or
@@ -241,7 +241,7 @@ test "pin: a connection outside the protocol in the same process waits for the l
     try std.testing.expectEqual(c.SQLITE_OK, o.write());
 }
 
-test "pin: the set's first handle pins as it rebuilds the wal-index; a later handle pins at its first write" {
+test "pin: every handle pins each member as it maps it, a reader too, until it detaches the member or closes" {
     registerOnce();
     var set: Set = undefined;
     try set.init();
@@ -255,14 +255,18 @@ test "pin: the set's first handle pins as it rebuilds the wal-index; a later han
     var o = try Outside.open(set.paths[1]);
     defer o.close();
     try std.testing.expectEqual(c.SQLITE_BUSY, o.write());
-    const w = try cwal.Conn.open(set.slice(), writer);
-    defer w.close();
-    _ = try rowCount(w, "select count(*) from m1.t");
+    // A later handle that has only opened keeps the pin.
+    const reader = try cwal.Conn.open(set.slice(), .{ .mode = .cwal, .role = .reader, .busy_timeout_ms = 0 });
     first.close();
-    try std.testing.expectEqual(c.SQLITE_OK, o.write());
-    try w.autocommit("insert into m1.t(v) values ('a')");
     try std.testing.expectEqual(c.SQLITE_BUSY, o.write());
-    try std.testing.expectEqual(@as(i64, 2), try rowCount(w, "select count(*) from m1.t"));
+    // A detach releases the pin on that member. (mw P1 covers the attach.)
+    try reader.detachMember(1, .release);
+    try std.testing.expectEqual(c.SQLITE_OK, o.write());
+    var main = try Outside.open(set.paths[0]);
+    defer main.close();
+    try std.testing.expectEqual(c.SQLITE_BUSY, main.write());
+    reader.close();
+    try std.testing.expectEqual(c.SQLITE_OK, main.write());
 }
 
 test "pin: a handle's death releases it" {

@@ -267,7 +267,8 @@ next write after a full backfill.
     (`attachMember`, also from `recoverFence`) maps its index outside it. A
     checkpoint from outside can then set the read marks, and the value, so
     neither shows this. The header does: a rebuild writes change counter 0,
-    each commit raises it, and no commit follows the dead one on its member.
+    each commit raises it, and no commit of the set follows the dead one on
+    its member (one from outside is in "Writes from outside" below).
     While the first header copy has counter 0 and counts the dead frames, or
     is not valid, the value is not known (`attemptedKnown`): recovery, in a
     live set and a closed one, compares every frame the header counts, and a
@@ -436,7 +437,10 @@ close of other handles is needed.
    begin fails with `Busy`; the record stays for the next attempt.
 2. Under the page lock, re-read the record. If it is gone, another handle
    finished it: release and restart.
-3. Decide, with the all-markers rule applied to this commit:
+3. Refuse (`ProtocolViolation`, nothing changed) if a connection outside the
+   protocol worked on a write member after the commit ("Writes from outside"
+   below), unless the commit is complete without it.
+   Else decide, with the all-markers rule applied to this commit:
    - **complete** if every write member's live wal-index header is past its
      saved header (`publishedSince`). SQLite publishes a member only after
      syncing its WAL (synchronous FULL), so every member then holds marker
@@ -489,6 +493,42 @@ close of other handles is needed.
 - **Checkpoints.** The set's handles never checkpoint a fenced member. A
   connection outside the protocol may; the step-5 check finds what it
   copied, or refuses when it cannot tell (#416).
+
+### Writes from outside
+
+A commit of a connection outside the protocol on top of a dead commit would
+be deleted with it (#416).
+
+- **Pin.** A handle takes SQLite's WAL write lock SHARED through the unix VFS
+  on each member as it maps it (`pinMapped`: at open, and when it attaches a
+  store late) and holds it until it unmaps the member. So no such write, and
+  no FULL, RESTART or TRUNCATE checkpoint, succeeds on a member that a live
+  handle has mapped, even if that handle never writes. Cost: one `fcntl` per
+  member for the first handle of a process, and one when its last handle
+  unmaps it; none per transaction (mw P4). A late attach returns `Busy` if
+  such a connection holds the lock past the timeout.
+- **What it leaves.** A store that no live handle has mapped: one that was
+  attached late, so never main. Each such write member is checked at fence
+  recovery, with the pin held, and by a handle that maps it (`outsideWork`).
+  A dead cross-file commit is one SQLite transaction, so its WAL has at most
+  one commit frame past the saved end, and that commit writes marker `n`:
+  - more than one commit (`follows`), or one without marker `n`
+    (`replaced`: the dead commit's frames were never published, so SQLite
+    wrote over them): another connection committed;
+  - no frame counted, and marker `n` in the database file (`copied`): another
+    connection checkpointed the dead commit and emptied the WAL. Counting
+    commits alone misses this one, and takes the single commit of `replaced`
+    for the dead one, published.
+- **Result.** Recovery changes nothing and refuses. A member with `replaced`
+  does not count as published. A read does not open a snapshot at the saved
+  header, since the dead commit's pages may be in the database file.
+- **Closed set.** Recovery of a closed set refuses too, if the first commit
+  that writes marker `n` is not the last commit in the WAL. If another
+  connection wrote over the unpublished frames, the marker of that member is
+  below `n`, so the dead commit is dropped from the others and the other
+  connection's commit stays.
+- A single-member commit has no marker number, so a lone commit is taken as
+  its own. Replication-enabled files refuse a plain SQLite connection.
 
 ### Bound
 
