@@ -234,8 +234,9 @@ const Child = struct {
             }
             n += (std.fmt.bufPrint(buf[n..], " {d}:{d}", .{ v[0], v[1] }) catch unreachable).len;
         }
+        const intact = ch.conn.snapshotIntact();
         ch.conn.rollbackOpen();
-        ch.out("ok{s}", .{buf[0..n]});
+        if (intact) ch.out("ok{s}", .{buf[0..n]}) else ch.out("err SnapshotNotIntact{s}", .{buf[0..n]});
     }
 
     fn command(ch: *Child, line: []const u8) void {
@@ -273,6 +274,9 @@ const Child = struct {
         } else if (std.mem.eql(u8, cmd, "rollback")) {
             ch.conn.rollbackOpen();
             ch.out("ok", .{});
+        } else if (std.mem.eql(u8, cmd, "forget")) {
+            // An id with no record: the lookup reads every member.
+            if (ch.conn.forgetOutcome(@splat(7))) |found| ch.out("ok {}", .{found}) else |err| ch.fail(err);
         } else if (std.mem.eql(u8, cmd, "read")) {
             ch.read();
         } else if (std.mem.eql(u8, cmd, "ckpt")) {
@@ -1451,6 +1455,299 @@ fn n3bDeclared(s: *Scenario) !void {
 }
 
 // ---------------------------------------------------------------------------
+// H: reads of a member whose wal-index was rebuilt past a torn commit (#416)
+// ---------------------------------------------------------------------------
+
+/// The last view every member had before the torn commit, as `read` replies.
+const View = struct {
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn of(res: ?[]const u8) View {
+        var v: View = .{};
+        const text = res orelse return v;
+        v.len = @min(text.len, v.buf.len);
+        @memcpy(v.buf[0..v.len], text[0..v.len]);
+        return v;
+    }
+
+    fn slice(v: *const View) []const u8 {
+        return v.buf[0..v.len];
+    }
+};
+
+/// A reader or writer handle's `read` must see exactly `want`.
+fn expectView(s: *Scenario, p: *Proc, comptime when: []const u8, want: *const View) void {
+    const got = p.read();
+    s.note("{s} reads " ++ when ++ ": {?s}", .{ p.label, got });
+    if (!eq(got, want.slice())) s.violation("HEAL {s} " ++ when ++ ": {?s}, want {s}", .{ p.label, got, want.slice() });
+}
+
+fn expectBusy(s: *Scenario, p: *Proc, comptime when: []const u8) void {
+    const got = p.read();
+    s.note("{s} reads " ++ when ++ ": {?s}", .{ p.label, got });
+    if (!eq(got, "err Busy")) s.violation("HEAL {s} " ++ when ++ ": {?s}, want Busy", .{ p.label, got });
+}
+
+fn expectForget(s: *Scenario, p: *Proc, comptime when: []const u8) void {
+    const got = p.call("forget", .{});
+    s.note("{s} forgets " ++ when ++ ": {?s}", .{ p.label, got });
+    if (!eq(got, "ok false")) s.violation("HEAL {s} forget " ++ when ++ ": {?s}", .{ p.label, got });
+}
+
+/// m1's wal-index: mxFrame of its first header copy, nBackfill and
+/// nBackfillAttempted.
+const WalIndex = struct {
+    mx: u32,
+    backfill: u32,
+    attempted: u32,
+
+    fn of(s: *Scenario, comptime when: []const u8) !WalIndex {
+        var buf: [300]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db-shm", .{s.dir}, 0);
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+        if (fd < 0) return error.OpenFailed;
+        defer _ = std.c.close(fd);
+        var h: [132]u8 = undefined;
+        if (std.c.pread(fd, &h, h.len, 0) != h.len) return error.ReadFailed;
+        const native = @import("builtin").cpu.arch.endian();
+        const w: WalIndex = .{
+            .mx = std.mem.readInt(u32, h[16..20], native),
+            .backfill = std.mem.readInt(u32, h[96..100], native),
+            .attempted = std.mem.readInt(u32, h[128..132], native),
+        };
+        s.note("m1 " ++ when ++ ": mxFrame={d} nBackfill={d} nBackfillAttempted={d}", .{ w.mx, w.backfill, w.attempted });
+        return w;
+    }
+};
+
+/// A handle that leaves a rebuilt nBackfillAttempted as it is, as every
+/// build before the fix did.
+const unhealed: []const [2][:0]const u8 = &.{.{ "CWAL_MUTATE", "no-attempted-heal" }};
+
+/// t1, declared on `w`, dies between m1's two header copies. Before it, if
+/// `earlier`, m1's WAL holds a commit of its own; otherwise it is empty.
+/// Returns what every read must see until the fence is recovered.
+fn tearHeader(s: *Scenario, d: *Proc, earlier: bool, w: u32) !View {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "hdr-m1" }} });
+    if (earlier) {
+        _ = d.begin(20, 0, 2, 'd');
+        _ = d.put(1, 0);
+        s.note("t20 commit: {?s}", .{d.commit(15_000)});
+    }
+    const before = View.of(d.read());
+    _ = a.begin(1, 0, w, 'd');
+    for (0..s.members) |m| if (w & (@as(u32, 1) << @intCast(m)) != 0) {
+        _ = a.put(m, 0);
+    };
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    var h: [96]u8 = undefined;
+    try shmHeader(s, 1, &h);
+    if (std.mem.eql(u8, h[0..48], h[48..96])) s.violation("HARNESS m1's header is not torn", .{});
+    return before;
+}
+
+/// H1: after the torn commit, reads and a forget work on every handle, with
+/// no write to recover the fence. `reader_first`: a read-only handle runs
+/// SQLite's rebuild, with only read-only handles reading until then.
+fn healCase(comptime earlier: bool, comptime reader_first: bool) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const d = try s.proc("d", .{ .wait_ms = 1000 });
+            const r = try s.proc("r", .{ .role = .reader, .wait_ms = 1000 });
+            const q = try s.proc("q", .{ .role = .reader, .wait_ms = 1000 });
+            const before = try tearHeader(s, d, earlier, 7);
+            if (reader_first) {
+                expectView(s, r, "first", &before);
+                expectView(s, q, "second", &before);
+                expectView(s, d, "after the readers", &before);
+                expectForget(s, d, "after the readers");
+            } else {
+                expectForget(s, d, "first");
+                expectView(s, d, "after its forget", &before);
+                expectView(s, r, "after the writer", &before);
+            }
+            const w = try WalIndex.of(s, "healed");
+            if (w.attempted >= w.mx) s.violation("HEAL nBackfillAttempted={d} still covers the torn commit", .{w.attempted});
+            // The checkpoint recovers the fence, then runs.
+            const ck = d.call("ckpt 1", .{});
+            s.note("d checkpoints m1: {?s}", .{ck});
+            if (!eq(ck, "ok ran")) s.violation("HEAL checkpoint after the heal: {?s}", .{ck});
+            expectView(s, r, "after the checkpoint", &before);
+            _ = d.begin(2, 0, 7, 'd');
+            for (0..3) |m| _ = d.put(m, 0);
+            const cm = d.commit(15_000);
+            s.note("t2 commit: {?s}", .{cm});
+            if (!isOk(cm)) s.violation("HEAL t2 commit: {?s}", .{cm});
+            const after = View.of(q.read());
+            s.note("q reads after t2: {s}", .{after.slice()});
+            if (!isOk(after.slice()) or std.mem.eql(u8, after.slice(), before.slice())) s.violation("HEAL q after t2: {s}", .{after.slice()});
+            expectView(s, d, "after t2", &after);
+        }
+    }.run;
+}
+
+/// H2: a single-member commit, which the death check finishes instead of
+/// fencing: the first read finds it published.
+fn healSolo(s: *Scenario) !void {
+    const d = try s.proc("d", .{ .wait_ms = 1000 });
+    const r = try s.proc("r", .{ .role = .reader, .wait_ms = 1000 });
+    const before = try tearHeader(s, d, true, 2);
+    const first = View.of(r.read());
+    s.note("r reads first: {s}", .{first.slice()});
+    if (!isOk(first.slice()) or std.mem.eql(u8, first.slice(), before.slice())) s.violation("HEAL r first: {s}", .{first.slice()});
+    expectView(s, d, "after the reader", &first);
+    expectForget(s, d, "after the reader");
+}
+
+/// H3: the handle that rebuilt the wal-index leaves its value: it dies just
+/// before it lowers it (`dies`), or it is a build that never did. Later
+/// handles, a read-only one first, lower it.
+fn healLeft(comptime dies: bool) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const d = try s.proc("d", .{ .wait_ms = 1000 });
+            const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300, .env = if (dies) &.{.{ "CWAL_KILL", "attempted-m1" }} else unhealed });
+            const q = try s.proc("q", .{ .role = .reader, .wait_ms = 1000 });
+            const before = try tearHeader(s, d, true, 7);
+            if (dies) {
+                const got = r.read();
+                s.note("r reads and dies: {?s}", .{got});
+                if (got != null) s.violation("HEAL r did not reach attempted-m1: {?s}", .{got});
+                r.kill();
+            } else expectBusy(s, r, "without the fix");
+            const w = try WalIndex.of(s, "left by r");
+            if (w.attempted != w.mx or w.backfill != 0) s.violation("HARNESS r did not leave a rebuilt value", .{});
+            expectView(s, q, "after r", &before);
+            expectView(s, d, "after q", &before);
+            expectForget(s, d, "after q");
+        }
+    }.run;
+}
+
+/// H4: reads while another handle recovers the fence, paused after it
+/// truncated m1's WAL and again with m0 and m1 put back, and one read
+/// transaction (q's) open from before the recovery until after the next
+/// commit: each sees the old cut on every member until that commit, and
+/// then the new one on every member.
+fn healAcrossRecovery(s: *Scenario) !void {
+    const d = try s.proc("d", .{ .wait_ms = 1000 });
+    const r = try s.proc("r", .{ .role = .reader, .wait_ms = 1000 });
+    const q = try s.proc("q", .{ .role = .reader, .wait_ms = 1000 });
+    const w = try s.proc("w", .{ .env = &.{.{ "CWAL_PAUSE", "fence-truncated-m1,fence-member-m1" }} });
+    const before = try tearHeader(s, d, true, 7);
+    expectView(s, r, "before the recovery", &before);
+    const held = q.begin(30, 0, 0, null);
+    const m0_before = View.of(q.get(0, 0));
+    s.note("q begin: {?s}, get m0: {s}", .{ held, m0_before.slice() });
+    if (!isOk(held) or !isOk(m0_before.slice())) s.violation("HEAL q could not begin", .{});
+    w.beginAsync(2, 0, 7, 'd');
+    inline for (.{ "fence-truncated-m1", "fence-member-m1" }) |point| {
+        if (!w.reached(point)) s.violation("HARNESS w did not reach " ++ point, .{});
+        expectView(s, r, "at " ++ point, &before);
+        expectView(s, d, "at " ++ point, &before);
+        w.go(point);
+    }
+    s.note("w begin: {?s}", .{w.beginDone(15_000)});
+    expectView(s, r, "after the recovery", &before);
+    for (0..3) |m| _ = w.put(m, 0);
+    const cm = w.commit(15_000);
+    s.note("t2 commit: {?s}", .{cm});
+    if (!isOk(cm)) s.violation("HEAL t2 commit: {?s}", .{cm});
+    const after = View.of(r.read());
+    s.note("r reads after t2: {s}", .{after.slice()});
+    if (!isOk(after.slice()) or std.mem.eql(u8, after.slice(), before.slice())) s.violation("HEAL r after t2: {s}", .{after.slice()});
+    expectView(s, d, "after t2", &after);
+    // q's transaction is still at the old cut on every member.
+    const want = [_]u64{ 0, 20, 0 };
+    for (want, 0..) |t, m| {
+        var buf: [32]u8 = undefined;
+        const got = q.get(m, 0);
+        s.note("q get m{d} after t2: {?s}", .{ m, got });
+        if (!eq(got, std.fmt.bufPrint(&buf, "ok {d}", .{t}) catch unreachable)) s.violation("HEAL q's old cut on m{d}: {?s}", .{ m, got });
+    }
+    q.abort();
+    expectView(s, q, "after its transaction", &after);
+}
+
+/// H5: fence recovery lowers the value too. The commits after it reuse the
+/// torn commit's frame numbers, so a cut inside the next commit's window on
+/// m1 would be refused while that window is open.
+fn healRollback(s: *Scenario) !void {
+    const d = try s.proc("d", .{ .wait_ms = 1000 });
+    const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300, .env = unhealed });
+    const q = try s.proc("q", .{ .role = .reader, .wait_ms = 1000 });
+    const w = try s.proc("w", .{ .env = &.{.{ "CWAL_PAUSE", "phase2" }} });
+    const before = try tearHeader(s, d, true, 7);
+    expectBusy(s, r, "without the fix");
+    // The recovery, by a begin.
+    const b = d.begin(2, 0, 2, 'd');
+    s.note("d begin: {?s}", .{b});
+    if (!isOk(b)) s.violation("HEAL d could not recover: {?s}", .{b});
+    d.abort();
+    const left = try WalIndex.of(s, "recovered");
+    if (left.attempted > left.mx) s.violation("HEAL recovery left nBackfillAttempted={d} past mxFrame={d}", .{ left.attempted, left.mx });
+    _ = w.begin(3, 0, 3, 'd');
+    _ = w.put(0, 0);
+    _ = w.put(1, 0);
+    w.commitAsync();
+    if (!w.reached("phase2")) s.violation("HARNESS w did not reach phase2", .{});
+    expectView(s, q, "in w's window", &before);
+    w.go("phase2");
+    s.note("t3 commit: {?s}", .{w.commitDone(15_000)});
+}
+
+/// H6: a connection outside the protocol checkpointed the torn commit into
+/// m1's database file after the rebuild. Its value must stay, finished
+/// (nBackfill advanced) or killed before that (nBackfill put back to 0
+/// here): a read at the saved header would find the torn commit's pages in
+/// the database file. With the file as it was, the next read succeeds.
+fn healOutsideCheckpoint(s: *Scenario) !void {
+    const d = try s.proc("d", .{ .wait_ms = 300 });
+    const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300, .env = unhealed });
+    const q = try s.proc("q", .{ .role = .reader, .wait_ms = 300 });
+    const before = try tearHeader(s, d, false, 7);
+    expectBusy(s, r, "without the fix");
+    const rebuilt = try WalIndex.of(s, "rebuilt");
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db", .{s.dir}, 0);
+    const file = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
+    if (file < 0) return error.OpenFailed;
+    defer _ = std.c.close(file);
+    const image = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(image);
+    const size = std.c.pread(file, image.ptr, image.len, 0);
+    if (size <= 0 or size == image.len) return error.ReadFailed;
+    {
+        var db: ?*c.sqlite3 = null;
+        defer _ = c.sqlite3_close(db);
+        if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK) return error.Sqlite;
+        // SQLite checkpoints only a database it has read.
+        if (c.sqlite3_exec(db, "select count(*) from kv", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+        var frames: c_int = -1;
+        var copied: c_int = -1;
+        const rc = c.sqlite3_wal_checkpoint_v2(db, "main", c.SQLITE_CHECKPOINT_PASSIVE, &frames, &copied);
+        s.note("outside checkpoint: rc={d} {d}/{d}", .{ rc, copied, frames });
+    }
+    const done = try WalIndex.of(s, "checkpointed from outside");
+    if (done.backfill != rebuilt.mx) s.violation("HARNESS the outside checkpoint did not finish", .{});
+    expectBusy(s, q, "after the finished checkpoint");
+    expectBusy(s, d, "after the finished checkpoint");
+    const shm_path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db-shm", .{s.dir}, 0);
+    const shm = std.c.open(shm_path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
+    if (shm < 0) return error.OpenFailed;
+    defer _ = std.c.close(shm);
+    const zero: [4]u8 = @splat(0);
+    if (std.c.pwrite(shm, &zero, 4, 96) != 4) return error.WriteFailed;
+    expectBusy(s, q, "after the killed checkpoint");
+    expectBusy(s, d, "after the killed checkpoint");
+    if (std.c.pwrite(file, image.ptr, @intCast(size), 0) != size or std.c.ftruncate(file, size) != 0) return error.WriteFailed;
+    expectView(s, q, "without the copies", &before);
+    expectView(s, d, "without the copies", &before);
+}
+
+// ---------------------------------------------------------------------------
 // X6: OCC progress under declared contention (#315 section 5)
 // ---------------------------------------------------------------------------
 
@@ -2024,6 +2321,35 @@ test "mw N3b torn header, occ writer dies" {
 
 test "mw N3b torn header, declared writer dies" {
     try directed("N3b torn header (decl dies)", 2, n3bDeclared, mixed, &.{.{ .mode = .mixed, .mutate = "no-rebuild-restart" }});
+}
+
+test "mw H1 reads after a commit died between two header copies (#416)" {
+    const defects: []const Run = &.{.{ .mode = .declared, .mutate = "no-attempted-heal" }};
+    try directed("H1 reader rebuilds", 3, healCase(true, true), &.{.declared}, defects);
+    try directed("H1 writer rebuilds", 3, healCase(true, false), &.{.declared}, defects);
+    try directed("H1 reader rebuilds, empty WAL", 3, healCase(false, true), &.{.declared}, defects);
+    try directed("H1 writer rebuilds, empty WAL", 3, healCase(false, false), &.{.declared}, defects);
+}
+
+test "mw H2 reads after a single-member commit died between two header copies (#416)" {
+    try directed("H2 solo commit", 3, healSolo, &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-attempted-heal" }});
+}
+
+test "mw H3 a rebuilt nBackfillAttempted left by another handle (#416)" {
+    try directed("H3 the rebuilder dies", 3, healLeft(true), &.{.declared}, &.{});
+    try directed("H3 the rebuilder never lowers it", 3, healLeft(false), &.{.declared}, &.{});
+}
+
+test "mw H4 reads across fence recovery after a healed rebuild (#416)" {
+    try directed("H4 reads across recovery", 3, healAcrossRecovery, &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-attempted-heal" }});
+}
+
+test "mw H5 fence recovery lowers a rebuilt nBackfillAttempted (#416)" {
+    try directed("H5 recovery", 3, healRollback, &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-attempted-rollback" }});
+}
+
+test "mw H6 an outside checkpoint of the torn commit keeps its value (#416)" {
+    try directed("H6 outside checkpoint", 3, healOutsideCheckpoint, &.{.declared}, &.{.{ .mode = .declared, .mutate = "attempted-unchecked" }});
 }
 
 test "mw X6 occ progress under declared contention" {
