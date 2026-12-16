@@ -471,8 +471,8 @@ close of other handles is needed.
    - under SQLite's checkpoint lock, held until the header is back, refuse
      (`ProtocolViolation`) if a checkpoint from outside the protocol may
      have copied the commit's frames (`undoAttempted`, N2 above);
-   - durably truncate the WAL to the saved header's end (or to 0 if the
-     commit restarted the WAL);
+   - durably truncate the WAL to the saved header's end (or to its own
+     32-byte header if the commit restarted the WAL);
    - if the live header differs from the saved one, write the saved header
      (or the synthetic one: live salts, mxFrame 0, the saved `nPage`, new
      checksum) into both wal-index header copies, copy 1 first, with a
@@ -495,8 +495,24 @@ close of other handles is needed.
   windows close in one page update, after every member is either published
   (complete) or rolled back (torn).
 - **Crash during recovery.** Every step is idempotent: truncating to the
-  saved end, writing the saved header, and deciding again. Truncation can
-  only turn "complete" into "torn", never the reverse, and only step 5
+  saved end, writing the saved header, and deciding again. A commit that
+  restarted the WAL left none of the saved frames, so its WAL is cut to the
+  32-byte header, not to 0 bytes. SQLite empties a WAL to 0 bytes or deletes
+  it, so the header alone proves that the set cut it, and the next recovery
+  does the same steps again (mw E1). `discardUnpublished` cuts it the same
+  way: a failed commit can die after that and before its window closes (mw
+  E2). If that commit failed before it wrote its WAL header, though, the file
+  is still the WAL from before it: it is left as it is, the commit is fenced,
+  and recovery puts the saved header back. So the set never leaves a WAL with
+  the saved header's salts that ends before the saved end, nor does SQLite.
+  Such a file was cut or damaged and lost committed frames: recovery refuses
+  it and changes nothing (mw E3). A WAL without a header, where the saved
+  state has frames, was emptied from outside, and recovery refuses it, also if
+  nothing of the dead commit was copied; once every handle is closed, the next
+  open recovers (mw E3). Without saved frames the WAL was empty before;
+  recovery then relies on the marker in the database file, and refuses a
+  commit without a number on a store that may have been unmapped. Truncation
+  can only turn "complete" into "torn", never the reverse, and only step 5
   truncates. A recovering handle that dies releases its `R` locks with its
   file description, and the next handle that needs the member runs the
   steps again from the record.
@@ -533,6 +549,8 @@ be deleted with it (#416).
   - more than one commit (`follows`), or one without marker `n`
     (`replaced`: the dead commit's frames were never published, so SQLite
     wrote over them): another connection committed;
+  - the file ends before the saved end (`cut`): it is damaged, and frames from
+    before the commit are gone;
   - no frame counted, and marker `n` in the database file (`copied`): another
     connection checkpointed the dead commit and emptied the WAL. Counting
     commits alone misses this one, and takes the single commit of `replaced`
