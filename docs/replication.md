@@ -9,8 +9,11 @@ envelopes in order and applies them, so its contents follow the source's.
 Replication is part of the 2.0 pre-releases as an **alpha surface**: names
 and shapes may still change until 2.0.0-beta.1 freezes them (see
 [API stability](../API_STABILITY.md)). It works only on a CWAL set, so only
-native Linux and macOS builds offer it; Windows builds return
-`ZOVA_UNSUPPORTED_ZOVA_VERSION`, and the browser package does not include it.
+native Linux and macOS builds offer it, and the browser package does not
+include it. On Windows builds the calls return `ZOVA_UNSUPPORTED_ZOVA_VERSION`,
+with two exceptions: `zova_database_replication_status` succeeds and reports
+`enabled` 0, and `zova_replication_token_position`, which needs no database,
+works.
 
 ## What Zova does and does not do
 
@@ -283,7 +286,11 @@ open it and change it without the history noticing:
 - Each file's WAL is named `<file>-zwal` instead of `<file>-wal`.
 
 To copy a replication-enabled set as files, close every handle first and copy
-every file, including each `-zwal` file and the `<main>-repl/` directory.
+every file, including each `-zwal` file, the node state file `<main>-node`,
+and the `<main>-repl/` and `<main>-prep/` directories. Without `<main>-prep/`
+the copy silently loses its outstanding prepared transactions; with it, a
+read-write open of the copy is refused while any is outstanding
+([Copies of a set with prepared transactions](concurrency.md#copies-of-a-set-with-prepared-transactions-fail-closed)).
 `zova backup` and `zova compact` write an ordinary set with no history.
 [Storage compatibility](storage-compatibility.md) describes the layout and the
 enable and disable steps in detail.

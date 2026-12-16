@@ -412,7 +412,9 @@ export class Database {
    * (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), with no other handle on the set
    * (`ZOVA_BUSY`), and with no open statements, object readers or writers,
    * subscriptions, or registered SQL functions on this handle
-   * (`ZOVA_MISUSE`): register SQL functions after switching.
+   * (`ZOVA_MISUSE`): register SQL functions after switching. A
+   * replication-enabled set stays in CWAL (`ZOVA_MISUSE`): disable replication
+   * first.
    *
    * A CWAL set admits 64 read-write handles at once (the next read-write open
    * throws `ZOVA_BUSY`), and read-only opens are unlimited. Do not open its member files with
@@ -621,7 +623,10 @@ export class Database {
 
   /**
    * Alpha (#410): prepare the open preparable transaction as `xid` (16
-   * bytes); the transaction ends whatever the result. An error for which
+   * bytes); the transaction ends whatever the result, with one exception: an
+   * `xid` that is not 16 bytes throws `ZOVA_INVALID_ARGUMENT` before the
+   * native call. Nothing was prepared and the transaction is still open: roll
+   * it back. An error for which
    * `isDefinitelyNotPrepared` is false may follow a durable prepare: ask
    * `preparedOutcome(xid)`.
    *
@@ -636,14 +641,23 @@ export class Database {
   /**
    * Alpha (#410): record `decision` for `xid` and release its holds. A
    * retry returns the recorded outcome with `recorded` false, also after
-   * the other decision. A commit may throw `ZOVA_PREPARED_MEMBER_CHANGED`:
-   * an invariant violation, not a retryable conflict; nothing was applied
-   * and the transaction stays prepared. Either decision may throw
-   * `ZOVA_CANT_OPEN` (the prepare file of `xid` cannot be read now: retry)
-   * or `ZOVA_COMMIT_SET_NEEDS_REPAIR` (that file is damaged, or gone with no
-   * outcome recorded: restore it); the transaction stays prepared and held.
-   * `ZOVA_BUSY` means that a prepare under `xid` is still running, or ended
-   * during the call; nothing changed. Retry; it never proves an outcome.
+   * the other decision. Either decision may throw:
+   *
+   * - `ZOVA_PREPARED_MEMBER_CHANGED`: an invariant violation, not a retryable
+   *   conflict. Nothing was applied and the transaction stays prepared and
+   *   held. An abort throws it only if the first member the transaction
+   *   writes, which records the abort, is another store.
+   * - `ZOVA_COMMIT_SET_NEEDS_REPAIR`: the prepare file of `xid` is damaged, or
+   *   gone with no outcome recorded. The transaction stays prepared and held
+   *   until the file is restored.
+   * - `ZOVA_BUSY`: a prepare under `xid` is still running, or ended during the
+   *   call, or another transaction held a member this call needs past the busy
+   *   timeout. This call recorded nothing. Retry; it never proves an outcome.
+   * - `ZOVA_CANT_OPEN`, `ZOVA_SQLITE_ERROR`, `ZOVA_COMMIT_SET_BROKEN` or
+   *   another status not named here: the decision may already be recorded.
+   *   Retry with the same decision, or ask `preparedOutcome`, from a new handle
+   *   after `ZOVA_COMMIT_SET_BROKEN`.
+   *
    * `UnknownCodeError` means that a newer native library returned a code this
    * binding does not know: the call completed. Ask `preparedOutcome`.
    */
@@ -754,9 +768,10 @@ export class Database {
    * `store` reaches the others.
    *
    * Bind, split and unbind need a read-write handle (`ZOVA_READ_ONLY`)
-   * outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`) on a set whose
-   * commit protocol is "none" (`ZOVA_MISUSE`). Changing an object store also
-   * needs no open object writers or readers (`ZOVA_MISUSE`).
+   * outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), under either
+   * commit protocol, on a set without replication (`ZOVA_MISUSE`). Changing
+   * an object store also needs no open object writers or readers
+   * (`ZOVA_MISUSE`).
    */
   bindStore(role: StoreRole, path: string, name?: string): void {
     callNative(() => this.#native.bindStore(role, path, name));

@@ -7,6 +7,7 @@ const pool_impl = @import("../pool.zig");
 const notify = @import("../notify.zig");
 
 const allocator = @import("values.zig").allocator;
+const failDbStatusString = @import("errors.zig").failDbStatusString;
 const zova_database = @import("types.zig").zova_database;
 const zova_pool = @import("types.zig").zova_pool;
 const zova_fresh_build = @import("types.zig").zova_fresh_build;
@@ -287,7 +288,10 @@ pub const SubscriptionHandle = struct {
 /// Return a locked ordinary-operation handle. The caller must unlock on every
 /// exit. Check exclusion under the execution lock, never before acquiring it.
 /// A store view is not accepted; `lockFailure` gives the status to return.
+/// A refusal sets the handle's last error message where a live handle exists:
+/// not for a view of a closed handle, nor for an idle pool handle.
 pub fn lockDatabaseHandle(db: ?*zova_database) ?*DatabaseHandle {
+    if (storeViewHandle(db)) |view| return refuseView(view);
     const handle = databaseHandleRaw(db) orelse return null;
     return lockOrdinary(handle);
 }
@@ -296,7 +300,7 @@ pub fn lockDatabaseHandle(db: ?*zova_database) ?*DatabaseHandle {
 /// its parent and routes the call to the view's store.
 pub fn lockKindHandle(db: ?*zova_database, kind: zova.StoreKind) ?*DatabaseHandle {
     const view = storeViewHandle(db) orelse return lockDatabaseHandle(db);
-    if (view.view.kind != kind) return null;
+    if (view.view.kind != kind) return refuseView(view);
     const handle = lockOrdinary(view.parent orelse return null) orelse return null;
     handle.db.call_route = view.view;
     return handle;
@@ -321,6 +325,34 @@ pub fn lockFailure(db: ?*zova_database) zova_status {
 fn lockOrdinary(handle: *DatabaseHandle) ?*DatabaseHandle {
     lockDatabaseCall(handle);
     if (handle.fresh_build_active or handle.pool_idle) {
+        if (!handle.pool_idle) _ = failDbStatusString(handle, .INVALID_ARGUMENT, "a fresh build is active on this handle; finish or abort it first");
+        handle.mutex.unlock();
+        return null;
+    }
+    return handle;
+}
+
+/// Detach the live store views of a handle that is about to be freed.
+pub fn detachViews(handle: *DatabaseHandle) void {
+    for (handle.views.items) |view| view.parent = null;
+    handle.views.deinit(allocator);
+}
+
+/// Refuse a call that `view` does not accept.
+pub fn refuseView(view: *StoreViewHandle) ?*DatabaseHandle {
+    const handle = view.parent orelse return null;
+    handle.mutex.lock();
+    defer handle.mutex.unlock();
+    if (!handle.pool_idle) _ = failDbStatusString(handle, .MISUSE, "a store view does not accept this call; make it on the database handle or on a view of its kind");
+    return null;
+}
+
+/// Lock the handle behind `db`, its own or a view's parent, to read its last
+/// error message. Unlike an ordinary call, it may run during a fresh build.
+pub fn lockForMessage(db: ?*zova_database) ?*DatabaseHandle {
+    const handle = (if (storeViewHandle(db)) |view| view.parent else databaseHandleRaw(db)) orelse return null;
+    lockDatabaseCall(handle);
+    if (handle.pool_idle) {
         handle.mutex.unlock();
         return null;
     }

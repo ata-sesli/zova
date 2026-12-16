@@ -9,8 +9,7 @@ const migration_required_message = @import("../database/migration.zig").migratio
 
 const DatabaseHandle = @import("handles.zig").DatabaseHandle;
 const allocator = @import("values.zig").allocator;
-const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
-const lockParentHandle = @import("handles.zig").lockParentHandle;
+const lockForMessage = @import("handles.zig").lockForMessage;
 const zova_database = @import("types.zig").zova_database;
 const zova_message = @import("types.zig").zova_message;
 const zova_message_free = @import("results.zig").zova_message_free;
@@ -43,7 +42,7 @@ pub fn zova_status_name(status: c_int) callconv(.c) [*:0]const u8 {
 // harmless for callers that follow the container API instead of freeing fields.
 
 pub fn zova_database_last_error_message(db: ?*zova_database) callconv(.c) [*:0]const u8 {
-    const handle = lockParentHandle(db) orelse return "invalid database handle";
+    const handle = lockForMessage(db) orelse return "invalid database handle";
     defer handle.mutex.unlock();
     if (handle.last_error) |message| return message.ptr;
     return "";
@@ -168,7 +167,7 @@ pub fn clearMessage(message: ?*zova_message) void {
 fn fixedMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.CommitSetBroken => "the CWAL set is broken: a member is fenced by a cross-file commit that failed or died after part of it had published, and recovery could not clear it for this call; roll back and retry the transaction, and if this persists, close every handle of the set, then reopen",
-        error.CommitSetNeedsRepair => "the CWAL set needs repair: recovery found a state it cannot resolve; run zova salvage instead of retrying the open",
+        error.CommitSetNeedsRepair => "the CWAL set needs repair: recovery found a state it cannot resolve, and a retry does not help; after a failed read-only open, open the set read-write once; restore a damaged or missing file in <main>-prep/; otherwise run zova salvage, which drops prepared transactions",
         error.MemberOwned => "a CWAL member file belongs to another set, has more than one hard link, or is still held by a reader of the set it was unbound from",
         error.UnsupportedFilesystem => "the database is on a network filesystem; Zova databases need a local filesystem",
         error.Conflict => "the transaction conflicted with another CWAL writer and was aborted; roll back and retry the whole transaction",

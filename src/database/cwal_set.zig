@@ -497,11 +497,12 @@ pub fn takeOpenDetail(err: anyerror) ?[]const u8 {
 
 /// The detail of a writable open refused because the set holds prepared
 /// transactions of another installation of main (#407, decisions 7.6): a
-/// file-level copy, restore or cross-file-system move. Names the ids.
-fn foreignPreparesDetail(path: []const u8) void {
+/// file-level copy, restore or cross-file-system move. Names the ids. False
+/// when there are none.
+fn foreignPreparesDetail(path: []const u8) bool {
     var ids: [cwal.max_holds]cwal.Xid = undefined;
-    const n = cwal.Conn.foreignSidecars(path, &ids) catch return;
-    if (n == 0) return;
+    const n = cwal.Conn.foreignSidecars(path, &ids) catch return false;
+    if (n == 0) return false;
     var list_buffer: [cwal.max_holds * 33]u8 = undefined;
     var list: std.ArrayList(u8) = .initBuffer(&list_buffer);
     for (ids[0..@min(n, ids.len)], 0..) |*xid, i| {
@@ -509,6 +510,36 @@ fn foreignPreparesDetail(path: []const u8) void {
         list.appendSliceAssumeCapacity(&std.fmt.bytesToHex(xid.*, .lower));
     }
     filesystem.setDetail(error.CommitSetNeedsRepair, "{s} has {d} prepared transactions made on another installation of this database (a file-level copy, a restore or a move across file systems): {s}; read-write opens are refused and nothing was changed; only the original installation can resolve them; this copy can still be opened read-only, inspected or salvaged", .{ path, n, list.items });
+    return true;
+}
+
+/// The detail of an open refused because a prepare file is damaged (#416).
+/// Names the first one.
+fn damagedPreparesDetail(path: []const u8) void {
+    var ids: [cwal.max_holds]cwal.Xid = undefined;
+    const n = cwal.Conn.liveSidecars(path, &ids, false) catch return;
+    for (ids[0..@min(n, ids.len)]) |*xid| {
+        if (prepareFileState(path, xid) != .damaged) continue;
+        return prepareFileDetail(path, xid, "is damaged");
+    }
+}
+
+const PrepareFileState = enum { valid, damaged, missing, unreadable };
+
+fn prepareFileState(path: []const u8, xid: *const cwal.Xid) PrepareFileState {
+    const found = cwal.Conn.readSidecar(path, xid) catch |err| switch (err) {
+        error.ProtocolViolation => return .damaged,
+        error.Io => return .unreadable,
+    };
+    var sidecar = found orelse return .missing;
+    sidecar.deinit();
+    return .valid;
+}
+
+fn prepareFileDetail(path: []const u8, xid: *const cwal.Xid, comptime problem: []const u8) void {
+    var buffer: [1100]u8 = undefined;
+    const file = cwal.Conn.sidecarPath(&buffer, path, xid, false) catch return;
+    filesystem.setDetail(error.CommitSetNeedsRepair, "the prepare file {s} " ++ problem ++ "; its transaction is still prepared: restore the file instead of retrying, and do not salvage the database to get past this, since a salvage drops every prepared transaction", .{file});
 }
 
 /// How often a standby reader recovers again after finding itself alone
@@ -603,7 +634,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
         const opened = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
             if (err == error.WriterBusy) open_detail = .{ .err = error.Busy, .text = writer_limit_message };
-            if (err == error.ProtocolViolation and !options.read_only) foreignPreparesDetail(path);
+            if (err == error.ProtocolViolation and (options.read_only or !foreignPreparesDetail(path))) damagedPreparesDetail(path);
             return mapError(err);
         };
         if (!is_standby) {
@@ -753,6 +784,9 @@ const Coordination = struct {
     /// The caller's transaction ended in `Conflict`: every statement fails
     /// with `Conflict` until the caller's `rollback`.
     conflicted: bool = false,
+    /// The last transaction begun is the one `markPreparable` marked; every
+    /// later begin, SQL text included, clears it.
+    preparable: bool = false,
 };
 
 const kept_count = 8;
@@ -907,6 +941,7 @@ fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlit
     // they find open when they fail, which would be the caller's (#496).
     if (conn.statement_read == null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return db.exec("begin");
     coordination.savepoints = .{};
+    coordination.preparable = false;
     const declared: ?Conn.Masks = if (footprint) |f| .{ .read = f.read, .write = f.write } else null;
     if (conn.statement_read != null and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {
         // A query still holds the read it started in autocommit mode: that
@@ -955,6 +990,7 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
     }
     conn.statement_read = null;
     coordination.savepoints = .{};
+    coordination.preparable = false;
     if (conn.role != .writer) {
         conn.beginReadAs(0, sql) catch |err| return stepError(conn, err);
         return;
@@ -975,9 +1011,11 @@ fn savepointName(sql: []const u8) []const u8 {
 /// them. Read every member at one point instead, in a transaction that ends
 /// with the query.
 fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
-    const conn = connFrom(context);
-    if (coordinationFrom(context).conflicted) return error.Conflict;
-    coordinationFrom(context).savepoints = .{};
+    const coordination = coordinationFrom(context);
+    const conn = coordination.conn;
+    if (coordination.conflicted) return error.Conflict;
+    coordination.savepoints = .{};
+    coordination.preparable = false;
     conn.beginRead(0) catch |err| return stepError(conn, err);
     conn.statement_read = statement;
 }
@@ -1000,8 +1038,10 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
     if (coordination.conflicted) {
         if (kind != .rollback) return error.Conflict;
         coordination.conflicted = false;
+        coordination.preparable = false;
         return true;
     }
+    coordination.preparable = false;
     if (conn.role != .writer) return false;
     const sql: [:0]const u8 = std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return false);
     switch (kind) {
@@ -1103,8 +1143,7 @@ fn loadSchemas(coordination: *Coordination, db: *sqlite.Database) sqlite.Error!v
 /// connection closes or changes protocol.
 pub fn releaseStatements(db: *sqlite.Database) void {
     if (!available) return;
-    const coordinator = db.coordinator() orelse return;
-    const coordination: *Coordination = @constCast(@fieldParentPtr("coordinator", coordinator));
+    const coordination = coordinationOf(db) orelse return;
     if (coordination.schemas) |statement| _ = sqlite.c.sqlite3_finalize(statement);
     coordination.schemas = null;
     for (&coordination.kept) |*kept| _ = sqlite.c.sqlite3_finalize(kept.statement);
@@ -1135,7 +1174,12 @@ fn checkFootprint(conn: *Conn) void {
 }
 
 fn endCommit(context: *anyopaque) void {
-    connFrom(context).endCommit();
+    const conn = connFrom(context);
+    const declared = conn.declared;
+    conn.endCommit();
+    // A release inside the transaction, or a refused commit, leaves it open,
+    // and its footprint with it.
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) conn.declared = declared;
 }
 
 /// A cross-file commit that did not come through `prepareCommit` (SQL text
@@ -1236,6 +1280,24 @@ pub fn close(conn: *Conn, db: *sqlite.Database) void {
 pub fn isStandby(conn: *Conn) bool {
     if (!available) unreachable;
     return conn.replica;
+}
+
+/// Mark the transaction that just began as preparable
+/// (`Database.beginPreparable`).
+pub fn markPreparable(db: *sqlite.Database) void {
+    if (coordinationOf(db)) |coordination| coordination.preparable = true;
+}
+
+/// Whether the last transaction begun is one `markPreparable` marked. It
+/// may have ended since.
+pub fn markedPreparable(db: *sqlite.Database) bool {
+    return if (coordinationOf(db)) |coordination| coordination.preparable else false;
+}
+
+fn coordinationOf(db: *sqlite.Database) ?*Coordination {
+    if (!available) return null;
+    const coordinator = db.coordinator() orelse return null;
+    return @constCast(@fieldParentPtr("coordinator", coordinator));
 }
 
 pub fn isWriter(conn: *Conn) bool {
@@ -1722,11 +1784,25 @@ fn tokenAt(conn: *Conn, at: anytype) PreparedToken {
     return .{ .available = .{ .history_id = p.history_id, .k = p.k } };
 }
 
+/// The detail of a resolution refused because the prepare file of `xid` is
+/// damaged, or gone with no outcome recorded (#416).
+fn unresolvableDetail(conn: *Conn, xid: *const [16]u8) void {
+    switch (prepareFileState(conn.paths[0], xid)) {
+        .damaged => prepareFileDetail(conn.paths[0], xid, "is damaged"),
+        // Unless another handle resolved it since, which removes the file.
+        .missing => if ((conn.lookupOutcome(xid.*) catch return) == .prepared) prepareFileDetail(conn.paths[0], xid, "is missing"),
+        .valid, .unreadable => {},
+    }
+}
+
 /// Commit or abort prepared transaction `xid` (`cwal.Conn.resolveOutcome`),
 /// with the token that covers the resolution, also on a retry.
 pub fn resolvePrepared(conn: *Conn, xid: [16]u8, commit_it: bool) Error!PreparedResolution {
     if (!available) return error.UnsupportedZovaVersion;
-    const r = conn.resolveOutcome(xid, commit_it) catch |err| return mapError(err);
+    const r = conn.resolveOutcome(xid, commit_it) catch |err| {
+        if (err == error.ProtocolViolation) unresolvableDetail(conn, &xid);
+        return mapError(err);
+    };
     return .{
         .outcome = publicOutcome(r.outcome),
         .recorded = r.recorded,

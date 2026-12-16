@@ -3,6 +3,7 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyFloat, PyInt, PyString, PyTuple};
 
+use crate::error::zova_error;
 use crate::names;
 
 fn value_to_py(py: Python<'_>, value: &zova_rust::TrackingValue) -> Py<PyAny> {
@@ -91,6 +92,13 @@ impl PyTrackingPage {
                 zova_rust::TrackingRow::Present(values) => (Some(values_to_py(py, values)?), false),
                 zova_rust::TrackingRow::Deleted => (None, true),
                 zova_rust::TrackingRow::NotRead => (None, false),
+                // A state this binding was not updated for; it has no number.
+                _ => {
+                    return Err(zova_error(zova_rust::Error::UnknownCode {
+                        what: "tracking row state",
+                        code: -1,
+                    }))
+                }
             };
             entries.push(Py::new(
                 py,

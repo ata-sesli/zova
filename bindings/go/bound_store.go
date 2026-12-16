@@ -91,9 +91,10 @@ func CreateStore(role StoreRole, path string) error {
 // instead); and with StatusBoundStoreLimit when 30 stores are bound.
 //
 // BindStore, SplitStore and UnbindStore need a read-write handle
-// (StatusReadOnly) outside a transaction (StatusObjectTransactionActive) on a
-// set whose commit protocol is CommitProtocolPlainWAL (StatusMisuse). Changing an
-// object store also needs no open object writers or readers (StatusMisuse).
+// (StatusReadOnly) outside a transaction (StatusObjectTransactionActive),
+// under either commit protocol, on a set without replication (StatusMisuse).
+// Changing an object store also needs no open object writers or readers
+// (StatusMisuse).
 func (db *DB) BindStore(role StoreRole, path string) error {
 	return db.bindStore(role, nil, path)
 }

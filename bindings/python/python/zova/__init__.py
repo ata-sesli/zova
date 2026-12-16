@@ -282,6 +282,7 @@ __all__ = [
     "TrackingEntry",
     "TrackingPage",
     "TrackingStatus",
+    "UnknownCodeError",
     "Vector",
     "VectorCollectionInfo",
     "VectorCollectionOptions",

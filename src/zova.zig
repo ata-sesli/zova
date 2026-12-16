@@ -1729,7 +1729,8 @@ pub const Database = struct {
     /// handle. Needs a read-write handle from `create` or `open`, outside a
     /// transaction (`ObjectTransactionActive`), with none of the caller's
     /// statements left open (`Misuse`), and no other handle on the set
-    /// (`Busy`). Every native member is in WAL mode under either protocol
+    /// (`Busy`). A replication-enabled set stays in CWAL (`Misuse`): disable
+    /// replication first. Every native member is in WAL mode under either protocol
     /// (#292, #293), and the switch leaves it there.
     /// Settings of the old handle other than object compression are not
     /// kept (notes/cwal-integration-260.md §7).
@@ -2517,7 +2518,10 @@ pub const Database = struct {
     /// (`zova_fresh_build_begin`), declared (#313, database/footprint.zig)
     /// over main, whose tables the session fills and checks, and the members
     /// its graph and vector loads route to. Ordinary calls are refused while
-    /// a session is open, so no other member is reached.
+    /// a session is open, so no other member is reached. Like any begin, it
+    /// is refused inside an open transaction, a preparable one included,
+    /// which stays open. `zova_fresh_build_begin` joins an ordinary
+    /// transaction with a savepoint instead, and refuses a preparable one.
     pub fn beginFreshBuild(self: *Database) Error!void {
         var footprint: Footprint = .main;
         // With no default store of a kind, the session's loads of that kind
@@ -2607,7 +2611,14 @@ pub const Database = struct {
             self.sqlite_db.rollback() catch {};
             return err;
         };
+        cwal_set.markPreparable(&self.sqlite_db);
         self.preparable = true;
+    }
+
+    /// Whether the open transaction is one `beginPreparable` started, and
+    /// not a later one begun after SQL text ended that one.
+    pub fn preparableOpen(self: *Database) bool {
+        return self.preparable and cwal_set.markedPreparable(&self.sqlite_db) and hasActiveTransaction(&self.sqlite_db);
     }
 
     /// Prepare the open preparable transaction (`beginPreparable`) as
@@ -2627,7 +2638,8 @@ pub const Database = struct {
     /// On an error it was rolled back. These errors mean that nothing was
     /// prepared: `UnsupportedZovaVersion` (a build without CWAL),
     /// `InvalidArgument` (an all-zero id), `Misuse` (no open
-    /// preparable transaction; it wrote nothing; or a member it wrote
+    /// preparable transaction, where any other open transaction stays
+    /// open; it wrote nothing; or a member it wrote
     /// cannot take part: no outcome table, or no valid store id),
     /// `PreparedIdInUse`, `Busy` (a member it reads is write-held by
     /// another prepared transaction: an immediate no vote; or no hold
@@ -2639,12 +2651,14 @@ pub const Database = struct {
     /// decides.
     pub fn prepareTransaction(self: *Database, xid: PreparedXid) Error!PreparedToken {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
-        const preparable = self.preparable;
+        const still_open = self.preparableOpen();
+        // A conflict rolled it back, and no other transaction began since.
+        const conflicted = self.preparable and cwal_set.markedPreparable(&self.sqlite_db) and self.sqlite_db.conflicted();
         self.preparable = false;
         const conn = self.cwal_conn orelse return error.Misuse;
-        if (!preparable or !hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        if (!still_open and !conflicted) return error.Misuse;
         errdefer self.endPreparable();
-        if (self.sqlite_db.conflicted()) return error.Conflict;
+        if (conflicted) return error.Conflict;
         if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
         const token = try cwal_set.prepare(conn, xid);
         self.notifications.rollback();
@@ -2671,13 +2685,24 @@ pub const Database = struct {
     /// store, another incarnation of it, or no longer at the prepare's
     /// base, it fails with `PreparedMemberChanged`, an invariant violation
     /// to investigate, not a retryable conflict. Nothing is applied and the
-    /// transaction stays prepared and held; an abort still resolves it.
+    /// transaction stays prepared and held. An abort still resolves it,
+    /// unless the first member it writes (main, else the store in the lowest
+    /// slot), which records the abort, is another store or incarnation: then
+    /// the abort fails with `PreparedMemberChanged` too.
     ///
-    /// Either decision fails, and the transaction stays prepared and held,
-    /// if its prepare file cannot be read now (`CantOpen`: retry), or is
-    /// damaged or gone with no outcome recorded (`CommitSetNeedsRepair`)
-    /// (#416). `Busy`, never `prepared`, while a prepare under this id
-    /// runs, or if it ended during the call: retry.
+    /// Either decision fails with `CommitSetNeedsRepair`, and the
+    /// transaction stays prepared and held, if its prepare file is damaged,
+    /// or gone with no outcome recorded (#416). `Busy`, never `prepared`,
+    /// while a prepare under this id runs, if it ended during the call, or if
+    /// another transaction held a member this call needs past the busy
+    /// timeout: this call recorded nothing, retry.
+    ///
+    /// `CantOpen`, `SqliteError`, `CommitSetBroken` or any other error not
+    /// named here does not say which: the decision may already be recorded,
+    /// since the prepare file is removed after it, or the file cannot be
+    /// read now and nothing is recorded. Retry with the same decision, or
+    /// ask `preparedOutcome` (after reopening the set if this handle is
+    /// broken).
     ///
     /// `ObjectTransactionActive` inside an open transaction, `ReadOnly` on a read-only
     /// handle, `InvalidArgument` for an all-zero id.

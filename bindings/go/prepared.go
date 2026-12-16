@@ -260,18 +260,24 @@ func (db *DB) PrepareTransaction(xid PreparedXID) (PreparedToken, error) {
 
 // ResolvePrepared records decision for xid and releases its holds. A retry
 // returns the recorded outcome with Recorded false, also after the other
-// decision. An unknown id records nothing. A commit may fail with
-// StatusPreparedMemberChanged: an invariant violation, not a retryable
-// conflict; nothing was applied and the transaction stays prepared.
+// decision. An unknown id records nothing.
 //
 // Either decision may fail with:
-//   - StatusCantOpen: the prepare file of xid cannot be read now. The
-//     transaction stays prepared and held. Retry.
-//   - StatusCommitSetNeedsRepair: that file is damaged, or gone with no
-//     outcome recorded. The transaction stays prepared and held until the
-//     file is restored.
+//   - StatusPreparedMemberChanged: an invariant violation, not a retryable
+//     conflict. Nothing was applied and the transaction stays prepared and
+//     held. An abort fails with it only if the first member the transaction
+//     writes, which records the abort, is another store.
+//   - StatusCommitSetNeedsRepair: the prepare file of xid is damaged, or gone
+//     with no outcome recorded. The transaction stays prepared and held until
+//     the file is restored.
 //   - StatusBusy: a prepare under xid is still running, or ended during the
-//     call. Nothing changed. Retry; it never proves an outcome.
+//     call, or another transaction held a member this call needs past the
+//     busy timeout. This call recorded nothing. Retry; it never proves an
+//     outcome.
+//   - StatusCantOpen, StatusSQLiteError, StatusCommitSetBroken or another
+//     status not named here: the decision may already be recorded. Retry with
+//     the same decision, or ask PreparedOutcome, from a new handle after
+//     StatusCommitSetBroken.
 //
 // An *UnknownCodeError means that a newer native library returned a code this
 // binding does not know: the call completed. Ask PreparedOutcome. The

@@ -276,19 +276,25 @@ impl Database {
 
     /// Record `decision` for `xid` and release its holds. A retry returns
     /// the recorded outcome with `recorded` false, also after the other
-    /// decision. An unknown id records nothing. A commit may fail with
-    /// [`Status::PreparedMemberChanged`]: an invariant violation, not a
-    /// retryable conflict; nothing was applied and the transaction stays
-    /// prepared.
+    /// decision. An unknown id records nothing.
     ///
     /// Either decision may fail with:
-    /// - [`Status::CantOpen`]: the prepare file of `xid` cannot be read now.
-    ///   The transaction stays prepared and held. Retry.
-    /// - [`Status::CommitSetNeedsRepair`]: that file is damaged, or gone with
-    ///   no outcome recorded. The transaction stays prepared and held until
-    ///   the file is restored.
+    /// - [`Status::PreparedMemberChanged`]: an invariant violation, not a
+    ///   retryable conflict. Nothing was applied and the transaction stays
+    ///   prepared and held. An abort fails with it only if the first member
+    ///   the transaction writes, which records the abort, is another store.
+    /// - [`Status::CommitSetNeedsRepair`]: the prepare file of `xid` is
+    ///   damaged, or gone with no outcome recorded. The transaction stays
+    ///   prepared and held until the file is restored.
     /// - [`Status::Busy`]: a prepare under `xid` is still running, or ended
-    ///   during the call. Nothing changed. Retry; it never proves an outcome.
+    ///   during the call, or another transaction held a member this call needs
+    ///   past the busy timeout. This call recorded nothing. Retry; it never
+    ///   proves an outcome.
+    /// - [`Status::CantOpen`], [`Status::SqliteError`],
+    ///   [`Status::CommitSetBroken`] or another status not named here: the
+    ///   decision may already be recorded. Retry with the same decision, or
+    ///   ask [`Database::prepared_outcome`], from a new handle after
+    ///   [`Status::CommitSetBroken`].
     ///
     /// [`Error::UnknownCode`] means that a newer native library returned a
     /// code this binding does not know: the call completed. Ask

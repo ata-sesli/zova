@@ -138,3 +138,20 @@ def test_run_stops_at_a_step_boundary_on_keyboard_interrupt(tmp_path):
         build.run()
         build.close()
         assert db.index_builds() == []
+
+
+def test_a_build_starts_the_tracking_with_the_given_budgets(tmp_path):
+    with zova.Database.create(str(tmp_path / "t.zova")) as db:
+        _fill(db, 100, 97)
+        build = db.start_index_build(
+            "create index ix on t(v)",
+            keys=500_000,
+            bytes=1 << 30,
+            retained_multiplier=5,
+            reclaimable_multiplier=3,
+        )
+        status = db.tracking_status("t")
+        assert (status.key_budget, status.byte_budget) == (500_000, 1 << 30)
+        assert (status.retained_multiplier, status.reclaimable_multiplier) == (5, 3)
+        build.run()
+        build.close()

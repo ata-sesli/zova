@@ -98,7 +98,8 @@ const (
 	// StatusPreparedMemberChanged: a commit resolution, or an enable of
 	// replication, found a store the prepared transaction writes changed
 	// since its prepare. An invariant violation, not a retryable conflict:
-	// nothing was applied or enabled and the transaction stays prepared.
+	// nothing was applied or enabled and the transaction stays prepared. An
+	// abort fails with it only if the store that records the abort changed.
 	StatusPreparedMemberChanged      Status = C.ZOVA_PREPARED_MEMBER_CHANGED
 	StatusTrackingBackpressure       Status = C.ZOVA_TRACKING_BACKPRESSURE
 	StatusTrackingExpired            Status = C.ZOVA_TRACKING_EXPIRED

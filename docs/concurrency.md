@@ -103,8 +103,8 @@ database handle, and hand it back. The pool starts no threads.
   wait; `null` in Zig and `ZOVA_POOL_WAIT_FOREVER` in C wait until a handle is
   free.
 - **Handing back.** A transaction still open on a released handle is rolled
-  back. In C, statements, object readers and writers, subscriptions and fresh
-  builds created from the handle must be finished first; otherwise release
+  back. In C, statements, object readers and writers, subscriptions, index
+  builds and fresh builds created from the handle must be finished first; otherwise release
   returns `ZOVA_MISUSE` and the handle stays checked out. A released C handle
   refuses calls with `ZOVA_INVALID_ARGUMENT` until it is checked out again,
   and `zova_database_close` refuses pool handles: close the pool instead,
@@ -239,7 +239,7 @@ On a CWAL set (see below), four more errors can occur:
 | --- | --- |
 | `Conflict` | Another writer committed a change this transaction read or wrote first, or held a member this transaction needed to write past the busy timeout. The transaction stays open, but every later statement, Zova call and commit on the handle fails with `Conflict` until it is rolled back. Roll back and run the transaction again. A statement outside a transaction that fails with `Conflict` did nothing and can be run again. |
 | `CommitSetBroken` | A cross-file commit failed or crashed after part of it had published, and recovery could not clear the member for this call. Roll back and retry the transaction: the next transaction recovers the member while other handles stay open. If it persists, close every handle on the set, then open it again. |
-| `CommitSetNeedsRepair` | Open refused a set it cannot repair safely. Do not retry; recover the data with `zova salvage` from a CWAL build, or the Zig salvage open. |
+| `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion, and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. Otherwise do what the message says, or recover the data with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
 | `MemberOwned` | A member file belongs to another open set. Close that set first. |
 
 ## Bound stores
@@ -367,8 +367,9 @@ with the calls below.
   member in WAL mode. The handle must be read-write, on a file, outside a
   transaction, the only handle on the set, and without open statements,
   object readers or writers, subscriptions, a fresh build or registered SQL
-  functions. Register SQL functions after switching. A busy timeout set after
-  open returns to the value the handle was opened with.
+  functions. Register SQL functions after switching. A replication-enabled
+  set cannot switch to plain WAL (misuse error): disable replication first. A
+  busy timeout set after open returns to the value the handle was opened with.
 - **Opening** needs no option: open detects a CWAL set. A handle opened
   with busy timeout 0 waits up to 10 seconds for a lock.
 - **Writers.** A CWAL set admits 64 read-write handles at once, in any
@@ -473,10 +474,13 @@ size leaves the transaction in doubt.
    by kind and name. A member it writes is read too. It waits up to the busy
    timeout for its members and never fails with `Conflict`. A call that
    reaches an undeclared member fails. `commit` and `rollback` end it as
-   usual.
+   usual. A fresh build cannot start inside it (`InvalidArgument` in the C ABI
+   and the bindings); the transaction stays open.
 2. `prepareTransaction(xid)` ends that transaction whatever the result. On
    success its changes are durable but invisible, and every member it wrote
-   is held until the transaction is resolved.
+   is held until the transaction is resolved. Without an open preparable
+   transaction it fails with `Misuse`, and any other open transaction stays
+   open.
 3. `resolvePrepared(xid, commit | abort)` records the decision and releases
    the holds. Any writer handle of the set can call it, in this process or
    another, including after a crash and reopen.
@@ -517,6 +521,11 @@ which case applies:
   durable. A writer handle does that recovery, waiting up to its busy timeout;
   a read-only handle never does. Ask again, and count `Busy` as neither vote.
 
+One refusal leaves the transaction open: Python and JavaScript refuse an id
+that is not 16 bytes before the native call. Nothing was prepared; roll the
+transaction back. In Python it is a `ValueError`, for which
+`is_definitely_not_prepared` returns False.
+
 A status speaks only about the call that returned it. Repeating an uncertain
 prepare returns `Misuse`, since no transaction is open any more, although the
 first call may have prepared the id: ask for its outcome instead.
@@ -549,15 +558,24 @@ first call may have prepared the id: ask for its outcome instead.
   transaction stays prepared and held. That is an invariant violation to
   investigate, not an ordinary retryable conflict and not an abort. Once
   the original store is back, a retry resolves the transaction. An abort
-  still resolves it.
-- A resolution that cannot read the transaction's prepare file fails with
-  `ZOVA_CANT_OPEN`, and one that finds it damaged or removed, with no recorded
-  outcome, with `ZOVA_COMMIT_SET_NEEDS_REPAIR`. The transaction stays prepared
-  and held, and the call never answers `unknown` for it. Repeat the first. The
-  second needs the file restored.
+  still resolves it, with one exception: an abort is recorded in the first
+  member the transaction writes (main, else the store in the lowest slot), and
+  fails with this status too if another store, or another incarnation of it,
+  is there now.
+- A resolution that finds the transaction's prepare file damaged or removed,
+  with no recorded outcome, fails with `ZOVA_COMMIT_SET_NEEDS_REPAIR`; the
+  message names the file, as does that of an open that finds it damaged. The
+  transaction stays prepared and held until the file is restored, and the call
+  never answers `unknown` for it.
 - A resolution that meets a prepare of its id still running, or one that ended
-  during the call, fails with `ZOVA_BUSY` and changes nothing. It never reports
-  success with the outcome `prepared`. Repeat it.
+  during the call, fails with `ZOVA_BUSY`. So does one that waits for a member
+  another transaction holds past the busy timeout. The call recorded nothing,
+  and never reports success with the outcome `prepared`. Repeat it.
+- After any other failure, such as `ZOVA_CANT_OPEN`, `ZOVA_SQLITE_ERROR` or
+  `ZOVA_COMMIT_SET_BROKEN`, the decision may already be recorded: the prepare
+  file is removed after that, which can fail too. `ZOVA_CANT_OPEN` does not
+  prove that the transaction is still prepared. Repeat the same decision, or
+  ask `preparedOutcome(xid)`, from a new handle if this one is broken.
 
 ### With replication
 

@@ -71,7 +71,10 @@ pub const Error = sqlite.Error || error{
     CommitSetBroken,
     /// CWAL recovery found a state it cannot resolve alone, for example
     /// because a connection outside the protocol checkpointed an interrupted
-    /// commit. Run `zova salvage`; retrying the open does not help.
+    /// commit. Retrying does not help. After a failed read-only open, open
+    /// the set read-write once. If a prepare file in `<main>-prep/` is
+    /// damaged or missing, restore it. Otherwise run `zova salvage`, which
+    /// drops prepared transactions.
     CommitSetNeedsRepair,
     /// The database is on a network filesystem, where CWAL cannot run. Use a
     /// local filesystem.

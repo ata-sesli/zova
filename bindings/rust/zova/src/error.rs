@@ -68,8 +68,20 @@ pub enum Status {
     /// transaction that needs the member recovers it while other handles stay
     /// open. If this persists, close every handle of the set, then reopen.
     CommitSetBroken,
-    /// CWAL recovery found a state it cannot resolve alone: run
-    /// `zova salvage`. Retrying the open does not help.
+    /// CWAL found a state it cannot resolve alone. Retrying the same call
+    /// does not help; the case decides what does:
+    /// - A read-only open failed: open the set read-write once, with no
+    ///   other handle open. That finishes an interrupted promotion, and
+    ///   finishes or rolls back an interrupted enable or disable of CWAL or
+    ///   replication.
+    /// - The message names prepared transactions made on another
+    ///   installation (this set is a copy, a restore or a move across file
+    ///   systems): resolve them on the original installation.
+    /// - The message names a prepare file in `<main>-prep/` that is damaged
+    ///   or missing: restore it. Its transaction is still prepared.
+    /// - Otherwise do what the message says, or run `zova salvage`. Salvage
+    ///   drops prepared transactions: do not use it for the two cases before
+    ///   this one.
     CommitSetNeedsRepair,
     /// A CWAL member file belongs to another set, has more than one hard
     /// link, or is still held by a reader of the set it was unbound from:
@@ -114,7 +126,8 @@ pub enum Status {
     /// A commit resolution, or an enable of replication, found a store the
     /// prepared transaction writes changed since its prepare. An invariant
     /// violation, not a retryable conflict: nothing was applied or enabled
-    /// and the transaction stays prepared.
+    /// and the transaction stays prepared. An abort fails with it only if the
+    /// store that records the abort changed.
     PreparedMemberChanged,
     /// A write to a tracked table while its change history is over a hard
     /// limit. The statement changed nothing; retry after an acknowledgement or

@@ -2941,7 +2941,8 @@ pub const Role = enum { writer, reader };
 /// backpressure policy refused a write while the copy lags by its limit
 /// (#361).
 /// `MemberChanged`: a commit resolution found a member it writes changed
-/// since the prepare (its base, #405, or its store identity, #407).
+/// since the prepare (its base, #405, or its store identity, #407), or an
+/// abort its lowest write member (its store identity).
 pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale, ReplicationBackpressure, MemberChanged };
 
 /// Why the VFS gate or the commit hook refused SQLite (`Conn.refused`).
@@ -8866,7 +8867,7 @@ pub const Conn = struct {
     /// the sidecar and the hold stay, `Stats.base_mismatches` counts it
     /// and the call fails with `MemberChanged`. That is an invariant
     /// violation to investigate, not an abort: an abort, which applies
-    /// nothing, still resolves the transaction.
+    /// nothing, checks no base and still resolves the transaction.
     ///
     /// Before that, each member the resolution writes (a commit: every
     /// write member; an abort: the lowest, which records it) must still
@@ -8878,7 +8879,13 @@ pub const Conn = struct {
     /// The hold also stays when its sidecar cannot be read (`Io`: ask again)
     /// and when the sidecar is damaged, or gone with no outcome recorded
     /// (`ProtocolViolation`) (#416). None of these is `unknown`. `Busy`
-    /// while a prepare of `xid` runs: ask again.
+    /// while a prepare of `xid` runs, or while another transaction holds a
+    /// member this call reserves past the busy timeout: ask again.
+    ///
+    /// `Io` does not mean that nothing was recorded: the sidecar is removed
+    /// after the outcome is durable, and that can fail too. A failed
+    /// `commit` (`Sqlite`, `Broken`, `Fenced`) leaves the outcome open as
+    /// well. A retry, or `lookupOutcome`, says which.
     pub fn resolveOutcome(conn: *Conn, xid: Xid, commit_it: bool) Error!Resolution {
         conn.resolve_token = null;
         if (conn.mode != .cwal or conn.role != .writer or conn.replica or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;

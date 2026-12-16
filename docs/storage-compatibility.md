@@ -90,8 +90,10 @@ can read or write it:
   opener outside Zova never finds the WAL or replays frames into the file.
   The `-shm` and CWAL sidecar files keep their names.
 - A file copy of a replication-enabled set (taken with the set closed) must
-  include every `-zwal` file and the `<main>-repl/` directory. `backupTo`
-  and `compactTo` write ordinary plain files with no history.
+  include every `-zwal` file, the node state file `<main>-node`, and the
+  `<main>-repl/` and `<main>-prep/` directories. A copy without
+  `<main>-prep/` silently loses its outstanding prepared transactions.
+  `backupTo` and `compactTo` write ordinary plain files with no history.
 - A bootstrap directory (`exportBootstrap`) holds `position`, `prepared`
   (#414: the transactions prepared at its cut, also when there are none)
   and the member files; `Standby.create` refuses one without `prepared`.
@@ -740,6 +742,8 @@ records that state in two places:
   `CommitSetNeedsRepair`. Once every handle has closed, nothing is left to
   show that the prepare existed.
 - A sidecar is removed, and its directory synced, before its hold goes. A
+  resolution does this after its outcome is durable, so a `CantOpen` from it
+  can also follow a recorded outcome. A
   failed prepare that cannot remove its sidecar keeps its hold, and recovery
   then decides by the file: prepared if it is there, else never prepared.
 - On a replication-enabled set a resolution renames the sidecar to
@@ -1084,7 +1088,7 @@ path. The source hash is identical before and after, and the only structural
 difference is the private key-value schema format 10 introduces.
 
 This recorded adjacent step is evidence, not a gate. Current migrations continue
-through formats 10, 11, 12, 13 and 14 to format 15. The gates are the correctness, atomicity,
+through formats 10, 11, 12, 13, 14 and 15 to format 16. The gates are the correctness, atomicity,
 source-preservation, and binding-parity assertions in
 `zig build check-storage-compat`, which recompute hashes, sizes, and counts on
 every run against every retained fixture.
