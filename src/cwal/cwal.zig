@@ -2302,6 +2302,9 @@ const WalTail = struct {
     own: bool = false,
     /// The offset at which the first commit that writes it starts.
     marked: ?i64 = null,
+    /// The file ends before the dead commit's start, though the WAL was not
+    /// restarted: frames from before it are missing.
+    short: bool = false,
 };
 
 /// The valid commits of the WAL behind `fd` past the header `saved` that a
@@ -2327,6 +2330,10 @@ fn walTail(fd: c_int, saved: ?*const [48]u8, num: u64, mask: u32) Error!WalTail 
     var offset: i64 = wal_header_size;
     if (saved) |h| if (std.mem.eql(u8, header[16..24], h[32..40]) and hdrMx(h) != 0) {
         offset += @as(i64, hdrMx(h)) * @as(i64, @intCast(frame_size));
+        if ((fileSize(fd) orelse return error.Io) < offset) {
+            tail.short = !fault.mutated("short-wal-emptied");
+            return tail;
+        }
         // The checksum chain goes on from the last kept frame's.
         var sums: [8]u8 = undefined;
         if (libc.pread(fd, &sums, sums.len, offset - @as(i64, @intCast(frame_size)) + 16) != sums.len) return error.Io;
@@ -4018,13 +4025,18 @@ pub const Conn = struct {
         replaced,
         /// Checkpointed the dead commit and emptied or restarted the WAL.
         copied,
+        /// Cut off frames from before the dead commit (`WalTail.short`).
+        /// SQLite does not do this: the file is damaged.
+        cut,
     };
 
     fn outsideWork(conn: *Conn, m: usize, saved: *const [48]u8, num: u64, mask: u32) Error!Outside {
         const tail = try conn.memberTail(m, saved, num, mask);
         // A commit without a number (a single-member one) is not told apart
         // from another: alone, it is taken as the dead one.
-        const kind: Outside = if (tail.commits != 0 and !tail.own and num != 0)
+        const kind: Outside = if (tail.short)
+            .cut
+        else if (tail.commits != 0 and !tail.own and num != 0)
             .replaced
         else if (tail.commits > 1)
             .follows
@@ -6084,7 +6096,7 @@ pub const Conn = struct {
                     // Not published: discard its frames durably, so a crash
                     // cannot bring it back after commits that read around it.
                     if (!fault.mutated("no-solo-discard")) {
-                        conn.discardUnpublished(m, "discard") catch {
+                        conn.discardUnpublished(m, &conn.view().hdr[m], "discard") catch {
                             const d = conn.pageBegin();
                             recordFence(d, e, e.wmask | e.rmask);
                             d.commit[w] = .{};
@@ -6126,7 +6138,9 @@ pub const Conn = struct {
 
     /// Durably truncate member m's WAL to its published end, under the
     /// member's write exclusion (`walWriteLock`; the caller holds R[m]).
-    fn discardUnpublished(conn: *Conn, m: usize, comptime tag: []const u8) Error!void {
+    /// `saved` is the header from before the commit. On an error the caller
+    /// fences the commit, and `rollBackMember` does the rest.
+    fn discardUnpublished(conn: *Conn, m: usize, saved: *const [48]u8, comptime tag: []const u8) Error!void {
         _ = try conn.walWriteLock(m, 2000);
         var hdr: [48]u8 = undefined;
         try conn.liveHeader(m, &hdr, true);
@@ -6137,10 +6151,20 @@ pub const Conn = struct {
         defer _ = sys.close(fd);
         const mx = hdrMx(&hdr);
         var keep: i64 = emptied_wal_size;
+        var file_hdr: [wal_header_size]u8 = undefined;
+        const got = libc.pread(fd, &file_hdr, file_hdr.len, 0);
         if (mx != 0) {
-            var file_hdr: [wal_header_size]u8 = undefined;
-            if (libc.pread(fd, &file_hdr, file_hdr.len, 0) != file_hdr.len or !std.mem.eql(u8, file_hdr[16..24], hdr[32..40])) return error.ProtocolViolation;
+            if (got != file_hdr.len or !std.mem.eql(u8, file_hdr[16..24], hdr[32..40])) return error.ProtocolViolation;
             keep = frameEnd(&hdr);
+        } else if (hdrMx(saved) != 0 and got == file_hdr.len and std.mem.eql(u8, file_hdr[16..24], saved[32..40]) and !fault.mutated("discard-old-wal")) {
+            // The commit restarted the WAL in the wal-index, and failed
+            // before its WAL header: the file is still the WAL from before
+            // it. Cut here, it would look like one that lost those frames;
+            // left beside the new wal-index header, its commits would look
+            // like someone else's (`outsideWork`). Recovery puts the saved
+            // header back.
+            conn.log(tag ++ " member {d}: the WAL is from before the commit", .{m});
+            return error.ProtocolViolation;
         }
         const size = fileSize(fd) orelse return error.Io;
         conn.log(tag ++ " member {d} mx={d} size={d} keep={d}", .{ m, mx, size, keep });
@@ -8252,7 +8276,7 @@ pub const Conn = struct {
         if (!fault.mutated("no-truncate-on-failure")) {
             for (0..max_members) |m| {
                 if (w & slotBit(m) == 0) continue;
-                conn.discardUnpublished(m, "rollback") catch {
+                conn.discardUnpublished(m, &conn.view().hdr[m], "rollback") catch {
                     failed = true;
                 };
             }
@@ -8285,7 +8309,7 @@ pub const Conn = struct {
         }
         if (known) {
             if (fault.mutated("no-truncate-on-failure")) return;
-            if (conn.discardUnpublished(m, "rollback")) |_| {
+            if (conn.discardUnpublished(m, &conn.solo_hdr, "rollback")) |_| {
                 conn.stats.truncated_failed += 1;
                 return;
             } else |_| if (fault.mutated("no-rollback-broken")) return;
@@ -10084,7 +10108,7 @@ pub const Conn = struct {
             const found = try conn.outsideWork(s, &d0.hdr[s], rec.num, rec.wmask);
             if (found == .none) continue;
             outside = s;
-            if (found == .replaced) replaced = true;
+            if (found == .replaced or found == .cut) replaced = true;
         };
 
         // 2. The record, again, under the page lock.
@@ -10203,8 +10227,14 @@ pub const Conn = struct {
         const got = if (fd >= 0) libc.pread(fd, &file_hdr, file_hdr.len, 0) else 0;
         if (got < 0) return error.Io;
         const size = if (fd >= 0) fileSize(fd) orelse return error.Io else 0;
-        // The saved frames are still there.
-        const same = got == file_hdr.len and std.mem.eql(u8, file_hdr[16..24], saved[32..40]) and size >= frameEnd(saved);
+        // The commit did not restart this WAL: the saved frames must be in
+        // it. The set never cuts them off, nor does SQLite.
+        const same = got == file_hdr.len and std.mem.eql(u8, file_hdr[16..24], saved[32..40]);
+        if (same and size < frameEnd(saved) and !fault.mutated("short-wal-emptied")) {
+            conn.log("fence member {d}: its WAL lost frames from before the commit", .{s});
+            last_recovery = "refused";
+            return error.ProtocolViolation;
+        }
         var target = saved.*;
         if (!same and !fault.mutated("emptied-wal-unknown")) {
             var live: [48]u8 = undefined;

@@ -3191,6 +3191,103 @@ fn discardDied(s: *Scenario) !void {
     try recoveredAll(s, d, &before);
 }
 
+/// The first bytes of m1's WAL.
+fn walStart(s: *Scenario) ![32]u8 {
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db-wal", .{s.dir}, 0);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    var h: [32]u8 = undefined;
+    if (std.c.pread(fd, &h, h.len, 0) != h.len) return error.ReadFailed;
+    return h;
+}
+
+/// E2: t1 restarts m1's WAL in the wal-index, and the write of the new WAL
+/// header fails. Its rollback leaves the old WAL whole and fences t1, and
+/// recovery puts m1 back as it was. `discard-old-wal` cuts the WAL to the
+/// old header, and t1 dies there: then it cannot be told from a WAL that
+/// lost commits (E3).
+fn headerFailed(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{
+        .{ "CWAL_FAIL_TAG", "write-wal" },       .{ "CWAL_FAIL_AT", "1" },  .{ "CWAL_SEED", "1" },
+        .{ "CWAL_CRASH_TAG", "rollback-fsync" }, .{ "CWAL_CRASH_AT", "1" },
+    } });
+    const d = try s.proc("d", .{ .wait_ms = 1000 });
+    try fillWal(s, d, true);
+    const before = View.of(d.read());
+    const old = try walStart(s);
+    const size = walSize(s, 1);
+    _ = a.begin(1, 0, 6, 'd');
+    _ = a.put(1, 0);
+    _ = a.put(2, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    s.note("m1's WAL: {d} bytes, then {d}", .{ size, walSize(s, 1) });
+    if (!std.mem.eql(u8, &old, &try walStart(s))) s.violation("HARNESS t1 wrote its WAL header", .{});
+    _ = try WalIndex.of(s, "after t1");
+    if (walSize(s, 1) != size) s.violation("EMPTY the old WAL was cut", .{});
+    const res = d.begin(4, 0, 2, 'd');
+    d.abort();
+    const index = try WalIndex.of(s, "after the recovery");
+    if (!isOk(res) or index.mx == 0 or walSize(s, 1) != size) s.violation("EMPTY m1 is not back as it was: {?s}", .{res});
+    try recoveredAll(s, d, &before);
+}
+
+/// E3: the WAL of member `m` loses frames from before t1, which died before
+/// it published m: the file is cut by hand, to its header or one frame.
+/// Recovery refuses and changes nothing, so it works once they are back.
+fn cutByHand(comptime m: usize, comptime keep: enum { header, one_frame }) fn (*Scenario) anyerror!void {
+    const name = std.fmt.comptimePrint("m{d}", .{m});
+    return struct {
+        fn openFile(s: *Scenario, comptime suffix: []const u8) !c_int {
+            var buf: [300]u8 = undefined;
+            const path = try std.fmt.bufPrintSentinel(&buf, "{s}/" ++ name ++ ".db" ++ suffix, .{s.dir}, 0);
+            const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
+            return if (fd < 0) error.OpenFailed else fd;
+        }
+
+        fn index(s: *Scenario) ![136]u8 {
+            const fd = try openFile(s, "-shm");
+            defer _ = std.c.close(fd);
+            var h: [136]u8 = undefined;
+            if (std.c.pread(fd, &h, h.len, 0) != h.len) return error.ReadFailed;
+            return h;
+        }
+
+        fn run(s: *Scenario) anyerror!void {
+            const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "write-" ++ name }} });
+            const d = try s.proc("d", .{ .wait_ms = 500 });
+            _ = d.begin(2, 0, 1 << m, 'd');
+            _ = d.put(m, 0);
+            s.note("t2 commit: {?s}", .{d.commit(15_000)});
+            const before = View.of(d.read());
+            _ = a.begin(1, 0, 4 | 1 << m, 'd');
+            _ = a.put(m, 0);
+            _ = a.put(2, 0);
+            s.note("t1 commit: {?s}", .{a.commit(3000)});
+            a.kill();
+            const wal = try openFile(s, "-wal");
+            defer _ = std.c.close(wal);
+            const whole = try gpa.alloc(u8, @intCast(walSize(s, m)));
+            defer gpa.free(whole);
+            if (std.c.pread(wal, whole.ptr, whole.len, 0) != whole.len) return error.ReadFailed;
+            // Page size: bytes 8-11 of the WAL header.
+            const size: c_long = if (keep == .header) 32 else 32 + 24 + @as(c_long, std.mem.readInt(u32, whole[8..12], .big));
+            s.note(name ++ "'s WAL: {d} bytes, cut to {d}", .{ whole.len, size });
+            if (std.c.ftruncate(wal, size) != 0) return error.WriteFailed;
+            const old = try index(s);
+            const res = d.begin(5, 0, 1 << m, 'd');
+            s.note("d begin on " ++ name ++ ": {?s}", .{res});
+            if (!eq(res, "err Protocol")) s.violation("EMPTY recovery did not refuse: {?s}", .{res});
+            d.abort();
+            if (walSize(s, m) != size or !std.mem.eql(u8, &old, &try index(s))) s.violation("EMPTY the refusal changed " ++ name, .{});
+            if (std.c.pwrite(wal, whole.ptr, whole.len, 0) != whole.len) return error.WriteFailed;
+            try recoveredAll(s, d, &before);
+        }
+    }.run;
+}
+
 /// E3: no live handle has m1 mapped, and an outside connection empties its
 /// WAL, which had a commit before t1. `numbered`: t1 is a commit on two
 /// members that died before it published m1; nothing of it was copied, but
@@ -4033,6 +4130,7 @@ test "mw E1 recovery of a restarted WAL dies as it lowers nBackfillAttempted (#4
 
 test "mw E2 a failed commit dies after it emptied a restarted WAL (#416)" {
     try directed("E2 death in the rollback of a failed commit", 3, discardDied, both, &.{.{ .mode = .declared, .mutate = "emptied-wal-unknown" }});
+    try directed("E2 the WAL header of a restart fails", 3, headerFailed, both, &.{.{ .mode = .declared, .mutate = "discard-old-wal" }});
 }
 
 test "mw E3 a WAL emptied from outside is not taken for one the set emptied (#416)" {
@@ -4041,6 +4139,12 @@ test "mw E3 a WAL emptied from outside is not taken for one the set emptied (#41
     try directed("E3 a truncation, an unpublished part", 3, emptiedOutside(true, .truncate), &.{.declared}, trusted);
     try directed("E3 a close, a failed commit on one member", 3, emptiedOutside(false, .close), &.{.declared}, trusted);
     try directed("E3 a truncation, a failed commit on one member", 3, emptiedOutside(false, .truncate), &.{.declared}, trusted);
+    const short: []const Run = &.{.{ .mode = .declared, .mutate = "short-wal-emptied" }};
+    inline for (.{ 0, 1 }) |m| {
+        const name = std.fmt.comptimePrint("E3 m{d} cut by hand to ", .{m});
+        try directed(name ++ "its header", 3, cutByHand(m, .header), &.{.declared}, short);
+        try directed(name ++ "one frame", 3, cutByHand(m, .one_frame), &.{.declared}, short);
+    }
 }
 
 test "mw X6 occ progress under declared contention" {

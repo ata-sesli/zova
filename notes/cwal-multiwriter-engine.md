@@ -501,13 +501,18 @@ close of other handles is needed.
   it, so the header alone proves that the set cut it, and the next recovery
   does the same steps again (mw E1). `discardUnpublished` cuts it the same
   way: a failed commit can die after that and before its window closes (mw
-  E2). A WAL without a header, where the saved state has frames, was emptied
-  from outside, and recovery refuses it, also if nothing of the dead commit
-  was copied; once every handle is closed, the next open recovers (mw E3).
-  Without saved frames the WAL was empty before; recovery then relies on the
-  marker in the database file, and refuses a commit without a number on a
-  store that may have been unmapped. Truncation can
-  only turn "complete" into "torn", never the reverse, and only step 5
+  E2). If that commit failed before it wrote its WAL header, though, the file
+  is still the WAL from before it: it is left as it is, the commit is fenced,
+  and recovery puts the saved header back. So the set never leaves a WAL with
+  the saved header's salts that ends before the saved end, nor does SQLite.
+  Such a file was cut or damaged and lost committed frames: recovery refuses
+  it and changes nothing (mw E3). A WAL without a header, where the saved
+  state has frames, was emptied from outside, and recovery refuses it, also if
+  nothing of the dead commit was copied; once every handle is closed, the next
+  open recovers (mw E3). Without saved frames the WAL was empty before;
+  recovery then relies on the marker in the database file, and refuses a
+  commit without a number on a store that may have been unmapped. Truncation
+  can only turn "complete" into "torn", never the reverse, and only step 5
   truncates. A recovering handle that dies releases its `R` locks with its
   file description, and the next handle that needs the member runs the
   steps again from the record.
@@ -544,6 +549,8 @@ be deleted with it (#416).
   - more than one commit (`follows`), or one without marker `n`
     (`replaced`: the dead commit's frames were never published, so SQLite
     wrote over them): another connection committed;
+  - the file ends before the saved end (`cut`): it is damaged, and frames from
+    before the commit are gone;
   - no frame counted, and marker `n` in the database file (`copied`): another
     connection checkpointed the dead commit and emptied the WAL. Counting
     commits alone misses this one, and takes the single commit of `replaced`
