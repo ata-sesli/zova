@@ -223,7 +223,10 @@ pub const fault = struct {
     /// "no-seq-check", "no-snapshot-open", "no-solo-window", "no-markers",
     /// "no-marker-rollback", "no-cross-flag", "no-ckpt-validate" (accept a
     /// skipped checkpoint lock without checking the counter), "no-ckpt-skip"
-    /// (always take the real lock), "no-ckpt-reset" (a writer does not clear
+    /// (always take the real lock), "ckpt-past-cut" (skip it with the WAL
+    /// past the cut, #416), "ckpt-past-cut-late" (only if the WAL moves
+    /// during the open), "ckpt-race-skips" (skip it again after a retried
+    /// open), "no-ckpt-reset" (a writer does not clear
     /// checkpointers left by dead processes), "no-discard-unpublished" (a
     /// writer keeps frames a dead writer wrote past mxFrame),
     /// "no-rollback-discard" (a writer keeps the frames of its own failed
@@ -3147,11 +3150,15 @@ pub const Stats = struct {
     snapshot_reads: u64 = 0,
     /// Snapshot opens that failed, so the begin ran again.
     snapshot_retries: u64 = 0,
-    /// Snapshot opens during which a checkpoint started (each is retried).
+    /// Snapshot opens during which a checkpoint started, or the member's
+    /// WAL moved past the cut (each is retried).
     ckpt_races: u64 = 0,
     /// Snapshot opens that took the real checkpoint lock because a
-    /// checkpoint was running.
+    /// checkpoint was running, or the open before was retried.
     ckpt_fallbacks: u64 = 0,
+    /// Snapshot opens that took it because the member's WAL was already
+    /// past the cut.
+    ckpt_past_cut: u64 = 0,
     /// Exclusive checkpoint locks this handle was granted (checkpoints and
     /// wal-index recovery).
     ckpt_locks: u64 = 0,
@@ -3398,6 +3405,8 @@ pub const Conn = struct {
     ckpt_start: [max_members]u32 = @splat(0),
     /// A checkpoint started while a skipped lock was "held".
     ckpt_race: bool = false,
+    /// This snapshot open follows a raced one: take every real lock.
+    ckpt_real: bool = false,
     /// The member whose snapshot the last `openSnapshots` could not open
     /// because of its `nBackfillAttempted` (`healFailedOpen`).
     failed_open: ?u8 = null,
@@ -6269,18 +6278,34 @@ pub const Conn = struct {
     /// finished before (the reader sees its nBackfillAttempted), or it
     /// starts after the reader holds its read mark (and stops below it).
     /// Otherwise the open is retried. Returns false to take the real lock.
+    ///
+    /// A passive checkpoint by a connection outside the protocol does not
+    /// move the counter. It copies at most up to the head it reads under
+    /// its lock, before it looks at the read marks. So if the head is still
+    /// the cut when the lock is "released", after the mark is set, one that
+    /// missed the mark cannot copy past the cut. Otherwise the open is
+    /// retried; a cut that the head has passed already, as in the window of
+    /// a published or dead commit, takes the real lock (#416).
+    ///
+    /// The open after a retried one takes the real lock on every member, so
+    /// steady commits or checkpoints cannot keep a read from opening.
     fn ckptLockShared(conn: *Conn, member: u8, take: bool) bool {
         const page = conn.snap.?;
         if (take) {
             test_delay.point("open-take");
             const w = @atomicLoad(u64, &page.ckpt, .seq_cst);
-            if (fault.mutated("no-ckpt-skip") or @as(u32, @truncate(w)) != 0) {
+            if (conn.ckpt_real or fault.mutated("no-ckpt-skip") or @as(u32, @truncate(w)) != 0) {
                 conn.stats.ckpt_fallbacks += 1;
+                return false;
+            }
+            if (conn.headPastCut(member) and !fault.mutated("ckpt-past-cut")) {
+                conn.stats.ckpt_past_cut += 1;
                 return false;
             }
             conn.ckpt_skipped[member] = true;
             conn.ckpt_start[member] = @intCast(w >> 32);
             if (hooks and test_delay.ckpt_open_delay_us != 0) _ = sys.usleep(test_delay.ckpt_open_delay_us);
+            test_delay.hitm("open-skip-m", member);
             return true;
         }
         if (!conn.ckpt_skipped[member]) return false;
@@ -6295,7 +6320,21 @@ pub const Conn = struct {
             conn.stats.ckpt_races += 1;
             if (!fault.mutated("no-ckpt-validate")) conn.ckpt_race = true;
         }
+        if (conn.headPastCut(member) and !fault.mutated("ckpt-past-cut") and !fault.mutated("ckpt-past-cut-late")) {
+            conn.stats.ckpt_races += 1;
+            conn.ckpt_race = true;
+        }
         return true;
+    }
+
+    /// Whether m's live wal-index header is not the cut's any more, in
+    /// salts or mxFrame. Also if it is not valid: it is being changed, or a
+    /// dead commit left it. No system call.
+    fn headPastCut(conn: *Conn, m: usize) bool {
+        const f = conn.member_db[m] orelse return true;
+        var live: [48]u8 = undefined;
+        if (!(readHeaderCopies(f, &live) orelse return true)) return true;
+        return !hdrSaltsEqual(&live, &conn.cut[m]) or hdrMx(&live) != hdrMx(&conn.cut[m]);
     }
 
     /// Test check, during a read: no checkpoint has recorded an intent to
@@ -6803,6 +6842,7 @@ pub const Conn = struct {
     /// could not open there, or a checkpoint raced the opens.
     fn openSnapshots(conn: *Conn, gap_us: u32) Error!void {
         conn.opening = true;
+        conn.ckpt_real = conn.ckpt_race and !fault.mutated("ckpt-race-skips");
         conn.ckpt_race = false;
         conn.failed_open = null;
         defer {

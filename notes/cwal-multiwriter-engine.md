@@ -164,7 +164,16 @@ its window is open, its live header otherwise.
   file alone.
 - With no window open on any member, the read pins normally and rechecks
   `seq`; otherwise it opens a snapshot at the cut on each member. The
-  `ckptLockShared` optimisation stays.
+  `ckptLockShared` optimisation stays, with one limit (#416): the counter
+  does not show a checkpoint by a connection outside the protocol. Such a
+  checkpoint copies at most up to the head it read, so the open also checks
+  that the member's head is the cut's. Already past it before the open (a
+  published window, dead or live, or a commit since the cut): the open takes
+  SQLite's checkpoint lock, two lock calls for that member, and waits for a
+  checkpoint that runs. Past it when the open ends: retried, the next time
+  with the checkpoint lock on every member, so steady commits cannot keep a
+  read from opening. A read with no window open makes no snapshot open, so
+  it is unchanged. Tests: mw S1-S5.
 
 Readers never wait for a window. The T8 guard and WAL resets (T8 options 1
 and 3) existed only to keep restart windows from making readers wait.
