@@ -93,6 +93,12 @@ export interface StandbyPositions {
 export type StandbyPositionName = "received" | "applied";
 
 /**
+ * @internal A token the native library returned with an operation that
+ * completed. Not validated: an error here would read as that operation's.
+ */
+export let commitTokenFromNative: (bytes: Uint8Array) => CommitToken;
+
+/**
  * Alpha: a commit token: the cut of a source history that holds every commit
  * finished on the set before `Database.commitToken()` returned it, on any
  * handle. `toBytes()` is portable: store it or send it to another process or
@@ -116,12 +122,8 @@ export class CommitToken {
     return new CommitToken(copy);
   }
 
-  /**
-   * @internal A token the native library returned with an operation that
-   * completed. Not validated: an error here would read as that operation's.
-   */
-  static fromNative(bytes: Uint8Array): CommitToken {
-    return new CommitToken(bytes);
+  static {
+    commitTokenFromNative = (bytes) => new CommitToken(bytes);
   }
 
   /** The token's 64 portable bytes. */

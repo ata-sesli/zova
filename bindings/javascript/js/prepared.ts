@@ -42,7 +42,7 @@
 import type { NativePreparedResolution, NativePreparedToken } from "../index.js";
 
 import { ZovaError } from "./errors.js";
-import { CommitToken } from "./replication.js";
+import { commitTokenFromNative, type CommitToken } from "./replication.js";
 
 /** A member: `"main"`, or a bound store by kind and name (default "default"). */
 export type PreparedMember =
@@ -127,7 +127,7 @@ export function preparedToken(raw: NativePreparedToken): PreparedToken {
   // The native addon throws UnknownCodeError for a state it does not know.
   return raw.token == null
     ? { state: raw.state as "not_replicated" | "unavailable" }
-    : { state: "available", token: CommitToken.fromNative(raw.token) };
+    : { state: "available", token: commitTokenFromNative(raw.token) };
 }
 
 /** @internal */
