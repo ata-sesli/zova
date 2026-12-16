@@ -1897,8 +1897,10 @@ pub const Database = struct {
         /// what a standby that applied it holds, not what is held now
         /// (`preparedTransactions`).
         open_prepared_records: u32 = 0,
-        /// Retired prepared resources of the set (`retiredPreparedSidecars`).
-        /// Diagnostic only.
+        /// Retired prepared resources of the set
+        /// (`retiredPreparedSidecars`). Informational: no file is removed
+        /// because of it. The status fails if they cannot be counted, as
+        /// for every other field, rather than report a count that is wrong.
         retired_prepared_sidecars: u32 = 0,
     };
 
@@ -1912,21 +1914,19 @@ pub const Database = struct {
     /// written: main adopts the history id later in a commit of its own
     /// that never waits (#402).
     /// Preconditions as `setCommitProtocol`; a plain WAL set fails with
-    /// `Misuse` (enable CWAL first), and so does a set with a prepared
-    /// transaction outstanding, with a detail naming how many. Nothing to
-    /// do on an enabled set. A crash at any step is rolled back by the
+    /// `Misuse` (enable CWAL first). Outstanding prepared transactions stay
+    /// prepared and held, and resolve in the new history. One whose members
+    /// are no longer what it prepared fails the enable before anything
+    /// changes (`PreparedMemberChanged`, with a detail naming it): abort it
+    /// or repair the set. Nothing to do on an enabled set. A crash at any step is rolled back by the
     /// next read-write open (database/cwal_set.zig `enableReplication`).
     pub fn enableReplication(self: *Database, options: ReplicationOptions) Error!void {
         const reopen = try self.beginReplicationTransition();
-        // Refused while a prepared transaction is outstanding (#401). The
-        // transition checks again with the set alone; this check leaves
-        // the handle writable.
-        if (cwal_set.refusesReplicatedPrepares()) try cwal_set.refuseOutstandingPrepares(self.cwal_conn.?, "replication cannot be enabled");
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
         cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings()) catch |err| {
             // Refused before anything changed: the handle stays writable.
-            if (err != error.Busy and err != error.PreparedMemberChanged) self.sqlite_db.setQueryOnly(true) catch {};
+            if (err == error.Busy or err == error.PreparedMemberChanged) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
         try self.reopenAfterTransition(path, reopen);
@@ -1936,13 +1936,14 @@ pub const Database = struct {
     /// history (the state file and `history_id`), remove the protection of
     /// every file, and return main to `commit_protocol = 'cwal-2'`; then
     /// open the set again through this handle. Preconditions as
-    /// `enableReplication`. Nothing to do on a set without replication.
+    /// `enableReplication`, and `Busy` while a prepared transaction is
+    /// outstanding. Nothing to do on a set without replication.
     pub fn disableReplication(self: *Database) Error!void {
         const reopen = try self.beginReplicationTransition();
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
         cwal_set.disableReplication(self.cwal_conn.?, &self.sqlite_db) catch |err| {
-            if (err != error.Busy) self.sqlite_db.setQueryOnly(true) catch {};
+            if (err == error.Busy) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
         try self.reopenAfterTransition(path, reopen);
@@ -1953,7 +1954,7 @@ pub const Database = struct {
     /// history id in the node state (main adopts it later in a commit of
     /// its own, #402), and start every member's stream again; the first
     /// cut bootstraps every member. A still-valid history may be given up
-    /// too (reason `manual`). Like `enableReplication`, it fails with
+    /// too (reason `manual`). It fails with
     /// `Misuse` while a prepared transaction is outstanding, with a detail
     /// naming how many: resolve them first. Existing standbys and the positions
     /// they hold cannot continue against the new history: each must
@@ -2572,12 +2573,6 @@ pub const Database = struct {
         return conn;
     }
 
-    fn refuseReplicated(conn: *cwal_set.Conn) Error!void {
-        if (!cwal_set.replicationEnabled(conn) or !cwal_set.refusesReplicatedPrepares() or cwal_set.mutated("prep-replicated-ok")) return;
-        filesystem.setDetail(error.PrepareReplicated, "prepared transactions are not available on a replication-enabled set", .{});
-        return error.PrepareReplicated;
-    }
-
     fn preparedSlot(self: *Database, member: PreparedMember) Error!u8 {
         return switch (member) {
             .main => 0,
@@ -2594,12 +2589,10 @@ pub const Database = struct {
     ///
     /// `Misuse` on a set without CWAL, `ObjectTransactionActive` inside an
     /// open transaction, `ReadOnly` on a read-only handle, `ReplicationStandby` on a standby,
-    /// `PrepareReplicated` on a replication-enabled set (until R5),
     /// `InvalidArgument` without a write, and `BoundStoreNotFound` for a
     /// store that is not bound.
     pub fn beginPreparable(self: *Database, scope: PreparableScope) Error!void {
-        const conn = try self.preparedConn(true);
-        try refuseReplicated(conn);
+        _ = try self.preparedConn(true);
         if (scope.writes.len == 0) return error.InvalidArgument;
         try self.refuseActiveTransaction();
         var footprint: Footprint = .{};
@@ -2636,8 +2629,7 @@ pub const Database = struct {
     /// `InvalidArgument` (an all-zero id), `Misuse` (no open
     /// preparable transaction; it wrote nothing; or a member it wrote
     /// cannot take part: no outcome table, or no valid store id),
-    /// `PreparedIdInUse`,
-    /// `PrepareReplicated`, `Busy` (a member it reads is write-held by
+    /// `PreparedIdInUse`, `Busy` (a member it reads is write-held by
     /// another prepared transaction: an immediate no vote; or no hold
     /// slot is free) and `Conflict`. Any other error, `CantOpen`,
     /// `CommitSetBroken`, `CommitSetNeedsRepair` or `SqliteError`, means
@@ -2654,7 +2646,6 @@ pub const Database = struct {
         errdefer self.endPreparable();
         if (self.sqlite_db.conflicted()) return error.Conflict;
         if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
-        try refuseReplicated(conn);
         const token = try cwal_set.prepare(conn, xid);
         self.notifications.rollback();
         return token;

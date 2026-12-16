@@ -153,7 +153,7 @@ A prepare's token is the first cut whose snapshot follows the hold's
 install, and a resolution's the first cut after the hold's release. Each
 cut announces its number in the shared page before it takes its snapshot,
 and the token is the announced number plus one, so the cut it names
-contains the change. Tokens are internal until R5 (#418).
+contains the change.
 
 Every record starts with `kind` and `xid` at the same offsets.
 
@@ -417,10 +417,6 @@ resolved and the history is re-minted. Invalidation never keeps a prepare
 from being resolved, and never stops writes to members it does not hold.
 
 ### Enabling over outstanding prepares
-
-Released builds refuse `enableReplication` while a prepare is outstanding
-(`Misuse`). This section specifies the transition for when that refusal is
-lifted (#416).
 
 A prepare made before the history names its stores at incarnation 0; in the
 history each store has an incarnation of its own. Enabling keeps every hold

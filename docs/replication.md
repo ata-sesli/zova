@@ -239,7 +239,8 @@ needs the set alone. Every standby must then be created again from a new
 bootstrap. While a prepared transaction is outstanding, remint is refused at
 once (`ZOVA_MISUSE`) and changes nothing, so an invalidated history stays
 unavailable to standbys until every prepared transaction is resolved.
-Resolving them does not need a valid history.
+Resolving them does not need a valid history. Disabling replication is refused
+too then (`ZOVA_BUSY`); enabling it is not.
 
 ## Promoting a standby
 
