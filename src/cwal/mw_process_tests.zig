@@ -299,6 +299,10 @@ const Child = struct {
             ch.out("ok {d} {d}", .{ LockCount.all, LockCount.ckpt });
             LockCount.all = 0;
             LockCount.ckpt = 0;
+        } else if (std.mem.eql(u8, cmd, "sql")) {
+            var sb: [512]u8 = undefined;
+            const sql = std.fmt.bufPrintSentinel(&sb, "{s}", .{line["sql ".len..]}, 0) catch unreachable;
+            if (ch.conn.exec(sql)) ch.out("ok", .{}) else |err| ch.fail(err);
         } else if (std.mem.eql(u8, cmd, "pad")) {
             if (ch.pad(word(&it))) ch.out("ok", .{}) else |err| ch.fail(err);
         } else if (std.mem.eql(u8, cmd, "vacuum")) {
@@ -400,12 +404,19 @@ const LockCount = struct {
 
 /// A connection outside the protocol to one member, in a process of its own
 /// through SQLite's default VFS, as another program's would be. Each line
-/// `ckpt <at>` runs a passive checkpoint and replies "ok <rc> <copied>
-/// <frames>", after it was stopped where `at` says.
+/// `ckpt <at> <n>` runs a passive checkpoint and replies "ok <rc> <copied>
+/// <frames>", unless a signal comes first (`Outside.At`).
 const Outside = struct {
     const At = enum {
-        /// Not stopped.
+        /// No signal.
         none,
+        /// Killed right after the n-th page write to the database file;
+        /// n = 0: right before the first.
+        kill,
+        /// Killed right after the database file was cut to its new size.
+        kill_cut,
+        /// Stopped right before the first page write.
+        stop,
         /// Stopped after the scan of the read marks, before SQLite records
         /// how far it will copy.
         stop_scanned,
@@ -413,13 +424,33 @@ const Outside = struct {
     var real: *const c.sqlite3_io_methods = undefined;
     var methods: c.sqlite3_io_methods = undefined;
     var at: At = .none;
+    var left: u64 = 0;
+
+    fn signal(sig: std.c.SIG) void {
+        at = .none;
+        _ = std.c.kill(std.c.getpid(), sig);
+    }
+
+    fn write(file: [*c]c.sqlite3_file, data: ?*const anyopaque, n: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
+        if (at == .stop) signal(.STOP);
+        if (at == .kill and left == 0) signal(.KILL);
+        const rc = real.xWrite.?(file, data, n, offset);
+        if (at == .kill) {
+            left -= 1;
+            if (left == 0) signal(.KILL);
+        }
+        return rc;
+    }
+
+    fn truncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_int {
+        const rc = real.xTruncate.?(file, size);
+        if (at == .kill_cut) signal(.KILL);
+        return rc;
+    }
 
     fn shmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) callconv(.c) c_int {
         // WAL_READ_LOCK(0)
-        if (at == .stop_scanned and offset == 3 and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) {
-            at = .none;
-            _ = std.c.kill(std.c.getpid(), std.c.SIG.STOP);
-        }
+        if (at == .stop_scanned and offset == 3 and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) signal(.STOP);
         return real.xShmLock.?(file, offset, n, flags);
     }
 };
@@ -435,6 +466,8 @@ fn outsideMain(sc: *const Scenario, m: usize, up: c_int, down: c_int) noreturn {
         c.sqlite3_file_control(db, "main", c.SQLITE_FCNTL_FILE_POINTER, @ptrCast(&file)) != c.SQLITE_OK) std.c._exit(2);
     Outside.real = file.?.pMethods;
     Outside.methods = Outside.real.*;
+    Outside.methods.xWrite = Outside.write;
+    Outside.methods.xTruncate = Outside.truncate;
     Outside.methods.xShmLock = Outside.shmLock;
     file.?.pMethods = &Outside.methods;
     _ = std.c.write(up, "ready\n", 6);
@@ -445,6 +478,7 @@ fn outsideMain(sc: *const Scenario, m: usize, up: c_int, down: c_int) noreturn {
         var it = std.mem.tokenizeAny(u8, line[0..@intCast(got)], " \n");
         _ = it.next();
         Outside.at = std.meta.stringToEnum(Outside.At, it.next() orelse "") orelse std.c._exit(3);
+        Outside.left = std.fmt.parseInt(u64, it.next() orelse "", 10) catch std.c._exit(3);
         var frames: c_int = -1;
         var copied: c_int = -1;
         const rc = c.sqlite3_wal_checkpoint_v2(db, "main", c.SQLITE_CHECKPOINT_PASSIVE, &frames, &copied);
@@ -1888,21 +1922,346 @@ fn healOutsideCheckpoint(s: *Scenario) !void {
     expectView(s, d, "without the copies", &before);
 }
 
-// ---------------------------------------------------------------------------
-// S: snapshot opens beside a checkpoint from outside the protocol (#416)
-// ---------------------------------------------------------------------------
-
-/// A passive checkpoint of m1 from outside, stopped after its scan of the
-/// read marks.
-fn stopCheckpoint(s: *Scenario) !*Proc {
+/// Run a passive checkpoint of m1 from outside until `at` kills it.
+fn killCheckpoint(s: *Scenario, at: Outside.At, pages: u64) !void {
     const o = try s.proc("o", .{ .outside = 1 });
-    o.send("ckpt stop_scanned", .{});
+    const res = o.call("ckpt {s} {d}", .{ @tagName(at), pages });
+    s.note("outside checkpoint, {s} {d}: {?s}", .{ @tagName(at), pages, res });
+    if (res != null) s.violation("HARNESS the outside checkpoint was not killed: {s}", .{res.?});
+    o.kill();
+}
+
+/// Start one that `at` stops, and wait until it has.
+fn stopCheckpoint(s: *Scenario, at: Outside.At) !*Proc {
+    const o = try s.proc("o", .{ .outside = 1 });
+    o.send("ckpt {s} 0", .{@tagName(at)});
     var status: c_int = 0;
     const limit = now() + 15 * std.time.ns_per_s;
     while (std.c.waitpid(o.pid, &status, std.c.W.UNTRACED | std.c.W.NOHANG) == 0 and now() < limit) sleepMs(1);
     if (!std.c.W.IFSTOPPED(@bitCast(status))) s.violation("HARNESS the outside checkpoint did not stop", .{});
+    s.note("outside checkpoint: {s}", .{@tagName(at)});
     return o;
 }
+
+const Header = enum { torn, intact, backfilled };
+
+/// What recovery must do.
+const Outcome = enum { recovers, refuses };
+
+/// A writer's begin recovers the fence, or refuses and leaves m1's files as
+/// they are. `row`: what m1's row 0 holds after a recovery.
+fn expectRecovery(s: *Scenario, d: *Proc, want: Outcome, before: *const View, row: ?u64) !void {
+    const files = try m1Files(s);
+    const res = d.begin(9, 2, 1, 'd');
+    s.note("d begin: {?s}", .{res});
+    d.abort();
+    _ = try WalIndex.of(s, "after d's begin");
+    switch (want) {
+        .recovers => {
+            if (!isOk(res)) s.violation("KILL recovery: {?s}", .{res});
+            if (row) |t| {
+                _ = d.begin(60, 0, 0, null);
+                const got = d.get(1, 0);
+                d.abort();
+                var buf: [32]u8 = undefined;
+                if (!eq(got, std.fmt.bufPrint(&buf, "ok {d}", .{t}) catch unreachable)) s.violation("KILL m1's row: {?s}, want {d}", .{ got, t });
+            }
+            expectView(s, d, "after the recovery", before);
+        },
+        .refuses => {
+            if (!eq(res, "err Protocol")) s.violation("KILL recovery did not refuse: {?s}", .{res});
+            if (try m1Files(s) != files) s.violation("KILL the refusal changed m1's files", .{});
+            const got = d.read();
+            s.note("d reads after the refusal: {?s}", .{got});
+            if (got != null and std.mem.startsWith(u8, got.?, "ok") and !eq(got, before.slice())) s.violation("KILL d reads {s}, want {s}", .{ got.?, before.slice() });
+            s.refused = true;
+        },
+    }
+}
+
+/// A hash of m1's database file and WAL.
+fn m1Files(s: *Scenario) !u64 {
+    var h: std.hash.Wyhash = .init(0);
+    inline for (.{ "", "-wal" }) |suffix| {
+        var buf: [300]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db" ++ suffix, .{s.dir}, 0);
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+        if (fd < 0) return error.OpenFailed;
+        defer _ = std.c.close(fd);
+        var block: [4096]u8 = undefined;
+        while (true) {
+            const n = std.c.read(fd, &block, block.len);
+            if (n < 0) return error.ReadFailed;
+            if (n == 0) break;
+            h.update(block[0..@intCast(n)]);
+        }
+        h.update("|");
+    }
+    return h.final();
+}
+
+/// K1: a commit dies after m1 published (`intact`) or between m1's header
+/// copies (`torn`), and a passive checkpoint from outside dies copying it.
+/// `backfilled`: m1's earlier frames were checkpointed and a reader kept
+/// the WAL from restarting, so pages 2 and 3 have an earlier frame, which
+/// recovery goes back to.
+fn killedCheckpoint(comptime header: Header, comptime pages: u64) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const d = try s.proc("d", .{ .wait_ms = 1000 });
+            const before = try deadCommit(s, d, header);
+            try killCheckpoint(s, .kill, pages);
+            const w = try WalIndex.of(s, "after the checkpoint died");
+            if (w.attempted != w.mx or w.backfill == w.mx) s.violation("HARNESS the checkpoint did not die copying", .{});
+            try expectRecovery(s, d, if (pages == 0 or (header == .backfilled and pages < 3)) .recovers else .refuses, &before, if (header == .backfilled) 20 else 0);
+        }
+    }.run;
+}
+
+fn deadCommit(s: *Scenario, d: *Proc, header: Header) !View {
+    const r = try s.proc("r", .{ .role = .reader, .wait_ms = 1000 });
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", if (header == .torn) "hdr-m1" else "write-m2" }} });
+    if (header == .backfilled) {
+        _ = d.begin(20, 0, 2, 'd');
+        _ = d.put(1, 0);
+        s.note("t20 commit: {?s}", .{d.commit(15_000)});
+        s.note("r begin: {?s}, get m1: {?s}", .{ r.begin(50, 0, 0, null), r.get(1, 0) });
+        s.note("m1 checkpoint: {?s}", .{d.call("ckpt 1", .{})});
+    }
+    const before = View.of(d.read());
+    _ = a.begin(1, 0, 7, 'd');
+    for (0..3) |m| _ = a.put(m, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    r.abort();
+    expectView(s, r, "after the commit died", &before);
+    _ = try WalIndex.of(s, "after the commit died");
+    return before;
+}
+
+/// K2: the outside checkpoint is alive, about to write its first page. A
+/// recovery that ran now would truncate the WAL, and the page would still
+/// reach the database file: it waits, and then sees the copies.
+fn liveCheckpoint(s: *Scenario) !void {
+    const d = try s.proc("d", .{ .wait_ms = 300 });
+    const before = try deadCommit(s, d, .intact);
+    const o = try stopCheckpoint(s, .stop);
+    const res = d.begin(9, 2, 1, 'd');
+    s.note("d begin during the checkpoint: {?s}", .{res});
+    d.abort();
+    if (!eq(res, "err Busy")) s.violation("KILL recovery ran beside a checkpoint: {?s}", .{res});
+    _ = std.c.kill(o.pid, std.c.SIG.CONT);
+    s.note("outside checkpoint: {?s}", .{o.reply(15_000)});
+    try expectRecovery(s, d, .refuses, &before, null);
+}
+
+/// K3: the dead commit shrank m1, and the checkpoint died right after it
+/// cut the database file. Every page it copied has an earlier frame. The
+/// page it cut off, half of a kept row, has none.
+fn cutFile(s: *Scenario) !void {
+    {
+        var buf: [300]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db", .{s.dir}, 0);
+        var db: ?*c.sqlite3 = null;
+        defer _ = c.sqlite3_close(db);
+        if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK or
+            c.sqlite3_exec(db, "pragma auto_vacuum=incremental; vacuum", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+    }
+    const d = try s.proc("d", .{ .wait_ms = 1000 });
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "write-m2:3" }} });
+    const sql = struct {
+        fn run(p: *Proc, comptime text: []const u8) void {
+            const res = p.call("sql " ++ text, .{});
+            if (!isOk(res)) p.sc.violation("HARNESS {s}: {?s}", .{ text, res });
+        }
+    }.run;
+    _ = a.begin(20, 0, 7, 'd');
+    for (0..3) |m| _ = a.put(m, 0);
+    sql(a, "create table m1.big(id integer primary key, x)");
+    sql(a, "insert into m1.big values (1, randomblob(6000))");
+    s.note("t20 commit: {?s}", .{a.commit(15_000)});
+    s.note("m1 checkpoint: {?s}", .{d.call("ckpt 1", .{})});
+    _ = a.begin(30, 0, 7, 'd');
+    for (0..3) |m| _ = a.put(m, 0);
+    sql(a, "insert into m1.big values (2, randomblob(6000))");
+    sql(a, "delete from m1.big where id = 2");
+    s.note("t30 commit: {?s}", .{a.commit(15_000)});
+    const before = View.of(d.read());
+    _ = a.begin(1, 0, 7, 'd');
+    for (0..3) |m| _ = a.put(m, 0);
+    sql(a, "delete from m1.big where id = 1");
+    sql(a, "pragma m1.incremental_vacuum");
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    _ = try WalIndex.of(s, "after the commit died");
+    try killCheckpoint(s, .kill_cut, 0);
+    const w = try WalIndex.of(s, "after the checkpoint died");
+    if (w.attempted != w.mx or w.backfill != 0) s.violation("HARNESS the checkpoint did not die copying", .{});
+    try expectRecovery(s, d, .refuses, &before, null);
+}
+
+/// What a killed commit wrote to m1 besides its marker.
+const Rewrite = enum {
+    /// Two changed pages.
+    changed,
+    /// One page, unchanged.
+    only_page,
+    /// The lowest page unchanged, a higher one changed.
+    first_page,
+    /// The lowest page changed, a higher one unchanged.
+    later_page,
+};
+
+/// Who read the set between the death and the writer's begin.
+const Before = enum {
+    nobody,
+    reader,
+    /// A handle without the repair (#416), as earlier builds.
+    old_reader,
+    /// A reader killed after SQLite's rebuild, before its repair.
+    killed_reader,
+    /// Every process died: the next open recovers the set alone.
+    all_dead,
+};
+
+/// Rewrites a page with the bytes it has: a row added and deleted again
+/// with secure_delete on, once before to settle the page's layout.
+fn rewriteSame(p: *Proc, comptime table: enum { kv, log }) void {
+    const add = switch (table) {
+        .kv => "insert into m1.kv(k, v, t) values (99, 9, 9)",
+        .log => "insert into m1.log(id, t) values (99, 9)",
+    };
+    const del = switch (table) {
+        .kv => "delete from m1.kv where k = 99",
+        .log => "delete from m1.log where id = 99",
+    };
+    if (!isOk(p.call("sql " ++ add, .{})) or !isOk(p.call("sql " ++ del, .{}))) p.sc.violation("HARNESS the rewrite failed", .{});
+}
+
+/// Whether m1's newest WAL frame of `page` among the first `last` has the
+/// bytes of the page before it: its newest frame up to `base`, or the
+/// database file's. Null without a frame past `base`.
+fn unchanged(s: *Scenario, page: u32, base: u32, last: u32) !?bool {
+    var buf: [2][300]u8 = undefined;
+    const db = std.c.open((try std.fmt.bufPrintSentinel(&buf[0], "{s}/m1.db", .{s.dir}, 0)).ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+    defer _ = std.c.close(db);
+    const wal = std.c.open((try std.fmt.bufPrintSentinel(&buf[1], "{s}/m1.db-wal", .{s.dir}, 0)).ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+    defer _ = std.c.close(wal);
+    const size = 4096;
+    var old: [size]u8 = undefined;
+    var new: [size]u8 = undefined;
+    if (std.c.pread(db, &old, size, (page - 1) * size) != size) return error.ReadFailed;
+    var found = false;
+    for (0..last) |i| {
+        const at: i64 = 32 + @as(i64, @intCast(i)) * (24 + size);
+        var fh: [24]u8 = undefined;
+        if (std.c.pread(wal, &fh, 24, at) != 24) return error.ReadFailed;
+        if (std.mem.readInt(u32, fh[0..4], .big) != page) continue;
+        if (std.c.pread(wal, if (i < base) &old else &new, size, at + 24) != size) return error.ReadFailed;
+        if (i >= base) found = true;
+    }
+    return if (found) std.mem.eql(u8, &old, &new) else null;
+}
+
+/// Whether recovery takes an ordinary killed commit for a copied one (K5):
+/// the lowest page that it wrote and that has no earlier frame is
+/// unchanged, so the database file equals the WAL without a copy. Alone,
+/// recovery always compares. In a live set it compares only if a rebuild
+/// of a torn header raised nBackfillAttempted.
+fn takenForCopy(torn: bool, rewrite: Rewrite, between: Before, earlier: bool) bool {
+    if (earlier or (rewrite != .only_page and rewrite != .first_page)) return false;
+    return between == .all_dead or (torn and between != .nobody);
+}
+
+/// K5: an ordinary killed commit, no checkpoint from outside. A writer's
+/// begin, or the next open, must recover it, except where `takenForCopy`.
+fn killedAlone(comptime torn: bool, comptime rewrite: Rewrite, comptime between: Before, comptime earlier: bool) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const d = try s.proc("d", .{ .wait_ms = 500 });
+            const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", if (torn) "hdr-m1:2" else "write-m2" }} });
+            _ = a.call("sql pragma m1.secure_delete=on", .{});
+            _ = a.begin(20, 0, 2, 'd');
+            _ = a.put(1, 0);
+            rewriteSame(a, .kv);
+            rewriteSame(a, .log);
+            s.note("t20 commit: {?s}", .{a.commit(15_000)});
+            if (!earlier) s.note("m1 checkpoint: {?s}", .{d.call("ckpt 1", .{})});
+            const before = View.of(d.read());
+            _ = a.begin(1, 0, 7, 'd');
+            _ = a.put(0, 0);
+            switch (rewrite) {
+                .changed => _ = a.put(1, 0),
+                .only_page => rewriteSame(a, .kv),
+                .first_page => {
+                    rewriteSame(a, .kv);
+                    _ = a.call("sql insert into m1.log(t) values (1)", .{});
+                },
+                .later_page => {
+                    _ = a.call("sql update m1.kv set t = 1 where k = 0", .{});
+                    rewriteSame(a, .log);
+                },
+            }
+            _ = a.put(2, 0);
+            s.note("t1 commit: {?s}", .{a.commit(3000)});
+            a.kill();
+            // Copy 1, which SQLite writes first, has the dead commit's end.
+            _ = try WalIndex.of(s, "after the commit died");
+            var h: [96]u8 = undefined;
+            try shmHeader(s, 1, &h);
+            const native = @import("builtin").cpu.arch.endian();
+            const base: u32 = if (earlier) std.mem.readInt(u32, h[16..20], native) else 0;
+            const last = std.mem.readInt(u32, h[64..68], native);
+            if (torn == std.mem.eql(u8, h[0..48], h[48..96])) s.violation("HARNESS m1's header: torn is {}", .{!torn});
+            if (torn) {
+                const kv = try unchanged(s, 2, base, last);
+                const log = try unchanged(s, 3, base, last);
+                s.note("kv page unchanged {?}, log page unchanged {?}", .{ kv, log });
+                const want: [2]?bool = switch (rewrite) {
+                    .changed => .{ false, false },
+                    .only_page => .{ true, null },
+                    .first_page => .{ true, false },
+                    .later_page => .{ false, true },
+                };
+                if (kv != want[0] or log != want[1]) s.violation("HARNESS the pages are not as wanted", .{});
+            }
+            if (torn and last <= base) s.violation("HARNESS not the commit's header: {d} <= {d}", .{ last, base });
+            switch (between) {
+                .nobody => {},
+                .reader, .old_reader => {
+                    const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300, .env = if (between == .old_reader) unhealed else &.{} });
+                    s.note("r reads: {?s}", .{r.read()});
+                },
+                .killed_reader => {
+                    const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300, .wait_ready = false, .env = &.{.{ "CWAL_KILL", "attempted-m1,rebuild-kept-m1" }} });
+                    s.note("r reads: {?s}", .{r.read()});
+                    r.kill();
+                },
+                .all_dead => {
+                    d.kill();
+                    const n = try s.proc("n", .{ .wait_ms = 500, .wait_ready = false });
+                    const open = n.reply(15_000);
+                    s.note("n opens: {?s}", .{open});
+                    if (takenForCopy(torn, rewrite, between, earlier)) {
+                        if (eq(open, "ready")) s.violation("KILL the open recovered: {?s}", .{open});
+                        s.refused = true;
+                    } else if (!eq(open, "ready")) {
+                        s.violation("KILL open refused: {?s}", .{open});
+                    } else expectView(s, n, "after the recovery", &before);
+                    return;
+                },
+            }
+            const w = try WalIndex.of(s, "before d's begin");
+            s.note("base {d} last {d}", .{ base, last });
+            if (torn and (between == .old_reader or between == .killed_reader) and w.attempted != last) s.violation("HARNESS no rebuild raised the value", .{});
+            try expectRecovery(s, d, if (takenForCopy(torn, rewrite, between, earlier)) .refuses else .recovers, &before, null);
+        }
+    }.run;
+}
+
+// ---------------------------------------------------------------------------
+// S: snapshot opens beside a checkpoint from outside the protocol (#416)
+// ---------------------------------------------------------------------------
 
 fn continueCheckpoint(s: *Scenario, o: *Proc) void {
     _ = std.c.kill(o.pid, std.c.SIG.CONT);
@@ -1929,7 +2288,7 @@ fn openDead(s: *Scenario) !void {
     for (0..3) |m| _ = a.put(m, 0);
     s.note("t1 commit: {?s}", .{a.commit(3000)});
     a.kill();
-    const o = try stopCheckpoint(s);
+    const o = try stopCheckpoint(s, .stop_scanned);
     var kept: Kept = .{};
     const b = kept.of(r.begin(50, 0, 0, null));
     s.note("r begin: {s}", .{b});
@@ -1960,7 +2319,7 @@ fn openFinished(s: *Scenario) !void {
     if (!r.reached("snap")) s.violation("HARNESS r did not reach snap", .{});
     a.go("write-m2");
     s.note("t1 commit: {?s}", .{a.commitDone(15_000)});
-    const o = try stopCheckpoint(s);
+    const o = try stopCheckpoint(s, .stop_scanned);
     r.go("snap");
     s.note("r waits: {}", .{r.beginWaits()});
     continueCheckpoint(s, o);
@@ -1991,7 +2350,7 @@ fn openOvertaken(s: *Scenario) !void {
     _ = b.begin(2, 0, 2, 'd');
     _ = b.put(1, 0);
     s.note("t2 commit: {?s}", .{b.commit(15_000)});
-    const o = try stopCheckpoint(s);
+    const o = try stopCheckpoint(s, .stop_scanned);
     r.go("open-skip-m1");
     const waits = r.beginWaits();
     if (waits) continueCheckpoint(s, o) else s.violation("OPEN r opened again without the checkpoint lock", .{});
@@ -2682,6 +3041,33 @@ test "mw H5 fence recovery lowers a rebuilt nBackfillAttempted (#416)" {
 
 test "mw H6 an outside checkpoint of the torn commit keeps its value (#416)" {
     try directed("H6 outside checkpoint", 3, healOutsideCheckpoint, &.{.declared}, &.{.{ .mode = .declared, .mutate = "attempted-unchecked" }});
+}
+
+test "mw K1 an outside checkpoint of a dead commit is killed (#416)" {
+    inline for (.{ Header.torn, .intact, .backfilled }) |h| inline for (.{ 0, 1, 2, 3 }) |n| {
+        try directed(std.fmt.comptimePrint("K1 {s} header, {d} pages", .{ @tagName(h), n }), 3, killedCheckpoint(h, n), &.{.declared}, if (n == 0)
+            &.{}
+        else if (h == .backfilled and n < 3)
+            &.{.{ .mode = .declared, .mutate = "fence-keep-backfill" }}
+        else
+            &.{.{ .mode = .declared, .mutate = "attempted-unchecked" }});
+    };
+}
+
+test "mw K2 fence recovery beside a live checkpoint from outside (#416)" {
+    try directed("K2 live checkpoint", 3, liveCheckpoint, &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
+}
+
+test "mw K3 an outside checkpoint of a dead commit cut the file (#416)" {
+    try directed("K3 cut file", 3, cutFile, &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-cut-check" }});
+}
+
+test "mw K5 recovery of ordinary kills that rewrite pages unchanged (#416)" {
+    @setEvalBranchQuota(10_000);
+    inline for (.{ false, true }) |torn| inline for (std.enums.values(Rewrite)) |w| inline for (std.enums.values(Before)) |b| inline for (.{ false, true }) |e| {
+        const title = "K5 " ++ (if (torn) "torn " else "intact ") ++ @tagName(w) ++ ", " ++ @tagName(b) ++ (if (e) ", earlier frames" else "");
+        try directed(title, 3, killedAlone(torn, w, b, e), &.{.declared}, &.{});
+    };
 }
 
 test "mw S1 a read of a dead commit's window beside an outside checkpoint (#416)" {
