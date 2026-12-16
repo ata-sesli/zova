@@ -1690,9 +1690,9 @@ typedef struct zova_replication_token {
  *   shown to cover the operation. This is not a failure or an abort, and it
  *   proves nothing about replication: the call's own result stands.
  *   zova_database_commit_token says why, or gives a token later.
- * Read the state only after ZOVA_OK; after any other status it is
- * UNAVAILABLE and means nothing. Any other value comes from a later version:
- * the call completed, so never read it as NOT_REPLICATED or as a failure. A
+ * Read the state only after ZOVA_OK; after any other status it means
+ * nothing. After ZOVA_OK, any other value comes from a later version: the
+ * call completed, so never read it as NOT_REPLICATED or as a failure. A
  * retried resolution returns a token that covers the recorded outcome, which
  * may be lower than the first call's, or in a newer history. Outcome UNKNOWN
  * leaves no operation to cover: the state is UNAVAILABLE, or NOT_REPLICATED
