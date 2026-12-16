@@ -413,6 +413,8 @@ const Outside = struct {
         /// Killed right after the n-th page write to the database file;
         /// n = 0: right before the first.
         kill,
+        /// Killed in the first page write, after 4096 bytes of it.
+        kill_half,
         /// Killed right after the database file was cut to its new size.
         kill_cut,
         /// Stopped right before the first page write.
@@ -434,6 +436,10 @@ const Outside = struct {
     fn write(file: [*c]c.sqlite3_file, data: ?*const anyopaque, n: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
         if (at == .stop) signal(.STOP);
         if (at == .kill and left == 0) signal(.KILL);
+        if (at == .kill_half) {
+            _ = real.xWrite.?(file, data, 4096, offset);
+            signal(.KILL);
+        }
         const rc = real.xWrite.?(file, data, n, offset);
         if (at == .kill) {
             left -= 1;
@@ -1698,7 +1704,7 @@ const WalIndex = struct {
 
 /// A handle that leaves a rebuilt nBackfillAttempted as it is, as every
 /// build before the fix did.
-const unhealed: []const [2][:0]const u8 = &.{.{ "CWAL_MUTATE", "no-attempted-heal" }};
+const unhealed: []const [2][:0]const u8 = &.{.{ "CWAL_MUTATE", "no-attempted-heal,rebuild-forgets" }};
 
 /// t1, declared on `w`, dies between m1's two header copies. Before it, if
 /// `earlier`, m1's WAL holds a commit of its own; otherwise it is empty.
@@ -1783,7 +1789,7 @@ fn healLeft(comptime dies: bool) fn (*Scenario) anyerror!void {
     return struct {
         fn run(s: *Scenario) anyerror!void {
             const d = try s.proc("d", .{ .wait_ms = 1000 });
-            const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300, .env = if (dies) &.{.{ "CWAL_KILL", "attempted-m1" }} else unhealed });
+            const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300, .env = if (dies) &.{ .{ "CWAL_KILL", "attempted-m1" }, .{ "CWAL_MUTATE", "rebuild-forgets" } } else unhealed });
             const q = try s.proc("q", .{ .role = .reader, .wait_ms = 1000 });
             const before = try tearHeader(s, d, true, 7);
             if (dies) {
@@ -1805,10 +1811,12 @@ fn healLeft(comptime dies: bool) fn (*Scenario) anyerror!void {
 /// truncated m1's WAL and again with m0 and m1 put back, and one read
 /// transaction (q's) open from before the recovery until after the next
 /// commit: each sees the old cut on every member until that commit, and
-/// then the new one on every member.
+/// then the new one on every member. A read that starts at the first pause
+/// waits until m1's header is back: recovery holds SQLite's checkpoint
+/// lock, which a read past its cut takes.
 fn healAcrossRecovery(s: *Scenario) !void {
-    const d = try s.proc("d", .{ .wait_ms = 1000 });
-    const r = try s.proc("r", .{ .role = .reader, .wait_ms = 1000 });
+    const d = try s.proc("d", .{ .wait_ms = 10_000 });
+    const r = try s.proc("r", .{ .role = .reader, .wait_ms = 10_000 });
     const q = try s.proc("q", .{ .role = .reader, .wait_ms = 1000 });
     const w = try s.proc("w", .{ .env = &.{.{ "CWAL_PAUSE", "fence-truncated-m1,fence-member-m1" }} });
     const before = try tearHeader(s, d, true, 7);
@@ -1820,6 +1828,18 @@ fn healAcrossRecovery(s: *Scenario) !void {
     w.beginAsync(2, 0, 7, 'd');
     inline for (.{ "fence-truncated-m1", "fence-member-m1" }) |point| {
         if (!w.reached(point)) s.violation("HARNESS w did not reach " ++ point, .{});
+        if (comptime std.mem.eql(u8, point, "fence-truncated-m1")) {
+            r.readAsync();
+            d.readAsync();
+            if (!r.beginWaits() or !d.beginWaits()) s.violation("HEAL a read did not wait at " ++ point, .{});
+            w.go(point);
+            for ([_]*Proc{ r, d }) |p| {
+                const got = p.readDone();
+                s.note("{s} read across " ++ point ++ ": {?s}", .{ p.label, got });
+                if (!eq(got, before.slice())) s.violation("HEAL {s} across " ++ point ++ ": {?s}", .{ p.label, got });
+            }
+            continue;
+        }
         expectView(s, r, "at " ++ point, &before);
         expectView(s, d, "at " ++ point, &before);
         w.go(point);
@@ -1844,6 +1864,33 @@ fn healAcrossRecovery(s: *Scenario) !void {
     }
     q.abort();
     expectView(s, q, "after its transaction", &after);
+}
+
+/// H7: recovery waits for a connection outside the protocol that reads the
+/// dead commit. It must not hold SQLite's checkpoint lock meanwhile: a read
+/// of the set needs it, and succeeds.
+fn readDuringWait(s: *Scenario) !void {
+    const d = try s.proc("d", .{ .wait_ms = 1500 });
+    const q = try s.proc("q", .{ .role = .reader, .wait_ms = 300 });
+    const before = try deadCommit(s, d, .intact);
+    // No process starts and no file of m1 is opened here until it closes.
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db", .{s.dir}, 0);
+    var db: ?*c.sqlite3 = null;
+    {
+        defer _ = c.sqlite3_close(db);
+        if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK or
+            c.sqlite3_exec(db, "begin; select count(*) from kv", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+        d.beginAsync(9, 2, 1, 'd');
+        if (!d.beginWaits()) s.violation("HARNESS d did not wait for the outside reader", .{});
+        expectView(s, q, "while recovery waits", &before);
+        const res = d.beginDone(15_000);
+        s.note("d begin: {?s}", .{res});
+        d.abort();
+        if (!eq(res, "err Busy")) s.violation("HEAL d recovered under a reader: {?s}", .{res});
+        if (c.sqlite3_exec(db, "rollback", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+    }
+    try expectRecovery(s, d, .recovers, &before, null);
 }
 
 /// H5: fence recovery lowers the value too. The commits after it reuse the
@@ -2039,6 +2086,86 @@ fn deadCommit(s: *Scenario, d: *Proc, header: Header) !View {
     return before;
 }
 
+/// K6: as K1 with a torn header, and then the wal-index is made anew, as
+/// SQLite makes it when no process has it open (all zeros; here under the
+/// handles, which never happens to a member that one has open). The rebuild
+/// then finds nBackfillAttempted 0 although pages were copied.
+fn remadeIndex(s: *Scenario) !void {
+    const d = try s.proc("d", .{ .wait_ms = 1000 });
+    const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300 });
+    const before = try deadCommit(s, d, .torn);
+    try killCheckpoint(s, .kill, 1);
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db-shm", .{s.dir}, 0);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
+    if (fd < 0) return error.OpenFailed;
+    const zeros: [4096]u8 = @splat(0);
+    for (0..8) |i| if (std.c.pwrite(fd, &zeros, zeros.len, @intCast(i * zeros.len)) != zeros.len) return error.WriteFailed;
+    _ = std.c.close(fd);
+    const got = r.read();
+    s.note("r reads: {?s}", .{got});
+    if (!eq(got, "err Busy")) s.violation("KILL r reads {?s}, want Busy", .{got});
+    _ = try WalIndex.of(s, "rebuilt from zeros");
+    try expectRecovery(s, d, .refuses, &before, null);
+}
+
+/// K7: pages of 8 KiB, and the checkpoint dies within the first one it
+/// writes: a kernel ends a killed process's write between two pages of its
+/// cache. Half the page is the dead commit's, and no earlier frame has it.
+/// With `closed`, every handle dies too and the next open recovers.
+fn halfPage(comptime closed: bool) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            {
+                var buf: [300]u8 = undefined;
+                const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db", .{s.dir}, 0);
+                var db: ?*c.sqlite3 = null;
+                defer _ = c.sqlite3_close(db);
+                if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK or
+                    c.sqlite3_exec(db, "pragma journal_mode=delete; pragma page_size=8192; vacuum; pragma journal_mode=wal", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+            }
+            const d = try s.proc("d", .{ .wait_ms = 500 });
+            const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "write-m2" }} });
+            const before = View.of(d.read());
+            _ = a.begin(1, 0, 7, 'd');
+            _ = a.put(0, 0);
+            // The log's page alone: its first half has a new row count and
+            // a pointer to the row, its second half the row.
+            s.note("t1 on m1: {?s}", .{a.call("sql insert into m1.log(t) values (1)", .{})});
+            _ = a.put(2, 0);
+            s.note("t1 commit: {?s}", .{a.commit(3000)});
+            a.kill();
+            try killCheckpoint(s, .kill_half, 1);
+            const w = try WalIndex.of(s, "after the checkpoint died");
+            if (w.attempted != w.mx or w.backfill != 0) s.violation("HARNESS the checkpoint did not die copying", .{});
+            if (!closed) return expectRecovery(s, d, .refuses, &before, null);
+            d.kill();
+            const n = try s.proc("n", .{ .wait_ms = 500, .wait_ready = false });
+            const open = n.reply(15_000);
+            s.note("n opens: {?s}", .{open});
+            if (eq(open, "ready")) s.violation("KILL the open recovered a half-copied page; m1's log: {?s}", .{n.call("top 1", .{})});
+            s.refused = true;
+        }
+    }.run;
+}
+
+/// K8: recovery cannot read the database file to compare it with the dead
+/// commit. It has not shown that nothing was copied, so it changes nothing
+/// and fails; a later one refuses the set.
+fn unreadable(s: *Scenario) !void {
+    const d = try s.proc("d", .{ .wait_ms = 500, .env = &.{ .{ "CWAL_FAIL_TAG", "compare-read" }, .{ "CWAL_FAIL_AT", "1" }, .{ "CWAL_FAIL_STICKY", "1" } } });
+    const e = try s.proc("e", .{ .wait_ms = 500 });
+    const before = try deadCommit(s, d, .intact);
+    try killCheckpoint(s, .kill, 1);
+    const files = try m1Files(s);
+    const res = d.begin(9, 2, 1, 'd');
+    s.note("d begin: {?s}", .{res});
+    d.abort();
+    if (!eq(res, "err Io")) s.violation("KILL recovery without a comparison: {?s}", .{res});
+    if (try m1Files(s) != files) s.violation("KILL the failed recovery changed m1's files", .{});
+    try expectRecovery(s, e, .refuses, &before, null);
+}
+
 /// K2: the outside checkpoint is alive, about to write its first page. A
 /// recovery that ran now would truncate the WAL, and the page would still
 /// reach the database file: it waits, and then sees the copies.
@@ -2176,6 +2303,8 @@ const Before = enum {
     old_reader,
     /// A reader killed after SQLite's rebuild, before its repair.
     killed_reader,
+    /// A connection outside the protocol.
+    outside_reader,
     /// Every process died: the next open recovers the set alone.
     all_dead,
 };
@@ -2226,7 +2355,7 @@ fn unchanged(s: *Scenario, page: u32, base: u32, last: u32) !?bool {
 /// of a torn header raised nBackfillAttempted.
 fn takenForCopy(torn: bool, rewrite: Rewrite, between: Before, earlier: bool) bool {
     if (earlier or (rewrite != .only_page and rewrite != .first_page)) return false;
-    return between == .all_dead or (torn and between != .nobody);
+    return between == .all_dead or (torn and (between == .old_reader or between == .killed_reader));
 }
 
 /// K5: an ordinary killed commit, no checkpoint from outside. A writer's
@@ -2292,6 +2421,11 @@ fn killedAlone(comptime torn: bool, comptime rewrite: Rewrite, comptime between:
                     const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300, .wait_ready = false, .env = &.{.{ "CWAL_KILL", "attempted-m1,rebuild-kept-m1" }} });
                     s.note("r reads: {?s}", .{r.read()});
                     r.kill();
+                },
+                .outside_reader => {
+                    const o = try s.proc("o", .{ .outside = 1, .wait_ready = false });
+                    s.note("outside read: {?s}", .{o.reply(15_000)});
+                    o.kill();
                 },
                 .all_dead => {
                     d.kill();
@@ -3071,7 +3205,7 @@ test "mw N3b torn header, declared writer dies" {
 }
 
 test "mw H1 reads after a commit died between two header copies (#416)" {
-    const defects: []const Run = &.{.{ .mode = .declared, .mutate = "no-attempted-heal" }};
+    const defects: []const Run = &.{.{ .mode = .declared, .mutate = "no-attempted-heal,rebuild-forgets" }};
     try directed("H1 reader rebuilds", 3, healCase(true, true), &.{.declared}, defects);
     try directed("H1 writer rebuilds", 3, healCase(true, false), &.{.declared}, defects);
     try directed("H1 reader rebuilds, empty WAL", 3, healCase(false, true), &.{.declared}, defects);
@@ -3079,7 +3213,7 @@ test "mw H1 reads after a commit died between two header copies (#416)" {
 }
 
 test "mw H2 reads after a single-member commit died between two header copies (#416)" {
-    try directed("H2 solo commit", 3, healSolo, &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-attempted-heal" }});
+    try directed("H2 solo commit", 3, healSolo, &.{.declared}, &.{ .{ .mode = .declared, .mutate = "no-attempted-heal" }, .{ .mode = .declared, .mutate = "rebuild-keeps-solo" } });
 }
 
 test "mw H3 a rebuilt nBackfillAttempted left by another handle (#416)" {
@@ -3088,7 +3222,11 @@ test "mw H3 a rebuilt nBackfillAttempted left by another handle (#416)" {
 }
 
 test "mw H4 reads across fence recovery after a healed rebuild (#416)" {
-    try directed("H4 reads across recovery", 3, healAcrossRecovery, &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-attempted-heal" }});
+    try directed("H4 reads across recovery", 3, healAcrossRecovery, &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-attempted-heal,rebuild-forgets" }});
+}
+
+test "mw H7 reads while fence recovery waits for an outside reader (#416)" {
+    try directed("H7 waiting recovery", 3, readDuringWait, &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-ckpt-held" }});
 }
 
 test "mw H5 fence recovery lowers a rebuilt nBackfillAttempted (#416)" {
@@ -3116,16 +3254,48 @@ test "mw K2 fence recovery beside a live checkpoint from outside (#416)" {
     try directed("K2 scanned checkpoint, snapshot read", 3, scannedCheckpoint(true), &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
 }
 
+test "mw K6 a wal-index made anew over a copied dead commit (#416)" {
+    try directed("K6 remade index", 3, remadeIndex, &.{.declared}, &.{.{ .mode = .declared, .mutate = "rebuild-any-index" }});
+}
+
 test "mw K3 an outside checkpoint of a dead commit cut the file (#416)" {
     try directed("K3 cut file", 3, cutFile, &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-cut-check" }});
 }
 
+test "mw K7 an outside checkpoint of a dead commit is killed within a page (#416)" {
+    try directed("K7 half a page", 3, halfPage(false), &.{.declared}, &.{.{ .mode = .declared, .mutate = "whole-page-only" }});
+    try directed("K7 half a page, closed set", 3, halfPage(true), &.{.declared}, &.{.{ .mode = .declared, .mutate = "whole-page-only" }});
+}
+
+test "mw K8 recovery cannot read the database file (#416)" {
+    try directed("K8 failed read", 3, unreadable, &.{.declared}, &.{.{ .mode = .declared, .mutate = "read-error-differs" }});
+}
+
 test "mw K5 recovery of ordinary kills that rewrite pages unchanged (#416)" {
     @setEvalBranchQuota(10_000);
+    // MW_K5=<mutations, or none>: every process runs with them, and the
+    // test prints how many kills recovery refused instead of checking each
+    // (notes/cwal-fence-recovery-416-qualification.md).
+    const measured = std.c.getenv("MW_K5");
+    var refused: std.EnumArray(Before, u32) = .initFill(0);
     inline for (.{ false, true }) |torn| inline for (std.enums.values(Rewrite)) |w| inline for (std.enums.values(Before)) |b| inline for (.{ false, true }) |e| {
         const title = "K5 " ++ (if (torn) "torn " else "intact ") ++ @tagName(w) ++ ", " ++ @tagName(b) ++ (if (e) ", earlier frames" else "");
-        try directed(title, 3, killedAlone(torn, w, b, e), &.{.declared}, &.{});
+        if (measured) |mutate| {
+            if (!cwal.hooks) return error.SkipZigTest;
+            const set = std.mem.span(mutate);
+            const s = try Scenario.create(3, .declared, if (std.mem.eql(u8, set, "none")) "" else set);
+            defer s.destroy();
+            try killedAlone(torn, w, b, e)(s);
+            const tag = if (b == .all_dead) "n opens: " else "d begin: ";
+            const at = std.mem.indexOf(u8, s.notes.items, tag) orelse return error.ScenarioFailed;
+            const ok = if (b == .all_dead) "ready" else "ok";
+            if (!std.mem.startsWith(u8, s.notes.items[at + tag.len ..], ok)) {
+                refused.getPtr(b).* += 1;
+                std.debug.print("{s}: refused\n", .{title});
+            }
+        } else try directed(title, 3, killedAlone(torn, w, b, e), &.{.declared}, &.{});
     };
+    if (measured != null) for (std.enums.values(Before)) |b| std.debug.print("K5 {s}: {d} of 16 refused\n", .{ @tagName(b), refused.get(b) });
 }
 
 test "mw S1 a read of a dead commit's window beside an outside checkpoint (#416)" {

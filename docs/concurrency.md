@@ -239,7 +239,7 @@ On a CWAL set (see below), four more errors can occur:
 | --- | --- |
 | `Conflict` | Another writer committed a change this transaction read or wrote first, or held a member this transaction needed to write past the busy timeout. The transaction stays open, but every later statement, Zova call and commit on the handle fails with `Conflict` until it is rolled back. Roll back and run the transaction again. A statement outside a transaction that fails with `Conflict` did nothing and can be run again. |
 | `CommitSetBroken` | A cross-file commit failed or crashed after part of it had published, and recovery could not clear the member for this call. Roll back and retry the transaction: the next transaction recovers the member while other handles stay open. If it persists, close every handle on the set, then open it again. |
-| `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion, and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. Otherwise do what the message says, or recover the data with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
+| `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion, and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. If it says a torn commit was already checkpointed, see [a crash that leaves a set unusable](#a-crash-that-leaves-a-set-unusable). Otherwise do what the message says, or copy out what the files hold with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
 | `MemberOwned` | A member file belongs to another open set. Close that set first. |
 
 ## Bound stores
@@ -406,6 +406,49 @@ with the calls below.
   `CommitSetNeedsRepair`; a member file that another open set owns fails with
   `MemberOwned`.
 - The browser package does not offer CWAL.
+
+### A crash that leaves a set unusable
+
+A process that dies inside a cross-file commit leaves a partial commit.
+Recovery removes it, which is safe only if none of it reached a database
+file. Zova's own handles never copy it there, but a checkpoint by another
+SQLite connection can. Recovery looks for such copies, and if it cannot rule
+them out it refuses: a write fails with `CommitSetBroken`, and an open with
+`CommitSetNeedsRepair` ("torn commit already checkpointed").
+
+**The refusal is permanent.** Every later write and open fails the same way;
+reads on handles that are still open may return `Busy`. No tool repairs the
+set. Recovery changes none of its files, so the data is retained but not
+accessible through Zova. `zova salvage` is not a repair: it copies the rows
+that each file holds into a new database, can include part of the commit that
+died, and cannot read a replication-enabled set. To get a consistent database,
+restore a backup.
+
+Recovery can also refuse a set that was safe, because an unchanged page looks
+the same as a copied one. This can happen after these crashes, all inside a
+cross-file commit:
+
+- **Every process on the set died,** and the lowest page that the commit wrote
+  to a member, among those with no earlier version in its WAL, had not
+  changed. SQLite sometimes writes such pages.
+- **The writer was killed while it updated a member's `-shm` header,** other
+  handles stayed open, the same kind of page had not changed, and before the
+  next write either a process with a build from before this check read the set, or a
+  reader was killed at one point while it rebuilt the `-shm` index. Run the
+  same Zova build in every process to avoid the first.
+- **Page sizes above 4096:** in the two cases above it is enough that the
+  first 4096 bytes of that page had not changed. If every process died, this
+  applies only when the `-shm` file is missing, was rebuilt, or is not valid.
+- **Another SQLite connection checkpointed the partial commit,** but only
+  pages that the WAL still had an earlier version of.
+
+To lower the risk, do not checkpoint a member from another program while the
+set is in use, or after a crash before Zova has opened the set again. In the
+`sqlite3` shell, closing the last connection to a file checkpoints it too.
+
+One case is not detected: a checkpoint by another connection that a power
+loss or system crash interrupts, because its writes can then reach the disk
+in any order.
 
 ### Several writers on a CWAL set
 

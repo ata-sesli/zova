@@ -325,8 +325,15 @@ pub const fault = struct {
     /// "attempted-unchecked" (lowered, and the WAL truncated, without
     /// looking for a checkpoint's copies). Fence recovery and checkpoints
     /// from outside (#416): "fence-no-ckpt-lock" (one may run meanwhile),
+    /// "fence-ckpt-held" (its lock is held while recovery waits for a reader),
     /// "fence-keep-backfill" (nBackfill stays after harmless copies),
-    /// "no-cut-check" (a database file cut short goes unnoticed).
+    /// "no-cut-check" (a database file cut short goes unnoticed). A rebuild
+    /// in a dead commit's window (#416): "rebuild-forgets" (the raised value
+    /// stays), "rebuild-keeps-solo" (restored for a single-member commit
+    /// too), "rebuild-any-index" (restored from an index made anew). The
+    /// comparison with the database file (#416): "whole-page-only" (a page
+    /// copied in part counts as not copied), "read-error-differs" (so does
+    /// one that cannot be read).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -368,7 +375,8 @@ pub const fault = struct {
 
     /// Whether this operation must fail (see `fail_tag`). Tags: write-wal,
     /// write-db, write-other, sync-wal, sync-db, sync-other, truncate,
-    /// read-wal, read-db, open-wal, open-db, recover-truncate, recover-fsync,
+    /// read-wal, read-db, compare-read (recovery reads the database file to
+    /// look for copies, #416), open-wal, open-db, recover-truncate, recover-fsync,
     /// discard-truncate, discard-fsync, rollback-truncate, rollback-fsync,
     /// prep-sidecar-fsync (a prepare's sidecar sync, before its rename),
     /// prep-rollback (a prepare's rollback of a member after its sidecar
@@ -2069,8 +2077,11 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             _ = sys.usleep(test_delay.ckpt_scan_delay_us);
         }
     }
+    if (conn) |cn| if (offset == 1 and n >= 2 and flags == c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE) cn.rebuilt(f.member);
     const rc = realMethods(f).xShmLock.?(f.real, offset, n, flags);
     if (conn) |cn| {
+        if (offset == 1 and n >= 2 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE and rc == c.SQLITE_OK)
+            cn.rebuildStarts(f.member);
         if (offset == 1 and n >= 2 and flags & c.SQLITE_SHM_EXCLUSIVE != 0 and flags & c.SQLITE_SHM_LOCK != 0)
             cn.log("wal-index recovery lock member {d} rc={d}", .{ f.member, rc });
         if (ckpt_exclusive and flags & c.SQLITE_SHM_LOCK != 0 and rc == c.SQLITE_OK) {
@@ -2381,18 +2392,34 @@ fn readShmHead(path: [:0]const u8) ?ShmHead {
 /// all of it, and a writer that dies before writing the new WAL header
 /// leaves the old frames). A checkpointer that died before finishing
 /// (nBackfill not yet advanced), or a lost -shm, is not detected.
-fn backfilledPast(head: ?ShmHead, wal_fd: c_int, keep: i64) bool {
+fn backfilledPast(head: ?ShmHead, wal_fd: c_int, keep: i64) Error!bool {
     const shm = head orelse return false;
     // Two equal, initialised copies of the header.
     if (!std.mem.eql(u8, shm[0..48], shm[48..96]) or shm[12] == 0) return false;
     var header: [wal_header_size]u8 = undefined;
-    if (libc.pread(wal_fd, &header, header.len, 0) != header.len) return false;
+    if (libc.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
     // A restart increments salt-1 (walRestartHdr); both are stored big-endian.
     if (std.mem.readInt(u32, shm[32..36], .big) == std.mem.readInt(u32, header[16..20], .big) +% 1) return true;
     if (!std.mem.eql(u8, shm[32..40], header[16..24])) return false;
     const frame_size: i64 = wal_frame_header_size + @as(i64, std.mem.readInt(u32, header[8..12], .big));
     const kept_frames = @divTrunc(keep - wal_header_size, frame_size);
     return std.mem.readInt(u32, shm[96..100], native_endian) > kept_frames;
+}
+
+/// Whether the wal-index shows that no checkpoint started to copy WAL
+/// frames past byte offset keep. SQLite sets nBackfillAttempted before the
+/// first copy. Only a WAL restart lowers it, with new salts, and recovery,
+/// after its check; a rebuild sets it to the last frame. Not known without
+/// a valid header for this WAL, or in an index made anew whose rebuild died
+/// between the header and that value: its read marks are still 0.
+fn noneAttemptedPast(head: ?ShmHead, wal_fd: c_int, keep: i64) bool {
+    const shm = head orelse return false;
+    if (!hdrValid(shm[0..48], shm[0..48]) or std.mem.readInt(u32, shm[108..112], native_endian) == 0) return false;
+    var header: [wal_header_size]u8 = undefined;
+    if (libc.pread(wal_fd, &header, header.len, 0) != header.len) return false;
+    if (!std.mem.eql(u8, shm[32..40], header[16..24])) return false;
+    const frame_size: i64 = wal_frame_header_size + @as(i64, std.mem.readInt(u32, header[8..12], .big));
+    return std.mem.readInt(u32, shm[128..132], native_endian) <= @divTrunc(keep - wal_header_size, frame_size);
 }
 
 /// A member's commit marker as SQLite sees the file (database plus valid
@@ -2503,15 +2530,28 @@ fn databaseFile(handle: ?*c.sqlite3, schema: [*:0]const u8) Error!?*c.sqlite3_fi
     return file;
 }
 
-/// Read `buf.len` bytes of the database file at `at`; false on a short read.
-/// With `db` it reads through that file, as `pageCheckpointed` explains.
+/// Read `buf.len` bytes of the database file at `at`; false if the file
+/// ends before. A read that fails is an error, not a difference: the caller
+/// has not seen whether the page was copied (#416). With `db` it reads
+/// through that file, as `pageCheckpointed` explains.
 fn readDatabase(db: ?*c.sqlite3_file, path: [:0]const u8, buf: []u8, at: i64) Error!bool {
-    if (db) |file| return file.pMethods.*.xRead.?(file, buf.ptr, @intCast(buf.len), at) == c.SQLITE_OK;
+    if (fault.shouldFail("compare-read")) return if (fault.mutated("read-error-differs")) false else error.Io;
+    if (db) |file| return switch (file.pMethods.*.xRead.?(file, buf.ptr, @intCast(buf.len), at)) {
+        c.SQLITE_OK => true,
+        c.SQLITE_IOERR_SHORT_READ => false,
+        else => error.Io,
+    };
     const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
     if (fd < 0) return error.Io;
     defer _ = sys.close(fd);
-    return libc.pread(fd, buf.ptr, buf.len, at) == buf.len;
+    const got = libc.pread(fd, buf.ptr, buf.len, at);
+    if (got < 0) return error.Io;
+    return got == buf.len;
 }
+
+/// The smallest part of a page write that a killed process leaves: the
+/// kernel writes a page of its cache at a time, from the start.
+const written_unit = 4096;
 
 /// Whether a checkpointer copied a page of the torn commit (WAL frames
 /// `start`..`end`) whose previous version exists nowhere else: no frame
@@ -2537,13 +2577,20 @@ fn readDatabase(db: ?*c.sqlite3_file, path: [:0]const u8, buf: []u8, at: i64) Er
 /// order, which holds when the checkpointer dies but not across a power
 /// loss before its sync; an outside checkpoint cut short by power loss can
 /// go undetected. With no lower page to compare, a match still counts.
+///
+/// `partial`: a checkpoint may have died within a page. Of a page larger
+/// than the kernel's it can leave the first part alone, which is neither
+/// version, so the first `written_unit` bytes decide (#416). A commit that
+/// changed only the rest of the page then counts as copied too, so the
+/// caller passes false if it knows that no checkpoint started.
 /// Runs only when recovery repairs a torn set, and before a torn commit's
 /// `nBackfillAttempted` is lowered (`lowerAttempted`).
-fn tornPageCheckpointed(db: ?*c.sqlite3_file, path: [:0]const u8, wal_fd: c_int, start: i64, end: i64) Error!bool {
+fn tornPageCheckpointed(db: ?*c.sqlite3_file, path: [:0]const u8, wal_fd: c_int, start: i64, end: i64, partial: bool) Error!bool {
     const allocator = std.heap.c_allocator;
     var header: [wal_header_size]u8 = undefined;
     if (libc.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
     const page_size: usize = std.mem.readInt(u32, header[8..12], .big);
+    const compared = if (partial and !fault.mutated("whole-page-only")) @min(page_size, written_unit) else page_size;
     const frame_size: i64 = wal_frame_header_size + @as(i64, @intCast(page_size));
     // Pages with an earlier copy in the WAL, and the database size after
     // the last kept commit.
@@ -2591,7 +2638,7 @@ fn tornPageCheckpointed(db: ?*c.sqlite3_file, path: [:0]const u8, wal_fd: c_int,
         if (lowest != null and page > lowest.?) continue;
         if (libc.pread(wal_fd, buf.ptr, page_size, entry.value_ptr.* + wal_frame_header_size) != page_size) return error.Io;
         const at: i64 = @as(i64, page - 1) * @as(i64, @intCast(page_size));
-        if (try readDatabase(db, path, buf[page_size..], at) and std.mem.eql(u8, buf[0..page_size], buf[page_size..])) lowest = page;
+        if (try readDatabase(db, path, buf[page_size..], at) and std.mem.eql(u8, buf[0..compared], buf[page_size..][0..compared])) lowest = page;
     }
     const match = lowest orelse return false;
     return !try lowerPageUncopied(db, path, wal_fd, end, match, torn_pages, buf);
@@ -3452,6 +3499,9 @@ pub const Conn = struct {
     /// The member whose snapshot the last `openSnapshots` could not open
     /// because of its `nBackfillAttempted` (`healFailedOpen`).
     failed_open: ?u8 = null,
+    /// The wal-index before the rebuild that runs now: its first header copy
+    /// and nBackfillAttempted.
+    rebuild_start: ?struct { hdr: [48]u8, attempted: u32 } = null,
     /// Per member: this handle holds an exclusive lock on the checkpoint
     /// byte that the counter includes.
     ckpt_ex: [max_members]bool = @splat(false),
@@ -5312,11 +5362,15 @@ pub const Conn = struct {
                     // the -shm read now has lost nBackfill if a marker read
                     // above rebuilt it; comparing the marker root page does
                     // not depend on the wal-index.
+                    // The heads are those of owned members, which no one
+                    // checkpoints, except on the late-alone path.
+                    const untouched = noneAttemptedPast(conn.shm_heads[i], fds[i], last.start) and
+                        (conn.opened_alone or noneAttemptedPast(readShmHead(conn.paths[i]), fds[i], last.start));
                     if (!fault.mutated("no-backfill-check") and (!last.writes_page or
-                        backfilledPast(conn.shm_heads[i], fds[i], last.start) or
-                        backfilledPast(readShmHead(conn.paths[i]), fds[i], last.start) or
+                        try backfilledPast(conn.shm_heads[i], fds[i], last.start) or
+                        try backfilledPast(readShmHead(conn.paths[i]), fds[i], last.start) or
                         (!fault.mutated("no-root-check") and try pageCheckpointed(try databaseFile(owners[i], "main"), conn.paths[i], fds[i], markers[i].root, last.page_frame)) or
-                        (!fault.mutated("no-torn-page-check") and try tornPageCheckpointed(try databaseFile(owners[i], "main"), conn.paths[i], fds[i], last.start, last.end))))
+                        (!fault.mutated("no-torn-page-check") and try tornPageCheckpointed(try databaseFile(owners[i], "main"), conn.paths[i], fds[i], last.start, last.end, !untouched))))
                     {
                         return conn.refuseRecovery("torn commit already checkpointed", n);
                     }
@@ -7012,6 +7066,52 @@ pub const Conn = struct {
         return true;
     }
 
+    /// SQLite holds the locks of a wal-index rebuild of m and has written
+    /// nothing yet.
+    fn rebuildStarts(conn: *Conn, m: usize) void {
+        conn.rebuild_start = null;
+        const attempted = conn.attemptedOf(m) orelse return;
+        const shm = shmOf(conn.member_db[m].?) orelse return;
+        var hdr: [48]u8 = undefined;
+        for (&hdr, 0..) |*byte, i| byte.* = shm[i];
+        conn.rebuild_start = .{ .hdr = hdr, .attempted = @atomicLoad(u32, attempted, .seq_cst) };
+    }
+
+    /// SQLite rebuilt m's wal-index and still holds its locks, the write and
+    /// the checkpoint lock among them. It set nBackfillAttempted to the last
+    /// frame, since it does not trust the value it found. In the window of a
+    /// dead commit that value can be trusted if the first header copy was
+    /// still the one from before the commit published: the window's saved
+    /// header, or the empty one the commit wrote when it restarted the WAL.
+    /// Whatever could have reset the value replaced that copy first: a
+    /// rebuild writes a header that counts the dead commit's frames, and an
+    /// index made anew is all zeros (`walIndexRecover`, `walRestartHdr`,
+    /// `unixLockSharedMemory` in sqlite3.c). At or below the end in that
+    /// copy, it says that no checkpoint copied the commit.
+    ///
+    /// Not for a single-member commit, which is finished, not rolled back:
+    /// the raised value makes the next read do it (`healFailedOpen`).
+    fn rebuilt(conn: *Conn, m: usize) void {
+        const start = conn.rebuild_start orelse return;
+        conn.rebuild_start = null;
+        if (fault.mutated("rebuild-forgets")) return;
+        var d: Data = undefined;
+        _ = conn.readPage(&d);
+        if (d.win & slotBit(m) == 0) return;
+        for (d.commit) |e| if (e.active != 0 and e.wmask == slotBit(m) and !fault.mutated("rebuild-keeps-solo")) return;
+        const f = conn.member_db[m] orelse return;
+        var live: [48]u8 = undefined;
+        if (!(readHeaderCopies(f, &live) orelse false)) return;
+        const before_commit = hdrValid(&start.hdr, &start.hdr) and hdrSaltsEqual(&start.hdr, &live) and
+            (std.mem.eql(u8, &start.hdr, &d.hdr[m]) or (hdrMx(&start.hdr) == 0 and !hdrSaltsEqual(&start.hdr, &d.hdr[m])));
+        if (!before_commit and !fault.mutated("rebuild-any-index")) return;
+        const end = if (before_commit) hdrMx(&start.hdr) else if (hdrSaltsEqual(&live, &d.hdr[m])) hdrMx(&d.hdr[m]) else 0;
+        const attempted = conn.attemptedOf(m) orelse return;
+        if (start.attempted > end or @atomicLoad(u32, attempted, .seq_cst) <= end) return;
+        test_delay.hitm("rebuild-kept-m", m);
+        @atomicStore(u32, attempted, end, .seq_cst);
+    }
+
     /// Whether a checkpoint of m's WAL up to frame `last` copied a page of
     /// the torn commit (the frames from WAL offset `start`) that has no
     /// earlier frame, or cut the database file. Frames no longer in the WAL
@@ -7030,7 +7130,7 @@ pub const Conn = struct {
         const end = wal_header_size + frame_size * @min(@as(i64, last), @divTrunc(size - wal_header_size, frame_size));
         if (end <= start) return false;
         const file = try databaseFile(conn.db, conn.schemas[m].ptr);
-        return try tornPageCheckpointed(file, conn.paths[m], fd, start, end) or
+        return try tornPageCheckpointed(file, conn.paths[m], fd, start, end, true) or
             (!fault.mutated("no-cut-check") and try keptPagesCut(file.?, fd, start));
     }
 
@@ -9697,36 +9797,41 @@ pub const Conn = struct {
         // A connection outside the protocol may checkpoint at any time. Keep
         // it out from the check until the WAL and the header are back: one
         // that starts later takes SQLite's checkpoint lock before it reads
-        // the header, so it sees the target.
+        // the header, so it sees the target. A read that starts meanwhile
+        // waits for the lock (`ckptLockShared`), so it is not held while
+        // this waits for an older reader.
         const exclusive = !fault.mutated("fence-no-ckpt-lock");
-        if (exclusive) while (!ckptLock(f)) {
-            if (monotonicNs() > deadline) return error.Busy;
-            _ = sys.usleep(100);
-        };
-        defer if (exclusive) ckptUnlock(f);
-        // The commit's frames must not have been copied into the database
-        // file. Later commits reuse the frame numbers after the target, so
-        // nBackfillAttempted goes back as well (#416).
-        if (!try conn.undoAttempted(s, target_mx, if (target_mx == 0) wal_header_size else frameEnd(&target))) {
-            conn.log("fence member {d}: frames checkpointed", .{s});
-            last_recovery = "refused";
-            return error.ProtocolViolation;
-        }
         // Readers holding a read mark past the target read the commit's
         // frames: wait until they are gone, and keep them out meanwhile.
         var readers: u32 = 0;
         defer for (1..5) |r| {
             if (readers & slotBit(r) != 0) _ = realMethods(f).xShmLock.?(f.real, @intCast(wal_read_lock0 + r), 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
         };
-        for (1..5) |r| {
-            const mark = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(@volatileCast(shm + 100 + 4 * r)))), .seq_cst);
-            if (mark == 0xffffffff or mark <= target_mx) continue;
-            while (realMethods(f).xShmLock.?(f.real, @intCast(wal_read_lock0 + r), 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) != c.SQLITE_OK) {
-                if (monotonicNs() > deadline) return error.Busy;
-                _ = sys.usleep(100);
+        while (true) {
+            if (!exclusive or ckptLock(f)) {
+                errdefer if (exclusive) ckptUnlock(f);
+                // The commit's frames must not have been copied into the
+                // database file. Later commits reuse the frame numbers after
+                // the target, so nBackfillAttempted goes back as well (#416).
+                if (!try conn.undoAttempted(s, target_mx, if (target_mx == 0) wal_header_size else frameEnd(&target))) {
+                    conn.log("fence member {d}: frames checkpointed", .{s});
+                    last_recovery = "refused";
+                    return error.ProtocolViolation;
+                }
+                var waiting = false;
+                for (1..5) |r| {
+                    if (readers & slotBit(r) != 0) continue;
+                    const mark = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(@volatileCast(shm + 100 + 4 * r)))), .seq_cst);
+                    if (mark == 0xffffffff or mark <= target_mx) continue;
+                    if (realMethods(f).xShmLock.?(f.real, @intCast(wal_read_lock0 + r), 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) == c.SQLITE_OK) readers |= slotBit(r) else waiting = true;
+                }
+                if (!waiting) break;
+                if (exclusive and !fault.mutated("fence-ckpt-held")) ckptUnlock(f);
             }
-            readers |= slotBit(r);
+            if (monotonicNs() > deadline) return error.Busy;
+            _ = sys.usleep(100);
         }
+        defer if (exclusive) ckptUnlock(f);
         if (fd >= 0) {
             const keep = if (same) frameEnd(&target) else 0;
             const size = fileSize(fd) orelse return error.Io;
