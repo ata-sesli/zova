@@ -71,7 +71,7 @@ fn statement(db: *zova.Database, i: u64) !void {
 
 fn prepare(db: *zova.Database, i: u64) !void {
     try statement(db, i);
-    try cwal_set.prepare(db.cwal_conn.?, xidOf(i));
+    _ = try cwal_set.prepare(db.cwal_conn.?, xidOf(i));
 }
 
 fn resolve(db: *zova.Database, i: u64) !void {

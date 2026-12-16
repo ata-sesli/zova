@@ -161,6 +161,17 @@ pub const PreparedOutcome = cwal_set.PreparedOutcome;
 /// recorded then.
 pub const PreparedResolution = cwal_set.PreparedResolution;
 
+/// The commit token of a prepare or a resolution (#418), or why there is
+/// none. `available`: a standby whose received position reaches the token
+/// has the operation; its cut may not exist yet, so the token alone is no
+/// durability, no standby receipt and no failover-safe acknowledgement.
+/// `not_replicated`: the set has no source history. `unavailable`: the set
+/// replicates, but no token can be shown to cover the operation; that is no
+/// failure, no abort and no replication evidence. The call's own result
+/// stands in every state; `Database.commitToken` may give a token later.
+pub const PreparedToken = cwal_set.PreparedToken;
+pub const PreparedTokenState = cwal_set.PreparedTokenState;
+
 /// A coordinator's decision for a prepared transaction (#410).
 pub const PreparedDecision = enum { commit, abort };
 
@@ -1882,6 +1893,13 @@ pub const Database = struct {
         /// main's database file, which a reader of an older snapshot can
         /// delay (#416).
         path_adoption_pending: u32 = 0,
+        /// Prepared transactions open in the history at `last_k` (#418):
+        /// what a standby that applied it holds, not what is held now
+        /// (`preparedTransactions`).
+        open_prepared_records: u32 = 0,
+        /// Retired prepared resources of the set (`retiredPreparedSidecars`).
+        /// Diagnostic only.
+        retired_prepared_sidecars: u32 = 0,
     };
 
     /// Enable replication on the CWAL set this handle has open: name a new
@@ -1980,9 +1998,13 @@ pub const Database = struct {
             .last_k = st.last_k,
             .copy_lag_bytes = st.copy_lag_bytes,
             .retained_bytes = st.retained_bytes,
+            .open_prepared_records = st.open_count,
             .producer_running = cwal_set.producerRunning(conn),
             .main_history_id = try replication_identity.read(&self.sqlite_db),
         };
+        const path = try self.mainPathAlloc();
+        defer std.heap.c_allocator.free(path);
+        out.retired_prepared_sidecars = std.math.cast(u32, try cwal_set.retiredPrepared(path)) orelse std.math.maxInt(u32);
         if (try cwal_set.nodeState(conn)) |node| {
             out.history_adoption_pending = node.history_adoption_pending;
             out.path_adoption_pending = node.path_adoption_pending;
@@ -2096,7 +2118,10 @@ pub const Database = struct {
     /// open transaction (its writes are not committed); `Misuse` on a set
     /// without replication. A read-only handle may ask too. Once the history is
     /// invalidated, `ReplicationHistoryInvalidated` or
-    /// `ReplicationHistoryDiscontinuity`, since no further cut comes.
+    /// `ReplicationHistoryDiscontinuity`, since no further cut comes. It
+    /// covers prepares and resolutions finished before the call too (#418).
+    /// `Busy` if a member's WAL-index header stays half-written for 100 ms:
+    /// ask again.
     pub fn commitToken(self: *Database) Error!replication.Token {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const conn = self.cwal_conn orelse return error.Misuse;
@@ -2602,6 +2627,10 @@ pub const Database = struct {
     /// commit delivers no notifications, in this process or any other. Its
     /// durable effects (change tracking included) apply with its commit.
     ///
+    /// The result is the prepare's token (`PreparedToken`, #418). It never
+    /// fails the prepare: once the prepare is durable the call succeeds,
+    /// also where no token covers it.
+    ///
     /// On an error it was rolled back. These errors mean that nothing was
     /// prepared: `UnsupportedZovaVersion` (a build without CWAL),
     /// `InvalidArgument` (an all-zero id), `Misuse` (no open
@@ -2616,7 +2645,7 @@ pub const Database = struct {
     /// `preparedOutcome(xid)` (after reopening the set if this handle
     /// is broken), and resolve a `prepared` one as the coordinator
     /// decides.
-    pub fn prepareTransaction(self: *Database, xid: PreparedXid) Error!void {
+    pub fn prepareTransaction(self: *Database, xid: PreparedXid) Error!PreparedToken {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const preparable = self.preparable;
         self.preparable = false;
@@ -2626,8 +2655,9 @@ pub const Database = struct {
         if (self.sqlite_db.conflicted()) return error.Conflict;
         if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
         try refuseReplicated(conn);
-        try cwal_set.prepare(conn, xid);
+        const token = try cwal_set.prepare(conn, xid);
         self.notifications.rollback();
+        return token;
     }
 
     fn endPreparable(self: *Database) void {
@@ -2639,6 +2669,12 @@ pub const Database = struct {
     /// holds (#410). A retry is safe: it returns the recorded outcome with
     /// `recorded` false, also when the other decision was recorded first
     /// (which changes nothing). An `unknown` id records nothing.
+    ///
+    /// `token` covers the recorded outcome, also on a retry (#418), and never
+    /// changes the result: the resolution stands where it is `unavailable`,
+    /// as on an invalidated history. A retry's token may name an earlier cut
+    /// than the first call's, or one of a newer history. An `unknown` id has
+    /// none, since nothing was resolved.
     ///
     /// A commit first checks every member it writes: if one is another
     /// store, another incarnation of it, or no longer at the prepare's

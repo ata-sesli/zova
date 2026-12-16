@@ -561,6 +561,68 @@ first call may have prepared the id: ask for its outcome instead.
   during the call, fails with `ZOVA_BUSY` and changes nothing. It never reports
   success with the outcome `prepared`. Repeat it.
 
+### With replication
+
+The public API still refuses a prepare on a replication-enabled set (above).
+This section is the contract for when it no longer does, and for the tokens
+that `prepareTransaction` and `resolvePrepared` already return.
+
+A successful prepare is durable on this node only. To survive a failover, the
+vote and later its resolution must also be on every standby that may be
+promoted. Both calls therefore return a **token state**, with a commit token
+when there is one (docs/replication.md, "Commit tokens and waiting"):
+
+| State | Value | Meaning |
+|---|---|---|
+| `not_replicated` | 0 | The set has no source history, so there is nothing to wait for and no standby to promote |
+| `available` | 1 | Every standby whose received position reaches the token has the operation |
+| `unavailable` | 2 | The set replicates, but no token can be shown to cover the operation |
+
+- **The call's own result never depends on the token.** A durable prepare or
+  resolution succeeds in all three states, also on an invalidated history.
+- **`available` is not an acknowledgement.** The token's envelope may not exist
+  yet. The token alone does not mean durable in the history, received by a
+  standby, or safe for failover. Wait for standbys to receive it.
+- **`unavailable` proves nothing.** It is not a failure, not an abort, and not
+  evidence of replication. `commitToken()` returns the reason, or a token that
+  covers every prepare and resolution finished before that call.
+- **A repeated resolution** returns the recorded outcome and a token that
+  covers that outcome, whichever decision the repeat asked for. It can name an
+  earlier envelope than the first call's token, or one of a newer history; it
+  covers the resolution just as well. An `unknown` outcome has no token, since
+  nothing was resolved.
+- **A wait that times out is no answer.** After a crash or an invalidation the
+  token's envelope may never come. Ask for a new token and wait for that.
+
+Conditions on the coordinator:
+
+1. **C1.** Treat a successful prepare as durable on this node only.
+2. **C2.** Count the vote for failover only once every standby that may be
+   promoted has *received* the prepare's token. If the prepare's reply was
+   lost and `preparedOutcome(xid)` says `prepared`, use `commitToken()`.
+3. **C3.** Promote only a standby whose received position covers the token of
+   every outstanding yes vote. Zova cannot detect a violation.
+4. **C4.** Fence the old primary outside Zova, and accept acknowledgements only
+   from the current lineage.
+5. **C5.** Make the decision durable before sending it. Forget it, and call
+   `forgetPrepared`, only once the primary has acknowledged the resolution
+   *and* every standby that may be promoted has received its token. On an
+   invalidated history there is no such token: keep the decision until the
+   history is re-minted, the standbys are bootstrapped from the new history,
+   and each has received a commit token of it.
+6. **C6.** `ZOVA_PREPARED_MEMBER_CHANGED` is corruption to investigate, never
+   an abort.
+
+An abort can race the prepare of the same id. While that prepare runs, the
+abort fails with `ZOVA_BUSY` and changes nothing: repeat it. An abort that
+arrives before the prepare has started returns `unknown` and does not stop it.
+In both cases answer a late yes vote with another abort.
+
+An id is never reused on any node of the lineage. A decided commit stays
+authoritative even when no standby can be promoted: the participant is
+unavailable, not aborted. A history cannot be re-minted while a prepared
+transaction is outstanding, so resolve those first.
+
 ### No reuse after forget
 
 An id must never be reused, including after `forgetPrepared`. Once an

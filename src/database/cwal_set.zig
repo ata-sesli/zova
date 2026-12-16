@@ -385,6 +385,7 @@ pub fn memberSchemaName(buffer: []u8, role: []const u8, name: []const u8) ?[]con
 
 const filesystem = @import("filesystem.zig");
 const replication_identity = @import("replication_identity.zig");
+const replication = @import("../replication.zig");
 const store_routing = @import("store_routing.zig");
 const node_state = store_routing.node_state;
 const repl_state = if (available) @import("../cwal/repl_state.zig") else struct {};
@@ -1717,26 +1718,72 @@ fn publicOutcome(o: anytype) PreparedOutcome {
 }
 
 /// Prepare the open declared transaction as `xid` (`cwal.Conn.prepare`);
-/// it ends either way. A duplicate id is `PreparedIdInUse`.
-pub fn prepare(conn: *Conn, xid: [16]u8) Error!void {
+/// it ends either way. A duplicate id is `PreparedIdInUse`. Returns the
+/// prepare's token; its absence never fails the prepare.
+pub fn prepare(conn: *Conn, xid: [16]u8) Error!PreparedToken {
     if (!available) return error.UnsupportedZovaVersion;
     conn.prepare(xid) catch |err| return switch (err) {
         error.Duplicate => error.PreparedIdInUse,
         error.Misuse => error.Misuse,
         else => mapError(err),
     };
+    return tokenAt(conn, conn.prep_token);
 }
 
-/// Commit or abort prepared transaction `xid` (`cwal.Conn.resolveOutcome`).
+/// The public form of a prepare's or a resolution's token (#418).
+fn tokenAt(conn: *Conn, at: anytype) PreparedToken {
+    if (conn.repl == null) return .not_replicated;
+    const p = at orelse return .unavailable;
+    return .{ .available = .{ .history_id = p.history_id, .k = p.k } };
+}
+
+/// Commit or abort prepared transaction `xid` (`cwal.Conn.resolveOutcome`),
+/// with the token that covers the resolution, also on a retry.
 pub fn resolvePrepared(conn: *Conn, xid: [16]u8, commit_it: bool) Error!PreparedResolution {
     if (!available) return error.UnsupportedZovaVersion;
     const r = conn.resolveOutcome(xid, commit_it) catch |err| return mapError(err);
-    return .{ .outcome = publicOutcome(r.outcome), .recorded = r.recorded };
+    return .{
+        .outcome = publicOutcome(r.outcome),
+        .recorded = r.recorded,
+        // Nothing was resolved by `unknown`, so no token covers it.
+        .token = tokenAt(conn, if (r.recorded)
+            conn.resolve_token
+        else if (r.outcome == .committed or r.outcome == .aborted or mutated("token-unknown-ok"))
+            conn.replResolvedToken(&xid)
+        else
+            null),
+    };
 }
 
-/// What a resolution recorded (#410): the outcome after the call, and
-/// whether this call recorded it.
-pub const PreparedResolution = struct { outcome: PreparedOutcome, recorded: bool };
+/// Whether a commit token covers a prepare or a resolution (#418). It never
+/// says or changes what became of the transaction. The numbers are the C
+/// ABI's.
+pub const PreparedTokenState = enum(u32) {
+    /// The set has no source history, so there is nothing to wait for.
+    not_replicated = 0,
+    /// Every standby whose received position reaches the token has the
+    /// operation. Its cut may not exist yet: this is no durability, no
+    /// standby receipt and no failover safety.
+    available = 1,
+    /// The set replicates, but no token can be shown to cover the
+    /// operation. Not a failure, not an abort, and no replication evidence.
+    unavailable = 2,
+};
+
+/// The token of a prepare or a resolution (#418), or why there is none.
+pub const PreparedToken = union(PreparedTokenState) {
+    not_replicated,
+    available: replication.Token,
+    unavailable,
+};
+
+/// What a resolution recorded (#410): the outcome after the call, whether
+/// this call recorded it, and the token that covers it (#418).
+pub const PreparedResolution = struct {
+    outcome: PreparedOutcome,
+    recorded: bool,
+    token: PreparedToken = .not_replicated,
+};
 
 /// `xid`'s outcome (`cwal.Conn.lookupOutcome`), in autocommit. `Busy` while
 /// its hold is only reserved and this handle cannot settle it.
@@ -2334,15 +2381,18 @@ pub fn replicationCutOwed(conn: *Conn) Error!bool {
 }
 
 /// The token of this handle's last prepare (`prep_token`) and of its last
-/// hold release (`resolve_token`), #411. Internal until R5 (#418).
+/// hold release (`resolve_token`), #411; (none, 0) when no token covers it.
+/// For tests and benchmarks: `prepare` and `resolvePrepared` return both.
 pub fn preparedToken(conn: *Conn) HistoryPosition {
     if (!available) unreachable;
-    return .{ .history_id = conn.prep_token.history_id, .k = conn.prep_token.k };
+    const p = conn.prep_token orelse return .{ .history_id = @splat(0), .k = 0 };
+    return .{ .history_id = p.history_id, .k = p.k };
 }
 
 pub fn resolvedToken(conn: *Conn) HistoryPosition {
     if (!available) unreachable;
-    return .{ .history_id = conn.resolve_token.history_id, .k = conn.resolve_token.k };
+    const p = conn.resolve_token orelse return .{ .history_id = @splat(0), .k = 0 };
+    return .{ .history_id = p.history_id, .k = p.k };
 }
 
 /// Discontinuity detection at a writer's open (F10, #402 invariant H):

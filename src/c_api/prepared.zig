@@ -63,7 +63,7 @@ pub fn zova_database_prepare_transaction(db: ?*zova_database, xid: ?*const zova_
     // A NULL id is an all-zero one: InvalidArgument, and the transaction
     // ends as on any failed prepare.
     const bytes: zova.PreparedXid = if (xid) |id| id.bytes else @splat(0);
-    handle.db.prepareTransaction(bytes) catch |err| return failDb(handle, err);
+    _ = handle.db.prepareTransaction(bytes) catch |err| return failDb(handle, err);
     return okDb(handle);
 }
 
