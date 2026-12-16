@@ -39,7 +39,10 @@
  * (Windows), every call throws `ZOVA_UNSUPPORTED_ZOVA_VERSION`.
  */
 
+import type { NativePreparedResolution, NativePreparedToken } from "../index.js";
+
 import { ZovaError } from "./errors.js";
+import { commitTokenFromNative, type CommitToken } from "./replication.js";
 
 /** A member: `"main"`, or a bound store by kind and name (default "default"). */
 export type PreparedMember =
@@ -57,10 +60,37 @@ export type PreparedDecision = "commit" | "abort";
 /** `"prepared"` is in doubt; `"unknown"` was never prepared, failed before it was durable, or was forgotten. */
 export type PreparedOutcome = "unknown" | "prepared" | "committed" | "aborted";
 
-/** What `resolvePrepared` recorded: the outcome after the call, and whether this call recorded it. */
+/**
+ * The replication token of a prepare or a resolution that succeeded.
+ *
+ * - `"not_replicated"`: the set has no source history. It never replicated,
+ *   stopped, or was promoted and not enabled again. There is nothing to wait
+ *   for.
+ * - `"available"`: `token` covers the operation: wait for it with
+ *   `Standby.wait`, or compare its position. It alone proves no standby
+ *   receipt and no durability on the source: the envelope it names may not
+ *   exist yet.
+ * - `"unavailable"`: the set replicates, but no token can be shown to cover
+ *   the operation. Not a failure or an abort, and no statement about
+ *   replication: the call's own result stands. `Database.commitToken` says
+ *   why, or gives a token later.
+ */
+export type PreparedToken =
+  | { state: "not_replicated" }
+  | { state: "available"; token: CommitToken }
+  | { state: "unavailable" };
+
+/**
+ * What `resolvePrepared` recorded: the outcome after the call, whether this
+ * call recorded it, and the token that covers it. A retry's token may be
+ * lower than the first call's, or in a newer history. An unknown id leaves
+ * nothing to cover: its state is `"unavailable"`, or `"not_replicated"`
+ * without a history.
+ */
 export interface PreparedResolution {
   outcome: PreparedOutcome;
   recorded: boolean;
+  token: PreparedToken;
 }
 
 /** An outstanding prepared transaction; `installed` false: prepared on another installation (a file-level copy). */
@@ -90,6 +120,23 @@ const definitelyNotPrepared = new Set([
  */
 export function isDefinitelyNotPrepared(error: unknown): boolean {
   return error instanceof ZovaError && definitelyNotPrepared.has(error.code);
+}
+
+/** @internal */
+export function preparedToken(raw: NativePreparedToken): PreparedToken {
+  // The native addon throws UnknownCodeError for a state it does not know.
+  return raw.token == null
+    ? { state: raw.state as "not_replicated" | "unavailable" }
+    : { state: "available", token: commitTokenFromNative(raw.token) };
+}
+
+/** @internal */
+export function preparedResolution(raw: NativePreparedResolution): PreparedResolution {
+  return {
+    outcome: raw.outcome as PreparedOutcome,
+    recorded: raw.recorded,
+    token: preparedToken(raw.token),
+  };
 }
 
 /** @internal */

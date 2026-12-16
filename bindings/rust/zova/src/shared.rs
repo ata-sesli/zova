@@ -909,7 +909,7 @@ impl SharedDatabase {
     }
 
     /// [`crate::Database::prepare_transaction`] for a shared handle.
-    pub fn prepare_transaction(&self, xid: &crate::PreparedXid) -> Result<()> {
+    pub fn prepare_transaction(&self, xid: &crate::PreparedXid) -> Result<crate::PreparedToken> {
         let _guard = self.inner.enter()?;
         crate::prepared::raw_prepare_transaction(self.inner.raw_ptr(), xid, |status| {
             self.inner.status_locked(status)

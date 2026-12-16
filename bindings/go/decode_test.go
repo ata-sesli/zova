@@ -45,6 +45,8 @@ func TestUnknownCodesAreErrors(t *testing.T) {
 	checkCodes(t, "store kind", decodeStoreRole, StoreRoleObject, StoreRoleVector, StoreRoleGraph)
 	checkCodes(t, "prepared outcome", decodePreparedOutcome,
 		PreparedOutcomeUnknown, PreparedOutcomePrepared, PreparedOutcomeCommitted, PreparedOutcomeAborted)
+	checkCodes(t, "prepared token state", decodePreparedTokenState,
+		PreparedTokenNotReplicated, PreparedTokenAvailable, PreparedTokenUnavailable)
 	checkCodes(t, "tracking row state", decodeTrackingRowState, TrackingRowNotRead, TrackingRowPresent, TrackingRowDeleted)
 	checkCodes(t, "vector metric", decodeVectorMetric, VectorMetricCosine, VectorMetricL2, VectorMetricDot)
 	checkCodes(t, "vector element type", decodeVectorElementType, VectorElementTypeF32, VectorElementTypeF16, VectorElementTypeI8)

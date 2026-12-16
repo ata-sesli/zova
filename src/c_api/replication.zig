@@ -116,6 +116,8 @@ pub fn statusToAbi(st: zova.Database.ReplicationStatus) zova_replication_status 
         .has_main_history_id = @intFromBool(st.main_history_id != null),
         .path_adoption_pending = st.path_adoption_pending,
         .main_history_id = if (st.main_history_id) |id| std.fmt.bytesToHex(id, .lower) else @splat('0'),
+        .open_prepared_records = st.open_prepared_records,
+        .retired_prepared_sidecars = st.retired_prepared_sidecars,
     };
 }
 
@@ -400,6 +402,15 @@ pub fn zova_standby_positions(standby: ?*zova_standby, out_received: ?*zova_repl
     const positions = handle.standby.positions();
     if (out_received) |out| out.* = positionToAbi(positions.received);
     if (out_applied) |out| out.* = positionToAbi(positions.applied);
+    return .OK;
+}
+
+pub fn zova_standby_open_prepared_records(standby: ?*zova_standby, out_count: ?*u32) callconv(.c) zova_status {
+    const handle = standbyHandle(standby) orelse return .INVALID_ARGUMENT;
+    const out = out_count orelse return .INVALID_ARGUMENT;
+    handle.mutex.lock();
+    defer handle.mutex.unlock();
+    out.* = handle.standby.openPreparedRecords();
     return .OK;
 }
 

@@ -44,6 +44,7 @@
 use crate::bound_store::StoreKind;
 use crate::database::cstring;
 use crate::error::{Error, Result, Status};
+use crate::replication::CommitToken;
 use crate::sized::struct_size;
 use crate::Database;
 use std::ffi::CString;
@@ -90,13 +91,36 @@ pub enum PreparedOutcome {
     Aborted,
 }
 
+/// The replication token of a prepare or a resolution that succeeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PreparedToken {
+    /// The set has no source history: it never replicated, stopped, or was
+    /// promoted and not enabled again. There is nothing to wait for.
+    NotReplicated,
+    /// The token covers the operation: wait for it with
+    /// [`crate::Standby::wait`], or compare its position. It alone proves no
+    /// standby receipt and no durability on the source: the envelope it
+    /// names may not exist yet.
+    Available(CommitToken),
+    /// The set replicates, but no token can be shown to cover the operation.
+    /// Not a failure or an abort, and no statement about replication: the
+    /// call's own result stands. [`Database::commit_token`] says why, or
+    /// gives a token later.
+    Unavailable,
+}
+
 /// What [`Database::resolve_prepared`] recorded: the outcome after the
-/// call, and whether this call recorded it.
+/// call, whether this call recorded it, and the token that covers it. A
+/// retry's token may be lower than the first call's, or in a newer history.
+/// An unknown id leaves nothing to cover: [`PreparedToken::Unavailable`], or
+/// [`PreparedToken::NotReplicated`] without a history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct PreparedResolution {
     pub outcome: PreparedOutcome,
     pub recorded: bool,
+    pub token: PreparedToken,
 }
 
 /// An outstanding prepared transaction, from
@@ -158,6 +182,46 @@ impl PreparedOutcome {
     }
 }
 
+impl PreparedToken {
+    /// The token the native library reported, or an error naming a state
+    /// this binding does not know: never [`Self::NotReplicated`], which
+    /// would drop the wait.
+    fn from_raw(state: u32, token: zova_sys::zova_replication_token) -> Result<Self> {
+        match state {
+            zova_sys::ZOVA_PREPARED_TOKEN_NOT_REPLICATED => Ok(Self::NotReplicated),
+            zova_sys::ZOVA_PREPARED_TOKEN_AVAILABLE => {
+                Ok(Self::Available(CommitToken::from_raw(token)))
+            }
+            zova_sys::ZOVA_PREPARED_TOKEN_UNAVAILABLE => Ok(Self::Unavailable),
+            _ => Err(Error::unknown_code("prepared token state", state)),
+        }
+    }
+
+    /// The token, when there is one.
+    pub fn token(self) -> Option<CommitToken> {
+        match self {
+            Self::Available(token) => Some(token),
+            _ => None,
+        }
+    }
+
+    /// Stable machine-readable name of the state, shared by every Zova
+    /// binding.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NotReplicated => "not_replicated",
+            Self::Available(_) => "available",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+fn empty_token() -> zova_sys::zova_replication_token {
+    zova_sys::zova_replication_token {
+        bytes: [0; zova_sys::ZOVA_REPLICATION_TOKEN_LEN],
+    }
+}
+
 fn raw_xid(xid: &PreparedXid) -> zova_sys::zova_prepared_xid {
     zova_sys::zova_prepared_xid { bytes: *xid }
 }
@@ -201,7 +265,12 @@ impl Database {
     /// Prepare the open preparable transaction as `xid`; the transaction
     /// ends whatever the result. See the module documentation for which
     /// errors mean that nothing was prepared.
-    pub fn prepare_transaction(&mut self, xid: &PreparedXid) -> Result<()> {
+    ///
+    /// It returns the prepare's replication token. A prepare never fails
+    /// because of its token. [`Error::UnknownCode`] means that a newer
+    /// native library returned a token state this binding does not know: the
+    /// transaction is prepared.
+    pub fn prepare_transaction(&mut self, xid: &PreparedXid) -> Result<PreparedToken> {
         let db = self.raw_ptr();
         raw_prepare_transaction(db, xid, |status| self.status(status))
     }
@@ -221,6 +290,10 @@ impl Database {
     ///   the file is restored.
     /// - [`Status::Busy`]: a prepare under `xid` is still running, or ended
     ///   during the call. Nothing changed. Retry; it never proves an outcome.
+    ///
+    /// [`Error::UnknownCode`] means that a newer native library returned a
+    /// code this binding does not know: the call completed. Ask
+    /// [`Database::prepared_outcome`].
     pub fn resolve_prepared(
         &mut self,
         xid: &PreparedXid,
@@ -245,6 +318,12 @@ impl Database {
     /// Delete the recorded outcome of `xid`; true when there was one.
     /// [`Status::Busy`] while `xid` is held: an unresolved prepared
     /// transaction is never discarded. The id must still never be reused.
+    ///
+    /// On a set that replicates, neither call it nor let the coordinator
+    /// forget its decision before every standby that may be promoted has
+    /// received the resolution's token: one promoted without the resolution
+    /// still has `xid` prepared. Without a token, see "With replication" in
+    /// docs/concurrency.md.
     pub fn forget_prepared(&mut self, xid: &PreparedXid) -> Result<bool> {
         let db = self.raw_ptr();
         raw_forget_prepared(db, xid, |status| self.status(status))
@@ -282,10 +361,15 @@ pub(crate) fn raw_prepare_transaction(
     db: *mut zova_sys::zova_database,
     xid: &PreparedXid,
     check: impl FnOnce(i32) -> Result<()>,
-) -> Result<()> {
+) -> Result<PreparedToken> {
     let raw = raw_xid(xid);
-    // SAFETY: the id outlives the synchronous call.
-    check(unsafe { zova_sys::zova_database_prepare_transaction(db, &raw) })
+    let mut token = empty_token();
+    let mut state = zova_sys::ZOVA_PREPARED_TOKEN_UNAVAILABLE;
+    // SAFETY: the id and the outputs outlive the synchronous call.
+    check(unsafe {
+        zova_sys::zova_database_prepare_transaction(db, &raw, &mut token, &mut state)
+    })?;
+    PreparedToken::from_raw(state, token)
 }
 
 pub(crate) fn raw_resolve_prepared(
@@ -301,13 +385,18 @@ pub(crate) fn raw_resolve_prepared(
     };
     let mut out = zova_sys::zova_prepared_resolution {
         struct_size: struct_size::<zova_sys::zova_prepared_resolution>(),
-        ..Default::default()
+        outcome: zova_sys::ZOVA_PREPARED_OUTCOME_UNKNOWN,
+        recorded: 0,
+        reserved: [0; 3],
+        token_state: zova_sys::ZOVA_PREPARED_TOKEN_UNAVAILABLE,
+        token: empty_token(),
     };
     // SAFETY: the id and the output outlive the synchronous call.
     check(unsafe { zova_sys::zova_database_resolve_prepared(db, &raw, code, &mut out) })?;
     Ok(PreparedResolution {
         outcome: PreparedOutcome::from_raw(out.outcome)?,
         recorded: out.recorded != 0,
+        token: PreparedToken::from_raw(out.token_state, out.token)?,
     })
 }
 
@@ -390,6 +479,29 @@ mod tests {
             assert_eq!(error, Error::unknown_code("prepared outcome", code));
             assert_eq!(error.status(), None);
             assert!(!is_definitely_not_prepared(&error));
+        }
+    }
+
+    #[test]
+    fn an_unknown_token_state_is_an_error() {
+        let raw = zova_sys::zova_replication_token { bytes: [7; 64] };
+        let token = CommitToken::from_raw(raw);
+        for (state, expected, name) in [
+            (0, PreparedToken::NotReplicated, "not_replicated"),
+            (1, PreparedToken::Available(token), "available"),
+            (2, PreparedToken::Unavailable, "unavailable"),
+        ] {
+            let decoded = PreparedToken::from_raw(state, raw).unwrap();
+            assert_eq!(decoded, expected);
+            assert_eq!(decoded.name(), name);
+            assert_eq!(decoded.token(), (state == 1).then_some(token));
+        }
+        for state in [3, u32::MAX] {
+            let error = PreparedToken::from_raw(state, raw).unwrap_err();
+            assert_eq!(error, Error::unknown_code("prepared token state", state));
+            // The transaction is prepared: never a no vote.
+            assert!(!is_definitely_not_prepared(&error));
+            assert!(error.to_string().contains("completed"));
         }
     }
 }

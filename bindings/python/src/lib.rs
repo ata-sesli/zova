@@ -127,6 +127,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyProducer>()?;
     m.add_class::<PyReplicationStatus>()?;
     m.add_class::<prepared::PyPreparedResolution>()?;
+    m.add_class::<prepared::PyPreparedToken>()?;
     m.add_class::<prepared::PyPreparedTransaction>()?;
     m.add_function(wrap_pyfunction!(prepared::is_definitely_not_prepared, m)?)?;
     m.add_function(wrap_pyfunction!(convert_sqlite_to_zova, m)?)?;

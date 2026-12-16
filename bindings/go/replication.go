@@ -108,6 +108,13 @@ type ReplicationStatus struct {
 	// PathAdoptionPending is a mask of store slots whose file the node state
 	// routes elsewhere than main's binding row, until main adopts the path.
 	PathAdoptionPending uint32
+	// OpenPreparedRecords is how many prepared transactions are open, neither
+	// committed nor aborted, in the history at LastK (at most 8); not how many
+	// are held now, which DB.PreparedTransactions lists.
+	OpenPreparedRecords uint32
+	// RetiredPreparedSidecars is how many prepare files of resolved
+	// transactions wait to be removed.
+	RetiredPreparedSidecars uint32
 }
 
 // ReplicationPosition is envelope K of a replication history.
@@ -180,18 +187,20 @@ func (db *DB) ReplicationStatus() (ReplicationStatus, error) {
 			return nil
 		}
 		status = ReplicationStatus{
-			Enabled:                true,
-			HistoryID:              C.GoStringN(&out.history_id[0], C.ZOVA_REPLICATION_HISTORY_ID_LEN),
-			LastK:                  uint64(out.last_k),
-			CopyLagBytes:           uint64(out.copy_lag_bytes),
-			RetainedBytes:          uint64(out.retained_bytes),
-			ProducerRunning:        out.producer_running != 0,
-			Invalidated:            out.invalidated != 0,
-			InvalidationReason:     InvalidationReason(out.invalidation_reason),
-			InvalidationLastValidK: uint64(out.invalidation_last_valid_k),
-			InvalidationTimeMs:     int64(out.invalidation_time_ms),
-			HistoryAdoptionPending: out.history_adoption_pending != 0,
-			PathAdoptionPending:    uint32(out.path_adoption_pending),
+			Enabled:                 true,
+			HistoryID:               C.GoStringN(&out.history_id[0], C.ZOVA_REPLICATION_HISTORY_ID_LEN),
+			LastK:                   uint64(out.last_k),
+			CopyLagBytes:            uint64(out.copy_lag_bytes),
+			RetainedBytes:           uint64(out.retained_bytes),
+			ProducerRunning:         out.producer_running != 0,
+			Invalidated:             out.invalidated != 0,
+			InvalidationReason:      InvalidationReason(out.invalidation_reason),
+			InvalidationLastValidK:  uint64(out.invalidation_last_valid_k),
+			InvalidationTimeMs:      int64(out.invalidation_time_ms),
+			HistoryAdoptionPending:  out.history_adoption_pending != 0,
+			PathAdoptionPending:     uint32(out.path_adoption_pending),
+			OpenPreparedRecords:     uint32(out.open_prepared_records),
+			RetiredPreparedSidecars: uint32(out.retired_prepared_sidecars),
 		}
 		if out.has_main_history_id != 0 {
 			status.MainHistoryID = C.GoStringN(&out.main_history_id[0], C.ZOVA_REPLICATION_HISTORY_ID_LEN)
@@ -275,8 +284,10 @@ func (t CommitToken) toC() *C.zova_replication_token {
 }
 
 // CommitToken returns a token for every commit finished on the set so far,
-// on any handle. It adds no work to commits, and a read-only handle may take
-// one. Inside an open transaction it fails with StatusObjectTransactionActive;
+// and every prepare and resolution of a prepared transaction, on any handle.
+// It adds no work to commits, and a read-only handle may take one.
+// StatusBusy is rare: another process stopped in the middle of a commit. Ask
+// again. Inside an open transaction it fails with StatusObjectTransactionActive;
 // on a set without replication with StatusMisuse; on an invalidated history with
 // StatusReplicationHistoryInvalidated or
 // StatusReplicationHistoryDiscontinuity.
@@ -789,6 +800,20 @@ func (s *Standby) Positions() (StandbyPositions, error) {
 		return nil
 	})
 	return positions, err
+}
+
+// OpenPreparedRecords returns how many prepared transactions are open,
+// neither committed nor aborted, in the history at the applied position (at
+// most 8): those that a promotion there leaves in doubt.
+func (s *Standby) OpenPreparedRecords() (uint32, error) {
+	var count C.uint32_t
+	err := s.withLock(func() error {
+		if status := C.zova_standby_open_prepared_records(s.ptr, &count); status != C.ZOVA_OK {
+			return statusWithMessage(status, "")
+		}
+		return nil
+	})
+	return uint32(count), err
 }
 
 func positionFromC(position *C.zova_replication_position) ReplicationPosition {

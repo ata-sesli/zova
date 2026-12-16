@@ -14,11 +14,20 @@ pub struct NativePreparedMember {
     pub name: Option<String>,
 }
 
+/// The replication token of a prepare or a resolution: `token` is set only
+/// when `state` is "available".
+#[napi(object)]
+pub struct NativePreparedToken {
+    pub state: String,
+    pub token: Option<Uint8Array>,
+}
+
 /// What `resolvePrepared` recorded.
 #[napi(object)]
 pub struct NativePreparedResolution {
     pub outcome: String,
     pub recorded: bool,
+    pub token: NativePreparedToken,
 }
 
 /// An outstanding prepared transaction.
@@ -62,11 +71,23 @@ pub(crate) fn members(values: Vec<NativePreparedMember>) -> Result<Vec<zova::Pre
         .collect()
 }
 
+impl From<zova::PreparedToken> for NativePreparedToken {
+    fn from(token: zova::PreparedToken) -> Self {
+        Self {
+            state: token.name().to_owned(),
+            token: token
+                .token()
+                .map(|token| Uint8Array::new(token.to_bytes().to_vec())),
+        }
+    }
+}
+
 impl From<zova::PreparedResolution> for NativePreparedResolution {
     fn from(resolution: zova::PreparedResolution) -> Self {
         Self {
             outcome: resolution.outcome.name().to_owned(),
             recorded: resolution.recorded,
+            token: resolution.token.into(),
         }
     }
 }

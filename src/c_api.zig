@@ -218,6 +218,9 @@ pub const ZOVA_PREPARED_OUTCOME_COMMITTED = internal.ZOVA_PREPARED_OUTCOME_COMMI
 pub const ZOVA_PREPARED_OUTCOME_ABORTED = internal.ZOVA_PREPARED_OUTCOME_ABORTED;
 pub const ZOVA_PREPARED_COMMIT = internal.ZOVA_PREPARED_COMMIT;
 pub const ZOVA_PREPARED_ABORT = internal.ZOVA_PREPARED_ABORT;
+pub const ZOVA_PREPARED_TOKEN_NOT_REPLICATED = internal.ZOVA_PREPARED_TOKEN_NOT_REPLICATED;
+pub const ZOVA_PREPARED_TOKEN_AVAILABLE = internal.ZOVA_PREPARED_TOKEN_AVAILABLE;
+pub const ZOVA_PREPARED_TOKEN_UNAVAILABLE = internal.ZOVA_PREPARED_TOKEN_UNAVAILABLE;
 pub const zova_prepared_member = internal.zova_prepared_member;
 pub const zova_database_begin_preparable_request = internal.zova_database_begin_preparable_request;
 pub const zova_prepared_resolution = internal.zova_prepared_resolution;
@@ -730,6 +733,10 @@ pub fn zova_standby_positions(standby: ?*zova_standby, out_received: ?*zova_repl
     return internal.zova_standby_positions(standby, out_received, out_applied);
 }
 
+pub fn zova_standby_open_prepared_records(standby: ?*zova_standby, out_count: ?*u32) callconv(.c) zova_status {
+    return internal.zova_standby_open_prepared_records(standby, out_count);
+}
+
 pub fn zova_standby_wait(request: ?*const zova_standby_wait_request) callconv(.c) zova_status {
     return internal.zova_standby_wait(request);
 }
@@ -742,8 +749,8 @@ pub fn zova_database_begin_preparable(request: ?*const zova_database_begin_prepa
     return internal.zova_database_begin_preparable(request);
 }
 
-pub fn zova_database_prepare_transaction(db: ?*zova_database, xid: ?*const zova_prepared_xid) callconv(.c) zova_status {
-    return internal.zova_database_prepare_transaction(db, xid);
+pub fn zova_database_prepare_transaction(db: ?*zova_database, xid: ?*const zova_prepared_xid, out_token: ?*zova_replication_token, out_token_state: ?*u32) callconv(.c) zova_status {
+    return internal.zova_database_prepare_transaction(db, xid, out_token, out_token_state);
 }
 
 pub fn zova_database_resolve_prepared(db: ?*zova_database, xid: ?*const zova_prepared_xid, decision: u32, out_resolution: ?*zova_prepared_resolution) callconv(.c) zova_status {

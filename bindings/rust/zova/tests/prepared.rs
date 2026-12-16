@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use zova::{
     is_definitely_not_prepared, CommitProtocol, Database, OpenOptions, PreparableScope,
-    PreparedDecision, PreparedMember, PreparedOutcome, ReplicationOptions, Standby, Status,
+    PreparedDecision, PreparedMember, PreparedOutcome, PreparedToken, ReplicationOptions, Standby,
+    Status,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -72,7 +73,10 @@ fn prepare_resolve_forget_and_the_busy_points() {
     }
     db.begin_preparable(&main_scope()).unwrap();
     db.exec("insert into t values (1)").unwrap();
-    db.prepare_transaction(&xid).unwrap();
+    assert_eq!(
+        db.prepare_transaction(&xid).unwrap(),
+        PreparedToken::NotReplicated
+    );
     assert_eq!(count(&mut db), 0);
     assert_eq!(
         db.prepared_outcome(&xid).unwrap(),
@@ -111,6 +115,7 @@ fn prepare_resolve_forget_and_the_busy_points() {
     let resolution = db.resolve_prepared(&xid, PreparedDecision::Commit).unwrap();
     assert_eq!(resolution.outcome, PreparedOutcome::Committed);
     assert!(resolution.recorded);
+    assert_eq!(resolution.token, PreparedToken::NotReplicated);
     // The opposite decision returns the recorded outcome.
     let resolution = db.resolve_prepared(&xid, PreparedDecision::Abort).unwrap();
     assert_eq!(resolution.outcome, PreparedOutcome::Committed);
@@ -139,9 +144,36 @@ fn prepare_resolve_forget_and_the_busy_points() {
     );
     drop(other);
 
-    // A replication-enabled set refuses.
+    // Resolved before the set replicated: its retry then has a token of the
+    // new history. An unknown id has none.
+    let earlier = [0x52u8; 16];
+    db.begin_preparable(&main_scope()).unwrap();
+    db.exec("insert into t values (3)").unwrap();
+    db.prepare_transaction(&earlier).unwrap();
+    db.resolve_prepared(&earlier, PreparedDecision::Commit)
+        .unwrap();
     db.enable_replication(ReplicationOptions::default())
         .unwrap();
+    let retry = db
+        .resolve_prepared(&earlier, PreparedDecision::Abort)
+        .unwrap();
+    assert_eq!(retry.outcome, PreparedOutcome::Committed);
+    assert!(!retry.recorded);
+    assert_eq!(
+        retry
+            .token
+            .token()
+            .expect("an available token")
+            .position()
+            .unwrap()
+            .history_id,
+        db.history_position().unwrap().history_id
+    );
+    let unknown = db.resolve_prepared(&xid, PreparedDecision::Abort).unwrap();
+    assert_eq!(unknown.outcome, PreparedOutcome::Unknown);
+    assert_eq!(unknown.token, PreparedToken::Unavailable);
+
+    // A replication-enabled set refuses.
     assert_eq!(
         db.begin_preparable(&main_scope()).unwrap_err().status(),
         Some(Status::PrepareReplicated)
@@ -194,6 +226,12 @@ fn replicated_prepares_stay_refused_with_every_bypass_candidate_set() {
     let standby_path = temp_path("exposure-standby");
     db.export_bootstrap(&bootstrap, None).unwrap();
     Standby::create(&standby_path, &bootstrap).unwrap();
+    let standby = Standby::open(&standby_path).unwrap();
+    assert_eq!(standby.open_prepared_records().unwrap(), 0);
+    drop(standby);
+    let status = db.replication_status().unwrap();
+    assert_eq!(status.open_prepared_records, 0);
+    assert_eq!(status.retired_prepared_sidecars, 0);
     let mut reader = Database::open_with_options(
         &standby_path,
         OpenOptions {

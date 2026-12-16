@@ -112,7 +112,13 @@ the participant contract. Names and shapes may still change until
 2.0.0-beta.1 freezes them. They need CWAL, so the platform limits above
 apply, and the browser package does not offer them. Every native binding
 wraps them; in JavaScript, `AsyncDatabase` offers the calls that need no
-transaction (resolve, outcome, forget and list).
+transaction (resolve, outcome, forget and list). A prepare and a resolution
+that succeed also report a replication token in one of three states
+(`ZOVA_PREPARED_TOKEN_NOT_REPLICATED`, `_AVAILABLE`, `_UNAVAILABLE`).
+Unavailable is not a failure or an abort: the call's own result stands.
+Available alone proves no standby receipt. A binding that receives a state it
+does not know fails with its unknown-code error, which says that the native
+call completed; it never reports the state as not replicated.
 
 Change tracking (`zova_database_track_table`, `_untrack_table`,
 `_set_tracking_budgets`, `_register_tracking_consumer`,

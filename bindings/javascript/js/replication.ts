@@ -65,6 +65,14 @@ export interface ReplicationStatus {
   mainHistoryId?: string;
   /** Store slots whose file the node state routes elsewhere than main's row. */
   pathAdoptionPending: number;
+  /**
+   * Prepared transactions open, neither committed nor aborted, in the history
+   * at `lastK` (at most 8); not how many are held now, which
+   * `Database.preparedTransactions` lists.
+   */
+  openPreparedRecords: number;
+  /** Prepare files of resolved transactions that wait to be removed. */
+  retiredPreparedSidecars: number;
 }
 
 /**
@@ -83,6 +91,12 @@ export interface StandbyPositions {
 
 /** The standby position `Standby.wait` waits for. */
 export type StandbyPositionName = "received" | "applied";
+
+/**
+ * @internal A token the native library returned with an operation that
+ * completed. Not validated: an error here would read as that operation's.
+ */
+export let commitTokenFromNative: (bytes: Uint8Array) => CommitToken;
 
 /**
  * Alpha: a commit token: the cut of a source history that holds every commit
@@ -106,6 +120,10 @@ export class CommitToken {
     const copy = Uint8Array.from(bytes);
     callNative(() => native.commitTokenPosition(copy));
     return new CommitToken(copy);
+  }
+
+  static {
+    commitTokenFromNative = (bytes) => new CommitToken(bytes);
   }
 
   /** The token's 64 portable bytes. */
@@ -161,6 +179,15 @@ export class Standby {
 
   positions(): StandbyPositions {
     return callNative(() => this.#native.positions());
+  }
+
+  /**
+   * How many prepared transactions are open, neither committed nor aborted,
+   * in the history at the applied position (at most 8): those that a
+   * promotion there leaves in doubt.
+   */
+  openPreparedRecords(): number {
+    return callNative(() => this.#native.openPreparedRecords());
   }
 
   /**

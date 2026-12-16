@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { AsyncDatabase, Database, ZovaError, isDefinitelyNotPrepared } from "../js/index.js";
+import native from "../index.js";
+import { AsyncDatabase, Database, UnknownCodeError, ZovaError, isDefinitelyNotPrepared } from "../js/index.js";
+import { preparedToken } from "../js/prepared.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -55,7 +57,7 @@ test("prepared transactions: prepare, outcome, list, resolve with retries, forge
     db.beginPreparable({ writes: ["main"] });
     db.exec("insert into t values (1)");
     const xid = new Uint8Array(16).fill(0x51);
-    db.prepareTransaction(xid);
+    expect(db.prepareTransaction(xid)).toEqual({ state: "not_replicated" });
     expect(count(db)).toBe(0);
     expect(db.preparedOutcome(xid)).toBe("prepared");
     const listed = db.preparedTransactions();
@@ -73,8 +75,8 @@ test("prepared transactions: prepare, outcome, list, resolve with retries, forge
       expect(caught(() => other.exec("insert into t values (9)")).code).toBe("ZOVA_BUSY");
       expect(caught(() => db.forgetPrepared(xid)).code).toBe("ZOVA_BUSY");
 
-      expect(db.resolvePrepared(xid, "commit")).toEqual({ outcome: "committed", recorded: true });
-      expect(db.resolvePrepared(xid, "abort")).toEqual({ outcome: "committed", recorded: false });
+      expect(db.resolvePrepared(xid, "commit")).toEqual({ outcome: "committed", recorded: true, token: { state: "not_replicated" } });
+      expect(db.resolvePrepared(xid, "abort")).toEqual({ outcome: "committed", recorded: false, token: { state: "not_replicated" } });
       expect(caught(() => other.exec("insert into t values (9)")).code).toBe("ZOVA_CONFLICT");
       other.rollback();
       other.exec("insert into t values (9)");
@@ -92,7 +94,23 @@ test("prepared transactions: prepare, outcome, list, resolve with retries, forge
     expect(db.preparedOutcome(xid)).toBe("unknown");
     expect(caught(() => db.preparedOutcome(new Uint8Array(16))).code).toBe("ZOVA_INVALID_ARGUMENT");
 
+    // Resolved before the set replicated: its retry then has a token of the
+    // new history. An unknown id has none.
+    const earlier = new Uint8Array(16).fill(0x52);
+    db.beginPreparable({ writes: ["main"] });
+    db.exec("insert into t values (3)");
+    db.prepareTransaction(earlier);
+    db.resolvePrepared(earlier, "commit");
     db.enableReplication();
+    const replicated = db.resolvePrepared(earlier, "abort");
+    expect([replicated.outcome, replicated.recorded]).toEqual(["committed", false]);
+    if (replicated.token.state !== "available") throw new Error(replicated.token.state);
+    expect(replicated.token.token.position().historyId).toBe(db.historyPosition().historyId);
+    expect(db.resolvePrepared(xid, "abort")).toEqual({
+      outcome: "unknown",
+      recorded: false,
+      token: { state: "unavailable" },
+    });
     expect(caught(() => db.beginPreparable({ writes: ["main"] })).code).toBe("ZOVA_PREPARE_REPLICATED");
   } finally {
     db.close();
@@ -129,7 +147,7 @@ test("prepared transactions: AsyncDatabase resolves, asks, lists and forgets", a
     const listed = await resolver.preparedTransactions();
     expect(listed.map((entry) => [Array.from(entry.xid), entry.installed])).toEqual([[Array.from(xid()), true]]);
     await expect(resolver.forgetPrepared(xid())).rejects.toMatchObject({ code: "ZOVA_BUSY" });
-    expect(await resolver.resolvePrepared(xid(), "abort")).toEqual({ outcome: "aborted", recorded: true });
+    expect(await resolver.resolvePrepared(xid(), "abort")).toEqual({ outcome: "aborted", recorded: true, token: { state: "not_replicated" } });
     expect(await resolver.preparedTransactions()).toEqual([]);
     expect(await resolver.forgetPrepared(xid())).toBe(true);
   } finally {
@@ -138,5 +156,92 @@ test("prepared transactions: AsyncDatabase resolves, asks, lists and forgets", a
 
   function xid(): Uint8Array {
     return new Uint8Array(16).fill(0x52);
+  }
+});
+
+test("a token from a completed prepare never throws, even one this version cannot read", () => {
+  const bytes = new Uint8Array(64).fill(9);
+  const token = preparedToken({ state: "available", token: bytes });
+  if (token.state !== "available") throw new Error(token.state);
+  expect(token.token.toBytes()).toEqual(bytes);
+  // Reading it is a call of its own, and may fail.
+  expect(caught(() => token.token.position()).code).toBe("ZOVA_INVALID_ARGUMENT");
+  expect(preparedToken({ state: "unavailable" })).toEqual({ state: "unavailable" });
+  expect(preparedToken({ state: "not_replicated" })).toEqual({ state: "not_replicated" });
+});
+
+test("an unknown token state is an error after the call completed, never a no vote", async () => {
+  // The native calls run; then the addon reports a token state from a newer
+  // library, as src/error.rs encodes it.
+  const addon = native.NativeDatabase.prototype;
+  const real = {
+    prepareTransaction: addon.prepareTransaction,
+    resolvePrepared: addon.resolvePrepared,
+    asyncResolvePrepared: addon.asyncResolvePrepared,
+  };
+  const unknownState = () =>
+    new Error(
+      "__ZOVA_ERROR__:0:ZOVA_UNKNOWN_CODE:prepared token state:77:unknown prepared token state code 77 from the native library; the native call completed",
+    );
+  const expectUnknown = (error: unknown) => {
+    expect(error).toBeInstanceOf(UnknownCodeError);
+    const unknown = error as UnknownCodeError;
+    expect([unknown.what, unknown.rawCode, unknown.status]).toEqual(["prepared token state", 77, 0]);
+    expect(unknown.message).toContain("the native call completed");
+    expect(isDefinitelyNotPrepared(unknown)).toBe(false);
+  };
+
+  const dir = mkdtempSync(join(tmpdir(), "zova-javascript-prepared-"));
+  temporaryDirectories.push(dir);
+  const path = join(dir, "prepared.zova");
+  const first = new Uint8Array(16).fill(0x61);
+  const second = new Uint8Array(16).fill(0x62);
+  const db = Database.create(path);
+  try {
+    // A build without CWAL (Windows) creates a plain WAL set and refuses to
+    // switch it.
+    try {
+      db.setCommitProtocol("cwal");
+    } catch (error) {
+      if (error instanceof ZovaError && error.code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") {
+        expect(process.env.ZOVA_REQUIRE_CWAL).not.toBe("1");
+        return;
+      }
+      throw error;
+    }
+    addon.prepareTransaction = function (xid) {
+      real.prepareTransaction.call(this, xid);
+      throw unknownState();
+    };
+    addon.resolvePrepared = function (xid, decision) {
+      real.resolvePrepared.call(this, xid, decision);
+      throw unknownState();
+    };
+    addon.asyncResolvePrepared = async function (xid, decision) {
+      await real.asyncResolvePrepared.call(this, xid, decision);
+      throw unknownState();
+    };
+
+    db.exec("create table t (x integer)");
+    for (const xid of [first, second]) {
+      db.beginPreparable({ writes: ["main"] });
+      db.exec("insert into t values (1)");
+      expectUnknown(caught(() => db.prepareTransaction(xid)));
+      expect(db.preparedOutcome(xid)).toBe("prepared");
+      if (xid === first) {
+        expectUnknown(caught(() => db.resolvePrepared(xid, "commit")));
+        expect(db.preparedOutcome(xid)).toBe("committed");
+      }
+    }
+    const resolver = await AsyncDatabase.open(path);
+    try {
+      expectUnknown(await resolver.resolvePrepared(second, "abort").catch((error: unknown) => error));
+      expect(await resolver.preparedOutcome(second)).toBe("aborted");
+    } finally {
+      await resolver.close();
+    }
+  } finally {
+    Object.assign(addon, real);
+    db.close();
   }
 });

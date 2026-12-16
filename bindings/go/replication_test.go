@@ -315,6 +315,11 @@ func TestExportShipWaitAcknowledgeAndPromote(t *testing.T) {
 		t.Fatalf("wait for the apply: %v %v", r.reached, r.err)
 	}
 
+	open, err := standby.OpenPreparedRecords()
+	must(t, err)
+	if open != 0 {
+		t.Fatalf("open prepared records %d", open)
+	}
 	positions, err := standby.Positions()
 	must(t, err)
 	if positions.Applied != last {

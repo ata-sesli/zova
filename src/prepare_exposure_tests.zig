@@ -102,7 +102,7 @@ test "exposure: the C ABI refuses prepares on a replicated set and a standby, an
     try testing.expectEqual(Status.OK, exec(&.{ .db = other, .sql = "create table t(x)" }));
     try testing.expectEqual(Status.OK, c_api.zova_database_begin_preparable(&.{ .db = other, .writes = &main_member, .write_count = 1 }));
     try testing.expectEqual(Status.OK, exec(&.{ .db = other, .sql = "insert into t values (1)" }));
-    try testing.expectEqual(Status.OK, c_api.zova_database_prepare_transaction(other, &xid));
+    try testing.expectEqual(Status.OK, c_api.zova_database_prepare_transaction(other, &xid, null, null));
     try testing.expectEqual(Status.MISUSE, c_api.zova_database_enable_replication(&.{ .db = other }));
     try testing.expectEqual(Status.OK, c_api.zova_database_resolve_prepared(other, &xid, c_api.ZOVA_PREPARED_ABORT, null));
     try testing.expectEqual(Status.OK, c_api.zova_database_enable_replication(&.{ .db = other }));

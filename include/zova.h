@@ -1307,6 +1307,11 @@ typedef struct zova_database_set_commit_protocol_request {
  * (all '0' with has_main_history_id 0 when main has none).
  * path_adoption_pending is a mask of store slots whose file the node state
  * routes elsewhere than main's binding row, until main adopts the path.
+ * open_prepared_records is how many prepared transactions are open, neither
+ * committed nor aborted, in the history at last_k (at most 8); it is not how
+ * many are held now, which zova_database_prepared_list returns.
+ * retired_prepared_sidecars is how many prepare files of resolved
+ * transactions wait to be removed. Both are 0 when enabled is 0.
  *
  * zova_database_remint_history gives up the current history (recording the
  * invalidation reason MANUAL unless it is invalidated already) and starts a
@@ -1415,6 +1420,11 @@ typedef struct zova_database_set_commit_protocol_request {
  * characters, not NUL-terminated; k is the last envelope number, 0 at the
  * start of a history.
  *
+ * zova_standby_open_prepared_records sets *out_count to how many prepared
+ * transactions are open, neither committed nor aborted, in the history at
+ * the applied position (at most 8): those that a promotion there leaves in
+ * doubt.
+ *
  * A commit token names the cut of a source history that holds every commit
  * finished on the set before zova_database_commit_token, on any handle.
  * It is ZOVA_REPLICATION_TOKEN_LEN opaque, portable bytes: a token taken in
@@ -1424,7 +1434,10 @@ typedef struct zova_database_set_commit_protocol_request {
  * transaction the call returns ZOVA_OBJECT_TRANSACTION_ACTIVE, and on a set
  * without replication ZOVA_MISUSE. On an invalidated history it returns
  * ZOVA_REPLICATION_HISTORY_INVALIDATED or
- * ZOVA_REPLICATION_HISTORY_DISCONTINUITY. k 0 means no replication envelope
+ * ZOVA_REPLICATION_HISTORY_DISCONTINUITY. The token also covers every
+ * prepare and resolution of a prepared transaction that finished before the
+ * call. ZOVA_BUSY is rare: another process stopped in the middle of a
+ * commit. Ask again. k 0 means no replication envelope
  * is needed yet; right after an enable k is 1, since the enable's reopen
  * adopts the new history in main, the history's first commit.
  * zova_replication_token_position decodes a token into its
@@ -1519,6 +1532,8 @@ typedef struct zova_replication_status {
     uint8_t reserved2[2];
     uint32_t path_adoption_pending;
     char main_history_id[ZOVA_REPLICATION_HISTORY_ID_LEN];
+    uint32_t open_prepared_records;
+    uint32_t retired_prepared_sidecars;
 } zova_replication_status;
 
 typedef struct zova_database_replication_status_request {
@@ -1661,6 +1676,28 @@ typedef struct zova_replication_token {
  * - ZOVA_BUSY: a prepare under xid is still running, or ended during the
  *   call. Nothing changed. Retry; it never proves an outcome.
  *
+ * Both calls report a replication token for what they did: prepare in
+ * *out_token and *out_token_state (each may be NULL), resolve in the
+ * resolution's token and token_state. The states:
+ * - ZOVA_PREPARED_TOKEN_NOT_REPLICATED: the set has no source history. It
+ *   never replicated, stopped, or was promoted and not enabled again. There
+ *   is nothing to wait for.
+ * - ZOVA_PREPARED_TOKEN_AVAILABLE: the token covers the operation. Wait for
+ *   it with zova_standby_wait, or compare its position. It alone proves no
+ *   standby receipt and no durability on the source: the envelope it names
+ *   may not exist yet.
+ * - ZOVA_PREPARED_TOKEN_UNAVAILABLE: the set replicates, but no token can be
+ *   shown to cover the operation. This is not a failure or an abort, and it
+ *   proves nothing about replication: the call's own result stands.
+ *   zova_database_commit_token says why, or gives a token later.
+ * Read the state only after ZOVA_OK; after any other status it means
+ * nothing. After ZOVA_OK, any other value comes from a later version: the
+ * call completed, so never read it as NOT_REPLICATED or as a failure. A
+ * retried resolution returns a token that covers the recorded outcome, which
+ * may be lower than the first call's, or in a newer history. Outcome UNKNOWN
+ * leaves no operation to cover: the state is UNAVAILABLE, or NOT_REPLICATED
+ * without a history.
+ *
  * zova_database_prepared_outcome sets *out_outcome: UNKNOWN (never
  * prepared, a prepare that failed before it was durable, or forgotten),
  * PREPARED (in doubt), COMMITTED or ABORTED. A read-only handle may ask.
@@ -1670,13 +1707,17 @@ typedef struct zova_replication_token {
  * timeout; a read-only handle never does. Ask again, from a writer handle.
  * This ZOVA_BUSY is neither vote, unlike one that
  * zova_database_prepare_transaction returns. *out_outcome holds an answer
- * only after ZOVA_OK; after any other status its UNKNOWN means nothing.
+ * only after ZOVA_OK; after any other status it means nothing.
  *
  * zova_database_forget_prepared deletes the recorded outcome of xid once
  * its coordinator needs it no more; *out_forgotten (optional) is 1 when
  * there was one. ZOVA_BUSY while xid is held: an unresolved prepared
  * transaction is never discarded. A forgotten xid reads UNKNOWN and must
- * still never be reused.
+ * still never be reused. On a set that replicates, neither call it nor let
+ * the coordinator forget its decision before every standby that may be
+ * promoted has received the resolution's token: one promoted without the
+ * resolution still has xid prepared. Without a token, see "With replication"
+ * in docs/concurrency.md.
  *
  * zova_database_prepared_list copies up to capacity outstanding prepared
  * transactions into out_transactions (NULL when capacity is 0) and sets
@@ -1711,6 +1752,10 @@ typedef struct zova_prepared_xid {
 #define ZOVA_PREPARED_OUTCOME_COMMITTED 2u
 #define ZOVA_PREPARED_OUTCOME_ABORTED 3u
 
+#define ZOVA_PREPARED_TOKEN_NOT_REPLICATED 0u
+#define ZOVA_PREPARED_TOKEN_AVAILABLE 1u
+#define ZOVA_PREPARED_TOKEN_UNAVAILABLE 2u
+
 #define ZOVA_PREPARED_COMMIT 1u
 #define ZOVA_PREPARED_ABORT 2u
 
@@ -1733,6 +1778,8 @@ typedef struct zova_prepared_resolution {
     uint32_t outcome;
     uint8_t recorded;
     uint8_t reserved[3];
+    uint32_t token_state; /* ZOVA_PREPARED_TOKEN_* */
+    zova_replication_token token; /* all zero unless AVAILABLE */
 } zova_prepared_resolution;
 
 typedef struct zova_prepared_transaction {
@@ -3549,12 +3596,13 @@ zova_status zova_standby_close(zova_standby *standby);
 zova_status zova_standby_receive(const zova_standby_receive_request *request);
 zova_status zova_standby_apply(const zova_standby_apply_request *request);
 zova_status zova_standby_positions(zova_standby *standby, zova_replication_position *out_received, zova_replication_position *out_applied);
+zova_status zova_standby_open_prepared_records(zova_standby *standby, uint32_t *out_count);
 zova_status zova_standby_wait(const zova_standby_wait_request *request);
 zova_status zova_standby_promote(const zova_standby_promote_request *request);
 zova_status zova_database_commit_token(zova_database *db, zova_replication_token *out_token);
 zova_status zova_replication_token_position(const zova_replication_token *token, zova_replication_position *out_position);
 zova_status zova_database_begin_preparable(const zova_database_begin_preparable_request *request);
-zova_status zova_database_prepare_transaction(zova_database *db, const zova_prepared_xid *xid);
+zova_status zova_database_prepare_transaction(zova_database *db, const zova_prepared_xid *xid, zova_replication_token *out_token, uint32_t *out_token_state);
 zova_status zova_database_resolve_prepared(zova_database *db, const zova_prepared_xid *xid, uint32_t decision, zova_prepared_resolution *out_resolution);
 zova_status zova_database_prepared_outcome(zova_database *db, const zova_prepared_xid *xid, uint32_t *out_outcome);
 zova_status zova_database_forget_prepared(zova_database *db, const zova_prepared_xid *xid, uint8_t *out_forgotten);
