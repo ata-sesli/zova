@@ -436,7 +436,10 @@ cross-file commit:
   next write either a process with a build from before this check read the set, or a
   reader was killed at one point while it rebuilt the `-shm` index. Run the
   same Zova build in every process to avoid the first.
-- **Page sizes above 4096:** in the two cases above it is enough that the
+- **Every process that had used a store died,** other handles stayed open but
+  had not used that store since it was bound, and the same kind of page had
+  not changed.
+- **Page sizes above 4096:** in the three cases above it is enough that the
   first 4096 bytes of that page had not changed. If every process died, this
   applies only when the `-shm` file is missing, was rebuilt, or is not valid.
 - **Another SQLite connection checkpointed the partial commit,** but only

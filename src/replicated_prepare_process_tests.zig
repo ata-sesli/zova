@@ -17,6 +17,7 @@ const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const replication = @import("replication.zig");
 const fx = @import("replication_export_tests.zig");
 const set_fx = @import("replicated_prepare_reenable_tests.zig");
+const stall = @import("replicated_prepare_stall.zig");
 
 const Database = zova.Database;
 const Xid = zova.PreparedXid;
@@ -194,16 +195,17 @@ fn run(db: *Database, command: *const Command) !Reply {
     return reply;
 }
 
-fn retry(deadline: u64, err: anyerror) !void {
+/// Called in the `catch` of an attempt: `trace` is its error return trace.
+fn retry(r: *stall.Retry, err: anyerror, trace: ?*const std.builtin.StackTrace) !void {
     if (err != error.Busy and err != error.Conflict) return err;
-    if (nowMs() > deadline) return error.StillBusy;
+    if (r.failed(nowMs(), err, trace)) return error.StillBusy;
     sleepMs(1);
 }
 
 fn openRetry(path: [:0]const u8) !Database {
-    const deadline = nowMs() + limit_ms;
+    var r: stall.Retry = .init(path, nowMs(), limit_ms, "open", .{});
     while (true) return fx.open(path) catch |err| {
-        try retry(deadline, err);
+        try retry(&r, err, @errorReturnTrace());
         continue;
     };
 }
@@ -213,9 +215,9 @@ fn writer(path: [:0]const u8, control: c_int) !void {
     defer db.deinit();
     var command: Command = undefined;
     while (receive(control, &command)) {
-        const deadline = nowMs() + limit_ms;
+        var r: stall.Retry = .init(path, nowMs(), limit_ms, "{t} {t} {d}", .{ command.op, command.kind, command.seq });
         const reply = while (true) break run(&db, &command) catch |err| {
-            try retry(deadline, err);
+            try retry(&r, err, @errorReturnTrace());
             continue;
         };
         if (!send(control, &reply)) return;
@@ -225,9 +227,9 @@ fn writer(path: [:0]const u8, control: c_int) !void {
 // -- Producer, shipper and applier -----------------------------------------------
 
 fn produce(path: [:0]const u8) !void {
-    const deadline = nowMs() + limit_ms;
+    var r: stall.Retry = .init(path, nowMs(), limit_ms, "producer open", .{});
     var producer = while (true) break replication.Producer.open(path, .{ .min_cut_interval_ms = 2 }) catch |err| {
-        try retry(deadline, err);
+        try retry(&r, err, @errorReturnTrace());
         continue;
     };
     try producer.run();
@@ -259,8 +261,8 @@ fn ship(path: [:0]const u8, address: *const c.sockaddr.un) !void {
             // The applier acknowledges what it received, then what it
             // applied: ship after the second.
             const at: replication.Position = .{ .history_id = ack.history, .k = ack.received };
-            const deadline = nowMs() + limit_ms;
-            while (db.acknowledge(standby_name, at, .{ .history_id = ack.history, .k = ack.applied })) |_| break else |err| try retry(deadline, err);
+            var r: stall.Retry = .init(path, nowMs(), limit_ms, "acknowledge {d}", .{ack.applied});
+            while (db.acknowledge(standby_name, at, .{ .history_id = ack.history, .k = ack.applied })) |_| break else |err| try retry(&r, err, @errorReturnTrace());
             if (ack.applied != ack.received) continue;
             const position = while (true) {
                 const p = try db.historyPosition();

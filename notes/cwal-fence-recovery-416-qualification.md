@@ -64,7 +64,7 @@ defects give the same counts on one build.
 ## Copies that recovery must refuse
 
 A separate process runs a passive checkpoint over the dead commit and is
-killed or paused. No shared memory is edited, except in K6.
+killed or paused. No shared memory is edited, except in K6 and K9.
 
 | Test | Copies | Defect that fails it |
 | --- | --- | --- |
@@ -74,6 +74,12 @@ killed or paused. No shared memory is edited, except in K6.
 | K6 | 1 page, and the wal-index made anew | `rebuild-any-index` |
 | K7 | half of an 8 KiB page, with handles open and with none | `whole-page-only` |
 | K8 | 1 page, and recovery cannot read the database file | `read-error-differs` |
+| K9 | 1 page, 3 pages or half of an 8 KiB page (closed set), and a rebuild of an index made anew that died before it set `nBackfillAttempted` | `unfinished-rebuild-trusted` (recovery), `unfinished-rebuild-read` (a snapshot read) |
+
+K9 also runs without copies: recovery and reads must then work, which
+`rebuild-no-vouch` breaks. SQLite calls nothing between the header and the
+value, so no process can be killed exactly there: the test lets SQLite rebuild
+the index and then writes the bytes such a death leaves.
 
 In K2's second form the defect gives a real mixed read: row 1000 from before
 the dead commit, and log entry 9 from a commit after it, on one member.
