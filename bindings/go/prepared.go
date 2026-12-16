@@ -22,9 +22,8 @@ import (
 // ResolvePrepared.
 //
 // A failed prepare was rolled back. StatusInvalidArgument, StatusMisuse,
-// StatusReadOnly, StatusBusy, StatusConflict, StatusPreparedIDInUse,
-// StatusPrepareReplicated and StatusReplicationStandby mean nothing was
-// prepared (IsDefinitelyNotPrepared). Any other error may follow a prepare
+// StatusReadOnly, StatusBusy, StatusConflict, StatusPreparedIDInUse and
+// StatusReplicationStandby mean nothing was prepared (IsDefinitelyNotPrepared). Any other error may follow a prepare
 // that became durable: ask PreparedOutcome (from a new handle if this one
 // reports StatusCommitSetBroken) and resolve a prepared one as the
 // coordinator decides. Ending the local transaction never means that no
@@ -174,7 +173,7 @@ func IsDefinitelyNotPrepared(err error) bool {
 	}
 	switch zerr.Status {
 	case StatusInvalidArgument, StatusMisuse, StatusReadOnly, StatusBusy, StatusConflict,
-		StatusPreparedIDInUse, StatusPrepareReplicated, StatusReplicationStandby:
+		StatusPreparedIDInUse, StatusReplicationStandby:
 		return true
 	}
 	return false

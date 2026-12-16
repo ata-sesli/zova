@@ -279,7 +279,7 @@ typedef enum zova_status {
      * continue the standby's received position. Ship it again; the standby
      * is unchanged. */
     ZOVA_REPLICATION_ENVELOPE_CORRUPT = 109,
-    /* Prepared transactions (110-112). */
+    /* Prepared transactions (110-111). */
     /* The prepared-transaction id is held or recorded on this set. Ids are
      * never reused, also not after zova_database_forget_prepared. Nothing
      * was prepared. */
@@ -290,9 +290,8 @@ typedef enum zova_status {
      * investigate, not a retryable conflict. Nothing was applied and the
      * transaction stays prepared; an abort still resolves it. */
     ZOVA_PREPARED_MEMBER_CHANGED = 111,
-    /* Prepared transactions are not available on a replication-enabled
-     * set. Nothing was prepared. */
-    ZOVA_PREPARE_REPLICATED = 112,
+    /* 112 is reserved: 2.0 pre-releases returned it for a prepare on a
+     * replication-enabled set. No status ever uses it again. */
     /* Change tracking (113-119, #413). A write to a tracked table while its
      * history is over a hard limit after the bounded cleanup. The refused
      * statement changed nothing; an open transaction stays open. Retry after
@@ -1620,8 +1619,7 @@ typedef struct zova_replication_token {
  * outside them fails. zova_database_commit and zova_database_rollback end
  * it as usual. ZOVA_MISUSE on a set without CWAL;
  * ZOVA_OBJECT_TRANSACTION_ACTIVE inside an open transaction;
- * ZOVA_READ_ONLY; ZOVA_REPLICATION_STANDBY on a standby;
- * ZOVA_PREPARE_REPLICATED on a replication-enabled set.
+ * ZOVA_READ_ONLY; ZOVA_REPLICATION_STANDBY on a standby.
  *
  * zova_database_prepare_transaction prepares it as xid, chosen by the
  * coordinator, unique and never all zero. The transaction ends whatever
@@ -1633,9 +1631,8 @@ typedef struct zova_replication_token {
  * included, apply with its commit.
  *
  * A failed prepare was rolled back. ZOVA_INVALID_ARGUMENT, ZOVA_MISUSE,
- * ZOVA_READ_ONLY, ZOVA_BUSY, ZOVA_CONFLICT, ZOVA_PREPARED_ID_IN_USE,
- * ZOVA_PREPARE_REPLICATED and ZOVA_REPLICATION_STANDBY mean nothing was
- * prepared: vote no. ZOVA_BUSY here is a prepare-time read-hold refusal (a
+ * ZOVA_READ_ONLY, ZOVA_BUSY, ZOVA_CONFLICT, ZOVA_PREPARED_ID_IN_USE and
+ * ZOVA_REPLICATION_STANDBY mean nothing was prepared: vote no. ZOVA_BUSY here is a prepare-time read-hold refusal (a
  * member it read is write-held by another prepared transaction) or no free
  * hold slot: an immediate no vote. Any other status may follow a prepare
  * that became durable: the transaction is in doubt. Ask

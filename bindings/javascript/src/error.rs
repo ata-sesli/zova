@@ -144,7 +144,6 @@ mod tests {
             zova::Status::ReplicationEnvelopeCorrupt,
             zova::Status::PreparedIdInUse,
             zova::Status::PreparedMemberChanged,
-            zova::Status::PrepareReplicated,
             zova::Status::TrackingBackpressure,
             zova::Status::TrackingExpired,
             zova::Status::TrackingIncarnationChanged,

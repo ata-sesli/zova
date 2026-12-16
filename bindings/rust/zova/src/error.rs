@@ -111,13 +111,11 @@ pub enum Status {
     /// The prepared-transaction id is held or recorded on this set. Ids are
     /// never reused. Nothing was prepared.
     PreparedIdInUse,
-    /// A commit resolution found a store the prepared transaction writes
-    /// changed since its prepare. An invariant violation, not a retryable
-    /// conflict: nothing was applied and the transaction stays prepared.
+    /// A commit resolution, or an enable of replication, found a store the
+    /// prepared transaction writes changed since its prepare. An invariant
+    /// violation, not a retryable conflict: nothing was applied or enabled
+    /// and the transaction stays prepared.
     PreparedMemberChanged,
-    /// Prepared transactions are not available on a replication-enabled
-    /// set. Nothing was prepared.
-    PrepareReplicated,
     /// A write to a tracked table while its change history is over a hard
     /// limit. The statement changed nothing; retry after an acknowledgement or
     /// maintenance makes progress.
@@ -226,7 +224,6 @@ impl Status {
             zova_sys::ZOVA_REPLICATION_ENVELOPE_CORRUPT => Self::ReplicationEnvelopeCorrupt,
             zova_sys::ZOVA_PREPARED_ID_IN_USE => Self::PreparedIdInUse,
             zova_sys::ZOVA_PREPARED_MEMBER_CHANGED => Self::PreparedMemberChanged,
-            zova_sys::ZOVA_PREPARE_REPLICATED => Self::PrepareReplicated,
             zova_sys::ZOVA_TRACKING_BACKPRESSURE => Self::TrackingBackpressure,
             zova_sys::ZOVA_TRACKING_EXPIRED => Self::TrackingExpired,
             zova_sys::ZOVA_TRACKING_INCARNATION_CHANGED => Self::TrackingIncarnationChanged,
@@ -316,7 +313,6 @@ impl Status {
             Self::ReplicationEnvelopeCorrupt => zova_sys::ZOVA_REPLICATION_ENVELOPE_CORRUPT,
             Self::PreparedIdInUse => zova_sys::ZOVA_PREPARED_ID_IN_USE,
             Self::PreparedMemberChanged => zova_sys::ZOVA_PREPARED_MEMBER_CHANGED,
-            Self::PrepareReplicated => zova_sys::ZOVA_PREPARE_REPLICATED,
             Self::TrackingBackpressure => zova_sys::ZOVA_TRACKING_BACKPRESSURE,
             Self::TrackingExpired => zova_sys::ZOVA_TRACKING_EXPIRED,
             Self::TrackingIncarnationChanged => zova_sys::ZOVA_TRACKING_INCARNATION_CHANGED,
@@ -445,6 +441,17 @@ mod tests {
             error.to_string(),
             "unknown prepared outcome code 77 from the native library; the native call completed"
         );
+    }
+
+    /// 112 is reserved: an older library may still return it, and it must not
+    /// read as a status or as a no vote.
+    #[test]
+    fn the_reserved_status_112_is_unknown_and_no_vote() {
+        assert_eq!(Status::from_raw(112), Status::Unknown(112));
+        assert_eq!(Status::Unknown(112).name(), "ZOVA_UNKNOWN_STATUS");
+        let error = Error::from_status(112, None);
+        assert_eq!(error.status(), Some(Status::Unknown(112)));
+        assert!(!crate::is_definitely_not_prepared(&error));
     }
 
     /// Every status the ABI names has a variant, and both mappings agree.

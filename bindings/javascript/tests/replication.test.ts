@@ -10,6 +10,7 @@ import {
   Producer,
   Standby,
   ZovaError,
+  isDefinitelyNotPrepared,
 } from "../js/index.js";
 
 const temporaryDirectories: string[] = [];
@@ -316,6 +317,16 @@ describe("replication", () => {
       await expect(pending).rejects.toMatchObject({ code: "ZOVA_MISUSE" });
     } finally {
       db.close();
+    }
+
+    // A standby refuses prepared transactions.
+    const reader = Database.open(standbyFile, { readOnly: true });
+    try {
+      const refused = caught(() => reader.beginPreparable({ writes: ["main"] }));
+      expect(refused.code).toBe("ZOVA_REPLICATION_STANDBY");
+      expect(isDefinitelyNotPrepared(refused)).toBe(true);
+    } finally {
+      reader.close();
     }
 
     expect(Standby.open(standbyFile).promote()).toEqual(last);

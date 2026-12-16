@@ -348,6 +348,16 @@ func TestExportShipWaitAcknowledgeAndPromote(t *testing.T) {
 		t.Fatalf("wait across close: %v %v", r.reached, r.err)
 	}
 
+	// A standby refuses prepared transactions.
+	reader, err := OpenWithOptions(standbyPath, OpenOptions{ReadOnly: true})
+	must(t, err)
+	refused := reader.BeginPreparable(PreparableScope{Writes: []PreparedMember{PreparedMain}})
+	wantStatus(t, refused, StatusReplicationStandby, "a prepare on a standby")
+	if !IsDefinitelyNotPrepared(refused) {
+		t.Fatal("a standby's refusal is a no vote")
+	}
+	must(t, reader.Close())
+
 	standby, err = OpenStandby(standbyPath)
 	must(t, err)
 	promoted, err := standby.Promote()

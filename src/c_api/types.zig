@@ -96,7 +96,8 @@ pub const zova_status = enum(c_int) {
     REPLICATION_ENVELOPE_CORRUPT = 109,
     PREPARED_ID_IN_USE = 110,
     PREPARED_MEMBER_CHANGED = 111,
-    PREPARE_REPLICATED = 112,
+    // 112 is reserved: pre-releases returned it for a prepare on a
+    // replication-enabled set (#418). No status ever uses it again.
     TRACKING_BACKPRESSURE = 113,
     TRACKING_EXPIRED = 114,
     TRACKING_INCARNATION_CHANGED = 115,

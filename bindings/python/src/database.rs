@@ -813,8 +813,7 @@ impl PyDatabase {
     /// "main", or a `(kind, name)` tuple for a bound store. A member it
     /// writes is read too. It waits up to the busy timeout for its members
     /// and never raises `ZOVA_CONFLICT`; `commit` and `rollback` end it as
-    /// usual. Raises `ZOVA_MISUSE` on a set without CWAL,
-    /// `ZOVA_PREPARE_REPLICATED` on a replication-enabled set and
+    /// usual. Raises `ZOVA_MISUSE` on a set without CWAL and
     /// `ZOVA_REPLICATION_STANDBY` on a standby.
     ///
     /// While a prepared transaction holds a member:

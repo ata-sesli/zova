@@ -9,9 +9,8 @@
 //!
 //! A failed prepare was rolled back. [`Status::InvalidArgument`],
 //! [`Status::Misuse`], [`Status::ReadOnly`], [`Status::Busy`],
-//! [`Status::Conflict`], [`Status::PreparedIdInUse`],
-//! [`Status::PrepareReplicated`] and [`Status::ReplicationStandby`] mean
-//! nothing was prepared ([`is_definitely_not_prepared`]). Any other error
+//! [`Status::Conflict`], [`Status::PreparedIdInUse`] and
+//! [`Status::ReplicationStandby`] mean nothing was prepared ([`is_definitely_not_prepared`]). Any other error
 //! may follow a prepare that became durable: ask
 //! [`Database::prepared_outcome`] (from a new handle if this one reports
 //! [`Status::CommitSetBroken`]) and resolve a prepared one as the
@@ -151,7 +150,6 @@ pub fn is_definitely_not_prepared(error: &Error) -> bool {
                 | Status::Busy
                 | Status::Conflict
                 | Status::PreparedIdInUse
-                | Status::PrepareReplicated
                 | Status::ReplicationStandby
         )
     )

@@ -180,7 +180,6 @@ pub(crate) fn is_definitely_not_prepared(error: &Bound<'_, PyAny>) -> bool {
             | zova_rust::Status::Busy
             | zova_rust::Status::Conflict
             | zova_rust::Status::PreparedIdInUse
-            | zova_rust::Status::PrepareReplicated
             | zova_rust::Status::ReplicationStandby
     )
 }
