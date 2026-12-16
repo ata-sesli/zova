@@ -167,7 +167,7 @@ pub fn clearMessage(message: ?*zova_message) void {
 fn fixedMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.CommitSetBroken => "the CWAL set is broken: a member is fenced by a cross-file commit that failed or died after part of it had published, and recovery could not clear it for this call; roll back and retry the transaction, and if this persists, close every handle of the set, then reopen",
-        error.CommitSetNeedsRepair => "the CWAL set needs repair: recovery found a state it cannot resolve; run zova salvage instead of retrying the open",
+        error.CommitSetNeedsRepair => "the CWAL set needs repair: recovery found a state it cannot resolve, and a retry does not help; after a failed read-only open, open the set read-write once; restore a damaged or missing file in <main>-prep/; otherwise run zova salvage, which drops prepared transactions",
         error.MemberOwned => "a CWAL member file belongs to another set, has more than one hard link, or is still held by a reader of the set it was unbound from",
         error.UnsupportedFilesystem => "the database is on a network filesystem; Zova databases need a local filesystem",
         error.Conflict => "the transaction conflicted with another CWAL writer and was aborted; roll back and retry the whole transaction",

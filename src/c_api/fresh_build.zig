@@ -13,6 +13,9 @@ const FreshBuildHandle = @import("handles.zig").FreshBuildHandle;
 const allocator = @import("values.zig").allocator;
 const databaseHandleRaw = @import("handles.zig").databaseHandleRaw;
 const lockDatabaseCall = @import("handles.zig").lockDatabaseCall;
+const lockFailure = @import("handles.zig").lockFailure;
+const refuseView = @import("handles.zig").refuseView;
+const storeViewHandle = @import("handles.zig").storeViewHandle;
 const failDb = @import("errors.zig").failDb;
 const failDbStatusString = @import("errors.zig").failDbStatusString;
 const lockFreshBuildHandle = @import("handles.zig").lockFreshBuildHandle;
@@ -244,7 +247,10 @@ pub fn zova_fresh_build_begin(request: ?*const zova_fresh_build_begin_request) c
     const req = request orelse return .INVALID_ARGUMENT;
     const out = req.out_build orelse return .INVALID_ARGUMENT;
     out.* = null;
-    const database = databaseHandleRaw(req.db) orelse return .INVALID_ARGUMENT;
+    const database = databaseHandleRaw(req.db) orelse {
+        if (storeViewHandle(req.db)) |view| _ = refuseView(view);
+        return lockFailure(req.db);
+    };
     lockDatabaseCall(database);
     defer database.mutex.unlock();
     if (database.fresh_build_active or database.live_statements != 0 or database.live_writers != 0 or database.live_index_builds != 0) return failDb(database, error.InvalidArgument);

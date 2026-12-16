@@ -389,9 +389,13 @@ test "a fresh build cannot start inside a preparable transaction" {
     const rollback = @import("c_api/database.zig").zova_database_rollback;
     var build: ?*abi.zova_fresh_build = null;
 
-    // Refused, and the transaction is still there to prepare.
+    // Refused, also after a savepoint released inside it, and the
+    // transaction is still there to prepare.
+    const transactions = @import("c_api/database.zig");
     try testing.expectEqual(status.OK, abi.zova_database_begin_preparable(&request));
+    try testing.expectEqual(status.OK, transactions.zova_database_savepoint(&.{ .db = set.db, .name = "inner" }));
     try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "insert into t(v) values(1)" }));
+    try testing.expectEqual(status.OK, transactions.zova_database_release_savepoint(&.{ .db = set.db, .name = "inner" }));
     try testing.expectEqual(status.INVALID_ARGUMENT, abi.zova_fresh_build_begin(&.{ .db = set.db, .out_build = &build }));
     try testing.expectEqual(@as(?*abi.zova_fresh_build, null), build);
     try testing.expect(std.mem.indexOf(u8, set.message(), "preparable transaction") != null);
@@ -421,6 +425,71 @@ test "a fresh build cannot start inside a preparable transaction" {
     };
 }
 
+test "a damaged or missing prepare file is named, with no advice to salvage" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.create(cwal);
+    defer set.deinit();
+    const main_member = [_]abi.zova_prepared_member{.{ .member = abi.ZOVA_PROGRESS_MEMBER_MAIN }};
+    const xid: abi.zova_prepared_xid = .{ .bytes = @splat(0x5a) };
+    try testing.expectEqual(status.OK, abi.zova_database_begin_preparable(&.{ .db = set.db, .writes = &main_member, .write_count = 1 }));
+    try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "insert into t(v) values(1)" }));
+    try testing.expectEqual(status.OK, abi.zova_database_prepare_transaction(set.db, &xid, null, null));
+
+    const name = std.fmt.bytesToHex(xid.bytes, .lower) ++ ".zprep";
+    const file = try std.fmt.allocPrint(testing.allocator, "{s}-prep/{s}", .{ set.path, name });
+    defer testing.allocator.free(file);
+    const aside = try std.fmt.allocPrint(testing.allocator, "{s}.aside", .{set.path});
+    defer testing.allocator.free(aside);
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const Named = struct {
+        fn expect(message: []const u8, path: []const u8, problem: []const u8) !void {
+            errdefer std.debug.print("{s}\n", .{message});
+            for ([_][]const u8{ path, problem, "restore the file", "do not salvage" }) |part|
+                try testing.expect(std.mem.indexOf(u8, message, part) != null);
+            try testing.expect(std.mem.indexOf(u8, message, "run zova salvage") == null);
+        }
+    };
+    const decisions = [_]u32{ abi.ZOVA_PREPARED_COMMIT, abi.ZOVA_PREPARED_ABORT };
+
+    try cwd.rename(file, cwd, aside, io);
+    for (decisions) |decision| {
+        try testing.expectEqual(status.COMMIT_SET_NEEDS_REPAIR, abi.zova_database_resolve_prepared(set.db, &xid, decision, null));
+        try Named.expect(set.message(), file, "is missing");
+    }
+    try cwd.rename(aside, cwd, file, io);
+
+    try flipByte(file, 300);
+    for (decisions) |decision| {
+        try testing.expectEqual(status.COMMIT_SET_NEEDS_REPAIR, abi.zova_database_resolve_prepared(set.db, &xid, decision, null));
+        try Named.expect(set.message(), file, "is damaged");
+    }
+    // Both kinds of open refuse it too.
+    try testing.expectEqual(status.OK, close(set.db));
+    set.db = null;
+    for ([_]u32{ 0, @import("c_api/types.zig").ZOVA_OPEN_READ_ONLY }) |flags| {
+        var message: abi.zova_message = .{ .data = null, .len = 0 };
+        defer abi.zova_message_free(&message);
+        try testing.expectEqual(status.COMMIT_SET_NEEDS_REPAIR, abi.zova_database_open_with_options(&.{ .path = set.path, .flags = flags, .busy_timeout_ms = 0, .out_db = &set.db, .out_error_message = &message }));
+        try Named.expect(message.data.?[0..message.len], file, "is damaged");
+    }
+
+    // With the file restored, the transaction resolves.
+    try flipByte(file, 300);
+    try testing.expectEqual(status.OK, abi.zova_database_open(&.{ .path = set.path, .out_db = &set.db, .out_error_message = null }));
+    try testing.expectEqual(status.OK, abi.zova_database_resolve_prepared(set.db, &xid, abi.ZOVA_PREPARED_COMMIT, null));
+}
+
+fn flipByte(path: []const u8, offset: u64) !void {
+    const io = testing.io;
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+    defer file.close(io);
+    var byte: [1]u8 = undefined;
+    _ = try file.readPositionalAll(io, &byte, offset);
+    byte[0] ^= 1;
+    try file.writePositionalAll(io, &byte, offset);
+}
+
 test "a call refused at the handle lock names its own reason" {
     const types = @import("c_api/types.zig");
     const member = types.ZOVA_PROGRESS_MEMBER_VECTOR_STORE;
@@ -441,13 +510,16 @@ test "a call refused at the handle lock names its own reason" {
     };
 
     // Calls the view does not accept: another kind's, and main's.
-    const View = enum { graph, sql };
-    for ([_]View{ .graph, .sql }) |call| {
+    const View = enum { graph, sql, fresh_build };
+    for ([_]View{ .graph, .sql, .fresh_build }) |call| {
+        var refused: ?*abi.zova_fresh_build = null;
         try Stale.leave(set.db);
         try testing.expectEqual(status.MISUSE, switch (call) {
             .graph => graph_create(&.{ .db = view, .name = "g" }),
             .sql => exec(&.{ .db = view, .sql = "select 1" }),
+            .fresh_build => abi.zova_fresh_build_begin(&.{ .db = view, .out_build = &refused }),
         });
+        try testing.expectEqual(@as(?*abi.zova_fresh_build, null), refused);
         for ([_]?*zova_database{ set.db, view }) |db|
             try testing.expect(std.mem.indexOf(u8, std.mem.span(lastError(db)), "store view") != null);
     }

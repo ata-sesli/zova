@@ -207,9 +207,8 @@ typedef enum zova_status {
      * - The message names prepared transactions made on another installation:
      *   this set is a file-level copy, a restore or a move across file
      *   systems. Resolve them on the original installation.
-     * - zova_database_resolve_prepared failed, or a read-write open failed
-     *   while <main>-prep/ holds a .zprep file: a prepare file is damaged or
-     *   missing. Restore it.
+     * - The message names a prepare file in <main>-prep/ that is damaged or
+     *   missing: restore it. Its transaction is still prepared.
      * - Otherwise do what the message says, or run zova salvage. Salvage drops
      *   prepared transactions: do not use it for the two cases before this
      *   one. */
@@ -1657,6 +1656,10 @@ typedef struct zova_replication_token {
  * Its notifications are discarded: a prepared transaction's commit
  * delivers no notifications. Its durable effects, change tracking
  * included, apply with its commit.
+ *
+ * With no open preparable transaction, it returns ZOVA_MISUSE, and any
+ * other open transaction stays open: also one that SQL text began after SQL
+ * text had ended the preparable one.
  *
  * A failed prepare was rolled back. ZOVA_INVALID_ARGUMENT, ZOVA_MISUSE,
  * ZOVA_READ_ONLY, ZOVA_BUSY, ZOVA_CONFLICT, ZOVA_PREPARED_ID_IN_USE and

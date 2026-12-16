@@ -333,7 +333,7 @@ fn lockOrdinary(handle: *DatabaseHandle) ?*DatabaseHandle {
 }
 
 /// Refuse a call that `view` does not accept.
-fn refuseView(view: *StoreViewHandle) ?*DatabaseHandle {
+pub fn refuseView(view: *StoreViewHandle) ?*DatabaseHandle {
     const handle = view.parent orelse return null;
     handle.mutex.lock();
     defer handle.mutex.unlock();

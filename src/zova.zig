@@ -2611,15 +2611,14 @@ pub const Database = struct {
             self.sqlite_db.rollback() catch {};
             return err;
         };
+        cwal_set.markPreparable(&self.sqlite_db);
         self.preparable = true;
     }
 
     /// Whether the open transaction is one `beginPreparable` started, and
     /// not a later one begun after SQL text ended that one.
     pub fn preparableOpen(self: *Database) bool {
-        if (!cwal_set.available or !self.preparable) return false;
-        const conn = self.cwal_conn orelse return false;
-        return hasActiveTransaction(&self.sqlite_db) and cwal_set.hasFootprint(conn);
+        return self.preparable and cwal_set.markedPreparable(&self.sqlite_db) and hasActiveTransaction(&self.sqlite_db);
     }
 
     /// Prepare the open preparable transaction (`beginPreparable`) as
@@ -2639,7 +2638,8 @@ pub const Database = struct {
     /// On an error it was rolled back. These errors mean that nothing was
     /// prepared: `UnsupportedZovaVersion` (a build without CWAL),
     /// `InvalidArgument` (an all-zero id), `Misuse` (no open
-    /// preparable transaction; it wrote nothing; or a member it wrote
+    /// preparable transaction, where any other open transaction stays
+    /// open; it wrote nothing; or a member it wrote
     /// cannot take part: no outcome table, or no valid store id),
     /// `PreparedIdInUse`, `Busy` (a member it reads is write-held by
     /// another prepared transaction: an immediate no vote; or no hold
@@ -2651,12 +2651,14 @@ pub const Database = struct {
     /// decides.
     pub fn prepareTransaction(self: *Database, xid: PreparedXid) Error!PreparedToken {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
-        const preparable = self.preparable;
+        const still_open = self.preparableOpen();
+        // A conflict rolled it back, and no other transaction began since.
+        const conflicted = self.preparable and cwal_set.markedPreparable(&self.sqlite_db) and self.sqlite_db.conflicted();
         self.preparable = false;
         const conn = self.cwal_conn orelse return error.Misuse;
-        if (!preparable or !hasActiveTransaction(&self.sqlite_db)) return error.Misuse;
+        if (!still_open and !conflicted) return error.Misuse;
         errdefer self.endPreparable();
-        if (self.sqlite_db.conflicted()) return error.Conflict;
+        if (conflicted) return error.Conflict;
         if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
         const token = try cwal_set.prepare(conn, xid);
         self.notifications.rollback();

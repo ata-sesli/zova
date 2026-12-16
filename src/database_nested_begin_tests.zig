@@ -366,6 +366,86 @@ test "a transaction can still be prepared after a refused begin" {
     try testing.expectEqual(@as(i64, 1), try test_support.testingCount(&db, "select count(*) from t"));
 }
 
+test "a prepare takes only the transaction beginPreparable started" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try test_support.testingDbPath(&buffer, tmp.sub_path[0..], "stale.zova");
+    var db = try createTables(path, .cwal);
+    defer db.deinit();
+    const xid: zova.PreparedXid = @splat(8);
+    const insert = "insert into t select coalesce(max(rowid), 0) + 1 from t";
+    const main_write: zova.PreparableScope = .{ .writes = &.{.main} };
+
+    // SQL text ended the preparable transaction and began another: refused,
+    // and that one is kept.
+    var rows: i64 = 0;
+    for ([_][:0]const u8{ "rollback", "commit" }) |ending| for ([_][:0]const u8{ "begin immediate", "begin", "savepoint s" }) |begin| {
+        errdefer std.debug.print("{s}, {s}\n", .{ ending, begin });
+        try db.beginPreparable(main_write);
+        try db.exec(insert);
+        try db.exec(ending);
+        if (std.mem.eql(u8, ending, "commit")) rows += 1;
+        try db.exec(begin);
+        try db.exec(insert);
+        try testing.expectError(error.Misuse, db.prepareTransaction(xid));
+        try testing.expect(sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) == 0);
+        try db.exec("commit");
+        rows += 1;
+        try testing.expectEqual(rows, try test_support.testingCount(&db, "select count(*) from t"));
+        try testing.expectEqual(zova.PreparedOutcome.unknown, try db.preparedOutcome(xid));
+    };
+
+    // With no transaction open, or one that only a running query holds.
+    try db.beginPreparable(main_write);
+    try db.exec("rollback");
+    try testing.expectError(error.Misuse, db.prepareTransaction(xid));
+    {
+        try db.beginPreparable(main_write);
+        try db.exec("rollback");
+        var query = try db.prepare("select v from indexed order by id");
+        defer query.deinit();
+        try testing.expectEqual(sqlite.Step.row, try query.step());
+        try testing.expectError(error.Misuse, db.prepareTransaction(xid));
+        try testing.expectEqual(sqlite.Step.row, try query.step());
+    }
+
+    // SQLite rolled the transaction back: nothing is open to prepare.
+    try db.exec("create table u(v integer primary key); insert into u values (1)");
+    try db.beginPreparable(main_write);
+    try db.exec(insert);
+    try testing.expectError(error.Constraint, db.exec("insert or rollback into u values (1)"));
+    try testing.expectError(error.Misuse, db.prepareTransaction(xid));
+    // A conflict rolled it back: the prepare reports it and ends it.
+    try db.beginPreparable(main_write);
+    try db.exec(insert);
+    const coordinator = db.sqlite_db.coordinator().?;
+    coordinator.conflict(coordinator.context, true);
+    try testing.expectError(error.Conflict, db.prepareTransaction(xid));
+    try testing.expectEqual(rows, try test_support.testingCount(&db, "select count(*) from t"));
+
+    // A conflict in a later transaction is not the preparable one's.
+    try db.beginPreparable(main_write);
+    try db.exec("rollback");
+    try db.exec("begin");
+    coordinator.conflict(coordinator.context, true);
+    try testing.expectError(error.Misuse, db.prepareTransaction(xid));
+    try testing.expectError(error.Conflict, db.exec(insert));
+    try db.rollback();
+
+    // A savepoint released inside the transaction leaves it preparable.
+    try db.beginPreparable(main_write);
+    try db.savepoint("inner");
+    try db.exec(insert);
+    try db.releaseSavepoint("inner");
+    try testing.expect(db.preparableOpen());
+    try db.exec("savepoint inner; " ++ insert ++ "; release inner");
+    _ = try db.prepareTransaction(xid);
+    try testing.expect((try db.resolvePrepared(xid, .commit)).recorded);
+    try testing.expectEqual(rows + 2, try test_support.testingCount(&db, "select count(*) from t"));
+}
+
 // A query that runs in autocommit mode is not an open transaction, although
 // on a CWAL set SQLite's autocommit flag is off while it runs. A call that
 // writes then returns `Misuse` there: it cannot begin inside the query's read.

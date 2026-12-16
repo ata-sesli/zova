@@ -3799,7 +3799,7 @@ test "c api maps and names the CWAL statuses with a fixed message" {
     const failMessage = @import("c_api/errors.zig").failMessage;
     const cases = [_]struct { err: anyerror, status: zova_status, text: []const u8 }{
         .{ .err = error.CommitSetBroken, .status = .COMMIT_SET_BROKEN, .text = "close every handle" },
-        .{ .err = error.CommitSetNeedsRepair, .status = .COMMIT_SET_NEEDS_REPAIR, .text = "zova salvage" },
+        .{ .err = error.CommitSetNeedsRepair, .status = .COMMIT_SET_NEEDS_REPAIR, .text = "restore a damaged or missing file in <main>-prep/; otherwise run zova salvage, which drops prepared transactions" },
         .{ .err = error.MemberOwned, .status = .MEMBER_OWNED, .text = "hard link" },
         .{ .err = error.UnsupportedFilesystem, .status = .UNSUPPORTED_FILESYSTEM, .text = "local filesystem" },
         .{ .err = error.Conflict, .status = .CONFLICT, .text = "retry the whole transaction" },
