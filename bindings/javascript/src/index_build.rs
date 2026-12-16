@@ -10,6 +10,7 @@ use napi_derive::napi;
 
 use crate::database::{DatabaseState, NativeDatabase};
 use crate::error::{interrupted_error, misuse_error, zova_error};
+use crate::names;
 use crate::progress::NativeCancelToken;
 use crate::tracking::NativeTrackingBudgets;
 
@@ -27,15 +28,15 @@ pub struct NativeIndexBuildOptions {
 
 fn options(options: Option<NativeIndexBuildOptions>) -> Result<zova::IndexBuildOptions> {
     let options = options.unwrap_or_default();
-    Ok(zova::IndexBuildOptions {
-        batch_budget_us: options.batch_budget_us.unwrap_or(0),
-        max_duty_percent: options.max_duty_percent.unwrap_or(0),
-        max_snapshots: options.max_snapshots.unwrap_or(0),
-        budgets: match options.budgets {
-            Some(budgets) => crate::tracking::budgets(budgets)?,
-            None => zova::TrackingBudgets::default(),
-        },
-    })
+    let budgets = match options.budgets {
+        Some(budgets) => crate::tracking::budgets(budgets)?,
+        None => zova::TrackingBudgets::default(),
+    };
+    Ok(zova::IndexBuildOptions::default()
+        .batch_budget_us(options.batch_budget_us.unwrap_or(0))
+        .max_duty_percent(options.max_duty_percent.unwrap_or(0))
+        .max_snapshots(options.max_snapshots.unwrap_or(0))
+        .budgets(budgets))
 }
 
 /// The duplicate key that refused a unique build. `at` is "early", "scan"
@@ -48,14 +49,8 @@ pub struct NativeIndexBuildViolation {
 
 impl From<zova::IndexBuildViolation> for NativeIndexBuildViolation {
     fn from(violation: zova::IndexBuildViolation) -> Self {
-        let at = match violation.at {
-            zova::IndexViolationAt::Early => "early",
-            zova::IndexViolationAt::Scan => "scan",
-            zova::IndexViolationAt::Late => "late",
-            _ => "unknown",
-        };
         Self {
-            at: at.to_owned(),
+            at: names::index_violation_at(violation.at),
             key: violation.key,
         }
     }
@@ -75,16 +70,8 @@ pub struct NativeIndexBuildProgress {
 
 impl From<zova::IndexBuildProgress> for NativeIndexBuildProgress {
     fn from(progress: zova::IndexBuildProgress) -> Self {
-        let phase = match progress.phase {
-            zova::IndexBuildPhase::Building => "building",
-            zova::IndexBuildPhase::Validating => "validating",
-            zova::IndexBuildPhase::Finishing => "finishing",
-            zova::IndexBuildPhase::Cancelling => "cancelling",
-            zova::IndexBuildPhase::Done => "done",
-            _ => "unknown",
-        };
         Self {
-            phase: phase.to_owned(),
+            phase: names::index_build_phase(progress.phase),
             unique: progress.unique,
             run_done: progress.run_done as f64,
             run_total: progress.run_total as f64,
@@ -109,21 +96,12 @@ pub struct NativeIndexBuildStatus {
 
 impl From<zova::IndexBuildStatus> for NativeIndexBuildStatus {
     fn from(status: zova::IndexBuildStatus) -> Self {
-        let state = match status.state {
-            zova::IndexBuildState::Incomplete => "incomplete",
-            zova::IndexBuildState::AwaitingValidation => "awaiting_validation",
-            zova::IndexBuildState::Declared => "declared",
-            zova::IndexBuildState::CancelInterrupted => "cancel_interrupted",
-            zova::IndexBuildState::IndexMissing => "index_missing",
-            zova::IndexBuildState::IndexChanged => "index_changed",
-            _ => "unknown",
-        };
         Self {
             name: status.name,
             table: status.table,
             target_sql: status.target_sql,
             index_sql: status.index_sql,
-            state: state.to_owned(),
+            state: names::index_build_state(status.state),
             unique: status.unique,
             batches: status.batches as f64,
         }

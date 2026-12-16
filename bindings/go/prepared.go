@@ -222,7 +222,11 @@ func (db *DB) ResolvePrepared(xid PreparedXID, decision PreparedDecision) (Prepa
 		if err := statusFromDB(db, C.zova_database_resolve_prepared(db.ptr, arena.preparedXID(xid), C.uint32_t(decision), out)); err != nil {
 			return err
 		}
-		resolution = PreparedResolution{Outcome: PreparedOutcome(out.outcome), Recorded: out.recorded != 0}
+		outcome, err := decodePreparedOutcome(uint32(out.outcome))
+		if err != nil {
+			return err
+		}
+		resolution = PreparedResolution{Outcome: outcome, Recorded: out.recorded != 0}
 		return nil
 	})
 	return resolution, err
@@ -245,8 +249,9 @@ func (db *DB) PreparedOutcome(xid PreparedXID) (PreparedOutcome, error) {
 		if err := statusFromDB(db, C.zova_database_prepared_outcome(db.ptr, arena.preparedXID(xid), out)); err != nil {
 			return err
 		}
-		outcome = PreparedOutcome(*out)
-		return nil
+		var err error
+		outcome, err = decodePreparedOutcome(uint32(*out))
+		return err
 	})
 	return outcome, err
 }

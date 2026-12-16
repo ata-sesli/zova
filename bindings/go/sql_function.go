@@ -32,6 +32,7 @@ static void zova_go_sql_keep_result(void *bytes) {
 import "C"
 
 import (
+	"errors"
 	"fmt"
 	"runtime/cgo"
 	"unsafe"
@@ -137,7 +138,14 @@ type sqlFunctionState struct {
 }
 
 func (s *sqlFunctionState) call(call *C.zova_sql_function_call, out *C.zova_sql_result) {
-	value, err := s.invoke(sqlArgs(call))
+	var value any
+	args, err := sqlValues(call.argv, call.argc)
+	var unknown *UnknownCodeError
+	if errors.As(err, &unknown) {
+		err = fmt.Errorf("SQL function argument has unknown value type %d", unknown.Code)
+	} else {
+		value, err = s.invoke(args)
+	}
 	*out = C.zova_sql_result{}
 	if err == nil {
 		err = s.setResult(value, out)
@@ -207,29 +215,6 @@ func (s *sqlFunctionState) release() {
 	C.free(s.userData)
 	s.userData = nil
 	s.handle.Delete()
-}
-
-func sqlArgs(call *C.zova_sql_function_call) []any {
-	if call.argc == 0 || call.argv == nil {
-		return []any{}
-	}
-	raw := unsafe.Slice(call.argv, int(call.argc))
-	args := make([]any, len(raw))
-	for i, value := range raw {
-		switch value.value_type {
-		case C.ZOVA_SQL_VALUE_INTEGER:
-			args[i] = int64(value.int64_value)
-		case C.ZOVA_SQL_VALUE_FLOAT:
-			args[i] = float64(value.double_value)
-		case C.ZOVA_SQL_VALUE_TEXT:
-			args[i] = C.GoStringN((*C.char)(value.data), C.int(value.data_len))
-		case C.ZOVA_SQL_VALUE_BLOB:
-			args[i] = C.GoBytes(value.data, C.int(value.data_len))
-		default:
-			args[i] = nil
-		}
-	}
-	return args
 }
 
 // RegisterFunction registers a scalar SQL function on every handle of the

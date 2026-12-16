@@ -67,6 +67,9 @@ pub enum TrackingExpiry {
     ByteBudget,
     LagLimit,
     Lease,
+    /// A code this binding does not know, from a newer native library: the
+    /// consumer expired.
+    Unknown(u32),
 }
 
 impl TrackingExpiry {
@@ -76,7 +79,8 @@ impl TrackingExpiry {
             zova_sys::ZOVA_TRACKING_EXPIRY_BYTE_BUDGET => Some(Self::ByteBudget),
             zova_sys::ZOVA_TRACKING_EXPIRY_LAG_LIMIT => Some(Self::LagLimit),
             zova_sys::ZOVA_TRACKING_EXPIRY_LEASE => Some(Self::Lease),
-            _ => None,
+            zova_sys::ZOVA_TRACKING_EXPIRY_NONE => None,
+            _ => Some(Self::Unknown(code)),
         }
     }
 }
@@ -139,6 +143,7 @@ pub struct TrackingReadOptions {
 
 /// One consumer in [`TrackingStatus`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TrackingConsumerStatus {
     pub name: String,
     /// The acknowledged revision.
@@ -151,6 +156,7 @@ pub struct TrackingConsumerStatus {
 
 /// A tracked table's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TrackingStatus {
     /// For diagnostics: a new id after untrack and track.
     pub id: i64,
@@ -294,7 +300,8 @@ unsafe fn values(raw: *const zova_sys::zova_sql_value, len: usize) -> Result<Vec
                     String::from_utf8(data.to_vec()).map_err(|_| Error::InvalidUtf8Text)?,
                 ),
                 zova_sys::ZOVA_SQL_VALUE_BLOB => TrackingValue::Blob(data.to_vec()),
-                _ => TrackingValue::Null,
+                zova_sys::ZOVA_SQL_VALUE_NULL => TrackingValue::Null,
+                code => return Err(Error::unknown_code("SQL value type", code)),
             })
         })
         .collect()
@@ -317,7 +324,8 @@ unsafe fn page_from_raw(raw: &zova_sys::zova_tracking_page) -> Result<TrackingPa
                     TrackingRow::Present(values(entry.row, raw.column_count)?)
                 }
                 zova_sys::ZOVA_TRACKING_ROW_DELETED => TrackingRow::Deleted,
-                _ => TrackingRow::NotRead,
+                zova_sys::ZOVA_TRACKING_ROW_NOT_READ => TrackingRow::NotRead,
+                code => return Err(Error::unknown_code("tracking row state", code)),
             };
             entries.push(TrackingEntry {
                 revision: entry.revision,
@@ -609,5 +617,102 @@ impl Database {
     pub fn tracking_status(&mut self, table: &str, physical_pages: bool) -> Result<TrackingStatus> {
         let db = self.raw_ptr();
         raw_status(db, table, physical_pages, &mut |status| self.status(status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expiry_codes_decode_and_an_unknown_one_is_still_expired() {
+        for (code, expiry) in [
+            (zova_sys::ZOVA_TRACKING_EXPIRY_NONE, None),
+            (
+                zova_sys::ZOVA_TRACKING_EXPIRY_KEY_BUDGET,
+                Some(TrackingExpiry::KeyBudget),
+            ),
+            (
+                zova_sys::ZOVA_TRACKING_EXPIRY_BYTE_BUDGET,
+                Some(TrackingExpiry::ByteBudget),
+            ),
+            (
+                zova_sys::ZOVA_TRACKING_EXPIRY_LAG_LIMIT,
+                Some(TrackingExpiry::LagLimit),
+            ),
+            (
+                zova_sys::ZOVA_TRACKING_EXPIRY_LEASE,
+                Some(TrackingExpiry::Lease),
+            ),
+            (77, Some(TrackingExpiry::Unknown(77))),
+        ] {
+            assert_eq!(TrackingExpiry::from_raw(code), expiry);
+        }
+    }
+
+    fn value(value_type: i32) -> zova_sys::zova_sql_value {
+        zova_sys::zova_sql_value {
+            value_type,
+            int64_value: 7,
+            double_value: 0.5,
+            data: c"ab".as_ptr().cast(),
+            data_len: 2,
+        }
+    }
+
+    fn page(key: &[zova_sys::zova_sql_value], row_state: u32) -> Result<TrackingPage> {
+        let row = [value(zova_sys::ZOVA_SQL_VALUE_INTEGER)];
+        let columns = [c"c".as_ptr()];
+        // SAFETY: zero is valid for the integers and pointers of an entry.
+        let mut entry: zova_sys::zova_tracking_entry = unsafe { std::mem::zeroed() };
+        entry.revision = 1;
+        entry.row_state = row_state;
+        entry.key = key.as_ptr();
+        entry.key_len = key.len();
+        entry.row = row.as_ptr();
+        let mut raw = empty_page();
+        raw.entries = &entry;
+        raw.len = 1;
+        raw.columns = columns.as_ptr();
+        raw.column_count = 1;
+        // SAFETY: everything the page points to outlives the call.
+        unsafe { page_from_raw(&raw) }
+    }
+
+    #[test]
+    fn page_codes_decode_and_unknown_ones_are_errors() {
+        let key = [
+            value(zova_sys::ZOVA_SQL_VALUE_NULL),
+            value(zova_sys::ZOVA_SQL_VALUE_INTEGER),
+            value(zova_sys::ZOVA_SQL_VALUE_FLOAT),
+            value(zova_sys::ZOVA_SQL_VALUE_TEXT),
+            value(zova_sys::ZOVA_SQL_VALUE_BLOB),
+        ];
+        for (row_state, row) in [
+            (0, TrackingRow::NotRead),
+            (1, TrackingRow::Present(vec![TrackingValue::Integer(7)])),
+            (2, TrackingRow::Deleted),
+        ] {
+            let entry = page(&key, row_state).unwrap().entries.remove(0);
+            assert_eq!(entry.row, row);
+            assert_eq!(
+                entry.key,
+                [
+                    TrackingValue::Null,
+                    TrackingValue::Integer(7),
+                    TrackingValue::Float(0.5),
+                    TrackingValue::Text("ab".to_owned()),
+                    TrackingValue::Blob(b"ab".to_vec()),
+                ]
+            );
+        }
+        assert_eq!(
+            page(&key, 77),
+            Err(Error::unknown_code("tracking row state", 77))
+        );
+        assert_eq!(
+            page(&[value(78)], 1),
+            Err(Error::unknown_code("SQL value type", 78))
+        );
     }
 }

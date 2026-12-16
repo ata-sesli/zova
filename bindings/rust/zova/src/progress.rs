@@ -21,6 +21,20 @@ pub enum ProgressPhase {
     Verify,
     /// Publishing migrated member files. Units: files.
     Publish,
+    /// A code this binding does not know, from a newer native library.
+    Unknown(u32),
+}
+
+impl ProgressPhase {
+    fn from_raw(code: u32) -> Self {
+        match code {
+            zova_sys::ZOVA_PROGRESS_COPY => Self::Copy,
+            zova_sys::ZOVA_PROGRESS_MIGRATE => Self::Migrate,
+            zova_sys::ZOVA_PROGRESS_VERIFY => Self::Verify,
+            zova_sys::ZOVA_PROGRESS_PUBLISH => Self::Publish,
+            _ => Self::Unknown(code),
+        }
+    }
 }
 
 /// The member file a copy or migrate event refers to.
@@ -31,6 +45,20 @@ pub enum ProgressMember {
     ObjectStore,
     VectorStore,
     GraphStore,
+    /// A code this binding does not know, from a newer native library.
+    Unknown(u32),
+}
+
+impl ProgressMember {
+    pub(crate) fn from_raw(code: u32) -> Self {
+        match code {
+            zova_sys::ZOVA_PROGRESS_MEMBER_MAIN => Self::Main,
+            zova_sys::ZOVA_PROGRESS_MEMBER_OBJECT_STORE => Self::ObjectStore,
+            zova_sys::ZOVA_PROGRESS_MEMBER_VECTOR_STORE => Self::VectorStore,
+            zova_sys::ZOVA_PROGRESS_MEMBER_GRAPH_STORE => Self::GraphStore,
+            _ => Self::Unknown(code),
+        }
+    }
 }
 
 /// One progress event. Events for one phase, member and slot keep `total`
@@ -54,29 +82,15 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn from_raw(raw: &zova_sys::zova_progress) -> Option<Self> {
-        let phase = match raw.phase {
-            zova_sys::ZOVA_PROGRESS_COPY => ProgressPhase::Copy,
-            zova_sys::ZOVA_PROGRESS_MIGRATE => ProgressPhase::Migrate,
-            zova_sys::ZOVA_PROGRESS_VERIFY => ProgressPhase::Verify,
-            zova_sys::ZOVA_PROGRESS_PUBLISH => ProgressPhase::Publish,
-            _ => return None,
-        };
-        let member = match raw.member {
-            zova_sys::ZOVA_PROGRESS_MEMBER_NONE => None,
-            zova_sys::ZOVA_PROGRESS_MEMBER_MAIN => Some(ProgressMember::Main),
-            zova_sys::ZOVA_PROGRESS_MEMBER_OBJECT_STORE => Some(ProgressMember::ObjectStore),
-            zova_sys::ZOVA_PROGRESS_MEMBER_VECTOR_STORE => Some(ProgressMember::VectorStore),
-            zova_sys::ZOVA_PROGRESS_MEMBER_GRAPH_STORE => Some(ProgressMember::GraphStore),
-            _ => return None,
-        };
-        Some(Self {
-            phase,
-            member,
+    fn from_raw(raw: &zova_sys::zova_progress) -> Self {
+        Self {
+            phase: ProgressPhase::from_raw(raw.phase),
+            member: (raw.member != zova_sys::ZOVA_PROGRESS_MEMBER_NONE)
+                .then(|| ProgressMember::from_raw(raw.member)),
             slot: raw.slot,
             done: raw.done,
             total: raw.total,
-        })
+        }
     }
 }
 
@@ -126,7 +140,7 @@ unsafe extern "C" fn trampoline(
         return 1;
     }
     // SAFETY: Zova passes a valid event pointer for the duration of the call.
-    let Some(progress) = (unsafe { progress.as_ref() }).and_then(Progress::from_raw) else {
+    let Some(progress) = (unsafe { progress.as_ref() }).map(Progress::from_raw) else {
         return 0;
     };
     match catch_unwind(AssertUnwindSafe(|| (bridge.callback)(progress))) {
@@ -136,5 +150,66 @@ unsafe extern "C" fn trampoline(
             bridge.panic = Some(payload);
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn progress(phase: u32, member: u32) -> Progress {
+        Progress::from_raw(&zova_sys::zova_progress {
+            phase,
+            member,
+            done: 1,
+            total: 2,
+            slot: 3,
+        })
+    }
+
+    #[test]
+    fn progress_codes_decode_and_unknown_ones_keep_their_number() {
+        for (code, phase) in [
+            (0, ProgressPhase::Copy),
+            (1, ProgressPhase::Migrate),
+            (2, ProgressPhase::Verify),
+            (3, ProgressPhase::Publish),
+            (77, ProgressPhase::Unknown(77)),
+        ] {
+            assert_eq!(progress(code, 1).phase, phase);
+        }
+        for (code, member) in [
+            (0, None),
+            (1, Some(ProgressMember::Main)),
+            (2, Some(ProgressMember::ObjectStore)),
+            (3, Some(ProgressMember::VectorStore)),
+            (4, Some(ProgressMember::GraphStore)),
+            (77, Some(ProgressMember::Unknown(77))),
+        ] {
+            assert_eq!(progress(0, code).member, member);
+        }
+    }
+
+    #[test]
+    fn an_event_with_unknown_codes_reaches_the_callback() {
+        let mut seen = Vec::new();
+        let mut callback = |event: Progress| {
+            seen.push(event);
+            ControlFlow::Break(())
+        };
+        let mut bridge = ProgressBridge::new(&mut callback);
+        let raw = zova_sys::zova_progress {
+            phase: 77,
+            member: 78,
+            done: 1,
+            total: 2,
+            slot: 3,
+        };
+        // SAFETY: the bridge and the event outlive the call.
+        let stop = unsafe { trampoline(bridge.user_data(), &raw) };
+        assert_eq!(stop, 1);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].phase, ProgressPhase::Unknown(77));
+        assert_eq!(seen[0].member, Some(ProgressMember::Unknown(78)));
     }
 }

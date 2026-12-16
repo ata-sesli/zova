@@ -6,6 +6,7 @@ use napi::Result;
 use napi_derive::napi;
 
 use crate::error::{invalid_argument_error, misuse_error, zova_error};
+use crate::names;
 use crate::statement::NativeStatement;
 use crate::subscription::NativeSubscription;
 
@@ -202,17 +203,10 @@ pub struct NativeReclaimedMember {
 
 impl From<zova::ReclaimedMember> for NativeReclaimedMember {
     fn from(member: zova::ReclaimedMember) -> Self {
-        let name = match member.member {
-            zova::ProgressMember::Main => "main",
-            zova::ProgressMember::ObjectStore => "object_store",
-            zova::ProgressMember::VectorStore => "vector_store",
-            zova::ProgressMember::GraphStore => "graph_store",
-            _ => "unknown",
-        };
         Self {
-            member: name.to_owned(),
+            member: names::progress_member(member.member),
             slot: member.slot,
-            auto_vacuum: member.auto_vacuum.name().to_owned(),
+            auto_vacuum: names::auto_vacuum(member.auto_vacuum),
             page_size: member.page_size,
             pages_released: member.pages_released as f64,
             free_pages_left: member.free_pages_left as f64,
@@ -233,7 +227,7 @@ pub struct NativeCheckpointedMember {
 impl From<zova::CheckpointedMember> for NativeCheckpointedMember {
     fn from(member: zova::CheckpointedMember) -> Self {
         Self {
-            member: progress_member_name(member.member).to_owned(),
+            member: names::progress_member(member.member),
             slot: member.slot,
             busy: member.busy,
             wal_frames: member.wal_frames as f64,
@@ -299,16 +293,6 @@ pub(crate) fn parse_store_role(role: &str) -> Result<zova::StoreRole> {
             ))
         }
     })
-}
-
-fn progress_member_name(member: zova::ProgressMember) -> &'static str {
-    match member {
-        zova::ProgressMember::Main => "main",
-        zova::ProgressMember::ObjectStore => "object_store",
-        zova::ProgressMember::VectorStore => "vector_store",
-        zova::ProgressMember::GraphStore => "graph_store",
-        _ => "unknown",
-    }
 }
 
 /// Migration options from the JavaScript arguments; the protocol defaults to
@@ -881,7 +865,7 @@ impl NativeDatabase {
         writes: Vec<crate::prepared::NativePreparedMember>,
         reads: Option<Vec<crate::prepared::NativePreparedMember>>,
     ) -> Result<()> {
-        let scope = zova::Scope {
+        let scope = zova::PreparableScope {
             reads: crate::prepared::members(reads.unwrap_or_default())?,
             writes: crate::prepared::members(writes)?,
         };
@@ -919,12 +903,12 @@ impl NativeDatabase {
     #[napi]
     pub fn prepared_outcome(&self, xid: Uint8Array) -> Result<String> {
         let xid = crate::prepared::xid(&xid)?;
-        Ok(crate::prepared::outcome_name(
-            self.state
-                .database()?
-                .prepared_outcome(&xid)
-                .map_err(zova_error)?,
-        ))
+        let outcome = self
+            .state
+            .database()?
+            .prepared_outcome(&xid)
+            .map_err(zova_error)?;
+        Ok(outcome.name().to_owned())
     }
 
     #[napi]

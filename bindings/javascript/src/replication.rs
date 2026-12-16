@@ -8,6 +8,7 @@ use napi::{Env, Result, Task};
 use napi_derive::napi;
 
 use crate::error::{invalid_argument_error, misuse_error, zova_error};
+use crate::names;
 
 /// Options for `enableReplication`. A byte limit of 0 or unset selects the default limit.
 #[napi(object)]
@@ -28,21 +29,27 @@ pub(crate) fn replication_options(
     let Some(options) = options else {
         return Ok(zova::ReplicationOptions::default());
     };
-    Ok(zova::ReplicationOptions {
-        policy: match options.policy.as_deref() {
-            None | Some("invalidate") => zova::ReplicationPolicy::Invalidate,
-            Some("retain") => zova::ReplicationPolicy::Retain,
-            Some("backpressure") => zova::ReplicationPolicy::Backpressure,
-            Some(_) => {
-                return Err(invalid_argument_error(
-                    "replication policy must be \"invalidate\", \"retain\" or \"backpressure\"",
-                ))
-            }
-        },
-        copy_lag_limit_bytes: byte_limit(options.copy_lag_limit_bytes, "copyLagLimitBytes")?,
-        retention_limit_bytes: byte_limit(options.retention_limit_bytes, "retentionLimitBytes")?,
-        min_cut_interval_ms: interval_ms(options.min_cut_interval_ms)?,
-    })
+    let policy = match options.policy.as_deref() {
+        None | Some("invalidate") => zova::ReplicationPolicy::Invalidate,
+        Some("retain") => zova::ReplicationPolicy::Retain,
+        Some("backpressure") => zova::ReplicationPolicy::Backpressure,
+        Some(_) => {
+            return Err(invalid_argument_error(
+                "replication policy must be \"invalidate\", \"retain\" or \"backpressure\"",
+            ))
+        }
+    };
+    Ok(zova::ReplicationOptions::default()
+        .policy(policy)
+        .copy_lag_limit_bytes(byte_limit(
+            options.copy_lag_limit_bytes,
+            "copyLagLimitBytes",
+        )?)
+        .retention_limit_bytes(byte_limit(
+            options.retention_limit_bytes,
+            "retentionLimitBytes",
+        )?)
+        .min_cut_interval_ms(interval_ms(options.min_cut_interval_ms)?))
 }
 
 fn interval_ms(value: Option<f64>) -> Result<u32> {
@@ -61,7 +68,7 @@ fn interval_ms(value: Option<f64>) -> Result<u32> {
 #[napi(object)]
 pub struct NativeReplicationInvalidation {
     #[napi(
-        ts_type = "\"copy_lag\" | \"retention\" | \"discontinuity\" | \"manual\" | \"unknown\""
+        ts_type = "\"copy_lag\" | \"retention\" | \"discontinuity\" | \"manual\" | `unknown(${number})`"
     )]
     pub reason: String,
     pub last_valid_k: f64,
@@ -96,14 +103,7 @@ impl From<zova::ReplicationStatus> for NativeReplicationStatus {
             main_history_id: status.main_history_id,
             path_adoption_pending: status.path_adoption_pending,
             invalidation: status.invalidation.map(|i| NativeReplicationInvalidation {
-                reason: match i.reason {
-                    Some(zova::InvalidationReason::CopyLag) => "copy_lag",
-                    Some(zova::InvalidationReason::Retention) => "retention",
-                    Some(zova::InvalidationReason::Discontinuity) => "discontinuity",
-                    Some(zova::InvalidationReason::Manual) => "manual",
-                    _ => "unknown",
-                }
-                .to_owned(),
+                reason: names::invalidation_reason(i.reason),
                 last_valid_k: i.last_valid_k as f64,
                 time_ms: i.time_ms as f64,
             }),

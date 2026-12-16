@@ -268,7 +268,7 @@ impl GraphTargetType {
             zova_sys::ZOVA_GRAPH_TARGET_FACT => Ok(Self::Fact),
             zova_sys::ZOVA_GRAPH_TARGET_CONCEPT => Ok(Self::Concept),
             zova_sys::ZOVA_GRAPH_TARGET_EXTERNAL => Ok(Self::External),
-            _ => Err(Error::from_status(zova_sys::ZOVA_INVALID_ARGUMENT, None)),
+            _ => Err(Error::unknown_code("graph target type", value)),
         }
     }
 }
@@ -966,5 +966,32 @@ fn optional_string_from_parts(
         Ok(None)
     } else {
         string_from_parts(data, len).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_types_decode_and_an_unknown_one_is_an_error() {
+        for (code, target) in [
+            (0, GraphTargetType::None),
+            (1, GraphTargetType::Record),
+            (2, GraphTargetType::Object),
+            (3, GraphTargetType::ObjectChunk),
+            (4, GraphTargetType::Vector),
+            (5, GraphTargetType::Entity),
+            (6, GraphTargetType::Fact),
+            (7, GraphTargetType::Concept),
+            (8, GraphTargetType::External),
+        ] {
+            assert_eq!(GraphTargetType::from_c(code), Ok(target));
+            assert_eq!(target.to_c(), code);
+        }
+        assert_eq!(
+            GraphTargetType::from_c(77),
+            Err(Error::unknown_code("graph target type", 77))
+        );
     }
 }

@@ -10,6 +10,16 @@ pub enum Step {
     Done,
 }
 
+impl Step {
+    pub(crate) fn from_raw(code: i32) -> Result<Self> {
+        match code {
+            zova_sys::ZOVA_STEP_ROW => Ok(Self::Row),
+            zova_sys::ZOVA_STEP_DONE => Ok(Self::Done),
+            _ => Err(Error::unknown_code("step result", code)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnType {
     Integer,
@@ -17,6 +27,19 @@ pub enum ColumnType {
     Text,
     Blob,
     Null,
+}
+
+impl ColumnType {
+    pub(crate) fn from_raw(code: i32) -> Result<Self> {
+        match code {
+            zova_sys::ZOVA_COLUMN_INTEGER => Ok(Self::Integer),
+            zova_sys::ZOVA_COLUMN_FLOAT => Ok(Self::Float),
+            zova_sys::ZOVA_COLUMN_TEXT => Ok(Self::Text),
+            zova_sys::ZOVA_COLUMN_BLOB => Ok(Self::Blob),
+            zova_sys::ZOVA_COLUMN_NULL => Ok(Self::Null),
+            _ => Err(Error::unknown_code("column type", code)),
+        }
+    }
 }
 
 pub struct Statement<'db> {
@@ -220,11 +243,7 @@ impl RawStatement {
             out_result: &mut result,
         };
         self.status(unsafe { zova_sys::zova_statement_step(&request) })?;
-        match result {
-            zova_sys::ZOVA_STEP_ROW => Ok(Step::Row),
-            zova_sys::ZOVA_STEP_DONE => Ok(Step::Done),
-            _ => Err(Error::from_status(zova_sys::ZOVA_MISUSE, None)),
-        }
+        Step::from_raw(result)
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -272,14 +291,7 @@ impl RawStatement {
             out_type: &mut value,
         };
         self.status(unsafe { zova_sys::zova_statement_column_type(&request) })?;
-        match value {
-            zova_sys::ZOVA_COLUMN_INTEGER => Ok(ColumnType::Integer),
-            zova_sys::ZOVA_COLUMN_FLOAT => Ok(ColumnType::Float),
-            zova_sys::ZOVA_COLUMN_TEXT => Ok(ColumnType::Text),
-            zova_sys::ZOVA_COLUMN_BLOB => Ok(ColumnType::Blob),
-            zova_sys::ZOVA_COLUMN_NULL => Ok(ColumnType::Null),
-            _ => Err(Error::from_status(zova_sys::ZOVA_MISUSE, None)),
-        }
+        ColumnType::from_raw(value)
     }
 
     fn column_i64(&mut self, index: usize) -> Result<i64> {
@@ -374,4 +386,34 @@ fn checked_parameter_index(index: usize) -> Result<i32> {
         return Err(Error::from_status(zova_sys::ZOVA_INVALID_ARGUMENT, None));
     }
     checked_index(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_and_column_codes_decode_and_unknown_ones_are_errors() {
+        assert_eq!(Step::from_raw(1), Ok(Step::Row));
+        assert_eq!(Step::from_raw(2), Ok(Step::Done));
+        for code in [0, 77] {
+            assert_eq!(
+                Step::from_raw(code),
+                Err(Error::unknown_code("step result", code))
+            );
+        }
+        for (code, column) in [
+            (1, ColumnType::Integer),
+            (2, ColumnType::Float),
+            (3, ColumnType::Text),
+            (4, ColumnType::Blob),
+            (5, ColumnType::Null),
+        ] {
+            assert_eq!(ColumnType::from_raw(code), Ok(column));
+        }
+        assert_eq!(
+            ColumnType::from_raw(77),
+            Err(Error::unknown_code("column type", 77))
+        );
+    }
 }

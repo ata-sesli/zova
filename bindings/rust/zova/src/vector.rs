@@ -477,7 +477,7 @@ impl VectorMetric {
             zova_sys::ZOVA_VECTOR_METRIC_COSINE => Ok(Self::Cosine),
             zova_sys::ZOVA_VECTOR_METRIC_L2 => Ok(Self::L2),
             zova_sys::ZOVA_VECTOR_METRIC_DOT => Ok(Self::Dot),
-            _ => Err(Error::from_status(zova_sys::ZOVA_INVALID_ARGUMENT, None)),
+            _ => Err(Error::unknown_code("vector metric", metric)),
         }
     }
 }
@@ -496,7 +496,7 @@ impl VectorElementType {
             zova_sys::ZOVA_VECTOR_ELEMENT_TYPE_F32 => Ok(Self::F32),
             zova_sys::ZOVA_VECTOR_ELEMENT_TYPE_F16 => Ok(Self::F16),
             zova_sys::ZOVA_VECTOR_ELEMENT_TYPE_I8 => Ok(Self::I8),
-            _ => Err(Error::from_status(zova_sys::ZOVA_INVALID_ARGUMENT, None)),
+            _ => Err(Error::unknown_code("vector element type", element_type)),
         }
     }
 }
@@ -692,43 +692,50 @@ fn string_from_parts(data: *const c_char, len: usize) -> Result<String> {
 
 pub(crate) fn take_vector(vector: &mut zova_sys::zova_vector) -> Result<Vector> {
     let id = string_from_parts(vector.id, vector.id_len);
-    let values = match VectorElementType::from_c(vector.element_type)? {
-        VectorElementType::F32 => {
-            let values = if vector.f32_values.is_null() || vector.values_len == 0 {
-                Vec::new()
-            } else {
-                unsafe { std::slice::from_raw_parts(vector.f32_values, vector.values_len) }.to_vec()
-            };
-            VectorValuesOwned::F32(values)
-        }
-        VectorElementType::F16 => {
-            let values = if vector.f16_values.is_null() || vector.values_len == 0 {
-                Vec::new()
-            } else {
-                unsafe { std::slice::from_raw_parts(vector.f16_values, vector.values_len) }.to_vec()
-            };
-            VectorValuesOwned::F16(values)
-        }
-        VectorElementType::I8 => {
-            let values = if vector.i8_values.is_null() || vector.values_len == 0 {
-                Vec::new()
-            } else {
-                unsafe { std::slice::from_raw_parts(vector.i8_values, vector.values_len) }.to_vec()
-            };
-            VectorValuesOwned::I8(values)
-        }
-    };
+    let values =
+        VectorElementType::from_c(vector.element_type).map(|element_type| match element_type {
+            VectorElementType::F32 => {
+                let values = if vector.f32_values.is_null() || vector.values_len == 0 {
+                    Vec::new()
+                } else {
+                    unsafe { std::slice::from_raw_parts(vector.f32_values, vector.values_len) }
+                        .to_vec()
+                };
+                VectorValuesOwned::F32(values)
+            }
+            VectorElementType::F16 => {
+                let values = if vector.f16_values.is_null() || vector.values_len == 0 {
+                    Vec::new()
+                } else {
+                    unsafe { std::slice::from_raw_parts(vector.f16_values, vector.values_len) }
+                        .to_vec()
+                };
+                VectorValuesOwned::F16(values)
+            }
+            VectorElementType::I8 => {
+                let values = if vector.i8_values.is_null() || vector.values_len == 0 {
+                    Vec::new()
+                } else {
+                    unsafe { std::slice::from_raw_parts(vector.i8_values, vector.values_len) }
+                        .to_vec()
+                };
+                VectorValuesOwned::I8(values)
+            }
+        });
     unsafe {
         zova_sys::zova_vector_free(vector);
     }
-    Ok(Vector { id: id?, values })
+    Ok(Vector {
+        id: id?,
+        values: values?,
+    })
 }
 
 pub(crate) fn take_search_results(
     results: &mut zova_sys::zova_vector_search_results,
 ) -> Result<Vec<VectorSearchResult>> {
     let items = if results.items.is_null() || results.len == 0 {
-        Vec::new()
+        Ok(Vec::new())
     } else {
         unsafe { std::slice::from_raw_parts(results.items, results.len) }
             .iter()
@@ -738,27 +745,28 @@ pub(crate) fn take_search_results(
                     distance: item.distance,
                 })
             })
-            .collect::<Result<Vec<_>>>()?
+            .collect()
     };
     unsafe {
         zova_sys::zova_vector_search_results_free(results);
     }
-    Ok(items)
+    items
+}
+
+fn collection_info(info: &zova_sys::zova_vector_collection_info) -> Result<VectorCollectionInfo> {
+    Ok(VectorCollectionInfo {
+        name: string_from_parts(info.name, info.name_len)?,
+        dimensions: info.dimensions,
+        metric: VectorMetric::from_c(info.metric)?,
+        element_type: VectorElementType::from_c(info.element_type)?,
+        vector_count: info.vector_count,
+    })
 }
 
 pub(crate) fn take_collection_info(
     info: &mut zova_sys::zova_vector_collection_info,
 ) -> Result<VectorCollectionInfo> {
-    let name = string_from_parts(info.name, info.name_len);
-    let metric = VectorMetric::from_c(info.metric);
-    let element_type = VectorElementType::from_c(info.element_type);
-    let out = Ok(VectorCollectionInfo {
-        name: name?,
-        dimensions: info.dimensions,
-        metric: metric?,
-        element_type: element_type?,
-        vector_count: info.vector_count,
-    });
+    let out = collection_info(info);
     unsafe {
         zova_sys::zova_vector_collection_info_free(info);
     }
@@ -769,23 +777,65 @@ pub(crate) fn take_collection_list(
     list: &mut zova_sys::zova_vector_collection_list,
 ) -> Result<Vec<VectorCollectionInfo>> {
     let items = if list.items.is_null() || list.len == 0 {
-        Vec::new()
+        Ok(Vec::new())
     } else {
         unsafe { std::slice::from_raw_parts(list.items, list.len) }
             .iter()
-            .map(|item| {
-                Ok(VectorCollectionInfo {
-                    name: string_from_parts(item.name, item.name_len)?,
-                    dimensions: item.dimensions,
-                    metric: VectorMetric::from_c(item.metric)?,
-                    element_type: VectorElementType::from_c(item.element_type)?,
-                    vector_count: item.vector_count,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?
+            .map(collection_info)
+            .collect()
     };
     unsafe {
         zova_sys::zova_vector_collection_list_free(list);
     }
-    Ok(items)
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_codes_decode_and_unknown_ones_are_errors() {
+        for (code, metric) in [
+            (0, VectorMetric::Cosine),
+            (1, VectorMetric::L2),
+            (2, VectorMetric::Dot),
+        ] {
+            assert_eq!(VectorMetric::from_c(code), Ok(metric));
+        }
+        assert_eq!(
+            VectorMetric::from_c(77),
+            Err(Error::unknown_code("vector metric", 77))
+        );
+        for (code, element_type) in [
+            (0, VectorElementType::F32),
+            (1, VectorElementType::F16),
+            (2, VectorElementType::I8),
+        ] {
+            assert_eq!(VectorElementType::from_c(code), Ok(element_type));
+        }
+        assert_eq!(
+            VectorElementType::from_c(77),
+            Err(Error::unknown_code("vector element type", 77))
+        );
+    }
+
+    /// An entry with an unknown code fails its list: the list never gets
+    /// shorter.
+    #[test]
+    fn a_collection_with_an_unknown_code_fails_the_list() {
+        let mut items = [0, 77].map(|metric| zova_sys::zova_vector_collection_info {
+            name: std::ptr::null_mut(),
+            name_len: 0,
+            dimensions: 3,
+            metric,
+            element_type: 0,
+            vector_count: 0,
+        });
+        let infos: Result<Vec<_>> = items.iter().map(collection_info).collect();
+        assert_eq!(infos, Err(Error::unknown_code("vector metric", 77)));
+        items[1].metric = 2;
+        let infos: Result<Vec<_>> = items.iter().map(collection_info).collect();
+        assert_eq!(infos.unwrap().len(), 2);
+    }
 }

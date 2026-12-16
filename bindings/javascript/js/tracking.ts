@@ -1,3 +1,5 @@
+import type { UnknownName } from "./errors.js";
+
 /** A key or row value: null, a 64-bit integer, a float, text or bytes. */
 export type TrackingValue = bigint | number | string | Uint8Array | null;
 
@@ -34,7 +36,7 @@ export interface TrackingReadOptions {
 }
 
 /** Why a consumer expired. */
-export type TrackingExpiryName = "key_budget" | "byte_budget" | "lag_limit" | "lease";
+export type TrackingExpiryName = "key_budget" | "byte_budget" | "lag_limit" | "lease" | UnknownName;
 
 /** One changed key at the revision of its latest change. */
 export interface TrackingEntry {

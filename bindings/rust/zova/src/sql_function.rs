@@ -239,7 +239,12 @@ fn sql_values(raw: &[zova_sys::zova_sql_value]) -> std::result::Result<Vec<SqlVa
                         .map_err(|_| format!("SQL function argument {index} is not valid UTF-8"))?,
                 ),
                 zova_sys::ZOVA_SQL_VALUE_BLOB => SqlValue::Blob(bytes()),
-                _ => SqlValue::Null,
+                zova_sys::ZOVA_SQL_VALUE_NULL => SqlValue::Null,
+                code => {
+                    return Err(format!(
+                        "SQL function argument {index} has unknown value type {code}"
+                    ))
+                }
             })
         })
         .collect()
@@ -282,4 +287,41 @@ fn sql_result(result: &SqlFunctionResult) -> zova_sys::zova_sql_result {
         }
     }
     raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn argument_types_decode_and_an_unknown_one_fails_the_call() {
+        let value = |value_type| zova_sys::zova_sql_value {
+            value_type,
+            int64_value: 7,
+            double_value: 0.5,
+            data: c"ab".as_ptr().cast(),
+            data_len: 2,
+        };
+        let raw = [
+            value(zova_sys::ZOVA_SQL_VALUE_NULL),
+            value(zova_sys::ZOVA_SQL_VALUE_INTEGER),
+            value(zova_sys::ZOVA_SQL_VALUE_FLOAT),
+            value(zova_sys::ZOVA_SQL_VALUE_TEXT),
+            value(zova_sys::ZOVA_SQL_VALUE_BLOB),
+        ];
+        assert_eq!(
+            sql_values(&raw).unwrap(),
+            [
+                SqlValue::Null,
+                SqlValue::Integer(7),
+                SqlValue::Float(0.5),
+                SqlValue::Text("ab"),
+                SqlValue::Blob(b"ab"),
+            ]
+        );
+        assert_eq!(
+            sql_values(&[value(1), value(77)]).unwrap_err(),
+            "SQL function argument 1 has unknown value type 77"
+        );
+    }
 }

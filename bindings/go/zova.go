@@ -16,6 +16,8 @@ package zova
 */
 import "C"
 
+import "fmt"
+
 // Status is a Zova C ABI status code.
 type Status int
 
@@ -136,9 +138,12 @@ const (
 )
 
 // FormatCompatibilityName returns the stable machine-readable name shared by
-// every Zova binding.
+// every Zova binding, or "unknown(N)" for a value that is none of the
+// constants.
 func FormatCompatibilityName(compatibility FormatCompatibility) string {
 	switch compatibility {
+	case FormatCurrent:
+		return "current"
 	case FormatMigratable:
 		return "migratable"
 	case FormatUnsupportedLegacy:
@@ -146,7 +151,7 @@ func FormatCompatibilityName(compatibility FormatCompatibility) string {
 	case FormatUnsupportedFuture:
 		return "unsupported_future"
 	default:
-		return "current"
+		return fmt.Sprintf("unknown(%d)", int(compatibility))
 	}
 }
 

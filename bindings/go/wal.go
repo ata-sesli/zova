@@ -6,7 +6,10 @@ package zova
 */
 import "C"
 
-import "unsafe"
+import (
+	"fmt"
+	"unsafe"
+)
 
 // CheckpointMode is the SQLite WAL checkpoint mode for Checkpoint. The zero
 // value is CheckpointPassive.
@@ -40,7 +43,7 @@ const (
 )
 
 // String returns the name shared by every Zova binding: "cwal" or
-// "plain_wal".
+// "plain_wal", or "unknown(N)" for a value that is neither.
 func (protocol CommitProtocol) String() string {
 	switch protocol {
 	case CommitProtocolCWAL:
@@ -48,7 +51,7 @@ func (protocol CommitProtocol) String() string {
 	case CommitProtocolPlainWAL:
 		return "plain_wal"
 	default:
-		return "unknown"
+		return fmt.Sprintf("unknown(%d)", uint32(protocol))
 	}
 }
 
@@ -115,7 +118,7 @@ func (db *DB) CommitProtocol() (CommitProtocol, error) {
 	if err != nil {
 		return 0, err
 	}
-	return CommitProtocol(out), nil
+	return decodeCommitProtocol(uint32(out))
 }
 
 // IsReadOnly reports whether this handle cannot write: it was opened

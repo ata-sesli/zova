@@ -1,12 +1,12 @@
 import native = require("../index.js");
 
-import { normalizeNativeError } from "./errors.js";
+import { normalizeNativeError, type UnknownName } from "./errors.js";
 
 /** The stage of a backup, compact, or migration; fixes the unit of `done` and `total`. */
-export type ProgressPhase = "copy" | "migrate" | "verify" | "publish";
+export type ProgressPhase = "copy" | "migrate" | "verify" | "publish" | UnknownName;
 
 /** The member file a copy or migrate event refers to. */
-export type ProgressMember = "main" | "object_store" | "vector_store" | "graph_store";
+export type ProgressMember = "main" | "object_store" | "vector_store" | "graph_store" | UnknownName;
 
 /**
  * One progress event. `copy` counts SQLite pages, `migrate` format steps,

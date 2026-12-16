@@ -116,9 +116,13 @@ func ProbeFormat(path string) (FormatInfo, error) {
 	if status != C.ZOVA_OK {
 		return FormatInfo{}, statusWithMessage(status, takeMessage(message))
 	}
+	compatibility, err := decodeFormatCompatibility(int(outInfo.compatibility))
+	if err != nil {
+		return FormatInfo{}, err
+	}
 	return FormatInfo{
 		FormatVersion: uint32(outInfo.format_version),
-		Compatibility: FormatCompatibility(outInfo.compatibility),
+		Compatibility: compatibility,
 	}, nil
 }
 
