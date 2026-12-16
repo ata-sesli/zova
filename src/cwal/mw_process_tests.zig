@@ -2897,6 +2897,138 @@ fn pinLocks(s: *Scenario) !void {
 }
 
 // ---------------------------------------------------------------------------
+// E: fence recovery of a WAL it emptied before (#416)
+// ---------------------------------------------------------------------------
+
+/// Commit t2 on m1 from `d`, so m1's WAL holds a commit. `restart`: and
+/// checkpoint it, so that the next commit restarts the WAL.
+fn fillWal(s: *Scenario, d: *Proc, restart: bool) !void {
+    _ = d.begin(2, 0, 2, 'd');
+    _ = d.put(1, 0);
+    s.note("t2 commit: {?s}", .{d.commit(15_000)});
+    if (restart) s.note("m1 checkpoint: {?s}", .{d.call("ckpt 1", .{})});
+    const w = try WalIndex.of(s, "before t1");
+    if (w.mx == 0 or (restart and w.backfill != w.mx)) s.violation("HARNESS m1's WAL is not as wanted", .{});
+}
+
+/// d, with the fence recovered, sees `before` on every member, commits on
+/// all of them, and a new handle sees that commit.
+fn recoveredAll(s: *Scenario, d: *Proc, before: *const View) !void {
+    const res = d.begin(5, 0, 7, 'd');
+    s.note("d begin: {?s}", .{res});
+    if (!isOk(res)) s.violation("EMPTY the last recovery: {?s}", .{res});
+    d.abort();
+    expectView(s, d, "after the recovery", before);
+    _ = d.begin(6, 0, 7, 'd');
+    for (0..3) |m| _ = d.put(m, 0);
+    const done = d.commit(15_000);
+    s.note("t6 commit: {?s}", .{done});
+    if (!isOk(done)) s.violation("EMPTY the next write: {?s}", .{done});
+    const after = d.read();
+    s.note("d reads: {?s}", .{after});
+    if (!isOk(after) or eq(after, before.slice())) s.violation("EMPTY d after its write: {?s}", .{after});
+    const n = try s.proc("n", .{ .wait_ms = 500 });
+    const fresh = n.read();
+    s.note("n reads: {?s}", .{fresh});
+    if (fresh == null or after == null or !std.mem.eql(u8, fresh.?, after.?)) s.violation("EMPTY a new handle reads {?s}, want {?s}", .{ fresh, after });
+}
+
+/// E1: t1, whose commit restarted m1's WAL, dies at `kill`. `deaths`: each
+/// recoverer in turn dies at its point. Every state between is read as the
+/// cut before t1, and the last recovery leaves it on every member. A read
+/// makes SQLite rebuild a wal-index whose header copies differ: without
+/// `reads` the next recoverer finds them as they were left. t1 killed at
+/// "hdr-m1" leaves them so too: a read of u, which does not repair what it
+/// rebuilt, raises nBackfillAttempted, and recovery has to lower it.
+fn recoveredAgain(comptime kill: [:0]const u8, comptime deaths: []const [:0]const u8, comptime reads: bool) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", kill }} });
+            const rebuilt = comptime std.mem.eql(u8, kill, "hdr-m1");
+            const d = try s.proc("d", .{ .wait_ms = 1000 });
+            const u = if (rebuilt) try s.proc("u", .{ .wait_ms = 300, .env = unhealed }) else d;
+            var w: [deaths.len]*Proc = undefined;
+            const labels = [_][:0]const u8{ "w", "x", "y" };
+            inline for (deaths, 0..) |point, i| w[i] = try s.proc(labels[i], .{ .env = &.{.{ "CWAL_KILL", point }} });
+            try fillWal(s, d, true);
+            const before = View.of(d.read());
+            _ = a.begin(1, 0, 7, 'd');
+            for (0..3) |m| _ = a.put(m, 0);
+            s.note("t1 commit: {?s}", .{a.commit(3000)});
+            a.kill();
+            if (rebuilt) s.note("u reads: {?s}", .{u.read()});
+            const left = try WalIndex.of(s, "after t1 died");
+            if (rebuilt and left.attempted == 0) s.violation("HARNESS the wal-index was not rebuilt", .{});
+            for (w, deaths) |p, point| {
+                const res = p.begin(4, 0, 2, 'd');
+                s.note("{s} begin, to die at {s}: {?s}", .{ p.label, point, res });
+                if (res != null) s.violation("HARNESS {s} did not die at {s}: {?s}", .{ p.label, point, res });
+                p.kill();
+                s.note("m1's WAL: {d} bytes", .{walSize(s, 1)});
+                _ = try WalIndex.of(s, "after that death");
+                if (reads) expectView(s, d, "between the recoveries", &before);
+            }
+            try recoveredAll(s, d, &before);
+        }
+    }.run;
+}
+
+/// E2: t1's first WAL sync fails, and it dies once its rollback has emptied
+/// m1's WAL, which t1 had restarted.
+fn discardDied(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{
+        .{ "CWAL_FAIL_TAG", "sync-wal" },        .{ "CWAL_FAIL_AT", "1" },
+        .{ "CWAL_CRASH_TAG", "rollback-fsync" }, .{ "CWAL_CRASH_AT", "1" },
+    } });
+    const d = try s.proc("d", .{ .wait_ms = 1000 });
+    try fillWal(s, d, true);
+    const before = View.of(d.read());
+    _ = a.begin(1, 0, 6, 'd');
+    _ = a.put(1, 0);
+    _ = a.put(2, 0);
+    const res = a.commit(3000);
+    s.note("t1 commit: {?s}", .{res});
+    if (res != null) s.violation("HARNESS t1 did not die: {?s}", .{res});
+    a.kill();
+    s.note("m1's WAL: {d} bytes", .{walSize(s, 1)});
+    _ = try WalIndex.of(s, "after t1 died");
+    try recoveredAll(s, d, &before);
+}
+
+/// E3: no live handle has m1 mapped, and an outside connection empties its
+/// WAL, which had a commit before t1. `numbered`: t1 is a commit on two
+/// members that died before it published m1; nothing of it was copied, but
+/// the WAL was not emptied by the set. Otherwise t1 is on m1 alone, failed,
+/// and could not be discarded: it has no marker number, and the outside
+/// connection copied it. Recovery refuses both.
+fn emptiedOutside(comptime numbered: bool, comptime work: Work) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const a = try s.proc("a", .{ .env = if (numbered) &.{.{ "CWAL_KILL", "write-m1" }} else &.{
+                .{ "CWAL_FAIL_TAG", "sync-wal,rollback-truncate" }, .{ "CWAL_FAIL_AT", "1" }, .{ "CWAL_FAIL_STICKY", "1" },
+            } });
+            const d = try s.proc("d", .{ .wait_ms = 500 });
+            try fillWal(s, d, false);
+            const before = View.of(d.read());
+            s.note("d detaches m1: {?s}", .{d.call("away 1", .{})});
+            _ = a.begin(1, 0, if (numbered) 3 else 2, 'd');
+            if (numbered) _ = a.put(0, 0);
+            _ = a.put(1, 0);
+            s.note("t1 commit: {?s}", .{a.commit(3000)});
+            a.kill();
+            const rc = try workOutside(s, work);
+            if (rc != c.SQLITE_OK) s.violation("HARNESS the outside work returned {d}", .{rc});
+            s.note("m1's WAL: {d} bytes", .{walSize(s, 1)});
+            const res = d.begin(5, 0, 2, 'd');
+            s.note("d begin on m1: {?s}", .{res});
+            if (!eq(res, "err Protocol")) s.violation("EMPTY recovery did not refuse: {?s}", .{res});
+            d.kill();
+            if (numbered) try outsideClosed(s, &before, .recovers, false);
+        }
+    }.run;
+}
+
+// ---------------------------------------------------------------------------
 // X6: OCC progress under declared contention (#315 section 5)
 // ---------------------------------------------------------------------------
 
@@ -3627,6 +3759,49 @@ test "mw P3 outside work on a closed set with a torn commit (#416)" {
 
 test "mw P4 a transaction makes no call on SQLite's write lock (#416)" {
     try directed("P4 write lock calls", 3, pinLocks, &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-map-pin" }});
+}
+
+test "mw E1 recovery dies after it emptied a restarted WAL, and again (#416)" {
+    const forgets: []const Run = &.{.{ .mode = .declared, .mutate = "emptied-wal-unknown" }};
+    // t1 published m1, or died before that with its frames written.
+    inline for (.{ .{ "published", "write-m2" }, .{ "unpublished", "sync-m1" } }) |dead| {
+        const published = comptime std.mem.eql(u8, dead[0], "published");
+        const name = "E1 " ++ dead[0] ++ ", deaths at ";
+        try directed(name ++ "fence-truncated-m1", 3, recoveredAgain(dead[1], &.{"fence-truncated-m1"}, true), both, forgets);
+        // A third death at each step of the second recovery.
+        inline for (.{ "fence-reserved", "fence-truncated-m1", "fence-header-m1", "fence-member-m1" }) |third| {
+            // The unpublished part's header is already the one wanted.
+            if (comptime !published and std.mem.eql(u8, third, "fence-header-m1")) continue;
+            try directed(name ++ "fence-truncated-m1, " ++ third, 3, recoveredAgain(dead[1], &.{ "fence-truncated-m1", third }, true), &.{.declared}, &.{});
+        }
+        if (!published) continue;
+        // The second recovery finds the two header copies different, or the
+        // wal-index SQLite rebuilt from the emptied WAL.
+        const edited: []const Run = if (sqliteAsserts()) &.{.{ .mode = .declared, .mutate = "empty-cut-edited" }} else &.{};
+        try directed(name ++ "fence-header-m1, reads", 3, recoveredAgain(dead[1], &.{"fence-header-m1"}, true), both, edited);
+        inline for (.{ "fence-reserved", "fence-truncated-m1", "fence-header-m1", "fence-member-m1" }) |third|
+            try directed(name ++ "fence-header-m1, " ++ third, 3, recoveredAgain(dead[1], &.{ "fence-header-m1", third }, false), &.{.declared}, &.{});
+        inline for (.{ "fence-reserved", "fence-truncated-m1", "fence-member-m1" }) |third|
+            try directed(name ++ "fence-header-m1, reads, " ++ third, 3, recoveredAgain(dead[1], &.{ "fence-header-m1", third }, true), &.{.declared}, &.{});
+        try directed(name ++ "fence-member-m1, fence-member-m1", 3, recoveredAgain(dead[1], &.{ "fence-member-m1", "fence-member-m1" }, true), &.{.declared}, &.{});
+    }
+}
+
+test "mw E1 recovery of a restarted WAL dies as it lowers nBackfillAttempted (#416)" {
+    inline for (.{ .{ "attempted-m1", "attempted-m1" }, .{ "attempted-m1", "fence-truncated-m1" }, .{ "fence-truncated-m1", "attempted-m1" } }) |deaths|
+        try directed("E1 rebuilt, deaths at " ++ deaths[0] ++ ", " ++ deaths[1], 3, recoveredAgain("hdr-m1", &.{ deaths[0], deaths[1] }, false), &.{.declared}, &.{});
+}
+
+test "mw E2 a failed commit dies after it emptied a restarted WAL (#416)" {
+    try directed("E2 death in the rollback of a failed commit", 3, discardDied, both, &.{.{ .mode = .declared, .mutate = "emptied-wal-unknown" }});
+}
+
+test "mw E3 a WAL emptied from outside is not taken for one the set emptied (#416)" {
+    const trusted: []const Run = &.{.{ .mode = .declared, .mutate = "emptied-wal-trusted" }};
+    try directed("E3 a close, an unpublished part", 3, emptiedOutside(true, .close), &.{.declared}, trusted);
+    try directed("E3 a truncation, an unpublished part", 3, emptiedOutside(true, .truncate), &.{.declared}, trusted);
+    try directed("E3 a close, a failed commit on one member", 3, emptiedOutside(false, .close), &.{.declared}, trusted);
+    try directed("E3 a truncation, a failed commit on one member", 3, emptiedOutside(false, .truncate), &.{.declared}, trusted);
 }
 
 test "mw X6 occ progress under declared contention" {

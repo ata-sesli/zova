@@ -462,8 +462,8 @@ the errors above ("a commit from outside the protocol follows the torn one",
 reads that need that store return `Busy`. The other connection can still read
 its own rows with plain SQLite. The refusal is permanent, except when the
 other connection overwrote a part of the commit that had not been published
-yet: then closing every handle and opening the set again recovers it and keeps
-the other connection's rows. Opening the store in the `sqlite3` shell and
+yet, or emptied the WAL beside such a part: then closing every handle and
+opening the set again recovers it and keeps the other connection's rows. Opening the store in the `sqlite3` shell and
 closing it is enough to cause this, because it checkpoints.
 
 One case is not detected: a checkpoint by another connection that a power

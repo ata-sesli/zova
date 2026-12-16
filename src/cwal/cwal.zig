@@ -116,6 +116,10 @@ const wal_ckpt_lock = 1;
 /// copy and before recording that choice (nBackfillAttempted).
 const wal_read_lock0 = 3;
 const wal_header_size = 32;
+/// What the set leaves of a WAL it empties while a commit's window is open:
+/// its header, which SQLite takes for an empty WAL and never leaves alone
+/// itself (`rollBackMember`).
+const emptied_wal_size = wal_header_size;
 const wal_frame_header_size = 24;
 
 /// One-byte open-file-description (OFD) locks, the lock primitive of the
@@ -6120,7 +6124,7 @@ pub const Conn = struct {
         if (fd < 0) return;
         defer _ = sys.close(fd);
         const mx = hdrMx(&hdr);
-        var keep: i64 = 0;
+        var keep: i64 = emptied_wal_size;
         if (mx != 0) {
             var file_hdr: [wal_header_size]u8 = undefined;
             if (libc.pread(fd, &file_hdr, file_hdr.len, 0) != file_hdr.len or !std.mem.eql(u8, file_hdr[16..24], hdr[32..40])) return error.ProtocolViolation;
@@ -7135,7 +7139,14 @@ pub const Conn = struct {
                         for (&conn.cut[m], 0..) |*byte, i| byte.* = d.hdr[m][i];
                         var live: [48]u8 = undefined;
                         try conn.liveHeader(m, &live, held);
-                        if (!hdrSaltsEqual(&live, &conn.cut[m])) {
+                        if (!hdrSaltsEqual(&live, &conn.cut[m]) and hdrMx(&live) == 0 and !fault.mutated("empty-cut-edited")) {
+                            // Nothing is published in the WAL: the state
+                            // before the commit is the database file alone,
+                            // which the live header stands for. It can be
+                            // one SQLite rebuilt from an emptied WAL, which
+                            // has nothing of the saved one (#416).
+                            conn.cut[m] = live;
+                        } else if (!hdrSaltsEqual(&live, &conn.cut[m])) {
                             // The window's commit restarted the WAL (only
                             // after a full checkpoint): the state before it
                             // is the database file alone. Seal the edited
@@ -9176,7 +9187,7 @@ pub const Conn = struct {
                     rolled = false;
                     continue;
                 }
-                conn.rollBackMember(m, &saved[m], deadline) catch {
+                conn.rollBackMember(m, &saved[m], conn.marker_num, deadline) catch {
                     rolled = false;
                 };
             }
@@ -10083,7 +10094,7 @@ pub const Conn = struct {
         // 5. Torn: put each write member back at its saved header.
         for (0..max_members) |s| {
             if (rec.wmask & slotBit(s) == 0) continue;
-            try conn.rollBackMember(s, &saved[s], deadline);
+            try conn.rollBackMember(s, &saved[s], rec.num, deadline);
             test_delay.hitm("fence-member-m", s);
         }
         var voted: u32 = 0;
@@ -10112,11 +10123,17 @@ pub const Conn = struct {
 
     /// Fence recovery, torn: put member s back at the header its window
     /// saved, under the member's write exclusion (`walWriteLock`). Truncate the WAL to the saved
-    /// end (to 0 if the commit restarted the WAL), then write the saved
-    /// header, or the synthetic one (the restarted WAL's salts, mxFrame 0),
-    /// into both wal-index header copies as walIndexWriteHdr does. Readers
-    /// reading past the saved end are waited for first.
-    fn rollBackMember(conn: *Conn, s: usize, saved: *const [48]u8, deadline: u64) Error!void {
+    /// end (to its header alone if the commit restarted the WAL), then write
+    /// the saved header, or the synthetic one (the restarted WAL's salts,
+    /// mxFrame 0), into both wal-index header copies as walIndexWriteHdr
+    /// does. Readers reading past the saved end are waited for first.
+    ///
+    /// A WAL cut to its header proves that the set cut it, here or in
+    /// `discardUnpublished`: SQLite empties a WAL to 0 bytes or deletes it.
+    /// So a rollback that died after its truncation runs again the same way,
+    /// and a WAL that someone else emptied is refused (`num` is the
+    /// commit's marker number).
+    fn rollBackMember(conn: *Conn, s: usize, saved: *const [48]u8, num: u64, deadline: u64) Error!void {
         const now = monotonicNs();
         const f = try conn.walWriteLock(s, if (deadline > now) (deadline - now) / std.time.ns_per_ms else 0);
         const shm = shmOf(f) orelse return error.ProtocolViolation;
@@ -10128,11 +10145,33 @@ pub const Conn = struct {
         };
         var file_hdr: [wal_header_size]u8 = undefined;
         const got = if (fd >= 0) libc.pread(fd, &file_hdr, file_hdr.len, 0) else 0;
-        const same = got == file_hdr.len and std.mem.eql(u8, file_hdr[16..24], saved[32..40]);
+        if (got < 0) return error.Io;
+        const size = if (fd >= 0) fileSize(fd) orelse return error.Io else 0;
+        // The saved frames are still there.
+        const same = got == file_hdr.len and std.mem.eql(u8, file_hdr[16..24], saved[32..40]) and size >= frameEnd(saved);
         var target = saved.*;
-        if (!same and got == file_hdr.len) {
-            std.mem.writeInt(u32, target[16..20], 0, native_endian);
-            @memcpy(target[32..40], file_hdr[16..24]);
+        if (!same and !fault.mutated("emptied-wal-unknown")) {
+            var live: [48]u8 = undefined;
+            const empty = (readHeaderCopies(f, &live) orelse return error.ProtocolViolation) and hdrMx(&live) == 0;
+            // Nobody but the set was here, or the WAL was empty before the
+            // commit and stayed so. `outsideWork` has told apart a commit
+            // with a number that was checkpointed meanwhile; main is always
+            // mapped, and a standby's files refuse a plain connection.
+            const known = got == file_hdr.len or
+                (empty and hdrMx(saved) == 0 and (num != 0 or s == 0 or conn.replica));
+            if (!known and !fault.mutated("emptied-wal-trusted")) {
+                conn.log("fence member {d}: its WAL was emptied from outside the protocol", .{s});
+                last_recovery = "refused";
+                return error.ProtocolViolation;
+            }
+            if (empty) {
+                // Already the header of this state, and a reader's cut of it
+                // (`takeCut`).
+                target = live;
+            } else {
+                std.mem.writeInt(u32, target[16..20], 0, native_endian);
+                if (got == file_hdr.len) @memcpy(target[32..40], file_hdr[16..24]);
+            }
         }
         const target_mx = hdrMx(&target);
         // A connection outside the protocol may checkpoint at any time. Keep
@@ -10174,8 +10213,7 @@ pub const Conn = struct {
         }
         defer if (exclusive) ckptUnlock(f);
         if (fd >= 0) {
-            const keep = if (same) frameEnd(&target) else 0;
-            const size = fileSize(fd) orelse return error.Io;
+            const keep = if (target_mx != 0) frameEnd(&target) else emptied_wal_size;
             if (size > keep) {
                 try truncateDurably(fd, wal, keep, "fence");
                 conn.stats.discarded_bytes += @intCast(size - keep);
@@ -10200,6 +10238,7 @@ pub const Conn = struct {
         hdrSeal(&target);
         for (target, 0..) |byte, k| shm[48 + k] = byte;
         realMethods(f).xShmBarrier.?(f.real);
+        test_delay.hitm("fence-header-m", s);
         for (target, 0..) |byte, k| shm[k] = byte;
         realMethods(f).xShmBarrier.?(f.real);
     }
