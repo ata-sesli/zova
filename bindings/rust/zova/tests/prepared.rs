@@ -1,8 +1,10 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use zova::{
     is_definitely_not_prepared, CommitProtocol, Database, OpenOptions, PreparableScope,
-    PreparedDecision, PreparedMember, PreparedOutcome, PreparedToken, ReplicationOptions, Standby,
-    Status,
+    PreparedDecision, PreparedMember, PreparedOutcome, PreparedToken, Producer, ProducerOptions,
+    ReplicationOptions, Standby, StandbyPosition, Status,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -47,7 +49,6 @@ fn prepared_statuses_have_their_stable_values_and_names() {
             111,
             "ZOVA_PREPARED_MEMBER_CHANGED",
         ),
-        (Status::PrepareReplicated, 112, "ZOVA_PREPARE_REPLICATED"),
     ] {
         assert_eq!(status.raw(), code);
         assert_eq!(Status::from_raw(code), status);
@@ -173,28 +174,68 @@ fn prepare_resolve_forget_and_the_busy_points() {
     assert_eq!(unknown.outcome, PreparedOutcome::Unknown);
     assert_eq!(unknown.token, PreparedToken::Unavailable);
 
-    // A replication-enabled set refuses.
-    assert_eq!(
-        db.begin_preparable(&main_scope()).unwrap_err().status(),
-        Some(Status::PrepareReplicated)
-    );
+    // A prepare on the replicating set has a token too.
+    let replicated = [0x53u8; 16];
+    db.begin_preparable(&main_scope()).unwrap();
+    db.exec("insert into t values (4)").unwrap();
+    let token = db.prepare_transaction(&replicated).unwrap();
+    assert!(token.token().is_some());
+    let resolved = db
+        .resolve_prepared(&replicated, PreparedDecision::Abort)
+        .unwrap();
+    assert_eq!(resolved.outcome, PreparedOutcome::Aborted);
+    assert!(resolved.recorded);
+    assert!(resolved.token.token().is_some());
 }
 
-/// A package build refuses prepared transactions on a replication-enabled
-/// set and a standby, and an enable over an outstanding prepare, whatever
-/// the environment says (#416): the engine's test-only bypass is not in it.
-#[test]
-fn replicated_prepares_stay_refused_with_every_bypass_candidate_set() {
-    // Nextest runs each test in a process of its own.
-    std::env::set_var("CWAL_MUTATE", "prep-replicated-ok");
-    for name in [
-        "REPLICATED_PREPARES_BYPASS",
-        "CWAL_REPLICATED_PREPARES_BYPASS",
-        "ZOVA_REPLICATED_PREPARES_BYPASS",
-    ] {
-        std::env::set_var(name, "1");
+/// Run a producer until the source's history has `open` prepared records,
+/// then ship every envelope after `from` and apply it. Returns the last one.
+fn cut_and_ship(
+    path: &std::path::Path,
+    db: &mut Database,
+    standby: &Standby,
+    from: u64,
+    open: u32,
+) -> u64 {
+    let producer = Arc::new(
+        Producer::open(
+            path,
+            ProducerOptions {
+                min_cut_interval_ms: 5,
+            },
+        )
+        .unwrap(),
+    );
+    let runner = {
+        let producer = Arc::clone(&producer);
+        std::thread::spawn(move || producer.run())
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db.replication_status().unwrap().open_prepared_records != open
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
     }
-    let path = temp_path("exposure");
+    producer.stop();
+    runner.join().unwrap().unwrap();
+    assert_eq!(db.replication_status().unwrap().open_prepared_records, open);
+    let last = db.history_position().unwrap();
+    assert!(last.k > from);
+    for k in from + 1..=last.k {
+        standby
+            .receive(&db.read_envelope(&last.history_id, k).unwrap())
+            .unwrap();
+    }
+    standby.apply(0).unwrap();
+    last.k
+}
+
+/// Prepared transactions with replication through this package (#418): an
+/// enable over an outstanding prepare, a prepare and its resolution on the
+/// replicating set, and a standby that follows both and refuses its own.
+#[test]
+fn prepares_replicate_and_a_standby_refuses_them() {
+    let path = temp_path("replicated");
     let mut db = Database::create(&path).unwrap();
     db.exec("create table t(x)").unwrap();
     match db.begin_preparable(&main_scope()) {
@@ -206,32 +247,67 @@ fn replicated_prepares_stay_refused_with_every_bypass_candidate_set() {
         other => other.unwrap(),
     }
     db.exec("insert into t values (1)").unwrap();
-    let xid = [0x51; 16];
-    db.prepare_transaction(&xid).unwrap();
+    let earlier = [0x51; 16];
     assert_eq!(
-        db.enable_replication(ReplicationOptions::default())
-            .unwrap_err()
-            .status(),
-        Some(Status::Misuse)
-    );
-    db.resolve_prepared(&xid, PreparedDecision::Commit).unwrap();
-    db.enable_replication(ReplicationOptions::default())
-        .unwrap();
-    assert_eq!(
-        db.begin_preparable(&main_scope()).unwrap_err().status(),
-        Some(Status::PrepareReplicated)
+        db.prepare_transaction(&earlier).unwrap(),
+        PreparedToken::NotReplicated
     );
 
-    let bootstrap = temp_path("exposure-bootstrap");
-    let standby_path = temp_path("exposure-standby");
-    db.export_bootstrap(&bootstrap, None).unwrap();
+    // The enable keeps it prepared; it resolves in the new history.
+    db.enable_replication(ReplicationOptions::default().min_cut_interval_ms(5))
+        .unwrap();
+    assert_eq!(
+        db.prepared_outcome(&earlier).unwrap(),
+        PreparedOutcome::Prepared
+    );
+    assert_eq!(count(&mut db), 0);
+    let resolved = db
+        .resolve_prepared(&earlier, PreparedDecision::Commit)
+        .unwrap();
+    assert_eq!(resolved.outcome, PreparedOutcome::Committed);
+    assert!(resolved.recorded);
+    let history = db.history_position().unwrap().history_id;
+    let token = resolved.token.token().expect("an available token");
+    assert_eq!(token.position().unwrap().history_id, history);
+    assert_eq!(count(&mut db), 1);
+
+    let bootstrap = temp_path("replicated-bootstrap");
+    let standby_path = temp_path("replicated-standby");
+    let exported = db.export_bootstrap(&bootstrap, Some("s1")).unwrap();
     Standby::create(&standby_path, &bootstrap).unwrap();
     let standby = Standby::open(&standby_path).unwrap();
     assert_eq!(standby.open_prepared_records().unwrap(), 0);
+
+    // Prepared on the source: a token of its own, and one open record on
+    // both sides once it is cut and shipped.
+    let xid = [0x52; 16];
+    db.begin_preparable(&main_scope()).unwrap();
+    db.exec("insert into t values (2)").unwrap();
+    let prepared = db.prepare_transaction(&xid).unwrap();
+    let token = prepared.token().expect("an available token");
+    assert_eq!(token.position().unwrap().history_id, history);
+    let shipped = cut_and_ship(&path, &mut db, &standby, exported.k, 1);
+    assert_eq!(standby.open_prepared_records().unwrap(), 1);
+    assert!(standby
+        .wait(&token, StandbyPosition::Applied, Some(Duration::ZERO))
+        .unwrap());
+
+    // Refused while it is outstanding, which changes nothing.
+    assert_eq!(
+        db.disable_replication().unwrap_err().status(),
+        Some(Status::Busy)
+    );
+    assert_eq!(
+        db.remint_history().unwrap_err().status(),
+        Some(Status::Misuse)
+    );
+    assert_eq!(
+        db.prepared_outcome(&xid).unwrap(),
+        PreparedOutcome::Prepared
+    );
+
+    // A standby refuses a prepare of its own.
     drop(standby);
-    let status = db.replication_status().unwrap();
-    assert_eq!(status.open_prepared_records, 0);
-    assert_eq!(status.retired_prepared_sidecars, 0);
     let mut reader = Database::open_with_options(
         &standby_path,
         OpenOptions {
@@ -240,8 +316,29 @@ fn replicated_prepares_stay_refused_with_every_bypass_candidate_set() {
         },
     )
     .unwrap();
-    assert_eq!(
-        reader.begin_preparable(&main_scope()).unwrap_err().status(),
-        Some(Status::ReplicationStandby)
-    );
+    let refused = reader.begin_preparable(&main_scope()).unwrap_err();
+    assert_eq!(refused.status(), Some(Status::ReplicationStandby));
+    assert!(is_definitely_not_prepared(&refused));
+    assert_eq!(count(&mut reader), 1);
+    drop(reader);
+
+    let resolved = db.resolve_prepared(&xid, PreparedDecision::Commit).unwrap();
+    assert_eq!(resolved.outcome, PreparedOutcome::Committed);
+    let token = resolved.token.token().expect("an available token");
+    let standby = Standby::open(&standby_path).unwrap();
+    cut_and_ship(&path, &mut db, &standby, shipped, 0);
+    assert_eq!(standby.open_prepared_records().unwrap(), 0);
+    assert!(standby
+        .wait(&token, StandbyPosition::Applied, Some(Duration::ZERO))
+        .unwrap());
+    drop(standby);
+    let mut reader = Database::open_with_options(
+        &standby_path,
+        OpenOptions {
+            read_only: true,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(count(&mut reader), 2);
 }

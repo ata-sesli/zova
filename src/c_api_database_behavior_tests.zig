@@ -61,6 +61,13 @@ test "c abi status names and versions are stable" {
     try std.testing.expectEqualStrings("ZOVA_UNKNOWN_STATUS", std.mem.span(zova_status_name(-1)));
 }
 
+test "c abi status 112 is reserved: no status uses it and it reads as unknown" {
+    for (std.enums.values(zova_status)) |status| {
+        try std.testing.expect(@backingInt(status) != 112);
+    }
+    try std.testing.expectEqualStrings("ZOVA_UNKNOWN_STATUS", std.mem.span(zova_status_name(112)));
+}
+
 test "c abi probe and migrate validate pointers paths flags and zero output" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

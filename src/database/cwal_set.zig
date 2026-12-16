@@ -1643,21 +1643,6 @@ pub const Step = enum {
 /// Test builds only: stop the next transition after this step.
 pub var test_stop: ?Step = null;
 
-/// Whether the refusals that R5 (#418) lifts hold: preparing on a
-/// replication-enabled set, and enabling replication over outstanding
-/// prepares. Always true outside the replicated-prepare tests
-/// (`cwal.replicatedPreparesOption`, #416).
-pub fn refusesReplicatedPrepares() bool {
-    if (comptime available and cwal.replicatedPreparesOption()) return !replicatedPreparesBypass();
-    return true;
-}
-
-/// Compiled only with the bypass. scripts/check-generated-c.sh looks for
-/// its name in the generated C, where it must not be.
-noinline fn replicatedPreparesBypass() bool {
-    return true;
-}
-
 /// `Misuse`, with a detail naming how many, while the set has a prepared
 /// transaction outstanding: a hold or a live sidecar (#401).
 pub fn refuseOutstandingPrepares(conn: *Conn, comptime what: []const u8) Error!void {
@@ -1782,7 +1767,7 @@ pub const PreparedToken = union(PreparedTokenState) {
 pub const PreparedResolution = struct {
     outcome: PreparedOutcome,
     recorded: bool,
-    token: PreparedToken = .not_replicated,
+    token: PreparedToken,
 };
 
 /// `xid`'s outcome (`cwal.Conn.lookupOutcome`), in autocommit. `Busy` while
@@ -2105,9 +2090,6 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
         .interrupted => try rollBackReplication(conn, db),
         .disabled => {},
     }
-    // Until roadmap item R5, replication carries no prepared transaction
-    // (#401, decisions 7.6).
-    if (refusesReplicatedPrepares()) try refuseOutstandingPrepares(conn, "replication cannot be enabled");
     try checkOutstandingPrepares(conn);
     // Retired sidecars of an earlier history (#411).
     cwal.Conn.removeRetired(conn.paths[0]);
@@ -2688,8 +2670,8 @@ pub fn remintHistory(conn: *Conn, db: *sqlite.Database) Error!void {
     if (conn.role != .writer) return error.ReadOnly;
     if (conn.repl == null) return error.Misuse;
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.ObjectTransactionActive;
-    // As an enable (#401): a re-mint is refused while a prepared
-    // transaction is outstanding (#402). Checked before the hold, which a
+    // A re-mint is refused while a prepared transaction is outstanding
+    // (#402). Checked before the hold, which a
     // prepare's held members would make `Busy`, and again with the set
     // alone.
     const refuse = !mutated("remint-prepares-ok");
@@ -2838,8 +2820,9 @@ pub fn commitToken(conn: *Conn) Error!HistoryPosition {
 }
 
 /// Disable replication on the set this writer handle has open, while no
-/// other handle has it open (`Busy` otherwise): `rollBackReplication` under
-/// `-alive` held exclusively. Nothing to do on a disabled set.
+/// other handle has it open and no prepared transaction is outstanding
+/// (`Busy` otherwise): `rollBackReplication` under `-alive` held
+/// exclusively. Nothing to do on a disabled set.
 pub fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.role != .writer) return error.ReadOnly;

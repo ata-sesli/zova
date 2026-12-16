@@ -1527,9 +1527,9 @@ test "public prepared transactions: prepare, outcome, list, resolve with retries
     try std.testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(xid));
     // Resolution: recorded once; a repeat and the opposite decision return
     // the recorded outcome.
-    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .committed, .recorded = true }, try db.resolvePrepared(xid, .commit));
-    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .committed, .recorded = false }, try db.resolvePrepared(xid, .commit));
-    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .committed, .recorded = false }, try db.resolvePrepared(xid, .abort));
+    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .committed, .recorded = true, .token = .not_replicated }, try db.resolvePrepared(xid, .commit));
+    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .committed, .recorded = false, .token = .not_replicated }, try db.resolvePrepared(xid, .commit));
+    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .committed, .recorded = false, .token = .not_replicated }, try db.resolvePrepared(xid, .abort));
     try std.testing.expectEqual(@as(i64, 1), try countRows(&db));
     try std.testing.expect(try subscription.tryReceive(gpa) == null);
     // A recorded id is in use, and the transaction ended.
@@ -1539,8 +1539,8 @@ test "public prepared transactions: prepare, outcome, list, resolve with retries
     // An abort: nothing applied.
     const aborted: zova.PreparedXid = @splat(0x52);
     try preparePublic(&db, aborted, 3);
-    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .aborted, .recorded = true }, try db.resolvePrepared(aborted, .abort));
-    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .aborted, .recorded = false }, try db.resolvePrepared(aborted, .commit));
+    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .aborted, .recorded = true, .token = .not_replicated }, try db.resolvePrepared(aborted, .abort));
+    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .aborted, .recorded = false, .token = .not_replicated }, try db.resolvePrepared(aborted, .commit));
     try std.testing.expectEqual(@as(i64, 2), try countRows(&db));
     // Forget: the outcome goes, the id reads unknown.
     try std.testing.expect(try db.forgetPrepared(xid));
@@ -1548,7 +1548,7 @@ test "public prepared transactions: prepare, outcome, list, resolve with retries
     try std.testing.expectEqual(zova.PreparedOutcome.unknown, try db.preparedOutcome(xid));
     // An unknown id records nothing.
     const never: zova.PreparedXid = @splat(0x53);
-    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .unknown, .recorded = false }, try db.resolvePrepared(never, .commit));
+    try std.testing.expectEqual(zova.PreparedResolution{ .outcome = .unknown, .recorded = false, .token = .not_replicated }, try db.resolvePrepared(never, .commit));
     try std.testing.expectEqual(zova.PreparedOutcome.unknown, try db.preparedOutcome(never));
     // Argument and state errors.
     const zero: zova.PreparedXid = @splat(0);
@@ -1643,7 +1643,7 @@ test "public prepared transactions: a failed prepare that may be durable is foun
         clearHooks();
         try std.testing.expect(failed != null);
         // Not one of the errors that mean nothing was prepared.
-        for ([_]anyerror{ error.InvalidArgument, error.Misuse, error.ReadOnly, error.Busy, error.Conflict, error.PreparedIdInUse, error.PrepareReplicated, error.ReplicationStandby }) |definite| {
+        for ([_]anyerror{ error.InvalidArgument, error.Misuse, error.ReadOnly, error.Busy, error.Conflict, error.PreparedIdInUse, error.ReplicationStandby }) |definite| {
             try std.testing.expect(failed.? != definite);
         }
     }
@@ -1674,7 +1674,7 @@ test "public prepared transactions: a failed prepare that may be durable is foun
     }
 }
 
-test "public prepared transactions: refused on read-only handles, plain WAL and replication-enabled sets; mutations prep-forget-held-ok and prep-replicated-ok are caught (#410)" {
+test "public prepared transactions: refused on read-only handles and plain WAL; mutation prep-forget-held-ok is caught (#410)" {
     if (!cwal_set.available) return error.SkipZigTest;
     var d = Dir.init();
     defer d.deinit();
@@ -1707,20 +1707,5 @@ test "public prepared transactions: refused on read-only handles, plain WAL and 
         try std.testing.expect(if (mutated) |_| true else |_| false);
         try std.testing.expectError(error.Busy, db.forgetPrepared(xid));
         _ = try db.resolvePrepared(xid, .abort);
-    }
-    {
-        var db = try openWaiting(main);
-        defer db.deinit();
-        try db.enableReplication(.{});
-        try std.testing.expectError(error.PrepareReplicated, db.beginPreparable(.{ .writes = &.{.main} }));
-        // The replication guard: with it off, a replicated set prepares.
-        setMutation("prep-replicated-ok");
-        const begun = db.beginPreparable(.{ .writes = &.{.main} });
-        setMutation("");
-        try std.testing.expect(if (begun) |_| true else |_| false);
-        try db.rollback();
-        const listed = try db.preparedTransactions(gpa);
-        defer gpa.free(listed);
-        try std.testing.expectEqual(@as(usize, 0), listed.len);
     }
 }

@@ -95,14 +95,11 @@ const (
 	// StatusPreparedIDInUse: the prepared-transaction id is held or
 	// recorded on this set. Ids are never reused. Nothing was prepared.
 	StatusPreparedIDInUse Status = C.ZOVA_PREPARED_ID_IN_USE
-	// StatusPreparedMemberChanged: a commit resolution found a store the
-	// prepared transaction writes changed since its prepare. An invariant
-	// violation, not a retryable conflict: nothing was applied and the
-	// transaction stays prepared.
-	StatusPreparedMemberChanged Status = C.ZOVA_PREPARED_MEMBER_CHANGED
-	// StatusPrepareReplicated: prepared transactions are not available on a
-	// replication-enabled set. Nothing was prepared.
-	StatusPrepareReplicated          Status = C.ZOVA_PREPARE_REPLICATED
+	// StatusPreparedMemberChanged: a commit resolution, or an enable of
+	// replication, found a store the prepared transaction writes changed
+	// since its prepare. An invariant violation, not a retryable conflict:
+	// nothing was applied or enabled and the transaction stays prepared.
+	StatusPreparedMemberChanged      Status = C.ZOVA_PREPARED_MEMBER_CHANGED
 	StatusTrackingBackpressure       Status = C.ZOVA_TRACKING_BACKPRESSURE
 	StatusTrackingExpired            Status = C.ZOVA_TRACKING_EXPIRED
 	StatusTrackingIncarnationChanged Status = C.ZOVA_TRACKING_INCARNATION_CHANGED

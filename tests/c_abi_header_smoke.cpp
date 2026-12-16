@@ -58,7 +58,7 @@ static_assert(ZOVA_REPLICATION_BACKPRESSURE == 100 && ZOVA_REPLICATION_HISTORY_I
                   ZOVA_REPLICATION_ENVELOPE_OUT_OF_ORDER == 106 && ZOVA_REPLICATION_NEEDS_BOOTSTRAP == 107 &&
                   ZOVA_REPLICATION_STANDBY == 108 && ZOVA_REPLICATION_ENVELOPE_CORRUPT == 109,
               "replication status values are stable");
-static_assert(ZOVA_PREPARED_ID_IN_USE == 110 && ZOVA_PREPARED_MEMBER_CHANGED == 111 && ZOVA_PREPARE_REPLICATED == 112,
+static_assert(ZOVA_PREPARED_ID_IN_USE == 110 && ZOVA_PREPARED_MEMBER_CHANGED == 111,
               "prepared-transaction status values are stable");
 static_assert(std::is_same<decltype(zova_prepared_resolution::recorded), uint8_t>::value &&
                   std::is_same<decltype(zova_prepared_transaction::installed), uint8_t>::value &&

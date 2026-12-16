@@ -185,7 +185,7 @@ pub const ZOVA_REPLICATION_STANDBY: zova_status = 108;
 pub const ZOVA_REPLICATION_ENVELOPE_CORRUPT: zova_status = 109;
 pub const ZOVA_PREPARED_ID_IN_USE: zova_status = 110;
 pub const ZOVA_PREPARED_MEMBER_CHANGED: zova_status = 111;
-pub const ZOVA_PREPARE_REPLICATED: zova_status = 112;
+// 112 is reserved, never reused.
 pub const ZOVA_TRACKING_BACKPRESSURE: zova_status = 113;
 pub const ZOVA_TRACKING_EXPIRED: zova_status = 114;
 pub const ZOVA_TRACKING_INCARNATION_CHANGED: zova_status = 115;

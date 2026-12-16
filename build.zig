@@ -756,7 +756,7 @@ pub fn build(b: *std.Build) void {
     addSqlite(replicated_prepare_benchmark.root_module, b, sqlite_lib);
     const replicated_prepare_cmd = b.addRunArtifact(replicated_prepare_benchmark);
     replicated_prepare_cmd.addPassthruArgs();
-    b.step("bench-replicated-prepare", "Run bounded G10 component measurements of prepares on a replication source (#411)").dependOn(&replicated_prepare_cmd.step);
+    b.step("bench-replicated-prepare", "Run bounded G10 measurements of prepares on a replication source (#411, #418)").dependOn(&replicated_prepare_cmd.step);
 
     // 2.0 decision 2: statement-journal spill thresholds.
     // scripts/bench-stmt-journal.sh runs it.
@@ -919,26 +919,13 @@ pub fn build(b: *std.Build) void {
         "test-replication",
         "Run replication format, identity, state file, source history, cuts, sidecar, standby, token, retention, export and protection tests",
         "src/test_replication_root.zig",
-        &.{ "replication_format_tests", "database_replication_identity_tests", "replication_state_tests", "replication_source_tests", "replication_history_tests", "replication_producer_tests", "replication_sidecar_tests", "replication_map_tests", "replication_standby_tests", "replication_token_tests", "replication_prepare_source_tests", "replication_prepare_token_tests", "replication_retention_tests", "replication_export_tests", "replication_export_prepared_tests", "replication_record_store_tests", "replication_promote_prepares_tests", "database_replication_protection_tests", "replication_node_state_tests" },
+        &.{ "replication_format_tests", "database_replication_identity_tests", "replication_state_tests", "replication_source_tests", "replication_history_tests", "replication_producer_tests", "replication_sidecar_tests", "replication_map_tests", "replication_standby_tests", "replication_token_tests", "replication_prepare_source_tests", "replication_prepare_token_tests", "prepare_exposure_tests", "replication_retention_tests", "replication_export_tests", "replication_export_prepared_tests", "replication_record_store_tests", "replication_promote_prepares_tests", "database_replication_protection_tests", "replication_node_state_tests" },
         target,
         optimize,
         zova_build_options,
         plugin_fixture_options,
         sqlite_lib,
     );
-    // Without the bypass, as every shipped build (#416): the refusals hold
-    // through the Zig API and the C ABI whatever the environment says.
-    const exposure_tests = b.addTest(.{
-        .name = "test-prepare-exposure",
-        .root_module = createZigTestModule(b, "src/test_prepare_exposure_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib),
-        .filters = &.{"prepare_exposure_tests"},
-    });
-    const exposure_run = b.addRunArtifact(exposure_tests);
-    exposure_run.setEnvironmentVariable("CWAL_MUTATE", "prep-replicated-ok");
-    for ([_][]const u8{ "REPLICATED_PREPARES_BYPASS", "CWAL_REPLICATED_PREPARES_BYPASS", "ZOVA_REPLICATED_PREPARES_BYPASS" }) |name| exposure_run.setEnvironmentVariable(name, "1");
-    const exposure_step = b.step("test-prepare-exposure", "Check that production builds refuse prepares on replicated sets (#416)");
-    exposure_step.dependOn(&exposure_run.step);
-    replication_test_step.dependOn(exposure_step);
     const statement_cache_test_step = addZigTestSuite(
         b,
         "test-statement-cache",
@@ -1110,11 +1097,7 @@ pub fn build(b: *std.Build) void {
         }
 
         // Prepared transactions on a replication-enabled set (#416), with
-        // the test-only bypass of the refusals that R5 (#418) lifts. No
-        // other module's options declare it, which leaves it off.
-        const bypass_options = b.addOptions();
-        bypass_options.addOption(bool, "test_hooks", true);
-        bypass_options.addOption(bool, "replicated_prepares_bypass", true);
+        // the test hooks.
         const replicated_prepare_module = b.createModule(.{
             .root_source_file = b.path("src/test_replicated_prepare_root.zig"),
             .target = target,
@@ -1122,37 +1105,17 @@ pub fn build(b: *std.Build) void {
         });
         replicated_prepare_module.addOptions("zova_build_options", zova_build_options);
         replicated_prepare_module.addImport("cwal_sys", cwal.sys);
-        replicated_prepare_module.addOptions("cwal_options", bypass_options);
+        replicated_prepare_module.addOptions("cwal_options", hooked_options);
         replicated_prepare_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(replicated_prepare_module, b, sqlite_lib);
         const replicated_prepare_tests = b.addTest(.{
             .name = "test-replicated-prepare",
             .root_module = replicated_prepare_module,
-            .filters = &.{ "replicated_prepare_tests", "replicated_prepare_base_tests", "replicated_prepare_reenable_tests", "replicated_prepare_process_tests" },
+            .filters = &.{ "replicated_prepare_base_tests", "replicated_prepare_reenable_tests", "replicated_prepare_process_tests" },
         });
-        const replicated_prepare_step = b.step("test-replicated-prepare", "Run prepared transactions on replication-enabled sets (#416) with the test-only bypass");
+        const replicated_prepare_step = b.step("test-replicated-prepare", "Run prepared transactions on replication-enabled sets (#416) with test hooks");
         replicated_prepare_step.dependOn(&b.addRunArtifact(replicated_prepare_tests).step);
         replication_test_step.dependOn(replicated_prepare_step);
-
-        // The C ABI as C with the bypass: the positive control of
-        // scripts/check-generated-c.sh, which must find the bypass here and
-        // nowhere else. Never packaged.
-        var c_query = target.query;
-        c_query.ofmt = .c;
-        const bypass_c_module = b.createModule(.{
-            .root_source_file = b.path("src/c_api.zig"),
-            .target = b.resolveTargetQuery(c_query),
-            .optimize = .ReleaseSafe,
-            .link_libc = true,
-        });
-        bypass_c_module.addOptions("zova_build_options", zova_build_options);
-        bypass_c_module.addImport("cwal_sys", cwal.sys);
-        bypass_c_module.addOptions("cwal_options", bypass_options);
-        bypass_c_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
-        bypass_c_module.addImport("sqlite_c", b.modules.get("sqlite_c").?);
-        const bypass_c = b.addLibrary(.{ .name = "zova_bypass_control", .linkage = .static, .root_module = bypass_c_module });
-        const bypass_c_step = b.step("replicated-prepare-control-c", "Emit the C ABI as C with the test-only bypass (#416), the control of check-generated-c.sh");
-        bypass_c_step.dependOn(&b.addInstallFile(bypass_c.getEmittedBin(), "zova_bypass_control.c").step);
 
         // Online index process kills (#417): the same hooked sources, so a
         // forked build is killed at a named point (CWAL_KILL=oi-<name>).

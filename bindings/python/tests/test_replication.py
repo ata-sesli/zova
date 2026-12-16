@@ -238,6 +238,13 @@ def test_export_ship_wait_acknowledge_and_promote(tmp_path):
         assert not blocked.is_alive()
         assert [e.status_name for e in errors] == ["ZOVA_MISUSE"]
 
+        # A standby refuses prepared transactions.
+        with zova.Database.open(standby_path, read_only=True) as reader:
+            with pytest.raises(zova.ZovaError) as refused:
+                reader.begin_preparable(["main"])
+            assert refused.value.status_name == "ZOVA_REPLICATION_STANDBY"
+            assert zova.is_definitely_not_prepared(refused.value)
+
         promoted = zova.Standby.open(standby_path).promote()
         assert promoted == last
     with zova.Database.open(standby_path) as writer:

@@ -95,4 +95,12 @@ def test_prepared_transaction_round_trip_and_busy_points(tmp_path):
         unknown = db.resolve_prepared(xid, "abort")
         assert (unknown.outcome, unknown.recorded) == ("unknown", False)
         assert (unknown.token.state, unknown.token.token) == ("unavailable", None)
-        _expect_status(lambda: db.begin_preparable(["main"]), "ZOVA_PREPARE_REPLICATED")
+
+        # A prepare on the replicating set has a token too.
+        replicated = bytes([0x53]) * 16
+        db.begin_preparable(["main"])
+        db.exec("insert into t values (4)")
+        assert db.prepare_transaction(replicated).state == "available"
+        resolved = db.resolve_prepared(replicated, "abort")
+        assert (resolved.outcome, resolved.recorded) == ("aborted", True)
+        assert resolved.token.state == "available"

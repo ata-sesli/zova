@@ -350,7 +350,11 @@ impl Database {
     /// outside a transaction, no other handle on the set, and no live child
     /// handles or registered SQL functions ([`crate::Status::Misuse`]). A
     /// plain WAL set fails with [`crate::Status::Misuse`] (enable CWAL first).
-    /// An enabled set is left as it is.
+    /// Outstanding prepared transactions stay prepared and held, and resolve
+    /// in the new history; if the members of one are no longer what it
+    /// prepared, the call fails with
+    /// [`crate::Status::PreparedMemberChanged`] and changes nothing. An
+    /// enabled set is left as it is.
     pub fn enable_replication(&mut self, options: ReplicationOptions) -> Result<()> {
         let options = options.to_raw();
         let request = zova_sys::zova_database_enable_replication_request {
@@ -363,8 +367,9 @@ impl Database {
 
     /// Disable replication: discard the history, remove the protection of the
     /// member files and return the set to `cwal-2`, with the preconditions of
-    /// [`Database::enable_replication`]. A CWAL set without replication is
-    /// left as it is.
+    /// [`Database::enable_replication`]; [`crate::Status::Busy`] while a
+    /// prepared transaction is outstanding. A CWAL set without replication
+    /// is left as it is.
     pub fn disable_replication(&mut self) -> Result<()> {
         let db = self.raw_ptr();
         // SAFETY: the handle stays valid for the synchronous call.
@@ -392,7 +397,8 @@ impl Database {
     /// and of an invalidation; a valid history is given up too (reason
     /// [`InvalidationReason::Manual`]). Existing standbys cannot continue
     /// against the new history and must be created again from a bootstrap.
-    /// Needs a read-write handle outside a transaction, and no other handle
+    /// Needs a read-write handle outside a transaction, no outstanding
+    /// prepared transaction ([`crate::Status::Misuse`]), and no other handle
     /// or producer on the set ([`crate::Status::Busy`]).
     pub fn remint_history(&mut self) -> Result<()> {
         let db = self.raw_ptr();

@@ -279,20 +279,20 @@ typedef enum zova_status {
      * continue the standby's received position. Ship it again; the standby
      * is unchanged. */
     ZOVA_REPLICATION_ENVELOPE_CORRUPT = 109,
-    /* Prepared transactions (110-112). */
+    /* Prepared transactions (110-111). */
     /* The prepared-transaction id is held or recorded on this set. Ids are
      * never reused, also not after zova_database_forget_prepared. Nothing
      * was prepared. */
     ZOVA_PREPARED_ID_IN_USE = 110,
-    /* A commit resolution found a store the prepared transaction writes
-     * changed since its prepare: another store, another incarnation of it,
-     * or no longer at the prepare's base. An invariant violation to
-     * investigate, not a retryable conflict. Nothing was applied and the
-     * transaction stays prepared; an abort still resolves it. */
+    /* A commit resolution, or an enable of replication, found a store the
+     * prepared transaction writes changed since its prepare: another store,
+     * another incarnation of it, or no longer at the prepare's base. An
+     * invariant violation to investigate, not a retryable conflict. Nothing
+     * was applied or enabled and the transaction stays prepared; an abort
+     * still resolves it. */
     ZOVA_PREPARED_MEMBER_CHANGED = 111,
-    /* Prepared transactions are not available on a replication-enabled
-     * set. Nothing was prepared. */
-    ZOVA_PREPARE_REPLICATED = 112,
+    /* 112 is reserved: 2.0 pre-releases returned it for a prepare on a
+     * replication-enabled set. No status ever uses it again. */
     /* Change tracking (113-119, #413). A write to a tracked table while its
      * history is over a hard limit after the bounded cleanup. The refused
      * statement changed nothing; an open transaction stays open. Retry after
@@ -1274,8 +1274,11 @@ typedef struct zova_database_set_commit_protocol_request {
  * preconditions are those of zova_database_set_commit_protocol (read-write
  * handle on a file, outside a transaction, no other handle on the set, no
  * live child handles or registered SQL functions). A plain WAL set returns
- * ZOVA_MISUSE (enable CWAL first), and so does a set with an outstanding
- * prepared transaction. On an enabled set it does nothing.
+ * ZOVA_MISUSE (enable CWAL first). Outstanding prepared transactions stay
+ * prepared and held, and resolve in the new history; if the members of one
+ * are no longer what it prepared, the call returns
+ * ZOVA_PREPARED_MEMBER_CHANGED and changes nothing. On an enabled set it
+ * does nothing.
  * options NULL selects every default. options->policy is a
  * zova_replication_policy value, 0 meaning
  * ZOVA_REPLICATION_POLICY_INVALIDATE; any other value is
@@ -1285,9 +1288,9 @@ typedef struct zova_database_set_commit_protocol_request {
  * envelope.
  *
  * zova_database_disable_replication discards the history, removes the
- * protection and returns the set to cwal-2, with the same preconditions. On
- * a CWAL set without replication it does nothing; a plain WAL set returns
- * ZOVA_MISUSE.
+ * protection and returns the set to cwal-2, with the same preconditions;
+ * ZOVA_BUSY while a prepared transaction is outstanding. On a CWAL set
+ * without replication it does nothing; a plain WAL set returns ZOVA_MISUSE.
  *
  * zova_database_set_replication_options replaces the policy and limits of an
  * enabled set durably, all of them: a field that is 0, or options NULL,
@@ -1620,8 +1623,7 @@ typedef struct zova_replication_token {
  * outside them fails. zova_database_commit and zova_database_rollback end
  * it as usual. ZOVA_MISUSE on a set without CWAL;
  * ZOVA_OBJECT_TRANSACTION_ACTIVE inside an open transaction;
- * ZOVA_READ_ONLY; ZOVA_REPLICATION_STANDBY on a standby;
- * ZOVA_PREPARE_REPLICATED on a replication-enabled set.
+ * ZOVA_READ_ONLY; ZOVA_REPLICATION_STANDBY on a standby.
  *
  * zova_database_prepare_transaction prepares it as xid, chosen by the
  * coordinator, unique and never all zero. The transaction ends whatever
@@ -1633,9 +1635,8 @@ typedef struct zova_replication_token {
  * included, apply with its commit.
  *
  * A failed prepare was rolled back. ZOVA_INVALID_ARGUMENT, ZOVA_MISUSE,
- * ZOVA_READ_ONLY, ZOVA_BUSY, ZOVA_CONFLICT, ZOVA_PREPARED_ID_IN_USE,
- * ZOVA_PREPARE_REPLICATED and ZOVA_REPLICATION_STANDBY mean nothing was
- * prepared: vote no. ZOVA_BUSY here is a prepare-time read-hold refusal (a
+ * ZOVA_READ_ONLY, ZOVA_BUSY, ZOVA_CONFLICT, ZOVA_PREPARED_ID_IN_USE and
+ * ZOVA_REPLICATION_STANDBY mean nothing was prepared: vote no. ZOVA_BUSY here is a prepare-time read-hold refusal (a
  * member it read is write-held by another prepared transaction) or no free
  * hold slot: an immediate no vote. Any other status may follow a prepare
  * that became durable: the transaction is in doubt. Ask

@@ -1,0 +1,56 @@
+0
+== start 09:59:01 load 0.90 1.09 1.69 zig/cargo procs 0 sda wr 3023911 wsect 123351250 flush 570318 temp 40500
+pass 1/5, cut interval 1 ms
+pass 1/5, cut interval 50 ms
+pass 2/5, cut interval 1 ms
+pass 2/5, cut interval 50 ms
+pass 3/5, cut interval 1 ms
+pass 3/5, cut interval 50 ms
+pass 4/5, cut interval 1 ms
+pass 4/5, cut interval 50 ms
+pass 5/5, cut interval 1 ms
+pass 5/5, cut interval 50 ms
+G10 end to end (#418), cut interval 1 ms, 300 ops x 5 passes, us from the start of the operation: metric p50 (spread) p99 (spread)
+commit_call            4037.5 (43.2)    27938.9 (16478.0)
+commit_cut            28760.9 (544.1)    86364.9 (38391.8)
+commit_received       32633.7 (664.1)   106009.1 (31475.7)
+commit_acked          36387.9 (834.5)   123452.0 (39263.9)
+prepare_call          24309.1 (2295.3)    97587.9 (38081.7)
+prepare_cut           33080.9 (2185.5)   133248.1 (94977.1)
+prepare_received      36877.2 (1774.2)   157491.8 (103624.6)
+prepare_acked         41148.9 (2486.7)   174355.4 (91664.5)
+resolve_call          11706.9 (506.9)    52823.2 (17006.5)
+resolve_cut           69663.9 (8849.8)   229299.3 (75421.3)
+resolve_received      73411.5 (8685.6)   247362.9 (58103.1)
+resolve_acked         77432.2 (8658.2)   260512.3 (56756.1)
+G10 end to end (#418), cut interval 50 ms, 300 ops x 5 passes, us from the start of the operation: metric p50 (spread) p99 (spread)
+commit_call            4068.7 (159.6)    25630.6 (6537.2)
+commit_cut            63427.7 (764.3)   107267.5 (25682.9)
+commit_received       67335.6 (829.7)   130569.4 (14792.0)
+commit_acked          70771.5 (829.4)   137464.0 (20611.2)
+prepare_call          24857.9 (2389.8)    95111.4 (61468.2)
+prepare_cut           50638.4 (508.1)   124130.3 (90756.0)
+prepare_received      54676.0 (701.4)   131209.6 (176919.8)
+prepare_acked         58313.7 (807.2)   141520.7 (166182.8)
+resolve_call          11159.9 (197.1)    48413.5 (18145.9)
+resolve_cut           66673.7 (466.0)   233190.3 (90854.7)
+resolve_received      70533.9 (681.6)   244459.3 (90153.7)
+resolve_acked         74013.6 (1030.5)   253587.1 (107874.8)
+exit 0
+== middle 10:09:34 load 2.01 1.86 1.84 zig/cargo procs 0 sda wr 4032475 wsect 158807050 flush 787838 temp 49000
+pass 1/5
+pass 2/5
+pass 3/5
+pass 4/5
+pass 5/5
+G10 components (#411), 300 ops x 5 passes, us: metric p50 (spread) p99 (spread)
+prepare_off           23262.3 (769.4)    49112.6 (163011.0)
+resolve_off            9374.8 (489.7)    27572.4 (17866.4)
+prepare_on            22621.1 (4046.2)    52966.9 (133797.6)
+resolve_on             9525.8 (284.5)    26228.9 (15903.5)
+schedule              30123.0 (3417.7)   125057.6 (59500.7)
+cut_empty             20462.8 (3863.2)    45481.6 (9382.8)
+cut_prepared          10067.3 (216.0)    27488.9 (1165.9)
+cut_resolved          29868.6 (930.1)    89804.9 (7762.5)
+exit 0
+== end 10:17:05 load 1.49 1.72 1.81 zig/cargo procs 0 sda wr 4733827 wsect 183960786 flush 942550 temp 42500

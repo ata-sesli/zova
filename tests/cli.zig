@@ -3170,6 +3170,14 @@ const CliProduceRun = struct {
     }
 };
 
+fn prepareInsert(db: *zova.Database, xid: zova.PreparedXid) !void {
+    // The running producer may hold a lock for a moment.
+    try db.setBusyTimeout(5000);
+    try db.beginPreparable(.{ .writes = &.{.main} });
+    try db.exec("insert into t values (3)");
+    _ = try db.prepareTransaction(xid);
+}
+
 test "cli replication set, status, produce and remint (#366)" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -3223,10 +3231,26 @@ test "cli replication set, status, produce and remint (#366)" {
             }
             if (!cut) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
         }
+        // A prepared transaction is open in the history from its cut on.
+        const xid: zova.PreparedXid = @splat(0x61);
+        var prepare_err: ?anyerror = null;
+        var open: u32 = 0;
+        if (cut) {
+            prepareInsert(&db, xid) catch |err| {
+                prepare_err = err;
+            };
+            attempt = 0;
+            while (prepare_err == null and open != 1 and attempt < 500) : (attempt += 1) {
+                _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+                open = (try db.replicationStatus(std.testing.allocator)).open_prepared_records;
+            }
+        }
         // The first cut means `run` started, after the handler was installed.
         try std.posix.raise(.INT);
         thread.join();
         try std.testing.expect(cut);
+        if (prepare_err) |err| return err;
+        try std.testing.expectEqual(@as(u32, 1), open);
         if (produce.err) |err| return err;
         var produced = produce.result.?;
         defer produced.deinit();
@@ -3247,11 +3271,13 @@ test "cli replication set, status, produce and remint (#366)" {
         try std.testing.expect(root.get("last_k").?.integer >= 1);
         try std.testing.expect(root.get("invalidation").? == .null);
         try expectJsonString(root, "history_id", start_id);
-        try expectJsonInt(root, "open_prepared_records", 0);
+        try expectJsonInt(root, "open_prepared_records", 1);
         try expectJsonInt(root, "retired_prepared_sidecars", 0);
         var status_text = try runCli(&.{ "zova", "replication", "status", db_path });
         defer status_text.deinit();
-        try expectContains(status_text.stdout, "\nopen prepared records: 0\nretired prepared sidecars: 0\n");
+        try expectContains(status_text.stdout, "\nopen prepared records: 1\nretired prepared sidecars: 0\n");
+
+        _ = try db.resolvePrepared(xid, .commit);
 
         // Remint needs no other handle on the set.
         var busy = try runCli(&.{ "zova", "replication", "remint", db_path });

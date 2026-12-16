@@ -9,9 +9,8 @@
  * resolves it with `Database.resolvePrepared`.
  *
  * A failed prepare was rolled back. `ZOVA_INVALID_ARGUMENT`, `ZOVA_MISUSE`,
- * `ZOVA_READ_ONLY`, `ZOVA_BUSY`, `ZOVA_CONFLICT`, `ZOVA_PREPARED_ID_IN_USE`,
- * `ZOVA_PREPARE_REPLICATED` and `ZOVA_REPLICATION_STANDBY` mean nothing was
- * prepared (`isDefinitelyNotPrepared`). Any other error may follow a prepare
+ * `ZOVA_READ_ONLY`, `ZOVA_BUSY`, `ZOVA_CONFLICT`, `ZOVA_PREPARED_ID_IN_USE`
+ * and `ZOVA_REPLICATION_STANDBY` mean nothing was prepared (`isDefinitelyNotPrepared`). Any other error may follow a prepare
  * that became durable: ask `preparedOutcome(xid)` (from a new handle after
  * `ZOVA_COMMIT_SET_BROKEN`) and resolve a prepared one as the coordinator
  * decides. Ending the local transaction never means that no durable prepare
@@ -34,9 +33,9 @@
  * effects, change tracking included, apply with its commit. Ids are never
  * reused, also not after `forgetPrepared`. A file-level copy of a set with
  * prepared transactions refuses read-write opens until they are resolved on
- * the original installation. Replication-enabled sets and standbys refuse
- * prepared transactions. They need Linux or macOS: where CWAL is not built
- * (Windows), every call throws `ZOVA_UNSUPPORTED_ZOVA_VERSION`.
+ * the original installation. Standbys refuse prepared transactions
+ * (`ZOVA_REPLICATION_STANDBY`). They need Linux or macOS: where CWAL is not
+ * built (Windows), every call throws `ZOVA_UNSUPPORTED_ZOVA_VERSION`.
  */
 
 import type { NativePreparedResolution, NativePreparedToken } from "../index.js";
@@ -106,7 +105,6 @@ const definitelyNotPrepared = new Set([
   "ZOVA_BUSY",
   "ZOVA_CONFLICT",
   "ZOVA_PREPARED_ID_IN_USE",
-  "ZOVA_PREPARE_REPLICATED",
   "ZOVA_REPLICATION_STANDBY",
 ]);
 

@@ -122,9 +122,6 @@ pub const Error = sqlite.Error || error{
     /// violation to investigate, not a retryable conflict. Nothing was
     /// applied and the transaction stays prepared and held.
     PreparedMemberChanged,
-    /// Prepared transactions (#410): the set is replication-enabled, where
-    /// prepared transactions are not available yet.
-    PrepareReplicated,
     /// Change tracking (#413): the consumer expired (`trackingConsumerExpiry`
     /// gives the reason). Register it again; it resumes at the head.
     TrackingExpired,

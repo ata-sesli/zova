@@ -13,7 +13,6 @@ func TestPreparedStatusesHaveTheirStableValuesAndNames(t *testing.T) {
 	}{
 		{StatusPreparedIDInUse, 110, "ZOVA_PREPARED_ID_IN_USE"},
 		{StatusPreparedMemberChanged, 111, "ZOVA_PREPARED_MEMBER_CHANGED"},
-		{StatusPrepareReplicated, 112, "ZOVA_PREPARE_REPLICATED"},
 	} {
 		if int(entry.status) != entry.code {
 			t.Fatalf("%s: got %d, want %d", entry.name, entry.status, entry.code)
@@ -143,5 +142,19 @@ func TestPreparedTransactionsRoundTripAndBusyPoints(t *testing.T) {
 	if resolution != (PreparedResolution{Outcome: PreparedOutcomeUnknown, Token: PreparedToken{State: PreparedTokenUnavailable}}) {
 		t.Fatalf("an unknown id on a replicating set: %+v", resolution)
 	}
-	wantStatus(t, db.BeginPreparable(scope), StatusPrepareReplicated, "a replication-enabled set")
+
+	// A prepare on the replicating set has a token too.
+	replicated := PreparedXID{0x53}
+	must(t, db.BeginPreparable(scope))
+	must(t, db.Exec("insert into t values (4)"))
+	token, err = db.PrepareTransaction(replicated)
+	must(t, err)
+	if token.State != PreparedTokenAvailable {
+		t.Fatalf("a prepare on a replicating set: %+v", token)
+	}
+	resolution, err = db.ResolvePrepared(replicated, PreparedAbort)
+	must(t, err)
+	if resolution.Outcome != PreparedOutcomeAborted || !resolution.Recorded || resolution.Token.State != PreparedTokenAvailable {
+		t.Fatalf("resolved on a replicating set: %+v", resolution)
+	}
 }

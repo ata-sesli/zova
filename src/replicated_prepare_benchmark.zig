@@ -1,11 +1,11 @@
-//! Bounded G10 component measurements for prepared transactions on a
-//! replication source (#411). Pass a directory for the database files and
-//! run without eatmydata: every component includes its syncs. The numbers
-//! are reported as measured; G10 sets no threshold in R2.
+//! Bounded G10 measurements for prepared transactions on a replication
+//! source (#411, #418). Pass a directory for the database files and run
+//! without eatmydata: every metric includes its syncs. The numbers are
+//! reported as measured.
 //!
-//! Each pass builds a fresh CWAL set (main, table `t` with 1,000 rows) with
-//! replication off and on, and measures, `ops` times each (one row updated
-//! per transaction):
+//! Mode `components` (default). Each pass builds a fresh CWAL set (main,
+//! table `t` with 1,000 rows) with replication off and on, and measures,
+//! `ops` times each (one row updated per transaction):
 //! - prepare: the declared transaction's statement and the prepare, with
 //!   replication off and on (local prepare);
 //! - resolve: its resolution by commit;
@@ -15,19 +15,44 @@
 //! - cut_empty, cut_prepared, cut_resolved: one cut (`replicationCut`)
 //!   with no change, with a new `prepared` record (one row's pages), and
 //!   with a `resolved` record after the commit (cut production).
-//! It prints, per metric, the median over passes of p50 and p99 in
+//!
+//! Mode `end-to-end`. Each pass builds a replication-enabled set with a
+//! producer and one standby, and repeats `ops` times, one after the other: an
+//! ordinary one-row commit, a one-row prepare, and its resolution by commit.
+//! A follower thread reads each envelope, makes it durable on the standby
+//! (`receive`), acknowledges it on the source (`acknowledge`) and applies it.
+//! Each operation is timed from its start to
+//! - call: its return (durable on the source only);
+//! - cut: the envelope its token names being readable by the follower;
+//! - received: that envelope being durable on the standby;
+//! - acked: the source having recorded the standby's acknowledgement.
+//! It runs with a minimum cut interval of 1 ms (the mechanism's own cost)
+//! and with the default one (what a user gets). Transport is a copy in
+//! memory, the follower polls for an envelope every 0.5 ms (included from
+//! `cut` on), and both sets are on the same disk: a network adds its round
+//! trip, and two disks take the shared syncs apart.
+//!
+//! Both modes print, per metric, the median over passes of p50 and p99 in
 //! microseconds, and their spread (max - min over passes).
 const std = @import("std");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const replication = @import("replication.zig");
-const Footprint = @import("sqlite.zig").Footprint;
 
 const max_passes = 9;
 const max_ops = 2000;
 
 const Metric = enum { prepare_off, resolve_off, prepare_on, resolve_on, schedule, cut_empty, cut_prepared, cut_resolved };
 const metric_count = std.enums.values(Metric).len;
+
+/// The end-to-end operations and the points each is timed to.
+const Op = enum { commit, prepare, resolve };
+const Point = enum { call, cut, received, acked };
+const op_count = std.enums.values(Op).len;
+const point_count = std.enums.values(Point).len;
+/// The follower's poll for the next envelope. Each poll takes the history's
+/// state lock, which the producer's cut needs: a tight poll delays the cut.
+const poll_ns = 500 * std.time.ns_per_us;
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -51,7 +76,11 @@ const Samples = struct {
     n: usize = 0,
 
     fn add(s: *Samples, start: u64) void {
-        s.us[s.n] = @as(f64, @floatFromInt(nowNs() - start)) / 1000;
+        s.addUntil(start, nowNs());
+    }
+
+    fn addUntil(s: *Samples, start: u64, end: u64) void {
+        s.us[s.n] = @as(f64, @floatFromInt(end - start)) / 1000;
         s.n += 1;
     }
 
@@ -62,20 +91,27 @@ const Samples = struct {
     }
 };
 
-fn statement(db: *zova.Database, i: u64) !void {
+fn update(db: *zova.Database, i: u64) !void {
     var sql: [96]u8 = undefined;
-    try db.sqlite_db.beginDeclared(Footprint.member(0));
-    errdefer db.sqlite_db.rollback() catch {};
     try db.exec(try std.fmt.bufPrintSentinel(&sql, "update t set v = v + 1 where id = {d}", .{i % 1000 + 1}, 0));
 }
 
-fn prepare(db: *zova.Database, i: u64) !void {
-    try statement(db, i);
-    _ = try cwal_set.prepare(db.cwal_conn.?, xidOf(i));
+fn prepare(db: *zova.Database, i: u64) !zova.PreparedToken {
+    try db.beginPreparable(.{ .writes = &.{.main} });
+    errdefer db.rollback() catch {};
+    try update(db, i);
+    return db.prepareTransaction(xidOf(i));
 }
 
-fn resolve(db: *zova.Database, i: u64) !void {
-    _ = try cwal_set.resolvePrepared(db.cwal_conn.?, xidOf(i), true);
+fn resolve(db: *zova.Database, i: u64) !zova.PreparedToken {
+    return (try db.resolvePrepared(xidOf(i), .commit)).token;
+}
+
+fn tokenOf(token: zova.PreparedToken) !replication.Token {
+    return switch (token) {
+        .available => |t| t,
+        else => error.TokenNotAvailable,
+    };
 }
 
 fn cut(db: *zova.Database) !void {
@@ -122,10 +158,10 @@ fn pass(dir: []const u8, ops: usize, out: *[metric_count][2]f64) !void {
         const r: Metric = if (replicated) .resolve_on else .resolve_off;
         for (0..ops) |_| {
             var start = nowNs();
-            try prepare(&db, next);
+            _ = try prepare(&db, next);
             samples[@backingInt(p)].add(start);
             start = nowNs();
-            try resolve(&db, next);
+            _ = try resolve(&db, next);
             samples[@backingInt(r)].add(start);
             next += 1;
             // Keep the history short: cut the commit (untimed).
@@ -138,11 +174,11 @@ fn pass(dir: []const u8, ops: usize, out: *[metric_count][2]f64) !void {
             var start = nowNs();
             try cut(&db);
             samples[@backingInt(Metric.cut_empty)].add(start);
-            try prepare(&db, next);
+            _ = try prepare(&db, next);
             start = nowNs();
             try cut(&db);
             samples[@backingInt(Metric.cut_prepared)].add(start);
-            try resolve(&db, next);
+            _ = try resolve(&db, next);
             start = nowNs();
             try cut(&db);
             samples[@backingInt(Metric.cut_resolved)].add(start);
@@ -159,15 +195,14 @@ fn pass(dir: []const u8, ops: usize, out: *[metric_count][2]f64) !void {
             runner.thread.join();
         }
         for (0..ops) |_| {
-            try prepare(&db, next);
+            const token = try tokenOf(try prepare(&db, next));
             const start = nowNs();
-            const token = cwal_set.preparedToken(db.cwal_conn.?);
             while ((try db.historyPosition()).k < token.k) {
                 if (nowNs() - start > 5 * std.time.ns_per_s) return error.TokenNotReached;
                 std.atomic.spinLoopHint();
             }
             samples[@backingInt(Metric.schedule)].add(start);
-            try resolve(&db, next);
+            _ = try resolve(&db, next);
             next += 1;
         }
         if (runner.result) |err| return err;
@@ -175,31 +210,176 @@ fn pass(dir: []const u8, ops: usize, out: *[metric_count][2]f64) !void {
     for (&samples, 0..) |*s, i| out[i] = .{ s.quantile(0.5), s.quantile(0.99) };
 }
 
+/// The standby's side: receives, acknowledges and applies every envelope,
+/// and notes when each was readable, received and acknowledged.
+const Follower = struct {
+    db: *zova.Database,
+    standby: *replication.Standby,
+    /// The times of envelope `k` at `k % at.len`, valid once `acked` is
+    /// `k` or later.
+    at: [64][3]u64 = undefined,
+    acked: std.atomic.Value(u64),
+    stopping: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+    result: ?anyerror = null,
+
+    fn run(self: *Follower) void {
+        self.follow() catch |err| {
+            self.result = err;
+            self.failed.store(true, .release);
+        };
+    }
+
+    fn follow(self: *Follower) !void {
+        const gpa = std.heap.c_allocator;
+        while (!self.stopping.load(.acquire)) {
+            const positions = self.standby.positions();
+            const k = positions.received.k + 1;
+            const bytes = self.db.readEnvelope(gpa, positions.received.history_id, k) catch |err| switch (err) {
+                error.ReplicationEnvelopeNotReady, error.Busy => {
+                    _ = std.c.nanosleep(&.{ .sec = 0, .nsec = poll_ns }, null);
+                    continue;
+                },
+                else => return err,
+            };
+            defer gpa.free(bytes);
+            const times = &self.at[k % self.at.len];
+            times[0] = nowNs();
+            try self.standby.receive(bytes);
+            times[1] = nowNs();
+            try self.db.acknowledge("g10", self.standby.positions().received, positions.applied);
+            times[2] = nowNs();
+            self.acked.store(k, .release);
+            _ = try self.standby.apply(0);
+        }
+    }
+
+    /// The times of the envelope `token` names, once it is acknowledged.
+    fn wait(self: *Follower, token: replication.Token) ![3]u64 {
+        const start = nowNs();
+        while (self.acked.load(.acquire) < token.k) {
+            if (self.failed.load(.acquire)) return self.result.?;
+            if (nowNs() - start > 30 * std.time.ns_per_s) return error.TokenNotReached;
+            std.atomic.spinLoopHint();
+        }
+        return self.at[token.k % self.at.len];
+    }
+};
+
+/// One end-to-end pass; `interval_ms` 0 is the set's default.
+fn endToEnd(dir: []const u8, ops: usize, interval_ms: u32, out: *[op_count * point_count][2]f64) !void {
+    var samples: [op_count * point_count]Samples = @splat(.{});
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try openSet(dir, "g10-e2e", true, &path_buf);
+    const base = std.fs.path.dirname(path).?;
+    defer std.Io.Dir.cwd().deleteTree(io(), base) catch {};
+    var bootstrap_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const bootstrap = try std.fmt.bufPrint(&bootstrap_buf, "{s}/bootstrap", .{base});
+    var standby_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const standby_path = try std.fmt.bufPrint(&standby_buf, "{s}/standby.zova", .{base});
+    var db = try zova.Database.openWithOptions(path, .{ .busy_timeout_ms = 5000 });
+    defer db.deinit();
+    const start_position = try db.exportBootstrap(bootstrap, "g10");
+    try replication.Standby.create(standby_path, bootstrap);
+    var standby = try replication.Standby.open(std.heap.c_allocator, standby_path);
+    defer standby.close();
+    var follower_db = try zova.Database.openWithOptions(path, .{ .busy_timeout_ms = 5000 });
+    defer follower_db.deinit();
+
+    var producer = try replication.Producer.open(path, .{ .min_cut_interval_ms = interval_ms });
+    defer producer.close();
+    var runner: Runner = .{ .producer = &producer };
+    runner.thread = try std.Thread.spawn(.{}, Runner.main, .{&runner});
+    defer {
+        producer.stop();
+        runner.thread.join();
+    }
+    var follower: Follower = .{ .db = &follower_db, .standby = &standby, .acked = .init(start_position.k) };
+    const thread = try std.Thread.spawn(.{}, Follower.run, .{&follower});
+    defer {
+        follower.stopping.store(true, .release);
+        thread.join();
+    }
+    for (1..ops + 1) |i| {
+        for (std.enums.values(Op)) |op| {
+            const start = nowNs();
+            const prepared: ?zova.PreparedToken = switch (op) {
+                .commit => blk: {
+                    try db.begin();
+                    errdefer db.rollback() catch {};
+                    try update(&db, i);
+                    try db.commit();
+                    break :blk null;
+                },
+                .prepare => try prepare(&db, i),
+                .resolve => try resolve(&db, i),
+            };
+            const returned = nowNs();
+            const token = if (prepared) |t| try tokenOf(t) else try db.commitToken();
+            const times = try follower.wait(token);
+            const s = samples[@backingInt(op) * point_count ..][0..point_count];
+            s[@backingInt(Point.call)].addUntil(start, returned);
+            s[@backingInt(Point.cut)].addUntil(start, times[0]);
+            s[@backingInt(Point.received)].addUntil(start, times[1]);
+            s[@backingInt(Point.acked)].addUntil(start, times[2]);
+        }
+    }
+    if (runner.result) |err| return err;
+    for (&samples, 0..) |*s, i| out[i] = .{ s.quantile(0.5), s.quantile(0.99) };
+}
+
+/// One metric's median over the passes of its p50 and p99, with the spread.
+fn report(name: []const u8, passes: []const [2]f64) void {
+    var line: [2]f64 = undefined;
+    var spread: [2]f64 = undefined;
+    for (0..2) |q| {
+        var v: [max_passes]f64 = undefined;
+        for (passes, 0..) |p, i| v[i] = p[q];
+        std.mem.sort(f64, v[0..passes.len], {}, std.sort.asc(f64));
+        line[q] = v[passes.len / 2];
+        spread[q] = v[passes.len - 1] - v[0];
+    }
+    std.debug.print("{s:<18} {d:>10.1} ({d:.1}) {d:>10.1} ({d:.1})\n", .{ name, line[0], spread[0], line[1], spread[1] });
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len < 2 or args.len > 4) {
-        std.debug.print("usage: {s} <directory> [ops (default 300)] [passes (default 5)]\n", .{args[0]});
+    if (args.len < 2 or args.len > 5) {
+        std.debug.print("usage: {s} <directory> [ops (default 300)] [passes (default 5)] [components (default) | end-to-end]\n", .{args[0]});
         return error.InvalidArgument;
     }
     const ops = if (args.len >= 3) try std.fmt.parseInt(usize, args[2], 10) else 300;
     const passes = if (args.len >= 4) try std.fmt.parseInt(usize, args[3], 10) else 5;
+    const end_to_end = args.len >= 5 and std.mem.eql(u8, args[4], "end-to-end");
+    if (args.len >= 5 and !end_to_end and !std.mem.eql(u8, args[4], "components")) return error.InvalidArgument;
     if (ops == 0 or ops > max_ops or passes == 0 or passes > max_passes) return error.InvalidArgument;
-    var results: [max_passes][metric_count][2]f64 = undefined;
-    for (0..passes) |i| {
-        std.debug.print("pass {d}/{d}\n", .{ i + 1, passes });
-        try pass(args[1], ops, &results[i]);
-    }
-    std.debug.print("G10 components (#411), {d} ops x {d} passes, us: metric p50 (spread) p99 (spread)\n", .{ ops, passes });
-    for (std.enums.values(Metric), 0..) |m, mi| {
-        var line: [2]f64 = undefined;
-        var spread: [2]f64 = undefined;
-        for (0..2) |q| {
-            var v: [max_passes]f64 = undefined;
-            for (0..passes) |i| v[i] = results[i][mi][q];
-            std.mem.sort(f64, v[0..passes], {}, std.sort.asc(f64));
-            line[q] = v[passes / 2];
-            spread[q] = v[passes - 1] - v[0];
+    if (!end_to_end) {
+        var results: [metric_count][max_passes][2]f64 = undefined;
+        for (0..passes) |i| {
+            std.debug.print("pass {d}/{d}\n", .{ i + 1, passes });
+            var out: [metric_count][2]f64 = undefined;
+            try pass(args[1], ops, &out);
+            for (out, 0..) |m, mi| results[mi][i] = m;
         }
-        std.debug.print("{s:<14} {d:>10.1} ({d:.1}) {d:>10.1} ({d:.1})\n", .{ @tagName(m), line[0], spread[0], line[1], spread[1] });
+        std.debug.print("G10 components (#411), {d} ops x {d} passes, us: metric p50 (spread) p99 (spread)\n", .{ ops, passes });
+        for (std.enums.values(Metric), 0..) |m, mi| report(@tagName(m), results[mi][0..passes]);
+        return;
+    }
+    const intervals = [_]u32{ 1, 0 };
+    var results: [intervals.len][op_count * point_count][max_passes][2]f64 = undefined;
+    for (0..passes) |i| {
+        for (intervals, 0..) |interval, ii| {
+            std.debug.print("pass {d}/{d}, cut interval {d} ms\n", .{ i + 1, passes, if (interval == 0) zova.Database.default_min_cut_interval_ms else interval });
+            var out: [op_count * point_count][2]f64 = undefined;
+            try endToEnd(args[1], ops, interval, &out);
+            for (out, 0..) |m, mi| results[ii][mi][i] = m;
+        }
+    }
+    for (intervals, 0..) |interval, ii| {
+        std.debug.print("G10 end to end (#418), cut interval {d} ms, {d} ops x {d} passes, us from the start of the operation: metric p50 (spread) p99 (spread)\n", .{ if (interval == 0) zova.Database.default_min_cut_interval_ms else interval, ops, passes });
+        for (std.enums.values(Op), 0..) |op, oi| for (std.enums.values(Point), 0..) |point, pi| {
+            var name: [32]u8 = undefined;
+            report(try std.fmt.bufPrint(&name, "{s}_{s}", .{ @tagName(op), @tagName(point) }), results[ii][oi * point_count + pi][0..passes]);
+        };
     }
 }

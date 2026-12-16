@@ -632,7 +632,7 @@ test "Zova's own paths read a replication-enabled set and keep its protection" {
     try std.testing.expectEqual(@as(i64, 3), try queryCount(&db, "select count(*) from t"));
 }
 
-test "replication cannot be enabled, nor CWAL disabled, while a prepared transaction is outstanding" {
+test "CWAL cannot be disabled while a prepared transaction is outstanding, also after a reopen" {
     if (!cwal_set.available) return error.SkipZigTest;
     const filesystem = @import("database/filesystem.zig");
     var tmp = std.testing.tmpDir(.{});
@@ -645,22 +645,18 @@ test "replication cannot be enabled, nor CWAL disabled, while a prepared transac
     {
         var db = try Database.open(paths.main);
         defer db.deinit();
-        // Prepare through the CWAL connection: internal until P6 (#401).
         const conn = db.cwal_conn.?;
         try conn.beginDeclared(1, 1);
         try conn.exec("insert into main.t values (4)");
         try conn.prepare(xid);
-        try std.testing.expectError(error.Misuse, db.enableReplication(.{}));
+        try std.testing.expectError(error.Misuse, db.setCommitProtocol(.plain_wal));
         const detail = filesystem.takeDetail(error.Misuse).?;
-        try std.testing.expect(std.mem.indexOf(u8, detail, "replication cannot be enabled while 1 prepared transaction(s) are outstanding") != null);
-        try std.testing.expect(!db.replicationEnabled());
-        try std.testing.expect(!exists(paths.state_dir));
+        try std.testing.expect(std.mem.indexOf(u8, detail, "CWAL cannot be disabled while 1 prepared transaction(s) are outstanding") != null);
     }
     // The sidecar alone keeps it outstanding: a fresh handle rebuilds the
-    // hold, and a disable of CWAL is refused too.
+    // hold, and a disable of CWAL is still refused.
     var db = try Database.open(paths.main);
     defer db.deinit();
-    try std.testing.expectError(error.Misuse, db.enableReplication(.{}));
     try std.testing.expectError(error.Misuse, db.setCommitProtocol(.plain_wal));
     try std.testing.expect(std.mem.indexOf(u8, filesystem.takeDetail(error.Misuse).?, "CWAL cannot be disabled") != null);
     const conn = db.cwal_conn.?;

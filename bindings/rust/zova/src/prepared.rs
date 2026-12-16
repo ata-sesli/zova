@@ -9,10 +9,10 @@
 //!
 //! A failed prepare was rolled back. [`Status::InvalidArgument`],
 //! [`Status::Misuse`], [`Status::ReadOnly`], [`Status::Busy`],
-//! [`Status::Conflict`], [`Status::PreparedIdInUse`],
-//! [`Status::PrepareReplicated`] and [`Status::ReplicationStandby`] mean
-//! nothing was prepared ([`is_definitely_not_prepared`]). Any other error
-//! may follow a prepare that became durable: ask
+//! [`Status::Conflict`], [`Status::PreparedIdInUse`] and
+//! [`Status::ReplicationStandby`] mean nothing was prepared
+//! ([`is_definitely_not_prepared`]). Any other error may follow a prepare
+//! that became durable: ask
 //! [`Database::prepared_outcome`] (from a new handle if this one reports
 //! [`Status::CommitSetBroken`]) and resolve a prepared one as the
 //! coordinator decides. Ending the local transaction never means that no
@@ -35,8 +35,8 @@
 //! effects, change tracking included, apply with its commit. Ids are never
 //! reused, also not after [`Database::forget_prepared`]. A file-level copy
 //! of a set with prepared transactions refuses read-write opens until they
-//! are resolved on the original installation. Replication-enabled sets and
-//! standbys refuse prepared transactions.
+//! are resolved on the original installation. Standbys refuse prepared
+//! transactions ([`Status::ReplicationStandby`]).
 //!
 //! Only native libraries for Linux and macOS support prepared transactions;
 //! others fail with [`Status::UnsupportedZovaVersion`].
@@ -151,7 +151,6 @@ pub fn is_definitely_not_prepared(error: &Error) -> bool {
                 | Status::Busy
                 | Status::Conflict
                 | Status::PreparedIdInUse
-                | Status::PrepareReplicated
                 | Status::ReplicationStandby
         )
     )

@@ -105,7 +105,7 @@ be rebuilt.
 
 Prepared transactions (`zova_database_begin_preparable`,
 `_prepare_transaction`, `_resolve_prepared`, `_prepared_outcome`,
-`_forget_prepared`, `_prepared_list` and the statuses 110–112) are an alpha
+`_forget_prepared`, `_prepared_list` and the statuses 110–111) are an alpha
 surface in the 2.0 pre-releases;
 [Prepared transactions](docs/concurrency.md#prepared-transactions) describes
 the participant contract. Names and shapes may still change until
@@ -202,12 +202,14 @@ thread pool.
     a read-write open of a standby; open it read-only) and
     `_ENVELOPE_CORRUPT` (109: a damaged envelope; fetch it again). The header
     documents the reaction to each one.
-  - Prepared-transaction statuses (alpha, numbered 110–112):
+  - Prepared-transaction statuses (alpha, numbered 110–111):
     `ZOVA_PREPARED_ID_IN_USE` (110: the id is held or recorded; ids are never
-    reused), `ZOVA_PREPARED_MEMBER_CHANGED` (111: a commit resolution found a
-    store it writes changed since the prepare; an invariant violation, not a
-    retryable conflict, and the transaction stays prepared) and
-    `ZOVA_PREPARE_REPLICATED` (112: the set has replication enabled).
+    reused) and `ZOVA_PREPARED_MEMBER_CHANGED` (111: a commit resolution, or
+    an enable of replication, found a store the prepared transaction writes
+    changed since its prepare; an invariant violation, not a retryable
+    conflict, and the transaction stays prepared). 112 is reserved and never
+    used again: earlier 2.0 pre-releases returned it for a prepare on a
+    replication-enabled set.
   - Change-tracking statuses (alpha, numbered 113–119):
     `ZOVA_TRACKING_BACKPRESSURE` (113: a write passed a hard limit; the
     statement was undone, the transaction stays open), `_EXPIRED` (114),

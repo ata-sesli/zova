@@ -492,11 +492,9 @@ Beginning a preparable transaction, resolving, forgetting and asking for an
 outcome fail with `ObjectTransactionActive` inside an open transaction.
 
 Prepared transactions are refused on plain-WAL sets (`Misuse`), on read-only
-handles (`ReadOnly`), on replication-enabled sets
-(`ZOVA_PREPARE_REPLICATED`) and on standbys (`ZOVA_REPLICATION_STANDBY`).
-Replication cannot be enabled, its history cannot be re-minted, and CWAL
-cannot be disabled while a prepared transaction is outstanding (`Misuse`). These restrictions stay until
-replication can carry prepared transactions across a promotion. The browser
+handles (`ReadOnly`) and on standbys (`ZOVA_REPLICATION_STANDBY`). While one
+is outstanding, CWAL cannot be disabled and a replication history cannot be
+re-minted (`Misuse`), and replication cannot be disabled (`Busy`). The browser
 package does not offer prepared transactions.
 
 ### When a prepare fails
@@ -506,9 +504,9 @@ transaction does not mean that no durable prepare exists. The status says
 which case applies:
 
 - **Nothing was prepared:** `InvalidArgument` (an all-zero id), `Misuse`,
-  `ReadOnly`, `Busy`, `Conflict`, `ZOVA_PREPARED_ID_IN_USE`,
-  `ZOVA_PREPARE_REPLICATED` and `ZOVA_REPLICATION_STANDBY`. Vote no. Every
-  binding offers this test (`isDefinitelyNotPrepared` and its equivalents).
+  `ReadOnly`, `Busy`, `Conflict`, `ZOVA_PREPARED_ID_IN_USE` and
+  `ZOVA_REPLICATION_STANDBY`. Vote no. Every binding offers this test
+  (`isDefinitelyNotPrepared` and its equivalents).
 - **Maybe prepared:** any other status, such as an I/O error or
   `ZOVA_COMMIT_SET_BROKEN`. The prepare may have become durable before the
   failure. Ask `preparedOutcome(xid)`, from a new handle if this one is
@@ -563,9 +561,11 @@ first call may have prepared the id: ask for its outcome instead.
 
 ### With replication
 
-The public API still refuses a prepare on a replication-enabled set (above).
-This section is the contract for when it no longer does, and for the tokens
-that `prepareTransaction` and `resolvePrepared` already return.
+A replication-enabled set prepares and resolves like any other. Replication can
+also be enabled while prepared transactions are outstanding: they stay prepared
+and held, and resolve in the new history. The enable fails with
+`ZOVA_PREPARED_MEMBER_CHANGED`, and changes nothing, if a member of one is no
+longer what it prepared.
 
 A successful prepare is durable on this node only. To survive a failover, the
 vote and later its resolution must also be on every standby that may be

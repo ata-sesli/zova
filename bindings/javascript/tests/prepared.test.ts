@@ -111,7 +111,14 @@ test("prepared transactions: prepare, outcome, list, resolve with retries, forge
       recorded: false,
       token: { state: "unavailable" },
     });
-    expect(caught(() => db.beginPreparable({ writes: ["main"] })).code).toBe("ZOVA_PREPARE_REPLICATED");
+
+    // A prepare on the replicating set has a token too.
+    const onReplicated = new Uint8Array(16).fill(0x53);
+    db.beginPreparable({ writes: ["main"] });
+    db.exec("insert into t values (4)");
+    expect(db.prepareTransaction(onReplicated).state).toBe("available");
+    const aborted = db.resolvePrepared(onReplicated, "abort");
+    expect([aborted.outcome, aborted.recorded, aborted.token.state]).toEqual(["aborted", true, "available"]);
   } finally {
     db.close();
   }

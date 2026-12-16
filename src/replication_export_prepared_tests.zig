@@ -7,8 +7,8 @@
 //! refuses a bootstrap without the file, or with a file that does not
 //! match its position, and imports the open prepares (#416).
 //!
-//! Prepares go through the internal API: the public one refuses a
-//! replication-enabled set until R5 (#418).
+//! Prepares go through the internal API; prepare_exposure_tests.zig has the
+//! public one.
 
 const std = @import("std");
 const testing = std.testing;

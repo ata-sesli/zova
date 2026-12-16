@@ -430,6 +430,9 @@ export class Database {
    *
    * It needs a CWAL set (`ZOVA_MISUSE` on plain WAL) and reopens the set
    * through this handle, with the preconditions of `setCommitProtocol`.
+   * Outstanding prepared transactions stay prepared and held, and resolve in
+   * the new history; if the members of one are no longer what it prepared,
+   * this throws `ZOVA_PREPARED_MEMBER_CHANGED` and changes nothing.
    * Native libraries without CWAL (Windows) throw
    * `ZOVA_UNSUPPORTED_ZOVA_VERSION`.
    */
@@ -440,7 +443,8 @@ export class Database {
   /**
    * Alpha: stop replicating this set; it stays CWAL. A set that is not
    * replicating is left as it is. The preconditions of `enableReplication`
-   * apply.
+   * apply, and it throws `ZOVA_BUSY` while a prepared transaction is
+   * outstanding.
    */
   disableReplication(): void {
     callNative(() => this.#native.disableReplication());
@@ -584,7 +588,8 @@ export class Database {
    * Alpha: give up the current history and start a new one with a new
    * history id: the way out of `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` and
    * of an invalidation. Existing standbys must be created again from a
-   * bootstrap. Needs no other handle or producer on the set (`ZOVA_BUSY`).
+   * bootstrap. Needs no outstanding prepared transaction (`ZOVA_MISUSE`) and
+   * no other handle or producer on the set (`ZOVA_BUSY`).
    */
   remintHistory(): void {
     callNative(() => this.#native.remintHistory());

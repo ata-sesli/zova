@@ -22,9 +22,8 @@ import (
 // ResolvePrepared.
 //
 // A failed prepare was rolled back. StatusInvalidArgument, StatusMisuse,
-// StatusReadOnly, StatusBusy, StatusConflict, StatusPreparedIDInUse,
-// StatusPrepareReplicated and StatusReplicationStandby mean nothing was
-// prepared (IsDefinitelyNotPrepared). Any other error may follow a prepare
+// StatusReadOnly, StatusBusy, StatusConflict, StatusPreparedIDInUse and
+// StatusReplicationStandby mean nothing was prepared (IsDefinitelyNotPrepared). Any other error may follow a prepare
 // that became durable: ask PreparedOutcome (from a new handle if this one
 // reports StatusCommitSetBroken) and resolve a prepared one as the
 // coordinator decides. Ending the local transaction never means that no
@@ -47,9 +46,9 @@ import (
 // effects, change tracking included, apply with its commit. Ids are never
 // reused, also not after ForgetPrepared. A file-level copy of a set with
 // prepared transactions refuses read-write opens until they are resolved on
-// the original installation. Replication-enabled sets and standbys refuse
-// prepared transactions. Only native libraries for Linux and macOS support
-// them; others fail with StatusUnsupportedZovaVersion.
+// the original installation. Standbys refuse prepared transactions
+// (StatusReplicationStandby). Only native libraries for Linux and macOS
+// support them; others fail with StatusUnsupportedZovaVersion.
 
 // PreparedXID is a prepared transaction's 128-bit id, chosen by its
 // coordinator. Never all zero, and never reused.
@@ -174,7 +173,7 @@ func IsDefinitelyNotPrepared(err error) bool {
 	}
 	switch zerr.Status {
 	case StatusInvalidArgument, StatusMisuse, StatusReadOnly, StatusBusy, StatusConflict,
-		StatusPreparedIDInUse, StatusPrepareReplicated, StatusReplicationStandby:
+		StatusPreparedIDInUse, StatusReplicationStandby:
 		return true
 	}
 	return false

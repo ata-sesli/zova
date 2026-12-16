@@ -4961,8 +4961,32 @@ test "c api prepared transactions (#410)" {
     try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_TOKEN_UNAVAILABLE, resolution.token_state);
     try std.testing.expectEqual(c_api_internal.zova_replication_token{}, resolution.token);
 
-    // Replication-enabled sets refuse.
-    try std.testing.expectEqual(zova_status.PREPARE_REPLICATED, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &main_member, .write_count = 1 }));
+    // A prepare on the replicating set: its own token, and it is open in the
+    // history from the next cut (an export makes one).
+    const replicated: c_api_internal.zova_prepared_xid = .{ .bytes = @splat(0x43) };
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &main_member, .write_count = 1 }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(6)" }));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepare_transaction(db, &replicated, &token, &token_state));
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_TOKEN_AVAILABLE, token_state);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_replication_token_position(&token, &covered));
+    try std.testing.expectEqualStrings(&source.history_id, &covered.history_id);
+    const bootstrap = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/bootstrap", .{tmp.sub_path[0..]}, 0);
+    defer a.free(bootstrap);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_export_bootstrap(&.{ .db = db, .dest_dir = bootstrap, .out_position = &source }));
+    try std.testing.expect(source.k >= covered.k);
+    var status: c_api_internal.zova_replication_status = .{};
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_replication_status(&.{ .db = db, .out_status = &status }));
+    try std.testing.expectEqual(@as(u32, 1), status.open_prepared_records);
+    try std.testing.expectEqual(@as(u32, 0), status.retired_prepared_sidecars);
+    // Refused while it is outstanding, and it stays prepared.
+    try std.testing.expectEqual(zova_status.BUSY, c_api_internal.zova_database_disable_replication(db));
+    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_remint_history(db));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepared_outcome(db, &replicated, &outcome));
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_OUTCOME_PREPARED, outcome);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_resolve_prepared(db, &replicated, c_api_internal.ZOVA_PREPARED_COMMIT, &resolution));
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_OUTCOME_COMMITTED, resolution.outcome);
+    try std.testing.expectEqual(@as(u8, 1), resolution.recorded);
+    try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_TOKEN_AVAILABLE, resolution.token_state);
 }
 
 test "c api commit tokens, standby waits and promotion (#364, #365, #366)" {
