@@ -70,6 +70,9 @@ const Spec = struct {
     /// `txn` retries an optimistic transaction until `wait_ms` has passed,
     /// not 20 times, and its reply ends with " a=<failed attempts>" (X6).
     persist: bool = false,
+    /// Not a handle of the set: a connection outside the protocol to this
+    /// member (`outsideMain`).
+    outside: ?usize = null,
 };
 
 fn errName(err: anyerror) []const u8 {
@@ -281,6 +284,21 @@ const Child = struct {
             ch.read();
         } else if (std.mem.eql(u8, cmd, "ckpt")) {
             if (ch.conn.checkpointMember(word(&it))) |ran| ch.out("ok {s}", .{if (ran) "ran" else "skipped"}) else |err| ch.fail(err);
+        } else if (std.mem.eql(u8, cmd, "top")) {
+            // The newest transaction in m's log (the set starts with 1000
+            // in it), on another page than `get`.
+            var sb: [8]u8 = undefined;
+            var qb: [64]u8 = undefined;
+            const sql = std.fmt.bufPrintSentinel(&qb, "select coalesce(max(t), 0) from {s}.log where t < 1000", .{schema(&sb, word(&it))}, 0) catch unreachable;
+            var v: [1]i64 = undefined;
+            if (ch.row(sql, &v)) |_| ch.out("ok {d}", .{v[0]}) else |err| ch.fail(err);
+        } else if (std.mem.eql(u8, cmd, "locks")) {
+            // The shared-memory lock calls that reached SQLite's VFS since
+            // the last `locks`: all, and those on the checkpoint lock.
+            for (0..ch.members) |m| LockCount.watch(ch.conn.member_db[m].?.real);
+            ch.out("ok {d} {d}", .{ LockCount.all, LockCount.ckpt });
+            LockCount.all = 0;
+            LockCount.ckpt = 0;
         } else if (std.mem.eql(u8, cmd, "pad")) {
             if (ch.pad(word(&it))) ch.out("ok", .{}) else |err| ch.fail(err);
         } else if (std.mem.eql(u8, cmd, "vacuum")) {
@@ -324,6 +342,7 @@ fn childMain(sc: *const Scenario, label: [:0]const u8, spec: Spec, up: c_int, do
     _ = setenv("CWAL_PAUSE_DIR", sc.dirZ().ptr, 1);
     if (sc.mutate.len > 0) _ = setenv("CWAL_MUTATE", sc.mutateZ().ptr, 1);
     for (spec.env) |kv| _ = setenv(kv[0].ptr, kv[1].ptr, 1);
+    if (spec.outside) |m| outsideMain(sc, m, up, down);
     cwal.reloadHooks();
     var paths: Paths = .{};
     paths.fill(sc);
@@ -354,6 +373,86 @@ fn childMain(sc: *const Scenario, label: [:0]const u8, spec: Spec, up: c_int, do
         len += @intCast(got);
     }
     ch.conn.close();
+    std.c._exit(0);
+}
+
+/// Counts this process's calls of the unix VFS's xShmLock.
+const LockCount = struct {
+    var real: ?*const c.sqlite3_io_methods = null;
+    var methods: c.sqlite3_io_methods = undefined;
+    var all: u64 = 0;
+    var ckpt: u64 = 0;
+
+    fn watch(file: anytype) void {
+        if (file.*.pMethods == &methods) return;
+        real = file.*.pMethods;
+        methods = real.?.*;
+        methods.xShmLock = lock;
+        file.*.pMethods = &methods;
+    }
+
+    fn lock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) callconv(.c) c_int {
+        all += 1;
+        if (offset == 1) ckpt += 1;
+        return real.?.xShmLock.?(file, offset, n, flags);
+    }
+};
+
+/// A connection outside the protocol to one member, in a process of its own
+/// through SQLite's default VFS, as another program's would be. Each line
+/// `ckpt <at>` runs a passive checkpoint and replies "ok <rc> <copied>
+/// <frames>", after it was stopped where `at` says.
+const Outside = struct {
+    const At = enum {
+        /// Not stopped.
+        none,
+        /// Stopped after the scan of the read marks, before SQLite records
+        /// how far it will copy.
+        stop_scanned,
+    };
+    var real: *const c.sqlite3_io_methods = undefined;
+    var methods: c.sqlite3_io_methods = undefined;
+    var at: At = .none;
+
+    fn shmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) callconv(.c) c_int {
+        // WAL_READ_LOCK(0)
+        if (at == .stop_scanned and offset == 3 and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) {
+            at = .none;
+            _ = std.c.kill(std.c.getpid(), std.c.SIG.STOP);
+        }
+        return real.xShmLock.?(file, offset, n, flags);
+    }
+};
+
+fn outsideMain(sc: *const Scenario, m: usize, up: c_int, down: c_int) noreturn {
+    var buf: [300]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db", .{ sc.dir, m }, 0) catch std.c._exit(3);
+    var db: ?*c.sqlite3 = null;
+    var file: ?*c.sqlite3_file = null;
+    // SQLite checkpoints only a database it has read.
+    if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK or
+        c.sqlite3_exec(db, "select count(*) from kv", null, null, null) != c.SQLITE_OK or
+        c.sqlite3_file_control(db, "main", c.SQLITE_FCNTL_FILE_POINTER, @ptrCast(&file)) != c.SQLITE_OK) std.c._exit(2);
+    Outside.real = file.?.pMethods;
+    Outside.methods = Outside.real.*;
+    Outside.methods.xShmLock = Outside.shmLock;
+    file.?.pMethods = &Outside.methods;
+    _ = std.c.write(up, "ready\n", 6);
+    var line: [64]u8 = undefined;
+    while (true) {
+        const got = std.c.read(down, &line, line.len);
+        if (got <= 0) break;
+        var it = std.mem.tokenizeAny(u8, line[0..@intCast(got)], " \n");
+        _ = it.next();
+        Outside.at = std.meta.stringToEnum(Outside.At, it.next() orelse "") orelse std.c._exit(3);
+        var frames: c_int = -1;
+        var copied: c_int = -1;
+        const rc = c.sqlite3_wal_checkpoint_v2(db, "main", c.SQLITE_CHECKPOINT_PASSIVE, &frames, &copied);
+        Outside.at = .none;
+        const reply = std.fmt.bufPrint(&buf, "ok {d} {d} {d}\n", .{ rc, copied, frames }) catch unreachable;
+        _ = std.c.write(up, reply.ptr, reply.len);
+    }
+    // As a killed program: no close, so no checkpoint on close.
     std.c._exit(0);
 }
 
@@ -628,6 +727,18 @@ fn eq(res: ?[]const u8, want: []const u8) bool {
     return res != null and std.mem.eql(u8, res.?, want);
 }
 
+/// A reply that stays valid after the next one; "none" for no reply.
+const Kept = struct {
+    buf: [64]u8 = undefined,
+
+    fn of(k: *Kept, res: ?[]const u8) []const u8 {
+        const r = res orelse "none";
+        const n = @min(r.len, k.buf.len);
+        @memcpy(k.buf[0..n], r[0..n]);
+        return k.buf[0..n];
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Scenario, log and checker (mwtest.py `Scenario` and `check`)
 // ---------------------------------------------------------------------------
@@ -676,6 +787,8 @@ const Scenario = struct {
     views: std.ArrayList(ViewLog) = .empty,
     notes: std.ArrayList(u8) = .empty,
     violations: std.ArrayList([]u8) = .empty,
+    /// Recovery must refuse the set (`checkRefused`).
+    refused: bool = false,
 
     fn dirZ(sc: *const Scenario) [:0]const u8 {
         return sc.dir;
@@ -813,10 +926,38 @@ const Scenario = struct {
         // The engine reports a live writer that named a member without its
         // reservation on stderr ("LIVE"): a protocol violation.
         for (sc.procs[0..sc.nprocs]) |*p| sc.scanStderr(p.label);
+        if (sc.refused) return sc.checkRefused();
         var logs: [max_members]std.ArrayList(u64) = @splat(.empty);
         defer for (&logs) |*l| l.deinit(gpa);
         try sc.dump(&logs);
         try sc.check(logs[0..sc.members]);
+    }
+
+    /// A refused set: opening it is refused too, and every member still has
+    /// every transaction that was acknowledged.
+    fn checkRefused(sc: *Scenario) !void {
+        var paths: Paths = .{};
+        paths.fill(sc);
+        if (cwal.Conn.open(paths.slice(), .{ .mode = .cwal, .role = .reader })) |conn| {
+            conn.close();
+            sc.violation("REC a refused set opened", .{});
+        } else |err| if (err != error.ProtocolViolation) sc.violation("REC open-err {s}", .{@errorName(err)});
+        for (0..sc.members) |m| {
+            var buf: [300]u8 = undefined;
+            const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db", .{ sc.dir, m }, 0);
+            var db: ?*c.sqlite3 = null;
+            defer _ = c.sqlite3_close(db);
+            if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK) return error.Sqlite;
+            for (sc.txns.items) |*t| {
+                if (!t.ok or t.wmask() & (@as(u32, 1) << @intCast(m)) == 0) continue;
+                var qb: [80]u8 = undefined;
+                const q = try std.fmt.bufPrintSentinel(&qb, "select 1 from log where t = {d}", .{t.tid}, 0);
+                var stmt: ?*c.sqlite3_stmt = null;
+                defer _ = c.sqlite3_finalize(stmt);
+                if (c.sqlite3_prepare_v2(db, q.ptr, -1, &stmt, null) != c.SQLITE_OK or c.sqlite3_step(stmt) != c.SQLITE_ROW)
+                    sc.violation("DUR t{d} acknowledged but not on m{d} after the refusal", .{ t.tid, m });
+            }
+        }
     }
 
     fn scanStderr(sc: *Scenario, label: []const u8) void {
@@ -1748,6 +1889,197 @@ fn healOutsideCheckpoint(s: *Scenario) !void {
 }
 
 // ---------------------------------------------------------------------------
+// S: snapshot opens beside a checkpoint from outside the protocol (#416)
+// ---------------------------------------------------------------------------
+
+/// A passive checkpoint of m1 from outside, stopped after its scan of the
+/// read marks.
+fn stopCheckpoint(s: *Scenario) !*Proc {
+    const o = try s.proc("o", .{ .outside = 1 });
+    o.send("ckpt stop_scanned", .{});
+    var status: c_int = 0;
+    const limit = now() + 15 * std.time.ns_per_s;
+    while (std.c.waitpid(o.pid, &status, std.c.W.UNTRACED | std.c.W.NOHANG) == 0 and now() < limit) sleepMs(1);
+    if (!std.c.W.IFSTOPPED(@bitCast(status))) s.violation("HARNESS the outside checkpoint did not stop", .{});
+    return o;
+}
+
+fn continueCheckpoint(s: *Scenario, o: *Proc) void {
+    _ = std.c.kill(o.pid, std.c.SIG.CONT);
+    const res = o.reply(15_000);
+    s.note("outside checkpoint: {?s}", .{res});
+    if (res == null or !std.mem.startsWith(u8, res.?, "ok 0 ")) s.violation("HARNESS the outside checkpoint failed: {?s}", .{res});
+}
+
+/// t1 wrote m0 and m1, so r must find both with it or both without it.
+fn sameRead(s: *Scenario, r: *Proc) void {
+    var k0: Kept = .{};
+    const m0 = k0.of(r.get(0, 0));
+    const m1 = r.get(1, 0);
+    s.note("r sees m0 {s}, m1 {?s}", .{ m0, m1 });
+    if (!isOk(m0) or !eq(m1, m0)) s.violation("OPEN mixed read: m0 {s}, m1 {?s}", .{ m0, m1 });
+}
+
+/// S1: t1 is dead after m1 published. A read at its saved header must not
+/// open while a checkpoint that is about to copy t1 has not said so.
+fn openDead(s: *Scenario) !void {
+    const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300 });
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "write-m2" }} });
+    _ = a.begin(1, 0, 7, 'd');
+    for (0..3) |m| _ = a.put(m, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    const o = try stopCheckpoint(s);
+    var kept: Kept = .{};
+    const b = kept.of(r.begin(50, 0, 0, null));
+    s.note("r begin: {s}", .{b});
+    continueCheckpoint(s, o);
+    if (isOk(b)) {
+        sameRead(s, r);
+    } else if (!eq(b, "err Busy")) s.violation("OPEN r begin: {s}", .{b});
+    r.abort();
+    // The checkpoint finished over a dead commit: recovery refuses.
+    s.refused = true;
+}
+
+/// S2: the cut is taken in t1's window, and t1 is finished when the read
+/// opens it. The read waits for the checkpoint, as for one of the set's.
+/// The padding fills the WAL first: a commit in an empty WAL changes its
+/// salts, so SQLite refuses the cut anyway. It leaves t1's pages alone: one
+/// with a frame before the cut is never read from the database file.
+fn openFinished(s: *Scenario) !void {
+    const r = try s.proc("r", .{ .role = .reader, .env = &.{.{ "CWAL_PAUSE", "snap" }} });
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "write-m2" }} });
+    const b = try s.proc("b", .{});
+    for (0..3) |m| s.note("pad m{d}: {?s}", .{ m, b.call("pad {d}", .{m}) });
+    _ = a.begin(1, 0, 7, 'd');
+    for (0..3) |m| _ = a.put(m, 0);
+    a.commitAsync();
+    if (!a.reached("write-m2")) s.violation("HARNESS t1 did not reach write-m2", .{});
+    r.beginAsync(50, 0, 0, null);
+    if (!r.reached("snap")) s.violation("HARNESS r did not reach snap", .{});
+    a.go("write-m2");
+    s.note("t1 commit: {?s}", .{a.commitDone(15_000)});
+    const o = try stopCheckpoint(s);
+    r.go("snap");
+    s.note("r waits: {}", .{r.beginWaits()});
+    continueCheckpoint(s, o);
+    const res = r.beginDone(15_000);
+    s.note("r begin: {?s}", .{res});
+    if (!isOk(res)) s.violation("OPEN r begin: {?s}", .{res});
+    sameRead(s, r);
+    r.abort();
+}
+
+/// S3: m1 has no window in the cut (t1's is on m0 and m2). t2 commits on m1
+/// after the read found m1 at its cut and before the read sets its mark.
+/// Padded as in S2. The read opens again with the checkpoint lock on every
+/// member, so a steady writer cannot keep it from opening; here it waits
+/// for the checkpoint.
+fn openOvertaken(s: *Scenario) !void {
+    const b = try s.proc("b", .{});
+    const r = try s.proc("r", .{ .role = .reader, .env = &.{.{ "CWAL_PAUSE", "open-skip-m1" }} });
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "write-m2" }} });
+    s.note("pad m1: {?s}", .{b.call("pad 1", .{})});
+    _ = a.begin(1, 0, 5, 'd');
+    _ = a.put(0, 0);
+    _ = a.put(2, 0);
+    a.commitAsync();
+    if (!a.reached("write-m2")) s.violation("HARNESS t1 did not reach write-m2", .{});
+    r.beginAsync(50, 0, 0, null);
+    if (!r.reached("open-skip-m1")) s.violation("HARNESS r did not reach open-skip-m1", .{});
+    _ = b.begin(2, 0, 2, 'd');
+    _ = b.put(1, 0);
+    s.note("t2 commit: {?s}", .{b.commit(15_000)});
+    const o = try stopCheckpoint(s);
+    r.go("open-skip-m1");
+    const waits = r.beginWaits();
+    if (waits) continueCheckpoint(s, o) else s.violation("OPEN r opened again without the checkpoint lock", .{});
+    const res = r.beginDone(15_000);
+    s.note("r begin: {?s}", .{res});
+    if (!isOk(res)) s.violation("OPEN r begin: {?s}", .{res});
+    var kept: Kept = .{};
+    const row = kept.of(r.get(1, 0));
+    if (!waits) continueCheckpoint(s, o);
+    const log = r.call("top 1", .{});
+    s.note("r sees on m1: row {s}, then log {?s}", .{ row, log });
+    if (!isOk(row) or !eq(log, row)) s.violation("OPEN m1 moved under r: row {s}, log {?s}", .{ row, log });
+    r.abort();
+    a.go("write-m2");
+    s.note("t1 commit: {?s}", .{a.commitDone(15_000)});
+}
+
+/// S4: while a live commit's window is open, its writer's own read mark
+/// keeps a checkpoint from copying the commit, also one that restarted the
+/// WAL. `earlier` frames of m1 before it.
+fn liveWindow(comptime earlier: enum { none, kept, restarted }) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) !void {
+            const d = try s.proc("d", .{});
+            const r = try s.proc("r", .{ .role = .reader });
+            const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "write-m2" }} });
+            if (earlier != .none) {
+                _ = d.begin(9, 0, 2, 'd');
+                _ = d.put(1, 0);
+                s.note("t9 commit: {?s}", .{d.commit(15_000)});
+            }
+            const base = try WalIndex.of(s, "before t1");
+            if (earlier == .restarted) s.note("m1 checkpoint: {?s}", .{d.call("ckpt 1", .{})});
+            const before = View.of(r.read());
+            _ = a.begin(1, 0, 7, 'd');
+            for (0..3) |m| _ = a.put(m, 0);
+            a.commitAsync();
+            if (!a.reached("write-m2")) s.violation("HARNESS t1 did not reach write-m2", .{});
+            const o = try s.proc("o", .{ .outside = 1 });
+            s.note("outside checkpoint: {?s}", .{o.call("ckpt none", .{})});
+            const w = try WalIndex.of(s, "in t1's window");
+            const end = if (earlier == .restarted) 0 else base.mx;
+            if (w.mx <= end) s.violation("HARNESS t1 did not publish on m1", .{});
+            if (w.backfill > end or w.attempted > end) s.violation("OPEN the checkpoint went past {d}: {d} {d}", .{ end, w.backfill, w.attempted });
+            expectView(s, r, "in t1's window", &before);
+            a.go("write-m2");
+            s.note("t1 commit: {?s}", .{a.commitDone(15_000)});
+        }
+    }.run;
+}
+
+/// S5: the lock calls of a read. Without an open window, or with one whose
+/// commit has not published, none is on the checkpoint lock. A member whose
+/// commit has published costs two (lock and unlock).
+fn openLocks(s: *Scenario) !void {
+    const r = try s.proc("r", .{ .role = .reader });
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "write-m0,write-m2,phase2" }} });
+    const t = struct {
+        fn count(sc: *Scenario, p: *Proc, what: []const u8, want: []const u8) void {
+            _ = p.begin(50, 0, 0, null);
+            p.abort();
+            _ = p.call("locks", .{});
+            const b = p.begin(50, 0, 0, null);
+            if (!isOk(b)) sc.violation("OPEN r begin: {?s}", .{b});
+            const got = p.call("locks", .{}) orelse "none";
+            sc.note("locks of r's begin, {s}: {s} (all, checkpoint)", .{ what, got });
+            if (!std.mem.endsWith(u8, got, want)) sc.violation("OPEN locks, {s}: {s}, want{s} on the checkpoint lock", .{ what, got, want });
+            p.abort();
+        }
+    }.count;
+    t(s, r, "no window", " 0");
+    _ = a.begin(1, 0, 7, 'd');
+    for (0..3) |m| _ = a.put(m, 0);
+    a.commitAsync();
+    if (!a.reached("write-m0")) s.violation("HARNESS t1 did not reach write-m0", .{});
+    t(s, r, "nothing published", " 0");
+    a.go("write-m0");
+    if (!a.reached("write-m2")) s.violation("HARNESS t1 did not reach write-m2", .{});
+    t(s, r, "m0 and m1 published", " 4");
+    a.go("write-m2");
+    if (!a.reached("phase2")) s.violation("HARNESS t1 did not reach phase2", .{});
+    t(s, r, "all published", " 6");
+    a.go("phase2");
+    s.note("t1 commit: {?s}", .{a.commitDone(15_000)});
+    t(s, r, "after the commit", " 0");
+}
+
+// ---------------------------------------------------------------------------
 // X6: OCC progress under declared contention (#315 section 5)
 // ---------------------------------------------------------------------------
 
@@ -2350,6 +2682,31 @@ test "mw H5 fence recovery lowers a rebuilt nBackfillAttempted (#416)" {
 
 test "mw H6 an outside checkpoint of the torn commit keeps its value (#416)" {
     try directed("H6 outside checkpoint", 3, healOutsideCheckpoint, &.{.declared}, &.{.{ .mode = .declared, .mutate = "attempted-unchecked" }});
+}
+
+test "mw S1 a read of a dead commit's window beside an outside checkpoint (#416)" {
+    try directed("S1 dead window", 3, openDead, &.{.declared}, &.{.{ .mode = .declared, .mutate = "ckpt-past-cut" }});
+}
+
+test "mw S2 a read opens a finished commit's window beside an outside checkpoint (#416)" {
+    try directed("S2 finished window", 3, openFinished, &.{.declared}, &.{.{ .mode = .declared, .mutate = "ckpt-past-cut" }});
+}
+
+test "mw S3 a commit overtakes a read's open beside an outside checkpoint (#416)" {
+    try directed("S3 overtaken open", 3, openOvertaken, &.{.declared}, &.{
+        .{ .mode = .declared, .mutate = "ckpt-past-cut-late" },
+        .{ .mode = .declared, .mutate = "ckpt-race-skips" },
+    });
+}
+
+test "mw S4 an outside checkpoint does not copy a live commit (#416)" {
+    try directed("S4 live window", 3, liveWindow(.none), &.{.declared}, &.{});
+    try directed("S4 live window, earlier frames", 3, liveWindow(.kept), &.{.declared}, &.{});
+    try directed("S4 live window, restarted WAL", 3, liveWindow(.restarted), &.{.declared}, &.{});
+}
+
+test "mw S5 checkpoint locks of a read (#416)" {
+    try directed("S5 locks", 3, openLocks, &.{.declared}, &.{.{ .mode = .declared, .mutate = "ckpt-past-cut" }});
 }
 
 test "mw X6 occ progress under declared contention" {
