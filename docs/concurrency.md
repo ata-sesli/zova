@@ -396,9 +396,12 @@ with the calls below.
   another program, can read it and run `passive` checkpoints while CWAL
   handles have it open. Their writes, and their `full`, `restart` and
   `truncate` checkpoints, return `SQLITE_BUSY` until the set's last handle in
-  every process has closed. Close them before a set's first handle opens:
-  that open replaces each member's `-shm` file, and a connection that still
-  has the old one open is not held off.
+  every process has closed. One exception: a store that was bound while other
+  handles were open is protected only by the handles that have used the set
+  since then. If those have closed or died, other connections can write it.
+  Close other connections before a set's first handle opens: that open
+  replaces each member's `-shm` file, and a connection that still has the old
+  one open is not held off.
 - **Errors.** A cross-file commit that crashed or failed after part of it had
   published fences its members until the next transaction that needs them
   recovers them, while other handles stay open; a call fails with
@@ -448,6 +451,20 @@ cross-file commit:
 To lower the risk, do not checkpoint a member from another program while the
 set is in use, or after a crash before Zova has opened the set again. In the
 `sqlite3` shell, closing the last connection to a file checkpoints it too.
+
+**Work by another connection on a store with a partial commit.** Between the
+crash and the next write or open through Zova, another SQLite connection can
+write or checkpoint such a store if no open handle protects it: every process
+on the set died, or every process that had used that store did (see the
+exception above). Recovery does not delete that work. It refuses instead, with
+the errors above ("a commit from outside the protocol follows the torn one",
+"torn commit already checkpointed" or "no commit in WAL" for an open), and
+reads that need that store return `Busy`. The other connection can still read
+its own rows with plain SQLite. The refusal is permanent, except when the
+other connection overwrote a part of the commit that had not been published
+yet: then closing every handle and opening the set again recovers it and keeps
+the other connection's rows. Opening the store in the `sqlite3` shell and
+closing it is enough to cause this, because it checkpoints.
 
 One case is not detected: a checkpoint by another connection that a power
 loss or system crash interrupts, because its writes can then reach the disk

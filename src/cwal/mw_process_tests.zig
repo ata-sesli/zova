@@ -299,6 +299,17 @@ const Child = struct {
             ch.out("ok {d} {d}", .{ LockCount.all, LockCount.ckpt });
             LockCount.all = 0;
             LockCount.ckpt = 0;
+        } else if (std.mem.eql(u8, cmd, "pins")) {
+            // Those on SQLite's WAL write lock.
+            for (0..ch.members) |m| LockCount.watch(ch.conn.member_db[m].?.real);
+            ch.out("ok {d}", .{LockCount.write});
+            LockCount.write = 0;
+        } else if (std.mem.eql(u8, cmd, "away")) {
+            // Detach m; the next begin attaches it again, as it attaches a
+            // store another handle bound.
+            ch.conn.resolver = &Paths.all;
+            if (ch.conn.detachMember(word(&it), .until_checkpoint)) ch.out("ok", .{}) else |err| ch.fail(err);
+            ch.conn.generation +%= 1;
         } else if (std.mem.eql(u8, cmd, "queries")) {
             // Liveness queries of its begins (`settledCut`) since the last
             // `queries`.
@@ -355,6 +366,7 @@ fn childMain(sc: *const Scenario, label: [:0]const u8, spec: Spec, up: c_int, do
     cwal.reloadHooks();
     var paths: Paths = .{};
     paths.fill(sc);
+    Paths.child = paths.slice();
     var ch: Child = .{
         .conn = undefined,
         .up = up,
@@ -391,6 +403,7 @@ const LockCount = struct {
     var methods: c.sqlite3_io_methods = undefined;
     var all: u64 = 0;
     var ckpt: u64 = 0;
+    var write: u64 = 0;
 
     fn watch(file: anytype) void {
         if (file.*.pMethods == &methods) return;
@@ -403,6 +416,7 @@ const LockCount = struct {
     fn lock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) callconv(.c) c_int {
         all += 1;
         if (offset == 1) ckpt += 1;
+        if (offset == 0) write += 1;
         return real.?.xShmLock.?(file, offset, n, flags);
     }
 };
@@ -515,6 +529,17 @@ const Paths = struct {
 
     fn slice(p: *const Paths) []const []const u8 {
         return p.list[0..p.len];
+    }
+
+    /// In a forked handle: its set's members.
+    var child: []const []const u8 = &.{};
+
+    /// Lists them all, for `away` (`cwal.Options.resolver`).
+    fn all(_: *cwal.Conn, out: *cwal.Listing) cwal.Error!void {
+        for (child[1..], 1..) |path, m| {
+            var sb: [8]u8 = undefined;
+            try out.set(m, path, schema(&sb, m));
+        }
     }
 };
 
@@ -2709,6 +2734,174 @@ fn openLocks(s: *Scenario) !void {
 }
 
 // ---------------------------------------------------------------------------
+// P: writes from outside the protocol after a commit died (#416)
+// ---------------------------------------------------------------------------
+
+/// What a connection outside the protocol does to m1, in this process.
+const Work = enum {
+    /// Creates `outside` with one row, 7, and leaves the WAL as it is.
+    write,
+    /// The same, then VACUUM, which writes every page of m1.
+    vacuum,
+    /// Reads, and closes as m1's last connection, which checkpoints.
+    close,
+    /// Reads, and truncates the WAL after a checkpoint.
+    truncate,
+};
+
+/// Do it; SQLite's result code.
+fn workOutside(s: *Scenario, work: Work) !c_int {
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db", .{s.dir}, 0);
+    var db: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(db);
+    if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK) return error.Sqlite;
+    if (work != .close) _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+    const rc = c.sqlite3_exec(db, switch (work) {
+        .write => "begin immediate; create table outside(x); insert into outside values (7); commit",
+        .vacuum => "create table outside(x); insert into outside values (7); vacuum",
+        .close => "select count(*) from log",
+        .truncate => "select count(*) from log; pragma wal_checkpoint(truncate)",
+    }, null, null, null);
+    s.note("outside {s}: rc={d}", .{ @tagName(work), rc });
+    return rc;
+}
+
+/// Whether m1 has the outside connection's row.
+fn hasOutsideRow(s: *Scenario) !bool {
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db", .{s.dir}, 0);
+    var db: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(db);
+    if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK) return error.Sqlite;
+    _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+    var stmt: ?*c.sqlite3_stmt = null;
+    defer _ = c.sqlite3_finalize(stmt);
+    return c.sqlite3_prepare_v2(db, "select 1 from outside where x = 7", -1, &stmt, null) == c.SQLITE_OK and c.sqlite3_step(stmt) == c.SQLITE_ROW;
+}
+
+/// P1: the first handle, which rebuilt the wal-indexes, dies committing, and
+/// the handle that stays never wrote: `survivor` is a writer, a reader, or
+/// a writer that attached m1 late. m1 is closed to outside writes all the
+/// same, and the next writer recovers the set.
+fn outsideWriteRefused(comptime survivor: enum { writer, reader, late }) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "write-m2" }} });
+            const d = try s.proc("d", .{ .role = if (survivor == .reader) .reader else .writer, .wait_ms = 500 });
+            if (survivor == .late) s.note("d detaches m1: {?s}", .{d.call("away 1", .{})});
+            const before = View.of(d.read());
+            _ = a.begin(1, 0, 7, 'd');
+            for (0..3) |m| _ = a.put(m, 0);
+            s.note("t1 commit: {?s}", .{a.commit(3000)});
+            a.kill();
+            const rc = try workOutside(s, .write);
+            if (rc != c.SQLITE_BUSY) s.violation("PIN an outside write returned {d}, want SQLITE_BUSY", .{rc});
+            expectView(s, d, "after the outside write", &before);
+            const w = if (survivor == .reader) try s.proc("w", .{ .wait_ms = 500 }) else d;
+            const res = w.begin(5, 0, 2, 'd');
+            s.note("begin on m1: {?s}", .{res});
+            if (!isOk(res)) s.violation("PIN recovery: {?s}", .{res});
+            w.abort();
+            expectView(s, d, "after the recovery", &before);
+            if (rc == c.SQLITE_OK and !try hasOutsideRow(s)) s.violation("PIN recovery deleted an outside write that succeeded", .{});
+        }
+    }.run;
+}
+
+/// P2: no live handle has m1 mapped (d and r attach it late) when the commit
+/// dies, so an outside connection can do `work` on it. `kill`: before m2
+/// published ("write-m2"), or before m1 did, its frames never published
+/// ("write-m1"; m2 is then no part of the commit, so m1 published would
+/// complete it). Recovery refuses and changes nothing, and reads that can
+/// show the dead commit are refused. `closed`: what the next open of the
+/// closed set does.
+fn outsideUnmapped(comptime kill: [:0]const u8, comptime work: Work, comptime closed: Outcome) fn (*Scenario) anyerror!void {
+    const whole = std.mem.eql(u8, kill, "write-m2");
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", kill }} });
+            const d = try s.proc("d", .{ .wait_ms = 500 });
+            const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300 });
+            const before = View.of(d.read());
+            for ([_]*Proc{ d, r }) |p| s.note("{s} detaches m1: {?s}", .{ p.label, p.call("away 1", .{}) });
+            _ = a.begin(1, 0, if (whole) 7 else 3, 'd');
+            for (0..if (whole) 3 else 2) |m| _ = a.put(m, 0);
+            s.note("t1 commit: {?s}", .{a.commit(3000)});
+            a.kill();
+            const rc = try workOutside(s, work);
+            if (rc != c.SQLITE_OK) s.violation("HARNESS the outside work returned {d}", .{rc});
+            const wrote = work == .write or work == .vacuum;
+            expectBusy(s, r, "after the outside work");
+            const res = d.begin(5, 0, 2, 'd');
+            s.note("d begin on m1: {?s}", .{res});
+            if (!eq(res, "err Protocol")) s.violation("PIN recovery did not refuse: {?s}", .{res});
+            d.abort();
+            const got = d.read();
+            s.note("d reads after the refusal: {?s}", .{got});
+            if (got != null and std.mem.startsWith(u8, got.?, "ok") and !eq(got, before.slice())) s.violation("PIN d reads {s}, want {s}", .{ got.?, before.slice() });
+            if (wrote and !try hasOutsideRow(s)) s.violation("PIN an outside write that succeeded is gone", .{});
+            d.kill();
+            r.kill();
+            try outsideClosed(s, &before, closed, wrote);
+        }
+    }.run;
+}
+
+/// The next open of the closed set, after `outsideUnmapped` or P3.
+fn outsideClosed(s: *Scenario, before: *const View, want: Outcome, wrote: bool) !void {
+    const n = try s.proc("n", .{ .wait_ms = 500, .wait_ready = false });
+    const open = n.reply(15_000);
+    s.note("n opens: {?s}", .{open});
+    if (want == .recovers) {
+        if (!eq(open, "ready")) s.violation("PIN the open: {?s}", .{open});
+        expectView(s, n, "after the open", before);
+    } else {
+        if (!eq(open, "open-err Protocol")) s.violation("PIN the open did not refuse: {?s}", .{open});
+        s.refused = true;
+    }
+    n.kill();
+    if (wrote and !try hasOutsideRow(s)) s.violation("PIN the open deleted an outside write that succeeded", .{});
+}
+
+/// P3: every handle dies with the commit, then an outside connection does
+/// `work` on m1 before the set opens again.
+fn outsideAfterAll(comptime work: Work) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "write-m2" }} });
+            const before = View.of(a.read());
+            _ = a.begin(1, 0, 7, 'd');
+            for (0..3) |m| _ = a.put(m, 0);
+            s.note("t1 commit: {?s}", .{a.commit(3000)});
+            a.kill();
+            const rc = try workOutside(s, work);
+            if (rc != c.SQLITE_OK) s.violation("HARNESS the outside work returned {d}", .{rc});
+            try outsideClosed(s, &before, .refuses, work == .write or work == .vacuum);
+        }
+    }.run;
+}
+
+/// P4: once a handle is open, its transactions make no call on SQLite's WAL
+/// write lock: the pin was taken as it opened.
+fn pinLocks(s: *Scenario) !void {
+    const first = try s.proc("f", .{});
+    const a = try s.proc("a", .{});
+    for ([_]*Proc{ first, a }, 0..) |p, n| {
+        _ = p.call("pins", .{});
+        for (1..4) |i| {
+            _ = p.begin(10 * n + i, 0, 7, 'd');
+            for (0..3) |m| _ = p.put(m, 0);
+            s.note("t{d} commit: {?s}", .{ 10 * n + i, p.commit(15_000) });
+        }
+        const got = p.call("pins", .{});
+        s.note("{s}: calls on the write lock: {?s}", .{ p.label, got });
+        if (!eq(got, "ok 0")) s.violation("PIN {s} called the write lock: {?s}, want none", .{ p.label, got });
+        p.kill();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // R: reads beside a commit that writes a single member (#416)
 // ---------------------------------------------------------------------------
 
@@ -3555,6 +3748,32 @@ test "mw S4 an outside checkpoint does not copy a live commit (#416)" {
 
 test "mw S5 checkpoint locks of a read (#416)" {
     try directed("S5 locks", 3, openLocks, &.{.declared}, &.{.{ .mode = .declared, .mutate = "ckpt-past-cut" }});
+}
+
+test "mw P1 an outside write after a death, the survivor never wrote (#416)" {
+    const defects: []const Run = &.{ .{ .mode = .declared, .mutate = "no-map-pin" }, .{ .mode = .declared, .mutate = "no-map-pin,foreign-fence-ok" } };
+    try directed("P1 a writer stays", 3, outsideWriteRefused(.writer), &.{.declared}, defects);
+    try directed("P1 a reader stays", 3, outsideWriteRefused(.reader), &.{.declared}, defects);
+    try directed("P1 a late attach stays", 3, outsideWriteRefused(.late), &.{.declared}, defects);
+}
+
+test "mw P2 outside work on a store no live handle has mapped (#416)" {
+    const fence: []const Run = &.{.{ .mode = .declared, .mutate = "foreign-fence-ok" }};
+    const either: []const Run = &.{ .{ .mode = .declared, .mutate = "foreign-fence-ok" }, .{ .mode = .declared, .mutate = "foreign-read-ok" } };
+    try directed("P2 a write over a published part", 3, outsideUnmapped("write-m2", .write, .refuses), &.{.declared}, fence);
+    try directed("P2 a write over an unpublished part", 3, outsideUnmapped("write-m1", .write, .recovers), &.{.declared}, fence);
+    try directed("P2 a VACUUM over a published part", 3, outsideUnmapped("write-m2", .vacuum, .refuses), &.{.declared}, fence);
+    try directed("P2 a close that checkpoints", 3, outsideUnmapped("write-m2", .close, .refuses), &.{.declared}, either);
+    try directed("P2 a checkpoint that truncates", 3, outsideUnmapped("write-m2", .truncate, .refuses), &.{.declared}, either);
+}
+
+test "mw P3 outside work on a closed set with a torn commit (#416)" {
+    try directed("P3 a write", 3, outsideAfterAll(.write), &.{.declared}, &.{.{ .mode = .declared, .mutate = "foreign-closed-ok,no-backfill-check" }});
+    try directed("P3 a VACUUM", 3, outsideAfterAll(.vacuum), &.{.declared}, &.{.{ .mode = .declared, .mutate = "foreign-closed-ok" }});
+}
+
+test "mw P4 a transaction makes no call on SQLite's write lock (#416)" {
+    try directed("P4 write lock calls", 3, pinLocks, &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-map-pin" }});
 }
 
 test "mw R1 a dead single-member commit is seen by the next begin (#416)" {
