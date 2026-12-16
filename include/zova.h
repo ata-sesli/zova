@@ -1708,7 +1708,7 @@ typedef struct zova_replication_token {
  * timeout; a read-only handle never does. Ask again, from a writer handle.
  * This ZOVA_BUSY is neither vote, unlike one that
  * zova_database_prepare_transaction returns. *out_outcome holds an answer
- * only after ZOVA_OK; after any other status its UNKNOWN means nothing.
+ * only after ZOVA_OK; after any other status it means nothing.
  *
  * zova_database_forget_prepared deletes the recorded outcome of xid once
  * its coordinator needs it no more; *out_forgotten (optional) is 1 when
