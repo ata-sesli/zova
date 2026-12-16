@@ -16,6 +16,7 @@ const cwal_set = @import("database/cwal_set.zig");
 const replication = @import("replication.zig");
 const fx = @import("replication_export_tests.zig");
 const src_fx = @import("replication_prepare_source_tests.zig");
+const protect = if (cwal_set.available) @import("cwal/protect.zig") else struct {};
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const Footprint = @import("sqlite.zig").Footprint;
 
@@ -229,6 +230,44 @@ test "retry: after the resolving process died, also between its commit and its r
     }
 }
 
+const lost_xid = xidOf(49);
+
+/// The outcome is in main's database file, and frames the history has are
+/// only in the WAL.
+fn childResolveThenWrite(main: [:0]const u8) anyerror!void {
+    var db = try fx.open(main);
+    _ = try prepare(&db, lost_xid, 715);
+    _ = try cut(&db);
+    _ = try db.resolvePrepared(lost_xid, if (child_commit) .commit else .abort);
+    _ = try cut(&db);
+    _ = try db.checkpoint(.truncate);
+    try db.exec("insert into t values (716, 'w')");
+    _ = try cut(&db);
+}
+
+test "retry: after a restart whose WAL does not continue the history, the outcome without a token" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (decisions) |decision| {
+        var f: Fixture = undefined;
+        var db = try f.init();
+        defer f.deinit();
+        db.deinit();
+        child_commit = decision == .commit;
+        try src_fx.inChild(f.set.main, "", childResolveThenWrite);
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        try std.Io.Dir.cwd().deleteFile(testing.io, try std.fmt.bufPrint(&buffer, "{s}" ++ protect.hidden_wal_suffix, .{f.set.main}));
+        db = try fx.open(f.set.main);
+        defer db.deinit();
+        const status = try db.replicationStatus(testing.allocator);
+        try testing.expect(status.invalidated);
+        try testing.expectEqual(Database.ReplicationInvalidationReason.discontinuity, status.invalidation_reason);
+        const retry = try db.resolvePrepared(lost_xid, decision);
+        try testing.expect(!retry.recorded);
+        try testing.expectEqual(outcomeOf(decision), retry.outcome);
+        try expectState(.unavailable, retry.token);
+    }
+}
+
 /// On an invalidated history a prepare, a resolution and a retry succeed
 /// with `unavailable`, on every handle (`token-invalidated-ok`: a token no
 /// cut will reach). After the re-mint, which the outstanding prepare
@@ -355,6 +394,16 @@ test "promoted set: not replicated until it is enabled again, then a retry's tok
             const now = try available(again.token);
             try testing.expect(!std.mem.eql(u8, &old, &now.history_id));
             try testing.expectEqualSlices(u8, &(try promoted.historyPosition()).history_id, &now.history_id);
+        }
+        // Neither the prepare nor its outcome reached this node.
+        try expectState(.unavailable, (try promoted.resolvePrepared(xidOf(40), decision)).token);
+        // A standby joins the new history through a bootstrap of it, and
+        // has both outcomes.
+        f.set.bootstrap = try testingDbPath(&f.set.buffers[2], f.tmp.sub_path[0..], "bootstrap2");
+        f.from = (try promoted.exportBootstrap(f.set.bootstrap, null)).k;
+        for ([_]Xid{ resolved, held }) |xid| {
+            try testing.expect(f.from >= (try available((try promoted.resolvePrepared(xid, decision)).token)).k);
+            try testing.expectEqual(outcomeOf(decision), try f.outcomeAt(&promoted, f.from, xid));
         }
     }
 }
