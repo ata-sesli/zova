@@ -1929,9 +1929,10 @@ pub const Database = struct {
     /// or repair the set. Nothing to do on an enabled set. A crash at any step is rolled back by the
     /// next read-write open (database/cwal_set.zig `enableReplication`).
     pub fn enableReplication(self: *Database, options: ReplicationOptions) Error!void {
-        const reopen = try self.beginReplicationTransition();
+        // First: once the transition has begun, the handle has no tracker.
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
+        const reopen = try self.beginReplicationTransition();
         cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings()) catch |err| {
             // Refused before anything changed: the handle stays writable.
             if (err == error.Busy or err == error.PreparedMemberChanged) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
@@ -1947,9 +1948,10 @@ pub const Database = struct {
     /// `enableReplication`, and `Busy` while a prepared transaction is
     /// outstanding. Nothing to do on a set without replication.
     pub fn disableReplication(self: *Database) Error!void {
-        const reopen = try self.beginReplicationTransition();
+        // First: once the transition has begun, the handle has no tracker.
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
+        const reopen = try self.beginReplicationTransition();
         cwal_set.disableReplication(self.cwal_conn.?, &self.sqlite_db) catch |err| {
             if (err == error.Busy) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
