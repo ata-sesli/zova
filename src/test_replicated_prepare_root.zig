@@ -1,8 +1,15 @@
 //! Prepared transactions on replication-enabled sets (#416), built with the
-//! test hooks (build.zig: test-replicated-prepare). The test names match
-//! the step's filters.
-test "replicated_prepare_tests suite" {
+//! test hooks (build.zig: test-replicated-prepare). Each suite's name must
+//! match one of the step's filters: a suite that matches none is not compiled,
+//! and neither are the tests it imports.
+test "replicated_prepare_base_tests suite" {
     _ = @import("replicated_prepare_base_tests.zig");
+}
+
+test "replicated_prepare_reenable_tests suite" {
     _ = @import("replicated_prepare_reenable_tests.zig");
+}
+
+test "replicated_prepare_process_tests suite" {
     _ = @import("replicated_prepare_process_tests.zig");
 }
