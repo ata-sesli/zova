@@ -647,7 +647,7 @@ pub fn openForLogicalInspection(path: [:0]const u8) Error!Database {
     const raw_chunk_table = try tableExists(&raw, object_impl.chunks_table) and
         !try tableColumnExists(&raw, object_impl.chunks_table, "encoding");
     const notifications = try initNotifications(&raw);
-    errdefer deinitNotifications(notifications);
+    errdefer abandonNotifications(&raw, notifications);
     return .{ .sqlite_db = raw, .notifications = notifications, .raw_chunk_table = raw_chunk_table };
 }
 
@@ -1038,6 +1038,13 @@ fn deinitNotifications(hub: *notify_impl.Hub) void {
     allocator.destroy(hub);
 }
 
+/// `deinitNotifications` while the connection, whose open failed, still runs
+/// statements.
+fn abandonNotifications(db: *sqlite.Database, hub: *notify_impl.Hub) void {
+    db.setTransactionObserver(null) catch {};
+    deinitNotifications(hub);
+}
+
 pub fn bundledExtensionRegistry() ExtensionRegistry {
     return ExtensionRegistry.init(&bundled_extensions);
 }
@@ -1201,7 +1208,7 @@ pub const Database = struct {
         try graph_sql.register(&raw);
         try extension_impl.registerSqlForInstalled(&raw, registry);
         const notifications = try initNotifications(&raw);
-        errdefer if (raw_owned) deinitNotifications(notifications);
+        errdefer if (raw_owned) abandonNotifications(&raw, notifications);
         var db: Database = .{
             .sqlite_db = raw,
             .notifications = notifications,
@@ -1584,7 +1591,7 @@ pub const Database = struct {
             .inspect => try extension_impl.validateInstalledRegistry(std.heap.c_allocator, &raw),
         }
         const notifications = try initNotifications(&raw);
-        errdefer deinitNotifications(notifications);
+        errdefer abandonNotifications(&raw, notifications);
         var db: Database = .{
             .sqlite_db = raw,
             .notifications = notifications,
@@ -1682,7 +1689,7 @@ pub const Database = struct {
             .inspect => try extension_impl.validateInstalledRegistry(std.heap.c_allocator, &raw),
         }
         const notifications = try initNotifications(&raw);
-        errdefer deinitNotifications(notifications);
+        errdefer abandonNotifications(&raw, notifications);
         var db: Database = .{
             .sqlite_db = raw,
             .notifications = notifications,
@@ -1922,9 +1929,10 @@ pub const Database = struct {
     /// or repair the set. Nothing to do on an enabled set. A crash at any step is rolled back by the
     /// next read-write open (database/cwal_set.zig `enableReplication`).
     pub fn enableReplication(self: *Database, options: ReplicationOptions) Error!void {
-        const reopen = try self.beginReplicationTransition();
+        // First: once the transition has begun, the handle has no tracker.
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
+        const reopen = try self.beginReplicationTransition();
         cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings()) catch |err| {
             // Refused before anything changed: the handle stays writable.
             if (err == error.Busy or err == error.PreparedMemberChanged) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
@@ -1940,9 +1948,10 @@ pub const Database = struct {
     /// `enableReplication`, and `Busy` while a prepared transaction is
     /// outstanding. Nothing to do on a set without replication.
     pub fn disableReplication(self: *Database) Error!void {
-        const reopen = try self.beginReplicationTransition();
+        // First: once the transition has begun, the handle has no tracker.
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
+        const reopen = try self.beginReplicationTransition();
         cwal_set.disableReplication(self.cwal_conn.?, &self.sqlite_db) catch |err| {
             if (err == error.Busy) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
@@ -2771,8 +2780,10 @@ pub const Database = struct {
     /// first byte `[A-Za-z_]`, remaining bytes `[A-Za-z0-9_]`, and no
     /// case-insensitive `_zova_` prefix.
     pub fn savepoint(self: *Database, name: []const u8) Error!void {
+        const followed = self.notifications.following() and hasActiveTransaction(&self.sqlite_db);
         try self.sqlite_db.savepoint(name);
-        self.notifications.savepoint(name) catch |err| {
+        if (followed) return;
+        self.notifications.beginAtSavepoint(name) catch |err| {
             self.sqlite_db.releaseSavepoint(name) catch {};
             return err;
         };
@@ -2784,14 +2795,11 @@ pub const Database = struct {
     /// `releaseSavepoint` when the checkpoint should be removed.
     pub fn rollbackToSavepoint(self: *Database, name: []const u8) Error!void {
         try self.sqlite_db.rollbackToSavepoint(name);
-        self.notifications.rollbackToSavepoint(name);
     }
 
     /// Release a named SQLite savepoint.
     pub fn releaseSavepoint(self: *Database, name: []const u8) Error!void {
-        try self.notifications.prepareReleaseSavepoint(name);
         try self.sqlite_db.releaseSavepoint(name);
-        self.notifications.releaseSavepoint(name);
     }
 
     /// Run a callback inside a named SQLite savepoint.
@@ -3129,7 +3137,7 @@ pub const Database = struct {
         try graph_sql.register(&raw);
         try extension_impl.registerSqlForInstalled(&raw, registry);
         const notifications = try initNotifications(&raw);
-        errdefer deinitNotifications(notifications);
+        errdefer abandonNotifications(&raw, notifications);
         return .{ .sqlite_db = raw, .notifications = notifications, .extension_registry = registry };
     }
 

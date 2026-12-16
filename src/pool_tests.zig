@@ -279,6 +279,40 @@ test "pool handles share notifications, delivered after commit" {
     try std.testing.expectEqual(@as(?zova.Notification, null), try pool_sub.tryReceive(std.testing.allocator));
 }
 
+test "a pool handle passes no pending notification to its next user" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const pool = try Pool.open(std.testing.allocator, path, .{ .reader_count = 1 });
+    defer pool.deinit() catch unreachable;
+    var sub = try pool.listen("records");
+    defer sub.deinit();
+
+    // Ended by SQL text, left open, and ended where Zova sees nothing.
+    for (0..3) |end| {
+        const writer = try pool.acquireWriter(0);
+        try writer.begin();
+        try writer.notify("records", "lost");
+        switch (end) {
+            0 => try writer.exec("rollback"),
+            1 => {},
+            else => try std.testing.expectEqual(@as(c_int, sqlite.c.SQLITE_OK), sqlite.c.sqlite3_exec(writer.sqlite_db.handle, "rollback", null, null, null)),
+        }
+        pool.release(writer);
+
+        const next = try pool.acquireWriter(0);
+        defer pool.release(next);
+        try next.notify("records", "now");
+        var note = (try sub.tryReceive(std.testing.allocator)) orelse return error.TestMissingNotification;
+        defer note.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("now", note.payload);
+        try next.begin();
+        try next.commit();
+        try std.testing.expectEqual(@as(?zova.Notification, null), try sub.tryReceive(std.testing.allocator));
+    }
+}
+
 test "pool notifications publish and receive from several threads at once" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

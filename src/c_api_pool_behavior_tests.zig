@@ -409,6 +409,50 @@ test "c abi pool handles share notifications and pool subscriptions block close"
     try std.testing.expectEqual(zova_status.OK, internal.zova_pool_close(pool));
 }
 
+test "c abi notifications follow a transaction that SQL text ends" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const pool = try openPool(path, 1);
+    var sub: ?*internal.zova_subscription = null;
+    try std.testing.expectEqual(zova_status.OK, internal.zova_pool_listen(&.{ .pool = pool, .channel = "records", .out_subscription = &sub }));
+
+    const Case = struct { sql: [:0]const u8, prepared: bool = false, committed: bool = false };
+    var out: [16]u8 = undefined;
+    for ([_]Case{
+        .{ .sql = "rollback" },
+        .{ .sql = "rollback", .prepared = true },
+        .{ .sql = "rollback; begin; commit" },
+        .{ .sql = "commit", .committed = true },
+        .{ .sql = "end", .prepared = true, .committed = true },
+    }) |case| {
+        const writer = try acquire(pool, true, 0);
+        try std.testing.expectEqual(zova_status.OK, internal.zova_database_begin(&.{ .db = writer }));
+        try std.testing.expectEqual(zova_status.OK, internal.zova_database_notify(&.{ .db = writer, .channel = "records", .payload = "pending", .payload_len = 7 }));
+        if (case.prepared) {
+            var statement: ?*internal.zova_statement = null;
+            try std.testing.expectEqual(zova_status.OK, internal.zova_database_prepare(&.{ .db = writer, .sql = case.sql.ptr, .out_statement = &statement }));
+            var step: internal.zova_step_result = undefined;
+            try std.testing.expectEqual(zova_status.OK, internal.zova_statement_step(&.{ .statement = statement, .out_result = &step }));
+            try std.testing.expectEqual(zova_status.OK, internal.zova_statement_finalize(statement));
+        } else try std.testing.expectEqual(zova_status.OK, exec(writer, case.sql));
+        if (case.committed) try std.testing.expectEqualStrings("pending", (try receivePayload(sub, &out)).?);
+        try std.testing.expectEqual(zova_status.OK, release(pool, writer));
+
+        // The handle's next user gets nothing of it.
+        const next = try acquire(pool, true, 0);
+        try std.testing.expectEqual(zova_status.OK, internal.zova_database_notify(&.{ .db = next, .channel = "records", .payload = "now", .payload_len = 3 }));
+        try std.testing.expectEqual(zova_status.OK, internal.zova_database_begin(&.{ .db = next }));
+        try std.testing.expectEqual(zova_status.OK, internal.zova_database_commit(&.{ .db = next }));
+        try std.testing.expectEqualStrings("now", (try receivePayload(sub, &out)).?);
+        try std.testing.expectEqual(@as(?[]const u8, null), try receivePayload(sub, &out));
+        try std.testing.expectEqual(zova_status.OK, release(pool, next));
+    }
+    try std.testing.expectEqual(zova_status.OK, internal.zova_subscription_close(sub));
+    try std.testing.expectEqual(zova_status.OK, internal.zova_pool_close(pool));
+}
+
 test "c abi has_changed reports commits from another handle" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
