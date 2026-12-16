@@ -1102,6 +1102,8 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/test_replicated_prepare_root.zig"),
             .target = target,
             .optimize = optimize,
+            // A stalled retry prints where its error came from (#517).
+            .error_tracing = true,
         });
         replicated_prepare_module.addOptions("zova_build_options", zova_build_options);
         replicated_prepare_module.addImport("cwal_sys", cwal.sys);

@@ -2838,7 +2838,7 @@ const prep_flag: u32 = 1 << 31;
 /// the other `data` copy, `cur` flips, `seq` turns even. A holder that dies
 /// mid-update leaves `seq` odd and `cur` naming the old, complete copy; the
 /// next holder only makes `seq` even again.
-const SnapPage = extern struct {
+pub const SnapPage = extern struct {
     seq: u64,
     cur: u64,
     /// Commit-marker numbers, taken with a fetch-add.
