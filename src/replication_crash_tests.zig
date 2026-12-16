@@ -581,6 +581,10 @@ test "under repl-live-raw, a writer's open during another handle's commit window
     try history_fx.expectOpenInWindow(true);
 }
 
+test "under solo-cut-unsettled, a cut leaves out a dead writer's durable commit (#416 mutation)" {
+    try history_fx.expectCutOfDeadSolo(true);
+}
+
 test "an apply killed at every event of each envelope class recovers to a cut and continues" {
     if (!cwal_set.available) return error.SkipZigTest;
     var fx: Fixture = undefined;

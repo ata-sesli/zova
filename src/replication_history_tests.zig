@@ -654,6 +654,77 @@ test "a member WAL removed while no handle had the set open is a discontinuity a
     try testing.expectEqual(@as(u64, 1), try cut(&db));
 }
 
+fn killAtPhase2(name: []const u8) void {
+    if (std.mem.eql(u8, name, "phase2")) std.c._exit(0);
+}
+
+/// #416: a cut contains a durable commit on main alone whose writer died
+/// before it closed its window. `unsettled`: under the mutation
+/// "solo-cut-unsettled" (test hooks only), which leaves it out.
+pub fn expectCutOfDeadSolo(unsettled: bool) !void {
+    if (!cwal_set.available) return error.SkipZigTest;
+    if (unsettled and !cwal.hooks) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    // A store, so that a commit on main has a window.
+    try set.create(&tmp, true);
+    var images: Images = .{};
+    defer images.deinit();
+
+    var go: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&go));
+    // No SQLite connection is open across the fork.
+    const pid = std.c.fork();
+    try testing.expect(pid >= 0);
+    if (pid == 0) {
+        _ = std.c.close(go[1]);
+        var byte: [1]u8 = undefined;
+        if (std.c.read(go[0], &byte, 1) != 1) std.c._exit(1);
+        var db = open(set.main) catch std.c._exit(2);
+        cwal.test_delay.point_hook = killAtPhase2;
+        db.exec("insert into t values (1, randomblob(3000))") catch std.c._exit(3);
+        std.c._exit(4);
+    }
+    _ = std.c.close(go[0]);
+    var db = try open(set.main);
+    defer db.deinit();
+    const history = (try db.historyPosition()).history_id;
+    const first = try cut(&db);
+    _ = std.c.write(go[1], "g", 1);
+    _ = std.c.close(go[1]);
+    var wait_status: c_int = 0;
+    _ = std.c.waitpid(pid, &wait_status, 0);
+    try testing.expectEqual(@as(c_int, 0), wait_status);
+
+    const saved_mutate = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved_mutate;
+    if (unsettled) cwal.fault.mutate = "solo-cut-unsettled";
+    const second = try cut(&db);
+    try testing.expectEqual(first + 1, second);
+    for ([_]u64{ first, second }) |k| {
+        const bytes = try db.readEnvelope(testing.allocator, history, k);
+        defer testing.allocator.free(bytes);
+        _ = try images.apply(bytes, k);
+        if (k != second) continue;
+        var pages: usize = 0;
+        const view = try format.decode(bytes);
+        var it = view.entries();
+        while (it.next()) |e| {
+            var each = e.pages();
+            while (each.next()) |_| pages += 1;
+        }
+        try testing.expectEqual(unsettled, pages == 0);
+    }
+    if (unsettled) return;
+    for ((try db.checkpoint(.truncate)).members()) |m| try testing.expect(!m.busy);
+    try images.expectMatches(0, set.main);
+}
+
+test "a cut contains a durable single-member commit whose writer died before it closed its window (#416)" {
+    try expectCutOfDeadSolo(false);
+}
+
 test "a re-mint is refused while a prepared transaction is outstanding (#402)" {
     if (!cwal_set.available) return error.SkipZigTest;
     const filesystem = @import("database/filesystem.zig");
