@@ -79,11 +79,12 @@ Only native libraries for Linux and macOS support it; Windows builds return
 Replication (`zova_database_enable_replication`,
 `zova_database_disable_replication`, `_set_replication_options`,
 `_replication_status`, `_remint_history`, `_history_position`,
-`_read_envelope`, `_export_bootstrap`, `_acknowledge`, `_forget_standby` and
+`_read_envelope`, `_export_bootstrap`, `_acknowledge_standby`,
+`_forget_standby` and
 `_commit_token`, `zova_replication_token_position`, the `zova_producer` handle
 and its `open`, `run`, `stop` and `close` calls, the `zova_standby` handle and
-its `create`, `open`, `close`, `receive`, `apply`, `positions`, `wait` and
-`promote` calls, the statuses 100–109 and `zova replication`) is an alpha
+its `create`, `open`, `close`, `receive`, `apply`, `positions`,
+`open_prepared_records`, `wait` and `promote` calls, the statuses 100–109 and `zova replication`) is an alpha
 surface in the 2.0 pre-releases; [Replication](docs/replication.md) describes
 it. Names and
 shapes may still change until 2.0.0-beta.1 freezes them. It needs CWAL, so the
@@ -168,8 +169,13 @@ thread pool.
     transaction; the next transaction that needs the member recovers it while
     other handles stay open. If the status persists, close every handle of the
     set, then reopen.
-  - `ZOVA_COMMIT_SET_NEEDS_REPAIR` (40): recovery found a state it cannot
-    resolve alone. Run `zova salvage`; do not retry the open.
+  - `ZOVA_COMMIT_SET_NEEDS_REPAIR` (40): CWAL found a state it cannot resolve
+    alone. Do not retry the same call. If a read-only open failed, open the set
+    read-write once, with no other handle open. If the message names prepared
+    transactions of another installation, resolve them on the original
+    installation. If a prepare file in `<main>-prep/` is damaged or missing,
+    restore it. Otherwise do what the message says, or run `zova salvage`;
+    salvage drops prepared transactions, so never use it for those two cases.
   - `ZOVA_MEMBER_OWNED` (41): the file belongs to another set, has more than
     one hard link, or (after an unbind) a reader of the old set still holds
     it. Close the other set's handles, or remove the extra link.
@@ -207,7 +213,8 @@ thread pool.
     reused) and `ZOVA_PREPARED_MEMBER_CHANGED` (111: a commit resolution, or
     an enable of replication, found a store the prepared transaction writes
     changed since its prepare; an invariant violation, not a retryable
-    conflict, and the transaction stays prepared). 112 is reserved and never
+    conflict, and the transaction stays prepared; an abort fails with it only
+    if the member that records the abort is another store). 112 is reserved and never
     used again: earlier 2.0 pre-releases returned it for a prepare on a
     replication-enabled set.
   - Change-tracking statuses (alpha, numbered 113–119):

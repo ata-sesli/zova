@@ -149,7 +149,7 @@ fn byte_limit(value: Option<f64>, name: &str) -> Result<u64> {
 }
 
 /// A replication position: the history id as 32 lowercase hex characters
-/// and the number of commits in that history (`k`).
+/// and the last envelope number in that history (`k`), 0 at its start.
 #[napi(object)]
 pub struct NativeReplicationPosition {
     pub history_id: String,

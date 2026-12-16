@@ -41,8 +41,9 @@ SQLite's C interface; enabling it does not add a high-level Zova array API.
 `dbstat` is available for storage diagnostics; it is not a portable guarantee
 for databases opened through an unrelated system SQLite build.
 Native builds also enable SQLite's snapshot interface
-(`SQLITE_ENABLE_SNAPSHOT`), for an experimental commit protocol that is off
-by default; it adds no Zova API and is not enabled in WASM builds. Native
+(`SQLITE_ENABLE_SNAPSHOT`), for the cross-file commit protocol (CWAL), the
+default for new databases on Linux and macOS; it adds no Zova API and is not
+enabled in WASM builds. Native
 and WASM builds enable SQLite's preupdate hook
 (`SQLITE_ENABLE_PREUPDATE_HOOK`) for change tracking; it adds no Zova API and
 costs nothing while no table is tracked. Native
@@ -1383,9 +1384,7 @@ Published Zova `2.0.0-alpha.1` does not include:
 - in-place repair
 - overwrite mode for backup/compact/restore/salvage
 - bundle backup or multi-file restore packages
-- multiple named object/vector/graph stores or routing rules
 - automatic bound-store path repair
-- C ABI, Rust, Go, or Python store-management APIs
 - remote sync, S3 compatibility, NATS integration, or Redis-like behavior
 - Python wheels outside the current Linux x86_64/arm64, macOS arm64 and Windows x86_64 CPython
   3.13/3.14 matrix, including free-threaded CPython builds

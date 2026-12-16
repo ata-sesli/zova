@@ -94,6 +94,20 @@ test("prepared transactions: prepare, outcome, list, resolve with retries, forge
     expect(db.preparedOutcome(xid)).toBe("unknown");
     expect(caught(() => db.preparedOutcome(new Uint8Array(16))).code).toBe("ZOVA_INVALID_ARGUMENT");
 
+    // An id that is not 16 bytes is refused before the native call: nothing
+    // was prepared, and the transaction is still open.
+    for (const length of [0, 15, 17]) {
+      db.beginPreparable({ writes: ["main"] });
+      db.exec("insert into t values (5)");
+      const refused = caught(() => db.prepareTransaction(new Uint8Array(length).fill(0x54)));
+      expect(refused.code).toBe("ZOVA_INVALID_ARGUMENT");
+      expect(isDefinitelyNotPrepared(refused)).toBe(true);
+      expect(count(db)).toBe(3);
+      expect(db.preparedTransactions()).toEqual([]);
+      db.rollback();
+      expect(count(db)).toBe(2);
+    }
+
     // Resolved before the set replicated: its retry then has a token of the
     // new history. An unknown id has none.
     const earlier = new Uint8Array(16).fill(0x52);

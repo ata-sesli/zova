@@ -80,6 +80,19 @@ def test_prepared_transaction_round_trip_and_busy_points(tmp_path):
         with pytest.raises(ValueError):
             db.begin_preparable(["nowhere"])
 
+        # An id that is not 16 bytes is refused before the native call:
+        # nothing was prepared, and the transaction is still open.
+        for wrong in (b"", bytes([0x54]) * 15, bytes([0x54]) * 17):
+            db.begin_preparable(["main"])
+            db.exec("insert into t values (5)")
+            with pytest.raises(ValueError) as refused:
+                db.prepare_transaction(wrong)
+            assert not zova.is_definitely_not_prepared(refused.value)
+            assert _count(db) == 3
+            assert db.prepared_transactions() == []
+            db.rollback()
+            assert _count(db) == 2
+
         # Resolved before the set replicated: its retry then has a token of
         # the new history. An unknown id has none.
         earlier = bytes([0x52]) * 16

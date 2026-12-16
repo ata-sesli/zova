@@ -77,7 +77,7 @@ export interface ReplicationStatus {
 
 /**
  * A replication position: the history id as 32 lowercase hex characters and
- * the number of commits in that history (`k`).
+ * the last envelope number in that history (`k`), 0 at its start.
  */
 export interface ReplicationPosition {
   historyId: string;

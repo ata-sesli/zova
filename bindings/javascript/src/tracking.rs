@@ -160,9 +160,11 @@ fn value(value: zova::TrackingValue) -> NativeTrackingValue {
     }
 }
 
-impl From<zova::TrackingPage> for NativeTrackingPage {
-    fn from(page: zova::TrackingPage) -> Self {
-        Self {
+impl TryFrom<zova::TrackingPage> for NativeTrackingPage {
+    type Error = napi::Error;
+
+    fn try_from(page: zova::TrackingPage) -> Result<Self> {
+        Ok(Self {
             entries: page
                 .entries
                 .into_iter()
@@ -173,21 +175,28 @@ impl From<zova::TrackingPage> for NativeTrackingPage {
                         }
                         zova::TrackingRow::Deleted => (None, true),
                         zova::TrackingRow::NotRead => (None, false),
+                        // A state this binding was not updated for; it has no number.
+                        _ => {
+                            return Err(zova_error(zova::Error::UnknownCode {
+                                what: "tracking row state",
+                                code: -1,
+                            }))
+                        }
                     };
-                    NativeTrackingEntry {
+                    Ok(NativeTrackingEntry {
                         revision: entry.revision as f64,
                         key: entry.key.into_iter().map(value).collect(),
                         row,
                         deleted,
-                    }
+                    })
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
             columns: page.columns,
             cursor: Uint8Array::new(page.cursor),
             ack_revision: page.ack_revision as f64,
             head: page.head as f64,
             reached_head: page.reached_head,
-        }
+        })
     }
 }
 
@@ -307,12 +316,11 @@ impl NativeDatabase {
         cursor: Option<Uint8Array>,
         options: Option<NativeTrackingReadOptions>,
     ) -> Result<NativeTrackingPage> {
-        Ok(self
-            .state
+        self.state
             .database()?
             .read_tracking_page(&table, &consumer, cursor.as_deref(), read_options(options))
             .map_err(zova_error)?
-            .into())
+            .try_into()
     }
 
     #[napi]

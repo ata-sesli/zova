@@ -149,8 +149,9 @@ func (db *DB) IsReadOnly() (bool, error) {
 // no other handle on the set (StatusBusy), and
 // no open statements, object writers or readers, subscriptions, fresh build or
 // registered SQL functions on this handle (StatusMisuse): register SQL
-// functions after switching. A busy timeout set after open returns to the
-// value the handle was opened with.
+// functions after switching. A replication-enabled set stays in CWAL
+// (StatusMisuse): disable replication first. A busy timeout set after open
+// returns to the value the handle was opened with.
 //
 // With CWAL, a transaction that writes several members commits atomically
 // across them, and one read sees every member at one commit. Open detects a

@@ -194,7 +194,7 @@ impl PyProducer {
 }
 
 /// A replication position: the history it belongs to, as 32 lowercase hex
-/// characters, and the number of commits applied in it (`k`).
+/// characters, and the last envelope number in it (`k`), 0 at its start.
 #[pyclass(name = "ReplicationPosition", frozen, skip_from_py_object)]
 pub(crate) struct PyReplicationPosition {
     #[pyo3(get)]

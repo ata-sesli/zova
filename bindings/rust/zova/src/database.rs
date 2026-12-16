@@ -908,12 +908,13 @@ impl Database {
     /// with no other handle on the set ([`crate::Status::Busy`]), and with no
     /// live statements, object readers or writers, subscriptions, or
     /// registered SQL functions on this handle ([`crate::Status::Misuse`]):
-    /// register SQL functions after switching. A busy timeout set after open
-    /// returns to the value the handle was opened with.
+    /// register SQL functions after switching. A replication-enabled set stays
+    /// in CWAL ([`crate::Status::Misuse`]): disable replication first. A busy
+    /// timeout set after open returns to the value the handle was opened with.
     ///
-    /// A CWAL set is detected at open. It has one writer: a second read-write
-    /// open fails with [`crate::Status::Busy`], and read-only opens are
-    /// unlimited. Do not open its member files with another SQLite library in
+    /// A CWAL set is detected at open. It admits 64 read-write handles at once
+    /// (the next read-write open fails with [`crate::Status::Busy`]), and
+    /// read-only opens are unlimited. Do not open its member files with another SQLite library in
     /// the same process: closing that connection releases this process's
     /// POSIX locks on the file.
     pub fn set_commit_protocol(&mut self, protocol: CommitProtocol) -> Result<()> {

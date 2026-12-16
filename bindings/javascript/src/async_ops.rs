@@ -109,14 +109,14 @@ type TrackingCall<O> = Box<dyn FnOnce(&zova::SharedDatabase) -> zova::Result<O> 
 pub struct TrackingTask<O: Send + 'static, J> {
     state: Option<DatabaseTaskState>,
     call: Option<TrackingCall<O>>,
-    convert: fn(O) -> J,
+    convert: fn(O) -> Result<J>,
 }
 
 impl<O: Send + 'static, J: ToNapiValue + TypeName> TrackingTask<O, J> {
     fn new(
         database: &NativeDatabase,
         call: impl FnOnce(&zova::SharedDatabase) -> zova::Result<O> + Send + 'static,
-        convert: fn(O) -> J,
+        convert: fn(O) -> Result<J>,
     ) -> Result<AsyncTask<Self>> {
         Ok(AsyncTask::new(Self {
             state: Some(DatabaseTaskState::new(database)?),
@@ -136,7 +136,7 @@ impl<O: Send + 'static, J: ToNapiValue + TypeName> Task for TrackingTask<O, J> {
     }
 
     fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok((self.convert)(output))
+        (self.convert)(output)
     }
 
     fn finally(mut self, _: Env) -> Result<()> {
@@ -145,8 +145,8 @@ impl<O: Send + 'static, J: ToNapiValue + TypeName> Task for TrackingTask<O, J> {
     }
 }
 
-fn unit(value: ()) {
-    value
+fn unit(value: ()) -> Result<()> {
+    Ok(value)
 }
 
 pub struct ExecTask {
@@ -1375,7 +1375,7 @@ impl NativeDatabase {
         TrackingTask::new(
             self,
             move |db| db.register_tracking_consumer(&table, &consumer, options),
-            |revision| revision as f64,
+            |revision| Ok(revision as f64),
         )
     }
 
@@ -1403,7 +1403,7 @@ impl NativeDatabase {
         TrackingTask::new(
             self,
             move |db| db.tracking_consumer_expiry(&table, &consumer),
-            crate::tracking::expiry_name,
+            |expiry| Ok(crate::tracking::expiry_name(expiry)),
         )
     }
 
@@ -1420,7 +1420,7 @@ impl NativeDatabase {
         TrackingTask::new(
             self,
             move |db| db.read_tracking_page(&table, &consumer, cursor.as_deref(), options),
-            NativeTrackingPage::from,
+            NativeTrackingPage::try_from,
         )
     }
 
@@ -1444,7 +1444,11 @@ impl NativeDatabase {
         &self,
         table: String,
     ) -> Result<AsyncTask<TrackingTask<bool, bool>>> {
-        TrackingTask::new(self, move |db| db.maintain_tracking(&table), |more| more)
+        TrackingTask::new(
+            self,
+            move |db| db.maintain_tracking(&table),
+            |more| Ok(more),
+        )
     }
 
     #[napi(ts_return_type = "Promise<void>")]
@@ -1462,7 +1466,7 @@ impl NativeDatabase {
         TrackingTask::new(
             self,
             move |db| db.tracking_status(&table, physical_pages),
-            NativeTrackingStatus::from,
+            |status| Ok(status.into()),
         )
     }
 

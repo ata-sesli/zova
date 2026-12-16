@@ -422,13 +422,15 @@ impl PyDatabase {
     /// database), outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), with no other handle on
     /// the set (`ZOVA_BUSY`), and with no open statements, object readers or
     /// writers, subscriptions, or registered SQL functions on this handle
-    /// (`ZOVA_MISUSE`): register SQL functions after switching.
+    /// (`ZOVA_MISUSE`): register SQL functions after switching. A
+    /// replication-enabled set stays in CWAL (`ZOVA_MISUSE`): disable
+    /// replication first.
     ///
-    /// A CWAL set has one writer: a second read-write open raises
-    /// `ZOVA_BUSY`, and read-only opens are unlimited. Do not open its member
-    /// files with Python's `sqlite3` or another SQLite library in this
-    /// process: closing that connection releases this process's POSIX locks
-    /// on the file.
+    /// A CWAL set admits 64 read-write handles at once (the next read-write
+    /// open raises `ZOVA_BUSY`), and read-only opens are unlimited. Do not
+    /// open its member files with Python's `sqlite3` or another SQLite library
+    /// in this process: closing that connection releases this process's POSIX
+    /// locks on the file.
     pub(crate) fn set_commit_protocol(&mut self, protocol: &str) -> PyResult<()> {
         let protocol = parse_commit_protocol(protocol)?;
         self.db_mut()?
@@ -673,8 +675,10 @@ impl PyDatabase {
     /// (an `IndexBuildViolation`); nothing is left. Options of 0 select the
     /// defaults: `batch_budget_us` 40000, `max_duty_percent` 50,
     /// `max_snapshots` 8, and `keys`/`bytes` the default tracking budgets
-    /// when the build starts the table's tracking.
-    #[pyo3(signature = (sql, *, batch_budget_us = 0, max_duty_percent = 0, max_snapshots = 0, keys = 0, bytes = 0))]
+    /// when the build starts the table's tracking, with the multipliers of
+    /// `track_table`.
+    #[pyo3(signature = (sql, *, batch_budget_us = 0, max_duty_percent = 0, max_snapshots = 0, keys = 0, bytes = 0, retained_multiplier = 0, reclaimable_multiplier = 0))]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_index_build(
         &mut self,
         py: Python<'_>,
@@ -684,14 +688,16 @@ impl PyDatabase {
         max_snapshots: u32,
         keys: u64,
         bytes: u64,
+        retained_multiplier: u32,
+        reclaimable_multiplier: u32,
     ) -> PyResult<Option<crate::index_build::PyIndexBuild>> {
-        let options = crate::index_build::options(
-            batch_budget_us,
-            max_duty_percent,
-            max_snapshots,
-            keys,
-            bytes,
-        );
+        let options = crate::index_build::options(batch_budget_us, max_duty_percent, max_snapshots)
+            .budgets(zova_rust::TrackingBudgets {
+                keys,
+                bytes,
+                retained_multiplier,
+                reclaimable_multiplier,
+            });
         let mut violation = None;
         match self
             .db_mut()?
@@ -719,8 +725,7 @@ impl PyDatabase {
         max_duty_percent: u32,
         max_snapshots: u32,
     ) -> PyResult<crate::index_build::PyIndexBuild> {
-        let options =
-            crate::index_build::options(batch_budget_us, max_duty_percent, max_snapshots, 0, 0);
+        let options = crate::index_build::options(batch_budget_us, max_duty_percent, max_snapshots);
         self.db_mut()?
             .resume_index_build(name, options)
             .map(crate::index_build::PyIndexBuild::new)
@@ -737,8 +742,7 @@ impl PyDatabase {
         max_duty_percent: u32,
         max_snapshots: u32,
     ) -> PyResult<crate::index_build::PyIndexBuild> {
-        let options =
-            crate::index_build::options(batch_budget_us, max_duty_percent, max_snapshots, 0, 0);
+        let options = crate::index_build::options(batch_budget_us, max_duty_percent, max_snapshots);
         self.db_mut()?
             .cancel_index_build(name, options)
             .map(crate::index_build::PyIndexBuild::new)
@@ -856,10 +860,14 @@ impl PyDatabase {
 
     /// Alpha (#410): prepare the open preparable transaction as `xid` (16
     /// bytes, chosen by the coordinator, never all zero, never reused). The
-    /// transaction ends whatever the result. On success its changes are
-    /// durable but invisible, and the members it wrote are held until
-    /// `resolve_prepared`, from any writer handle in any process, also after
-    /// a crash. Its notifications are discarded; its durable effects,
+    /// transaction ends whatever the result, with one exception: an `xid`
+    /// that is not 16 bytes raises `ValueError` before the native call.
+    /// Nothing was prepared and the transaction is still open: roll it back.
+    /// `is_definitely_not_prepared` returns False for that `ValueError`.
+    ///
+    /// On success its changes are durable but invisible, and the members it
+    /// wrote are held until `resolve_prepared`, from any writer handle in any
+    /// process, also after a crash. Its notifications are discarded; its durable effects,
     /// change tracking included, apply with its commit. An error for which
     /// `is_definitely_not_prepared` is False may follow a prepare that
     /// became durable: ask `prepared_outcome(xid)` (from a new handle after
@@ -884,16 +892,25 @@ impl PyDatabase {
     /// Alpha (#410): record `decision` ("commit" or "abort") for `xid` and
     /// release its holds; returns a `PreparedResolution`. A retry returns
     /// the recorded outcome with `recorded` False, also after the other
-    /// decision. An unknown id records nothing. A commit may raise
-    /// `ZOVA_PREPARED_MEMBER_CHANGED`: an invariant violation, not a
-    /// retryable conflict; nothing was applied and the transaction stays
-    /// prepared. Either decision may raise `ZOVA_CANT_OPEN` (the prepare
-    /// file of `xid` cannot be read now: retry) or
-    /// `ZOVA_COMMIT_SET_NEEDS_REPAIR` (that file is damaged, or gone with no
-    /// outcome recorded: restore it); the transaction stays prepared and
-    /// held. `ZOVA_BUSY` means that a prepare under `xid` is still running,
-    /// or ended during the call; nothing changed. Retry; it never proves an
-    /// outcome. `UnknownCodeError` means that a newer native library returned
+    /// decision. An unknown id records nothing. Either decision may raise:
+    ///
+    /// - `ZOVA_PREPARED_MEMBER_CHANGED`: an invariant violation, not a
+    ///   retryable conflict. Nothing was applied and the transaction stays
+    ///   prepared and held. An abort raises it only if the first member the
+    ///   transaction writes, which records the abort, is another store.
+    /// - `ZOVA_COMMIT_SET_NEEDS_REPAIR`: the prepare file of `xid` is
+    ///   damaged, or gone with no outcome recorded. The transaction stays
+    ///   prepared and held until the file is restored.
+    /// - `ZOVA_BUSY`: a prepare under `xid` is still running, or ended during
+    ///   the call, or another transaction held a member this call needs past
+    ///   the busy timeout. This call recorded nothing. Retry; it never proves
+    ///   an outcome.
+    /// - `ZOVA_CANT_OPEN`, `ZOVA_SQLITE_ERROR`, `ZOVA_COMMIT_SET_BROKEN` or
+    ///   another status not named here: the decision may already be recorded.
+    ///   Retry with the same decision, or ask `prepared_outcome`, from a new
+    ///   handle after `ZOVA_COMMIT_SET_BROKEN`.
+    ///
+    /// `UnknownCodeError` means that a newer native library returned
     /// a code this binding does not know: the call completed. Ask
     /// `prepared_outcome`.
     pub(crate) fn resolve_prepared(
@@ -1040,9 +1057,10 @@ impl PyDatabase {
     /// `[a-z][a-z0-9_]{0,31}`.
     ///
     /// Bind, split and unbind need a read-write handle (`ZOVA_READ_ONLY`)
-    /// outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`) on a set whose
-    /// commit protocol is "none" (`ZOVA_MISUSE`). Changing an object store
-    /// also needs no open object writers or readers (`ZOVA_MISUSE`).
+    /// outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), under either
+    /// commit protocol, on a set without replication (`ZOVA_MISUSE`). Changing
+    /// an object store also needs no open object writers or readers
+    /// (`ZOVA_MISUSE`).
     #[pyo3(signature = (role, path, name = None))]
     pub(crate) fn bind_store(
         &mut self,

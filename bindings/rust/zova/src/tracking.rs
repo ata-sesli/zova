@@ -98,6 +98,7 @@ pub enum TrackingValue {
 /// What a page says about the row a changed key names, as of the page's
 /// snapshot.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum TrackingRow {
     /// The page was read with `keys_only`.
     NotRead,
