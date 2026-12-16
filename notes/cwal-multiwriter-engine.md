@@ -209,6 +209,23 @@ next write after a full backfill.
 - **N2:** outside a transaction, a fenced member's wal-index rebuild is
   allowed under a temporary `R[s]` EX. The rebuild writes no file and the
   fence keeps writers and checkpointers off the member.
+  - A writer that dies between its two wal-index header copies leaves a
+    rebuild that takes the dead commit's frames as committed and sets
+    SQLite's `nBackfillAttempted` to the last of them. Every cut uses the
+    older header the window saved, and SQLite refuses a snapshot older than
+    `nBackfillAttempted`, so reads were `Busy` until a write recovered the
+    fence (#416).
+  - The read whose snapshot open fails lowers the value to the saved end
+    (`healFailedOpen`, `lowerAttempted`), under a non-blocking `R[s]` EX and
+    SQLite's checkpoint lock. Any handle may, a read-only one included, so a
+    value left by a rebuilder that died, or by an older build, is lowered
+    too. The fence stays for the next writer. Fence recovery lowers it as
+    well: later commits reuse the frame numbers.
+  - The value stays if a connection outside the protocol may have copied the
+    dead commit's frames: `nBackfill` is not 0, or a page of that commit
+    with no earlier frame is in the database file (`tornPageCheckpointed`).
+    The read then stays `Busy`. An unchanged rewrite of such a page can look
+    like a copy and also keeps it.
 - **N3:** a transaction that holds `R[s]` SH and finds the member's
   wal-index needing a rebuild is refused with `SQLITE_BUSY_RECOVERY`; the
   engine rebuilds outside the transaction and restarts the begin, at most 8
