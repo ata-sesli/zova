@@ -524,6 +524,30 @@ test "a call refused at the handle lock names its own reason" {
             try testing.expect(std.mem.indexOf(u8, std.mem.span(lastError(db)), "store view") != null);
     }
 
+    // Nor can a view be closed, or released to its handle's pool.
+    try Stale.leave(set.db);
+    try testing.expectEqual(status.INVALID_ARGUMENT, close(view));
+    try testing.expect(std.mem.indexOf(u8, set.message(), "store view") != null);
+    {
+        const pools = @import("c_api/pool.zig");
+        var pool: ?*types.zova_pool = null;
+        var request = std.mem.zeroes(types.zova_pool_open_request);
+        request.path = set.path;
+        request.reader_count = 1;
+        request.out_pool = &pool;
+        try testing.expectEqual(status.OK, pools.zova_pool_open(&request));
+        defer testing.expectEqual(status.OK, pools.zova_pool_close(pool)) catch @panic("the pool did not close");
+        var reader: ?*zova_database = null;
+        try testing.expectEqual(status.OK, pools.zova_pool_acquire_reader(&.{ .pool = pool, .timeout_ms = 0, .out_db = &reader }));
+        var pooled: ?*zova_database = null;
+        try testing.expectEqual(status.OK, abi.zova_database_store_view(reader, member, "images", &pooled));
+        defer abi.zova_database_store_view_free(pooled);
+        try Stale.leave(reader);
+        try testing.expectEqual(status.INVALID_ARGUMENT, pools.zova_pool_release(&.{ .pool = pool, .db = pooled }));
+        try testing.expect(std.mem.indexOf(u8, std.mem.span(lastError(reader)), "store view") != null);
+        try testing.expectEqual(status.OK, pools.zova_pool_release(&.{ .pool = pool, .db = reader }));
+    }
+
     // Ordinary calls while a fresh build is active, through the handle and
     // through a view of the right kind. The message is readable meanwhile.
     var build: ?*abi.zova_fresh_build = null;

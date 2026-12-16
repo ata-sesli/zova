@@ -25,6 +25,8 @@ const failMessageStatusString = @import("errors.zig").failMessageStatusString;
 const objectCompressionFromAbi = @import("values.zig").objectCompressionFromAbi;
 const pluginSlice = @import("database.zig").pluginSlice;
 const poolHandle = @import("handles.zig").poolHandle;
+const refuseView = @import("handles.zig").refuseView;
+const storeViewHandle = @import("handles.zig").storeViewHandle;
 const registerSqlFunctionOnHandles = @import("sql_functions.zig").registerSqlFunctionOnHandles;
 const trustStoreOptions = @import("extensions.zig").trustStoreOptions;
 const zova_database = @import("types.zig").zova_database;
@@ -236,7 +238,10 @@ pub fn zova_pool_acquire_writer(request: ?*const zova_pool_acquire_request) call
 pub fn zova_pool_release(request: ?*const zova_pool_release_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const pool = poolHandle(req.pool) orelse return .INVALID_ARGUMENT;
-    const handle = databaseHandleRaw(req.db) orelse return .INVALID_ARGUMENT;
+    const handle = databaseHandleRaw(req.db) orelse {
+        if (storeViewHandle(req.db)) |view| _ = refuseView(view);
+        return .INVALID_ARGUMENT;
+    };
     if (handle.pool != pool) return .INVALID_ARGUMENT;
     handle.mutex.lock();
     if (handle.pool_idle) {

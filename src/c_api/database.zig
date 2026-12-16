@@ -57,6 +57,7 @@ const fillBoundStoreInfo = @import("results.zig").fillBoundStoreInfo;
 const fillStoreList = @import("results.zig").fillStoreList;
 const zova_database_list_stores_request = @import("types.zig").zova_database_list_stores_request;
 const StoreViewHandle = @import("handles.zig").StoreViewHandle;
+const refuseView = @import("handles.zig").refuseView;
 const storeViewAbi = @import("handles.zig").storeViewAbi;
 const storeViewHandle = @import("handles.zig").storeViewHandle;
 const ZOVA_COMMIT_PROTOCOL_CWAL = @import("types.zig").ZOVA_COMMIT_PROTOCOL_CWAL;
@@ -151,7 +152,10 @@ pub fn zova_database_open_for_extension_upgrade(request: ?*const zova_database_o
 }
 
 pub fn zova_database_close(db: ?*zova_database) callconv(.c) zova_status {
-    const handle = databaseHandleRaw(db) orelse return .INVALID_ARGUMENT;
+    const handle = databaseHandleRaw(db) orelse {
+        if (storeViewHandle(db)) |view| _ = refuseView(view);
+        return .INVALID_ARGUMENT;
+    };
     handle.mutex.lock();
     if (handle.pool != null) {
         defer handle.mutex.unlock();

@@ -1088,7 +1088,7 @@ path. The source hash is identical before and after, and the only structural
 difference is the private key-value schema format 10 introduces.
 
 This recorded adjacent step is evidence, not a gate. Current migrations continue
-through formats 10, 11, 12, 13 and 14 to format 15. The gates are the correctness, atomicity,
+through formats 10, 11, 12, 13, 14 and 15 to format 16. The gates are the correctness, atomicity,
 source-preservation, and binding-parity assertions in
 `zig build check-storage-compat`, which recompute hashes, sizes, and counts on
 every run against every retained fixture.
