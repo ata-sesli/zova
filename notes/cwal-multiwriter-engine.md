@@ -519,6 +519,15 @@ be deleted with it (#416).
     connection checkpointed the dead commit and emptied the WAL. Counting
     commits alone misses this one, and takes the single commit of `replaced`
     for the dead one, published.
+- **Why an ordinary kill is never taken for outside work.** `writeMarkers`
+  writes `n` and the member mask into every write member before the COMMIT,
+  and the commit hook, which opens the windows, refuses a cross-file commit
+  without them. So a writer that died before its markers has no window and no
+  valid commit in the WAL; one that died later left a commit with `n`, or none
+  yet. A prepare's frames carry a wrong salt and never count as a commit, so
+  its `n` reaches a WAL only through a resolver, which commits the prepare's
+  own marker page and records `n` too. The page is read from the frame
+  (`markerPage`): main's table has a second row, `k = 1`.
 - **Result.** Recovery changes nothing and refuses. A member with `replaced`
   does not count as published. A read does not open a snapshot at the saved
   header, since the dead commit's pages may be in the database file.

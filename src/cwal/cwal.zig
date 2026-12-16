@@ -2281,9 +2281,13 @@ fn walLastCommit(fd: c_int, page: u32) ?LastCommit {
 /// fenced), so the WAL holds at most that one commit there, and a second is
 /// from outside the protocol. One commit alone is not proof: if the dead
 /// commit's frames were never published, an outside commit overwrote them.
-/// Every cross-file commit, membership commit and prepare writes its number
-/// into the marker table of each member it commits on, so the commit that
-/// does is the dead one.
+/// The dead commit is told by its marker number: `writeMarkers` writes it
+/// into every write member before the COMMIT that opens the windows, and the
+/// commit hook refuses a cross-file commit without it. So a writer that
+/// died before its markers left no window, and one that died later left
+/// either a commit with the number or no valid commit on the member. The
+/// commit frames of a prepare have a wrong salt and never count as one; its
+/// resolver commits the prepare's own marker page.
 const WalTail = struct {
     commits: u32 = 0,
     /// The first commit writes the marker number asked for.
@@ -2295,7 +2299,7 @@ const WalTail = struct {
 /// The valid commits of the WAL behind `fd` past the header `saved` that a
 /// dead commit's window saved, or all of them without one. If the WAL was
 /// restarted since `saved`, they start at its first frame.
-fn walTail(fd: c_int, saved: ?*const [48]u8, num: u64) Error!WalTail {
+fn walTail(fd: c_int, saved: ?*const [48]u8, num: u64, mask: u32) Error!WalTail {
     var tail: WalTail = .{};
     var header: [wal_header_size]u8 = undefined;
     const got = libc.pread(fd, &header, header.len, 0);
@@ -2331,7 +2335,7 @@ fn walTail(fd: c_int, saved: ?*const [48]u8, num: u64) Error!WalTail {
         walChecksum(big, frame[0..8], &s);
         walChecksum(big, frame[wal_frame_header_size..], &s);
         if (s[0] != std.mem.readInt(u32, frame[16..20], .big) or s[1] != std.mem.readInt(u32, frame[20..24], .big)) break;
-        if (markerPageNum(frame[wal_frame_header_size..]) == num) marked = true;
+        if (markerPage(frame[wal_frame_header_size..], num, mask)) marked = true;
         if (std.mem.readInt(u32, frame[4..8], .big) == 0) continue;
         if (marked) {
             if (tail.commits == 0) tail.own = true;
@@ -2344,33 +2348,45 @@ fn walTail(fd: c_int, saved: ?*const [48]u8, num: u64) Error!WalTail {
     return tail;
 }
 
-/// The commit number in a page image of the marker table, whose one row
-/// (k = 0) is always a leaf of its own; null if `page` is not such a page.
-/// Read from the image, so neither the schema nor the root page number is
-/// needed.
-fn markerPageNum(page: []const u8) ?u64 {
-    // A table leaf with one cell.
-    if (page[0] != 0x0d or std.mem.readInt(u16, page[3..5], .big) != 1) return null;
+/// Whether `page` is the marker table with commit `num` of the members
+/// `mask` in its row k = 0. Main's has a second row, k = 1
+/// (`Conn.createMarkers` in cwal_set.zig), so the table is always one leaf.
+/// Read from the image, not through the schema: a connection outside the
+/// protocol may have changed that, and dropping a table can move another
+/// one's root page (auto_vacuum).
+fn markerPage(page: []const u8, num: u64, mask: u32) bool {
+    const cells = std.mem.readInt(u16, page[3..5], .big);
+    if (page[0] != 0x0d or cells == 0 or cells > 2) return false;
+    // The cells are in key order.
     const at: usize = std.mem.readInt(u16, page[8..10], .big);
-    // Payload size, rowid 0, record header of 4 bytes: k is the rowid,
-    // stored as NULL, then the types of txn and mask.
-    if (at < 10 or at + 6 > page.len) return null;
+    // Payload size, rowid 0, then a record header of 4 bytes: k is the
+    // rowid, stored as NULL, and the types of txn and mask.
+    if (at < 10 or at + 6 > page.len) return false;
     const cell = page[at..];
-    if (cell[0] < 4 or cell[0] > 4 + 16 or cell[1] != 0 or cell[2] != 4 or cell[3] != 0) return null;
-    const size: usize = switch (cell[4]) {
-        1...4 => cell[4],
+    if (cell[0] < 4 or cell[0] > 4 + 16 or cell[1] != 0 or cell[2] != 4 or cell[3] != 0) return false;
+    if (2 + @as(usize, cell[0]) > cell.len) return false;
+    var body = cell[6 .. 2 + @as(usize, cell[0])];
+    const txn = recordInt(cell[4], &body) orelse return false;
+    const members = recordInt(cell[5], &body) orelse return false;
+    return @as(u64, @bitCast(txn)) == num and members == mask;
+}
+
+/// The integer of SQLite serial type `kind` at the start of `body`, which
+/// then starts after it.
+fn recordInt(kind: u8, body: *[]const u8) ?i64 {
+    const size: usize = switch (kind) {
+        1...4 => kind,
         5 => 6,
         6 => 8,
         8 => return 0,
         9 => return 1,
         else => return null,
     };
-    if (at + 6 + size > page.len) return null;
-    // The sign bit of a negative value extends (SQLite's integers are
-    // signed), as `writeMarkers` binds the number.
-    var v: i64 = @as(i8, @bitCast(cell[6]));
-    for (cell[7..][0 .. size - 1]) |byte| v = v << 8 | byte;
-    return @bitCast(v);
+    if (size > body.len) return null;
+    var v: i64 = @as(i8, @bitCast(body.*[0]));
+    for (body.*[1..size]) |byte| v = v << 8 | byte;
+    body.* = body.*[size..];
+    return v;
 }
 
 /// `root` is the marker table's root page, which every marker update writes.
@@ -3968,7 +3984,8 @@ pub const Conn = struct {
         var d: Data = undefined;
         _ = conn.readPage(&d);
         if (d.win & slotBit(m) == 0) return;
-        if (try conn.outsideWork(m, &d.hdr[m], markerOfWindow(&d, m)) != .none) conn.foreign[m] = d.hdr[m];
+        const e = entryOfWindow(&d, m);
+        if (try conn.outsideWork(m, &d.hdr[m], e.num, e.wmask) != .none) conn.foreign[m] = d.hdr[m];
     }
 
     /// What a connection outside the protocol did to member m after the dead
@@ -3987,8 +4004,8 @@ pub const Conn = struct {
         copied,
     };
 
-    fn outsideWork(conn: *Conn, m: usize, saved: *const [48]u8, num: u64) Error!Outside {
-        const tail = try conn.memberTail(m, saved, num);
+    fn outsideWork(conn: *Conn, m: usize, saved: *const [48]u8, num: u64, mask: u32) Error!Outside {
+        const tail = try conn.memberTail(m, saved, num, mask);
         // A commit without a number (a single-member one) is not told apart
         // from another: alone, it is taken as the dead one.
         const kind: Outside = if (tail.commits != 0 and !tail.own and num != 0)
@@ -4017,22 +4034,22 @@ pub const Conn = struct {
         return try conn.queryU64(bufPrintZ(&buf, "select txn from {s}." ++ marker_table ++ " where k = 0", .{conn.schemas[m]}) catch return error.Io);
     }
 
-    /// The marker number of the commit whose window is open on m: one in
-    /// flight or dead, or a fenced one. 0 for a single-member commit.
-    fn markerOfWindow(d: *const Data, m: usize) u64 {
-        for (d.commit) |e| if (e.active != 0 and e.wmask & slotBit(m) != 0) return e.num;
-        for (d.fenced) |e| if (e.active != 0 and e.wmask & slotBit(m) != 0) return e.num;
-        return 0;
+    /// The commit whose window is open on m: one in flight or dead, or a
+    /// fenced one. Its `num` is 0 for a single-member commit.
+    fn entryOfWindow(d: *const Data, m: usize) Entry {
+        for (d.commit) |e| if (e.active != 0 and e.wmask & slotBit(m) != 0) return e;
+        for (d.fenced) |e| if (e.active != 0 and e.wmask & slotBit(m) != 0) return e;
+        return .{};
     }
 
     /// `walTail` of member m's WAL.
-    fn memberTail(conn: *Conn, m: usize, saved: *const [48]u8, num: u64) Error!WalTail {
+    fn memberTail(conn: *Conn, m: usize, saved: *const [48]u8, num: u64, mask: u32) Error!WalTail {
         var buf: [1100]u8 = undefined;
         const wal = memberWalPath(&buf, conn.paths[m]) catch return error.Io;
         const fd = libc.open(wal.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
         if (fd < 0) return if (std.c._errno().* == sys.ENOENT) .{} else error.Io;
         defer _ = sys.close(fd);
-        return walTail(fd, saved, num);
+        return walTail(fd, saved, num, mask);
     }
 
     fn releaseGate(conn: *Conn) void {
@@ -5582,7 +5599,7 @@ pub const Conn = struct {
                     // one: that one is not the last, and dropping it would
                     // delete the other. One that writes every page (VACUUM)
                     // writes the marker's root page too, with its number.
-                    if (!fault.mutated("foreign-closed-ok") and (try walTail(fds[i], null, n)).marked != last.start) return conn.refuseRecovery("a commit from outside the protocol follows the torn one", n);
+                    if (!fault.mutated("foreign-closed-ok") and (try walTail(fds[i], null, n, mask)).marked != last.start) return conn.refuseRecovery("a commit from outside the protocol follows the torn one", n);
                     // A torn commit is never checkpointed: its members are
                     // fenced. A connection outside the protocol may have
                     // checkpointed it, and may then have written a commit of
@@ -9997,7 +10014,7 @@ pub const Conn = struct {
             if (rec.wmask & slotBit(s) == 0) continue;
             const now = monotonicNs();
             _ = try conn.walWriteLock(s, if (deadline > now) (deadline - now) / std.time.ns_per_ms else 0);
-            const found = try conn.outsideWork(s, &d0.hdr[s], rec.num);
+            const found = try conn.outsideWork(s, &d0.hdr[s], rec.num, rec.wmask);
             if (found == .none) continue;
             outside = s;
             if (found == .replaced) replaced = true;
