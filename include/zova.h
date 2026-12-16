@@ -47,7 +47,10 @@
  * - zova_database_last_error_message returns a borrowed pointer scoped to the
  *   database handle; it is valid until the next call on that handle or close.
  *   Another thread's next serialized call on the same handle may replace it, so
- *   bindings should copy diagnostics immediately.
+ *   bindings should copy diagnostics immediately. It may be called while a
+ *   fresh build is active. A call refused on a store view whose database is
+ *   closed, or on a pool handle that is not checked out, has no handle to set
+ *   a message on: the text is then "invalid database handle".
  * - out_error_message in a request is optional; NULL means no text is wanted.
  *   The caller owns the zova_message and must zero it ({0}) before its first
  *   use. The call first frees and zeroes what the message holds, so one
@@ -83,7 +86,8 @@
  *   what the caller put there, so zeros read as "not reported" in every
  *   field added later. A call that fails after it accepted the size resets
  *   the present fields to their empty values: 0 and NULL, '0' characters in
- *   history ids, and -1 in physical_pages. Zova allocates nothing for an
+ *   history ids, -1 in physical_pages, and ZOVA_PREPARED_TOKEN_UNAVAILABLE
+ *   in token_state. Zova allocates nothing for an
  *   output field that is not present, so the matching free function always
  *   releases everything.
  * - Inputs: a field that is not present acts as 0, and 0 always selects what
@@ -195,8 +199,20 @@ typedef enum zova_status {
      * the member recovers it while other handles stay open. If the status
      * persists, close every handle of the set, then reopen. */
     ZOVA_COMMIT_SET_BROKEN = 39,
-    /* CWAL recovery found a state it cannot resolve alone. Run zova salvage;
-     * do not retry the open. */
+    /* CWAL found a state it cannot resolve alone. Retrying the same call does
+     * not help; the case decides what does:
+     * - A read-only open failed: open the set read-write once, with no other
+     *   handle open. That finishes an interrupted promotion, and finishes or
+     *   rolls back an interrupted enable or disable of CWAL or replication.
+     * - The message names prepared transactions made on another installation:
+     *   this set is a file-level copy, a restore or a move across file
+     *   systems. Resolve them on the original installation.
+     * - zova_database_resolve_prepared failed, or a read-write open failed
+     *   while <main>-prep/ holds a .zprep file: a prepare file is damaged or
+     *   missing. Restore it.
+     * - Otherwise do what the message says, or run zova salvage. Salvage drops
+     *   prepared transactions: do not use it for the two cases before this
+     *   one. */
     ZOVA_COMMIT_SET_NEEDS_REPAIR = 40,
     /* A CWAL member file belongs to another set, has more than one hard link,
      * or (after an unbind) a reader of the old set still holds it. Close the
@@ -288,8 +304,11 @@ typedef enum zova_status {
      * prepared transaction writes changed since its prepare: another store,
      * another incarnation of it, or no longer at the prepare's base. An
      * invariant violation to investigate, not a retryable conflict. Nothing
-     * was applied or enabled and the transaction stays prepared; an abort
-     * still resolves it. */
+     * was applied or enabled and the transaction stays prepared. An abort
+     * still resolves it, with one exception: an abort is recorded in the
+     * first member the transaction writes (main, else the store in the lowest
+     * slot), and returns this status too if that is another store or another
+     * incarnation of it. */
     ZOVA_PREPARED_MEMBER_CHANGED = 111,
     /* 112 is reserved: 2.0 pre-releases returned it for a prepare on a
      * replication-enabled set. No status ever uses it again. */
@@ -1224,7 +1243,9 @@ typedef struct zova_database_checkpoint_request {
  * an explicit transaction (ZOVA_OBJECT_TRANSACTION_ACTIVE), with no other
  * handle on the set (ZOVA_BUSY), and no live child handles or registered SQL
  * functions on this handle (ZOVA_MISUSE): register SQL functions after
- * switching. The ZOVA_MISUSE message names the precondition that failed.
+ * switching. A replication-enabled set stays in CWAL (ZOVA_MISUSE): disable
+ * replication first. The ZOVA_MISUSE message names the precondition that
+ * failed.
  * Switching to CWAL puts every member in WAL mode first; switching to plain
  * WAL leaves every member in WAL mode.
  *
@@ -1471,7 +1492,9 @@ typedef struct zova_database_set_commit_protocol_request {
  * Ordinary handles open a standby's main path read-only. A read-write open
  * returns ZOVA_REPLICATION_STANDBY. Every error sets *out_error_message when
  * it is not NULL; free it with zova_message_free. Builds without CWAL return
- * ZOVA_UNSUPPORTED_ZOVA_VERSION.
+ * ZOVA_UNSUPPORTED_ZOVA_VERSION, with two exceptions:
+ * zova_database_replication_status returns ZOVA_OK with enabled 0, and
+ * zova_replication_token_position, which needs no database, works.
  */
 typedef enum zova_replication_policy {
     ZOVA_REPLICATION_POLICY_INVALIDATE = 1,
@@ -1621,7 +1644,8 @@ typedef struct zova_replication_token {
  * member written is read too. It waits up to the busy timeout for its
  * members and never ends in ZOVA_CONFLICT; a call that reaches a member
  * outside them fails. zova_database_commit and zova_database_rollback end
- * it as usual. ZOVA_MISUSE on a set without CWAL;
+ * it as usual. zova_fresh_build_begin inside it returns
+ * ZOVA_INVALID_ARGUMENT and leaves it open. ZOVA_MISUSE on a set without CWAL;
  * ZOVA_OBJECT_TRANSACTION_ACTIVE inside an open transaction;
  * ZOVA_READ_ONLY; ZOVA_REPLICATION_STANDBY on a standby.
  *
@@ -1636,9 +1660,10 @@ typedef struct zova_replication_token {
  *
  * A failed prepare was rolled back. ZOVA_INVALID_ARGUMENT, ZOVA_MISUSE,
  * ZOVA_READ_ONLY, ZOVA_BUSY, ZOVA_CONFLICT, ZOVA_PREPARED_ID_IN_USE and
- * ZOVA_REPLICATION_STANDBY mean nothing was prepared: vote no. ZOVA_BUSY here is a prepare-time read-hold refusal (a
- * member it read is write-held by another prepared transaction) or no free
- * hold slot: an immediate no vote. Any other status may follow a prepare
+ * ZOVA_REPLICATION_STANDBY mean nothing was prepared: vote no. ZOVA_BUSY
+ * here is a prepare-time read-hold refusal (a member it read is write-held
+ * by another prepared transaction) or no free hold slot: an immediate no
+ * vote. Any other status may follow a prepare
  * that became durable: the transaction is in doubt. Ask
  * zova_database_prepared_outcome(xid), from a new handle if this one
  * reports ZOVA_COMMIT_SET_BROKEN, and resolve a prepared one as the
@@ -1666,16 +1691,23 @@ typedef struct zova_replication_token {
  * with a refused struct_size leaves the transaction in doubt. A
  * retry returns the recorded outcome with recorded 0, also when the other
  * decision was recorded first, which changes nothing. An unknown xid
- * records nothing and returns outcome ZOVA_PREPARED_OUTCOME_UNKNOWN. A
- * commit may return ZOVA_PREPARED_MEMBER_CHANGED (see the status). Either
+ * records nothing and returns outcome ZOVA_PREPARED_OUTCOME_UNKNOWN. Either
  * decision may return:
- * - ZOVA_CANT_OPEN: the prepare file of xid cannot be read now. The
- *   transaction stays prepared and held. Retry.
- * - ZOVA_COMMIT_SET_NEEDS_REPAIR: that file is damaged, or gone with no
- *   outcome recorded. The transaction stays prepared and held until the file
- *   is restored.
+ * - ZOVA_PREPARED_MEMBER_CHANGED: see the status. The transaction stays
+ *   prepared and held.
+ * - ZOVA_COMMIT_SET_NEEDS_REPAIR: the prepare file of xid is damaged, or gone
+ *   with no outcome recorded. The transaction stays prepared and held until
+ *   the file is restored.
  * - ZOVA_BUSY: a prepare under xid is still running, or ended during the
- *   call. Nothing changed. Retry; it never proves an outcome.
+ *   call, or another transaction held a member this call needs past the busy
+ *   timeout. This call recorded nothing. Retry; it never proves an outcome.
+ * - ZOVA_CANT_OPEN, ZOVA_SQLITE_ERROR, ZOVA_COMMIT_SET_BROKEN, or another
+ *   status this comment does not name: the decision may already be recorded,
+ *   since removing the prepare file comes after it and can fail too.
+ *   ZOVA_CANT_OPEN is also what a prepare file that cannot be read now
+ *   returns, and then nothing is recorded. Retry with the same decision, or
+ *   ask zova_database_prepared_outcome, from a new handle if this one reports
+ *   ZOVA_COMMIT_SET_BROKEN.
  *
  * Both calls report a replication token for what they did: prepare in
  * *out_token and *out_token_state (each may be NULL), resolve in the
@@ -2444,11 +2476,11 @@ typedef struct zova_subscription_try_receive_request {
  * ZOVA_CONFLICT, and makes other writers wait (BUSY at their timeout).
  *
  * zova_pool_release hands a handle back. A transaction still open on it is
- * rolled back. Statements, object readers and writers, subscriptions and
- * fresh builds created from the handle must be finished first, or release is
- * MISUSE and the handle stays checked out. After release the zova_database
- * pointer must not be used; calls on it return INVALID_ARGUMENT until it is
- * checked out again.
+ * rolled back. Statements, object readers and writers, subscriptions, index
+ * builds and fresh builds created from the handle must be finished first, or
+ * release is MISUSE and the handle stays checked out. After release the
+ * zova_database pointer must not be used; calls on it return INVALID_ARGUMENT
+ * until it is checked out again.
  *
  * zova_pool_register_function and zova_pool_set_object_compression apply to
  * every handle and need every handle back (MISUSE otherwise). The SQL
@@ -3380,6 +3412,13 @@ typedef struct zova_graph_edge_payload_replace_many_request {
     size_t replacement_count;
 } zova_graph_edge_payload_replace_many_request;
 
+/*
+ * zova_fresh_build_begin inside an open transaction joins it, except in a
+ * preparable one (zova_database_begin_preparable): that returns
+ * ZOVA_INVALID_ARGUMENT and the transaction stays open. While the build is
+ * active, other calls on the handle are refused, and
+ * zova_database_last_error_message says so.
+ */
 typedef struct zova_fresh_build_begin_request {
     zova_database *db;
     zova_fresh_build **out_build;

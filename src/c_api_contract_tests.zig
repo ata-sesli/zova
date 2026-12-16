@@ -378,3 +378,93 @@ test "calls that need CWAL say so on a build without it" {
     try testing.expectEqual(unsupported, abi.zova_database_disable_replication(set.db));
     try testing.expectEqual(unsupported, abi.zova_database_remint_history(set.db));
 }
+
+test "a fresh build cannot start inside a preparable transaction" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.create(cwal);
+    defer set.deinit();
+    const main_member = [_]abi.zova_prepared_member{.{ .member = abi.ZOVA_PROGRESS_MEMBER_MAIN }};
+    const xid: abi.zova_prepared_xid = .{ .bytes = @splat(9) };
+    const request: abi.zova_database_begin_preparable_request = .{ .db = set.db, .writes = &main_member, .write_count = 1 };
+    const rollback = @import("c_api/database.zig").zova_database_rollback;
+    var build: ?*abi.zova_fresh_build = null;
+
+    // Refused, and the transaction is still there to prepare.
+    try testing.expectEqual(status.OK, abi.zova_database_begin_preparable(&request));
+    try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "insert into t(v) values(1)" }));
+    try testing.expectEqual(status.INVALID_ARGUMENT, abi.zova_fresh_build_begin(&.{ .db = set.db, .out_build = &build }));
+    try testing.expectEqual(@as(?*abi.zova_fresh_build, null), build);
+    try testing.expect(std.mem.indexOf(u8, set.message(), "preparable transaction") != null);
+    try testing.expectEqual(status.OK, abi.zova_database_prepare_transaction(set.db, &xid, null, null));
+    try testing.expectEqual(status.OK, abi.zova_database_resolve_prepared(set.db, &xid, abi.ZOVA_PREPARED_COMMIT, null));
+
+    // An ordinary transaction after a preparable one takes a fresh build,
+    // however the preparable one ended, SQL text included.
+    const Ending = enum { prepared, rolled_back, sql_rollback };
+    for ([_]Ending{ .prepared, .rolled_back, .sql_rollback }) |ending| for ([_][:0]const u8{ "begin", "begin immediate", "savepoint s" }) |begin| {
+        errdefer std.debug.print("after {s}, {s}\n", .{ @tagName(ending), begin });
+        if (ending != .prepared) {
+            try testing.expectEqual(status.OK, abi.zova_database_begin_preparable(&request));
+            try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "insert into t(v) values(2)" }));
+        }
+        switch (ending) {
+            .prepared => {},
+            .rolled_back => try testing.expectEqual(status.OK, rollback(&.{ .db = set.db })),
+            .sql_rollback => try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "rollback" })),
+        }
+        try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = begin }));
+        try testing.expectEqual(status.OK, abi.zova_fresh_build_begin(&.{ .db = set.db, .out_build = &build }));
+        try testing.expectEqual(status.OK, abi.zova_fresh_build_abort(build));
+        abi.zova_fresh_build_destroy(build);
+        build = null;
+        try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "rollback" }));
+    };
+}
+
+test "a call refused at the handle lock names its own reason" {
+    const types = @import("c_api/types.zig");
+    const member = types.ZOVA_PROGRESS_MEMBER_VECTOR_STORE;
+    var set = try Set.create(plain);
+    defer set.deinit();
+    const store_path = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/vectors.zova", .{set.tmp.sub_path[0..]}, 0);
+    defer testing.allocator.free(store_path);
+    try testing.expectEqual(status.OK, abi.zova_database_create_store(&.{ .member = member, .path = store_path, .out_error_message = null }));
+    try testing.expectEqual(status.OK, abi.zova_database_bind_store(&.{ .db = set.db, .member = member, .path = store_path, .name = "images" }));
+    var view: ?*zova_database = null;
+    try testing.expectEqual(status.OK, abi.zova_database_store_view(set.db, member, "images", &view));
+    defer abi.zova_database_store_view_free(view);
+    const graph_create = @import("c_api/graphs.zig").zova_graph_create;
+    const Stale = struct {
+        fn leave(db: ?*zova_database) !void {
+            try testing.expect(exec(&.{ .db = db, .sql = "select * from no_such_table" }) != .OK);
+        }
+    };
+
+    // Calls the view does not accept: another kind's, and main's.
+    const View = enum { graph, sql };
+    for ([_]View{ .graph, .sql }) |call| {
+        try Stale.leave(set.db);
+        try testing.expectEqual(status.MISUSE, switch (call) {
+            .graph => graph_create(&.{ .db = view, .name = "g" }),
+            .sql => exec(&.{ .db = view, .sql = "select 1" }),
+        });
+        for ([_]?*zova_database{ set.db, view }) |db|
+            try testing.expect(std.mem.indexOf(u8, std.mem.span(lastError(db)), "store view") != null);
+    }
+
+    // Ordinary calls while a fresh build is active, through the handle and
+    // through a view of the right kind. The message is readable meanwhile.
+    var build: ?*abi.zova_fresh_build = null;
+    var exists: u8 = 0;
+    try testing.expectEqual(status.OK, abi.zova_fresh_build_begin(&.{ .db = set.db, .out_build = &build }));
+    defer abi.zova_fresh_build_destroy(build);
+    const vector_exists = @import("c_api/vectors.zig").zova_vector_exists;
+    try testing.expectEqualStrings("", set.message());
+    try testing.expectEqual(status.INVALID_ARGUMENT, exec(&.{ .db = set.db, .sql = "select 1" }));
+    try testing.expect(std.mem.indexOf(u8, set.message(), "fresh build") != null);
+    try testing.expectEqual(status.MISUSE, vector_exists(&.{ .db = view, .collection_name = "c", .vector_id = "v", .out_exists = &exists }));
+    try testing.expect(std.mem.indexOf(u8, set.message(), "fresh build") != null);
+    try testing.expectEqual(status.OK, abi.zova_fresh_build_abort(build));
+    try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "select 1" }));
+    try testing.expectEqualStrings("", set.message());
+}

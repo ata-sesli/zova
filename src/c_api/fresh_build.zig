@@ -14,6 +14,7 @@ const allocator = @import("values.zig").allocator;
 const databaseHandleRaw = @import("handles.zig").databaseHandleRaw;
 const lockDatabaseCall = @import("handles.zig").lockDatabaseCall;
 const failDb = @import("errors.zig").failDb;
+const failDbStatusString = @import("errors.zig").failDbStatusString;
 const lockFreshBuildHandle = @import("handles.zig").lockFreshBuildHandle;
 const freshGraphEdgePayloadInputSlices = @import("values.zig").freshGraphEdgePayloadInputSlices;
 const freshGraphNodeInputSlices = @import("values.zig").freshGraphNodeInputSlices;
@@ -247,6 +248,9 @@ pub fn zova_fresh_build_begin(request: ?*const zova_fresh_build_begin_request) c
     lockDatabaseCall(database);
     defer database.mutex.unlock();
     if (database.fresh_build_active or database.live_statements != 0 or database.live_writers != 0 or database.live_index_builds != 0) return failDb(database, error.InvalidArgument);
+    // A build's savepoint would leave the transaction open to commit after
+    // the prepare it makes the handle lock refuse, which is a no vote (#410).
+    if (database.db.preparableOpen()) return failDbStatusString(database, .INVALID_ARGUMENT, "a fresh build cannot start inside a preparable transaction; commit or roll back first");
     const start = freshBuildTimestamp();
     const foreign_keys_enforced = freshBuildForeignKeysEnabled(database) catch |err| return failDb(database, err);
     if (!foreign_keys_enforced) return failDb(database, error.InvalidArgument);

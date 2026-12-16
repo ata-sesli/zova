@@ -1238,6 +1238,14 @@ pub fn isStandby(conn: *Conn) bool {
     return conn.replica;
 }
 
+/// Whether the open transaction declared a footprint when it began, as a
+/// preparable one does (`Database.beginPreparable`). One begun in SQL text
+/// does not.
+pub fn hasFootprint(conn: *Conn) bool {
+    if (!available) unreachable;
+    return conn.declared != null;
+}
+
 pub fn isWriter(conn: *Conn) bool {
     if (!available) unreachable;
     return conn.role == .writer;
