@@ -451,6 +451,29 @@ test "under CWAL a declared transaction that reads an undeclared member gets Mis
     try db.exec("insert into main.t values (1)");
 }
 
+test "under CWAL a savepoint released inside a declared transaction keeps its footprint" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: CwalPaths = .{};
+    try paths.create(&tmp);
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    const vectors = try storeSlot(&db, .vector);
+
+    try db.exec("create table main.t (x)");
+    try db.sqlite_db.beginDeclared(.member(vectors));
+    try db.savepoint("inner");
+    try db.releaseSavepoint("inner");
+    // A read of main here would hold nothing: another handle could write
+    // what it read before this transaction commits.
+    try std.testing.expectError(error.Misuse, testingCount(&db, "select count(*) from main.t"));
+    try std.testing.expectError(error.Misuse, db.exec("insert into main.t values (1)"));
+    try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
+    try db.commit();
+    try std.testing.expectEqual(@as(i64, 0), try testingCount(&db, "select count(*) from main.t"));
+}
+
 test "under CWAL a declared transaction that writes a member it declared only to read gets Misuse" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});

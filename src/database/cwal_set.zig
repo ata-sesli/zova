@@ -1135,7 +1135,12 @@ fn checkFootprint(conn: *Conn) void {
 }
 
 fn endCommit(context: *anyopaque) void {
-    connFrom(context).endCommit();
+    const conn = connFrom(context);
+    const declared = conn.declared;
+    conn.endCommit();
+    // A release inside the transaction, or a refused commit, leaves it open,
+    // and its footprint with it.
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) conn.declared = declared;
 }
 
 /// A cross-file commit that did not come through `prepareCommit` (SQL text
