@@ -3430,12 +3430,17 @@ test "mw H1 reads after a commit died between two header copies (#416)" {
 }
 
 test "mw H2 reads after a single-member commit died between two header copies (#416)" {
+    // A read finishes such a commit before it opens a snapshot
+    // (`settledCut`), so neither older protection is needed for it any
+    // more. Each still works if that one fails.
     try directed("H2 solo commit", 3, healSolo, &.{.declared}, &.{ .{ .mode = .declared, .mutate = "no-attempted-heal,solo-cut-unsettled" }, .{ .mode = .declared, .mutate = "rebuild-keeps-solo,solo-cut-unsettled" } });
 }
 
 test "mw H3 a rebuilt nBackfillAttempted left by another handle (#416)" {
     try directed("H3 the rebuilder dies", 3, healLeft(true), &.{.declared}, &.{});
-    try directed("H3 the rebuilder never lowers it", 3, healLeft(false), &.{.declared}, &.{});
+    // Only `healFailedOpen` can lower it here: the rebuild is over, and the
+    // commit has three members, so no cut finishes it.
+    try directed("H3 the rebuilder never lowers it", 3, healLeft(false), &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-attempted-heal" }});
 }
 
 test "mw H4 reads across fence recovery after a healed rebuild (#416)" {
