@@ -2739,6 +2739,8 @@ fn openLocks(s: *Scenario) !void {
 
 /// What a connection outside the protocol does to m1, in this process.
 const Work = enum {
+    /// Reads, and leaves the WAL as it is.
+    read,
     /// Creates `outside` with one row, 7, and leaves the WAL as it is.
     write,
     /// The same, then VACUUM, which writes every page of m1.
@@ -2751,16 +2753,23 @@ const Work = enum {
 
 /// Do it; SQLite's result code.
 fn workOutside(s: *Scenario, work: Work) !c_int {
+    var db: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(db);
+    return workOutsideOn(s, work, &db);
+}
+
+/// The same on a connection that the caller closes.
+fn workOutsideOn(s: *Scenario, work: Work, out: *?*c.sqlite3) !c_int {
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db", .{s.dir}, 0);
     var db: ?*c.sqlite3 = null;
-    defer _ = c.sqlite3_close(db);
+    defer out.* = db;
     if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK) return error.Sqlite;
     if (work != .close) _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
     const rc = c.sqlite3_exec(db, switch (work) {
         .write => "begin immediate; create table outside(x); insert into outside values (7); commit",
         .vacuum => "create table outside(x); insert into outside values (7); vacuum",
-        .close => "select count(*) from log",
+        .read, .close => "select count(*) from log",
         .truncate => "select count(*) from log; pragma wal_checkpoint(truncate)",
     }, null, null, null);
     s.note("outside {s}: rc={d}", .{ @tagName(work), rc });
@@ -2815,14 +2824,16 @@ fn outsideWriteRefused(comptime survivor: enum { writer, reader, late }) fn (*Sc
 /// ("write-m1"; m2 is then no part of the commit, so m1 published would
 /// complete it). Recovery refuses and changes nothing, and reads that can
 /// show the dead commit are refused. `closed`: what the next open of the
-/// closed set does.
-fn outsideUnmapped(comptime kill: [:0]const u8, comptime work: Work, comptime closed: Outcome) fn (*Scenario) anyerror!void {
+/// closed set does. `filled`: m1's WAL has a commit before that, so the
+/// saved header differs from the one SQLite rebuilds from an emptied WAL.
+fn outsideUnmapped(comptime kill: [:0]const u8, comptime work: Work, comptime closed: Outcome, comptime filled: bool) fn (*Scenario) anyerror!void {
     const whole = std.mem.eql(u8, kill, "write-m2");
     return struct {
         fn run(s: *Scenario) anyerror!void {
             const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", kill }} });
             const d = try s.proc("d", .{ .wait_ms = 500 });
             const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300 });
+            if (filled) try fillWal(s, d, false);
             const before = View.of(d.read());
             for ([_]*Proc{ d, r }) |p| s.note("{s} detaches m1: {?s}", .{ p.label, p.call("away 1", .{}) });
             _ = a.begin(1, 0, if (whole) 7 else 3, 'd');
@@ -2844,6 +2855,49 @@ fn outsideUnmapped(comptime kill: [:0]const u8, comptime work: Work, comptime cl
             d.kill();
             r.kill();
             try outsideClosed(s, &before, closed, wrote);
+        }
+    }.run;
+}
+
+/// P5: no live handle has m1 mapped (d and r attach it late) when a commit
+/// that writes m1 alone dies, published ("phase2") or before its first frame
+/// reached the WAL ("write-m1"). It has no marker number, so outside `work`
+/// is not told apart from it, and need not be: a published commit is
+/// finished, and an outside commit on it or in its place is kept.
+/// `stays`: the outside connection stays open, so that the late attach finds
+/// the wal-index as it was, and a read's cut meets the window (`settledCut`).
+/// Otherwise the attach rebuilds it, and the rebuild's death check is first.
+fn soloUnmapped(comptime kill: [:0]const u8, comptime work: Work, comptime stays: bool) fn (*Scenario) anyerror!void {
+    const durable = std.mem.eql(u8, kill, "phase2");
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", kill }} });
+            const d = try s.proc("d", .{ .wait_ms = 500 });
+            const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300 });
+            try fillWal(s, d, false);
+            for ([_]*Proc{ d, r }) |p| s.note("{s} detaches m1: {?s}", .{ p.label, p.call("away 1", .{}) });
+            _ = a.begin(1, 0, 2, 'd');
+            _ = a.put(1, 0);
+            s.note("t1 commit: {?s}", .{a.commit(3000)});
+            var outside: ?*c.sqlite3 = null;
+            defer _ = c.sqlite3_close(outside);
+            a.kill();
+            if (stays) _ = try workOutsideOn(s, .read, &outside);
+            const rc = try workOutside(s, work);
+            if (rc != c.SQLITE_OK) s.violation("HARNESS the outside work returned {d}", .{rc});
+            _ = r.begin(50, 0, 0, null);
+            const got = r.get(1, 0);
+            s.note("r sees m1: {?s}", .{got});
+            if (!eq(got, if (durable) "ok 1" else "ok 2")) s.violation("SOLO r sees m1: {?s}", .{got});
+            r.abort();
+            const seen = View.of(r.read());
+            // A process forked later must not inherit it; r has the
+            // wal-index mapped now.
+            _ = c.sqlite3_close(outside);
+            outside = null;
+            if (work == .write and !try hasOutsideRow(s)) s.violation("SOLO the outside write is gone", .{});
+            try recoveredAll(s, d, &seen);
+            if (work == .write and !try hasOutsideRow(s)) s.violation("SOLO the outside write is gone after the next commit", .{});
         }
     }.run;
 }
@@ -3892,11 +3946,15 @@ test "mw P1 an outside write after a death, the survivor never wrote (#416)" {
 test "mw P2 outside work on a store no live handle has mapped (#416)" {
     const fence: []const Run = &.{.{ .mode = .declared, .mutate = "foreign-fence-ok" }};
     const either: []const Run = &.{ .{ .mode = .declared, .mutate = "foreign-fence-ok" }, .{ .mode = .declared, .mutate = "foreign-read-ok" } };
-    try directed("P2 a write over a published part", 3, outsideUnmapped("write-m2", .write, .refuses), &.{.declared}, fence);
-    try directed("P2 a write over an unpublished part", 3, outsideUnmapped("write-m1", .write, .recovers), &.{.declared}, fence);
-    try directed("P2 a VACUUM over a published part", 3, outsideUnmapped("write-m2", .vacuum, .refuses), &.{.declared}, fence);
-    try directed("P2 a close that checkpoints", 3, outsideUnmapped("write-m2", .close, .refuses), &.{.declared}, either);
-    try directed("P2 a checkpoint that truncates", 3, outsideUnmapped("write-m2", .truncate, .refuses), &.{.declared}, either);
+    // `rollBackMember` refuses that emptied WAL as well.
+    const filled: []const Run = &.{ .{ .mode = .declared, .mutate = "foreign-fence-ok,emptied-wal-trusted" }, .{ .mode = .declared, .mutate = "foreign-read-ok" } };
+    try directed("P2 a write over a published part", 3, outsideUnmapped("write-m2", .write, .refuses, false), &.{.declared}, fence);
+    try directed("P2 a write over an unpublished part", 3, outsideUnmapped("write-m1", .write, .recovers, false), &.{.declared}, fence);
+    try directed("P2 a VACUUM over a published part", 3, outsideUnmapped("write-m2", .vacuum, .refuses, false), &.{.declared}, fence);
+    try directed("P2 a close that checkpoints", 3, outsideUnmapped("write-m2", .close, .refuses, false), &.{.declared}, either);
+    try directed("P2 a checkpoint that truncates", 3, outsideUnmapped("write-m2", .truncate, .refuses, false), &.{.declared}, either);
+    try directed("P2 a close that checkpoints, a filled WAL", 3, outsideUnmapped("write-m2", .close, .refuses, true), &.{.declared}, filled);
+    try directed("P2 a checkpoint that truncates, a filled WAL", 3, outsideUnmapped("write-m2", .truncate, .refuses, true), &.{.declared}, filled);
 }
 
 test "mw P3 outside work on a closed set with a torn commit (#416)" {
@@ -3925,6 +3983,21 @@ test "mw R3 a single-member commit ends before a read asks for its writer (#416)
         .{ .mode = .declared, .mutate = "solo-cut-no-recheck" },
         .{ .mode = .occ, .mutate = "solo-cut-no-recheck" },
     });
+}
+
+test "mw P5 outside work after a dead commit on an unmapped store alone (#416)" {
+    // The outside connection rebuilt the wal-index, so without `settledCut`
+    // the snapshot fails to open, and what follows that finishes t1 too.
+    const unsettled: []const Run = &.{.{ .mode = .declared, .mutate = "solo-cut-unsettled,no-attempted-heal" }};
+    inline for (.{ .read, .write, .truncate }) |work| {
+        const name = "P5 a " ++ @tagName(@as(Work, work));
+        try directed(name, 3, soloUnmapped("phase2", work, false), &.{.declared}, &.{});
+        // After the truncation the live header shows t1 (`takeCut`).
+        try directed(name ++ ", the connection stays", 3, soloUnmapped("phase2", work, true), &.{.declared}, if (work == .truncate) &.{} else unsettled);
+    }
+    try directed("P5 a close", 3, soloUnmapped("phase2", .close, false), &.{.declared}, &.{});
+    try directed("P5 a write in place of t1", 3, soloUnmapped("write-m1", .write, false), &.{.declared}, &.{});
+    try directed("P5 a write in place of t1, the connection stays", 3, soloUnmapped("write-m1", .write, true), &.{.declared}, &.{});
 }
 
 test "mw E1 recovery dies after it emptied a restarted WAL, and again (#416)" {

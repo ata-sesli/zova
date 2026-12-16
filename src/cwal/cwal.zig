@@ -3591,6 +3591,8 @@ pub const Conn = struct {
     /// Members whose cut is the state before a published commit that writes
     /// only them (`takeCut`, `settledCut`).
     cut_solo: u32 = 0,
+    /// Members whose window in this cut is the one of `foreign`.
+    cut_foreign: u32 = 0,
     /// The membership generation at the cut (`takeCut`, `takeVersions`).
     cut_generation: u64 = 0,
     cut_ver: [max_members]u64 = @splat(0),
@@ -7142,6 +7144,7 @@ pub const Conn = struct {
             }
             const headers = full or win != 0;
             conn.cut_solo = 0;
+            conn.cut_foreign = 0;
             if (headers) {
                 for (0..max_members) |m| {
                     if (!conn.has(m)) continue;
@@ -7150,6 +7153,10 @@ pub const Conn = struct {
                         for (&conn.cut[m], 0..) |*byte, i| byte.* = d.hdr[m][i];
                         var live: [48]u8 = undefined;
                         try conn.liveHeader(m, &live, held);
+                        // After `liveHeader`, which may be what maps m.
+                        if (conn.foreign[m]) |x| if (std.mem.eql(u8, &x, &conn.cut[m])) {
+                            conn.cut_foreign |= slotBit(m);
+                        };
                         if (publishedSince(&live, &conn.cut[m]) and d.fence & slotBit(m) == 0) {
                             for (0..max_writers) |w| {
                                 const e = &d.commit[w];
@@ -7278,7 +7285,9 @@ pub const Conn = struct {
             // rebuild that died may not have written.
             if (conn.cut_win & slotBit(m) != 0 and !fault.mutated("unfinished-rebuild-read")) {
                 const first = conn.firstHeader(m) orelse return error.ProtocolViolation;
-                if (!attemptedKnown(&first, hdrMx(&conn.cut[m])) or conn.foreignCut(m)) {
+                if (!attemptedKnown(&first, hdrMx(&conn.cut[m])) or conn.cut_foreign & slotBit(m) != 0) {
+                    // `foreign`: whether the dead commit's pages reached the
+                    // database file is not known.
                     conn.log("snapshot member {d}: the dead commit's frames may have been copied", .{m});
                     conn.failed_open = @intCast(m);
                     conn.stats.snapshot_retries += 1;
@@ -7353,14 +7362,6 @@ pub const Conn = struct {
         if (conn.foreign[m]) |x| if (std.mem.eql(u8, &x, saved)) return false;
         if (!(conn.undoAttempted(m, end, if (end == 0) wal_header_size else frameEnd(saved)) catch false)) return false;
         return attemptedKnown(&live, end) or conn.vouchRebuilt(m);
-    }
-
-    /// Whether the window in this cut of m is the one of `foreign`: whether
-    /// the dead commit's pages reached the database file is not known.
-    fn foreignCut(conn: *Conn, m: usize) bool {
-        const saved = conn.foreign[m] orelse return false;
-        // `takeCut` changes only mxFrame, the salts and the checksum.
-        return std.mem.eql(u8, saved[0..16], conn.cut[m][0..16]);
     }
 
     /// Record that m's nBackfillAttempted was checked since SQLite rebuilt
