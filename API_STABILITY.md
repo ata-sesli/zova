@@ -173,8 +173,8 @@ thread pool.
     alone. Do not retry the same call. If a read-only open failed, open the set
     read-write once, with no other handle open. If the message names prepared
     transactions of another installation, resolve them on the original
-    installation. If a prepare file in `<main>-prep/` is damaged or missing,
-    restore it. Otherwise do what the message says, or run `zova salvage`;
+    installation. If it names a prepare file in `<main>-prep/` that is damaged
+    or missing, restore the file. Otherwise do what the message says, or run `zova salvage`;
     salvage drops prepared transactions, so never use it for those two cases.
   - `ZOVA_MEMBER_OWNED` (41): the file belongs to another set, has more than
     one hard link, or (after an unbind) a reader of the old set still holds

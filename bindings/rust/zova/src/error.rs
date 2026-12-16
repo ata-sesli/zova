@@ -77,9 +77,8 @@ pub enum Status {
     /// - The message names prepared transactions made on another
     ///   installation (this set is a copy, a restore or a move across file
     ///   systems): resolve them on the original installation.
-    /// - A resolution failed, or a read-write open failed while
-    ///   `<main>-prep/` holds a `.zprep` file: a prepare file is damaged or
-    ///   missing. Restore it.
+    /// - The message names a prepare file in `<main>-prep/` that is damaged
+    ///   or missing: restore it. Its transaction is still prepared.
     /// - Otherwise do what the message says, or run `zova salvage`. Salvage
     ///   drops prepared transactions: do not use it for the two cases before
     ///   this one.

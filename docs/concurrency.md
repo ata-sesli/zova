@@ -239,7 +239,7 @@ On a CWAL set (see below), four more errors can occur:
 | --- | --- |
 | `Conflict` | Another writer committed a change this transaction read or wrote first, or held a member this transaction needed to write past the busy timeout. The transaction stays open, but every later statement, Zova call and commit on the handle fails with `Conflict` until it is rolled back. Roll back and run the transaction again. A statement outside a transaction that fails with `Conflict` did nothing and can be run again. |
 | `CommitSetBroken` | A cross-file commit failed or crashed after part of it had published, and recovery could not clear the member for this call. Roll back and retry the transaction: the next transaction recovers the member while other handles stay open. If it persists, close every handle on the set, then open it again. |
-| `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion, and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If a prepare file in `<main>-prep/` is damaged or missing, restore it. Otherwise do what the message says, or recover the data with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
+| `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion, and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. Otherwise do what the message says, or recover the data with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
 | `MemberOwned` | A member file belongs to another open set. Close that set first. |
 
 ## Bound stores
@@ -478,7 +478,9 @@ size leaves the transaction in doubt.
    and the bindings); the transaction stays open.
 2. `prepareTransaction(xid)` ends that transaction whatever the result. On
    success its changes are durable but invisible, and every member it wrote
-   is held until the transaction is resolved.
+   is held until the transaction is resolved. Without an open preparable
+   transaction it fails with `Misuse`, and any other open transaction stays
+   open.
 3. `resolvePrepared(xid, commit | abort)` records the decision and releases
    the holds. Any writer handle of the set can call it, in this process or
    another, including after a crash and reopen.
@@ -561,7 +563,8 @@ first call may have prepared the id: ask for its outcome instead.
   fails with this status too if another store, or another incarnation of it,
   is there now.
 - A resolution that finds the transaction's prepare file damaged or removed,
-  with no recorded outcome, fails with `ZOVA_COMMIT_SET_NEEDS_REPAIR`. The
+  with no recorded outcome, fails with `ZOVA_COMMIT_SET_NEEDS_REPAIR`; the
+  message names the file, as does that of an open that finds it damaged. The
   transaction stays prepared and held until the file is restored, and the call
   never answers `unknown` for it.
 - A resolution that meets a prepare of its id still running, or one that ended
