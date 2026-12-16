@@ -230,11 +230,56 @@ next write after a full backfill.
     value left by a rebuilder that died, or by an older build, is lowered
     too. The fence stays for the next writer. Fence recovery lowers it as
     well: later commits reuse the frame numbers.
-  - The value stays if a connection outside the protocol may have copied the
-    dead commit's frames: `nBackfill` is not 0, or a page of that commit
-    with no earlier frame is in the database file (`tornPageCheckpointed`).
-    The read then stays `Busy`. An unchanged rewrite of such a page can look
-    like a copy and also keeps it.
+  - Both go through one check (`undoAttempted`). A connection outside the
+    protocol may have copied the dead commit's frames with a passive
+    checkpoint, finished or killed. Then the read stays `Busy` and fence
+    recovery refuses the set before it truncates the WAL:
+    - `nBackfill` is past the saved end (the checkpoint finished);
+    - a page of that commit with no earlier frame is in the database file
+      (`tornPageCheckpointed`), or the file was cut to the commit's size
+      (`keptPagesCut`).
+
+    SQLite raises `nBackfillAttempted` before its first copy, so at or below
+    the saved end nothing is compared. Copies of pages with an earlier frame
+    are harmless once every reader uses that frame: `nBackfill` goes back to
+    0, since SQLite skips the frames up to it.
+  - A checkpoint killed within a page larger than 4096 bytes leaves its
+    first part alone, which is neither version, so the first 4096 bytes
+    decide. Recovery of a closed set does this too, unless the wal-index it
+    found shows that no checkpoint started (`noneAttemptedPast`). A database
+    read that fails is an error, never "not copied": recovery then changes
+    nothing.
+  - Fence recovery holds SQLite's checkpoint lock from that check until the
+    header is back. A checkpoint reads the header only under that lock, so
+    none can copy the commit's frames in between. A read past its cut takes
+    the lock as well and waits for that one member; so recovery does not
+    hold it while it waits for older readers, and checks again after.
+  - SQLite's rebuild raises `nBackfillAttempted` although nothing was
+    copied. Before it releases its locks, the engine puts the value back
+    (`rebuilt`), if the first header copy from before the rebuild shows that
+    the value belongs to this index: it is the window's saved header, or the
+    empty one of the dead commit's own WAL restart. Not for a single-member
+    commit: the raised value makes the next read finish it.
+  - A rebuild writes the header before `nBackfillAttempted`. One that dies in
+    between, over an index made anew, leaves a 0 that says nothing. An index
+    can be made anew while the set is open: opens hold the gate until every
+    member is mapped, but a handle that attaches a store late
+    (`attachMember`, also from `recoverFence`) maps its index outside it. A
+    checkpoint from outside can then set the read marks, and the value, so
+    neither shows this. The header does: a rebuild writes change counter 0,
+    each commit raises it, and no commit follows the dead one on its member.
+    While the first header copy has counter 0 and counts the dead frames, or
+    is not valid, the value is not known (`attemptedKnown`): recovery, in a
+    live set and a closed one, compares every frame the header counts, and a
+    snapshot at the saved header does not open until a check passed. The
+    check is recorded by setting the counter to 1 (`vouchRebuilt`).
+  - An unchanged rewrite can look like a copy: recovery then refuses a set
+    that has no damage. In a live set it needs a torn header, a reader that
+    died between SQLite's rebuild and that step, and a commit whose lowest
+    page without an earlier frame is unchanged; or an index made anew, as
+    above, and such a commit. Recovery of a set with no live handle always
+    compares, so there any header will do (`takenForCopy` in the tests;
+    counts in cwal-fence-recovery-416-qualification.md).
 - **N3:** a transaction that holds `R[s]` SH and finds the member's
   wal-index needing a rebuild is refused with `SQLITE_BUSY_RECOVERY`; the
   engine rebuilds outside the transaction and restarts the begin, at most 8
@@ -401,9 +446,9 @@ close of other handles is needed.
 4. Complete: in one page update, clear the write members' `win`, bump their
    `ver`, clear the footprint's `fence` bits and the record.
 5. Torn: for each write member, under SQLite's WAL write lock:
-   - refuse (`ProtocolViolation`) if the wal-index's backfill is past the
-     saved header's mxFrame (the commit's frames were checkpointed): the
-     existing refusal stands;
+   - under SQLite's checkpoint lock, held until the header is back, refuse
+     (`ProtocolViolation`) if a checkpoint from outside the protocol may
+     have copied the commit's frames (`undoAttempted`, N2 above);
    - durably truncate the WAL to the saved header's end (or to 0 if the
      commit restarted the WAL);
    - if the live header differs from the saved one, write the saved header
@@ -441,9 +486,9 @@ close of other handles is needed.
 - **SQLite's wal-index.** Lowering mxFrame is the same as SQLite's own
   rollback of a header: `walIndexAppend` clears stale hash entries past
   mxFrame before reusing them, and readers look only up to their mxFrame.
-- **Checkpoints.** A fenced member is never checkpointed, so its backfill
-  cannot pass the saved header; the step-5 check catches any violation of
-  that.
+- **Checkpoints.** The set's handles never checkpoint a fenced member. A
+  connection outside the protocol may; the step-5 check finds what it
+  copied, or refuses when it cannot tell (#416).
 
 ### Bound
 
