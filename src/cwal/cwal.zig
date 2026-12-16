@@ -244,7 +244,12 @@ pub const fault = struct {
     /// process has the members mapped, so closing the `-shm` descriptor
     /// drops that handle's locks, its write-lock pin included),
     /// "no-write-lock-pin" (the set's handles do not pin SQLite's WAL write
-    /// lock, `pinWriteLock`), "no-mark-skip" (declared reads raise a read
+    /// lock, `pinWriteLock`), "no-map-pin" (a handle pins a member only at
+    /// its first write-lock request, not when it maps it), "foreign-fence-ok"
+    /// and "foreign-closed-ok" (fence recovery, and recovery of a closed
+    /// set, do not look for commits from outside the protocol past a dead
+    /// commit's start, `WalTail`), "foreign-read-ok" (nor do reads in its
+    /// window), "no-mark-skip" (declared reads raise a read
     /// mark as SQLite does), "mark-skip-unchecked" (a declared read refuses
     /// the mark update even when no mark is usable, `keepsReadMark`),
     /// "no-ownership" (no member ownership),
@@ -1344,8 +1349,8 @@ const File = extern struct {
     /// its first sync (power-loss model only).
     dir_sync_pending: bool,
     /// This connection holds SQLite's WAL write lock SHARED on the member,
-    /// through the unix VFS, from its first write-lock request until it
-    /// unmaps the wal-index (`pinWriteLock`).
+    /// through the unix VFS, from when it maps the wal-index until it
+    /// unmaps it (`pinWriteLock`).
     pinned: bool,
     /// A database file in the protected layout of a replication-enabled set
     /// (P3, protect.zig), decided from its raw bytes 18/19 when it opens and
@@ -2271,6 +2276,119 @@ fn walLastCommit(fd: c_int, page: u32) ?LastCommit {
     return if (last) |end| .{ .start = prev, .end = end, .writes_page = last_writes, .page_frame = last_frame } else null;
 }
 
+/// The commits in a WAL from a dead commit's start on. Nothing of the set
+/// commits on a member after a dead cross-file commit (the members are
+/// fenced), so the WAL holds at most that one commit there, and a second is
+/// from outside the protocol. One commit alone is not proof: if the dead
+/// commit's frames were never published, an outside commit overwrote them.
+/// The dead commit is told by its marker number: `writeMarkers` writes it
+/// into every write member before the COMMIT that opens the windows, and the
+/// commit hook refuses a cross-file commit without it. So a writer that
+/// died before its markers left no window, and one that died later left
+/// either a commit with the number or no valid commit on the member. The
+/// commit frames of a prepare have a wrong salt and never count as one; its
+/// resolver commits the prepare's own marker page.
+const WalTail = struct {
+    commits: u32 = 0,
+    /// The first commit writes the marker number asked for.
+    own: bool = false,
+    /// The offset at which the first commit that writes it starts.
+    marked: ?i64 = null,
+};
+
+/// The valid commits of the WAL behind `fd` past the header `saved` that a
+/// dead commit's window saved, or all of them without one. If the WAL was
+/// restarted since `saved`, they start at its first frame.
+fn walTail(fd: c_int, saved: ?*const [48]u8, num: u64, mask: u32) Error!WalTail {
+    var tail: WalTail = .{};
+    var header: [wal_header_size]u8 = undefined;
+    const got = libc.pread(fd, &header, header.len, 0);
+    if (got < 0) return error.Io;
+    if (got != header.len) return tail;
+    const magic = std.mem.readInt(u32, header[0..4], .big);
+    if (magic & 0xffff_fffe != 0x377f_0682) return tail;
+    const big = magic & 1 != 0;
+    const page_size = std.mem.readInt(u32, header[8..12], .big);
+    if (page_size < 512 or page_size > 65536 or page_size & (page_size - 1) != 0) return tail;
+    var s: [2]u32 = .{ 0, 0 };
+    walChecksum(big, header[0..24], &s);
+    if (s[0] != std.mem.readInt(u32, header[24..28], .big) or s[1] != std.mem.readInt(u32, header[28..32], .big)) return tail;
+    const frame_size: usize = wal_frame_header_size + page_size;
+    const frame = std.heap.c_allocator.alloc(u8, frame_size) catch return error.Io;
+    defer std.heap.c_allocator.free(frame);
+    var offset: i64 = wal_header_size;
+    if (saved) |h| if (std.mem.eql(u8, header[16..24], h[32..40]) and hdrMx(h) != 0) {
+        offset += @as(i64, hdrMx(h)) * @as(i64, @intCast(frame_size));
+        // The checksum chain goes on from the last kept frame's.
+        var sums: [8]u8 = undefined;
+        if (libc.pread(fd, &sums, sums.len, offset - @as(i64, @intCast(frame_size)) + 16) != sums.len) return error.Io;
+        s = .{ std.mem.readInt(u32, sums[0..4], .big), std.mem.readInt(u32, sums[4..8], .big) };
+    };
+    var start = offset;
+    var marked = false;
+    while (true) : (offset += @intCast(frame_size)) {
+        const n = libc.pread(fd, frame.ptr, frame_size, offset);
+        if (n < 0) return error.Io;
+        if (n != frame_size) break;
+        if (!std.mem.eql(u8, frame[8..16], header[16..24])) break;
+        if (std.mem.readInt(u32, frame[0..4], .big) == 0) break;
+        walChecksum(big, frame[0..8], &s);
+        walChecksum(big, frame[wal_frame_header_size..], &s);
+        if (s[0] != std.mem.readInt(u32, frame[16..20], .big) or s[1] != std.mem.readInt(u32, frame[20..24], .big)) break;
+        if (markerPage(frame[wal_frame_header_size..], num, mask)) marked = true;
+        if (std.mem.readInt(u32, frame[4..8], .big) == 0) continue;
+        if (marked) {
+            if (tail.commits == 0) tail.own = true;
+            if (tail.marked == null) tail.marked = start;
+        }
+        tail.commits += 1;
+        start = offset + @as(i64, @intCast(frame_size));
+        marked = false;
+    }
+    return tail;
+}
+
+/// Whether `page` is the marker table with commit `num` of the members
+/// `mask` in its row k = 0. Main's has a second row, k = 1
+/// (`Conn.createMarkers` in cwal_set.zig), so the table is always one leaf.
+/// Read from the image, not through the schema: a connection outside the
+/// protocol may have changed that, and dropping a table can move another
+/// one's root page (auto_vacuum).
+fn markerPage(page: []const u8, num: u64, mask: u32) bool {
+    const cells = std.mem.readInt(u16, page[3..5], .big);
+    if (page[0] != 0x0d or cells == 0 or cells > 2) return false;
+    // The cells are in key order.
+    const at: usize = std.mem.readInt(u16, page[8..10], .big);
+    // Payload size, rowid 0, then a record header of 4 bytes: k is the
+    // rowid, stored as NULL, and the types of txn and mask.
+    if (at < 10 or at + 6 > page.len) return false;
+    const cell = page[at..];
+    if (cell[0] < 4 or cell[0] > 4 + 16 or cell[1] != 0 or cell[2] != 4 or cell[3] != 0) return false;
+    if (2 + @as(usize, cell[0]) > cell.len) return false;
+    var body = cell[6 .. 2 + @as(usize, cell[0])];
+    const txn = recordInt(cell[4], &body) orelse return false;
+    const members = recordInt(cell[5], &body) orelse return false;
+    return @as(u64, @bitCast(txn)) == num and members == mask;
+}
+
+/// The integer of SQLite serial type `kind` at the start of `body`, which
+/// then starts after it.
+fn recordInt(kind: u8, body: *[]const u8) ?i64 {
+    const size: usize = switch (kind) {
+        1...4 => kind,
+        5 => 6,
+        6 => 8,
+        8 => return 0,
+        9 => return 1,
+        else => return null,
+    };
+    if (size > body.len) return null;
+    var v: i64 = @as(i8, @bitCast(body.*[0]));
+    for (body.*[1..size]) |byte| v = v << 8 | byte;
+    body.* = body.*[size..];
+    return v;
+}
+
 /// `root` is the marker table's root page, which every marker update writes.
 const Marker = struct { txn: u64 = 0, mask: u32 = 0, root: u32 = 0 };
 
@@ -2991,8 +3109,9 @@ fn publishedSince(live: *const [48]u8, saved: *const [48]u8) bool {
 /// nobody wrote. If that commit dies, its own `end` is past every frame the
 /// rebuild saw, and a checkpoint that copies a later one sets the value
 /// first, so 0 is then right. A counter that wraps to 0 costs a comparison.
-/// Not covered: a write from outside the protocol on top of the dead commit,
-/// which the write-lock pin keeps out only while a live handle has it.
+/// Writes from outside the protocol on top of the dead commit break this
+/// rule; `Conn.foreign` records them when a handle maps the member, and the
+/// pin it then holds keeps later ones out.
 fn attemptedKnown(first: *const [48]u8, end: u32) bool {
     if (!hdrValid(first, first)) return false;
     return std.mem.readInt(u32, first[8..12], native_endian) != 0 or hdrMx(first) <= end;
@@ -3530,6 +3649,10 @@ pub const Conn = struct {
     /// The member whose snapshot the last `openSnapshots` could not open
     /// because of its `nBackfillAttempted` (`healFailedOpen`).
     failed_open: ?u8 = null,
+    /// Per member: when this handle mapped it, a connection outside the
+    /// protocol had worked on it after a dead commit (`pinMapped`). The
+    /// header that commit's window saved.
+    foreign: [max_members]?[48]u8 = @splat(null),
     /// The wal-index before the rebuild that runs now: its first header copy
     /// and nBackfillAttempted.
     rebuild_start: ?struct { hdr: [48]u8, attempted: u32 } = null,
@@ -3838,8 +3961,95 @@ pub const Conn = struct {
                 var sql_buf: [96]u8 = undefined;
                 try conn.exec(bufPrintZ(&sql_buf, "select count(*) from {s}.sqlite_schema", .{conn.schemas[i]}) catch return error.Io);
                 if (conn.member_db[i] == null) return error.ProtocolViolation;
+                try conn.pinMapped(i);
             }
         }
+    }
+
+    /// This handle just mapped member m's wal-index: keep connections
+    /// outside the protocol from writing it from now until the handle
+    /// unmaps it (`pinWriteLock`), whether or not it ever writes. A dead
+    /// commit's recovery would otherwise delete what they committed on top
+    /// of it (#416). `Busy` if one holds the write lock past the timeout.
+    ///
+    /// One may have written m before, while no live handle had it mapped:
+    /// see whether one did after the commit of the window open on m. Not
+    /// main: every live handle maps it, and one that opens and finds itself
+    /// alone runs recovery again (`aloneAfterMapping`).
+    fn pinMapped(conn: *Conn, m: usize) Error!void {
+        if (fault.mutated("no-map-pin")) return;
+        _ = try conn.walWriteLock(m, conn.wait_ms);
+        conn.foreign[m] = null;
+        if (m == 0 or fault.mutated("foreign-read-ok")) return;
+        var d: Data = undefined;
+        _ = conn.readPage(&d);
+        if (d.win & slotBit(m) == 0) return;
+        const e = entryOfWindow(&d, m);
+        if (try conn.outsideWork(m, &d.hdr[m], e.num, e.wmask) != .none) conn.foreign[m] = d.hdr[m];
+    }
+
+    /// What a connection outside the protocol did to member m after the dead
+    /// or fenced commit `num` whose window saved `saved`, while no live
+    /// handle had m mapped. Nothing of the set is missed or mistaken for it:
+    /// this handle has m pinned, and a live commit's window is only seen by
+    /// `pinMapped`, whose record ends with that window.
+    const Outside = enum {
+        none,
+        /// Committed on top of the dead commit.
+        follows,
+        /// Committed over the dead commit's unpublished frames, or restarted
+        /// the WAL after a checkpoint and then committed.
+        replaced,
+        /// Checkpointed the dead commit and emptied or restarted the WAL.
+        copied,
+    };
+
+    fn outsideWork(conn: *Conn, m: usize, saved: *const [48]u8, num: u64, mask: u32) Error!Outside {
+        const tail = try conn.memberTail(m, saved, num, mask);
+        // A commit without a number (a single-member one) is not told apart
+        // from another: alone, it is taken as the dead one.
+        const kind: Outside = if (tail.commits != 0 and !tail.own and num != 0)
+            .replaced
+        else if (tail.commits > 1)
+            .follows
+        else if (num != 0 and try conn.databaseMarker(m) == num)
+            .copied
+        else
+            .none;
+        if (kind != .none) conn.log("member {d}: outside work after commit {d}: {s}, {d} commits", .{ m, num, @tagName(kind), tail.commits });
+        return kind;
+    }
+
+    /// The marker number in m's database file while its wal-index counts no
+    /// frame, so that SQLite reads the file alone; null otherwise.
+    fn databaseMarker(conn: *Conn, m: usize) Error!?u64 {
+        var live: [48]u8 = undefined;
+        if (!(readHeaderCopies(conn.member_db[m].?, &live) orelse false) or hdrMx(&live) != 0) return null;
+        const was_internal = conn.internal;
+        conn.internal = true;
+        defer conn.internal = was_internal;
+        var buf: [160]u8 = undefined;
+        const table = bufPrintZ(&buf, "select count(*) from {s}.sqlite_schema where type = 'table' and name = '" ++ marker_table ++ "'", .{conn.schemas[m]}) catch return error.Io;
+        if (try conn.queryU64(table) == 0) return null;
+        return try conn.queryU64(bufPrintZ(&buf, "select txn from {s}." ++ marker_table ++ " where k = 0", .{conn.schemas[m]}) catch return error.Io);
+    }
+
+    /// The commit whose window is open on m: one in flight or dead, or a
+    /// fenced one. Its `num` is 0 for a single-member commit.
+    fn entryOfWindow(d: *const Data, m: usize) Entry {
+        for (d.commit) |e| if (e.active != 0 and e.wmask & slotBit(m) != 0) return e;
+        for (d.fenced) |e| if (e.active != 0 and e.wmask & slotBit(m) != 0) return e;
+        return .{};
+    }
+
+    /// `walTail` of member m's WAL.
+    fn memberTail(conn: *Conn, m: usize, saved: *const [48]u8, num: u64, mask: u32) Error!WalTail {
+        var buf: [1100]u8 = undefined;
+        const wal = memberWalPath(&buf, conn.paths[m]) catch return error.Io;
+        const fd = libc.open(wal.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+        if (fd < 0) return if (std.c._errno().* == sys.ENOENT) .{} else error.Io;
+        defer _ = sys.close(fd);
+        return walTail(fd, saved, num, mask);
     }
 
     fn releaseGate(conn: *Conn) void {
@@ -5385,6 +5595,11 @@ pub const Conn = struct {
                     fds[i] = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
                     if (fds[i] < 0) return conn.refuseRecovery("no WAL", n);
                     const last = walLastCommit(fds[i], markers[i].root) orelse return conn.refuseRecovery("no commit in WAL", n);
+                    // A commit from outside the protocol on top of the torn
+                    // one: that one is not the last, and dropping it would
+                    // delete the other. One that writes every page (VACUUM)
+                    // writes the marker's root page too, with its number.
+                    if (!fault.mutated("foreign-closed-ok") and (try walTail(fds[i], null, n, mask)).marked != last.start) return conn.refuseRecovery("a commit from outside the protocol follows the torn one", n);
                     // A torn commit is never checkpointed: its members are
                     // fenced. A connection outside the protocol may have
                     // checkpointed it, and may then have written a commit of
@@ -6654,6 +6869,7 @@ pub const Conn = struct {
         const markers = try conn.queryU64(bufPrintZ(&sql_buf, "select count(*) from {s}.sqlite_schema where type = 'table' and name = '" ++ marker_table ++ "'", .{schema}) catch return error.Io);
         if (markers == 0 and conn.require_markers) return error.ProtocolViolation;
         if (conn.member_db[s] == null) return error.ProtocolViolation;
+        try conn.pinMapped(s);
         conn.attach_serial[s] +%= 1;
         conn.stats.attaches += 1;
         conn.log("attached member {d} as {s}", .{ s, schema });
@@ -6695,6 +6911,7 @@ pub const Conn = struct {
         conn.member_db[s] = null;
         conn.shm_heads[s] = null;
         conn.rebuild &= ~b;
+        conn.foreign[s] = null;
         conn.read_touched &= ~b;
         conn.occ_fails[s] = 0;
         conn.ckpt_skipped[s] = false;
@@ -6995,8 +7212,8 @@ pub const Conn = struct {
             // rebuild that died may not have written.
             if (conn.cut_win & slotBit(m) != 0 and !fault.mutated("unfinished-rebuild-read")) {
                 const first = conn.firstHeader(m) orelse return error.ProtocolViolation;
-                if (!attemptedKnown(&first, hdrMx(&conn.cut[m]))) {
-                    conn.log("snapshot member {d}: rebuilt index not checked", .{m});
+                if (!attemptedKnown(&first, hdrMx(&conn.cut[m])) or conn.foreignCut(m)) {
+                    conn.log("snapshot member {d}: the dead commit's frames may have been copied", .{m});
                     conn.failed_open = @intCast(m);
                     conn.stats.snapshot_retries += 1;
                     return error.Retry;
@@ -7065,8 +7282,19 @@ pub const Conn = struct {
         var live: [48]u8 = undefined;
         if (!(readHeaderCopies(f, &live) orelse false)) return false;
         const end = if (hdrSaltsEqual(&live, saved)) hdrMx(saved) else 0;
+        // A commit from outside the protocol may have replaced the pages a
+        // checkpoint copied before it, so comparing copies says nothing.
+        if (conn.foreign[m]) |x| if (std.mem.eql(u8, &x, saved)) return false;
         if (!(conn.undoAttempted(m, end, if (end == 0) wal_header_size else frameEnd(saved)) catch false)) return false;
         return attemptedKnown(&live, end) or conn.vouchRebuilt(m);
+    }
+
+    /// Whether the window in this cut of m is the one of `foreign`: whether
+    /// the dead commit's pages reached the database file is not known.
+    fn foreignCut(conn: *Conn, m: usize) bool {
+        const saved = conn.foreign[m] orelse return false;
+        // `takeCut` changes only mxFrame, the salts and the checksum.
+        return std.mem.eql(u8, saved[0..16], conn.cut[m][0..16]);
     }
 
     /// Record that m's nBackfillAttempted was checked since SQLite rebuilt
@@ -9772,6 +10000,25 @@ pub const Conn = struct {
             held |= slotBit(s);
         }
         test_delay.hit("fence-reserved");
+        // Work from outside the protocol after the dead commit's start: done
+        // while no live handle had the member mapped, since every handle
+        // pins it (`pinMapped`), and none can follow now. Rolling back would
+        // delete its commits, or leave what it checkpointed; and a commit
+        // that overwrote the dead one's unpublished frames would count as
+        // that one published. Main is never such a member; a one-member
+        // set's writer that died (`soloCommit`) can leave an unpublished
+        // commit on it, which is not from outside.
+        var outside: ?usize = null;
+        var replaced = false;
+        if (!fault.mutated("foreign-fence-ok")) for (1..max_members) |s| {
+            if (rec.wmask & slotBit(s) == 0) continue;
+            const now = monotonicNs();
+            _ = try conn.walWriteLock(s, if (deadline > now) (deadline - now) / std.time.ns_per_ms else 0);
+            const found = try conn.outsideWork(s, &d0.hdr[s], rec.num, rec.wmask);
+            if (found == .none) continue;
+            outside = s;
+            if (found == .replaced) replaced = true;
+        };
 
         // 2. The record, again, under the page lock.
         var saved: [max_members][48]u8 = undefined;
@@ -9807,7 +10054,7 @@ pub const Conn = struct {
             // envelope before it.
             // A prepare's commit (#401) is never completed: its images are
             // in its sidecar, or it never prepared.
-            if (complete and !conn.replica and rec.op & prep_flag == 0 and !fault.mutated("fence-always-drop")) {
+            if (complete and !replaced and !conn.replica and rec.op & prep_flag == 0 and !fault.mutated("fence-always-drop")) {
                 // 4. One page update makes the commit visible everywhere.
                 const d = conn.pageBegin();
                 for (0..max_members) |s| {
@@ -9823,6 +10070,12 @@ pub const Conn = struct {
                 conn.stats.fence_completed += 1;
                 conn.log("fence {d} completed", .{rec.num});
                 return;
+            }
+            if (outside) |s| {
+                conn.pageUnlock();
+                conn.log("fence member {d}: changed from outside the protocol since the dead commit", .{s});
+                last_recovery = "refused";
+                return error.ProtocolViolation;
             }
         }
         conn.pageUnlock();
