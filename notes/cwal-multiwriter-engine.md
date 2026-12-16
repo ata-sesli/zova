@@ -174,6 +174,24 @@ its window is open, its live header otherwise.
   with the checkpoint lock on every member, so steady commits cannot keep a
   read from opening. A read with no window open makes no snapshot open, so
   it is unchanged. Tests: mw S1-S5.
+- A commit that writes a single member is durable once published, even if its
+  writer dies before it closes the window, and the death check finishes it. A
+  cut must not stay before it until some writer takes `R` (#416). So when a
+  cut finds a window whose live header has published and whose entry writes
+  that member alone, it asks whether anyone holds `R[m]` (`settledCut`):
+  - Held: the writer lives. The cut stays before the commit. No wait.
+  - Free, and `seq` is still the cut's: the entry is the one the cut saw, and
+    a live writer holds `R[m]` until after it clears its entry, so this one is
+    dead. The read tries `R[m]` SH once, the death check finishes the commit,
+    and the cut is taken again. If another handle got `R[m]` first, the cut
+    stays: that handle finishes it.
+  - Free, and `seq` moved: the entry may be a new commit's. Only a new cut is
+    taken, and `R[m]` is left alone.
+  - A prepare's entry, a fenced member and a standby's handle are left out:
+    their dead commits are rolled back, not finished.
+
+  Every other read makes no system call for this. `F_OFD_GETLK` is checked by
+  `lock_tests.zig` on Linux and macOS. Tests: mw R1-R3.
 
 Readers never wait for a window. The T8 guard and WAL resets (T8 options 1
 and 3) existed only to keep restart windows from making readers wait.

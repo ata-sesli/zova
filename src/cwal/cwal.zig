@@ -283,7 +283,10 @@ pub const fault = struct {
     /// and marker as they were), "solo-skip-any" (a single-member commit
     /// skips its page updates (`soloCommit`) in a set of any size, not only
     /// in a one-member set), "repl-live-raw" (replication reads a member's
-    /// live WAL header during another handle's commit window, #399).
+    /// live WAL header during another handle's commit window, #399),
+    /// "solo-cut-unsettled" (a cut keeps the state before a dead
+    /// single-member commit, #416), "solo-cut-no-recheck" (a cut takes R[m]
+    /// though the page changed after it).
     /// Prepared transactions (#401): "prep-valid-commit-frame" (a
     /// prepare's commit frame reaches the disk valid), "prep-no-flag" (a
     /// prepare's entry lacks `prep_flag`, so a dead one can be finished),
@@ -1574,7 +1577,8 @@ pub const test_delay = struct {
     /// to become current), write-m (a commit's first frame on m), sync-m (m's
     /// commit frame synced), hdr-m (m publishing), phase2 and closed (phase
     /// two; windows closed), wunlock-m (m's WAL write lock released inside a
-    /// commit), cut-m (a cut read m's header), snap (a cut taken, snapshots
+    /// commit), cut-m (a cut read m's header), solo-cut-m (a cut is before
+    /// a published commit that writes m alone), snap (a cut taken, snapshots
     /// not opened), pin-m (a read without a cut pinned m),
     /// recover-begin and recover-truncate (alone recovery),
     /// rebuilt-m (wal-index rebuilt outside a transaction), ckpt-m (a
@@ -3385,6 +3389,9 @@ pub const Stats = struct {
     cross_commits: u64 = 0,
     /// Commits that skipped both page updates (`soloCommit`).
     solo_commits: u64 = 0,
+    /// Cuts that asked whether a published single-member commit's writer is
+    /// alive (`settledCut`).
+    solo_queries: u64 = 0,
     /// Declared reads that kept an existing read mark (`keepsReadMark`).
     mark_skips: u64 = 0,
     /// Cuts and pinned reads taken again because the page changed.
@@ -3581,6 +3588,9 @@ pub const Conn = struct {
     cut_win: u32 = 0,
     /// The fenced members at the cut (`takeCut`).
     cut_fence: u32 = 0,
+    /// Members whose cut is the state before a published commit that writes
+    /// only them (`takeCut`, `settledCut`).
+    cut_solo: u32 = 0,
     /// The membership generation at the cut (`takeCut`, `takeVersions`).
     cut_generation: u64 = 0,
     cut_ver: [max_members]u64 = @splat(0),
@@ -7131,6 +7141,7 @@ pub const Conn = struct {
                 if (conn.has(m)) conn.cut_ver[m] = d.ver[m];
             }
             const headers = full or win != 0;
+            conn.cut_solo = 0;
             if (headers) {
                 for (0..max_members) |m| {
                     if (!conn.has(m)) continue;
@@ -7139,6 +7150,12 @@ pub const Conn = struct {
                         for (&conn.cut[m], 0..) |*byte, i| byte.* = d.hdr[m][i];
                         var live: [48]u8 = undefined;
                         try conn.liveHeader(m, &live, held);
+                        if (publishedSince(&live, &conn.cut[m]) and d.fence & slotBit(m) == 0) {
+                            for (0..max_writers) |w| {
+                                const e = &d.commit[w];
+                                if (e.active != 0 and e.wmask == slotBit(m) and e.op & prep_flag == 0) conn.cut_solo |= slotBit(m);
+                            }
+                        }
                         if (!hdrSaltsEqual(&live, &conn.cut[m]) and hdrMx(&live) == 0 and !fault.mutated("empty-cut-edited")) {
                             // Nothing is published in the WAL: the state
                             // before the commit is the database file alone,
@@ -7172,6 +7189,44 @@ pub const Conn = struct {
                 return headers;
             }
             conn.stats.seq_retries += 1;
+        }
+    }
+
+    /// `takeCut`, without the state before a commit that is durable and whose
+    /// writer died before it closed its window: one that writes a single
+    /// member is finished, not rolled back, so a read that began after its
+    /// publication must see it (#416). The death check finishes it, under
+    /// R[m] SH, and the cut is taken again.
+    ///
+    /// A live writer holds R[m] from before its entry until after its window
+    /// closes. A query shows that without taking anything, so its commit is
+    /// left alone and the cut kept. If R[m] is free, `seq` must still be the
+    /// cut's: the entry is then the one the cut saw, so its writer is gone.
+    /// If `seq` moved, the entry can be a new commit's: only a new cut can
+    /// tell. Nothing here waits for R[m], and a cut without such a commit
+    /// costs no system call.
+    fn settledCut(conn: *Conn, full: bool) Error!bool {
+        cut: while (true) {
+            const headers = try conn.takeCut(full);
+            // A standby's dead commit is fenced instead (`deathCheck`).
+            if (conn.replica or fault.mutated("solo-cut-unsettled")) return headers;
+            var left = conn.cut_solo;
+            while (left != 0) : (left &= left - 1) {
+                const m = lowestSlot(left);
+                test_delay.hitm("solo-cut-m", m);
+                conn.stats.solo_queries += 1;
+                if (ofd.heldElsewhere(conn.lock_fd, rByte(m))) continue;
+                if (@atomicLoad(u64, &conn.snap.?.seq, .seq_cst) != conn.cut_seq and !fault.mutated("solo-cut-no-recheck")) continue :cut;
+                conn.acquireR(m, false, false) catch |err| switch (err) {
+                    // Another handle took R[m]: its death check finishes the
+                    // commit.
+                    error.Busy => continue,
+                    else => return err,
+                };
+                conn.dropR(m);
+                continue :cut;
+            }
+            return headers;
         }
     }
 
@@ -7553,7 +7608,7 @@ pub const Conn = struct {
     fn readOnce(conn: *Conn, gap_us: u32, start: [:0]const u8, full: bool) Error!void {
         conn.resetTxn();
         errdefer conn.abandonBegin();
-        const headers = try conn.takeCut(full or conn.full_cut);
+        const headers = try conn.settledCut(full or conn.full_cut);
         if (conn.membershipStale(conn.cut_generation)) return error.Stale;
         try conn.execStart(start);
         conn.txn = .read;
@@ -7591,7 +7646,7 @@ pub const Conn = struct {
     fn occOnce(conn: *Conn, start: [:0]const u8, full: bool) Error!void {
         conn.resetTxn();
         errdefer conn.abandonBegin();
-        const headers = try conn.takeCut(full);
+        const headers = try conn.settledCut(full);
         if (conn.membershipStale(conn.cut_generation)) return error.Stale;
         // A fenced member would refuse the first write to it or the
         // commit: recover it first and restart, as a declared begin does.
