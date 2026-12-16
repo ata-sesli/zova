@@ -388,6 +388,8 @@ pub const Hub = struct {
     /// Set on the handles of a pool: the pool's subscriptions, used instead
     /// of `own`. The pool outlives its handles.
     shared: ?*Subscriptions = null,
+    /// Follows the open transaction for `scopes` (`registerSql`).
+    observer: sqlite.TransactionObserver = undefined,
 
     pub fn init(allocator: std.mem.Allocator) Hub {
         return .{ .allocator = allocator, .own = Subscriptions.init(allocator) };
@@ -437,8 +439,25 @@ pub const Hub = struct {
         try self.notify(channel, payload);
     }
 
+    /// A transaction has begun: the innermost scope takes its notifications
+    /// until the transaction ends, by a call or by SQL text (`observer`).
     pub fn begin(self: *Hub) Error!void {
+        // A transaction that ended where no statement of Zova's ran, on the
+        // raw SQLite handle, is not known to have committed.
+        self.clearScopes();
         try self.scopes.append(self.allocator, .{});
+    }
+
+    /// `begin` for a transaction that savepoint `name` may have begun. In a
+    /// transaction already followed, the observer has seen the savepoint.
+    pub fn beginAtSavepoint(self: *Hub, name: []const u8) Error!void {
+        self.clearScopes();
+        try self.savepoint(name);
+    }
+
+    /// Whether notifications wait for the open transaction.
+    pub fn following(self: *const Hub) bool {
+        return self.scopes.items.len > 0;
     }
 
     pub fn commit(self: *Hub) void {
@@ -455,14 +474,15 @@ pub const Hub = struct {
         self.clearScopes();
     }
 
-    pub fn savepoint(self: *Hub, name: []const u8) Error!void {
+    fn savepoint(self: *Hub, name: []const u8) Error!void {
         const copy = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(copy);
         try self.scopes.append(self.allocator, .{ .name = copy });
     }
 
-    pub fn rollbackToSavepoint(self: *Hub, name: []const u8) void {
-        const index = self.findSavepoint(name) orelse return;
+    fn rollbackToSavepoint(self: *Hub, name: []const u8) void {
+        // A savepoint from before the first scope: all of them are undone.
+        const index = self.findSavepoint(name) orelse return self.clearScopes();
         var cursor = self.scopes.items.len;
         while (cursor > index + 1) {
             cursor -= 1;
@@ -472,34 +492,32 @@ pub const Hub = struct {
         self.scopes.items.len = index + 1;
     }
 
-    pub fn cancelLatestSavepoint(self: *Hub, name: []const u8) void {
-        if (self.scopes.items.len == 0) return;
-        const index = self.scopes.items.len - 1;
-        const scope_name = self.scopes.items[index].name orelse return;
-        if (!std.mem.eql(u8, scope_name, name)) return;
-        self.scopes.items[index].deinit(self.allocator);
-        self.scopes.items.len -= 1;
+    fn prepareReleaseSavepoint(self: *Hub, name: []const u8) Error!void {
+        const parent = self.releaseParent(name);
+        var count: usize = 0;
+        for (self.scopes.items[parent + 1 ..]) |scope| count += scope.notifications.items.len;
+        try self.scopes.items[parent].notifications.ensureUnusedCapacity(self.allocator, count);
     }
 
-    pub fn prepareReleaseSavepoint(self: *Hub, name: []const u8) Error!void {
-        const index = self.findSavepoint(name) orelse return;
-        if (index == 0) return;
-        const child_len = self.scopes.items[index].notifications.items.len;
-        try self.scopes.items[index - 1].notifications.ensureUnusedCapacity(self.allocator, child_len);
-    }
-
-    pub fn releaseSavepoint(self: *Hub, name: []const u8) void {
-        const index = self.findSavepoint(name) orelse return;
-
-        if (index == 0) {
-            self.subscriptions().deliverBestEffort(self.scopes.items[index].notifications.items);
-        } else {
-            moveNotificationsAssumeCapacity(&self.scopes.items[index - 1].notifications, &self.scopes.items[index].notifications);
+    /// Savepoint `name` was released, and those inside it with it, and the
+    /// transaction is still open: what they hold waits with their parent.
+    fn releaseSavepoint(self: *Hub, name: []const u8) void {
+        const parent = self.releaseParent(name);
+        const outermost = (self.findSavepoint(name) orelse 0) == 0;
+        for (self.scopes.items[parent + 1 ..]) |*scope| {
+            moveNotificationsAssumeCapacity(&self.scopes.items[parent].notifications, &scope.notifications);
+            scope.deinit(self.allocator);
         }
+        self.scopes.items.len = parent + 1;
+        if (!outermost) return;
+        // SQL text began the transaction before the first scope, which
+        // waits for its end from now on.
+        if (self.scopes.items[0].name) |scope_name| self.allocator.free(scope_name);
+        self.scopes.items[0].name = null;
+    }
 
-        self.scopes.items[index].deinit(self.allocator);
-        std.mem.copyForwards(PendingScope, self.scopes.items[index .. self.scopes.items.len - 1], self.scopes.items[index + 1 .. self.scopes.items.len]);
-        self.scopes.items.len -= 1;
+    fn releaseParent(self: *const Hub, name: []const u8) usize {
+        return (self.findSavepoint(name) orelse 0) -| 1;
     }
 
     pub fn tryReceive(self: *Hub, allocator: std.mem.Allocator, id: u64) Error!?Notification {
@@ -524,12 +542,12 @@ pub const Hub = struct {
         };
     }
 
-    fn findSavepoint(self: *Hub, name: []const u8) ?usize {
+    fn findSavepoint(self: *const Hub, name: []const u8) ?usize {
         var index = self.scopes.items.len;
         while (index > 0) {
             index -= 1;
             if (self.scopes.items[index].name) |scope_name| {
-                if (std.mem.eql(u8, scope_name, name)) return index;
+                if (sqlite.savepointNameEql(scope_name, name)) return index;
             }
         }
         return null;
@@ -540,6 +558,42 @@ pub const Hub = struct {
             scope.deinit(self.allocator);
         }
         self.scopes.items.len = 0;
+    }
+
+    fn observedFollowing(context: *anyopaque) bool {
+        return fromContext(context).following();
+    }
+
+    /// Allocates all that `observedSavepoint` needs, so that a statement
+    /// that has run is always followed.
+    fn observedBeforeSavepoint(context: *anyopaque, statement: sqlite.SavepointStatement) sqlite.Error!void {
+        const self = fromContext(context);
+        (switch (statement) {
+            .savepoint => |name| self.savepoint(name),
+            .release => |name| self.prepareReleaseSavepoint(name),
+            .rollback_to => {},
+        }) catch return error.NoMemory;
+    }
+
+    fn observedSavepoint(context: *anyopaque, statement: sqlite.SavepointStatement, succeeded: bool) void {
+        const self = fromContext(context);
+        switch (statement) {
+            .savepoint => if (!succeeded) {
+                var scope = self.scopes.pop().?;
+                scope.deinit(self.allocator);
+            },
+            .release => |name| if (succeeded) self.releaseSavepoint(name),
+            .rollback_to => |name| if (succeeded) self.rollbackToSavepoint(name),
+        }
+    }
+
+    fn observedEnd(context: *anyopaque, committed: bool) void {
+        const self = fromContext(context);
+        if (committed) self.commit() else self.rollback();
+    }
+
+    fn fromContext(context: *anyopaque) *Hub {
+        return @ptrCast(@alignCast(context));
     }
 };
 
@@ -556,8 +610,16 @@ pub fn validatePayload(payload: []const u8) Error!void {
     if (!std.unicode.utf8ValidateSlice(payload)) return error.InvalidArgument;
 }
 
+/// Register `zova_notify` on `db`, and have `hub` follow its transactions.
 pub fn registerSql(db: *sqlite.Database, hub: *Hub) sqlite.Error!void {
     hub.sqlite_handle = db.handle;
+    hub.observer = .{
+        .context = hub,
+        .following = Hub.observedFollowing,
+        .before_savepoint = Hub.observedBeforeSavepoint,
+        .after_savepoint = Hub.observedSavepoint,
+        .ended = Hub.observedEnd,
+    };
     const flags = c.SQLITE_UTF8;
     const rc = c.sqlite3_create_function_v2(
         db.handle,
@@ -571,6 +633,8 @@ pub fn registerSql(db: *sqlite.Database, hub: *Hub) sqlite.Error!void {
         null,
     );
     if (rc != c.SQLITE_OK) return mapResultCode(rc);
+    // Last: every statement may ask it, so a failure must not leave it.
+    try db.setTransactionObserver(&hub.observer);
 }
 
 fn zovaNotifyFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {

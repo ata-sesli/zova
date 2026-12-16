@@ -84,6 +84,117 @@ pub fn sqlAfterTrivia(sql: []const u8) []const u8 {
     return rest;
 }
 
+/// The words of one SQL statement, comments skipped: an identifier or
+/// keyword, a quoted name with its quotes, or any other byte.
+const SqlWords = struct {
+    rest: []const u8,
+
+    /// The words of `statement` from its first keyword: SQLite accepts empty
+    /// statements before it.
+    fn of(statement: *c.sqlite3_stmt) SqlWords {
+        var words: SqlWords = .{ .rest = std.mem.span(c.sqlite3_sql(statement) orelse return .{ .rest = "" }) };
+        while (true) {
+            const before = words;
+            const word = words.next() orelse return words;
+            if (word[0] != ';') return before;
+        }
+    }
+
+    fn next(self: *SqlWords) ?[]const u8 {
+        const byte_order_mark = "\xef\xbb\xbf";
+        self.rest = sqlAfterTrivia(self.rest);
+        while (std.mem.startsWith(u8, self.rest, byte_order_mark)) self.rest = sqlAfterTrivia(self.rest[byte_order_mark.len..]);
+        if (self.rest.len == 0) return null;
+        var end: usize = 1;
+        switch (self.rest[0]) {
+            '"', '\'', '`' => |quote| while (end < self.rest.len) : (end += 1) {
+                if (self.rest[end] != quote) continue;
+                end += 1;
+                if (end == self.rest.len or self.rest[end] != quote) break;
+            },
+            '[' => end = if (std.mem.indexOfScalar(u8, self.rest, ']')) |close| close + 1 else self.rest.len,
+            else => |first| if (isNameByte(first)) while (end < self.rest.len and isNameByte(self.rest[end])) : (end += 1) {},
+        }
+        defer self.rest = self.rest[end..];
+        return self.rest[0..end];
+    }
+
+    /// Skip the next word if it is `keyword`.
+    fn skip(self: *SqlWords, keyword: []const u8) bool {
+        var after = self.*;
+        if (!std.ascii.eqlIgnoreCase(after.next() orelse return false, keyword)) return false;
+        self.* = after;
+        return true;
+    }
+
+    fn isNameByte(byte: u8) bool {
+        return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '$' or byte >= 0x80;
+    }
+};
+
+/// A statement that nests inside a transaction, with the savepoint's name as
+/// the statement spells it (`savepointNameEql`).
+pub const SavepointStatement = union(enum) {
+    savepoint: []const u8,
+    release: []const u8,
+    rollback_to: []const u8,
+
+    fn of(statement: *c.sqlite3_stmt) ?SavepointStatement {
+        // Transaction statements read no row and write nothing.
+        if (c.sqlite3_column_count(statement) != 0 or c.sqlite3_stmt_readonly(statement) == 0) return null;
+        var words = SqlWords.of(statement);
+        if (words.skip("savepoint")) return .{ .savepoint = words.next() orelse return null };
+        if (words.skip("release")) {
+            _ = words.skip("savepoint");
+            return .{ .release = words.next() orelse return null };
+        }
+        if (!words.skip("rollback")) return null;
+        if (!words.skip("to")) {
+            if (!words.skip("transaction")) return null;
+            if (!words.skip("to")) {
+                // `ROLLBACK TRANSACTION name`, perhaps with `TO`.
+                _ = words.next();
+                if (!words.skip("to")) return null;
+            }
+        }
+        _ = words.skip("savepoint");
+        return .{ .rollback_to = words.next() orelse return null };
+    }
+};
+
+/// Whether two spellings name the same savepoint: quotes do not count, nor
+/// does ASCII case.
+pub fn savepointNameEql(a: []const u8, b: []const u8) bool {
+    var left: NameBytes = .of(a);
+    var right: NameBytes = .of(b);
+    while (left.next()) |byte| {
+        if (std.ascii.toLower(byte) != std.ascii.toLower(right.next() orelse return false)) return false;
+    }
+    return right.next() == null;
+}
+
+/// The bytes of a name, without its quotes and their doubling.
+const NameBytes = struct {
+    rest: []const u8,
+    quote: ?u8,
+
+    fn of(spelled: []const u8) NameBytes {
+        if (spelled.len >= 2) switch (spelled[0]) {
+            '"', '\'', '`' => |quote| return .{ .rest = spelled[1 .. spelled.len - 1], .quote = quote },
+            '[' => return .{ .rest = spelled[1 .. spelled.len - 1], .quote = null },
+            else => {},
+        };
+        return .{ .rest = spelled, .quote = null };
+    }
+
+    fn next(self: *NameBytes) ?u8 {
+        if (self.rest.len == 0) return null;
+        const byte = self.rest[0];
+        self.rest = self.rest[if (byte == self.quote) @min(2, self.rest.len) else 1..];
+        return byte;
+    }
+};
+
 /// Return the runtime SQLite library version used by this build.
 pub fn version() []const u8 {
     return std.mem.span(c.sqlite3_libversion());
@@ -229,6 +340,33 @@ const coordinator_key = "zova_commit_coordinator";
 fn coordinatorOf(handle: *c.sqlite3) ?*const Coordinator {
     const value = c.sqlite3_get_clientdata(handle, coordinator_key) orelse return null;
     return @ptrCast(@alignCast(value));
+}
+
+/// Follows the open transaction of a connection through every statement,
+/// SQL text included: whether it committed or rolled back, and its
+/// savepoints (notify.zig). SQLite's commit and rollback hooks cannot serve:
+/// each has one user, and the commit hook does not run for a transaction
+/// that wrote nothing. The callbacks must not use the connection.
+pub const TransactionObserver = struct {
+    context: *anyopaque,
+    /// Whether there is anything to follow. While not, nothing else is
+    /// called.
+    following: *const fn (context: *anyopaque) bool,
+    /// Before a savepoint statement: an error fails it before it runs.
+    before_savepoint: *const fn (context: *anyopaque, statement: SavepointStatement) Error!void,
+    /// After it, unless it ended the transaction.
+    after_savepoint: *const fn (context: *anyopaque, statement: SavepointStatement, succeeded: bool) void,
+    /// The transaction ended.
+    ended: *const fn (context: *anyopaque, committed: bool) void,
+};
+
+const observer_key = "zova_transaction_observer";
+
+/// The observer of `handle`'s open transaction, if one follows it.
+fn observerOf(handle: *c.sqlite3) ?*const TransactionObserver {
+    const value = c.sqlite3_get_clientdata(handle, observer_key) orelse return null;
+    const observer: *const TransactionObserver = @ptrCast(@alignCast(value));
+    return if (observer.following(observer.context)) observer else null;
 }
 
 /// The first failure SQLite reported on a connection since
@@ -423,14 +561,15 @@ pub const Database = struct {
 
     /// Execute SQL that does not need bound parameters or returned rows.
     pub fn exec(self: *Database, sql: [:0]const u8) Error!void {
-        if (self.coordinator() != null) return self.execStatements(sql);
+        if (self.coordinator() != null or observerOf(self.handle) != null) return self.execStatements(sql);
         const rc = c.sqlite3_exec(self.handle, sql.ptr, null, null, null);
         if (rc == c.SQLITE_OK) return;
         return connectionError(self.handle, rc);
     }
 
     /// `sqlite3_exec` without a callback, one `Statement` at a time, so a
-    /// commit protocol sees every statement start and finish.
+    /// commit protocol or a transaction observer sees every statement start
+    /// and finish.
     fn execStatements(self: *Database, sql: [:0]const u8) Error!void {
         var rest: [*c]const u8 = sql.ptr;
         while (rest != null and rest[0] != 0) {
@@ -475,6 +614,13 @@ pub const Database = struct {
         if (rc != c.SQLITE_OK) return mapResultCode(rc);
     }
 
+    /// Install `observer` on this connection, or remove it with null, which
+    /// cannot fail. It must outlive the connection or its removal.
+    pub fn setTransactionObserver(self: *Database, observer: ?*TransactionObserver) Error!void {
+        const rc = c.sqlite3_set_clientdata(self.handle, observer_key, observer, null);
+        if (rc != c.SQLITE_OK) return mapResultCode(rc);
+    }
+
     /// The commit protocol that owns this connection, if any.
     pub fn coordinator(self: *const Database) ?*const Coordinator {
         return coordinatorOf(self.handle);
@@ -484,7 +630,13 @@ pub const Database = struct {
     /// protocol: `COMMIT`, or the `RELEASE` of savepoint `release`.
     fn execCommitting(self: *Database, sql: [:0]const u8, release: ?[]const u8) Error!void {
         const co = self.coordinator() orelse return self.exec(sql);
-        try co.prepare_commit(co.context, release);
+        co.prepare_commit(co.context, release) catch |err| {
+            // A conflict ended the transaction before the statement ran.
+            if (c.sqlite3_get_autocommit(self.handle) != 0) {
+                if (observerOf(self.handle)) |observer| observer.ended(observer.context, false);
+            }
+            return err;
+        };
         defer co.end_commit(co.context);
         try self.execKept(sql);
     }
@@ -1051,12 +1203,29 @@ pub const Statement = struct {
                 } else if (try coord.begin_statement_write(coord.context, self.handle)) return .done;
             }
         }
+        const savepoint = if (in_transaction) SavepointStatement.of(self.handle) else null;
+        if (savepoint) |statement| if (observerOf(connection_handle)) |observer| try observer.before_savepoint(observer.context, statement);
         const rc = c.sqlite3_step(self.handle);
         if (rc == c.SQLITE_ROW) return .row;
         const result: Error!Step = if (rc == c.SQLITE_DONE) .done else connectionError(connection_handle, rc);
         endStatementRead(connection_handle, self.handle);
         if (result == error.Conflict) if (co) |coord| coord.conflict(coord.context, in_transaction);
+        if (in_transaction) self.observeTransaction(savepoint, rc == c.SQLITE_DONE);
         return result;
+    }
+
+    /// Tell the connection's observer what this statement, which ran inside
+    /// a transaction, did to it.
+    fn observeTransaction(self: *Statement, savepoint: ?SavepointStatement, succeeded: bool) void {
+        const connection_handle = c.sqlite3_db_handle(self.handle).?;
+        const ended = c.sqlite3_get_autocommit(connection_handle) != 0;
+        if (!ended and savepoint == null) return;
+        const observer = observerOf(connection_handle) orelse return;
+        if (!ended) return observer.after_savepoint(observer.context, savepoint.?, succeeded);
+        // Only COMMIT, END, RELEASE and ROLLBACK end it and succeed. A
+        // failed statement ended it by rolling it back.
+        var words = SqlWords.of(self.handle);
+        observer.ended(observer.context, succeeded and !words.skip("rollback"));
     }
 
     /// Step a statement that must not produce a row.

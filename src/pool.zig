@@ -111,7 +111,11 @@ pub fn openMember(path: [:0]const u8, role: enum { writer, reader }, read_only: 
 /// next caller starts in autocommit mode and the snapshot does not pin the WAL.
 /// A `Conflict` that awaits its rollback gets it.
 pub fn resetForRelease(db: *Database) void {
-    if (sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0 and !db.sqlite_db.conflicted()) return;
+    if (sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0 and !db.sqlite_db.conflicted()) {
+        // Nothing pends here unless the transaction ended on the raw SQLite
+        // handle, where Zova does not see how.
+        return db.notifications.rollback();
+    }
     db.rollback() catch {
         // A failed ROLLBACK leaves SQLite's own transaction state; clear the
         // notification scopes so the next caller does not inherit them.
