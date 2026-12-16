@@ -46,9 +46,9 @@ import (
 // effects, change tracking included, apply with its commit. Ids are never
 // reused, also not after ForgetPrepared. A file-level copy of a set with
 // prepared transactions refuses read-write opens until they are resolved on
-// the original installation. Replication-enabled sets and standbys refuse
-// prepared transactions. Only native libraries for Linux and macOS support
-// them; others fail with StatusUnsupportedZovaVersion.
+// the original installation. Standbys refuse prepared transactions
+// (StatusReplicationStandby). Only native libraries for Linux and macOS
+// support them; others fail with StatusUnsupportedZovaVersion.
 
 // PreparedXID is a prepared transaction's 128-bit id, chosen by its
 // coordinator. Never all zero, and never reused.

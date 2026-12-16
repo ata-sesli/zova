@@ -136,9 +136,12 @@ type StandbyPositions struct {
 // EnableReplication switches the CWAL set this handle has open to replication
 // with a new history id, recorded in the set's node-local state, then opens it
 // again through the same handle. Main adopts the history id later in a commit
-// of its own that never waits (ReplicationStatus.HistoryAdoptionPending). The preconditions are those of SetCommitProtocol;
-// a plain WAL set fails with StatusMisuse (enable CWAL first). An enabled set
-// is left as it is. Only libraries for Linux and macOS support it; others fail
+// of its own that never waits (ReplicationStatus.HistoryAdoptionPending). The
+// preconditions are those of SetCommitProtocol; a plain WAL set fails with
+// StatusMisuse (enable CWAL first). Outstanding prepared transactions stay
+// prepared and held, and resolve in the new history; if the members of one are
+// no longer what it prepared, the call fails with StatusPreparedMemberChanged
+// and changes nothing. An enabled set is left as it is. Only libraries for Linux and macOS support it; others fail
 // with StatusUnsupportedZovaVersion.
 func (db *DB) EnableReplication(options ReplicationOptions) error {
 	cOptions := options.toC()
@@ -151,7 +154,8 @@ func (db *DB) EnableReplication(options ReplicationOptions) error {
 
 // DisableReplication discards the history, removes the protection of the
 // member files and returns the set to cwal-2, with the preconditions of
-// EnableReplication. A CWAL set without replication is left as it is.
+// EnableReplication; StatusBusy while a prepared transaction is outstanding. A
+// CWAL set without replication is left as it is.
 func (db *DB) DisableReplication() error {
 	return db.withLock(func() error {
 		return statusFromDB(db, C.zova_database_disable_replication(db.ptr))
@@ -215,8 +219,8 @@ func (db *DB) ReplicationStatus() (ReplicationStatus, error) {
 // of an invalidation; a valid history is given up too (reason
 // InvalidationReasonManual). Existing standbys cannot continue against the new
 // history and must be created again from a bootstrap. It needs a read-write
-// handle outside a transaction, and no other handle or producer on the set
-// (StatusBusy).
+// handle outside a transaction, no outstanding prepared transaction
+// (StatusMisuse), and no other handle or producer on the set (StatusBusy).
 func (db *DB) RemintHistory() error {
 	return db.withLock(func() error {
 		return statusFromDB(db, C.zova_database_remint_history(db.ptr))

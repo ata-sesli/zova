@@ -205,7 +205,7 @@ thread pool.
   - Prepared-transaction statuses (alpha, numbered 110–111):
     `ZOVA_PREPARED_ID_IN_USE` (110: the id is held or recorded; ids are never
     reused) and `ZOVA_PREPARED_MEMBER_CHANGED` (111: a commit resolution, or
-    an enable of replication, found a store of the prepared transaction
+    an enable of replication, found a store the prepared transaction writes
     changed since its prepare; an invariant violation, not a retryable
     conflict, and the transaction stays prepared). 112 is reserved and never
     used again: earlier 2.0 pre-releases returned it for a prepare on a

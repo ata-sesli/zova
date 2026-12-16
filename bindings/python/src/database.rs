@@ -450,6 +450,11 @@ impl PyDatabase {
     /// libraries without CWAL (Windows) raise
     /// `ZOVA_UNSUPPORTED_ZOVA_VERSION`.
     ///
+    /// Outstanding prepared transactions stay prepared and held, and resolve
+    /// in the new history. If the members of one are no longer what it
+    /// prepared, this raises `ZOVA_PREPARED_MEMBER_CHANGED` and changes
+    /// nothing.
+    ///
     /// `min_cut_interval_ms` is the producer's minimum time between cuts
     /// (0: the default, 50 ms); commits within it share one envelope.
     #[pyo3(signature = (*, policy = "invalidate", copy_lag_limit_bytes = 0, retention_limit_bytes = 0, min_cut_interval_ms = 0))]
@@ -779,7 +784,8 @@ impl PyDatabase {
     /// Alpha: give up the current history and start a new one with a new
     /// history id. The way out of `ZOVA_REPLICATION_HISTORY_DISCONTINUITY`
     /// and of an invalidation. Existing standbys must be created again from
-    /// a bootstrap. Needs no other handle or producer on the set
+    /// a bootstrap. Needs no outstanding prepared transaction
+    /// (`ZOVA_MISUSE`) and no other handle or producer on the set
     /// (`ZOVA_BUSY`).
     pub(crate) fn remint_history(&mut self) -> PyResult<()> {
         self.db_mut()?.remint_history().map_err(zova_error)
@@ -1018,7 +1024,8 @@ impl PyDatabase {
 
     /// Alpha: stop replicating this CWAL set. The set stays CWAL; a set
     /// that is not replicating is left as it is. The same handle rules as
-    /// `enable_replication` apply.
+    /// `enable_replication` apply, and it raises `ZOVA_BUSY` while a prepared
+    /// transaction is outstanding.
     pub(crate) fn disable_replication(&mut self) -> PyResult<()> {
         self.db_mut()?.disable_replication().map_err(zova_error)
     }
