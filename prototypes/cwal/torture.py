@@ -1309,6 +1309,169 @@ def rd_run(work, n, wseed, case, at, end, seed=0, readers=False, extra=None, rec
     return res
 
 
+# ---------------------------------------------------------------------------
+# samepage (#327 on I'): a transaction rewrites a page with unchanged content
+# (a row changed and changed back), killed or power-lost at every
+# commit-boundary event. Recovery's tornPageCheckpointed compares the torn
+# commit's pages with the database file and refuses such a page, although
+# the state is valid. The control variant runs the same transactions
+# without the net-zero rewrite.
+
+SP_ROWS, SP_TXNS = 64, ((1, 20), (2, 40), (3, 60))
+
+
+def sp_template(work, n):
+    tpl = os.path.join(work, f"sptpl-{n}")
+    base = ntemplate(work, n)
+    with _template_lock:
+        if not os.path.isdir(tpl):
+            tmp = tpl + ".tmp"
+            rmset(tmp, ignore_errors=True)
+            copyset(base, tmp)
+            setup = []
+            for m in range(n):
+                s = _schema(m)
+                # Four rows per 4 KiB page; v stays a one-byte integer, so a
+                # changed row is overwritten in place.
+                setup += [f"create table {s}.sp(id integer primary key, v integer not null, pad blob not null)",
+                          f"insert into {s}.sp with recursive c(i) as (select 1 union all select i + 1 from c where i < {SP_ROWS}) select i, 100, zeroblob(900) from c",
+                          f"create table {s}.splog(tid integer primary key)"]
+            r = run(["nexec", tmp, "--files", n], input="\n".join(setup) + "\n")
+            if r.stdout.split() != ["ok"] * len(setup):
+                raise RuntimeError(f"samepage setup: {r.stdout} {r.stderr[-200:]}")
+            os.rename(tmp, tpl)
+    return tpl
+
+
+def sp_script(n, samepage):
+    """The writer script and the script line index of each !commit."""
+    lines, commits = [], []
+    for tid, row in SP_TXNS:
+        lines.append("begin")
+        for m in range(n):
+            s = _schema(m)
+            lines.append(f"!intxn update {s}.sp set v = v + 1 where id = 1")
+            if samepage:
+                lines.append(f"!intxn update {s}.sp set v = v + 7 where id = {row}")
+                lines.append(f"!intxn update {s}.sp set v = v - 7 where id = {row}")
+            lines.append(f"!intxn insert into {s}.splog values ({tid})")
+        commits.append(len(lines))
+        lines.append("!commit")
+    return "\n".join(lines) + "\n", commits
+
+
+def sp_state_sql(n):
+    return "select " + " || ',' || ".join(
+        f"(select v from {_schema(m)}.sp where id = 1) || ':' || (select count(*) from {_schema(m)}.splog) || ':' || (select sum(v) from {_schema(m)}.sp)"
+        for m in range(n))
+
+
+def sp_parse(value_line, n):
+    """Per member, the number of committed transactions, or None if the
+    member's own state is not one of its commits."""
+    if not value_line.startswith("value "):
+        return None
+    ks = []
+    for part in value_line[6:].split(","):
+        v, k, total = (int(x) for x in part.split(":"))
+        if v != 100 + k or total != 100 * SP_ROWS + k:
+            return None
+        ks.append(k)
+    return ks if len(ks) == n else None
+
+
+def sp_events(work, n, samepage, env):
+    """The number of tagged events of a clean run (crash at t until the
+    writer no longer dies)."""
+    tpl = sp_template(work, n)
+    script, _ = sp_script(n, samepage)
+    t = 0
+    while True:
+        d = os.path.join(work, f"spcount-{n}-{int(samepage)}-{t + 1}")
+        rmset(d, ignore_errors=True)
+        copyset(tpl, d)
+        w = run(["nexec", d, "--files", n], dict(env, CWAL_CRASH_AT=t + 1), input=script)
+        rmset(d, ignore_errors=True)
+        if w.returncode != -9:
+            return t
+        t += 1
+
+
+def sp_run(work, n, samepage, t, seed):
+    tpl = sp_template(work, n)
+    script, commits = sp_script(n, samepage)
+    state = sp_state_sql(n)
+    d = os.path.join(work, f"sp-{n}-{int(samepage)}-{seed}-{t}")
+    rmset(d, ignore_errors=True)
+    copyset(tpl, d)
+    env = {"CWAL_CRASH_TAG": NTAGS, "CWAL_CRASH_AT": t}
+    if seed is not None:
+        env.update(CWAL_POWERLOSS=1, CWAL_SEED=seed)
+    w = run(["nexec", d, "--files", n], env, input=script)
+    out = w.stdout.splitlines()
+    acked = sum(1 for i in commits if i < len(out) and out[i] == "ok")
+    res = dict(n=n, samepage=samepage, t=t, seed=seed, crashed=w.returncode == -9, acked=acked,
+               refused=False, torn_page=False, valid=None, reader_torn=False, err=None)
+    snap = d + ".crashed"
+    rmset(snap, ignore_errors=True)
+    copyset(d, snap)
+    # A reader before any recovery: it must refuse or read one commit.
+    rd = run(["nexec", d, "--files", n, "--role", "reader"], input=f"!beginread\n!value {state}\nrollback\n")
+    rl = rd.stdout.splitlines()
+    if len(rl) >= 2 and rl[0] == "ok" and rl[1].startswith("value "):
+        ks = sp_parse(rl[1], n)
+        if ks is None or len(set(ks)) != 1:
+            res["reader_torn"] = True
+    # Recovery: the writer's open.
+    r = run(["nexec", d, "--files", n], {"CWAL_DEBUG": 1}, input=f"!value {state}\n")
+    ro = r.stdout.splitlines()
+    if ro and ro[0].startswith("open-error"):
+        res["refused"] = True
+        res["refusal"] = ro[0]
+        res["torn_page"] = "torn commit already checkpointed" in debug_log(d)
+        # The state on disk, read with CWAL disabled: every member alone is
+        # one of its commits, and they differ by at most the torn commit.
+        p = os.path.join(work, f"sp-{n}-{int(samepage)}-{seed}-{t}.plain")
+        rmset(p, ignore_errors=True)
+        copyset(snap, p)
+        pr = run(["nexec", p, "--files", n, "--mode", "plain"], input="".join(f"!value pragma {_schema(m)}.integrity_check\n" for m in range(n)) + f"!value {state}\n")
+        rmset(p, ignore_errors=True)
+        pv = pr.stdout.splitlines()
+        ks = sp_parse(pv[-1], n) if len(pv) == n + 1 else None
+        plain_ok = (ks is not None and all(x == "value ok" for x in pv[:n]) and max(ks) - min(ks) <= 1 and min(ks) >= acked)
+        # The same state recovered without the torn-page check: one commit
+        # in every member, every acknowledged commit present.
+        q = os.path.join(work, f"sp-{n}-{int(samepage)}-{seed}-{t}.mut")
+        rmset(q, ignore_errors=True)
+        copyset(snap, q)
+        mr = run(["nexec", q, "--files", n], {"CWAL_MUTATE": "no-torn-page-check"}, input=f"!value {state}\n")
+        rmset(q, ignore_errors=True)
+        mo = mr.stdout.splitlines()
+        mks = sp_parse(mo[0], n) if mo else None
+        mut_ok = mks is not None and len(set(mks)) == 1 and acked <= mks[0] <= acked + 1
+        res["valid"] = plain_ok and mut_ok
+        if not res["valid"]:
+            res["err"] = f"refused state not confirmed valid: plain={pv} mutated={mo[:1]}"
+    else:
+        ks = sp_parse(ro[0], n) if ro else None
+        if ks is None or len(set(ks)) != 1:
+            res["err"] = f"torn or unreadable after recovery: {ro[:1]} {r.stderr.strip()[-120:]}"
+        elif not acked <= ks[0] <= acked + 1:
+            res["err"] = f"acknowledged commits lost or extra commit: acked={acked} state={ks}"
+    rmset(d, ignore_errors=True)
+    rmset(snap, ignore_errors=True)
+    return res
+
+
+def sp_matrix(work, n, samepage, jobs, powerloss_seeds=(None,), cap=300):
+    total = sp_events(work, n, samepage, {"CWAL_CRASH_TAG": NTAGS})
+    cases = [(t, seed) for seed in powerloss_seeds for t in range(1, total + 1)]
+    if cap and len(cases) > cap:
+        cases = sorted(random.Random(n).sample(cases, cap))
+    label = f"samepage {n} files {'samepage' if samepage else 'control'} {'powerloss' if powerloss_seeds != (None,) else 'kill'}"
+    return total, parallel(lambda c: sp_run(work, n, samepage, *c), cases, jobs, label)
+
+
 RD_ENDS = SOLO_ENDS
 
 
@@ -2610,6 +2773,22 @@ def main():
         for name, ok, detail in ownership_tests(a.work):
             print(f"{'skip' if ok is None else 'pass' if ok else 'FAIL'} {name:52} | {detail}", flush=True)
             failed |= ok is False
+
+    if want("samepage"):
+        print(f"== samepage (#327): unchanged-page rewrite, kill and power loss ({len(pl)} seeds) at every commit-boundary event ({NTAGS}), cap {a.ncap}", flush=True)
+        for n in [x for x in a.files if x in (2, 3)] or [2, 3]:
+            for samepage in (True, False):
+                for fault_kind, seeds in (("kill", (None,)), ("powerloss", pl)):
+                    total, res = sp_matrix(a.work, n, samepage, a.jobs, seeds, cap=a.ncap)
+                    refused = [r for r in res if r["refused"]]
+                    fails = [r for r in res if r["err"]]
+                    print(f"SAMEPAGE files={n} variant={'samepage' if samepage else 'control'} fault={fault_kind} events={total} runs={len(res)} "
+                          f"crashed={sum(r['crashed'] for r in res)} refusals={len(refused)} refusals_torn_page={sum(r['torn_page'] for r in refused)} "
+                          f"confirmed_valid={sum(bool(r['valid']) for r in refused)} reader_torn={sum(r['reader_torn'] for r in res)} "
+                          f"failures={len(fails)}", flush=True)
+                    for r in fails[:3]:
+                        print(f"     t={r['t']} seed={r['seed']}: {r['err'][:200]}")
+                    failed |= bool(fails) or any(r["reader_torn"] for r in res) or any(not r["crashed"] for r in res)
 
     if want("enforce"):
         print("== protocol enforcement: bypass statements, ordinary SQLite connections, journal modes, lost metadata (3 files)", flush=True)
