@@ -1135,6 +1135,33 @@ import readdep_check  # noqa: E402
 # E3 adds the window that cannot open (test-only tag "window-open": the
 # commit fails after its WAL sync succeeded).
 RD_CASES = SOLO_CASES + (("window-open", 0, ""),)
+# R2 of the I' campaign: wal-index growth fails after the WAL sync, before
+# the wal-index header is written ("shm-map"); an exclusive wal-index lock
+# inside a commit is busy, so the WAL does not restart ("shm-lock-commit").
+R2_CASES = (("shm-map", 0, ""), ("shm-lock-commit", 0, ""))
+# Frames per member after the shm-map prep: 4061, one below the last frame
+# the first wal-index page indexes (4062), so the workload's commits grow
+# the wal-index.
+R2_FILL_ROWS = (4046, 4047)
+
+
+def rd_prep(n, tags):
+    """Writer lines run before the readdep workload (no transaction of the
+    oracle's history). shm-map: a filler table on every member, filled in
+    one cross-file commit to 4061 WAL frames per member. shm-lock-commit: a
+    small cross-file commit, then a passive checkpoint of every member, so
+    the next commit on each member tries to restart its WAL."""
+    tags = tags.split(",")
+    if "shm-map" not in tags and "shm-lock-commit" not in tags:
+        return []
+    lines = [f"create table {_schema(m)}.fill(id integer primary key, pad blob not null)" for m in range(n)]
+    if "shm-map" in tags:
+        lines += ["begin"] + [f"!intxn insert into {_schema(m)}.fill(pad) with recursive c(i) as (select 1 union all select i + 1 from c where i < {R2_FILL_ROWS[min(m, 1)]}) select zeroblob(3000) from c"
+                              for m in range(n)] + ["!commit"]
+    else:
+        lines += ["begin"] + [f"!intxn insert into {_schema(m)}.fill(pad) values (zeroblob(10))" for m in range(n)] + ["!commit"]
+        lines += [f"pragma {_schema(m)}.wal_checkpoint(passive)" for m in range(n)]
+    return lines
 RD_LAYOUTS = (2, 3, 8)
 RD_WORKLOADS = (1, 2, 3)
 RD_REJECTS = os.environ.get("CWAL_RD_REJECTS")
@@ -1206,8 +1233,9 @@ def rd_run(work, n, wseed, case, at, end, seed=0, readers=False, extra=None, rec
     d = os.path.join(work, f"rd-{n}-{wseed}-{tags}-{sticky}-{also}-{at}-{end}-{seed}-{int(readers)}-{xtag}-{rec_crash}")
     rmset(d, ignore_errors=True)
     copyset(rd_template(work, n), d)
-    script, kinds = ["create temp table rdd(d integer)"], ["stmt"]
-    owner = [None]
+    prep = rd_prep(n, tags)
+    script, kinds = ["create temp table rdd(d integer)"] + prep, ["stmt"] + ["prep"] * len(prep)
+    owner = [None] * (1 + len(prep))
     for i, t in enumerate(txns):
         for line, kind in rd_txn_lines(t):
             script.append(line)
@@ -1256,6 +1284,9 @@ def rd_run(work, n, wseed, case, at, end, seed=0, readers=False, extra=None, rec
                 reader_errs["read " + rl[k + 1]] += 1
     out = [x for x in w.stdout.splitlines() if x]
     res = dict(n=n, wseed=wseed, case=case, at=at, end=end, seed=seed, readers=readers)
+    bad_prep = [out[k] for k in range(1, 1 + len(prep)) if k < len(out) and out[k] != "ok"]
+    if bad_prep and not (out and out[0].startswith("open-error")):
+        res["err"] = f"harness: prep line failed: {bad_prep[:2]}"
     res["injected"] = re.findall(r"^fail (?:\d+|also) (\S+)$", w.stderr, re.M)
     res["open_error"] = bool(out and out[0].startswith("open-error"))
     if res["open_error"]:
@@ -1312,13 +1343,120 @@ def rd_run(work, n, wseed, case, at, end, seed=0, readers=False, extra=None, rec
 RD_ENDS = SOLO_ENDS
 
 
-def rd_matrix(work, jobs, files=RD_LAYOUTS, max_at=64):
+# R2 scripted section: four transactions in a known order, each adding 1
+# to a counter on every member it writes (cross: all members; an integer:
+# that member), after the rd_prep of the fault. The fault hits the first
+# transaction first, so both orders run: a cross-file one first, and a
+# solo one first.
+R2_ORDERS = {"cross-first": ("cross", 0, "cross", -1), "solo-first": (0, "cross", -1, "cross")}
+
+
+def r2_members(n, t):
+    return list(range(n)) if t == "cross" else [t % n]
+
+
+def r2_run(work, n, tag, order, at, end, seed):
+    """One scripted run: the fault at its `at`-th hit, then the end. Checks
+    the recovered set: every member's counter is the sum of the
+    transactions present on it; each acknowledged transaction is present;
+    each failed one is present on all its members or on none (no torn
+    commit); and the failed ones present are a choice the order allows
+    (a failed transaction is never present while a later acknowledged one
+    that read nothing from it is missing: the acknowledged ones are all
+    present)."""
+    tpl = os.path.join(work, f"r2tpl-{n}-{tag}")
+    base = ntemplate(work, n)
+    with _template_lock:
+        if not os.path.isdir(tpl):
+            tmp = tpl + ".tmp"
+            rmset(tmp, ignore_errors=True)
+            copyset(base, tmp)
+            setup = [f"create table {_schema(m)}.x(id integer primary key, v integer not null)" for m in range(n)]
+            setup += [f"insert into {_schema(m)}.x values (1, 0)" for m in range(n)]
+            r = run(["nexec", tmp, "--files", n], input="\n".join(setup) + "\n")
+            if r.stdout.split() != ["ok"] * len(setup):
+                raise RuntimeError(f"r2 setup: {r.stdout} {r.stderr[-200:]}")
+            os.rename(tmp, tpl)
+    R2_TXNS = R2_ORDERS[order]
+    d = os.path.join(work, f"r2-{n}-{tag}-{order}-{at}-{end}-{seed}")
+    rmset(d, ignore_errors=True)
+    copyset(tpl, d)
+    prep = rd_prep(n, tag)
+    script = list(prep)
+    commit_idx = []
+    for t in R2_TXNS:
+        script.append("begin")
+        for m in r2_members(n, t):
+            # Two pages per member (x and the last leaf of fill), so that
+            # after the shm-map prep (4061 frames) any first transaction on
+            # a member, solo or cross, grows its wal-index.
+            script += [f"!intxn update {_schema(m)}.x set v = v + 1", f"!intxn insert into {_schema(m)}.fill(pad) values (zeroblob(10))"]
+        script.append("!commit")
+        commit_idx.append(len(script) - 1)
+    if end != "clean":
+        script.append("!" + end)
+    env = {"CWAL_FAIL_TAG": tag, "CWAL_FAIL_AT": at, "CWAL_TRACE": 1}
+    if end == "powerloss":
+        env.update(CWAL_POWERLOSS=1, CWAL_SEED=seed)
+    w = run(["nexec", d, "--files", n], env, input="\n".join(script) + "\n")
+    out = [x for x in w.stdout.splitlines() if x]
+    res = dict(n=n, tag=tag, order=order, at=at, end=end, seed=seed)
+    res["injected"] = len(re.findall(r"^fail \d+ " + re.escape(tag) + "$", w.stderr, re.M))
+    if any(out[k] != "ok" for k in range(min(len(prep), len(out)))):
+        res["err"] = f"harness: prep line failed: {out[:len(prep)]}"
+    acked = [k < len(out) and out[k] == "ok" for k in commit_idx]
+    failed = [k < len(out) and out[k] != "ok" for k in commit_idx]
+    res["acked"], res["failed"] = sum(acked), sum(failed)
+    res["broken"] = snap_state(d).get("broken", 0)
+    q = "!value select " + " || ',' || ".join(f"(select v from {_schema(m)}.x)" for m in range(n))
+    r = run(["nexec", d, "--files", n], input=q + "\n")
+    rmset(d, ignore_errors=True)
+    v = r.stdout.strip()
+    if not v.startswith("value "):
+        res["err"] = f"recovery open: {(r.stdout + r.stderr).strip()[-120:]}"
+        return res
+    final = [int(x) for x in v[6:].split(",")]
+    # Transactions that did not return ok (failed or never ran because the
+    # process ended) may be present or absent, each as a whole.
+    maybe = [i for i in range(len(R2_TXNS)) if not acked[i]]
+    fits = []
+    for mask in range(1 << len(maybe)):
+        present = [acked[i] or (i in maybe and mask >> maybe.index(i) & 1) for i in range(len(R2_TXNS))]
+        exp = [sum(1 for i, t in enumerate(R2_TXNS) if present[i] and m in r2_members(n, t)) for m in range(n)]
+        if exp == final:
+            fits.append(mask)
+    res["final"] = final
+    if not fits:
+        res["torn"] = True
+        res["err"] = res.get("err") or f"recovered {final} is no whole-transaction state (acked {acked}, failed {failed})"
+    else:
+        res["failed_present"] = sum(1 for i in maybe if failed[i] and fits[0] >> maybe.index(i) & 1)
+    return res
+
+
+def r2_matrix(work, jobs, files=RD_LAYOUTS, max_at=16, seeds=4):
+    ends = (("clean", 0), ("crash", 0)) + tuple(("powerloss", s) for s in range(1, seeds + 1))
+    combos = [(n, case[0], order, end) for n in files for case in R2_CASES for order in R2_ORDERS for end in ends]
+
+    def sweep(combo):
+        n, tag, order, (end, seed) = combo
+        rs = []
+        for at in range(1, max_at + 1):
+            r = r2_run(work, n, tag, order, at, end, seed)
+            if not r["injected"] and "err" not in r:
+                break
+            rs.append(r)
+        return combo, rs
+    return parallel(sweep, combos, jobs, "R2 scripted")
+
+
+def rd_matrix(work, jobs, files=RD_LAYOUTS, max_at=64, cases=RD_CASES, reader_cases=RD_CASES[:2]):
     """Every failure position of every case, workload and layout, crashed,
     power-lost (16 seeds) or clean; then, with a reader process, the crash
     and clean ends of the one-shot cases. A position past the run's last
     matching operation injects nothing and ends that sweep."""
-    combos = [(n, ws, case, end, False) for n in files for ws in RD_WORKLOADS for case in RD_CASES for end in RD_ENDS]
-    combos += [(n, ws, case, end, True) for n in files if n >= 3 for ws in RD_WORKLOADS for case in RD_CASES[:2]
+    combos = [(n, ws, case, end, False) for n in files for ws in RD_WORKLOADS for case in cases for end in RD_ENDS]
+    combos += [(n, ws, case, end, True) for n in files if n >= 3 for ws in RD_WORKLOADS for case in reader_cases
                for end in (("crash", 0), ("clean", 0))]
 
     def sweep(combo):
@@ -1339,7 +1477,7 @@ RD_DISCARD_POINTS = ("rollback-begin", "rollback-locked", "rollback-truncate", "
                      "rollback-member-done", "rollback-end")
 
 
-def rd_crash_matrix(work, jobs, files=(3, 8), max_at=64, rec=(0, 1, 2, 3, 5, 8)):
+def rd_crash_matrix(work, jobs, files=(3, 8), max_at=64, rec=(0, 1, 2, 3, 5, 8), case=("sync-wal", 0, "")):
     """E3: each solo-sync failure position of each workload (the failed
     member's position varies with the workload: first, middle or last),
     crashed or power-lost (seeds 1-4) at the k-th hit (k = 1, 2, n) of each
@@ -1363,7 +1501,7 @@ def rd_crash_matrix(work, jobs, files=(3, 8), max_at=64, rec=(0, 1, 2, 3, 5, 8))
         n, ws, pt, k, (end, seed), rc, readers = combo
         rs = []
         for at in range(1, max_at + 1):
-            r = rd_run(work, n, ws, ("sync-wal", 0, ""), at, end, seed, readers,
+            r = rd_run(work, n, ws, case, at, end, seed, readers,
                        extra={"CWAL_CRASH_TAG": pt, "CWAL_CRASH_AT": k}, rec_crash=rc)
             if not r.get("injected") and "err" not in r:
                 break
@@ -2498,6 +2636,55 @@ def main():
                     print("    history " + json.dumps(e["history"]))
             failed |= bool(errs)
         print(f"readdep total: {dict(tot)}", flush=True)
+
+    if a.only and "r2script" in a.only:
+        print("== R2 scripted: wal-index growth failure after the WAL sync (shm-map) or SQLITE_BUSY on the WAL-restart lock in a commit (shm-lock-commit), at each hit; clean exit, process kill, or simulated power loss (seeds 1-4); four transactions (cross, solo, cross, solo); whole-transaction check of the recovered set", flush=True)
+        tot = Counter()
+        for (n, tag, order, (end, seed)), rs in r2_matrix(a.work, a.jobs, [x for x in a.files if x in RD_LAYOUTS] or RD_LAYOUTS):
+            errs = [r for r in rs if r.get("err")]
+            torn = sum(bool(r.get("torn")) for r in rs)
+            inj = sum(r["injected"] for r in rs)
+            tot.update(runs=len(rs), injected=inj, failures=len(errs), torn=torn)
+            print(f"R2SCRIPT files={n} fault={tag} order={order} end={end} seed={seed} runs={len(rs)} injected={inj} acked={sum(r.get('acked', 0) for r in rs)} failed_commits={sum(r.get('failed', 0) for r in rs)} failed_present_after_recovery={sum(r.get('failed_present', 0) for r in rs)} broken={sum(r.get('broken', 0) > 0 for r in rs)} torn={torn} failures={len(errs)}", flush=True)
+            for r in rs:
+                print(f"    at={r['at']} acked={r.get('acked')} failed={r.get('failed')} broken={r.get('broken')} final={r.get('final')} failed_present={r.get('failed_present')}{' ERROR ' + r['err'] if r.get('err') else ''}")
+            failed |= bool(errs) or not inj
+        print(f"r2script total: {dict(tot)}", flush=True)
+
+    if a.only and "r2readdep" in a.only:
+        print("== R2 read dependencies: readdep workloads after the rd_prep of each R2 fault (shm-map, shm-lock-commit), every hit; crash, power loss (16 seeds, simulated) or clean, and readers at crash and clean; serial-history oracle", flush=True)
+        groups = {}
+        for (n, ws, case, (end, _), readers), rs in rd_matrix(a.work, a.jobs, [x for x in a.files if x in RD_LAYOUTS] or RD_LAYOUTS,
+                                                              cases=R2_CASES, reader_cases=R2_CASES):
+            groups.setdefault((n, case, end, readers), []).extend(rs)
+            failed |= not rs
+        tot = Counter()
+        for (n, case, end, readers), rs in groups.items():
+            errs = [r for r in rs if r.get("err")]
+            inj = sum(len(r.get("injected", [])) for r in rs)
+            tot.update(runs=len(rs), injected=inj, failures=len(errs))
+            print(f"R2READDEP files={n} fault={case[0]} end={end}{' readers' if readers else ''} runs={len(rs)} injected={inj} with_failed_txn={sum('e' in r.get('outcomes', '') for r in rs)} broken={sum(r.get('broken', 0) > 0 for r in rs)} observations={sum(r.get('observations', 0) for r in rs)} reader_errs={sum(r.get('reader_errs', 0) for r in rs)} failures={len(errs)}", flush=True)
+            for e in errs[:3]:
+                print(f"    wseed={e['wseed']} at={e['at']} seed={e['seed']} outcomes={e.get('outcomes')}: {e['err']}")
+            failed |= bool(errs) or not inj
+        print(f"r2readdep total: {dict(tot)}", flush=True)
+
+    if a.only and "r2crash" in a.only:
+        print("== R2 discard crash points: as readdepcrash (E3), with the shm-map failure (after the WAL sync) in place of the WAL sync failure", flush=True)
+        groups = {}
+        for (n, ws, pt, k, (end, _), rc, readers), rs in rd_crash_matrix(a.work, a.jobs, [x for x in a.files if x in (3, 8)] or (3, 8),
+                                                                         case=("shm-map", 0, "")):
+            groups.setdefault((n, pt, end, rc > 0, readers), []).extend(rs)
+        tot = Counter()
+        for (n, pt, end, rc, readers), rs in sorted(groups.items()):
+            errs = [r for r in rs if r.get("err")]
+            hit = sum(r.get("crashed_at_probe", False) for r in rs)
+            tot.update(runs=len(rs), crashed_at_point=hit, failures=len(errs))
+            print(f"R2CRASH files={n} point={pt} end={end}{' +recovery-crash' if rc else ''}{' readers' if readers else ''} runs={len(rs)} crashed_at_point={hit} rec_crashed={sum(r.get('rec_crashed', False) for r in rs)} broken={sum(r.get('broken', 0) > 0 for r in rs)} observations={sum(r.get('observations', 0) for r in rs)} reader_errs={sum(r.get('reader_errs', 0) for r in rs)} failures={len(errs)}", flush=True)
+            for e in errs[:3]:
+                print(f"    wseed={e['wseed']} at={e['at']} seed={e['seed']} outcomes={e.get('outcomes')}: {e['err']}")
+            failed |= bool(errs)
+        print(f"r2crash total: {dict(tot)}", flush=True)
 
     if want("readdepcrash"):
         print("== failed-commit discard crash points (E3): readdep workloads, solo WAL sync failure at each position, crash or power loss (seeds 1-4, simulated) at the k-th hit of each discard crash point, optionally a crash during the next recovery, optionally a reader; serial-history oracle", flush=True)

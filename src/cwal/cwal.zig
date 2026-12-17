@@ -148,7 +148,8 @@ pub const fault = struct {
     /// Whether this operation must fail (see `fail_tag`). Tags: write-wal,
     /// write-db, write-other, sync-wal, sync-db, sync-other, truncate,
     /// read-wal, read-db, open-wal, open-db, recover-truncate, recover-fsync,
-    /// discard-truncate, discard-fsync, rollback-truncate, rollback-fsync.
+    /// discard-truncate, discard-fsync, rollback-truncate, rollback-fsync,
+    /// shm-map (wal-index growth), shm-lock-commit (SQLITE_BUSY).
     pub fn shouldFail(tag: []const u8) bool {
         if (!hooks) return false;
         if (fail_also) |also| {
@@ -1257,6 +1258,10 @@ fn ioDeviceCharacteristics(file: [*c]c.sqlite3_file) callconv(.c) c_int {
 
 fn ioShmMap(file: [*c]c.sqlite3_file, page: c_int, size: c_int, extend: c_int, out: [*c]?*volatile anyopaque) callconv(.c) c_int {
     const f = asFile(file);
+    // Test-only: growing the wal-index past its first page fails. In a
+    // commit this is walIndexAppend, after the WAL sync and before the
+    // wal-index header is written.
+    if (hooks and extend != 0 and page > 0 and fault.shouldFail("shm-map")) return c.SQLITE_IOERR_SHMMAP;
     const rc = realMethods(f).xShmMap.?(f.real, page, size, extend, out);
     if (rc == c.SQLITE_OK and page == 0 and out.* != null) f.shm0 = @volatileCast(out.*);
     return rc;
@@ -1266,6 +1271,14 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
     const f = asFile(file);
     fault.event("shm-lock");
     const conn = connFor(f);
+    // Test-only: an exclusive wal-index lock the writer requests inside a
+    // commit is busy. In SQLite 3.53 that is walRestartLog's lock of read
+    // marks 1..4, whose SQLITE_BUSY means "do not restart the WAL".
+    if (hooks) {
+        if (conn) |cn| {
+            if (cn.role == .writer and cn.in_commit and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE and fault.shouldFail("shm-lock-commit")) return c.SQLITE_BUSY;
+        }
+    }
     // Exclusive locks on the checkpoint byte: checkpoints, snapshot recovery
     // and wal-index recovery (which locks 1..2).
     const ckpt_exclusive = offset <= wal_ckpt_lock and wal_ckpt_lock < offset + n and flags & c.SQLITE_SHM_EXCLUSIVE != 0;
